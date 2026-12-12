@@ -946,6 +946,28 @@ serve(state,0,authentication="required")
         self.assertEqual(self.cli("auth","revoke",self.owner["credential_id"]).returncode,0)
         self.assertEqual(self.http("GET","/api/v2/session",headers=auth)[0],401)
 
+    def test_codex_catalog_is_installation_wide_owner_only(self):
+        launcher = """
+import sys
+from docsrc.acquisition import codex_catalog
+from docsrc.server.runtime import serve
+from pathlib import Path
+codex_catalog.model_catalog = lambda: {
+    "source":"cache", "configured_model":"fixture-sol", "configured_reasoning_effort":"low",
+    "fetched_at":None, "models":[{"id":"fixture-sol","value":"codex:fixture-sol",
+        "display_name":"Fixture Sol","default_reasoning_effort":"low","reasoning_efforts":["low","high"]}]}
+serve(Path(sys.argv[1]),port=0,authentication="required")
+"""
+        self.start(launcher=launcher)
+        path="/api/v2/models/codex"
+        self.assertEqual(self.http("GET",path)[0],401)
+        self.assertEqual(self.http("GET",path,headers=self.bearer())[0],403)
+        self.login()
+        result=self.owner_call("GET",path)
+        self.assertEqual(result["configured_model"],"fixture-sol")
+        self.assertEqual(result["models"][0]["value"],"codex:fixture-sol")
+        self.assertEqual(self.http("GET",path+"?unexpected=1",headers={"Cookie":self.cookie})[0],404)
+
     def test_author_review_endpoint_requires_owner(self):
         self.start()
         self.assertEqual(self.http("GET","/api/v2/index/author-review",headers=self.bearer())[0],403)

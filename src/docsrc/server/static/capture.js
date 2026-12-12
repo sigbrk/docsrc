@@ -15,7 +15,7 @@ function requestId() {
 field("lan-warning").hidden=location.protocol!=="http:"||["127.0.0.1","localhost"].includes(location.hostname);
 function scopedPath(path) {
   if(selectedCollection && path.startsWith("/api/v2/") &&
-     !path.startsWith("/api/v2/session") && path!=="/api/v2/access" && path!=="/api/v2/collections" &&
+     !path.startsWith("/api/v2/session") && path!=="/api/v2/access" && path!=="/api/v2/models/codex" && path!=="/api/v2/collections" &&
      !path.startsWith("/api/v2/collections/")) {
     return "/api/v2/collections/"+selectedCollection+path.slice("/api/v2".length);
   }
@@ -1343,6 +1343,70 @@ let authorNext=null, dossierNext=null, researchNext=null, researchSelection=null
 const indexEndpoint=action=>"/api/v2/index/"+action;
 const linesOf=id=>field(id).value.split(/\r?\n/).map(s=>s.trim()).filter(Boolean);
 const numberOf=id=>Number(field(id).value);
+let codexCatalog=null,codexCatalogRequest=null,codexCatalogCheckedAt=0;
+function renderModelCatalog(){
+  const list=field("codex-model-options"),catalog=codexCatalog;
+  const options=[new Option(catalog?.configured_model?"Configured Codex default: "+catalog.configured_model:"Codex CLI default","codex")];
+  if(catalog?.configured_model&&!catalog.models.some(m=>m.id===catalog.configured_model))
+    options.push(new Option("Configured model","codex:"+catalog.configured_model));
+  for(const m of catalog?.models||[]){
+    const effort=m.default_reasoning_effort?" · default effort: "+m.default_reasoning_effort:"";
+    options.push(new Option(m.display_name+effort,m.value));
+  }
+  list.replaceChildren(...options);
+  updateModelCatalogHints();
+}
+function updateModelCatalogHints(){
+  const catalog=codexCatalog;
+  const labels={cache:"Suggestions from the local Codex catalog (may be stale).",
+    bundled:"Suggestions from the installed CLI's bundled catalog; account access may differ.",
+    configured:"No local picker catalog for this configuration. Type an exact model ID.",
+    unavailable:"Codex catalog unavailable. Type a model ID manually."};
+  for(const prefix of ["index","dossier"]){
+    const input=field(prefix+"-model"),chosen=input.value.trim();
+    const match=catalog?.models.find(m=>m.value===chosen);
+    let info=labels[catalog?.source]||"Type or select an exact model ID.";
+    if(catalog?.source==="cache"&&catalog.fetched_at)
+      info+=" Catalog saved "+shortDate(catalog.fetched_at)+".";
+    if(chosen==="codex"&&catalog?.configured_model)info+=" Configured default: "+catalog.configured_model+".";
+    if(chosen==="codex"||chosen.startsWith("codex:")){
+      if(catalog?.configured_reasoning_effort)info+=" Configured reasoning: "+catalog.configured_reasoning_effort+".";
+      else if(match?.default_reasoning_effort)info+=" Model default reasoning: "+match.default_reasoning_effort+".";
+    }
+    field(prefix+"-model-catalog-status").textContent=info;
+  }
+}
+async function loadCodexCatalog(force=false){
+  if(codexCatalogRequest)return codexCatalogRequest;
+  if(!force&&codexCatalogCheckedAt&&Date.now()-codexCatalogCheckedAt<300000)return;
+  const installation=browserSession?.installation;
+  if(!installation||sessionSuspended)return;
+  for(const prefix of ["index","dossier"]){
+    field(prefix+"-model-refresh").disabled=true;
+    field(prefix+"-model-catalog-status").textContent="Reading Codex model catalog…";
+  }
+  codexCatalogRequest=(async()=>{
+    try{
+      const value=await call("/api/v2/models/codex");
+      if(browserSession?.installation!==installation)return;
+      codexCatalog=value;codexCatalogCheckedAt=Date.now();
+      renderModelCatalog();
+    }catch{
+      if(browserSession?.installation===installation)
+        for(const prefix of ["index","dossier"])
+          field(prefix+"-model-catalog-status").textContent="Could not read model catalog. Retry or type an exact model ID.";
+    }finally{
+      for(const prefix of ["index","dossier"])field(prefix+"-model-refresh").disabled=false;
+      codexCatalogRequest=null;
+    }
+  })();
+  return codexCatalogRequest;
+}
+for(const prefix of ["index","dossier"]){
+  field(prefix+"-model").addEventListener("focus",()=>{void loadCodexCatalog();});
+  field(prefix+"-model").addEventListener("input",()=>{if(codexCatalog)updateModelCatalogHints();});
+  field(prefix+"-model-refresh").onclick=report(()=>loadCodexCatalog(true));
+}
 const countOf=n=>Number(n||0).toLocaleString();
 function indexTable(panel,headers,rows) {
   panel.replaceChildren();
@@ -1366,6 +1430,7 @@ function loadIndexConfig() {
       ["index-documents",s.max_documents],["index-interval",s.interval_seconds],["index-daily",s.max_batches_per_day]])
     field(id).value=String(value);
   if(!field("dossier-model").value)field("dossier-model").value=s.model;
+  if(codexCatalog)renderModelCatalog();
   markScopeUnchecked();
 }
 function modelOptions() {
@@ -2241,6 +2306,7 @@ async function showIndexTab(id) {
   if(indexState)renderManualRun(indexState);
   for(const p of document.querySelectorAll("[data-index-view]"))p.hidden=p.id!==id;
   for(const b of document.querySelectorAll("[data-index-tab]"))b.setAttribute("aria-pressed",String(b.dataset.indexTab===id));
+  if(id==="index-build-view"||id==="index-dossiers-view")void loadCodexCatalog();
   if(id==="index-review-view"){
     if(!reviewDirty)await reviewPanel(reviewLoaded?reviewOffset:0);
     void pumpReviewPreviews();

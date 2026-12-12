@@ -143,7 +143,7 @@ class SearchInput(Strict):
 # content downloads, recovery, session creation, and mutations) execute on the
 # single writer thread. In particular, GET is not a blanket read permission.
 _METADATA_GET={"/api/v2/access","/api/v2/session","/api/v2/capabilities",
-               "/api/v2/collections","/api/v2/overview","/api/v2/operations",
+               "/api/v2/collections","/api/v2/overview","/api/v2/operations","/api/v2/models/codex",
                "/api/v2/settings","/api/v2/connectors","/api/v2/consumers",
                "/api/v2/library","/api/v2/library/withdrawn","/api/v2/staging",
                "/api/v2/index/status","/api/v2/index/topics","/api/v2/index/authors","/api/v2/index/author-review",
@@ -514,6 +514,14 @@ class Handler(BaseHTTPRequestHandler):
             return
         if principal.role!="owner":
             raise AuthorizationError("owner access required")
+        # Installation-wide model metadata is owner-only, independent of
+        # the selected collection, and never sends any source to a provider.
+        if path=="/api/v2/models/codex" and not scoped and not post:
+            if parsed.query:
+                raise HttpError(404,"unknown model catalog route")
+            from docsrc.acquisition.codex_catalog import model_catalog
+            self._json(200,model_catalog())
+            return
         # Installation-level collection administration is owner-only.
         if path=="/api/v2/collections" and not scoped:
             if post:

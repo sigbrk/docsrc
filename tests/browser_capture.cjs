@@ -243,6 +243,24 @@ const assert = require("node:assert/strict");
     await page.locator("#author-review-summary").filter({hasText:"0 unresolved name groups"}).waitFor();
     await page.locator('[data-index-tab="index-build-view"]').click();
     await page.locator("#index-model").fill("openai:fixture");
+    // The exact Codex IDs are suggestions, not a restrictive select; a
+    // previously typed OpenAI or custom model must survive refresh.
+    const catalogPath="**/api/v2/models/codex";
+    await page.route(catalogPath,route=>route.fulfill({status:200,contentType:"application/json",
+      body:JSON.stringify({source:"cache",configured_model:null,configured_reasoning_effort:"low",fetched_at:null,
+        models:[{id:"fixture-sol",value:"codex:fixture-sol",display_name:"Fixture Sol",
+          default_reasoning_effort:"low",reasoning_efforts:["low","high"]}]})}));
+    try {
+      await page.waitForFunction(()=>!document.getElementById("index-model-refresh").disabled);
+      await page.locator("#index-model-refresh").click();
+      await page.waitForFunction(()=>[...document.querySelectorAll("#codex-model-options option")].some(o=>o.value==="codex:fixture-sol"));
+      assert.equal(await page.locator("#index-model").inputValue(),"openai:fixture");
+      assert.equal(await page.locator("#index-model").getAttribute("list"),"codex-model-options");
+      assert.equal(await page.locator("#dossier-model").getAttribute("list"),"codex-model-options");
+      await page.locator("#index-model").fill("codex:fixture-sol");
+      await page.locator("#index-model-catalog-status").filter({hasText:"Configured reasoning: low"}).waitFor();
+    }finally{await page.unroute(catalogPath);}
+    await page.locator("#index-model").fill("openai:fixture");
     await page.locator("#index-all").check();
     await page.getByRole("button",{name:"Check selection",exact:true}).click();
     await page.locator("#index-scope-result").filter({hasText:"1 ready to index"}).waitFor();

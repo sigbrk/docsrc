@@ -30,6 +30,86 @@ class CodexVersionProbeTest(unittest.TestCase):
                 self.assertIsNone(cp._cli_version(config, scratch))
 
 
+class CodexCatalogTest(unittest.TestCase):
+    def setUp(self):
+        from docsrc.acquisition import codex_catalog as catalog
+        self.catalog = catalog
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name)
+        self.binary = self.home / "codex"
+        self.binary.write_bytes(b"fixture executable")
+        self.config = cp.CodexConfig(str(self.binary), (), {
+            "PATH": "/fixture/bin", "CODEX_HOME": str(self.home), "OPENAI_API_KEY": "fixture secret",
+        })
+        self.config_patch = patch.object(catalog, "codex_config", return_value=self.config)
+        self.config_patch.start()
+        self.addCleanup(self.config_patch.stop)
+        self.bundle_patch = patch.object(catalog, "_BUNDLE", None)
+        self.bundle_patch.start()
+        self.addCleanup(self.bundle_patch.stop)
+
+    def fixture(self):
+        return {"fetched_at": "2026-12-12T12:00:00Z", "identity": "private account metadata",
+                "models": [
+            {"slug": "fixture-sol", "display_name": "Fixture Sol", "visibility": "list", "priority": 1,
+             "default_reasoning_level": "low",
+             "supported_reasoning_levels": [{"effort": "low", "description": "Light"}, {"effort": "high"}],
+             "base_instructions": "do not expose raw instructions"},
+            {"slug": "fixture-astra", "display_name": "Fixture Astra", "visibility": "list", "priority": 0,
+             "input_modalities": ["text", "image"]},
+            {"slug": "hidden", "visibility": "hide"},
+            {"slug": "image-only", "visibility": "list", "input_modalities": ["image"]},
+            {"slug": "invalid\nmodel", "visibility": "list"},
+            {"slug": "fixture-sol", "visibility": "list"},
+        ]}
+
+    def test_cache_exact_ids_and_safe_metadata(self):
+        (self.home / "models_cache.json").write_text(json.dumps(self.fixture()))
+        with patch.object(self.catalog.native_io, "bounded_stdout") as probe:
+            value = self.catalog.model_catalog()
+        probe.assert_not_called()
+        self.assertEqual(value["source"], "cache")
+        self.assertEqual(value["fetched_at"], "2026-12-12T12:00:00+00:00")
+        self.assertEqual([m["value"] for m in value["models"]], ["codex:fixture-astra", "codex:fixture-sol"])
+        self.assertEqual(value["models"][1]["reasoning_efforts"], ["low", "high"])
+        self.assertEqual(value["models"][1]["default_reasoning_effort"], "low")
+        for secret in ("private account metadata", "do not expose raw instructions", "fixture secret", str(self.home)):
+            self.assertNotIn(secret, json.dumps(value))
+
+    def test_bundled_fallback_is_bounded_and_never_inherits_login(self):
+        def probe(argv, **kwargs):
+            self.assertEqual(argv, [str(self.binary), "debug", "models", "--bundled"])
+            self.assertEqual(kwargs["timeout"], 5)
+            self.assertEqual(kwargs["limit"], self.catalog._CATALOG_BYTES)
+            self.assertEqual(kwargs["env"]["CODEX_HOME"], str(kwargs["cwd"]))
+            self.assertNotEqual(kwargs["env"]["CODEX_HOME"], str(self.home))
+            self.assertNotIn("OPENAI_API_KEY", kwargs["env"])
+            return json.dumps(self.fixture()).encode()
+        with patch.object(self.catalog.native_io, "bounded_stdout", side_effect=probe) as run:
+            first = self.catalog.model_catalog()
+            second = self.catalog.model_catalog()
+        self.assertEqual(first, second)
+        self.assertEqual(first["source"], "bundled")
+        self.assertEqual(len(first["models"]), 2)
+        run.assert_called_once()
+
+    def test_unsupported_catalog_or_custom_provider_preserves_manual_entry(self):
+        with patch.object(self.catalog.native_io, "bounded_stdout", side_effect=TimeoutError):
+            self.assertEqual(self.catalog.model_catalog()["source"], "configured")
+        with patch.object(self.catalog, "codex_config", return_value=cp.CodexConfig(
+                str(self.binary), ('model="custom/model"', 'model_provider="gateway"', 'model_reasoning_effort="high"'),
+                self.config.env)), patch.object(self.catalog.native_io, "bounded_stdout") as probe:
+            value = self.catalog.model_catalog()
+        probe.assert_not_called()
+        self.assertEqual(value["configured_model"], "custom/model")
+        self.assertEqual(value["configured_reasoning_effort"], "high")
+        self.assertEqual(value["models"], [])
+        self.assertEqual(value["source"], "configured")
+        with patch.object(self.catalog, "codex_config", side_effect=cp.CodexUnavailable("fixture")):
+            self.assertEqual(self.catalog.model_catalog()["source"], "unavailable")
+
+
 class RestrictedCodexTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
