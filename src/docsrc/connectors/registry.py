@@ -13,6 +13,7 @@ CONNECTORS: dict[str, SourceConnector[Any]] = {"rss": RSSConnector(), "pubmed": 
 def validate(definition: ScheduleDefinition,
              registry: Mapping[str, SourceConnector[Any]] = CONNECTORS
              ) -> tuple[ScheduleDefinition, SourceConnector[Any], Config]:
+    definition = ScheduleDefinition.model_validate(definition.model_dump())
     adapter = registry.get(definition.kind)
     if adapter is None or definition.initial_mode not in adapter.start_modes:
         raise ValueError("unsupported connector or initial window")

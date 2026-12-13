@@ -121,14 +121,6 @@ class ConnectorConfigInput(Strict):
     revision: int | None=Field(default=None,ge=1)
 
 
-class ConnectorMergeInput(Strict):
-    source_id: str=Field(pattern=r"^[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}$")
-    source_revision: int=Field(ge=1)
-    source_generation: str=Field(pattern=r"^[0-9a-f]{32}$")
-    target_revision: int=Field(ge=1)
-    target_generation: str=Field(pattern=r"^[0-9a-f]{32}$")
-
-
 class ConnectorControlInput(Strict):
     revision: int=Field(ge=1)
     action: str=Field(pattern=r"^(pause|resume|poll|discard_pending|delete)$")
@@ -703,11 +695,6 @@ class Handler(BaseHTTPRequestHandler):
                 raise AuthorizationError("connector destination conflicts with scope")
             definition=m.definition.model_copy(update={"collection":collection})
             self._json(200,scheduler.configure(actor,definition,expected_revision=m.revision))
-            return
-        merge=re.fullmatch(r"/api/v2/connectors/([A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127})/merge",path)
-        if merge and post:
-            m=self._model(ConnectorMergeInput)
-            self._json(200,scheduler.merge_twitter(actor,merge[1],**m.model_dump()))
             return
         match=re.fullmatch(r"/api/v2/connectors/([A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127})/actions",path)
         if match and post:

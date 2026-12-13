@@ -48,8 +48,6 @@ class TwitterSettings(Config):
     min_interval_seconds: int = Field(default=300,ge=300,le=604800)
     max_interval_seconds: int = Field(default=1800,ge=300,le=604800)
     page_size: int = Field(default=20,ge=1,le=100)
-    max_pages_per_account: int = Field(default=3,ge=1,le=20,
-        description="Deprecated legacy page cap; recurring scans now continue to the window boundary.")
 
     @model_validator(mode="after")
     def valid(self) -> TwitterSettings:
@@ -79,19 +77,20 @@ class TwitterConnector:
         return "author-watch-list-v2"
 
     def poll(self,config: TwitterSettings,context: PollContext) -> PollResult:
+        if len(config.accounts)!=1:
+            raise ValueError("each timeline poll requires one selected author")
         state=context.cursor
         if state is None:
-            state={"floor":context.begin.isoformat(),"account":0,"pages":0,"cursor":None,"seen":[],"older_pages":0}
-        if not isinstance(state,dict) or set(state)-{"older_pages"}!={"floor","account","pages","cursor","seen"}:
+            state={"floor":context.begin.isoformat(),"pages":0,"cursor":None,"seen":[],"older_pages":0}
+        if not isinstance(state,dict) or set(state)!={"floor","pages","cursor","seen","older_pages"}:
             raise ValueError("invalid author timeline checkpoint")
-        older=state.get("older_pages",0)
+        older=state["older_pages"]
         floor=datetime.fromisoformat(state["floor"])
         if floor.utcoffset() is None:
             raise ValueError("invalid author cutoff")
-        account_index,pages=state["account"],state["pages"]
+        pages=state["pages"]
         seen=state["seen"]
-        if (type(account_index) is not int or not 0<=account_index<len(config.accounts)
-                or type(pages) is not int or not 0<=pages<=MAX_SCAN_PAGES or not isinstance(seen,list)
+        if (type(pages) is not int or not 0<=pages<=MAX_SCAN_PAGES or not isinstance(seen,list)
                 or len(seen)!=pages or any(not isinstance(x,str) or len(x)!=64 for x in seen)
                 or type(older) is not int or not 0<=older<OLDER_PAGE_BOUNDARY or older>pages):
             raise ValueError("invalid author pagination checkpoint")
@@ -99,12 +98,12 @@ class TwitterConnector:
         if (pages==0)!=(current is None):
             raise ValueError("invalid author pagination cursor")
         begin=max(floor,context.begin)
-        reset={"floor":floor.isoformat(),"account":0,"pages":0,"cursor":None,"seen":[],"older_pages":0}
+        reset={"floor":floor.isoformat(),"pages":0,"cursor":None,"seen":[],"older_pages":0}
         if begin>=context.end:
             return PollResult((),reset,"provider_window")
         if pages>=MAX_SCAN_PAGES:
             raise PollBudgetExceeded("timeline scan safety ceiling reached before the window boundary")
-        account=config.accounts[account_index]
+        account=config.accounts[0]
         page=fetch_page(account.author_url,begin=begin,end=context.end,
             count=min(config.page_size,context.limits.items),cursor=current,
             include_replies=account.include_replies,include_thread=account.include_thread,media=account.media or config.default_media,
@@ -129,6 +128,4 @@ class TwitterConnector:
         if page.next_cursor is not None and older<OLDER_PAGE_BOUNDARY:
             next_cursor={**state,"pages":pages,"cursor":page.next_cursor,"seen":history,"older_pages":older}
             return PollResult(discoveries,next_cursor,"continuation")
-        if account_index+1<len(config.accounts):
-            return PollResult(discoveries,{**reset,"account":account_index+1},"continuation")
         return PollResult(discoveries,reset,"provider_window")

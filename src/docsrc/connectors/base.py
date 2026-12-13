@@ -30,10 +30,10 @@ class PollBudget(Config):
 
 
 class ScheduleDefinition(Config):
-    id: str = Field(pattern=r"^[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}$")
-    collection: str = Field(default="reference", pattern=r"^[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}$")
-    kind: str
-    label: str = Field(default="", max_length=120)
+    collection: str = Field(default="reference", pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")
+    # Provider kinds are single identifier components; no "-" means the
+    # collection-kind combination is unambiguous.
+    kind: str = Field(pattern=r"^[a-z][a-z0-9_]{0,62}$")
     settings: dict[str, JsonValue] = Field(default_factory=dict, max_length=32)
     admission_default: AdmissionPolicy = AdmissionPolicy.STAGE
     interval_seconds: int = Field(default=3600, ge=300, le=604800)
@@ -45,9 +45,12 @@ class ScheduleDefinition(Config):
     def initial_window(self) -> ScheduleDefinition:
         if (self.initial_mode == "backfill") != (self.backfill_days is not None):
             raise ValueError("backfill requires an explicit day count")
-        if any(ord(c) < 32 for c in self.label):
-            raise ValueError("invalid connector label")
         return self
+
+    @property
+    def id(self) -> str:
+        """Canonical registry key, derived from the scoped configuration."""
+        return f"{self.collection}-{self.kind}"
 
 
 @dataclass(frozen=True)
