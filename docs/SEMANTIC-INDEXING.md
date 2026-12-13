@@ -13,13 +13,44 @@ Optional per-collection library organization, independent of admission classific
 ## Implementation slices
 
 1. Foundation: deterministic typed taxonomy, exact path/alias/phrase resolution, descendant expansion, validated batch output and pure frontmatter renderer (implemented in core/semantic.py, with isolated unit tests). No library writes.
-2a. Registry state (implemented): schema v14, collection-owned taxonomy, version-bound classifications, memberships, durable single-batch claim/commit/cancel/fail, exact taxonomy revision and job fences, explicit merge/remap without reclassification, source-change/withdrawal invalidation, scoped transfer, checkpoint quiescence, and registry-level status and topic membership queries. The registry does not call a model or modify accepted bytes. Existing v13 registries fail closed; no automatic upgrade is included.
-2b. Registry/publication (implemented core, qualification pending): registered visible projection at the original note path; adjacent hidden exact accepted snapshot; durable publish/restore intents and explicit recovery; no source-version or delivery event creation. New accepted revisions and withdrawal restore the original note before the ordinary lifecycle; deletion confirmation includes both owned files. Catalog and exports distinguish visible path from accepted artifact hash, author views retain stable links, and transfer/checkpoint/doctor/prune inventory recognizes both files. Status distinguishes stale and unpublished projections. Legacy link-repair maintenance currently requires restored projections. Deployment still requires the operator-approved safe v13 upgrade and end-to-end qualification.
+2a. Registry state (implemented): schema v14, collection-owned taxonomy, version-bound classifications, memberships, durable single-batch claim/commit/cancel/fail, exact taxonomy revision and job fences, explicit merge/remap without reclassification, source-change/withdrawal invalidation, scoped transfer, checkpoint quiescence, and registry-level status and topic membership queries. The registry does not call a model or modify accepted bytes. Existing v13 registries fail closed until explicitly upgraded with the offline registry migration command.
+2b. Registry/publication (implemented core, qualification pending): registered visible projection at the original note path; adjacent hidden exact accepted snapshot; durable publish/restore intents and explicit recovery; no source-version or delivery event creation. New accepted revisions and withdrawal restore the original note before the ordinary lifecycle; deletion confirmation includes both owned files. Catalog and exports distinguish visible path from accepted artifact hash, author views retain stable links, and transfer/checkpoint/doctor/prune inventory recognizes both files. Status distinguishes stale and unpublished projections. Legacy link-repair maintenance currently requires restored projections. Deployment requires the explicit operator-approved v13 upgrade described below and end-to-end qualification.
 3a. Indexing (implemented CLI foundation): explicitly authorized text-only OpenAI or OpenRouter API calls, bounded batches that discover topics and summarize together, exact current-version selection, validation and atomic addition of new topics and assignments. No model tools or direct vault access. Incremental runs select only unindexed current versions, record reported usage/cost, never retry an uncertain call, and publish native tags separately. The invoking CLI performs inference without the writer lock, using the existing local CLI/socket for prepare/complete/publish. Oversized sources are processed in resumable contiguous sections; only fully covered sources receive document-level tags and a final synthesis. The restricted installed Codex CLI is also supported. Its model/provider configuration and native login are reused through the shared acquisition adapter. No live provider qualification yet.
 3b. Taxonomy consolidation (implemented): one explicitly authorized taxonomy-only model job proposes conservative equivalent-topic merges; proposals are stored for digest-confirmed review, preserve surviving stable IDs and aliases, and atomically remap both document and section memberships. No rereading source text, no reclassification, and no downstream deliveries. Stale proposals cannot apply. Remaining indexing: selective reclassification and reuse across metadata-only source revisions. Automatic incremental scheduling is opt-in and persisted per collection (3c). Do not trigger indexing on enrichment.
 4a. Local retrieval (implemented): exact topic ID/path/label/alias filters with descendant expansion, native topic tags, deterministic taxonomy phrase/definition matching, FTS5 summary and source-text union, deduplicated candidate sources with per-signal match flags. Once a scope is indexed, query exports read only candidate files; original source excerpts are ranked with semantic section matches prioritized and a source-diversity first pass. Report coverage before topic filters, verify accepted bytes and preserve source-version citations. With no semantic indexing, preserve lexical export fallback. No query-time inference. Owner HTTP search accepts topic filters. 4b. Remote retrieval (implemented): a distinct collection-scoped reader credential and pinned read-only destination support the same search and corpus export core. Capture credentials cannot read; reader credentials cannot capture, stage, manage the service or use delivery. The typed HTTP research API also accepts owner sessions for future dashboard use. No remote checkpoints, arbitrary output paths or attachment downloads. Dashboard uses the same typed research export/search routes.
 5a. Thematic navigation (implemented): extend the existing generated-file manifest; collection views/topics/ and existing views/authors/<author-name>/topics/ contain linked summaries, dates, counts, descriptions and exact version IDs, with descendant membership and deduplication. Existing doc library views enables them. Semantic publication refreshes only topic pages; unchanged files are not rewritten. Before a source revision, withdrawal or deletion, affected manifested pages are removed even if their taxonomy membership is stale. Checkpoints preserve ownership; transferred collections can regenerate derived pages. 5b. Cached on-demand synthesis (implemented): exact topic/author scope, topic definition/descendant digest, accepted source version and artifact digest set, prompt digest, model and token limits fence the latest synthesis. A cache hit uses no inference. Pure source additions retain a visibly outdated synthesis; changed evidence or topic definitions hide the old synthesis until refreshed. Withdrawal/deletion purge every cached result whose input provenance includes that source, and existing view invalidation removes the rendered copy. Model output is structured, with only exact supplied source version citations accepted.
 6. Dashboard (implemented): owner-only Indexing & research section with live collection and paginated author coverage, failed jobs, publication freshness, schedule configuration and pause/resume, finite manual indexing runs with configurable batch limits, taxonomy browsing and reviewable consolidation, research search/Markdown download, cached dossier generation/inspection, and view refresh. Each explicit Run or Resume button authorizes its selected hosted scope, with inline disclosure rather than browser confirmation popups. Browser-initiated inference shares the single service worker; durable jobs remain visible on interruption. Manual calls are separate from the scheduled daily batch quota. Credentials remain in the server environment. The dashboard checks the exact source selection before starting. A finite run can limit the total documents independently of the per-request batch size, or select all currently matching unindexed versions. Both modes respect an optional 1–100 model-call limit. The server snapshots version IDs, excludes new captures and revisions, and runs one model call at a time. Browser reloads do not interrupt it; a service restart does not resume the in-memory run plan, and already claimed jobs remain durable and require explicit settlement if uncertain. Stop after the current batch or cancel its result; neither promises cancellation of already transmitted provider requests. Failed or blocked runs do not retry automatically.
+
+## Upgrade an existing v13 installation
+
+Stop the service and other writers. While still using the v13 tool, settle
+unfinished operations and transfers, run `doc doctor --deep`, and make a
+coordinated private state and vault backup. Install the new tool, then run:
+
+```sh
+doc migrate --plan
+doc migrate --apply --confirm PLAN_DIGEST
+doc doctor --deep
+```
+
+Replace PLAN_DIGEST with the exact value from the plan. Use the same
+`--installation` on every command if not using the default. Migration is
+installation-wide, not collection-scoped. It refuses unexpected schemas,
+integrity errors, active writers, incomplete operations/transfers and stale
+plans. It creates a full WAL-inclusive private registry backup under the
+state directory before a single transaction adds semantic objects and
+rebuilds service credential constraints. The backup includes credentials and
+must remain private. All existing registry rows and corpus bytes are
+preserved; no inference, publication, recovery or reindexing occurs.
+The new schema version is committed only after validation. A failure rolls
+back registry changes and retains any completed backup. Already-v15
+installations report up_to_date. Other versions are unsupported.
+
+Do not run the old binary against v15 or edit user_version. For rollback,
+stop all writers and restore the coordinated pre-upgrade state and vault
+backup with the v13 binary; a registry-only rollback after new writes may
+invalidate corpus bindings. Do not use migrate-legacy or same-schema
+checkpoint restore as a registry schema upgrade.
 
 ## Manual indexing workflow (development branch)
 
@@ -170,8 +201,9 @@ configuration are also available locally:
     doc index reviews
     doc index reviews --all
 
-Schema v15 adds durable review state. Fresh development installations are
-required; no schema migration or implicit reclassification is provided.
+Schema v15 adds durable review state. The explicit offline v13 → v15 registry
+migration is supported; there is no automatic migration, v14 conversion or
+implicit reclassification.
 
 ## Taxonomy consolidation
 

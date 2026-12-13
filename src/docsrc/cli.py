@@ -70,6 +70,11 @@ def parser() -> argparse.ArgumentParser:
         action.add_argument("--vault",type=Path,required=True)
         action.add_argument("--private-state",type=Path,help="separate backup containing any required private staging payloads")
     backup_restore.add_argument("--confirm",required=True,metavar="CHECKPOINT_DIGEST")
+    upgrade = commands.add_parser("migrate", help="offline explicit upgrade of an existing registry schema")
+    upgrade_mode = upgrade.add_mutually_exclusive_group(required=True)
+    upgrade_mode.add_argument("--plan", action="store_true")
+    upgrade_mode.add_argument("--apply", action="store_true")
+    upgrade.add_argument("--confirm", metavar="PLAN_DIGEST")
     migration = commands.add_parser("migrate-legacy",help="offline non-destructive migration of legacy ingest-source vault")
     migration.add_argument("--vault",type=Path,required=True)
     migration.add_argument("--db",type=Path,help="explicit legacy SQLite snapshot; default VAULT/reference/.ingest/index.sqlite")
@@ -969,6 +974,12 @@ def main(argv: list[str] | None = None) -> int:
         completion.autocomplete(command_parser)
     args = command_parser.parse_args(argv)
     try:
+        if args.command == "migrate":
+            if args.collection is not None or args.destination is not None:
+                raise CoreError("registry migration is installation-wide and local only")
+            from .core.registry_migration import migrate
+            emit(migrate(args.installation, apply=args.apply, confirm=args.confirm))
+            return 0
         if args.command=="migrate-legacy" and args.normalize_paths:
             if args.destination is not None or args.collection is not None or args.db is not None or args.raw_root or args.allow_partial or args.reconcile_stale or args.stage_failed or args.vision_model or args.cleanup_plan:
                 raise ValueError("filename cleanup operates on the legacy vault only, before adoption")

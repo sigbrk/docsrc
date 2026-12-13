@@ -1,0 +1,219 @@
+"""Explicit, offline upgrade of a bound v13 registry to v15 (no corpus writes)."""
+from __future__ import annotations
+
+from contextlib import closing
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+import stat
+import tempfile
+
+from .commands import Conflict, CoreError, IntegrityError, WriterActive
+from .filesystem import fsync_dir
+from .installation import Installation, normalized_root, require_migration_ready, writer_lock
+from .schema import SCHEMA, SCHEMA_VERSION
+
+SOURCE_VERSION = 13
+TARGET_VERSION = 15
+
+# This is an explicit upgrade path, not a compatibility mode. In v13 the
+# existing schema is exactly v15 minus the semantic objects and reader grant.
+def _objects(db: sqlite3.Connection) -> dict[str, tuple[str, str, str]]:
+    shadows = {row[1] for row in db.execute("PRAGMA table_list") if row[2] == "shadow"}
+    return {
+        name: (kind, table, sql)
+        for kind, name, table, sql in db.execute(
+            "SELECT type,name,tbl_name,sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY rowid"
+        )
+        if name not in shadows and not name.startswith("sqlite_")
+    }
+
+
+def _schemas() -> tuple[dict, dict]:
+    if SCHEMA_VERSION != TARGET_VERSION:
+        raise CoreError("this registry migration must be reviewed for the new target schema")
+    with closing(sqlite3.connect(":memory:")) as fresh:
+        fresh.executescript(SCHEMA)
+        target = _objects(fresh)
+    old = {name: obj for name, obj in target.items() if not name.startswith("semantic_")}
+    kind, table, sql = old["service_credentials"]
+    sql = sql.replace("role IN ('owner','capture','reader')", "role IN ('owner','capture')")
+    sql = sql.replace("role IN ('capture','reader') AND collection IS NOT NULL",
+                      "role='capture' AND collection IS NOT NULL")
+    old["service_credentials"] = kind, table, sql
+    return old, target
+
+
+def _check(db: sqlite3.Connection) -> None:
+    if [row[0] for row in db.execute("PRAGMA integrity_check")] != ["ok"]:
+        raise IntegrityError("registry integrity check failed")
+    if db.execute("PRAGMA foreign_key_check").fetchone() is not None:
+        raise IntegrityError("registry foreign key check failed")
+
+
+def _tables(db: sqlite3.Connection) -> dict[str, tuple[int, int]]:
+    # Hash physical tables, including FTS shadow data and implicit rowids.
+    # Hashing only the visible FTS rows would miss index and rowid changes.
+    return {
+        name: (ncol, wr)
+        for schema, name, kind, ncol, wr, _ in db.execute("PRAGMA table_list")
+        if schema == "main" and kind in ("table", "shadow") and name != "sqlite_schema"
+    }
+
+
+def _data_digest(db: sqlite3.Connection, tables: dict[str, tuple[int, int]]) -> str:
+    digest = hashlib.sha256()
+
+    def add(value: object) -> None:
+        digest.update(json.dumps(value, ensure_ascii=True, separators=(",", ":"),
+                                 default=lambda blob: {"blob": blob.hex()}).encode("ascii"))
+        digest.update(b"\n")
+
+    for name, (ncol, without_rowid) in sorted(tables.items()):
+        add(name)
+        quoted = '"' + name.replace('"', '""') + '"'
+        if without_rowid:
+            order = ",".join(str(i) for i in range(1, ncol + 1))
+            query = f"SELECT * FROM {quoted} ORDER BY {order}"
+        else:
+            query = f"SELECT rowid,* FROM {quoted} ORDER BY rowid"
+        for row in db.execute(query):
+            add(tuple(row))
+    return digest.hexdigest()
+
+
+def _quiescent(db: sqlite3.Connection) -> None:
+    checks = (
+        ("requests WHERE operation_id IS NOT NULL", "unfinished save or cleanup"),
+        ("save_intents", "unfinished save intent"),
+        ("replacement_cleanup", "unfinished replacement cleanup"),
+        ("acquisition_groups WHERE completed_at IS NULL", "unfinished acquisition group"),
+        ("stage_payloads WHERE status<>'owned'", "unfinished private payload cleanup"),
+        ("stage_candidates WHERE state IN ('promoting','promoted_cleanup','discarding') OR retrieval='acquiring'",
+         "unfinished review action"),
+        ("review_requests WHERE status='pending'", "unfinished review request"),
+        ("deletion_operations WHERE status='pending'", "unfinished deletion"),
+        ("connector_batches", "unfinished connector batch"),
+        ("collection_transfers WHERE state IN ('frozen','incoming')", "unfinished collection transfer"),
+    )
+    for query, reason in checks:
+        if db.execute("SELECT 1 FROM " + query + " LIMIT 1").fetchone():
+            raise Conflict(f"{reason}; settle it with the v13 tool before migration")
+
+
+def _backup(state: Path, source: Path, tables: dict[str, tuple[int, int]], data_digest: str) -> Path:
+    """Keep a full private SQLite backup, including committed WAL pages and grants."""
+    folder = Path(tempfile.mkdtemp(prefix="registry-v13-backup-", dir=state))
+    path = folder / "registry.sqlite3"
+    try:
+        os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+        # The caller holds BEGIN IMMEDIATE and the installation writer lock.
+        # Use a separate reader: backing up the write transaction can deadlock.
+        with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as reader:
+            with closing(sqlite3.connect(path)) as dest:
+                reader.backup(dest)
+                dest.execute("PRAGMA journal_mode=DELETE")
+                _check(dest)
+                if (dest.execute("PRAGMA user_version").fetchone()[0] != SOURCE_VERSION
+                        or _data_digest(dest, tables) != data_digest):
+                    raise IntegrityError("migration backup does not match the approved registry")
+        with path.open("rb") as stream:
+            os.fsync(stream.fileno())
+        fsync_dir(folder)
+        fsync_dir(state)
+        return path
+    except BaseException:
+        shutil.rmtree(folder)
+        raise
+
+
+def _apply_schema(db: sqlite3.Connection, target: dict[str, tuple[str, str, str]]) -> None:
+    # No v13 table references service_credentials. Recreate its CHECK
+    # constraints from the target DDL, preserving every grant and rowid.
+    db.execute("ALTER TABLE service_credentials RENAME TO service_credentials_v13")
+    db.execute(target["service_credentials"][2])
+    columns = "rowid,id,role,label,token_digest,created_at,revoked_at,collection"
+    db.execute(f"INSERT INTO service_credentials ({columns}) SELECT {columns} FROM service_credentials_v13")
+    db.execute("DROP TABLE service_credentials_v13")
+    # sqlite_schema order on the fresh target preserves dependency order.
+    # Do not use executescript on the live registry: it implicitly commits.
+    for name, (_, _, sql) in target.items():
+        if name.startswith("semantic_"):
+            db.execute(sql)
+
+
+def migrate(state: Path, *, apply: bool = False, confirm: str | None = None) -> dict:
+    if apply != (confirm is not None):
+        raise CoreError("--apply requires --confirm PLAN_DIGEST; --plan does not accept --confirm")
+    state = normalized_root(state)
+    try:
+        with writer_lock(state):
+            path = state / "registry.sqlite3"
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                raise IntegrityError("registry must be a private regular file")
+            mode = "rw" if apply else "ro"
+            with closing(sqlite3.connect(path.as_uri() + f"?mode={mode}", uri=True, timeout=5)) as db:
+                db.execute("PRAGMA foreign_keys=ON")
+                if apply:
+                    db.execute("PRAGMA synchronous=FULL")
+                else:
+                    db.execute("PRAGMA query_only=ON")
+                db.execute("BEGIN IMMEDIATE" if apply else "BEGIN")
+                try:
+                    return _migrate(db, state, path, apply=apply, confirm=confirm)
+                finally:
+                    if db.in_transaction:
+                        db.rollback()
+    except WriterActive as exc:
+        raise Conflict("stop the installation service and other writers before registry migration") from exc
+
+
+def _migrate(db: sqlite3.Connection, state: Path, path: Path, *,
+             apply: bool, confirm: str | None) -> dict:
+    old, target = _schemas()
+    version = db.execute("PRAGMA user_version").fetchone()[0]
+    if version not in (SOURCE_VERSION, TARGET_VERSION):
+        raise CoreError(f"unsupported registry migration: v{version} to v{TARGET_VERSION}; only v13 is supported")
+    if _objects(db) != (old if version == SOURCE_VERSION else target):
+        raise IntegrityError("registry schema does not match the expected version; refusing migration")
+    row = db.execute("SELECT id,library,bound FROM installation WHERE singleton=1").fetchone()
+    if row is None or not row[2]:
+        raise CoreError("installation is not initialized")
+    installation = Installation(row[0], state, Path(row[1]))
+    installation.verify_binding()
+    require_migration_ready(installation)
+    report = {"installation_id": installation.id, "state": str(state), "library": str(installation.library),
+              "from_version": version, "to_version": TARGET_VERSION}
+    if version == TARGET_VERSION:
+        return {**report, "status": "up_to_date"}
+    _check(db)
+    _quiescent(db)
+    tables = _tables(db)
+    data_digest = _data_digest(db, tables)
+    report["changes"] = ["create semantic registry objects", "extend service credential roles to reader"]
+    plan_digest = hashlib.sha256(json.dumps({
+        **report, "registry_data": data_digest, "target_schema": target,
+    }, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode("ascii")).hexdigest()
+    report["plan_digest"] = plan_digest
+    if not apply:
+        return {**report, "status": "planned"}
+    if confirm != plan_digest:
+        raise Conflict("migration plan changed or confirmation is incorrect; run doc migrate --plan again")
+    backup = _backup(state, path, tables, data_digest)
+    try:
+        _apply_schema(db, target)
+        if _objects(db) != target:
+            raise IntegrityError("migrated registry schema does not match a fresh v15 registry")
+        if _data_digest(db, tables) != data_digest:
+            raise IntegrityError("migration changed existing registry records")
+        _check(db)
+        db.execute(f"PRAGMA user_version={TARGET_VERSION}")
+        db.commit()
+    except Exception as exc:
+        # The caller rolls back the transaction; keep the verified backup.
+        raise CoreError(f"registry migration failed; private pre-upgrade backup: {backup}; {exc}") from exc
+    return {**report, "status": "migrated", "backup": str(backup)}
