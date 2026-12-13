@@ -718,10 +718,14 @@ function providerSettings(panel,kind,values,{editing=false,admissionDefault="sta
       image.step=video.step="any";
       image.title=video.title="Per file. 1 MiB = 1,048,576 bytes.";
       function updateMedia(){
-        image.disabled=!["images","all"].includes(media.value);
-        video.disabled=!["videos","all"].includes(media.value);
-        image.parentElement.hidden=image.disabled;
-        video.parentElement.hidden=video.disabled;
+        for(const [input,visible,original] of [[image,["images","all"].includes(media.value),value.image_max_bytes??8*mib],
+          [video,["videos","all"].includes(media.value),value.video_max_bytes??25*mib]]){
+          // A hidden, disabled limit must still serialize a valid exact-byte
+          // budget; do not send blank or invalid values for unused media.
+          if(!visible&&(!input.value||!input.validity.valid))input.value=String(original/mib);
+          input.disabled=!visible;
+          input.parentElement.hidden=!visible;
+        }
       }
       media.onchange=updateMedia;updateMedia();
       const thread=control(row,"Include author thread",value.include_thread??true,{type:"checkbox"});
@@ -730,10 +734,10 @@ function providerSettings(panel,kind,values,{editing=false,admissionDefault="sta
       const entry={row,url,media,image,video,thread,replies,admission};entries.push(entry);
       if(editing){
         url.disabled=true;replies.disabled=true;
-        button(row,"Correct handle spelling",()=>{
+        button(row,"Correct handle capitalization",()=>{
           url.disabled=false;url.focus();
         },"quiet");
-        url.title="Only spelling/case corrections of the same account are allowed.";
+        url.title="Only capitalization corrections of the same account are allowed.";
       }else button(row,"Remove account",()=>{entries.splice(entries.indexOf(entry),1);row.remove();},"quiet danger");
     }
     for(const account of values.accounts?.length?values.accounts:[{}])addAccount(account);

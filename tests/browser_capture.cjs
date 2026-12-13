@@ -184,12 +184,13 @@ async function waitUntil(check, description, timeout=30000) {
     for(const name of ["ID","Kind","Initial collection","Backfill days","Author profile URL","Include replies"])
       assert.equal(await editor.getByLabel(name,{exact:true}).isDisabled(),true,name+" is locked");
     assert.equal(await editor.getByRole("button",{name:"Add account",exact:true}).count(),0);
-    await editor.getByRole("button",{name:"Correct handle spelling",exact:true}).click();
+    await editor.getByRole("button",{name:"Correct handle capitalization",exact:true}).click();
     await editor.getByLabel("Author profile URL",{exact:true}).fill("https://x.com/Fixture");
     await editor.getByLabel("Download media",{exact:true}).selectOption("all");
     assert.equal(await editor.getByLabel("Max image size (MiB)",{exact:true}).inputValue(),"2.5");
     await editor.getByRole("button",{name:"Save connector",exact:true}).click();
-    await page.locator("#status").filter({hasText:"Connector configuration saved."}).waitFor();
+    await editor.locator("form").waitFor({state:"detached"});
+    await twitterRow.waitFor();
     const corrected=cli("connectors","list").items.find(x=>x.id==="browser-twitter");
     assert.equal(corrected.generation,twitter.generation);
     assert.equal(corrected.definition.settings.accounts[0].author_url,"https://x.com/Fixture");
