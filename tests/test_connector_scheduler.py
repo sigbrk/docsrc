@@ -322,6 +322,8 @@ class SchedulerTest(unittest.TestCase):
             self.assertNotEqual(recreated["generation"],generation)
             with self.assertRaises(Conflict):
                 scheduler.delete(LOCAL_OWNER,"fixture",recreated["revision"],generation)
+            with self.assertRaises(Conflict):
+                scheduler.poll(LOCAL_OWNER,"fixture",expected_revision=recreated["revision"],expected_generation=generation)
             with self.assertRaises(LeaseLost):
                 scheduler._fence(lease)
 

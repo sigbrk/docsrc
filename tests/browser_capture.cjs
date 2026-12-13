@@ -196,6 +196,47 @@ async function waitUntil(check, description, timeout=30000) {
     const corrected=cli("connectors","list").items.find(x=>x.id==="browser-twitter");
     assert.equal(corrected.generation,twitter.generation);
     assert.equal(corrected.definition.settings.accounts[0].author_url,"https://x.com/Fixture");
+    // Deliberately slow the first poll response, exposing live read-only
+    // progress and automatic continuation without a real provider request.
+    const pollPath="**/collections/reference/connectors/browser-twitter/actions";
+    const progressPath="**/collections/reference/connectors/status";
+    let finishFirstPoll,pollCalls=0,pollPhase=0;
+    const holdFirstPoll=new Promise(resolve=>{finishFirstPoll=resolve;});
+    const pollResult=(phase)=>({...corrected,
+      last_attempt:new Date().toISOString(),coverage:phase===3?"provider_window":phase===2?"continuation":null,
+      counts:phase>=2?{saved:3,replayed:0}:{},progress:phase===1?{
+        phase:"admitting",completed:1,total:3,counts:{saved:1},page:1,account:"https://x.com/Fixture",
+        account_number:1,accounts:1
+      }:{phase:"idle",completed:0,total:null,counts:{}}});
+    await page.route(progressPath,async route=>{
+      const response=await route.fetch();
+      const data=await response.json();
+      if(pollPhase)data.items=data.items.map(item=>item.id==="browser-twitter"?pollResult(pollPhase):item);
+      await route.fulfill({status:response.status(),contentType:"application/json",body:JSON.stringify(data)});
+    });
+    await page.route(pollPath,async route=>{
+      const input=route.request().postDataJSON();
+      assert.equal(input.action,"poll");
+      assert.equal(input.generation,corrected.generation);
+      pollCalls++;
+      if(pollCalls===1){pollPhase=1;await holdFirstPoll;pollPhase=2;}
+      else pollPhase=3;
+      await route.fulfill({status:200,contentType:"application/json",body:JSON.stringify(pollResult(pollPhase))});
+    });
+    try{
+      await twitterRow.getByRole("button",{name:"Run once",exact:true}).click();
+      await twitterRow.getByLabel("Processing discovered items",{exact:true}).waitFor();
+      assert.equal(await twitterRow.getByLabel("Processing discovered items",{exact:true}).getAttribute("value"),"1");
+      assert.equal(await twitterRow.getByRole("button",{name:"Run once",exact:true}).isDisabled(),true);
+      finishFirstPoll();
+      await twitterRow.getByRole("button",{name:"Run once",exact:true}).and(page.locator(":enabled")).waitFor();
+      assert.equal(pollCalls,2);
+      await twitterRow.filter({hasText:"Last completed page"}).waitFor();
+    }finally{
+      finishFirstPoll();
+      await page.unroute(pollPath);
+      await page.unroute(progressPath);
+    }
     page.once("dialog",dialog=>dialog.accept());
     await twitterRow.getByRole("button",{name:"Delete connector",exact:true}).click();
     await page.locator("#status").filter({hasText:"Connector deleted."}).waitFor();

@@ -292,11 +292,12 @@ class Scheduler:
             args.extend(sorted(collections))
         return [r[0] for r in self.db.execute(sql+" ORDER BY r.due_at,i.id LIMIT ?",(*args,limit))]
 
-    def _claim(self,actor: Actor,instance_id: str,expected_revision: int | None) -> Lease:
+    def _claim(self,actor: Actor,instance_id: str,expected_revision: int | None,expected_generation: str | None=None) -> Lease:
         row=self._row(instance_id)
         self._owner(actor,row["collection"])
-        if expected_revision is not None and expected_revision!=row["config_revision"]:
-            raise Conflict("connector revision changed")
+        if (expected_revision is not None and expected_revision!=row["config_revision"]
+                or expected_generation is not None and expected_generation!=row["generation"]):
+            raise Conflict("connector revision or generation changed")
         definition,adapter,config=validate(ScheduleDefinition.model_validate_json(row["definition"]),self.registry)
         if row["scope_digest"]!=fingerprint([definition.collection,definition.kind,adapter.identity_scope(config),
                                    definition.initial_mode,definition.backfill_days,adapter.contract_version]):
@@ -550,10 +551,11 @@ class Scheduler:
         result["error_detail"]=failure_detail(exc) if isinstance(exc,(HTTPError,NetworkFailure,ProviderResponseError,OSError)) else None
         return result
 
-    def poll(self,actor: Actor,instance_id: str,*,expected_revision: int | None=None) -> dict:
+    def poll(self,actor: Actor,instance_id: str,*,expected_revision: int | None=None,
+             expected_generation: str | None=None) -> dict:
         self._owner(actor,self._row(instance_id)["collection"])
         self.library.recover()
-        lease=self._claim(actor,instance_id,expected_revision)
+        lease=self._claim(actor,instance_id,expected_revision,expected_generation)
         try:
             self.library.require_promotion_fence(lease.definition.collection)
             pending=self.db.execute("SELECT 1 FROM connector_batches WHERE instance_id=? AND state='ready'",

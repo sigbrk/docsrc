@@ -698,7 +698,7 @@ class Handler(BaseHTTPRequestHandler):
         if match and post:
             m=self._model(ConnectorControlInput)
             if m.action=="poll":
-                result=scheduler.poll(actor,match[1],expected_revision=m.revision)
+                result=scheduler.poll(actor,match[1],expected_revision=m.revision,expected_generation=m.generation)
             elif m.action=="discard_pending":
                 if m.digest is None:
                     raise ValueError("batch confirmation digest required")
