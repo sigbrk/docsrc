@@ -70,7 +70,7 @@ def operations(library: Library, actor: Actor, collection: str = "reference") ->
         "deliveries": """SELECT d.subscription_id,d.event_id,e.kind,d.state,d.attempts,d.due_at,d.lease_until
             FROM consumer_deliveries d JOIN delivery_events e ON e.id=d.event_id
             WHERE d.collection=? AND d.state IN ('pending','leased') ORDER BY e.sequence,d.subscription_id LIMIT 50""",
-        "connectors": """SELECT i.id,i.enabled,r.due_at,r.last_attempt,r.last_success,r.lease_until,r.failure_count,r.coverage,r.error_code FROM connector_instances i JOIN connector_runtime r ON i.id=r.instance_id WHERE i.collection=? ORDER BY i.id LIMIT 50""",
+        "connectors": """SELECT i.id,json_extract(i.definition,'$.kind') AS kind,i.enabled,r.due_at,r.last_attempt,r.last_success,r.lease_until,r.failure_count,r.coverage,r.error_code FROM connector_instances i JOIN connector_runtime r ON i.id=r.instance_id WHERE i.collection=? ORDER BY i.id LIMIT 50""",
         "saves": """SELECT actor,id AS request_id,status,operation_id FROM requests
                      WHERE collection=? AND operation_id IS NOT NULL ORDER BY id LIMIT 50""",
         "acquisitions": """SELECT actor,id AS request_id FROM acquisition_groups

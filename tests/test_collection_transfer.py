@@ -120,7 +120,7 @@ class CollectionTransferTest(unittest.TestCase):
                 lambda: withdraw(lib, bio, current.source_id, current.version_id, "biology"),
                 lambda: delete(lib, bio, current.source_id, "0"*64, "biology"),
                 lambda: Catalog(lib).configure_vocabulary(bio, ("blocked",), collection="biology"),
-                lambda: Scheduler(lib).poll(bio, "feed"),
+                lambda: Scheduler(lib).poll(bio, "biology-rss"),
                 lambda: prepare_export(lib, bio, ExportOptions(checkpoint="blocked"), "biology"),
                 lambda: submit(lib, old_actor, raw),
             ):

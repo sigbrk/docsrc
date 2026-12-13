@@ -360,8 +360,9 @@ async function operations(data) {
     append(group,"h3",names[key]||humanLabel(key));
     if(!items.length){quietText(group,"No entries.");continue;}
     quietText(group,"Showing "+items.length+(items.length===data.page_limit?" (page limit)":"")+" entries");
-    const headers=Object.keys(items[0]);
+    const headers=Object.keys(items[0]).filter(k=>key!=="connectors"||k!=="id");
     tableRows(group,headers.map(humanLabel),items.map(row=>headers.map(k=>k==="enabled"?(row[k]?"Enabled":"Paused"):
+      key==="connectors"&&k==="kind"?connectorProviderName(row[k]):
       /(?:_at|_until)$/.test(k)?shortDate(row[k]):row[k])));
     if(key==="reviews")for(const item of items){
       if(item.action==="promote"&&item.status==="pending"&&item.state==="promoting")button(group,"Resume promotion "+item.candidate_id,async()=>{
@@ -639,6 +640,9 @@ async function connectors() {
   connectorSignature="";
   renderConnectors(data.items);
 }
+function connectorProviderName(kind){
+  return ({twitter:"X / Twitter",rss:"RSS",pubmed:"PubMed"})[kind]||humanLabel(kind);
+}
 function updateConnectorCreate(){
   const create=field("connector-new");
   const available=connectorKinds.some(kind=>!connectorItems.some(item=>item.definition.kind===kind.kind));
@@ -700,7 +704,7 @@ function renderConnectors(items){
   panel.replaceChildren();
   for(const item of items) {
     const row=append(panel,"section","");
-    append(row,"h3",item.id);
+    append(row,"h3",connectorProviderName(item.definition.kind));
     const states=append(row,"div","");states.className="toolbar";
     const progress=item.progress||{},localBusy=connectorBusy.has(item.generation);
     const running=["discovering","admitting"].includes(progress.phase);
@@ -753,7 +757,7 @@ function renderConnectors(items){
     edit.disabled=running||localBusy||(twitter&&item.pending_batch);
     if(twitter){
       const capacity=item.provider_schedule;
-      quietText(row,"X / Twitter · "+item.authors.length+" watched author"+(item.authors.length===1?"":"s")+
+      quietText(row,item.authors.length+" watched author"+(item.authors.length===1?"":"s")+
         " · "+item.authors.filter(a=>a.enabled).length+" configured for monitoring");
       if(capacity){
         quietText(row,"Installation-wide pacing: "+capacity.target_polls_per_hour+" planned polls/hour · "+
@@ -824,7 +828,7 @@ function renderConnectors(items){
         remove.disabled=authorEdit.disabled||item.authors.length<=1;
       }
     }else{
-      quietText(row,humanLabel(definition.kind)+" · "+(item.enabled?"Next: "+shortDate(item.due_at)+" · ":"")+"Last success: "+shortDate(item.last_success));
+      quietText(row,(item.enabled?"Next: "+shortDate(item.due_at)+" · ":"")+"Last success: "+shortDate(item.last_success));
       if(item.last_attempt)quietText(row,"Last attempt: "+shortDate(item.last_attempt));
       quietText(row,"Initial collection: "+(definition.initial_mode==="backfill"?
         "Backfill "+definition.backfill_days+" day"+(definition.backfill_days===1?"":"s"):humanLabel(definition.initial_mode)));
@@ -869,7 +873,7 @@ function connectorEditor(item,host=null,before=null) {
   const panel=host?append(host,"div",""):field("connector-editor");
   if(host){panel.className="connector-inline-editor";if(before)host.insertBefore(panel,before);}
   beginConnectorEditor(panel);
-  append(panel,"h3",item?"Edit connector":"Create paused connector");
+  append(panel,"h3",item?connectorProviderName(item.definition.kind)+" settings":"Create paused connector");
   const form=append(panel,"form","");
   function labeled(label,tag,value) {
     const l=append(form,"label",label+" ");const el=append(l,tag,"");
@@ -885,8 +889,7 @@ function connectorEditor(item,host=null,before=null) {
   }
   if(item)kind.value=definition.kind;
   kind.disabled=!!item;
-  const identity=labeled("Connector name","input",selectedCollection+"-"+kind.value);
-  identity.readOnly=true;identity.title="Derived from the collection and connector type.";
+  kind.parentElement.hidden=!!item;
   const destination=labeled("Destination collection","input",selectedCollection);
   destination.disabled=true;
   destination.title="To choose another destination, switch collections before creating a connector.";
@@ -908,7 +911,6 @@ function connectorEditor(item,host=null,before=null) {
   function updateKind(){
     const model=connectorKinds.find(x=>x.kind===kind.value);
     if(!model)throw Error("Connector provider unavailable.");
-    identity.value=selectedCollection+"-"+kind.value;
     mode.replaceChildren(...model.start_modes.map(v=>new Option(humanLabel(v),v)));
     mode.value=definition.initial_mode||"from_now";mode.disabled=!!item;
     updateMode();

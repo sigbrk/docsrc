@@ -133,7 +133,8 @@ async function waitUntil(check, description, timeout=30000) {
     await page.unroute(connectorPattern);
     await page.getByRole("button",{name:"New connector",exact:true}).click();
     const cancelEditor=page.locator("#connector-editor");
-    assert.equal(await cancelEditor.getByLabel("Connector name",{exact:true}).inputValue(),"reference-pubmed");
+    assert.equal(await cancelEditor.getByLabel("Kind",{exact:true}).inputValue(),"pubmed");
+    assert.equal(await cancelEditor.getByLabel("Connector name",{exact:true}).count(),0);
     await cancelEditor.getByRole("button",{name:"Cancel",exact:true}).click();
     await cancelEditor.locator("form").waitFor({state:"detached"});
     assert.deepEqual(cli("connectors","list").items,[]);
@@ -141,13 +142,13 @@ async function waitUntil(check, description, timeout=30000) {
     assert.deepEqual(await page.getByLabel("Kind",{exact:true}).locator("option").evaluateAll(options=>options.map(o=>o.value)),
       ["pubmed","rss","twitter"]);
     await page.getByLabel("Kind",{exact:true}).selectOption("rss");
-    assert.equal(await page.getByLabel("Connector name",{exact:true}).inputValue(),"reference-rss");
+    assert.equal(await page.getByLabel("Connector name",{exact:true}).count(),0);
     await page.getByLabel("Feed URL",{exact:true}).fill("https://example.org/feed");
     await page.getByRole("button",{name:"Add author policy",exact:true}).click();
     await page.locator("#connector-editor").getByLabel("Author",{exact:true}).fill("Fixture author");
     await page.getByLabel("Author admission",{exact:true}).selectOption("auto_save");
     await page.getByRole("button",{name:"Save connector",exact:true}).click();
-    await page.locator("#connector-list").filter({hasText:"reference-rss"}).waitFor();
+    await page.locator("#connector-list").getByRole("heading",{name:"RSS",exact:true}).waitFor();
     const feed=cli("connectors","list").items[0];
     assert.equal(feed.enabled,false);
     assert.equal(feed.definition.settings.author_policies["fixture author"],"auto_save");
@@ -177,14 +178,14 @@ async function waitUntil(check, description, timeout=30000) {
     assert.equal(await editor.getByLabel("Max image size (MiB)",{exact:true}).inputValue(),"8");
     await editor.getByLabel("Max image size (MiB)",{exact:true}).fill("2.5");
     await editor.getByLabel("Max video size (MiB)",{exact:true}).fill("12");
-    assert.equal(await editor.getByLabel("Connector name",{exact:true}).inputValue(),"reference-twitter");
+    assert.equal(await editor.getByLabel("Connector name",{exact:true}).count(),0);
     assert.equal(await editor.getByLabel("ID",{exact:true}).count(),0);
     assert.equal(await editor.getByLabel("Display name (optional)",{exact:true}).count(),0);
     await page.locator("#connector-editor").getByLabel("Author profile URL",{exact:true}).fill("https://x.com/fixture");
     await page.locator("#connector-editor").getByLabel("Download media",{exact:true}).selectOption("none");
     await page.locator("#connector-editor").getByLabel("Include replies",{exact:true}).check();
     await page.getByRole("button",{name:"Save connector",exact:true}).click();
-    await page.locator("#connector-list").filter({hasText:"reference-twitter"}).waitFor();
+    await page.locator("#connector-list").getByRole("heading",{name:"X / Twitter",exact:true}).waitFor();
     const twitter=cli("connectors","list").items.find(x=>x.definition.kind==="twitter");
     assert.equal(twitter.definition.settings.accounts[0].media,"none");
     assert.equal(twitter.definition.settings.accounts[0].include_replies,true);
@@ -193,9 +194,12 @@ async function waitUntil(check, description, timeout=30000) {
     assert.equal(twitter.definition.settings.accounts[0].video_max_bytes,12582912);
     assert.equal(twitter.definition.settings.accounts[0].backfill_days,1);
     assert.equal(twitter.definition.settings.accounts[0].monitoring_reason,"Fixture hardware specialist");
-    const twitterRow=page.locator("#connector-list>section").filter({hasText:"reference-twitter"});
+    const twitterRow=page.locator("#connector-list>section").filter({has:page.getByRole("heading",{name:"X / Twitter",exact:true})});
+    assert.ok(!(await page.locator("#connector-list").innerText()).includes("reference-twitter"));
     const connectorInline=twitterRow.locator(":scope > .connector-inline-editor");
     await twitterRow.getByRole("button",{name:"Connector settings",exact:true}).click();
+    assert.equal(await connectorInline.getByLabel("Connector name",{exact:true}).count(),0);
+    assert.equal(await connectorInline.getByLabel("Kind",{exact:true}).isVisible(),false);
     await connectorInline.getByLabel("Minimum poll interval (minutes)",{exact:true}).fill("10");
     assert.equal(await connectorInline.getByLabel("Author profile URL",{exact:true}).count(),0);
     const refreshed=page.waitForResponse(r=>r.url().endsWith("/connectors/status")&&r.status()===200);
