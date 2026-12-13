@@ -434,6 +434,26 @@ class SemanticPipelineTest(unittest.TestCase):
             p=self.prepare(lib)
             self.assertEqual([d["version_id"] for d in p["payload"]["documents"]],[bad.version_id])
 
+    def test_cli_preflight_reports_readiness_without_claiming_work(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            receipt=self.save(lib,"fixture","Funding.")
+            hidden=(self.vault/receipt.markdown_path).with_name(".version-"+receipt.version_id+".md")
+            hidden.write_bytes(b"not owned")
+        def audit():
+            return subprocess.run([sys.executable,"-m","docsrc","--installation",str(self.state),
+                                   "index","preflight"],capture_output=True,check=False)
+        blocked=audit()
+        self.assertEqual(blocked.returncode,1,blocked.stderr)
+        self.assertFalse(json.loads(blocked.stdout)["can_index"])
+        hidden.unlink()
+        ready=audit()
+        self.assertEqual(ready.returncode,0,ready.stderr)
+        self.assertTrue(json.loads(ready.stdout)["can_index"])
+        with open_installation(self.state) as (i,db):
+            self.assertEqual(db.execute("SELECT count(*) FROM semantic_jobs").fetchone()[0],0)
+            self.assertEqual(db.execute("SELECT count(*) FROM semantic_note_projections").fetchone()[0],0)
+
     def test_reset_partial_sections_without_completed_classification(self):
         from docsrc.core.semantic_review import reset_indexing
         from docsrc.core.semantic_sections import progress

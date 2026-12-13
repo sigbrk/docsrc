@@ -28,7 +28,7 @@ from .collections import list_collections, require_collection_writable
 from .filesystem import checked_dir, fsync_dir, managed_path, read_regular, verify, write_new
 from .installation import ensure_separate, normalized_root, require_migration_ready
 from .library import packet_fingerprint
-from .link_audit import audit_links
+from .link_audit import audit_links, LinkInventory
 from .models import AdmissionPolicy, Artifact, Provenance, fingerprint, sha256
 from .representation import legacy_projection, read_packet
 
@@ -177,11 +177,13 @@ def _archive_candidates(library, adoption, files, archive):
         selected.append(entry)
     return sorted(selected,key=lambda x:x["path"]),sorted(kept,key=lambda x:x["path"])
 
-def _current_notes(library):
-    return list(library.db.execute("""SELECT s.id AS source_id,v.id AS version_id,v.kind,a.path,a.sha256,a.size
+def _current_notes(library, source_id: str | None = None):
+    sql = """SELECT s.id AS source_id,v.id AS version_id,v.kind,a.path,a.sha256,a.size
         FROM sources s JOIN versions v ON v.id=s.current_version_id
         JOIN artifacts a ON a.version_id=v.id AND a.role='markdown'
-        WHERE s.collection='reference' AND s.visibility='active' ORDER BY a.path"""))
+        WHERE s.collection='reference' AND s.visibility='active'"""
+    return list(library.db.execute(sql+(" AND s.id=?" if source_id is not None else "")+" ORDER BY a.path",
+                                   (source_id,) if source_id is not None else ()))
 
 def _target(raw):
     value=unquote(raw.strip())
@@ -338,7 +340,7 @@ def cleanup(library, actor, collection, *, archive: Path, apply=False, confirm=N
     adoption=_adoption(library)
     files=_files(vault)
     archives,kept=_archive_candidates(library,adoption,files,archive)
-    available={p for p in files if p.startswith(("reference/",".docsrc/assets/reference/"))}
+    available=LinkInventory({p for p in files if p.startswith(("reference/",".docsrc/assets/reference/"))})
     notes=_current_notes(library)
     repairs=[]
     remaining=[]
@@ -409,9 +411,10 @@ def cleanup(library, actor, collection, *, archive: Path, apply=False, confirm=N
             fsync_dir(source.parent)
     receipts=[]
     for repair in repairs:
-        row=next(r for r in _current_notes(library) if r["source_id"]==repair["source_id"])
-        if row["version_id"]!=repair["base_version"]:
+        rows=_current_notes(library,repair["source_id"])
+        if len(rows)!=1 or rows[0]["version_id"]!=repair["base_version"]:
             raise Conflict("book changed since confirmed plan")
+        row=rows[0]
         current,packet=_repair_book(library,row,[r["target"] for r in repair["repairs"]])
         if current!=repair:
             raise Conflict("book repair changed since confirmed plan")
@@ -424,7 +427,7 @@ def cleanup(library, actor, collection, *, archive: Path, apply=False, confirm=N
         receipts.append(asdict(receipt))
     # Bind remaining acknowledged defects to exact current Markdown bytes.
     # A newly broken link or edited note is not covered by this acknowledgement.
-    available={p for p in _files(vault) if p.startswith(("reference/",".docsrc/assets/reference/"))}
+    available=LinkInventory({p for p in _files(vault) if p.startswith(("reference/",".docsrc/assets/reference/"))})
     allowed={e["path"]:set(e["targets"]) for e in remaining}
     ack={}
     for row in _current_notes(library):

@@ -181,6 +181,13 @@ Check `restore_ready` before restoring. If private staging payloads exist, the c
 
 ## Post-adoption cleanup
 
+Complete legacy link repair before semantic indexing publishes visible note
+projections. The cleanup operation deliberately refuses to rewrite indexed
+projections. Use the explicit cleanup plan, verify its digest, then run
+`doc doctor --deep` and `doc index preflight` before spending model tokens.
+The link audit reuses a scoped path index across the corpus; ambiguity and
+unresolved-link diagnostics retain their original semantics.
+
 After the preservation audit and a verified checkpoint, retire the old ingestor and move its private .ingest state to a private archive. Legacy views may be archived separately after inspecting the replacement views.
 
 ```sh

@@ -29,12 +29,40 @@ def links(markdown: str):
             yield match[1] or match[2], False
 
 
-def audit_links(markdown: str, containing: str, paths: set[str]):
+class LinkInventory:
+    """Reusable exact and suffix lookup for one immutable scoped inventory.
+
+    At most two distinct paths per suffix are needed to distinguish missing,
+    unique and ambiguous matches. Build lazily: relative links need only the
+    exact path set. Never normalize case or guess a different target.
+    """
+    def __init__(self, paths: set[str]):
+        self.paths = frozenset(paths)
+        self._suffixes: dict[str,tuple[str,...]] | None = None
+
+    def suffix_matches(self, targets: set[str]) -> set[str]:
+        if self._suffixes is None:
+            index: dict[str,tuple[str,...]] = {}
+            for path in self.paths:
+                suffix = path
+                while True:
+                    prior = index.get(suffix,())
+                    if len(prior)<2 and path not in prior:
+                        index[suffix] = (*prior,path)
+                    if "/" not in suffix:
+                        break
+                    suffix = suffix.split("/",1)[1]
+            self._suffixes = index
+        return {path for target in targets for path in self._suffixes.get(target,())}
+
+
+def audit_links(markdown: str, containing: str, paths: set[str] | LinkInventory):
     """Resolve paths lexically against the selected collection's inventory only.
 
     No URL requests, cross-collection filesystem traversal, or automatic repair.
     Wiki bare names use unique suffix lookup; explicit relative paths do not.
     """
+    inventory = paths if isinstance(paths,LinkInventory) else LinkInventory(paths)
     parent = str(PurePosixPath(containing).parent)
     seen = set()
     for raw, wiki in links(markdown):
@@ -50,12 +78,12 @@ def audit_links(markdown: str, containing: str, paths: set[str]):
         candidates = {rel}
         if wiki and not PurePosixPath(target).suffix:
             candidates.add(rel + ".md")
-        matches = candidates & paths
+        matches = candidates & inventory.paths
         if not matches and wiki and not target.startswith(("./", "../")):
             suffixes = {target}
             if not PurePosixPath(target).suffix:
                 suffixes.add(target + ".md")
-            matches = {p for p in paths if any(p == t or p.endswith("/"+t) for t in suffixes)}
+            matches = inventory.suffix_matches(suffixes)
         if not matches:
             yield "unresolved_local_link", raw
         elif len(matches) > 1:

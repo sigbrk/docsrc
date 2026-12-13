@@ -776,8 +776,9 @@ def execute(library: Library, args: argparse.Namespace) -> int:
     actor = local_collection_actor(db,args.collection)
     if args.command=="index":
         from .semantic_cli import execute as execute_index
-        emit(execute_index(library,actor,args,selection))
-        return 0
+        result=execute_index(library,actor,args,selection)
+        emit(result)
+        return int(args.index_action=="preflight" and not result["can_index"])
     if args.command=="migrate-legacy":
         from .core.legacy_migration import migrate
         if not args.apply and (args.audit_dir is not None or args.baseline is not None or args.cleanup_plan is not None):

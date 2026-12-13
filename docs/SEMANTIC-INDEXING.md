@@ -30,7 +30,7 @@ uses the actual local publication renderer and verifies managed Markdown,
 occupied projection destinations, existing visible projections and generated-view
 ownership. It makes no model call and claims no batch. Inspect `can_index`,
 `blockers`, `findings` and `pending_publication`; repair reported problems
-before indexing. It is not a substitute for a deep artifact audit or the
+before indexing. A blocked preflight exits nonzero. It is not a substitute for a deep artifact audit or the
 synthetic hosted `doc index check` with the chosen model. The live batch
 preparation also checks local publication prerequisites for selected sources
 before inference. Blocked sources remain unindexed and are explicitly reported.

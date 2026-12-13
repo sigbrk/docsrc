@@ -16,6 +16,26 @@ from docsrc.core.models import AcquisitionRequest, AdmissionPolicy, Artifact
 
 
 class DoctorTest(unittest.TestCase):
+    def test_reusable_link_inventory_preserves_exact_and_ambiguous_resolution(self):
+        from docsrc.core.link_audit import audit_links, LinkInventory
+        paths={"reference/a/first.md","reference/b/first.md","reference/a/relative.md",
+               "reference/c/unique.md","reference/c/unique","reference/c/Space name.md"}
+        inventory=LinkInventory(paths)
+        notes=[
+            ("reference/a/note.md","[[first]] [[relative]] [[unique]] [[Space%20name]] [[absent]] [[../b/first]]",
+             [("ambiguous_local_link","unique"),("unresolved_local_link","absent")]),
+            ("reference/z/note.md","[[first]] [[a/relative]] [[c/unique.md]] [[./first]]",
+             [("ambiguous_local_link","first"),("unresolved_local_link","./first")]),
+        ]
+        for note,body,expected in notes:
+            self.assertEqual(list(audit_links(body,note,inventory)),expected)
+            self.assertEqual(list(audit_links(body,note,paths)),expected)
+        # Many exact repeated suffixes only need two witnesses.
+        self.assertEqual(len(inventory.suffix_matches({"first.md"})),2)
+        self.assertEqual(inventory.suffix_matches({"relative.md"}),{"reference/a/relative.md"})
+        self.assertEqual(inventory.suffix_matches({"does-not-exist"}),set())
+
+
     def test_bookkeeping_noise_is_counted_separately_but_content_is_audited(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

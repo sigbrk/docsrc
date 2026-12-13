@@ -252,7 +252,8 @@ def doctor(library: Library, actor: Actor, collection: str, *, deep: bool = Fals
 
     for base in scope:
         scan(base)
-    from .link_audit import audit_links
+    from .link_audit import audit_links, LinkInventory
+    link_inventory = LinkInventory(available)
     from .legacy_cleanup import acknowledgements
     try:
         acks=acknowledgements(library) if collection=="reference" else {}
@@ -272,7 +273,7 @@ def doctor(library: Library, actor: Actor, collection: str, *, deep: bool = Fals
     for path,digest,size in verified_notes:
         try:
             body=verify(managed_path(root,path),digest,size).decode("utf-8")
-            for code,target in audit_links(body,path,available):
+            for code,target in audit_links(body,path,link_inventory):
                 if code=="unresolved_local_link" and (target in acks.get((visible_paths.get(path,path),digest),set())
                         or path in generated and target in active_targets):
                     acknowledged[code]+=1
