@@ -80,7 +80,8 @@ class TwitterConnector:
             count=min(config.page_size,context.limits.items),cursor=current,
             include_replies=account.include_replies,include_thread=account.include_thread,media=account.media,
             image_max_bytes=account.image_max_bytes,video_max_bytes=account.video_max_bytes,
-            get=context.fetch,max_page_bytes=min(MAX_PAGE_BYTES,context.limits.bytes))
+            get=context.fetch,max_page_bytes=min(MAX_PAGE_BYTES,context.limits.bytes),
+            max_results=min(100,context.limits.items))
         discoveries=tuple(Discovery(
             item.identity.external_id,item.revision,context.started_at,item.identity,item.metadata,
             account.admission or context.admission_default,item.request,

@@ -82,6 +82,35 @@ class TimelineTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 fetch_page("https://x.com/fixture",begin=BEGIN,end=NOW,cursor="same",get=lambda *_:payload)
 
+    def test_provider_count_is_advisory_but_full_page_is_bounded(self):
+        from docsrc.acquisition.network import ProviderResponseError
+        raw=page(*(node(i) for i in range(10,30)),bottom="older")
+        result=fetch_page("https://x.com/fixture",begin=BEGIN,end=NOW,count=5,
+                          include_thread=False,media="none",get=lambda *_:raw)
+        self.assertEqual(result.scanned,20)
+        self.assertEqual(len(result.items),20)
+        self.assertEqual(result.next_cursor,"older")
+        with self.assertRaisesRegex(ProviderResponseError,"exceeds the 5-result safety budget"):
+            fetch_page("https://x.com/fixture",begin=BEGIN,end=NOW,count=5,
+                       max_results=5,get=lambda *_:raw)
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            with patch("docsrc.acquisition.tweet_timeline.live_http",return_value=raw),patch(
+                    "docsrc.acquisition.tweet.live_http",side_effect=AssertionError("no focal-only refetch")):
+                report=save_authors(lib,LOCAL_OWNER,"reference",("https://x.com/fixture",),
+                    since=BEGIN.isoformat(),until=NOW.isoformat(),page_size=5,
+                    include_thread=False,media="none")["authors"][0]
+            self.assertEqual(report["oversized_provider_pages"],1)
+            self.assertEqual(report["pages"],1)
+            self.assertEqual(len(report["items"]),20)
+            self.assertEqual(report["next_cursor"],"older")
+            with patch("docsrc.acquisition.tweet_timeline.live_http",return_value=b'{"code":503}'):
+                failure=save_authors(lib,LOCAL_OWNER,"reference",("https://x.com/fixture",),
+                    since=BEGIN.isoformat(),until=NOW.isoformat(),page_size=5,
+                    include_thread=False,media="none")["authors"][0]
+            self.assertEqual(failure["pages"],0)
+            self.assertIn("API code 503",failure["error_detail"])
+
     def test_focal_only_no_refetch_media_types_and_per_file_limits(self):
         post=node(42,media={"photos":[{"url":PHOTO}],"videos":[{"url":VIDEO}]})
         def request(media,limit=1024):

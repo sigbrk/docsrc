@@ -421,3 +421,81 @@ def save_documents(library,actor: Actor,collection: str,revision: int,edits: lis
             changed.add(sid)
         revision=_bump(db,collection,revision,changed)
     return _published(library,actor,collection,revision,changed)
+
+
+
+def reset_indexing(library, actor: Actor, collection: str, selection, *,
+                   source_ids: tuple[str, ...]=(), all_sources: bool=False,
+                   limit: int=128, confirm: str|None=None) -> dict:
+    """Explicitly invalidate selected semantic derivatives, never accepted data.
+
+    Historical review rejection is not recorded as a separate durable flag.
+    The preview therefore identifies exact current classifications, not
+    guessed rejected documents. An owner must confirm that exact snapshot.
+    """
+    import re
+    from .catalog import Catalog, Selection
+    from .models import fingerprint
+    from .semantic_schedule import status as schedule_status
+    from .semantic_notes import restore_current
+    from .author_views import invalidate_topic_memberships, refresh_topics_enabled
+    if (type(limit) is not int or not 1<=limit<=1000 or len(source_ids)>1000
+            or any(not isinstance(s,str) or not re.fullmatch(r"[0-9a-f]{32}",s) for s in source_ids)
+            or len(set(source_ids))!=len(source_ids) or selection.topics
+            or type(all_sources) is not bool or all_sources!=(not source_ids and selection==Selection())):
+        raise ValueError("select source IDs, source filters or explicit --all; limit 1–1000")
+    reg=SemanticRegistry(library.db)
+    revision,_=reg.taxonomy(actor,collection,include_provisional=True)
+    _begin(library,actor,collection,revision)
+    schedule=schedule_status(library.db,actor,collection)
+    if schedule and schedule["enabled"]:
+        raise Conflict("pause recurring indexing before resetting classifications")
+    catalog=Catalog(library)
+    if catalog.missing_count(actor,collection):
+        raise CoreError("reconcile missing catalog projections before resetting indexing")
+    conditions,args=catalog._scope(selection,collection)
+    if source_ids:
+        conditions.append("s.id IN (SELECT value FROM json_each(?))")
+        args.append(json.dumps(source_ids))
+    db=library.db
+    rows=db.execute("""SELECT s.id AS source_id, v.id AS version_id, sc.job_id
+        FROM sources s JOIN versions v ON v.id=s.current_version_id
+        JOIN library_catalog c ON c.source_id=s.id AND c.version_id=v.id
+        JOIN semantic_classifications sc ON (sc.collection,sc.source_id,sc.version_id)=(s.collection,s.id,v.id)
+        WHERE """+" AND ".join(conditions)+" ORDER BY s.id LIMIT ?",(*args,limit+1)).fetchall()
+    more=len(rows)>limit
+    items=[dict(r) for r in rows[:limit]]
+    plan={"installation_id":library.installation.id,"collection":collection,"revision":revision,
+          "items":items,"more":more}
+    digest=fingerprint(plan)
+    if confirm is None:
+        return {**plan,"count":len(items),"digest":digest,"applied":False}
+    if confirm!=digest:
+        raise Conflict("reset plan changed; preview and confirm again")
+    if not items:
+        return {**plan,"count":0,"digest":digest,"applied":True}
+    ids={r["source_id"] for r in items}
+    # Verify all visible and accepted representations before any invalidation.
+    for row in items:
+        library.read_markdown(actor,row["source_id"],collection,version_id=row["version_id"])
+        from .semantic_notes import visible_path
+        accepted=db.execute("SELECT path FROM artifacts WHERE version_id=? AND role='markdown' AND name='document.md'",
+                            (row["version_id"],)).fetchone()
+        if accepted is None:
+            raise CoreError("missing accepted Markdown")
+        visible_path(library,collection,row["source_id"],row["version_id"],accepted["path"])
+    invalidate_topic_memberships(library,collection,ids)
+    for row in items:
+        restore_current(library,collection,row["source_id"],row["version_id"])
+    encoded=json.dumps(sorted(ids))
+    with db:
+        db.execute("""DELETE FROM semantic_dossier_runs WHERE collection=? AND job_id IN (
+            SELECT job_id FROM semantic_job_items WHERE collection=?
+            AND source_id IN (SELECT value FROM json_each(?)))""",(collection,collection,encoded))
+        db.execute("DELETE FROM semantic_sections WHERE collection=? AND source_id IN (SELECT value FROM json_each(?))",
+                   (collection,encoded))
+        db.execute("DELETE FROM semantic_classifications WHERE collection=? AND source_id IN (SELECT value FROM json_each(?))",
+                   (collection,encoded))
+        revision=_bump(db,collection,revision,ids)
+    return {**plan,"revision":revision,"count":len(items),"digest":digest,"applied":True,
+            "topic_views":refresh_topics_enabled(library,collection)}

@@ -18,6 +18,12 @@ from .core.semantic_registry import SemanticRegistry
 def configure(parser, filters) -> None:
     actions = parser.add_subparsers(dest="index_action", required=True)
     actions.add_parser("status")
+    reset=actions.add_parser("reset",help="preview or explicitly reset selected current classifications for reindexing")
+    filters(reset)
+    reset.add_argument("--source-id",action="append",default=[],help="exact source ID; repeatable")
+    reset.add_argument("--all",action="store_true",help="select all indexed sources in the collection")
+    reset.add_argument("--limit",type=int,default=128,help="maximum sources per confirmed reset (1–1000)")
+    reset.add_argument("--confirm",help="digest from the matching dry-run reset plan")
     check = actions.add_parser("check", help="one synthetic provider request; no registry or corpus access")
     check.add_argument("--model", default="codex")
     check.add_argument("--allow-hosted", action="store_true", required=True)
@@ -113,6 +119,9 @@ def execute(library, actor, args, selection):
         return {"installation_id": library.installation.id, "collection": collection, **reg.status(actor, collection),
                 "recent_jobs":recent,"recent_contract":recent_contract(recent)}
     from .core import semantic_review as review
+    if action == "reset":
+        return review.reset_indexing(library,actor,collection,selection(args),source_ids=tuple(args.source_id),
+                                     all_sources=args.all,limit=args.limit,confirm=args.confirm)
     if action == "topics":
         return review.topics(library,actor,collection)
     if action == "review-mode":

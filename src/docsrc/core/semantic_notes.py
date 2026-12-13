@@ -85,7 +85,7 @@ def _context(library: Library, collection: str, source_id: str, version_id: str,
 
 
 def _render(library: Library, collection: str, source_id: str, version_id: str,
-            accepted: bytes) -> tuple[bytes, int, str]:
+            accepted: bytes, *, tweet_presentation: bool=True) -> tuple[bytes, int, str]:
     actor = local_collection_actor(library.db, collection)
     reg = SemanticRegistry(library.db)
     revision, taxonomy = reg.taxonomy(actor, collection)
@@ -95,7 +95,11 @@ def _render(library: Library, collection: str, source_id: str, version_id: str,
     job = library.db.execute("""SELECT job_id FROM semantic_classifications
         WHERE collection=? AND source_id=? AND version_id=?""",
         (collection, source_id, version_id)).fetchone()[0]
-    data = render_enrichment(accepted, result, taxonomy)
+    rendered=accepted
+    if tweet_presentation:
+        from .tweet_presentation import render_note
+        rendered=render_note(library,version_id,accepted)
+    data = render_enrichment(rendered, result, taxonomy)
     if len(data) > len(accepted) + MAX_ENRICHMENT_GROWTH:
         raise CoreError("semantic frontmatter exceeds enrichment budget")
     return data, revision, job
@@ -109,6 +113,9 @@ def _start(library: Library, collection: str, source_id: str, version_id: str,
     _ensure_unowned(library, displaced)
     plan = {"mode": mode, "accepted": accepted, "old": old, "hidden": hidden,
             "new": new, "displaced": displaced, "taxonomy_revision": revision, "job_id": job_id}
+    if mode=="publish":
+        from .tweet_presentation import PRESENTATION_VERSION
+        plan["tweet_presentation"]=PRESENTATION_VERSION
     with library.db:
         library.db.execute("""INSERT INTO semantic_note_intents
             VALUES (?,?,?,?,?,'pending',?)""",
@@ -165,7 +172,11 @@ def _finish(library: Library, intent) -> None:
         write_new(hidden, _verify(library, accepted))
     original = _verify(library, snapshot)
     if plan["mode"] == "publish":
-        data, revision, job = _render(library, collection, source_id, version_id, original)
+        # Pre-upgrade pending intents must recover with their original
+        # renderer, rather than fail because the presentation changed.
+        from .tweet_presentation import PRESENTATION_VERSION
+        data, revision, job = _render(library, collection, source_id, version_id, original,
+            tweet_presentation=plan.get("tweet_presentation")==PRESENTATION_VERSION)
         if (revision, job) != (plan["taxonomy_revision"], plan["job_id"]):
             raise IntegrityError("semantic classification changed during publication")
     elif plan["mode"] == "restore":

@@ -378,7 +378,9 @@ def _render(library, collection: str, folders: dict[str,str] | None = None) -> d
             for item in entries:
                 content = library.read_markdown(actor,item["source_id"],collection,version_id=item["version_id"])
                 from .representation import logical_body
-                raw = logical_body(library,item["version_id"],content,item["markdown_path"]).strip()
+                from .tweet_presentation import render_body
+                raw = render_body(library,item["version_id"],
+                    logical_body(library,item["version_id"],content,item["markdown_path"]).strip())
                 assets = [a for a in library._artifacts(item["version_id"]) if a["role"] != "markdown"]
                 new_dir = str(PurePosixPath(annual).parent)
                 # Rebase only registered generated links. Unrelated user links
@@ -393,7 +395,7 @@ def _render(library, collection: str, folders: dict[str,str] | None = None) -> d
     return pages
 
 
-def refresh(library, collection: str, *, enable: bool = False) -> dict:
+def refresh(library, collection: str, *, enable: bool = False, refresh_notes: bool=False) -> dict:
     require_collection_writable(library.db, collection)
     if inventory(library,collection) is None and not enable:
         return {"enabled": False}
@@ -405,10 +407,25 @@ def refresh(library, collection: str, *, enable: bool = False) -> dict:
     # It already scans the collection to render views, so this metadata-only
     # pass does not introduce a new corpus-body scan.
     repaired=repair_tweet_author_projections(library,collection)
+    note_stats={}
+    if refresh_notes:
+        from .semantic_notes import publish
+        library.recover()
+        library.require_promotion_fence(collection)
+        actor=local_collection_actor(library.db,collection)
+        rows=library.db.execute("""SELECT c.source_id,c.version_id FROM semantic_classifications c
+            JOIN sources s ON (s.collection,s.id,s.current_version_id)=(c.collection,c.source_id,c.version_id)
+            JOIN versions v ON v.id=c.version_id
+            WHERE c.collection=? AND s.visibility='active' AND v.kind='tweet' ORDER BY c.source_id""",
+            (collection,)).fetchall()
+        changed=0
+        for row in rows:
+            changed+=int(publish(library,actor,collection,row["source_id"],row["version_id"])["changed"])
+        note_stats={"tweet_notes_checked":len(rows),"tweet_notes_updated":changed}
     folders=author_folders(library,collection,prior)
     pages = _render(library,collection,folders)
     pages.update(render(library,collection,folders))
-    return {**_publish_pages(library,collection,pages,prior),"author_projections_repaired":repaired}
+    return {**_publish_pages(library,collection,pages,prior),"author_projections_repaired":repaired,**note_stats}
 
 
 def _publish_pages(library, collection: str, pages: dict[str,bytes],

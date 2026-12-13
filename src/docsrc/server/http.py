@@ -621,7 +621,7 @@ class Handler(BaseHTTPRequestHandler):
                 elif action=="views":
                     self._model(EmptyInput)
                     lib.recover()
-                    value=index.author_views.refresh(lib,collection,enable=True)
+                    value=index.author_views.refresh(lib,collection,enable=True,refresh_notes=True)
                 else:
                     raise HttpError(404,"unknown indexing route")
             self._json(200,value)

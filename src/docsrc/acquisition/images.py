@@ -207,8 +207,12 @@ def screenshot_match(t: dict) -> dict:
             "timestamp_date": date, "text": t.get("text") or ""}
 
 
-def screenshot_text(t: dict) -> str:
-    lines = render_screenshot_body(t, escape=markdown_text)
+def screenshot_text(t: dict, *, legacy: bool = False) -> str:
+    if legacy:
+        from .screenshot import render_screenshot_body_legacy
+        lines = render_screenshot_body_legacy(t, escape=markdown_text)
+    else:
+        lines = render_screenshot_body(t, escape=markdown_text)
     if t.get("timestamp_raw"):
         lines += ["", "Visible date/time: " + markdown_text(t["timestamp_raw"])]
     if t.get("is_partial"):

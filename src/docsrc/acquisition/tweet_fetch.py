@@ -241,6 +241,46 @@ class LiveTweetFetcher:
             result += '\n\n> [!warning] Community Note:\n> ' + self.escape_text(node['community_note']).replace('\n', '\n> ')
         return result
 
+    def render_thread(self, thread: list[dict], focal_id: str, focal_handle: str, *,
+                      rendered: list[str] | None = None) -> list[str]:
+        from .tweet_render import attributed_post
+        result = []
+        if rendered is not None and len(rendered)!=len(thread):
+            raise ValueError("rendered thread does not match captured posts")
+        for i,node in enumerate(thread):
+            author = node.get("author") or {}
+            key = normalize_twitter_author_key(author.get("screen_name"))
+            if not key and live_node_id(node) and node.get("url"):
+                try:
+                    if live_status_id(node["url"]) == live_node_id(node):
+                        key = twitter_key_from_url(node["url"])
+                except (TypeError, ValueError):
+                    pass
+            is_focal = live_node_id(node) == focal_id
+            if is_focal and not key:
+                key = normalize_twitter_author_key(focal_handle)
+            body = self.render(node) if rendered is None else rendered[i]
+            result.append(attributed_post(body,handle=key,name=author.get("name"),
+                focal_handle=focal_handle,focal=is_focal,label=len(thread)>1,escape=self.escape_text))
+        return result
+
+    @staticmethod
+    def thread_nodes(response: dict, focal: dict, sid: str) -> list[dict]:
+        thread = [t for t in (response.get("thread") or []) if isinstance(t, dict)]
+        # De-duplicate repeated statuses while preserving provider order.
+        seen = set()
+        unique = []
+        for t in thread or [focal]:
+            tid = live_node_id(t)
+            if tid and tid in seen:
+                continue
+            if tid:
+                seen.add(tid)
+            unique.append(t)
+        if sid not in seen:
+            unique.append(focal)
+        return unique
+
     @staticmethod
     def parent(node):
         reply = node.get('replying_to')
@@ -254,17 +294,7 @@ class LiveTweetFetcher:
         focal = (thread_response or {}).get('status')
         if isinstance(focal, dict) and live_node_id(focal) == sid:
             author = focal.get('author') or thread_response.get('author') or {}
-            thread = [t for t in (thread_response.get('thread') or []) if isinstance(t, dict)]
-            # De-duplicate repeated statuses but preserve source order; ensure
-            # the focal status is actually included even on odd API responses.
-            seen = set(); unique = []
-            for t in thread or [focal]:
-                tid = live_node_id(t)
-                if tid and tid in seen: continue
-                if tid: seen.add(tid)
-                unique.append(t)
-            if sid not in seen: unique.append(focal)
-            thread = unique
+            thread = self.thread_nodes(thread_response, focal, sid)
         else:
             response = self.fx_json('/i/status/' + sid)
             focal = (response or {}).get('tweet')
@@ -272,15 +302,21 @@ class LiveTweetFetcher:
                 raise ValueError('FxTwitter did not return the requested status')
             author = focal.get('author') or {}
             thread = [focal]; seen = {sid}
-            who = normalize_twitter_author_key(author.get('screen_name'))
             current = focal
-            while who and len(thread) < 50:
+            # Follow only the explicitly recorded parent status chain, not
+            # arbitrary replies. Cross-author parents are genuine conversation
+            # context, subject to the existing request/time/size budgets.
+            while len(thread) < 50:
                 parent, handle = self.parent(current)
-                if handle != who or not re.fullmatch(r'\d{1,25}', parent) or parent in seen:
+                if not re.fullmatch(r'\d{1,25}', parent) or parent in seen:
                     break
                 result = self.fx_json('/i/status/' + parent)
                 node = (result or {}).get('tweet')
-                if not isinstance(node, dict) or live_node_id(node) != parent or normalize_twitter_author_key((node.get('author') or {}).get('screen_name')) != who:
+                if not isinstance(node, dict) or live_node_id(node) != parent:
+                    break
+                actual = normalize_twitter_author_key((node.get('author') or {}).get('screen_name'))
+                expected = normalize_twitter_author_key(handle)
+                if expected and actual and expected != actual:
                     break
                 seen.add(parent); thread.insert(0, node); current = node
                 time.sleep(.5)
@@ -291,15 +327,15 @@ class LiveTweetFetcher:
     def _fx_result(self,url,sid,focal,author,thread):
         rendered_focal = next((t for t in thread if live_node_id(t) == sid), focal)
         handle = str(author.get('screen_name') or '')
-        if not normalize_twitter_author_key(handle):
-            handle = ''
         canonical_url = focal.get('url') or url
         if live_status_id(canonical_url) != sid:
             raise ValueError('FxTwitter returned a different status URL')
+        if not normalize_twitter_author_key(handle):
+            handle = twitter_key_from_url(canonical_url)
         date, iso = live_date_fields(focal.get('created_at'), self.settings['includeTweetDate'])
         return dict(url=canonical_url, author_name=author.get('name') or handle or 'Unknown',
                     author_screen_name=handle, author_url='https://x.com/'+handle if handle else '',
-                    tweet_text=self.text(rendered_focal), thread_texts=[self.render(t) for t in thread],
+                    tweet_text=self.text(rendered_focal), thread_texts=self.render_thread(thread,sid,handle),
                     tweet_date=date, tweet_date_iso=iso, media_urls=[], community_note=None,
                     metrics={k: focal.get(k) or 0 for k in ('likes','reposts','replies','views','bookmarks')},
                     author_bio={k: author.get(k) or default for k, default in (('description',''),('location',''),('followers',0))})

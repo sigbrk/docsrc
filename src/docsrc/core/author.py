@@ -8,6 +8,7 @@ import time
 from uuid import uuid4
 
 from docsrc.acquisition.tweet_timeline import canonical_author, cursor_value, bound_date, fetch_page
+from docsrc.acquisition.network import failure_detail
 from .commands import Actor, CoreError, IntegrityError, IntakeRequest
 from .intake import acquire
 from .library import Library
@@ -57,7 +58,8 @@ def save_authors(library: Library,actor: Actor,collection: str,authors: tuple[st
         current=cursor
         visited=set()
         report={"author":url,"pages":0,"scanned":0,"skipped_other_author":0,"skipped_outside_window":0,
-                "items":[],"next_cursor":current,"coverage":"provider_window","error":None}
+                "items":[],"next_cursor":current,"coverage":"provider_window","error":None,
+                "oversized_provider_pages":0}
         for _ in range(max_pages):
             if time.monotonic()>=deadline:
                 report["error"]="author run time budget reached"
@@ -70,9 +72,11 @@ def save_authors(library: Library,actor: Actor,collection: str,authors: tuple[st
                 page=fetch_page(url,begin=begin,end=end,count=page_size,cursor=current,
                     include_replies=include_replies,include_thread=include_thread,media=media,image_max_bytes=image_max_bytes,
                     video_max_bytes=video_max_bytes)
-            except (OSError,ValueError,CoreError):
+            except (OSError,ValueError,CoreError) as exc:
                 report["error"]="timeline page unavailable or invalid; retry this cursor"
+                report["error_detail"]=failure_detail(exc)
                 break
+            report["oversized_provider_pages"]+=int(page.scanned>page_size)
             report["scanned"]+=page.scanned
             report["skipped_other_author"]+=page.skipped_other_author
             report["skipped_outside_window"]+=page.skipped_outside_window

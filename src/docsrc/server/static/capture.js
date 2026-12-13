@@ -1517,20 +1517,25 @@ function indexTable(panel,headers,rows) {
   const body=append(table,"tbody","");
   for(const row of rows){const tr=append(body,"tr","");for(const value of row)append(tr,"td",String(value??"—"));}
 }
-function loadIndexConfig() {
-  const s=indexState?.schedule;
-  indexFormRevision=s?.revision||0;
-  if(!s)return;
-  field("index-model").value=s.model;
-  field("index-authors").value=s.selector.author.join("\n");
-  field("index-tags").value=s.selector.tags.join("\n");
-  // Other selection fields configured by the CLI must not be silently
-  // removed by editing the dashboard's smaller author/tag form.
-  field("index-all").checked=!s.selector.author.length&&!s.selector.tags.length&&!s.selector.kind.length&&!s.selector.since&&!s.selector.until;
-  for(const [id,value] of [["index-input",s.max_input_tokens],["index-output",s.max_output_tokens],
-      ["index-documents",s.max_documents],["index-interval",s.interval_seconds],["index-daily",s.max_batches_per_day]])
+let indexInheritedScope=null,indexConfigCollection=null;
+function loadIndexConfig(scheduleOnly=false) {
+  const schedule=indexState?.schedule;
+  const manual=scheduleOnly?null:indexState?.manual_config;
+  const s=manual||schedule;
+  indexFormRevision=schedule?.revision||0;
+  indexConfigCollection=browserSession?.installation+":"+selectedCollection;
+  indexInheritedScope=s?.selector||null;
+  field("index-model").value=s?.model||"codex";
+  field("index-authors").value=(s?.selector.author||[]).join("\n");
+  field("index-tags").value=(s?.selector.tags||[]).join("\n");
+  field("index-all").checked=!!s&&!s.selector.author.length&&!s.selector.tags.length&&!s.selector.kind.length&&!s.selector.since&&!s.selector.until;
+  for(const [id,value] of [["index-input",s?.max_input_tokens??40000],["index-output",s?.max_output_tokens??16384],
+      ["index-documents",s?.max_documents??64],["index-interval",schedule?.interval_seconds??60],
+      ["index-daily",schedule?.max_batches_per_day??10],
+      ["index-total-documents",manual?(manual.max_sources??""):20],
+      ["index-batches",manual?(manual.max_batches??""):""]])
     field(id).value=String(value);
-  if(!field("dossier-model").value)field("dossier-model").value=s.model;
+  if(!field("dossier-model").value)field("dossier-model").value=field("index-model").value;
   if(codexCatalog)renderModelCatalog();
   markScopeUnchecked();
 }
@@ -1539,10 +1544,8 @@ function modelOptions() {
     max_output_tokens:numberOf("index-output")};
 }
 function scopeOptions() {
-  const s=indexState?.schedule;
-  // Preserve CLI-defined date/kind restrictions while editing an existing
-  // configuration, and expose those inherited filters instead of hiding them.
-  const prior=s&&s.revision===indexFormRevision?s.selector:null;
+  // Manual preferences are independent of schedule revision changes.
+  const prior=indexInheritedScope;
   return {author:linesOf("index-authors"),tags:linesOf("index-tags"),
     kind:prior?.kind||[],since:prior?.since||null,until:prior?.until||null,
     all_sources:field("index-all").checked};
@@ -1553,7 +1556,7 @@ function batchOptions() {
 function markScopeUnchecked(){
   const scope=scopeOptions(),extra=field("index-extra-scope");
   const parts=[scope.kind.length?"Kinds: "+scope.kind.join(", "):"",scope.since?"Since "+scope.since:"",scope.until?"Until "+scope.until:""].filter(Boolean);
-  extra.hidden=!parts.length;extra.textContent=parts.length?"Also using saved schedule filters: "+parts.join(" · "):"";
+  extra.hidden=!parts.length;extra.textContent=parts.length?"Also using saved selection filters: "+parts.join(" · "):"";
   field("index-scope-result").textContent="Check matching sources before running.";
 }
 async function checkIndexScope(scope=scopeOptions()){
@@ -2432,11 +2435,11 @@ async function indexDashboard(load=false) {
   const s=await indexStatus(),nextSignature=signature(s);
   if(indexSignature!==nextSignature)field("dossier-detail").replaceChildren();
   indexSignature=nextSignature;
-  if(load)loadIndexConfig();
+  if(load&&indexConfigCollection!==browserSession?.installation+":"+selectedCollection)loadIndexConfig();
   await Promise.all([authorCoverage(),taxonomyPanel(),dossierPanel()]);
 }
 field("index-refresh").onclick=report(async()=>{if(!await canReloadReview())return;await indexDashboard(false);if(activeIndexTab==="index-review-view")await reviewPanel();if(activeIndexTab==="index-author-view")await authorIdentityReview(0);});
-field("index-load-config").onclick=report(async()=>{await indexStatus();loadIndexConfig();});
+field("index-load-config").onclick=report(async()=>{await indexStatus();if(!indexState?.schedule)throw Error("No saved recurring schedule.");loadIndexConfig(true);});
 field("index-authors-next").onclick=report(()=>authorCoverage(authorNext));
 field("index-dossiers-next").onclick=report(()=>dossierPanel(dossierNext));
 field("index-topic-filter").oninput=renderIndexTopics;
@@ -2445,7 +2448,8 @@ field("index-schedule-config").onsubmit=report(async()=>{
   if(!field("index-config").reportValidity())return;
   await call(indexEndpoint("schedule"),{...batchOptions(),revision:indexFormRevision,interval_seconds:numberOf("index-interval"),
     max_batches_per_day:numberOf("index-daily"),allow_hosted:false});
-  await indexDashboard(true);field("status").textContent="Paused indexing schedule saved.";
+  await indexDashboard(false);indexFormRevision=indexState.schedule?.revision||0;
+  field("status").textContent="Paused indexing schedule saved.";
 });
 let runSubmitting=false;
 async function runIndex(all){
@@ -2458,9 +2462,8 @@ async function runIndex(all){
   field("index-build").disabled=true;field("index-build-all").disabled=true;
   try{
     const body=batchOptions(),scope=await checkIndexScope();
-    if(scope.catalog_missing||!scope.unindexed){
-      field("status").textContent=scope.catalog_missing?"Reconcile missing catalog projections first.":
-        !scope.matched?"No sources match the selected authors and tags.":"All matching sources are already indexed.";
+    if(scope.catalog_missing){
+      field("status").textContent="Reconcile missing catalog projections first.";
       return;
     }
     const result=await call(indexEndpoint("build"),{...body,max_sources,max_batches,allow_hosted:true});

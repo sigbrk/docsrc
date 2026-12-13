@@ -78,6 +78,48 @@ class ScreenshotIntakeTest(unittest.TestCase):
                 "author": {"screen_name": "fixture", "name": "Fixture Writer"}}
         return json.dumps({"code": 200, "status": node, "thread": [node]}).encode()
 
+    def test_existing_screenshot_is_rerendered_without_reacquisition_or_version_change(self):
+        from docsrc.acquisition.screenshot import render_screenshot_body_legacy
+        from docsrc.core import author_views, semantic_notes
+        from docsrc.core.semantic import Taxonomy,Topic
+        from docsrc.core.semantic_registry import SemanticRegistry
+        from docsrc.core.tweet_presentation import render_note
+        earlier=post("Own first post",timestamp=None,timestamp_raw="3h")
+        other=post("Other participant","@other",timestamp=None,timestamp_raw="2h")
+        focal=post("Own final post",conversation_context=[earlier,other])
+        response=vision_response({"scene":"conversation","tweets":[focal]})
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            with patch("docsrc.acquisition.images._hosted_response",return_value=response),patch(
+                    "docsrc.acquisition.images.render_screenshot_body",side_effect=render_screenshot_body_legacy):
+                receipt=acquire(lib,LOCAL_OWNER,self.image_request("old-style",png())).items[0]
+            accepted=lib.read_markdown(LOCAL_OWNER,receipt.source_id)
+            self.assertIn(b"> Own final post",accepted)
+            expected=render_note(lib,receipt.version_id,accepted)
+            self.assertIn(b"\nOwn first post\n",expected)
+            self.assertIn(b"\n> Other participant\n",expected)
+            self.assertIn(b"\nOwn final post\n",expected)
+            self.assertLess(expected.index(b"Own first post"),expected.index(b"Other participant"))
+            self.assertLess(expected.index(b"Other participant"),expected.index(b"Own final post"))
+            reg=SemanticRegistry(db)
+            topic=Topic("a"*32,"example","Example","Example research topic")
+            revision=reg.replace_taxonomy(LOCAL_OWNER,"reference",0,Taxonomy((topic,)))
+            job=reg.claim(LOCAL_OWNER,"reference",revision,(receipt.version_id,),"mock")
+            reg.complete(LOCAL_OWNER,"reference",job.id,{"documents":[
+                {"version_id":receipt.version_id,"topic_ids":[topic.id],"summary":"Example summary."}]})
+            with patch("docsrc.core.tweet_presentation.render_note",return_value=accepted):
+                semantic_notes.publish(lib,LOCAL_OWNER,"reference",receipt.source_id,receipt.version_id)
+            with patch("docsrc.acquisition.images._hosted_response",side_effect=AssertionError("no inference")):
+                refreshed=author_views.refresh(lib,"reference",enable=True,refresh_notes=True)
+            self.assertEqual(refreshed["tweet_notes_updated"],1)
+            visible=(self.notes/receipt.markdown_path).read_bytes()
+            self.assertIn(b"\nOwn final post\n",visible)
+            self.assertIn(b"\n> Other participant\n",visible)
+            self.assertIn(b'"example"',visible)
+            self.assertEqual(lib.read_markdown(LOCAL_OWNER,receipt.source_id),accepted)
+            self.assertEqual(len(lib.versions(LOCAL_OWNER,receipt.source_id)),1)
+            self.assertEqual(db.execute("SELECT count(*) FROM delivery_events").fetchone()[0],1)
+
     def test_original_conversation_focal_selection_and_date_evidence(self):
         parent = post("Earlier conversation context", "@parent", timestamp=None, timestamp_raw="15h",
                       relation="primary")

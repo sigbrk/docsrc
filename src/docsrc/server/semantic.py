@@ -154,6 +154,7 @@ def status(library,actor,collection: str,worker=None) -> dict:
     return {**value,"collection":collection,"recent_jobs":recent,
             "recent_throughput":recent_throughput(recent),"recent_contract":recent_contract(recent),
             "manual_run":worker.manual_status(actor,collection) if worker is not None else None,
+            "manual_config":semantic_schedule.last_manual_config(library.installation.state,collection),
             "views":{"enabled":inventory is not None,"complete":bool(inventory and inventory["complete"])},
             "catalog_missing":Catalog(library).missing_count(actor,collection)}
 

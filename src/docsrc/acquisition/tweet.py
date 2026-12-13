@@ -22,6 +22,19 @@ MEDIA_TYPES = {
 }
 
 
+def remote_media_link(url: str, *, preview: bool = False) -> str:
+    try:
+        live_check_http_url(url, True)
+        url = clean_url(url)
+        if "<" in url or ">" in url:
+            raise ValueError("invalid media link")
+    except ValueError:
+        return "[Media unavailable: invalid URL]"
+    if preview and url.startswith("https://pbs.twimg.com/"):
+        return f"![Embedded media](<{url}>)"
+    return f"[Media not archived](<{url}>)"
+
+
 def tweet(locator: str, *, record: Artifact | None = None, include_thread: bool = True, media_mode: str = "all",
           image_max_bytes: int = MAX_ARTIFACT_BYTES, video_max_bytes: int = MAX_ARTIFACT_BYTES,
           preview: bool = False) -> DocumentPacket:
@@ -63,16 +76,7 @@ def tweet(locator: str, *, record: Artifact | None = None, include_thread: bool 
         return f"![[{reference}{suffix}]]"
 
     def remote_embed(url: str, _suffix: str) -> str:
-        try:
-            live_check_http_url(url, True)
-            url = clean_url(url)
-            if "<" in url or ">" in url:
-                raise ValueError("invalid media link")
-        except ValueError:
-            return "[Media unavailable: invalid URL]"
-        if preview and url.startswith("https://pbs.twimg.com/"):
-            return f"![Embedded media](<{url}>)"
-        return f"[Media not archived](<{url}>)"
+        return remote_media_link(url,preview=preview)
 
     now = datetime.now(timezone.utc)
     kinds={"none":(),"images":("image",),"videos":("video",),"all":("image","video")}[media_mode]
@@ -137,6 +141,8 @@ def tweet(locator: str, *, record: Artifact | None = None, include_thread: bool 
     record = {"provider": capture["provider"], "status_id": status_id,
               "author_key": key, "responses": responses, "media": capture["media"],
               "media_inventory": capture["media_inventory"]}
+    if len(data["thread_texts"]) > 1:
+        record["thread_rendering"] = "author-aware-v1"
     assets.append(Artifact("provenance", "observation.json", "application/json",
                            json.dumps(record, ensure_ascii=False, sort_keys=True,
                                       separators=(",", ":")).encode()))

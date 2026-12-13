@@ -10,18 +10,82 @@ from concurrent.futures import Future
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 import json
+import os
+from pathlib import Path
 import sqlite3
+import tempfile
 from threading import Thread
 from time import monotonic
 from uuid import uuid4
 
 from .catalog import Catalog,Selection
-from .collections import local_collection_actor, require_collection_writable
+from .collections import local_collection_actor, require_collection_writable, validate_collection_id
+from .filesystem import read_regular, fsync_dir
 from .commands import Actor, Conflict, CoreError
 from . import semantic_pipeline as pipeline
 from .semantic_provider import infer, key_for, parse_model, ProviderError
 from . import semantic_diagnostics as diagnostics
 from .semantic_registry import SemanticRegistry
+
+
+MANUAL_CONFIG_LIMIT = 64 * 1024
+
+
+def _manual_config_path(state: Path, collection: str) -> Path:
+    return state/("manual-index-"+validate_collection_id(collection)+".json")
+
+
+def _validate_manual_config(value: object) -> dict:
+    if not isinstance(value,dict) or set(value)!={"model","selector","max_input_tokens",
+            "max_output_tokens","max_documents","max_sources","max_batches"}:
+        raise ValueError("invalid manual indexing configuration")
+    parse_model(value["model"])
+    selector=value["selector"]
+    if not isinstance(selector,dict) or set(selector)!=set(asdict(Selection())):
+        raise ValueError("invalid manual indexing selection")
+    for name in ("author","tags","kind","topics"):
+        if not isinstance(selector[name],(list,tuple)) or any(not isinstance(x,str) for x in selector[name]):
+            raise ValueError("invalid manual indexing selection")
+    if selector["topics"]:
+        raise ValueError("invalid manual indexing selection")
+    Selection(**selector)
+    for key,low,high in (("max_input_tokens",4000,100000),("max_output_tokens",1024,16384),
+                         ("max_documents",1,128),("max_sources",1,2147483647),("max_batches",1,100)):
+        n=value[key]
+        if n is None and key in {"max_sources","max_batches"}:
+            continue
+        if type(n) is not int or not low<=n<=high:
+            raise ValueError("invalid manual indexing limits")
+    return value
+
+
+def last_manual_config(state: Path, collection: str) -> dict | None:
+    """Host-local preferences only: no credentials or permission to start."""
+    path=_manual_config_path(state,collection)
+    if not os.path.lexists(path):
+        return None
+    try:
+        return _validate_manual_config(json.loads(read_regular(path,MANUAL_CONFIG_LIMIT)))
+    except (CoreError,OSError,TypeError,ValueError,KeyError,RecursionError):
+        # A damaged optional preference must not hide indexing status.
+        return None
+
+
+def _save_manual_config(state: Path, collection: str, value: dict) -> None:
+    data=json.dumps(_validate_manual_config(value),ensure_ascii=True,sort_keys=True,
+                    separators=(",",":"),allow_nan=False).encode()
+    if len(data)>MANUAL_CONFIG_LIMIT:
+        raise ValueError("manual indexing configuration exceeds byte budget")
+    target=_manual_config_path(state,collection)
+    fd,name=tempfile.mkstemp(prefix=".manual-index-",dir=state)
+    temp=Path(name)
+    try:
+        with os.fdopen(fd,"wb") as stream:
+            stream.write(data);stream.flush();os.fsync(stream.fileno())
+        os.replace(temp,target)
+        fsync_dir(state)
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 def _now() -> datetime:
@@ -327,6 +391,10 @@ class Scheduler:
             if scope["catalog_missing"]:
                 raise CoreError("reconcile missing catalog projections before indexing")
             versions=set(scope.pop("versions"))
+            _save_manual_config(self.library.installation.state,collection,{
+                "model":model,"selector":asdict(selection),"max_input_tokens":max_input_tokens,
+                "max_output_tokens":max_output_tokens,"max_documents":max_documents,
+                "max_sources":max_sources,"max_batches":max_batches})
             if not versions:
                 return {"state":"idle","reason":"no_matching_sources" if not scope["matched"] else "already_indexed",
                         "scope":scope,"oversized":[],"scan_limited":False}

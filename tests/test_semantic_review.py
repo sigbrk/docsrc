@@ -104,6 +104,33 @@ class SemanticReviewTest(unittest.TestCase):
             _check_tables(db)
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
 
+    def test_confirmed_reset_makes_rejected_document_eligible_without_new_source_version(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);reg=SemanticRegistry(db)
+            a=self.save(lib,"a")
+            self.classify(lib,["unwanted"],["unwanted"])
+            topic=next(t for t in review.topics(lib,LOCAL_OWNER,C)["items"] if t["path"]=="unwanted")
+            review.resolve_topic(lib,LOCAL_OWNER,C,self.revision(lib),topic["id"],"reject")
+            self.assertEqual(reg.status(LOCAL_OWNER,C)["indexed"],1)
+            b=self.save(lib,"b")
+            self.classify(lib,["wanted"],["wanted"])
+            original=lib.read_markdown(LOCAL_OWNER,a.source_id,C)
+            plan=review.reset_indexing(lib,LOCAL_OWNER,C,Selection(),source_ids=(a.source_id,))
+            self.assertEqual(plan["count"],1)
+            self.assertFalse(plan["applied"])
+            self.assertEqual(reg.status(LOCAL_OWNER,C)["indexed"],2)
+            with self.assertRaises(Conflict):
+                review.reset_indexing(lib,LOCAL_OWNER,C,Selection(),source_ids=(a.source_id,),confirm="0"*64)
+            result=review.reset_indexing(lib,LOCAL_OWNER,C,Selection(),source_ids=(a.source_id,),confirm=plan["digest"])
+            self.assertTrue(result["applied"])
+            self.assertEqual(reg.status(LOCAL_OWNER,C)["indexed"],1)
+            self.assertEqual((self.vault/a.markdown_path).read_bytes(),original)
+            self.assertIsNotNone(reg.classification(LOCAL_OWNER,C,b.source_id))
+            p=pipeline.prepare(lib,LOCAL_OWNER,C,Selection(),"codex",max_input_tokens=40000)
+            self.assertEqual([d["version_id"] for d in p["payload"]["documents"]],[a.version_id])
+            self.assertEqual(db.execute("SELECT count(*) FROM delivery_events").fetchone()[0],2)
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
+
     def test_large_seed_import_normalizes_lines_and_has_no_topic_count_ceiling(self):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db);reg=SemanticRegistry(db)

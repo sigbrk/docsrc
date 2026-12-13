@@ -188,6 +188,25 @@ class SchedulerTest(unittest.TestCase):
         self.assertEqual(stats["a"],{"model":"a","validated":1,"invalid":2,"other_failed":1,"validation_percent":33.3})
         self.assertIsNone(stats["b"]["validation_percent"])
 
+    def test_manual_preferences_are_collection_scoped_and_independent_of_schedule(self):
+        from docsrc.core.semantic_schedule import last_manual_config
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            self.save(lib,"one")
+            worker=self.worker(lib)
+            worker.start_manual(LOCAL_OWNER,"reference","classify","openai:fixture",
+                max_input_tokens=30000,max_output_tokens=4096,max_documents=7,
+                selection=Selection(author=("HF",)),max_sources=1,max_batches=2)
+            self.finish(worker)
+            prefs=last_manual_config(i.state,"reference")
+            self.assertEqual(prefs["model"],"openai:fixture")
+            self.assertEqual(prefs["max_documents"],7)
+            self.assertEqual(prefs["max_sources"],1)
+            self.assertEqual(prefs["max_batches"],2)
+            self.assertEqual(prefs["selector"]["author"],["hf"])
+            self.assertIsNone(last_manual_config(i.state,"other"))
+            self.assertIsNone(schedules.status(db,LOCAL_OWNER,"reference"))
+
     def test_manual_exact_document_limit_is_independent_of_batch_size(self):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db)

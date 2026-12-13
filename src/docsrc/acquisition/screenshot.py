@@ -477,7 +477,8 @@ def quote_lines(text: str, prefix: str = "> ") -> list[str]:
     return out or [prefix.rstrip()]
 
 
-def render_screenshot_body(t: dict, *, escape: Callable[[str], str] = lambda text: text) -> list[str]:
+def render_screenshot_body_legacy(t: dict, *, escape: Callable[[str], str] = lambda text: text) -> list[str]:
+    """Exact earlier generated layout, used only to verify a safe refresh."""
     lines = quote_lines(escape(t["text"]))
 
     quoted = t.get("quoted_tweet")
@@ -545,6 +546,55 @@ def render_screenshot_body(t: dict, *, escape: Callable[[str], str] = lambda tex
                 lines += [">", f"> > [!quote] Quoting {escape(qlabel)}"]
                 lines += quote_lines(escape(cq.get("text") or ""), "> > ")
     return lines
+
+
+def _render_post(t: dict, escape: Callable[[str], str]) -> str:
+    lines = escape(t.get("text") or "").splitlines()
+    quoted = t.get("quoted_tweet")
+    if isinstance(quoted, dict):
+        label = norm_handle(quoted.get("handle")) or quoted.get("author") or "Unknown author"
+        lines += ["", f"> [!quote] Quoting {escape(' '.join(label.split()))}"]
+        lines += quote_lines(escape(quoted.get("text") or ""))
+        for m in quoted.get("media") or []:
+            if not isinstance(m, dict):
+                continue
+            desc = (m.get("description") or "").strip()
+            vis = (m.get("visible_text") or "").strip()
+            if desc or vis:
+                lines += [">", *quote_lines("**Media:** " + escape(desc + (f" — {vis}" if vis else "")))]
+    media = t.get("media") or []
+    if media:
+        # Do not collapse captured content. Multi-line media descriptions
+        # stay inside their callout rather than leaking into the main post.
+        lines += ["", "> [!info] Attached media"]
+        for m in media:
+            if not isinstance(m, dict):
+                continue
+            desc = (m.get("description") or "").strip()
+            vis = (m.get("visible_text") or "").strip()
+            val = desc + (f" — visible text: {vis}" if vis else "")
+            lines += quote_lines("- " + escape(val or m.get("type") or "media"))
+    return "\n".join(lines).strip()
+
+
+def render_screenshot_body(t: dict, *, escape: Callable[[str], str] = lambda text: text) -> list[str]:
+    """Render the selected author's text normally, other participants as quotes."""
+    from .tweet_render import attributed_post, screenshot_author
+    focal_key, focal_name = screenshot_author(t)
+    context = [c for c in (t.get("conversation_context") or []) if isinstance(c, dict)]
+    blocks = []
+    # The screenshot contract retains preceding visible posts in their
+    # captured order; do not infer a different order from uncertain dates.
+    for c in context:
+        key, name = screenshot_author(c)
+        body = _render_post(c, escape)
+        when = c.get("timestamp_raw") or c.get("timestamp")
+        if when:
+            body = "*" + escape(" ".join(when.split())) + "*" + ("\n\n" + body if body else "")
+        blocks.append(attributed_post(body, handle=key, name=name, focal_handle=focal_key, escape=escape))
+    blocks.append(attributed_post(_render_post(t, escape), handle=focal_key, name=focal_name,
+                                 focal_handle=focal_key, focal=True, label=bool(context), escape=escape))
+    return "\n\n".join(blocks).splitlines()
 
 
 def context_score(items):

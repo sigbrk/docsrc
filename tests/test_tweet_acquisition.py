@@ -87,6 +87,33 @@ class TweetAcquisitionTest(unittest.TestCase):
                 self.assertEqual(refreshed.status, "duplicate")
                 self.assertEqual(sum(calls.values()), 4)
 
+    def test_old_native_thread_can_be_rerendered_from_retained_responses(self):
+        from docsrc.acquisition.tweet_fetch import LiveTweetFetcher
+        from docsrc.core.tweet_presentation import render_note
+        def node(sid,handle,text):
+            return {"id":str(sid),"url":f"https://x.com/{handle}/status/{sid}","text":text,"lang":"en",
+                    "author":{"screen_name":handle,"name":handle}}
+        thread=[node(40,"fixture","Own first post"),node(41,"other","Other reply"),
+                node(42,"fixture","Own final post")]
+        raw=json.dumps({"code":200,"status":thread[-1],"thread":thread}).encode()
+        def old_render(fetcher,nodes,*args,**kwargs):
+            return [fetcher.render(n) for n in nodes]
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            with patch("docsrc.acquisition.tweet.live_http",return_value=raw),patch.object(
+                    LiveTweetFetcher,"render_thread",old_render):
+                receipt=acquire(lib,LOCAL_OWNER,IntakeRequest("legacy-style","reference",AdmissionPolicy.AUTO_SAVE,
+                    AcquisitionRequest("https://x.com/fixture/status/42")))
+            accepted=lib.read_markdown(LOCAL_OWNER,receipt.source_id)
+            with patch("docsrc.acquisition.tweet.live_http",side_effect=AssertionError("no refetch")):
+                rendered=render_note(lib,receipt.version_id,accepted)
+            self.assertIn(b"\nOwn first post\n",rendered)
+            self.assertIn(b"\n> Other reply\n",rendered)
+            self.assertIn(b"\nOwn final post\n",rendered)
+            self.assertLess(rendered.index(b"Own first post"),rendered.index(b"Other reply"))
+            self.assertLess(rendered.index(b"Other reply"),rendered.index(b"Own final post"))
+            self.assertEqual(lib.read_markdown(LOCAL_OWNER,receipt.source_id),accepted)
+
     def test_conservative_original_matcher(self) -> None:
         candidate = {"status_id": None, "author_key": "fixture",
                      "timestamp_date": "2024-03-02", "timestamp_minute": "2024-03-02T12:30",

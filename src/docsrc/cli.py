@@ -904,7 +904,7 @@ def execute(library: Library, args: argparse.Namespace) -> int:
         if args.archive_conflicts is not None:
             emit(archive_conflicts(library,args.collection,args.archive_conflicts))
         else:
-            emit(disable(library,args.collection) if args.disable else refresh(library,args.collection,enable=True))
+            emit(disable(library,args.collection) if args.disable else refresh(library,args.collection,enable=True,refresh_notes=True))
     elif args.action == "tags":
         emit(Catalog(library).tags(actor,args.collection))
     elif args.action == "audit-screenshots":
