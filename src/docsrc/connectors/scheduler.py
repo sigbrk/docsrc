@@ -277,6 +277,65 @@ class Scheduler:
                                     (normalized.id,))
         return self._view(self._row(normalized.id))
 
+    def merge_twitter(self,actor: Actor,target_id: str,source_id: str,*,target_revision: int,
+                      target_generation: str,source_revision: int,source_generation: str) -> dict:
+        """Explicit consolidation of settled watch lists, preserving both histories."""
+        if target_id==source_id:
+            raise ValueError("choose two distinct Twitter connectors")
+        target,source=self._row(target_id),self._row(source_id)
+        for row,revision,generation in ((target,target_revision,target_generation),(source,source_revision,source_generation)):
+            self._owner(actor,row["collection"])
+            if row["config_revision"]!=revision or row["generation"]!=generation:
+                raise Conflict("connector revision or generation changed")
+            if row["enabled"] or row["lease_until"] is not None or self.db.execute(
+                    "SELECT 1 FROM connector_batches WHERE instance_id=?",(row["id"],)).fetchone():
+                raise Conflict("pause both connectors and settle pending batches before consolidation")
+        if target["collection"]!=source["collection"] or any(json.loads(row["definition"])["kind"]!="twitter" for row in (target,source)):
+            raise Conflict("only Twitter connectors in the same collection can be consolidated")
+        dest,config,accounts,selected=self._twitter_state(target)
+        old,old_config,other,_=self._twitter_state(source)
+        if set(accounts)&set(other):
+            raise Conflict("watch lists overlap; inspect and remove duplicate authors before consolidation")
+        if self.db.execute("""SELECT 1 FROM connector_items a JOIN connector_items b
+                ON a.item_key=b.item_key OR a.request_id=b.request_id
+                WHERE a.instance_id=? AND b.instance_id=? LIMIT 1""",(target_id,source_id)).fetchone():
+            raise Conflict("connector intake histories overlap; consolidation would be ambiguous")
+        if config.page_size!=old_config.page_size and any(s["window_begin"] for s in other.values()):
+            raise Conflict("finish open source windows before merging connectors with different page sizes")
+        transferred=[]
+        for account in old_config.accounts:
+            mode,days=ts.effective_initial(old,account)
+            transferred.append(account.model_copy(update={"initial_mode":mode,"backfill_days":days,
+                "admission":account.admission or old.admission_default,"media":account.media or old_config.default_media}))
+        merged=TwitterSettings.model_validate({**config.model_dump(mode="json"),
+            "accounts":[a.model_dump(mode="json") for a in [*config.accounts,*transferred]]})
+        definition=dest.model_copy(update={"settings":merged.model_dump(mode="json")})
+        encoded=_json(definition.model_dump(mode="json"))
+        if len(encoded.encode())>MAX_CONFIG_BYTES:
+            raise ValueError("merged connector configuration exceeds budget")
+        accounts.update(other)
+        for account in merged.accounts:
+            state=accounts[canonical_author(account.author_url)]
+            state["interval_seconds"]=ts.interval(definition,merged,account,state.get("rate_per_day"))
+        accounting=_poll_counts(target["counts"])
+        accounting.update(author_schedule=accounts,selected_author=selected)
+        origin=_poll_counts(source["counts"])
+        for key in ("provider_next_at","provider_pause_until"):
+            values=[value for value in (accounting.get(key),origin.get(key)) if value]
+            if values:
+                accounting[key]=max(values)
+        scope=fingerprint([definition.collection,definition.kind,self.registry["twitter"].identity_scope(merged),None,None,
+                           self.registry["twitter"].contract_version])
+        with self.db:
+            self.db.execute("UPDATE connector_items SET instance_id=? WHERE instance_id=?",(target_id,source_id))
+            self.db.execute("UPDATE connector_instances SET definition=?,scope_digest=?,config_revision=config_revision+1 WHERE id=?",
+                            (encoded,scope,target_id))
+            self.db.execute("UPDATE connector_runtime SET counts=?,due_at=?,lease_epoch=lease_epoch+1 WHERE instance_id=?",
+                            (_json(accounting),ts.schedule_due(merged,accounts,self.clock()),target_id))
+            self.db.execute("DELETE FROM connector_runtime WHERE instance_id=?",(source_id,))
+            self.db.execute("DELETE FROM connector_instances WHERE id=?",(source_id,))
+        return self._view(self._row(target_id))
+
     def control(self,actor: Actor,instance_id: str,expected_revision: int,*,enabled: bool) -> dict:
         row=self._row(instance_id)
         self._owner(actor,row["collection"])
@@ -365,6 +424,7 @@ class Scheduler:
             sql+=" AND i.collection IN ("+",".join("?" for _ in collections)+")"
             args.extend(sorted(collections))
         results=[]
+        twitter_candidates=[]
         twitter_slot=ts.provider_gate(self.db,self.clock())<=now
         for candidate in self.db.execute(sql+" ORDER BY r.due_at,i.id",args).fetchall():
             row=self._row(candidate[0])
@@ -373,13 +433,15 @@ class Scheduler:
                 pending=selected if self.db.execute("SELECT 1 FROM connector_batches WHERE instance_id=? AND state='ready'",(row["id"],)).fetchone() else None
                 if not twitter_slot and pending is None:
                     continue
-                if ts.choose(config,accounts,self.clock(),pending=pending) is None:
-                    continue
-                twitter_slot=False
-            results.append(row["id"])
-            if len(results)>=limit:
-                break
-        return results
+                key=ts.choose(config,accounts,self.clock(),pending=pending)
+                if key is not None:
+                    twitter_candidates.append((ts.priority(config,accounts[key],self.clock(),row["id"]),row["id"],row["due_at"]))
+            else:
+                results.append((row["due_at"],row["id"]))
+        if twitter_candidates:
+            _,id,due=min(twitter_candidates)
+            results.append((due,id))
+        return [id for _,id in sorted(results)[:limit]]
 
     def _claim(self,actor: Actor,instance_id: str,expected_revision: int | None,expected_generation: str | None=None,
                *,author_key: str | None=None) -> Lease:
@@ -416,7 +478,7 @@ class Scheduler:
         if row["window_begin"]:
             begin,end=_parse(row["window_begin"]),_parse(row["window_end"])
         elif row["last_completed_end"]:
-            begin,end=_parse(row["last_completed_end"])-OVERLAP,now
+            begin,end=_parse(row["last_completed_end"])-(ts.TIMELINE_OVERLAP if twitter else OVERLAP),now
         else:
             cutoff=_parse(row["created_at"])
             days=definition.backfill_days if definition.initial_mode=="backfill" else 1 if definition.initial_mode=="available" else 0
@@ -666,11 +728,12 @@ class Scheduler:
             seconds=(lease.end-ts.activity_start(lease.definition,account,state)).total_seconds()
             if seconds>0:
                 state["rate_per_day"]=ts.update_rate(state.get("rate_per_day"),root["window"].get("activity_count",0),seconds)
-            state["interval_seconds"]=ts.interval(definition,config,account,state.get("rate_per_day"))
+            state["interval_seconds"]=ts.allocated_interval(self.db,self.clock(),definition,config,account,state.get("rate_per_day"))
         state.update({k:row[k] for k in ts.RUNTIME_FIELDS},counts={"page":root["page"],"window":root["window"]})
         if completed:
             state.pop("legacy_index",None)
-            state["due_at"]=_stamp(self.clock()+timedelta(seconds=state["interval_seconds"]))
+            state["due_at"]=_stamp(self.clock()+timedelta(seconds=ts.PAGE_GAP_SECONDS if
+                lease.end<self.clock()-timedelta(seconds=state["interval_seconds"]) else state["interval_seconds"]))
         if provider_pause:
             root["provider_pause_until"]=max(provider_pause,root.get("provider_pause_until") or provider_pause)
         pending=lease.author_key if self.db.execute("SELECT 1 FROM connector_batches WHERE instance_id=? AND state='ready'",

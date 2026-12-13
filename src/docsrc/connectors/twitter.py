@@ -19,7 +19,7 @@ OLDER_PAGE_BOUNDARY = 2
 
 class TwitterAccount(Config):
     author_url: str = Field(max_length=2048)
-    media: Literal["none","images","videos","all"] = "images"
+    media: Literal["none","images","videos","all"] | None = None
     image_max_bytes: int = Field(default=8*1024**2,ge=1,le=25*1024**2)
     video_max_bytes: int = Field(default=25*1024**2,ge=1,le=25*1024**2)
     include_thread: bool = True
@@ -44,6 +44,7 @@ class TwitterAccount(Config):
 class TwitterSettings(Config):
     accounts: list[TwitterAccount] = Field(min_length=1,max_length=100)
     adaptive_polling: bool = True
+    default_media: Literal["none","images","videos","all"] = "images"
     min_interval_seconds: int = Field(default=300,ge=300,le=604800)
     max_interval_seconds: int = Field(default=1800,ge=300,le=604800)
     page_size: int = Field(default=20,ge=1,le=100)
@@ -106,7 +107,7 @@ class TwitterConnector:
         account=config.accounts[account_index]
         page=fetch_page(account.author_url,begin=begin,end=context.end,
             count=min(config.page_size,context.limits.items),cursor=current,
-            include_replies=account.include_replies,include_thread=account.include_thread,media=account.media,
+            include_replies=account.include_replies,include_thread=account.include_thread,media=account.media or config.default_media,
             image_max_bytes=account.image_max_bytes,video_max_bytes=account.video_max_bytes,
             get=context.fetch,max_page_bytes=min(MAX_PAGE_BYTES,context.limits.bytes),
             max_results=min(100,context.limits.items))

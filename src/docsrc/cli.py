@@ -188,6 +188,12 @@ def parser() -> argparse.ArgumentParser:
         control.add_argument("--revision",type=int,required=True)
         if action=="discard-pending": control.add_argument("--confirm",required=True,metavar="BATCH_DIGEST")
         if action=="delete": control.add_argument("--confirm",required=True,metavar="GENERATION")
+    merge=connector_actions.add_parser("merge-twitter",help="merge two settled paused Twitter watch lists in the same collection")
+    merge.add_argument("target_id")
+    merge.add_argument("source_id")
+    for prefix in ("target","source"):
+        merge.add_argument("--"+prefix+"-revision",type=int,required=True)
+        merge.add_argument("--"+prefix+"-generation",required=True)
     poll=commands.add_parser("poll",help="run the same recurring connector poll path once")
     poll.add_argument("--once",action="store_true",required=True)
     poll.add_argument("connector_id",nargs="?")
@@ -751,6 +757,9 @@ def execute(library: Library, args: argparse.Namespace) -> int:
                 raise CoreError("connector definition conflicts with --collection")
             definition=definition.model_copy(update={"collection":destination})
             emit(scheduler.configure(local_collection_actor(db,destination),definition,expected_revision=args.revision))
+        elif action=="merge-twitter":
+            emit(scheduler.merge_twitter(actor,args.target_id,args.source_id,target_revision=args.target_revision,
+                target_generation=args.target_generation,source_revision=args.source_revision,source_generation=args.source_generation))
         elif action=="discard-pending":
             emit(scheduler.discard_pending(actor,args.connector_id,args.revision,args.confirm))
         elif action=="delete":

@@ -9,8 +9,7 @@ from __future__ import annotations
 
 from datetime import datetime,timedelta,timezone
 import json
-from typing import Any
-
+ 
 from docsrc.acquisition.tweet_timeline import canonical_author
 from docsrc.core.models import fingerprint
 from .base import ScheduleDefinition
@@ -18,6 +17,9 @@ from .twitter import TwitterAccount,TwitterSettings
 
 # Conservative local pacing, not a claim about FxTwitter's public quota.
 PAGE_GAP_SECONDS=5
+TIMELINE_OVERLAP=timedelta(minutes=10)
+# Reserve one fifth of discovery slots for continuations/backfill.
+REGULAR_BUDGET=3600/PAGE_GAP_SECONDS*0.8
 RUNTIME_FIELDS=("cursor","due_at","window_begin","window_end","last_completed_end",
                 "last_attempt","last_success","failure_count","coverage","error_code")
 
@@ -78,6 +80,11 @@ def states(row,definition: ScheduleDefinition,config: TwitterSettings,now: datet
         key=canonical_author(account.author_url)
         due=stamp(now+timedelta(seconds=index*config.min_interval_seconds/max(1,len(config.accounts))))
         state=new_state(definition,config,account,row["created_at"],due)
+        if row["last_completed_end"] or row["window_begin"]:
+            floor=(cursor or {}).get("floor") if isinstance(cursor,dict) else None
+            floor=floor or initial_floor(definition,account,row["created_at"]).isoformat()
+            state["cursor"]=json.dumps({"floor":floor,"account":0,"pages":0,"cursor":None,"seen":[],"older_pages":0},
+                                       sort_keys=True,separators=(",",":"))
         if row["last_completed_end"]:
             state.update(last_completed_end=row["last_completed_end"],last_success=row["last_success"],
                          coverage="provider_window")
@@ -119,13 +126,14 @@ def choose(config: TwitterSettings,accounts: dict,now: datetime,*,manual: bool=F
         return min(candidates,key=lambda k:(accounts[k]["due_at"],k),default=None) if manual else None
     # A due regular monitor takes precedence over initial/historical scans.
     # Among equal priority, service the earliest deadline, then stable handle.
-    def priority(key: str):
-        state=accounts[key]
-        historical=not state["last_completed_end"] or (
-            state["window_end"] is not None and datetime.fromisoformat(state["window_end"])<
-                now-timedelta(seconds=config.max_interval_seconds))
-        return (historical,state["due_at"],key)
-    return min(due,key=priority)
+    return min(due,key=lambda key:priority(config,accounts[key],now,key))
+
+
+def priority(config: TwitterSettings,state: dict,now: datetime,key: str) -> tuple:
+    historical=not state["last_completed_end"] or (
+        state["window_end"] is not None and datetime.fromisoformat(state["window_end"])<
+            now-timedelta(seconds=config.max_interval_seconds))
+    return (historical,state["due_at"],key)
 
 
 def update_configuration(old_definition: ScheduleDefinition,old_config: TwitterSettings,
@@ -181,9 +189,8 @@ def provider_gate(db,now: datetime) -> str:
     return result
 
 
-def provider_capacity(db,now: datetime) -> dict:
-    target=minimum=0.0
-    count=0
+def demand(db,now: datetime,override: tuple[str,str,float|None]|None=None) -> list[tuple[str,str,int,int]]:
+    result=[]
     for row in db.execute("""SELECT i.*,r.* FROM connector_instances i JOIN connector_runtime r
         ON r.instance_id=i.id WHERE i.enabled=1 AND json_extract(i.definition,'$.kind')='twitter'
         AND NOT EXISTS (SELECT 1 FROM collection_transfers t WHERE t.collection=i.collection)"""):
@@ -193,10 +200,55 @@ def provider_capacity(db,now: datetime) -> dict:
         for account in config.accounts:
             if not account.enabled:
                 continue
-            count+=1
-            target+=3600/runtime[canonical_author(account.author_url)]["interval_seconds"]
-            minimum+=3600/(account.poll_interval_seconds or config.max_interval_seconds)
+            key=canonical_author(account.author_url)
+            rate=override[2] if override and override[:2]==(row["id"],key) else runtime[key].get("rate_per_day")
+            desired=interval(definition,config,account,rate)
+            maximum=account.poll_interval_seconds or config.max_interval_seconds
+            result.append((row["id"],key,desired,maximum))
+    return result
+
+
+def allocation(rows: list[tuple[str,str,int,int]]) -> float:
+    # Stretch adaptive intervals proportionally toward their configured maxima
+    # when the installation would exceed its local regular-poll budget.
+    # Fixed overrides cannot be stretched. Do not invent capacity if even the
+    # maxima exceed the budget; the dashboard exposes that overload.
+    def load(factor: float) -> float:
+        return sum(3600/min(hi,lo*factor) for _,_,lo,hi in rows)
+    if load(1)<=REGULAR_BUDGET:
+        return 1
+    upper=max((hi/lo for _,_,lo,hi in rows),default=1)
+    if load(upper)>=REGULAR_BUDGET:
+        return upper
+    lower=1.0
+    for _ in range(24):
+        mid=(lower+upper)/2
+        if load(mid)>REGULAR_BUDGET:
+            lower=mid
+        else:
+            upper=mid
+    return upper
+
+
+def allocated_interval(db,now: datetime,definition: ScheduleDefinition,config: TwitterSettings,
+                       account: TwitterAccount,rate: float|None) -> int:
+    base=interval(definition,config,account,rate)
+    key=canonical_author(account.author_url)
+    rows=demand(db,now,(definition.id,key,rate))
+    factor=allocation(rows)
+    if account.poll_interval_seconds is not None or not any(r[:2]==(definition.id,key) for r in rows):
+        return base
+    return min(config.max_interval_seconds,max(base,round(base*factor)))
+
+
+def provider_capacity(db,now: datetime) -> dict:
+    rows=demand(db,now)
+    minimum=sum(3600/hi for _,_,_,hi in rows)
+    requested=sum(3600/lo for _,_,lo,_ in rows)
+    factor=allocation(rows)
+    target=sum(3600/min(hi,lo*factor) for _,_,lo,hi in rows)
     capacity=3600/PAGE_GAP_SECONDS
-    return {"active_authors":count,"target_polls_per_hour":round(target,2),
-            "minimum_polls_per_hour":round(minimum,2),"page_budget_per_hour":int(capacity),
-            "capacity_shortfall":minimum>capacity,"target_exceeds_budget":target>capacity}
+    return {"active_authors":len(rows),"requested_polls_per_hour":round(requested,2),
+            "target_polls_per_hour":round(target,2),"minimum_polls_per_hour":round(minimum,2),
+            "regular_budget_per_hour":int(REGULAR_BUDGET),"page_budget_per_hour":int(capacity),
+            "capacity_shortfall":minimum>capacity,"target_exceeds_budget":target>REGULAR_BUDGET}
