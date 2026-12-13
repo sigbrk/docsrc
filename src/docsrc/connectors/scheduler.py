@@ -181,6 +181,10 @@ class Scheduler:
             model,config,schedules,selected=self._twitter_state(row)
             authors=[]
             now=self.clock()
+            attribution=ts.intake_by_author(self.db,row,model,config,totals)
+            unattributed=Counter(totals)
+            for counts in attribution.values():
+                unattributed.subtract(counts)
             for index,account in enumerate(config.accounts):
                 key=canonical_author(account.author_url)
                 state=schedules[key]
@@ -195,11 +199,14 @@ class Scheduler:
                     "monitoring_reason":account.monitoring_reason,"initial_mode":mode,"backfill_days":days,
                     **{k:state[k] for k in ("due_at","last_attempt","last_success","last_completed_end","failure_count",
                           "error_code","coverage","window_begin","window_end","rate_per_day","interval_seconds")},
-                    "window_summary":state["counts"]["window"],"page":cursor.get("pages",0)+1,
-                    "overdue_seconds":late})
+                    "window_summary":state["counts"]["window"],"counts":state["counts"]["page"],
+                    "intake_totals":attribution.get(key,{}),"page":cursor.get("pages",0)+1,
+                    "progress":dict(progress) if selected==key and (active or ready) else None,
+                    "pending_batch":bool(ready and selected==key),"overdue_seconds":late})
             duplicates=self.db.execute("""SELECT count(*) FROM connector_instances WHERE collection=?
                 AND json_extract(definition,'$.kind')='twitter'""",(row["collection"],)).fetchone()[0]>1
             extra={"authors":authors,"provider_schedule":ts.provider_capacity(self.db,now),
+                   "unattributed_intake":{k:v for k,v in unattributed.items() if v>0},
                    "provider_next_at":ts.provider_gate(self.db,now),"duplicate_twitter_connectors":duplicates}
         return {"id":row["id"],"definition":definition,"revision":row["config_revision"],
                 "generation":row["generation"],"enabled":bool(row["enabled"]),
@@ -246,7 +253,8 @@ class Scheduler:
                 if twitter:
                     row=self._row(normalized.id)
                     accounts,selected=ts.states(row,normalized,config,self.clock())
-                    accounting={"page":{},"window":None,"author_schedule":accounts,"selected_author":selected}
+                    accounting={"page":{},"window":None,"author_schedule":accounts,"selected_author":selected,
+                                "intake_by_author":{key:{} for key in accounts}}
                     self.db.execute("UPDATE connector_runtime SET counts=?,due_at=? WHERE instance_id=?",
                         (_json(accounting),ts.schedule_due(config,accounts,self.clock()),normalized.id))
             else:
@@ -263,9 +271,11 @@ class Scheduler:
                         if row["lease_until"] and row["lease_until"]>now or self.db.execute(
                                 "SELECT 1 FROM connector_batches WHERE instance_id=?",(normalized.id,)).fetchone():
                             raise Conflict("finish the active poll or pending batch before editing watched authors")
+                        attribution=ts.intake_by_author(self.db,row,old_definition,old_config)
                         accounts=ts.update_configuration(old_definition,old_config,normalized,config,accounts,self.clock())
                         accounting=_poll_counts(row["counts"])
-                        accounting.update(author_schedule=accounts,selected_author=selected if selected in accounts else None)
+                        accounting.update(author_schedule=accounts,selected_author=selected if selected in accounts else None,
+                            intake_by_author={key:attribution.get(key,{}) for key in accounts})
                         self.db.execute("UPDATE connector_runtime SET counts=?,due_at=? WHERE instance_id=?",
                             (_json(accounting),ts.schedule_due(config,accounts,self.clock()),normalized.id))
                 elif scope!=prior["scope_digest"]:
@@ -318,7 +328,9 @@ class Scheduler:
             state=accounts[canonical_author(account.author_url)]
             state["interval_seconds"]=ts.interval(definition,merged,account,state.get("rate_per_day"))
         accounting=_poll_counts(target["counts"])
-        accounting.update(author_schedule=accounts,selected_author=selected)
+        accounting.update(author_schedule=accounts,selected_author=selected,
+            intake_by_author={**ts.intake_by_author(self.db,target,dest,config),
+                              **ts.intake_by_author(self.db,source,old,old_config)})
         origin=_poll_counts(source["counts"])
         for key in ("provider_next_at","provider_pause_until"):
             values=[value for value in (accounting.get(key),origin.get(key)) if value]
@@ -404,8 +416,21 @@ class Scheduler:
             disposition=request["status"] if request else ({"inbox":"staged"}.get(stage["state"],stage["state"]) if stage else "discarded")
             entries.append((instance_id,entry["item_key"],entry["binding"],entry["request_id"],
                             entry["admission"],disposition,entry["observed_at"]))
+        accounting=None
+        if json.loads(row["definition"])["kind"]=="twitter":
+            definition,config,accounts,selected=self._twitter_state(row)
+            accounting=_poll_counts(row["counts"])
+            attribution=ts.intake_by_author(self.db,row,definition,config)
+            if selected in accounts:
+                counts=Counter(attribution.get(selected,{}))
+                counts.update(entry[5] for entry in entries)
+                attribution[selected]=dict(counts)
+                accounts[selected]["error_code"]="operator_discarded_pending"
+            accounting.update(author_schedule=accounts,selected_author=selected,intake_by_author=attribution)
         with self.db:
             self.db.executemany("INSERT INTO connector_items VALUES (?,?,?,?,?,?,?)",entries)
+            if accounting is not None:
+                self.db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",(_json(accounting),instance_id))
             self.db.execute("UPDATE connector_batches SET state='cleanup',plan='{}' WHERE instance_id=?",(instance_id,))
             self.db.execute("UPDATE connector_instances SET config_revision=config_revision+1 WHERE id=?",(instance_id,))
             self.db.execute("UPDATE connector_runtime SET error_code='operator_discarded_pending',lease_epoch=lease_epoch+1 WHERE instance_id=?",(instance_id,))
@@ -469,7 +494,8 @@ class Scheduler:
             state=accounts[author_key]
             account=next(a for a in config.accounts if canonical_author(a.author_url)==author_key)
             mode,days=ts.effective_initial(definition,account)
-            accounting.update(state["counts"],author_schedule=accounts,selected_author=author_key)
+            accounting.update(state["counts"],author_schedule=accounts,selected_author=author_key,
+                              intake_by_author=ts.intake_by_author(self.db,row,definition,config))
             # Project only this author's runtime. The common lease/batch and
             # generation stay attached to the original collection connector.
             row={**dict(row),**{k:state[k] for k in ts.RUNTIME_FIELDS},"created_at":state["created_at"]}
@@ -684,6 +710,12 @@ class Scheduler:
                 self.db.execute("INSERT INTO connector_items VALUES (?,?,?,?,?,?,?)",
                                 (lease.instance_id,entry["item_key"],entry["binding"],entry["request_id"],
                                  entry["admission"],disposition,entry["observed_at"]))
+                if lease.author_key is not None:
+                    root=_poll_counts(self._row(lease.instance_id)["counts"])
+                    author_counts=root["intake_by_author"].setdefault(lease.author_key,{})
+                    author_counts[disposition]=author_counts.get(disposition,0)+1
+                    self.db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",
+                                    (_json(root),lease.instance_id))
             counts[disposition]+=1
         now=self.clock()
         continuation=plan["coverage"]=="continuation"
@@ -805,7 +837,7 @@ class Scheduler:
         return result
 
     def poll(self,actor: Actor,instance_id: str,*,expected_revision: int | None=None,
-             expected_generation: str | None=None,manual: bool=True) -> dict:
+             expected_generation: str | None=None,manual: bool=True,author_url: str | None=None) -> dict:
         row=self._row(instance_id)
         self._owner(actor,row["collection"])
         if (expected_revision is not None and expected_revision!=row["config_revision"] or
@@ -819,12 +851,20 @@ class Scheduler:
                 raise Conflict("connector lease is still active")
             _,config,accounts,selected=self._twitter_state(row)
             pending=selected if self.db.execute("SELECT 1 FROM connector_batches WHERE instance_id=? AND state='ready'",(instance_id,)).fetchone() else None
+            requested=canonical_author(author_url) if author_url is not None else None
+            if requested is not None:
+                if not manual or requested not in accounts:
+                    raise CoreError("unknown or ineligible watched author")
+                if pending is not None and pending!=requested:
+                    raise Conflict("settle the pending batch for the other author first")
             gate=ts.provider_gate(self.db,self.clock())
             if pending is None and gate>_stamp(self.clock()):
                 return {**self._view(row),"deferred_until":gate,"deferred_reason":"provider_pacing"}
-            author_key=ts.choose(config,accounts,self.clock(),manual=manual,pending=pending)
+            author_key=requested or ts.choose(config,accounts,self.clock(),manual=manual,pending=pending)
             if author_key is None:
                 return {**self._view(row),"deferred_until":ts.schedule_due(config,accounts,self.clock()),"deferred_reason":"no_author_due"}
+        elif author_url is not None:
+            raise ValueError("author selection is only supported by Twitter connectors")
         lease=self._claim(actor,instance_id,expected_revision,expected_generation,author_key=author_key)
         try:
             self.library.require_promotion_fence(lease.definition.collection)

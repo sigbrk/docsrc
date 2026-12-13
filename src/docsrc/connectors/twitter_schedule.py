@@ -7,9 +7,12 @@ batch. No new tables or unscoped collection content are needed.
 """
 from __future__ import annotations
 
+from collections import Counter, defaultdict
 from datetime import datetime,timedelta,timezone
 import json
- 
+import re
+
+from docsrc.acquisition.tweet_identity import live_status_id, twitter_key_from_url
 from docsrc.acquisition.tweet_timeline import canonical_author
 from docsrc.core.models import fingerprint
 from .base import ScheduleDefinition
@@ -99,12 +102,100 @@ def states(row,definition: ScheduleDefinition,config: TwitterSettings,now: datet
                 state["legacy_index"]=selected_index
                 state["counts"]={"page":raw.get("page",raw if "window" not in raw else {}),
                                  "window":raw.get("window")}
-                if state["counts"]["window"] and len(config.accounts)>1:
-                    state["counts"]["window"]={**state["counts"]["window"],"from_start":False}
+                if len(config.accounts)>1:
+                    # The old window/page counters were connector-wide, not
+                    # author-specific. Never attribute them to this author.
+                    state["counts"]={"page":{},"window":None}
         if index==0 and not row["window_begin"]:
             state["due_at"]=min(row["due_at"],stamp(now))
+            if len(config.accounts)==1:
+                state.update(last_attempt=row["last_attempt"],last_success=row["last_success"],
+                             failure_count=row["failure_count"],error_code=row["error_code"],
+                             coverage=row["coverage"])
+                state["counts"]={"page":raw.get("page",raw if "window" not in raw else {}),
+                                 "window":raw.get("window")}
+                summary=state["counts"]["window"]
+                # A completed single-author initial backfill with full
+                # recorded totals provides a conservative seed. Older mixed
+                # or incomplete windows cannot establish an author rate.
+                if summary and summary.get("initial_backfill") and summary.get("from_start"):
+                    seconds=(datetime.fromisoformat(summary["end"])-datetime.fromisoformat(summary["begin"])).total_seconds()
+                    if seconds>0:
+                        count=summary.get("activity_count",sum(v for k,v in summary["counts"].items() if k!="replayed"))
+                        state["rate_per_day"]=update_rate(None,count,seconds)
+                        state["interval_seconds"]=interval(definition,config,account,state["rate_per_day"])
         result[key]=state
     return result,canonical_author(config.accounts[selected_index].author_url) if row["window_begin"] else None
+
+
+def intake_by_author(db,row,definition: ScheduleDefinition,config: TwitterSettings,
+                     totals: dict[str,int]|None=None) -> dict[str,dict[str,int]]:
+    """Author attribution of durable intake dispositions, never stage state.
+
+    Existing schedules lack explicit author counters. Recover only from the
+    immutable single-author scope or the exact retained request/source
+    associations; ambiguous/deleted older rows remain unattributed. Writers
+    persist this baseline before adding to it in the ledger transaction.
+    """
+    root=json.loads(row["counts"])
+    keys={canonical_author(a.author_url) for a in config.accounts}
+    if "intake_by_author" in root:
+        return {key:dict(root["intake_by_author"].get(key,{})) for key in keys}
+    result={key:Counter() for key in keys}
+    if len(keys)==1 and row["scope_digest"]==legacy_scope(definition,config,1):
+        if totals is None:
+            totals={r["disposition"]:r["n"] for r in db.execute(
+                "SELECT disposition,count(*) AS n FROM connector_items WHERE instance_id=? GROUP BY disposition",(row["id"],))}
+        return {next(iter(keys)):dict(totals)}
+    # Legacy observations are joined by their exact collection/request IDs.
+    # This also handles old connector generations consolidated into a watch
+    # list. Promotion may have removed the staging payload, so use its
+    # retained accepted version if present. Do not read arbitrary files or
+    # infer author from mutable aliases/display names.
+    claims=defaultdict(set)
+    dispositions={}
+    for record in db.execute("""WITH ledger AS MATERIALIZED (
+          SELECT item_key,request_id,disposition FROM connector_items WHERE instance_id=?
+        ), staged AS MATERIALIZED (
+          SELECT l.*,r.actor,c.id,c.input_payload,c.promotion_actor,c.promotion_id,c.collection
+          FROM ledger l JOIN stage_requests r ON r.collection=? AND r.id=l.request_id
+          JOIN stage_candidates c ON (c.collection,c.id)=(r.collection,r.candidate_id)
+          WHERE r.actor GLOB 'connector-*'
+        )
+        SELECT l.item_key,l.request_id,l.disposition,l.actor,json_extract(p.plan,'$.request.locator') AS locator,
+               NULL AS external_id
+        FROM staged l JOIN stage_payloads p ON p.id=l.input_payload AND p.collection=l.collection
+          AND p.candidate_id=l.id AND p.status='owned'
+        UNION ALL
+        SELECT l.item_key,l.request_id,l.disposition,r.actor,json_extract(v.metadata,'$.source_url'),s.external_id
+        FROM ledger l JOIN requests r ON r.collection=? AND r.id=l.request_id
+        JOIN versions v ON v.id=r.version_id JOIN sources s ON s.id=v.source_id AND s.collection=r.collection
+        WHERE r.actor GLOB 'connector-*' AND s.namespace='tweet_status'
+        UNION ALL
+        SELECT l.item_key,l.request_id,l.disposition,l.actor,json_extract(v.metadata,'$.source_url'),s.external_id
+        FROM staged l JOIN acquisition_requests a
+          ON (a.actor,a.collection,a.parent_id)=(l.promotion_actor,l.collection,l.promotion_id)
+        JOIN requests r ON (r.actor,r.collection,r.id)=(a.actor,a.collection,a.id)
+        JOIN versions v ON v.id=r.version_id JOIN sources s ON s.id=v.source_id AND s.collection=r.collection
+        WHERE s.namespace='tweet_status'""",(row["id"],row["collection"],row["collection"])):
+        generation=record["actor"].removeprefix("connector-")
+        if not re.fullmatch(r"[0-9a-f]{32}",generation) or record["request_id"]!="poll-"+fingerprint([generation,record["item_key"]]):
+            continue
+        locator=record["locator"]
+        try:
+            status_id=live_status_id(locator)
+        except (ValueError,TypeError):
+            continue
+        if record["external_id"] is not None and status_id!=record["external_id"]:
+            continue
+        handle=twitter_key_from_url(locator)
+        if handle:
+            claims[record["item_key"]].add("https://x.com/"+handle)
+            dispositions[record["item_key"]]=record["disposition"]
+    for item,authors in claims.items():
+        if len(authors)==1 and (key:=next(iter(authors))) in result:
+            result[key][dispositions[item]]+=1
+    return {key:dict(counts) for key,counts in result.items()}
 
 
 def schedule_due(config: TwitterSettings,accounts: dict,now: datetime,*,pending: str|None=None) -> str:

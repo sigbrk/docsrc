@@ -6,6 +6,18 @@ from .library import Library
 from .staging import Staging
 
 
+def navigation_counts(library: Library, actor: Actor, collection: str = "reference") -> dict[str,int]:
+    """Small, collection-scoped snapshot for the dashboard sidebar."""
+    actor.require(collection,save=True)
+    if not actor.can_review or not actor.can_manage_identity:
+        raise ValueError("navigation counts require owner access")
+    return {
+        "staging":library.db.execute("SELECT count(*) FROM stage_candidates WHERE collection=? AND state='inbox'",(collection,)).fetchone()[0],
+        "library":library.db.execute("""SELECT count(*) FROM sources WHERE collection=? AND visibility='active'
+                                   AND current_version_id IS NOT NULL""",(collection,)).fetchone()[0],
+    }
+
+
 def status(library: Library, actor: Actor, collection: str = "reference") -> dict:
     actor.require(collection,save=True)
     if not actor.can_review or not actor.can_manage_identity:

@@ -22,7 +22,7 @@ from docsrc.core.commands import Actor,CoreError,Conflict,IntegrityError,ReviewC
 from docsrc.core.collections import create_collection,select_collection
 from docsrc.core.deletion import plan_delete,delete,withdraw,withdrawn
 from docsrc.core.staging import Staging
-from docsrc.core.status import status,operations,recover_operations
+from docsrc.core.status import status,operations,recover_operations,navigation_counts
 from docsrc.core import delivery
 from docsrc.core.metadata_edit import MetadataEdit,correct_metadata
 from docsrc.connectors.scheduler import Scheduler,MAX_CONFIG_BYTES
@@ -134,6 +134,7 @@ class ConnectorControlInput(Strict):
     action: str=Field(pattern=r"^(pause|resume|poll|discard_pending|delete)$")
     digest: str | None=Field(default=None,pattern=r"^[0-9a-f]{64}$")
     generation: str | None=Field(default=None,pattern=r"^[0-9a-f]{32}$")
+    author_url: str | None=Field(default=None,max_length=2048)
 
 
 class SearchInput(Strict):
@@ -153,7 +154,7 @@ class SearchInput(Strict):
 # content downloads, recovery, session creation, and mutations) execute on the
 # single writer thread. In particular, GET is not a blanket read permission.
 _METADATA_GET={"/api/v2/access","/api/v2/session","/api/v2/capabilities",
-               "/api/v2/collections","/api/v2/overview","/api/v2/operations","/api/v2/models/codex",
+               "/api/v2/collections","/api/v2/overview","/api/v2/navigation-counts","/api/v2/operations","/api/v2/models/codex",
                "/api/v2/settings","/api/v2/connectors","/api/v2/connectors/status","/api/v2/consumers",
                "/api/v2/library","/api/v2/library/withdrawn","/api/v2/staging",
                "/api/v2/index/status","/api/v2/index/topics","/api/v2/index/authors","/api/v2/index/author-review",
@@ -711,8 +712,11 @@ class Handler(BaseHTTPRequestHandler):
         match=re.fullmatch(r"/api/v2/connectors/([A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127})/actions",path)
         if match and post:
             m=self._model(ConnectorControlInput)
+            if m.author_url is not None and m.action!="poll":
+                raise ValueError("author selector applies only to poll")
             if m.action=="poll":
-                result=scheduler.poll(actor,match[1],expected_revision=m.revision,expected_generation=m.generation)
+                result=scheduler.poll(actor,match[1],expected_revision=m.revision,expected_generation=m.generation,
+                                      author_url=m.author_url)
             elif m.action=="discard_pending":
                 if m.digest is None:
                     raise ValueError("batch confirmation digest required")
@@ -724,6 +728,9 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 result=scheduler.control(actor,match[1],m.revision,enabled=m.action=="resume")
             self._json(200,result)
+            return
+        if path=="/api/v2/navigation-counts" and not post:
+            self._json(200,navigation_counts(lib,actor,collection))
             return
         if path=="/api/v2/overview" and not post:
             health=status(lib,actor,collection)
