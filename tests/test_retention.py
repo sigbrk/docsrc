@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 from docsrc.core.catalog import Catalog
 from docsrc.core.commands import Actor, Conflict, CoreError, IntegrityError, IntakeRequest, LOCAL_OWNER, ReviewCommand
-from docsrc.core.deletion import delete, plan_delete, withdraw, withdrawn
+from docsrc.core.deletion import delete, plan_delete, withdraw, withdrawn, plan_batch_delete, delete_batch
 from docsrc.core.installation import initialize, open_installation
 from docsrc.core.intake import acquire
 from docsrc.core.library import Library
@@ -148,6 +148,71 @@ class RetentionTest(unittest.TestCase):
             with self.assertRaises(Conflict):
                 save(lib,"alias-new",replace(packet("a","Rediscovered alias"),identity=alias))
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
+
+    def test_batch_delete_shared_files_and_exact_selection(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            only_batch=Artifact("original","batch.txt","text/plain",b"shared within selected sources only")
+            a=save(lib,"a",packet("a","First",assets=(SHARED,only_batch),observations=(OBS,)))
+            a=save(lib,"a-next",packet("a","Updated first",assets=(SHARED,only_batch),observations=(OBS,)))
+            b=save(lib,"b",packet("b","Second",assets=(SHARED,only_batch),observations=(OBS,)))
+            survivor=save(lib,"survivor",packet("c","Keep this",assets=(SHARED,),observations=(OBS,)))
+            selection=tuple((r.source_id,r.version_id) for r in (a,b))
+            before=db.total_changes
+            preview=plan_batch_delete(lib,LOCAL_OWNER,selection)
+            self.assertEqual(db.total_changes,before)
+            self.assertTrue(preview["can_delete"],preview)
+            self.assertEqual(preview["versions"],3)
+            manifest=preview["files"]
+            self.assertEqual({e["sha256"] for e in manifest if e["action"]=="preserve"},{SHARED.digest,OBS.digest})
+            self.assertTrue(any(e["sha256"]==only_batch.digest and e["action"]=="delete" for e in manifest))
+            with self.assertRaises(Conflict):
+                delete_batch(lib,LOCAL_OWNER,selection[:1],preview["digest"])
+            self.assertEqual(len(lib.list(LOCAL_OWNER)),3)
+            result=delete_batch(lib,LOCAL_OWNER,selection,preview["digest"])
+            self.assertEqual(result["status"],"completed",result)
+            self.assertEqual(result["completed"],2)
+            self.assertEqual([r["source_id"] for r in lib.list(LOCAL_OWNER)],[survivor.source_id])
+            for e in manifest:
+                self.assertEqual((self.notes/e["path"]).exists(),e["action"]=="preserve")
+            self.assertEqual(lib.read_artifact(LOCAL_OWNER,survivor.source_id,survivor.version_id,SHARED.role,SHARED.name),SHARED.data)
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
+
+    def test_batch_delete_preflight_blockers_and_interrupted_result(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            a=save(lib,"a",packet("a","First"))
+            b=save(lib,"b",packet("b","Second"))
+            selection=tuple((r.source_id,r.version_id) for r in (a,b))
+            with self.assertRaises(CoreError):
+                plan_batch_delete(lib,Actor("writer",frozenset({"reference"}),can_save=True),selection)
+            with self.assertRaises(ValueError):
+                plan_batch_delete(lib,LOCAL_OWNER,selection+selection[:1])
+            preview=plan_batch_delete(lib,LOCAL_OWNER,selection)
+            target=self.notes/b.markdown_path
+            original=target.read_bytes()
+            target.write_bytes(b"external edit")
+            blocked=plan_batch_delete(lib,LOCAL_OWNER,selection)
+            self.assertFalse(blocked["can_delete"])
+            with self.assertRaises(Conflict):
+                delete_batch(lib,LOCAL_OWNER,selection,preview["digest"])
+            with self.assertRaises(Conflict):
+                delete_batch(lib,LOCAL_OWNER,selection,blocked["digest"])
+            self.assertEqual(len(lib.list(LOCAL_OWNER)),2)
+            target.write_bytes(original)
+            preview=plan_batch_delete(lib,LOCAL_OWNER,selection)
+            from docsrc.core import deletion
+            original_delete=deletion.delete
+            def fail_second(library,actor,source_id,digest,collection):
+                if source_id==b.source_id:
+                    raise Conflict("fixture interrupted")
+                return original_delete(library,actor,source_id,digest,collection)
+            with patch("docsrc.core.deletion.delete",side_effect=fail_second):
+                result=delete_batch(lib,LOCAL_OWNER,selection,preview["digest"])
+            self.assertEqual(result["status"],"partial")
+            self.assertEqual(result["completed"],1)
+            self.assertEqual([r["status"] for r in result["items"]],["completed","failed"])
+            self.assertEqual([r["source_id"] for r in lib.list(LOCAL_OWNER)],[b.source_id])
 
     def test_stale_plan_and_edited_missing_symlink_hardlink_files(self):
         with open_installation(self.state) as (i,db):

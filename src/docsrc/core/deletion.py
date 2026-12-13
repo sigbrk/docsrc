@@ -27,6 +27,8 @@ if TYPE_CHECKING:
     from .library import Library
 
 MAX_FILES=10000
+MAX_BATCH_SOURCES=100
+MAX_BATCH_PLAN_BYTES=16*1024*1024
 
 
 def _json(value: object) -> str:
@@ -381,6 +383,139 @@ def delete(library: Library, actor: Actor, source_id: str, digest: str, collecti
     row=db.execute("SELECT * FROM deletion_operations WHERE id=?",(operation,)).fetchone()
     _finish(library,row)
     return {"operation_id":operation,"status":"completed",**_summary(plan)}
+
+
+def _batch_plans(library: Library, actor: Actor, selection: tuple[tuple[str,str],...],
+                 collection: str) -> tuple[dict,list[dict]]:
+    """Bind an explicit selection to all its current single-source plans."""
+    _authorize(actor,collection)
+    from .collections import require_collection_writable
+    require_collection_writable(library.db,collection)
+    if (not 1<=len(selection)<=MAX_BATCH_SOURCES or
+            len({source for source,_ in selection})!=len(selection) or
+            any(not re.fullmatch(r"[0-9a-f]{32}",value) for pair in selection for value in pair)):
+        raise ValueError("select between 1 and 100 distinct sources and their current versions")
+    selected={source for source,_ in selection}
+    plans=[]
+    items=[]
+    files={}
+    total_bytes=0
+    total_entries=0
+    blockers=[]
+    for source,version in selection:
+        plan=plan_delete(library,actor,source,collection)
+        total_bytes+=len(_json(plan).encode())
+        total_entries+=len(plan["files"])
+        if total_entries>MAX_FILES or total_bytes>MAX_BATCH_PLAN_BYTES:
+            raise CoreError("batch deletion plan exceeds its budget; select fewer sources")
+        issues=list(plan["blockers"])
+        if plan["visibility"]!="active" or plan["current_version_id"]!=version:
+            issues.append("Source or current version changed since selection; refresh Library.")
+        items.append({**_summary(plan),"version_id":version,"blockers":issues,"can_delete":not issues})
+        plans.append(plan)
+        for entry in plan["files"]:
+            key=(entry["root"],entry["path"])
+            if key not in files:
+                # A file shared only by selected sources is exclusive to the
+                # batch. The last of its owners will delete it, not the first.
+                exclusive=entry["action"]=="delete" or (
+                    entry["root"]=="library" and all(o["source_id"] in selected for o in entry["owners"]))
+                files[key]={k:entry[k] for k in ("root","path","sha256","size")}
+                files[key]["action"]="delete" if exclusive else "preserve"
+                if exclusive and entry["action"]=="preserve":
+                    try:
+                        inspect_file(library.installation.library,entry,exclusive=True)
+                    except (CoreError,OSError) as exc:
+                        blockers.append("cannot delete shared batch file "+entry["path"]+": "+str(exc))
+    manifest=list(files.values())
+    result={"collection":collection,"items":items,"blockers":sorted(set(blockers)),
+            "versions":sum(item["versions"] for item in items),
+            "discarded_candidates":len({c["id"] for plan in plans for c in plan["candidates"]}),
+            "affected_consumer_deliveries":sum(item["affected_consumer_deliveries"] for item in items),
+            "deleted_files":sum(e["action"]=="delete" for e in manifest),
+            "preserved_shared_files":sum(e["action"]=="preserve" for e in manifest),
+            "files":manifest}
+    digest=fingerprint([library.installation.id,collection,list(selection),
+                        [p["digest"] for p in plans],result])
+    return {**result,"digest":digest,"can_delete":not blockers and all(i["can_delete"] for i in items)},plans
+
+
+def plan_batch_delete(library: Library, actor: Actor, selection: tuple[tuple[str,str],...],
+                      collection: str="reference") -> dict:
+    return _batch_plans(library,actor,selection,collection)[0]
+
+
+def _within_batch_plan(approved: dict, current: dict, selected: set[str]) -> bool:
+    """Only permit changes caused by earlier deletions in this same command.
+
+    The installation writer lock excludes other registry mutations. Shared
+    file ownership, parent acquisition groups and generated author views can
+    change during the batch; the ordinary delete path verifies them afresh.
+    Never admit additional source versions, evidence, staging or delivery
+    targets, or a file not covered by the original confirmation.
+    """
+    for key in ("source_id","collection","visibility","current_version_id","versions",
+                "identity_digests","consumer_deliveries"):
+        if current[key]!=approved[key]:
+            return False
+    for key in ("groups","candidates","staging_directories"):
+        if any(value not in approved[key] for value in current[key]):
+            return False
+    def request_key(request: dict) -> dict:
+        # Revoking a multi-output group detaches its surviving children.
+        return {k:v for k,v in request.items() if k!="parent_id"}
+    if [request_key(r) for r in current["requests"]]!=[request_key(r) for r in approved["requests"]]:
+        return False
+    files={(e["root"],e["path"]):e for e in approved["files"]}
+    for entry in current["files"]:
+        old=files.get((entry["root"],entry["path"]))
+        if (old is None or (entry["sha256"],entry["size"])!=(old["sha256"],old["size"])
+                or any(owner not in old["owners"] for owner in entry["owners"])):
+            return False
+        if entry["action"]=="delete" and old["action"]!="delete" and (
+                entry["root"]!="library" or any(owner["source_id"] not in selected for owner in old["owners"])):
+            return False
+    return True
+
+
+def delete_batch(library: Library, actor: Actor, selection: tuple[tuple[str,str],...],
+                 digest: str, collection: str="reference") -> dict:
+    """One owner confirmation, serialized ordinary deletion intents.
+
+    Verify every target before starting. A runtime failure stops the batch;
+    completed operations remain committed, and unfinished intents retain
+    the existing recovery fence. Never silently retry unconfirmed work.
+    """
+    preview,plans=_batch_plans(library,actor,selection,collection)
+    if preview["digest"]!=digest:
+        raise Conflict("batch deletion plan is stale; inspect a new plan")
+    if not preview["can_delete"]:
+        raise Conflict("batch deletion has blockers; resolve them and inspect a new plan")
+    selected={source for source,_ in selection}
+    results=[]
+    error=None
+    for approved in plans:
+        source=approved["source_id"]
+        if error is not None:
+            results.append({"source_id":source,"status":"not_attempted"})
+            continue
+        try:
+            current=plan_delete(library,actor,source,collection) if results else approved
+            if not current["can_delete"] or not _within_batch_plan(approved,current,selected):
+                raise Conflict("deletion target changed or became blocked; inspect a new plan")
+            results.append(delete(library,actor,source,current["digest"],collection))
+        except (CoreError,OSError,ValueError) as exc:
+            operation=library.db.execute(
+                "SELECT * FROM deletion_operations WHERE collection=? AND source_id=?",(collection,source)).fetchone()
+            error=str(exc)[:2048]
+            if operation and operation["status"]=="completed":
+                results.append({"operation_id":operation["id"],"status":"completed",
+                                **json.loads(operation["summary"])})
+            else:
+                results.append({"source_id":source,"status":"recovery_required" if operation else "failed"})
+    completed=sum(item["status"]=="completed" for item in results)
+    return {"status":"completed" if completed==len(plans) and error is None else "partial",
+            "completed":completed,"items":results,"error":error}
 
 
 def _remove_file(library: Library, operation: str, row, qparts: tuple[str,...]) -> None:

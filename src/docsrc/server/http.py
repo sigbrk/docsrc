@@ -20,7 +20,7 @@ from docsrc.core.installation import open_read_snapshot
 from docsrc.core.library import Library
 from docsrc.core.commands import Actor,CoreError,Conflict,IntegrityError,ReviewCommand
 from docsrc.core.collections import create_collection,select_collection
-from docsrc.core.deletion import plan_delete,delete,withdraw,withdrawn
+from docsrc.core.deletion import plan_delete,delete,withdraw,withdrawn,plan_batch_delete,delete_batch,MAX_BATCH_SOURCES
 from docsrc.core.staging import Staging
 from docsrc.core.status import status,operations,recover_operations,navigation_counts
 from docsrc.core import delivery
@@ -64,6 +64,19 @@ class WithdrawInput(Strict):
 
 
 class DeleteInput(Strict):
+    digest: str=Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class LibrarySelection(Strict):
+    source_id: str=Field(pattern=r"^[0-9a-f]{32}$")
+    version_id: str=Field(pattern=r"^[0-9a-f]{32}$")
+
+
+class BatchDeletePlanInput(Strict):
+    items: list[LibrarySelection]=Field(min_length=1,max_length=MAX_BATCH_SOURCES)
+
+
+class BatchDeleteInput(BatchDeletePlanInput):
     digest: str=Field(pattern=r"^[0-9a-f]{64}$")
 
 
@@ -782,6 +795,14 @@ class Handler(BaseHTTPRequestHandler):
                     return {"nodes":markdown_nodes(body["text"]),"truncated":body["truncated"]}
             self._json(200,Catalog(lib).search(actor,Selection(tuple(m.author),tuple(m.tags),tuple(m.kind),m.since,m.until,tuple(m.topics)),collection,
                                                query=m.query,limit=m.limit,offset=m.offset,dashboard_preview=preview))
+            return
+        if path=="/api/v2/library/batch-delete-plan" and post:
+            m=self._model(BatchDeletePlanInput)
+            self._json(200,plan_batch_delete(lib,actor,tuple((i.source_id,i.version_id) for i in m.items),collection))
+            return
+        if path=="/api/v2/library/batch-delete" and post:
+            m=self._model(BatchDeleteInput)
+            self._json(200,delete_batch(lib,actor,tuple((i.source_id,i.version_id) for i in m.items),m.digest,collection))
             return
         if path=="/api/v2/library/withdrawn" and not post:
             self._json(200,{"items":withdrawn(lib,actor,collection)})

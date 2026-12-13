@@ -998,6 +998,30 @@ serve(Path(sys.argv[1]),port=0,authentication="required")
         self.assertEqual(sum(r.get("reason_code")=="capacity_evicted" for r in rows["items"]),1)
         self.assertEqual(self.owner_call("GET","/api/v2/library")["items"],[])
 
+    def test_library_batch_delete_uses_scoped_confirmed_plan(self):
+        self.start()
+        self.login()
+        for text in ("Batch first synthetic source","Batch second synthetic source","Unselected fixture"):
+            self.capture_call(envelope(text))
+        rows=self.owner_call("GET","/api/v2/library")["items"]
+        self.assertEqual(len(rows),3)
+        selected=[{k:r[k] for k in ("source_id","version_id")} for r in rows[:2]]
+        body={"items":selected}
+        plan_path="/api/v2/library/batch-delete-plan"
+        delete_path="/api/v2/library/batch-delete"
+        self.assertNotEqual(self.http("POST",plan_path,body,self.bearer())[0],200)
+        plan=self.owner_call("POST",plan_path,body)
+        self.assertTrue(plan["can_delete"],plan["items"])
+        self.assertEqual(len(plan["items"]),2)
+        self.assertEqual(self.owner_call("GET","/api/v2/navigation-counts")["library"],3)
+        headers={"Cookie":self.cookie,"Origin":self.origin,"X-CSRF-Token":self.csrf}
+        self.assertEqual(self.http("POST",delete_path,{**body,"digest":"0"*64},headers)[0],409)
+        result=self.owner_call("POST",delete_path,{**body,"digest":plan["digest"]})
+        self.assertEqual(result["status"],"completed")
+        self.assertEqual(result["completed"],2)
+        self.assertEqual([r["source_id"] for r in self.owner_call("GET","/api/v2/library")["items"]],[rows[2]["source_id"]])
+        self.assertEqual(self.owner_call("GET","/api/v2/navigation-counts")["library"],1)
+
     def test_capture_replay_exact_bytes_download_and_deletion(self):
         self.start()
         value=envelope("Literal <script>fixture()</script> browser text")
