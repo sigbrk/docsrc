@@ -87,6 +87,57 @@ class TweetAcquisitionTest(unittest.TestCase):
                 self.assertEqual(refreshed.status, "duplicate")
                 self.assertEqual(sum(calls.values()), 4)
 
+    def test_old_live_focal_quotation_is_repaired_without_touching_nested_quote(self):
+        from docsrc.acquisition.tweet_fetch import LiveTweetFetcher
+        from docsrc.acquisition.screenshot import quote_lines
+        from docsrc.core.author_views import refresh
+        node={"id":"42","url":"https://x.com/fixture/status/42","text":"Own focal post",
+              "lang":"en","author":{"screen_name":"fixture","name":"Fixture"},
+              "quote":{"id":"41","text":"Quoted text","lang":"en","author":{"screen_name":"other"}}}
+        raw=json.dumps({"code":200,"status":node,"thread":[node]}).encode()
+
+        def old_render(fetcher,nodes,*args,**kwargs):
+            return ["\n".join(quote_lines(fetcher.render(n))) for n in nodes]
+
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            with patch("docsrc.acquisition.tweet.live_http",return_value=raw),patch.object(
+                    LiveTweetFetcher,"render_thread",old_render):
+                receipt=acquire(lib,LOCAL_OWNER,IntakeRequest("quoted-style","reference",AdmissionPolicy.AUTO_SAVE,
+                    AcquisitionRequest("https://x.com/fixture/status/42")))
+            accepted=lib.read_markdown(LOCAL_OWNER,receipt.source_id)
+            self.assertIn(b"> Own focal post",accepted)
+            with patch("docsrc.acquisition.tweet.live_http",side_effect=AssertionError("no refetch")):
+                result=refresh(lib,"reference",enable=True,refresh_notes=True)
+            self.assertEqual(result["tweet_notes_updated"],1)
+            self.assertEqual(result["tweet_notes_unmatched"],0)
+            visible=(self.notes/receipt.markdown_path).read_bytes()
+            self.assertIn(b"\nOwn focal post\n",visible)
+            self.assertIn(b"> Quoted text",visible)
+            self.assertEqual(lib.read_markdown(LOCAL_OWNER,receipt.source_id),accepted)
+
+    def test_unmatched_tweet_is_reported_without_rewriting_accepted_note(self):
+        from docsrc.acquisition.tweet_fetch import LiveTweetFetcher
+        from docsrc.core.author_views import refresh
+        node={"id":"42","url":"https://x.com/fixture/status/42","text":"Evidence text",
+              "lang":"en","author":{"screen_name":"fixture","name":"Fixture"}}
+        raw=json.dumps({"code":200,"status":node,"thread":[node]}).encode()
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            with patch("docsrc.acquisition.tweet.live_http",return_value=raw),patch.object(
+                    LiveTweetFetcher,"render_thread",return_value=["> Unmatched historical text"]):
+                receipt=acquire(lib,LOCAL_OWNER,IntakeRequest("unmatched-style","reference",AdmissionPolicy.AUTO_SAVE,
+                    AcquisitionRequest("https://x.com/fixture/status/42")))
+            accepted=lib.read_markdown(LOCAL_OWNER,receipt.source_id)
+            with patch("docsrc.acquisition.tweet.live_http",side_effect=AssertionError("no refetch")):
+                result=refresh(lib,"reference",enable=True,refresh_notes=True)
+            self.assertEqual(result["tweet_notes_checked"],1)
+            self.assertEqual(result["tweet_notes_updated"],0)
+            self.assertEqual(result["tweet_notes_unmatched"],1)
+            self.assertEqual(result["tweet_notes_unmatched_items"][0]["source_id"],receipt.source_id)
+            self.assertEqual((self.notes/receipt.markdown_path).read_bytes(),accepted)
+            self.assertEqual(db.execute("SELECT count(*) FROM semantic_note_projections").fetchone()[0],0)
+
     def test_old_native_thread_can_be_rerendered_from_retained_responses(self):
         from docsrc.acquisition.tweet_fetch import LiveTweetFetcher
         from docsrc.core.tweet_presentation import render_note
@@ -112,6 +163,18 @@ class TweetAcquisitionTest(unittest.TestCase):
             self.assertIn(b"\nOwn final post\n",rendered)
             self.assertLess(rendered.index(b"Own first post"),rendered.index(b"Other reply"))
             self.assertLess(rendered.index(b"Other reply"),rendered.index(b"Own final post"))
+            from docsrc.core.author_views import refresh
+            from docsrc.core.semantic_registry import SemanticRegistry
+            with patch("docsrc.acquisition.tweet.live_http",side_effect=AssertionError("no refetch")):
+                result=refresh(lib,"reference",enable=True,refresh_notes=True)
+            self.assertEqual(result["tweet_notes_checked"],1)
+            self.assertEqual(result["tweet_notes_updated"],1)
+            self.assertEqual(result["tweet_notes_unmatched"],0)
+            self.assertEqual((self.notes/receipt.markdown_path).read_bytes(),rendered)
+            self.assertEqual(lib.read_markdown(LOCAL_OWNER,receipt.source_id),accepted)
+            self.assertEqual(db.execute("SELECT count(*) FROM semantic_jobs").fetchone()[0],0)
+            self.assertEqual(SemanticRegistry(db).status(LOCAL_OWNER,"reference")["pending_publication"],0)
+            self.assertEqual(db.execute("SELECT count(*) FROM delivery_events").fetchone()[0],1)
             self.assertEqual(lib.read_markdown(LOCAL_OWNER,receipt.source_id),accepted)
 
     def test_conservative_original_matcher(self) -> None:

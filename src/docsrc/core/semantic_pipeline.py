@@ -525,7 +525,7 @@ def publish_pending(library, actor: Actor, collection: str, *, limit: int = 128)
         JOIN semantic_taxonomies t ON t.collection=c.collection
         LEFT JOIN semantic_note_projections p ON (p.collection,p.source_id)=(c.collection,c.source_id)
         WHERE c.collection=? AND s.visibility='active' AND s.current_version_id=c.version_id
-        AND (p.source_id IS NULL OR p.version_id<>c.version_id OR p.job_id<>c.job_id OR p.taxonomy_revision<>t.revision)
+        AND (p.source_id IS NULL OR p.version_id<>c.version_id OR p.job_id IS NOT c.job_id OR p.taxonomy_revision IS NOT t.revision)
         ORDER BY c.source_id LIMIT ?""", (collection, limit)).fetchall()
     count = 0
     failures = []

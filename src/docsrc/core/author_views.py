@@ -409,19 +409,27 @@ def refresh(library, collection: str, *, enable: bool = False, refresh_notes: bo
     repaired=repair_tweet_author_projections(library,collection)
     note_stats={}
     if refresh_notes:
-        from .semantic_notes import publish
+        from .semantic_notes import _publish_settled
         library.recover()
         library.require_promotion_fence(collection)
         actor=local_collection_actor(library.db,collection)
-        rows=library.db.execute("""SELECT c.source_id,c.version_id FROM semantic_classifications c
-            JOIN sources s ON (s.collection,s.id,s.current_version_id)=(c.collection,c.source_id,c.version_id)
-            JOIN versions v ON v.id=c.version_id
-            WHERE c.collection=? AND s.visibility='active' AND v.kind='tweet' ORDER BY c.source_id""",
+        rows=library.db.execute("""SELECT s.id AS source_id,v.id AS version_id FROM sources s
+            JOIN versions v ON v.id=s.current_version_id
+            WHERE s.collection=? AND s.visibility='active' AND v.kind='tweet' ORDER BY s.id""",
             (collection,)).fetchall()
-        changed=0
+        changed=unmatched=0
+        unmatched_items=[]
         for row in rows:
-            changed+=int(publish(library,actor,collection,row["source_id"],row["version_id"])["changed"])
-        note_stats={"tweet_notes_checked":len(rows),"tweet_notes_updated":changed}
+            result=_publish_settled(library,actor,collection,row["source_id"],row["version_id"])
+            changed+=int(result["changed"])
+            if not result["presentation_matched"]:
+                unmatched+=1
+                if len(unmatched_items)<100:
+                    unmatched_items.append({"source_id":row["source_id"],"path":result["path"]})
+        note_stats={"tweet_notes_checked":len(rows),"tweet_notes_updated":changed,
+                    "tweet_notes_unchanged":len(rows)-changed,"tweet_notes_unmatched":unmatched,
+                    "tweet_notes_unmatched_items":unmatched_items,
+                    "tweet_notes_unmatched_omitted":unmatched-len(unmatched_items)}
     folders=author_folders(library,collection,prior)
     pages = _render(library,collection,folders)
     pages.update(render(library,collection,folders))
@@ -465,6 +473,18 @@ def _publish_pages(library, collection: str, pages: dict[str,bytes],
     _prune_empty_author_dirs(library,collection,sorted(old_paths-set(wanted)))
     return {"enabled": True,"pages":len(entries),"unchanged":len(unchanged),
             "written":len(entries)-len(unchanged),"removed":len(set(prior)-set(wanted))}
+
+
+def restore_notes(library, collection: str) -> dict:
+    """Explicit maintenance/undo of visible projections; keep classifications."""
+    from .semantic_notes import restore_current
+    require_collection_writable(library.db,collection)
+    library.recover()
+    library.require_promotion_fence(collection)
+    rows=library.db.execute("""SELECT source_id,version_id FROM semantic_note_projections
+        WHERE collection=? ORDER BY source_id""",(collection,)).fetchall()
+    restored=sum(restore_current(library,collection,row["source_id"],row["version_id"]) for row in rows)
+    return {"note_projections_restored":restored}
 
 
 def refresh_topics(library, collection: str) -> dict:

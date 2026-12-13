@@ -437,7 +437,7 @@ def reset_indexing(library, actor: Actor, collection: str, selection, *,
     from .catalog import Catalog, Selection
     from .models import fingerprint
     from .semantic_schedule import status as schedule_status
-    from .semantic_notes import restore_current
+    from .semantic_notes import publish, restore_current
     from .author_views import invalidate_topic_memberships, refresh_topics_enabled
     if (type(limit) is not int or not 1<=limit<=1000 or len(source_ids)>1000
             or any(not isinstance(s,str) or not re.fullmatch(r"[0-9a-f]{32}",s) for s in source_ids)
@@ -497,8 +497,17 @@ def reset_indexing(library, actor: Actor, collection: str, selection, *,
             raise CoreError("missing accepted Markdown")
         visible_path(library,collection,row["source_id"],row["version_id"],accepted["path"])
     invalidate_topic_memberships(library,collection,ids)
+    # Restore only classified projections before invalidating semantic rows.
+    # Presentation-only projections from partial indexing are already valid.
+    rerender=[]
     for row in items:
-        restore_current(library,collection,row["source_id"],row["version_id"])
+        projected=db.execute("""SELECT p.job_id,v.kind FROM semantic_note_projections p
+            JOIN versions v ON v.id=p.version_id WHERE p.collection=? AND p.source_id=?""",
+            (collection,row["source_id"])).fetchone()
+        if projected is not None and projected["job_id"] is not None:
+            restore_current(library,collection,row["source_id"],row["version_id"])
+            if projected["kind"]=="tweet":
+                rerender.append(row)
     encoded=json.dumps(sorted(ids))
     with db:
         db.execute("""DELETE FROM semantic_dossier_runs WHERE collection=? AND job_id IN (
@@ -509,5 +518,17 @@ def reset_indexing(library, actor: Actor, collection: str, selection, *,
         db.execute("DELETE FROM semantic_classifications WHERE collection=? AND source_id IN (SELECT value FROM json_each(?))",
                    (collection,encoded))
         revision=_bump(db,collection,revision,ids)
+    # Rebuild verified deterministic presentation without creating a
+    # classification or job. Explicit library views can retry failures.
+    presentation_failures=[]
+    for i,row in enumerate(rerender):
+        try:
+            publish(library,actor,collection,row["source_id"],row["version_id"])
+        except (CoreError,OSError,ValueError):
+            presentation_failures.append(row["source_id"])
+            if db.execute("SELECT 1 FROM semantic_note_intents WHERE collection=?",(collection,)).fetchone():
+                presentation_failures.extend(r["source_id"] for r in rerender[i+1:])
+                break
     return {**plan,"revision":revision,"count":len(items),"digest":digest,"applied":True,
+            "presentation_failures":presentation_failures,
             "topic_views":refresh_topics_enabled(library,collection)}

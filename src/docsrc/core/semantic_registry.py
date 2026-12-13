@@ -361,7 +361,7 @@ class SemanticRegistry:
             coalesce(sum(p.version_id=c.version_id AND p.job_id=c.job_id AND p.taxonomy_revision=?),0)
             FROM semantic_note_projections p JOIN sources s ON (s.collection,s.id)=(p.collection,p.source_id)
             LEFT JOIN semantic_classifications c ON (c.collection,c.source_id)=(p.collection,p.source_id)
-            WHERE p.collection=? AND s.visibility='active'""",(revision,collection)).fetchone()
+            WHERE p.collection=? AND s.visibility='active' AND p.job_id IS NOT NULL""",(revision,collection)).fetchone()
         intents = self.db.execute("SELECT count(*) FROM semantic_note_intents WHERE collection=?",(collection,)).fetchone()[0]
         usage = dict(self.db.execute("""SELECT sum(input_tokens) AS input_tokens,sum(output_tokens) AS output_tokens,
             sum(cost) AS reported_cost,count(input_tokens) AS measured_batches,count(cost) AS priced_batches

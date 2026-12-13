@@ -1,5 +1,5 @@
 """Initial unified registry schema; no legacy database is opened."""
-SCHEMA_VERSION = 15
+SCHEMA_VERSION = 16
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS installation (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -306,6 +306,7 @@ CREATE INDEX IF NOT EXISTS semantic_pending_topic_lookup
     ON semantic_pending_assignments(collection,topic_id,source_id);
 
 -- A projection owns the visible note; artifacts retain exact accepted bytes.
+-- NULL taxonomy/job denotes deterministic presentation without enrichment.
 CREATE TABLE IF NOT EXISTS semantic_note_projections (
     collection TEXT NOT NULL,
     source_id TEXT NOT NULL,
@@ -313,12 +314,13 @@ CREATE TABLE IF NOT EXISTS semantic_note_projections (
     path TEXT NOT NULL UNIQUE,
     sha256 TEXT NOT NULL,
     size INTEGER NOT NULL CHECK (size >= 0),
-    taxonomy_revision INTEGER NOT NULL CHECK (taxonomy_revision > 0),
-    job_id TEXT NOT NULL,
+    taxonomy_revision INTEGER CHECK (taxonomy_revision > 0),
+    job_id TEXT,
     PRIMARY KEY (collection,source_id),
     FOREIGN KEY (collection,source_id) REFERENCES sources(collection,id) ON DELETE CASCADE,
     FOREIGN KEY (source_id,version_id) REFERENCES versions(source_id,id) ON DELETE CASCADE,
-    FOREIGN KEY (collection,job_id) REFERENCES semantic_jobs(collection,id)
+    FOREIGN KEY (collection,job_id) REFERENCES semantic_jobs(collection,id),
+    CHECK ((taxonomy_revision IS NULL) = (job_id IS NULL))
 );
 CREATE TABLE IF NOT EXISTS semantic_note_intents (
     collection TEXT NOT NULL,

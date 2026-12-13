@@ -101,14 +101,32 @@ class ScreenshotIntakeTest(unittest.TestCase):
             self.assertIn(b"\nOwn final post\n",expected)
             self.assertLess(expected.index(b"Own first post"),expected.index(b"Other participant"))
             self.assertLess(expected.index(b"Other participant"),expected.index(b"Own final post"))
+            # The explicit repair must work before any semantic indexing.
+            with patch("docsrc.acquisition.images._hosted_response",side_effect=AssertionError("no inference")):
+                first=author_views.refresh(lib,"reference",enable=True,refresh_notes=True)
+                again=author_views.refresh(lib,"reference",enable=True,refresh_notes=True)
+            self.assertEqual(first["tweet_notes_checked"],1)
+            self.assertEqual(first["tweet_notes_updated"],1)
+            self.assertEqual(first["tweet_notes_unmatched"],0)
+            self.assertEqual(again["tweet_notes_updated"],0)
+            self.assertEqual(again["tweet_notes_unchanged"],1)
+            self.assertEqual((self.notes/receipt.markdown_path).read_bytes(),expected)
+            self.assertEqual(lib.read_markdown(LOCAL_OWNER,receipt.source_id),accepted)
+            self.assertEqual(tuple(db.execute("SELECT taxonomy_revision,job_id FROM semantic_note_projections").fetchone()),(None,None))
             reg=SemanticRegistry(db)
+            self.assertEqual(reg.status(LOCAL_OWNER,"reference")["published"],0)
+            self.assertEqual(db.execute("SELECT count(*) FROM semantic_jobs").fetchone()[0],0)
             topic=Topic("a"*32,"example","Example","Example research topic")
             revision=reg.replace_taxonomy(LOCAL_OWNER,"reference",0,Taxonomy((topic,)))
             job=reg.claim(LOCAL_OWNER,"reference",revision,(receipt.version_id,),"mock")
             reg.complete(LOCAL_OWNER,"reference",job.id,{"documents":[
                 {"version_id":receipt.version_id,"topic_ids":[topic.id],"summary":"Example summary."}]})
+            self.assertEqual(reg.status(LOCAL_OWNER,"reference")["pending_publication"],1)
+            from docsrc.core.semantic_pipeline import publish_pending
             with patch("docsrc.core.tweet_presentation.render_note",return_value=accepted):
-                semantic_notes.publish(lib,LOCAL_OWNER,"reference",receipt.source_id,receipt.version_id)
+                publication=publish_pending(lib,LOCAL_OWNER,"reference")
+            self.assertEqual(publication["published"],1)
+            self.assertEqual(publication["pending"],0)
             with patch("docsrc.acquisition.images._hosted_response",side_effect=AssertionError("no inference")):
                 refreshed=author_views.refresh(lib,"reference",enable=True,refresh_notes=True)
             self.assertEqual(refreshed["tweet_notes_updated"],1)
@@ -119,6 +137,9 @@ class ScreenshotIntakeTest(unittest.TestCase):
             self.assertEqual(lib.read_markdown(LOCAL_OWNER,receipt.source_id),accepted)
             self.assertEqual(len(lib.versions(LOCAL_OWNER,receipt.source_id)),1)
             self.assertEqual(db.execute("SELECT count(*) FROM delivery_events").fetchone()[0],1)
+            self.assertEqual(author_views.restore_notes(lib,"reference")["note_projections_restored"],1)
+            self.assertEqual((self.notes/receipt.markdown_path).read_bytes(),accepted)
+            self.assertEqual(reg.status(LOCAL_OWNER,"reference")["pending_publication"],1)
 
     def test_original_conversation_focal_selection_and_date_evidence(self):
         parent = post("Earlier conversation context", "@parent", timestamp=None, timestamp_raw="15h",

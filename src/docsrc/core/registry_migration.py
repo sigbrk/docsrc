@@ -1,4 +1,4 @@
-"""Explicit, offline upgrade of a bound v13 registry to v15 (no corpus writes)."""
+"""Explicit offline upgrade of bound v13 or v15 registries to v16 (no corpus writes)."""
 from __future__ import annotations
 
 from contextlib import closing
@@ -16,11 +16,11 @@ from .filesystem import fsync_dir
 from .installation import Installation, normalized_root, require_migration_ready, writer_lock
 from .schema import SCHEMA, SCHEMA_VERSION
 
-SOURCE_VERSION = 13
-TARGET_VERSION = 15
+SOURCE_VERSIONS = (13, 15)
+TARGET_VERSION = 16
 
-# This is an explicit upgrade path, not a compatibility mode. In v13 the
-# existing schema is exactly v15 minus the semantic objects and reader grant.
+# Explicit upgrade paths, not a compatibility mode. v15 has mandatory
+# semantic provenance on projections; v13 predates all semantic objects.
 def _objects(db: sqlite3.Connection) -> dict[str, tuple[str, str, str]]:
     shadows = {row[1] for row in db.execute("PRAGMA table_list") if row[2] == "shadow"}
     return {
@@ -32,19 +32,25 @@ def _objects(db: sqlite3.Connection) -> dict[str, tuple[str, str, str]]:
     }
 
 
-def _schemas() -> tuple[dict, dict]:
+def _schemas() -> tuple[dict[int, dict], dict]:
     if SCHEMA_VERSION != TARGET_VERSION:
         raise CoreError("this registry migration must be reviewed for the new target schema")
     with closing(sqlite3.connect(":memory:")) as fresh:
         fresh.executescript(SCHEMA)
         target = _objects(fresh)
-    old = {name: obj for name, obj in target.items() if not name.startswith("semantic_")}
+    v15 = dict(target)
+    kind, table, sql = v15["semantic_note_projections"]
+    sql = sql.replace("taxonomy_revision INTEGER CHECK", "taxonomy_revision INTEGER NOT NULL CHECK")
+    sql = sql.replace("job_id TEXT,", "job_id TEXT NOT NULL,")
+    sql = sql.replace(",\n    CHECK ((taxonomy_revision IS NULL) = (job_id IS NULL))", "")
+    v15["semantic_note_projections"] = kind, table, sql
+    old = {name: obj for name, obj in v15.items() if not name.startswith("semantic_")}
     kind, table, sql = old["service_credentials"]
     sql = sql.replace("role IN ('owner','capture','reader')", "role IN ('owner','capture')")
     sql = sql.replace("role IN ('capture','reader') AND collection IS NOT NULL",
                       "role='capture' AND collection IS NOT NULL")
     old["service_credentials"] = kind, table, sql
-    return old, target
+    return {13: old, 15: v15}, target
 
 
 def _check(db: sqlite3.Connection) -> None:
@@ -85,7 +91,7 @@ def _data_digest(db: sqlite3.Connection, tables: dict[str, tuple[int, int]]) -> 
     return digest.hexdigest()
 
 
-def _quiescent(db: sqlite3.Connection) -> None:
+def _quiescent(db: sqlite3.Connection, version: int) -> None:
     checks = (
         ("requests WHERE operation_id IS NOT NULL", "unfinished save or cleanup"),
         ("save_intents", "unfinished save intent"),
@@ -99,14 +105,20 @@ def _quiescent(db: sqlite3.Connection) -> None:
         ("connector_batches", "unfinished connector batch"),
         ("collection_transfers WHERE state IN ('frozen','incoming')", "unfinished collection transfer"),
     )
+    if version == 15:
+        checks += (
+            ("semantic_note_intents", "unfinished note projection"),
+            ("semantic_jobs WHERE state='running'", "unfinished semantic job"),
+            ("semantic_schedules WHERE active_job_id IS NOT NULL", "unfinished semantic schedule job"),
+        )
     for query, reason in checks:
         if db.execute("SELECT 1 FROM " + query + " LIMIT 1").fetchone():
-            raise Conflict(f"{reason}; settle it with the v13 tool before migration")
+            raise Conflict(f"{reason}; settle it with the v{version} tool before migration")
 
 
-def _backup(state: Path, source: Path, tables: dict[str, tuple[int, int]], data_digest: str) -> Path:
+def _backup(state: Path, source: Path, tables: dict[str, tuple[int, int]], data_digest: str, version: int) -> Path:
     """Keep a full private SQLite backup, including committed WAL pages and grants."""
-    folder = Path(tempfile.mkdtemp(prefix="registry-v13-backup-", dir=state))
+    folder = Path(tempfile.mkdtemp(prefix=f"registry-v{version}-backup-", dir=state))
     path = folder / "registry.sqlite3"
     try:
         os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
@@ -117,7 +129,7 @@ def _backup(state: Path, source: Path, tables: dict[str, tuple[int, int]], data_
                 reader.backup(dest)
                 dest.execute("PRAGMA journal_mode=DELETE")
                 _check(dest)
-                if (dest.execute("PRAGMA user_version").fetchone()[0] != SOURCE_VERSION
+                if (dest.execute("PRAGMA user_version").fetchone()[0] != version
                         or _data_digest(dest, tables) != data_digest):
                     raise IntegrityError("migration backup does not match the approved registry")
         with path.open("rb") as stream:
@@ -131,6 +143,15 @@ def _backup(state: Path, source: Path, tables: dict[str, tuple[int, int]], data_
 
 
 def _apply_schema(db: sqlite3.Connection, target: dict[str, tuple[str, str, str]]) -> None:
+    if db.execute("PRAGMA user_version").fetchone()[0] == 15:
+        # The table has no inbound foreign keys. Preserve its existing
+        # semantic provenance, rowids, accepted manifests and visible paths.
+        db.execute("ALTER TABLE semantic_note_projections RENAME TO semantic_note_projections_v15")
+        db.execute(target["semantic_note_projections"][2])
+        columns = "rowid,collection,source_id,version_id,path,sha256,size,taxonomy_revision,job_id"
+        db.execute(f"INSERT INTO semantic_note_projections ({columns}) SELECT {columns} FROM semantic_note_projections_v15")
+        db.execute("DROP TABLE semantic_note_projections_v15")
+        return
     # No v13 table references service_credentials. Recreate its CHECK
     # constraints from the target DDL, preserving every grant and rowid.
     db.execute("ALTER TABLE service_credentials RENAME TO service_credentials_v13")
@@ -176,9 +197,9 @@ def _migrate(db: sqlite3.Connection, state: Path, path: Path, *,
              apply: bool, confirm: str | None) -> dict:
     old, target = _schemas()
     version = db.execute("PRAGMA user_version").fetchone()[0]
-    if version not in (SOURCE_VERSION, TARGET_VERSION):
-        raise CoreError(f"unsupported registry migration: v{version} to v{TARGET_VERSION}; only v13 is supported")
-    if _objects(db) != (old if version == SOURCE_VERSION else target):
+    if version not in (*SOURCE_VERSIONS, TARGET_VERSION):
+        raise CoreError(f"unsupported registry migration: v{version} to v{TARGET_VERSION}; only v13 and v15 are supported")
+    if _objects(db) != (target if version == TARGET_VERSION else old[version]):
         raise IntegrityError("registry schema does not match the expected version; refusing migration")
     row = db.execute("SELECT id,library,bound FROM installation WHERE singleton=1").fetchone()
     if row is None or not row[2]:
@@ -191,10 +212,11 @@ def _migrate(db: sqlite3.Connection, state: Path, path: Path, *,
     if version == TARGET_VERSION:
         return {**report, "status": "up_to_date"}
     _check(db)
-    _quiescent(db)
+    _quiescent(db, version)
     tables = _tables(db)
     data_digest = _data_digest(db, tables)
-    report["changes"] = ["create semantic registry objects", "extend service credential roles to reader"]
+    report["changes"] = (["create semantic registry objects", "extend service credential roles to reader", "allow presentation-only note projections"]
+                         if version == 13 else ["allow presentation-only note projections"])
     plan_digest = hashlib.sha256(json.dumps({
         **report, "registry_data": data_digest, "target_schema": target,
     }, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode("ascii")).hexdigest()
@@ -203,11 +225,11 @@ def _migrate(db: sqlite3.Connection, state: Path, path: Path, *,
         return {**report, "status": "planned"}
     if confirm != plan_digest:
         raise Conflict("migration plan changed or confirmation is incorrect; run doc migrate --plan again")
-    backup = _backup(state, path, tables, data_digest)
+    backup = _backup(state, path, tables, data_digest, version)
     try:
         _apply_schema(db, target)
         if _objects(db) != target:
-            raise IntegrityError("migrated registry schema does not match a fresh v15 registry")
+            raise IntegrityError("migrated registry schema does not match a fresh v16 registry")
         if _data_digest(db, tables) != data_digest:
             raise IntegrityError("migration changed existing registry records")
         _check(db)

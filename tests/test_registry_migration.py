@@ -1,4 +1,4 @@
-"""Upgrade real v13 DDL, not a v15 database with a forged user_version."""
+"""Upgrade real v13 and v15 DDL, never a database with a forged user_version."""
 from contextlib import redirect_stderr, redirect_stdout
 import hashlib
 import io
@@ -15,6 +15,7 @@ from docsrc.core.commands import Conflict, CoreError, IntegrityError
 from docsrc.core.installation import initialize, open_installation, writer_lock
 
 V13 = (Path(__file__).parent / "fixtures" / "registry_v13.sql").read_text()
+V15 = (Path(__file__).parent / "fixtures" / "registry_v15.sql").read_text()
 NOW = "2026-01-01T00:00:00+00:00"
 
 
@@ -52,7 +53,7 @@ class RegistryMigrationTest(unittest.TestCase):
         self.assertEqual(code, 0, err)
         result = json.loads(out)
         self.assertEqual(result["status"], "migrated")
-        self.assertEqual(self.version(), 15)
+        self.assertEqual(self.version(), 16)
         self.assertEqual(self.cli("doctor", "--deep")[0], 0)
         self.assertEqual(migration.migrate(self.state)["status"], "up_to_date")
         self.assertEqual(len(list(self.state.glob("registry-v13-backup-*"))), 1)
@@ -129,7 +130,7 @@ class RegistryMigrationTest(unittest.TestCase):
         with sqlite3.connect(self.path) as db:
             db.execute("DROP TABLE unexpected")
             db.execute("PRAGMA user_version=14")
-        with self.assertRaisesRegex(CoreError, "only v13 is supported"):
+        with self.assertRaisesRegex(CoreError, "only v13 and v15 are supported"):
             migration.migrate(self.state)
         self.assertEqual(self.version(), 14)
 
@@ -156,6 +157,38 @@ class RegistryMigrationTest(unittest.TestCase):
                        (self.original.id,))
         with self.assertRaisesRegex(Conflict, "unfinished collection transfer"):
             migration.migrate(self.state)
+
+    def test_v15_upgrade_preserves_projection_rows(self):
+        state, vault = self.root / "v15-state", self.root / "v15-library"
+        with patch.object(installation, "SCHEMA", V15), patch.object(installation, "SCHEMA_VERSION", 15):
+            initialize(state, vault)
+        path = state / "registry.sqlite3"
+        with sqlite3.connect(path) as db:
+            db.execute("PRAGMA foreign_keys=ON")
+            db.execute("INSERT INTO sources(id,collection,namespace,external_id) VALUES ('s','reference','tweet_status','42')")
+            db.execute("INSERT INTO versions VALUES ('v','s','fp','{}','{}',?,'tweet')", (NOW,))
+            db.execute("UPDATE sources SET current_version_id='v' WHERE id='s'")
+            db.execute("INSERT INTO semantic_taxonomies VALUES ('reference',1)")
+            db.execute("""INSERT INTO semantic_jobs(collection,id,taxonomy_revision,model,state,created_at,finished_at)
+                          VALUES ('reference','job',1,'fixture','succeeded',?,?)""",(NOW,NOW))
+            db.execute("INSERT INTO semantic_note_projections VALUES ('reference','s','v','reference/note.md','digest',10,1,'job')")
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute("UPDATE semantic_note_projections SET job_id=NULL,taxonomy_revision=NULL")
+        with sqlite3.connect(path) as db:
+            before = migration._data_digest(db, migration._tables(db))
+        plan=migration.migrate(state)
+        self.assertEqual(plan["from_version"],15)
+        result=migration.migrate(state,apply=True,confirm=plan["plan_digest"])
+        self.assertEqual(result["to_version"],16)
+        self.assertIn("registry-v15-backup-",result["backup"])
+        with open_installation(state) as (_,db):
+            self.assertEqual(migration._data_digest(db,migration._tables(db)),before)
+            self.assertEqual(tuple(db.execute("SELECT taxonomy_revision,job_id FROM semantic_note_projections").fetchone()),(1,"job"))
+            with db:
+                db.execute("UPDATE semantic_note_projections SET taxonomy_revision=NULL,job_id=NULL")
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute("UPDATE semantic_note_projections SET taxonomy_revision=1")
 
     def test_cli_rejects_collection_and_destination(self):
         for flag in ("--collection", "--destination"):

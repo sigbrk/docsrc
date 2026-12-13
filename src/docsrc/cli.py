@@ -316,6 +316,7 @@ def parser() -> argparse.ArgumentParser:
     views = actions.add_parser("views", help="enable and rebuild author/year Markdown projections")
     view_mode=views.add_mutually_exclusive_group()
     view_mode.add_argument("--disable", action="store_true", help="remove only verified generated pages and disable automatic refresh")
+    view_mode.add_argument("--restore-notes", action="store_true", help="restore accepted source notes for maintenance without deleting classifications")
     view_mode.add_argument("--archive-conflicts",type=Path,help="archive recognized generated sync-conflict copies outside the vault")
     actions.add_parser("tags",help="tag counts")
     audit_screenshots = actions.add_parser("audit-screenshots", help="audit screenshot dates and split candidates")
@@ -909,9 +910,11 @@ def execute(library: Library, args: argparse.Namespace) -> int:
         from .core.author_aliases import resolve
         emit(resolve(library,actor,args.collection,alias=args.alias,digest=args.digest,handle=args.handle))
     elif args.action == "views":
-        from .core.author_views import refresh, disable, archive_conflicts
+        from .core.author_views import refresh, disable, archive_conflicts, restore_notes
         if args.archive_conflicts is not None:
             emit(archive_conflicts(library,args.collection,args.archive_conflicts))
+        elif args.restore_notes:
+            emit(restore_notes(library,args.collection))
         else:
             emit(disable(library,args.collection) if args.disable else refresh(library,args.collection,enable=True,refresh_notes=True))
     elif args.action == "tags":

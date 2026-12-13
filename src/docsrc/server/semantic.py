@@ -174,8 +174,8 @@ def authors(library,actor,collection: str,*,limit: int=50,offset: int=0) -> dict
                 ON (j.collection,j.id)=(ji.collection,ji.job_id)
             WHERE ji.collection=s.collection AND ji.source_id=s.id AND ji.version_id=s.current_version_id
                 AND j.kind='classify' AND j.state='failed')),0) AS failed_unindexed,
-        coalesce(sum(p.source_id IS NOT NULL AND (p.version_id<>c.version_id OR
-            p.job_id<>c.job_id OR p.taxonomy_revision<>t.revision OR c.source_id IS NULL)),0) AS stale_projections
+        coalesce(sum(p.job_id IS NOT NULL AND (p.version_id IS NOT c.version_id OR
+             p.job_id IS NOT c.job_id OR p.taxonomy_revision IS NOT t.revision OR c.source_id IS NULL)),0) AS stale_projections
         FROM library_authors u JOIN sources s ON s.id=u.source_id
         JOIN library_catalog lc ON lc.source_id=s.id AND lc.version_id=s.current_version_id
         LEFT JOIN semantic_classifications c ON (c.collection,c.source_id,c.version_id)=(s.collection,s.id,s.current_version_id)

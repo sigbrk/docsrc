@@ -1,7 +1,8 @@
 """Managed, reversible Obsidian projection of a current accepted Markdown note.
 
 The registry's accepted artifact is always the delivery authority. A visible
-projection is a separate, owned file at the original note path. All file
+projection is a separate, owned file at the original note path. Presentation
+does not require classification; semantic enrichment is optional. All file
 transitions have durable intents and run under the existing single writer.
 """
 from __future__ import annotations
@@ -85,20 +86,28 @@ def _context(library: Library, collection: str, source_id: str, version_id: str,
 
 
 def _render(library: Library, collection: str, source_id: str, version_id: str,
-            accepted: bytes, *, tweet_presentation: bool=True) -> tuple[bytes, int, str]:
+            accepted: bytes, *, tweet_presentation: bool=True,
+            matched: list[bool] | None = None) -> tuple[bytes, int | None, str | None]:
+    rendered = accepted
+    if tweet_presentation:
+        from .tweet_presentation import render_note
+        rendered = render_note(library, version_id, accepted, matched=matched)
     actor = local_collection_actor(library.db, collection)
     reg = SemanticRegistry(library.db)
-    revision, taxonomy = reg.taxonomy(actor, collection)
     result = reg.classification(actor, collection, source_id)
-    if result is None or result.version_id != version_id:
+    if result is None:
+        kind = library.db.execute("SELECT kind FROM versions WHERE id=?", (version_id,)).fetchone()
+        if kind is None or kind[0] != "tweet":
+            raise Conflict("current source version has no semantic classification")
+        if len(rendered) > len(accepted) + MAX_ENRICHMENT_GROWTH:
+            raise CoreError("note presentation exceeds growth budget")
+        return rendered, None, None
+    if result.version_id != version_id:
         raise Conflict("current source version has no semantic classification")
+    revision, taxonomy = reg.taxonomy(actor, collection)
     job = library.db.execute("""SELECT job_id FROM semantic_classifications
         WHERE collection=? AND source_id=? AND version_id=?""",
         (collection, source_id, version_id)).fetchone()[0]
-    rendered=accepted
-    if tweet_presentation:
-        from .tweet_presentation import render_note
-        rendered=render_note(library,version_id,accepted)
     data = render_enrichment(rendered, result, taxonomy)
     if len(data) > len(accepted) + MAX_ENRICHMENT_GROWTH:
         raise CoreError("semantic frontmatter exceeds enrichment budget")
@@ -260,32 +269,47 @@ def check_publishable(library: Library, actor: Actor, collection: str, source_id
 
 def publish(library: Library, actor: Actor, collection: str, source_id: str,
             expected_version: str) -> dict:
-    """Publish one classified note, preserving accepted bytes and manual tags.
+    actor.require(collection, save=True)
+    if not actor.can_manage_identity:
+        raise CoreError("semantic note publication is not authorized")
+    library.recover()
+    return _publish_settled(library, actor, collection, source_id, expected_version)
+
+
+def _publish_settled(library: Library, actor: Actor, collection: str, source_id: str,
+                     expected_version: str) -> dict:
+    """Publish deterministic presentation and optional classification metadata.
 
     Explicit trusted operation; not part of Save, delivery or model execution.
     """
     actor.require(collection, save=True)
     if not actor.can_manage_identity:
         raise CoreError("semantic note publication is not authorized")
-    library.recover()
     library.require_promotion_fence(collection)
     accepted = _accepted(library.db, collection, source_id, expected_version)
     projection = _projection(library.db, collection, source_id)
     visible, hidden, old = _context(library, collection, source_id, expected_version, accepted, projection)
     raw = _verify(library, accepted)
     _verify(library, old)
-    data, revision, job = _render(library, collection, source_id, expected_version, raw)
+    matched: list[bool] = []
+    data, revision, job = _render(library, collection, source_id, expected_version, raw, matched=matched)
+    result = {"source_id": source_id, "version_id": expected_version, "path": visible,
+              "presentation_matched": bool(matched)}
     new = _manifest(visible, data)
+    # No presentation change and no classification: do not create a redundant
+    # hidden snapshot or a projection that merely duplicates accepted bytes.
+    if not projection and revision is None and raw == data:
+        return {**result, "changed": False}
     if projection and old == new:
         # Taxonomy definitions and unrelated memberships may have changed;
         # do not touch already identical bytes or emit redundant filesystem work.
         with library.db:
             library.db.execute("""UPDATE semantic_note_projections SET taxonomy_revision=?,job_id=?
                 WHERE collection=? AND source_id=?""", (revision, job, collection, source_id))
-        return {"source_id": source_id, "version_id": expected_version, "path": visible, "changed": False}
+        return {**result, "changed": False}
     _start(library, collection, source_id, expected_version, accepted, old, hidden, new,
            mode="publish", revision=revision, job_id=job)
-    return {"source_id": source_id, "version_id": expected_version, "path": visible, "changed": True}
+    return {**result, "changed": True}
 
 
 def restore_current(library: Library, collection: str, source_id: str, expected_version: str) -> bool:
