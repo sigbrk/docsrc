@@ -381,7 +381,6 @@ async function settings() {
   const controls=field("staging-limits").querySelectorAll("input,select,button");
   for(const control of controls)control.disabled=true;
   const [data,index]=await Promise.all([call("/api/v2/settings"),call(indexEndpoint("status"))]);
-  loadObsidianRouting();
   reviewSavedMode=null;updateReviewStatus(index);
   const settingsPanel=field("settings");settingsPanel.replaceChildren();
   append(settingsPanel,"h3","Installation");
@@ -495,7 +494,11 @@ async function showPage(page) {
   else if(page==="index-page"){await indexDashboard(true);await showIndexTab(activeIndexTab);}
   else if(page==="connectors-page")await connectors();
   else if(page==="consumers-page")await consumers();
-  else if(page==="settings-page")await settings();
+  else if(page==="settings-page"){
+    // Routing is browser-local. Initialize synchronously on navigation, not
+    // after remote settings calls that may overwrite in-progress edits.
+    loadObsidianRouting();await settings();
+  }
   else if(page==="operations-page")await operations();
 }
 for(const b of document.querySelectorAll("[data-panel]"))b.onclick=report(()=>showPage(b.dataset.panel));

@@ -222,10 +222,24 @@ const assert = require("node:assert/strict");
     const download=await downloaded;
     assert.ok(fs.readFileSync(await download.path(),"utf8").includes("A staged browser input"));
     assert.equal(await libraryCard.getByRole("link",{name:"Open in Obsidian",exact:true}).count(),0);
-    await page.getByRole("button",{name:"Settings",exact:true}).click();
-    await page.getByLabel("Obsidian vault ID",{exact:true}).fill("ef6ca3e3b524d22f");
-    await page.getByLabel("Library folder within vault",{exact:true}).fill("Research/Docsrc");
+    // Force the remote Settings refresh to complete after the local vault
+    // fields are edited. It must not reset browser-local routing inputs.
+    const settingsPattern="**/collections/reference/settings";
+    let releaseSettings;
+    const holdSettings=new Promise(resolve=>{releaseSettings=resolve;});
+    await page.route(settingsPattern,async route=>{await holdSettings;await route.continue();});
+    try {
+      await page.getByRole("button",{name:"Settings",exact:true}).click();
+      await page.getByLabel("Obsidian vault ID",{exact:true}).fill("ef6ca3e3b524d22f");
+      await page.getByLabel("Library folder within vault",{exact:true}).fill("Research/Docsrc");
+      assert.equal(await page.locator("#max-items").isDisabled(),true);
+    }finally{releaseSettings();}
+    await page.waitForFunction(()=>!document.getElementById("max-items").disabled);
+    await page.unroute(settingsPattern);
+    assert.equal(await page.locator("#obsidian-vault").inputValue(),"ef6ca3e3b524d22f");
+    assert.equal(await page.locator("#obsidian-prefix").inputValue(),"Research/Docsrc");
     await page.getByRole("button",{name:"Save Obsidian routing",exact:true}).click();
+    await page.locator("#obsidian-routing-status").filter({hasText:"Routing configured"}).waitFor();
     await page.getByRole("button",{name:"Library",exact:true}).click();
     const obsidian=libraryCard.getByRole("link",{name:"Open in Obsidian",exact:true});
     const uri=new URL(await obsidian.getAttribute("href"));
@@ -295,6 +309,25 @@ const assert = require("node:assert/strict");
     const configured=cli("index","status").schedule;
     assert.equal(configured.enabled,false);
     assert.equal(configured.model,"openai:fixture");
+    // Exercise the actual server-side manual configuration without inference.
+    // An empty matching scope still records the explicitly requested settings.
+    await page.locator("#index-all").uncheck();
+    await page.locator("#index-tags").fill("fixture-nonexistent");
+    await page.locator("#index-model").fill("openai:manual-fixture");
+    await page.locator("#index-input").fill("30000");
+    await page.locator("#index-output").fill("4096");
+    await page.locator("#index-documents").fill("7");
+    await page.locator("#index-total-documents").fill("13");
+    await page.locator("#index-batches").fill("2");
+    await page.getByRole("button",{name:"Run limited",exact:true}).click();
+    await page.locator("#status").filter({hasText:"No matching sources."}).waitFor();
+    await page.reload();
+    await page.waitForFunction(()=>document.getElementById("index-model").value==="openai:manual-fixture");
+    for(const [id,value] of [["index-tags","fixture-nonexistent"],["index-input","30000"],
+      ["index-output","4096"],["index-documents","7"],["index-total-documents","13"],["index-batches","2"]])
+      assert.equal(await page.locator("#"+id).inputValue(),value);
+    assert.equal(await page.locator("#index-all").isChecked(),false);
+    assert.deepEqual(cli("index","status").schedule,configured);
     await page.locator('[data-index-tab="index-search-view"]').click();
     await page.locator("#research-query").fill("staged browser input");
     await page.getByRole("button",{name:"Search corpus",exact:true}).click();
