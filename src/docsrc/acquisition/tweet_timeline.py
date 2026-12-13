@@ -28,7 +28,7 @@ RESERVED = {"home","explore","search","settings","messages","notifications","com
 Fetcher = Callable[[str,int,str],bytes]
 
 
-def author_handle(url: str) -> str:
+def _profile_handle(url: str) -> str:
     if not isinstance(url,str) or not url.isascii() or re.search(r"[\s\\%]",url):
         raise ValueError("expected an X/Twitter author profile URL")
     parsed=urlsplit(url)
@@ -39,11 +39,25 @@ def author_handle(url: str) -> str:
     handle=parsed.path.strip("/")
     if not HANDLE.fullmatch(handle) or handle.lower() in RESERVED:
         raise ValueError("expected an author profile, not a post or special page")
-    return handle.lower()
+    return handle
+
+
+def author_handle(url: str) -> str:
+    """Case-insensitive account identity, not a provider request path."""
+    return _profile_handle(url).lower()
 
 
 def canonical_author(url: str) -> str:
     return "https://x.com/"+author_handle(url)
+
+
+def provider_author_url(url: str) -> str:
+    """Normalize the host while retaining the supplied handle spelling.
+
+    FxTwitter's timeline lookup can return 404 for a lowercased mixed-case
+    handle. Keep transport spelling separate from logical account identity.
+    """
+    return "https://x.com/"+_profile_handle(url)
 
 
 def is_author_url(url: str) -> bool:
@@ -151,7 +165,8 @@ def fetch_page(author_url: str, *, begin: datetime, end: datetime,
                media: str="images", image_max_bytes: int=8*1024**2,
                video_max_bytes: int=25*1024**2, get: Fetcher | None=None,
                max_page_bytes: int=MAX_PAGE_BYTES, max_results: int=MAX_PAGE_SIZE) -> TimelinePage:
-    handle=author_handle(author_url)
+    provider_handle=_profile_handle(author_url)
+    handle=provider_handle.lower()
     if type(include_thread) is not bool or media not in {"none","images","videos","all"} or any(
             type(n) is not int or not 1<=n<=25*1024**2 for n in (image_max_bytes,video_max_bytes)):
         raise ValueError("invalid timeline media/thread options")
@@ -171,7 +186,7 @@ def fetch_page(author_url: str, *, begin: datetime, end: datetime,
         params["cursor"]=cursor
     # Do not send 'since': the provider's 204 shortcut is based on a single
     # page and may hide relevant results. Filter exact UTC bounds ourselves.
-    endpoint=f"https://{HOST}/2/profile/{handle}/statuses?"+urlencode(params)
+    endpoint=f"https://{HOST}/2/profile/{provider_handle}/statuses?"+urlencode(params)
     raw=(get(endpoint,max_page_bytes,HOST) if get is not None else
          live_http(endpoint,limit=max_page_bytes,retries=1))
     if not isinstance(raw,bytes) or not raw or len(raw)>max_page_bytes:

@@ -67,7 +67,7 @@ class TimelineTest(unittest.TestCase):
         self.assertEqual(result.skipped_outside_window,2)
         url,size,host=calls[0]
         self.assertEqual(host,"api.fxtwitter.com")
-        self.assertEqual(urlsplit(url).path,"/2/profile/fixture/statuses")
+        self.assertEqual(urlsplit(url).path,"/2/profile/Fixture/statuses")
         self.assertEqual(parse_qs(urlsplit(url).query),
                          {"count":["5"],"cursor":["start+/="],"with_replies":["true"]})
         self.assertTrue(result.items[0].request.tweet_thread)
@@ -81,6 +81,43 @@ class TimelineTest(unittest.TestCase):
                         b'{"code":200,"results":{}}'):
             with self.assertRaises(ValueError):
                 fetch_page("https://x.com/fixture",begin=BEGIN,end=NOW,cursor="same",get=lambda *_:payload)
+
+    def test_manual_mixed_case_timeline_preserves_spelling_and_deduplicates(self):
+        from urllib.error import HTTPError
+        def timeline(url, **kwargs):
+            # Model the provider's observed case-sensitive lookup. The
+            # returned account spelling may differ in case and still match.
+            if urlsplit(url).path!="/2/profile/MixedCase/statuses":
+                raise HTTPError(url,404,"not found",None,None)
+            return page(node(42,author="mixedcase"),node(43,author="other"),bottom="older")
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            with patch("docsrc.acquisition.tweet_timeline.live_http",side_effect=timeline) as discovery,patch(
+                    "docsrc.acquisition.tweet.live_http",side_effect=AssertionError("no focal-only refetch")):
+                report=save_authors(lib,LOCAL_OWNER,"reference",
+                    ("https://x.com/MixedCase","https://twitter.com/mixedcase/"),
+                    since=BEGIN.isoformat(),until=NOW.isoformat(),page_size=5,
+                    include_thread=False,media="none")
+            self.assertEqual(len(report["authors"]),1)
+            first=report["authors"][0]
+            self.assertEqual(first["author"],"https://x.com/MixedCase")
+            self.assertEqual(first["pages"],1)
+            self.assertEqual(first["skipped_other_author"],1)
+            self.assertEqual(first["next_cursor"],"older")
+            self.assertEqual(first["items"][0]["status"],"saved")
+            discovery.assert_called_once()
+
+    def test_connector_spelling_correction_preserves_identity(self):
+        from docsrc.connectors.twitter import TwitterConnector,TwitterSettings
+        connector=TwitterConnector()
+        def settings(handle):
+            return TwitterSettings.model_validate({"accounts":[{"author_url":"https://x.com/"+handle}]})
+        old,new=settings("mixedcase"),settings("MixedCase")
+        self.assertEqual(new.accounts[0].author_url,"https://x.com/MixedCase")
+        self.assertEqual(connector.identity_scope(old),connector.identity_scope(new))
+        with self.assertRaises(ValueError):
+            TwitterSettings.model_validate({"accounts":[{"author_url":"https://x.com/MixedCase"},
+                {"author_url":"https://twitter.com/mixedcase/"}]})
 
     def test_provider_count_is_advisory_but_full_page_is_bounded(self):
         from docsrc.acquisition.network import ProviderResponseError
@@ -195,8 +232,9 @@ class TimelineTest(unittest.TestCase):
         def get(url,*_):
             name=urlsplit(url).path.split("/")[-2]
             query=parse_qs(urlsplit(url).query)
-            if name=="fixture":
+            if name=="Fixture":
                 return page(node(43)) if query.get("cursor")==["older"] else page(node(42),bottom="older")
+            self.assertEqual(name,"second")
             return page(node(51,author="second"))
         with open_installation(self.state) as (i,db):
             create_collection(db,"finance",library=i.library)
@@ -204,7 +242,7 @@ class TimelineTest(unittest.TestCase):
             owner=local_installation_actor(db)
             scheduler=Scheduler(lib,get=get,clock=lambda:NOW)
             definition=ScheduleDefinition(id="watch-reference",kind="twitter",initial_mode="available",settings={"accounts":[
-                {"author_url":"https://x.com/fixture","admission":"auto_save","media":"none","include_thread":False},
+                {"author_url":"https://x.com/Fixture","admission":"auto_save","media":"none","include_thread":False},
                 {"author_url":"https://x.com/second","admission":"stage","media":"videos","video_max_bytes":1024}]})
             scheduler.configure(owner,definition)
             scheduler.configure(owner,definition.model_copy(update={"id":"watch-finance","collection":"finance"}))

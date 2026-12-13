@@ -7,7 +7,7 @@ import sqlite3
 import time
 from uuid import uuid4
 
-from docsrc.acquisition.tweet_timeline import canonical_author, cursor_value, bound_date, fetch_page
+from docsrc.acquisition.tweet_timeline import canonical_author, provider_author_url, cursor_value, bound_date, fetch_page
 from docsrc.acquisition.network import failure_detail
 from .commands import Actor, CoreError, IntegrityError, IntakeRequest
 from .intake import acquire
@@ -26,7 +26,11 @@ def save_authors(library: Library,actor: Actor,collection: str,authors: tuple[st
                  admission: AdmissionPolicy=AdmissionPolicy.AUTO_SAVE,reprocess: bool=False,tags: tuple[str,...]=()) -> dict:
     if not 1<=len(authors)<=MAX_AUTHORS:
         raise ValueError("select 1–16 author profile URLs")
-    urls=tuple(dict.fromkeys(canonical_author(url) for url in authors))
+    # Deduplicate logical accounts without discarding the provider spelling.
+    unique: dict[str,str]={}
+    for url in authors:
+        unique.setdefault(canonical_author(url),provider_author_url(url))
+    urls=tuple(unique.values())
     if type(page_size) is not int or not 1<=page_size<=100 or type(max_pages) is not int or not 1<=max_pages<=MAX_PAGES:
         raise ValueError("page size must be 1–100 and max pages 1–20")
     if type(include_thread) is not bool or type(include_replies) is not bool:

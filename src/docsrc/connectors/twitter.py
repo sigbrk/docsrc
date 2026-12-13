@@ -6,7 +6,7 @@ from typing import Literal
 
 from pydantic import Field, model_validator
 
-from docsrc.acquisition.tweet_timeline import HOST, MAX_PAGE_BYTES, canonical_author, cursor_value, fetch_page
+from docsrc.acquisition.tweet_timeline import HOST, MAX_PAGE_BYTES, canonical_author, provider_author_url, cursor_value, fetch_page
 from docsrc.core.models import AdmissionPolicy, fingerprint
 from .base import Config, Discovery, PollContext, PollResult
 
@@ -22,7 +22,7 @@ class TwitterAccount(Config):
 
     @model_validator(mode="after")
     def valid(self) -> TwitterAccount:
-        self.author_url=canonical_author(self.author_url)
+        self.author_url=provider_author_url(self.author_url)
         return self
 
 
@@ -33,7 +33,7 @@ class TwitterSettings(Config):
 
     @model_validator(mode="after")
     def valid(self) -> TwitterSettings:
-        if len({a.author_url for a in self.accounts})!=len(self.accounts):
+        if len({canonical_author(a.author_url) for a in self.accounts})!=len(self.accounts):
             raise ValueError("duplicate watched author")
         return self
 
@@ -51,7 +51,7 @@ class TwitterConnector:
     def identity_scope(self,config: TwitterSettings):
         # Changing the account set/order or discovery coverage starts a new
         # generation. Media/admission settings remain prospective.
-        return [(a.author_url,a.include_replies) for a in config.accounts]
+        return [(canonical_author(a.author_url),a.include_replies) for a in config.accounts]
 
     def poll(self,config: TwitterSettings,context: PollContext) -> PollResult:
         state=context.cursor

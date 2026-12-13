@@ -480,6 +480,9 @@ async function waitUntil(check, description, timeout=30000) {
     await page.locator("#semantic-review-status").filter({hasText:"0 provisional topics"}).waitFor();
     await page.locator('[data-index-tab="index-build-view"]').click();
     await page.locator("#index-recent").filter({hasText:"succeeded"}).waitFor();
+    // The earlier persistence fixture deliberately saved an empty scope.
+    await page.locator("#index-tags").fill("");
+    await page.locator("#index-all").check();
     await page.getByRole("button",{name:"Check selection",exact:true}).click();
     await page.locator("#index-scope-result").filter({hasText:"All matching sources already indexed"}).waitFor();
     await page.getByRole("button",{name:"Enable / refresh topic views",exact:true}).click();
