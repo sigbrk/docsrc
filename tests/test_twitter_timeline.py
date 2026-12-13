@@ -110,6 +110,7 @@ class TimelineTest(unittest.TestCase):
     def test_timeline_404_retry_preserves_request_and_checkpoint(self):
         from urllib.error import HTTPError
         calls=[]
+        current=[NOW]
         def get(url,size,host):
             calls.append((url,size,host))
             if len(calls)!=2:
@@ -117,7 +118,7 @@ class TimelineTest(unittest.TestCase):
             return page(node(42),bottom="older")
         with open_installation(self.state) as (installation,db):
             lib=Library(installation,db)
-            scheduler=Scheduler(lib,get=get,clock=lambda:NOW)
+            scheduler=Scheduler(lib,get=get,clock=lambda:current[0])
             owner=local_installation_actor(db)
             definition=ScheduleDefinition(id="retry",kind="twitter",initial_mode="available",
                 settings={"accounts":[{"author_url":"https://x.com/Fixture","include_replies":True,
@@ -131,6 +132,10 @@ class TimelineTest(unittest.TestCase):
                 self.assertEqual(calls[0],calls[1])
                 self.assertEqual(delay.call_count,1)
                 before=db.execute("SELECT cursor,window_begin,window_end FROM connector_runtime WHERE instance_id='retry'").fetchone()
+                deferred=scheduler.poll(owner,"retry")
+                self.assertEqual(deferred["deferred_reason"],"provider_pacing")
+                self.assertEqual(len(calls),2)
+                current[0]+=timedelta(seconds=5)
                 failed=scheduler.poll(owner,"retry")
                 self.assertEqual(failed["error_code"],"http_404")
                 self.assertEqual(failed["failure_count"],1)
@@ -294,18 +299,20 @@ class TimelineTest(unittest.TestCase):
         self.assertEqual(result.next_cursor["pages"],0)
 
     def test_scheduler_multi_account_per_collection_and_restart(self):
+        current=[NOW]
+        recent=NOW-timedelta(minutes=1)
         def get(url,*_):
             name=urlsplit(url).path.split("/")[-2]
             query=parse_qs(urlsplit(url).query)
             if name=="Fixture":
-                return page(node(43)) if query.get("cursor")==["older"] else page(node(42),bottom="older")
+                return page(node(43,date=recent)) if query.get("cursor")==["older"] else page(node(42,date=recent),bottom="older")
             self.assertEqual(name,"second")
-            return page(node(51,author="second"))
+            return page(node(51,author="second",date=recent))
         with open_installation(self.state) as (i,db):
             create_collection(db,"finance",library=i.library)
             lib=Library(i,db)
             owner=local_installation_actor(db)
-            scheduler=Scheduler(lib,get=get,clock=lambda:NOW)
+            scheduler=Scheduler(lib,get=get,clock=lambda:current[0])
             definition=ScheduleDefinition(id="watch-reference",kind="twitter",initial_mode="available",settings={"accounts":[
                 {"author_url":"https://x.com/Fixture","admission":"auto_save","media":"none","include_thread":False},
                 {"author_url":"https://x.com/second","admission":"stage","media":"videos","video_max_bytes":1024}]})
@@ -316,6 +323,8 @@ class TimelineTest(unittest.TestCase):
                 self.assertIsNone(first["error_code"])
                 self.assertEqual(first["coverage"],"continuation")
                 self.assertEqual(first["counts"]["saved"],1)
+                self.assertEqual(scheduler.poll(owner,"watch-finance")["deferred_reason"],"provider_pacing")
+                current[0]+=timedelta(seconds=5)
                 self.assertEqual(scheduler.poll(owner,"watch-finance")["counts"]["saved"],1)
                 cursor=json.loads(db.execute("SELECT cursor FROM connector_runtime WHERE instance_id='watch-reference'").fetchone()[0])
                 self.assertEqual(cursor["cursor"],"older")
@@ -324,9 +333,11 @@ class TimelineTest(unittest.TestCase):
                 self.assertNotEqual(lib.list(LOCAL_OWNER)[0]["source_id"],lib.list(owner,"finance")[0]["source_id"])
         with open_installation(self.state) as (i,db):
             lib=Library(i,db);owner=local_installation_actor(db)
-            scheduler=Scheduler(lib,get=get,clock=lambda:NOW)
+            scheduler=Scheduler(lib,get=get,clock=lambda:current[0])
             with patch("docsrc.acquisition.tweet.live_http",side_effect=AssertionError("no refetch")):
+                current[0]+=timedelta(seconds=5)
                 self.assertEqual(scheduler.poll(owner,"watch-reference")["counts"]["saved"],1)
+                current[0]+=timedelta(seconds=5)
                 result=scheduler.poll(owner,"watch-reference")
                 self.assertIsNone(result["error_code"])
                 self.assertEqual(result["counts"]["staged"],1)
@@ -335,7 +346,145 @@ class TimelineTest(unittest.TestCase):
                 self.assertEqual(len(lib.list(LOCAL_OWNER)),2)
                 # Re-reading the same observations does not promote staged
                 # discoveries or produce another accepted version.
+                current[0]+=timedelta(seconds=5)
                 self.assertEqual(scheduler.poll(owner,"watch-reference")["counts"]["replayed"],1)
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
+
+    def test_author_backfill_notes_and_adaptive_polling(self):
+        from docsrc.core.commands import Conflict
+        from docsrc.connectors.twitter_schedule import allocation,REGULAR_BUDGET
+        current=[NOW-timedelta(hours=1)]
+        calls=[]
+        def get(url,*_):
+            name=urlsplit(url).path.split("/")[-2]
+            calls.append(name)
+            return page(*(node(n,author=name,date=NOW-timedelta(minutes=10)) for n in range(1,9))) if name=="busy" else page()
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);owner=local_installation_actor(db)
+            scheduler=Scheduler(lib,get=get,clock=lambda:current[0])
+            definition=ScheduleDefinition(id="watch",kind="twitter",settings={"accounts":[
+                {"author_url":"https://x.com/busy","initial_mode":"from_now","media":"none","monitoring_reason":"Hardware"},
+                {"author_url":"https://x.com/quiet","initial_mode":"from_now","media":"none"}]})
+            created=scheduler.configure(owner,definition)
+            self.assertTrue(created["definition"]["settings"]["adaptive_polling"])
+            self.assertTrue(created["definition"]["settings"]["accounts"][0]["include_replies"])
+            self.assertLess(created["authors"][0]["due_at"],created["authors"][1]["due_at"])
+            with self.assertRaisesRegex(Conflict,"already has a Twitter connector"):
+                scheduler.configure(owner,definition.model_copy(update={"id":"another"}))
+            current[0]=NOW
+            first=scheduler.poll(owner,"watch")
+            self.assertEqual(first["authors"][0]["interval_seconds"],300)
+            self.assertEqual(first["authors"][0]["monitoring_reason"],"Hardware")
+            self.assertGreater(first["authors"][0]["rate_per_day"],100)
+            self.assertEqual(first["authors"][0]["last_completed_end"],NOW.isoformat(timespec="microseconds"))
+            current[0]+=timedelta(seconds=5)
+            second=scheduler.poll(owner,"watch")
+            self.assertEqual(second["authors"][1]["interval_seconds"],1800)
+            self.assertEqual(calls,["busy","quiet"])
+            definition=ScheduleDefinition.model_validate(second["definition"])
+            values=definition.settings
+            updated=[{**values["accounts"][0],"monitoring_reason":"Updated hardware focus","enabled":False},
+                     values["accounts"][1],
+                     {"author_url":"https://x.com/new","initial_mode":"backfill","backfill_days":3,"media":"none",
+                      "monitoring_reason":"AI testing"}]
+            edited=scheduler.configure(owner,definition.model_copy(update={"settings":{**values,"accounts":updated}}),
+                                       expected_revision=second["revision"])
+            self.assertEqual(edited["authors"][0]["last_completed_end"],first["authors"][0]["last_completed_end"])
+            self.assertEqual(edited["authors"][0]["monitoring_reason"],"Updated hardware focus")
+            self.assertFalse(edited["authors"][0]["enabled"])
+            self.assertIsNone(edited["authors"][2]["last_completed_end"])
+            self.assertEqual(edited["authors"][2]["backfill_days"],3)
+            self.assertEqual(edited["authors"][2]["monitoring_reason"],"AI testing")
+            current[0]+=timedelta(seconds=5)
+            result=scheduler.poll(owner,"watch")
+            self.assertEqual(calls[-1],"new")
+            self.assertTrue(result["authors"][2]["window_summary"]["initial_backfill"])
+            self.assertEqual(result["authors"][2]["window_summary"]["begin"],
+                             (NOW+timedelta(seconds=5,days=-3)).isoformat(timespec="microseconds"))
+            self.assertEqual(len(Staging(lib).list(LOCAL_OWNER)["items"]),8)
+        rows=[("watch",str(n),300,1800) for n in range(100)]
+        factor=allocation(rows)
+        self.assertGreater(factor,1)
+        self.assertLessEqual(sum(3600/min(hi,lo*factor) for _,_,lo,hi in rows),REGULAR_BUDGET+0.01)
+
+    def test_author_failure_isolated_and_provider_cooldown_shared(self):
+        from urllib.error import HTTPError
+        current=[NOW]
+        calls=[]
+        def get(url,*_):
+            name=urlsplit(url).path.split("/")[-2]
+            calls.append(name)
+            if name=="bad":
+                raise HTTPError(url,404,"not found",None,None)
+            if name=="limited":
+                raise HTTPError(url,429,"rate limit",{"Retry-After":"600"},None)
+            return page(node(55,author=name))
+        with open_installation(self.state) as (i,db):
+            create_collection(db,"finance",library=i.library)
+            lib=Library(i,db);owner=local_installation_actor(db)
+            scheduler=Scheduler(lib,get=get,clock=lambda:current[0])
+            first=ScheduleDefinition(id="watch",kind="twitter",initial_mode="available",settings={"accounts":[
+                {"author_url":"https://x.com/bad"},{"author_url":"https://x.com/good"}]})
+            scheduler.configure(owner,first)
+            with patch("docsrc.acquisition.tweet_timeline.time.sleep"):
+                failed=scheduler.poll(owner,"watch")
+                self.assertEqual(failed["authors"][0]["error_code"],"http_404")
+                current[0]+=timedelta(seconds=150)
+                scheduler.poll(owner,"watch")
+                current[0]+=timedelta(seconds=5)
+                healthy=scheduler.poll(owner,"watch")
+            self.assertEqual(healthy["authors"][0]["error_code"],"http_404")
+            self.assertIsNone(healthy["authors"][1]["error_code"])
+            self.assertEqual(healthy["counts"]["staged"],1)
+            second=ScheduleDefinition(id="finance",collection="finance",kind="twitter",initial_mode="available",
+                settings={"accounts":[{"author_url":"https://x.com/limited"}]})
+            scheduler.configure(owner,second)
+            current[0]+=timedelta(seconds=5)
+            limited=scheduler.poll(owner,"finance")
+            self.assertEqual(limited["error_code"],"rate_limited")
+            cooldown=scheduler.poll(owner,"watch")
+            self.assertEqual(cooldown["deferred_reason"],"provider_pacing")
+            self.assertEqual(cooldown["deferred_until"],(current[0]+timedelta(seconds=600)).isoformat(timespec="microseconds"))
+            self.assertEqual(calls[-1],"limited")
+
+    def test_explicit_merge_retains_legacy_author_cursor_and_history(self):
+        from docsrc.connectors.registry import validate
+        from docsrc.connectors.twitter_schedule import legacy_scope
+        from uuid import uuid4
+        current=[NOW]
+        def get(url,*_):
+            name=urlsplit(url).path.split("/")[-2]
+            return page(node(41 if name=="first" else 42,author=name),bottom="older")
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);owner=local_installation_actor(db)
+            scheduler=Scheduler(lib,get=get,clock=lambda:current[0])
+            target=scheduler.configure(owner,ScheduleDefinition(id="target",kind="twitter",initial_mode="available",
+                settings={"accounts":[{"author_url":"https://x.com/first","monitoring_reason":"first reason"}]}))
+            # Model an already-existing second connector from the old
+            # collection-wide scheduler; new duplicate creation is rejected.
+            old,adapter,config=validate(ScheduleDefinition(id="old",kind="twitter",initial_mode="backfill",backfill_days=1,
+                settings={"accounts":[{"author_url":"https://x.com/second","monitoring_reason":"second reason"}]}))
+            created=NOW.isoformat(timespec="microseconds")
+            with db:
+                db.execute("INSERT INTO connector_instances VALUES (?,?,?,?,?,1,0,?)",("old","reference",uuid4().hex,
+                    old.model_dump_json(),legacy_scope(old,config,adapter.contract_version),created))
+                db.execute("INSERT INTO connector_runtime(instance_id,due_at) VALUES (?,?)",("old",created))
+            target=scheduler.poll(owner,"target")
+            current[0]+=timedelta(seconds=5)
+            source=scheduler.poll(owner,"old")
+            before=json.loads(db.execute("SELECT counts FROM connector_runtime WHERE instance_id='old'").fetchone()[0])
+            merged=scheduler.merge_twitter(owner,"target","old",target_revision=target["revision"],target_generation=target["generation"],
+                source_revision=source["revision"],source_generation=source["generation"])
+            self.assertEqual([a["monitoring_reason"] for a in merged["authors"]],["first reason","second reason"])
+            self.assertEqual(merged["authors"][1]["backfill_days"],1)
+            self.assertEqual(merged["authors"][1]["page"],2)
+            self.assertEqual(merged["authors"][1]["window_begin"],source["authors"][0]["window_begin"])
+            after=json.loads(db.execute("SELECT counts FROM connector_runtime WHERE instance_id='target'").fetchone()[0])
+            self.assertEqual(before["author_schedule"]["https://x.com/second"]["cursor"],
+                             after["author_schedule"]["https://x.com/second"]["cursor"])
+            self.assertEqual(db.execute("SELECT count(*) FROM connector_items WHERE instance_id='target'").fetchone()[0],2)
+            self.assertEqual(len(scheduler.list(owner)),1)
+            self.assertEqual(len(Staging(lib).list(LOCAL_OWNER)["items"]),2)
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
 
     def test_timeline_save_without_downloads_and_already_prepared(self):
