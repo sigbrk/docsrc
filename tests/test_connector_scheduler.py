@@ -127,6 +127,10 @@ class SchedulerTest(unittest.TestCase):
             result=scheduler.poll(LOCAL_OWNER,"fixture")
             self.assertEqual(result["error_code"],"admission_blocked")
             self.assertTrue(result["pending_batch"])
+            self.assertEqual(result["progress"]["phase"],"retry_pending")
+            self.assertEqual(result["progress"]["completed"],1)
+            self.assertEqual(result["progress"]["total"],2)
+            self.assertEqual(result["progress"]["counts"],{"replayed":0,"staged":1})
             self.assertIsNone(db.execute("SELECT cursor FROM connector_runtime").fetchone()[0])
             self.assertEqual(db.execute("SELECT count(*) FROM connector_items").fetchone()[0],1)
             self.assertEqual(len(adapter.calls),1)
@@ -208,6 +212,20 @@ class SchedulerTest(unittest.TestCase):
             self.assertNotIn("private-token",json.dumps(failure))
             self.assertGreaterEqual(datetime.fromisoformat(failure["due_at"])-self.now,timedelta(seconds=900))
             self.assertEqual(len(lib.list(LOCAL_OWNER)),1)
+
+    def test_http_failure_reports_status_without_provider_url_or_body(self):
+        def missing(*_):
+            raise HTTPError("https://example.org/private-token",404,"secret",{},None)
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);scheduler=self.scheduler(lib,FixtureAdapter(missing))
+            scheduler.configure(LOCAL_OWNER,self.fixture())
+            failure=scheduler.poll(LOCAL_OWNER,"fixture")
+            self.assertEqual(failure["error_code"],"http_404")
+            self.assertEqual(failure["error_detail"],"HTTP 404")
+            self.assertEqual(scheduler.list(LOCAL_OWNER)[0]["error_code"],"http_404")
+            self.assertNotIn("private-token",json.dumps(failure))
+            self.assertNotIn("secret",json.dumps(failure))
+            self.assertIsNone(failure["last_success"])
 
     def test_recovery_between_shared_save_and_checkpoint_and_delete_suppression(self):
         adapter=FixtureAdapter()

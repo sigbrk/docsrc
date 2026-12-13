@@ -8,7 +8,13 @@ from pydantic import Field, model_validator
 
 from docsrc.acquisition.tweet_timeline import HOST, MAX_PAGE_BYTES, canonical_author, provider_author_url, cursor_value, fetch_page
 from docsrc.core.models import AdmissionPolicy, fingerprint
-from .base import Config, Discovery, PollContext, PollResult
+from .base import Config, Discovery, PollContext, PollResult, PollBudgetExceeded
+
+# Each page is a separate bounded, durable scheduler poll. This ceiling
+# bounds opaque cursor history; exceeding it is an explicit failure, not
+# a completed window. 900 SHA-256 strings fit the scheduler cursor budget.
+MAX_SCAN_PAGES = 900
+OLDER_PAGE_BOUNDARY = 2
 
 
 class TwitterAccount(Config):
@@ -29,7 +35,8 @@ class TwitterAccount(Config):
 class TwitterSettings(Config):
     accounts: list[TwitterAccount] = Field(min_length=1,max_length=16)
     page_size: int = Field(default=20,ge=1,le=100)
-    max_pages_per_account: int = Field(default=3,ge=1,le=20)
+    max_pages_per_account: int = Field(default=3,ge=1,le=20,
+        description="Deprecated legacy page cap; recurring scans now continue to the window boundary.")
 
     @model_validator(mode="after")
     def valid(self) -> TwitterSettings:
@@ -56,25 +63,29 @@ class TwitterConnector:
     def poll(self,config: TwitterSettings,context: PollContext) -> PollResult:
         state=context.cursor
         if state is None:
-            state={"floor":context.begin.isoformat(),"account":0,"pages":0,"cursor":None,"seen":[]}
-        if not isinstance(state,dict) or set(state)!={"floor","account","pages","cursor","seen"}:
+            state={"floor":context.begin.isoformat(),"account":0,"pages":0,"cursor":None,"seen":[],"older_pages":0}
+        if not isinstance(state,dict) or set(state)-{"older_pages"}!={"floor","account","pages","cursor","seen"}:
             raise ValueError("invalid author timeline checkpoint")
+        older=state.get("older_pages",0)
         floor=datetime.fromisoformat(state["floor"])
         if floor.utcoffset() is None:
             raise ValueError("invalid author cutoff")
         account_index,pages=state["account"],state["pages"]
         seen=state["seen"]
         if (type(account_index) is not int or not 0<=account_index<len(config.accounts)
-                or type(pages) is not int or not 0<=pages<20 or not isinstance(seen,list)
-                or len(seen)!=pages or any(not isinstance(x,str) or len(x)!=64 for x in seen)):
+                or type(pages) is not int or not 0<=pages<=MAX_SCAN_PAGES or not isinstance(seen,list)
+                or len(seen)!=pages or any(not isinstance(x,str) or len(x)!=64 for x in seen)
+                or type(older) is not int or not 0<=older<OLDER_PAGE_BOUNDARY or older>pages):
             raise ValueError("invalid author pagination checkpoint")
         current=cursor_value(state["cursor"])
         if (pages==0)!=(current is None):
             raise ValueError("invalid author pagination cursor")
         begin=max(floor,context.begin)
-        reset={"floor":floor.isoformat(),"account":0,"pages":0,"cursor":None,"seen":[]}
+        reset={"floor":floor.isoformat(),"account":0,"pages":0,"cursor":None,"seen":[],"older_pages":0}
         if begin>=context.end:
             return PollResult((),reset,"provider_window")
+        if pages>=MAX_SCAN_PAGES:
+            raise PollBudgetExceeded("timeline scan safety ceiling reached before the window boundary")
         account=config.accounts[account_index]
         page=fetch_page(account.author_url,begin=begin,end=context.end,
             count=min(config.page_size,context.limits.items),cursor=current,
@@ -93,8 +104,12 @@ class TwitterConnector:
         history=[*seen,current_digest]
         if page.next_cursor is not None and fingerprint(page.next_cursor) in history:
             raise ValueError("timeline cursor cycle")
-        if page.next_cursor is not None and pages<config.max_pages_per_account:
-            next_cursor={**state,"pages":pages,"cursor":page.next_cursor,"seen":history}
+        # Provider order is imperfect (pinned posts and conversation context).
+        # One old post/page is not a boundary. Two consecutive wholly older
+        # pages provide a conservative stopping heuristic, not completeness.
+        older=older+1 if page.all_before_window else 0
+        if page.next_cursor is not None and older<OLDER_PAGE_BOUNDARY:
+            next_cursor={**state,"pages":pages,"cursor":page.next_cursor,"seen":history,"older_pages":older}
             return PollResult(discoveries,next_cursor,"continuation")
         if account_index+1<len(config.accounts):
             return PollResult(discoveries,{**reset,"account":account_index+1},"continuation")

@@ -22,7 +22,7 @@ from uuid import uuid4
 
 from docsrc.acquisition.dispatch import MULTI_PROFILES, acquisition_cache_key, validate_request
 from docsrc.acquisition.identity_hint import acquisition_identity
-from docsrc.acquisition.network import fetch
+from docsrc.acquisition.network import fetch, failure_detail, NetworkFailure, ProviderResponseError
 from docsrc.core.commands import Actor, Conflict, CoreError, IntegrityError, IntakeRequest
 from docsrc.core.filesystem import MAX_PACKET_BYTES, checked_dir, fsync_dir, write_new
 from docsrc.core.intake import acquire
@@ -55,7 +55,11 @@ def _parse(value: str) -> datetime:
 
 
 def _fetch(url: str,size: int,host: str) -> bytes:
-    data=fetch(url,size,host,http_errors=True)
+    # Match the working manual tweet transport's request headers and read
+    # deadlines, without relaxing the connector's scoped-origin policy.
+    options={"user_agent":"ingest-source/1.0 (local tweet archive)","accept":"application/json",
+             "timeout":15,"read_seconds":45} if host=="api.fxtwitter.com" else {}
+    data=fetch(url,size,host,http_errors=True,**options)
     if not isinstance(data,bytes):
         raise ValueError("unexpected connector fetch result")
     return data
@@ -133,13 +137,35 @@ class Scheduler:
 
     def _view(self,row) -> dict:
         batch=self.db.execute("SELECT state,plan FROM connector_batches WHERE instance_id=?",(row["id"],)).fetchone()
-        return {"id":row["id"],"definition":json.loads(row["definition"]),"revision":row["config_revision"],
+        definition=json.loads(row["definition"])
+        active=bool(row["lease_until"] and row["lease_until"]>_stamp(self.clock()))
+        ready=bool(batch and batch["state"]=="ready")
+        progress={"phase":"admitting" if active and ready else "discovering" if active else
+                  "retry_pending" if ready else "idle","completed":0,"total":None,"counts":{}}
+        if ready:
+            plan=json.loads(batch["plan"])
+            keys=[entry["item_key"] for entry in plan["items"]]
+            counts=Counter(replayed=plan["replayed"])
+            if keys:
+                for item in self.db.execute("SELECT disposition,count(*) AS n FROM connector_items WHERE instance_id=? AND item_key IN ("+
+                        ",".join("?" for _ in keys)+") GROUP BY disposition",(row["id"],*keys)):
+                    counts[item["disposition"]]+=item["n"]
+            progress.update(completed=sum(counts.values()),total=len(keys)+plan["replayed"],counts=dict(counts))
+        if definition["kind"]=="twitter" and row["window_begin"]:
+            cursor=json.loads(row["cursor"]) if row["cursor"] else None
+            cursor=cursor if isinstance(cursor,dict) else {}
+            accounts=definition["settings"]["accounts"]
+            index=cursor.get("account",0)
+            if type(index) is int and 0<=index<len(accounts):
+                progress.update(account=accounts[index]["author_url"],account_number=index+1,
+                                accounts=len(accounts),page=cursor.get("pages",0)+1)
+        return {"id":row["id"],"definition":definition,"revision":row["config_revision"],
                 "generation":row["generation"],"enabled":bool(row["enabled"]),
                 "due_at":row["due_at"],"last_attempt":row["last_attempt"],"last_success":row["last_success"],
                 "lease_until":row["lease_until"],"failure_count":row["failure_count"],"coverage":row["coverage"],
-                "counts":json.loads(row["counts"]),"error_code":row["error_code"],
+                "counts":json.loads(row["counts"]),"error_code":row["error_code"],"progress":progress,
                 "window_begin":row["window_begin"],"window_end":row["window_end"],
-                "pending_batch":bool(batch and batch["state"]=="ready"),
+                "pending_batch":ready,
                 "batch_digest":fingerprint(json.loads(batch["plan"])) if batch and batch["state"]=="ready" else None}
 
     def list(self,actor: Actor) -> list[dict]:
@@ -482,6 +508,14 @@ class Scheduler:
                 code="rate_limited"
             elif exc.code in (401,403):
                 code="credential_required"
+            elif 100<=exc.code<=599:
+                code=f"http_{exc.code}"
+        elif isinstance(exc,(NetworkFailure,OSError)):
+            detail=failure_detail(exc).lower()
+            code=("network_dns" if "dns resolution" in detail else
+                  "network_tls" if "tls" in detail else
+                  "network_timeout" if "timeout" in detail or "deadline" in detail else
+                  "network_connection" if "connection" in detail else "network_io")
         elif isinstance(exc,(BudgetExceeded,PollBudgetExceeded)):
             code="budget_exceeded"
         elif isinstance(exc,Conflict):
@@ -510,9 +544,11 @@ class Scheduler:
             self._fence(lease,deadline=False)
             self.db.execute("""UPDATE connector_runtime SET failure_count=?,error_code=?,due_at=?,lease_until=NULL
                             WHERE instance_id=?""",(failures,code,_stamp(self.clock()+timedelta(seconds=delay)),lease.instance_id))
-        # Error messages may include provider payloads or credentials. Only a
-        # safe code is persisted or presented. The old cursor remains intact.
-        return self._view(self._row(lease.instance_id))
+        # Only locally generated network/response diagnostics may be exposed;
+        # never include arbitrary exception text, response bodies or URLs.
+        result=self._view(self._row(lease.instance_id))
+        result["error_detail"]=failure_detail(exc) if isinstance(exc,(HTTPError,NetworkFailure,ProviderResponseError,OSError)) else None
+        return result
 
     def poll(self,actor: Actor,instance_id: str,*,expected_revision: int | None=None) -> dict:
         self._owner(actor,self._row(instance_id)["collection"])

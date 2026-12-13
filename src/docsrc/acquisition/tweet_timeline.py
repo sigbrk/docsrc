@@ -156,6 +156,7 @@ class TimelinePage:
     skipped_other_author: int
     skipped_outside_window: int
     page_digest: str
+    all_before_window: bool = False
     # Provider order is not guaranteed (e.g. pinned posts), so do not claim
     # complete history or stop solely because an old date appeared.
 
@@ -217,6 +218,7 @@ def fetch_page(author_url: str, *, begin: datetime, end: datetime,
     page_digest=sha256(raw)
     entries=[]
     other=outside=0
+    dates=[]
     seen=set()
     for raw_node in results:
         if not isinstance(raw_node,dict):
@@ -234,10 +236,11 @@ def fetch_page(author_url: str, *, begin: datetime, end: datetime,
             raise ProviderResponseError("duplicate status ID within timeline page")
         seen.add(sid)
         author=node["author"]
+        published=status_time(node)
+        dates.append(published)
         if normalize_twitter_author_key(author["screen_name"])!=handle:
             other+=1
             continue
-        published=status_time(node)
         if not begin<=published<end:
             outside+=1
             continue
@@ -257,4 +260,5 @@ def fetch_page(author_url: str, *, begin: datetime, end: datetime,
         metadata=DocumentMetadata("Tweet by @"+handle,source_url=url,authors=("@"+handle,),
                                   published_at=published.isoformat())
         entries.append(TimelineItem(SourceIdentity("tweet_status",sid),metadata,request,record.digest,published))
-    return TimelinePage(tuple(entries),bottom,len(results),other,outside,page_digest)
+    return TimelinePage(tuple(entries),bottom,len(results),other,outside,page_digest,
+                        bool(dates) and all(date<begin for date in dates))

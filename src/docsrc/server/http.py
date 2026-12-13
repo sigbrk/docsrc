@@ -145,7 +145,7 @@ class SearchInput(Strict):
 # single writer thread. In particular, GET is not a blanket read permission.
 _METADATA_GET={"/api/v2/access","/api/v2/session","/api/v2/capabilities",
                "/api/v2/collections","/api/v2/overview","/api/v2/operations","/api/v2/models/codex",
-               "/api/v2/settings","/api/v2/connectors","/api/v2/consumers",
+               "/api/v2/settings","/api/v2/connectors","/api/v2/connectors/status","/api/v2/consumers",
                "/api/v2/library","/api/v2/library/withdrawn","/api/v2/staging",
                "/api/v2/index/status","/api/v2/index/topics","/api/v2/index/authors","/api/v2/index/author-review",
                "/api/v2/index/proposals","/api/v2/index/dossiers"}
@@ -683,6 +683,9 @@ class Handler(BaseHTTPRequestHandler):
         scheduler=Scheduler(lib)
         if path=="/api/v2/connectors" and not post:
             self._json(200,{"items":scheduler.list(actor),"kinds":scheduler.catalogue()})
+            return
+        if path=="/api/v2/connectors/status" and not post:
+            self._json(200,{"items":scheduler.list(actor)})
             return
         if path=="/api/v2/connectors/configure" and post:
             m=self._model(ConnectorConfigInput)

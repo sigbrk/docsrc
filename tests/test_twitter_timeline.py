@@ -228,6 +228,37 @@ class TimelineTest(unittest.TestCase):
                 self.assertEqual(db.execute("SELECT count(*) FROM delivery_events").fetchone()[0],2)
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
 
+    def test_recurring_scan_continues_past_legacy_page_cap_and_old_pinned_post(self):
+        from docsrc.connectors.base import PollContext,PollLimits
+        from docsrc.connectors.twitter import TwitterConnector,TwitterSettings
+        config=TwitterSettings.model_validate({"max_pages_per_account":1,"accounts":[
+            {"author_url":"https://x.com/Fixture","include_thread":False,"media":"none"}]})
+        old=BEGIN-timedelta(days=1)
+        pages={
+            None:page(node(101,date=old),node(102),bottom="p2"),
+            "p2":page(node(103,date=old),bottom="p3"),
+            "p3":page(node(104),bottom="p4"),
+            "p4":page(node(105,date=old),bottom="p5"),
+            "p5":page(node(106,date=old),bottom="p6"),
+        }
+        calls=[]
+        def get(url,*_):
+            cursor=parse_qs(urlsplit(url).query).get("cursor",[None])[0]
+            calls.append(cursor)
+            return pages[cursor]
+        adapter=TwitterConnector()
+        context=PollContext("fixture",None,NOW,NOW+timedelta(minutes=10),
+            BEGIN,NOW,"backfill",AdmissionPolicy.AUTO_SAVE,PollLimits(),get)
+        collected=[]
+        for _ in range(5):
+            result=adapter.poll(config,context)
+            collected.extend(x.provider_item_id for x in result.items)
+            context=replace(context,cursor=result.next_cursor)
+        self.assertEqual(result.coverage,"provider_window")
+        self.assertEqual(collected,["102","104"])
+        self.assertEqual(calls,[None,"p2","p3","p4","p5"])
+        self.assertEqual(result.next_cursor["pages"],0)
+
     def test_scheduler_multi_account_per_collection_and_restart(self):
         def get(url,*_):
             name=urlsplit(url).path.split("/")[-2]

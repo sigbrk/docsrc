@@ -154,6 +154,8 @@ async function waitUntil(check, description, timeout=30000) {
     const editor=page.locator("#connector-editor");
     assert.equal(await editor.getByLabel("Destination collection",{exact:true}).inputValue(),"reference");
     assert.equal(await editor.getByLabel("Default admission",{exact:true}).isVisible(),false);
+    assert.equal(await editor.getByLabel("Pages per account",{exact:true}).count(),0);
+    assert.equal(await editor.getByLabel("Posts per page",{exact:true}).count(),0);
     assert.equal(await editor.getByLabel("Backfill days",{exact:true}).isVisible(),false);
     await editor.getByLabel("Initial collection",{exact:true}).selectOption("backfill");
     await editor.getByLabel("Backfill days",{exact:true}).fill("1");

@@ -540,7 +540,32 @@ field("consumer-create").onsubmit=report(async()=>{
   await consumers();
 });
 let connectorKinds=[];
-let connectorLoad=0;
+let connectorLoad=0,connectorStatusLoad=0,connectorSignature="",connectorItems=[];
+const connectorBusy=new Set();
+function connectorError(code){
+  if(!code)return "";
+  if(/^http_\d{3}$/.test(code)){
+    const status=code.slice(5);
+    return "Provider HTTP "+status+(status==="404"?" — check the exact account handle or provider availability.":".");
+  }
+  return ({temporary:"Poll failed; provider or processing error.",network_dns:"DNS resolution failed.",
+    network_tls:"TLS negotiation or certificate verification failed.",network_timeout:"Provider request timed out.",
+    network_connection:"Provider connection failed.",network_io:"Provider transport failed.",
+    rate_limited:"Provider rate limited the request.",credential_required:"Provider denied access (HTTP 401 or 403).",
+    invalid_or_incomplete_provider_result:"Provider returned an invalid or incomplete page.",
+    budget_exceeded:"Safety budget reached; the current cursor has not advanced.",
+    admission_blocked:"A discovered item could not be admitted; the current batch is retained.",
+    conflict:"Connector state or provider revision conflicts.",
+    reconciliation_required:"Reconciliation required before retry.",
+    operator_discarded_pending:"Pending inputs explicitly discarded."})[code]||humanLabel(code);
+}
+async function refreshConnectors(){
+  const generation=connectorLoad,request=++connectorStatusLoad;
+  const data=await call("/api/v2/connectors/status");
+  if(generation!==connectorLoad||request!==connectorStatusLoad)return;
+  if(!Array.isArray(data.items))throw Error("Invalid connector status.");
+  renderConnectors(data.items);
+}
 async function connectors() {
   const generation=++connectorLoad;
   const create=field("connector-new");
@@ -563,21 +588,76 @@ async function connectors() {
   }
   if(generation!==connectorLoad)return;
   connectorKinds=data.kinds;
-  panel.replaceChildren();
-  for(const item of data.items) {
+  connectorSignature="";
+  renderConnectors(data.items);
+  create.disabled=false;
+}
+function renderConnectors(items){
+  connectorItems=items;
+  const signature=JSON.stringify([items,[...connectorBusy]]);
+  if(signature===connectorSignature)return;
+  connectorSignature=signature;
+  const panel=field("connector-list");panel.replaceChildren();
+  for(const item of items) {
     const row=append(panel,"section","");
     append(row,"h3",item.definition.label||item.id);
     const states=append(row,"div","");states.className="toolbar";
-    badge(states,item.enabled?"enabled":"paused");if(item.error_code)badge(states,item.error_code,"danger");
-    else if(item.coverage)badge(states,item.coverage);if(item.pending_batch)badge(states,"Frozen pending batch","warn");
-    quietText(row,humanLabel(item.definition.kind)+" · Next: "+shortDate(item.due_at)+" · Last success: "+shortDate(item.last_success));
-    countsRow(row,item.counts);
-    button(row,"Edit",()=>connectorEditor(item));
-    const act=async(action,digest)=>{const result=await call("/api/v2/connectors/"+item.id+"/actions",
-      {revision:item.revision,action,...(digest?{digest}:{})});await connectors();
-      field("status").textContent=result.error_code||("Connector "+action+" completed.");};
-    button(row,item.enabled?"Pause":"Resume",()=>act(item.enabled?"pause":"resume"));
-    button(row,"Run once",()=>act("poll"));
+    const progress=item.progress||{},localBusy=connectorBusy.has(item.generation);
+    const running=["discovering","admitting"].includes(progress.phase);
+    badge(states,item.enabled?"enabled":"paused");
+    if(running||localBusy)badge(states,"running","warn");
+    else if(item.error_code)badge(states,"poll failed","danger");
+    else if(item.coverage)badge(states,item.coverage);
+    if(item.pending_batch&&!running)badge(states,"Pending batch","warn");
+    quietText(row,humanLabel(item.definition.kind)+" · "+(item.enabled?"Next: "+shortDate(item.due_at)+" · ":"")+"Last success: "+shortDate(item.last_success));
+    if(item.last_attempt)quietText(row,"Last attempt: "+shortDate(item.last_attempt));
+    if(progress.account)quietText(row,progress.account+" · Account "+progress.account_number+" / "+progress.accounts+" · Page "+progress.page);
+    if(running||localBusy||item.pending_batch){
+      const status=append(row,"div","");status.setAttribute("role","status");status.className="connector-progress";
+      if(progress.total!=null){
+        meter(status,running?"Processing discovered items":"Current batch",progress.completed,progress.total,
+          progress.completed+" / "+progress.total);
+        countsRow(status,progress.counts);
+      }else{
+        quietText(status,running?"Retrieving provider page…":"Starting or continuing collection…");
+        append(status,"progress","").setAttribute("aria-label","Discovering sources");
+      }
+    }
+    if(item.error_code&&!running)quietText(row,connectorError(item.error_code)+(item.failure_count?" ("+item.failure_count+" consecutive failures)":""));
+    if(Object.keys(item.counts||{}).length){
+      quietText(row,"Last completed page");
+      countsRow(row,item.counts);
+    }
+    if(!running&&!localBusy&&!item.error_code&&item.coverage==="continuation")
+      quietText(row,item.enabled?"More pages queued automatically.":"More pages available; Run once continues the window.");
+    const edit=button(row,"Edit",()=>connectorEditor(item));
+    edit.disabled=running||localBusy;
+    const act=async(action,digest)=>{
+      if(connectorBusy.has(item.generation))return;
+      connectorBusy.add(item.generation);renderConnectors(connectorItems);
+      let result;
+      try{
+        let current=item;
+        do{
+          result=await call("/api/v2/connectors/"+item.id+"/actions",
+            {revision:current.revision,action,generation:item.generation,...(digest?{digest}:{})});
+          current=result;
+          await refreshConnectors();
+          // An explicit paused run drains its current window using the same
+          // durable page-at-a-time path. Enabled connectors continue server-side.
+        }while(action==="poll"&&!result.enabled&&!result.error_code&&result.coverage==="continuation"&&
+          result.generation===item.generation);
+        field("status").textContent=result.error_code?(result.error_detail||connectorError(result.error_code)):
+          action==="poll"?"Collection page"+(result.coverage==="continuation"?" completed; continuation queued.":" completed."):"Connector "+action+" completed.";
+      }finally{
+        connectorBusy.delete(item.generation);renderConnectors(connectorItems);
+        try{await refreshConnectors();}catch{/* retain last confirmed status */}
+      }
+    };
+    const control=button(row,item.enabled?"Pause":"Resume",()=>act(item.enabled?"pause":"resume"));
+    control.disabled=running||localBusy;
+    const run=button(row,"Run once",()=>act("poll"));
+    run.disabled=running||localBusy;
     if(!item.enabled&&item.pending_batch)button(row,"Discard pending batch",async()=>{
       if(confirm("Discard unadmitted frozen inputs without advancing the cursor? Accepted/staged items remain."))await act("discard_pending",item.batch_digest);
     });
@@ -587,12 +667,19 @@ async function connectors() {
         {revision:item.revision,action:"delete",generation:item.generation});
       await connectors();field("status").textContent="Connector deleted. Saved and staged items retained.";
     },"danger");
-    remove.disabled=item.enabled||item.pending_batch||!!item.lease_until;
+    remove.disabled=item.enabled||item.pending_batch||!!item.lease_until||localBusy;
     if(remove.disabled)quietText(row,"Pause the connector and settle or explicitly discard any pending batch before deleting.");
   }
-  if(!data.items.length)emptyState(panel,"No connectors configured.");
-  create.disabled=false;
+  if(!items.length)emptyState(panel,"No connectors configured.");
 }
+let connectorRefreshBusy=false;
+setInterval(async()=>{
+  if(activePage!=="connectors-page"||!selectedCollection||document.hidden||sessionSuspended||
+      !connectorKinds.length||connectorRefreshBusy)return;
+  connectorRefreshBusy=true;
+  try{await refreshConnectors();}catch{/* retain confirmed status; explicit reload shows service errors */}
+  finally{connectorRefreshBusy=false;}
+},1500);
 field("connector-new").onclick=report(()=>connectorEditor(null));
 function connectorEditor(item) {
   if(!connectorKinds.length||item&&!connectorKinds.some(model=>model.kind===item.definition.kind))
@@ -703,8 +790,7 @@ function providerSettings(panel,kind,values,{editing=false,admissionDefault="sta
     };
   }
   if(kind==="twitter"){
-    const pageSize=control(panel,"Posts per page",values.page_size??20,{type:"number",min:1,max:100,required:true});
-    const pages=control(panel,"Pages per account",values.max_pages_per_account??3,{type:"number",min:1,max:20,required:true});
+    quietText(panel,"Automatically follow available timeline pages within the collection window. Request budgets are managed internally.");
     const rows=append(panel,"div","");rows.className="provider-rows";const entries=[];
     function addAccount(value={}){
       if(entries.length>=16)throw Error("Maximum 16 accounts.");
@@ -744,7 +830,7 @@ function providerSettings(panel,kind,values,{editing=false,admissionDefault="sta
     if(!editing)button(panel,"Add account",()=>addAccount());
     return ()=>{
       if(!entries.length)throw Error("Add at least one watched account.");
-      return {page_size:Number(pageSize.value),max_pages_per_account:Number(pages.value),accounts:entries.map(e=>({
+      return {page_size:values.page_size??20,max_pages_per_account:values.max_pages_per_account??3,accounts:entries.map(e=>({
         author_url:e.url.value,media:e.media.value,image_max_bytes:Math.round(Number(e.image.value)*1024*1024),video_max_bytes:Math.round(Number(e.video.value)*1024*1024),
         include_thread:e.thread.checked,include_replies:e.replies.checked,admission:e.admission.value}))};
     };
