@@ -138,6 +138,7 @@ class SearchInput(Strict):
     until: str | None=None
     limit: int=Field(default=25,ge=1,le=100)
     offset: int=Field(default=0,ge=0,le=1000000)
+    dashboard_previews: bool=False
 
 
 # Exact metadata/verified-search allowlist. All other operations (including
@@ -763,8 +764,17 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path=="/api/v2/library/search" and post:
             m=self._model(SearchInput)
+            preview=None
+            if m.dashboard_previews:
+                if m.limit>25:
+                    raise ValueError("dashboard preview page exceeds budget")
+                from .semantic import body_preview
+                from .markdown_preview import markdown_nodes
+                def preview(data: bytes) -> dict:
+                    body=body_preview(data)
+                    return {"nodes":markdown_nodes(body["text"]),"truncated":body["truncated"]}
             self._json(200,Catalog(lib).search(actor,Selection(tuple(m.author),tuple(m.tags),tuple(m.kind),m.since,m.until,tuple(m.topics)),collection,
-                                               query=m.query,limit=m.limit,offset=m.offset))
+                                               query=m.query,limit=m.limit,offset=m.offset,dashboard_preview=preview))
             return
         if path=="/api/v2/library/withdrawn" and not post:
             self._json(200,{"items":withdrawn(lib,actor,collection)})
@@ -881,7 +891,10 @@ class Handler(BaseHTTPRequestHandler):
                     receipt=staging.save_timeline(actor,m.request_id,match[1],m.revision,collection)
                 else:
                     receipt=staging.review(actor,ReviewCommand(m.request_id,match[1],m.revision,m.action,m.allow_hosted_vision),collection)
-                self._json(200,asdict(receipt))
+                result=asdict(receipt)
+                if receipt.status=="promoted":
+                    result["outputs"]=staging.show(actor,match[1],collection).get("outputs",[])
+                self._json(200,result)
                 return
         raise HttpError(404,"unknown route")
 

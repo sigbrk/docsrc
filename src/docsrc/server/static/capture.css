@@ -109,6 +109,8 @@ fieldset textarea{width:min(100%,620px)}
 #notice:has(#status:empty){display:none}
 #notice.error{border-left-color:var(--danger)}
 #status{margin:0;font-size:13px;overflow-wrap:anywhere}
+#status .notice-link{min-height:0;padding:0;border:0;background:transparent;color:var(--accent);font:inherit;text-align:left;text-decoration:underline;text-underline-offset:3px}
+#status .notice-link:hover{color:var(--accent-hover)}
 #dismiss-status{background:transparent;border:none;color:var(--muted);padding:0 5px;min-height:24px;font-size:20px}
 .card,.rows>section,.detail:not(:empty),.metric-card,.health-banner{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:18px;min-width:0;box-shadow:var(--shadow);overflow-wrap:anywhere}
 .card>p:last-child,.rows>section>p:last-child{margin-bottom:0}

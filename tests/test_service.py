@@ -1141,7 +1141,55 @@ serve(Path(sys.argv[1]),port=0,authentication="required")
         self.assertEqual(saved["status"],"promoted")
         self.assertEqual(self.owner_call("POST",endpoint,action),saved)
         self.assertEqual(self.owner_call("GET","/api/v2/staging")["items"],[])
-        self.assertEqual(len(self.owner_call("GET","/api/v2/library")["items"]),1)
+        row=self.owner_call("GET","/api/v2/library")["items"][0]
+        self.assertEqual(saved["outputs"],[{k:row[k] for k in ("source_id","version_id")}])
+        inline=self.owner_call("POST","/api/v2/library/search",{"dashboard_previews":True})["items"][0]
+        self.assertEqual(inline["version_count"],1)
+        self.assertIn("Quoted evidence",json.dumps(inline["preview"]["nodes"]))
+
+    def test_library_inline_preview_retains_deep_reply_chain(self):
+        from datetime import timedelta
+        from docsrc.acquisition.tweet_timeline import fetch_page
+        from docsrc.core.commands import ReviewCommand
+        from docsrc.core.staging import Staging
+        now=datetime.now(timezone.utc)
+        thread=[]
+        for index in range(1,13):
+            handle="Fixture" if index in {5,12} else "Other"
+            thread.append({"id":str(index),"url":f"https://x.com/{handle}/status/{index}",
+                "text":f"Reply chain post {index}.","created_at":(now-timedelta(minutes=20-index)).isoformat(),
+                "author":{"id":"1" if handle=="Fixture" else "2","name":handle,"screen_name":handle}})
+        focal=thread[-1]
+        timeline=json.dumps({"code":200,"results":[focal]}).encode()
+        request=fetch_page("https://x.com/Fixture",begin=now-timedelta(days=1),end=now,
+            include_thread=True,media="none",get=lambda *_:timeline).items[0].request
+        with open_installation(self.state) as (installation,db):
+            lib=Library(installation,db);staging=Staging(lib)
+            staged=staging.stage(LOCAL_OWNER,IntakeRequest("thread-preview","reference",AdmissionPolicy.STAGE,request))
+            with patch("docsrc.acquisition.tweet.live_http",return_value=json.dumps(
+                    {"code":200,"status":focal,"thread":thread}).encode()) as transport:
+                ready=staging.review(LOCAL_OWNER,ReviewCommand("prepare-thread",staged.candidate_id,staged.revision,"acquire"))
+                transport.assert_called_once()
+        self.start()
+        self.login()
+        staged_path="/api/v2/staging/"+ready.candidate_id
+        prepared=self.owner_call("GET",staged_path+"/preview?"+urlencode({"revision":ready.revision,"output":1}))
+        self.assertIn("Reply chain post 1.",json.dumps(prepared["nodes"]))
+        self.assertIn("Reply chain post 12.",json.dumps(prepared["nodes"]))
+        saved=self.owner_call("POST",staged_path+"/actions",
+            {"request_id":str(uuid4()),"revision":ready.revision,"action":"save_tweet"})
+        self.assertEqual(saved["status"],"promoted")
+        item=self.owner_call("POST","/api/v2/library/search",{"dashboard_previews":True})["items"][0]
+        self.assertEqual(item["version_count"],1)
+        self.assertEqual(saved["outputs"],[{k:item[k] for k in ("source_id","version_id")}])
+        nodes=item["preview"]["nodes"]
+        self.assertFalse(item["preview"]["truncated"])
+        for index in range(1,13):
+            self.assertIn(f"Reply chain post {index}.",json.dumps(nodes))
+        self.assertTrue(any(node[0]=="blockquote" for node in nodes if isinstance(node,list)))
+        exact=self.owner_call("GET","/api/v2/library/"+item["source_id"]+"/versions/"+item["version_id"]+"/preview")
+        self.assertEqual(exact["nodes"],nodes)
+        self.assertNotIn("docsrc_source_id",json.dumps(nodes))
 
     def test_url_stage_and_explicit_bookmark_use_shared_core(self):
         # A blocked synthetic native acquisition proves that staging is

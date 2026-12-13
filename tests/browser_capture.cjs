@@ -319,16 +319,17 @@ async function waitUntil(check, description, timeout=30000) {
     const action=page.waitForResponse(r=>r.url().endsWith("/actions")&&r.status()===200);
     await staged.getByRole("button",{name:"Approve",exact:true}).click();
     await action;
-    await page.locator("#status").filter({hasText:"Approved and saved to library."}).waitFor();
-    await page.getByRole("button",{name:"Library",exact:true}).click();
+    await page.locator("#status").getByRole("button",{name:"Approved and saved to library. · Open in Library",exact:true}).click();
+    await page.locator("#library-detail .rendered-markdown").filter({hasText:"A staged browser input"}).waitFor();
     const libraryCard=page.locator("#library-results>section").first();
+    assert.equal(await libraryCard.getByRole("button",{name:"Versions",exact:true}).count(),0);
     const read=libraryCard.getByRole("button",{name:"Read saved content",exact:true});
     await read.click();
     await libraryCard.locator(".rendered-markdown").filter({hasText:"A staged browser input"}).waitFor();
     assert.ok(!(await libraryCard.locator(".rendered-markdown").textContent()).includes("private_marker"));
     assert.equal(await libraryCard.getByRole("button",{name:"Hide content",exact:true}).getAttribute("aria-expanded"),"true");
     await libraryCard.getByRole("button",{name:"Hide content",exact:true}).click();
-    await libraryCard.getByRole("button",{name:"Versions",exact:true}).click();
+    await libraryCard.getByRole("button",{name:"Details",exact:true}).click();
     await page.locator("#library-detail").getByRole("button",{name:"Read saved content",exact:true}).click();
     await page.locator("#library-detail .rendered-markdown").filter({hasText:"A staged browser input"}).waitFor();
     const downloaded=page.waitForEvent("download");
@@ -591,7 +592,7 @@ async function waitUntil(check, description, timeout=30000) {
     await page.getByRole("button",{name:"Enable / refresh topic views",exact:true}).click();
     await page.locator("#status").filter({hasText:"Generated author and topic views refreshed."}).waitFor();
     await page.getByRole("button",{name:"Library",exact:true}).click();
-    await page.getByRole("button",{name:"Versions",exact:true}).click();
+    await page.getByRole("button",{name:"Details",exact:true}).click();
     const rows=cli("library","list");
     assert.equal(rows.length,1);
     assert.equal(rows[0].metadata.title,"Supplied text");
@@ -615,8 +616,7 @@ async function waitUntil(check, description, timeout=30000) {
     await page.locator("#handling").selectOption("retain");
     await page.getByRole("button",{name:"Save to library",exact:true}).click();
     await page.locator("#capture-feedback").filter({hasText:"Saved to library"}).waitFor();
-    const savedReceipt=page.locator("#capture-results .capture-receipt").first();
-    await savedReceipt.getByRole("button",{name:"Open in Library",exact:true}).click();
+    await page.locator("#status").getByRole("button",{name:/Saved to library.*Open in Library/}).click();
     await page.locator("#library-detail .rendered-markdown").filter({hasText:"Biology-only fixture"}).waitFor();
     assert.equal(cli("--collection","biology","library","list").length,1);
     assert.equal(cli("--collection","reference","library","list").length,0);
@@ -658,11 +658,30 @@ async function waitUntil(check, description, timeout=30000) {
       quote:{author:"Other Writer",handle:"other",published_at:"2026-01-01T11:00:00Z",
         text:"Quoted fixture post",url:"https://x.com/other/status/41",truncated:false,has_media:false}};
     let tweetSaved=false;
+    const savedSource="b".repeat(32),savedVersion="c".repeat(32);
+    const threadNodes=[["blockquote",[["p",["Original parent from another author"]]]],["p",["Author's deep reply"]]];
+    const savedRow={source_id:savedSource,version_id:savedVersion,kind:"tweet",version_count:1,
+      metadata:{title:"Saved thread",authors:["@fixture"],source_url:preview.url,tags:[]},coverage:"partial",
+      accepted_at:"2026-01-01T12:00:00Z",preview:{nodes:threadNodes,truncated:false}};
+    const librarySearchPattern="**/collections/reference/library/search";
+    const versionsPattern="**/collections/reference/library/"+savedSource+"/versions";
+    const versionPreviewPattern=versionsPattern+"/"+savedVersion+"/preview";
+    await page.route(librarySearchPattern,route=>{
+      assert.equal(route.request().postDataJSON().dashboard_previews,true);
+      return route.fulfill({status:200,contentType:"application/json",body:JSON.stringify({
+        items:[savedRow,{...savedRow,source_id:"d".repeat(32),version_count:2,metadata:{...savedRow.metadata,title:"Older versions"}}],
+        next_offset:null,unindexed:0})});
+    });
+    await page.route(versionsPattern,route=>route.fulfill({status:200,contentType:"application/json",
+      body:JSON.stringify({items:[{...savedRow,is_current:true}]})}));
+    await page.route(versionPreviewPattern,route=>route.fulfill({status:200,contentType:"application/json",
+      body:JSON.stringify(savedRow.preview)}));
     const tweetActionPattern="**/collections/reference/staging/"+"a".repeat(32)+"/actions";
     await page.route(tweetActionPattern,route=>{
       assert.equal(route.request().postDataJSON().action,"save_tweet");
       tweetSaved=true;
-      return route.fulfill({status:200,contentType:"application/json",body:JSON.stringify({status:"promoted",revision:3})});
+      return route.fulfill({status:200,contentType:"application/json",body:JSON.stringify({status:"promoted",revision:3,
+        outputs:[{source_id:savedSource,version_id:savedVersion}]})});
     });
     await page.route(stagingPattern,route=>route.fulfill({status:200,contentType:"application/json",body:JSON.stringify({
       items:tweetSaved?[]:[{candidate_id:"a".repeat(32),state:"inbox",retrieval:"unacquired",revision:1,auto_acquire:false,
@@ -683,7 +702,18 @@ async function waitUntil(check, description, timeout=30000) {
       await tweet.getByRole("button",{name:"Save",exact:true}).click();
       await tweet.waitFor({state:"detached"});
       assert.equal(tweetSaved,true);
-    }finally{await page.unroute(stagingPattern);await page.unroute(tweetActionPattern);}
+      await page.locator("#status").getByRole("button",{name:"Saved to library. · Open in Library",exact:true}).click();
+      const inline=page.locator("#library-results>section").filter({hasText:"Saved thread"});
+      await inline.locator(".rendered-markdown").filter({hasText:"Author's deep reply"}).waitFor();
+      assert.equal(await inline.locator("blockquote").textContent(),"Original parent from another author");
+      assert.equal(await inline.getByRole("button",{name:"Versions",exact:true}).count(),0);
+      assert.equal(await page.locator("#library-results>section").filter({hasText:"Older versions"})
+        .getByRole("button",{name:"Versions",exact:true}).count(),1);
+      await page.locator("#library-detail .rendered-markdown").filter({hasText:"Author's deep reply"}).waitFor();
+    }finally{
+      for(const pattern of [stagingPattern,tweetActionPattern,librarySearchPattern,versionsPattern,versionPreviewPattern])
+        await page.unroute(pattern);
+    }
     if(!trusted) {
       await page.getByRole("button",{name:"Sign out",exact:true}).click();
       await page.getByLabel("Access token").waitFor();

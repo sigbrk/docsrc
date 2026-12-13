@@ -940,6 +940,18 @@ function receiptPresentation(receipt){
     {title:"Not saved",detail:humanLabel(item.reason_code||"unavailable"),tone:"neutral",busy:false};
   return {title:"Capture not confirmed",detail:item.reason_code?humanLabel(item.reason_code):"Inspect the receipt before retrying.",tone:"danger",busy:false};
 }
+function savedNotice(message,outputs){
+  const status=field("status");
+  status.replaceChildren();
+  const destinations=[...new Map((outputs||[]).filter(o=>/^[a-f0-9]{32}$/.test(o.source_id||"")&&
+    /^[a-f0-9]{32}$/.test(o.version_id||"")).map(o=>[o.source_id+":"+o.version_id,o])).values()];
+  if(destinations.length===1){
+    const target=destinations[0];
+    button(status,message+" · Open in Library",()=>openCapturedSource(target.source_id,target.version_id),"notice-link");
+  }else if(destinations.length>1){
+    button(status,message+" · Open Library",()=>showPage("library-page"),"notice-link");
+  }else status.textContent=message;
+}
 function captureReceiptActions(parent,receipt){
   const item=receipt.items[0],d=receipt.dashboard||{};
   if(item.reference_state==="saved"&&item.native_commit_verified){
@@ -965,16 +977,24 @@ function renderCaptureFeedback(notify=false){
   if(notify){
     const notice=field("notice");
     notice.classList.toggle("error",p.tone==="danger");
-    field("status").textContent=p.title+(p.detail?" · "+p.detail:"");
+    const message=p.title+(p.detail?" · "+p.detail:"");
+    const receipt=captureFeedback.receipt;
+    if(receipt?.items[0]?.reference_state==="saved"&&receipt.items[0].native_commit_verified)
+      savedNotice(message,[receipt.dashboard||{}]);
+    else field("status").textContent=message;
     field("notice-progress").hidden=!p.busy;
   }
 }
 function setCaptureReceipt(receipt,notify=true){
   if(!captureFeedback)return;
-  const prior=captureFeedback.receipt?receiptPresentation(captureFeedback.receipt):null;
+  const previous=captureFeedback.receipt;
+  const prior=previous?receiptPresentation(previous):null;
   const value=receiptPresentation(receipt);
+  const destinationChanged=receipt.dashboard?.source_id!==previous?.dashboard?.source_id||
+    receipt.dashboard?.version_id!==previous?.dashboard?.version_id;
   captureFeedback={...captureFeedback,receipt};
-  renderCaptureFeedback(notify&&(!prior||prior.title!==value.title||prior.detail!==value.detail));
+  renderCaptureFeedback(notify&&(!prior||prior.title!==value.title||prior.detail!==value.detail||
+    (destinationChanged&&field("status").textContent.startsWith(value.title))));
 }
 // The normal notification is dismissible without cancelling a capture.
 // Hide its progress if another operation replaces its message.
@@ -1098,6 +1118,7 @@ async function openCapturedSource(source,version){
   const data=await call("/api/v2/library/"+source+"/versions");
   const current=data.items.find(v=>v.is_current);
   if(!current)throw Error("This source is no longer available.");
+  if(version&&!data.items.some(v=>v.version_id===version))throw Error("This saved version is no longer available.");
   await showPage("library-page");
   await libraryDetail({...current,source_id:source},version,data);
   field("library-detail").scrollIntoView({block:"start"});
@@ -1281,9 +1302,10 @@ async function runStageAction(card,item,action,label,key){
   const message=quietText(feedback,action==="promote"?"Saving to library…":action==="acquire"?"Acquiring content…":label+" in progress…");
   try{
     const receipt=await reviewAction(item,action,hosted,key);
-    if(action==="save_tweet"&&receipt.status!=="promoted")throw Error("Save not confirmed; inspect current candidate state.");
-    field("status").textContent=action==="save_tweet"?"Saved to library.":action==="promote"?"Approved and saved to library.":
-      action==="filter"?"Moved to Set aside. Open Staging → Set aside to restore it.":
+    if(["save_tweet","promote"].includes(action)){
+      if(receipt.status!=="promoted")throw Error("Save not confirmed; inspect current candidate state.");
+      savedNotice(action==="save_tweet"?"Saved to library.":"Approved and saved to library.",receipt.outputs);
+    }else field("status").textContent=action==="filter"?"Moved to Set aside. Open Staging → Set aside to restore it.":
       action==="restore"?"Restored to Inbox. Review and approve it there.":label+" completed.";
     if(activePage==="staging-page")await list(stageOffset,true);
     feedback.remove();
@@ -1418,17 +1440,22 @@ function updateBulk(){
       for(const c of box.querySelectorAll("button"))c.disabled=true;
       const progress=append(box,"progress","");progress.max=items.length;progress.value=0;progress.setAttribute("aria-label",label);
       let errors=0,completed=0;
+      const saved=[];
       try{
         for(const item of items){
           try{
             const receipt=await reviewAction(item,action);
-            if(action==="save_tweet"&&receipt.status!=="promoted")throw Error("Save not confirmed");
+            if(["save_tweet","promote"].includes(action)){
+              if(receipt.status!=="promoted")throw Error("Save not confirmed");
+              saved.push(...(receipt.outputs||[]));
+            }
             completed++;
           }catch{errors++;}
           progress.value=completed+errors;
         }
         if(activePage==="staging-page")await list();
-        field("status").textContent=completed+(action==="filter"?" moved to Set aside. Restore from the Set aside tab.":action==="restore"?" restored to Inbox.":" completed")+(errors?" · "+errors+" require review":"");
+        const message=completed+(action==="filter"?" moved to Set aside. Restore from the Set aside tab.":action==="restore"?" restored to Inbox.":["save_tweet","promote"].includes(action)?" saved to library.":" completed")+(errors?" · "+errors+" require review":"");
+        if(saved.length)savedNotice(message,saved);else field("status").textContent=message;
       }finally{stageActionBusy=false;progress.remove();}
     },action==="promote"||action==="save_tweet"?"primary":action==="discard"?"danger":action==="filter"?"":"quiet");
   }
@@ -1445,7 +1472,7 @@ setInterval(async()=>{
 },1500);
 
 // Lazy, inline source disclosure; never inject HTML or nest a scrolling reader.
-function contentDisclosure(parent,label,path){
+function contentDisclosure(parent,label,path,initial=null){
   const block=append(parent,"div","");block.className="content-disclosure";
   const toggle=button(block,label,async()=>{
     const open=content.hidden;
@@ -1466,13 +1493,22 @@ function contentDisclosure(parent,label,path){
   },"quiet");
   toggle.setAttribute("aria-expanded","false");
   const content=append(block,"div","");content.hidden=true;let revision=0;
+  if(initial){
+    content.hidden=false;toggle.textContent="Hide content";toggle.setAttribute("aria-expanded","true");
+    try{
+      renderSourceMarkdown(content,initial.nodes);
+      if(initial.truncated)quietText(content,"Preview limited to 64 KiB. Download the Markdown for the rest.");
+    }catch(error){
+      content.replaceChildren();quietText(content,error.message+" Close and reopen to retry.");
+    }
+  }
   return block;
 }
 async function library(offset=0) {
   const data=await call("/api/v2/library/search",{query:field("library-keyword").value||null,
     author:field("library-author").value?[field("library-author").value]:[],
     tags:field("library-tag").value?[field("library-tag").value]:[],
-    since:field("library-since").value||null,until:field("library-until").value||null,limit:25,offset});
+    since:field("library-since").value||null,until:field("library-until").value||null,limit:25,offset,dashboard_previews:true});
   const panel=field("library-results");panel.replaceChildren();field("library-detail").replaceChildren();
   for(const row of data.items) {
     const section=append(panel,"section","");
@@ -1482,9 +1518,9 @@ async function library(offset=0) {
     const tags=[...new Set([...(row.metadata.tags||[]),...(row.semantic_tags||[])])];
     if(tags.length)tagList(section,tags);
     const version="/api/v2/library/"+row.source_id+"/versions/"+row.version_id;
-    button(section,"Versions",()=>libraryDetail(row));
+    button(section,row.version_count>1?"Versions":"Details",()=>libraryDetail(row));
     obsidianLink(section,row);
-    contentDisclosure(section,"Read saved content",version+"/preview");
+    contentDisclosure(section,"Read saved content",version+"/preview",row.preview||null);
     link(section,"Download Markdown",version+"/markdown",true);
   }
   if(!data.items.length)emptyState(panel,"No matching saved sources.");

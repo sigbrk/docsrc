@@ -9,7 +9,7 @@ import json
 import re
 import sqlite3
 import unicodedata
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable
 
 from docsrc.export.corpus import SX_KINDS, clean_tweet_body, strip_markdown_frontmatter, sx_date, sx_key, sx_terms
 from .author_aliases import load_rules, project_authors
@@ -371,12 +371,19 @@ class Catalog:
                 for r in self.db.execute(sql,(*leading,*args,limit,offset))]
 
     def search(self, actor: Actor, selection: Selection = Selection(), collection: str = "reference",
-               *, query: str | None = None, limit: int = 50, offset: int = 0) -> dict:
+               *, query: str | None = None, limit: int = 50, offset: int = 0,
+               dashboard_preview: Callable[[bytes],dict] | None = None) -> dict:
         if not 1<=limit<=100:
             raise ValueError("search limit must be 1–100")
         rows=self.rows(actor,selection,collection,query=query,limit=limit+1,offset=offset)
         for row in rows[:limit]:
-            self.library.read_markdown(actor,row["source_id"],collection,version_id=row["version_id"])
+            verified=self.library.read_markdown(actor,row["source_id"],collection,version_id=row["version_id"])
+            if dashboard_preview is not None:
+                row["version_count"]=self.db.execute(
+                    "SELECT count(*) FROM versions WHERE source_id=?",(row["source_id"],)).fetchone()[0]
+                if row["kind"]=="tweet":
+                    # Render verified accepted bytes, not projections or scratch files.
+                    row["preview"]=dashboard_preview(verified)
         return {"items":rows[:limit],"next_offset":offset+limit if len(rows)>limit else None,
                 "unindexed":self.missing_count(actor,collection),
                 "semantic_coverage":self.semantic_coverage(actor,selection,collection)}
