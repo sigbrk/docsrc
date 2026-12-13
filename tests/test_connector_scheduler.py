@@ -252,6 +252,8 @@ class SchedulerTest(unittest.TestCase):
             result=scheduler.poll(LOCAL_OWNER,"fixture")
             self.assertTrue(result["pending_batch"])
             with self.assertRaises(Conflict):
+                scheduler.delete(LOCAL_OWNER,"fixture",result["revision"],result["generation"])
+            with self.assertRaises(Conflict):
                 scheduler.discard_pending(LOCAL_OWNER,"fixture",1,"a"*64)
             discarded=scheduler.discard_pending(LOCAL_OWNER,"fixture",1,result["batch_digest"])
             self.assertFalse(discarded["pending_batch"])
@@ -262,6 +264,48 @@ class SchedulerTest(unittest.TestCase):
             replay=scheduler.poll(LOCAL_OWNER,"fixture")
             self.assertEqual(replay["counts"],{"replayed":2})
             self.assertIsNone(replay["error_code"])
+
+    def test_delete_paused_connector_preserves_documents_staging_and_evidence(self):
+        adapter=FixtureAdapter(lambda c,x:PollResult((
+            discovery(x,"saved",admission=AdmissionPolicy.AUTO_SAVE),
+            discovery(x,"staged",admission=AdmissionPolicy.STAGE)),None,"complete_window"))
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);scheduler=self.scheduler(lib,adapter)
+            configured=scheduler.configure(LOCAL_OWNER,self.fixture())
+            result=scheduler.poll(LOCAL_OWNER,"fixture")
+            self.assertIsNone(result["error_code"])
+            sources=lib.list(LOCAL_OWNER)
+            staged=Staging(lib).list(LOCAL_OWNER)["items"]
+            self.assertEqual(len(sources),1)
+            self.assertEqual(len(staged),1)
+            markdown=lib.read_markdown(LOCAL_OWNER,sources[0]["source_id"])
+            generation=configured["generation"]
+            with self.assertRaises(CoreError):
+                scheduler.delete(Actor("denied",frozenset()),"fixture",1,generation)
+            with self.assertRaises(Conflict):
+                scheduler.delete(LOCAL_OWNER,"fixture",2,generation)
+            active=scheduler.control(LOCAL_OWNER,"fixture",1,enabled=True)
+            with self.assertRaises(Conflict):
+                scheduler.delete(LOCAL_OWNER,"fixture",active["revision"],generation)
+            paused=scheduler.control(LOCAL_OWNER,"fixture",active["revision"],enabled=False)
+            lease=scheduler._claim(LOCAL_OWNER,"fixture",paused["revision"])
+            with self.assertRaises(Conflict):
+                scheduler.delete(LOCAL_OWNER,"fixture",paused["revision"],generation)
+            paused=scheduler.control(LOCAL_OWNER,"fixture",paused["revision"],enabled=False)
+            self.assertEqual(scheduler.delete(LOCAL_OWNER,"fixture",paused["revision"],generation),
+                             {"id":"fixture","deleted":True})
+            self.assertEqual(scheduler.list(LOCAL_OWNER),[])
+            self.assertEqual(lib.list(LOCAL_OWNER),sources)
+            self.assertEqual(lib.read_markdown(LOCAL_OWNER,sources[0]["source_id"]),markdown)
+            self.assertEqual(Staging(lib).list(LOCAL_OWNER)["items"],staged)
+            self.assertEqual(db.execute("SELECT count(*) FROM connector_items").fetchone()[0],0)
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
+            recreated=scheduler.configure(LOCAL_OWNER,self.fixture())
+            self.assertNotEqual(recreated["generation"],generation)
+            with self.assertRaises(Conflict):
+                scheduler.delete(LOCAL_OWNER,"fixture",recreated["revision"],generation)
+            with self.assertRaises(LeaseLost):
+                scheduler._fence(lease)
 
     def test_provider_windows_from_now_backfill_and_retraction(self):
         with open_installation(self.state) as (i,db):

@@ -182,11 +182,12 @@ def parser() -> argparse.ArgumentParser:
     configure=connector_actions.add_parser("configure")
     configure.add_argument("file",type=Path,help="one JSON or TOML ScheduleDefinition").completer = completion.files
     configure.add_argument("--revision",type=int)
-    for action in ("pause","resume","discard-pending"):
+    for action in ("pause","resume","discard-pending","delete"):
         control=connector_actions.add_parser(action)
         control.add_argument("connector_id")
         control.add_argument("--revision",type=int,required=True)
         if action=="discard-pending": control.add_argument("--confirm",required=True,metavar="BATCH_DIGEST")
+        if action=="delete": control.add_argument("--confirm",required=True,metavar="GENERATION")
     poll=commands.add_parser("poll",help="run the same recurring connector poll path once")
     poll.add_argument("--once",action="store_true",required=True)
     poll.add_argument("connector_id",nargs="?")
@@ -752,6 +753,8 @@ def execute(library: Library, args: argparse.Namespace) -> int:
             emit(scheduler.configure(local_collection_actor(db,destination),definition,expected_revision=args.revision))
         elif action=="discard-pending":
             emit(scheduler.discard_pending(actor,args.connector_id,args.revision,args.confirm))
+        elif action=="delete":
+            emit(scheduler.delete(actor,args.connector_id,args.revision,args.confirm))
         else:
             emit(scheduler.control(actor,args.connector_id,args.revision,enabled=action=="resume"))
         return 0

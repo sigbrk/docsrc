@@ -194,6 +194,25 @@ class Scheduler:
                               due_at=? WHERE instance_id=?""",(_stamp(self.clock()),instance_id))
         return self._view(self._row(instance_id))
 
+    def delete(self,actor: Actor,instance_id: str,expected_revision: int,generation: str) -> dict:
+        """Remove a settled, paused schedule, never its shared intake records."""
+        row=self._row(instance_id)
+        self._owner(actor,row["collection"])
+        if (type(expected_revision) is not int or expected_revision!=row["config_revision"]
+                or generation!=row["generation"]):
+            raise Conflict("connector revision or generation changed; inspect before deleting")
+        if row["enabled"] or row["lease_until"] is not None:
+            raise Conflict("pause the connector before deleting")
+        if self.db.execute("SELECT 1 FROM connector_batches WHERE instance_id=?",(instance_id,)).fetchone():
+            raise Conflict("settle or explicitly discard the pending connector batch before deleting")
+        # Intake requests, source versions, staging and observation evidence
+        # are owned by the library, not the schedule. Do not delete them.
+        with self.db:
+            self.db.execute("DELETE FROM connector_items WHERE instance_id=?",(instance_id,))
+            self.db.execute("DELETE FROM connector_runtime WHERE instance_id=?",(instance_id,))
+            self.db.execute("DELETE FROM connector_instances WHERE id=?",(instance_id,))
+        return {"id":instance_id,"deleted":True}
+
     def discard_pending(self,actor: Actor,instance_id: str,expected_revision: int,digest: str) -> dict:
         """Explicitly discard unadmitted inputs; do not advance the cursor."""
         row=self._row(instance_id)
@@ -288,7 +307,8 @@ class Scheduler:
 
     def _fence(self,lease: Lease, *, deadline: bool=True) -> None:
         row=self._row(lease.instance_id)
-        if row["lease_epoch"]!=lease.epoch or row["config_revision"]!=lease.revision or row["lease_until"] is None:
+        if (row["generation"]!=lease.generation or row["lease_epoch"]!=lease.epoch
+                or row["config_revision"]!=lease.revision or row["lease_until"] is None):
             raise LeaseLost("connector lease or configuration changed")
         if deadline and self.clock()>=lease.deadline:
             raise BudgetExceeded("connector lease deadline exceeded")

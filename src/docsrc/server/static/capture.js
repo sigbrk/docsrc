@@ -581,6 +581,14 @@ async function connectors() {
     if(!item.enabled&&item.pending_batch)button(row,"Discard pending batch",async()=>{
       if(confirm("Discard unadmitted frozen inputs without advancing the cursor? Accepted/staged items remain."))await act("discard_pending",item.batch_digest);
     });
+    const remove=button(row,"Delete connector",async()=>{
+      if(!confirm("Delete this connector and its polling history? Saved documents and staged items will remain."))return;
+      await call("/api/v2/connectors/"+item.id+"/actions",
+        {revision:item.revision,action:"delete",generation:item.generation});
+      await connectors();field("status").textContent="Connector deleted. Saved and staged items retained.";
+    },"danger");
+    remove.disabled=item.enabled||item.pending_batch||!!item.lease_until;
+    if(remove.disabled)quietText(row,"Pause the connector and settle or explicitly discard any pending batch before deleting.");
   }
   if(!data.items.length)emptyState(panel,"No connectors configured.");
   create.disabled=false;
@@ -603,35 +611,51 @@ function connectorEditor(item) {
   const kind=labeled("Kind","select");
   for(const entry of connectorKinds)kind.append(new Option(entry.label,entry.kind));
   kind.value=definition.kind||connectorKinds[0]?.kind;kind.disabled=!!item;
-  const label=labeled("Label","input",definition.label||"");
-  const interval=labeled("Interval (seconds)","input",definition.interval_seconds||3600);interval.type="number";interval.min="300";interval.max="604800";
+  const label=labeled("Display name (optional)","input",definition.label||"");
+  label.placeholder="Name shown in the connector list";label.maxLength=120;
+  const destination=labeled("Destination collection","input",selectedCollection);
+  destination.disabled=true;
+  destination.title="To choose another destination, switch collections before creating a connector.";
+  const interval=labeled("Interval (seconds)","input",definition.interval_seconds||3600);interval.type="number";interval.min="300";interval.max="604800";interval.required=true;
   const mode=labeled("Initial collection","select");
   const days=labeled("Backfill days","input",definition.backfill_days||7);days.type="number";days.min="1";days.max="90";
-  const admission=labeled("Admission","select");
+  const admission=labeled("Default admission","select");
   for(const [v,l] of [["stage","Stage"],["auto_save","Save"],["classify","Classify (stages)"]])admission.append(new Option(l,v));
   admission.value=definition.admission_default||"stage";
   form.className="form-grid";
   const settings=append(form,"fieldset","");settings.className="provider-fields";
   let readSettings;
+  function updateMode(){
+    const backfill=mode.value==="backfill";
+    days.parentElement.hidden=!backfill;
+    days.disabled=!!item||!backfill;
+    days.required=backfill;
+  }
   function updateKind(){
     const model=connectorKinds.find(x=>x.kind===kind.value);
+    if(!model)throw Error("Connector provider unavailable.");
     mode.replaceChildren(...model.start_modes.map(v=>new Option(humanLabel(v),v)));
     mode.value=definition.initial_mode||"from_now";mode.disabled=!!item;
-    days.disabled=!!item||mode.value!=="backfill";
-    readSettings=providerSettings(settings,kind.value,item?definition.settings:{});
+    updateMode();
+    admission.parentElement.hidden=kind.value==="twitter";
+    admission.disabled=kind.value==="twitter";
+    admission.title=kind.value==="rss"?"Used for feed authors without an explicit policy.":"How discovered documents enter the collection.";
+    readSettings=providerSettings(settings,kind.value,item?definition.settings:{},
+      {editing:!!item,admissionDefault:definition.admission_default||"stage"});
   }
-  kind.onchange=updateKind;mode.onchange=()=>{days.disabled=!!item||mode.value!=="backfill";};updateKind();
+  kind.onchange=updateKind;mode.onchange=updateMode;updateKind();
+  if(item)quietText(form,"Locked fields define this connector's discovery scope. Create a new connector to change them.");
   append(form,"button","Save connector").className="primary";
   form.onsubmit=report(async()=>{
     const updated={...definition,collection:selectedCollection,id:id.value,kind:kind.value,label:label.value,interval_seconds:Number(interval.value),
       initial_mode:mode.value,backfill_days:mode.value==="backfill"?Number(days.value):null,
-      admission_default:admission.value,settings:readSettings()};
+      admission_default:kind.value==="twitter"?(definition.admission_default||"stage"):admission.value,settings:readSettings()};
     await call("/api/v2/connectors/configure",{definition:updated,revision:item?.revision??null});
     await connectors();field("status").textContent="Connector configuration saved.";
   });
 }
 
-function providerSettings(panel,kind,values) {
+function providerSettings(panel,kind,values,{editing=false,admissionDefault="stage"}={}) {
   panel.replaceChildren();append(panel,"legend","Provider settings");
   const policies=[["stage","Stage"],["auto_save","Save"],["classify","Classify (stages)"]];
   function control(parent,label,value,opts={}) {
@@ -648,10 +672,13 @@ function providerSettings(panel,kind,values) {
   }
   if(kind==="pubmed"){
     const query=control(panel,"PubMed query",values.query,{area:true,required:true,maxLength:1024});
+    query.disabled=editing;
     return ()=>({query:query.value});
   }
   if(kind==="rss"){
     const endpoint=control(panel,"Feed URL",values.endpoint,{type:"url",required:true,maxLength:2048});
+    endpoint.disabled=editing;
+    quietText(panel,"Default admission applies to feed authors without a specific policy.");
     const acquisition=control(panel,"Acquisition",values.acquisition||"provider_record",{choices:[
       ["provider_record","Keep feed record"],["fetch_link","Retrieve linked source"],["bookmark_link","Save link only"]]});
     const rows=append(panel,"div","");rows.className="provider-rows";
@@ -684,21 +711,38 @@ function providerSettings(panel,kind,values) {
       const row=append(rows,"fieldset","");append(row,"legend","Watched account");
       const url=control(row,"Author profile URL",value.author_url,{type:"url",required:true,maxLength:2048});
       const media=control(row,"Download media",value.media||"images",{choices:[["none","None"],["images","Images"],["videos","Videos"],["all","All"]]});
-      const image=control(row,"Maximum image bytes",value.image_max_bytes??8388608,{type:"number",min:1,max:26214400,required:true});
-      const video=control(row,"Maximum video bytes",value.video_max_bytes??26214400,{type:"number",min:1,max:26214400,required:true});
+      // Display binary megabytes while preserving exact byte budgets in the API.
+      const mib=1024*1024;
+      const image=control(row,"Max image size (MiB)",(value.image_max_bytes??8*mib)/mib,{type:"number",min:1/mib,max:25,required:true});
+      const video=control(row,"Max video size (MiB)",(value.video_max_bytes??25*mib)/mib,{type:"number",min:1/mib,max:25,required:true});
+      image.step=video.step="any";
+      image.title=video.title="Per file. 1 MiB = 1,048,576 bytes.";
+      function updateMedia(){
+        image.disabled=!["images","all"].includes(media.value);
+        video.disabled=!["videos","all"].includes(media.value);
+        image.parentElement.hidden=image.disabled;
+        video.parentElement.hidden=video.disabled;
+      }
+      media.onchange=updateMedia;updateMedia();
       const thread=control(row,"Include author thread",value.include_thread??true,{type:"checkbox"});
       const replies=control(row,"Include replies",value.include_replies??false,{type:"checkbox"});
-      const admission=control(row,"Account admission",value.admission||"",{choices:[["","Use connector default"],...policies]});
+      const admission=control(row,"Account admission",value.admission??admissionDefault,{choices:policies});
       const entry={row,url,media,image,video,thread,replies,admission};entries.push(entry);
-      button(row,"Remove account",()=>{entries.splice(entries.indexOf(entry),1);row.remove();},"quiet danger");
+      if(editing){
+        url.disabled=true;replies.disabled=true;
+        button(row,"Correct handle spelling",()=>{
+          url.disabled=false;url.focus();
+        },"quiet");
+        url.title="Only spelling/case corrections of the same account are allowed.";
+      }else button(row,"Remove account",()=>{entries.splice(entries.indexOf(entry),1);row.remove();},"quiet danger");
     }
     for(const account of values.accounts?.length?values.accounts:[{}])addAccount(account);
-    button(panel,"Add account",()=>addAccount());
+    if(!editing)button(panel,"Add account",()=>addAccount());
     return ()=>{
       if(!entries.length)throw Error("Add at least one watched account.");
       return {page_size:Number(pageSize.value),max_pages_per_account:Number(pages.value),accounts:entries.map(e=>({
-        author_url:e.url.value,media:e.media.value,image_max_bytes:Number(e.image.value),video_max_bytes:Number(e.video.value),
-        include_thread:e.thread.checked,include_replies:e.replies.checked,admission:e.admission.value||null}))};
+        author_url:e.url.value,media:e.media.value,image_max_bytes:Math.round(Number(e.image.value)*1024*1024),video_max_bytes:Math.round(Number(e.video.value)*1024*1024),
+        include_thread:e.thread.checked,include_replies:e.replies.checked,admission:e.admission.value}))};
     };
   }
   quietText(panel,"This provider has no dashboard editor.");

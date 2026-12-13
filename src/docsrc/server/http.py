@@ -123,8 +123,9 @@ class ConnectorConfigInput(Strict):
 
 class ConnectorControlInput(Strict):
     revision: int=Field(ge=1)
-    action: str=Field(pattern=r"^(pause|resume|poll|discard_pending)$")
+    action: str=Field(pattern=r"^(pause|resume|poll|discard_pending|delete)$")
     digest: str | None=Field(default=None,pattern=r"^[0-9a-f]{64}$")
+    generation: str | None=Field(default=None,pattern=r"^[0-9a-f]{32}$")
 
 
 class SearchInput(Strict):
@@ -699,6 +700,10 @@ class Handler(BaseHTTPRequestHandler):
                 if m.digest is None:
                     raise ValueError("batch confirmation digest required")
                 result=scheduler.discard_pending(actor,match[1],m.revision,m.digest)
+            elif m.action=="delete":
+                if m.generation is None:
+                    raise ValueError("connector generation required for deletion")
+                result=scheduler.delete(actor,match[1],m.revision,m.generation)
             else:
                 result=scheduler.control(actor,match[1],m.revision,enabled=m.action=="resume")
             self._json(200,result)
