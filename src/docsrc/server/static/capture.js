@@ -1960,7 +1960,7 @@ function filterLibraryTagTree(nodes, query) {
   }
   return nodes.map(match).filter(Boolean);
 }
-let libraryTagTree=[],librarySelectedTag="";
+let libraryTagTree=[],librarySelectedTag="",libraryTagsLoaded=false;
 const libraryTagExpanded=new Set();
 function syncLibraryTabs(){
   const tags=activeLibraryTab==="tags";
@@ -2006,18 +2006,14 @@ function renderLibraryTagNodes(parent,nodes,searching){
         children.hidden=!expanded;
         if(expanded)renderLibraryTagNodes(children,node.children,searching);
       }
-      const choice=button(row,node.label,()=>selectLibraryTag(node.path),"quiet library-tag-choice");
-      choice.dataset.libraryTag=node.path;choice.title=node.path;
-      choice.setAttribute("aria-label","Select tag "+node.path);
-      choice.setAttribute("aria-pressed",String(node.path===librarySelectedTag));
       children=append(item,"div","");updateBranch();
     }else{
-      const spacer=append(row,"span","");spacer.className="library-tag-toggle-spacer";
-      const choice=button(row,node.label,()=>selectLibraryTag(node.path),"quiet library-tag-choice");
-      choice.dataset.libraryTag=node.path;choice.title=node.path;
-      choice.setAttribute("aria-label","Select tag "+node.path);
-      choice.setAttribute("aria-pressed",String(node.path===librarySelectedTag));
+      append(row,"span","").className="library-tag-toggle-spacer";
     }
+    const choice=button(row,node.label,()=>selectLibraryTag(node.path),"quiet library-tag-choice");
+    choice.dataset.libraryTag=node.path;choice.title=node.path;
+    choice.setAttribute("aria-label","Select tag "+node.path);
+    choice.setAttribute("aria-pressed",String(node.path===librarySelectedTag));
   }
 }
 function renderLibraryTags(){
@@ -2054,10 +2050,10 @@ async function library(offset=0,keepSelection=false,refreshTags=true) {
   libraryLoading=true;syncLibrarySelection();
   let data;
   try{
-    if(tagMode&&refreshTags){
+    if(tagMode&&(refreshTags||!libraryTagsLoaded)){
       const tags=await call("/api/v2/library/tags");
       if(epoch!==libraryLoadEpoch||collection!==selectedCollection||activePage!=="library-page")return;
-      libraryTagTree=buildLibraryTagTree(tags.items);renderLibraryTags();
+      libraryTagTree=buildLibraryTagTree(tags.items);libraryTagsLoaded=true;renderLibraryTags();
     }
     data=await call("/api/v2/library/search",{...filters,limit:25,offset,dashboard_previews:true});
   }
@@ -2107,8 +2103,9 @@ field("show-withdrawn").onclick=report(async()=>{
 });
 async function libraryDetail(record,selectedVersion=null,versions=null) {
   if(libraryBatchBusy||libraryBatchPlan)throw Error("Finish or cancel the batch deletion confirmation first.");
-  const base="/api/v2/library/"+record.source_id;
+  const base="/api/v2/library/"+record.source_id,epoch=libraryLoadEpoch,collection=selectedCollection;
   const data=versions||await call(base+"/versions");
+  if(epoch!==libraryLoadEpoch||collection!==selectedCollection||activePage!=="library-page")return;
   const panel=field("library-detail");panel.replaceChildren();
   append(panel,"h3",record.metadata.title);
   if(record.metadata.source_url) {
