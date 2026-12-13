@@ -6,6 +6,17 @@ const path = require("node:path");
 const { spawn, spawnSync } = require("node:child_process");
 const assert = require("node:assert/strict");
 
+// Playwright waitForFunction uses string evaluation rejected by the app CSP.
+// Poll in Node, with direct page.evaluate only for reading fixture state.
+async function waitUntil(check, description, timeout=30000) {
+  const deadline=Date.now()+timeout;
+  while(Date.now()<deadline){
+    if(await check())return;
+    await new Promise(resolve=>setTimeout(resolve,50));
+  }
+  throw Error("Timed out: "+description);
+}
+
 (async () => {
   const lan=process.argv.includes("--lan")?Object.values(os.networkInterfaces()).flat().find(x=>{
     if(!x||x.family!=="IPv4"||x.internal)return false;
@@ -87,7 +98,7 @@ const assert = require("node:assert/strict");
       const renewedOverview=page.waitForResponse(r=>r.url().endsWith("/overview")&&r.status()===200);
       await page.getByRole("button",{name:"Overview",exact:true}).click();
       await renewedOverview;
-      await page.waitForFunction(previous=>csrf!==previous&&!sessionSuspended,csrfBefore);
+      await waitUntil(()=>page.evaluate(previous=>csrf!==previous&&!sessionSuspended,csrfBefore),"trusted session renewal");
       assert.equal(await page.locator("#connect").isVisible(),false);
       assert.equal(await page.locator("#reconnect-card").isVisible(),false);
     }
@@ -234,7 +245,7 @@ const assert = require("node:assert/strict");
       await page.getByLabel("Library folder within vault",{exact:true}).fill("Research/Docsrc");
       assert.equal(await page.locator("#max-items").isDisabled(),true);
     }finally{releaseSettings();}
-    await page.waitForFunction(()=>!document.getElementById("max-items").disabled);
+    await page.locator("#max-items:enabled").waitFor();
     await page.unroute(settingsPattern);
     assert.equal(await page.locator("#obsidian-vault").inputValue(),"ef6ca3e3b524d22f");
     assert.equal(await page.locator("#obsidian-prefix").inputValue(),"Research/Docsrc");
@@ -265,7 +276,7 @@ const assert = require("node:assert/strict");
         models:[{id:"fixture-sol",value:"codex:fixture-sol",display_name:"Fixture Sol",
           default_reasoning_effort:"low",reasoning_efforts:["low","high"]}]})}));
     try {
-      await page.waitForFunction(()=>!document.getElementById("index-model-refresh").disabled);
+      await page.locator("#index-model-refresh:enabled").waitFor();
       await page.locator("#index-model-refresh").click();
       await page.locator("#index-model-catalog-status").filter({hasText:"1 model IDs"}).waitFor();
       assert.equal(await page.locator("#index-model").inputValue(),"openai:fixture");
@@ -322,7 +333,7 @@ const assert = require("node:assert/strict");
     await page.getByRole("button",{name:"Run limited",exact:true}).click();
     await page.locator("#status").filter({hasText:"No matching sources."}).waitFor();
     await page.reload();
-    await page.waitForFunction(()=>document.getElementById("index-model").value==="openai:manual-fixture");
+    await waitUntil(()=>page.locator("#index-model").inputValue().then(value=>value==="openai:manual-fixture"),"restored manual indexing settings");
     for(const [id,value] of [["index-tags","fixture-nonexistent"],["index-input","30000"],
       ["index-output","4096"],["index-documents","7"],["index-total-documents","13"],["index-batches","2"]])
       assert.equal(await page.locator("#"+id).inputValue(),value);
