@@ -10,7 +10,9 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import json
 import re
+import time
 from typing import Callable
+from urllib.error import HTTPError
 from urllib.parse import urlencode, urlsplit
 
 from docsrc.core.models import AcquisitionRequest, Artifact, DocumentMetadata, SourceIdentity, fingerprint, sha256
@@ -188,8 +190,21 @@ def fetch_page(author_url: str, *, begin: datetime, end: datetime,
     # Do not send 'since': the provider's 204 shortcut is based on a single
     # page and may hide relevant results. Filter exact UTC bounds ourselves.
     endpoint=f"https://{HOST}/2/profile/{provider_handle}/statuses?"+urlencode(params)
-    raw=(get(endpoint,max_page_bytes,HOST) if get is not None else
-         live_http(endpoint,limit=max_page_bytes,retries=1))
+    def request() -> bytes:
+        return (get(endpoint,max_page_bytes,HOST) if get is not None else
+                live_http(endpoint,limit=max_page_bytes,retries=1))
+
+    try:
+        raw=request()
+    except HTTPError as exc:
+        if exc.code!=404:
+            raise
+        # FxTwitter also returns 404 for missing upstream timeline
+        # instructions, and invalidates its cached handle mapping in that
+        # case. Retry exactly this page once; a second 404 remains a failure,
+        # never an empty successful window. Scoped fetch counts both calls.
+        time.sleep(1)
+        raw=request()
     if not isinstance(raw,bytes) or not raw or len(raw)>max_page_bytes:
         raise ProviderResponseError("timeline response exceeds byte budget or is empty")
     try:

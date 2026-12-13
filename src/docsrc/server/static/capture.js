@@ -548,7 +548,7 @@ function connectorError(code){
   if(!code)return "";
   if(/^http_\d{3}$/.test(code)){
     const status=code.slice(5);
-    return "Provider HTTP "+status+(status==="404"?" — check the exact account handle or provider availability.":".");
+    return "Provider HTTP "+status+(status==="404"?" — account lookup or upstream timeline unavailable. The same page was retried; its checkpoint is retained.":".");
   }
   return ({temporary:"Poll failed; provider or processing error.",network_dns:"DNS resolution failed.",
     network_tls:"TLS negotiation or certificate verification failed.",network_timeout:"Provider request timed out.",

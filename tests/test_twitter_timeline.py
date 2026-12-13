@@ -107,6 +107,40 @@ class TimelineTest(unittest.TestCase):
             self.assertEqual(first["items"][0]["status"],"saved")
             discovery.assert_called_once()
 
+    def test_timeline_404_retry_preserves_request_and_checkpoint(self):
+        from urllib.error import HTTPError
+        calls=[]
+        def get(url,size,host):
+            calls.append((url,size,host))
+            if len(calls)!=2:
+                raise HTTPError(url,404,"not found",None,None)
+            return page(node(42),bottom="older")
+        with open_installation(self.state) as (installation,db):
+            lib=Library(installation,db)
+            scheduler=Scheduler(lib,get=get,clock=lambda:NOW)
+            owner=local_installation_actor(db)
+            definition=ScheduleDefinition(id="retry",kind="twitter",initial_mode="available",
+                settings={"accounts":[{"author_url":"https://x.com/Fixture","include_replies":True,
+                    "media":"none","include_thread":False}]})
+            scheduler.configure(owner,definition)
+            with patch("docsrc.acquisition.tweet_timeline.time.sleep") as delay:
+                first=scheduler.poll(owner,"retry")
+                self.assertIsNone(first["error_code"])
+                self.assertEqual(first["coverage"],"continuation")
+                self.assertEqual(first["counts"]["staged"],1)
+                self.assertEqual(calls[0],calls[1])
+                self.assertEqual(delay.call_count,1)
+                before=db.execute("SELECT cursor,window_begin,window_end FROM connector_runtime WHERE instance_id='retry'").fetchone()
+                failed=scheduler.poll(owner,"retry")
+                self.assertEqual(failed["error_code"],"http_404")
+                self.assertEqual(failed["failure_count"],1)
+                self.assertEqual(calls[2],calls[3])
+                self.assertEqual(parse_qs(urlsplit(calls[2][0]).query)["cursor"],["older"])
+                self.assertEqual(delay.call_count,2)
+                after=db.execute("SELECT cursor,window_begin,window_end FROM connector_runtime WHERE instance_id='retry'").fetchone()
+                self.assertEqual(tuple(before),tuple(after))
+                self.assertEqual(len(Staging(lib).list(owner)["items"]),1)
+
     def test_connector_spelling_correction_preserves_identity(self):
         from docsrc.connectors.twitter import TwitterConnector,TwitterSettings
         connector=TwitterConnector()
