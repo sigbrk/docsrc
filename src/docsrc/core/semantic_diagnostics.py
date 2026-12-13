@@ -32,6 +32,11 @@ _LOCAL_HINTS={
     "writer_interrupted":"The model returned but the result could not be safely committed. Inspect the installation before retrying.",
     "invalid_envelope":"The inference response envelope or usage metadata was invalid.",
     "invalid_discovery_shape":"The classifier returned an invalid result structure or the wrong document count.",
+    "invalid_structured_response":"The classifier did not satisfy the required structured output object.",
+    "invalid_document_slots":"The classifier omitted required document slots or returned unexpected slots.",
+    "invalid_existing_topic_number":"The classifier returned a number outside the known topic table.",
+    "invalid_new_topic_document":"A new topic referenced a document outside this batch.",
+    "invalid_section_membership":"Final section synthesis attempted to change already validated topic membership.",
     "invalid_new_topic":"A proposed topic had invalid fields, path, definition or aliases.",
     "duplicate_topic":"The classifier proposed a path that already exists or was proposed twice.",
     "missing_parent":"A proposed topic has a missing parent in the taxonomy.",
@@ -50,6 +55,13 @@ _LOCAL_HINTS={
 }
 _DISCOVERY_MESSAGES={
     "invalid semantic discovery response":"invalid_discovery_shape",
+    "invalid structured classifier response":"invalid_structured_response",
+    "invalid structured document slots":"invalid_document_slots",
+    "invalid structured document result":"invalid_document_structure",
+    "invalid existing topic number":"invalid_existing_topic_number",
+    "invalid structured new topic":"invalid_new_topic",
+    "invalid new topic document number":"invalid_new_topic_document",
+    "section synthesis must not change topic membership":"invalid_section_membership",
     "invalid proposed topic":"invalid_new_topic",
     "invalid topic ID":"invalid_new_topic",
     "invalid topic path":"invalid_new_topic",
@@ -195,6 +207,27 @@ def recent_throughput(jobs: list[dict]) -> list[dict]:
         stats["documents_per_minute"]=round(60*stats["indexed"]/elapsed,3)
         stats["elapsed_seconds"]=round(elapsed,3)
         stats["average_batch_seconds"]=round(elapsed/stats["batches"],3)
+    return list(models.values())
+
+
+def recent_contract(jobs: list[dict]) -> list[dict]:
+    """Protocol adherence among settled classification calls, not topic quality."""
+    models={}
+    for job in jobs:
+        if job["kind"]!="classify" or job["state"] not in {"succeeded","failed"}:
+            continue
+        stats=models.setdefault(job["model"],{"model":job["model"],"validated":0,
+                                               "invalid":0,"other_failed":0})
+        if job["state"]=="succeeded":
+            stats["validated"]+=1
+        elif job.get("error_code")=="invalid_response" or job.get("provider_detail") in {
+                "provider_invalid_response","codex_invalid_response"}:
+            stats["invalid"]+=1
+        else:
+            stats["other_failed"]+=1
+    for stats in models.values():
+        checked=stats["validated"]+stats["invalid"]
+        stats["validation_percent"]=round(100*stats["validated"]/checked,1) if checked else None
     return list(models.values())
 
 

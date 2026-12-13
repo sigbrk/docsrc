@@ -186,7 +186,7 @@ def _infer(future: Future, provider, model: str, payload: dict, max_output_token
 
 
 class Scheduler:
-    def __init__(self, library, *, provider=infer, clock=_now, elapsed_clock=monotonic):
+    def __init__(self, library, *, provider=None, clock=_now, elapsed_clock=monotonic):
         self.library = library
         self.db = library.db
         self.provider = provider
@@ -288,7 +288,9 @@ class Scheduler:
         future=Future()
         self.flight=Flight(collection,revision,job_id,future,kind,max_documents)
         try:
-            Thread(target=_infer,args=(future,self.provider,model,payload,max_output_tokens,system),
+            provider=self.provider if self.provider is not None else (
+                pipeline.infer_classification if kind=="classify" else infer)
+            Thread(target=_infer,args=(future,provider,model,payload,max_output_tokens,system),
                    daemon=True,name="docsrc-semantic-inference").start()
         except RuntimeError:
             future.set_result(FailedInference(diagnostics.local_detail("worker_start_failed")))

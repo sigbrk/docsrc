@@ -148,11 +148,11 @@ def body_preview(data: bytes) -> dict:
 
 def status(library,actor,collection: str,worker=None) -> dict:
     value=SemanticRegistry(library.db).status(actor,collection)
-    from docsrc.core.semantic_diagnostics import recent_jobs,recent_throughput
+    from docsrc.core.semantic_diagnostics import recent_jobs,recent_throughput,recent_contract
     recent=recent_jobs(library,actor,collection)
     inventory=author_views.inventory(library,collection)
     return {**value,"collection":collection,"recent_jobs":recent,
-            "recent_throughput":recent_throughput(recent),
+            "recent_throughput":recent_throughput(recent),"recent_contract":recent_contract(recent),
             "manual_run":worker.manual_status(actor,collection) if worker is not None else None,
             "views":{"enabled":inventory is not None,"complete":bool(inventory and inventory["complete"])},
             "catalog_missing":Catalog(library).missing_count(actor,collection)}

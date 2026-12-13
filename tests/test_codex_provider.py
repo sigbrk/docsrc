@@ -170,6 +170,29 @@ class RestrictedCodexTest(unittest.TestCase):
         self.assertIsNone(key_for("codex"))
         self.assertEqual(parse_model("codex:override"), ("codex", "override"))
 
+    def test_structured_classification_passes_schema_without_relaxing_permissions(self):
+        from docsrc.core import semantic_pipeline as pipeline, semantic_protocol as protocol
+        payload={"topics":["finance"],"documents":[{"version_id":"a"*32,"text":"Funding."}]}
+        wire,schema=protocol.model_request(payload)
+        response={"documents":{"1":{"existing_topics":[1],"summary":"Funding."}},"new_topics":[]}
+        raw=json.dumps(response).encode()
+        def run(argv, **kwargs):
+            schema_path=Path(argv[argv.index("--output-schema")+1])
+            self.assertEqual(schema_path.parent,kwargs["cwd"])
+            self.assertEqual(json.loads(schema_path.read_bytes()),schema)
+            self.assertIn("--strict-config",argv)
+            self.assertIn('permissions.docsrc_inference.filesystem={":root"="deny"}',argv)
+            self.assertIn('permissions.docsrc_inference.network.enabled=false',argv)
+            prompt=kwargs["input_path"].read_text()
+            self.assertNotIn("a"*32,prompt)
+            self.assertIn(json.dumps(wire,ensure_ascii=False,separators=(",",":")),prompt)
+            Path(argv[argv.index("--output-last-message")+1]).write_bytes(raw)
+            return self.events(raw)
+        with patch.object(cp,"bounded_stdout",side_effect=run) as call:
+            output=pipeline.infer_classification("codex",pipeline.SYSTEM,payload,max_output_tokens=1024)
+        call.assert_called_once()
+        self.assertEqual(output.response,{"protocol":protocol.PROTOCOL,"result":response})
+
     def test_bounded_shared_adapter_and_usage(self):
         raw = b'{"documents":[]}'
         def run(argv, **kwargs):

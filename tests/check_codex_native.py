@@ -10,10 +10,11 @@ from threading import Thread
 from unittest.mock import patch
 
 from docsrc.acquisition import codex_provider, codex_catalog
-from docsrc.core.semantic_provider import ProviderError, infer
+from docsrc.core.semantic_provider import ProviderError
+from docsrc.core import semantic_pipeline, semantic_protocol
 
 requests = []
-reply = '{"ok":true}'
+reply = '{"documents":{"1":{"existing_topics":[1],"summary":"Synthetic funding analysis."}},"new_topics":[]}'
 
 
 class Fixture(BaseHTTPRequestHandler):
@@ -88,15 +89,22 @@ def main():
                 'env_key="DOCSRC_FIXTURE_KEY"\n', encoding="utf-8")
             env={"HOME":str(home),"CODEX_HOME":str(codex_home),"PATH":os.environ["PATH"],
                  "DOCSRC_FIXTURE_KEY":"synthetic-key","NO_PROXY":"127.0.0.1,localhost"}
+            claim={"topics":["finance"],"documents":[{"version_id":"a"*32,"text":"Synthetic funding analysis."}]}
+            wire,schema=semantic_protocol.model_request(claim)
             with patch.dict(os.environ,env,clear=True), patch.object(codex_provider,"bounded_stdout",side_effect=traced_run):
-                result=infer("codex",'Return {"ok":true}.',{"fixture":"synthetic-only"})
-            assert result.response == {"ok":True}, result.response
+                result=semantic_pipeline.infer_classification("codex",semantic_pipeline.SYSTEM,claim,max_output_tokens=1024)
+            assert result.response == {"protocol":semantic_protocol.PROTOCOL,"result":json.loads(reply)}, result.response
             assert (result.input_tokens,result.output_tokens)==(42,7)
             assert len(requests)==1, len(requests)
             auth,payload=requests[0]
             assert auth=="Bearer synthetic-key"
             assert payload["model"]=="gpt-6.2-sol"
             assert payload.get("reasoning",{}).get("effort")=="medium"
+            output_format=payload.get("text",{}).get("format",{})
+            assert output_format.get("type")=="json_schema", output_format
+            assert output_format.get("strict") is True, output_format
+            assert output_format.get("schema")==schema, output_format
+            assert "a"*32 not in json.dumps(payload)
             # Reject exposure of agent execution, network or MCP tools. Some
             # Codex built-ins (e.g. apply_patch) may still be advertised; the
             # deny-root profile prevents those from accessing files.

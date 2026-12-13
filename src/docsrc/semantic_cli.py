@@ -11,7 +11,7 @@ import tempfile
 from .core.commands import CoreError, Conflict
 from .core.filesystem import read_regular
 from .core.semantic_provider import MAX_RESPONSE, decode_json, infer, key_for, ProviderError
-from .core.semantic_pipeline import SYSTEM
+from .core.semantic_pipeline import SYSTEM, infer_classification
 from .core.semantic_registry import SemanticRegistry
 
 
@@ -108,9 +108,10 @@ def execute(library, actor, args, selection):
     reg = SemanticRegistry(library.db)
     action = args.index_action
     if action == "status":
-        from .core.semantic_diagnostics import recent_jobs
+        from .core.semantic_diagnostics import recent_jobs,recent_contract
+        recent=recent_jobs(library,actor,collection)
         return {"installation_id": library.installation.id, "collection": collection, **reg.status(actor, collection),
-                "recent_jobs":recent_jobs(library,actor,collection)}
+                "recent_jobs":recent,"recent_contract":recent_contract(recent)}
     from .core import semantic_review as review
     if action == "topics":
         return review.topics(library,actor,collection)
@@ -183,7 +184,7 @@ def _invoke(state: Path, collection: str | None, argv: list[str]) -> dict:
     return value
 
 
-def run(args, *, invoke=_invoke, provider=infer) -> dict:
+def run(args, *, invoke=_invoke, provider=infer_classification) -> dict:
     """Explicit bounded operation, usable while doc serve owns the registry.
 
     Each child is an ordinary local CLI command; it uses the existing owner
@@ -318,7 +319,9 @@ def run_check(args, *, provider=infer) -> dict:
         raise CoreError("provider check requires local consent and selects no collection")
     try:
         result=provider(args.model, 'Return only the JSON object {"ok":true}. Do not use tools.',
-                        {"fixture":"synthetic provider check"}, max_output_tokens=4096)
+                        {"fixture":"synthetic provider check"}, max_output_tokens=4096,
+                        output_schema={"type":"object","properties":{"ok":{"type":"boolean"}},
+                                       "required":["ok"],"additionalProperties":False})
         if result.response != {"ok":True}:
             return {"state":"failed","error_code":"invalid_response"}
         return {"state":"ok","model":args.model,"input_tokens":result.input_tokens,

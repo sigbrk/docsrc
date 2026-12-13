@@ -180,7 +180,7 @@ def safe_configuration_detail(issue: object, setting: object) -> tuple[str | Non
         allowed=set(_DISABLED)|{"skip_host_skill_discovery","omit_skill_descriptions"}
     elif issue=="unexpected_argument":
         allowed={"--ask-for-approval","--strict-config","--disable","--ignore-user-config","--ignore-rules",
-                 "--skip-git-repo-check","--ephemeral","--json","--output-last-message","--image","-c"}
+                 "--skip-git-repo-check","--ephemeral","--json","--output-last-message","--output-schema","--image","-c"}
     elif issue=="unknown_field":
         allowed=set(_TOP_LEVEL)|_PROVIDER_FIELDS|set(_DISABLED)|{
             part for policy in _POLICY for part in policy.split("=",1)[0].split(".")}
@@ -202,7 +202,7 @@ def _configuration_issue(data: bytes) -> tuple[str, str | None]:
          {"skip_host_skill_discovery", "omit_skill_descriptions"}),
         ("unexpected_argument", rb"unexpected argument\s+['\"\x60]?([a-z0-9_-]+)",
          {"--ask-for-approval", "--strict-config", "--disable", "--ignore-user-config", "--ignore-rules",
-          "--skip-git-repo-check", "--ephemeral", "--json", "--output-last-message", "--image", "-c"}),
+          "--skip-git-repo-check", "--ephemeral", "--json", "--output-last-message", "--output-schema", "--image", "-c"}),
         ("unknown_field", rb"unknown field\s+['\"\x60]?([a-z0-9_.-]+)", allowed_fields),
     )
     for issue, pattern, allowed in patterns:
@@ -474,7 +474,8 @@ def _decode_events(events: bytes, raw: bytes) -> CodexResult:
 
 
 def run_codex(prompt: str, model: str, *, image: bytes | None = None,
-              suffix: str = ".png", max_response: int = MAX_RESPONSE_BYTES) -> CodexResult:
+              suffix: str = ".png", max_response: int = MAX_RESPONSE_BYTES,
+              output_schema: dict | None = None) -> CodexResult:
     config = codex_config(model)
     if suffix not in {".png", ".jpg", ".jpeg", ".webp", ".heic", ".tif", ".tiff"}:
         raise ValueError("unsupported Codex image suffix")
@@ -500,6 +501,17 @@ def run_codex(prompt: str, model: str, *, image: bytes | None = None,
             argv.extend(["-c", override])
         argv.extend(["exec", "--ephemeral", "--ignore-user-config", "--ignore-rules",
                      "--skip-git-repo-check", "--json", "--output-last-message", str(output)])
+        schema_size=0
+        if output_schema is not None:
+            # Adapter-owned schema, not a user path. Keep it in the bounded
+            # scratch directory and never relax the restricted CLI profile.
+            encoded=json.dumps(output_schema,ensure_ascii=True,separators=(",",":"),allow_nan=False).encode()
+            if len(encoded)>128*1024:
+                raise ValueError("Codex output schema exceeds byte budget")
+            schema_file=scratch/"output-schema.json"
+            schema_file.write_bytes(encoded)
+            schema_size=len(encoded)
+            argv.extend(["--output-schema",str(schema_file)])
         if image is not None:
             path = scratch / ("image" + suffix)
             path.write_bytes(image)
@@ -509,7 +521,7 @@ def run_codex(prompt: str, model: str, *, image: bytes | None = None,
             events = bounded_stdout(argv, timeout=300, limit=_EVENT_LIMIT, cwd=scratch,
                                     env=config.env, input_path=prompt_file, watch_directory=scratch,
                                     stderr_path=stderr,
-                                    file_budget=len(image or b"") + prompt_file.stat().st_size + max_response + 256 * 1024)
+                                    file_budget=len(image or b"") + prompt_file.stat().st_size + schema_size + max_response + 256 * 1024)
             try:
                 raw = read_regular(output, max_response)
             except CoreError:

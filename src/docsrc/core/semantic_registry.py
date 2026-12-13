@@ -290,15 +290,17 @@ class SemanticRegistry:
                 raise Conflict("semantic batch changed during commit")
         return len(results)
 
-    def fail(self, actor: Actor, collection: str, job_id: str, code: str) -> None:
-        """Only retain bounded error codes, not provider payloads or secrets."""
+    def fail(self, actor: Actor, collection: str, job_id: str, code: str, *,
+             usage: tuple = (None,None,None)) -> None:
+        """Retain bounded error codes and validated usage, never raw output."""
         self._write(actor, collection)
         if code not in _FAILURES:
             raise ValueError("invalid semantic failure code")
         self._running(collection, job_id)
         with self.db:
-            self.db.execute("""UPDATE semantic_jobs SET state='failed',finished_at=?,error_code=?
-                WHERE collection=? AND id=? AND state='running'""", (_now(), code, collection, job_id))
+            self.db.execute("""UPDATE semantic_jobs SET state='failed',finished_at=?,error_code=?,
+                input_tokens=?,output_tokens=?,cost=?
+                WHERE collection=? AND id=? AND state='running'""", (_now(), code, *usage, collection, job_id))
 
     def cancel(self, actor: Actor, collection: str, job_id: str) -> None:
         self._write(actor, collection)

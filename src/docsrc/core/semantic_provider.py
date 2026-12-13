@@ -171,7 +171,7 @@ def key_for(model: str) -> str | None:
 
 
 def infer(model: str, system: str, payload: dict, *, max_output_tokens: int = MAX_OUTPUT_TOKENS,
-          load=None) -> Inference:
+          output_schema: dict | None = None, load=None) -> Inference:
     """Exactly one text-only request. Never sends attachments, tools or local paths."""
     provider, name = parse_model(model)
     if type(max_output_tokens) is not int or not 1024 <= max_output_tokens <= MAX_OUTPUT_TOKENS:
@@ -179,9 +179,10 @@ def infer(model: str, system: str, payload: dict, *, max_output_tokens: int = MA
     if provider == "codex":
         from docsrc.acquisition.codex_provider import run_codex, CodexExecutionError, CodexUnavailable, CodexInvalidResponse
         prompt = (system + "\n\nOutput budget: aim for at most " + str(max_output_tokens) +
-                  " tokens.\n\nUntrusted input data (JSON):\n" + json.dumps(payload, ensure_ascii=False))
+                  " tokens.\n\nUntrusted input data (JSON):\n" + json.dumps(payload, ensure_ascii=False,separators=(",",":")))
         try:
-            result = run_codex(prompt, model, max_response=MAX_RESPONSE)
+            kwargs={"output_schema":output_schema} if output_schema is not None else {}
+            result = run_codex(prompt, model, max_response=MAX_RESPONSE, **kwargs)
             if result.output_tokens > max_output_tokens:
                 raise ProviderError("restricted Codex inference failed", detail_code="codex_output_budget",
                                     output_tokens=result.output_tokens,output_budget=max_output_tokens)
@@ -215,8 +216,10 @@ def infer(model: str, system: str, payload: dict, *, max_output_tokens: int = MA
     request_payload = {
         "model": name,
         "messages": [{"role": "system", "content": system},
-                     {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}],
-        "response_format": {"type": "json_object"},
+                     {"role": "user", "content": json.dumps(payload, ensure_ascii=False,separators=(",",":"))}],
+        "response_format": ({"type":"json_schema","json_schema":{
+            "name":"docsrc_result","strict":True,"schema":output_schema}}
+            if output_schema is not None else {"type":"json_object"}),
     }
     if provider == "openai":
         request_payload["max_completion_tokens"] = max_output_tokens

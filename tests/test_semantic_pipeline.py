@@ -210,6 +210,111 @@ class SemanticPipelineTest(unittest.TestCase):
         self.assertEqual(new_topics,())
         self.assertEqual(classified["documents"][0]["topic_ids"],[additions[0].id])
 
+    def test_structured_wire_keeps_semantics_but_hides_stable_ids(self):
+        from docsrc.core import semantic_protocol as protocol
+        topics = ["geopolitics", {"path":"finance/liquidity","label":"Liquidity",
+                  "description":"Dollar funding availability","aliases":["USD funding"],
+                  "approval":"provisional"}, "finance"]
+        payload = {"topics":topics,"documents":[
+            {"version_id":"a"*32,"title":"First","text":"Funding analysis"},
+            {"version_id":"b"*32,"title":"Second","text":"Trade analysis"}]}
+        wire,schema=protocol.model_request(payload)
+        self.assertEqual(wire["topics"],{"1":"finance","2":topics[1],"3":"geopolitics"})
+        self.assertEqual(wire["documents"],{"1":{"title":"First","text":"Funding analysis"},
+                                            "2":{"title":"Second","text":"Trade analysis"}})
+        self.assertNotIn("a"*32,json.dumps(wire))
+        self.assertEqual(schema["properties"]["documents"]["required"],["1","2"])
+        self.assertFalse(schema["properties"]["documents"]["additionalProperties"])
+        self.assertEqual(schema["$defs"]["document"]["properties"]["existing_topics"]["items"]["maximum"],3)
+        self.assertEqual(schema["properties"]["new_topics"]["items"]["properties"]["documents"]["items"]["maximum"],2)
+        # Large taxonomies need no giant enum or arbitrary assignment cap.
+        _,large=protocol.model_request({"topics":[f"topic-{n}" for n in range(2400)],
+                                         "documents":payload["documents"]})
+        self.assertLess(len(json.dumps(large)),3000)
+        self.assertEqual(large["$defs"]["document"]["properties"]["existing_topics"]["items"]["maximum"],2400)
+
+    def test_structured_classifier_commits_numbered_memberships_and_parent_definitions(self):
+        from docsrc.core import semantic_protocol as protocol
+        from docsrc.core.semantic import Taxonomy, Topic
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            first=self.save(lib,"first","Funding and trade.")
+            second=self.save(lib,"second","Trade and geopolitical risks.")
+            reg=SemanticRegistry(db)
+            seed=Topic("a"*32,"finance","Finance","Financial systems")
+            reg.replace_taxonomy(LOCAL_OWNER,"reference",reg.taxonomy(LOCAL_OWNER,"reference")[0],Taxonomy((seed,)))
+            prepared=self.prepare(lib)
+            versions=tuple(d["version_id"] for d in prepared["payload"]["documents"])
+            wire,schema=protocol.model_request(prepared["payload"])
+            def fake(model,system,payload,*,max_output_tokens,output_schema):
+                self.assertEqual(payload,wire)
+                self.assertEqual(output_schema,schema)
+                return Inference({"documents":{"1":{"existing_topics":[1,1],"summary":"First analysis."},
+                                              "2":{"existing_topics":[],"summary":"Second analysis."}},
+                                  "new_topics":[{**topic("trade","Trade"),"documents":[]},
+                                                {**topic("trade/markets","Markets"),"documents":[1,2]}]},
+                                 1200,400,0.01)
+            output=pipeline.infer_classification("codex",pipeline.SYSTEM,prepared["payload"],
+                                                 max_output_tokens=1024,provider=fake)
+            result=pipeline.complete(lib,LOCAL_OWNER,"reference",prepared["batch"]["id"],asdict(output))
+            self.assertEqual(result["state"],"succeeded")
+            self.assertEqual(result["indexed"],2)
+            _,taxonomy=reg.taxonomy(LOCAL_OWNER,"reference")
+            self.assertEqual(taxonomy.by_path["finance"].id,seed.id)
+            self.assertEqual(len(taxonomy.by_path),3)
+            for receipt in (first,second):
+                classification=reg.classification(LOCAL_OWNER,"reference",receipt.source_id)
+                expected={taxonomy.by_path["trade/markets"].id}
+                if receipt.version_id==versions[0]:
+                    expected.add(seed.id)
+                self.assertEqual(set(classification.topic_ids),expected)
+            self.assertEqual(db.execute("SELECT count(*) FROM delivery_events").fetchone()[0],2)
+
+    def test_structured_contract_failure_is_atomic_and_retains_usage(self):
+        from docsrc.core import semantic_protocol as protocol, semantic_diagnostics as diagnostics
+        from docsrc.core.semantic import Taxonomy, Topic
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            self.save(lib,"first","Funding analysis.")
+            reg=SemanticRegistry(db)
+            seed=Topic("a"*32,"finance","Finance","Financial systems")
+            reg.replace_taxonomy(LOCAL_OWNER,"reference",reg.taxonomy(LOCAL_OWNER,"reference")[0],Taxonomy((seed,)))
+            cases=[
+                ({"documents":{},"new_topics":[]},"invalid_document_slots"),
+                ({"documents":{"1":{"existing_topics":[2],"summary":"Analysis."}},"new_topics":[]},"invalid_existing_topic_number"),
+                ({"documents":{"1":{"existing_topics":[True],"summary":"Analysis."}},"new_topics":[]},"invalid_existing_topic_number"),
+                ({"documents":{"1":{"existing_topics":[],"summary":"Analysis."}},
+                  "new_topics":[{**topic("trade","Trade"),"documents":[2]}]},"invalid_new_topic_document"),
+                ({"documents":[{"version_id":"a"*32,"topics":[],"summary":"Analysis."}],"new_topics":[]},"invalid_structured_response"),
+                ({"documents":{"1":{"existing_topics":[],"summary":"Analysis."}},
+                  "new_topics":[topic("trade","Trade")]},"invalid_new_topic"),
+            ]
+            for raw,code in cases:
+                prepared=self.prepare(lib)
+                result=self.finish(lib,prepared,{"protocol":protocol.PROTOCOL,"result":raw})
+                self.assertEqual(result["state"],"failed")
+                self.assertEqual(result["diagnostic_code"],code)
+                self.assertEqual(reg.status(LOCAL_OWNER,"reference")["indexed"],0)
+                self.assertEqual(reg.status(LOCAL_OWNER,"reference")["topics"],1)
+                recent=diagnostics.recent_jobs(lib,LOCAL_OWNER,"reference")
+                job=next(j for j in recent if j["id"]==prepared["batch"]["id"])
+                self.assertEqual((job["input_tokens"],job["output_tokens"],job["cost"]),(1200,400,0.01))
+            stats=diagnostics.recent_contract(diagnostics.recent_jobs(lib,LOCAL_OWNER,"reference"))[0]
+            self.assertEqual(stats["invalid"],len(cases))
+            self.assertEqual(stats["validation_percent"],0.0)
+
+    def test_structured_section_synthesis_cannot_add_memberships(self):
+        from docsrc.core import semantic_protocol as protocol
+        payload={"topics":[],"documents":[{"version_id":"a"*32,"section_summaries":["Part one.","Part two."]}]}
+        _,schema=protocol.model_request(payload)
+        self.assertEqual(schema["properties"]["new_topics"]["maxItems"],0)
+        self.assertEqual(schema["$defs"]["document"]["properties"]["existing_topics"]["maxItems"],0)
+        good={"documents":{"1":{"existing_topics":[],"summary":"Complete analysis."}},"new_topics":[]}
+        self.assertEqual(protocol.decode_result(good,("a"*32,),("finance",),final=True)["documents"][0]["topics"],[])
+        bad={**good,"new_topics":[{**topic("finance","Finance"),"documents":[1]}]}
+        with self.assertRaisesRegex(ValueError,"section synthesis"):
+            protocol.decode_result(bad,("a"*32,),("finance",),final=True)
+
     def test_discovery_resolves_exact_aliases_labels_and_path_formatting(self):
         from docsrc.core.semantic import Taxonomy, Topic
         existing = (
@@ -471,6 +576,25 @@ class SemanticProviderTest(unittest.TestCase):
             self.assertEqual(answer.input_tokens,123)
             self.assertEqual(answer.output_tokens,12)
             self.assertEqual(answer.cost,0.02)
+
+    def test_structured_schema_is_sent_to_direct_providers(self):
+        from docsrc.core.semantic_protocol import model_request
+        payload={"topics":["finance"],"documents":[{"version_id":"a"*32,"text":"Funding."}]}
+        wire,schema=model_request(payload)
+        response={"documents":{"1":{"existing_topics":[1],"summary":"Funding."}},"new_topics":[]}
+        for model,env in (("openai:fixture","OPENAI_API_KEY"),("openrouter:fixture/model","OPENROUTER_API_KEY")):
+            def load(req):
+                data=json.loads(req.data)
+                self.assertEqual(data["response_format"],{"type":"json_schema","json_schema":{
+                    "name":"docsrc_result","strict":True,"schema":schema}})
+                self.assertEqual(json.loads(data["messages"][1]["content"]),wire)
+                if env=="OPENROUTER_API_KEY":
+                    self.assertTrue(data["provider"]["require_parameters"])
+                    self.assertFalse(data["provider"]["allow_fallbacks"])
+                return json.dumps({"choices":[{"finish_reason":"stop","message":{"content":json.dumps(response)}}]}).encode()
+            with patch.dict("os.environ",{env:"fixture-key"}):
+                actual=infer(model,pipeline.SYSTEM,wire,max_output_tokens=1024,output_schema=schema,load=load)
+            self.assertEqual(actual.response,response)
 
     def test_duplicate_json_and_truncation_are_not_retried(self):
         for message,reason in (('{"documents":[],"documents":[]}',"stop"),('{}',"length")):

@@ -1643,15 +1643,24 @@ function renderJobTable(panel,jobs){
 }
 function renderRecentThroughput(s){
   const panel=field("index-throughput");panel.replaceChildren();
-  const stats=s.recent_throughput||[];
-  panel.hidden=!stats.length;
-  if(!stats.length)return;
-  append(panel,"h3","Recent batch throughput");
-  quietText(panel,"Weighted rate for successful classification batches in the 20 most recent jobs, grouped by model. Excludes idle time and failed calls; section-only batches count as time, not documents.");
-  const table=append(panel,"div","");table.className="table-scroll";
-  indexTable(table,["Model","Batches","Indexed","Batch time","Mean batch","Docs/min"],
-    stats.map(m=>[m.model,formatNumber(m.batches),formatNumber(m.indexed),elapsedLabel(m.elapsed_seconds),
-      elapsedLabel(m.average_batch_seconds),rateLabel(m.documents_per_minute)]));
+  const stats=s.recent_throughput||[],contract=s.recent_contract||[];
+  panel.hidden=!stats.length&&!contract.length;
+  if(stats.length){
+    append(panel,"h3","Recent batch throughput");
+    quietText(panel,"Weighted rate for successful classification batches in the 20 most recent jobs, grouped by model. Excludes idle time and failed calls; section-only batches count as time, not documents.");
+    const table=append(panel,"div","");table.className="table-scroll";
+    indexTable(table,["Model","Batches","Indexed","Batch time","Mean batch","Docs/min"],
+      stats.map(m=>[m.model,formatNumber(m.batches),formatNumber(m.indexed),elapsedLabel(m.elapsed_seconds),
+        elapsedLabel(m.average_batch_seconds),rateLabel(m.documents_per_minute)]));
+  }
+  if(contract.length){
+    append(panel,"h3","Recent response validation");
+    quietText(panel,"Contract-valid vs invalid classification responses in the same recent job window. Other failures are excluded from the percentage. This measures protocol adherence, not semantic quality; compare reviewed classifications to assess quality.");
+    const table=append(panel,"div","");table.className="table-scroll";
+    indexTable(table,["Model","Validated","Invalid response","Other failures","Valid %"],
+      contract.map(m=>[m.model,formatNumber(m.validated),formatNumber(m.invalid),formatNumber(m.other_failed),
+        m.validation_percent==null?"—":rateLabel(m.validation_percent)+"%"]));
+  }
 }
 function renderManualRun(s){
   const panel=field("index-run-status");panel.replaceChildren();

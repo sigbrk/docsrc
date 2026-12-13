@@ -173,6 +173,21 @@ class SchedulerTest(unittest.TestCase):
         self.assertEqual(_elapsed_seconds("2026-01-01T11:59:30Z",None,self.now),30)
         self.assertIsNone(_elapsed_seconds("2026-01-01T12:00:01Z",None,self.now))
 
+    def test_recent_contract_is_separate_from_throughput_and_provider_failures(self):
+        from docsrc.core.semantic_diagnostics import recent_contract
+        jobs=[
+            {"kind":"classify","model":"a","state":"succeeded"},
+            {"kind":"classify","model":"a","state":"failed","error_code":"invalid_response"},
+            {"kind":"classify","model":"a","state":"failed","error_code":"provider_error","provider_detail":"codex_invalid_response"},
+            {"kind":"classify","model":"a","state":"failed","error_code":"provider_error","provider_detail":"provider_rate_limit"},
+            {"kind":"classify","model":"a","state":"cancelled"},
+            {"kind":"classify","model":"b","state":"failed","error_code":"provider_error"},
+            {"kind":"dossier","model":"a","state":"succeeded"},
+        ]
+        stats={m["model"]:m for m in recent_contract(jobs)}
+        self.assertEqual(stats["a"],{"model":"a","validated":1,"invalid":2,"other_failed":1,"validation_percent":33.3})
+        self.assertIsNone(stats["b"]["validation_percent"])
+
     def test_manual_exact_document_limit_is_independent_of_batch_size(self):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db)
