@@ -198,6 +198,7 @@ async function waitUntil(check, description, timeout=30000) {
     await twitterRow.getByRole("button",{name:"Connector settings",exact:true}).click();
     await connectorInline.getByLabel("Display name (optional)",{exact:true}).fill("Unsaved name");
     await connectorInline.getByLabel("Minimum poll interval (minutes)",{exact:true}).fill("10");
+    assert.equal(await connectorInline.getByLabel("Author profile URL",{exact:true}).count(),0);
     const refreshed=page.waitForResponse(r=>r.url().endsWith("/connectors/status")&&r.status()===200);
     await refreshed;
     assert.equal(await connectorInline.getByLabel("Display name (optional)",{exact:true}).inputValue(),"Unsaved name");

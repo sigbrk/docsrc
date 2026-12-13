@@ -521,6 +521,7 @@ class Scheduler:
                 "initial_backfill":not row["last_completed_end"] and definition.initial_mode=="backfill",
                 "from_start":not (row["window_begin"] and row["coverage"]=="continuation")}
         if twitter:
+            accounting["window"]["author_scoped"]=True
             accounts[author_key].update(window_begin=_stamp(begin),window_end=_stamp(end),last_attempt=_stamp(now),
                 counts={"page":accounting["page"],"window":accounting["window"]})
         with self.db:

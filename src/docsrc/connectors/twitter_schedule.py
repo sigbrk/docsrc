@@ -75,7 +75,8 @@ def states(row,definition: ScheduleDefinition,config: TwitterSettings,now: datet
         # selected author's incomplete window. They are not author statistics.
         for state in result.values():
             summary=state["counts"]["window"]
-            if state.get("legacy_index") is not None and summary and not summary.get("from_start") and len(config.accounts)>1:
+            if (state.get("legacy_index") is not None and summary and not summary.get("from_start")
+                    and not summary.get("author_scoped") and len(config.accounts)>1):
                 state["counts"]={"page":{},"window":None}
         return result,raw.get("selected_author")
     # Previous runtime represented a fixed window across the account list.

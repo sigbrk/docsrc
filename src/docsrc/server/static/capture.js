@@ -745,7 +745,7 @@ function renderConnectors(items){
         void refreshNavigationCounts();
       }
     };
-    const edit=button(row,twitter?"Connector settings":"Edit",()=>connectorEditor(item,row));
+    const edit=button(row,twitter?"Connector settings":"Edit",()=>connectorEditor(item,row,edit.nextSibling));
     edit.disabled=running||localBusy||(twitter&&item.pending_batch);
     if(twitter){
       const capacity=item.provider_schedule;
@@ -764,7 +764,7 @@ function renderConnectors(items){
         countsRow(unknown,item.unattributed_intake,connectorCountLabels);
         quietText(unknown,"Older records are attributed only when retained evidence identifies the author.");
       }
-      const add=button(row,"Add author",()=>authorEditor(item,null,row));
+      const add=button(row,"Add author",()=>authorEditor(item,null,row,add.nextSibling));
       add.disabled=running||localBusy||item.pending_batch||item.authors.length>=100;
       const group=append(row,"div","");group.className="watched-authors";
       const changeAuthor=async(author,remove=false)=>{
@@ -881,11 +881,11 @@ setInterval(async()=>{
   finally{connectorRefreshBusy=false;}
 },1500);
 field("connector-new").onclick=report(()=>connectorEditor(null));
-function connectorEditor(item,host=null) {
+function connectorEditor(item,host=null,before=null) {
   if(!connectorKinds.length||item&&!connectorKinds.some(model=>model.kind===item.definition.kind))
     throw Error("Connector provider catalogue is unavailable. Reopen Connectors and retry.");
   const panel=host?append(host,"div",""):field("connector-editor");
-  if(host)panel.className="connector-inline-editor";
+  if(host){panel.className="connector-inline-editor";if(before)host.insertBefore(panel,before);}
   beginConnectorEditor(panel);
   append(panel,"h3",item?"Edit connector":"Create paused connector");
   const form=append(panel,"form","");
@@ -938,11 +938,12 @@ function connectorEditor(item,host=null) {
     if(!twitter)updateMode();
     admission.title=kind.value==="rss"?"Used for feed authors without an explicit policy.":"Default for authors without an explicit policy.";
     readSettings=providerSettings(settings,kind.value,item?definition.settings:{},
-      {editing:!!item,admissionDefault:definition.admission_default||"stage",definition,authorStates:item?.authors||[]});
+      {editing:!!item,admissionDefault:definition.admission_default||"stage",definition,authorStates:item?.authors||[],
+       sharedOnly:!!item&&twitter});
   }
   kind.onchange=updateKind;mode.onchange=updateMode;updateKind();
   if(item)quietText(form,definition.kind==="twitter"?
-    "Existing authors retain their checkpoints. Add or remove authors to change the watch list; initial collection is fixed once added.":
+    "These defaults apply to the watch list. Edit individual authors in their cards; author checkpoints are retained.":
     "Locked fields define this connector's discovery scope. Create a new connector to change them.");
   const actions=append(form,"div","");actions.className="toolbar";
   const save=append(actions,"button","Save connector");save.type="submit";save.className="primary";
@@ -973,8 +974,9 @@ function connectorEditor(item,host=null) {
   panel.scrollIntoView({block:"nearest"});
 }
 
-function authorEditor(item,author,host){
+function authorEditor(item,author,host,before=null){
   const panel=append(host,"div","");panel.className="connector-inline-editor";
+  if(before)host.insertBefore(panel,before);
   beginConnectorEditor(panel);
   append(panel,"h4",author?"Edit @"+author.author_url.split("/").pop():"Add watched author");
   const form=append(panel,"form","");form.className="form-grid";
@@ -1001,7 +1003,7 @@ function authorEditor(item,author,host){
   panel.scrollIntoView({block:"nearest"});
 }
 
-function providerSettings(panel,kind,values,{editing=false,admissionDefault="stage",definition={},authorStates=[],authorMode=undefined}={}) {
+function providerSettings(panel,kind,values,{editing=false,admissionDefault="stage",definition={},authorStates=[],authorMode=undefined,sharedOnly=false}={}) {
   panel.replaceChildren();append(panel,"legend","Provider settings");
   const policies=[["stage","Stage"],["auto_save","Save"],["classify","Classify (stages)"]];
   function control(parent,label,value,opts={}) {
@@ -1114,21 +1116,22 @@ function providerSettings(panel,kind,values,{editing=false,admissionDefault="sta
         entries.splice(entries.indexOf(entry),1);row.remove();
       },"quiet danger");
     }
-    if(focused){
+    if(sharedOnly)rows.hidden=true;
+    else if(focused){
       const account=authorMode===null?{}:values.accounts.find(a=>a.author_url===authorMode);
       if(!account)throw Error("Watched author changed. Refresh before editing.");
       addAccount(account,authorMode!==null);
     }else if(values.accounts?.length)for(const account of values.accounts)addAccount(account,editing);
     else addAccount();
     defaultMedia.onchange=()=>entries.forEach(e=>e.updateMedia());
-    if(!focused)button(panel,"Add account",()=>addAccount());
+    if(!focused&&!sharedOnly)button(panel,"Add account",()=>addAccount());
     return ()=>{
-      if(!entries.length)throw Error("Add at least one watched account, or delete the connector.");
+      if(!sharedOnly&&!entries.length)throw Error("Add at least one watched account, or delete the connector.");
       const low=Math.round(Number(min.value)*60),high=Math.round(Number(max.value)*60);
       if(low>high)throw Error("Minimum polling interval must not exceed maximum.");
       for(const e of entries)if(e.existing&&e.url.value.toLowerCase()!==e.value.author_url.toLowerCase())
         throw Error("Remove and add the author to change its handle.");
-      const accounts=entries.map(e=>({
+      const accounts=sharedOnly?values.accounts:entries.map(e=>({
         author_url:e.url.value,monitoring_reason:e.reason.value,enabled:e.enabled.checked,initial_mode:e.initial.value,
         backfill_days:e.initial.value==="backfill"?Number(e.days.value):null,
         poll_interval_seconds:e.interval.value?Math.round(Number(e.interval.value)*60):null,
