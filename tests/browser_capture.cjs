@@ -727,6 +727,36 @@ async function waitUntil(check, description, timeout=30000) {
     assert.equal(await rendered.locator("script,img").count(),0);
     assert.ok((await rendered.textContent()).includes("<script>preview_marker()</script>"));
     assert.ok(!(await rendered.textContent()).includes("docsrc_source_id"));
+    // Real batch deletion: only selected filtered sources, one confirmation,
+    // with the existing accepted versions and unrelated library rows retained.
+    const batchFiles=["First","Second"].map(name=>{
+      const file=path.join(root,"batch-"+name.toLowerCase()+".md");
+      fs.writeFileSync(file,"---\ntitle: Batch "+name+" fixture\n---\n\nSynthetic "+name+" batch document.\n");
+      cli("--collection","biology","add",file,"--profile","document","--tag","batch-delete-fixture");
+      return file;
+    });
+    assert.equal(cli("--collection","biology","library","list").length,4);
+    await page.getByRole("button",{name:"Library",exact:true}).click();
+    await page.locator("#library-tag").fill("batch-delete-fixture");
+    await page.locator("#library-filters").getByRole("button",{name:"Search",exact:true}).click();
+    await page.locator("#library-results>section").filter({hasText:"Batch First fixture"}).waitFor();
+    await page.locator("#library-results>section").filter({hasText:"Batch Second fixture"}).waitFor();
+    await page.getByLabel("Select page",{exact:true}).check();
+    assert.equal(await page.locator("#library-selected-count").textContent(),"2 selected");
+    await page.getByRole("button",{name:"Delete selected",exact:true}).click();
+    const batchConfirmation=page.locator("#library-batch-confirmation");
+    await batchConfirmation.getByRole("button",{name:"Permanently delete 2 sources",exact:true}).waitFor();
+    await batchConfirmation.getByRole("button",{name:"Cancel",exact:true}).click();
+    assert.equal(cli("--collection","biology","library","list").length,4);
+    await page.getByLabel("Select Batch First fixture",{exact:true}).uncheck();
+    assert.equal(await page.locator("#library-selected-count").textContent(),"1 selected");
+    await page.getByLabel("Select Batch First fixture",{exact:true}).check();
+    await page.getByRole("button",{name:"Delete selected",exact:true}).click();
+    await batchConfirmation.getByRole("button",{name:"Permanently delete 2 sources",exact:true}).click();
+    await page.locator("#status").filter({hasText:"Deleted 2 of 2 selected sources."}).waitFor();
+    await page.locator("#library-results").filter({hasText:"No matching saved sources."}).waitFor();
+    assert.equal(cli("--collection","biology","library","list").length,2);
+    assert.ok(batchFiles.every(file=>fs.existsSync(file)));
     await page.locator("#collection-select").selectOption("reference");
     await page.locator('#collection-select option[value="reference"]:checked').waitFor({state:"attached"});
     await page.getByRole("button",{name:"Library",exact:true}).click();

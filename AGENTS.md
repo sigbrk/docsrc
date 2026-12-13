@@ -48,3 +48,7 @@ Shell completion is derived from the live argparse tree through argcomplete, reg
 ## Restricted Codex inference (operator-approved)
 
 Reuse the installed Codex CLI and its configured model/provider/authentication/endpoint/reasoning effort for extraction, author attribution and semantic indexing. `codex` uses the default model, `codex:MODEL` overrides only the model. Do not require duplicate credentials. Allowlist inference settings; never inherit user or project agent permissions, instructions, shell, tools, MCP, hooks, plugins or skills. Require a deny-host-filesystem/no-tool-networking profile, no approvals, bounded ephemeral execution and validated text-only results; fail closed if restrictions are unsupported. Never weaken the profile to make an incompatible Codex release work. Qualify native CLI restrictions with synthetic fixtures before live private-corpus inference, and disclose output-token-limit and tool-catalog limitations rather than claiming stronger guarantees than verified.
+
+## Library batch deletion
+
+Owner-approved multi-selection and one batch confirmation use the existing exact deletion plan and durable single-source purge, not a weaker delete route. Bind the selected current versions and complete per-source plans before mutation. Preserve other owners and collections, and stop with truthful partial results on interruption. No new schema or destructive background operation.

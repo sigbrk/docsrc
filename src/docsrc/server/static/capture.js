@@ -455,6 +455,10 @@ field("tag-form").onsubmit=report(async()=>{
   field("tag-input").value="";await settings();field("status").textContent="Tag vocabulary updated.";
 });
 function switchCollection(value) {
+  if(libraryBatchBusy){
+    field("collection-select").value=selectedCollection||"";
+    throw Error("Finish the library deletion operation before switching collections.");
+  }
   if(pending||captureBusy) {
     field("collection-select").value=selectedCollection||"";
     throw Error("Resolve the pending capture before switching collections.");
@@ -521,6 +525,10 @@ function rememberNavigation() {
 }
 async function showPage(page) {
   if(!selectedCollection)return;
+  if(libraryBatchBusy)throw Error("Finish the library deletion operation before navigating.");
+  if(activePage==="library-page"&&page!=="library-page"){
+    ++libraryLoadEpoch;libraryLoading=false;clearLibrarySelection();
+  }
   cancelIndexConfirmation();activePage=page;rememberNavigation();
   for(const p of document.querySelectorAll(".dashboard-page"))p.hidden=p.id!==page;
   for(const b of document.querySelectorAll("[data-panel]")){
@@ -1775,15 +1783,177 @@ function contentDisclosure(parent,label,path,initial=null){
   }
   return block;
 }
-async function library(offset=0) {
-  const data=await call("/api/v2/library/search",{query:field("library-keyword").value||null,
+const MAX_LIBRARY_SELECTION=100;
+const librarySelection=new Map();
+let libraryRows=[],libraryLoadEpoch=0,libraryLoading=false,libraryBatchBusy=false,libraryBatchPlan=null,libraryFilterSignature="",libraryWithdrawn=false;
+function librarySelectionLocked(){
+  return libraryLoading||libraryBatchBusy||!!libraryBatchPlan;
+}
+function syncLibrarySelection(){
+  const locked=librarySelectionLocked(),n=librarySelection.size;
+  const selectedHere=libraryRows.filter(row=>librarySelection.has(row.source_id)).length;
+  const all=libraryRows.length>0&&selectedHere===libraryRows.length;
+  field("library-bulk").hidden=libraryWithdrawn||(!libraryRows.length&&!n);
+  const master=field("library-select-page");
+  master.checked=all;master.indeterminate=selectedHere>0&&!all;
+  master.disabled=locked||!libraryRows.length;
+  field("library-selected-count").textContent=n+" selected"+(n>selectedHere?" ("+(n-selectedHere)+" on other pages)":"");
+  field("library-clear-selection").disabled=locked||!n;
+  field("library-delete-selected").disabled=locked||!n;
+  for(const box of field("library-results").querySelectorAll(".library-select input")){
+    box.checked=librarySelection.has(box.dataset.source);
+    box.disabled=locked;
+    box.closest("section").classList.toggle("library-selected",box.checked);
+  }
+  field("library-next").disabled=locked;
+  field("show-withdrawn").disabled=libraryBatchBusy||!!libraryBatchPlan;
+  for(const el of field("library-filters").querySelectorAll("input,button"))el.disabled=libraryBatchBusy||!!libraryBatchPlan;
+}
+function closeLibraryBatchPlan(){
+  libraryBatchPlan=null;
+  const panel=field("library-batch-confirmation");
+  panel.replaceChildren();panel.hidden=true;
+  syncLibrarySelection();
+}
+function clearLibrarySelection(){
+  librarySelection.clear();closeLibraryBatchPlan();
+}
+function setLibrarySelected(row,checked){
+  if(librarySelectionLocked())return;
+  if(checked){
+    if(!librarySelection.has(row.source_id)&&librarySelection.size>=MAX_LIBRARY_SELECTION){
+      syncLibrarySelection();throw Error("Select at most 100 sources per deletion batch.");
+    }
+    librarySelection.set(row.source_id,{source_id:row.source_id,version_id:row.version_id,title:row.metadata.title});
+  }else librarySelection.delete(row.source_id);
+  syncLibrarySelection();
+}
+field("library-select-page").onchange=report(()=>{
+  if(librarySelectionLocked())return;
+  const checked=field("library-select-page").checked;
+  if(checked&&librarySelection.size+libraryRows.filter(r=>!librarySelection.has(r.source_id)).length>MAX_LIBRARY_SELECTION){
+    syncLibrarySelection();throw Error("Select at most 100 sources per deletion batch.");
+  }
+  for(const row of libraryRows)setLibrarySelected(row,checked);
+});
+field("library-clear-selection").onclick=report(clearLibrarySelection);
+function libraryBatchInput(selection){
+  return {items:selection.map(({source_id,version_id})=>({source_id,version_id}))};
+}
+async function previewLibraryBatch(){
+  if(librarySelectionLocked()||!librarySelection.size)return;
+  const selection=[...librarySelection.values()],collection=selectedCollection;
+  const panel=field("library-batch-confirmation");
+  libraryBatchBusy=true;syncLibrarySelection();
+  field("library-detail").replaceChildren();
+  panel.replaceChildren();panel.hidden=false;
+  append(panel,"p","Checking deletion plans for "+selection.length+" selected sources…");
+  append(panel,"progress","").setAttribute("aria-label","Checking deletion plans");
+  panel.scrollIntoView({block:"nearest"});
+  try{
+    const plan=await call("/api/v2/library/batch-delete-plan",libraryBatchInput(selection));
+    if(collection!==selectedCollection||activePage!=="library-page")return;
+    libraryBatchPlan={selection,plan,collection};
+    renderLibraryBatchPlan();
+  }catch(error){
+    closeLibraryBatchPlan();throw error;
+  }finally{libraryBatchBusy=false;syncLibrarySelection();}
+}
+function renderLibraryBatchPlan(){
+  const {selection,plan}=libraryBatchPlan;
+  const panel=field("library-batch-confirmation");panel.replaceChildren();panel.hidden=false;
+  const names=new Map(selection.map(s=>[s.source_id,s.title]));
+  append(panel,"h3",plan.can_delete?"Permanently delete "+selection.length+" selected source"+(selection.length===1?"":"s")+"?":"Deletion blocked");
+  quietText(panel,"All versions of the selected sources and exclusively owned files will be deleted. Shared files needed by unselected sources remain. Deleted identities are suppressed from automatic re-collection.");
+  countsRow(panel,{versions:plan.versions,deleted_files:plan.deleted_files,preserved_shared_files:plan.preserved_shared_files,
+    ...(plan.discarded_candidates?{linked_staging:plan.discarded_candidates}:{}),
+    ...(plan.affected_consumer_deliveries?{consumer_revocations:plan.affected_consumer_deliveries}:{})},
+    {versions:"Accepted versions",deleted_files:"Files to delete",preserved_shared_files:"Shared files retained",
+     linked_staging:"Linked staged copies discarded",consumer_revocations:"Affected downstream deliveries"});
+  if(plan.affected_consumer_deliveries)quietText(panel,"Downstream revocation notices will be recorded; copies already held by consumers are not remotely erased.");
+  const sources=collapsible(panel,"Selected sources ("+selection.length+")");sources.open=true;
+  tableRows(sources,["Source","Versions","Status"],plan.items.map(item=>[
+    names.get(item.source_id)||"Selected source",item.versions,item.can_delete?"Ready":item.blockers.join("; ")]));
+  if(plan.blockers.length){
+    const issues=append(panel,"ul","");for(const issue of plan.blockers)append(issues,"li",issue);
+  }
+  const files=collapsible(panel,"Exact file plan ("+plan.files.length+" files)");
+  files.addEventListener("toggle",()=>{
+    if(files.open&&!files.querySelector("table"))tableRows(files,["File","Action"],
+      plan.files.map(e=>[e.root+":"+e.path,humanLabel(e.action)]));
+  });
+  const actions=append(panel,"div","");actions.className="toolbar";
+  if(plan.can_delete)button(actions,"Permanently delete "+selection.length+" source"+(selection.length===1?"":"s"),commitLibraryBatch,"danger solid");
+  else if(plan.items.some(i=>i.can_delete)&&plan.items.some(i=>!i.can_delete))
+    button(actions,"Exclude blocked sources",async()=>{
+      for(const item of plan.items)if(!item.can_delete)librarySelection.delete(item.source_id);
+      closeLibraryBatchPlan();await previewLibraryBatch();
+    });
+  button(actions,"Cancel",closeLibraryBatchPlan);
+}
+async function commitLibraryBatch(){
+  if(libraryBatchBusy||!libraryBatchPlan?.plan.can_delete)return;
+  const {selection,plan,collection}=libraryBatchPlan;
+  if(collection!==selectedCollection||activePage!=="library-page")throw Error("Collection changed; inspect a new deletion plan.");
+  libraryBatchBusy=true;syncLibrarySelection();
+  const panel=field("library-batch-confirmation");
+  panel.replaceChildren();append(panel,"p","Deleting "+selection.length+" confirmed sources…");
+  append(panel,"progress","").setAttribute("aria-label","Deleting selected sources");
+  let result;
+  try{
+    result=await call("/api/v2/library/batch-delete",{...libraryBatchInput(selection),digest:plan.digest});
+  }catch(error){
+    // The request may have committed some work before a transport failure.
+    // Do not retry it or leave a stale confirmation active.
+    librarySelection.clear();libraryBatchBusy=false;closeLibraryBatchPlan();
+    try{await library();}catch{}
+    void refreshNavigationCounts();
+    throw Error("Deletion result not confirmed. Check Library and Operations before retrying. "+error.message);
+  }
+  libraryBatchBusy=false;
+  const completed=new Set(result.items.filter(i=>i.status==="completed").map(i=>i.source_id));
+  for(const item of result.items)if(item.status==="completed"||item.status==="recovery_required")
+    librarySelection.delete(item.source_id);
+  closeLibraryBatchPlan();
+  await library(0,true);
+  void refreshNavigationCounts();
+  const status=field("status");
+  status.textContent="Deleted "+completed.size+" of "+selection.length+" selected sources.";
+  if(result.status!=="completed"){
+    field("notice").classList.add("error");
+    status.textContent+=" Batch stopped. "+(result.error||"Inspect Operations before retrying.");
+    if(result.items.some(i=>i.status==="recovery_required"))status.textContent+=" An unfinished deletion requires recovery.";
+  }
+}
+field("library-delete-selected").onclick=report(previewLibraryBatch);
+
+async function library(offset=0,keepSelection=false) {
+  if(libraryBatchBusy)throw Error("Finish the library deletion operation first.");
+  const filters={query:field("library-keyword").value||null,
     author:field("library-author").value?[field("library-author").value]:[],
     tags:field("library-tag").value?[field("library-tag").value]:[],
-    since:field("library-since").value||null,until:field("library-until").value||null,limit:25,offset,dashboard_previews:true});
+    since:field("library-since").value||null,until:field("library-until").value||null};
+  const signature=JSON.stringify(filters),epoch=++libraryLoadEpoch,collection=selectedCollection;
+  if(!keepSelection||signature!==libraryFilterSignature||libraryWithdrawn){librarySelection.clear();offset=0;}
+  libraryFilterSignature=signature;libraryWithdrawn=false;closeLibraryBatchPlan();
+  libraryLoading=true;syncLibrarySelection();
+  let data;
+  try{data=await call("/api/v2/library/search",{...filters,limit:25,offset,dashboard_previews:true});}
+  finally{if(epoch===libraryLoadEpoch){libraryLoading=false;syncLibrarySelection();}}
+  if(epoch!==libraryLoadEpoch||collection!==selectedCollection||activePage!=="library-page")return;
   const panel=field("library-results");panel.replaceChildren();field("library-detail").replaceChildren();
+  libraryRows=data.items;
   for(const row of data.items) {
+    // A newly accepted version must be selected explicitly.
+    if(librarySelection.has(row.source_id)&&librarySelection.get(row.source_id).version_id!==row.version_id)
+      librarySelection.delete(row.source_id);
     const section=append(panel,"section","");
-    append(section,"h3",row.metadata.title);
+    const heading=append(section,"div","");heading.className="library-card-heading";
+    const label=append(heading,"label","");label.className="library-select";
+    const check=append(label,"input","");check.type="checkbox";check.dataset.source=row.source_id;
+    check.setAttribute("aria-label","Select "+row.metadata.title);
+    check.onchange=report(()=>setLibrarySelected(row,check.checked));
+    append(heading,"h3",row.metadata.title);
     quietText(section,[row.kind,row.date_key||"Unknown date",...row.metadata.authors,"Coverage: "+humanLabel(row.coverage)].filter(Boolean).join(" · "));
     if(row.semantic_summary)append(section,"p",row.semantic_summary).className="source-summary";
     const tags=[...new Set([...(row.metadata.tags||[]),...(row.semantic_tags||[])])];
@@ -1797,17 +1967,24 @@ async function library(offset=0) {
   if(!data.items.length)emptyState(panel,"No matching saved sources.");
   if(data.unindexed)append(panel,"p",data.unindexed+" unindexed sources require reconciliation.");
   libraryNext=data.next_offset;field("library-next").hidden=libraryNext===null;
+  syncLibrarySelection();
 }
 field("library-filters").onsubmit=report(()=>library());
-field("library-next").onclick=report(()=>library(libraryNext));
+field("library-next").onclick=report(()=>library(libraryNext,true));
 field("show-withdrawn").onclick=report(async()=>{
-  const data=await call("/api/v2/library/withdrawn");const panel=field("library-results");
+  if(librarySelectionLocked())return;
+  const epoch=++libraryLoadEpoch,collection=selectedCollection;
+  const data=await call("/api/v2/library/withdrawn");
+  if(epoch!==libraryLoadEpoch||collection!==selectedCollection||activePage!=="library-page")return;
+  libraryWithdrawn=true;libraryRows=[];clearLibrarySelection();
+  const panel=field("library-results");
   panel.replaceChildren();field("library-detail").replaceChildren();field("library-next").hidden=true;
   for(const item of data.items){const row=append(panel,"section",item.source_id+" · withdrawn");
     button(row,"Plan permanent deletion",()=>deletionPlan("/api/v2/library/"+item.source_id,field("library-detail")));}
   if(!data.items.length)emptyState(panel,"No withdrawn sources.");
 });
 async function libraryDetail(record,selectedVersion=null,versions=null) {
+  if(libraryBatchBusy||libraryBatchPlan)throw Error("Finish or cancel the batch deletion confirmation first.");
   const base="/api/v2/library/"+record.source_id;
   const data=versions||await call(base+"/versions");
   const panel=field("library-detail");panel.replaceChildren();

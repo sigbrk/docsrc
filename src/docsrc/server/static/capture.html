@@ -83,6 +83,13 @@
 <label>Until <input id="library-until" placeholder="YYYY-MM-DD" maxlength="10"></label>
 <button class="primary">Search</button></form>
 <button id="show-withdrawn" class="quiet">Withdrawn sources</button>
+<div id="library-bulk" class="toolbar library-bulk" role="group" aria-label="Library batch selection" hidden>
+<label><input type="checkbox" id="library-select-page">Select page</label>
+<span id="library-selected-count" class="muted" aria-live="polite">0 selected</span>
+<button type="button" id="library-clear-selection" class="quiet" disabled>Clear selection</button>
+<button type="button" id="library-delete-selected" class="danger" disabled>Delete selected</button>
+</div>
+<section id="library-batch-confirmation" class="inline-confirmation" aria-live="polite" hidden></section>
 <div id="library-results" class="rows"></div><button id="library-next" hidden>Next sources</button><div id="library-detail" class="detail"></div>
 </section>
 <section id="index-page" class="dashboard-page" hidden>

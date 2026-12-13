@@ -499,3 +499,14 @@ pre.source-preview{font:14px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",sys
 .model-option span{font-size:12px}
 .model-option:hover,.model-option[aria-selected=true]{background:var(--accent-soft)}
 .model-option-empty{margin:0;padding:9px;color:var(--muted);font-size:13px}
+
+/* Active library selection uses the same compact controls as staging. */
+.library-bulk{position:sticky;top:65px;z-index:2;background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:10px 12px;margin:12px 0}
+.library-bulk #library-selected-count{flex:1}
+.library-card-heading{display:grid;grid-template-columns:24px minmax(0,1fr);align-items:start;gap:10px}
+.library-card-heading h3{margin:0 0 8px;min-width:0}
+.library-select{padding-top:3px;cursor:pointer;justify-content:center}
+.library-select input{margin:0;width:18px;height:18px}
+#library-results>section.library-selected{border-color:var(--accent)}
+#library-batch-confirmation progress{width:100%}
+#library-batch-confirmation .table-scroll{max-height:360px;overflow:auto}
