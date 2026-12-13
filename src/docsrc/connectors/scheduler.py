@@ -44,6 +44,15 @@ def _json(value: object) -> str:
     return json.dumps(value,ensure_ascii=True,sort_keys=True,separators=(",",":"),allow_nan=False)
 
 
+def _poll_counts(value: str) -> dict:
+    """Keep the public per-page counts while retaining window accounting."""
+    stored=json.loads(value)
+    if "page" in stored:
+        return stored
+    # Existing flat counts describe only the last page, not its whole window.
+    return {"page":stored,"window":None}
+
+
 def _stamp(value: datetime) -> str:
     if value.utcoffset() is None:
         raise ValueError("scheduler clock must be timezone-aware")
@@ -138,6 +147,12 @@ class Scheduler:
     def _view(self,row) -> dict:
         batch=self.db.execute("SELECT state,plan FROM connector_batches WHERE instance_id=?",(row["id"],)).fetchone()
         definition=json.loads(row["definition"])
+        accounting=_poll_counts(row["counts"])
+        # The durable disposition ledger is authoritative even for connectors
+        # that finished a scan before window accounting was introduced.
+        totals={item["disposition"]:item["n"] for item in self.db.execute(
+            "SELECT disposition,count(*) AS n FROM connector_items WHERE instance_id=? GROUP BY disposition",
+            (row["id"],))}
         active=bool(row["lease_until"] and row["lease_until"]>_stamp(self.clock()))
         ready=bool(batch and batch["state"]=="ready")
         progress={"phase":"admitting" if active and ready else "discovering" if active else
@@ -163,7 +178,8 @@ class Scheduler:
                 "generation":row["generation"],"enabled":bool(row["enabled"]),
                 "due_at":row["due_at"],"last_attempt":row["last_attempt"],"last_success":row["last_success"],
                 "lease_until":row["lease_until"],"failure_count":row["failure_count"],"coverage":row["coverage"],
-                "counts":json.loads(row["counts"]),"error_code":row["error_code"],"progress":progress,
+                "counts":accounting["page"],"window_summary":accounting["window"],"intake_totals":totals,
+                "error_code":row["error_code"],"progress":progress,
                 "window_begin":row["window_begin"],"window_end":row["window_end"],
                 "pending_batch":ready,
                 "batch_digest":fingerprint(json.loads(batch["plan"])) if batch and batch["state"]=="ready" else None}
@@ -320,12 +336,17 @@ class Scheduler:
         end=min(end,begin+timedelta(days=90))
         deadline=now+timedelta(seconds=definition.budget.seconds)
         epoch=row["lease_epoch"]+1
+        accounting=_poll_counts(row["counts"])
+        if not row["window_begin"] or accounting["window"] is None:
+            accounting["window"]={"begin":_stamp(begin),"end":_stamp(end),"pages":0,"counts":{},
+                "initial_backfill":not row["last_completed_end"] and definition.initial_mode=="backfill",
+                "from_start":not (row["window_begin"] and row["coverage"]=="continuation")}
         with self.db:
             changed=self.db.execute("""UPDATE connector_runtime SET lease_epoch=?,lease_until=?,last_attempt=?,
-                window_begin=?,window_end=? WHERE instance_id=? AND lease_epoch=?
+                window_begin=?,window_end=?,counts=? WHERE instance_id=? AND lease_epoch=?
                 AND (lease_until IS NULL OR lease_until<=?)
                 AND EXISTS (SELECT 1 FROM connector_instances i WHERE i.id=? AND i.config_revision=?)""",
-                (epoch,_stamp(deadline),_stamp(now),_stamp(begin),_stamp(end),instance_id,row["lease_epoch"],
+                (epoch,_stamp(deadline),_stamp(now),_stamp(begin),_stamp(end),_json(accounting),instance_id,row["lease_epoch"],
                  _stamp(now),instance_id,row["config_revision"])).rowcount
             if changed!=1:
                 raise LeaseLost("connector lease changed")
@@ -489,12 +510,19 @@ class Scheduler:
         due=now+timedelta(seconds=1 if continuation or catchup else lease.definition.interval_seconds)
         with self.db:
             self._fence(lease)
+            accounting=_poll_counts(self._row(lease.instance_id)["counts"])
+            window=accounting["window"]
+            window["pages"]+=1
+            accumulated=Counter(window["counts"])
+            accumulated.update(counts)
+            window["counts"]=dict(accumulated)
+            accounting["page"]=dict(counts)
             self.db.execute("""UPDATE connector_runtime SET cursor=?,due_at=?,last_success=?,lease_until=NULL,
                 failure_count=0,coverage=?,counts=?,error_code=NULL,
                 last_completed_end=CASE WHEN ? THEN last_completed_end ELSE window_end END,
                 window_begin=CASE WHEN ? THEN window_begin ELSE NULL END,
                 window_end=CASE WHEN ? THEN window_end ELSE NULL END WHERE instance_id=?""",
-                (_json(plan["cursor"]),_stamp(due),_stamp(now),plan["coverage"],_json(dict(counts)),
+                (_json(plan["cursor"]),_stamp(due),_stamp(now),plan["coverage"],_json(accounting),
                  continuation,continuation,continuation,lease.instance_id))
             self.db.execute("UPDATE connector_batches SET state='cleanup',plan='{}' WHERE instance_id=?",
                             (lease.instance_id,))

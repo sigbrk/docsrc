@@ -218,11 +218,11 @@ function tagList(parent,tags) {
   const box=append(parent,"div","");box.className="tag-list";
   tags.forEach(tag=>{append(box,"span",tag).className="tag";});
 }
-function countsRow(parent,counts) {
+function countsRow(parent,counts,labels={}) {
   if(!counts||!Object.keys(counts).length)return;
   const box=append(parent,"div","");box.className="count-strip";
   for(const [key,n] of Object.entries(counts)){
-    const metric=append(box,"div","");append(metric,"strong",formatNumber(n));append(metric,"span",humanLabel(key));
+    const metric=append(box,"div","");append(metric,"strong",formatNumber(n));append(metric,"span",labels[key]||humanLabel(key));
   }
 }
 function metricCard(parent,label,value,caption,tone,action) {
@@ -542,6 +542,8 @@ field("consumer-create").onsubmit=report(async()=>{
 let connectorKinds=[];
 let connectorLoad=0,connectorStatusLoad=0,connectorSignature="",connectorItems=[];
 const connectorBusy=new Set();
+const connectorCountLabels={replayed:"Already processed",staged:"Sent to staging",duplicate:"Library duplicates",
+  saved:"Saved",discarded:"Discarded",suppressed:"Suppressed"};
 function connectorError(code){
   if(!code)return "";
   if(/^http_\d{3}$/.test(code)){
@@ -607,26 +609,46 @@ function renderConnectors(items){
     badge(states,item.enabled?"enabled":"paused");
     if(running||localBusy)badge(states,"running","warn");
     else if(item.error_code)badge(states,"poll failed","danger");
-    else if(item.coverage)badge(states,item.coverage);
+    else if(item.coverage)badge(states,item.coverage==="provider_window"?"Window finished (provider-limited)":item.coverage);
     if(item.pending_batch&&!running)badge(states,"Pending batch","warn");
     quietText(row,humanLabel(item.definition.kind)+" · "+(item.enabled?"Next: "+shortDate(item.due_at)+" · ":"")+"Last success: "+shortDate(item.last_success));
     if(item.last_attempt)quietText(row,"Last attempt: "+shortDate(item.last_attempt));
+    const definition=item.definition;
+    quietText(row,"Initial collection: "+(definition.initial_mode==="backfill"?
+      "Backfill "+definition.backfill_days+" day"+(definition.backfill_days===1?"":"s"):humanLabel(definition.initial_mode)));
     if(progress.account)quietText(row,progress.account+" · Account "+progress.account_number+" / "+progress.accounts+" · Page "+progress.page);
     if(running||localBusy||item.pending_batch){
       const status=append(row,"div","");status.setAttribute("role","status");status.className="connector-progress";
       if(progress.total!=null){
         meter(status,running?"Processing discovered items":"Current batch",progress.completed,progress.total,
           progress.completed+" / "+progress.total);
-        countsRow(status,progress.counts);
+        countsRow(status,progress.counts,connectorCountLabels);
       }else{
         quietText(status,running?"Retrieving provider page…":"Starting or continuing collection…");
         append(status,"progress","").setAttribute("aria-label","Discovering sources");
       }
     }
     if(item.error_code&&!running)quietText(row,connectorError(item.error_code)+(item.failure_count?" ("+item.failure_count+" consecutive failures)":""));
+    const summary=item.window_summary;
+    if(summary){
+      const group=append(row,"div","");group.className="connector-window-summary";
+      append(group,"h4",summary.initial_backfill?"Initial backfill results":item.window_begin?"Current collection window":"Last collection window");
+      quietText(group,shortDate(summary.begin)+" – "+shortDate(summary.end)+" · "+summary.pages+" completed page"+(summary.pages===1?"":"s"));
+      if(!summary.from_start)quietText(group,"Partial totals: earlier pages were collected before window accounting was available.");
+      const totals={saved:0,staged:0,replayed:0,...summary.counts};
+      countsRow(group,totals,connectorCountLabels);
+      if(item.pending_batch)quietText(group,"Current pending page is shown separately above.");
+    }else if(item.last_success){
+      quietText(row,"Full totals for the previous window were not recorded.");
+    }
+    if(Object.keys(item.intake_totals||{}).length){
+      append(row,"h4","Total intake since connector creation");
+      countsRow(row,item.intake_totals,connectorCountLabels);
+      quietText(row,"Recorded intake outcomes; later staging decisions are not reflected here.");
+    }
     if(Object.keys(item.counts||{}).length){
-      quietText(row,"Last completed page");
-      countsRow(row,item.counts);
+      const details=collapsible(row,"Last completed page");
+      countsRow(details,item.counts,connectorCountLabels);
     }
     if(!running&&!localBusy&&!item.error_code&&item.coverage==="continuation")
       quietText(row,item.enabled?"More pages queued automatically.":"More pages available; Run once continues the window.");

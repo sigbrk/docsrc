@@ -146,6 +146,9 @@ class SchedulerTest(unittest.TestCase):
             self.assertIsNone(result["error_code"])
             self.assertEqual(result["coverage"],"continuation")
             self.assertEqual(result["counts"],{"replayed":0,"staged":2})
+            self.assertEqual(result["window_summary"]["counts"],{"replayed":0,"staged":2})
+            self.assertEqual(result["window_summary"]["pages"],1)
+            self.assertTrue(result["window_summary"]["from_start"])
             self.assertEqual(json.loads(db.execute("SELECT cursor FROM connector_runtime").fetchone()[0]),{"opaque":{"page":1}})
             self.assertEqual(len(stage.list(LOCAL_OWNER)["items"]),2)
             self.assertEqual(list(i.work.iterdir()),[])
@@ -158,7 +161,43 @@ class SchedulerTest(unittest.TestCase):
             self.assertEqual(follow.calls[0].end,adapter.calls[0].end)
             self.assertEqual(len(lib.list(LOCAL_OWNER)),1)
             self.assertEqual(final["coverage"],"complete_window")
+            self.assertEqual(final["window_summary"]["counts"],{"replayed":0,"staged":2,"saved":1})
+            self.assertEqual(final["window_summary"]["pages"],2)
+            self.assertEqual(final["intake_totals"],{"staged":2,"saved":1})
             self.assertEqual(db.execute("SELECT count(*) FROM connector_batches").fetchone()[0],0)
+
+    def test_empty_final_page_keeps_backfill_totals_and_next_window_resets(self):
+        adapter=FixtureAdapter(lambda c,x:PollResult((discovery(x),),{"page":1},"continuation"))
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);scheduler=self.scheduler(lib,adapter)
+            definition=self.fixture().model_copy(update={"initial_mode":"backfill","backfill_days":1})
+            scheduler.configure(LOCAL_OWNER,definition)
+            first=scheduler.poll(LOCAL_OWNER,"fixture")
+            self.assertEqual(first["window_summary"]["counts"],{"replayed":0,"staged":1})
+            self.assertTrue(first["window_summary"]["initial_backfill"])
+            # A successful empty final page must not replace the window totals.
+            adapter.run=lambda c,x:PollResult((),{"page":2},"provider_window")
+            self.now+=timedelta(seconds=1)
+            last=scheduler.poll(LOCAL_OWNER,"fixture")
+            self.assertEqual(last["counts"],{"replayed":0})
+            self.assertEqual(last["window_summary"]["counts"],{"replayed":0,"staged":1})
+            self.assertEqual(last["window_summary"]["pages"],2)
+            self.assertEqual(last["intake_totals"],{"staged":1})
+            self.assertEqual(scheduler.list(LOCAL_OWNER)[0]["window_summary"],last["window_summary"])
+            # Older completed windows cannot be reconstructed from their
+            # last-page count, but their recorded intake totals remain visible.
+            with db:
+                db.execute("UPDATE connector_runtime SET counts=?", (json.dumps(last["counts"]),))
+            old=scheduler.list(LOCAL_OWNER)[0]
+            self.assertIsNone(old["window_summary"])
+            self.assertEqual(old["intake_totals"],{"staged":1})
+            self.now+=timedelta(hours=1)
+            adapter.run=lambda c,x:PollResult((discovery(x),),{"page":3},"provider_window")
+            next_window=scheduler.poll(LOCAL_OWNER,"fixture")
+            self.assertEqual(next_window["window_summary"]["counts"],{"replayed":1})
+            self.assertFalse(next_window["window_summary"]["initial_backfill"])
+            self.assertEqual(next_window["window_summary"]["pages"],1)
+            self.assertEqual(next_window["intake_totals"],{"staged":1})
 
     def test_expired_lease_and_config_revision_fences(self):
         with open_installation(self.state) as (i,db):

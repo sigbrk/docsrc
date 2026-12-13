@@ -204,7 +204,10 @@ async function waitUntil(check, description, timeout=30000) {
     const holdFirstPoll=new Promise(resolve=>{finishFirstPoll=resolve;});
     const pollResult=(phase)=>({...corrected,
       last_attempt:new Date().toISOString(),coverage:phase===3?"provider_window":phase===2?"continuation":null,
-      counts:phase>=2?{saved:3,replayed:0}:{},progress:phase===1?{
+      counts:phase===3?{replayed:0}:phase===2?{saved:3,replayed:0}:{},
+      window_summary:phase>=2?{begin:"2026-01-01T00:00:00Z",end:"2026-01-02T00:00:00Z",
+        initial_backfill:true,from_start:true,pages:phase-1,counts:{saved:3,replayed:0}}:null,
+      intake_totals:phase>=2?{saved:3}:{},progress:phase===1?{
         phase:"admitting",completed:1,total:3,counts:{saved:1},page:1,account:"https://x.com/Fixture",
         account_number:1,accounts:1
       }:{phase:"idle",completed:0,total:null,counts:{}}});
@@ -232,6 +235,11 @@ async function waitUntil(check, description, timeout=30000) {
       await twitterRow.getByRole("button",{name:"Run once",exact:true}).and(page.locator(":enabled")).waitFor();
       assert.equal(pollCalls,2);
       await twitterRow.filter({hasText:"Last completed page"}).waitFor();
+      const summary=twitterRow.locator(".connector-window-summary");
+      await summary.filter({hasText:"Initial backfill results"}).waitFor();
+      assert.equal(await summary.locator(".count-strip>div").filter({hasText:"Saved"}).locator("strong").textContent(),"3");
+      assert.equal(await summary.getByText("Already processed",{exact:true}).count(),1);
+      assert.equal(await twitterRow.getByText("Total intake since connector creation",{exact:true}).count(),1);
     }finally{
       finishFirstPoll();
       await page.unroute(pollPath);
