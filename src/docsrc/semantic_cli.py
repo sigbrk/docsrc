@@ -18,7 +18,10 @@ from .core.semantic_registry import SemanticRegistry
 def configure(parser, filters) -> None:
     actions = parser.add_subparsers(dest="index_action", required=True)
     actions.add_parser("status")
-    reset=actions.add_parser("reset",help="preview or explicitly reset selected current classifications for reindexing")
+    preflight=actions.add_parser("preflight",help="locally check selected notes and publication prerequisites; no model calls")
+    filters(preflight)
+    preflight.add_argument("--max-input-tokens",type=int,default=40000)
+    reset=actions.add_parser("reset",help="preview or explicitly reset selected current classifications or partial sections")
     filters(reset)
     reset.add_argument("--source-id",action="append",default=[],help="exact source ID; repeatable")
     reset.add_argument("--all",action="store_true",help="select all indexed sources in the collection")
@@ -118,6 +121,8 @@ def execute(library, actor, args, selection):
         recent=recent_jobs(library,actor,collection)
         return {"installation_id": library.installation.id, "collection": collection, **reg.status(actor, collection),
                 "recent_jobs":recent,"recent_contract":recent_contract(recent)}
+    if action == "preflight":
+        return pipeline.preflight(library,actor,collection,selection(args),max_input_tokens=args.max_input_tokens)
     from .core import semantic_review as review
     if action == "reset":
         return review.reset_indexing(library,actor,collection,selection(args),source_ids=tuple(args.source_id),
@@ -220,6 +225,21 @@ def run(args, *, invoke=_invoke, provider=infer_classification) -> dict:
     pinned = None
     oversized = []
     for _ in range(args.max_batches):
+        # A previous paid batch may have committed but not published. Never
+        # spend another call until that local work can complete.
+        status = invoke(state,collection,["status"])
+        if pinned is not None and status["installation_id"]!=pinned:
+            raise Conflict("installation changed during semantic run")
+        pinned,collection=status["installation_id"],status["collection"]
+        if status["running_job"] is not None:
+            raise Conflict("settle running semantic batch before starting another")
+        pending=status["pending_publication"]
+        while pending:
+            publication=invoke(state,collection,["publish","--expect-installation",pinned,"--limit","128"])
+            if publication["failures"] or publication["pending"]>=pending:
+                return {"collection":collection,"batches":batches,"error_code":"publication_failed",
+                        "publication":publication,"oversized":oversized}
+            pending=publication["pending"]
         prepared = invoke(state, collection, prepared_args + (["--expect-installation", pinned] if pinned else []))
         if pinned is not None and prepared["installation_id"] != pinned:
             raise Conflict("installation changed during semantic run")

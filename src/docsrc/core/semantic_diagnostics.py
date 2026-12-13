@@ -114,6 +114,8 @@ def validation_detail(exc: Exception, stage: str) -> dict:
 def prepare_detail(exc: Exception, stage: str) -> dict:
     if stage=="credentials":
         return local_detail("prepare_credentials")
+    if stage=="publication":
+        return local_detail("publication_failed")
     if str(exc)=="taxonomy alone exceeds input budget; consolidate or increase budget":
         return local_detail("prepare_context")
     if str(exc)=="reconcile missing catalog projections before indexing":

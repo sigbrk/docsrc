@@ -461,10 +461,22 @@ def reset_indexing(library, actor: Actor, collection: str, selection, *,
     rows=db.execute("""SELECT s.id AS source_id, v.id AS version_id, sc.job_id
         FROM sources s JOIN versions v ON v.id=s.current_version_id
         JOIN library_catalog c ON c.source_id=s.id AND c.version_id=v.id
-        JOIN semantic_classifications sc ON (sc.collection,sc.source_id,sc.version_id)=(s.collection,s.id,v.id)
-        WHERE """+" AND ".join(conditions)+" ORDER BY s.id LIMIT ?",(*args,limit+1)).fetchall()
+        LEFT JOIN semantic_classifications sc ON (sc.collection,sc.source_id,sc.version_id)=(s.collection,s.id,v.id)
+        WHERE (sc.source_id IS NOT NULL OR EXISTS (
+            SELECT 1 FROM semantic_sections p JOIN semantic_jobs j ON (j.collection,j.id)=(p.collection,p.job_id)
+            WHERE p.collection=s.collection AND p.source_id=s.id AND p.version_id=v.id
+              AND p.mode='section' AND j.state='succeeded'))
+        AND """+" AND ".join(conditions)+" ORDER BY s.id LIMIT ?",(*args,limit+1)).fetchall()
     more=len(rows)>limit
-    items=[dict(r) for r in rows[:limit]]
+    items=[]
+    for row in rows[:limit]:
+        # Partial progress can advance without a taxonomy revision change;
+        # bind the precise completed ranges to the confirmation as well.
+        jobs=[r[0] for r in db.execute("""SELECT p.job_id FROM semantic_sections p
+            JOIN semantic_jobs j ON (j.collection,j.id)=(p.collection,p.job_id)
+            WHERE p.collection=? AND p.source_id=? AND p.version_id=? AND j.state='succeeded'
+            ORDER BY p.start_char,p.job_id""",(collection,row["source_id"],row["version_id"]))]
+        items.append({**dict(row),"section_jobs":jobs})
     plan={"installation_id":library.installation.id,"collection":collection,"revision":revision,
           "items":items,"more":more}
     digest=fingerprint(plan)

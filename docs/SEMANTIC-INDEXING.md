@@ -23,6 +23,21 @@ Optional per-collection library organization, independent of admission classific
 
 ## Manual indexing workflow (development branch)
 
+Before a large run, complete any legacy link repair and verify a coordinated
+backup. Run `doc doctor --deep`, then `doc index preflight --max-input-tokens 40000`
+with the same source filters and input budget as the planned run. Preflight
+uses the actual local publication renderer and verifies managed Markdown,
+occupied projection destinations, existing visible projections and generated-view
+ownership. It makes no model call and claims no batch. Inspect `can_index`,
+`blockers`, `findings` and `pending_publication`; repair reported problems
+before indexing. It is not a substitute for a deep artifact audit or the
+synthetic hosted `doc index check` with the chosen model. The live batch
+preparation also checks local publication prerequisites for selected sources
+before inference. Blocked sources remain unindexed and are explicitly reported.
+Already committed publication is retried locally before additional inference.
+Partial long-document section progress can be explicitly reset with the same
+digest-confirmed reset workflow as completed classifications.
+
 Select `--model codex` to reuse the configured Codex model and native login, or `--model codex:MODEL` to override the model. No extra API key is required for an already authenticated Codex CLI. Direct OpenAI and OpenRouter remain optional and require the corresponding environment credential. Explicitly select a compatible model. This sends the selected document text and taxonomy to a hosted service; use only a provider/account permitted to process that material. OpenRouter is requested not to route to data-collection providers, but this is not a guarantee of zero retention.
 
     doc --collection finance index run --author @haremfinacer --model openai:MODEL --allow-hosted --max-batches 10

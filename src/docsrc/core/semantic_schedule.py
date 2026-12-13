@@ -325,17 +325,32 @@ class Scheduler:
             # Credentials and the actual source version are rechecked for each
             # call. New captures or revisions are excluded by the snapshot.
             key_for(run.model)
+            stage="publication"
+            if SemanticRegistry(self.db).status(actor,run.collection)["pending_publication"]:
+                publication=pipeline.publish_pending(self.library,actor,run.collection,limit=128)
+                if publication["failures"]:
+                    return self._report_manual(run,"failed","publication_failed",
+                                               detail=diagnostics.local_detail("publication_failed"))
+                if publication["pending"]:
+                    # Drain bounded local work on subsequent ticks before
+                    # authorizing another model call.
+                    return self._report_manual(run,"running")
             stage="prepare"
             prepared=pipeline.prepare(self.library,actor,run.collection,run.selection,run.model,
                 max_input_tokens=run.max_input_tokens,max_documents=run.max_documents,
                 version_ids=tuple(sorted(run.versions)))
         except (CoreError,ValueError,OSError) as exc:
-            return self._report_manual(run,"failed","prepare_failed",detail=diagnostics.prepare_detail(exc,stage))
+            return self._report_manual(run,"failed","publication_failed" if stage=="publication" else "prepare_failed",
+                                       detail=diagnostics.prepare_detail(exc,stage))
         if prepared["batch"] is None:
             blocked=bool(prepared["oversized"] or prepared["scan_limited"])
             state="blocked" if blocked else "completed"
             reason="blocked_sources" if blocked else "snapshot_changed"
             report=self._report_manual(run,state,reason)
+            # Keep blocked-source diagnostics visible to status polling even
+            # after the in-memory manual run has settled.
+            self._manual_reports[run.collection].update(oversized=prepared["oversized"],
+                                                        scan_limited=prepared["scan_limited"])
             return {**report,"oversized":prepared["oversized"],"scan_limited":prepared["scan_limited"]}
         run.attempted+=1
         run.job_id=prepared["batch"]["id"]
@@ -396,6 +411,14 @@ class Scheduler:
                 "max_output_tokens":max_output_tokens,"max_documents":max_documents,
                 "max_sources":max_sources,"max_batches":max_batches})
             if not versions:
+                # All classifications may already exist after a crash
+                # between commit and publication. No inference is needed.
+                if SemanticRegistry(self.db).status(actor,collection)["pending_publication"]:
+                    publication=pipeline.publish_pending(self.library,actor,collection,limit=128)
+                    if publication["failures"] or publication["pending"]:
+                        return {"state":"failed" if publication["failures"] else "idle",
+                                "reason":"publication_failed" if publication["failures"] else "publication_pending",
+                                "scope":scope,"publication":publication,"oversized":[],"scan_limited":False}
                 return {"state":"idle","reason":"no_matching_sources" if not scope["matched"] else "already_indexed",
                         "scope":scope,"oversized":[],"scan_limited":False}
             run=ManualRun(uuid4().hex,collection,model,selection,versions,len(versions),max_batches,
@@ -630,6 +653,9 @@ class Scheduler:
                 report=pipeline.publish_pending(self.library,actor,collection,limit=row["max_documents"])
                 if report["failures"]:
                     self._advance(row,"publication_failed",pause=True)
+                    return True
+                if report["pending"]:
+                    self._advance(row,"publication_pending")
                     return True
             prepared=pipeline.prepare(self.library,actor,collection,Selection(**json.loads(row["selector"])),
                 row["model"],max_input_tokens=row["max_input_tokens"],max_documents=row["max_documents"],

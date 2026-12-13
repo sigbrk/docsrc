@@ -89,8 +89,12 @@ New topics must have their parents defined and be used by at least one
 document or its assigned descendants. Propose only the new nodes genuinely
 needed by the supplied documents. Do not rename, remove, or redefine
 existing topics.
-Use concise single-line summaries of what the actual source argues; respect
-uncertainty, quoted material and coverage. Never invent source IDs or citations.
+Use concise, nonempty single-line summaries of what the actual source argues;
+respect uncertainty, quoted material and coverage. Each summary and topic
+description must fit in 1024 UTF-8 bytes; each label and alias in 160 UTF-8
+bytes; each ASCII path in 240 characters. Supply at most 32 aliases per topic.
+Use no control characters or line breaks in these fields.
+Never invent source IDs or citations.
 For a document carrying section_start, section_end, and total_chars, classify
 only the supplied section, not the absent parts of the document. For a document
 with section_summaries, synthesize one short overall summary using all supplied
@@ -285,6 +289,67 @@ def _long_payload(db, collection: str, source_id: str, doc: dict,
     return payload,sections.Section("section",body_digest,len(body),start,end),None
 
 
+def preflight(library, actor: Actor, collection: str, selection: Selection, *,
+              max_input_tokens: int = 40000) -> dict:
+    """Local publication audit. No model calls, claims or registry changes."""
+    if type(max_input_tokens) is not int or not MIN_INPUT_TOKENS <= max_input_tokens <= MAX_INPUT_TOKENS:
+        raise ValueError("invalid semantic input budget")
+    actor.require(collection, save=True)
+    if not actor.can_manage_identity:
+        raise CoreError("semantic indexing requires owner access")
+    from .semantic_notes import check_publishable
+    from .semantic_review import provisional_ids
+    from .author_views import check_inventory
+    from .status import status as library_status
+    reg = SemanticRegistry(library.db)
+    catalog = Catalog(library)
+    revision, taxonomy = reg.taxonomy(actor, collection, include_provisional=True)
+    base = _prompt_tokens({"topics": compact_topics(taxonomy, provisional_ids(library.db,collection)),
+                           "documents": []})
+    state = reg.status(actor,collection)
+    health = library_status(library,actor,collection)
+    blockers = []
+    if state["running_job"]:
+        blockers.append("settle running semantic job")
+    if health["recovery_required"]:
+        blockers.append("settle unfinished managed operations")
+    if state["schedule"] and state["schedule"]["enabled"]:
+        blockers.append("pause automatic indexing for a stable preflight")
+    if catalog.missing_count(actor,collection):
+        blockers.append("reconcile missing catalog projections")
+    if base >= max_input_tokens:
+        blockers.append("taxonomy alone exceeds input budget")
+    try:
+        library.require_promotion_fence(collection)
+        check_inventory(library,collection)
+    except (CoreError,OSError,ValueError) as exc:
+        blockers.append(str(exc)[:2048])
+    checked = failed = 0
+    findings = []
+    offset = 0
+    while True:
+        rows = catalog.rows(actor,selection,collection,limit=128,offset=offset)
+        if not rows:
+            break
+        for row in rows:
+            checked += 1
+            try:
+                check_publishable(library,actor,collection,row["source_id"],row["version_id"])
+            except (CoreError,OSError,ValueError) as exc:
+                failed += 1
+                if len(findings)<1000:
+                    findings.append({"source_id":row["source_id"],"version_id":row["version_id"],
+                                     "path":row["visible_markdown_path"],"reason":str(exc)[:2048]})
+        offset += len(rows)
+    return {"installation_id":library.installation.id,"collection":collection,
+            "checked":checked,"publication_blocked":failed,"findings":findings,
+            "findings_truncated":failed>len(findings),"blockers":blockers,
+            "can_index":not blockers and failed==0,
+            "taxonomy_revision":revision,"taxonomy_input_tokens":base,"max_input_tokens":max_input_tokens,
+            "indexed":state["indexed"],"unindexed":state["unindexed"],
+            "partial_sources":state["partial_sources"],"pending_publication":state["pending_publication"]}
+
+
 def prepare(library, actor: Actor, collection: str, selection: Selection, model: str, *,
             max_input_tokens: int, max_documents: int = 64,
             schedule: tuple[int,str] | None = None,
@@ -318,6 +383,7 @@ def prepare(library, actor: Actor, collection: str, selection: Selection, model:
     if base >= max_input_tokens:
         raise CoreError("taxonomy alone exceeds input budget; consolidate or increase budget")
     estimated = base
+    from .semantic_notes import check_publishable
     blocked = []
     long_candidate = None
     section = None
@@ -337,26 +403,47 @@ def prepare(library, actor: Actor, collection: str, selection: Selection, model:
                 body = clean_tweet_body(body)
             doc = {"version_id": row["version_id"], "kind": row["kind"], "coverage": row["coverage"],
                    "title": row["metadata"]["title"], "date": row["date_key"], "text": body}
-            # Reserve per-document schema slot overhead; the final exact
-            # serialized estimate below is authoritative.
-            tokens = sx_tokens(_json(doc)) + 64
+            tokens = sx_tokens(_json(doc))
             has_progress = bool(sections.progress(library.db,collection,row["source_id"],row["version_id"]))
-            if base + tokens > max_input_tokens or has_progress:
+            # The schema's document slots grow with the batch. Test the
+            # exact wire estimate instead of failing an entire claim at the
+            # final boundary. Avoid serializing a giant body with the entire
+            # taxonomy when the body alone already exceeds the budget.
+            fits_alone = not has_progress and tokens <= max_input_tokens + 64 and (
+                _prompt_tokens({"topics":topics,"documents":[doc]}) <= max_input_tokens)
+            if not fits_alone:
                 if long_candidate is None:
+                    try:
+                        check_publishable(library,actor,collection,row["source_id"],row["version_id"],raw=raw)
+                    except (CoreError,OSError,ValueError):
+                        if len(blocked)<100:
+                            blocked.append({"source_id":row["source_id"],"version_id":row["version_id"],
+                                            "estimated_tokens":tokens,"reason":"publication_blocked"})
+                        continue
                     candidate, part, reason = _long_payload(library.db,collection,row["source_id"],doc,topics,max_input_tokens)
                     if candidate is not None:
                         long_candidate = (candidate, part)
                 else:
                     reason = None
                 if len(blocked) < 100:
-                    blocked.append({"version_id": row["version_id"], "estimated_tokens": tokens,
+                    blocked.append({"source_id":row["source_id"],"version_id": row["version_id"], "estimated_tokens": tokens,
                                     "reason": reason or "deferred_sections"})
                 continue
-            if estimated + tokens > max_input_tokens:
+            payload["documents"].append(doc)
+            proposed = _prompt_tokens(payload)
+            if proposed > max_input_tokens:
+                payload["documents"].pop()
                 stop = True
                 break
-            payload["documents"].append(doc)
-            estimated += tokens
+            try:
+                check_publishable(library,actor,collection,row["source_id"],row["version_id"],raw=raw)
+            except (CoreError,OSError,ValueError):
+                payload["documents"].pop()
+                if len(blocked)<100:
+                    blocked.append({"source_id":row["source_id"],"version_id":row["version_id"],
+                                    "estimated_tokens":tokens,"reason":"publication_blocked"})
+                continue
+            estimated = proposed
             if len(payload["documents"]) >= max_documents:
                 stop = True
                 break

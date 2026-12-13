@@ -101,6 +101,37 @@ class SchedulerTest(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM delivery_events").fetchone()[0],3)
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
 
+    def test_manual_run_does_not_repeat_inference_when_publication_is_blocked(self):
+        from dataclasses import asdict
+        from docsrc.core import semantic_pipeline as pipeline
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            receipt=self.save(lib,"first")
+            prepared=pipeline.prepare(lib,LOCAL_OWNER,"reference",Selection(),"openai:fixture",
+                                       max_input_tokens=40000,max_documents=1)
+            response=self.provider("openai:fixture","",prepared["payload"],max_output_tokens=1024)
+            pipeline.complete(lib,LOCAL_OWNER,"reference",prepared["batch"]["id"],asdict(response))
+            # Simulate an external edit after the paid result was committed.
+            visible=self.vault/receipt.markdown_path
+            raw=visible.read_bytes()
+            visible.write_bytes(b"external edit")
+            self.save(lib,"second")
+            worker=self.worker(lib)
+            started=worker.start_manual(LOCAL_OWNER,"reference","classify","openai:fixture",
+                max_input_tokens=40000,max_output_tokens=1024,max_documents=1)
+            self.assertEqual(started["state"],"failed")
+            self.assertEqual(started["reason"],"publication_failed")
+            self.assertEqual(len(self.calls),1)
+            self.assertIsNone(worker.flight)
+            self.assertEqual(visible.read_bytes(),b"external edit")
+            visible.write_bytes(raw)
+            started=worker.start_manual(LOCAL_OWNER,"reference","classify","openai:fixture",
+                max_input_tokens=40000,max_output_tokens=1024,max_documents=1)
+            self.assertEqual(started["state"],"running")
+            self.finish(worker)
+            self.assertEqual(len(self.calls),2)
+            self.assertEqual(SemanticRegistry(db).status(LOCAL_OWNER,"reference")["indexed"],2)
+
     def test_finite_manual_run_reuses_taxonomy_and_excludes_new_sources(self):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db)

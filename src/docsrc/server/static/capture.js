@@ -2309,7 +2309,7 @@ field("index-check-scope").onclick=report(()=>checkIndexScope());
 function runReason(reason){
   return ({scope_exhausted:"All selected document versions classified.",snapshot_changed:"Some selected versions changed, were withdrawn or were indexed elsewhere.",batch_limit:"Model-call limit reached.",
     operator_stop:"Stopped at your request.",operator_cancelled:"Current batch cancelled; no further batches will start.",
-    source_changed:"A source changed during indexing.",blocked_sources:"Remaining sources need attention (section or input limits).",
+    source_changed:"A source changed during indexing.",blocked_sources:"Remaining sources need attention. Run doc index preflight to check local notes, or review section/input limits.",publication_pending:"Classifications are committed; publish the remaining notes without another model call.",
     provider_error:"Model request failed.",invalid_response:"Model response failed validation.",publication_failed:"Classification committed, but note publication needs attention.",
     prepare_failed:"Could not prepare the next batch. Check scope, credentials and taxonomy/input budget.",
     interrupted:"Job was interrupted."})[reason]||humanLabel(reason||"");

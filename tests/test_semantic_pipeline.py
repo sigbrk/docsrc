@@ -410,6 +410,52 @@ class SemanticPipelineTest(unittest.TestCase):
             retry=self.prepare(lib,budget=4000)
             self.assertEqual([d["version_id"] for d in retry["payload"]["documents"]],[replacement.version_id])
 
+    def test_preflight_and_prepare_refuse_unpublishable_note_without_claiming_it(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            good=self.save(lib,"good","Funding analysis.")
+            bad=self.save(lib,"bad","Trade analysis.")
+            hidden=(self.vault/bad.markdown_path).with_name(".version-"+bad.version_id+".md")
+            hidden.write_bytes(b"untracked conflicting file")
+            before=db.total_changes
+            audit=pipeline.preflight(lib,LOCAL_OWNER,"reference",Selection())
+            self.assertEqual(db.total_changes,before)
+            self.assertEqual(audit["checked"],2)
+            self.assertFalse(audit["can_index"])
+            self.assertEqual(audit["publication_blocked"],1)
+            self.assertEqual(audit["findings"][0]["source_id"],bad.source_id)
+            self.assertEqual(hidden.read_bytes(),b"untracked conflicting file")
+            p=self.prepare(lib)
+            self.assertEqual([d["version_id"] for d in p["payload"]["documents"]],[good.version_id])
+            self.assertEqual(p["oversized"][0]["reason"],"publication_blocked")
+            self.finish(lib,p,result(p,additions=[topic("monetary","Monetary"),topic("monetary/liquidity","Liquidity")]))
+            self.assertIsNone(self.prepare(lib)["batch"])
+            hidden.unlink()
+            p=self.prepare(lib)
+            self.assertEqual([d["version_id"] for d in p["payload"]["documents"]],[bad.version_id])
+
+    def test_reset_partial_sections_without_completed_classification(self):
+        from docsrc.core.semantic_review import reset_indexing
+        from docsrc.core.semantic_sections import progress
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            receipt=self.save(lib,"long","Dollar funding constraints. "*4000)
+            p=self.prepare(lib,budget=4000)
+            self.assertEqual(p["section"]["mode"],"section")
+            self.finish(lib,p,result(p,additions=[topic("monetary","Monetary"),topic("monetary/liquidity","Liquidity")]))
+            plan=reset_indexing(lib,LOCAL_OWNER,"reference",Selection(),source_ids=(receipt.source_id,))
+            self.assertEqual(plan["count"],1)
+            self.assertEqual(plan["items"][0]["section_jobs"],[p["batch"]["id"]])
+            self.assertIsNone(plan["items"][0]["job_id"])
+            p=self.prepare(lib,budget=4000)
+            self.finish(lib,p,result(p))
+            with self.assertRaises(Conflict):
+                reset_indexing(lib,LOCAL_OWNER,"reference",Selection(),source_ids=(receipt.source_id,),confirm=plan["digest"])
+            plan=reset_indexing(lib,LOCAL_OWNER,"reference",Selection(),source_ids=(receipt.source_id,))
+            reset_indexing(lib,LOCAL_OWNER,"reference",Selection(),source_ids=(receipt.source_id,),confirm=plan["digest"])
+            self.assertEqual(progress(db,"reference",receipt.source_id,receipt.version_id),[])
+            self.assertEqual(self.prepare(lib,budget=4000)["section"]["start"],0)
+
     def test_long_source_sections_resume_and_publish_union_only_after_final(self):
         from docsrc.core.semantic_sections import progress
         body = ("# Funding\n\n" + "Dollar funding constraints. "*180 +

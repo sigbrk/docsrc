@@ -17,7 +17,7 @@ from .collections import local_collection_actor, require_collection_writable
 from .commands import Actor, Conflict, CoreError, IntegrityError
 from .filesystem import fsync_dir, verify, write_new
 from .models import fingerprint, sha256
-from .semantic import render_enrichment
+from .semantic import Classification, Taxonomy, render_enrichment
 from .semantic_registry import SemanticRegistry
 
 if TYPE_CHECKING:
@@ -223,6 +223,39 @@ def _finish(library: Library, intent) -> None:
         db.execute("UPDATE semantic_note_intents SET phase='cleanup' WHERE collection=? AND source_id=?",
                    (collection, source_id))
     _cleanup(library, intent, plan)
+
+
+def check_publishable(library: Library, actor: Actor, collection: str, source_id: str,
+                      version_id: str, *, raw: bytes | None = None) -> None:
+    """Read-only verification of the local prerequisites for enrichment.
+
+    No claim, model call, recovery or file mutation. For an unclassified
+    source, use a synthetic summary solely to exercise the real renderer.
+    Actual model-generated content is still validated at commit/publication.
+    """
+    actor.require(collection, save=True)
+    if not actor.can_manage_identity:
+        raise CoreError("semantic note publication is not authorized")
+    accepted = _accepted(library.db, collection, source_id, version_id)
+    projection = _projection(library.db, collection, source_id)
+    _, _, old = _context(library, collection, source_id, version_id, accepted, projection)
+    if raw is None:
+        raw = _verify(library, accepted)
+    elif len(raw) != accepted["size"] or sha256(raw) != accepted["sha256"]:
+        raise IntegrityError("accepted Markdown changed before publication check")
+    if projection:
+        _verify(library, old)
+    if library.db.execute("""SELECT 1 FROM semantic_classifications
+            WHERE collection=? AND source_id=? AND version_id=?""",
+            (collection, source_id, version_id)).fetchone():
+        _render(library, collection, source_id, version_id, raw)
+        return
+    # Exercise the same presentation and frontmatter code used at publication.
+    from .tweet_presentation import render_note
+    rendered = render_enrichment(render_note(library, version_id, raw),
+                                 Classification(version_id, (), "Publication preflight."), Taxonomy(()))
+    if len(rendered) > len(raw) + MAX_ENRICHMENT_GROWTH:
+        raise CoreError("semantic frontmatter exceeds enrichment budget")
 
 
 def publish(library: Library, actor: Actor, collection: str, source_id: str,
