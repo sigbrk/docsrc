@@ -70,7 +70,14 @@ def legacy_scope(definition: ScheduleDefinition,config: TwitterSettings,contract
 def states(row,definition: ScheduleDefinition,config: TwitterSettings,now: datetime) -> tuple[dict,str|None]:
     raw=json.loads(row["counts"])
     if "author_schedule" in raw:
-        return raw["author_schedule"],raw.get("selected_author")
+        result=raw["author_schedule"]
+        # Some earlier conversions retained connector-wide counts in the
+        # selected author's incomplete window. They are not author statistics.
+        for state in result.values():
+            summary=state["counts"]["window"]
+            if state.get("legacy_index") is not None and summary and not summary.get("from_start") and len(config.accounts)>1:
+                state["counts"]={"page":{},"window":None}
+        return result,raw.get("selected_author")
     # Previous runtime represented a fixed window across the account list.
     # Accounts before its active index completed that window; those after it
     # retain the previous common watermark. Preserve the exact active cursor.
@@ -106,6 +113,8 @@ def states(row,definition: ScheduleDefinition,config: TwitterSettings,now: datet
                     # The old window/page counters were connector-wide, not
                     # author-specific. Never attribute them to this author.
                     state["counts"]={"page":{},"window":None}
+                elif (summary:=state["counts"]["window"]) and summary.get("initial_backfill") and summary.get("from_start"):
+                    summary.setdefault("activity_count",sum(v for k,v in summary["counts"].items() if k!="replayed"))
         if index==0 and not row["window_begin"]:
             state["due_at"]=min(row["due_at"],stamp(now))
             if len(config.accounts)==1:

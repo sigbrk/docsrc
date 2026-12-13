@@ -758,7 +758,7 @@ class Scheduler:
         account=next(a for a in config.accounts if canonical_author(a.author_url)==lease.author_key)
         if completed:
             seconds=(lease.end-ts.activity_start(lease.definition,account,state)).total_seconds()
-            if seconds>0:
+            if seconds>0 and root["window"].get("from_start"):
                 state["rate_per_day"]=ts.update_rate(state.get("rate_per_day"),root["window"].get("activity_count",0),seconds)
             state["interval_seconds"]=ts.allocated_interval(self.db,self.clock(),definition,config,account,state.get("rate_per_day"))
         state.update({k:row[k] for k in ts.RUNTIME_FIELDS},counts={"page":root["page"],"window":root["window"]})

@@ -194,33 +194,41 @@ async function waitUntil(check, description, timeout=30000) {
     assert.equal(twitter.definition.settings.accounts[0].backfill_days,1);
     assert.equal(twitter.definition.settings.accounts[0].monitoring_reason,"Fixture hardware specialist");
     const twitterRow=page.locator("#connector-list>section").filter({hasText:"Fixture timeline"});
-    await twitterRow.getByRole("button",{name:"Edit",exact:true}).click();
-    await editor.getByLabel("Display name (optional)",{exact:true}).fill("Unsaved name");
-    await editor.getByLabel("Minimum poll interval (minutes)",{exact:true}).fill("10");
-    await editor.getByRole("button",{name:"Cancel",exact:true}).click();
-    await editor.locator("form").waitFor({state:"detached"});
+    const connectorInline=twitterRow.locator(":scope > .connector-inline-editor");
+    await twitterRow.getByRole("button",{name:"Connector settings",exact:true}).click();
+    await connectorInline.getByLabel("Display name (optional)",{exact:true}).fill("Unsaved name");
+    await connectorInline.getByLabel("Minimum poll interval (minutes)",{exact:true}).fill("10");
+    const refreshed=page.waitForResponse(r=>r.url().endsWith("/connectors/status")&&r.status()===200);
+    await refreshed;
+    assert.equal(await connectorInline.getByLabel("Display name (optional)",{exact:true}).inputValue(),"Unsaved name");
+    assert.equal(await editor.locator("form").count(),0);
+    await connectorInline.getByRole("button",{name:"Cancel",exact:true}).click();
+    await connectorInline.locator("form").waitFor({state:"detached"});
     const unchanged=cli("connectors","list").items.find(x=>x.id==="browser-twitter");
     assert.equal(unchanged.revision,twitter.revision);
     assert.deepEqual(unchanged.definition,twitter.definition);
-    await twitterRow.getByRole("button",{name:"Edit",exact:true}).click();
-    for(const name of ["ID","Kind","Author initial collection","Author backfill days","Author profile URL"])
-      assert.equal(await editor.getByLabel(name,{exact:true}).isDisabled(),true,name+" is locked");
-    assert.equal(await editor.getByRole("button",{name:"Add account",exact:true}).count(),1);
-    assert.equal(await editor.getByLabel("Include replies",{exact:true}).isDisabled(),false);
-    await editor.getByRole("button",{name:"Correct handle capitalization",exact:true}).click();
-    await editor.getByLabel("Author profile URL",{exact:true}).fill("https://x.com/Fixture");
-    await editor.getByLabel("Download media",{exact:true}).selectOption("all");
-    assert.equal(await editor.getByLabel("Max image size (MiB)",{exact:true}).inputValue(),"2.5");
-    await editor.getByLabel("Monitoring reason (optional)",{exact:true}).fill("AI hardware and accelerators");
-    await editor.getByRole("button",{name:"Add account",exact:true}).click();
-    const newAuthor=editor.locator(".provider-rows>fieldset").last();
+    const firstAuthor=twitterRow.locator('.watched-author').filter({hasText:"@fixture"});
+    await firstAuthor.getByRole("button",{name:"Edit",exact:true}).click();
+    const authorInline=firstAuthor.locator(".connector-inline-editor");
+    for(const name of ["Author initial collection","Author backfill days","Author profile URL"])
+      assert.equal(await authorInline.getByLabel(name,{exact:true}).isDisabled(),true,name+" is locked");
+    assert.equal(await authorInline.getByLabel("Include replies",{exact:true}).isDisabled(),false);
+    await authorInline.getByRole("button",{name:"Correct handle capitalization",exact:true}).click();
+    await authorInline.getByLabel("Author profile URL",{exact:true}).fill("https://x.com/Fixture");
+    await authorInline.getByLabel("Download media",{exact:true}).selectOption("all");
+    assert.equal(await authorInline.getByLabel("Max image size (MiB)",{exact:true}).inputValue(),"2.5");
+    await authorInline.getByLabel("Monitoring reason (optional)",{exact:true}).fill("AI hardware and accelerators");
+    await authorInline.getByRole("button",{name:"Save changes",exact:true}).click();
+    await twitterRow.locator(".monitoring-reason").filter({hasText:"AI hardware and accelerators"}).waitFor();
+    await twitterRow.getByRole("button",{name:"Add author",exact:true}).click();
+    const newAuthor=connectorInline.locator(".provider-rows>fieldset");
     await newAuthor.getByLabel("Author profile URL",{exact:true}).fill("https://x.com/second");
     await newAuthor.getByLabel("Author initial collection",{exact:true}).selectOption("backfill");
     await newAuthor.getByLabel("Author backfill days",{exact:true}).fill("3");
     await newAuthor.getByLabel("Monitoring reason (optional)",{exact:true}).fill("AI model testing");
     await newAuthor.getByLabel("Monitor author",{exact:true}).uncheck();
-    await editor.getByRole("button",{name:"Save connector",exact:true}).click();
-    await editor.locator("form").waitFor({state:"detached"});
+    await connectorInline.getByRole("button",{name:"Add author",exact:true}).click();
+    await connectorInline.locator("form").waitFor({state:"detached"});
     await twitterRow.waitFor();
     const corrected=cli("connectors","list").items.find(x=>x.id==="browser-twitter");
     assert.equal(corrected.generation,twitter.generation);
@@ -243,7 +251,14 @@ async function waitUntil(check, description, timeout=30000) {
       counts:phase===3?{replayed:0}:phase===2?{saved:3,replayed:0}:{},
       window_summary:phase>=2?{begin:"2026-01-01T00:00:00Z",end:"2026-01-02T00:00:00Z",
         initial_backfill:true,from_start:true,pages:phase-1,counts:{saved:3,replayed:0}}:null,
-      intake_totals:phase>=2?{saved:3}:{},progress:phase===1?{
+      intake_totals:phase>=2?{saved:3}:{},
+      authors:corrected.authors.map((author,index)=>index?author:{...author,
+        coverage:phase===3?"provider_window":"continuation",
+        counts:phase>=2?{saved:3,replayed:0}:{},
+        intake_totals:phase>=2?{saved:3}:{},
+        window_summary:phase>=2?{begin:"2026-01-01T00:00:00Z",end:"2026-01-02T00:00:00Z",
+          initial_backfill:true,from_start:true,pages:phase-1,counts:{saved:3,replayed:0}}:null}),
+      progress:phase===1?{
         phase:"admitting",completed:1,total:3,counts:{saved:1},page:1,account:"https://x.com/Fixture",
         account_number:1,accounts:1
       }:{phase:"idle",completed:0,total:null,counts:{}}});
@@ -257,25 +272,29 @@ async function waitUntil(check, description, timeout=30000) {
       const input=route.request().postDataJSON();
       assert.equal(input.action,"poll");
       assert.equal(input.generation,corrected.generation);
+      assert.equal(input.author_url,"https://x.com/Fixture");
       pollCalls++;
       if(pollCalls===1){pollPhase=1;await holdFirstPoll;pollPhase=2;}
       else pollPhase=3;
       await route.fulfill({status:200,contentType:"application/json",body:JSON.stringify(pollResult(pollPhase))});
     });
     try{
-      await twitterRow.getByRole("button",{name:"Run once",exact:true}).click();
-      await twitterRow.getByLabel("Processing discovered items",{exact:true}).waitFor();
-      assert.equal(await twitterRow.getByLabel("Processing discovered items",{exact:true}).getAttribute("value"),"1");
-      assert.equal(await twitterRow.getByRole("button",{name:"Run once",exact:true}).isDisabled(),true);
+      const busyAuthor=twitterRow.locator(".watched-author").filter({hasText:"@Fixture"});
+      await busyAuthor.locator("details[data-author] > summary").click();
+      await busyAuthor.getByRole("button",{name:"Poll now",exact:true}).click();
+      await busyAuthor.getByLabel("Processing discovered items",{exact:true}).waitFor();
+      assert.equal(await busyAuthor.getByLabel("Processing discovered items",{exact:true}).getAttribute("value"),"1");
+      assert.equal(await busyAuthor.getByRole("button",{name:"Poll now",exact:true}).isDisabled(),true);
       finishFirstPoll();
-      await twitterRow.getByRole("button",{name:"Run once",exact:true}).and(page.locator(":enabled")).waitFor();
+      await busyAuthor.getByRole("button",{name:"Poll now",exact:true}).and(page.locator(":enabled")).waitFor();
       assert.equal(pollCalls,2);
-      await twitterRow.filter({hasText:"Last completed page"}).waitFor();
-      const summary=twitterRow.locator(".connector-window-summary");
+      assert.equal(await busyAuthor.locator("details[data-author]").getAttribute("open"),"");
+      const summary=busyAuthor.locator(".connector-window-summary");
       await summary.filter({hasText:"Initial backfill results"}).waitFor();
       assert.equal(await summary.locator(".count-strip>div").filter({hasText:"Saved"}).locator("strong").textContent(),"3");
       assert.equal(await summary.getByText("Already processed",{exact:true}).count(),1);
-      assert.equal(await twitterRow.getByText("Total intake since connector creation",{exact:true}).count(),1);
+      assert.equal(await twitterRow.getByText("Collection watch-list totals",{exact:true}).count(),1);
+      assert.equal(await busyAuthor.getByText("Recorded author intake",{exact:true}).count(),1);
     }finally{
       finishFirstPoll();
       await page.unroute(pollPath);
@@ -325,6 +344,7 @@ async function waitUntil(check, description, timeout=30000) {
     await page.locator("#capture-feedback").getByRole("button",{name:"Open staging",exact:true}).click();
     const staged=page.locator("#results .stage-card").first();
     await staged.locator(".rendered-markdown").filter({hasText:"A staged browser input"}).waitFor();
+    await page.locator("#staging-nav-count").filter({hasText:/^1$/}).waitFor();
     assert.equal(await staged.locator(".rendered-markdown").count(),1);
     assert.equal(await staged.getByRole("button",{name:/Read acquired content/}).count(),0);
     assert.equal(await staged.locator(".stage-toggle").getAttribute("aria-expanded"),"true");
@@ -341,6 +361,7 @@ async function waitUntil(check, description, timeout=30000) {
     await aside;
     await page.locator("#status").filter({hasText:"Open Staging → Set aside to restore it."}).waitFor();
     await staged.waitFor({state:"detached"});
+    await page.locator("#staging-nav-count").waitFor({state:"hidden"});
     await page.getByRole("group",{name:"Staging views"}).getByRole("button",{name:"Set aside",exact:true}).click();
     await staged.getByRole("button",{name:"Restore to inbox",exact:true}).waitFor();
     assert.equal(await staged.locator(".rendered-markdown").count(),0);
@@ -357,6 +378,8 @@ async function waitUntil(check, description, timeout=30000) {
     await action;
     await page.locator("#status").getByRole("button",{name:"Approved and saved to library. · Open in Library",exact:true}).click();
     await page.locator("#library-detail .rendered-markdown").filter({hasText:"A staged browser input"}).waitFor();
+    await page.locator("#staging-nav-count").waitFor({state:"hidden"});
+    await page.locator("#library-nav-count").filter({hasText:/^1$/}).waitFor();
     const libraryCard=page.locator("#library-results>section").first();
     assert.equal(await libraryCard.getByRole("button",{name:"Versions",exact:true}).count(),0);
     const read=libraryCard.getByRole("button",{name:"Read saved content",exact:true});
@@ -656,6 +679,13 @@ async function waitUntil(check, description, timeout=30000) {
     await page.locator("#library-detail .rendered-markdown").filter({hasText:"Biology-only fixture"}).waitFor();
     assert.equal(cli("--collection","biology","library","list").length,1);
     assert.equal(cli("--collection","reference","library","list").length,0);
+    const countPattern="**/collections/biology/navigation-counts";
+    await page.route(countPattern,route=>route.fulfill({status:200,contentType:"application/json",body:JSON.stringify({library:12400,staging:0})}));
+    try{
+      await page.locator("#library-nav-count").filter({hasText:"12.4k"}).waitFor();
+      assert.equal(await page.locator("#library-nav-count").getAttribute("title"),"12,400 active sources");
+    }finally{await page.unroute(countPattern);}
+    await page.locator("#library-nav-count").filter({hasText:/^1$/}).waitFor();
     // The capture producer intentionally escapes supplied plain text.
     // Use a real Markdown document to qualify formatting in the preview.
     const markdownFixture=path.join(root,"preview.md");

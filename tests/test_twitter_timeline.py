@@ -479,6 +479,9 @@ class TimelineTest(unittest.TestCase):
             self.assertEqual(merged["authors"][1]["backfill_days"],1)
             self.assertEqual(merged["authors"][1]["page"],2)
             self.assertEqual(merged["authors"][1]["window_begin"],source["authors"][0]["window_begin"])
+            self.assertEqual([a["intake_totals"] for a in merged["authors"]],[{"staged":1},{"staged":1}])
+            self.assertEqual(merged["intake_totals"],{"staged":2})
+            self.assertEqual(merged["unattributed_intake"],{})
             after=json.loads(db.execute("SELECT counts FROM connector_runtime WHERE instance_id='target'").fetchone()[0])
             self.assertEqual(before["author_schedule"]["https://x.com/second"]["cursor"],
                              after["author_schedule"]["https://x.com/second"]["cursor"])
@@ -486,6 +489,86 @@ class TimelineTest(unittest.TestCase):
             self.assertEqual(len(scheduler.list(owner)),1)
             self.assertEqual(len(Staging(lib).list(LOCAL_OWNER)["items"]),2)
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
+
+    def test_initial_backfill_seeds_rate_and_author_totals_across_pages(self):
+        current=[NOW]
+        calls=[]
+        def get(url,*_):
+            handle=urlsplit(url).path.split("/")[-2]
+            calls.append(handle)
+            self.assertEqual(handle,"busy")
+            second=parse_qs(urlsplit(url).query).get("cursor")==["older"]
+            posts=[node(n,author=handle,date=NOW-timedelta(hours=12 if second else 1))
+                   for n in range(31,61) if second] or [
+                   node(n,author=handle,date=NOW-timedelta(hours=1)) for n in range(1,31)]
+            return page(*posts,bottom=None if second else "older")
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);owner=local_installation_actor(db)
+            scheduler=Scheduler(lib,get=get,clock=lambda:current[0])
+            initial=scheduler.configure(owner,ScheduleDefinition(id="seed",kind="twitter",settings={"accounts":[
+                {"author_url":"https://x.com/quiet","enabled":False},
+                {"author_url":"https://x.com/busy","initial_mode":"backfill","backfill_days":1,"media":"none"}]}))
+            first=scheduler.poll(owner,"seed",author_url="https://x.com/busy",
+                                 expected_revision=initial["revision"],expected_generation=initial["generation"])
+            self.assertEqual(first["authors"][1]["intake_totals"],{"staged":30})
+            self.assertEqual(first["authors"][0]["intake_totals"],{})
+            self.assertIsNone(first["authors"][1]["rate_per_day"])
+            self.assertEqual(first["authors"][1]["window_summary"]["pages"],1)
+            self.assertEqual(scheduler.poll(owner,"seed",author_url="https://x.com/quiet")["deferred_reason"],"provider_pacing")
+            current[0]+=timedelta(seconds=5)
+            final=scheduler.poll(owner,"seed",author_url="https://x.com/busy")
+            author=final["authors"][1]
+            self.assertEqual(author["rate_per_day"],60)
+            self.assertEqual(author["interval_seconds"],450)
+            self.assertEqual(author["window_summary"]["activity_count"],60)
+            self.assertEqual(author["window_summary"]["pages"],2)
+            self.assertEqual(author["intake_totals"],{"staged":60})
+            self.assertEqual(final["unattributed_intake"],{})
+            self.assertEqual(calls,["busy","busy"])
+            self.assertEqual(db.execute("SELECT count(*) FROM stage_candidates WHERE state='inbox'").fetchone()[0],60)
+        with open_installation(self.state) as (i,db):
+            result=Scheduler(Library(i,db),clock=lambda:current[0]).list(local_installation_actor(db))[0]
+            self.assertEqual(result["authors"][1]["intake_totals"],{"staged":60})
+            self.assertEqual(result["authors"][1]["rate_per_day"],60)
+
+    def test_reconstruct_legacy_author_totals_only_from_exact_retained_records(self):
+        current=[NOW]
+        def get(url,*_):
+            handle=urlsplit(url).path.split("/")[-2]
+            return page(node(101 if handle=="first" else 102,author=handle))
+        from docsrc.core.commands import ReviewCommand
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);owner=local_installation_actor(db)
+            scheduler=Scheduler(lib,get=get,clock=lambda:current[0])
+            configured=scheduler.configure(owner,ScheduleDefinition(id="history",kind="twitter",initial_mode="available",
+                settings={"accounts":[{"author_url":"https://x.com/first","media":"none","include_thread":False},
+                                      {"author_url":"https://x.com/second","media":"none","include_thread":False}]}))
+            scheduler.poll(owner,"history",author_url="https://x.com/first")
+            current[0]+=timedelta(seconds=5)
+            scheduler.poll(owner,"history",author_url="https://x.com/second")
+            staging=Staging(lib)
+            first=next(x for x in staging.list(owner)["items"] if x["tweet_preview"]["handle"]=="first")
+            staging.save_timeline(owner,"save-history",first["candidate_id"],first["revision"])
+            # Model the pre-attribution schedule: it retained the old exact
+            # request/receipt ledger, but did not store per-author counters.
+            raw=json.loads(db.execute("SELECT counts FROM connector_runtime WHERE instance_id='history'").fetchone()[0])
+            raw.pop("intake_by_author")
+            with db:
+                db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id='history'",(json.dumps(raw),))
+            restored=scheduler.list(owner)[0]
+            self.assertEqual([a["intake_totals"] for a in restored["authors"]],[{"staged":1},{"staged":1}])
+            self.assertEqual(restored["unattributed_intake"],{})
+            second=staging.list(owner)["items"][0]
+            staging.review(owner,ReviewCommand("discard-history",second["candidate_id"],second["revision"],"discard"))
+            partial=scheduler.list(owner)[0]
+            self.assertEqual([a["intake_totals"] for a in partial["authors"]],[{"staged":1},{}])
+            self.assertEqual(partial["unattributed_intake"],{"staged":1})
+            # A configuration update persists the recovered counters; ledger
+            # totals remain authoritative, with uncertain records separate.
+            saved=scheduler.configure(owner,ScheduleDefinition.model_validate(configured["definition"]).model_copy(update={"label":"Restored"}),
+                                       expected_revision=partial["revision"])
+            self.assertEqual(saved["intake_totals"],{"staged":2})
+            self.assertEqual(saved["unattributed_intake"],{"staged":1})
 
     def test_timeline_save_without_downloads_and_already_prepared(self):
         from docsrc.core.commands import ReviewCommand
