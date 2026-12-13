@@ -875,7 +875,13 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if post and match[2]=="actions":
                 m=self._model(ReviewInput)
-                self._json(200,asdict(staging.review(actor,ReviewCommand(m.request_id,match[1],m.revision,m.action,m.allow_hosted_vision),collection)))
+                if m.action=="save_tweet":
+                    if m.allow_hosted_vision:
+                        raise ValueError("timeline save does not authorize hosted vision")
+                    receipt=staging.save_timeline(actor,m.request_id,match[1],m.revision,collection)
+                else:
+                    receipt=staging.review(actor,ReviewCommand(m.request_id,match[1],m.revision,m.action,m.allow_hosted_vision),collection)
+                self._json(200,asdict(receipt))
                 return
         raise HttpError(404,"unknown route")
 

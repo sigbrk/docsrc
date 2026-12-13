@@ -304,6 +304,27 @@ class TimelineTest(unittest.TestCase):
                 self.assertEqual(scheduler.poll(owner,"watch-reference")["counts"]["replayed"],1)
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
 
+    def test_timeline_save_without_downloads_and_already_prepared(self):
+        from docsrc.core.commands import ReviewCommand
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);staging=Staging(lib)
+            for sid,prepared in ((42,False),(43,True)):
+                request=fetch_page("https://x.com/fixture",begin=BEGIN,end=NOW,include_thread=False,
+                    media="none",get=lambda *_:page(node(sid,media={"photos":[{"url":PHOTO}]}))).items[0].request
+                candidate=staging.stage(LOCAL_OWNER,IntakeRequest(f"stage-{sid}","reference",AdmissionPolicy.STAGE,request))
+                with patch("docsrc.acquisition.tweet.live_http",side_effect=AssertionError("no additional downloads")) as transport:
+                    if prepared:
+                        candidate=staging.review(LOCAL_OWNER,ReviewCommand(f"acquire-{sid}",candidate.candidate_id,
+                            candidate.revision,"acquire"))
+                        self.assertEqual(staging.show(LOCAL_OWNER,candidate.candidate_id)["tweet_preview"]["text"],f"Synthetic post {sid}")
+                    saved=staging.save_timeline(LOCAL_OWNER,f"save-{sid}",candidate.candidate_id,candidate.revision)
+                    self.assertEqual(saved.status,"promoted")
+                    self.assertEqual(staging.save_timeline(LOCAL_OWNER,f"save-{sid}",candidate.candidate_id,candidate.revision),saved)
+                    self.assertEqual(staging.list(LOCAL_OWNER)["items"],[])
+                    transport.assert_not_called()
+            self.assertEqual(len(lib.list(LOCAL_OWNER)),2)
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
+
     def test_frozen_staging_media_policy_and_authorization(self):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db)

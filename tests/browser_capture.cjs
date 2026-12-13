@@ -654,13 +654,20 @@ async function waitUntil(check, description, timeout=30000) {
     const stagingPattern="**/collections/reference/staging?*";
     const tweetText="Already retained tweet <script>fixture()</script>\nSecond line";
     const preview={author:"Fixture Writer",handle:"fixture",published_at:"2026-01-01T12:00:00Z",
-      text:tweetText,url:"https://x.com/fixture/status/42",truncated:false,has_media:true,
+      text:tweetText,url:"https://x.com/fixture/status/42",truncated:false,has_media:true,media_mode:"none",include_thread:false,
       quote:{author:"Other Writer",handle:"other",published_at:"2026-01-01T11:00:00Z",
         text:"Quoted fixture post",url:"https://x.com/other/status/41",truncated:false,has_media:false}};
+    let tweetSaved=false;
+    const tweetActionPattern="**/collections/reference/staging/"+"a".repeat(32)+"/actions";
+    await page.route(tweetActionPattern,route=>{
+      assert.equal(route.request().postDataJSON().action,"save_tweet");
+      tweetSaved=true;
+      return route.fulfill({status:200,contentType:"application/json",body:JSON.stringify({status:"promoted",revision:3})});
+    });
     await page.route(stagingPattern,route=>route.fulfill({status:200,contentType:"application/json",body:JSON.stringify({
-      items:[{candidate_id:"a".repeat(32),state:"inbox",retrieval:"unacquired",revision:1,auto_acquire:false,
+      items:tweetSaved?[]:[{candidate_id:"a".repeat(32),state:"inbox",retrieval:"unacquired",revision:1,auto_acquire:false,
         input:{locator:preview.url,profile:"tweet"},tweet_preview:preview}],
-      capacity:{items:1,max_items:1000,bytes:1024,max_bytes:1048576,overflow_policy:"oldest-first"},next_offset:null})}));
+      capacity:{items:tweetSaved?0:1,max_items:1000,bytes:1024,max_bytes:1048576,overflow_policy:"oldest-first"},next_offset:null})}));
     try{
       await page.getByRole("button",{name:"Staging",exact:true}).click();
       const tweet=page.locator("#results .stage-card").filter({hasText:"Fixture Writer"});
@@ -668,11 +675,15 @@ async function waitUntil(check, description, timeout=30000) {
       assert.equal(await tweet.locator(".staged-tweet-text").first().textContent(),tweetText);
       assert.equal(await tweet.locator("blockquote .staged-tweet-text").textContent(),"Quoted fixture post");
       assert.equal(await tweet.locator("script,img").count(),0);
-      assert.equal(await tweet.getByRole("button",{name:"Acquire",exact:true}).isVisible(),true);
+      assert.equal(await tweet.getByRole("button",{name:"Save",exact:true}).isVisible(),true);
+      assert.ok(!(await tweet.getByRole("button",{name:"Set aside",exact:true}).getAttribute("class")||"").includes("quiet"));
       assert.equal(await tweet.getByRole("button",{name:"Review "+"a".repeat(32),exact:true}).getAttribute("aria-expanded"),"false");
       await tweet.getByRole("checkbox").check();
-      assert.equal(await page.getByRole("button",{name:"Acquire selected",exact:true}).isVisible(),true);
-    }finally{await page.unroute(stagingPattern);}
+      assert.equal(await page.getByRole("button",{name:"Save selected",exact:true}).isVisible(),true);
+      await tweet.getByRole("button",{name:"Save",exact:true}).click();
+      await tweet.waitFor({state:"detached"});
+      assert.equal(tweetSaved,true);
+    }finally{await page.unroute(stagingPattern);await page.unroute(tweetActionPattern);}
     if(!trusted) {
       await page.getByRole("button",{name:"Sign out",exact:true}).click();
       await page.getByLabel("Access token").waitFor();

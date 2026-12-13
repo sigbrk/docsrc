@@ -68,6 +68,8 @@ def _timeline_preview(directory: Path, request: dict, *, detail: bool) -> dict |
     except (ValueError,TypeError,AttributeError,OverflowError):
         # A malformed provider record is not a verified preview.
         return None
+    result["media_mode"]=request["tweet_media"]
+    result["include_thread"]=request["tweet_thread"]
     if isinstance(node.get("quote"),dict):
         try:
             result["quote"]=post(node["quote"],8192 if detail else 2048)
@@ -466,6 +468,14 @@ class Staging:
                 outputs.append(output)
             result["outputs"] = outputs
             result["baseline"] = json.loads(row["baseline"])
+            # A previously acquired timeline request still has its original
+            # evidence. Keep the inbox readable after acquisition as well.
+            if row["input_payload"] and row["input_payload"]!=row["prepared_payload"]:
+                original, input_plan=self._payload(row,"input_payload")
+                if input_plan["kind"]=="request":
+                    timeline=_timeline_preview(original,input_plan["request"],detail=preview)
+                    if timeline is not None:
+                        result["tweet_preview"]=timeline
         else:
             directory, plan = self._payload(row, "input_payload")
             request = plan["request"]
@@ -543,6 +553,51 @@ class Staging:
             self._release(row,"promoted_cleanup")
         self._cleanup()
         return self._receipt(self._row(row["collection"],row["id"]),command.request_id)
+
+    def save_timeline(self,actor: Actor,request_id: str,candidate_id: str,expected_revision: int,
+                      collection: str="reference") -> StageReceipt:
+        """Explicit one-click approval of a retained timeline candidate.
+
+        Use the existing durable acquire and promote commands. Each has its
+        own stable binding; never skip the accepted-source baseline fence.
+        An interrupted acquisition/promotion is not automatically repeated.
+        """
+        self._review_permission(actor,collection)
+        actor.require(collection,save=True)
+        require_collection_writable(self.db,collection)
+        # Validate the client ID and revision before deriving internal IDs.
+        ReviewCommand(request_id,candidate_id,expected_revision,"promote")
+        key=fingerprint(["timeline-save",request_id])
+        acquisition=ReviewCommand("timeline-acquire-"+key,candidate_id,expected_revision,"acquire")
+        promotion_id="timeline-promote-"+key
+        args=(actor.id,collection)
+        acquired=self.db.execute("SELECT 1 FROM review_requests WHERE actor=? AND collection=? AND id=?",
+                                 (*args,acquisition.request_id)).fetchone()
+        promoted=self.db.execute("SELECT 1 FROM review_requests WHERE actor=? AND collection=? AND id=?",
+                                 (*args,promotion_id)).fetchone()
+        promotion=ReviewCommand(promotion_id,candidate_id,expected_revision+int(bool(acquired)),"promote")
+        if promoted:
+            return self.review(actor,promotion,collection)
+        if acquired:
+            # Revalidate the acquisition binding; a failed or uncertain
+            # attempt is rejected by review rather than silently retried.
+            self.review(actor,acquisition,collection)
+            return self.review(actor,promotion,collection)
+        row=self._row(collection,candidate_id)
+        if row["state"]!="inbox" or row["revision"]!=expected_revision:
+            raise Conflict("candidate changed; inspect before saving")
+        directory,plan=self._payload(row,"input_payload")
+        if plan["kind"]!="request" or _timeline_preview(directory,plan["request"],detail=False) is None:
+            raise CoreError("direct timeline save requires verified retained tweet evidence")
+        if plan["request"].get("vision_model"):
+            raise CoreError("hosted vision requires separate authorized review")
+        self.library.require_promotion_fence(collection)
+        if row["retrieval"]=="ready":
+            return self.review(actor,promotion,collection)
+        if row["retrieval"] not in {"unacquired","failed","uncertain"}:
+            raise Conflict("candidate acquisition is pending")
+        self.review(actor,acquisition,collection)
+        return self.review(actor,ReviewCommand(promotion_id,candidate_id,expected_revision+1,"promote"),collection)
 
     def review(self, actor: Actor, command: ReviewCommand,
                collection: str = "reference") -> StageReceipt:

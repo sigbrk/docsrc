@@ -1116,7 +1116,7 @@ serve(Path(sys.argv[1]),port=0,authentication="required")
         focal["quote"]=node("41","Quoted evidence","Other")
         data=json.dumps({"code":200,"results":[focal]}).encode()
         item=fetch_page("https://x.com/Fixture",begin=now-timedelta(days=1),end=now,
-                        get=lambda *_:data).items[0]
+                        include_thread=False,media="none",get=lambda *_:data).items[0]
         with open_installation(self.state) as (installation,db):
             lib=Library(installation,db)
             receipt=Staging(lib).stage(LOCAL_OWNER,IntakeRequest("timeline-preview","reference",AdmissionPolicy.STAGE,item.request))
@@ -1131,8 +1131,17 @@ serve(Path(sys.argv[1]),port=0,authentication="required")
         detail=self.owner_call("GET","/api/v2/staging/"+receipt.candidate_id)
         self.assertEqual(detail["tweet_preview"],staged["tweet_preview"])
         self.assertEqual(detail["revision"],staged["revision"])
+        self.assertEqual(detail["tweet_preview"]["media_mode"],"none")
+        self.assertFalse(detail["tweet_preview"]["include_thread"])
         self.assertEqual(self.owner_call("GET","/api/v2/library")["items"],[])
         self.assertNotEqual(self.http("GET","/api/v2/staging",headers=self.bearer())[0],200)
+        action={"request_id":str(uuid4()),"revision":staged["revision"],"action":"save_tweet"}
+        endpoint="/api/v2/staging/"+receipt.candidate_id+"/actions"
+        saved=self.owner_call("POST",endpoint,action)
+        self.assertEqual(saved["status"],"promoted")
+        self.assertEqual(self.owner_call("POST",endpoint,action),saved)
+        self.assertEqual(self.owner_call("GET","/api/v2/staging")["items"],[])
+        self.assertEqual(len(self.owner_call("GET","/api/v2/library")["items"]),1)
 
     def test_url_stage_and_explicit_bookmark_use_shared_core(self):
         # A blocked synthetic native acquisition proves that staging is
