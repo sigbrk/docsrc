@@ -540,11 +540,30 @@ field("consumer-create").onsubmit=report(async()=>{
   await consumers();
 });
 let connectorKinds=[];
+let connectorLoad=0;
 async function connectors() {
-  const data=await call("/api/v2/connectors");
-  connectorKinds=data.kinds;
+  const generation=++connectorLoad;
+  const create=field("connector-new");
+  create.disabled=true;
+  connectorKinds=[];
   const panel=field("connector-list");panel.replaceChildren();
   field("connector-editor").replaceChildren();
+  quietText(panel,"Loading connector catalogue…");
+  let data;
+  try{
+    data=await call("/api/v2/connectors");
+    if(!Array.isArray(data.kinds)||!data.kinds.length||!Array.isArray(data.items))
+      throw Error("No connector catalogue returned by the service.");
+  }catch(error){
+    if(generation!==connectorLoad)return;
+    panel.replaceChildren();
+    quietText(panel,"Could not load connectors: "+error.message);
+    button(panel,"Retry",()=>connectors());
+    return;
+  }
+  if(generation!==connectorLoad)return;
+  connectorKinds=data.kinds;
+  panel.replaceChildren();
   for(const item of data.items) {
     const row=append(panel,"section","");
     append(row,"h3",item.definition.label||item.id);
@@ -564,9 +583,12 @@ async function connectors() {
     });
   }
   if(!data.items.length)emptyState(panel,"No connectors configured.");
+  create.disabled=false;
 }
 field("connector-new").onclick=report(()=>connectorEditor(null));
 function connectorEditor(item) {
+  if(!connectorKinds.length||item&&!connectorKinds.some(model=>model.kind===item.definition.kind))
+    throw Error("Connector provider catalogue is unavailable. Reopen Connectors and retry.");
   const panel=field("connector-editor");panel.replaceChildren();
   append(panel,"h3",item?"Edit connector":"Create paused connector");
   const form=append(panel,"form","");

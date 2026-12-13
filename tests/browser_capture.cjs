@@ -117,8 +117,23 @@ async function waitUntil(check, description, timeout=30000) {
     const tagChangeBox=await page.locator("#tag-change").boundingBox();
     assert.ok(Math.abs(tagInputBox.width-tagForm.width)<=1,"Tag textarea fills the form width");
     assert.ok(tagChangeBox.y>=tagInputBox.y+tagInputBox.height,"Change selector is below the textarea");
-    await page.getByRole("button",{name:"Connectors",exact:true}).click();
+    // Opening the editor before the asynchronous catalogue loads used to
+    // create an empty Kind selector and leave a broken form.
+    const connectorPattern="**/collections/reference/connectors";
+    let releaseConnectors;
+    const holdConnectors=new Promise(resolve=>{releaseConnectors=resolve;});
+    await page.route(connectorPattern,async route=>{await holdConnectors;await route.continue();});
+    try{
+      await page.getByRole("button",{name:"Connectors",exact:true}).click();
+      await page.locator("#connector-list").filter({hasText:"Loading connector catalogue"}).waitFor();
+      assert.equal(await page.getByRole("button",{name:"New connector",exact:true}).isDisabled(),true);
+      assert.equal(await page.locator("#connector-editor select").count(),0);
+    }finally{releaseConnectors();}
+    await page.locator("#connector-new:enabled").waitFor();
+    await page.unroute(connectorPattern);
     await page.getByRole("button",{name:"New connector",exact:true}).click();
+    assert.deepEqual(await page.getByLabel("Kind",{exact:true}).locator("option").evaluateAll(options=>options.map(o=>o.value)),
+      ["pubmed","rss","twitter"]);
     await page.getByLabel("ID",{exact:true}).fill("browser-feed");
     await page.getByLabel("Kind",{exact:true}).selectOption("rss");
     await page.getByLabel("Label",{exact:true}).fill("Fixture feed");
