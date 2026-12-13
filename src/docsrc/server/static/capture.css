@@ -222,7 +222,15 @@ pre.source-preview{font:14px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",sys
 .provider-rows .monitoring-reason-field{width:100%;display:flex;flex-direction:column;align-items:stretch}
 .provider-rows .monitoring-reason-field textarea{width:100%}
 .watched-authors{display:grid;gap:8px;margin:12px 0}
-.watched-author{border:1px solid var(--border);border-radius:8px;padding:10px 12px;background:var(--surface-2)}
+.watched-author{border:1px solid var(--border);border-radius:8px;padding:14px 16px;background:var(--surface-2);min-width:0}
+.watched-author .row-heading{align-items:center;margin-bottom:6px}
+.watched-author .row-heading h3{margin:0;font-size:16px}
+.watched-author>.toolbar{margin-top:8px}
+.connector-inline-editor:not(:empty){border:1px solid var(--border-strong);border-radius:9px;background:var(--surface);padding:14px;margin:12px 0;min-width:0}
+.connector-inline-editor .form-grid>p{grid-column:1/-1;margin:0}
+.connector-inline-editor :is(input,select,textarea):disabled{background:var(--surface-3);color:var(--muted);opacity:.65;cursor:not-allowed}
+#dashboard-nav .nav-count{margin-left:auto;font-variant-numeric:tabular-nums;flex:none}
+#dashboard-nav .library-count{color:var(--muted);background:var(--surface-3)}
 .watched-author .monitoring-reason{white-space:pre-wrap;margin:6px 0}
 .warning-text{color:var(--warn)}
 #connector-editor :is(input,select,textarea):disabled{background:var(--surface-3);color:var(--muted);opacity:.65;cursor:not-allowed}

@@ -168,6 +168,43 @@ function humanLabel(value) {
   return text.charAt(0).toUpperCase()+text.slice(1);
 }
 const formatNumber=n=>Number(n??0).toLocaleString();
+function compactCount(n){
+  const units=["","k","m","b","t"];
+  let value=n,index=0;
+  while(value>=1000&&index<units.length-1){value/=1000;index++;}
+  if(!index)return formatNumber(n);
+  value=Math.round(value*10)/10;
+  if(value>=1000&&index<units.length-1){value/=1000;index++;}
+  return String(value)+units[index];
+}
+let navigationCountRequest=0,navigationCountBusy=false,navigationCountCollection=null;
+function clearNavigationCounts(){
+  for(const id of ["staging-nav-count","library-nav-count"]){
+    const el=field(id);el.hidden=true;el.textContent="";el.removeAttribute("title");
+  }
+}
+async function refreshNavigationCounts(){
+  const collection=selectedCollection;
+  if(collection!==navigationCountCollection){
+    navigationCountCollection=collection;navigationCountRequest++;navigationCountBusy=false;clearNavigationCounts();
+  }
+  if(!collection||sessionSuspended||document.hidden||navigationCountBusy)return;
+  const request=++navigationCountRequest;
+  navigationCountBusy=true;
+  try{
+    const counts=await call("/api/v2/navigation-counts");
+    if(request!==navigationCountRequest||collection!==selectedCollection||sessionSuspended)return;
+    for(const [key,id] of [["staging","staging-nav-count"],["library","library-nav-count"]]){
+      const n=counts[key],el=field(id);
+      if(!Number.isSafeInteger(n)||n<0)continue;
+      el.textContent=key==="library"?compactCount(n):formatNumber(n);
+      el.title=formatNumber(n)+(key==="staging"?" inbox candidates":" active sources");
+      el.hidden=n===0;
+    }
+  }catch{/* Do not replace the last confirmed count with a guessed zero. */}
+  finally{if(request===navigationCountRequest)navigationCountBusy=false;}
+}
+setInterval(()=>{void refreshNavigationCounts();},3000);
 function formatBytes(n) {
   if(!Number.isFinite(n)||n<0)return "—";
   const units=["B","KiB","MiB","GiB","TiB"];
@@ -421,6 +458,10 @@ function switchCollection(value) {
     field("collection-select").value=selectedCollection||"";
     throw Error("Resolve the pending capture before switching collections.");
   }
+  if(connectorEditPanel?.isConnected&&connectorEditPanel.querySelector("form")&&
+      !confirm("Discard unsaved connector edits and switch collections?")){
+    field("collection-select").value=selectedCollection||"";return;
+  }
   location.hash="collection="+encodeURIComponent(value);
   location.reload();
 }
@@ -483,10 +524,11 @@ async function showPage(page) {
   for(const p of document.querySelectorAll(".dashboard-page"))p.hidden=p.id!==page;
   for(const b of document.querySelectorAll("[data-panel]")){
     const current=b.dataset.panel===page;b.setAttribute("aria-pressed",String(current));
-    if(current){b.setAttribute("aria-current","page");field("page-label").textContent=b.textContent.trim();}
+    if(current){b.setAttribute("aria-current","page");field("page-label").textContent=b.querySelector("span").textContent.trim();}
     else b.removeAttribute("aria-current");
   }
   window.scrollTo({top:0,behavior:"auto"});
+  void refreshNavigationCounts();
   if(page==="overview-page")await overview();
   else if(page==="capture-page")await captures();
   else if(page==="staging-page")await list();
@@ -541,7 +583,8 @@ field("consumer-create").onsubmit=report(async()=>{
 });
 let connectorKinds=[];
 let connectorLoad=0,connectorStatusLoad=0,connectorSignature="",connectorItems=[];
-const connectorBusy=new Set();
+let connectorEditPanel=null;
+const connectorBusy=new Set(),connectorPollAuthor=new Map();
 const connectorCountLabels={replayed:"Already processed",staged:"Sent to staging",duplicate:"Library duplicates",
   saved:"Saved",discarded:"Discarded",suppressed:"Suppressed"};
 function connectorError(code){
@@ -569,12 +612,15 @@ async function refreshConnectors(){
   renderConnectors(data.items);
 }
 async function connectors() {
+  if(connectorEditPanel?.isConnected&&connectorEditPanel.querySelector("form")){
+    await refreshConnectors();return;
+  }
   const generation=++connectorLoad;
   const create=field("connector-new");
   create.disabled=true;
   connectorKinds=[];
   const panel=field("connector-list");panel.replaceChildren();
-  field("connector-editor").replaceChildren();
+  field("connector-editor").replaceChildren();connectorEditPanel=null;
   quietText(panel,"Loading connector catalogue…");
   let data;
   try{
@@ -594,100 +640,84 @@ async function connectors() {
   renderConnectors(data.items);
   create.disabled=false;
 }
+function connectorProgress(parent,progress,running,pending=false){
+  const status=append(parent,"div","");status.setAttribute("role","status");status.className="connector-progress";
+  if(progress?.total!=null){
+    meter(status,running?"Processing discovered items":"Current batch",progress.completed,progress.total,
+      progress.completed+" / "+progress.total);
+    countsRow(status,progress.counts,connectorCountLabels);
+  }else{
+    quietText(status,running?"Retrieving provider page…":pending?"Pending batch requires attention":"Starting or continuing collection…");
+    if(!pending||running)append(status,"progress","").setAttribute("aria-label","Discovering sources");
+  }
+}
+function connectorWindowStats(parent,source){
+  const summary=source.window_summary;
+  if(summary){
+    const group=append(parent,"div","");group.className="connector-window-summary";
+    append(group,"h4",summary.initial_backfill?"Initial backfill results":source.window_begin?"Current collection window":"Last collection window");
+    quietText(group,shortDate(summary.begin)+" – "+shortDate(summary.end)+" · "+summary.pages+" completed page"+(summary.pages===1?"":"s"));
+    if(!summary.from_start)quietText(group,"Partial totals: earlier pages were not attributed to this window.");
+    countsRow(group,{saved:0,staged:0,replayed:0,...summary.counts},connectorCountLabels);
+    if(source.pending_batch)quietText(group,"Pending page is shown separately.");
+  }else if(source.last_success)quietText(parent,"Full totals for the previous window were not recorded.");
+  if(Object.keys(source.counts||{}).length){
+    const details=collapsible(parent,"Last completed page");
+    countsRow(details,source.counts,connectorCountLabels);
+  }
+}
+function connectorIntakeStats(parent,counts,label){
+  append(parent,"h4",label);
+  countsRow(parent,{saved:0,staged:0,...counts},connectorCountLabels);
+  quietText(parent,"Recorded intake outcomes; later staging decisions are not reflected here.");
+}
+function beginConnectorEditor(panel){
+  if(connectorEditPanel?.isConnected&&connectorEditPanel.querySelector("form"))
+    throw Error("Save or cancel the open connector editor first.");
+  connectorEditPanel=panel;panel.replaceChildren();
+  for(const control of document.querySelectorAll("#connector-list button,#connector-new"))control.disabled=true;
+}
+function closeConnectorEditor(){
+  const panel=connectorEditPanel;connectorEditPanel=null;
+  panel?.replaceChildren();connectorSignature="";
+  renderConnectors(connectorItems);
+  field("connector-new").disabled=!connectorKinds.length;
+}
 function renderConnectors(items){
   connectorItems=items;
-  const signature=JSON.stringify([items,[...connectorBusy]]);
+  // Never destroy a live inline form during the 1.5-second status refresh.
+  // The last fetched snapshot is rendered as soon as the draft closes.
+  if(connectorEditPanel?.isConnected&&connectorEditPanel.querySelector("form"))return;
+  const signature=JSON.stringify([items,[...connectorBusy],[...connectorPollAuthor]]);
   if(signature===connectorSignature)return;
   connectorSignature=signature;
-  const panel=field("connector-list");panel.replaceChildren();
+  const panel=field("connector-list");
+  const openDetails=new Set([...panel.querySelectorAll("details[data-author]:open")].map(d=>d.dataset.author));
+  panel.replaceChildren();
   for(const item of items) {
     const row=append(panel,"section","");
     append(row,"h3",item.definition.label||item.id);
     const states=append(row,"div","");states.className="toolbar";
     const progress=item.progress||{},localBusy=connectorBusy.has(item.generation);
     const running=["discovering","admitting"].includes(progress.phase);
+    const definition=item.definition,twitter=definition.kind==="twitter"&&Array.isArray(item.authors);
     badge(states,item.enabled?"enabled":"paused");
     if(running||localBusy)badge(states,"running","warn");
-    else if(item.error_code)badge(states,"poll failed","danger");
-    else if(item.coverage)badge(states,item.coverage==="provider_window"?"Window finished (provider-limited)":item.coverage);
+    else if(!twitter&&item.error_code)badge(states,"poll failed","danger");
+    else if(!twitter&&item.coverage)badge(states,item.coverage==="provider_window"?"Window finished (provider-limited)":item.coverage);
     if(item.pending_batch&&!running)badge(states,"Pending batch","warn");
-    quietText(row,humanLabel(item.definition.kind)+" · "+(item.enabled?"Next: "+shortDate(item.due_at)+" · ":"")+"Last success: "+shortDate(item.last_success));
-    if(item.last_attempt)quietText(row,"Last attempt: "+shortDate(item.last_attempt));
-    const definition=item.definition;
-    if(definition.kind==="twitter"&&item.authors){
-      const group=append(row,"div","");group.className="watched-authors";
-      const capacity=item.provider_schedule;
-      if(capacity){
-        quietText(group,"Installation-wide timeline pacing: "+capacity.target_polls_per_hour+" planned polls/hour · "+
-          capacity.page_budget_per_hour+" local page slots/hour");
-        if(capacity.capacity_shortfall||capacity.target_exceeds_budget)
-          quietText(group,"Capacity warning: configured deadlines may exceed the local request budget.").classList.add("warning-text");
-      }
-      if(item.duplicate_twitter_connectors)quietText(group,"Multiple existing Twitter connectors. Pause and merge them to use one watch list.");
-      for(const author of item.authors){
-        const a=append(group,"div","");a.className="watched-author";
-        const heading=append(a,"div","");heading.className="toolbar";
-        append(heading,"strong",author.author_url);
-        badge(heading,author.enabled?"Monitoring":"Paused",author.enabled?"good":"neutral");
-        if(author.monitoring_reason)append(a,"p",author.monitoring_reason).className="monitoring-reason";
-        quietText(a,"Initial: "+(author.initial_mode==="backfill"?"Backfill "+author.backfill_days+" days":humanLabel(author.initial_mode))+
-          " · Poll interval: "+Math.round(author.interval_seconds/60*10)/10+" min"+
-          (author.rate_per_day==null?"":" · Estimated "+Math.round(author.rate_per_day*10)/10+" posts/day"));
-        if(author.enabled)quietText(a,"Next: "+shortDate(author.due_at)+" · Last success: "+shortDate(author.last_success));
-        if(author.window_begin)quietText(a,"Open window · Page "+author.page);
-        if(author.error_code)quietText(a,connectorError(author.error_code)+" ("+author.failure_count+" consecutive failures)");
-        if(author.overdue_seconds)quietText(a,"Past maximum interval by "+Math.ceil(author.overdue_seconds/60)+" min.").classList.add("warning-text");
-      }
-    }else quietText(row,"Initial collection: "+(definition.initial_mode==="backfill"?
-      "Backfill "+definition.backfill_days+" day"+(definition.backfill_days===1?"":"s"):humanLabel(definition.initial_mode)));
-    if(progress.account)quietText(row,progress.account+" · Account "+progress.account_number+" / "+progress.accounts+" · Page "+progress.page);
-    if(running||localBusy||item.pending_batch){
-      const status=append(row,"div","");status.setAttribute("role","status");status.className="connector-progress";
-      if(progress.total!=null){
-        meter(status,running?"Processing discovered items":"Current batch",progress.completed,progress.total,
-          progress.completed+" / "+progress.total);
-        countsRow(status,progress.counts,connectorCountLabels);
-      }else{
-        quietText(status,running?"Retrieving provider page…":"Starting or continuing collection…");
-        append(status,"progress","").setAttribute("aria-label","Discovering sources");
-      }
-    }
-    if(item.error_code&&!running)quietText(row,connectorError(item.error_code)+(item.failure_count?" ("+item.failure_count+" consecutive failures)":""));
-    const summary=item.window_summary;
-    if(summary){
-      const group=append(row,"div","");group.className="connector-window-summary";
-      append(group,"h4",summary.initial_backfill?"Initial backfill results":item.window_begin?"Current collection window":"Last collection window");
-      quietText(group,shortDate(summary.begin)+" – "+shortDate(summary.end)+" · "+summary.pages+" completed page"+(summary.pages===1?"":"s"));
-      if(!summary.from_start)quietText(group,"Partial totals: earlier pages were collected before window accounting was available.");
-      const totals={saved:0,staged:0,replayed:0,...summary.counts};
-      countsRow(group,totals,connectorCountLabels);
-      if(item.pending_batch)quietText(group,"Current pending page is shown separately above.");
-    }else if(item.last_success){
-      quietText(row,"Full totals for the previous window were not recorded.");
-    }
-    if(Object.keys(item.intake_totals||{}).length){
-      append(row,"h4","Total intake since connector creation");
-      countsRow(row,item.intake_totals,connectorCountLabels);
-      quietText(row,"Recorded intake outcomes; later staging decisions are not reflected here.");
-    }
-    if(Object.keys(item.counts||{}).length){
-      const details=collapsible(row,"Last completed page");
-      countsRow(details,item.counts,connectorCountLabels);
-    }
-    if(!running&&!localBusy&&!item.error_code&&item.coverage==="continuation")
-      quietText(row,item.enabled?"More pages queued automatically.":"More pages available; Run once continues the window.");
-    const edit=button(row,"Edit",()=>connectorEditor(item));
-    edit.disabled=running||localBusy;
-    const act=async(action,digest)=>{
-      if(connectorBusy.has(item.generation))return;
-      connectorBusy.add(item.generation);renderConnectors(connectorItems);
+    const act=async(action,digest=null,authorUrl=null)=>{
+      if(connectorBusy.has(item.generation)||connectorEditPanel)return;
+      connectorBusy.add(item.generation);
+      if(authorUrl)connectorPollAuthor.set(item.generation,authorUrl);
+      renderConnectors(connectorItems);
       let result;
       try{
         let current=item;
         const collection=selectedCollection;
         while(true){
           result=await call("/api/v2/connectors/"+item.id+"/actions",
-            {revision:current.revision,action,generation:item.generation,...(digest?{digest}:{})});
+            {revision:current.revision,action,generation:item.generation,...(digest?{digest}:{}),...(authorUrl?{author_url:authorUrl}:{})});
           current=result;
           if(selectedCollection!==collection||activePage!=="connectors-page")break;
           await refreshConnectors();
@@ -695,15 +725,14 @@ function renderConnectors(items){
           if(result.deferred_reason==="provider_pacing"){
             const delay=Date.parse(result.deferred_until)-Date.now()+150;
             if(delay>0&&delay<=6000){
-              // Only a short pacing slot is awaited in this explicit manual
-              // run. A provider cooldown requires a later explicit retry.
               await new Promise(resolve=>setTimeout(resolve,delay));
               if(selectedCollection!==collection||activePage!=="connectors-page")break;
               continue;
             }
             break;
           }
-          if(result.deferred_reason||result.enabled||result.error_code||result.coverage!=="continuation"||
+          const authorPaused=authorUrl&&result.authors?.find(a=>a.author_url===authorUrl)?.enabled===false;
+          if(result.deferred_reason||(result.enabled&&!authorPaused)||result.error_code||result.coverage!=="continuation"||
               result.generation!==item.generation)break;
         }
         field("status").textContent=result.deferred_reason==="provider_pacing"?"Provider pacing: retry after "+shortDate(result.deferred_until):
@@ -711,10 +740,100 @@ function renderConnectors(items){
           result.error_code?(result.error_detail||connectorError(result.error_code)):
           action==="poll"?"Collection page"+(result.coverage==="continuation"?" completed; continuation queued.":" completed."):"Connector "+action+" completed.";
       }finally{
-        connectorBusy.delete(item.generation);renderConnectors(connectorItems);
+        connectorBusy.delete(item.generation);connectorPollAuthor.delete(item.generation);renderConnectors(connectorItems);
         try{await refreshConnectors();}catch{/* retain last confirmed status */}
+        void refreshNavigationCounts();
       }
     };
+    const edit=button(row,twitter?"Connector settings":"Edit",()=>connectorEditor(item,row));
+    edit.disabled=running||localBusy||(twitter&&item.pending_batch);
+    if(twitter){
+      const capacity=item.provider_schedule;
+      quietText(row,"X / Twitter · "+item.authors.length+" watched author"+(item.authors.length===1?"":"s")+
+        " · "+item.authors.filter(a=>a.enabled).length+" configured for monitoring");
+      if(capacity){
+        quietText(row,"Installation-wide pacing: "+capacity.target_polls_per_hour+" planned polls/hour · "+
+          capacity.page_budget_per_hour+" local page slots/hour");
+        if(capacity.capacity_shortfall||capacity.target_exceeds_budget)
+          quietText(row,"Capacity warning: configured deadlines may exceed the local request budget.").classList.add("warning-text");
+      }
+      if(item.duplicate_twitter_connectors)quietText(row,"Multiple existing Twitter connectors. Pause and merge them to use one watch list.");
+      connectorIntakeStats(row,item.intake_totals||{},"Collection watch-list totals");
+      if(Object.keys(item.unattributed_intake||{}).length){
+        const unknown=collapsible(row,"Historical or removed-author intake not assigned to a current author");
+        countsRow(unknown,item.unattributed_intake,connectorCountLabels);
+        quietText(unknown,"Older records are attributed only when retained evidence identifies the author.");
+      }
+      const add=button(row,"Add author",()=>authorEditor(item,null,row));
+      add.disabled=running||localBusy||item.pending_batch||item.authors.length>=100;
+      const group=append(row,"div","");group.className="watched-authors";
+      const changeAuthor=async(author,remove=false)=>{
+        if(connectorBusy.has(item.generation)||connectorEditPanel)return;
+        if(remove&&!confirm("Stop monitoring this author? Saved and staged posts remain."))return;
+        connectorBusy.add(item.generation);renderConnectors(connectorItems);
+        try{
+          const accounts=remove?definition.settings.accounts.filter(a=>a.author_url!==author.author_url):
+            definition.settings.accounts.map(a=>a.author_url===author.author_url?{...a,enabled:!author.enabled}:a);
+          await call("/api/v2/connectors/configure",{definition:{...definition,settings:{...definition.settings,accounts}},
+            revision:item.revision});
+          await refreshConnectors();field("status").textContent=remove?"Author removed; collected content retained.":
+            author.enabled?"Author paused.":"Author resumed.";
+        }finally{connectorBusy.delete(item.generation);renderConnectors(connectorItems);}
+      };
+      for(const author of item.authors){
+        const a=append(group,"section","");a.className="watched-author";
+        a.dataset.author=author.author_url;
+        const heading=append(a,"div","");heading.className="row-heading";
+        append(heading,"h3","@"+author.author_url.split("/").pop());
+        const authorProgress=author.progress||(progress.account===author.author_url&&(running||item.pending_batch)?progress:null);
+        const localAuthor=connectorPollAuthor.get(item.generation)===author.author_url;
+        const authorRunning=authorProgress&&["discovering","admitting"].includes(authorProgress.phase);
+        const pending=!!author.pending_batch||!!(item.pending_batch&&progress.account===author.author_url);
+        const backfill=author.initial_mode==="backfill"&&!author.last_completed_end;
+        badge(heading,authorRunning||localAuthor?"Running":pending?"Pending batch":author.error_code?"Poll failed":
+          !author.enabled||!item.enabled?"Paused":backfill?"Backfilling":"Monitoring",
+          author.error_code?"danger":authorRunning||localAuthor||pending?"warn":author.enabled&&item.enabled?"good":"neutral");
+        if(author.monitoring_reason)append(a,"p",author.monitoring_reason).className="monitoring-reason";
+        quietText(a,"Initial: "+(author.initial_mode==="backfill"?"Backfill "+author.backfill_days+" days":humanLabel(author.initial_mode))+
+          " · Poll every "+Math.round(author.interval_seconds/60*10)/10+" min"+
+          (author.rate_per_day==null?" · Activity estimate pending":" · Estimated "+Math.round(author.rate_per_day*10)/10+" posts/day"));
+        quietText(a,(item.enabled&&author.enabled?"Next: "+shortDate(author.due_at)+" · ":"")+"Last success: "+shortDate(author.last_success));
+        if(author.last_attempt)quietText(a,"Last attempt: "+shortDate(author.last_attempt));
+        if(author.window_begin)quietText(a,"Open window · Page "+author.page);
+        if(author.error_code)quietText(a,connectorError(author.error_code)+" ("+author.failure_count+" consecutive failures)");
+        if(author.overdue_seconds)quietText(a,"Past maximum interval by "+Math.ceil(author.overdue_seconds/60)+" min.").classList.add("warning-text");
+        const windowCounts=author.window_summary?.counts;
+        const newCount=windowCounts?Object.entries(windowCounts).filter(([k])=>k!=="replayed").reduce((sum,[,n])=>sum+n,0):null;
+        countsRow(a,{saved:author.intake_totals?.saved??0,staged:author.intake_totals?.staged??0,
+          ...(newCount==null?{}:{window_new:newCount})},{...connectorCountLabels,window_new:author.window_begin?"Current window: new":"Last window: new"});
+        if(authorProgress||localAuthor||pending)connectorProgress(a,authorProgress,!!authorRunning||localAuthor,pending);
+        const details=collapsible(a,"Statistics and progress");
+        details.dataset.author=item.generation+":"+author.author_url.toLowerCase();
+        details.open=openDetails.has(details.dataset.author);
+        connectorWindowStats(details,author);
+        connectorIntakeStats(details,author.intake_totals||{},"Recorded author intake");
+        if(Object.keys(item.unattributed_intake||{}).length)quietText(details,"Earlier unattributed records are excluded from this total.");
+        const tools=append(a,"div","");tools.className="toolbar";
+        const authorEdit=button(tools,"Edit",()=>authorEditor(item,author,a));
+        const pause=button(tools,author.enabled?"Pause author":"Resume author",()=>changeAuthor(author));
+        const poll=button(tools,"Poll now",()=>act("poll",null,author.author_url));
+        const remove=button(tools,"Remove author",()=>changeAuthor(author,true),"danger");
+        authorEdit.disabled=pause.disabled=running||localBusy||item.pending_batch;
+        poll.disabled=running||localBusy||(item.pending_batch&&!pending);
+        remove.disabled=authorEdit.disabled||item.authors.length<=1;
+      }
+    }else{
+      quietText(row,humanLabel(definition.kind)+" · "+(item.enabled?"Next: "+shortDate(item.due_at)+" · ":"")+"Last success: "+shortDate(item.last_success));
+      if(item.last_attempt)quietText(row,"Last attempt: "+shortDate(item.last_attempt));
+      quietText(row,"Initial collection: "+(definition.initial_mode==="backfill"?
+        "Backfill "+definition.backfill_days+" day"+(definition.backfill_days===1?"":"s"):humanLabel(definition.initial_mode)));
+      if(running||localBusy||item.pending_batch)connectorProgress(row,progress,running||localBusy,item.pending_batch);
+      if(item.error_code&&!running)quietText(row,connectorError(item.error_code)+(item.failure_count?" ("+item.failure_count+" consecutive failures)":""));
+      connectorWindowStats(row,item);
+      connectorIntakeStats(row,item.intake_totals||{},"Total intake since connector creation");
+    }
+    if(!running&&!localBusy&&!item.error_code&&item.coverage==="continuation")
+      quietText(row,item.enabled?"More pages queued automatically.":"More pages available; Run once continues the window.");
     const control=button(row,item.enabled?"Pause":"Resume",()=>act(item.enabled?"pause":"resume"));
     control.disabled=running||localBusy;
     const run=button(row,"Run once",()=>act("poll"));
@@ -762,10 +881,12 @@ setInterval(async()=>{
   finally{connectorRefreshBusy=false;}
 },1500);
 field("connector-new").onclick=report(()=>connectorEditor(null));
-function connectorEditor(item) {
+function connectorEditor(item,host=null) {
   if(!connectorKinds.length||item&&!connectorKinds.some(model=>model.kind===item.definition.kind))
     throw Error("Connector provider catalogue is unavailable. Reopen Connectors and retry.");
-  const panel=field("connector-editor");panel.replaceChildren();
+  const panel=host?append(host,"div",""):field("connector-editor");
+  if(host)panel.className="connector-inline-editor";
+  beginConnectorEditor(panel);
   append(panel,"h3",item?"Edit connector":"Create paused connector");
   const form=append(panel,"form","");
   function labeled(label,tag,value) {
@@ -825,7 +946,7 @@ function connectorEditor(item) {
     "Locked fields define this connector's discovery scope. Create a new connector to change them.");
   const actions=append(form,"div","");actions.className="toolbar";
   const save=append(actions,"button","Save connector");save.type="submit";save.className="primary";
-  const cancel=button(actions,"Cancel",()=>panel.replaceChildren());
+  const cancel=button(actions,"Cancel",closeConnectorEditor);
   form.onsubmit=report(async()=>{
     if(save.disabled)return;
     const twitter=kind.value==="twitter";
@@ -838,15 +959,49 @@ function connectorEditor(item) {
     // has begun, neither button may initiate a competing action.
     save.disabled=cancel.disabled=true;form.setAttribute("aria-busy","true");
     try{
-      await call("/api/v2/connectors/configure",{definition:updated,revision:item?.revision??null});
-      await connectors();field("status").textContent="Connector configuration saved.";
+      const saved=await call("/api/v2/connectors/configure",{definition:updated,revision:item?.revision??null});
+      connectorEditPanel=null;panel.replaceChildren();
+      connectorItems=[...connectorItems.filter(x=>x.id!==saved.id),saved];connectorSignature="";
+      renderConnectors(connectorItems);
+      field("connector-new").disabled=false;
+      try{await refreshConnectors();}catch{/* committed result already shown */}
+      field("status").textContent="Connector configuration saved.";
     }finally{
       save.disabled=cancel.disabled=false;form.removeAttribute("aria-busy");
     }
   });
+  panel.scrollIntoView({block:"nearest"});
 }
 
-function providerSettings(panel,kind,values,{editing=false,admissionDefault="stage",definition={},authorStates=[]}={}) {
+function authorEditor(item,author,host){
+  const panel=append(host,"div","");panel.className="connector-inline-editor";
+  beginConnectorEditor(panel);
+  append(panel,"h4",author?"Edit @"+author.author_url.split("/").pop():"Add watched author");
+  const form=append(panel,"form","");form.className="form-grid";
+  const definition=item.definition;
+  const settings=append(form,"fieldset","");settings.className="provider-fields";
+  const read=providerSettings(settings,"twitter",definition.settings,{editing:true,definition,authorStates:item.authors,
+    admissionDefault:definition.admission_default,authorMode:author?.author_url??null});
+  const actions=append(form,"div","");actions.className="toolbar";
+  const save=append(actions,"button",author?"Save changes":"Add author");save.type="submit";save.className="primary";
+  const cancel=button(actions,"Cancel",closeConnectorEditor);
+  form.onsubmit=report(async()=>{
+    if(save.disabled)return;
+    const updated={...definition,settings:read()};
+    save.disabled=cancel.disabled=true;form.setAttribute("aria-busy","true");
+    try{
+      const saved=await call("/api/v2/connectors/configure",{definition:updated,revision:item.revision});
+      connectorEditPanel=null;panel.replaceChildren();
+      connectorItems=connectorItems.map(x=>x.id===saved.id?saved:x);connectorSignature="";
+      renderConnectors(connectorItems);field("connector-new").disabled=false;
+      try{await refreshConnectors();}catch{/* committed result already shown */}
+      field("status").textContent=author?"Author configuration saved.":"Author added.";
+    }finally{save.disabled=cancel.disabled=false;form.removeAttribute("aria-busy");}
+  });
+  panel.scrollIntoView({block:"nearest"});
+}
+
+function providerSettings(panel,kind,values,{editing=false,admissionDefault="stage",definition={},authorStates=[],authorMode=undefined}={}) {
   panel.replaceChildren();append(panel,"legend","Provider settings");
   const policies=[["stage","Stage"],["auto_save","Save"],["classify","Classify (stages)"]];
   function control(parent,label,value,opts={}) {
@@ -894,13 +1049,17 @@ function providerSettings(panel,kind,values,{editing=false,admissionDefault="sta
     };
   }
   if(kind==="twitter"){
-    quietText(panel,"One Twitter watch list per collection. Authors are scheduled independently and discovery requests share installation-wide pacing.");
+    const focused=authorMode!==undefined;
+    if(!focused)quietText(panel,"One Twitter watch list per collection. Authors are scheduled independently and discovery requests share installation-wide pacing.");
     const adaptive=control(panel,"Adaptive polling",values.adaptive_polling??true,{type:"checkbox"});
     const min=control(panel,"Minimum poll interval (minutes)",(values.min_interval_seconds??300)/60,{type:"number",min:5,max:10080,required:true});
     const max=control(panel,"Maximum poll interval (minutes)",(values.max_interval_seconds??1800)/60,{type:"number",min:5,max:10080,required:true});
     min.step=max.step="any";
     const mediaOptions=[["none","None"],["images","Images"],["videos","Videos"],["all","All"]];
     const defaultMedia=control(panel,"Default download media",values.default_media||"images",{choices:mediaOptions});
+    if(focused)for(const input of [adaptive,min,max,defaultMedia]){
+      input.parentElement.hidden=true;input.disabled=true;
+    }
     const rows=append(panel,"div","");rows.className="provider-rows";const entries=[];
     function addAccount(value={},existing=false){
       if(entries.length>=100)throw Error("Maximum 100 accounts.");
@@ -950,28 +1109,35 @@ function providerSettings(panel,kind,values,{editing=false,admissionDefault="sta
         },"quiet");
         url.title="Only capitalization corrections of the same account are allowed; remove and add to replace it.";
       }
-      button(row,"Remove account",()=>{
+      if(!focused)button(row,"Remove account",()=>{
         if(existing&&!confirm("Stop monitoring this author? Saved and staged posts remain. Re-adding starts a new collection window."))return;
         entries.splice(entries.indexOf(entry),1);row.remove();
       },"quiet danger");
     }
-    if(values.accounts?.length)for(const account of values.accounts)addAccount(account,editing);
+    if(focused){
+      const account=authorMode===null?{}:values.accounts.find(a=>a.author_url===authorMode);
+      if(!account)throw Error("Watched author changed. Refresh before editing.");
+      addAccount(account,authorMode!==null);
+    }else if(values.accounts?.length)for(const account of values.accounts)addAccount(account,editing);
     else addAccount();
     defaultMedia.onchange=()=>entries.forEach(e=>e.updateMedia());
-    button(panel,"Add account",()=>addAccount());
+    if(!focused)button(panel,"Add account",()=>addAccount());
     return ()=>{
       if(!entries.length)throw Error("Add at least one watched account, or delete the connector.");
       const low=Math.round(Number(min.value)*60),high=Math.round(Number(max.value)*60);
       if(low>high)throw Error("Minimum polling interval must not exceed maximum.");
       for(const e of entries)if(e.existing&&e.url.value.toLowerCase()!==e.value.author_url.toLowerCase())
         throw Error("Remove and add the author to change its handle.");
-      return {adaptive_polling:adaptive.checked,min_interval_seconds:low,max_interval_seconds:high,default_media:defaultMedia.value,
-        page_size:values.page_size??20,max_pages_per_account:values.max_pages_per_account??3,accounts:entries.map(e=>({
+      const accounts=entries.map(e=>({
         author_url:e.url.value,monitoring_reason:e.reason.value,enabled:e.enabled.checked,initial_mode:e.initial.value,
         backfill_days:e.initial.value==="backfill"?Number(e.days.value):null,
         poll_interval_seconds:e.interval.value?Math.round(Number(e.interval.value)*60):null,
         media:e.media.value||null,image_max_bytes:Math.round(Number(e.image.value)*1024*1024),video_max_bytes:Math.round(Number(e.video.value)*1024*1024),
-        include_thread:e.thread.checked,include_replies:e.replies.checked,admission:e.admission.value||null}))};
+        include_thread:e.thread.checked,include_replies:e.replies.checked,admission:e.admission.value||null}));
+      if(focused)return {...values,accounts:authorMode===null?[...values.accounts,...accounts]:
+        values.accounts.map(a=>a.author_url===authorMode?accounts[0]:a)};
+      return {adaptive_polling:adaptive.checked,min_interval_seconds:low,max_interval_seconds:high,default_media:defaultMedia.value,
+        page_size:values.page_size??20,max_pages_per_account:values.max_pages_per_account??3,accounts};
     };
   }
   quietText(panel,"This provider has no dashboard editor.");
