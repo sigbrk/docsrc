@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from dataclasses import asdict
 import json
+import re
+import unicodedata
 from uuid import uuid4
 
 from docsrc.export.corpus import clean_tweet_body, strip_markdown_frontmatter, sx_tokens
@@ -29,6 +31,16 @@ an approved topic. Objects are approved unless marked provisional. Missing
 metadata is intentional: use the meaning of the hierarchical path itself.
 Use the exact path, not a label or alias, in document assignments. The
 compact input format does not change the required new_topics output format.
+EVERY assigned path must occur verbatim either in the supplied taxonomy or
+in new_topics in this same response. A new path requires its complete
+definition and all missing parent definitions in new_topics; do not merely
+mention a new path in documents. For example, if "finance" exists and a
+document needs a new "finance/liquidity" topic, include a definition with
+path "finance/liquidity" in new_topics and assign "finance/liquidity" in
+documents. If that path already exists, assign it without proposing it again.
+Before returning, check every assignment against the union of known and
+proposed paths. Correct missing definitions or copy the exact known path.
+Do not invent a placeholder topic to satisfy the output contract.
 A topic marked provisional is awaiting human review, but is already a known
 candidate path: reuse it when its scope fits, exactly as for an approved topic.
 Do not invent alternatives merely because a topic is provisional. Only the
@@ -92,6 +104,49 @@ def _json(value: object) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
 
+def _assignment_key(value: str) -> str:
+    """Conservative case/spacing normalization for exact label and alias lookup."""
+    return " ".join(unicodedata.normalize("NFKC", value).casefold().split())
+
+
+def _assignment_paths(taxonomy: Taxonomy) -> dict[str, set[str]]:
+    names: dict[str, set[str]] = {}
+    for topic in taxonomy.by_path.values():
+        # Include only registered names, never inferred synonyms, descriptions,
+        # leaf fragments of arbitrary paths, or semantic/fuzzy matches.
+        for name in (topic.label, *topic.aliases):
+            names.setdefault(_assignment_key(name), set()).add(topic.path)
+    return names
+
+
+def _resolve_assignment(value: object, taxonomy: Taxonomy,
+                        names: dict[str, set[str]]) -> str:
+    if (not isinstance(value, str) or not value.strip() or len(value.encode()) > 512
+            or any(unicodedata.category(c) in {"Cc", "Cs", "Zl", "Zp"} for c in value)):
+        raise ValueError("invalid semantic topic reference")
+    # An exact path has priority, including when a different topic uses
+    # that string as a label or alias.
+    if value in taxonomy.by_path:
+        return value
+    path = value.strip().removeprefix("#").strip().casefold()
+    if path in taxonomy.by_path:
+        return path
+    # Preserve slash boundaries. Only change spaces/underscores within
+    # components; never guess a missing domain or substitute another topic.
+    formatted = "/".join(re.sub(r"[ _]+", "-", part.strip()) for part in path.split("/"))
+    if _PATH.fullmatch(formatted) and formatted in taxonomy.by_path:
+        # A literal registered label/alias might identify a different topic.
+        # Do not silently choose the normalized spelling in that case.
+        matches = names.get(_assignment_key(path), set()) | {formatted}
+    else:
+        matches = names.get(_assignment_key(path), set())
+    if len(matches) > 1:
+        raise ValueError("ambiguous semantic topic reference")
+    if not matches:
+        raise ValueError("unknown topic assignment")
+    return next(iter(matches))
+
+
 def discovery_response(response: object, expected: tuple[str, ...],
                        taxonomy: Taxonomy) -> tuple[tuple[Topic, ...], dict]:
     """Model proposes paths, not registry identities; existing topics are immutable."""
@@ -111,16 +166,20 @@ def discovery_response(response: object, expected: tuple[str, ...],
         additions.append(topic)
         seen.add(topic.path)
     combined = Taxonomy((*taxonomy.by_id.values(), *additions))
+    names = _assignment_paths(combined)
     converted = []
     assigned = set()
     for item in response["documents"]:
         if (not isinstance(item, dict) or set(item) != {"version_id", "topics", "summary"}
-                or not isinstance(item["topics"], list)
-                or any(not isinstance(path, str) or path not in combined.by_path for path in item["topics"])):
-            raise ValueError("invalid semantic document topics")
-        assigned.update(item["topics"])
+                or not isinstance(item["topics"], list)):
+            raise ValueError("invalid semantic document structure")
+        # Multiple spellings of the same verified topic are redundant, not
+        # distinct assignments. The registry still validates exact stable IDs.
+        paths = tuple(dict.fromkeys(_resolve_assignment(value, combined, names)
+                                    for value in item["topics"]))
+        assigned.update(paths)
         converted.append({"version_id": item["version_id"],
-                          "topic_ids": [combined.by_path[path].id for path in item["topics"]],
+                          "topic_ids": [combined.by_path[path].id for path in paths],
                           "summary": item["summary"]})
     used=set(assigned)
     for path in assigned:

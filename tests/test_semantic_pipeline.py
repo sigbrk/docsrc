@@ -210,11 +210,57 @@ class SemanticPipelineTest(unittest.TestCase):
         self.assertEqual(new_topics,())
         self.assertEqual(classified["documents"][0]["topic_ids"],[additions[0].id])
 
+    def test_discovery_resolves_exact_aliases_labels_and_path_formatting(self):
+        from docsrc.core.semantic import Taxonomy, Topic
+        existing = (
+            Topic("a"*32, "finance", "Finance", "Financial systems"),
+            Topic("b"*32, "finance/dollar-liquidity", "Dollar liquidity",
+                  "Availability of dollar funding", ("USD funding", "old/liquidity")),
+            Topic("c"*32, "finance/risk", "Risk", "Financial risk"),
+            Topic("d"*32, "geopolitics", "Geopolitics", "International relations"),
+            Topic("e"*32, "geopolitics/risk", "Risk", "Political risk"),
+        )
+        version = "f"*32
+        response = {"new_topics": [topic("finance/carry-trades", "Carry trades")],
+                    "documents": [{"version_id": version, "topics": [
+                        " #Finance / Dollar_Liquidity ", "Dollar Liquidity",
+                        "USD funding", "old/liquidity", "finance/dollar-liquidity",
+                        "finance/risk", "Carry trades", "#Finance/Carry trades",
+                    ], "summary": "Funding and carry analysis."}]}
+        additions, output = pipeline.discovery_response(response, (version,), Taxonomy(existing))
+        self.assertEqual(len(additions), 1)
+        self.assertEqual(output["documents"][0]["topic_ids"],
+                         ["b"*32, "c"*32, additions[0].id])
+
+    def test_discovery_never_guesses_ambiguous_or_undeclared_topics(self):
+        from docsrc.core.semantic import Taxonomy, Topic
+        taxonomy = Taxonomy((
+            Topic("a"*32, "finance", "Finance", "Financial systems"),
+            Topic("b"*32, "finance/risk", "Risk", "Financial risk"),
+            Topic("c"*32, "geopolitics", "Geopolitics", "International relations"),
+            Topic("d"*32, "geopolitics/risk", "Risk", "Political risk"),
+        ))
+        version = "f"*32
+        for reference, error in (("Risk", "ambiguous semantic topic reference"),
+                                 ("finance/credit", "unknown topic assignment"),
+                                 ("risk analysis", "unknown topic assignment"),
+                                 (None, "invalid semantic topic reference"),
+                                 ("finance/risk\n", "invalid semantic topic reference")):
+            with self.subTest(reference=reference):
+                response = {"new_topics": [], "documents": [
+                    {"version_id": version, "topics": [reference], "summary": "Analysis."}]}
+                with self.assertRaisesRegex(ValueError, error):
+                    pipeline.discovery_response(response, (version,), taxonomy)
+        response = {"new_topics": [], "documents": [
+            {"version_id": version, "topics": "finance/risk", "summary": "Analysis."}]}
+        with self.assertRaisesRegex(ValueError, "invalid semantic document structure"):
+            pipeline.discovery_response(response, (version,), taxonomy)
+
     def test_bad_discovery_is_atomic_and_retry_is_explicit(self):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db)
             self.save(lib,"first","Funding.")
-            for invalid in ("missing_parent","unknown_topic","invented_version","unused_topic"):
+            for invalid in ("missing_parent","unknown_topic","invented_version","unused_topic","malformed_topics","invalid_reference","ambiguous_reference"):
                 p=self.prepare(lib)
                 response=result(p,additions=[topic("monetary","Monetary"),topic("monetary/liquidity","Liquidity")])
                 if invalid=="missing_parent":
@@ -223,16 +269,26 @@ class SemanticPipelineTest(unittest.TestCase):
                     response["documents"][0]["topics"]=["unknown"]
                 elif invalid=="invented_version":
                     response["documents"][0]["version_id"]="f"*32
+                elif invalid=="malformed_topics":
+                    response["documents"][0]["topics"]="monetary/liquidity"
+                elif invalid=="invalid_reference":
+                    response["documents"][0]["topics"]=[None]
+                elif invalid=="ambiguous_reference":
+                    # Neither proposed node has this label as its full path.
+                    response["new_topics"].append(topic("other-liquidity","Liquidity"))
+                    response["documents"][0]["topics"]=["Liquidity"]
                 else:
                     response["new_topics"].append(topic("unrelated","Unrelated"))
                 failure=self.finish(lib,p,response)
                 self.assertEqual(failure["state"],"failed")
                 self.assertEqual(failure["diagnostic_code"],{"missing_parent":"missing_parent",
-                    "unknown_topic":"unknown_assignment","invented_version":"invalid_version","unused_topic":"unused_topic"}[invalid])
+                    "unknown_topic":"unknown_assignment","invented_version":"invalid_version","unused_topic":"unused_topic",
+                    "malformed_topics":"invalid_document_structure","invalid_reference":"invalid_topic_reference",
+                    "ambiguous_reference":"ambiguous_assignment"}[invalid])
                 reg=SemanticRegistry(db)
                 self.assertEqual(reg.status(LOCAL_OWNER,"reference")["indexed"],0)
                 self.assertEqual(reg.status(LOCAL_OWNER,"reference")["topics"],0)
-            self.assertEqual(reg.status(LOCAL_OWNER,"reference")["jobs"]["failed"],4)
+            self.assertEqual(reg.status(LOCAL_OWNER,"reference")["jobs"]["failed"],7)
 
     def test_oversized_note_not_truncated_and_late_result_rejected(self):
         with open_installation(self.state) as (i,db):
