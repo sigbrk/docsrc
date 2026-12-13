@@ -39,6 +39,43 @@ OVERFLOW_POLICIES = ("reject", "oldest-first")
 EVICTION_ACTOR = "system-stage-eviction"
 
 
+def _timeline_preview(directory: Path, request: dict, *, detail: bool) -> dict | None:
+    """Present already retained tweet evidence without acquisition or writes."""
+    if request.get("profile")!="tweet":
+        return None
+    from docsrc.acquisition.tweet_identity import live_status_id, normalize_twitter_author_key
+    from docsrc.acquisition.tweet_timeline import MAX_RECORD_BYTES, status_time, validate_status
+    records=[entry for entry in request["evidence"]
+             if (entry["role"],entry["name"])==("tweet_record","timeline-content.json")]
+    if len(records)!=1 or not 0<records[0]["size"]<=MAX_RECORD_BYTES:
+        return None
+    record=records[0]
+    raw=verify(directory/record["sha256"],record["sha256"],record["size"])
+    def post(value: object, limit: int, expected_id: str | None=None) -> dict:
+        node=validate_status(value,expected_id=expected_id)
+        author=node["author"]
+        handle=normalize_twitter_author_key(author["screen_name"])
+        name=author.get("name")
+        text=node["text"]
+        return {"author":name[:256] if isinstance(name,str) else "",
+                "handle":handle,"published_at":status_time(node).isoformat(),
+                "url":f"https://x.com/{handle}/status/{node['id']}",
+                "text":text[:limit],"truncated":len(text)>limit,
+                "has_media":bool(node.get("media"))}
+    try:
+        node=json.loads(raw)
+        result=post(node,32768 if detail else 8192,live_status_id(request["locator"]))
+    except (ValueError,TypeError,AttributeError,OverflowError):
+        # A malformed provider record is not a verified preview.
+        return None
+    if isinstance(node.get("quote"),dict):
+        try:
+            result["quote"]=post(node["quote"],8192 if detail else 2048)
+        except (ValueError,TypeError,AttributeError,OverflowError):
+            pass
+    return result
+
+
 def overflow_policy_path(state: Path, collection: str) -> Path:
     return state / ("staging-overflow-" + validate_collection_id(collection) + ".json")
 
@@ -433,6 +470,9 @@ class Staging:
             directory, plan = self._payload(row, "input_payload")
             request = plan["request"]
             result["input"] = {key: request[key] for key in ("locator","profile","file","tags","vision_model","language")}
+            timeline=_timeline_preview(directory,request,detail=preview)
+            if timeline is not None:
+                result["tweet_preview"]=timeline
             if preview:
                 result["input"]["evidence"] = [*request["evidence"], *request["observation_assets"]]
         return result

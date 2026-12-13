@@ -1102,6 +1102,38 @@ serve(Path(sys.argv[1]),port=0,authentication="required")
         self.assertEqual(self.http("POST","/api/v2/local",{},{"Cookie":self.cookie,"Origin":self.origin,"X-CSRF-Token":self.csrf})[0],404)
         self.assertEqual(self.http("GET","/../../etc/passwd",headers={"Cookie":self.cookie})[0],404)
 
+    def test_staged_timeline_preview_uses_retained_evidence(self):
+        from docsrc.acquisition.tweet_timeline import fetch_page
+        from docsrc.core.staging import Staging
+        from datetime import timedelta
+        now=datetime.now(timezone.utc)
+        def node(sid,text,handle):
+            return {"id":sid,"url":f"https://x.com/{handle}/status/{sid}","text":text,
+                    "created_at":(now-timedelta(hours=1)).isoformat(),
+                    "author":{"id":"123","name":"Fixture Writer","screen_name":handle}}
+        text="Literal <script>fixture()</script>\nTweet evidence"
+        focal=node("42",text,"Fixture")
+        focal["quote"]=node("41","Quoted evidence","Other")
+        data=json.dumps({"code":200,"results":[focal]}).encode()
+        item=fetch_page("https://x.com/Fixture",begin=now-timedelta(days=1),end=now,
+                        get=lambda *_:data).items[0]
+        with open_installation(self.state) as (installation,db):
+            lib=Library(installation,db)
+            receipt=Staging(lib).stage(LOCAL_OWNER,IntakeRequest("timeline-preview","reference",AdmissionPolicy.STAGE,item.request))
+        self.start()
+        self.login()
+        staged=self.owner_call("GET","/api/v2/staging")["items"][0]
+        self.assertEqual(staged["retrieval"],"unacquired")
+        self.assertEqual(staged["tweet_preview"]["text"],text)
+        self.assertEqual(staged["tweet_preview"]["quote"]["text"],"Quoted evidence")
+        self.assertEqual(staged["tweet_preview"]["handle"],"fixture")
+        self.assertEqual(staged["candidate_id"],receipt.candidate_id)
+        detail=self.owner_call("GET","/api/v2/staging/"+receipt.candidate_id)
+        self.assertEqual(detail["tweet_preview"],staged["tweet_preview"])
+        self.assertEqual(detail["revision"],staged["revision"])
+        self.assertEqual(self.owner_call("GET","/api/v2/library")["items"],[])
+        self.assertNotEqual(self.http("GET","/api/v2/staging",headers=self.bearer())[0],200)
+
     def test_url_stage_and_explicit_bookmark_use_shared_core(self):
         # A blocked synthetic native acquisition proves that staging is
         # readable while the writer is working, then becomes ready, not saved.

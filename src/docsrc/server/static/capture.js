@@ -1146,7 +1146,7 @@ function stageStatus(panel,item){
   const stateLabel=item.reason_code==="capacity_evicted"?"Evicted (capacity)":
     ({inbox:"",filtered:"Set aside",promoting:"Approving",promoted_cleanup:"Approving",promoted:"Approved",discarded:"Discarded",discarding:"Discarding"}[item.state]||"");
   if(stateLabel)badge(panel,stateLabel,item.state==="promoted"?"good":item.state==="filtered"?"neutral":"warn");
-  const label=item.retrieval==="unacquired"?(awaitingAcquisition(item)?"Retrieval queued":"Not acquired"):
+  const label=item.retrieval==="unacquired"?(awaitingAcquisition(item)?"Retrieval queued":item.tweet_preview?"Tweet text available":"Not acquired"):
     item.retrieval==="ready"?(item.state==="filtered"?"Acquired":"Ready for review"):item.retrieval==="acquiring"?"Acquiring":
     item.retrieval==="failed"?"Acquisition failed":item.retrieval==="uncertain"?"Acquisition uncertain":null;
   if(label)badge(panel,label,awaitingAcquisition(item)?"warn":item.retrieval==="ready"?"good":
@@ -1155,7 +1155,26 @@ function stageStatus(panel,item){
     const progress=append(panel,"progress","");progress.className="stage-progress";progress.setAttribute("aria-label",label);
   }
 }
-function stageKey(item){return JSON.stringify([item.candidate_id,item.state,item.retrieval,item.revision,item.auto_acquire]);}
+function stageKey(item){return JSON.stringify([item.candidate_id,item.state,item.retrieval,item.revision,item.auto_acquire,!!item.tweet_preview]);}
+function showTweetPreview(parent,preview,{detail=false}={}){
+  const body=append(parent,"div","");body.className="staged-tweet-preview";
+  function post(target,value){
+    const author=[value.author,value.handle?"@"+value.handle:null].filter(Boolean).join(" · ");
+    if(detail)append(target,"strong",author);
+    quietText(target,shortDate(value.published_at));
+    append(target,"p",value.text).className="staged-tweet-text";
+    if(value.truncated)quietText(target,detail?"Preview limit reached. Original evidence is available below.":"Open review for the longer preview.");
+    if(value.has_media)quietText(target,"Media present in timeline record; not downloaded.");
+    link(target,"View original post",value.url);
+  }
+  post(body,preview);
+  if(preview.quote){
+    const quote=append(body,"blockquote","");
+    append(quote,"strong","Quoted post · "+[preview.quote.author,"@"+preview.quote.handle].filter(Boolean).join(" · "));
+    post(quote,preview.quote);
+  }
+  return body;
+}
 function stageCard(item){
   const row=document.createElement("section");row.className="stage-card";row.dataset.candidate=item.candidate_id;
   const head=append(row,"div","");head.className="stage-card-header";
@@ -1166,20 +1185,29 @@ function stageCard(item){
     check.onchange=()=>{if(check.checked)selectedStage.set(item.candidate_id,item);else selectedStage.delete(item.candidate_id);updateBulk();};
   }else head.classList.add("no-selection");
   const main=append(head,"div","");main.className="stage-card-heading";
-  const title=item.outputs?.[0]?.metadata?.title||item.input?.locator||item.input?.file?.name||"Staged source";
+  const tweet=item.tweet_preview;
+  const title=tweet?[tweet.author,"@"+tweet.handle].filter(Boolean).join(" · "):
+    item.outputs?.[0]?.metadata?.title||item.input?.locator||item.input?.file?.name||"Staged source";
   append(main,"h3",title);
   const states=append(main,"div","");states.className="stage-states";stageStatus(states,item);
   const count=item.output_count>1?item.output_count+" documents":null;
   const coverage=item.outputs?.[0]?.coverage;
   if(count||coverage)quietText(main,[count,coverage?"Coverage: "+humanLabel(coverage):null].filter(Boolean).join(" · "));
+  if(tweet)showTweetPreview(main,tweet);
   if(item.state==="filtered")quietText(main,"Kept privately. Restore to inbox to resume review.");
-  else if(item.retrieval==="unacquired"&&!awaitingAcquisition(item))quietText(main,"Open review to acquire content.");
+  else if(item.retrieval==="unacquired"&&!awaitingAcquisition(item))
+    quietText(main,tweet?"Full acquisition pending. Review the captured text or acquire the configured thread/media.":"Open review to acquire content.");
   else if(["failed","uncertain"].includes(item.retrieval))quietText(main,"Open review to inspect or retry.");
   const card={item,row,body:null,toggle:null,open:false,generation:0};
   const headerActions=append(head,"div","");headerActions.className="stage-header-actions";
   if(item.state==="filtered"){
     const key=requestId();
     button(headerActions,"Restore to inbox",()=>runStageAction(card,item,"restore","Restore to inbox",key),"primary");
+  }
+  if(tweet&&item.state==="inbox"&&item.retrieval==="unacquired"&&!awaitingAcquisition(item)){
+    button(headerActions,"Acquire",()=>runStageAction(card,item,"acquire","Acquire content",requestId()),"primary");
+    button(headerActions,"Set aside",()=>runStageAction(card,item,"filter","Set aside",requestId()),"quiet");
+    button(headerActions,"Discard",()=>runStageAction(card,item,"discard","Discard",requestId()),"quiet danger");
   }
   const toggle=button(headerActions,"Review",()=>setStageOpen(card,!card.open),"stage-toggle");
   toggle.setAttribute("aria-label","Review "+item.candidate_id);
@@ -1275,7 +1303,13 @@ async function setStageOpen(card,open){
       await list(stageOffset,true);return;
     }
     panel.replaceChildren();
-    if(item.retrieval==="unacquired")quietText(panel,"No acquired content. Acquire it before approval.");
+    if(item.tweet_preview){
+      // The list already shows the focal text. Only repeat it in the review
+      // body if the bounded list preview omitted part of the captured text.
+      if(card.item.tweet_preview?.truncated||card.item.tweet_preview?.quote?.truncated)
+        showTweetPreview(panel,item.tweet_preview,{detail:true});
+      quietText(panel,"Timeline evidence above is already retained. Acquire the configured representation and review it before approval.");
+    }else if(item.retrieval==="unacquired")quietText(panel,"No acquired content. Acquire it before approval.");
     if(["failed","uncertain"].includes(item.retrieval))quietText(panel,"No verified prepared content. Retry acquisition explicitly if desired.");
     const base="/api/v2/staging/"+item.candidate_id;
     const artifacts=[];
@@ -1313,7 +1347,14 @@ async function setStageOpen(card,open){
         ["Vision model",Array.isArray(input.vision_model)?input.vision_model.join(", "):input.vision_model],
         ["File",input.file?.name],["File size",input.file?.size==null?null:formatBytes(input.file.size)]]);
       if(input.tags?.length)tagList(metadata,input.tags);
-      if(input.evidence?.length)tableRows(metadata,["Evidence","Role","Size"],input.evidence.map(a=>[a.name,a.role,a.size==null?"—":formatBytes(a.size)]));
+      if(input.evidence?.length){
+        tableRows(metadata,["Evidence","Role","Size"],input.evidence.map(a=>[a.name,a.role,a.size==null?"—":formatBytes(a.size)]));
+        if(item.tweet_preview){
+          const links=append(metadata,"div","");links.className="stage-artifacts";
+          for(const asset of input.evidence)link(links,"Download "+asset.name,base+"/artifact?"+
+            new URLSearchParams({revision:String(item.revision),role:asset.role,name:asset.name}),true);
+        }
+      }
     }
     for(const note of item.capture_annotations||[]){
       append(metadata,"p","Human confidence: "+note.confidence);
@@ -1350,6 +1391,7 @@ function updateBulk(){
   const items=[...selectedStage.values()];
   for(const [label,action,eligible] of [
     ["Approve selected","promote",items.every(i=>i.state==="inbox"&&i.retrieval==="ready")],
+    ["Acquire selected","acquire",items.every(i=>i.state==="inbox"&&i.retrieval==="unacquired"&&!i.input?.vision_model&&!awaitingAcquisition(i))],
     ["Set aside selected","filter",items.every(i=>i.state==="inbox")],
     ["Restore selected","restore",items.every(i=>i.state==="filtered")],
     ["Discard selected","discard",true]]){
@@ -1358,6 +1400,7 @@ function updateBulk(){
       if(stageActionBusy)return;
       if(action==="discard"&&!confirm(label+" ("+items.length+")?"))return;
       if(action==="promote"&&!confirm("Approve "+items.length+" selected candidates into the library?"))return;
+      if(action==="acquire"&&!confirm("Acquire content for "+items.length+" selected candidates? They remain in staging for review."))return;
       stageActionBusy=true;
       for(const c of box.querySelectorAll("button"))c.disabled=true;
       const progress=append(box,"progress","");progress.max=items.length;progress.value=0;progress.setAttribute("aria-label",label);

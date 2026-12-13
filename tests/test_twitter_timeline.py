@@ -315,7 +315,16 @@ class TimelineTest(unittest.TestCase):
                     since=BEGIN.isoformat(),until=NOW.isoformat(),admission=AdmissionPolicy.STAGE,media="videos",video_max_bytes=1024)
                 self.assertEqual(report["authors"][0]["items"][0]["status"],"staged")
                 self.assertEqual(lib.list(LOCAL_OWNER),[])
-                self.assertEqual(len(Staging(lib).list(LOCAL_OWNER)["items"]),1)
+                items=Staging(lib).list(LOCAL_OWNER)["items"]
+                self.assertEqual(len(items),1)
+                item=items[0]
+                self.assertEqual(item["retrieval"],"unacquired")
+                self.assertEqual(item["tweet_preview"]["text"],"Synthetic post 42")
+                self.assertEqual(item["tweet_preview"]["handle"],"fixture")
+                self.assertEqual(item["tweet_preview"]["url"],"https://x.com/fixture/status/42")
+                detail=Staging(lib).show(LOCAL_OWNER,item["candidate_id"])
+                self.assertEqual(detail["tweet_preview"],item["tweet_preview"])
+                self.assertEqual(detail["revision"],item["revision"])
 
 
     def test_save_infers_author_and_rejects_mismatched_flags_before_discovery(self):
