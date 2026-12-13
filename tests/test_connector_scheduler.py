@@ -76,15 +76,15 @@ class SchedulerTest(unittest.TestCase):
     def clock(self):
         return self.now
 
-    def fixture(self,id="fixture",**options):
-        return ScheduleDefinition(id=id,kind="fixture",settings={"stream":"synthetic"},initial_mode="available",**options)
+    def fixture(self,**options):
+        return ScheduleDefinition(kind="fixture",settings={"stream":"synthetic"},initial_mode="available",**options)
 
     def scheduler(self,lib,adapter,**options):
         return Scheduler(lib,registry={**CONNECTORS,"fixture":adapter},clock=self.clock,**options)
 
     def test_rss_per_item_admission_replay_and_cross_connector_dedup(self):
         raw=FEED
-        definition=ScheduleDefinition(id="rss",kind="rss",settings={"endpoint":"https://example.org/feed",
+        definition=ScheduleDefinition(kind="rss",settings={"endpoint":"https://example.org/feed",
                     "author_policies":{"A":"auto_save"}},initial_mode="available")
         with open_installation(self.state) as (i,db):
             lib=Library(i,db)
@@ -92,7 +92,7 @@ class SchedulerTest(unittest.TestCase):
             configured=scheduler.configure(LOCAL_OWNER,definition)
             self.assertFalse(configured["enabled"])
             self.assertEqual(scheduler.due(),[])
-            result=scheduler.poll(LOCAL_OWNER,"rss")
+            result=scheduler.poll(LOCAL_OWNER,"reference-rss")
             self.assertIsNone(result["error_code"])
             self.assertEqual(result["counts"],{"replayed":0,"saved":1,"staged":1})
             self.assertEqual(len(lib.list(LOCAL_OWNER)),1)
@@ -103,17 +103,21 @@ class SchedulerTest(unittest.TestCase):
             changed=definition.model_copy(update={"admission_default":AdmissionPolicy.AUTO_SAVE})
             edited=scheduler.configure(LOCAL_OWNER,changed,expected_revision=configured["revision"])
             self.assertEqual(edited["revision"],2)
-            result=scheduler.poll(LOCAL_OWNER,"rss")
+            result=scheduler.poll(LOCAL_OWNER,"reference-rss")
             self.assertEqual(result["counts"],{"replayed":2})
             self.assertEqual(len(lib.list(LOCAL_OWNER)),1)
             self.assertEqual(len(Staging(lib).list(LOCAL_OWNER)["items"]),1)
-            watcher=definition.model_copy(update={"id":"other"})
-            scheduler.configure(LOCAL_OWNER,watcher)
-            result=scheduler.poll(LOCAL_OWNER,"other")
+            with self.assertRaisesRegex(Conflict,"already has a rss connector"):
+                scheduler.configure(LOCAL_OWNER,definition)
+            self.assertEqual(configured["id"],"reference-rss")
+            scheduler.delete(LOCAL_OWNER,"reference-rss",edited["revision"],edited["generation"])
+            recreated=scheduler.configure(LOCAL_OWNER,definition)
+            self.assertNotEqual(recreated["generation"],configured["generation"])
+            result=scheduler.poll(LOCAL_OWNER,"reference-rss")
             self.assertEqual(result["counts"],{"replayed":0,"duplicate":1,"staged":1})
             self.assertEqual(len(lib.list(LOCAL_OWNER)),1)
             self.assertEqual(len(Staging(lib).list(LOCAL_OWNER)["items"]),1)
-            self.assertEqual(db.execute("SELECT count(*) FROM connector_items").fetchone()[0],4)
+            self.assertEqual(db.execute("SELECT count(*) FROM connector_items").fetchone()[0],2)
             self.assertEqual(list(i.work.iterdir()),[])
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
 
@@ -124,7 +128,7 @@ class SchedulerTest(unittest.TestCase):
             lib=Library(i,db);scheduler=self.scheduler(lib,adapter)
             scheduler.configure(LOCAL_OWNER,self.fixture())
             Staging(lib).configure_limits(LOCAL_OWNER,"reference",max_items=1,max_bytes=1024*1024,overflow="reject")
-            result=scheduler.poll(LOCAL_OWNER,"fixture")
+            result=scheduler.poll(LOCAL_OWNER,"reference-fixture")
             self.assertEqual(result["error_code"],"admission_blocked")
             self.assertTrue(result["pending_batch"])
             self.assertEqual(result["progress"]["phase"],"retry_pending")
@@ -142,20 +146,19 @@ class SchedulerTest(unittest.TestCase):
             def must_not_fetch(*_):
                 raise AssertionError("frozen batch must resume without another provider poll")
             resumed=self.scheduler(lib,FixtureAdapter(must_not_fetch))
-            result=resumed.poll(LOCAL_OWNER,"fixture")
+            result=resumed.poll(LOCAL_OWNER,"reference-fixture")
             self.assertIsNone(result["error_code"])
             self.assertEqual(result["coverage"],"continuation")
             self.assertEqual(result["counts"],{"replayed":0,"staged":2})
             self.assertEqual(result["window_summary"]["counts"],{"replayed":0,"staged":2})
             self.assertEqual(result["window_summary"]["pages"],1)
-            self.assertTrue(result["window_summary"]["from_start"])
             self.assertEqual(json.loads(db.execute("SELECT cursor FROM connector_runtime").fetchone()[0]),{"opaque":{"page":1}})
             self.assertEqual(len(stage.list(LOCAL_OWNER)["items"]),2)
             self.assertEqual(list(i.work.iterdir()),[])
             follow=FixtureAdapter(lambda c,x:PollResult((discovery(x,"three",admission=AdmissionPolicy.AUTO_SAVE),),
                                                         {"opaque":{"done":True}},"complete_window"))
             self.now+=timedelta(seconds=1)
-            final=self.scheduler(lib,follow).poll(LOCAL_OWNER,"fixture")
+            final=self.scheduler(lib,follow).poll(LOCAL_OWNER,"reference-fixture")
             self.assertIsNone(final["error_code"])
             self.assertEqual(follow.calls[0].cursor,{"opaque":{"page":1}})
             self.assertEqual(follow.calls[0].end,adapter.calls[0].end)
@@ -172,28 +175,21 @@ class SchedulerTest(unittest.TestCase):
             lib=Library(i,db);scheduler=self.scheduler(lib,adapter)
             definition=self.fixture().model_copy(update={"initial_mode":"backfill","backfill_days":1})
             scheduler.configure(LOCAL_OWNER,definition)
-            first=scheduler.poll(LOCAL_OWNER,"fixture")
+            first=scheduler.poll(LOCAL_OWNER,"reference-fixture")
             self.assertEqual(first["window_summary"]["counts"],{"replayed":0,"staged":1})
             self.assertTrue(first["window_summary"]["initial_backfill"])
             # A successful empty final page must not replace the window totals.
             adapter.run=lambda c,x:PollResult((),{"page":2},"provider_window")
             self.now+=timedelta(seconds=1)
-            last=scheduler.poll(LOCAL_OWNER,"fixture")
+            last=scheduler.poll(LOCAL_OWNER,"reference-fixture")
             self.assertEqual(last["counts"],{"replayed":0})
             self.assertEqual(last["window_summary"]["counts"],{"replayed":0,"staged":1})
             self.assertEqual(last["window_summary"]["pages"],2)
             self.assertEqual(last["intake_totals"],{"staged":1})
             self.assertEqual(scheduler.list(LOCAL_OWNER)[0]["window_summary"],last["window_summary"])
-            # Older completed windows cannot be reconstructed from their
-            # last-page count, but their recorded intake totals remain visible.
-            with db:
-                db.execute("UPDATE connector_runtime SET counts=?", (json.dumps(last["counts"]),))
-            old=scheduler.list(LOCAL_OWNER)[0]
-            self.assertIsNone(old["window_summary"])
-            self.assertEqual(old["intake_totals"],{"staged":1})
             self.now+=timedelta(hours=1)
             adapter.run=lambda c,x:PollResult((discovery(x),),{"page":3},"provider_window")
-            next_window=scheduler.poll(LOCAL_OWNER,"fixture")
+            next_window=scheduler.poll(LOCAL_OWNER,"reference-fixture")
             self.assertEqual(next_window["window_summary"]["counts"],{"replayed":1})
             self.assertFalse(next_window["window_summary"]["initial_backfill"])
             self.assertEqual(next_window["window_summary"]["pages"],1)
@@ -206,27 +202,27 @@ class SchedulerTest(unittest.TestCase):
             scheduler=self.scheduler(lib,adapter)
             definition=self.fixture()
             original=scheduler.configure(LOCAL_OWNER,definition)
-            lease=scheduler._claim(LOCAL_OWNER,"fixture",original["revision"])
+            lease=scheduler._claim(LOCAL_OWNER,"reference-fixture",original["revision"])
             with self.assertRaises(Conflict):
-                scheduler.poll(LOCAL_OWNER,"fixture")
+                scheduler.poll(LOCAL_OWNER,"reference-fixture")
             self.now+=timedelta(seconds=601)
             with self.assertRaises(CoreError):
                 scheduler._fence(lease)
-            result=scheduler.poll(LOCAL_OWNER,"fixture")
+            result=scheduler.poll(LOCAL_OWNER,"reference-fixture")
             self.assertIsNone(result["error_code"])
             self.assertEqual(len(adapter.calls),1)
             with self.assertRaises(Conflict):
                 scheduler.configure(LOCAL_OWNER,definition.model_copy(update={"settings":{"stream":"different"}}),expected_revision=1)
             with self.assertRaises(Conflict):
-                scheduler.control(LOCAL_OWNER,"fixture",0,enabled=True)
+                scheduler.control(LOCAL_OWNER,"reference-fixture",0,enabled=True)
             # An adapter result arriving after the config revision changed
             # cannot create a batch or checkpoint.
             def stale(config,context):
-                scheduler.configure(LOCAL_OWNER,definition.model_copy(update={"label":"edited"}),expected_revision=1)
+                scheduler.configure(LOCAL_OWNER,definition.model_copy(update={"interval_seconds":1800}),expected_revision=1)
                 return PollResult((discovery(context,"stale"),),{"opaque":"stale"},"complete_window")
             adapter.run=stale
             with self.assertRaises(LeaseLost):
-                scheduler.poll(LOCAL_OWNER,"fixture")
+                scheduler.poll(LOCAL_OWNER,"reference-fixture")
             self.assertEqual(db.execute("SELECT count(*) FROM connector_batches").fetchone()[0],0)
             self.assertEqual(db.execute("SELECT count(*) FROM connector_items").fetchone()[0],1)
             self.assertEqual(json.loads(db.execute("SELECT cursor FROM connector_runtime").fetchone()[0]),{"opaque":[1]})
@@ -236,17 +232,17 @@ class SchedulerTest(unittest.TestCase):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db);scheduler=self.scheduler(lib,adapter)
             scheduler.configure(LOCAL_OWNER,self.fixture(admission_default=AdmissionPolicy.AUTO_SAVE))
-            first=scheduler.poll(LOCAL_OWNER,"fixture")
+            first=scheduler.poll(LOCAL_OWNER,"reference-fixture")
             self.assertIsNone(first["error_code"])
             adapter.run=lambda c,x:PollResult((discovery(x,text="Different content"),),{"changed":True},"complete_window")
-            conflict=scheduler.poll(LOCAL_OWNER,"fixture")
+            conflict=scheduler.poll(LOCAL_OWNER,"reference-fixture")
             self.assertEqual(conflict["error_code"],"conflict")
             self.assertEqual(conflict["failure_count"],1)
             self.assertEqual(json.loads(db.execute("SELECT cursor FROM connector_runtime").fetchone()[0]),{"opaque":[1]})
             def limited(*_):
                 raise HTTPError("https://example.org/private-token",429,"secret",{"Retry-After":"900"},None)
             adapter.run=limited
-            failure=scheduler.poll(LOCAL_OWNER,"fixture")
+            failure=scheduler.poll(LOCAL_OWNER,"reference-fixture")
             self.assertEqual(failure["error_code"],"rate_limited")
             self.assertNotIn("private-token",json.dumps(failure))
             self.assertGreaterEqual(datetime.fromisoformat(failure["due_at"])-self.now,timedelta(seconds=900))
@@ -258,7 +254,7 @@ class SchedulerTest(unittest.TestCase):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db);scheduler=self.scheduler(lib,FixtureAdapter(missing))
             scheduler.configure(LOCAL_OWNER,self.fixture())
-            failure=scheduler.poll(LOCAL_OWNER,"fixture")
+            failure=scheduler.poll(LOCAL_OWNER,"reference-fixture")
             self.assertEqual(failure["error_code"],"http_404")
             self.assertEqual(failure["error_detail"],"HTTP 404")
             self.assertEqual(scheduler.list(LOCAL_OWNER)[0]["error_code"],"http_404")
@@ -278,7 +274,7 @@ class SchedulerTest(unittest.TestCase):
                 raise KeyboardInterrupt()
             with patch("docsrc.connectors.scheduler.acquire",side_effect=interrupted):
                 with self.assertRaises(KeyboardInterrupt):
-                    scheduler.poll(LOCAL_OWNER,"fixture")
+                    scheduler.poll(LOCAL_OWNER,"reference-fixture")
             self.assertEqual(len(lib.list(LOCAL_OWNER)),1)
             saved=lib.list(LOCAL_OWNER)[0]
             self.assertEqual(db.execute("SELECT count(*) FROM connector_items").fetchone()[0],0)
@@ -286,7 +282,7 @@ class SchedulerTest(unittest.TestCase):
         self.now+=timedelta(seconds=601)
         with open_installation(self.state) as (i,db):
             lib=Library(i,db);scheduler=self.scheduler(lib,FixtureAdapter(lambda *_: (_ for _ in ()).throw(AssertionError("must not fetch"))))
-            result=scheduler.poll(LOCAL_OWNER,"fixture")
+            result=scheduler.poll(LOCAL_OWNER,"reference-fixture")
             self.assertIsNone(result["error_code"])
             self.assertEqual(len(lib.list(LOCAL_OWNER)),1)
             self.assertEqual(db.execute("SELECT count(*) FROM versions").fetchone()[0],1)
@@ -295,7 +291,7 @@ class SchedulerTest(unittest.TestCase):
             delete(lib,LOCAL_OWNER,saved["source_id"],plan["digest"])
             revised=FixtureAdapter(lambda c,x:PollResult((discovery(x,revision="2",text="Updated provider content"),),
                                                         {"opaque":"next"},"complete_window"))
-            result=self.scheduler(lib,revised).poll(LOCAL_OWNER,"fixture")
+            result=self.scheduler(lib,revised).poll(LOCAL_OWNER,"reference-fixture")
             self.assertIsNone(result["error_code"])
             self.assertEqual(result["counts"],{"replayed":0,"suppressed":1})
             self.assertEqual(lib.list(LOCAL_OWNER),[])
@@ -306,19 +302,19 @@ class SchedulerTest(unittest.TestCase):
             lib=Library(i,db);scheduler=self.scheduler(lib,adapter)
             scheduler.configure(LOCAL_OWNER,self.fixture())
             Staging(lib).configure_limits(LOCAL_OWNER,"reference",max_items=1,max_bytes=1024*1024,overflow="reject")
-            result=scheduler.poll(LOCAL_OWNER,"fixture")
+            result=scheduler.poll(LOCAL_OWNER,"reference-fixture")
             self.assertTrue(result["pending_batch"])
             with self.assertRaises(Conflict):
-                scheduler.delete(LOCAL_OWNER,"fixture",result["revision"],result["generation"])
+                scheduler.delete(LOCAL_OWNER,"reference-fixture",result["revision"],result["generation"])
             with self.assertRaises(Conflict):
-                scheduler.discard_pending(LOCAL_OWNER,"fixture",1,"a"*64)
-            discarded=scheduler.discard_pending(LOCAL_OWNER,"fixture",1,result["batch_digest"])
+                scheduler.discard_pending(LOCAL_OWNER,"reference-fixture",1,"a"*64)
+            discarded=scheduler.discard_pending(LOCAL_OWNER,"reference-fixture",1,result["batch_digest"])
             self.assertFalse(discarded["pending_batch"])
             self.assertIsNone(db.execute("SELECT cursor FROM connector_runtime").fetchone()[0])
             self.assertEqual(len(Staging(lib).list(LOCAL_OWNER)["items"]),1)
             self.assertEqual(db.execute("SELECT count(*) FROM connector_items WHERE disposition='discarded'").fetchone()[0],1)
             self.assertEqual(list(i.work.iterdir()),[])
-            replay=scheduler.poll(LOCAL_OWNER,"fixture")
+            replay=scheduler.poll(LOCAL_OWNER,"reference-fixture")
             self.assertEqual(replay["counts"],{"replayed":2})
             self.assertIsNone(replay["error_code"])
 
@@ -329,7 +325,7 @@ class SchedulerTest(unittest.TestCase):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db);scheduler=self.scheduler(lib,adapter)
             configured=scheduler.configure(LOCAL_OWNER,self.fixture())
-            result=scheduler.poll(LOCAL_OWNER,"fixture")
+            result=scheduler.poll(LOCAL_OWNER,"reference-fixture")
             self.assertIsNone(result["error_code"])
             sources=lib.list(LOCAL_OWNER)
             staged=Staging(lib).list(LOCAL_OWNER)["items"]
@@ -338,19 +334,19 @@ class SchedulerTest(unittest.TestCase):
             markdown=lib.read_markdown(LOCAL_OWNER,sources[0]["source_id"])
             generation=configured["generation"]
             with self.assertRaises(CoreError):
-                scheduler.delete(Actor("denied",frozenset()),"fixture",1,generation)
+                scheduler.delete(Actor("denied",frozenset()),"reference-fixture",1,generation)
             with self.assertRaises(Conflict):
-                scheduler.delete(LOCAL_OWNER,"fixture",2,generation)
-            active=scheduler.control(LOCAL_OWNER,"fixture",1,enabled=True)
+                scheduler.delete(LOCAL_OWNER,"reference-fixture",2,generation)
+            active=scheduler.control(LOCAL_OWNER,"reference-fixture",1,enabled=True)
             with self.assertRaises(Conflict):
-                scheduler.delete(LOCAL_OWNER,"fixture",active["revision"],generation)
-            paused=scheduler.control(LOCAL_OWNER,"fixture",active["revision"],enabled=False)
-            lease=scheduler._claim(LOCAL_OWNER,"fixture",paused["revision"])
+                scheduler.delete(LOCAL_OWNER,"reference-fixture",active["revision"],generation)
+            paused=scheduler.control(LOCAL_OWNER,"reference-fixture",active["revision"],enabled=False)
+            lease=scheduler._claim(LOCAL_OWNER,"reference-fixture",paused["revision"])
             with self.assertRaises(Conflict):
-                scheduler.delete(LOCAL_OWNER,"fixture",paused["revision"],generation)
-            paused=scheduler.control(LOCAL_OWNER,"fixture",paused["revision"],enabled=False)
-            self.assertEqual(scheduler.delete(LOCAL_OWNER,"fixture",paused["revision"],generation),
-                             {"id":"fixture","deleted":True})
+                scheduler.delete(LOCAL_OWNER,"reference-fixture",paused["revision"],generation)
+            paused=scheduler.control(LOCAL_OWNER,"reference-fixture",paused["revision"],enabled=False)
+            self.assertEqual(scheduler.delete(LOCAL_OWNER,"reference-fixture",paused["revision"],generation),
+                             {"id":"reference-fixture","deleted":True})
             self.assertEqual(scheduler.list(LOCAL_OWNER),[])
             self.assertEqual(lib.list(LOCAL_OWNER),sources)
             self.assertEqual(lib.read_markdown(LOCAL_OWNER,sources[0]["source_id"]),markdown)
@@ -360,9 +356,9 @@ class SchedulerTest(unittest.TestCase):
             recreated=scheduler.configure(LOCAL_OWNER,self.fixture())
             self.assertNotEqual(recreated["generation"],generation)
             with self.assertRaises(Conflict):
-                scheduler.delete(LOCAL_OWNER,"fixture",recreated["revision"],generation)
+                scheduler.delete(LOCAL_OWNER,"reference-fixture",recreated["revision"],generation)
             with self.assertRaises(Conflict):
-                scheduler.poll(LOCAL_OWNER,"fixture",expected_revision=recreated["revision"],expected_generation=generation)
+                scheduler.poll(LOCAL_OWNER,"reference-fixture",expected_revision=recreated["revision"],expected_generation=generation)
             with self.assertRaises(LeaseLost):
                 scheduler._fence(lease)
 
@@ -371,11 +367,11 @@ class SchedulerTest(unittest.TestCase):
             lib=Library(i,db)
             raw=FEED
             scheduler=Scheduler(lib,clock=self.clock,get=lambda *_:raw)
-            scheduler.configure(LOCAL_OWNER,ScheduleDefinition(id="rss",kind="rss",settings={"endpoint":"https://example.org/feed"}))
-            self.assertEqual(scheduler.poll(LOCAL_OWNER,"rss")["counts"],{"replayed":0})
+            scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="rss",settings={"endpoint":"https://example.org/feed"}))
+            self.assertEqual(scheduler.poll(LOCAL_OWNER,"reference-rss")["counts"],{"replayed":0})
             self.assertEqual(lib.list(LOCAL_OWNER),[])
             raw=FEED.replace(b"First excerpt",b"Updated excerpt")
-            self.assertEqual(scheduler.poll(LOCAL_OWNER,"rss")["counts"],{"replayed":0,"staged":1})
+            self.assertEqual(scheduler.poll(LOCAL_OWNER,"reference-rss")["counts"],{"replayed":0,"staged":1})
             def get(url,limit,host):
                 self.assertEqual(host,"eutils.ncbi.nlm.nih.gov")
                 if "esearch" in url:
@@ -383,10 +379,10 @@ class SchedulerTest(unittest.TestCase):
                     return b'{"esearchresult":{"count":"1","idlist":["7"]}}'
                 return XML
             pub=Scheduler(lib,clock=self.clock,get=get)
-            pub.configure(LOCAL_OWNER,ScheduleDefinition(id="papers",kind="pubmed",settings={"query":"fixture"},
+            pub.configure(LOCAL_OWNER,ScheduleDefinition(kind="pubmed",settings={"query":"fixture"},
                           initial_mode="backfill",backfill_days=7,admission_default=AdmissionPolicy.AUTO_SAVE))
             with patch("docsrc.connectors.pubmed.time.sleep"):
-                self.assertIsNone(pub.poll(LOCAL_OWNER,"papers")["error_code"])
+                self.assertIsNone(pub.poll(LOCAL_OWNER,"reference-pubmed")["error_code"])
             row=lib.list(LOCAL_OWNER)[0]
             self.assertEqual(row["namespace"],"pubmed")
             self.assertEqual(lib.read_artifact(LOCAL_OWNER,row["source_id"],row["version_id"],"provider_record","pubmed.xml"),XML)
@@ -394,7 +390,7 @@ class SchedulerTest(unittest.TestCase):
             fake=FixtureAdapter(lambda c,x:PollResult((discovery(x,change="retracted",admission=AdmissionPolicy.AUTO_SAVE),),{},"provider_window"))
             core=self.scheduler(lib,fake)
             core.configure(LOCAL_OWNER,self.fixture())
-            self.assertEqual(core.poll(LOCAL_OWNER,"fixture")["counts"],{"replayed":0,"staged":1})
+            self.assertEqual(core.poll(LOCAL_OWNER,"reference-fixture")["counts"],{"replayed":0,"staged":1})
             self.assertEqual(len(lib.list(LOCAL_OWNER)),1)
 
     def test_cli_run_once_and_service_timer_share_scheduler(self):
@@ -413,7 +409,7 @@ class SchedulerTest(unittest.TestCase):
         config.write_text(self.fixture(admission_default=AdmissionPolicy.AUTO_SAVE).model_dump_json())
         created=cli("connectors","configure",str(config))
         self.assertFalse(created["enabled"])
-        self.assertEqual(cli("poll","--once","fixture")["items"][0]["counts"],{"replayed":0,"saved":1})
+        self.assertEqual(cli("poll","--once","reference-fixture")["items"][0]["counts"],{"replayed":0,"saved":1})
         self.assertEqual(len(cli("library","list")),1)
         service=subprocess.Popen([*prefix,"serve","--port","0"],stdout=subprocess.PIPE,stderr=subprocess.PIPE)
         try:
@@ -423,7 +419,7 @@ class SchedulerTest(unittest.TestCase):
                     self.fail("service exited before publishing its endpoint")
                 time.sleep(.05)
             self.assertTrue((self.state/"service.json").is_file())
-            cli("connectors","resume","fixture","--revision","1")
+            cli("connectors","resume","reference-fixture","--revision","1")
             while time.monotonic()<deadline:
                 rows=cli("connectors","list")["items"]
                 if rows[0]["counts"].get("replayed")==1:
@@ -431,7 +427,7 @@ class SchedulerTest(unittest.TestCase):
                 time.sleep(.1)
             self.assertEqual(rows[0]["counts"],{"replayed":1})
             self.assertEqual(len(cli("library","list")),1)
-            cli("connectors","pause","fixture","--revision","2")
+            cli("connectors","pause","reference-fixture","--revision","2")
         finally:
             service.terminate()
             try:

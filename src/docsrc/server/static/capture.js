@@ -638,7 +638,12 @@ async function connectors() {
   connectorKinds=data.kinds;
   connectorSignature="";
   renderConnectors(data.items);
-  create.disabled=false;
+}
+function updateConnectorCreate(){
+  const create=field("connector-new");
+  const available=connectorKinds.some(kind=>!connectorItems.some(item=>item.definition.kind===kind.kind));
+  create.disabled=!available||!!connectorEditPanel;
+  create.title=available?"":"All supported connector types are already configured for this collection.";
 }
 function connectorProgress(parent,progress,running,pending=false){
   const status=append(parent,"div","");status.setAttribute("role","status");status.className="connector-progress";
@@ -657,10 +662,9 @@ function connectorWindowStats(parent,source){
     const group=append(parent,"div","");group.className="connector-window-summary";
     append(group,"h4",summary.initial_backfill?"Initial backfill results":source.window_begin?"Current collection window":"Last collection window");
     quietText(group,shortDate(summary.begin)+" – "+shortDate(summary.end)+" · "+summary.pages+" completed page"+(summary.pages===1?"":"s"));
-    if(!summary.from_start)quietText(group,"Partial totals: earlier pages were not attributed to this window.");
     countsRow(group,{saved:0,staged:0,replayed:0,...summary.counts},connectorCountLabels);
     if(source.pending_batch)quietText(group,"Pending page is shown separately.");
-  }else if(source.last_success)quietText(parent,"Full totals for the previous window were not recorded.");
+  }
   if(Object.keys(source.counts||{}).length){
     const details=collapsible(parent,"Last completed page");
     countsRow(details,source.counts,connectorCountLabels);
@@ -681,7 +685,7 @@ function closeConnectorEditor(){
   const panel=connectorEditPanel;connectorEditPanel=null;
   panel?.replaceChildren();connectorSignature="";
   renderConnectors(connectorItems);
-  field("connector-new").disabled=!connectorKinds.length;
+  updateConnectorCreate();
 }
 function renderConnectors(items){
   connectorItems=items;
@@ -696,7 +700,7 @@ function renderConnectors(items){
   panel.replaceChildren();
   for(const item of items) {
     const row=append(panel,"section","");
-    append(row,"h3",item.definition.label||item.id);
+    append(row,"h3",item.id);
     const states=append(row,"div","");states.className="toolbar";
     const progress=item.progress||{},localBusy=connectorBusy.has(item.generation);
     const running=["discovering","admitting"].includes(progress.phase);
@@ -757,12 +761,10 @@ function renderConnectors(items){
         if(capacity.capacity_shortfall||capacity.target_exceeds_budget)
           quietText(row,"Capacity warning: configured deadlines may exceed the local request budget.").classList.add("warning-text");
       }
-      if(item.duplicate_twitter_connectors)quietText(row,"Multiple existing Twitter connectors. Pause and merge them to use one watch list.");
       connectorIntakeStats(row,item.intake_totals||{},"Collection watch-list totals");
-      if(Object.keys(item.unattributed_intake||{}).length){
-        const unknown=collapsible(row,"Historical or removed-author intake not assigned to a current author");
-        countsRow(unknown,item.unattributed_intake,connectorCountLabels);
-        quietText(unknown,"Older records are attributed only when retained evidence identifies the author.");
+      if(Object.keys(item.removed_author_intake||{}).length){
+        const removed=collapsible(row,"Intake from previous author memberships");
+        countsRow(removed,item.removed_author_intake,connectorCountLabels);
       }
       const add=button(row,"Add author",()=>authorEditor(item,null,row,add.nextSibling));
       add.disabled=running||localBusy||item.pending_batch||item.authors.length>=100;
@@ -812,7 +814,6 @@ function renderConnectors(items){
         details.open=openDetails.has(details.dataset.author);
         connectorWindowStats(details,author);
         connectorIntakeStats(details,author.intake_totals||{},"Recorded author intake");
-        if(Object.keys(item.unattributed_intake||{}).length)quietText(details,"Earlier unattributed records are excluded from this total.");
         const tools=append(a,"div","");tools.className="toolbar";
         const authorEdit=button(tools,"Edit",()=>authorEditor(item,author,a));
         const pause=button(tools,author.enabled?"Pause author":"Resume author",()=>changeAuthor(author));
@@ -838,26 +839,6 @@ function renderConnectors(items){
     control.disabled=running||localBusy;
     const run=button(row,"Run once",()=>act("poll"));
     run.disabled=running||localBusy||(item.authors?.every(a=>!a.enabled)&&!item.pending_batch);
-    if(item.duplicate_twitter_connectors){
-      const choices=connectorItems.filter(x=>x.id!==item.id&&x.definition.kind==="twitter"&&
-        x.definition.collection===definition.collection);
-      const merge=append(row,"div","");merge.className="toolbar";
-      const label=append(merge,"label","Merge into ");
-      const target=append(label,"select","");target.setAttribute("aria-label","Merge into Twitter connector");
-      for(const other of choices)target.append(new Option(other.definition.label||other.id,other.id));
-      const canMerge=x=>!x.enabled&&!x.pending_batch&&!x.lease_until&&!connectorBusy.has(x.generation);
-      const mergeButton=button(merge,"Merge watch lists",async()=>{
-        const other=choices.find(x=>x.id===target.value);
-        if(!other||!canMerge(item)||!canMerge(other))throw Error("Pause and settle both connectors before merging.");
-        if(!confirm("Merge this watch list and its polling history into "+(other.definition.label||other.id)+
-          "? Both connectors must remain paused. The destination's scheduling bounds apply; saved and staged content is unchanged."))return;
-        await call("/api/v2/connectors/"+other.id+"/merge",{source_id:item.id,source_revision:item.revision,
-          source_generation:item.generation,target_revision:other.revision,target_generation:other.generation});
-        await connectors();field("status").textContent="Twitter watch lists merged; author checkpoints retained.";
-      });
-      const update=()=>{const other=choices.find(x=>x.id===target.value);mergeButton.disabled=!other||!canMerge(item)||!canMerge(other);};
-      target.onchange=update;update();
-    }
     if(!item.enabled&&item.pending_batch)button(row,"Discard pending batch",async()=>{
       if(confirm("Discard unadmitted frozen inputs without advancing the cursor? Accepted/staged items remain."))await act("discard_pending",item.batch_digest);
     });
@@ -871,6 +852,7 @@ function renderConnectors(items){
     if(remove.disabled)quietText(row,"Pause the connector and settle or explicitly discard any pending batch before deleting.");
   }
   if(!items.length)emptyState(panel,"No connectors configured.");
+  updateConnectorCreate();
 }
 let connectorRefreshBusy=false;
 setInterval(async()=>{
@@ -896,15 +878,15 @@ function connectorEditor(item,host=null,before=null) {
     return el;
   }
   const definition=item?.definition||{};
-  const id=labeled("ID","input",definition.id||"");id.required=true;id.disabled=!!item;
   const kind=labeled("Kind","select");
   for(const entry of connectorKinds){
-    if(!item&&entry.kind==="twitter"&&connectorItems.some(x=>x.definition.kind==="twitter"))continue;
+    if(!item&&connectorItems.some(x=>x.definition.kind===entry.kind))continue;
     kind.append(new Option(entry.label,entry.kind));
   }
-  kind.value=definition.kind||connectorKinds[0]?.kind;kind.disabled=!!item;
-  const label=labeled("Display name (optional)","input",definition.label||"");
-  label.placeholder="Name shown in the connector list";label.maxLength=120;
+  if(item)kind.value=definition.kind;
+  kind.disabled=!!item;
+  const identity=labeled("Connector name","input",selectedCollection+"-"+kind.value);
+  identity.readOnly=true;identity.title="Derived from the collection and connector type.";
   const destination=labeled("Destination collection","input",selectedCollection);
   destination.disabled=true;
   destination.title="To choose another destination, switch collections before creating a connector.";
@@ -926,6 +908,7 @@ function connectorEditor(item,host=null,before=null) {
   function updateKind(){
     const model=connectorKinds.find(x=>x.kind===kind.value);
     if(!model)throw Error("Connector provider unavailable.");
+    identity.value=selectedCollection+"-"+kind.value;
     mode.replaceChildren(...model.start_modes.map(v=>new Option(humanLabel(v),v)));
     mode.value=definition.initial_mode||"from_now";mode.disabled=!!item;
     updateMode();
@@ -944,14 +927,14 @@ function connectorEditor(item,host=null,before=null) {
   kind.onchange=updateKind;mode.onchange=updateMode;updateKind();
   if(item)quietText(form,definition.kind==="twitter"?
     "These defaults apply to the watch list. Edit individual authors in their cards; author checkpoints are retained.":
-    "Locked fields define this connector's discovery scope. Create a new connector to change them.");
+    "Locked fields define this connector's discovery scope. Delete the paused connector and recreate it to change them.");
   const actions=append(form,"div","");actions.className="toolbar";
   const save=append(actions,"button","Save connector");save.type="submit";save.className="primary";
   const cancel=button(actions,"Cancel",closeConnectorEditor);
   form.onsubmit=report(async()=>{
     if(save.disabled)return;
     const twitter=kind.value==="twitter";
-    const updated={...definition,collection:selectedCollection,id:id.value,kind:kind.value,label:label.value,
+    const updated={...definition,collection:selectedCollection,kind:kind.value,
       interval_seconds:twitter?(definition.interval_seconds||3600):Number(interval.value),
       initial_mode:twitter?(definition.initial_mode||"from_now"):mode.value,
       backfill_days:twitter?(definition.backfill_days??null):mode.value==="backfill"?Number(days.value):null,
@@ -964,7 +947,7 @@ function connectorEditor(item,host=null,before=null) {
       connectorEditPanel=null;panel.replaceChildren();
       connectorItems=[...connectorItems.filter(x=>x.id!==saved.id),saved];connectorSignature="";
       renderConnectors(connectorItems);
-      field("connector-new").disabled=false;
+      updateConnectorCreate();
       try{await refreshConnectors();}catch{/* committed result already shown */}
       field("status").textContent="Connector configuration saved.";
     }finally{
@@ -995,7 +978,7 @@ function authorEditor(item,author,host,before=null){
       const saved=await call("/api/v2/connectors/configure",{definition:updated,revision:item.revision});
       connectorEditPanel=null;panel.replaceChildren();
       connectorItems=connectorItems.map(x=>x.id===saved.id?saved:x);connectorSignature="";
-      renderConnectors(connectorItems);field("connector-new").disabled=false;
+      renderConnectors(connectorItems);updateConnectorCreate();
       try{await refreshConnectors();}catch{/* committed result already shown */}
       field("status").textContent=author?"Author configuration saved.":"Author added.";
     }finally{save.disabled=cancel.disabled=false;form.removeAttribute("aria-busy");}
@@ -1140,7 +1123,7 @@ function providerSettings(panel,kind,values,{editing=false,admissionDefault="sta
       if(focused)return {...values,accounts:authorMode===null?[...values.accounts,...accounts]:
         values.accounts.map(a=>a.author_url===authorMode?accounts[0]:a)};
       return {adaptive_polling:adaptive.checked,min_interval_seconds:low,max_interval_seconds:high,default_media:defaultMedia.value,
-        page_size:values.page_size??20,max_pages_per_account:values.max_pages_per_account??3,accounts};
+        page_size:values.page_size??20,accounts};
     };
   }
   quietText(panel,"This provider has no dashboard editor.");

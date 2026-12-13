@@ -96,10 +96,10 @@ class CollectionTransferTest(unittest.TestCase):
             old_actor = credentials.authenticate(old["token"]).actor
             captured = submit(lib, old_actor, raw)
             scheduler = Scheduler(lib, get=lambda *_: FEED, clock=lambda: NOW)
-            config = scheduler.configure(bio, ScheduleDefinition(id="feed", collection="biology",
+            config = scheduler.configure(bio, ScheduleDefinition(collection="biology",
                 kind="rss", settings={"endpoint": "https://example.org/feed"}, initial_mode="available"))
-            self.assertIsNone(scheduler.poll(bio, "feed")["error_code"])
-            cursor = db.execute("SELECT cursor FROM connector_runtime WHERE instance_id='feed'").fetchone()[0]
+            self.assertIsNone(scheduler.poll(bio, "biology-rss")["error_code"])
+            cursor = db.execute("SELECT cursor FROM connector_runtime WHERE instance_id='biology-rss'").fetchone()[0]
             items = db.execute("SELECT count(*) FROM connector_items").fetchone()[0]
             self.assertTrue(items)
             plan = plan_transfer(lib, "biology")
@@ -150,9 +150,9 @@ class CollectionTransferTest(unittest.TestCase):
             lib = Library(i, db)
             bio = local_collection_actor(db, "biology")
             self.assertEqual(lib.read_markdown(bio, first.source_id, "biology", version_id=first.version_id), previous_bytes)
-            self.assertEqual(db.execute("SELECT cursor FROM connector_runtime WHERE instance_id='feed'").fetchone()[0], cursor)
+            self.assertEqual(db.execute("SELECT cursor FROM connector_runtime WHERE instance_id='biology-rss'").fetchone()[0], cursor)
             self.assertEqual(db.execute("SELECT count(*) FROM connector_items").fetchone()[0], items)
-            self.assertEqual(db.execute("SELECT generation FROM connector_instances WHERE id='feed'").fetchone()[0], config["generation"])
+            self.assertEqual(db.execute("SELECT generation FROM connector_instances WHERE id='biology-rss'").fetchone()[0], config["generation"])
             self.assertEqual(db.execute("SELECT count(*) FROM service_credentials").fetchone()[0], 0)
             self.assertEqual(Catalog(lib).vocabulary(bio, "biology"), ("biology/papers",))
             self.assertEqual(Staging(lib).show(bio, empty.candidate_id, "biology")["retrieval"], "unacquired")
@@ -232,11 +232,11 @@ class CollectionTransferTest(unittest.TestCase):
             lib = Library(i, db)
             bio = local_collection_actor(db, "biology")
             scheduler = Scheduler(lib)
-            config = scheduler.configure(bio, ScheduleDefinition(id="rss", collection="biology",
+            config = scheduler.configure(bio, ScheduleDefinition(collection="biology",
                 kind="rss", settings={"endpoint": "https://example.org/feed"}))
-            scheduler.control(bio, "rss", config["revision"], enabled=True)
+            scheduler.control(bio, "biology-rss", config["revision"], enabled=True)
             self.assertFalse(plan_transfer(lib, "biology")["can_export"])
-            scheduler.control(bio, "rss", config["revision"]+1, enabled=False)
+            scheduler.control(bio, "biology-rss", config["revision"]+1, enabled=False)
         plan = cli(self.state, "--collection", "biology", "transfer", "plan")
         cli(self.state, "--collection", "biology", "transfer", "export", str(self.bundle), "--confirm", plan["snapshot_digest"])
         imported = cli(self.state, "transfer", "import", str(self.bundle), str(self.target))

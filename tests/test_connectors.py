@@ -103,9 +103,14 @@ class ConnectorTest(unittest.TestCase):
             parse_record("8", XML, NOW)
 
     def test_config_and_artifact_validation(self):
-        cfg, adapter, model = validate(ScheduleDefinition(id="example", kind="rss",
+        cfg, adapter, model = validate(ScheduleDefinition(kind="rss",
             settings={"endpoint": "https://example.org/feed"}))
         self.assertEqual(adapter.kind, "rss")
+        self.assertEqual(cfg.id,"reference-rss")
+        self.assertEqual(cfg.model_copy(update={"collection":"biology"}).id,"biology-rss")
+        for field in ("id","label"):
+            with self.assertRaises(ValueError):
+                ScheduleDefinition.model_validate({"kind":"rss",field:"custom"})
         self.assertEqual(model.endpoint, "https://example.org/feed")
         with self.assertRaises(ValueError):
             Artifact("original", "../escape", "text/plain", b"x")

@@ -790,13 +790,16 @@ serve(state,0,authentication="required")
         self.login()
         catalogue=self.owner_call("GET","/api/v2/connectors")
         self.assertEqual({k["kind"] for k in catalogue["kinds"]},{"rss","pubmed","twitter"})
-        definition={"id":"fixture-news","kind":"rss","settings":{"endpoint":"https://example.org/feed"}}
+        definition={"kind":"rss","settings":{"endpoint":"https://example.org/feed"}}
         created=self.owner_call("POST","/api/v2/connectors/configure",{"definition":definition})
         self.assertFalse(created["enabled"])
         self.assertEqual(created["revision"],1)
         self.assertEqual(created["definition"]["admission_default"],"stage")
         self.assertEqual(self.owner_call("GET","/api/v2/overview")["scheduler"],"idle")
-        self.assertEqual(json.loads(self.cli("connectors","list").stdout)["items"][0]["id"],"fixture-news")
+        self.assertEqual(created["id"],"reference-rss")
+        self.assertEqual(json.loads(self.cli("connectors","list").stdout)["items"][0]["id"],"reference-rss")
+        self.assertNotIn("id",created["definition"])
+        self.assertNotIn("label",created["definition"])
         self.assertEqual(self.owner_call("GET","/api/v2/connectors")["items"][0]["last_attempt"],None)
 
     def test_owner_settings_metadata_and_recovery_controls(self):
