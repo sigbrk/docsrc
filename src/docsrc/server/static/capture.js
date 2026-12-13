@@ -2,7 +2,7 @@ const field = id => document.getElementById(id);
 let pending, csrf, next, selectedCollection;
 let browserSession=null,sessionRenewal=null,sessionSuspended=false,dashboardStarting=false;
 const SESSION_CHECK_MS=5*60*1000;
-let activePage = "overview-page", activeIndexTab="index-build-view", libraryNext, captureNext;
+let activePage = "overview-page", activeIndexTab="index-build-view", activeLibraryTab="sources", libraryNext, captureNext;
 const selectedStage = new Map();
 // randomUUID requires a secure context; getRandomValues is also available on
 // explicitly selected private HTTP origins. Keep cryptographic UUIDv4 IDs.
@@ -508,6 +508,7 @@ async function connected(session) {
     const requestedPage=route.get("page"),requestedTab=route.get("index");
     if(document.querySelectorAll(".dashboard-page").length&&[...document.querySelectorAll(".dashboard-page")].some(p=>p.id===requestedPage))activePage=requestedPage;
     if([...document.querySelectorAll("[data-index-view]")].some(p=>p.id===requestedTab))activeIndexTab=requestedTab;
+    if(route.get("library")==="tags")activeLibraryTab="tags";
     await showPage(activePage);
   }
   else {
@@ -521,6 +522,7 @@ function rememberNavigation() {
   if(!selectedCollection)return;
   const route=new URLSearchParams({collection:selectedCollection,page:activePage});
   if(activePage==="index-page")route.set("index",activeIndexTab);
+  if(activePage==="library-page")route.set("library",activeLibraryTab);
   history.replaceState(null,"","#"+route.toString());
 }
 async function showPage(page) {
@@ -1398,6 +1400,7 @@ async function openCapturedSource(source,version){
   const current=data.items.find(v=>v.is_current);
   if(!current)throw Error("This source is no longer available.");
   if(version&&!data.items.some(v=>v.version_id===version))throw Error("This saved version is no longer available.");
+  activeLibraryTab="sources";
   await showPage("library-page");
   await libraryDetail({...current,source_id:source},version,data);
   field("library-detail").scrollIntoView({block:"start"});
@@ -1808,6 +1811,8 @@ function syncLibrarySelection(){
   field("library-next").disabled=locked;
   field("show-withdrawn").disabled=libraryBatchBusy||!!libraryBatchPlan;
   for(const el of field("library-filters").querySelectorAll("input,button"))el.disabled=libraryBatchBusy||!!libraryBatchPlan;
+  field("library-tag-controls").disabled=libraryBatchBusy||!!libraryBatchPlan;
+  for(const b of document.querySelectorAll("[data-library-tab]"))b.disabled=libraryBatchBusy||!!libraryBatchPlan;
 }
 function closeLibraryBatchPlan(){
   libraryBatchPlan=null;
@@ -1927,18 +1932,135 @@ async function commitLibraryBatch(){
 }
 field("library-delete-selected").onclick=report(previewLibraryBatch);
 
-async function library(offset=0,keepSelection=false) {
+function buildLibraryTagTree(items) {
+  const root={children:[]}, nodes=new Map([["",root]]);
+  for(const {tag} of items){
+    let parent=root,path="";
+    for(const label of tag.split("/")){
+      if(!label)continue;
+      path=path?path+"/"+label:label;
+      let node=nodes.get(path);
+      if(!node){node={path,label,children:[]};nodes.set(path,node);parent.children.push(node);}
+      parent=node;
+    }
+  }
+  function sort(children){
+    children.sort((a,b)=>a.label.localeCompare(b.label));
+    for(const node of children)sort(node.children);
+  }
+  sort(root.children);
+  return root.children;
+}
+function filterLibraryTagTree(nodes, query) {
+  const needle=query.normalize("NFKC").trim().toLowerCase();
+  if(!needle)return nodes;
+  function match(node){
+    const children=node.children.map(match).filter(Boolean);
+    return node.path.toLowerCase().includes(needle)||children.length?{...node,children}:null;
+  }
+  return nodes.map(match).filter(Boolean);
+}
+let libraryTagTree=[],librarySelectedTag="";
+const libraryTagExpanded=new Set();
+function syncLibraryTabs(){
+  const tags=activeLibraryTab==="tags";
+  field("library-layout").dataset.mode=activeLibraryTab;
+  field("library-tag-browser").hidden=!tags;
+  field("library-tag-context").hidden=!tags;
+  field("library-filters").hidden=tags;
+  field("show-withdrawn").hidden=tags;
+  for(const b of document.querySelectorAll("[data-library-tab]"))
+    b.setAttribute("aria-pressed",String(b.dataset.libraryTab===activeLibraryTab));
+}
+function syncLibraryTagChoice(){
+  for(const b of field("library-tag-browser").querySelectorAll("[data-library-tag]"))
+    b.setAttribute("aria-pressed",String(b.dataset.libraryTag===librarySelectedTag));
+}
+function clearLibraryRowsForTagNavigation(){
+  libraryRows=[];libraryNext=null;field("library-next").hidden=true;
+  field("library-results").replaceChildren();field("library-detail").replaceChildren();
+}
+async function selectLibraryTag(path){
+  if(libraryBatchBusy||libraryBatchPlan||activeLibraryTab!=="tags")return;
+  librarySelectedTag=path;syncLibraryTagChoice();clearLibraryRowsForTagNavigation();
+  await library(0,false,false);
+}
+function renderLibraryTagNodes(parent,nodes,searching){
+  const list=append(parent,"ul","");list.className="library-tag-nodes";
+  for(const node of nodes){
+    const item=append(list,"li","");
+    const row=append(item,"div","");row.className="library-tag-row";
+    let expanded=searching||libraryTagExpanded.has(node.path);
+    let toggle,children;
+    if(node.children.length){
+      toggle=button(row,expanded?"▾":"▸",()=>{
+        expanded=!expanded;
+        if(!searching){if(expanded)libraryTagExpanded.add(node.path);else libraryTagExpanded.delete(node.path);}
+        updateBranch();
+      },"quiet library-tag-toggle");
+      function updateBranch(){
+        toggle.textContent=expanded?"▾":"▸";
+        toggle.setAttribute("aria-expanded",String(expanded));
+        toggle.setAttribute("aria-label",(expanded?"Collapse ":"Expand ")+node.path);
+        children.replaceChildren();
+        children.hidden=!expanded;
+        if(expanded)renderLibraryTagNodes(children,node.children,searching);
+      }
+      const choice=button(row,node.label,()=>selectLibraryTag(node.path),"quiet library-tag-choice");
+      choice.dataset.libraryTag=node.path;choice.title=node.path;
+      choice.setAttribute("aria-label","Select tag "+node.path);
+      choice.setAttribute("aria-pressed",String(node.path===librarySelectedTag));
+      children=append(item,"div","");updateBranch();
+    }else{
+      const spacer=append(row,"span","");spacer.className="library-tag-toggle-spacer";
+      const choice=button(row,node.label,()=>selectLibraryTag(node.path),"quiet library-tag-choice");
+      choice.dataset.libraryTag=node.path;choice.title=node.path;
+      choice.setAttribute("aria-label","Select tag "+node.path);
+      choice.setAttribute("aria-pressed",String(node.path===librarySelectedTag));
+    }
+  }
+}
+function renderLibraryTags(){
+  const query=field("library-tag-search").value.trim();
+  const nodes=filterLibraryTagTree(libraryTagTree,query);
+  const panel=field("library-tag-tree");panel.replaceChildren();
+  if(nodes.length)renderLibraryTagNodes(panel,nodes,!!query);
+  field("library-tag-status").textContent=nodes.length?"":query?"No matching tags.":"No assigned tags yet.";
+  syncLibraryTagChoice();
+}
+async function showLibraryTab(tab){
+  if(tab===activeLibraryTab)return;
+  if(libraryBatchBusy||libraryBatchPlan)throw Error("Finish or cancel the batch deletion confirmation first.");
+  activeLibraryTab=tab;rememberNavigation();syncLibraryTabs();clearLibraryRowsForTagNavigation();
+  await library();
+}
+for(const b of document.querySelectorAll("[data-library-tab]"))b.onclick=report(()=>showLibraryTab(b.dataset.libraryTab));
+field("library-tag-search").oninput=renderLibraryTags;
+field("library-all-tags").onclick=report(()=>selectLibraryTag(""));
+
+async function library(offset=0,keepSelection=false,refreshTags=true) {
   if(libraryBatchBusy)throw Error("Finish the library deletion operation first.");
-  const filters={query:field("library-keyword").value||null,
+  syncLibraryTabs();
+  const mode=activeLibraryTab,tagMode=mode==="tags";
+  const filters=tagMode?{query:null,author:[],tags:librarySelectedTag?[librarySelectedTag]:[],since:null,until:null}:
+    {query:field("library-keyword").value||null,
     author:field("library-author").value?[field("library-author").value]:[],
     tags:field("library-tag").value?[field("library-tag").value]:[],
     since:field("library-since").value||null,until:field("library-until").value||null};
-  const signature=JSON.stringify(filters),epoch=++libraryLoadEpoch,collection=selectedCollection;
+  const signature=JSON.stringify([mode,filters]),epoch=++libraryLoadEpoch,collection=selectedCollection;
+  field("library-tag-context").textContent=librarySelectedTag?librarySelectedTag+" · includes child tags":"All saved sources";
   if(!keepSelection||signature!==libraryFilterSignature||libraryWithdrawn){librarySelection.clear();offset=0;}
   libraryFilterSignature=signature;libraryWithdrawn=false;closeLibraryBatchPlan();
   libraryLoading=true;syncLibrarySelection();
   let data;
-  try{data=await call("/api/v2/library/search",{...filters,limit:25,offset,dashboard_previews:true});}
+  try{
+    if(tagMode&&refreshTags){
+      const tags=await call("/api/v2/library/tags");
+      if(epoch!==libraryLoadEpoch||collection!==selectedCollection||activePage!=="library-page")return;
+      libraryTagTree=buildLibraryTagTree(tags.items);renderLibraryTags();
+    }
+    data=await call("/api/v2/library/search",{...filters,limit:25,offset,dashboard_previews:true});
+  }
   finally{if(epoch===libraryLoadEpoch){libraryLoading=false;syncLibrarySelection();}}
   if(epoch!==libraryLoadEpoch||collection!==selectedCollection||activePage!=="library-page")return;
   const panel=field("library-results");panel.replaceChildren();field("library-detail").replaceChildren();
@@ -1970,7 +2092,7 @@ async function library(offset=0,keepSelection=false) {
   syncLibrarySelection();
 }
 field("library-filters").onsubmit=report(()=>library());
-field("library-next").onclick=report(()=>library(libraryNext,true));
+field("library-next").onclick=report(()=>library(libraryNext,true,false));
 field("show-withdrawn").onclick=report(async()=>{
   if(librarySelectionLocked())return;
   const epoch=++libraryLoadEpoch,collection=selectedCollection;

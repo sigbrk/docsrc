@@ -78,6 +78,26 @@ class CatalogExportTest(unittest.TestCase):
             self.assertEqual(c.search(LOCAL_OWNER,query='"; DROP TABLE sources; --')["items"],[])
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
 
+    def test_tag_browser_paths_and_parent_selection(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            one=self.save(lib,"one",packet("one","One","First text",
+                tags=("finance/rates/us/treasuries","finance/rates/us/bills")))
+            two=self.save(lib,"two",packet("two","Two","Second text",
+                tags=("finance/rates/eu/bunds",)))
+            self.save(lib,"similar",packet("similar","Similar","Third text",
+                tags=("finances/other",)))
+            c=Catalog(lib)
+            self.assertEqual({row["tag"] for row in c.tags(LOCAL_OWNER)["items"]},
+                {"finance/rates/us/treasuries","finance/rates/us/bills",
+                 "finance/rates/eu/bunds","finances/other"})
+            self.assertEqual({row["source_id"] for row in c.search(LOCAL_OWNER,Selection(tags=("finance",)))["items"]},
+                {one.source_id,two.source_id})
+            self.assertEqual([row["source_id"] for row in c.search(LOCAL_OWNER,Selection(tags=("finance/rates/us",)))["items"]],
+                [one.source_id])
+            self.assertEqual([row["source_id"] for row in c.search(LOCAL_OWNER,Selection(tags=("finance/rates/us/bills",)))["items"]],
+                [one.source_id])
+
     def test_metadata_edit_reuses_exact_artifacts_and_fences(self):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db)

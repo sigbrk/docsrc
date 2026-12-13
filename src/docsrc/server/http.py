@@ -775,6 +775,11 @@ class Handler(BaseHTTPRequestHandler):
                               published_at=m.published_at,clear_date=m.clear_date)
             self._json(200,asdict(correct_metadata(lib,actor,edit,collection)))
             return
+        if path=="/api/v2/library/tags" and not post:
+            if parsed.query:
+                raise ValueError("invalid tag list query")
+            self._json(200,Catalog(lib).tags(actor,collection))
+            return
         if path=="/api/v2/library" and not post:
             q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=8)
             if set(q)-{"limit","offset"} or any(len(v)!=1 for v in q.values()):

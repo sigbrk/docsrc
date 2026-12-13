@@ -732,11 +732,32 @@ async function waitUntil(check, description, timeout=30000) {
     const batchFiles=["First","Second"].map(name=>{
       const file=path.join(root,"batch-"+name.toLowerCase()+".md");
       fs.writeFileSync(file,"---\ntitle: Batch "+name+" fixture\n---\n\nSynthetic "+name+" batch document.\n");
-      cli("--collection","biology","add",file,"--profile","document","--tag","batch-delete-fixture");
+      cli("--collection","biology","add",file,"--profile","document","--tag",
+        name==="First"?"batch-delete-fixture/region/europe/hungary":"batch-delete-fixture/region/asia/japan");
       return file;
     });
     assert.equal(cli("--collection","biology","library","list").length,4);
     await page.getByRole("button",{name:"Library",exact:true}).click();
+    // The tag browser uses the same real scoped catalog and source cards.
+    await page.locator('[data-library-tab="tags"]').click();
+    const tagTree=page.locator("#library-tag-tree");
+    const tagPath="batch-delete-fixture/region/europe/hungary";
+    await tagTree.getByRole("button",{name:"Select tag batch-delete-fixture",exact:true}).waitFor();
+    assert.equal(await tagTree.getByRole("button",{name:"Select tag "+tagPath,exact:true}).count(),0);
+    await tagTree.getByRole("button",{name:"Expand batch-delete-fixture",exact:true}).click();
+    await tagTree.getByRole("button",{name:"Select tag batch-delete-fixture/region",exact:true}).waitFor();
+    await page.locator("#library-tag-search").fill("hungary");
+    await tagTree.getByRole("button",{name:"Select tag "+tagPath,exact:true}).waitFor();
+    assert.equal(await tagTree.getByRole("button",{name:/Select tag .*japan$/}).count(),0);
+    await tagTree.getByRole("button",{name:"Select tag "+tagPath,exact:true}).click();
+    await page.locator("#library-results>section").filter({hasText:"Batch First fixture"}).waitFor();
+    assert.equal(await page.locator("#library-results>section").count(),1);
+    await tagTree.getByRole("button",{name:"Select tag batch-delete-fixture",exact:true}).click();
+    await page.locator("#library-results>section").filter({hasText:"Batch Second fixture"}).waitFor();
+    assert.equal(await page.locator("#library-results>section").count(),2);
+    await page.locator("#library-tag-search").fill("nonexistent-tag");
+    await page.locator("#library-tag-status").filter({hasText:"No matching tags."}).waitFor();
+    await page.locator('[data-library-tab="sources"]').click();
     await page.locator("#library-tag").fill("batch-delete-fixture");
     await page.locator("#library-filters").getByRole("button",{name:"Search",exact:true}).click();
     await page.locator("#library-results>section").filter({hasText:"Batch First fixture"}).waitFor();
@@ -761,6 +782,10 @@ async function waitUntil(check, description, timeout=30000) {
     await page.locator('#collection-select option[value="reference"]:checked').waitFor({state:"attached"});
     await page.getByRole("button",{name:"Library",exact:true}).click();
     await page.locator("#library-results").filter({hasText:"No matching saved sources."}).waitFor();
+    await page.locator('[data-library-tab="tags"]').click();
+    await page.locator("#library-tag-status").filter({hasText:"No assigned tags yet."}).waitFor();
+    assert.equal(await page.locator("#library-tag-tree").getByRole("button").count(),0);
+    await page.locator('[data-library-tab="sources"]').click();
     // Synthetic retained-timeline summary tests the inbox without opening
     // each review or making a provider request. Core HTTP tests cover the
     // real verified evidence read and authorization.

@@ -75,6 +75,21 @@
 </section>
 <section id="library-page" class="dashboard-page" hidden>
 <p class="eyebrow">Workspace</p><h2>Library</h2><p class="muted">Browse accepted sources, versions, metadata and original evidence.</p>
+<div class="index-nav" role="group" aria-label="Library views">
+<button type="button" data-library-tab="sources" aria-pressed="true">Sources</button>
+<button type="button" data-library-tab="tags" aria-pressed="false">Tags</button>
+</div>
+<div id="library-layout" class="library-layout" data-mode="sources">
+<aside id="library-tag-browser" class="card" aria-label="Tag browser" hidden>
+<fieldset id="library-tag-controls">
+<label>Find a tag <input id="library-tag-search" type="search" placeholder="Search tag paths…" maxlength="200" autocomplete="off"></label>
+<button id="library-all-tags" class="quiet library-tag-choice" type="button" data-library-tag="" aria-pressed="true">All sources</button>
+<div id="library-tag-tree"></div>
+</fieldset>
+<p id="library-tag-status" class="muted" role="status"></p>
+</aside>
+<div class="library-main">
+<p id="library-tag-context" class="library-tag-context" role="status" hidden></p>
 <form id="library-filters" class="card toolbar filter-form">
 <label>Keyword <input id="library-keyword" maxlength="200"></label>
 <label>Author <input id="library-author" maxlength="200"></label>
@@ -91,6 +106,7 @@
 </div>
 <section id="library-batch-confirmation" class="inline-confirmation" aria-live="polite" hidden></section>
 <div id="library-results" class="rows"></div><button id="library-next" hidden>Next sources</button><div id="library-detail" class="detail"></div>
+</div></div>
 </section>
 <section id="index-page" class="dashboard-page" hidden>
 <div class="page-heading"><div><p class="eyebrow">Research</p><h2>Indexing &amp; research</h2><p class="muted">Manage semantic classification, topic review and research exports.</p></div><button id="index-refresh" type="button" class="quiet">Refresh indexing</button></div>
