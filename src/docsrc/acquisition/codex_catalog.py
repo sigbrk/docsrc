@@ -26,7 +26,7 @@ _MAX_MODELS = 256
 _BUNDLE_LOCK = Lock()
 # Avoid repeatedly launching even a metadata-only probe from multiple tabs.
 # Retain only sanitized picker metadata, never the raw catalog.
-_BUNDLE: tuple[tuple, float, list[dict]] | None = None
+_BUNDLE: tuple[tuple, float, list[dict], str | None] | None = None
 
 
 def _model_id(value: object) -> str | None:
@@ -81,7 +81,7 @@ def _fetched_at(value: object) -> str | None:
         return None
 
 
-def _bundled_models(config: CodexConfig) -> list[dict]:
+def _bundled_models(config: CodexConfig) -> tuple[list[dict], str | None]:
     global _BUNDLE
     # This command is deliberately the bundled-only debug subcommand, never
     # the normal app-server or exec path. Run it with an empty private home
@@ -91,8 +91,9 @@ def _bundled_models(config: CodexConfig) -> list[dict]:
     key = (str(binary), st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
     with _BUNDLE_LOCK:
         if _BUNDLE is not None and _BUNDLE[0] == key and time.monotonic() - _BUNDLE[1] < 300:
-            return _BUNDLE[2]
+            return _BUNDLE[2], _BUNDLE[3]
         models = []
+        issue = None
         try:
             with tempfile.TemporaryDirectory(prefix="docsrc-codex-catalog-") as temp:
                 scratch = Path(temp)
@@ -101,41 +102,50 @@ def _bundled_models(config: CodexConfig) -> list[dict]:
                 raw = native_io.bounded_stdout([str(binary), "debug", "models", "--bundled"],
                                                timeout=5, limit=_CATALOG_BYTES, cwd=scratch, env=env)
                 models = _picker_models(json.loads(raw))
-        except (CoreError, OSError, TimeoutError, ValueError, RecursionError):
+                if not models:
+                    issue = "bundled_empty"
+        except TimeoutError:
+            issue = "bundled_timeout"
+        except native_io.NativeProcessError:
+            issue = "bundled_command_failed"
+        except (CoreError, OSError, ValueError, RecursionError):
             # Older binaries may not implement this optional debug command.
-            # Do not retry with a non-bundled query, launch an agent, or guess IDs.
-            pass
-        _BUNDLE = (key, time.monotonic(), models)
-        return models
+            # Never return raw CLI output or retry via an agent.
+            issue = "bundled_unreadable"
+        _BUNDLE = (key, time.monotonic(), models, issue)
+        return models, issue
 
 
 def model_catalog() -> dict:
     result = {"source": "unavailable", "configured_model": None,
-              "configured_reasoning_effort": None, "fetched_at": None, "models": []}
+              "configured_reasoning_effort": None, "fetched_at": None, "models": [],
+              "catalog_issue": None, "cache_issue": None}
     try:
         config = codex_config("codex")
         selected = tomllib.loads("\n".join(config.overrides))
     except (CoreError, OSError, ValueError, RecursionError):
-        return result
+        return {**result, "catalog_issue": "codex_configuration_unavailable"}
     result["configured_model"] = _model_id(selected.get("model"))
     result["configured_reasoning_effort"] = _effort(selected.get("model_reasoning_effort"))
     # Custom provider/gateway catalogs cannot be safely associated with a
     # stock OpenAI cache or bundled list. Keep explicit model entry available.
     if (selected.get("model_provider", "openai") != "openai"
             or "openai_base_url" in selected or "chatgpt_base_url" in selected):
-        return {**result, "source": "configured"}
+        return {**result, "source": "configured", "catalog_issue": "custom_provider"}
+    cache_path = Path(config.env["CODEX_HOME"]) / "models_cache.json"
     try:
-        cache = json.loads(read_regular(Path(config.env["CODEX_HOME"]) / "models_cache.json", _CATALOG_BYTES))
+        cache = json.loads(read_regular(cache_path, _CATALOG_BYTES))
         models = _picker_models(cache)
         if models:
             return {**result, "source": "cache", "models": models,
                     "fetched_at": _fetched_at(cache.get("fetched_at"))}
+        result["cache_issue"] = "cache_empty"
     except (CoreError, OSError, ValueError, RecursionError):
-        pass
+        result["cache_issue"] = "cache_unreadable" if cache_path.exists() else "cache_missing"
     try:
-        models = _bundled_models(config)
+        models, issue = _bundled_models(config)
     except (OSError, CoreError, ValueError):
-        models = []
+        models, issue = [], "bundled_unreadable"
     if models:
         return {**result, "source": "bundled", "models": models}
-    return {**result, "source": "configured"}
+    return {**result, "source": "configured", "catalog_issue": issue}

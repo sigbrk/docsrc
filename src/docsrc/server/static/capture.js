@@ -1344,34 +1344,102 @@ const indexEndpoint=action=>"/api/v2/index/"+action;
 const linesOf=id=>field(id).value.split(/\r?\n/).map(s=>s.trim()).filter(Boolean);
 const numberOf=id=>Number(field(id).value);
 let codexCatalog=null,codexCatalogRequest=null,codexCatalogCheckedAt=0;
-function renderModelCatalog(){
-  const list=field("codex-model-options"),catalog=codexCatalog;
-  const options=[new Option(catalog?.configured_model?"Configured Codex default: "+catalog.configured_model:"Codex CLI default","codex")];
-  if(catalog?.configured_model&&!catalog.models.some(m=>m.id===catalog.configured_model))
-    options.push(new Option("Configured model","codex:"+catalog.configured_model));
-  for(const m of catalog?.models||[]){
-    const effort=m.default_reasoning_effort?" · default effort: "+m.default_reasoning_effort:"";
-    options.push(new Option(m.display_name+effort,m.value));
+let codexCatalogFailed=false;
+const modelPickers={};
+function modelChoices(){
+  const catalog=codexCatalog,models=catalog?.models||[];
+  const choices=[{value:"codex",display:catalog?.configured_model?"CLI default: "+catalog.configured_model:"Codex CLI default"}];
+  if(catalog?.configured_model&&!models.some(m=>m.id===catalog.configured_model))
+    choices.push({value:"codex:"+catalog.configured_model,display:"Configured model"});
+  for(const m of models)choices.push({value:m.value,display:m.display_name,
+    detail:m.default_reasoning_effort?"Default reasoning: "+m.default_reasoning_effort:""});
+  return choices;
+}
+function closeModelPicker(p){
+  p.open=false;p.active=-1;p.list.hidden=true;
+  p.input.setAttribute("aria-expanded","false");
+  p.browse.setAttribute("aria-expanded","false");
+  p.input.removeAttribute("aria-activedescendant");
+}
+function markModelChoice(p,index){
+  p.active=index;
+  const options=[...p.list.querySelectorAll('[role="option"]')];
+  for(const [i,option] of options.entries())option.setAttribute("aria-selected",String(i===index));
+  if(index>=0&&options[index]){
+    p.input.setAttribute("aria-activedescendant",options[index].id);
+    options[index].scrollIntoView({block:"nearest"});
+  }else p.input.removeAttribute("aria-activedescendant");
+}
+function chooseModel(p,value){
+  p.input.value=value;p.input.dispatchEvent(new Event("change",{bubbles:true}));
+  closeModelPicker(p);updateModelCatalogHints();
+}
+function renderModelPicker(p){
+  if(!p.open)return;
+  const raw=p.input.value.trim().toLowerCase();
+  const q=p.all?"":raw.startsWith("codex:")?raw.slice(6):raw==="codex"?"":raw;
+  p.matches=modelChoices().filter(m=>{
+    if(raw.startsWith("codex:")&&m.value==="codex"&&!p.all)return false;
+    return !q||m.value.toLowerCase().includes(q)||m.display.toLowerCase().includes(q);
+  });
+  p.list.replaceChildren();p.active=-1;p.input.removeAttribute("aria-activedescendant");
+  if(!p.matches.length){
+    const note=append(p.list,"p",codexCatalogRequest?"Loading model suggestions…":
+      codexCatalogFailed?"Catalog request failed. Use Refresh model suggestions.":
+      codexCatalog?.models?.length?"No matching model IDs. You can enter one manually.":
+      "No explicit model IDs available. See catalog status below.");
+    note.className="model-option-empty";
+  }else{
+    p.matches.forEach((m,i)=>{
+      const option=append(p.list,"div","");
+      option.id=p.prefix+"-model-option-"+i;option.className="model-option";option.setAttribute("role","option");
+      option.setAttribute("aria-selected","false");
+      append(option,"strong",m.value);
+      const hint=append(option,"span",m.display+(m.detail?" · "+m.detail:""));hint.className="muted";
+      option.addEventListener("pointerdown",event=>event.preventDefault());
+      option.addEventListener("click",()=>chooseModel(p,m.value));
+    });
   }
-  list.replaceChildren(...options);
+  p.list.hidden=false;p.input.setAttribute("aria-expanded","true");p.browse.setAttribute("aria-expanded","true");
+}
+function openModelPicker(p,all=false){
+  p.open=true;p.all=all;renderModelPicker(p);void loadCodexCatalog();
+}
+function renderModelCatalog(){
   updateModelCatalogHints();
+  for(const p of Object.values(modelPickers))renderModelPicker(p);
 }
 function updateModelCatalogHints(){
   const catalog=codexCatalog;
-  const labels={cache:"Suggestions from the local Codex catalog (may be stale).",
-    bundled:"Suggestions from the installed CLI's bundled catalog; account access may differ.",
-    configured:"No local picker catalog for this configuration. Type an exact model ID.",
-    unavailable:"Codex catalog unavailable. Type a model ID manually."};
+  const labels={cache:"Local Codex catalog (may be stale).",
+    bundled:"Installed CLI catalog; account access may differ.",
+    configured:"No local picker catalog for this configuration.",
+    unavailable:"Codex catalog unavailable."};
+  const issues={codex_configuration_unavailable:"Check Codex on the server's PATH and its supported configuration.",
+    custom_provider:"Custom provider configured; enter its exact model ID.",
+    cache_missing:"No local model cache.",cache_unreadable:"Local model cache unreadable.",
+    cache_empty:"Local cache contains no picker-visible text models.",
+    bundled_timeout:"Bundled catalog query timed out.",
+    bundled_command_failed:"Installed CLI rejected the bundled catalog command.",
+    bundled_unreadable:"Bundled catalog could not be read.",
+    bundled_empty:"Bundled catalog contains no picker-visible text models."};
   for(const prefix of ["index","dossier"]){
     const input=field(prefix+"-model"),chosen=input.value.trim();
-    const match=catalog?.models.find(m=>m.value===chosen);
-    let info=labels[catalog?.source]||"Type or select an exact model ID.";
-    if(catalog?.source==="cache"&&catalog.fetched_at)
-      info+=" Catalog saved "+shortDate(catalog.fetched_at)+".";
-    if(chosen==="codex"&&catalog?.configured_model)info+=" Configured default: "+catalog.configured_model+".";
-    if(chosen==="codex"||chosen.startsWith("codex:")){
-      if(catalog?.configured_reasoning_effort)info+=" Configured reasoning: "+catalog.configured_reasoning_effort+".";
-      else if(match?.default_reasoning_effort)info+=" Model default reasoning: "+match.default_reasoning_effort+".";
+    const match=catalog?.models?.find(m=>m.value===chosen);
+    let info=codexCatalogFailed?"Could not read model catalog. Retry or enter an exact model ID.":
+      labels[catalog?.source]||"Type codex: or browse model IDs.";
+    if(catalog&&!codexCatalogFailed){
+      if(catalog.models?.length)info+=" "+catalog.models.length+" model IDs.";
+      if(catalog.source==="cache"&&catalog.fetched_at)info+=" Saved "+shortDate(catalog.fetched_at)+".";
+      if(!catalog.models?.length){
+        if(issues[catalog.cache_issue])info+=" "+issues[catalog.cache_issue];
+        if(issues[catalog.catalog_issue])info+=" "+issues[catalog.catalog_issue];
+      }
+      if(chosen==="codex"&&catalog.configured_model)info+=" Configured default: "+catalog.configured_model+".";
+      if(chosen==="codex"||chosen.startsWith("codex:")){
+        if(catalog.configured_reasoning_effort)info+=" Configured reasoning: "+catalog.configured_reasoning_effort+".";
+        else if(match?.default_reasoning_effort)info+=" Model default reasoning: "+match.default_reasoning_effort+".";
+      }
     }
     field(prefix+"-model-catalog-status").textContent=info;
   }
@@ -1389,24 +1457,57 @@ async function loadCodexCatalog(force=false){
     try{
       const value=await call("/api/v2/models/codex");
       if(browserSession?.installation!==installation)return;
-      codexCatalog=value;codexCatalogCheckedAt=Date.now();
-      renderModelCatalog();
+      codexCatalog=value;codexCatalogFailed=false;codexCatalogCheckedAt=Date.now();
     }catch{
-      if(browserSession?.installation===installation)
-        for(const prefix of ["index","dossier"])
-          field(prefix+"-model-catalog-status").textContent="Could not read model catalog. Retry or type an exact model ID.";
+      if(browserSession?.installation===installation)codexCatalogFailed=true;
     }finally{
       for(const prefix of ["index","dossier"])field(prefix+"-model-refresh").disabled=false;
       codexCatalogRequest=null;
+      if(browserSession?.installation===installation)renderModelCatalog();
     }
   })();
   return codexCatalogRequest;
 }
 for(const prefix of ["index","dossier"]){
-  field(prefix+"-model").addEventListener("focus",()=>{void loadCodexCatalog();});
-  field(prefix+"-model").addEventListener("input",()=>{if(codexCatalog)updateModelCatalogHints();});
+  const p=modelPickers[prefix]={prefix,input:field(prefix+"-model"),browse:field(prefix+"-model-browse"),
+    list:field(prefix+"-model-options"),container:field(prefix+"-model-picker"),open:false,all:false,active:-1,matches:[]};
+  p.input.addEventListener("focus",()=>{
+    const raw=p.input.value.trim().toLowerCase();
+    if(!raw||"codex".startsWith(raw)||raw.startsWith("codex:"))openModelPicker(p);
+    else void loadCodexCatalog();
+  });
+  p.input.addEventListener("input",()=>{
+    const raw=p.input.value.trim().toLowerCase();
+    if(!raw||"codex".startsWith(raw)||raw.startsWith("codex:"))openModelPicker(p);
+    else closeModelPicker(p);
+    updateModelCatalogHints();
+  });
+  p.input.addEventListener("keydown",event=>{
+    if(event.key==="Escape"&&p.open){event.preventDefault();closeModelPicker(p);}
+    else if(event.key==="ArrowDown"||event.key==="ArrowUp"){
+      event.preventDefault();if(!p.open)openModelPicker(p,true);
+      if(p.matches.length)markModelChoice(p,p.active<0?(event.key==="ArrowDown"?0:p.matches.length-1):
+        (p.active+(event.key==="ArrowDown"?1:-1)+p.matches.length)%p.matches.length);
+    }else if(event.key==="Enter"&&p.open){
+      // Do not accidentally submit an indexing run while choosing a model.
+      event.preventDefault();
+      if(p.active>=0)chooseModel(p,p.matches[p.active].value);
+      else if(p.matches.length===1)chooseModel(p,p.matches[0].value);
+      else closeModelPicker(p);
+    }else if(event.key==="Tab")closeModelPicker(p);
+  });
+  p.browse.onclick=report(()=>{
+    if(p.open)closeModelPicker(p);
+    else {p.input.focus();openModelPicker(p,true);}
+  });
+  p.container.addEventListener("focusout",event=>{
+    if(!p.container.contains(event.relatedTarget))closeModelPicker(p);
+  });
   field(prefix+"-model-refresh").onclick=report(()=>loadCodexCatalog(true));
 }
+document.addEventListener("pointerdown",event=>{
+  for(const p of Object.values(modelPickers))if(p.open&&!p.container.contains(event.target))closeModelPicker(p);
+});
 const countOf=n=>Number(n||0).toLocaleString();
 function indexTable(panel,headers,rows) {
   panel.replaceChildren();

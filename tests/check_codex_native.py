@@ -9,7 +9,7 @@ import tempfile
 from threading import Thread
 from unittest.mock import patch
 
-from docsrc.acquisition import codex_provider
+from docsrc.acquisition import codex_provider, codex_catalog
 from docsrc.core.semantic_provider import ProviderError, infer
 
 requests = []
@@ -69,6 +69,15 @@ def main():
             home = Path(temp)
             codex_home = home / ".codex"
             codex_home.mkdir()
+            # Test the production bundled-catalog path with the actual
+            # pinned binary, an empty login/config and no provider secrets.
+            with patch.dict(os.environ,{"HOME":str(home),"CODEX_HOME":str(codex_home),
+                                        "PATH":os.environ["PATH"]},clear=True):
+                catalog=codex_catalog.model_catalog()
+            assert catalog["source"]=="bundled", {k:v for k,v in catalog.items() if k!="models"}
+            assert catalog["models"], "native model catalog returned no picker entries"
+            assert all(m["value"]=="codex:"+m["id"] for m in catalog["models"])
+            print("Native Codex model catalog passed:",len(catalog["models"]),"models.")
             (codex_home/"config.toml").write_text(
                 'model="gpt-6.2-sol"\nmodel_provider="fixture"\nmodel_reasoning_effort="medium"\n'
                 'approval_policy="on-request"\nsandbox_mode="danger-full-access"\n'

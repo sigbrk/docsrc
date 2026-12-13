@@ -253,12 +253,21 @@ const assert = require("node:assert/strict");
     try {
       await page.waitForFunction(()=>!document.getElementById("index-model-refresh").disabled);
       await page.locator("#index-model-refresh").click();
-      await page.waitForFunction(()=>[...document.querySelectorAll("#codex-model-options option")].some(o=>o.value==="codex:fixture-sol"));
+      await page.locator("#index-model-catalog-status").filter({hasText:"1 model IDs"}).waitFor();
       assert.equal(await page.locator("#index-model").inputValue(),"openai:fixture");
-      assert.equal(await page.locator("#index-model").getAttribute("list"),"codex-model-options");
-      assert.equal(await page.locator("#dossier-model").getAttribute("list"),"codex-model-options");
-      await page.locator("#index-model").fill("codex:fixture-sol");
+      await page.locator("#index-model").fill("codex:");
+      const suggestions=page.locator("#index-model-options");
+      await suggestions.getByRole("option").filter({hasText:"codex:fixture-sol"}).waitFor({state:"visible"});
+      await suggestions.getByRole("option").filter({hasText:"codex:fixture-sol"}).click();
+      assert.equal(await page.locator("#index-model").inputValue(),"codex:fixture-sol");
+      assert.equal(await suggestions.isVisible(),false);
       await page.locator("#index-model-catalog-status").filter({hasText:"Configured reasoning: low"}).waitFor();
+      await page.locator("#index-model").fill("codex:fixture");
+      await suggestions.getByRole("option").waitFor({state:"visible"});
+      await page.locator("#index-model").press("ArrowDown");
+      await page.locator("#index-model").press("Enter");
+      assert.equal(await page.locator("#index-model").inputValue(),"codex:fixture-sol");
+      assert.equal(await suggestions.isVisible(),false);
     }finally{await page.unroute(catalogPath);}
     await page.locator("#index-model").fill("openai:fixture");
     await page.locator("#index-all").check();

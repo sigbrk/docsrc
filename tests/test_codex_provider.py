@@ -96,7 +96,10 @@ class CodexCatalogTest(unittest.TestCase):
 
     def test_unsupported_catalog_or_custom_provider_preserves_manual_entry(self):
         with patch.object(self.catalog.native_io, "bounded_stdout", side_effect=TimeoutError):
-            self.assertEqual(self.catalog.model_catalog()["source"], "configured")
+            unavailable = self.catalog.model_catalog()
+            self.assertEqual(unavailable["source"], "configured")
+            self.assertEqual(unavailable["catalog_issue"], "bundled_timeout")
+            self.assertEqual(unavailable["cache_issue"], "cache_missing")
         with patch.object(self.catalog, "codex_config", return_value=cp.CodexConfig(
                 str(self.binary), ('model="custom/model"', 'model_provider="gateway"', 'model_reasoning_effort="high"'),
                 self.config.env)), patch.object(self.catalog.native_io, "bounded_stdout") as probe:

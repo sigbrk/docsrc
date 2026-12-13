@@ -113,9 +113,8 @@
 <p id="index-extra-scope" class="muted" hidden></p>
 <div class="toolbar"><button id="index-check-scope" type="button">Check selection</button><span id="index-scope-result" role="status" class="muted">Check matching sources before running.</span></div>
 </fieldset>
-<label>Indexing model <input id="index-model" required maxlength="256" list="codex-model-options" autocomplete="off" placeholder="codex or openai:MODEL" aria-describedby="index-model-catalog-status"></label>
+<div class="model-picker" id="index-model-picker"><label for="index-model">Indexing model</label><div class="model-picker-input"><input id="index-model" required maxlength="256" autocomplete="off" spellcheck="false" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="index-model-options" placeholder="codex or openai:MODEL" aria-describedby="index-model-catalog-status"><button id="index-model-browse" type="button" aria-label="Browse Codex models" aria-controls="index-model-options" aria-expanded="false">▾</button></div><div id="index-model-options" class="model-options" role="listbox" aria-label="Codex model suggestions" hidden></div></div>
 <div class="model-catalog-help"><button id="index-model-refresh" type="button" class="quiet">Refresh model suggestions</button><p id="index-model-catalog-status" class="muted" role="status">Select or type an exact model ID.</p></div>
-<datalist id="codex-model-options"><option value="codex" label="Codex CLI default"></option></datalist>
 <label>Input token limit <input id="index-input" type="number" min="4000" max="100000" value="40000" required></label>
 <label>Output token limit <input id="index-output" type="number" min="1024" max="16384" value="16384" required></label>
 <label>Documents per batch <input id="index-documents" type="number" min="1" max="128" value="64" required></label>
@@ -185,7 +184,7 @@
 <form id="dossier-form" class="card form-grid">
 <label>Dossier topic <input id="dossier-topic" maxlength="512" required></label>
 <label>Dossier author <input id="dossier-author" maxlength="512" placeholder="All authors"></label>
-<label>Synthesis model <input id="dossier-model" maxlength="256" list="codex-model-options" autocomplete="off" required placeholder="codex or openai:MODEL" aria-describedby="dossier-model-catalog-status"></label>
+<div class="model-picker" id="dossier-model-picker"><label for="dossier-model">Synthesis model</label><div class="model-picker-input"><input id="dossier-model" required maxlength="256" autocomplete="off" spellcheck="false" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="dossier-model-options" placeholder="codex or openai:MODEL" aria-describedby="dossier-model-catalog-status"><button id="dossier-model-browse" type="button" aria-label="Browse Codex models" aria-controls="dossier-model-options" aria-expanded="false">▾</button></div><div id="dossier-model-options" class="model-options" role="listbox" aria-label="Codex model suggestions" hidden></div></div>
 <div class="model-catalog-help"><button id="dossier-model-refresh" type="button" class="quiet">Refresh model suggestions</button><p id="dossier-model-catalog-status" class="muted" role="status">Select or type an exact model ID.</p></div>
 <label>Synthesis input tokens <input id="dossier-input" type="number" min="4000" max="100000" value="100000" required></label>
 <label>Synthesis output tokens <input id="dossier-output" type="number" min="1024" max="16384" value="8192" required></label>
