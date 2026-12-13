@@ -203,7 +203,7 @@ def fetch_page(author_url: str, *, begin: datetime, end: datetime,
         # instructions, and invalidates its cached handle mapping in that
         # case. Retry exactly this page once; a second 404 remains a failure,
         # never an empty successful window. Scoped fetch counts both calls.
-        time.sleep(1)
+        time.sleep(5 if get is not None else 1)
         raw=request()
     if not isinstance(raw,bytes) or not raw or len(raw)>max_page_bytes:
         raise ProviderResponseError("timeline response exceeds byte budget or is empty")

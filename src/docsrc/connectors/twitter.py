@@ -23,17 +23,29 @@ class TwitterAccount(Config):
     image_max_bytes: int = Field(default=8*1024**2,ge=1,le=25*1024**2)
     video_max_bytes: int = Field(default=25*1024**2,ge=1,le=25*1024**2)
     include_thread: bool = True
-    include_replies: bool = False
+    include_replies: bool = True
     admission: AdmissionPolicy | None = None
+    enabled: bool = True
+    monitoring_reason: str = Field(default="",max_length=2048)
+    initial_mode: Literal["available","from_now","backfill"] | None = None
+    backfill_days: int | None = Field(default=None,ge=1,le=90)
+    poll_interval_seconds: int | None = Field(default=None,ge=300,le=604800)
 
     @model_validator(mode="after")
     def valid(self) -> TwitterAccount:
         self.author_url=provider_author_url(self.author_url)
+        if (self.initial_mode=="backfill")!=(self.backfill_days is not None):
+            raise ValueError("author backfill requires an explicit day count")
+        if any(ord(c)<32 and c not in "\n\t\r" for c in self.monitoring_reason):
+            raise ValueError("invalid monitoring reason")
         return self
 
 
 class TwitterSettings(Config):
-    accounts: list[TwitterAccount] = Field(min_length=1,max_length=16)
+    accounts: list[TwitterAccount] = Field(min_length=1,max_length=100)
+    adaptive_polling: bool = True
+    min_interval_seconds: int = Field(default=300,ge=300,le=604800)
+    max_interval_seconds: int = Field(default=1800,ge=300,le=604800)
     page_size: int = Field(default=20,ge=1,le=100)
     max_pages_per_account: int = Field(default=3,ge=1,le=20,
         description="Deprecated legacy page cap; recurring scans now continue to the window boundary.")
@@ -42,6 +54,11 @@ class TwitterSettings(Config):
     def valid(self) -> TwitterSettings:
         if len({canonical_author(a.author_url) for a in self.accounts})!=len(self.accounts):
             raise ValueError("duplicate watched author")
+        if self.min_interval_seconds>self.max_interval_seconds:
+            raise ValueError("minimum polling interval exceeds maximum")
+        if any(a.poll_interval_seconds is not None and not
+               self.min_interval_seconds<=a.poll_interval_seconds<=self.max_interval_seconds for a in self.accounts):
+            raise ValueError("author polling override must be within connector interval bounds")
         return self
 
 
@@ -56,9 +73,9 @@ class TwitterConnector:
         return frozenset({HOST})
 
     def identity_scope(self,config: TwitterSettings):
-        # Changing the account set/order or discovery coverage starts a new
-        # generation. Media/admission settings remain prospective.
-        return [(canonical_author(a.author_url),a.include_replies) for a in config.accounts]
+        # The collection owns one watch list. The scheduler binds each
+        # account's independent checkpoint to its canonical handle.
+        return "author-watch-list-v2"
 
     def poll(self,config: TwitterSettings,context: PollContext) -> PollResult:
         state=context.cursor
