@@ -132,6 +132,12 @@ async function waitUntil(check, description, timeout=30000) {
     await page.locator("#connector-new:enabled").waitFor();
     await page.unroute(connectorPattern);
     await page.getByRole("button",{name:"New connector",exact:true}).click();
+    const cancelEditor=page.locator("#connector-editor");
+    await cancelEditor.getByLabel("ID",{exact:true}).fill("cancelled-connector");
+    await cancelEditor.getByRole("button",{name:"Cancel",exact:true}).click();
+    await cancelEditor.locator("form").waitFor({state:"detached"});
+    assert.deepEqual(cli("connectors","list").items,[]);
+    await page.getByRole("button",{name:"New connector",exact:true}).click();
     assert.deepEqual(await page.getByLabel("Kind",{exact:true}).locator("option").evaluateAll(options=>options.map(o=>o.value)),
       ["pubmed","rss","twitter"]);
     await page.getByLabel("ID",{exact:true}).fill("browser-feed");
@@ -182,6 +188,14 @@ async function waitUntil(check, description, timeout=30000) {
     assert.equal(twitter.definition.settings.accounts[0].video_max_bytes,12582912);
     assert.equal(twitter.definition.backfill_days,1);
     const twitterRow=page.locator("#connector-list>section").filter({hasText:"Fixture timeline"});
+    await twitterRow.getByRole("button",{name:"Edit",exact:true}).click();
+    await editor.getByLabel("Display name (optional)",{exact:true}).fill("Unsaved name");
+    await editor.getByLabel("Interval (seconds)",{exact:true}).fill("300");
+    await editor.getByRole("button",{name:"Cancel",exact:true}).click();
+    await editor.locator("form").waitFor({state:"detached"});
+    const unchanged=cli("connectors","list").items.find(x=>x.id==="browser-twitter");
+    assert.equal(unchanged.revision,twitter.revision);
+    assert.deepEqual(unchanged.definition,twitter.definition);
     await twitterRow.getByRole("button",{name:"Edit",exact:true}).click();
     for(const name of ["ID","Kind","Initial collection","Backfill days","Author profile URL","Include replies"])
       assert.equal(await editor.getByLabel(name,{exact:true}).isDisabled(),true,name+" is locked");

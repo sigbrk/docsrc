@@ -754,13 +754,23 @@ function connectorEditor(item) {
   }
   kind.onchange=updateKind;mode.onchange=updateMode;updateKind();
   if(item)quietText(form,"Locked fields define this connector's discovery scope. Create a new connector to change them.");
-  append(form,"button","Save connector").className="primary";
+  const actions=append(form,"div","");actions.className="toolbar";
+  const save=append(actions,"button","Save connector");save.type="submit";save.className="primary";
+  const cancel=button(actions,"Cancel",()=>panel.replaceChildren());
   form.onsubmit=report(async()=>{
+    if(save.disabled)return;
     const updated={...definition,collection:selectedCollection,id:id.value,kind:kind.value,label:label.value,interval_seconds:Number(interval.value),
       initial_mode:mode.value,backfill_days:mode.value==="backfill"?Number(days.value):null,
       admission_default:kind.value==="twitter"?(definition.admission_default||"stage"):admission.value,settings:readSettings()};
-    await call("/api/v2/connectors/configure",{definition:updated,revision:item?.revision??null});
-    await connectors();field("status").textContent="Connector configuration saved.";
+    // Cancelling unsaved edits must never submit the form. Once a save
+    // has begun, neither button may initiate a competing action.
+    save.disabled=cancel.disabled=true;form.setAttribute("aria-busy","true");
+    try{
+      await call("/api/v2/connectors/configure",{definition:updated,revision:item?.revision??null});
+      await connectors();field("status").textContent="Connector configuration saved.";
+    }finally{
+      save.disabled=cancel.disabled=false;form.removeAttribute("aria-busy");
+    }
   });
 }
 
