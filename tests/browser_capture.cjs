@@ -217,6 +217,7 @@ async function waitUntil(check, description, timeout=30000) {
     for(const name of ["Author initial collection","Author backfill days","Author profile URL"])
       assert.equal(await authorInline.getByLabel(name,{exact:true}).isDisabled(),true,name+" is locked");
     assert.equal(await authorInline.getByLabel("Include replies",{exact:true}).isDisabled(),false);
+    assert.equal(await authorInline.getByLabel("Monitor author",{exact:true}).count(),0);
     await authorInline.getByRole("button",{name:"Correct handle capitalization",exact:true}).click();
     await authorInline.getByLabel("Author profile URL",{exact:true}).fill("https://x.com/Fixture");
     await authorInline.getByLabel("Download media",{exact:true}).selectOption("all");
@@ -230,10 +231,21 @@ async function waitUntil(check, description, timeout=30000) {
     await newAuthor.getByLabel("Author initial collection",{exact:true}).selectOption("backfill");
     await newAuthor.getByLabel("Author backfill days",{exact:true}).fill("3");
     await newAuthor.getByLabel("Monitoring reason (optional)",{exact:true}).fill("AI model testing");
-    await newAuthor.getByLabel("Monitor author",{exact:true}).uncheck();
+    assert.equal(await newAuthor.getByLabel("Monitor author",{exact:true}).count(),0);
     await connectorInline.getByRole("button",{name:"Add author",exact:true}).click();
     await connectorInline.locator("form").waitFor({state:"detached"});
     await twitterRow.waitFor();
+    assert.equal(cli("connectors","list").items.find(x=>x.id==="reference-twitter").definition.settings.accounts[1].enabled,true);
+    const secondAuthor=twitterRow.locator(".watched-author").filter({hasText:"@second"});
+    await secondAuthor.getByRole("button",{name:"Pause author",exact:true}).click();
+    await secondAuthor.getByRole("button",{name:"Resume author",exact:true}).waitFor();
+    await secondAuthor.getByRole("button",{name:"Edit",exact:true}).click();
+    const pausedEditor=secondAuthor.locator(".connector-inline-editor");
+    assert.equal(await pausedEditor.getByLabel("Monitor author",{exact:true}).count(),0);
+    await pausedEditor.getByLabel("Monitoring reason (optional)",{exact:true}).fill("AI model testing and evaluations");
+    await pausedEditor.getByRole("button",{name:"Save changes",exact:true}).click();
+    await secondAuthor.locator(".monitoring-reason").filter({hasText:"AI model testing and evaluations"}).waitFor();
+    await secondAuthor.getByRole("button",{name:"Resume author",exact:true}).waitFor();
     const corrected=cli("connectors","list").items.find(x=>x.id==="reference-twitter");
     assert.equal(corrected.generation,twitter.generation);
     assert.equal(corrected.definition.settings.accounts[0].author_url,"https://x.com/Fixture");

@@ -1055,7 +1055,6 @@ function providerSettings(panel,kind,values,{editing=false,admissionDefault="sta
       const reason=control(row,"Monitoring reason (optional)",value.monitoring_reason||"",{area:true,maxLength:2048});
       reason.parentElement.classList.add("monitoring-reason-field");
       reason.placeholder="Why this author matters to this collection";
-      const enabled=control(row,"Monitor author",value.enabled??true,{type:"checkbox"});
       const initial=control(row,"Author initial collection",value.initial_mode||(existing?definition.initial_mode:"from_now")||"from_now",
         {choices:[["from_now","From now"],["backfill","Backfill"],["available","Available recent posts"]]});
       const days=control(row,"Author backfill days",value.backfill_days??(existing?definition.backfill_days:null)??7,
@@ -1087,7 +1086,7 @@ function providerSettings(panel,kind,values,{editing=false,admissionDefault="sta
       const thread=control(row,"Include author thread",value.include_thread??true,{type:"checkbox"});
       const replies=control(row,"Include replies",value.include_replies??true,{type:"checkbox"});
       const admission=control(row,"Account admission",value.admission??"",{choices:[["","Inherit default"],...policies]});
-      const entry={row,url,media,image,video,thread,replies,admission,reason,enabled,initial,days,interval,updateMedia,existing,value};entries.push(entry);
+      const entry={row,url,media,image,video,thread,replies,admission,reason,initial,days,interval,updateMedia,existing,value};entries.push(entry);
       if(existing){
         url.disabled=true;
         replies.disabled=!!authorStates.find(a=>a.author_url===value.author_url)?.window_begin;
@@ -1117,7 +1116,8 @@ function providerSettings(panel,kind,values,{editing=false,admissionDefault="sta
       for(const e of entries)if(e.existing&&e.url.value.toLowerCase()!==e.value.author_url.toLowerCase())
         throw Error("Remove and add the author to change its handle.");
       const accounts=sharedOnly?values.accounts:entries.map(e=>({
-        author_url:e.url.value,monitoring_reason:e.reason.value,enabled:e.enabled.checked,initial_mode:e.initial.value,
+        // Monitoring state is controlled by the author card's Pause/Resume action.
+        author_url:e.url.value,monitoring_reason:e.reason.value,enabled:e.existing?(e.value.enabled??true):true,initial_mode:e.initial.value,
         backfill_days:e.initial.value==="backfill"?Number(e.days.value):null,
         poll_interval_seconds:e.interval.value?Math.round(Number(e.interval.value)*60):null,
         media:e.media.value||null,image_max_bytes:Math.round(Number(e.image.value)*1024*1024),video_max_bytes:Math.round(Number(e.video.value)*1024*1024),
