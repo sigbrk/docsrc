@@ -1,7 +1,7 @@
 """Source-independent registration, exact version access and durable recovery."""
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 import json
 import os
@@ -441,8 +441,17 @@ class Library:
         previous = None
         duplicate = False
         markdown_path = None
-        if tag_only and (source is None or tweet_match is not None):
-            raise Conflict("tag correction requires an existing exact source identity")
+        if tag_only:
+            if source is None or tweet_match is not None:
+                raise Conflict("tag correction requires an existing exact source identity")
+            from .representation import read_representation
+            old,_,identity,metadata,body=read_representation(self,source["id"],source["current_version_id"])
+            if (packet.identity!=identity or packet.markdown!=body or packet.coverage!=old["coverage"]
+                    or replace(packet.metadata,tags=metadata.tags)!=metadata):
+                raise Conflict("tag correction may not change source content or unrelated metadata")
+            if self.db.execute("SELECT 1 FROM semantic_jobs WHERE collection=? AND state='running'",
+                               (request.collection,)).fetchone():
+                raise Conflict("settle the running semantic job before changing tags")
         if source:
             source_id = source["id"]
             require_active(self.db,source_id,request.collection)

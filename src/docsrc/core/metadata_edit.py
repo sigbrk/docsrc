@@ -65,6 +65,8 @@ def preview_tag_revision(library: Library, actor: Actor, edit: MetadataEdit, col
     actor.require(collection,save=True)
     if not actor.can_manage_identity or edit.tags is None:
         raise CoreError("tag management is not authorized")
+    if any(v is not None for v in (edit.title,edit.authors,edit.published_at)) or edit.clear_date:
+        raise ValueError("tag preview accepts only tag edits")
     source=library.db.execute("SELECT current_version_id FROM sources WHERE collection=? AND id=? AND visibility='active'",
                               (collection,edit.source_id)).fetchone()
     if source is None or source[0]!=edit.expected_version:
@@ -101,8 +103,9 @@ def prepare_metadata_edit(library: Library, actor: Actor, edit: MetadataEdit,
                ("published_at",edit.published_at)) if value is not None}
     if edit.clear_date:
         changes["published_at"]=None
-    tag_only=edit.tags is not None and not (set(changes)-{"tags"})
-    packet = replace(packet,metadata=replace(packet.metadata,**changes),
+    updated=replace(packet.metadata,**changes)
+    tag_only=edit.tags is not None and replace(updated,tags=packet.metadata.tags)==packet.metadata
+    packet = replace(packet,metadata=updated,
                      provenance=Provenance("metadata-reconcile",datetime.now(timezone.utc),
                                            "explicit correction of "+edit.expected_version))
     if not prior:
@@ -113,6 +116,34 @@ def prepare_metadata_edit(library: Library, actor: Actor, edit: MetadataEdit,
     if tag_only and not prior:
         _check_tag_sections(library,collection,edit,packet.markdown)
     return packet,tag_only
+
+
+def _carry_tag_link_acknowledgements(library: Library, actor: Actor, collection: str,
+                                    edit: MetadataEdit, receipt: Receipt) -> None:
+    """Carry only already acknowledged, unchanged link tokens to a new hash."""
+    if collection!="reference" or receipt.version_id==edit.expected_version:
+        return
+    from .legacy_cleanup import acknowledgements, _write_acknowledgements
+    from .link_audit import links
+    db=library.db
+    acks=acknowledgements(library)
+    if not acks:
+        return
+    old=db.execute("SELECT path,sha256 FROM artifacts WHERE version_id=? AND role='markdown'",
+                   (edit.expected_version,)).fetchone()
+    new=db.execute("SELECT path,sha256 FROM artifacts WHERE version_id=? AND role='markdown'",
+                   (receipt.version_id,)).fetchone()
+    # The current path is unchanged by a metadata revision. A prior visible
+    # projection owned this path while its accepted bytes were adjacent.
+    known=acks.get((receipt.markdown_path,old["sha256"]),set())|acks.get((old["path"],old["sha256"]),set())
+    if not known:
+        return
+    raw=library.read_markdown(actor,receipt.source_id,collection,version_id=receipt.version_id)
+    retained=known&{target for target,_ in links(raw.decode("utf-8"))}
+    key=(receipt.markdown_path,new["sha256"])
+    if retained-acks.get(key,set()):
+        acks[key]=acks.get(key,set())|retained
+        _write_acknowledgements(library,acks)
 
 
 def correct_metadata(library: Library, actor: Actor, edit: MetadataEdit,
@@ -126,6 +157,8 @@ def correct_metadata(library: Library, actor: Actor, edit: MetadataEdit,
     # digests, and is replayable even after later accepted revisions.
     receipt=library.save(actor,IntakeRequest(edit.request_id,collection,AdmissionPolicy.AUTO_SAVE,packet),
                          tag_only=tag_only,defer_views=defer_views)
+    if tag_only:
+        _carry_tag_link_acknowledgements(library,actor,collection,edit,receipt)
     if tag_only and not defer_views:
         row=library.db.execute("""SELECT v.kind,c.source_id FROM sources s JOIN versions v ON v.id=s.current_version_id
             LEFT JOIN semantic_classifications c ON (c.collection,c.source_id,c.version_id)=(s.collection,s.id,v.id)

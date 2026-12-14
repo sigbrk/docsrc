@@ -124,6 +124,33 @@ class SemanticReviewTest(unittest.TestCase):
             self.assertEqual(db.execute("SELECT current_version_id FROM sources WHERE id=?",
                                         (a.source_id,)).fetchone()[0],updated.version_id)
 
+    def test_tag_branch_delete_includes_pending_and_preserves_other_collection(self):
+        from docsrc.core.tag_edit import edit_branches
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);reg=SemanticRegistry(db)
+            review.seed_topics(lib,LOCAL_OWNER,C,self.revision(lib),["finance","other"])
+            self.mode(lib,"review-new")
+            a=self.save(lib,"a")
+            self.classify(lib,["finance","finance/pending","other"],["finance/pending"])
+            self.assertEqual(reg.status(LOCAL_OWNER,C)["pending_review_documents"],1)
+            with db: db.execute("INSERT INTO collections VALUES ('private')")
+            actor=Actor("other",frozenset({"private"}),can_save=True,can_manage_identity=True)
+            packet=DocumentPacket(SourceIdentity("file","private"),DocumentMetadata("Private",tags=("finance",)),
+                b"Private fixture",(Artifact("original","private.txt","text/plain",b"Private fixture"),),
+                "full_text",Provenance("supplied-document",datetime.now(timezone.utc)))
+            lib.save(actor,IntakeRequest("private-save","private",AdmissionPolicy.AUTO_SAVE,packet))
+            old=lib.read_markdown(LOCAL_OWNER,a.source_id,C)
+            plan=edit_branches(lib,LOCAL_OWNER,C,["finance"])
+            self.assertEqual(plan["summary"]["pending_assignments"],1)
+            result=edit_branches(lib,LOCAL_OWNER,C,["finance"],confirm=plan["digest"])
+            self.assertEqual(result["status"],"completed")
+            self.assertEqual(reg.status(LOCAL_OWNER,C)["pending_review_documents"],0)
+            self.assertEqual(reg.status(LOCAL_OWNER,C)["provisional_topics"],0)
+            self.assertEqual(lib.read_markdown(LOCAL_OWNER,a.source_id,C),old)
+            self.assertEqual(len(Catalog(lib).rows(LOCAL_OWNER,Selection(tags=("other",)),C)),1)
+            self.assertEqual(len(Catalog(lib).rows(actor,Selection(tags=("finance",)),"private")),1)
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
+
     def test_review_new_cross_batch_approval_and_rename(self):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db);reg=SemanticRegistry(db)

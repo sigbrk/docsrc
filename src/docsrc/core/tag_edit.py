@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 import json
+import sqlite3
 
 from .author_views import check_inventory, invalidate, invalidate_topic_memberships, refresh, refresh_topics_enabled
 from .commands import Actor, Conflict, CoreError
@@ -221,7 +222,7 @@ def edit_branches(library, actor: Actor, collection: str, paths: list[str], *,
                            ((collection,tag) for tag in old_vocab))
             db.executemany("INSERT INTO path_tag_vocabulary VALUES (?,?)",((collection,tag) for tag in new_vocab))
         taxonomy_applied=True
-    except (CoreError,OSError,ValueError) as exc:
+    except (CoreError,OSError,ValueError,sqlite3.Error) as exc:
         error=str(exc)[:2048]
         # A post-commit cleanup error can occur after a durable Save.
         for item in manual:
