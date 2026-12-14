@@ -92,6 +92,97 @@ class MigrationTest(unittest.TestCase):
         self.insert("tweet_evidence",source_kind="screenshot",source_id=digest(PNG+b"shot"),source_path=shot,note_path=rel)
         return rel,note,data
 
+    def test_legacy_live_thread_refresh_preserves_nested_quotes_and_exact_accepted_bytes(self):
+        from docsrc.acquisition.screenshot import quote_lines
+        from docsrc.core.author_views import refresh
+        from docsrc.core.semantic_notes import restore_current
+        from docsrc.core.tweet_presentation import render_note
+        rel="reference/tweets/posts/legacy-thread.md"
+        media="reference/tweets/assets/photo.png"
+        self.write(media,PNG)
+        def node(sid,handle,text):
+            return {"id":sid,"url":f"https://x.com/{handle}/status/{sid}","text":text,
+                    "lang":"en","author":{"screen_name":handle,"name":handle}}
+        thread=[node("121","alice","Own earlier post\n\nSecond paragraph."),
+                node("122","other","Other participant."),
+                node("123","alice","Selected post.")]
+        thread[-1]["quote"]=node("120","third","Quoted third-party post.")
+        posts=["Own earlier post\n\nSecond paragraph.","Other participant.",
+               "Selected post.\n\n![["+media+"|600]]\n\n> [!quote] Quoting @third\n> Quoted third-party post."]
+        prefix="\n\n".join("\n".join("> "+line for line in post.split("\n")) for post in posts)
+        tail="\n\nUnrelated annotation with > and ![["+media+"|600]].\n\n[View source]("+URL+")\n"
+        raw=("---\nauthor: Alice\nauthor_key: alice\ntweet_url: "+URL+
+             "\ntweet_date_iso: 2024-03-02T12:30\n---\n# Tweet by Alice\n\n"+prefix+tail).encode()
+        self.write(rel,raw)
+        payload={"schema_version":1,"status_id":"123","tweet_url":URL,
+                 "normalized":{"url":URL,"author_screen_name":"alice","tweet_text":"Selected post.",
+                               "thread_texts":posts},
+                 "capture":{"provider":"fxtwitter","requested_url":URL,
+                            "responses":[{"url":"https://api.fxtwitter.com/2/thread/123",
+                                          "response":{"code":200,"status":thread[-1],"thread":thread}}],
+                            "media":[{"local_path":media,"sha256":digest(PNG)}]}}
+        data=json.dumps(payload).encode()
+        name="live-123-"+digest(data)+".json"
+        self.write("reference/tweets/raw/"+name,data)
+        self.insert("tweet_note_index",note_path=rel,mtime_ns=1,size_bytes=len(raw),source_kind="plugin",
+                    author="Alice",handle="@alice",author_key="alice",timestamp_minute="2024-03-02T12:30",
+                    timestamp_date="2024-03-02",year="2024",sortkey="2024-03-02T12:30",
+                    display_date="Mar 2, 2024",tweet_url=URL,status_id="123",text="Selected post.",indexed_at=WHEN)
+        self.insert("tweet_capture_refs",note_path=rel,name=name)
+        self.use_vault_root()
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            opts={"vault":self.vault,"in_place":True}
+            plan=migrate(lib,LOCAL_OWNER,"reference",**opts)
+            self.assertTrue(plan["can_apply"],plan["issues"])
+            receipt=migrate(lib,LOCAL_OWNER,"reference",apply=True,confirm=plan["digest"],**opts)["imported"][0]
+            sid,vid=receipt["source_id"],receipt["version_id"]
+            accepted=lib.read_markdown(LOCAL_OWNER,sid)
+            self.assertEqual(accepted,raw)
+            with patch("docsrc.acquisition.tweet.live_http",side_effect=AssertionError("no fetch")):
+                result=refresh(lib,"reference",enable=True,refresh_notes=True)
+            self.assertEqual(result["tweet_notes_updated"],1)
+            self.assertEqual(result["tweet_notes_unmatched"],0)
+            visible=(self.vault/rel).read_bytes()
+            self.assertIn(b"\nOwn earlier post\n\nSecond paragraph.",visible)
+            self.assertIn(b"\n> Other participant.",visible)
+            self.assertIn(b"\nSelected post.\n\n![[reference/tweets/assets/photo.png|600]]",visible)
+            self.assertIn(b"\n> [!quote] Quoting @third\n> Quoted third-party post.",visible)
+            self.assertTrue(visible.endswith(tail.encode()))
+            self.assertEqual(lib.read_markdown(LOCAL_OWNER,sid),accepted)
+            self.assertEqual(db.execute("SELECT count(*) FROM versions").fetchone()[0],1)
+            self.assertEqual(db.execute("SELECT count(*) FROM semantic_jobs").fetchone()[0],0)
+            self.assertEqual(db.execute("SELECT count(*) FROM delivery_events").fetchone()[0],1)
+            second=refresh(lib,"reference",enable=True,refresh_notes=True)
+            self.assertEqual(second["tweet_notes_updated"],0)
+            self.assertEqual((self.vault/rel).read_bytes(),visible)
+            self.assertTrue(restore_current(lib,"reference",sid,vid))
+            self.assertEqual((self.vault/rel).read_bytes(),accepted)
+
+    def test_legacy_live_capture_prefix_conflicts_and_unknown_threads_are_not_rewritten(self):
+        from docsrc.core.tweet_presentation import _legacy_live
+        from docsrc.core.models import sha256
+        from unittest.mock import Mock
+        lib=Mock()
+        identity={"status_id":"123","author_key":"alice","text":"Own post"}
+        capture={"schema_version":1,"status_id":"123","tweet_url":URL,
+                 "normalized":{"url":URL,"author_screen_name":"alice","tweet_text":"Own post",
+                               "thread_texts":["Own post"]},
+                 "capture":{}}
+        artifact={"role":"legacy_capture","name":"capture.json","sha256":"0"*64,"path":"fixture","size":0}
+        with patch("docsrc.core.tweet_presentation._json",return_value=capture):
+            self.assertEqual(_legacy_live(lib,[artifact],"> Own post\n\nPersonal annotation.\n",None,identity,[]),
+                             "Own post\n\nPersonal annotation.\n")
+            for body in ("> Own post changed\n","> Own post\n> Additional unknown paragraph\n"):
+                self.assertEqual(_legacy_live(lib,[artifact],body,None,identity,[]),body)
+            capture["normalized"]["thread_texts"]=["Own post","Unknown author"]
+            body="> Own post\n\n> Unknown author\n"
+            self.assertEqual(_legacy_live(lib,[artifact],body,None,identity,[]),body)
+            capture["normalized"]["thread_texts"]=["Own post"]
+            capture["normalized"]["author_screen_name"]="other"
+            body="> Own post\n"
+            self.assertEqual(_legacy_live(lib,[artifact],body,None,identity,[]),body)
+
     def test_confirmed_import_alias_and_evidence_idempotent_and_source_unchanged(self):
         doc,note,raw=self.document()
         tweet,tw,cap=self.tweet()

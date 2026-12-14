@@ -16,12 +16,14 @@ from docsrc.acquisition.render import markdown_text
 from docsrc.acquisition.screenshot import quote_lines, render_screenshot_body, render_screenshot_body_legacy
 from docsrc.acquisition.tweet import remote_media_link
 from docsrc.acquisition.tweet_fetch import LiveTweetFetcher, LIVE_TWEET_SETTINGS
-from docsrc.acquisition.tweet_identity import live_node_id, normalize_twitter_author_key
+from docsrc.acquisition.tweet_identity import (live_node_id, live_status_id, normalize_twitter_author_key,
+                                               twitter_key_from_url)
+from docsrc.acquisition.tweet_render import attributed_post
 from .filesystem import verify
 from .commands import CoreError
 from .links import resolve_asset_links
 
-PRESENTATION_VERSION = "author-aware-v2"
+PRESENTATION_VERSION = "author-aware-v3"
 
 
 def _json(library, artifact):
@@ -59,26 +61,8 @@ def _replace_prefix(body: str, old: str, new: str, *, legacy=False,
     return body
 
 
-def _live(library,artifacts,body,note_path,matched):
-    record=_one(artifacts,"provenance","observation.json")
-    if record is None:
-        return body
-    evidence=_json(library,record)
-    if not isinstance(evidence,dict) or evidence.get("provider")!="fxtwitter":
-        return body
-    sid=evidence.get("status_id")
-    handle=evidence.get("author_key")
-    if not isinstance(sid,str) or not re.fullmatch(r"\d{1,25}",sid):
-        return body
-    # Original thread responses establish both order and authors. The
-    # former fallback walked only same-author parents; no new context is
-    # downloaded when refreshing an existing accepted version.
-    responses={}
-    for ref in evidence.get("responses",[]):
-        artifact=_one(artifacts,"provider_response",ref["name"])
-        if artifact is None or artifact["sha256"]!=ref["sha256"]:
-            return body
-        responses.setdefault(ref["url"],_json(library,artifact))
+def _archived_thread(responses: dict, sid: str) -> list[dict]:
+    """Reconstruct the historical captured thread from responses, never fetch."""
     response=responses.get("https://api.fxtwitter.com/2/thread/"+sid)
     focal = response.get("status") if isinstance(response, dict) and response.get("code") == 200 else None
     if isinstance(focal, dict) and live_node_id(focal) == sid:
@@ -97,7 +81,7 @@ def _live(library,artifacts,body,note_path,matched):
 
         focal = archived_status(sid)
         if not isinstance(focal, dict) or live_node_id(focal) != sid:
-            return body
+            return []
         thread = [focal]
         current, seen = focal, {sid}
         who = normalize_twitter_author_key((focal.get("author") or {}).get("screen_name"))
@@ -121,6 +105,32 @@ def _live(library,artifacts,body,note_path,matched):
                 candidate=translated.get("tweet")
                 if isinstance(candidate,dict) and live_node_id(candidate)==live_node_id(item) and candidate.get("translation"):
                     item["translation"]=candidate["translation"]
+    return thread
+
+
+def _live(library,artifacts,body,note_path,matched):
+    record=_one(artifacts,"provenance","observation.json")
+    if record is None:
+        return body
+    evidence=_json(library,record)
+    if not isinstance(evidence,dict) or evidence.get("provider")!="fxtwitter":
+        return body
+    sid=evidence.get("status_id")
+    handle=evidence.get("author_key")
+    if not isinstance(sid,str) or not re.fullmatch(r"\d{1,25}",sid):
+        return body
+    # Original thread responses establish both order and authors. The
+    # former fallback walked only same-author parents; no new context is
+    # downloaded when refreshing an existing accepted version.
+    responses={}
+    for ref in evidence.get("responses",[]):
+        artifact=_one(artifacts,"provider_response",ref["name"])
+        if artifact is None or artifact["sha256"]!=ref["sha256"]:
+            return body
+        responses.setdefault(ref["url"],_json(library,artifact))
+    thread=_archived_thread(responses,sid)
+    if not thread:
+        return body
     media=iter(evidence.get("media",[]))
     owned={a["sha256"]:a["path"] for a in artifacts if a["role"]=="media"}
     def no_network(*args,**kwargs):
@@ -160,11 +170,237 @@ def _live(library,artifacts,body,note_path,matched):
     return _replace_prefix(body, original, replacement, matched=matched)
 
 
-def _legacy(library,artifacts,body,matched):
+
+def _quote_forms(text: str) -> tuple[str, ...]:
+    # Both historical blank-line spellings occur in stored Markdown. Do
+    # not normalize arbitrary whitespace, strip internal quotes, or alter
+    # Unicode line separators in the underlying post.
+    lines=text.strip("\n").split("\n")
+    return tuple(dict.fromkeys(("\n".join("> "+line if line else ">" for line in lines),
+                               "\n".join("> "+line for line in lines))))
+
+
+def _post_texts(node: dict) -> set[str]:
+    raw=node.get("text")
+    translated=(node.get("translation") or {}).get("text")
+    return {value for text in (raw,translated) if isinstance(text,str) and text.strip()
+            for value in (text.replace("\r\n","\n").strip("\n"),
+                          markdown_text(text.replace("\r\n","\n")).strip("\n"))}
+
+
+def _captured_post(archived: str, texts: set[str], *, structured: bool) -> str | None:
+    """Recover a captured post body only with an exact authored-text witness.
+
+    The verified archive supplies the per-post boundary and all trailing
+    content. For a genuine provider thread the generated media, quote and
+    warning suffixes belong to that same archived post. A synthetic/single
+    focal record without provider evidence may prove only the exact text.
+    """
+    candidates={archived}
+    lines=archived.split("\n")
+    if all(line==">" or line.startswith("> ") for line in lines):
+        unquoted="\n".join(line[2:] if line.startswith("> ") else "" for line in lines)
+        if archived in _quote_forms(unquoted):
+            candidates.add(unquoted)
+    proven=set()
+    for candidate in candidates:
+        for text in texts:
+            if candidate==text:
+                proven.add(candidate)
+            elif structured and candidate.startswith(text+"\n\n"):
+                tail=candidate[len(text)+2:]
+                if tail.startswith(("![","> [!quote] ","> [!warning] ")):
+                    proven.add(candidate)
+    return next(iter(proven)) if len(proven)==1 else None
+
+
+def _legacy_link_variants(library,artifacts,capture,recorded,plain,note_path):
+    """Match the original or its exact, registered link representation.
+
+    A path is converted only as a candidate for an exact match. The visible
+    replacement uses the same link tokens as the matching accepted prefix.
+    No file is read through a path supplied by a capture.
+    """
+    yield recorded,plain
+    local={entry["local_path"] for entry in capture.get("media",[])
+           if isinstance(entry,dict) and isinstance(entry.get("local_path"),str)
+           and entry["local_path"]}
+    if not local:
+        return
+    owned={}
+    for artifact in artifacts:
+        if artifact["role"]=="media":
+            owned.setdefault(artifact["sha256"],set()).add(artifact["path"])
+    registry=_one(artifacts,"legacy_registry","legacy-evidence.json")
+    rows=_json(library,registry).get("files",[]) if registry is not None else []
+    paths={}
+    for entry in capture.get("media",[]):
+        if not isinstance(entry,dict) or entry.get("local_path") not in local:
+            continue
+        old=entry["local_path"]
+        relative=PurePosixPath(old)
+        if relative.is_absolute() or ".." in relative.parts or relative.as_posix()!=old:
+            continue
+        hashes={row["sha256"] for row in rows if row.get("role")=="media"
+                and (row.get("path")==old or str(row.get("path","")).endswith("/"+old))
+                and row.get("sha256") in owned}
+        if entry.get("sha256") in owned:
+            hashes.add(entry["sha256"])
+        if len(hashes)==1:
+            digest=next(iter(hashes))
+            if len(owned[digest])==1:
+                paths[old]=digest
+    if not paths:
+        return
+    def logical(value):
+        return re.sub(r"(?<=\[\[)([^\]\|\n]+)(?=\||\]\])|(?<=\]\()([^)\n]+)(?=\))",
+                      lambda m:"docsrc-asset:"+paths[m[0]] if m[0] in paths else m[0],value)
+    def present(value):
+        value=logical(value)
+        if note_path is None:
+            return value
+        base=str(PurePosixPath(note_path).parent)
+        return resolve_asset_links(value,{digest:posixpath.relpath(next(iter(names)),base)
+                                          for digest,names in owned.items() if len(names)==1})
+    converted=tuple(present(post) for post in recorded),tuple(present(post) for post in plain)
+    if converted!=(recorded,plain):
+        yield converted
+
+
+def _legacy_live(library,artifacts,body,note_path,identity,matched):
+    """Refresh only a fully matched archived live prefix.
+
+    For multiple posts require the provider's ordered, distinct status IDs
+    and exact per-post text witnesses. A capture without provider responses
+    can prove an isolated focal post, never the authorship of a thread.
+    Conflicting matching archives do not authorize a rewrite.
+    """
+    sid=identity.get("status_id")
+    if not isinstance(sid,str) or not re.fullmatch(r"\d{1,25}",sid):
+        return body
+    proposals=set()
+    for artifact in artifacts:
+        if artifact["role"]!="legacy_capture":
+            continue
+        payload=_json(library,artifact)
+        normalized=payload.get("normalized")
+        capture=payload.get("capture") or {}
+        if (payload.get("schema_version")!=1 or str(payload.get("status_id"))!=sid
+                or not isinstance(normalized,dict) or not isinstance(capture,dict)):
+            continue
+        try:
+            if any(live_status_id(url)!=sid for url in
+                   (payload.get("tweet_url"),normalized.get("url"))):
+                continue
+            if capture.get("requested_url") and live_status_id(capture["requested_url"])!=sid:
+                continue
+        except ValueError:
+            continue
+        handles={key for key in (
+            normalize_twitter_author_key(identity.get("author_key")),
+            normalize_twitter_author_key(normalized.get("author_screen_name")),
+            twitter_key_from_url(normalized.get("author_url")),
+            twitter_key_from_url(normalized.get("url")),
+        ) if key}
+        if len(handles)>1:
+            continue
+        handle=next(iter(handles),"")
+        archive=normalized.get("thread_texts")
+        focal=normalized.get("tweet_text")
+        if archive is None and isinstance(focal,str) and focal.strip():
+            archive=[focal]
+        if (not isinstance(archive,list) or not 1<=len(archive)<=50
+                or any(not isinstance(post,str) or not post.strip() for post in archive)):
+            continue
+        recorded=tuple(post.replace("\r\n","\n").strip("\n") for post in archive)
+        responses={}
+        conflicting=False
+        for item in capture.get("responses",[]):
+            if not isinstance(item,dict) or not isinstance(item.get("url"),str) or not isinstance(item.get("response"),dict):
+                conflicting=True
+                break
+            url,raw=item["url"],item["response"]
+            if url in responses and responses[url]!=raw:
+                conflicting=True
+                break
+            responses[url]=raw
+        if conflicting:
+            continue
+        thread=_archived_thread(responses,sid) if capture.get("provider")=="fxtwitter" else []
+        if thread:
+            ids=[live_node_id(node) for node in thread]
+            if len(thread)!=len(recorded) or not all(ids) or len(set(ids))!=len(ids) or ids.count(sid)!=1:
+                continue
+            focal_node=thread[ids.index(sid)]
+            focal_key=normalize_twitter_author_key((focal_node.get("author") or {}).get("screen_name"))
+            if focal_key and handle and focal_key!=handle:
+                continue
+            handle=handle or focal_key
+            options=[_post_texts(node) for node in thread]
+            plain=[]
+            for i,post in enumerate(recorded):
+                # Repeated text across different captured status IDs is
+                # ambiguous even if their array order happens to agree.
+                witnesses=[(n,_captured_post(post,texts,structured=True))
+                           for n,texts in enumerate(options)]
+                witnesses=[(n,value) for n,value in witnesses if value is not None]
+                if len(witnesses)!=1 or witnesses[0][0]!=i:
+                    break
+                plain.append(witnesses[0][1])
+            if len(plain)!=len(recorded):
+                continue
+            plain=tuple(plain)
+        else:
+            if (len(recorded)!=1 or not isinstance(focal,str) or not focal.strip()
+                    or (responses and capture.get("provider")=="fxtwitter")):
+                continue
+            known=identity.get("text")
+            if not isinstance(known,str) or known.replace("\r\n","\n").strip("\n")!=focal.replace("\r\n","\n").strip("\n"):
+                continue
+            value=_captured_post(recorded[0],_post_texts({"text":focal}),structured=False)
+            if value is None:
+                continue
+            plain=(value,)
+            thread=[{"id":sid,"author":{"screen_name":handle}}]
+        for old,posts in _legacy_link_variants(library,artifacts,capture,recorded,plain,note_path):
+            new=[]
+            for node,post in zip(thread,posts,strict=True):
+                author=node.get("author") or {}
+                key=normalize_twitter_author_key(author.get("screen_name"))
+                if not key and node.get("url"):
+                    try:
+                        if live_status_id(node["url"])==live_node_id(node):
+                            key=twitter_key_from_url(node["url"])
+                    except ValueError:
+                        pass
+                new.append(attributed_post(post,handle=key,name=author.get("name"),
+                    focal_handle=handle,focal=live_node_id(node)==sid,label=len(thread)>1,
+                    escape=markdown_text))
+            replacement="\n\n".join(new)
+            combined="\n\n".join(posts)
+            prefixes={"\n\n".join(old),combined,*_quote_forms(combined)}
+            for style in range(2):
+                prefixes.add("\n\n".join(_quote_forms(post)[min(style,len(_quote_forms(post))-1)]
+                                         for post in posts))
+            for prefix in prefixes:
+                proof=[]
+                result=_replace_prefix(body,prefix,replacement,legacy=True,matched=proof)
+                if proof:
+                    proposals.add(result)
+    if len(proposals)==1:
+        if matched is not None:
+            matched.append(True)
+        return next(iter(proposals))
+    return body
+
+
+def _legacy(library,artifacts,body,note_path,matched):
     identity=_one(artifacts,"legacy_tweet_identity","identity.json")
     if identity is None:
         return body
     match=_json(library,identity)
+    if match.get("status_id") and any(a["role"]=="legacy_capture" for a in artifacts):
+        return _legacy_live(library,artifacts,body,note_path,match,matched)
     text=match.get("text")
     if not isinstance(text,str) or not text.strip():
         return body
@@ -224,7 +460,7 @@ def render_body(library,version_id: str,body: str, *, note_path: str|None=None,
                         if result!=body:
                             return result
             return body
-        return _legacy(library,artifacts,body,matched)
+        return _legacy(library,artifacts,body,note_path,matched)
     except (CoreError,OSError,ValueError,TypeError,KeyError,AttributeError,StopIteration,RecursionError):
         # Optional historical evidence is not always complete. No uncertain
         # rewrite, no reacquisition and no loss of the original text.
