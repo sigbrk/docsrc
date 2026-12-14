@@ -555,3 +555,16 @@ pre.source-preview{font:14px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",sys
 #library-reindex-dialog::backdrop{background:#15121b80}
 #library-reindex-dialog .form-grid{width:100%}
 #library-reindex-feedback:empty{display:none}
+/* Reindex review uses the same editable tag chips, with explicit diff signs. */
+.reindex-summaries{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;width:100%}
+.reindex-summaries>.review-ai-summary{min-width:0;margin:0;padding:10px 12px;border:1px solid var(--border);border-radius:7px;overflow-wrap:anywhere}
+.review-tag-group[data-kind=added]{border:1px solid color-mix(in srgb,var(--good) 28%,var(--border));background:color-mix(in srgb,var(--good-soft) 38%,var(--surface))}
+.review-tag-group[data-kind=added] .review-tag-heading{color:var(--good)}
+.review-tag-group[data-kind=added] .semantic-tag-chip{background:var(--good-soft);color:var(--good)}
+.review-tag-group[data-kind=removed]{border:1px solid color-mix(in srgb,var(--danger) 25%,var(--border));background:color-mix(in srgb,var(--danger-soft) 32%,var(--surface))}
+.review-tag-group[data-kind=removed] .semantic-tag-chip{background:var(--danger-soft);color:var(--danger)}
+.review-tag-group>summary{cursor:pointer;font-weight:600}
+.review-tag-group:not([open])>summary{margin-bottom:0}
+#reindex-history-detail{margin-top:18px;padding-top:16px;border-top:1px solid var(--border)}
+#reindex-history-detail .review-document{margin:12px 0}
+@media(max-width:640px){.reindex-summaries{grid-template-columns:1fr}}

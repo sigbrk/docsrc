@@ -1955,7 +1955,7 @@ async function openLibraryReindex(items){
   field("library-reindex-scope").textContent=items.length===1?(items[0].title||"Selected source"):
     formatNumber(items.length)+" selected current source versions";
   field("reindex-model").value=configured.model||"codex";
-  field("library-reindex-options").textContent="Review mode: "+humanLabel(status.review_mode)+
+  field("library-reindex-options").textContent="Review all changes before approval"+
     " · Input limit: "+formatNumber(options.max_input_tokens)+" tokens · Output limit: "+
     formatNumber(options.max_output_tokens)+" tokens · "+options.max_documents+" documents per batch";
   field("library-reindex-feedback").textContent=blocked;
@@ -2627,7 +2627,8 @@ async function checkIndexScope(scope=scopeOptions()){
   else if(!result.matched)badge(el,"No matching sources","warn");
   else if(!result.unindexed)badge(el,"All matching sources already indexed","good");
   else badge(el,formatNumber(result.unindexed)+" ready to index","good");
-  append(el,"span"," "+formatNumber(result.matched)+" matched · "+formatNumber(result.indexed)+" already indexed");
+  append(el,"span"," "+formatNumber(result.matched)+" matched · "+formatNumber(result.indexed)+" already indexed"+
+    (result.awaiting_reindex_review?" · "+formatNumber(result.awaiting_reindex_review)+" awaiting reindex review":""));
   return result;
 }
 for(const id of ["index-authors","index-tags","index-all"])field(id).addEventListener("input",markScopeUnchecked);
@@ -2689,17 +2690,43 @@ function runMetrics(parent,items){
     const metric=append(box,"div","");append(metric,"strong",value);append(metric,"span",label);
   }
 }
+let historyRequest=0;
+function clearReindexHistory(){
+  ++historyRequest;const panel=field("reindex-history-detail");panel.replaceChildren();panel.hidden=true;
+}
+async function openReindexHistory(jobId){
+  if(!await canReloadReview())return;
+  await showIndexTab("index-history-view");
+  const sequence=++historyRequest,collection=selectedCollection;
+  const data=await call(indexEndpoint("reindex-history/")+jobId);
+  if(sequence!==historyRequest||collection!==selectedCollection||activeIndexTab!=="index-history-view"||activePage!=="index-page")return;
+  const panel=field("reindex-history-detail");panel.replaceChildren();panel.hidden=false;
+  const heading=append(panel,"div","");heading.className="section-heading";
+  append(heading,"h3","Reindex comparison");button(heading,"Close",clearReindexHistory,"quiet");
+  for(const item of data.items){
+    const block=append(panel,"section","");block.className="review-document";
+    append(block,"h4",item.title);badge(block,humanLabel(item.state));
+    renderReindexSummaries(block,item);
+    quietText(block,"Original model proposal");
+    renderSnapshotTags(block,item.before_tags,item.proposed_tags);
+    if(item.approved_tags&&JSON.stringify(item.approved_tags)!==JSON.stringify(item.proposed_tags)){
+      quietText(block,"Final approved changes");renderSnapshotTags(block,item.before_tags,item.approved_tags);
+    }
+  }
+  if(!data.items.length)emptyState(panel,"No retained comparisons for active sources.");
+  panel.scrollIntoView({block:"nearest"});
+}
 function renderJobTable(panel,jobs){
   const headers=["Kind","Model","State","Started","Elapsed","Indexed","Docs/min","Input / output","Error details"];
-  const rows=jobs.map(j=>[j.section_mode==="section"?"Section":j.section_mode==="final"?"Final synthesis":humanLabel(j.kind),j.model,j.state,shortDate(j.created_at),
+  const rows=jobs.map(j=>[j.reindex_count?"Reindex":j.section_mode==="section"?"Section":j.section_mode==="final"?"Final synthesis":humanLabel(j.kind),j.model,j.state,shortDate(j.created_at),
     elapsedLabel(j.elapsed_seconds),j.kind==="classify"&&j.state==="succeeded"?formatNumber(j.indexed_count):"—",
     rateLabel(j.documents_per_minute),
     (j.input_tokens==null?"—":formatNumber(j.input_tokens))+" / "+(j.output_tokens==null?"—":formatNumber(j.output_tokens)),"—"]);
   indexTable(panel,headers,rows);
   panel.querySelectorAll("tbody tr").forEach((row,i)=>{
     const job=jobs[i],cell=row.lastElementChild;
-    if(!job.error_code)return;
-    cell.replaceChildren();renderJobFailure(cell,job);
+    if(job.error_code){cell.replaceChildren();renderJobFailure(cell,job);}
+    else if(job.reindex_count){cell.replaceChildren();button(cell,"View tag diff ("+job.reindex_count+")",()=>openReindexHistory(job.id),"quiet");}
   });
 }
 function renderRecentThroughput(s){
@@ -2737,7 +2764,7 @@ function renderManualRun(s){
   badge(head,active?run.state:s.running_job?"running":run?.state||"idle",active?"accent":run?.state==="failed"?"danger":run?.state==="blocked"?"warn":run?.state==="completed"?"good":"neutral");
   if(run){
     quietText(left,run.model+" · "+formatNumber(run.selected)+" selected documents"+(run.max_batches===null?"":" · "+run.max_batches+" model-call limit"));
-    meter(panel,run.refresh?"Sources reindexed by this run":"Sources indexed by this run",run.indexed,run.selected);
+    meter(panel,run.refresh?"Reindex proposals prepared":"Sources indexed by this run",run.indexed,run.selected);
     const metrics=[
       ["Elapsed (whole run)",elapsedLabel(run.elapsed_seconds)],
       ["Documents / minute",rateLabel(run.documents_per_minute)],
@@ -2757,8 +2784,13 @@ function renderManualRun(s){
       const failedJob=run.last_job_id&&s.recent_jobs.find(j=>j.id===run.last_job_id&&j.state==="failed");
       if(run.state==="failed"||run.state==="blocked")
         renderJobFailure(panel,run.provider_hint||run.diagnostic_hint?{...failedJob,...run,id:run.last_job_id}:failedJob||run);
-      else append(panel,"p",runReason(run.reason));
+      else append(panel,"p",run.refresh&&run.reason==="scope_exhausted"?"All selected sources proposed for review. Active classifications are unchanged until approval.":runReason(run.reason));
     }
+    if(run.refresh&&s.pending_reindex_documents)button(panel,"Review reindex proposals",async()=>{
+      if(!await canReloadReview())return;
+      field("semantic-review-scope").value="reindex";field("semantic-review-query").value="";
+      reviewDirty=false;reviewLoaded=false;await showIndexTab("index-review-view");
+    },"primary");
     if(run.refresh&&run.oversized?.length){
       quietText(panel,"Blocked sources retain their previous classification.");
       const details=collapsible(panel,"Blocked selected versions ("+run.oversized.length+")");
@@ -2811,7 +2843,7 @@ async function indexStatus() {
   indexState=s;
   if(prior&&run&&prior.run_id===run.run_id&&["running","stopping"].includes(prior.state)&&
       ["completed","stopped"].includes(run.state)&&activePage==="index-page"&&activeIndexTab==="index-build-view")
-    field("status").textContent="Indexing "+run.state+" · "+formatNumber(run.indexed)+" documents indexed.";
+    field("status").textContent=(run.refresh?"Reindexing ":"Indexing ")+run.state+" · "+formatNumber(run.indexed)+(run.refresh?" proposals prepared.":" documents indexed.");
   const panel=field("index-progress");panel.replaceChildren();
   metricCard(panel,"Indexed sources",formatNumber(s.indexed)+" / "+formatNumber(s.active_sources),formatNumber(s.unindexed)+" awaiting classification","accent");
   metricCard(panel,"Approved topics",formatNumber(s.topics),formatNumber(s.provisional_topics)+" provisional definitions","good");
@@ -3046,7 +3078,11 @@ async function dossierDetail(job) {
 // rather than a fixed topic count bounds classification.
 // Search, dropdown selection and tag editing make no requests per keystroke.
 function updateReviewStatus(s) {
-  field("semantic-review-status").textContent=s.pending_review_documents+" documents awaiting review · "+
+  const approveAll=field("semantic-review-approve-reindex");
+  approveAll.hidden=!s.pending_reindex_documents;
+  approveAll.disabled=!!(s.running_job||["running","stopping"].includes(s.manual_run?.state));
+  field("semantic-review-status").textContent=s.pending_review_documents+" documents awaiting review"+
+    (s.pending_reindex_documents?" · "+s.pending_reindex_documents+" reindex proposals":"")+" · "+
     s.provisional_topics+" provisional topics"+(reviewRevision!==null&&reviewRevision!==s.taxonomy_revision?
       " · Review queue changed; refresh before saving.":"");
   // Preserve an unsaved mode choice during polling, but never use a stale revision.
@@ -3274,6 +3310,41 @@ field("taxonomy-filter").onchange=renderIndexTopics;
 function documentEdit(item,tags) {
   return {source_id:item.source_id,version_id:item.version_id,job_id:item.job_id,tags:[...tags].sort()};
 }
+function renderReindexSummaries(parent,snapshot){
+  const grid=append(parent,"div","");grid.className="reindex-summaries";
+  for(const [label,model,summary] of [["Previous summary",snapshot.before_model,snapshot.before_summary],
+      ["Proposed summary",snapshot.model,snapshot.proposed_summary]]){
+    const box=append(grid,"section","");box.className="review-ai-summary";
+    append(box,"span",label+(model?" · "+model:"")).className="summary-label";
+    append(box,"p",summary||"No previous classification.").className="source-summary";
+  }
+}
+function renderSnapshotTags(parent,before,after){
+  const a=new Set(before),b=new Set(after);
+  const added=after.filter(t=>!a.has(t)),removed=before.filter(t=>!b.has(t)),unchanged=after.filter(t=>a.has(t));
+  const groups=append(parent,"div","");groups.className="review-tag-groups";
+  for(const [label,items,kind] of [["+ Added",added,"added"],["− Removed",removed,"removed"],["Unchanged",unchanged,"assigned"]]){
+    const block=append(groups,kind==="assigned"?"details":"section","");
+    block.className="review-tag-group";block.dataset.kind=kind;
+    const head=append(block,kind==="assigned"?"summary":"div","");head.className="review-tag-heading";
+    append(head,"span",label);append(head,"span",String(items.length)).className="review-tag-count";
+    const chips=append(block,"div","");chips.className="toolbar review-tag-chips";
+    for(const tag of items){const chip=append(chips,"span",tag);chip.className="semantic-tag-chip semantic-tag-path";}
+    if(!items.length)quietText(chips,"None");
+  }
+}
+field("semantic-review-approve-reindex").onclick=report(async()=>{
+  if(reviewDirty)throw Error("Save or discard unsaved document edits before bulk approval.");
+  const collection=selectedCollection;
+  const data=await call(indexEndpoint("reviews")+"?pending=1&reindex=1&limit=128&offset=0");
+  if(!data.items.length){await reviewPanel(0);return;}
+  const count=data.items.length;
+  if(!await confirmInline("Approve "+count+(data.next_offset!==null?" of "+data.pending_reindex_documents:"")+
+    " pending reindex proposals with their current proposed tags and summaries? Manual tags and source content remain unchanged.",
+    "Approve "+count+" proposals"))return;
+  if(collection!==selectedCollection||reviewDirty)throw Error("Review changed; reload before approving.");
+  await reviewMutation("review-documents",{revision:data.revision,edits:data.items.map(item=>documentEdit(item,new Set(item.pending)))});
+});
 function updateReviewBulk(){
   const panel=field("semantic-review-bulk");panel.replaceChildren();
   panel.hidden=!reviewSelected.size;
@@ -3367,8 +3438,9 @@ field("review-expand-all").onclick=report(()=>{
 document.addEventListener("visibilitychange",()=>{if(!document.hidden)void pumpReviewPreviews();});
 
 async function reviewPanel(offset=0) {
-  const params=new URLSearchParams({limit:"20",offset:String(offset),pending:field("semantic-review-scope").value,
-    query:field("semantic-review-query").value.trim()});
+  const scope=field("semantic-review-scope").value;
+  const params=new URLSearchParams({limit:"20",offset:String(offset),pending:scope==="0"?"0":"1",
+    reindex:scope==="reindex"?"1":"0",query:field("semantic-review-query").value.trim()});
   let data=await call(indexEndpoint("reviews")+"?"+params);
   // Keep the full taxonomy and the review list on one revision. An editor
   // holding an earlier revision is fenced even if a poll updates the cache.
@@ -3382,17 +3454,21 @@ async function reviewPanel(offset=0) {
   reviewSelected.clear();updateReviewBulk();
   const panel=field("semantic-review-documents");panel.replaceChildren();reviewPreviews=[];
   for(const item of data.items){
-    const row=append(panel,"section",""),tags=new Set([...item.approved,...item.pending]);row.className="review-document";
+    const row=append(panel,"section",""),tags=new Set(item.reindex?item.pending:[...item.approved,...item.pending]);row.className="review-document";
     const heading=append(row,"div","");heading.className="row-heading";
     append(heading,"h4",item.title);
     const selectLabel=append(heading,"label","Select document "),check=append(selectLabel,"input","");check.type="checkbox";
     check.onchange=()=>{if(check.checked)reviewSelected.set(item.source_id,{item,tags});
       else reviewSelected.delete(item.source_id);updateReviewBulk();};
-    if(item.mode==="review-all")badge(row,"Review all assignments","warn");
+    if(item.reindex)badge(row,"Reindex proposal · not yet applied","warn");
+    else if(item.mode==="review-all")badge(row,"Review all assignments","warn");
     quietText(row,[item.date_key,...item.authors].filter(Boolean).join(" · "));
-    const summary=append(row,"div","");summary.className="review-ai-summary";
-    append(summary,"span","AI summary").className="summary-label";
-    append(summary,"p",item.summary).className="source-summary";
+    if(item.reindex)renderReindexSummaries(row,item.reindex);
+    else{
+      const summary=append(row,"div","");summary.className="review-ai-summary";
+      append(summary,"span","AI summary").className="summary-label";
+      append(summary,"p",item.summary).className="source-summary";
+    }
     const version="/api/v2/library/"+item.source_id+"/versions/"+item.version_id;
     const previewControls=append(row,"div","");previewControls.className="toolbar source-actions";
     const preview=document.createElement("div");preview.className="review-source-preview";preview.hidden=true;
@@ -3407,20 +3483,22 @@ async function reviewPanel(offset=0) {
     row.append(preview);reviewPreviews.push(p);setReviewPreview(p,reviewPreviewsExpanded);
     const chosen=append(row,"div","");chosen.className="review-tag-groups";
     const editor=append(row,"div","");editor.className="topic-inline-editor";editor.hidden=true;
+    let unchangedOpen=false;
     function render(){
       chosen.replaceChildren();
       const approved=[...tags].filter(tag=>item.approved.includes(tag)).sort();
       const proposed=[...tags].filter(tag=>!item.approved.includes(tag)).sort();
       const removed=item.approved.filter(tag=>!tags.has(tag)).sort();
-      function group(title,items,kind){
-        const block=append(chosen,"section","");block.className="review-tag-group";block.dataset.kind=kind;
-        const head=append(block,"div","");head.className="review-tag-heading";
-        append(head,"h5",title);append(head,"span",String(items.length)).className="review-tag-count";
+      function group(title,items,kind,collapsed=false){
+        const block=append(chosen,collapsed?"details":"section","");block.className="review-tag-group";block.dataset.kind=kind;
+        if(collapsed){block.open=unchangedOpen;block.ontoggle=()=>{unchangedOpen=block.open;};}
+        const head=append(block,collapsed?"summary":"div","");head.className="review-tag-heading";
+        append(head,collapsed?"span":"h5",title);append(head,"span",String(items.length)).className="review-tag-count";
         const chips=append(block,"div","");chips.className="toolbar review-tag-chips";
         return {block,chips};
       }
-      const assigned=group("Assigned tags",approved,"assigned");
-      const pending=group("Proposed tags",proposed,"proposed");
+      const assigned=item.reindex?null:group("Assigned tags",approved,"assigned");
+      const pending=group(item.reindex?"+ Added tags":"Proposed tags",proposed,item.reindex?"added":"proposed");
       function chip(parent,tag){
         const el=append(parent,"span","");el.className="semantic-tag-chip";
         const edit=button(el,tag,()=>{
@@ -3440,24 +3518,37 @@ async function reviewPanel(offset=0) {
         const remove=button(el,"×",()=>{reviewDirty=true;tags.delete(tag);clearTopicEditor(editor);render();},"quiet");
         remove.setAttribute("aria-label","Remove "+tag);
       }
-      for(const tag of approved)chip(assigned.chips,tag);
-      if(!approved.length)quietText(assigned.chips,"None");
+      if(assigned){
+        for(const tag of approved)chip(assigned.chips,tag);
+        if(!approved.length)quietText(assigned.chips,"None");
+      }
       for(const tag of proposed)chip(pending.chips,tag);
       if(!proposed.length)quietText(pending.chips,"None");
-      if(removed.length){
-        const deletion=group("Removed on save",removed,"removed");
+      if(removed.length||item.reindex){
+        const deletion=group(item.reindex?"− Removed tags":"Removed on save",removed,"removed");
+        if(!removed.length)quietText(deletion.chips,"None");
         for(const tag of removed){
           const el=append(deletion.chips,"span","");el.className="semantic-tag-chip";
           append(el,"span",tag).className="semantic-tag-path";
-          button(el,"Undo",()=>{tags.add(tag);reviewDirty=true;render();},"quiet").setAttribute("aria-label","Restore "+tag);
+          button(el,item.reindex?"Restore":"Undo",()=>{tags.add(tag);reviewDirty=true;render();},"quiet").setAttribute("aria-label","Restore "+tag);
         }
+      }
+      if(item.reindex){
+        const unchanged=group("Unchanged tags",approved,"assigned",true);
+        for(const tag of approved)chip(unchanged.chips,tag);
+        if(!approved.length)quietText(unchanged.chips,"None");
       }
     }
     render();
     topicPicker(row,{allowNew:true,placeholder:"Search existing tags or type a new path…"},tag=>{reviewDirty=true;tags.add(tag);render();});
-    button(row,"Save / approve document tags",async()=>{
+    const actions=append(row,"div","");actions.className="toolbar";
+    button(actions,item.reindex?"Approve replacement":"Save / approve document tags",async()=>{
       await reviewMutation("review-documents",{edits:[documentEdit(item,tags)]});
     },"primary");
+    if(item.reindex)button(actions,"Discard proposal",async()=>{
+      if(!await confirmInline("Discard this reindex proposal? The active classification will remain unchanged.","Discard proposal"))return;
+      await reviewMutation("review-documents",{edits:[{...documentEdit(item,new Set()),action:"discard"}]});
+    },"quiet");
   }
   if(!data.items.length)emptyState(panel,"No documents in this review view.");
   field("semantic-review-prev").hidden=offset===0;
@@ -3479,7 +3570,7 @@ field("semantic-review-prev").onclick=report(async()=>{if(await canReloadReview(
 field("semantic-review-next").onclick=report(async()=>{if(await canReloadReview())await reviewPanel(reviewNext);});
 
 async function showIndexTab(id) {
-  cancelIndexConfirmation();activeIndexTab=id;rememberNavigation();
+  cancelIndexConfirmation();if(id!=="index-history-view")clearReindexHistory();activeIndexTab=id;rememberNavigation();
   if(indexState)renderManualRun(indexState);
   for(const p of document.querySelectorAll("[data-index-view]"))p.hidden=p.id!==id;
   for(const b of document.querySelectorAll("[data-index-tab]"))b.setAttribute("aria-pressed",String(b.dataset.indexTab===id));
@@ -3492,12 +3583,12 @@ async function showIndexTab(id) {
 for(const b of document.querySelectorAll("[data-index-tab]"))b.onclick=report(()=>showIndexTab(b.dataset.indexTab));
 function signature(s) {
   return JSON.stringify([s.taxonomy_revision,s.active_sources,s.indexed,s.published,s.pending_taxonomy_proposals,
-    s.pending_review_documents,s.provisional_topics,s.review_mode,
+    s.pending_review_documents,s.pending_reindex_documents,s.provisional_topics,s.review_mode,
     s.running_job?.id,s.jobs,s.recent_jobs[0]?.id,s.recent_jobs[0]?.state]);
 }
 async function indexDashboard(load=false) {
   const s=await indexStatus(),nextSignature=signature(s);
-  if(indexSignature!==nextSignature)field("dossier-detail").replaceChildren();
+  if(indexSignature!==nextSignature){field("dossier-detail").replaceChildren();clearReindexHistory();}
   indexSignature=nextSignature;
   if(load&&indexConfigCollection!==browserSession?.installation+":"+selectedCollection)loadIndexConfig();
   await Promise.all([authorCoverage(),taxonomyPanel(),dossierPanel()]);
@@ -3613,7 +3704,7 @@ setInterval(async()=>{
       indexSignature=nextSignature;await Promise.all([authorCoverage(),taxonomyPanel(),dossierPanel()]);
       // Never keep displaying a cached text panel after its source set may
       // have changed. Reopen from the current cache list.
-      field("dossier-detail").replaceChildren();
+      field("dossier-detail").replaceChildren();clearReindexHistory();
     }
   }catch(error){field("status").textContent=error.message;}
   finally{indexPollBusy=false;}

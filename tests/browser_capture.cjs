@@ -633,6 +633,46 @@ async function waitUntil(check, description, timeout=30000) {
     assert.equal(cli("index","status").pending_review_documents,0);
     const finalTags=cli("index","reviews","--all").items[0].approved;
     assert.deepEqual(finalTags,["dollar-funding","finance/research"]);
+    // Exercise the same review UI with a synthetic replacement proposal;
+    // the writer/approval transaction is independently tested in Python.
+    const existing=cli("index","reviews","--all").items[0];
+    const fixtureProposal={...existing,job_id:"a".repeat(32),mode:"review-all",summary:"New fixture summary.",
+      pending:["finance/research","new-topic"],reindex:{state:"pending",before_model:"old-model",model:"new-model",
+        before_summary:existing.summary,proposed_summary:"New fixture summary.",before_tags:existing.approved,
+        proposed_tags:["finance/research","new-topic"],approved_tags:null}};
+    const reviewPattern="**/index/reviews?*";
+    let submittedReplacement=null;
+    const approvalPattern="**/index/review-documents";
+    await page.route(reviewPattern,async route=>{
+      const response=await route.fetch();
+      const data=await response.json();
+      await route.fulfill({response,json:{...data,items:[fixtureProposal],next_offset:null,
+        pending_review_documents:1,pending_reindex_documents:1}});
+    });
+    await page.route(approvalPattern,async route=>{
+      submittedReplacement=route.request().postDataJSON();
+      await route.fulfill({status:200,contentType:"application/json",body:JSON.stringify({publication:{published:0,pending:0}})});
+    });
+    try{
+      await page.locator("#semantic-review-scope").selectOption("reindex");
+      await page.getByRole("button",{name:"Refresh review queue",exact:true}).click();
+      await reviewRow.locator('[data-kind=added]').filter({hasText:"new-topic"}).waitFor();
+      await reviewRow.locator('[data-kind=removed]').filter({hasText:"dollar-funding"}).waitFor();
+      assert.equal(await reviewRow.locator("details[data-kind=assigned]").getAttribute("open"),null);
+      assert.ok((await reviewRow.locator(".reindex-summaries").textContent()).includes("New fixture summary."));
+      await reviewRow.getByRole("button",{name:"Restore dollar-funding",exact:true}).click();
+      await reviewRow.getByRole("button",{name:"Remove new-topic",exact:true}).click();
+      await reviewRow.getByRole("button",{name:"Approve replacement",exact:true}).click();
+      await waitUntil(()=>submittedReplacement!==null,"replacement review submission");
+      await page.locator("#status").filter({hasText:"Review saved"}).waitFor();
+      assert.deepEqual(submittedReplacement.edits[0].tags,["dollar-funding","finance/research"]);
+      assert.equal(submittedReplacement.edits[0].job_id,fixtureProposal.job_id);
+    }finally{
+      await page.unroute(reviewPattern);await page.unroute(approvalPattern);
+    }
+    await page.locator("#semantic-review-scope").selectOption("1");
+    await page.getByRole("button",{name:"Refresh review queue",exact:true}).click();
+    await page.locator("#semantic-review-documents").filter({hasText:"No documents in this review view."}).waitFor();
     // Removing a proposal from one source does not implicitly delete it globally.
     await page.locator('[data-index-tab="index-taxonomy-view"]').click();
     const proposedBadge=page.locator("#index-topics .state-pill").filter({hasText:"Proposed"}).first();
@@ -933,4 +973,4 @@ async function waitUntil(check, description, timeout=30000) {
     }
     fs.rmSync(root,{recursive:true,force:true});
   }
-})().catch(error=>{console.error("Dashboard integration fixture failed:",error.message);process.exitCode=1;});
+})().catch(error=>{console.error("Dashboard integration fixture failed:",error.stack||error.message);process.exitCode=1;});

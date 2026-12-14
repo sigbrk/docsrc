@@ -120,7 +120,7 @@
 <dialog id="library-reindex-dialog" aria-labelledby="library-reindex-title">
 <h3 id="library-reindex-title">Reindex selected sources</h3>
 <p id="library-reindex-scope"></p>
-<p class="muted">Replace semantic tags and summaries only after a successful classification. Manual metadata, accepted content and evidence remain unchanged.</p>
+<p class="muted">Review the proposed replacement tags and summary before approving. Your active classification, manual metadata and accepted source remain unchanged until approval.</p>
 <form id="library-reindex-form" class="form-grid">
 <div class="model-picker" id="reindex-model-picker"><label for="reindex-model">Reindexing model</label><div class="model-picker-input"><input id="reindex-model" required maxlength="256" autocomplete="off" spellcheck="false" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="reindex-model-options" placeholder="codex or openai:MODEL" aria-describedby="reindex-model-catalog-status"><button id="reindex-model-browse" type="button" aria-label="Browse Codex models" aria-controls="reindex-model-options" aria-expanded="false">▾</button></div><div id="reindex-model-options" class="model-options" role="listbox" aria-label="Codex model suggestions" hidden></div></div>
 <div class="model-catalog-help"><button id="reindex-model-refresh" type="button" class="quiet">Refresh model suggestions</button><p id="reindex-model-catalog-status" class="muted" role="status">Select or type an exact model ID.</p></div>
@@ -199,7 +199,8 @@
 <div class="review-queue-header">
 <div class="section-heading"><div><h3>Document review</h3><p id="semantic-review-status" class="muted"></p></div></div>
 <form id="semantic-review-filter" class="toolbar">
-<select id="semantic-review-scope" aria-label="Review filter"><option value="1">Pending review</option><option value="0">All indexed documents</option></select>
+<select id="semantic-review-scope" aria-label="Review filter"><option value="1">Pending review</option><option value="reindex">Reindex proposals</option><option value="0">All indexed documents</option></select>
+<button type="button" id="semantic-review-approve-reindex" hidden>Approve all reindex proposals</button>
 <input id="semantic-review-query" aria-label="Filter documents" placeholder="Filter documents…" maxlength="512">
 <button type="submit">Refresh review queue</button>
 <button id="review-expand-all" type="button" class="quiet">Collapse all sources</button>
@@ -242,7 +243,7 @@
 <p class="muted">Matching cached syntheses cost no inference. New or changed evidence requires explicit regeneration. Originals, not earlier summaries, are used.</p>
 <div id="index-dossiers" class="rows"></div><button id="index-dossiers-next" type="button" hidden>Next dossiers</button><div id="dossier-detail" class="detail"></div>
 </section>
-<section id="index-history-view" data-index-view hidden class="card"><h3>Recent semantic jobs</h3><div id="index-history" class="table-scroll"></div></section>
+<section id="index-history-view" data-index-view hidden class="card"><h3>Recent semantic jobs</h3><div id="index-history" class="table-scroll"></div><section id="reindex-history-detail" hidden></section></section>
 </section>
 <section id="connectors-page" class="dashboard-page" hidden><div class="page-heading"><div><p class="eyebrow">Automation</p><h2>Source connectors</h2><p class="muted">Configure recurring source discovery and ingestion.</p></div><button id="connector-new" class="primary" type="button" disabled>New connector</button></div>
 <p>One connector per provider type in this collection. New connectors are paused; run once explicitly or resume recurring collection.</p>
