@@ -21,7 +21,7 @@ from .native_io import conversion_budget
 from .render import markdown_text
 from .screenshot import mixed_vision_prompt, tweet_vision_prompt, normalize_conversation_structure, normalize_screenshot_post, render_screenshot_body
 from .tweet_fetch import live_media_extension
-from .tweet_identity import tweet_fingerprint, screenshot_match_keys, tweet_match_score
+from .tweet_identity import tweet_fingerprint, screenshot_match_keys, tweet_match_score, undated_tweet_text_match
 from .vision import MAX_RESPONSE_BYTES, VisionJSONError, VisionRequestError, request_vision_json
 
 IMAGE_MEDIA = {
@@ -252,7 +252,8 @@ def _tweet_packets(original: Artifact, parsed: dict, raw: Artifact, model: str) 
         # Two independent cards that could match each other must not be
         # silently collapsed onto one existing source.
         t["ambiguous_identity"] = any(
-            tweet_match_score(candidates[ordinal - 1], other) > 0
+            (tweet_match_score(candidates[ordinal - 1], other) > 0
+             or undated_tweet_text_match(candidates[ordinal - 1], other))
             for i, other in enumerate(candidates, 1) if i != ordinal
         )
         observation = {"image_sha256": original.digest, "image_name": original.name,

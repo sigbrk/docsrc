@@ -48,3 +48,5 @@ Record each further observed discrepancy, compare the original routine, and fix 
 
 
 PR #30 implements the [Docsrc Twitter Embed plugin](../clients/obsidian/docsrc-twitter-embed/README.md) and [non-destructive legacy migration command](LEGACY-MIGRATION.md). Actual vault/database qualification and plugin deployment remain outstanding; fixture success does not establish complete legacy-data coverage. The disabled legacy ingest-source GUI is deferred from MVP.
+
+- New native admission permits a narrowly bounded undated-screenshot/dated-status match: complete, substantial exact focal text, exact handle, mutually unique evidence. The original dated matcher is unchanged; no inferred date, approximate undated text, retrospective merge, or screenshot deletion. See docs/ACQUISITION.md and the offline screenshot intake fixtures.

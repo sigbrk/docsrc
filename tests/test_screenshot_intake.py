@@ -35,6 +35,7 @@ MODEL = "fixture/vision"
 CREATED = "2024-03-02T12:30:00+00:00"
 LOCAL_MINUTE = datetime.fromisoformat(CREATED).astimezone().strftime("%Y-%m-%dT%H:%M")
 FOCAL_TEXT = "A sufficiently substantial identical tweet text for conservative identity comparison."
+LONG_FOCAL_TEXT = FOCAL_TEXT + " Additional distinctive details establish a strong exact-text comparison without an absolute screenshot date."
 URL = "https://x.com/fixture/status/42"
 
 
@@ -71,9 +72,9 @@ class ScreenshotIntakeTest(unittest.TestCase):
         return IntakeRequest(key, "reference", AdmissionPolicy.AUTO_SAVE,
                              AcquisitionRequest(f"https://x.com/fixture/status/{status}", reprocess=reprocess))
 
-    def live_transport(self, endpoint, **kwargs):
+    def live_transport(self, endpoint, *, text=FOCAL_TEXT, **kwargs):
         sid = endpoint.rsplit("/", 1)[-1]
-        node = {"id": sid, "url": f"https://x.com/fixture/status/{sid}", "text": FOCAL_TEXT,
+        node = {"id": sid, "url": f"https://x.com/fixture/status/{sid}", "text": text,
                 "lang": "en", "created_at": CREATED,
                 "author": {"screen_name": "fixture", "name": "Fixture Writer"}}
         return json.dumps({"code": 200, "status": node, "thread": [node]}).encode()
@@ -285,6 +286,85 @@ class ScreenshotIntakeTest(unittest.TestCase):
             self.assertNotIn(ambiguous.source_id, {live.source_id, other.source_id})
             self.assertEqual(len(lib.list(LOCAL_OWNER)), 3)
             self.assertEqual(lib.list(LOCAL_OWNER)[0]["namespace"], "tweet_screenshot")
+
+    def test_undated_screenshot_first_promotes_and_retains_shareable_original(self):
+        data = png(81)
+        response = vision_response({"scene": "conversation", "tweets": [
+            post(LONG_FOCAL_TEXT, timestamp=None, timestamp_raw="3h")]})
+        def transport(endpoint, **kwargs):
+            return self.live_transport(endpoint, text=LONG_FOCAL_TEXT, **kwargs)
+        with open_installation(self.state) as (i, db):
+            lib = Library(i, db)
+            with patch("docsrc.acquisition.images._hosted_response", return_value=response):
+                shot = acquire(lib, LOCAL_OWNER, self.image_request("undated-shot", data)).items[0]
+            with patch("docsrc.acquisition.tweet.live_http", side_effect=transport):
+                live = acquire(lib, LOCAL_OWNER, self.live_request("dated-live"))
+                refreshed = acquire(lib, LOCAL_OWNER, self.live_request("refresh-live", reprocess=True))
+            self.assertEqual((live.source_id, live.markdown_path), (shot.source_id, shot.markdown_path))
+            self.assertEqual(refreshed.source_id, shot.source_id)
+            self.assertEqual(len(lib.list(LOCAL_OWNER)), 1)
+            row = db.execute("SELECT * FROM tweet_match_index WHERE source_id=?", (live.source_id,)).fetchone()
+            self.assertEqual((row["status_id"], row["timestamp_date"]), ("42", LOCAL_MINUTE[:10]))
+            self.assertEqual(lib.read_artifact(LOCAL_OWNER, live.source_id, refreshed.version_id,
+                                               "original", "capture.png"), data)
+            self.assertIn(b"Screenshot evidence", lib.read_markdown(LOCAL_OWNER, live.source_id))
+            self.assertIn(sha256(data).encode(), lib.read_markdown(LOCAL_OWNER, live.source_id))
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+    def test_live_first_undated_screenshot_and_competing_native_statuses(self):
+        response = vision_response({"scene": "conversation", "tweets": [
+            post(LONG_FOCAL_TEXT, timestamp=None, timestamp_raw="3h")]})
+        def transport(endpoint, **kwargs):
+            return self.live_transport(endpoint, text=LONG_FOCAL_TEXT, **kwargs)
+        with open_installation(self.state) as (i, db):
+            lib = Library(i, db)
+            with patch("docsrc.acquisition.tweet.live_http", side_effect=transport):
+                live = acquire(lib, LOCAL_OWNER, self.live_request("live-a"))
+            with patch("docsrc.acquisition.images._hosted_response", return_value=response):
+                shot = acquire(lib, LOCAL_OWNER, self.image_request("shot-a", png(82))).items[0]
+            self.assertEqual(live.source_id, shot.source_id)
+            self.assertEqual(lib.read_artifact(LOCAL_OWNER, live.source_id, shot.version_id,
+                                               "original", "capture.png"), png(82))
+            with patch("docsrc.acquisition.tweet.live_http", side_effect=transport):
+                other = acquire(lib, LOCAL_OWNER, self.live_request("live-b", status="43"))
+            self.assertNotEqual(other.source_id, live.source_id)
+            with patch("docsrc.acquisition.images._hosted_response", return_value=response):
+                ambiguous = acquire(lib, LOCAL_OWNER, self.image_request("shot-b", png(83))).items[0]
+            self.assertNotIn(ambiguous.source_id, {live.source_id, other.source_id})
+            # Even a single undated candidate cannot absorb a new status if
+            # its text also fits other registered statuses.
+            with patch("docsrc.acquisition.tweet.live_http", side_effect=transport):
+                third = acquire(lib, LOCAL_OWNER, self.live_request("live-c", status="44"))
+            self.assertNotIn(third.source_id, {live.source_id, other.source_id, ambiguous.source_id})
+            self.assertEqual(len(lib.list(LOCAL_OWNER)), 4)
+
+    def test_undated_matching_requires_exact_complete_unambiguous_focal_text(self):
+        from docsrc.acquisition.tweet_identity import undated_tweet_text_match
+        from docsrc.acquisition.images import screenshot_match
+        dated = dict(screenshot_match(post(LONG_FOCAL_TEXT)), status_id="42")
+        undated = screenshot_match(post(LONG_FOCAL_TEXT, timestamp=None, timestamp_raw="3h"))
+        self.assertTrue(undated_tweet_text_match(dated, undated))
+        for change in ({"text": FOCAL_TEXT}, {"text": LONG_FOCAL_TEXT.lower()},
+                       {"text": LONG_FOCAL_TEXT + " https://x.com/a/status/99"},
+                       {"author_key": "other"}, {"timestamp_date": "2024-03-03"}):
+            self.assertFalse(undated_tweet_text_match(dated, dict(undated, **change)))
+        def transport(endpoint, **kwargs):
+            return self.live_transport(endpoint, text=LONG_FOCAL_TEXT, **kwargs)
+        with open_installation(self.state) as (i, db):
+            lib = Library(i, db)
+            with patch("docsrc.acquisition.tweet.live_http", side_effect=transport):
+                live = acquire(lib, LOCAL_OWNER, self.live_request("live"))
+            partial = post(LONG_FOCAL_TEXT, timestamp=None, timestamp_raw="3h", is_partial=True)
+            with patch("docsrc.acquisition.images._hosted_response",
+                       return_value=vision_response({"scene": "conversation", "tweets": [partial]})):
+                shot = acquire(lib, LOCAL_OWNER, self.image_request("partial", png(84))).items[0]
+            self.assertNotEqual(shot.source_id, live.source_id)
+            card = post(LONG_FOCAL_TEXT, timestamp=None, timestamp_raw="3h")
+            response = vision_response({"scene": "timeline", "tweets": [card, card]})
+            with patch("docsrc.acquisition.images._hosted_response", return_value=response):
+                split = acquire(lib, LOCAL_OWNER, self.image_request("ambiguous-cards", png(85)))
+            self.assertEqual(len({r.source_id for r in split.items}), 2)
+            self.assertNotIn(live.source_id, {r.source_id for r in split.items()})
 
     def test_distinct_timeline_posts_are_not_collapsed(self):
         response = vision_response({"scene": "timeline", "tweets": [post(), post()]})

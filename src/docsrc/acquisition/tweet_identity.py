@@ -248,6 +248,29 @@ def unique_tweet_match(candidate, rows):
     return plausible[0] if len(plausible) == 1 else (None, 0.0)
 
 
+# Without a visible absolute date, only substantial exact focal text is a
+# useful additional signal. Never substitute an invented date into the
+# original matcher or relax its dated/known-status conflict rules.
+MIN_UNDATED_TWEET_TEXT = 120
+
+
+def undated_tweet_text_match(a: dict, b: dict) -> bool:
+    if a.get("timestamp_date") and b.get("timestamp_date"):
+        return False
+    if not a.get("author_key") or a["author_key"] != b.get("author_key"):
+        return False
+    if a.get("status_id") and b.get("status_id") and a["status_id"] != b["status_id"]:
+        return False
+    if a.get("timestamp_minute") and b.get("timestamp_minute") and a["timestamp_minute"] != b["timestamp_minute"]:
+        return False
+    # Case, punctuation and URLs must agree. Only HTML escaping and
+    # whitespace are normalized; no OCR correction or substring matching.
+    def text(row: dict) -> str:
+        return re.sub(r"\s+", " ", html.unescape(row.get("text") or "")).strip()
+    x, y = text(a), text(b)
+    return x == y and len(re.sub(r"https?://\S+", "", x).strip()) >= MIN_UNDATED_TWEET_TEXT
+
+
 def live_status_id(url):
     """Accept only real status URLs, never use the supplied host for fetching."""
     if not isinstance(url, str) or any(c.isspace() for c in url):

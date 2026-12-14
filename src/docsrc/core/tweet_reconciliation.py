@@ -15,7 +15,8 @@ from typing import TYPE_CHECKING
 
 from docsrc.acquisition.images import screenshot_match, screenshot_text, with_screenshot_links
 from docsrc.acquisition.screenshot import merge_screenshot_observations
-from docsrc.acquisition.tweet_identity import unique_tweet_match
+from docsrc.acquisition.tweet_identity import (MIN_UNDATED_TWEET_TEXT, tweet_match_score,
+                                                   undated_tweet_text_match, unique_tweet_match)
 from .commands import Conflict, IntegrityError
 from .filesystem import verify
 from .representation import read_packet
@@ -55,22 +56,106 @@ def candidate(packet: DocumentPacket) -> tuple[dict | None, bool]:
     return None, False
 
 
+def _undated_cross_match(a: dict, b: dict) -> bool:
+    """Only a dated native status and an undated screenshot may use this rule."""
+    if bool(a.get("status_id")) == bool(b.get("status_id")):
+        return False
+    live, shot = (a, b) if a.get("status_id") else (b, a)
+    return bool(live.get("timestamp_date") and not shot.get("timestamp_date")
+                and undated_tweet_text_match(live, shot))
+
+
+def _complete_registered_screenshot(library: Library, row: dict) -> bool:
+    """Read only the retained focal evidence, never infer completeness from Markdown."""
+    entries = library.db.execute(
+        """SELECT * FROM artifacts WHERE version_id=?
+           AND role IN ('screenshot_projection','legacy_registry')""",
+        (row["current_version_id"],),
+    ).fetchall()
+    projections = [a for a in entries if a["role"] == "screenshot_projection"]
+    legacy = [a for a in entries if a["role"] == "legacy_registry"]
+    try:
+        if projections:
+            if len(projections) != 1:
+                return False
+            a = projections[0]
+            post = json.loads(verify(library._path(a["path"]), a["sha256"], a["size"]))
+            if post.get("is_partial") is not False or post.get("ambiguous_identity"):
+                return False
+        elif len(legacy) == 1:
+            # The existing adoption evidence can establish completeness of
+            # an old focal observation; absent/ambiguous evidence cannot.
+            a = legacy[0]
+            record = json.loads(verify(library._path(a["path"]), a["sha256"], a["size"]))
+            posts = record.get("rows", {}).get("tweets", [])
+            if len(posts) != 1 or posts[0].get("is_partial") != 0:
+                return False
+            post = dict(posts[0], timestamp=posts[0].get("timestamp_iso"))
+        else:
+            return False
+        return screenshot_match(post) == _match_fields(row)
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return False
+
+
 def choose_source(library: Library, collection: str, packet: DocumentPacket, source):
     match, cross_match = candidate(packet)
     if match is None:
         return source, None, None
-    if source is None and cross_match and match.get("author_key") and match.get("timestamp_date"):
-        rows = library.db.execute(
-            """SELECT t.* FROM tweet_match_index t JOIN sources s ON s.id=t.source_id
-               WHERE s.collection=? AND t.author_key=? AND t.timestamp_date=?""",
-            (collection, match["author_key"], match["timestamp_date"]),
-        ).fetchall()
-        chosen, score = unique_tweet_match(match, [dict(row) for row in rows])
+    if source is not None or not cross_match or not match.get("author_key"):
+        return source, match, None
+
+    lookup = """SELECT t.*,s.current_version_id FROM tweet_match_index t
+                JOIN sources s ON s.id=t.source_id
+                WHERE s.collection=? AND t.author_key=?"""
+    args = (collection, match["author_key"])
+    chosen = None
+    reason = None
+    if match.get("timestamp_date"):
+        dated = [dict(r) for r in library.db.execute(
+            lookup + " AND t.timestamp_date=?", (*args, match["timestamp_date"]))]
+        chosen, score = unique_tweet_match(match, dated)
         if chosen:
-            source = library.db.execute("SELECT * FROM sources WHERE id=? AND collection=?",
-                                        (chosen["source_id"], collection)).fetchone()
-            return source, match, f"original conservative tweet matcher (score {score:.3f})"
-    return source, match, None
+            reason = f"original conservative tweet matcher (score {score:.3f})"
+        elif any(tweet_match_score(match, r) for r in dated):
+            # An ambiguous stronger match is not permission to try a weaker one.
+            return source, match, None
+
+    if chosen is None and len(match.get("text") or "") >= MIN_UNDATED_TWEET_TEXT:
+        # A new live capture may match an old undated screenshot, or vice
+        # versa. Keep the author/date index lookup for ordinary captures.
+        if match.get("status_id") and match.get("timestamp_date"):
+            possible = lookup + " AND t.status_id IS NULL AND t.timestamp_date IS NULL"
+        elif not match.get("status_id") and not match.get("timestamp_date"):
+            post = _object(packet, "screenshot_projection")
+            if post.get("is_partial") is not False:
+                return source, match, None
+            possible = lookup + " AND t.status_id IS NOT NULL AND t.timestamp_date IS NOT NULL"
+        else:
+            return source, match, None
+        candidates = [dict(r) for r in library.db.execute(possible, args)
+                      if _undated_cross_match(match, dict(r))]
+        if len(candidates) != 1:
+            return source, match, None
+        other = candidates[0]
+        # Mutual uniqueness across this author's corpus, not merely one day.
+        # A competing known status or dated screenshot must block the weaker
+        # inference. Existing registered pairs are not retrospectively merged.
+        for row in library.db.execute(lookup + " AND t.source_id<>?",
+                                      (*args, other["source_id"])):
+            rival = dict(row)
+            if bool(other.get("status_id")) != bool(rival.get("status_id")) and (
+                    _undated_cross_match(other, rival) or tweet_match_score(other, rival)):
+                return source, match, None
+        if not other.get("status_id") and not _complete_registered_screenshot(library, other):
+            return source, match, None
+        chosen = other
+        reason = "unique cross-source exact substantial focal text; screenshot has no absolute date"
+
+    if chosen:
+        source = library.db.execute("SELECT * FROM sources WHERE id=? AND collection=?",
+                                    (chosen["source_id"], collection)).fetchone()
+    return source, match, reason
 
 
 def _current(library: Library, source) -> tuple[DocumentPacket, dict | None]:
