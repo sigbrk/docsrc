@@ -3183,7 +3183,7 @@ field("taxonomy-add").onclick=report(()=>{
   quietText(panel,"Add top-level or nested tags to guide future indexing. No documents are assigned.");
   const form=append(panel,"form","");form.className="topic-edit-form";
   const label=append(form,"label","Topic paths (one per line)"),input=append(label,"textarea","");
-  input.placeholder="finance\nfinance/monetary-policy\ngeopolitics";input.rows=10;input.required=true;
+  input.placeholder="topic\ntopic/subtopic";input.rows=10;input.required=true;
   const count=quietText(form,"0 unique paths");count.className="muted";
   const submit=append(form,"button","Create topics");submit.className="primary";submit.disabled=true;
   function updateCount(){
