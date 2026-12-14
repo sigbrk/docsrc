@@ -7,6 +7,7 @@ import sqlite3
 
 from .author_views import check_inventory, invalidate, invalidate_topic_memberships, refresh, refresh_topics_enabled
 from .commands import Actor, Conflict, CoreError
+from .catalog import TAG_ORIGINS
 from .metadata import normalize_user_tag, normalize_path_tag_component
 from .metadata_edit import MetadataEdit, correct_metadata, preview_tag_revision
 from .models import fingerprint
@@ -40,7 +41,7 @@ def _roots(paths: list[str]) -> tuple[str,...]:
 
 
 def edit_branches(library, actor: Actor, collection: str, paths: list[str], *,
-                  destination: str | None=None, confirm: str | None=None) -> dict:
+                  destination: str | None=None, confirm: str | None=None, tag_origin: str="all") -> dict:
     """Preview exact manual/semantic membership changes, then apply once.
 
     Manual metadata uses ordinary durable Save revisions. A semantic-only edit
@@ -50,6 +51,8 @@ def edit_branches(library, actor: Actor, collection: str, paths: list[str], *,
     actor.require(collection,save=True)
     if not actor.can_manage_identity:
         raise CoreError("tag management requires owner access")
+    if tag_origin not in TAG_ORIGINS:
+        raise ValueError("invalid tag origin")
     if confirm is not None:
         library.recover()
     db=library.db
@@ -67,14 +70,14 @@ def edit_branches(library, actor: Actor, collection: str, paths: list[str], *,
     reg=SemanticRegistry(db)
     revision,taxonomy=reg.taxonomy(actor,collection,include_provisional=True)
     provisional=provisional_ids(db,collection)
-    topics=[t for t in taxonomy.by_id.values() if matches(t.path)]
+    topics=[t for t in taxonomy.by_id.values() if matches(t.path)] if tag_origin!="manual" else []
     ids=sorted(t.id for t in topics)
     encoded=json.dumps(ids)
-    all_tags=set(taxonomy.by_path)
+    all_tags=set(taxonomy.by_path) if tag_origin!="manual" else set()
     manual=[]
     for row in db.execute("""SELECT s.id AS source_id,v.id AS version_id,v.metadata
         FROM sources s JOIN versions v ON v.id=s.current_version_id
-        WHERE s.collection=? AND s.visibility='active' ORDER BY s.id""",(collection,)):
+        WHERE s.collection=? AND s.visibility='active' AND ?<>'semantic' ORDER BY s.id""",(collection,tag_origin)):
         tags=json.loads(row["metadata"])["tags"]
         all_tags.update(tags)
         if any(matches(tag) for tag in tags):
@@ -83,7 +86,7 @@ def edit_branches(library, actor: Actor, collection: str, paths: list[str], *,
                 raise ValueError("updated manual tag exceeds metadata limit")
             manual.append({"source_id":row["source_id"],"version_id":row["version_id"],
                            "before":tags,"tags":list(changed)})
-    vocabulary=[r[0] for r in db.execute("SELECT tag FROM path_tag_vocabulary WHERE collection=? ORDER BY tag",(collection,))]
+    vocabulary=[r[0] for r in db.execute("SELECT tag FROM path_tag_vocabulary WHERE collection=? ORDER BY tag",(collection,))] if tag_origin!="semantic" else []
     all_tags.update(vocabulary)
     affected=sorted(tag for tag in all_tags if matches(tag))
     if not all(any(_inside(tag,root) for tag in affected) for root in roots):
@@ -140,7 +143,7 @@ def edit_branches(library, actor: Actor, collection: str, paths: list[str], *,
     semantic_sources={r["source_id"] for r in membership if r["plane"]=="approved"}
     affected_sources={r["source_id"] for r in membership}|{r["source_id"] for r in manual}
     plan={"installation_id":library.installation.id,"collection":collection,"revision":revision,
-          "paths":list(roots),"destination":target,"manual":manual,"topics":ids,"memberships":membership,
+          "paths":list(roots),"destination":target,"tag_origin":tag_origin,"manual":manual,"topics":ids,"memberships":membership,
           "vocabulary":old_vocab,"affected":affected}
     digest=fingerprint(plan)
     edits={item["source_id"]:MetadataEdit(item["source_id"],item["version_id"],
@@ -177,7 +180,7 @@ def edit_branches(library, actor: Actor, collection: str, paths: list[str], *,
                 blockers.append(sid+": "+str(exc)[:1024])
         if len(blockers)>=50:
             break
-    preview={"digest":digest,"paths":list(roots),"destination":target,"summary":summary,
+    preview={"digest":digest,"paths":list(roots),"destination":target,"tag_origin":tag_origin,"summary":summary,
              "affected_paths":affected[:100],"blockers":blockers,"can_apply":not blockers}
     if confirm is None:
         return preview

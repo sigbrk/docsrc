@@ -1962,6 +1962,7 @@ function filterLibraryTagTree(nodes, query) {
   return nodes.map(match).filter(Boolean);
 }
 let libraryTagTree=[],librarySelectedTag="",libraryTagsLoaded=false;
+const libraryTagOrigin=()=>field("library-tag-origin").value;
 let libraryTagSelecting=false,libraryTagPlan=null,libraryTagUpdateRoot="";
 const libraryTagBranches=new Set();
 function syncLibraryTabs(){
@@ -2011,6 +2012,7 @@ function syncTagBranchSelection(){
   field("library-select-tags").setAttribute("aria-pressed",String(libraryTagSelecting));
   field("library-tag-actions").hidden=!libraryTagSelecting;
   field("library-all-tags").hidden=libraryTagSelecting;
+  field("library-all-tags").textContent=libraryTagOrigin()==="all"?"All sources":libraryTagOrigin()==="manual"?"All manually tagged sources":"All semantically tagged sources";
   field("library-tag-selected-count").textContent=n+" branch"+(n===1?"":"es")+" selected (includes descendants)";
   field("library-delete-tags").disabled=locked||!n;
   field("library-tag-update-field").hidden=n!==1;
@@ -2065,6 +2067,10 @@ async function showLibraryTab(tab){
 }
 for(const b of document.querySelectorAll("[data-library-tab]"))b.onclick=report(()=>showLibraryTab(b.dataset.libraryTab));
 field("library-tag-search").oninput=renderLibraryTags;
+field("library-tag-origin").onchange=report(async()=>{
+  librarySelectedTag="";libraryTagTree=[];libraryTagsLoaded=false;
+  resetTagSelection();clearLibraryRowsForTagNavigation();await library();
+});
 field("library-all-tags").onclick=report(()=>selectLibraryTag(""));
 field("library-select-tags").onclick=report(()=>{
   if(libraryBatchBusy||libraryBatchPlan||libraryTagPlan)return;
@@ -2084,7 +2090,7 @@ field("library-update-tags").onclick=report(()=>previewTagEdit(field("library-ta
 
 async function previewTagEdit(destination){
   if(libraryBatchBusy||libraryTagPlan||!libraryTagSelecting||!libraryTagBranches.size)return;
-  const input={paths:[...libraryTagBranches].sort(),destination};
+  const input={paths:[...libraryTagBranches].sort(),destination,tag_origin:libraryTagOrigin()};
   const panel=field("library-tag-confirmation");
   libraryBatchBusy=true;panel.hidden=false;panel.replaceChildren();
   append(panel,"p","Checking tag branches and affected sources…");syncLibrarySelection();
@@ -2105,7 +2111,8 @@ function renderTagEditPlan(){
   quietText(panel,formatNumber(s.semantic_topics)+" semantic definitions · "+formatNumber(s.semantic_assignments)+
     " approved assignments · "+formatNumber(s.pending_assignments)+" pending assignments · "+
     formatNumber(s.section_assignments)+" section assignments · "+formatNumber(s.vocabulary)+" vocabulary entries");
-  quietText(panel,"Includes all descendants, even when hidden by search. Documents and historical versions are not deleted.");
+  quietText(panel,plan.tag_origin==="all"?"Manual and semantic tags included.":plan.tag_origin==="manual"?"Manual tags only; semantic tags are unchanged.":"Semantic tags only; manual tags are unchanged.");
+  quietText(panel,"Includes all descendants of the selected origin, even when hidden by search. Documents and historical versions are not deleted.");
   if(plan.blockers.length){
     const list=append(panel,"ul","");
     for(const blocker of plan.blockers)append(list,"li",blocker);
@@ -2147,21 +2154,22 @@ async function applyTagEdit(){
 async function library(offset=0,keepSelection=false,refreshTags=true) {
   if(libraryBatchBusy)throw Error("Finish the library deletion operation first.");
   syncLibraryTabs();
-  const mode=activeLibraryTab,tagMode=mode==="tags";
-  const filters=tagMode?{query:null,author:[],tags:librarySelectedTag?[librarySelectedTag]:[],since:null,until:null}:
+  const mode=activeLibraryTab,tagMode=mode==="tags",origin=tagMode?libraryTagOrigin():"all";
+  const filters=tagMode?{query:null,author:[],tags:librarySelectedTag?[librarySelectedTag]:[],since:null,until:null,tag_origin:origin}:
     {query:field("library-keyword").value||null,
     author:field("library-author").value?[field("library-author").value]:[],
     tags:field("library-tag").value?[field("library-tag").value]:[],
     since:field("library-since").value||null,until:field("library-until").value||null};
   const signature=JSON.stringify([mode,filters]),epoch=++libraryLoadEpoch,collection=selectedCollection;
-  field("library-tag-context").textContent=librarySelectedTag?librarySelectedTag+" · includes child tags":"All saved sources";
+  const scope=origin==="all"?"":origin==="manual"?"Manual tags · ":"Semantic tags · ";
+  field("library-tag-context").textContent=scope+(librarySelectedTag?librarySelectedTag+" · includes child tags":origin==="all"?"All saved sources":"All sources with these tags");
   if(!keepSelection||signature!==libraryFilterSignature||libraryWithdrawn){librarySelection.clear();offset=0;}
   libraryFilterSignature=signature;libraryWithdrawn=false;closeLibraryBatchPlan();
   libraryLoading=true;syncLibrarySelection();
   let data;
   try{
     if(tagMode&&(refreshTags||!libraryTagsLoaded)){
-      const tags=await call("/api/v2/library/tags");
+      const tags=await call("/api/v2/library/tags?"+new URLSearchParams({origin}));
       if(epoch!==libraryLoadEpoch||collection!==selectedCollection||activePage!=="library-page")return;
       libraryTagTree=buildLibraryTagTree(tags.items);libraryTagsLoaded=true;renderLibraryTags();
     }
@@ -2184,7 +2192,7 @@ async function library(offset=0,keepSelection=false,refreshTags=true) {
     append(heading,"h3",row.metadata.title);
     quietText(section,[row.kind,row.date_key||"Unknown date",...row.metadata.authors,"Coverage: "+humanLabel(row.coverage)].filter(Boolean).join(" · "));
     if(row.semantic_summary)append(section,"p",row.semantic_summary).className="source-summary";
-    const tags=[...new Set([...(row.metadata.tags||[]),...(row.semantic_tags||[])])];
+    const tags=[...new Set([...(origin==="semantic"?[]:row.metadata.tags||[]),...(origin==="manual"?[]:row.semantic_tags||[])])];
     if(tags.length)tagList(section,tags);
     const version="/api/v2/library/"+row.source_id+"/versions/"+row.version_id;
     button(section,row.version_count>1?"Versions":"Details",()=>libraryDetail(row));

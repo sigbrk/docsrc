@@ -83,6 +83,7 @@ class BatchDeleteInput(BatchDeletePlanInput):
 class TagEditPlanInput(Strict):
     paths: list[str]=Field(min_length=1,max_length=128)
     destination: str | None=Field(default=None,max_length=512)
+    tag_origin: str=Field(default="all",pattern=r"^(all|manual|semantic)$")
 
 
 class TagEditInput(TagEditPlanInput):
@@ -162,6 +163,7 @@ class SearchInput(Strict):
     limit: int=Field(default=25,ge=1,le=100)
     offset: int=Field(default=0,ge=0,le=1000000)
     dashboard_previews: bool=False
+    tag_origin: str=Field(default="all",pattern=r"^(all|manual|semantic)$")
 
 
 # Exact metadata/verified-search allowlist. All other operations (including
@@ -790,15 +792,16 @@ class Handler(BaseHTTPRequestHandler):
             from docsrc.core.tag_edit import edit_branches
             if path.endswith("/plan"):
                 m=self._model(TagEditPlanInput)
-                self._json(200,edit_branches(lib,actor,collection,m.paths,destination=m.destination))
+                self._json(200,edit_branches(lib,actor,collection,m.paths,destination=m.destination,tag_origin=m.tag_origin))
             else:
                 m=self._model(TagEditInput)
-                self._json(200,edit_branches(lib,actor,collection,m.paths,destination=m.destination,confirm=m.digest))
+                self._json(200,edit_branches(lib,actor,collection,m.paths,destination=m.destination,confirm=m.digest,tag_origin=m.tag_origin))
             return
         if path=="/api/v2/library/tags" and not post:
-            if parsed.query:
+            q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=1)
+            if set(q)-{"origin"} or any(len(v)!=1 for v in q.values()):
                 raise ValueError("invalid tag list query")
-            self._json(200,Catalog(lib).tags(actor,collection))
+            self._json(200,Catalog(lib).tags(actor,collection,tag_origin=q.get("origin",["all"])[0]))
             return
         if path=="/api/v2/library" and not post:
             q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=8)
@@ -819,7 +822,7 @@ class Handler(BaseHTTPRequestHandler):
                     body=body_preview(data)
                     return {"nodes":markdown_nodes(body["text"]),"truncated":body["truncated"]}
             self._json(200,Catalog(lib).search(actor,Selection(tuple(m.author),tuple(m.tags),tuple(m.kind),m.since,m.until,tuple(m.topics)),collection,
-                                               query=m.query,limit=m.limit,offset=m.offset,dashboard_preview=preview))
+                                               query=m.query,limit=m.limit,offset=m.offset,dashboard_preview=preview,tag_origin=m.tag_origin))
             return
         if path=="/api/v2/library/batch-delete-plan" and post:
             m=self._model(BatchDeletePlanInput)

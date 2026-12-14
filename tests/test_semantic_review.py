@@ -106,6 +106,52 @@ class SemanticReviewTest(unittest.TestCase):
             self.assertIn(b'"keep"',(self.vault/a.markdown_path).read_bytes())
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
 
+    def test_tag_origin_filters_and_scoped_branch_changes(self):
+        from docsrc.core.tag_edit import edit_branches
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);reg=SemanticRegistry(db)
+            self.mode(lib,"automatic")
+            review.seed_topics(lib,LOCAL_OWNER,C,self.revision(lib),["finance/rates/us","other"])
+            a=self.save(lib,"a",tags=("finance/rates/us","manual-only"))
+            b=self.save(lib,"b",tags=())
+            self.classify(lib,["finance/rates/us","other"],limit=2)
+            c=self.save(lib,"c",tags=("finance/rates/eu",))
+            catalog=Catalog(lib)
+            self.assertEqual({r["tag"]:r["sources"] for r in catalog.tags(LOCAL_OWNER,C)["items"]},
+                             {"finance/rates/us":2,"finance/rates/eu":1,"manual-only":1,"other":2})
+            self.assertEqual({r["tag"] for r in catalog.tags(LOCAL_OWNER,C,tag_origin="manual")["items"]},
+                             {"finance/rates/us","finance/rates/eu","manual-only"})
+            self.assertEqual({r["tag"] for r in catalog.tags(LOCAL_OWNER,C,tag_origin="semantic")["items"]},
+                             {"finance/rates/us","other"})
+            def found(origin, tags=()):
+                return {r["source_id"] for r in catalog.search(LOCAL_OWNER,Selection(tags=tags),C,
+                                                              tag_origin=origin)["items"]}
+            self.assertEqual(found("all",("finance",)),{a.source_id,b.source_id,c.source_id})
+            self.assertEqual(found("manual",("finance",)),{a.source_id,c.source_id})
+            self.assertEqual(found("semantic",("finance",)),{a.source_id,b.source_id})
+            self.assertEqual(found("manual"),{a.source_id,c.source_id})
+            self.assertEqual(found("semantic"),{a.source_id,b.source_id})
+            self.assertEqual(found("semantic",("manual-only",)),set())
+            self.assertEqual(found("manual",("other",)),set())
+            plan=edit_branches(lib,LOCAL_OWNER,C,["finance/rates/us"],tag_origin="semantic")
+            self.assertEqual(plan["summary"]["manual_sources"],0)
+            self.assertEqual(plan["summary"]["semantic_assignments"],2)
+            with self.assertRaises(Conflict):
+                edit_branches(lib,LOCAL_OWNER,C,["finance/rates/us"],tag_origin="all",confirm=plan["digest"])
+            result=edit_branches(lib,LOCAL_OWNER,C,["finance/rates/us"],tag_origin="semantic",confirm=plan["digest"])
+            self.assertEqual(result["status"],"completed",result)
+            self.assertEqual(found("manual",("finance/rates/us",)),{a.source_id})
+            self.assertEqual(found("semantic",("finance/rates/us",)),set())
+            plan=edit_branches(lib,LOCAL_OWNER,C,["finance"],tag_origin="manual",destination="markets")
+            self.assertEqual(plan["summary"]["semantic_topics"],0)
+            result=edit_branches(lib,LOCAL_OWNER,C,["finance"],tag_origin="manual",
+                                 destination="markets",confirm=plan["digest"])
+            self.assertEqual(result["status"],"completed",result)
+            self.assertEqual(found("manual",("markets",)),{a.source_id,c.source_id})
+            self.assertEqual(found("semantic",("other",)),{a.source_id,b.source_id})
+            self.assertIn("finance",reg.taxonomy(LOCAL_OWNER,C)[1].by_path)
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
+
     def test_tag_branch_preview_blocks_historical_match_without_writes(self):
         from docsrc.core.tag_edit import edit_branches
         from docsrc.core.metadata_edit import MetadataEdit,correct_metadata

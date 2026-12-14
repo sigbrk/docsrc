@@ -745,6 +745,10 @@ async function waitUntil(check, description, timeout=30000) {
     await tagTree.getByRole("button",{name:"Select tag batch-delete-fixture",exact:true}).waitFor();
     await tagTree.getByRole("button",{name:"Select tag "+tagPath,exact:true}).waitFor();
     assert.equal(await tagTree.getByRole("button",{name:/^Expand /}).count(),0);
+    await page.locator("#library-tag-origin").selectOption("semantic");
+    await tagTree.getByRole("button",{name:"Select tag batch-delete-fixture",exact:true}).waitFor({state:"detached"});
+    await page.locator("#library-tag-origin").selectOption("manual");
+    await tagTree.getByRole("button",{name:"Select tag "+tagPath,exact:true}).waitFor();
     await page.locator("#library-tag-search").fill("hungary");
     await tagTree.getByRole("button",{name:"Select tag "+tagPath,exact:true}).waitFor();
     assert.equal(await tagTree.getByRole("button",{name:/Select tag .*japan$/}).count(),0);
@@ -763,6 +767,7 @@ async function waitUntil(check, description, timeout=30000) {
     await page.locator("#library-tag-destination").fill("updated-batch-fixture");
     await page.getByRole("button",{name:"Update selected tag",exact:true}).click();
     const tagConfirm=page.locator("#library-tag-confirmation");
+    await tagConfirm.getByText("Manual tags only; semantic tags are unchanged.",{exact:true}).waitFor();
     await tagConfirm.getByRole("button",{name:"Confirm tag update",exact:true}).click();
     await page.locator("#status").filter({hasText:"No documents deleted."}).waitFor();
     await tagTree.getByRole("button",{name:"Select tag updated-batch-fixture/region/europe/hungary",exact:true}).waitFor();

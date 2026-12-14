@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from .library import Library
 
 KINDS = SX_KINDS
+TAG_ORIGINS = frozenset({"all", "manual", "semantic"})
 
 
 def classify_packet(packet: DocumentPacket, namespace: str) -> str:
@@ -183,7 +184,9 @@ class Catalog:
                    WHERE (p.collection,p.topic_id)=(t.collection,t.id))""",
             (collection,json.dumps(selection.tags))))
 
-    def _scope(self, selection: Selection, collection: str, *, coverage: bool = False):
+    def _scope(self, selection: Selection, collection: str, *, coverage: bool = False, tag_origin: str = "all"):
+        if tag_origin not in TAG_ORIGINS:
+            raise ValueError("invalid tag origin")
         conditions=["s.collection=?","s.visibility='active'"]
         args: list[Any]=[collection]
         if selection.author:
@@ -208,20 +211,29 @@ class Catalog:
                     keys.add(row["author_key"])
             conditions.append("EXISTS (SELECT 1 FROM library_authors u WHERE u.source_id=s.id AND u.author_key IN (SELECT value FROM json_each(?)))")
             args.append(json.dumps(sorted(keys)))
-        semantic_tags = self._semantic_tag_filters(selection,collection) if coverage else frozenset()
-        for tag in selection.tags:
-            # Coverage precedes semantic filters, even when a semantic path
-            # also occurs as a manually assigned tag. Pure manual filters
-            # still constrain the denominator.
-            if coverage and tag in semantic_tags:
+        semantic_tags = self._semantic_tag_filters(selection,collection) if coverage and tag_origin=="all" else frozenset()
+        # With an explicit origin and no path, browse every source carrying
+        # an assignment of that origin. The default all-source view is unchanged.
+        tags = selection.tags or ((None,) if tag_origin!="all" else ())
+        for tag in tags:
+            if coverage and (tag_origin=="semantic" or tag in semantic_tags):
                 continue
-            conditions.append("""(EXISTS (SELECT 1 FROM library_tags t WHERE t.source_id=s.id AND
-                                (t.tag=? OR substr(t.tag,1,?)=?))
-                OR EXISTS (SELECT 1 FROM semantic_topic_assignments a
+            alternatives=[]
+            if tag_origin!="semantic":
+                manual="EXISTS (SELECT 1 FROM library_tags t WHERE t.source_id=s.id"
+                if tag is not None:
+                    manual+=" AND (t.tag=? OR substr(t.tag,1,?)=?)"
+                    args.extend((tag,len(tag)+1,tag+"/"))
+                alternatives.append(manual+")")
+            if tag_origin!="manual":
+                semantic="""EXISTS (SELECT 1 FROM semantic_topic_assignments a
                     JOIN semantic_topics t ON (t.collection,t.id)=(a.collection,a.topic_id)
-                    WHERE a.collection=s.collection AND a.source_id=s.id AND sc.version_id=v.id
-                    AND (t.path=? OR substr(t.path,1,?)=?)))""")
-            args.extend((tag,len(tag)+1,tag+"/",tag,len(tag)+1,tag+"/"))
+                    WHERE a.collection=s.collection AND a.source_id=s.id AND sc.version_id=v.id"""
+                if tag is not None:
+                    semantic+=" AND (t.path=? OR substr(t.path,1,?)=?)"
+                    args.extend((tag,len(tag)+1,tag+"/"))
+                alternatives.append(semantic+")")
+            conditions.append("("+" OR ".join(alternatives)+")")
         if selection.kind:
             conditions.append("c.kind IN ("+",".join("?" for _ in selection.kind)+")")
             args.extend(selection.kind)
@@ -233,10 +245,11 @@ class Catalog:
             args.append(selection.until)
         return conditions,args
 
-    def semantic_coverage(self, actor: Actor, selection: Selection, collection: str = "reference") -> dict:
+    def semantic_coverage(self, actor: Actor, selection: Selection, collection: str = "reference",
+                          *, tag_origin: str = "all") -> dict:
         """Coverage before semantic topic filters, which otherwise hide unindexed sources."""
         actor.require(collection)
-        conditions,args=self._scope(selection,collection,coverage=True)
+        conditions,args=self._scope(selection,collection,coverage=True,tag_origin=tag_origin)
         row=self.db.execute("""SELECT count(*) AS sources,count(sc.source_id) AS indexed,
             count(sk.rowid) AS searchable_summaries,
             coalesce(sum(sc.source_id IS NULL AND EXISTS (
@@ -283,11 +296,11 @@ class Catalog:
     def rows(self, actor: Actor, selection: Selection, collection: str = "reference",
              *, query: str | None = None, limit: int = 100, offset: int = 0,
              semantic_unindexed: bool = False,
-             version_ids: tuple[str, ...] | None = None) -> list[dict]:
+             version_ids: tuple[str, ...] | None = None, tag_origin: str = "all") -> list[dict]:
         actor.require(collection)
         if not 1 <= limit <= 10001 or not 0 <= offset <= 1_000_000:
             raise ValueError("invalid library page")
-        conditions,args=self._scope(selection,collection)
+        conditions,args=self._scope(selection,collection,tag_origin=tag_origin)
         if semantic_unindexed:
             conditions.append("sc.source_id IS NULL")
         if version_ids is not None:
@@ -372,10 +385,10 @@ class Catalog:
 
     def search(self, actor: Actor, selection: Selection = Selection(), collection: str = "reference",
                *, query: str | None = None, limit: int = 50, offset: int = 0,
-               dashboard_preview: Callable[[bytes],dict] | None = None) -> dict:
+               dashboard_preview: Callable[[bytes],dict] | None = None, tag_origin: str = "all") -> dict:
         if not 1<=limit<=100:
             raise ValueError("search limit must be 1–100")
-        rows=self.rows(actor,selection,collection,query=query,limit=limit+1,offset=offset)
+        rows=self.rows(actor,selection,collection,query=query,limit=limit+1,offset=offset,tag_origin=tag_origin)
         for row in rows[:limit]:
             verified=self.library.read_markdown(actor,row["source_id"],collection,version_id=row["version_id"])
             if dashboard_preview is not None:
@@ -386,7 +399,7 @@ class Catalog:
                     row["preview"]=dashboard_preview(verified)
         return {"items":rows[:limit],"next_offset":offset+limit if len(rows)>limit else None,
                 "unindexed":self.missing_count(actor,collection),
-                "semantic_coverage":self.semantic_coverage(actor,selection,collection)}
+                "semantic_coverage":self.semantic_coverage(actor,selection,collection,tag_origin=tag_origin)}
 
     def rebuild(self, actor: Actor, collection: str = "reference") -> dict:
         actor.require(collection,save=True)
@@ -430,18 +443,20 @@ class Catalog:
                              (collection,))
         return {"items":[dict(row) for row in rows],"unindexed":self.missing_count(actor,collection)}
 
-    def tags(self, actor: Actor, collection: str = "reference") -> dict:
+    def tags(self, actor: Actor, collection: str = "reference", *, tag_origin: str = "all") -> dict:
         actor.require(collection)
+        if tag_origin not in TAG_ORIGINS:
+            raise ValueError("invalid tag origin")
         rows=self.db.execute("""WITH tags AS (
             SELECT t.source_id,t.tag FROM library_tags t JOIN library_catalog c ON c.source_id=t.source_id
                 JOIN sources s ON s.id=c.source_id AND s.current_version_id=c.version_id
-                WHERE s.collection=? AND s.visibility='active'
+                WHERE s.collection=? AND s.visibility='active' AND ?<>'semantic'
             UNION SELECT a.source_id,t.path FROM semantic_topic_assignments a
                 JOIN semantic_topics t ON (t.collection,t.id)=(a.collection,a.topic_id)
                 JOIN semantic_classifications sc ON (sc.collection,sc.source_id)=(a.collection,a.source_id)
                 JOIN sources s ON (s.collection,s.id,s.current_version_id)=(sc.collection,sc.source_id,sc.version_id)
-                WHERE s.collection=? AND s.visibility='active'
-        ) SELECT tag,count(*) AS sources FROM tags GROUP BY tag ORDER BY tag""",(collection,collection))
+                WHERE s.collection=? AND s.visibility='active' AND ?<>'manual'
+        ) SELECT tag,count(*) AS sources FROM tags GROUP BY tag ORDER BY tag""",(collection,tag_origin,collection,tag_origin))
         return {"items":[dict(row) for row in rows],"unindexed":self.missing_count(actor,collection)}
 
     def vocabulary(self, actor: Actor, collection: str = "reference") -> tuple[str, ...]:
