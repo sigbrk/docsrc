@@ -175,7 +175,7 @@ class MigrationTest(unittest.TestCase):
                 self.assertIsNone(_legacy_live(lib,[artifact],body,None,identity,[]))
             capture["normalized"]["thread_texts"]=["Own post","Unknown author"]
             body="> Own post\n\n> Unknown author\n"
-            self.assertIsNone(_legacy_live(lib,[artifact],body,None,identity,[]))
+            self.assertEqual(_legacy_live(lib,[artifact],body,None,identity,[]),body)
             capture["normalized"]["thread_texts"]=["Own post"]
             capture["normalized"]["author_screen_name"]="other"
             body="> Own post\n"
@@ -196,8 +196,14 @@ class MigrationTest(unittest.TestCase):
                              "response":{"code":200,"status":two,"thread":[one,two]}}]}}
         artifact={"role":"legacy_capture","name":"capture.json","sha256":"0"*64,"path":"fixture","size":0}
         with patch("docsrc.core.tweet_presentation._json",return_value=capture):
-            self.assertIsNone(_legacy_live(Mock(),[artifact],"> Repeated\n\n> Repeated\n",None,
-                                          {"status_id":"123","author_key":"alice","text":"Repeated"},[]))
+            identity={"status_id":"123","author_key":"alice","text":"Repeated"}
+            body="> Repeated\n\n> Repeated\n"
+            self.assertEqual(_legacy_live(Mock(),[artifact],body,None,identity,[]),body)
+            from docsrc.core.tweet_presentation import _legacy
+            identity_artifact={"role":"legacy_tweet_identity","name":"identity.json"}
+            with patch("docsrc.core.tweet_presentation._json",side_effect=lambda _,a:
+                       identity if a["role"]=="legacy_tweet_identity" else capture):
+                self.assertEqual(_legacy(Mock(),[identity_artifact,artifact],body,None,[]),body)
 
     def test_confirmed_import_alias_and_evidence_idempotent_and_source_unchanged(self):
         doc,note,raw=self.document()

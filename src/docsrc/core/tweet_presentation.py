@@ -282,6 +282,7 @@ def _legacy_live(library,artifacts,body,note_path,identity,matched) -> str | Non
     if not isinstance(sid,str) or not re.fullmatch(r"\d{1,25}",sid):
         return None
     proposals=set()
+    uncertain_thread=False
     for artifact in artifacts:
         if artifact["role"]!="legacy_capture":
             continue
@@ -309,6 +310,8 @@ def _legacy_live(library,artifacts,body,note_path,identity,matched) -> str | Non
             continue
         handle=next(iter(handles),"")
         archive=normalized.get("thread_texts")
+        if isinstance(archive,list) and len(archive)>1:
+            uncertain_thread=True
         focal=normalized.get("tweet_text")
         if archive is None and isinstance(focal,str) and focal.strip():
             archive=[focal]
@@ -331,6 +334,8 @@ def _legacy_live(library,artifacts,body,note_path,identity,matched) -> str | Non
             continue
         thread=_archived_thread(responses,sid) if capture.get("provider")=="fxtwitter" else []
         if thread:
+            if len(thread)>1:
+                uncertain_thread=True
             ids=[live_node_id(node) for node in thread]
             if len(thread)!=len(recorded) or not all(ids) or len(set(ids))!=len(ids) or ids.count(sid)!=1:
                 continue
@@ -387,9 +392,10 @@ def _legacy_live(library,artifacts,body,note_path,identity,matched) -> str | Non
         if matched is not None:
             matched.append(True)
         return next(iter(proposals))
-    # None means insufficient new evidence; multiple exact matches with
-    # incompatible replacements mean explicitly refuse a new repair.
-    return body if proposals else None
+    # An unresolved multi-post capture must not fall through to a focal
+    # prefix guess. Retain the old isolated-focal fallback only when there
+    # is no multi-post evidence. Conflicting exact matches also refuse.
+    return body if proposals or uncertain_thread else None
 
 
 def _legacy(library,artifacts,body,note_path,matched):
