@@ -1811,7 +1811,9 @@ function syncLibrarySelection(){
   field("library-next").disabled=locked;
   field("show-withdrawn").disabled=libraryBatchBusy||!!libraryBatchPlan;
   for(const el of field("library-filters").querySelectorAll("input,button"))el.disabled=libraryBatchBusy||!!libraryBatchPlan;
-  field("library-tag-controls").disabled=libraryBatchBusy||!!libraryBatchPlan||!!libraryTagPlan;
+  const tagLocked=libraryBatchBusy||!!libraryBatchPlan||!!libraryTagPlan;
+  field("library-tag-controls").disabled=tagLocked;
+  field("library-tag-tree-controls").disabled=tagLocked;
   for(const b of document.querySelectorAll("[data-library-tab]"))b.disabled=libraryBatchBusy||!!libraryBatchPlan||!!libraryTagPlan;
   syncTagBranchSelection();
 }
@@ -2030,7 +2032,8 @@ function syncTagBranchSelection(){
 }
 function resetTagSelection(){
   libraryTagSelecting=false;libraryTagBranches.clear();libraryTagPlan=null;
-  const panel=field("library-tag-confirmation");panel.hidden=true;panel.replaceChildren();
+  const panel=field("library-tag-confirmation");panel.hidden=true;panel.replaceChildren();panel.removeAttribute("aria-busy");
+  field("library-tag-tree-controls").hidden=false;
   renderLibraryTags();
 }
 function renderLibraryTagNodes(parent,nodes){
@@ -2088,22 +2091,33 @@ field("library-tag-destination").oninput=syncTagBranchSelection;
 field("library-delete-tags").onclick=report(()=>previewTagEdit(null));
 field("library-update-tags").onclick=report(()=>previewTagEdit(field("library-tag-destination").value.trim()));
 
+function showTagFeedback(message,{busy=false,error=false}={}){
+  const panel=field("library-tag-confirmation");
+  panel.hidden=false;panel.replaceChildren();panel.classList.toggle("tag-operation-error",error);
+  panel.setAttribute("aria-busy",String(busy));
+  append(panel,"p",message);
+  if(busy)append(panel,"progress","").setAttribute("aria-label",message);
+  else button(panel,"Dismiss",()=>{panel.hidden=true;panel.replaceChildren();});
+  panel.focus({preventScroll:true});panel.scrollIntoView({block:"nearest",behavior:"auto"});
+}
 async function previewTagEdit(destination){
   if(libraryBatchBusy||libraryTagPlan||!libraryTagSelecting||!libraryTagBranches.size)return;
   const input={paths:[...libraryTagBranches].sort(),destination,tag_origin:libraryTagOrigin()};
-  const panel=field("library-tag-confirmation");
-  libraryBatchBusy=true;panel.hidden=false;panel.replaceChildren();
-  append(panel,"p","Checking tag branches and affected sources…");syncLibrarySelection();
+  libraryBatchBusy=true;syncLibrarySelection();
+  field("library-tag-tree-controls").hidden=true;
+  showTagFeedback("Checking tag branches and affected sources…",{busy:true});
   try{
     const plan=await call("/api/v2/library/tags/plan",input);
     libraryTagPlan={input,plan};renderTagEditPlan();
   }catch(error){
-    panel.replaceChildren();panel.hidden=true;throw error;
+    libraryTagPlan=null;
+    field("library-tag-tree-controls").hidden=false;
+    showTagFeedback("Could not prepare tag edit: "+error.message,{error:true});
   }finally{libraryBatchBusy=false;syncLibrarySelection();}
 }
 function renderTagEditPlan(){
   const {input,plan}=libraryTagPlan,panel=field("library-tag-confirmation"),s=plan.summary;
-  panel.replaceChildren();panel.hidden=false;
+  panel.replaceChildren();panel.hidden=false;panel.classList.remove("tag-operation-error");panel.setAttribute("aria-busy","false");
   append(panel,"h3",input.destination===null?"Delete tag branches":"Update tag branch");
   for(const path of plan.paths)quietText(panel,path+(plan.destination?" → "+plan.destination:""));
   append(panel,"p",formatNumber(s.tag_paths)+" tag paths · "+formatNumber(s.sources)+" affected sources · "+
@@ -2118,19 +2132,22 @@ function renderTagEditPlan(){
     for(const blocker of plan.blockers)append(list,"li",blocker);
   }
   const actions=append(panel,"div","");actions.className="toolbar";
-  button(actions,"Cancel",()=>{
-    libraryTagPlan=null;panel.hidden=true;panel.replaceChildren();syncLibrarySelection();
+  const cancel=button(actions,"Cancel",()=>{
+    libraryTagPlan=null;panel.hidden=true;panel.replaceChildren();field("library-tag-tree-controls").hidden=false;syncLibrarySelection();
+    field(input.destination===null?"library-delete-tags":"library-update-tags").focus();
   });
   const apply=button(actions,input.destination===null?"Confirm tag deletion":"Confirm tag update",
     applyTagEdit,input.destination===null?"danger":"primary");
   apply.disabled=!plan.can_apply;
+  // Focus the safe action, not the destructive confirmation. Keep the
+  // confirmation in the same scroll container as the originating button.
+  panel.scrollIntoView({block:"nearest",behavior:"auto"});cancel.focus();
 }
 async function applyTagEdit(){
   if(libraryBatchBusy||!libraryTagPlan?.plan.can_apply)return;
-  const {input,plan}=libraryTagPlan,panel=field("library-tag-confirmation");
-  libraryBatchBusy=true;panel.replaceChildren();append(panel,"p","Applying confirmed tag changes…");
-  append(panel,"progress","").setAttribute("aria-label","Updating tags");
-  syncLibrarySelection();
+  const {input,plan}=libraryTagPlan;
+  libraryBatchBusy=true;syncLibrarySelection();
+  showTagFeedback("Applying confirmed tag changes and refreshing affected notes…",{busy:true});
   let result,error;
   try{result=await call("/api/v2/library/tags/apply",{...input,digest:plan.digest});}
   catch(e){error=e;}
@@ -2141,14 +2158,21 @@ async function applyTagEdit(){
   field("library-tag-search").value="";
   resetTagSelection();libraryTagsLoaded=false;
   try{await library();}catch(e){error=error||e;}
-  if(error)throw Error("Tag operation or refresh not confirmed. Inspect current tags and Operations before retrying. "+error.message);
-  if(result.status!=="completed")throw Error("Tag edit stopped after "+result.manual_completed+
-    " manual revisions. Semantic branch changes were not applied. "+(result.error||"Inspect Operations and preview again.")+" Refresh note publication and views after recovery.");
-  const publication=result.publication||{};
-  const warning=publication.failures?.length||publication.pending||publication.views?.error_code;
-  field("status").textContent=(input.destination===null?"Deleted ":"Updated ")+plan.summary.tag_paths+
-    " tag paths. No documents deleted."+(warning?" Some note or view publication needs attention.":"");
+  let message,warning;
+  if(error){
+    message="Tag operation or refresh not confirmed. Inspect current tags and Operations before retrying. "+error.message;warning=true;
+  }else if(result.status!=="completed"){
+    message="Tag edit stopped after "+result.manual_completed+" manual revisions. Semantic branch changes were not applied. "+
+      (result.error||"Inspect Operations and preview again.")+" Refresh note publication and views after recovery.";warning=true;
+  }else{
+    const publication=result.publication||{};
+    warning=!!(publication.failures?.length||publication.pending||publication.views?.error_code);
+    message=(input.destination===null?"Deleted ":"Updated ")+plan.summary.tag_paths+
+      " tag paths. No documents deleted."+(warning?" Some note or view publication needs attention.":"");
+  }
+  field("status").textContent=message;
   if(warning)field("notice").classList.add("error");
+  if(activePage==="library-page"&&activeLibraryTab==="tags")showTagFeedback(message,{error:warning});
 }
 
 async function library(offset=0,keepSelection=false,refreshTags=true) {

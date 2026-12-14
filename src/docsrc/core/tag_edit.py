@@ -5,7 +5,7 @@ from dataclasses import replace
 import json
 import sqlite3
 
-from .author_views import check_inventory, invalidate, invalidate_topic_memberships, refresh, refresh_topics_enabled
+from .author_views import check_inventory, invalidate_topic_memberships, refresh, refresh_topics_enabled
 from .commands import Actor, Conflict, CoreError
 from .catalog import TAG_ORIGINS
 from .metadata import normalize_user_tag, normalize_path_tag_component
@@ -193,17 +193,16 @@ def edit_branches(library, actor: Actor, collection: str, paths: list[str], *,
     error=None
     taxonomy_applied=False
     try:
-        if manual:
-            # A bulk metadata edit uses the normal per-source Save intents,
-            # but derived views are invalidated once and rebuilt once.
-            invalidate(library,collection)
+        # Each ordinary Save intent invalidates its affected source views.
+        # Do not delete unrelated generated pages just to rebuild them later.
+        # Defer only regeneration until the batch is complete.
         for item in manual:
             receipt=correct_metadata(library,actor,edits[item["source_id"]],collection,defer_views=True)
             current=db.execute("SELECT current_version_id FROM sources WHERE id=?",(item["source_id"],)).fetchone()
             if current is None or current[0]!=receipt.version_id or receipt.source_id!=item["source_id"]:
                 raise Conflict("tag correction did not publish the expected current source")
             completed.append(item["source_id"])
-        if ids and not manual:
+        if ids:
             invalidate_topic_memberships(library,collection,None)
         with db:
             if ids:

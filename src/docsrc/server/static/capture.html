@@ -91,6 +91,9 @@
 <div id="library-tag-update-field" hidden><label>New full tag path <input id="library-tag-destination" maxlength="512" autocomplete="off"></label>
 <button id="library-update-tags" type="button" disabled>Update selected tag</button></div>
 </div>
+</fieldset>
+<section id="library-tag-confirmation" class="inline-confirmation" aria-live="polite" tabindex="-1" hidden></section>
+<fieldset id="library-tag-tree-controls">
 <button id="library-all-tags" class="quiet library-tag-choice" type="button" data-library-tag="" aria-pressed="true">All sources</button>
 <div id="library-tag-tree"></div>
 </fieldset>
@@ -98,7 +101,6 @@
 </aside>
 <div class="library-main">
 <p id="library-tag-context" class="library-tag-context" role="status" hidden></p>
-<section id="library-tag-confirmation" class="inline-confirmation" aria-live="polite" hidden></section>
 <form id="library-filters" class="card toolbar filter-form">
 <label>Keyword <input id="library-keyword" maxlength="200"></label>
 <label>Author <input id="library-author" maxlength="200"></label>
