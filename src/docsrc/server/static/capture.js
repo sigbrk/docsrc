@@ -1954,7 +1954,7 @@ async function openLibraryReindex(items){
   field("library-reindex-title").textContent=items.length===1?"Reindex source":"Reindex selected sources";
   field("library-reindex-scope").textContent=items.length===1?(items[0].title||"Selected source"):
     formatNumber(items.length)+" selected current source versions";
-  field("reindex-model").value=configured.model||"codex";
+  setModelSelection("reindex",configured.model||"codex");
   field("library-reindex-options").textContent="Review all changes before approval"+
     " · Input limit: "+formatNumber(options.max_input_tokens)+" tokens · Output limit: "+
     formatNumber(options.max_output_tokens)+" tokens · "+options.max_documents+" documents per batch";
@@ -1982,7 +1982,7 @@ field("library-reindex-form").onsubmit=report(async()=>{
   let result;
   try{
     result=await call(indexEndpoint("reindex"),{...plan.selection,...plan.options,
-      model:field("reindex-model").value.trim(),allow_hosted:true});
+      model:modelSelection("reindex"),allow_hosted:true});
   }catch(error){
     feedback.textContent=error.message+" Check Indexing before retrying.";
     return;
@@ -2404,6 +2404,52 @@ const numberOf=id=>Number(field(id).value);
 let codexCatalog=null,codexCatalogRequest=null,codexCatalogCheckedAt=0;
 let codexCatalogFailed=false;
 const modelPickers={};
+const reasoningEfforts=["none","minimal","low","medium","high","xhigh"];
+function reasoningLabel(effort){
+  return effort==="xhigh"?"Extra high":effort.charAt(0).toUpperCase()+effort.slice(1);
+}
+function isCodexModel(model){
+  return /^codex(?::[A-Za-z0-9_.:/-]{1,120})?$/.test(model);
+}
+function updateReasoningPicker(prefix,requested){
+  const model=field(prefix+"-model").value.trim(),select=field(prefix+"-reasoning");
+  const codex=isCodexModel(model);
+  field(prefix+"-reasoning-field").hidden=!codex;
+  select.disabled=!codex;
+  if(!codex){select.value="";select.setCustomValidity("");return;}
+  const current=requested===undefined?select.value:requested;
+  const slug=model==="codex"?codexCatalog?.configured_model:model.slice(6);
+  const match=codexCatalog?.models?.find(m=>m.id===slug);
+  const advertised=match?.reasoning_efforts||[];
+  const available=advertised.length?reasoningEfforts.filter(e=>advertised.includes(e)):reasoningEfforts;
+  const inherited=codexCatalog?.configured_reasoning_effort||match?.default_reasoning_effort;
+  select.replaceChildren(new Option(inherited?"Default ("+reasoningLabel(inherited)+")":"Default",""));
+  for(const effort of available)select.append(new Option(reasoningLabel(effort),effort));
+  // Retain an explicit saved choice even if a refreshed catalog no longer
+  // advertises it. Require a new choice instead of silently downgrading.
+  if(current&&!available.includes(current)){
+    const unsupported=new Option(reasoningLabel(current)+" (not advertised)",current);
+    select.append(unsupported);
+  }
+  select.value=current||"";
+  select.setCustomValidity(current&&!available.includes(current)?"Choose a supported reasoning effort or Default.":"");
+  field(prefix+"-reasoning-hint").textContent=advertised.length?
+    "Levels advertised for this model.":"Available levels are not verified by the local catalog.";
+}
+function setModelSelection(prefix,value){
+  const selection=/^(codex(?::[A-Za-z0-9_.:/-]{1,120})?)@(none|minimal|low|medium|high|xhigh)$/.exec(value);
+  field(prefix+"-model").value=selection?selection[1]:value;
+  updateReasoningPicker(prefix,selection?selection[2]:"");
+}
+function modelSelection(prefix){
+  const model=field(prefix+"-model").value.trim();
+  const select=field(prefix+"-reasoning");
+  if(isCodexModel(model)&&select.value){
+    if(!select.reportValidity())throw Error("Choose a supported reasoning effort.");
+    return model+"@"+select.value;
+  }
+  return model;
+}
 function modelChoices(){
   const catalog=codexCatalog,models=catalog?.models||[];
   const choices=[{value:"codex",display:catalog?.configured_model?"CLI default: "+catalog.configured_model:"Codex CLI default"}];
@@ -2429,7 +2475,10 @@ function markModelChoice(p,index){
   }else p.input.removeAttribute("aria-activedescendant");
 }
 function chooseModel(p,value){
+  const previous=p.input.value.trim();
+  const effort=previous===value?field(p.prefix+"-reasoning").value:"";
   p.input.value=value;p.input.dispatchEvent(new Event("change",{bubbles:true}));
+  updateReasoningPicker(p.prefix,effort);
   closeModelPicker(p);updateModelCatalogHints();
 }
 function renderModelPicker(p){
@@ -2483,7 +2532,8 @@ function updateModelCatalogHints(){
     bundled_empty:"Bundled catalog contains no picker-visible text models."};
   for(const prefix of ["index","dossier","reindex"]){
     const input=field(prefix+"-model"),chosen=input.value.trim();
-    const match=catalog?.models?.find(m=>m.value===chosen);
+    const match=catalog?.models?.find(m=>m.value===chosen||(chosen==="codex"&&m.id===catalog?.configured_model));
+    updateReasoningPicker(prefix);
     let info=codexCatalogFailed?"Could not read model catalog. Retry or enter an exact model ID.":
       labels[catalog?.source]||"Type codex: or browse model IDs.";
     if(catalog&&!codexCatalogFailed){
@@ -2495,7 +2545,9 @@ function updateModelCatalogHints(){
       }
       if(chosen==="codex"&&catalog.configured_model)info+=" Configured default: "+catalog.configured_model+".";
       if(chosen==="codex"||chosen.startsWith("codex:")){
-        if(catalog.configured_reasoning_effort)info+=" Configured reasoning: "+catalog.configured_reasoning_effort+".";
+        const effort=field(prefix+"-reasoning").value;
+        if(effort)info+=" Selected reasoning: "+effort+".";
+        else if(catalog.configured_reasoning_effort)info+=" Configured reasoning: "+catalog.configured_reasoning_effort+".";
         else if(match?.default_reasoning_effort)info+=" Model default reasoning: "+match.default_reasoning_effort+".";
       }
     }
@@ -2535,6 +2587,7 @@ for(const prefix of ["index","dossier","reindex"]){
     else void loadCodexCatalog();
   });
   p.input.addEventListener("input",()=>{
+    updateReasoningPicker(prefix,"");
     const raw=p.input.value.trim().toLowerCase();
     if(!raw||"codex".startsWith(raw)||raw.startsWith("codex:"))openModelPicker(p);
     else closeModelPicker(p);
@@ -2562,6 +2615,8 @@ for(const prefix of ["index","dossier","reindex"]){
     if(!p.container.contains(event.relatedTarget))closeModelPicker(p);
   });
   field(prefix+"-model-refresh").onclick=report(()=>loadCodexCatalog(true));
+  field(prefix+"-reasoning").onchange=()=>updateModelCatalogHints();
+  updateReasoningPicker(prefix,"");
 }
 document.addEventListener("pointerdown",event=>{
   for(const p of Object.values(modelPickers))if(p.open&&!p.container.contains(event.target))closeModelPicker(p);
@@ -2583,7 +2638,7 @@ function loadIndexConfig(scheduleOnly=false) {
   indexFormRevision=schedule?.revision||0;
   indexConfigCollection=browserSession?.installation+":"+selectedCollection;
   indexInheritedScope=s?.selector||null;
-  field("index-model").value=s?.model||"codex";
+  setModelSelection("index",s?.model||"codex");
   field("index-authors").value=(s?.selector.author||[]).join("\n");
   field("index-tags").value=(s?.selector.tags||[]).join("\n");
   field("index-all").checked=!!s&&!s.selector.author.length&&!s.selector.tags.length&&!s.selector.kind.length&&!s.selector.since&&!s.selector.until;
@@ -2593,12 +2648,12 @@ function loadIndexConfig(scheduleOnly=false) {
       ["index-total-documents",manual?(manual.max_sources??""):20],
       ["index-batches",manual?(manual.max_batches??""):""]])
     field(id).value=String(value);
-  if(!field("dossier-model").value)field("dossier-model").value=field("index-model").value;
+  if(!field("dossier-model").value)setModelSelection("dossier",modelSelection("index"));
   if(codexCatalog)renderModelCatalog();
   markScopeUnchecked();
 }
 function modelOptions() {
-  return {model:field("index-model").value.trim(),max_input_tokens:numberOf("index-input"),
+  return {model:modelSelection("index"),max_input_tokens:numberOf("index-input"),
     max_output_tokens:numberOf("index-output")};
 }
 function scopeOptions() {
@@ -3015,7 +3070,7 @@ function renderIndexTopics() {
       field("research-topic").value=topic.path;field("dossier-topic").value=topic.path;
       field("research-author").value=linesOf("index-authors").length===1?linesOf("index-authors")[0]:"";
       field("dossier-author").value=field("research-author").value;
-      if(!field("dossier-model").value)field("dossier-model").value=field("index-model").value;
+      if(!field("dossier-model").value)setModelSelection("dossier",modelSelection("index"));
       await showIndexTab("index-search-view");
     },"quiet");
   }
@@ -3049,7 +3104,7 @@ async function dossierPanel(offset=0) {
     if(item.usable)button(row,"Read cached synthesis",()=>dossierDetail(item.job_id));
     button(row,"Select for regeneration",()=>{
       field("dossier-topic").value=item.topic;field("dossier-author").value=item.author||"";
-      field("dossier-model").value=item.model;
+      setModelSelection("dossier",item.model);updateModelCatalogHints();
     });
   }
   if(!data.items.length)emptyState(panel,"No cached syntheses yet.");
@@ -3648,7 +3703,7 @@ field("index-consolidate").onclick=report(async()=>{
 });
 field("dossier-form").onsubmit=report(async()=>{
   const body={topic:field("dossier-topic").value.trim(),author:field("dossier-author").value.trim()||null,
-    model:field("dossier-model").value.trim(),max_input_tokens:numberOf("dossier-input"),max_output_tokens:numberOf("dossier-output")};
+    model:modelSelection("dossier"),max_input_tokens:numberOf("dossier-input"),max_output_tokens:numberOf("dossier-output")};
   const result=await call(indexEndpoint("dossier"),{...body,allow_hosted:true});
   await indexDashboard(false);
   if(result.state==="cached"){await dossierDetail(result.cache.job_id);field("status").textContent="Dossier reused without inference.";}

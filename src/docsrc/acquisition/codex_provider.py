@@ -104,7 +104,18 @@ def _stderr_error(path: Path, *, events: bytes = b"", exit_status: int | None = 
     return CodexExecutionError(code, cli_issue=issue, cli_setting=setting,exit_status=exit_status)
 
 
-_MODEL = re.compile(r"codex(?::[A-Za-z0-9_.:/-]{1,120})?\Z")
+REASONING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh")
+_MODEL = re.compile(r"codex(?::([A-Za-z0-9_.:/-]{1,120}))?(?:@(" + "|".join(REASONING_EFFORTS) + r"))?\Z")
+
+
+def parse_codex_model(value: str) -> tuple[str, str | None]:
+    """Split an exact model selection and an optional request-local effort."""
+    match = _MODEL.fullmatch(value) if isinstance(value, str) else None
+    if not match:
+        raise ValueError("invalid Codex model selection or reasoning effort")
+    return match.group(1) or "", match.group(2)
+
+
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}\Z")
 _PROVIDER_ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
 _CONFIG_LIMIT = 1024 * 1024
@@ -348,8 +359,7 @@ def _project_provider(value: dict, env: dict[str, str]) -> dict:
 
 
 def codex_config(model: str) -> CodexConfig:
-    if not isinstance(model, str) or not _MODEL.fullmatch(model):
-        raise ValueError("invalid Codex model selection")
+    model_name, effort = parse_codex_model(model)
     executable = shutil.which("codex")
     if not executable:
         raise CodexUnavailable("Codex CLI is not installed or on PATH")
@@ -373,8 +383,10 @@ def codex_config(model: str) -> CodexConfig:
     env = {k: v for k, v in os.environ.items() if k in _ENVIRONMENT}
     env["CODEX_HOME"] = str(home)  # native file/keyring auth; no token copying
     selected = {k: v for k, v in config.items() if k in _TOP_LEVEL}
-    if model != "codex":
-        selected["model"] = model.split(":", 1)[1]
+    if model_name:
+        selected["model"] = model_name
+    if effort is not None:
+        selected["model_reasoning_effort"] = effort
     for key in ("openai_base_url", "chatgpt_base_url"):
         if key in selected:
             selected[key] = _endpoint(selected[key])

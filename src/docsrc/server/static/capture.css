@@ -568,3 +568,10 @@ pre.source-preview{font:14px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",sys
 #reindex-history-detail{margin-top:18px;padding-top:16px;border-top:1px solid var(--border)}
 #reindex-history-detail .review-document{margin:12px 0}
 @media(max-width:640px){.reindex-summaries{grid-template-columns:1fr}}
+
+/* Keep the model, effort and advisory catalog metadata together. */
+.model-reasoning>span{font-size:11px;font-weight:400}
+#library-reindex-form>.model-catalog-help,#library-reindex-form>p{grid-column:1/-1}
+#library-reindex-form>.model-catalog-help p{margin-bottom:0}
+#library-reindex-dialog{width:min(580px,calc(100% - 32px))}
+@media(max-width:480px){#library-reindex-dialog{padding:16px}}

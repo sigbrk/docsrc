@@ -409,6 +409,8 @@ async function waitUntil(check, description, timeout=30000) {
     await page.locator("#library-detail").getByRole("button",{name:"Reindex",exact:true}).click();
     await page.locator("#library-reindex-dialog").waitFor({state:"visible"});
     assert.equal(await page.locator("#reindex-model").inputValue(),"codex");
+    await page.locator("#reindex-reasoning").waitFor({state:"visible"});
+    assert.equal(await page.locator("#reindex-reasoning").inputValue(),"");
     await page.locator("#library-reindex-cancel").click();
     await page.locator("#library-reindex-dialog").waitFor({state:"hidden"});
     await page.locator("#library-detail").getByRole("button",{name:"Read saved content",exact:true}).click();
@@ -465,6 +467,7 @@ async function waitUntil(check, description, timeout=30000) {
       await page.locator("#index-model-refresh").click();
       await page.locator("#index-model-catalog-status").filter({hasText:"1 model IDs"}).waitFor();
       assert.equal(await page.locator("#index-model").inputValue(),"openai:fixture");
+      assert.equal(await page.locator("#index-reasoning-field").isVisible(),false);
       await page.locator("#index-model").fill("codex:");
       const suggestions=page.locator("#index-model-options");
       await suggestions.getByRole("option").filter({hasText:"codex:fixture-sol"}).waitFor({state:"visible"});
@@ -472,6 +475,9 @@ async function waitUntil(check, description, timeout=30000) {
       assert.equal(await page.locator("#index-model").inputValue(),"codex:fixture-sol");
       assert.equal(await suggestions.isVisible(),false);
       await page.locator("#index-model-catalog-status").filter({hasText:"Configured reasoning: low"}).waitFor();
+      assert.deepEqual(await page.locator("#index-reasoning option").evaluateAll(options=>options.map(o=>o.value)),["","low","high"]);
+      await page.locator("#index-reasoning").selectOption("high");
+      await page.locator("#index-model-catalog-status").filter({hasText:"Selected reasoning: high"}).waitFor();
       await page.locator("#index-model").fill("codex:fixture");
       await suggestions.getByRole("option").waitFor({state:"visible"});
       await page.locator("#index-model").press("ArrowDown");
@@ -479,7 +485,7 @@ async function waitUntil(check, description, timeout=30000) {
       assert.equal(await page.locator("#index-model").inputValue(),"codex:fixture-sol");
       assert.equal(await suggestions.isVisible(),false);
     }finally{await page.unroute(catalogPath);}
-    await page.locator("#index-model").fill("openai:fixture");
+    await page.locator("#index-reasoning").selectOption("high");
     await page.locator("#index-all").check();
     await page.getByRole("button",{name:"Check selection",exact:true}).click();
     await page.locator("#index-scope-result").filter({hasText:"1 ready to index"}).waitFor();
@@ -498,18 +504,20 @@ async function waitUntil(check, description, timeout=30000) {
     await page.getByRole("button",{name:"Run limited",exact:true}).click();
     await page.locator("#status").filter({hasText:"All matching sources already indexed."}).waitFor();
     assert.equal(buildRequest.allow_hosted,true);
+    assert.equal(buildRequest.model,"codex:fixture-sol@high");
     assert.equal(runDialog,false,"Starting a run must not open a browser dialog");
     page.off("dialog",unexpectedRunDialog);await page.unroute(buildPattern);
     await page.getByRole("button",{name:"Save paused schedule",exact:true}).click();
     await page.locator("#status").filter({hasText:"Paused indexing schedule saved."}).waitFor();
     const configured=cli("index","status").schedule;
     assert.equal(configured.enabled,false);
-    assert.equal(configured.model,"openai:fixture");
+    assert.equal(configured.model,"codex:fixture-sol@high");
     // Exercise the actual server-side manual configuration without inference.
     // An empty matching scope still records the explicitly requested settings.
     await page.locator("#index-all").uncheck();
     await page.locator("#index-tags").fill("fixture-nonexistent");
-    await page.locator("#index-model").fill("openai:manual-fixture");
+    await page.locator("#index-model").fill("codex:manual-fixture");
+    await page.locator("#index-reasoning").selectOption("medium");
     await page.locator("#index-input").fill("30000");
     await page.locator("#index-output").fill("4096");
     await page.locator("#index-documents").fill("7");
@@ -518,7 +526,8 @@ async function waitUntil(check, description, timeout=30000) {
     await page.getByRole("button",{name:"Run limited",exact:true}).click();
     await page.locator("#status").filter({hasText:"No matching sources."}).waitFor();
     await page.reload();
-    await waitUntil(()=>page.locator("#index-model").inputValue().then(value=>value==="openai:manual-fixture"),"restored manual indexing settings");
+    await waitUntil(()=>page.locator("#index-model").inputValue().then(value=>value==="codex:manual-fixture"),"restored manual indexing settings");
+    assert.equal(await page.locator("#index-reasoning").inputValue(),"medium");
     for(const [id,value] of [["index-tags","fixture-nonexistent"],["index-input","30000"],
       ["index-output","4096"],["index-documents","7"],["index-total-documents","13"],["index-batches","2"]])
       assert.equal(await page.locator("#"+id).inputValue(),value);

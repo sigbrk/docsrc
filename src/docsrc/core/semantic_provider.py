@@ -102,11 +102,13 @@ class ProviderError(CoreError):
 
 
 def parse_model(value: str) -> tuple[str, str]:
-    if isinstance(value, str) and re.fullmatch(r"codex(?::[A-Za-z0-9_.:/-]{1,120})?", value):
-        return "codex", value.partition(":")[2]
+    if isinstance(value, str) and (value == "codex" or value.startswith(("codex:", "codex@"))):
+        from docsrc.acquisition.codex_provider import parse_codex_model
+        name, _ = parse_codex_model(value)
+        return "codex", name
     match = MODEL.fullmatch(value) if isinstance(value, str) else None
     if not match:
-        raise ValueError("model must be codex, codex:MODEL, openai:MODEL or openrouter:PROVIDER/MODEL")
+        raise ValueError("model must be codex[:MODEL][@EFFORT], openai:MODEL or openrouter:PROVIDER/MODEL")
     return match.group(1), match.group(2)
 
 

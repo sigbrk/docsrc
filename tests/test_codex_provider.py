@@ -170,6 +170,26 @@ class RestrictedCodexTest(unittest.TestCase):
         self.assertIsNone(key_for("codex"))
         self.assertEqual(parse_model("codex:override"), ("codex", "override"))
 
+    def test_explicit_reasoning_is_request_local_and_strictly_validated(self):
+        import tomllib
+        before=self.config.read_bytes()
+        for model,name,effort in (("codex@medium","fixture-default","medium"),
+                                  ("codex:override@xhigh","override","xhigh"),
+                                  ("codex:override@none","override","none")):
+            config=cp.codex_config(model)
+            selected=tomllib.loads("\n".join(config.overrides))
+            self.assertEqual(selected["model"],name)
+            self.assertEqual(selected["model_reasoning_effort"],effort)
+            self.assertEqual(parse_model(model),("codex","" if model.startswith("codex@") else "override"))
+        for value in ("codex@invalid","codex:override@high@low","codex:override@high;foo",
+                      'codex:override@high"','codex:override@'):
+            with self.assertRaises(ValueError):
+                cp.codex_config(value)
+            with self.assertRaises(ValueError):
+                parse_model(value)
+        self.assertEqual(self.config.read_bytes(),before)
+        self.assertIn('model_reasoning_effort="high"',cp.codex_config("codex").overrides)
+
     def test_structured_classification_passes_schema_without_relaxing_permissions(self):
         from docsrc.core import semantic_pipeline as pipeline, semantic_protocol as protocol
         payload={"topics":["finance"],"documents":[{"version_id":"a"*32,"text":"Funding."}]}
@@ -180,6 +200,9 @@ class RestrictedCodexTest(unittest.TestCase):
             schema_path=Path(argv[argv.index("--output-schema")+1])
             self.assertEqual(schema_path.parent,kwargs["cwd"])
             self.assertEqual(json.loads(schema_path.read_bytes()),schema)
+            self.assertIn('model="fixture-selected"',argv)
+            self.assertIn('model_reasoning_effort="medium"',argv)
+            self.assertNotIn('model_reasoning_effort="high"',argv)
             self.assertIn("--strict-config",argv)
             self.assertIn('permissions.docsrc_inference.filesystem={":root"="deny"}',argv)
             self.assertIn('permissions.docsrc_inference.network.enabled=false',argv)
@@ -189,7 +212,7 @@ class RestrictedCodexTest(unittest.TestCase):
             Path(argv[argv.index("--output-last-message")+1]).write_bytes(raw)
             return self.events(raw)
         with patch.object(cp,"bounded_stdout",side_effect=run) as call:
-            output=pipeline.infer_classification("codex",pipeline.SYSTEM,payload,max_output_tokens=1024)
+            output=pipeline.infer_classification("codex:fixture-selected@medium",pipeline.SYSTEM,payload,max_output_tokens=1024)
         call.assert_called_once()
         self.assertEqual(output.response,{"protocol":protocol.PROTOCOL,"result":response})
 
