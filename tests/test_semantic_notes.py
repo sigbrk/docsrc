@@ -51,6 +51,18 @@ class SemanticNotesTest(unittest.TestCase):
         job = reg.claim(LOCAL_OWNER, "reference", revision, (receipt.version_id,), "mock", refresh=refresh)
         reg.complete(LOCAL_OWNER, "reference", job.id, {"documents": [
             {"version_id": receipt.version_id, "topic_ids": [self.topic.id], "summary": summary}]})
+        if refresh:
+            # Reindex results now await explicit review. Commit the approval,
+            # but leave publication to the individual lifecycle test so its
+            # fault injection still exercises the intended file transition.
+            from docsrc.core import semantic_review
+            data=semantic_review.documents(lib,LOCAL_OWNER,"reference",reindex_only=True,
+                                           query=receipt.source_id)
+            item=data["items"][0]
+            with patch("docsrc.core.semantic_pipeline.publish_pending",
+                       return_value={"published":0,"pending":1,"failures":[]}):
+                semantic_review.save_documents(lib,LOCAL_OWNER,"reference",data["revision"],[
+                    {**{k:item[k] for k in ("source_id","version_id","job_id")},"tags":item["pending"]}])
         return reg
 
     def publish(self, lib, receipt):

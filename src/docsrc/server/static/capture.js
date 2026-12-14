@@ -1936,21 +1936,27 @@ async function commitLibraryBatch(){
 }
 field("library-delete-selected").onclick=report(previewLibraryBatch);
 
-let libraryReindexPlan=null;
-async function openLibraryReindex(items){
-  if(librarySelectionLocked()||!items.length)return;
+let reindexPlan=null,reviewReindexRun=null;
+async function openReindex(items){
+  if(!items.length||libraryBatchBusy||field("library-reindex-dialog").open)return;
+  const page=activePage,tab=activeIndexTab;
+  const fromReview=page==="index-page"&&tab==="index-review-view";
+  if(!fromReview&&(page!=="library-page"||librarySelectionLocked()))return;
+  if(fromReview&&!await canReloadReview())return;
+  if(page!==activePage||tab!==activeIndexTab)return;
   const selection=libraryBatchInput(items),collection=selectedCollection,epoch=libraryLoadEpoch;
   libraryBatchBusy=true;syncLibrarySelection();
   let status;
   try{status=await call(indexEndpoint("status"));}
   finally{libraryBatchBusy=false;syncLibrarySelection();}
-  if(collection!==selectedCollection||epoch!==libraryLoadEpoch||activePage!=="library-page")return;
+  if(collection!==selectedCollection||page!==activePage||tab!==activeIndexTab||
+      (!fromReview&&epoch!==libraryLoadEpoch))return;
   const configured=status.manual_config||status.schedule||{};
   const options={max_input_tokens:configured.max_input_tokens??40000,
     max_output_tokens:configured.max_output_tokens??16384,max_documents:configured.max_documents??64};
   const blocked=status.schedule?.enabled?"Pause recurring indexing before starting a reindex run.":
     status.running_job||["running","stopping"].includes(status.manual_run?.state)?"An indexing job is already running.":"";
-  libraryReindexPlan={collection,selection,options,blocked};
+  reindexPlan={collection,selection,options,blocked,fromReview};
   field("library-reindex-title").textContent=items.length===1?"Reindex source":"Reindex selected sources";
   field("library-reindex-scope").textContent=items.length===1?(items[0].title||"Selected source"):
     formatNumber(items.length)+" selected current source versions";
@@ -1964,16 +1970,16 @@ async function openLibraryReindex(items){
   field("library-reindex-dialog").showModal();
   updateModelCatalogHints();void loadCodexCatalog();
 }
-field("library-reindex-selected").onclick=report(()=>openLibraryReindex([...librarySelection.values()]));
+field("library-reindex-selected").onclick=report(()=>openReindex([...librarySelection.values()]));
 field("library-reindex-cancel").onclick=()=>field("library-reindex-dialog").close();
 field("library-reindex-dialog").addEventListener("cancel",event=>{
   if(libraryBatchBusy)event.preventDefault();
 });
 field("library-reindex-dialog").addEventListener("close",()=>{
-  closeModelPicker(modelPickers.reindex);libraryReindexPlan=null;
+  closeModelPicker(modelPickers.reindex);reindexPlan=null;
 });
 field("library-reindex-form").onsubmit=report(async()=>{
-  const plan=libraryReindexPlan;
+  const plan=reindexPlan;
   if(libraryBatchBusy||!plan||plan.blocked||plan.collection!==selectedCollection)return;
   libraryBatchBusy=true;syncLibrarySelection();
   field("library-reindex-start").disabled=true;field("library-reindex-cancel").disabled=true;
@@ -1991,9 +1997,42 @@ field("library-reindex-form").onsubmit=report(async()=>{
     field("library-reindex-start").disabled=false;field("library-reindex-cancel").disabled=false;
   }
   field("library-reindex-dialog").close();
-  activeIndexTab="index-build-view";await showPage("index-page");
-  field("status").textContent=result.state==="running"?"Reindexing selected sources. Track progress here.":failureSummary(result);
+  if(plan.fromReview){
+    const running=result.state==="running";
+    field("status").textContent=running?"Reindexing selected sources. The existing review is retained until the replacement succeeds.":failureSummary(result);
+    if(running){
+      reviewReindexRun={collection:plan.collection,id:result.run_id};
+      // The operator already confirmed discarding any unsaved editor
+      // changes. Reload those editors, not the saved pending proposals.
+      if(reviewDirty){reviewDirty=false;await reviewPanel(reviewOffset);}
+    }
+    await indexDashboard(false);
+    await settleReviewReindex(indexState);
+  }else{
+    activeIndexTab="index-build-view";await showPage("index-page");
+    field("status").textContent=result.state==="running"?"Reindexing selected sources. Track progress here.":failureSummary(result);
+  }
 });
+
+async function settleReviewReindex(s){
+  if(!reviewReindexRun||activePage!=="index-page"||activeIndexTab!=="index-review-view"||
+      field("library-reindex-dialog").open||libraryBatchBusy)return;
+  const run=s?.manual_run;
+  if(reviewReindexRun.collection!==selectedCollection||run?.run_id!==reviewReindexRun.id){
+    reviewReindexRun=null;return;
+  }
+  if(["running","stopping"].includes(run.state))return;
+  reviewReindexRun=null;
+  if(run.indexed){
+    if(!reviewDirty)await reviewPanel(reviewOffset);
+    field("status").textContent=formatNumber(run.indexed)+" reindex proposal"+(run.indexed===1?"":"s")+" prepared."+
+      (reviewDirty?" Refresh before saving; the review changed.":" Review and approve the proposed changes.")+
+      (run.state==="completed"?"":" "+failureSummary(run));
+  }else{
+    field("status").textContent="No replacement prepared. The previous review is unchanged. "+failureSummary(run);
+  }
+  if(run.state==="failed"||run.state==="blocked")field("notice").classList.add("error");
+}
 
 function buildLibraryTagTree(items) {
   const root={children:[]}, nodes=new Map([["",root]]);
@@ -2347,7 +2386,7 @@ async function libraryDetail(record,selectedVersion=null,versions=null) {
   button(panel,"Plan permanent deletion",()=>deletionPlan(base,preview),"danger");
   button(panel,"Correct metadata",()=>metadataForm(record,base,preview));
   const current=data.items.find(v=>v.is_current);
-  if(current)button(panel,"Reindex",()=>openLibraryReindex([{source_id:record.source_id,
+  if(current)button(panel,"Reindex",()=>openReindex([{source_id:record.source_id,
     version_id:current.version_id,title:record.metadata.title}]));
 }
 async function deletionPlan(base,preview) {
@@ -3404,9 +3443,12 @@ function updateReviewBulk(){
   const panel=field("semantic-review-bulk");panel.replaceChildren();
   panel.hidden=!reviewSelected.size;
   if(reviewSelected.size)append(panel,"span",reviewSelected.size+" selected");
-  if(reviewSelected.size)button(panel,"Save / approve selected documents",async()=>{
-    await reviewMutation("review-documents",{edits:[...reviewSelected.values()].map(x=>documentEdit(x.item,x.tags))});
-  });
+  if(reviewSelected.size){
+    button(panel,"Save / approve selected documents",async()=>{
+      await reviewMutation("review-documents",{edits:[...reviewSelected.values()].map(x=>documentEdit(x.item,x.tags))});
+    });
+    button(panel,"Reindex selected",()=>openReindex([...reviewSelected.values()].map(x=>x.item)),"quiet");
+  }
 }
 
 // The server supplies a small CommonMark DOM tree, never executable HTML.
@@ -3600,6 +3642,7 @@ async function reviewPanel(offset=0) {
     button(actions,item.reindex?"Approve replacement":"Save / approve document tags",async()=>{
       await reviewMutation("review-documents",{edits:[documentEdit(item,tags)]});
     },"primary");
+    button(actions,"Reindex",()=>openReindex([item]),"quiet");
     if(item.reindex)button(actions,"Discard proposal",async()=>{
       if(!await confirmInline("Discard this reindex proposal? The active classification will remain unchanged.","Discard proposal"))return;
       await reviewMutation("review-documents",{edits:[{...documentEdit(item,new Set()),action:"discard"}]});
@@ -3761,6 +3804,7 @@ setInterval(async()=>{
       // have changed. Reopen from the current cache list.
       field("dossier-detail").replaceChildren();clearReindexHistory();
     }
+    await settleReviewReindex(s);
   }catch(error){field("status").textContent=error.message;}
   finally{indexPollBusy=false;}
 },3000);

@@ -117,10 +117,13 @@
 <button type="button" id="library-delete-selected" class="danger" disabled>Delete selected</button>
 </div>
 <section id="library-batch-confirmation" class="inline-confirmation" aria-live="polite" hidden></section>
+<div id="library-results" class="rows"></div><button id="library-next" hidden>Next sources</button><div id="library-detail" class="detail"></div>
+</div></div>
+</section>
 <dialog id="library-reindex-dialog" aria-labelledby="library-reindex-title">
 <h3 id="library-reindex-title">Reindex selected sources</h3>
 <p id="library-reindex-scope"></p>
-<p class="muted">Review the proposed replacement tags and summary before approving. Your active classification, manual metadata and accepted source remain unchanged until approval.</p>
+<p class="muted">Review the proposed replacement tags and summary before approving. Your active classification, manual metadata and accepted source remain unchanged until approval. An earlier pending proposal is replaced only when the new result succeeds.</p>
 <form id="library-reindex-form" class="form-grid">
 <div class="model-picker" id="reindex-model-picker"><label for="reindex-model">Reindexing model</label><div class="model-picker-input"><input id="reindex-model" required maxlength="256" autocomplete="off" spellcheck="false" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="reindex-model-options" placeholder="codex or openai:MODEL" aria-describedby="reindex-model-catalog-status"><button id="reindex-model-browse" type="button" aria-label="Browse Codex models" aria-controls="reindex-model-options" aria-expanded="false">▾</button></div><div id="reindex-model-options" class="model-options" role="listbox" aria-label="Codex model suggestions" hidden></div></div>
 <label id="reindex-reasoning-field" class="model-reasoning" hidden>Reasoning effort <select id="reindex-reasoning" aria-describedby="reindex-reasoning-hint"><option value="">Default</option></select><span id="reindex-reasoning-hint" class="muted"></span></label>
@@ -131,9 +134,6 @@
 <div class="toolbar"><button type="submit" id="library-reindex-start" class="primary">Start reindexing</button><button type="button" id="library-reindex-cancel" class="quiet">Cancel</button></div>
 </form>
 </dialog>
-<div id="library-results" class="rows"></div><button id="library-next" hidden>Next sources</button><div id="library-detail" class="detail"></div>
-</div></div>
-</section>
 <section id="index-page" class="dashboard-page" hidden>
 <div class="page-heading"><div><p class="eyebrow">Research</p><h2>Indexing &amp; research</h2><p class="muted">Manage semantic classification, topic review and research exports.</p></div><button id="index-refresh" type="button" class="quiet">Refresh indexing</button></div>
 <div id="index-run-status" class="card manual-run-status" hidden></div>

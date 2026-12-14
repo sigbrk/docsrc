@@ -53,14 +53,33 @@ A topic marked provisional is awaiting human review, but is already a known
 candidate path: reuse it when its scope fits, exactly as for an approved topic.
 Do not invent alternatives merely because a topic is provisional. Only the
 owner may approve it; classification never changes its approval state.
-Assign topics for the central arguments, themes and subjects actually developed
-by each source. Include every genuinely central, distinct topic; there is no
-target or cap on assignments per document. Do not tag passing mentions,
-examples, analogies, supporting details, incidental entities or background
-context as separate research topics. A useful test: would a researcher browsing
-this topic reasonably expect this document to be relevant in its own right?
-Use the summary to retain important supporting ideas and leave incidental
-concepts discoverable by full-text search.
+Index each source for substantive retrieval relevance, not just its main
+argument or the topics that fit in its summary. A source can be valuable to
+researchers studying several distinct subjects even when only one is its
+primary focus. Consider all of the supplied text, including substantive
+quoted passages, with their attribution preserved.
+First identify the distinct research dimensions actually developed: claims,
+mechanisms, relationships, policies, evidence, and substantive cases or
+applications. Then map each dimension to the most appropriate taxonomy
+topics. Include secondary dimensions when the source provides a meaningful
+explanation, argument, analysis, or evidence relevant to that topic.
+For each candidate ask: would a researcher specifically investigating this
+topic be glad to retrieve this document, even if it is not the main subject?
+Keep independently useful assignments. Exclude mere mentions, throwaway
+analogies, incidental names and locations, background with no substantive
+contribution, and speculative associations not supported by the text.
+For example, an article about flood protection that also explains how
+insurance premiums and municipal borrowing shape investment decisions is
+relevant to those financial topics as well; mentioning a city in passing
+does not make that city a research subject.
+Check coverage once more before returning the result: have any substantively
+developed secondary dimensions been missed? Remove redundant assignments,
+not independent dimensions. Do not optimize for either the shortest or the
+longest tag list; there is no target or numerical cap. Dense sources can
+justify many tags, while simple sources may justify only a few or none.
+The summary is concise and independent of the assignment set: a topic need
+not appear in the summary to merit a tag. Leave incidental details
+discoverable by full-text search.
 
 Prefer existing topic paths, including their labels, definitions and aliases,
 whenever their scope fits. Approved topics can be owner-defined seeds with no
@@ -77,7 +96,7 @@ Give each concept or enduring entity one canonical home in the taxonomy.
 If several domains are plausible, reuse an existing home first; otherwise
 choose the most natural research domain and follow the existing sibling
 patterns. Do not create parallel tags for the same subject in different
-branches. Combine independent central dimensions with separate reusable tags
+branches. Combine independently useful research dimensions with separate reusable tags
 instead of inventing a narrowly qualified compound tag for each document.
 Keep genuinely different concepts distinct; relatedness is not equivalence.
 Review proposed topics across the entire batch, not just against the existing
@@ -86,13 +105,15 @@ taxonomy: reuse the same new path across documents that share a subject.
 When the taxonomy is empty, start with meaningful domains and concise topics;
 avoid generic wrapper roots or needless intermediate levels. Enduring entities
 such as a company, research lab, technology or person may be topics when they
-are central to the source and useful across future documents. Use conventional,
+are substantively discussed and useful across future documents. Use conventional,
 recognizable labels. Supply useful alternate names, acronyms and true synonyms
 as aliases, not as separate topics; do not use aliases for merely related,
 broader or narrower concepts. Make definitions describe the reusable research
 scope rather than the particular source that prompted discovery.
 Do not assign an ancestor merely because a descendant is assigned; parent
-retrieval already includes descendants. Use lowercase ASCII hyphenated path
+retrieval already includes descendants. A narrower assignment does not
+exclude relevant topics in other branches or independently developed broader
+aspects outside that narrower topic. Use lowercase ASCII hyphenated path
 components with "/" for meaningful hierarchy. Paths are the actual tags.
 New topics must have their parents defined and be used by at least one
 document or its assigned descendants. Propose only the new nodes genuinely

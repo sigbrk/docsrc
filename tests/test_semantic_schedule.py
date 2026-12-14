@@ -362,6 +362,68 @@ class SchedulerTest(unittest.TestCase):
             self.assertIsNotNone(reg.classification(LOCAL_OWNER,"reference",saved.source_id))
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
 
+    def test_retry_replaces_pending_review_only_after_valid_result(self):
+        from docsrc.core import semantic_review
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            saved=self.save(lib,"first")
+            opts=dict(max_input_tokens=40000,max_output_tokens=1024,max_batches=None)
+            selection=((saved.source_id,saved.version_id),)
+            worker=self.worker(lib)
+            # Start with the ordinary review-new workflow: the small model
+            # proposed a topic that the owner has not yet approved.
+            worker.start_manual(LOCAL_OWNER,"reference","classify","openai:fixture",**opts)
+            self.finish(worker)
+            reg=SemanticRegistry(db)
+            active=reg.classification(LOCAL_OWNER,"reference",saved.source_id)
+            visible=(self.vault/saved.markdown_path).read_bytes()
+            original=semantic_review.documents(lib,LOCAL_OWNER,"reference")["items"][0]
+            self.assertEqual(original["pending"],["funding"])
+            self.assertNotIn("reindex",original)
+            worker.start_manual(LOCAL_OWNER,"reference","classify","openai:review-model",
+                                selected_versions=selection,**opts)
+            self.finish(worker)
+            prior=semantic_review.documents(lib,LOCAL_OWNER,"reference",reindex_only=True)["items"][0]
+            self.assertEqual(prior["pending"],["funding"])
+            self.assertNotEqual(prior["job_id"],original["job_id"])
+
+            def fail(*args,**kwargs):
+                raise ProviderError("fixture")
+            worker=self.worker(lib,fail)
+            worker.start_manual(LOCAL_OWNER,"reference","classify","openai:retry",
+                                selected_versions=selection,**opts)
+            self.finish(worker)
+            self.assertEqual(worker.manual_status(LOCAL_OWNER,"reference")["state"],"failed")
+            self.assertEqual(semantic_review.documents(lib,LOCAL_OWNER,"reference",reindex_only=True)["items"],[prior])
+
+            def replacement(model,system,payload,*,max_output_tokens):
+                return Inference({"new_topics":[],"documents":[
+                    {"version_id":d["version_id"],"topics":[],"summary":"Better summary."}
+                    for d in payload["documents"]]},10,5,None)
+            worker=self.worker(lib,replacement)
+            started=worker.start_manual(LOCAL_OWNER,"reference","classify","openai:retry",
+                                        selected_versions=selection,**opts)
+            # Starting a second attempt never consumes its earlier proposal.
+            self.assertEqual(semantic_review.documents(lib,LOCAL_OWNER,"reference",reindex_only=True)["items"],[prior])
+            self.finish(worker)
+            self.assertEqual(worker.manual_status(LOCAL_OWNER,"reference")["indexed"],1)
+            data=semantic_review.documents(lib,LOCAL_OWNER,"reference",reindex_only=True)
+            self.assertEqual(len(data["items"]),1)
+            current=data["items"][0]
+            self.assertEqual(current["job_id"],started["job_id"])
+            self.assertEqual(current["pending"],[])
+            self.assertEqual(current["summary"],"Better summary.")
+            self.assertEqual(semantic_review.reindex_history(lib,LOCAL_OWNER,"reference",prior["job_id"])["items"][0]["state"],"discarded")
+            self.assertEqual(reg.classification(LOCAL_OWNER,"reference",saved.source_id),active)
+            self.assertEqual((self.vault/saved.markdown_path).read_bytes(),visible)
+            with self.assertRaises(Conflict):
+                semantic_review.save_documents(lib,LOCAL_OWNER,"reference",data["revision"],[
+                    {**{k:prior[k] for k in ("source_id","version_id","job_id")},"tags":prior["pending"]}])
+            semantic_review.save_documents(lib,LOCAL_OWNER,"reference",data["revision"],[
+                {**{k:current[k] for k in ("source_id","version_id","job_id")},"tags":[]}])
+            self.assertEqual(reg.classification(LOCAL_OWNER,"reference",saved.source_id).summary,"Better summary.")
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
+
     def test_reindex_over_input_budget_preserves_classification_without_inference(self):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db)

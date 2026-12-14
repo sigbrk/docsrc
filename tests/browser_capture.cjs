@@ -579,6 +579,13 @@ async function waitUntil(check, description, timeout=30000) {
     await reviewRow.locator(".review-tag-group[data-kind=proposed]").filter({hasText:"Proposed tags"}).waitFor();
     assert.equal(await reviewRow.locator('[data-kind=assigned] .semantic-tag-chip').count(),0);
     assert.equal(await reviewRow.locator('[data-kind=proposed] .semantic-tag-chip').count(),2);
+    await reviewRow.getByRole("button",{name:"Reindex",exact:true}).click();
+    await page.locator("#library-reindex-dialog").waitFor({state:"visible"});
+    assert.equal(await page.locator("#reindex-model").inputValue(),"codex:manual-fixture");
+    assert.equal(await page.locator("#reindex-reasoning").inputValue(),"medium");
+    await page.locator("#library-reindex-cancel").click();
+    await page.locator("#library-reindex-dialog").waitFor({state:"hidden"});
+    assert.equal(await page.locator("#index-review-view").isVisible(),true);
     // Source bodies are expanded on arrival, rendered as safe DOM, and
     // do not contain generated metadata or fetch embedded media.
     const sourcePreview=reviewRow.locator(".review-source-preview .rendered-markdown");
@@ -669,6 +676,26 @@ async function waitUntil(check, description, timeout=30000) {
       await reviewRow.locator('[data-kind=removed]').filter({hasText:"dollar-funding"}).waitFor();
       assert.equal(await reviewRow.locator("details[data-kind=assigned]").getAttribute("open"),null);
       assert.ok((await reviewRow.locator(".reindex-summaries").textContent()).includes("New fixture summary."));
+      let retryRequest=null;
+      const retryPattern="**/index/reindex";
+      await page.route(retryPattern,async route=>{
+        retryRequest=route.request().postDataJSON();
+        await route.fulfill({status:200,contentType:"application/json",
+          body:JSON.stringify({state:"blocked",reason:"blocked_sources"})});
+      });
+      try{
+        await reviewRow.getByRole("button",{name:"Reindex",exact:true}).click();
+        await page.locator("#library-reindex-dialog").waitFor({state:"visible"});
+        await page.locator("#reindex-model").fill("codex:review-fixture");
+        await page.locator("#reindex-reasoning").selectOption("high");
+        await page.locator("#library-reindex-start").click();
+        await page.locator("#library-reindex-dialog").waitFor({state:"hidden"});
+        await waitUntil(()=>retryRequest!==null,"review reindex request");
+        assert.deepEqual(retryRequest.items,[{source_id:fixtureProposal.source_id,version_id:fixtureProposal.version_id}]);
+        assert.equal(retryRequest.model,"codex:review-fixture@high");
+        assert.equal(await page.locator("#index-review-view").isVisible(),true);
+        await reviewRow.locator('[data-kind=added]').filter({hasText:"new-topic"}).waitFor();
+      }finally{await page.unroute(retryPattern);}
       await reviewRow.getByRole("button",{name:"Restore dollar-funding",exact:true}).click();
       await reviewRow.getByRole("button",{name:"Remove new-topic",exact:true}).click();
       await reviewRow.getByRole("button",{name:"Approve replacement",exact:true}).click();
@@ -841,7 +868,10 @@ async function waitUntil(check, description, timeout=30000) {
     await page.getByRole("button",{name:"Update selected tag",exact:true}).click();
     const tagConfirm=page.locator("#library-tag-browser #library-tag-confirmation");
     await tagConfirm.getByText("Manual tags only; semantic tags are unchanged.",{exact:true}).waitFor();
-    assert.equal(await page.locator("#library-tag-controls").isDisabled(),true);
+    // A fieldset disables its descendant controls; Playwright's
+    // isDisabled check on the fieldset itself is not portable.
+    assert.equal(await page.locator("#library-tag-controls").evaluate(el=>el.disabled),true);
+    assert.equal(await page.locator("#library-tag-destination").isDisabled(),true);
     assert.equal(await page.locator("#library-tag-tree-controls").isHidden(),true);
     assert.equal(await tagConfirm.getByRole("button",{name:"Cancel",exact:true}).isEnabled(),true);
     await tagConfirm.getByRole("button",{name:"Cancel",exact:true}).click();

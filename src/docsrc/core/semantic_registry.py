@@ -201,9 +201,9 @@ class SemanticRegistry:
                 (collection, version_id)).fetchone()
             if source is None:
                 raise Conflict("source version is no longer active in this collection")
-            if self.db.execute("""SELECT 1 FROM semantic_reindex_results
+            if not refresh and self.db.execute("""SELECT 1 FROM semantic_reindex_results
                 WHERE collection=? AND source_id=? AND state='pending'""",(collection,source["id"])).fetchone():
-                raise Conflict("approve or discard the pending reindex proposal first")
+                raise Conflict("pending reindex proposal requires explicit review or reindexing")
             if not refresh and self.db.execute("""SELECT 1 FROM semantic_classifications
                 WHERE collection=? AND source_id=? AND version_id=?""",
                 (collection, source["id"], version_id)).fetchone():
@@ -338,6 +338,10 @@ class SemanticRegistry:
                 items = ()
             for item, result in zip(items, results, strict=True):
                 source_id = item["source_id"]
+                # Only a validated, successfully committed replacement may
+                # supersede the current review. Deleting the queue entry
+                # marks its old pending reindex snapshot discarded via the
+                # existing trigger; a failed retry never reaches this point.
                 self.db.execute("DELETE FROM semantic_review_documents WHERE collection=? AND source_id=?",
                                 (collection,source_id))
                 if refresh_ids:

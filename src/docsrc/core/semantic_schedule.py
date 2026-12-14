@@ -421,10 +421,9 @@ class Scheduler:
                                   version_ids=tuple(sorted(versions)))
                 if {(r["source_id"],r["version_id"]) for r in rows}!=set(selected_versions):
                     raise Conflict("selected source versions changed or are unavailable; refresh Library")
-                if self.db.execute("""SELECT 1 FROM semantic_reindex_results WHERE collection=? AND state='pending'
-                    AND source_id IN (SELECT value FROM json_each(?)) LIMIT 1""",
-                    (collection,json.dumps([sid for sid,_ in selected_versions]))).fetchone():
-                    raise Conflict("approve or discard existing reindex proposals before reindexing again")
+                # Explicit refresh can supersede an earlier pending result.
+                # Leave that result in place until a validated replacement
+                # commits, so a failed or cancelled retry loses no review.
                 indexed=sum(r["semantic_summary"] is not None for r in rows)
                 scope={"matched":len(rows),"indexed":indexed,"unindexed":len(rows)-indexed,
                        "catalog_missing":catalog.missing_count(actor,collection)}
