@@ -106,6 +106,24 @@ class SemanticReviewTest(unittest.TestCase):
             self.assertIn(b'"keep"',(self.vault/a.markdown_path).read_bytes())
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
 
+    def test_tag_branch_preview_blocks_historical_match_without_writes(self):
+        from docsrc.core.tag_edit import edit_branches
+        from docsrc.core.metadata_edit import MetadataEdit,correct_metadata
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            a=self.save(lib,"a",tags=("manual",))
+            updated=correct_metadata(lib,LOCAL_OWNER,
+                MetadataEdit(a.source_id,a.version_id,"add-tag",tags=("manual","extra")),C)
+            before=lib.read_markdown(LOCAL_OWNER,a.source_id,C)
+            plan=edit_branches(lib,LOCAL_OWNER,C,["extra"])
+            self.assertFalse(plan["can_apply"])
+            self.assertIn("historical version",str(plan["blockers"]))
+            with self.assertRaises(Conflict):
+                edit_branches(lib,LOCAL_OWNER,C,["extra"],confirm=plan["digest"])
+            self.assertEqual(lib.read_markdown(LOCAL_OWNER,a.source_id,C),before)
+            self.assertEqual(db.execute("SELECT current_version_id FROM sources WHERE id=?",
+                                        (a.source_id,)).fetchone()[0],updated.version_id)
+
     def test_review_new_cross_batch_approval_and_rename(self):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db);reg=SemanticRegistry(db)

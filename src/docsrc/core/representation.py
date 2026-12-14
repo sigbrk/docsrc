@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 import json
 from pathlib import PurePosixPath
 import posixpath
+import sqlite3
 from typing import TYPE_CHECKING
 
 from .commands import CoreError, IntegrityError
@@ -66,8 +67,8 @@ def logical_body(library: Library, version_id: str, markdown: bytes, markdown_pa
     return restore_asset_links(strip_markdown_frontmatter(markdown.decode("utf-8")),paths)
 
 
-def read_packet(library: Library, source_id: str, version_id: str) -> DocumentPacket:
-    """Internal boundary; callers must authorize the collection first."""
+def read_representation(library: Library, source_id: str, version_id: str) -> tuple[sqlite3.Row,list[sqlite3.Row],SourceIdentity,DocumentMetadata,bytes]:
+    """Read the verified logical note and manifests without loading its originals."""
     row = library.db.execute("SELECT * FROM versions WHERE source_id=? AND id=?",
                              (source_id, version_id)).fetchone()
     if row is None:
@@ -98,10 +99,16 @@ def read_packet(library: Library, source_id: str, version_id: str) -> DocumentPa
         paths = {posixpath.relpath(a["path"], base): a["sha256"] for a in artifacts if a["role"] != "markdown"}
         from .links import restore_asset_links
         body = restore_asset_links(body,paths)
+    metadata = json.loads(row["metadata"])
+    meta=DocumentMetadata(**{**metadata,"authors":tuple(metadata["authors"]),"tags":tuple(metadata["tags"])})
+    return row,artifacts,identity,meta,body.encode()
+
+
+def read_packet(library: Library, source_id: str, version_id: str) -> DocumentPacket:
+    """Internal boundary; callers must authorize the collection first."""
+    row,artifacts,identity,metadata,body=read_representation(library,source_id,version_id)
     assets = tuple(Artifact(a["role"], a["name"], a["media_type"],
                             verify(library._path(a["path"]), a["sha256"], a["size"]))
                    for a in artifacts if a["role"] != "markdown")
-    metadata = json.loads(row["metadata"])
-    return DocumentPacket(identity,
-        DocumentMetadata(**{**metadata, "authors": tuple(metadata["authors"]), "tags": tuple(metadata["tags"])}),
-        body.encode(), assets, row["coverage"], Provenance("registered-version", datetime.now(timezone.utc)))
+    return DocumentPacket(identity,metadata,body,assets,row["coverage"],
+                          Provenance("registered-version",datetime.now(timezone.utc)))

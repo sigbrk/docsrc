@@ -2029,7 +2029,7 @@ function syncTagBranchSelection(){
 function resetTagSelection(){
   libraryTagSelecting=false;libraryTagBranches.clear();libraryTagPlan=null;
   const panel=field("library-tag-confirmation");panel.hidden=true;panel.replaceChildren();
-  renderLibraryTags();syncTagBranchSelection();
+  renderLibraryTags();
 }
 function renderLibraryTagNodes(parent,nodes){
   const list=append(parent,"ul","");list.className="library-tag-nodes";
@@ -2136,9 +2136,9 @@ async function applyTagEdit(){
   try{await library();}catch(e){error=error||e;}
   if(error)throw Error("Tag operation or refresh not confirmed. Inspect current tags and Operations before retrying. "+error.message);
   if(result.status!=="completed")throw Error("Tag edit stopped after "+result.manual_completed+
-    " manual revisions. Semantic branch changes were not applied. "+(result.error||"Inspect Operations and preview again."));
+    " manual revisions. Semantic branch changes were not applied. "+(result.error||"Inspect Operations and preview again.")+" Refresh note publication and views after recovery.");
   const publication=result.publication||{};
-  const warning=publication.failures?.length||publication.views?.error_code;
+  const warning=publication.failures?.length||publication.pending||publication.views?.error_code;
   field("status").textContent=(input.destination===null?"Deleted ":"Updated ")+plan.summary.tag_paths+
     " tag paths. No documents deleted."+(warning?" Some note or view publication needs attention.":"");
   if(warning)field("notice").classList.add("error");
@@ -2215,7 +2215,7 @@ async function libraryDetail(record,selectedVersion=null,versions=null) {
   if(libraryTagSelecting||libraryBatchBusy||libraryBatchPlan)throw Error("Finish or cancel the current library selection first.");
   const base="/api/v2/library/"+record.source_id,epoch=libraryLoadEpoch,collection=selectedCollection;
   const data=versions||await call(base+"/versions");
-  if(epoch!==libraryLoadEpoch||collection!==selectedCollection||activePage!=="library-page")return;
+  if(libraryTagSelecting||libraryBatchBusy||epoch!==libraryLoadEpoch||collection!==selectedCollection||activePage!=="library-page")return;
   const panel=field("library-detail");panel.replaceChildren();
   append(panel,"h3",record.metadata.title);
   if(record.metadata.source_url) {

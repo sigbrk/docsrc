@@ -1,7 +1,7 @@
 """Explicit metadata-only corrections using the normal version lifecycle."""
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 import posixpath
@@ -9,9 +9,9 @@ from pathlib import PurePosixPath
 
 from .catalog import date_bounds
 from .commands import Actor, Conflict, CoreError, IntakeRequest, Receipt
-from .library import packet_fingerprint, _note
+from .library import packet_fingerprint, revision_fingerprint
 from .models import AdmissionPolicy, DocumentPacket, Provenance
-from .representation import read_packet
+from .representation import read_packet, read_representation
 
 if TYPE_CHECKING:
     from .library import Library
@@ -37,7 +37,7 @@ class MetadataEdit:
             raise ValueError("no metadata changes supplied")
 
 
-def _check_tag_sections(library: Library, collection: str, edit: MetadataEdit, packet: DocumentPacket) -> None:
+def _check_tag_sections(library: Library, collection: str, edit: MetadataEdit, markdown: bytes) -> None:
     db=library.db
     if db.execute("SELECT 1 FROM semantic_jobs WHERE collection=? AND state='running'",(collection,)).fetchone():
         raise Conflict("settle the running semantic job before changing tags")
@@ -46,18 +46,39 @@ def _check_tag_sections(library: Library, collection: str, edit: MetadataEdit, p
         (collection,edit.source_id,edit.expected_version)).fetchall()
     if not ranges:
         return
-    from .semantic_pipeline import indexing_body
+    from .semantic_pipeline import normalize_indexing_body
+    from .links import resolve_asset_links
     from .semantic_sections import digest
     entries=library._artifacts(edit.expected_version)
     note=next(a for a in entries if a["role"]=="markdown")
     parent=str(PurePosixPath(note["path"]).parent)
-    assets=[{**dict(a),"relative_to_note":posixpath.relpath(a["path"],parent)}
-            for a in entries if a["role"]!="markdown"]
+    paths={a["sha256"]:posixpath.relpath(a["path"],parent) for a in entries if a["role"]!="markdown"}
     kind=db.execute("SELECT kind FROM versions WHERE id=?",(edit.expected_version,)).fetchone()[0]
-    rendered=_note(packet,packet.identity,edit.source_id,edit.expected_version,assets)
-    body=indexing_body(rendered,kind)
+    rendered=resolve_asset_links(markdown.decode("utf-8"),paths)
+    body=normalize_indexing_body(rendered.replace("\r\n","\n"),kind)
     if any((r["body_sha256"],r["total_chars"])!=(digest(body),len(body)) for r in ranges):
         raise Conflict("tag correction would change a classified section's exact body; resolve its indexing separately")
+
+
+def preview_tag_revision(library: Library, actor: Actor, edit: MetadataEdit, collection: str) -> None:
+    """Check metadata and exact section text using manifests, not bulk media."""
+    actor.require(collection,save=True)
+    if not actor.can_manage_identity or edit.tags is None:
+        raise CoreError("tag management is not authorized")
+    source=library.db.execute("SELECT current_version_id FROM sources WHERE collection=? AND id=? AND visibility='active'",
+                              (collection,edit.source_id)).fetchone()
+    if source is None or source[0]!=edit.expected_version:
+        raise Conflict("current source version changed; preview again")
+    row,entries,_,metadata,body=read_representation(library,edit.source_id,edit.expected_version)
+    updated=replace(metadata,tags=edit.tags)
+    digest=revision_fingerprint(asdict(updated),row["coverage"],body,
+        [{**{key:a[key] for key in ("role","name","media_type","sha256")},"bytes":a["size"]}
+         for a in entries if a["role"]!="markdown"])
+    match=library.db.execute("SELECT id FROM versions WHERE source_id=? AND fingerprint=?",
+                              (edit.source_id,digest)).fetchone()
+    if match and match["id"]!=edit.expected_version:
+        raise Conflict("correction matches a historical version; explicit version restoration is not supported")
+    _check_tag_sections(library,collection,edit,body)
 
 
 def prepare_metadata_edit(library: Library, actor: Actor, edit: MetadataEdit,
@@ -90,7 +111,7 @@ def prepare_metadata_edit(library: Library, actor: Actor, edit: MetadataEdit,
         if match and match["id"] != edit.expected_version:
             raise Conflict("correction matches a historical version; explicit version restoration is not supported")
     if tag_only and not prior:
-        _check_tag_sections(library,collection,edit,packet)
+        _check_tag_sections(library,collection,edit,packet.markdown)
     return packet,tag_only
 
 

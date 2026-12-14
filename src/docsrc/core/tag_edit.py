@@ -7,9 +7,8 @@ import json
 from .author_views import check_inventory, invalidate, invalidate_topic_memberships, refresh, refresh_topics_enabled
 from .commands import Actor, Conflict, CoreError
 from .metadata import normalize_user_tag, normalize_path_tag_component
-from .metadata_edit import MetadataEdit, prepare_metadata_edit
-from .models import AdmissionPolicy, fingerprint
-from .commands import IntakeRequest
+from .metadata_edit import MetadataEdit, correct_metadata, preview_tag_revision
+from .models import fingerprint
 from .semantic import Taxonomy
 from .semantic_registry import SemanticRegistry
 from .semantic_review import _ensure_path, _ancestors, _insert, _bump, _settle_empty, provisional_ids
@@ -93,6 +92,8 @@ def edit_branches(library, actor: Actor, collection: str, paths: list[str], *,
     old_vocab=[tag for tag in vocabulary if matches(tag)]
     new_vocab=[remap(tag) for tag in old_vocab] if target is not None else []
     if new_vocab:
+        if any(len(t.encode())>512 for t in new_vocab):
+            raise ValueError("updated path vocabulary exceeds tag length limit")
         keys={}
         for tag in sorted((set(vocabulary)-set(old_vocab))|set(new_vocab)):
             key=tuple(normalize_path_tag_component(p) for p in tag.split("/"))
@@ -109,7 +110,7 @@ def edit_branches(library, actor: Actor, collection: str, paths: list[str], *,
         for t in topics:
             p=remap(t.path)
             moved.append(replace(t,path=p,label=(p.split("/")[-1].replace("-"," ").title()[:160]
-                                                  if t.path==roots[0] else t.label)))
+                                                  if t.path==roots[0] and p.split("/")[-1]!=t.path.split("/")[-1] else t.label)))
         if "/" in target:
             _ensure_path(by_path,target.rsplit("/",1)[0],added)
         root_topic=taxonomy.by_path[roots[0]]
@@ -141,6 +142,9 @@ def edit_branches(library, actor: Actor, collection: str, paths: list[str], *,
           "paths":list(roots),"destination":target,"manual":manual,"topics":ids,"memberships":membership,
           "vocabulary":old_vocab,"affected":affected}
     digest=fingerprint(plan)
+    edits={item["source_id"]:MetadataEdit(item["source_id"],item["version_id"],
+        "tag-tree-"+fingerprint({"plan":digest,"source":item["source_id"]}),tags=tuple(item["tags"]))
+        for item in manual}
     summary={"tag_paths":len(affected),"sources":len(affected_sources),"manual_sources":len(manual),
              "semantic_topics":len(ids),"semantic_assignments":sum(r["plane"]=="approved" for r in membership),
              "pending_assignments":sum(r["plane"]=="pending" for r in membership),
@@ -166,6 +170,8 @@ def edit_branches(library, actor: Actor, collection: str, paths: list[str], *,
             try:
                 library.read_markdown(actor,sid,collection,version_id=row["version_id"])
                 visible_path(library,collection,sid,row["version_id"],row["path"])
+                if sid in edits:
+                    preview_tag_revision(library,actor,edits[sid],collection)
             except (CoreError,OSError,ValueError) as exc:
                 blockers.append(sid+": "+str(exc)[:1024])
         if len(blockers)>=50:
@@ -188,11 +194,7 @@ def edit_branches(library, actor: Actor, collection: str, paths: list[str], *,
             # but derived views are invalidated once and rebuilt once.
             invalidate(library,collection)
         for item in manual:
-            edit=MetadataEdit(item["source_id"],item["version_id"],
-                "tag-tree-"+fingerprint({"plan":digest,"source":item["source_id"]}),tags=tuple(item["tags"]))
-            packet,tag_only=prepare_metadata_edit(library,actor,edit,collection)
-            receipt=library.save(actor,IntakeRequest(edit.request_id,collection,AdmissionPolicy.AUTO_SAVE,packet),
-                                 tag_only=tag_only,defer_views=True)
+            receipt=correct_metadata(library,actor,edits[item["source_id"]],collection,defer_views=True)
             current=db.execute("SELECT current_version_id FROM sources WHERE id=?",(item["source_id"],)).fetchone()
             if current is None or current[0]!=receipt.version_id or receipt.source_id!=item["source_id"]:
                 raise Conflict("tag correction did not publish the expected current source")
@@ -221,6 +223,14 @@ def edit_branches(library, actor: Actor, collection: str, paths: list[str], *,
         taxonomy_applied=True
     except (CoreError,OSError,ValueError) as exc:
         error=str(exc)[:2048]
+        # A post-commit cleanup error can occur after a durable Save.
+        for item in manual:
+            if item["source_id"] in completed:
+                continue
+            row=db.execute("""SELECT v.id,v.metadata FROM sources s JOIN versions v ON v.id=s.current_version_id
+                WHERE s.collection=? AND s.id=?""",(collection,item["source_id"])).fetchone()
+            if row and row["id"]!=item["version_id"] and json.loads(row["metadata"])["tags"]==item["tags"]:
+                completed.append(item["source_id"])
     # Never continue mutations after an uncertain Save. Existing recovery
     # settles its intent; a fresh preview covers only remaining tags.
     if error is not None:
@@ -229,7 +239,9 @@ def edit_branches(library, actor: Actor, collection: str, paths: list[str], *,
 
     published=0
     failures=[]
-    for sid in sorted(semantic_sources|set(completed)):
+    pending=0
+    targets=sorted(semantic_sources|set(completed))
+    for n,sid in enumerate(targets):
         row=db.execute("""SELECT v.id AS version_id,v.kind,c.source_id AS classified
             FROM sources s JOIN versions v ON v.id=s.current_version_id
             LEFT JOIN semantic_classifications c ON (c.collection,c.source_id,c.version_id)=(s.collection,s.id,v.id)
@@ -242,11 +254,14 @@ def edit_branches(library, actor: Actor, collection: str, paths: list[str], *,
         except (CoreError,OSError,ValueError):
             failures.append(sid)
             if db.execute("SELECT 1 FROM semantic_note_intents WHERE collection=?",(collection,)).fetchone():
+                pending=len(targets)-n-1
                 break
     try:
-        views=refresh(library,collection) if manual else refresh_topics_enabled(library,collection)
+        views=({"error_code":"publication_recovery_required"} if db.execute(
+            "SELECT 1 FROM semantic_note_intents WHERE collection=?",(collection,)).fetchone()
+            else refresh(library,collection) if manual else refresh_topics_enabled(library,collection))
     except (CoreError,OSError,ValueError):
         views={"error_code":"view_refresh_failed"}
     return {**preview,"status":"completed","manual_completed":len(completed),
             "taxonomy_applied":taxonomy_applied,"publication":{"published":published,"failures":failures,
-            "views":views}}
+            "pending":pending,"views":views}}

@@ -52,6 +52,12 @@ def _json(value: object) -> str:
     return json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
 
 
+def revision_fingerprint(metadata: dict, coverage: str, markdown: bytes, assets: list[dict]) -> str:
+    """The content fingerprint uses the same logical manifest for previews and Save."""
+    return fingerprint({"metadata":metadata,"coverage":coverage,"markdown":sha256(markdown),
+                        "assets":sorted(assets,key=lambda a:(a["role"],a["name"]))})
+
+
 def packet_fingerprint(packet: DocumentPacket) -> str:
     """Meaningful revision bytes and metadata, independent of observed identity/time."""
     all_assets = (*packet.assets, *packet.observation_assets)
@@ -65,12 +71,8 @@ def packet_fingerprint(packet: DocumentPacket) -> str:
         raise ValueError("the markdown artifact role is reserved")
     if len(packet.provenance.producer) > 128 or len(packet.provenance.detail.encode()) > 4096:
         raise ValueError("provenance exceeds limit")
-    return fingerprint({
-        "metadata": asdict(packet.metadata),
-        "coverage": packet.coverage,
-        "markdown": sha256(packet.markdown),
-        "assets": [a.manifest() for a in sorted(packet.assets, key=lambda a: (a.role, a.name))],
-    })
+    return revision_fingerprint(asdict(packet.metadata),packet.coverage,packet.markdown,
+                                [a.manifest() for a in packet.assets])
 
 
 def _note(packet: DocumentPacket, identity: SourceIdentity, source_id: str, version_id: str,

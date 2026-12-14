@@ -16,9 +16,13 @@ from .semantic_registry import MAX_BATCH, SemanticRegistry
 from .semantic_provider import Inference, infer, parse_model, validate_envelope
 from . import semantic_protocol as protocol
 
-def indexing_body(raw: bytes, kind: str) -> str:
-    body=strip_markdown_frontmatter(raw.decode("utf-8-sig").replace("\r\n","\n")).strip()
+def normalize_indexing_body(body: str, kind: str) -> str:
+    body=body.strip()
     return clean_tweet_body(body) if kind=="tweet" else body
+
+
+def indexing_body(raw: bytes, kind: str) -> str:
+    return normalize_indexing_body(strip_markdown_frontmatter(raw.decode("utf-8-sig").replace("\r\n","\n")),kind)
 
 
 MAX_INPUT_TOKENS = 100000
