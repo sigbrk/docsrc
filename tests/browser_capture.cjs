@@ -713,6 +713,7 @@ async function waitUntil(check, description, timeout=30000) {
       await reviewRow.locator('[data-kind=removed]').filter({hasText:"dollar-funding"}).waitFor();
       await reviewRow.locator('section.review-tag-group[data-kind=assigned]').getByRole("button",{name:"Edit tag finance/research",exact:true}).waitFor({state:"visible"});
       assert.equal(await reviewRow.locator("details.review-tag-group, .review-tag-group summary").count(),0);
+      assert.equal(await reviewRow.getByText("Reindex proposal · not yet applied",{exact:true}).count(),0);
       // Both the editable review and retained history expose all three
       // membership groups without an expansion step.
       assert.deepEqual(await page.evaluate(()=>{
@@ -738,13 +739,45 @@ async function waitUntil(check, description, timeout=30000) {
       const summaryLayout=await reviewRow.locator(".review-split").evaluate(grid=>{
         const [a,b,left,right]=[...grid.children].map(x=>x.getBoundingClientRect());
         const close=(x,y)=>Math.abs(x-y)<2;
+        const tags=grid.querySelector(".review-tags-pane");
+        const groups=[...tags.querySelectorAll(".review-tag-group")];
+        const paneStyle=getComputedStyle(tags);
         return {aligned:close(a.top,b.top)&&close(a.bottom,b.bottom)&&close(left.top,right.top)&&
           left.top>=Math.max(a.bottom,b.bottom)&&close(a.x,left.x)&&close(b.x,right.x)&&
-          close(a.width,left.width)&&close(b.width,right.width)&&b.x>a.x,
+          close(a.width,left.width)&&close(b.width,right.width)&&b.x>a.x&&
+          groups.length===3&&groups.every(g=>close(g.getBoundingClientRect().x,b.x)&&close(g.getBoundingClientRect().width,b.width)),
+          noDivider:paneStyle.borderLeftWidth==="0px"&&paneStyle.paddingLeft==="0px",
+          borders:groups.every(g=>getComputedStyle(g).borderTopStyle==="solid"&&getComputedStyle(g).borderTopWidth==="1px"),
           muted:getComputedStyle(grid.querySelector(".source-summary")).color!==getComputedStyle(grid.querySelector(".rendered-markdown")||grid).color};
       });
-      assert.ok(summaryLayout.aligned,"Both rows share exactly the same two grid columns");
+      assert.ok(summaryLayout.aligned,"Both rows share exactly the same two grid columns, including tag group edges");
+      assert.ok(summaryLayout.noDivider,"Source and tags need no additional separator or inset");
+      assert.ok(summaryLayout.borders,"Added, removed and unchanged tag groups all retain borders");
       assert.ok(summaryLayout.muted,"Summary is visually subordinate to the body");
+      const focusStyles=await page.evaluate(()=>{
+        const root=document.documentElement,theme=root.dataset.theme;
+        const input=document.querySelector("#semantic-review-query");
+        const summary=document.querySelector('.review-summary-option:has(.review-summary-choice:checked) textarea');
+        function style(el){
+          const s=getComputedStyle(el);
+          return [s.outlineWidth,s.outlineStyle,s.outlineColor,s.outlineOffset,s.borderTopLeftRadius];
+        }
+        try{
+          return ["light","dark"].map(value=>{
+            root.dataset.theme=value;
+            input.focus();const ordinary=style(input);
+            summary.focus();const editing=style(summary);
+            return {ordinary,editing,cardColor:getComputedStyle(summary.closest(".review-summary-option")).borderTopColor};
+          });
+        }finally{
+          if(theme===undefined)delete root.dataset.theme;else root.dataset.theme=theme;
+          summary.blur();
+        }
+      });
+      for(const {ordinary,editing,cardColor} of focusStyles){
+        assert.deepEqual(editing,ordinary,"Summary editing uses the shared control focus style");
+        assert.deepEqual(editing,["1px","solid",cardColor,"2px","7px"],"Focus is thin, rounded and matches the selected card");
+      }
       await page.setViewportSize({width:390,height:844});
       const stacked=await reviewRow.locator(".review-split").evaluate(el=>{
         const boxes=[...el.children].map(x=>x.getBoundingClientRect());

@@ -5,7 +5,8 @@
   --text:#242129; --muted:#706c77; --border:#cbc7d0; --border-strong:#bcb6c3;
   --accent:#6745a1; --accent-hover:#573587; --accent-ink:#fff; --accent-soft:#eee8f6;
   --good:#147a56; --good-soft:#e2f3e9; --warn:#925c0b; --warn-soft:#fff1d9;
-  --danger:#b12d3c; --danger-soft:#fce9eb; --focus:#8258b9;
+  --danger:#b12d3c; --danger-soft:#fce9eb;
+  --focus-ring:1px solid var(--accent); --focus-offset:2px; --control-radius:7px;
   --shadow:0 1px 2px #241c330b; --radius:12px; --side-width:232px; --top-height:68px;
 }
 @media(prefers-color-scheme:dark) {
@@ -14,7 +15,7 @@
     --text:#eae7ee; --muted:#aaa5b0; --border:#48424e; --border-strong:#5b5463;
     --accent:#c2a4ed; --accent-hover:#d5bdf8; --accent-ink:#251b35; --accent-soft:#373044;
     --good:#6fd6ac; --good-soft:#203a30; --warn:#edbb69; --warn-soft:#3b3020; --danger:#f3969c; --danger-soft:#3d252d;
-    --focus:#c8a6f5; --shadow:none;
+    --shadow:none;
   }
 }
 :root[data-theme="dark"] {
@@ -22,7 +23,7 @@
   --text:#eae7ee; --muted:#aaa5b0; --border:#48424e; --border-strong:#5b5463;
   --accent:#c2a4ed; --accent-hover:#d5bdf8; --accent-ink:#251b35; --accent-soft:#373044;
   --good:#6fd6ac; --good-soft:#203a30; --warn:#edbb69; --warn-soft:#3b3020; --danger:#f3969c; --danger-soft:#3d252d;
-  --focus:#c8a6f5; --shadow:none;
+  --shadow:none;
 }
 *{box-sizing:border-box}
 [hidden]{display:none!important}
@@ -35,11 +36,11 @@ h3{font-size:16px;font-weight:650;margin-bottom:10px}
 h4{font-size:15px;font-weight:650;margin-bottom:8px}
 p{margin-bottom:12px}
 a{color:var(--accent);text-underline-offset:3px}
-button,input,select,textarea{font:inherit;min-width:0;max-width:100%;border:1px solid var(--border-strong);border-radius:7px;color:var(--text);background:var(--surface);padding:8px 11px}
+button,input,select,textarea{font:inherit;min-width:0;max-width:100%;border:1px solid var(--border-strong);border-radius:var(--control-radius);color:var(--text);background:var(--surface);padding:8px 11px}
 button{font-weight:550;cursor:pointer;line-height:1.35;min-height:35px;white-space:normal;text-align:center;transition:background .12s,border-color .12s}
 button:hover{background:var(--surface-3);border-color:var(--accent)}
 button:disabled{opacity:.46;cursor:not-allowed}
-button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,summary:focus-visible{outline:2px solid var(--focus);outline-offset:3px}
+button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,summary:focus-visible,.review-summary-option:has(.review-summary-choice:focus-visible){outline:var(--focus-ring);outline-offset:var(--focus-offset)}
 button.primary{background:var(--accent);border-color:var(--accent);color:var(--accent-ink)}
 button.primary:hover{background:var(--accent-hover);border-color:var(--accent-hover)}
 /* Secondary actions remain visibly bordered, including in the dark theme. */
@@ -311,7 +312,7 @@ pre.source-preview{font:14px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",sys
 #semantic-review-bulk{width:100%;padding:0}
 .review-list .review-document{padding:17px;gap:6px}
 .review-document .review-tag-groups{gap:9px;padding-top:10px}
-.review-tag-group{padding:8px 10px;background:transparent;border:0}
+.review-tag-group{padding:8px 10px;background:transparent}
 .review-tag-group[data-kind=proposed]{background:color-mix(in srgb,var(--warn-soft) 32%,var(--surface));border:1px solid color-mix(in srgb,var(--warn) 27%,var(--border))}
 .review-tag-heading{margin:0 0 6px}
 .review-tag-group .semantic-tag-chip{padding:0 3px 0 6px;gap:3px;min-height:29px;border-radius:5px}
@@ -558,13 +559,12 @@ pre.source-preview{font:14px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",sys
 #library-reindex-feedback:empty{display:none}
 /* Reindex review uses the same editable tag chips, with explicit diff signs. */
 .reindex-summaries{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;width:100%}
-.reindex-summaries>.review-ai-summary,.review-split>.review-ai-summary{min-width:0;margin:0;padding:10px 12px;border:1px solid var(--border);border-radius:7px;overflow-wrap:anywhere;align-self:stretch}
+.reindex-summaries>.review-ai-summary,.review-split>.review-ai-summary{min-width:0;margin:0;padding:10px 12px;border:1px solid var(--border);border-radius:var(--control-radius);overflow-wrap:anywhere;align-self:stretch}
 .review-summary-option{position:relative;cursor:pointer}
 .review-summary-option:hover{border-color:var(--accent)}
 .review-summary-option:has(.review-summary-choice:checked){border-color:var(--accent);background:var(--accent-soft)}
-.review-summary-option:has(.review-summary-choice:focus-visible){outline:2px solid var(--focus);outline-offset:3px}
 .review-summary-choice{position:absolute;width:1px;height:1px;opacity:0;padding:0;margin:0}
-.review-summary-option textarea.source-summary{display:block;width:100%;padding:0;border:0;background:transparent;border-radius:0;resize:vertical;field-sizing:content;min-height:72px;cursor:text}
+.review-summary-option textarea.source-summary{display:block;width:100%;padding:3px 4px;border:0;background:transparent;resize:vertical;field-sizing:content;min-height:72px;cursor:text}
 .review-tag-group[data-kind=added]{border:1px solid color-mix(in srgb,var(--good) 28%,var(--border));background:color-mix(in srgb,var(--good-soft) 38%,var(--surface))}
 .review-tag-group[data-kind=added] .review-tag-heading{color:var(--good)}
 .review-tag-group[data-kind=added] .semantic-tag-chip{background:var(--good-soft);color:var(--good)}
@@ -606,6 +606,5 @@ pre.source-preview{font:14px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",sys
 .review-tags-pane .review-tag-groups{margin:0}
 @container (min-width:760px){
   .review-split{grid-template-columns:repeat(2,minmax(0,1fr));gap:18px 20px}
-  .review-tags-pane{border-left:1px solid var(--border);padding-left:16px}
   .review-tags-pane .review-tag-groups{border-top:0;padding-top:0}
 }

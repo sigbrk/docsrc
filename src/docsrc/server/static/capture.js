@@ -3653,8 +3653,7 @@ async function reviewPanel(offset=0) {
     const selectLabel=append(heading,"label","Select document "),check=append(selectLabel,"input","");check.type="checkbox";
     check.onchange=()=>{if(check.checked)reviewSelected.set(item.source_id,{item,tags,summaryDraft});
       else reviewSelected.delete(item.source_id);updateReviewBulk();};
-    if(item.reindex)badge(row,"Reindex proposal · not yet applied","warn");
-    else if(item.mode==="review-all")badge(row,"Review all assignments","warn");
+    if(!item.reindex&&item.mode==="review-all")badge(row,"Review all assignments","warn");
     quietText(row,[item.date_key,...item.authors].filter(Boolean).join(" · "));
     if(!item.reindex)quietText(row,"Indexed with "+reviewModelLabel(item.model)).classList.add("review-model");
     if(!item.reindex){
