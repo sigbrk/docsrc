@@ -238,7 +238,7 @@ class SchedulerTest(unittest.TestCase):
             self.assertIsNone(last_manual_config(i.state,"other"))
             self.assertIsNone(schedules.status(db,LOCAL_OWNER,"reference"))
 
-    def test_selected_reindex_replaces_classification_only_after_success(self):
+    def test_selected_reindex_replaces_classification_only_after_approval(self):
         from docsrc.core import semantic_review
         from docsrc.core.semantic_schedule import last_manual_config
         from docsrc.core.catalog import Catalog
@@ -290,10 +290,28 @@ class SchedulerTest(unittest.TestCase):
             self.finish(worker);self.assertTrue(worker.tick());self.finish(worker)
             self.assertEqual(set(calls),{first.version_id,second.version_id})
             self.assertEqual(worker.manual_status(LOCAL_OWNER,"reference")["indexed"],2)
+            self.assertEqual(reg.status(LOCAL_OWNER,"reference")["pending_reindex_documents"],2)
+            for receipt in (first,second):
+                self.assertEqual(reg.classification(LOCAL_OWNER,"reference",receipt.source_id),old[receipt.source_id])
+            data=semantic_review.documents(lib,LOCAL_OWNER,"reference",reindex_only=True)
+            self.assertEqual(len(data["items"]),2)
+            for item in data["items"]:
+                self.assertEqual(item["approved"],["funding"])
+                self.assertEqual(item["pending"],[])
+                self.assertEqual(item["reindex"]["before_summary"],"Funding analysis.")
+                self.assertEqual(item["reindex"]["proposed_summary"],"Replacement summary.")
+                self.assertEqual(item["reindex"]["before_model"],"openai:fixture")
+            semantic_review.save_documents(lib,LOCAL_OWNER,"reference",data["revision"],[
+                {**{k:item[k] for k in ("source_id","version_id","job_id")},"tags":[]} for item in data["items"]])
             for receipt in (first,second):
                 current=reg.classification(LOCAL_OWNER,"reference",receipt.source_id)
                 self.assertEqual(current.topic_ids,())
                 self.assertEqual(current.summary,"Replacement summary.")
+                job=db.execute("SELECT job_id FROM semantic_classifications WHERE source_id=?",(receipt.source_id,)).fetchone()[0]
+                history=semantic_review.reindex_history(lib,LOCAL_OWNER,"reference",job)["items"][0]
+                self.assertEqual(history["state"],"approved")
+                self.assertEqual(history["before_tags"],["funding"])
+                self.assertEqual(history["approved_tags"],[])
             self.assertEqual(reg.classification(LOCAL_OWNER,"reference",other.source_id),old[other.source_id])
             self.assertEqual(db.execute("SELECT metadata FROM versions WHERE id=?",(first.version_id,)).fetchone()[0],metadata)
             self.assertEqual(db.execute("SELECT count(*) FROM delivery_events").fetchone()[0],deliveries)
@@ -314,6 +332,35 @@ class SchedulerTest(unittest.TestCase):
             self.assertEqual([item["source_id"] for item in items],[first.source_id])
             self.assertEqual(items[0]["approved"],[])
             self.assertEqual(items[0]["pending"],["funding"])
+            self.assertEqual(reg.classification(LOCAL_OWNER,"reference",first.source_id).summary,"Replacement summary.")
+            data=semantic_review.documents(lib,LOCAL_OWNER,"reference",reindex_only=True)
+            semantic_review.save_documents(lib,LOCAL_OWNER,"reference",data["revision"],[
+                {**{k:items[0][k] for k in ("source_id","version_id","job_id")},"tags":[],"action":"discard"}])
+            self.assertEqual(reg.classification(LOCAL_OWNER,"reference",first.source_id).summary,"Replacement summary.")
+            self.assertEqual(reg.status(LOCAL_OWNER,"reference")["pending_reindex_documents"],0)
+
+    def test_reindex_unclassified_source_stays_unpublished_until_approval(self):
+        from docsrc.core import semantic_review
+        from docsrc.core.catalog import Catalog
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            saved=self.save(lib,"first")
+            worker=self.worker(lib)
+            worker.start_manual(LOCAL_OWNER,"reference","classify","openai:fixture",
+                max_input_tokens=40000,max_output_tokens=1024,max_batches=None,
+                selected_versions=((saved.source_id,saved.version_id),))
+            self.finish(worker)
+            reg=SemanticRegistry(db)
+            self.assertIsNone(reg.classification(LOCAL_OWNER,"reference",saved.source_id))
+            self.assertEqual(Catalog(lib).indexing_scope(LOCAL_OWNER,Selection(),snapshot=True)["versions"],())
+            data=semantic_review.documents(lib,LOCAL_OWNER,"reference",reindex_only=True)
+            item=data["items"][0]
+            self.assertEqual(item["pending"],["funding"])
+            self.assertIsNone(item["reindex"]["before_summary"])
+            semantic_review.save_documents(lib,LOCAL_OWNER,"reference",data["revision"],[
+                {**{k:item[k] for k in ("source_id","version_id","job_id")},"tags":item["pending"]}])
+            self.assertIsNotNone(reg.classification(LOCAL_OWNER,"reference",saved.source_id))
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
 
     def test_reindex_over_input_budget_preserves_classification_without_inference(self):
         with open_installation(self.state) as (i,db):

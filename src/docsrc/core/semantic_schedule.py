@@ -421,6 +421,10 @@ class Scheduler:
                                   version_ids=tuple(sorted(versions)))
                 if {(r["source_id"],r["version_id"]) for r in rows}!=set(selected_versions):
                     raise Conflict("selected source versions changed or are unavailable; refresh Library")
+                if self.db.execute("""SELECT 1 FROM semantic_reindex_results WHERE collection=? AND state='pending'
+                    AND source_id IN (SELECT value FROM json_each(?)) LIMIT 1""",
+                    (collection,json.dumps([sid for sid,_ in selected_versions]))).fetchone():
+                    raise Conflict("approve or discard existing reindex proposals before reindexing again")
                 indexed=sum(r["semantic_summary"] is not None for r in rows)
                 scope={"matched":len(rows),"indexed":indexed,"unindexed":len(rows)-indexed,
                        "catalog_missing":catalog.missing_count(actor,collection)}
@@ -504,7 +508,7 @@ class Scheduler:
                     answer=pipeline.complete(self.library,actor,flight.collection,flight.job_id,value)
                     if answer["state"]=="succeeded":
                         indexed=answer["indexed"]
-                        if indexed:
+                        if indexed and not (run and run.refresh):
                             publication=pipeline.publish_pending(self.library,actor,flight.collection,limit=flight.max_documents)
                             publication_failed=bool(publication["failures"])
                 elif flight.kind=="consolidate":
@@ -544,8 +548,10 @@ class Scheduler:
         # Section-only batches are successful paid attempts, but their
         # source version stays in the finite plan until final classification.
         if indexed:
-            committed={r[0] for r in self.db.execute("""SELECT version_id FROM semantic_classifications
-                WHERE collection=? AND job_id=?""",(flight.collection,flight.job_id))}
+            committed={r[0] for r in self.db.execute(
+                """SELECT version_id FROM semantic_job_items WHERE collection=? AND job_id=?"""
+                if run.refresh else """SELECT version_id FROM semantic_classifications WHERE collection=? AND job_id=?""",
+                (flight.collection,flight.job_id))}
             run.versions.difference_update(committed)
         if publication_failed:
             self._report_manual(run,"failed","publication_failed",detail=diagnostics.local_detail("publication_failed"))

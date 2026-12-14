@@ -132,9 +132,10 @@ def edit_branches(library, actor: Actor, collection: str, paths: list[str], *,
         FROM semantic_topic_assignments a JOIN semantic_classifications c
             ON (c.collection,c.source_id)=(a.collection,a.source_id)
         WHERE a.collection=? AND a.topic_id IN (SELECT value FROM json_each(?))
-        UNION ALL SELECT 'pending',a.topic_id,a.source_id,c.version_id,c.job_id
-        FROM semantic_pending_assignments a JOIN semantic_classifications c
-            ON (c.collection,c.source_id)=(a.collection,a.source_id)
+        UNION ALL SELECT 'pending',a.topic_id,a.source_id,s.current_version_id,coalesce(rp.job_id,c.job_id)
+        FROM semantic_pending_assignments a JOIN sources s ON (s.collection,s.id)=(a.collection,a.source_id)
+        LEFT JOIN semantic_classifications c ON (c.collection,c.source_id)=(a.collection,a.source_id)
+        LEFT JOIN semantic_reindex_results rp ON (rp.collection,rp.source_id)=(a.collection,a.source_id) AND rp.state='pending'
         WHERE a.collection=? AND a.topic_id IN (SELECT value FROM json_each(?))
         UNION ALL SELECT 'section',a.topic_id,p.source_id,p.version_id,p.job_id
         FROM semantic_section_topics a JOIN semantic_sections p ON (p.collection,p.job_id)=(a.collection,a.job_id)

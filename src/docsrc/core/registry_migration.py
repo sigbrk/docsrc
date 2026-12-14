@@ -1,4 +1,4 @@
-"""Explicit offline upgrade of bound v13 or v15 registries to v16 (no corpus writes)."""
+"""Explicit offline upgrade of bound v13, v15 or v16 registries to v17 (no corpus writes)."""
 from __future__ import annotations
 
 from contextlib import closing
@@ -16,8 +16,10 @@ from .filesystem import fsync_dir
 from .installation import Installation, normalized_root, require_migration_ready, writer_lock
 from .schema import SCHEMA, SCHEMA_VERSION
 
-SOURCE_VERSIONS = (13, 15)
-TARGET_VERSION = 16
+SOURCE_VERSIONS = (13, 15, 16)
+TARGET_VERSION = 17
+REINDEX_OBJECTS = ("semantic_reindex_results", "semantic_one_pending_reindex",
+                   "semantic_reindex_review_removed", "semantic_reindex_job_failed")
 
 # Explicit upgrade paths, not a compatibility mode. v15 has mandatory
 # semantic provenance on projections; v13 predates all semantic objects.
@@ -38,7 +40,15 @@ def _schemas() -> tuple[dict[int, dict], dict]:
     with closing(sqlite3.connect(":memory:")) as fresh:
         fresh.executescript(SCHEMA)
         target = _objects(fresh)
-    v15 = dict(target)
+    v16 = {name: obj for name,obj in target.items() if name not in REINDEX_OBJECTS}
+    kind, table, sql = v16["semantic_review_documents"]
+    sql = sql.replace("FOREIGN KEY (collection,source_id) REFERENCES sources(collection,id) ON DELETE CASCADE",
+                      "FOREIGN KEY (collection,source_id) REFERENCES semantic_classifications(collection,source_id) ON DELETE CASCADE")
+    v16["semantic_review_documents"] = kind, table, sql
+    kind, table, sql = v16["semantic_source_changed"]
+    sql = sql.replace("    DELETE FROM semantic_review_documents WHERE collection=NEW.collection AND source_id=NEW.id;\n    DELETE FROM semantic_reindex_results WHERE collection=NEW.collection AND source_id=NEW.id AND NEW.visibility<>'active';\n", "")
+    v16["semantic_source_changed"] = kind, table, sql
+    v15 = dict(v16)
     kind, table, sql = v15["semantic_note_projections"]
     sql = sql.replace("taxonomy_revision INTEGER CHECK", "taxonomy_revision INTEGER NOT NULL CHECK")
     sql = sql.replace("job_id TEXT,", "job_id TEXT NOT NULL,")
@@ -50,7 +60,7 @@ def _schemas() -> tuple[dict[int, dict], dict]:
     sql = sql.replace("role IN ('capture','reader') AND collection IS NOT NULL",
                       "role='capture' AND collection IS NOT NULL")
     old["service_credentials"] = kind, table, sql
-    return {13: old, 15: v15}, target
+    return {13: old, 15: v15, 16: v16}, target
 
 
 def _check(db: sqlite3.Connection) -> None:
@@ -105,7 +115,7 @@ def _quiescent(db: sqlite3.Connection, version: int) -> None:
         ("connector_batches", "unfinished connector batch"),
         ("collection_transfers WHERE state IN ('frozen','incoming')", "unfinished collection transfer"),
     )
-    if version == 15:
+    if version >= 15:
         checks += (
             ("semantic_note_intents", "unfinished note projection"),
             ("semantic_jobs WHERE state='running'", "unfinished semantic job"),
@@ -143,7 +153,8 @@ def _backup(state: Path, source: Path, tables: dict[str, tuple[int, int]], data_
 
 
 def _apply_schema(db: sqlite3.Connection, target: dict[str, tuple[str, str, str]]) -> None:
-    if db.execute("PRAGMA user_version").fetchone()[0] == 15:
+    version = db.execute("PRAGMA user_version").fetchone()[0]
+    if version == 15:
         # The table has no inbound foreign keys. Preserve its existing
         # semantic provenance, rowids, accepted manifests and visible paths.
         db.execute("ALTER TABLE semantic_note_projections RENAME TO semantic_note_projections_v15")
@@ -151,6 +162,24 @@ def _apply_schema(db: sqlite3.Connection, target: dict[str, tuple[str, str, str]
         columns = "rowid,collection,source_id,version_id,path,sha256,size,taxonomy_revision,job_id"
         db.execute(f"INSERT INTO semantic_note_projections ({columns}) SELECT {columns} FROM semantic_note_projections_v15")
         db.execute("DROP TABLE semantic_note_projections_v15")
+    if version in (15, 16):
+        # The review queue now also admits an unclassified source awaiting
+        # its first explicitly reviewed classification. Preserve all old
+        # queue/membership rows and their rowids, and rebuild the same index.
+        db.execute("DROP TRIGGER semantic_source_changed")
+        db.execute("ALTER TABLE semantic_pending_assignments RENAME TO semantic_pending_assignments_old")
+        db.execute("ALTER TABLE semantic_review_documents RENAME TO semantic_review_documents_old")
+        for table in ("semantic_review_documents", "semantic_pending_assignments"):
+            db.execute(target[table][2])
+            # Preserve rowids, including gaps from settled reviews.
+            columns = ",".join(row[1] for row in db.execute(f"PRAGMA table_info({table})"))
+            db.execute(f"INSERT INTO {table} (rowid,{columns}) SELECT rowid,{columns} FROM {table}_old")
+        db.execute("DROP TABLE semantic_pending_assignments_old")
+        db.execute("DROP TABLE semantic_review_documents_old")
+        db.execute(target["semantic_pending_topic_lookup"][2])
+        for name in REINDEX_OBJECTS:
+            db.execute(target[name][2])
+        db.execute(target["semantic_source_changed"][2])
         return
     # No v13 table references service_credentials. Recreate its CHECK
     # constraints from the target DDL, preserving every grant and rowid.
@@ -198,7 +227,7 @@ def _migrate(db: sqlite3.Connection, state: Path, path: Path, *,
     old, target = _schemas()
     version = db.execute("PRAGMA user_version").fetchone()[0]
     if version not in (*SOURCE_VERSIONS, TARGET_VERSION):
-        raise CoreError(f"unsupported registry migration: v{version} to v{TARGET_VERSION}; only v13 and v15 are supported")
+        raise CoreError(f"unsupported registry migration: v{version} to v{TARGET_VERSION}; only v13, v15 and v16 are supported")
     if _objects(db) != (target if version == TARGET_VERSION else old[version]):
         raise IntegrityError("registry schema does not match the expected version; refusing migration")
     row = db.execute("SELECT id,library,bound FROM installation WHERE singleton=1").fetchone()
@@ -216,7 +245,8 @@ def _migrate(db: sqlite3.Connection, state: Path, path: Path, *,
     tables = _tables(db)
     data_digest = _data_digest(db, tables)
     report["changes"] = (["create semantic registry objects", "extend service credential roles to reader", "allow presentation-only note projections"]
-                         if version == 13 else ["allow presentation-only note projections"])
+                         if version == 13 else ["allow presentation-only note projections"] if version == 15 else [])
+    report["changes"].append("retain reindex comparisons and review replacement classifications before approval")
     plan_digest = hashlib.sha256(json.dumps({
         **report, "registry_data": data_digest, "target_schema": target,
     }, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode("ascii")).hexdigest()
@@ -229,7 +259,7 @@ def _migrate(db: sqlite3.Connection, state: Path, path: Path, *,
     try:
         _apply_schema(db, target)
         if _objects(db) != target:
-            raise IntegrityError("migrated registry schema does not match a fresh v16 registry")
+            raise IntegrityError("migrated registry schema does not match a fresh v17 registry")
         if _data_digest(db, tables) != data_digest:
             raise IntegrityError("migration changed existing registry records")
         _check(db)

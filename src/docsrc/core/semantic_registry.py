@@ -54,8 +54,15 @@ def advance_tag_revision(db: sqlite3.Connection, collection: str, source_id: str
         raise Conflict("settle the running semantic job before changing tags")
     args=(collection,source_id)
     saved=[]
+    # A reindex proposal is bound to the exact input version. A tag-only
+    # accepted revision preserves the active classification but discards that
+    # proposal, rather than changing the historical model claim.
+    reindex_pending=db.execute("""SELECT 1 FROM semantic_reindex_results
+        WHERE collection=? AND source_id=? AND state='pending'""",args).fetchone()
     for table in ("semantic_sections","semantic_classifications","semantic_topic_assignments",
                   "semantic_review_documents","semantic_pending_assignments"):
+        if reindex_pending and table in {"semantic_review_documents","semantic_pending_assignments"}:
+            continue
         rows=[dict(r) for r in db.execute(f"SELECT * FROM {table} WHERE collection=? AND source_id=?",args)]
         for row in rows:
             if "version_id" in row:
@@ -194,6 +201,9 @@ class SemanticRegistry:
                 (collection, version_id)).fetchone()
             if source is None:
                 raise Conflict("source version is no longer active in this collection")
+            if self.db.execute("""SELECT 1 FROM semantic_reindex_results
+                WHERE collection=? AND source_id=? AND state='pending'""",(collection,source["id"])).fetchone():
+                raise Conflict("approve or discard the pending reindex proposal first")
             if not refresh and self.db.execute("""SELECT 1 FROM semantic_classifications
                 WHERE collection=? AND source_id=? AND version_id=?""",
                 (collection, source["id"], version_id)).fetchone():
@@ -223,6 +233,19 @@ class SemanticRegistry:
                     raise Conflict("semantic schedule changed or daily batch budget exhausted")
             self.db.executemany("INSERT INTO semantic_job_items VALUES (?,?,?,?,?)",
                                 ((collection, batch.id, *item) for item in items))
+            if refresh:
+                for source_id, version_id, _ in items:
+                    previous=self.db.execute("""SELECT c.summary,j.model FROM semantic_classifications c
+                        JOIN semantic_jobs j ON (j.collection,j.id)=(c.collection,c.job_id)
+                        WHERE c.collection=? AND c.source_id=? AND c.version_id=?""",
+                        (collection,source_id,version_id)).fetchone()
+                    tags=[r[0] for r in self.db.execute("""SELECT t.path FROM semantic_topic_assignments a
+                        JOIN semantic_topics t ON (t.collection,t.id)=(a.collection,a.topic_id)
+                        WHERE a.collection=? AND a.source_id=? ORDER BY t.path""",(collection,source_id))]
+                    self.db.execute("""INSERT INTO semantic_reindex_results
+                        (collection,job_id,source_id,before_model,before_summary,before_tags,state)
+                        VALUES (?,?,?,?,?,?,'running')""",(collection,batch.id,source_id,
+                        previous["model"] if previous else None,previous["summary"] if previous else None,_json(tags)))
             if section is not None:
                 self.db.execute("""INSERT INTO semantic_sections(collection,job_id,source_id,version_id,
                     mode,body_sha256,total_chars,start_char,end_char) VALUES (?,?,?,?,?,?,?,?,?)""",
@@ -261,6 +284,12 @@ class SemanticRegistry:
                             for r in items):
             raise Conflict("source changed during semantic batch")
         expected = tuple(r["version_id"] for r in items)
+        refresh_ids={r[0] for r in self.db.execute("""SELECT source_id FROM semantic_reindex_results
+            WHERE collection=? AND job_id=? AND state='running'""",(collection,job_id))}
+        if refresh_ids and refresh_ids!={r["source_id"] for r in items}:
+            raise IntegrityError("incomplete reindex claim")
+        if refresh_ids:
+            mode="review-all"
         if any(t.id in taxonomy.by_id or t.path in taxonomy.by_path for t in additions):
             raise ValueError("invalid semantic taxonomy additions")
         combined = Taxonomy((*taxonomy.by_id.values(), *additions))
@@ -293,6 +322,7 @@ class SemanticRegistry:
                                     (collection, topic.id, topic.path, topic.label, topic.description, _json(topic.aliases)))
                 self.db.executemany("INSERT INTO semantic_provisional_topics VALUES (?,?)",
                                     ((collection,tid) for tid in sorted(new_pending)))
+            if additions or refresh_ids:
                 self.db.execute("UPDATE semantic_taxonomies SET revision=? WHERE collection=?",
                                 (revision + 1, collection))
                 # Adding topics cannot invalidate an unchanged published note.
@@ -310,6 +340,19 @@ class SemanticRegistry:
                 source_id = item["source_id"]
                 self.db.execute("DELETE FROM semantic_review_documents WHERE collection=? AND source_id=?",
                                 (collection,source_id))
+                if refresh_ids:
+                    paths=sorted(combined.by_id[tid].path for tid in result.topic_ids)
+                    updated=self.db.execute("""UPDATE semantic_reindex_results
+                        SET proposed_summary=?,proposed_tags=?,state='pending'
+                        WHERE collection=? AND job_id=? AND source_id=? AND state='running'""",
+                        (result.summary,_json(paths),collection,job_id,source_id)).rowcount
+                    if updated!=1:
+                        raise Conflict("reindex claim changed during commit")
+                    self.db.execute("INSERT INTO semantic_review_documents VALUES (?,?,?)",
+                                    (collection,source_id,"review-all"))
+                    self.db.executemany("INSERT INTO semantic_pending_assignments VALUES (?,?,?)",
+                                        ((collection,source_id,tid) for tid in result.topic_ids))
+                    continue
                 self.db.execute("DELETE FROM semantic_topic_assignments WHERE collection=? AND source_id=?",
                                 (collection, source_id))
                 self.db.execute("""INSERT INTO semantic_classifications VALUES (?,?,?,?,?)

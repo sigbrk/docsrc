@@ -284,12 +284,15 @@ class Catalog:
             LEFT JOIN semantic_classifications sc
               ON (sc.collection,sc.source_id,sc.version_id)=(s.collection,s.id,v.id)
             WHERE """+" AND ".join(conditions)
-        row=self.db.execute("SELECT count(*) AS matched,count(sc.source_id) AS indexed"+source_sql,args).fetchone()
-        result={**dict(row),"unindexed":row["matched"]-row["indexed"],
+        pending_reindex="""EXISTS (SELECT 1 FROM semantic_reindex_results rp
+            WHERE rp.collection=s.collection AND rp.source_id=s.id AND rp.state='pending')"""
+        row=self.db.execute("SELECT count(*) AS matched,count(sc.source_id) AS indexed,"
+            "coalesce(sum(sc.source_id IS NULL AND "+pending_reindex+"),0) AS awaiting_reindex_review"+source_sql,args).fetchone()
+        result={**dict(row),"unindexed":row["matched"]-row["indexed"]-row["awaiting_reindex_review"],
                 "catalog_missing":self.missing_count(actor,collection)}
         if snapshot:
             result["versions"]=tuple(r[0] for r in self.db.execute(
-                "SELECT v.id"+source_sql+" AND sc.source_id IS NULL ORDER BY v.accepted_at DESC,s.id LIMIT ?",
+                "SELECT v.id"+source_sql+" AND sc.source_id IS NULL AND NOT "+pending_reindex+" ORDER BY v.accepted_at DESC,s.id LIMIT ?",
                 (*args,max_sources if max_sources is not None else -1)))
         return result
 
@@ -302,7 +305,8 @@ class Catalog:
             raise ValueError("invalid library page")
         conditions,args=self._scope(selection,collection,tag_origin=tag_origin)
         if semantic_unindexed:
-            conditions.append("sc.source_id IS NULL")
+            conditions.append("""sc.source_id IS NULL AND NOT EXISTS (SELECT 1 FROM semantic_reindex_results rp
+                WHERE rp.collection=s.collection AND rp.source_id=s.id AND rp.state='pending')""")
         if version_ids is not None:
             conditions.append("v.id IN (SELECT value FROM json_each(?))")
             args.append(json.dumps(version_ids))

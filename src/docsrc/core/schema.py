@@ -1,5 +1,5 @@
 """Initial unified registry schema; no legacy database is opened."""
-SCHEMA_VERSION = 16
+SCHEMA_VERSION = 17
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS installation (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -292,7 +292,7 @@ CREATE TABLE IF NOT EXISTS semantic_review_documents (
     source_id TEXT NOT NULL,
     mode TEXT NOT NULL CHECK (mode IN ('review-new','review-all')),
     PRIMARY KEY (collection,source_id),
-    FOREIGN KEY (collection,source_id) REFERENCES semantic_classifications(collection,source_id) ON DELETE CASCADE
+    FOREIGN KEY (collection,source_id) REFERENCES sources(collection,id) ON DELETE CASCADE
 );
 CREATE TABLE IF NOT EXISTS semantic_pending_assignments (
     collection TEXT NOT NULL,
@@ -304,6 +304,40 @@ CREATE TABLE IF NOT EXISTS semantic_pending_assignments (
 );
 CREATE INDEX IF NOT EXISTS semantic_pending_topic_lookup
     ON semantic_pending_assignments(collection,topic_id,source_id);
+
+-- One compact, job-owned comparison per explicitly reindexed source.
+-- Topic paths in the snapshots are historical display data, not memberships.
+CREATE TABLE IF NOT EXISTS semantic_reindex_results (
+    collection TEXT NOT NULL,
+    job_id TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    before_model TEXT,
+    before_summary TEXT,
+    before_tags TEXT NOT NULL,
+    proposed_summary TEXT,
+    proposed_tags TEXT,
+    approved_tags TEXT,
+    state TEXT NOT NULL CHECK (state IN ('running','pending','approved','discarded')),
+    PRIMARY KEY (collection,job_id,source_id),
+    FOREIGN KEY (collection,job_id,source_id) REFERENCES semantic_job_items(collection,job_id,source_id) ON DELETE CASCADE,
+    CHECK ((state='running')=(proposed_summary IS NULL)),
+    CHECK ((proposed_summary IS NULL)=(proposed_tags IS NULL)),
+    CHECK ((state='approved')=(approved_tags IS NOT NULL))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS semantic_one_pending_reindex
+    ON semantic_reindex_results(collection,source_id) WHERE state='pending';
+CREATE TRIGGER IF NOT EXISTS semantic_reindex_review_removed
+AFTER DELETE ON semantic_review_documents
+BEGIN
+    UPDATE semantic_reindex_results SET state='discarded'
+    WHERE collection=OLD.collection AND source_id=OLD.source_id AND state='pending';
+END;
+CREATE TRIGGER IF NOT EXISTS semantic_reindex_job_failed
+AFTER UPDATE OF state ON semantic_jobs
+WHEN NEW.state IN ('failed','cancelled')
+BEGIN
+    DELETE FROM semantic_reindex_results WHERE collection=NEW.collection AND job_id=NEW.id AND state='running';
+END;
 
 -- A projection owns the visible note; artifacts retain exact accepted bytes.
 -- NULL taxonomy/job denotes deterministic presentation without enrichment.
@@ -350,6 +384,8 @@ BEGIN
     DELETE FROM semantic_dossier_runs WHERE collection=NEW.collection AND NEW.visibility<>'active'
     AND job_id IN (SELECT job_id FROM semantic_job_items WHERE collection=NEW.collection AND source_id=NEW.id);
     DELETE FROM semantic_sections WHERE collection=NEW.collection AND source_id=NEW.id;
+    DELETE FROM semantic_review_documents WHERE collection=NEW.collection AND source_id=NEW.id;
+    DELETE FROM semantic_reindex_results WHERE collection=NEW.collection AND source_id=NEW.id AND NEW.visibility<>'active';
     DELETE FROM semantic_classifications WHERE collection=NEW.collection AND source_id=NEW.id;
 END;
 

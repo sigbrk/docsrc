@@ -29,7 +29,9 @@ def provisional_ids(db, collection: str) -> set[str]:
 def review_status(db, collection: str) -> dict:
     pending = db.execute("SELECT count(*) FROM semantic_review_documents WHERE collection=?",(collection,)).fetchone()[0]
     provisional = db.execute("SELECT count(*) FROM semantic_provisional_topics WHERE collection=?",(collection,)).fetchone()[0]
-    return {"review_mode":mode_for(db,collection),"pending_review_documents":pending,"provisional_topics":provisional}
+    reindex=db.execute("SELECT count(*) FROM semantic_reindex_results WHERE collection=? AND state='pending'",(collection,)).fetchone()[0]
+    return {"review_mode":mode_for(db,collection),"pending_review_documents":pending,"provisional_topics":provisional,
+            "pending_reindex_documents":reindex}
 
 
 def require_settled(db, collection: str) -> None:
@@ -61,36 +63,68 @@ def topics(library, actor: Actor, collection: str) -> dict:
                      for t in sorted(taxonomy.by_id.values(),key=lambda t:t.path)]}
 
 
+def _reindex_snapshot(row) -> dict:
+    return {"job_id":row["job_id"],"source_id":row["source_id"],"state":row["state"],
+            "before_model":row["before_model"],"before_summary":row["before_summary"],
+            "before_tags":json.loads(row["before_tags"]),"model":row["model"],
+            "proposed_summary":row["proposed_summary"],"proposed_tags":json.loads(row["proposed_tags"]),
+            "approved_tags":json.loads(row["approved_tags"]) if row["approved_tags"] is not None else None}
+
+
+def reindex_history(library, actor: Actor, collection: str, job_id: str) -> dict:
+    actor.require(collection)
+    if not actor.can_manage_identity:
+        raise CoreError("reindex history requires owner access")
+    rows=library.db.execute("""SELECT p.*,j.model,i.version_id,v.metadata
+        FROM semantic_reindex_results p JOIN semantic_jobs j ON (j.collection,j.id)=(p.collection,p.job_id)
+        JOIN semantic_job_items i ON (i.collection,i.job_id,i.source_id)=(p.collection,p.job_id,p.source_id)
+        JOIN sources s ON (s.collection,s.id)=(p.collection,p.source_id)
+        JOIN versions v ON v.id=i.version_id
+        WHERE p.collection=? AND p.job_id=? AND p.state<>'running' AND s.visibility='active'
+        ORDER BY i.ordinal""",(collection,job_id))
+    return {"items":[{**_reindex_snapshot(r),"version_id":r["version_id"],
+                      "title":json.loads(r["metadata"])["title"]} for r in rows]}
+
+
 def documents(library, actor: Actor, collection: str, *, pending: bool=True,
-              query: str="", limit: int=20, offset: int=0) -> dict:
+              reindex_only: bool=False, query: str="", limit: int=20, offset: int=0) -> dict:
     revision,_=SemanticRegistry(library.db).taxonomy(actor,collection,include_provisional=True)
-    if (type(pending) is not bool or type(limit) is not int or type(offset) is not int
-            or not 1<=limit<=50 or not 0<=offset<=1000000
+    if (type(pending) is not bool or type(reindex_only) is not bool or type(limit) is not int or type(offset) is not int
+            or not 1<=limit<=128 or not 0<=offset<=1000000
             or not isinstance(query,str) or len(query.encode())>512):
         raise ValueError("invalid semantic review page")
-    rows=library.db.execute("""SELECT c.source_id,c.version_id,c.job_id,c.summary,v.metadata,
-        lc.date_key,r.mode,
+    rows=library.db.execute("""SELECT s.id AS source_id,v.id AS version_id,
+        coalesce(p.job_id,c.job_id) AS job_id,coalesce(p.proposed_summary,c.summary) AS summary,
+        v.metadata,lc.date_key,r.mode,p.job_id AS reindex_job_id,
         (SELECT json_group_array(path) FROM (SELECT t.path AS path FROM semantic_topic_assignments a
             JOIN semantic_topics t ON (t.collection,t.id)=(a.collection,a.topic_id)
-            WHERE (a.collection,a.source_id)=(c.collection,c.source_id) ORDER BY t.path)) AS approved,
+            WHERE (a.collection,a.source_id)=(s.collection,s.id) ORDER BY t.path)) AS approved,
         (SELECT json_group_array(path) FROM (SELECT t.path AS path FROM semantic_pending_assignments a
             JOIN semantic_topics t ON (t.collection,t.id)=(a.collection,a.topic_id)
-            WHERE (a.collection,a.source_id)=(c.collection,c.source_id) ORDER BY t.path)) AS pending
-        FROM semantic_classifications c JOIN sources s
-            ON (s.collection,s.id,s.current_version_id)=(c.collection,c.source_id,c.version_id)
-        JOIN versions v ON v.id=c.version_id
+            WHERE (a.collection,a.source_id)=(s.collection,s.id) ORDER BY t.path)) AS pending
+        FROM sources s JOIN versions v ON v.id=s.current_version_id
         JOIN library_catalog lc ON lc.source_id=s.id AND lc.version_id=v.id
-        LEFT JOIN semantic_review_documents r ON (r.collection,r.source_id)=(c.collection,c.source_id)
-        WHERE c.collection=? AND s.visibility='active' AND (?=0 OR r.source_id IS NOT NULL)
-        AND (?='' OR instr(lower(v.metadata),lower(?))>0 OR instr(lower(c.summary),lower(?))>0 OR c.source_id=?)
-        ORDER BY v.accepted_at DESC,c.source_id LIMIT ? OFFSET ?""",
-        (collection,int(pending),query,query,query,query,limit+1,offset)).fetchall()
+        LEFT JOIN semantic_classifications c ON (c.collection,c.source_id,c.version_id)=(s.collection,s.id,v.id)
+        LEFT JOIN semantic_review_documents r ON (r.collection,r.source_id)=(s.collection,s.id)
+        LEFT JOIN semantic_reindex_results p ON (p.collection,p.source_id)=(s.collection,s.id) AND p.state='pending'
+        WHERE s.collection=? AND s.visibility='active' AND (c.source_id IS NOT NULL OR p.source_id IS NOT NULL)
+        AND (?=0 OR r.source_id IS NOT NULL) AND (?=0 OR p.source_id IS NOT NULL)
+        AND (?='' OR instr(lower(v.metadata),lower(?))>0 OR instr(lower(coalesce(p.proposed_summary,c.summary)),lower(?))>0 OR s.id=?)
+        ORDER BY v.accepted_at DESC,s.id LIMIT ? OFFSET ?""",
+        (collection,int(pending),int(reindex_only),query,query,query,query,limit+1,offset)).fetchall()
     items=[]
     for row in rows[:limit]:
         meta=json.loads(row["metadata"])
-        items.append({**{k:row[k] for k in ("source_id","version_id","job_id","summary","date_key","mode")},
-                      "title":meta["title"],"authors":meta["authors"],"source_url":meta.get("source_url"),
-                      "approved":json.loads(row["approved"]),"pending":json.loads(row["pending"])})
+        item={**{k:row[k] for k in ("source_id","version_id","job_id","summary","date_key","mode")},
+              "title":meta["title"],"authors":meta["authors"],"source_url":meta.get("source_url"),
+              "approved":json.loads(row["approved"]),"pending":json.loads(row["pending"])}
+        if row["reindex_job_id"]:
+            proposal=library.db.execute("""SELECT p.*,j.model FROM semantic_reindex_results p
+                JOIN semantic_jobs j ON (j.collection,j.id)=(p.collection,p.job_id)
+                WHERE p.collection=? AND p.job_id=? AND p.source_id=? AND p.state='pending'""",
+                (collection,row["job_id"],row["source_id"])).fetchone()
+            item["reindex"]=_reindex_snapshot(proposal)
+        items.append(item)
     return {"revision":revision,"items":items,"next_offset":offset+limit if len(rows)>limit else None,
             **review_status(library.db,collection)}
 
@@ -370,17 +404,28 @@ def save_documents(library,actor: Actor,collection: str,revision: int,edits: lis
     approve=set()
     removed=set()
     for edit in edits:
-        if not isinstance(edit,dict) or set(edit)!={"source_id","version_id","job_id","tags"}:
+        if (not isinstance(edit,dict) or set(edit)-{"action"}!={"source_id","version_id","job_id","tags"}
+                or edit.get("action","approve") not in {"approve","discard"}):
             raise ValueError("invalid document review")
         sid=edit["source_id"]
         if sid in seen:
             raise ValueError("duplicate document review")
         seen.add(sid)
-        row=db.execute("""SELECT c.version_id,c.job_id FROM semantic_classifications c JOIN sources s
-            ON (s.collection,s.id,s.current_version_id)=(c.collection,c.source_id,c.version_id)
-            WHERE c.collection=? AND c.source_id=? AND s.visibility='active'""",(collection,sid)).fetchone()
+        row=db.execute("""SELECT s.current_version_id AS version_id,coalesce(p.job_id,c.job_id) AS job_id,
+            p.job_id AS proposal_job,p.proposed_summary
+            FROM sources s LEFT JOIN semantic_classifications c
+                ON (c.collection,c.source_id,c.version_id)=(s.collection,s.id,s.current_version_id)
+            LEFT JOIN semantic_reindex_results p ON (p.collection,p.source_id)=(s.collection,s.id) AND p.state='pending'
+            WHERE s.collection=? AND s.id=? AND s.visibility='active'
+            AND (c.source_id IS NOT NULL OR p.source_id IS NOT NULL)""",(collection,sid)).fetchone()
         if row is None or (row["version_id"],row["job_id"])!=(edit["version_id"],edit["job_id"]):
-            raise Conflict("classified source version changed; reload review")
+            raise Conflict("classified source version or reindex proposal changed; reload review")
+        discard=edit.get("action")=="discard"
+        if discard:
+            if row["proposal_job"] is None or edit["tags"]!=[]:
+                raise ValueError("only a pending reindex proposal can be discarded")
+            selected.append((sid,set(),row,True))
+            continue
         tags=edit["tags"]
         if (not isinstance(tags,list) or any(not isinstance(t,str) for t in tags)
                 or len(set(tags))!=len(tags)):
@@ -394,7 +439,7 @@ def save_documents(library,actor: Actor,collection: str,revision: int,edits: lis
         if old-ids:
             removed.add(sid)
         library.read_markdown(actor,sid,collection,version_id=row["version_id"])
-        selected.append((sid,ids))
+        selected.append((sid,ids,row,False))
     Taxonomy(tuple(by_path.values()))
     # A removed membership must not remain visible in old generated topic pages.
     if removed:
@@ -404,7 +449,24 @@ def save_documents(library,actor: Actor,collection: str,revision: int,edits: lis
         for t in added:
             _insert(db,collection,t)
         changed=_promote(db,collection,approve)
-        for sid,ids in selected:
+        for sid,ids,row,discard in selected:
+            if discard:
+                db.execute("DELETE FROM semantic_review_documents WHERE collection=? AND source_id=?",(collection,sid))
+                continue
+            if row["proposal_job"] is not None:
+                # Publish only the explicitly approved replacement summary
+                # and edited membership set. The old classification was
+                # never removed while the proposal was awaiting review.
+                db.execute("""INSERT INTO semantic_classifications VALUES (?,?,?,?,?)
+                    ON CONFLICT(collection,source_id) DO UPDATE SET version_id=excluded.version_id,
+                    job_id=excluded.job_id,summary=excluded.summary""",
+                    (collection,sid,row["version_id"],row["proposal_job"],row["proposed_summary"]))
+                paths=sorted(t.path for t in by_path.values() if t.id in ids)
+                updated=db.execute("""UPDATE semantic_reindex_results SET state='approved',approved_tags=?
+                    WHERE collection=? AND source_id=? AND job_id=? AND state='pending'""",
+                    (json.dumps(paths,ensure_ascii=False),collection,sid,row["proposal_job"])).rowcount
+                if updated!=1:
+                    raise Conflict("reindex proposal changed during approval")
             db.execute("DELETE FROM semantic_topic_assignments WHERE collection=? AND source_id=?",(collection,sid))
             db.executemany("INSERT INTO semantic_topic_assignments VALUES (?,?,?)",
                            ((collection,sid,tid) for tid in sorted(ids)))
@@ -463,6 +525,8 @@ def reset_indexing(library, actor: Actor, collection: str, selection, *,
         JOIN library_catalog c ON c.source_id=s.id AND c.version_id=v.id
         LEFT JOIN semantic_classifications sc ON (sc.collection,sc.source_id,sc.version_id)=(s.collection,s.id,v.id)
         WHERE (sc.source_id IS NOT NULL OR EXISTS (
+            SELECT 1 FROM semantic_reindex_results rp WHERE rp.collection=s.collection AND rp.source_id=s.id AND rp.state='pending')
+            OR EXISTS (
             SELECT 1 FROM semantic_sections p JOIN semantic_jobs j ON (j.collection,j.id)=(p.collection,p.job_id)
             WHERE p.collection=s.collection AND p.source_id=s.id AND p.version_id=v.id
               AND p.mode='section' AND j.state='succeeded'))
@@ -514,6 +578,8 @@ def reset_indexing(library, actor: Actor, collection: str, selection, *,
             SELECT job_id FROM semantic_job_items WHERE collection=?
             AND source_id IN (SELECT value FROM json_each(?)))""",(collection,collection,encoded))
         db.execute("DELETE FROM semantic_sections WHERE collection=? AND source_id IN (SELECT value FROM json_each(?))",
+                   (collection,encoded))
+        db.execute("DELETE FROM semantic_review_documents WHERE collection=? AND source_id IN (SELECT value FROM json_each(?))",
                    (collection,encoded))
         db.execute("DELETE FROM semantic_classifications WHERE collection=? AND source_id IN (SELECT value FROM json_each(?))",
                    (collection,encoded))

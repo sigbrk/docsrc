@@ -364,7 +364,7 @@ class ScreenshotIntakeTest(unittest.TestCase):
             with patch("docsrc.acquisition.images._hosted_response", return_value=response):
                 split = acquire(lib, LOCAL_OWNER, self.image_request("ambiguous-cards", png(85)))
             self.assertEqual(len({r.source_id for r in split.items}), 2)
-            self.assertNotIn(live.source_id, {r.source_id for r in split.items()})
+            self.assertNotIn(live.source_id, {r.source_id for r in split.items})
 
     def test_distinct_timeline_posts_are_not_collapsed(self):
         response = vision_response({"scene": "timeline", "tweets": [post(), post()]})

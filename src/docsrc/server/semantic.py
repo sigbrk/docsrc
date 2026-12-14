@@ -131,6 +131,7 @@ class ReviewDocumentInput(Strict):
     version_id: str=Field(pattern=r"^[0-9a-f]{32}$")
     job_id: str=Field(pattern=r"^[0-9a-f]{32}$")
     tags: list[str]
+    action: Literal["approve","discard"]="approve"
 
 
 class ReviewDocumentsInput(Strict):

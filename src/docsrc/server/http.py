@@ -584,15 +584,18 @@ class Handler(BaseHTTPRequestHandler):
                         offset=int(q.get("offset",["0"])[0]),view=q.get("view",["unresolved"])[0],
                         query=q.get("query",[""])[0])
                 elif action=="reviews":
-                    q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=4)
-                    if set(q)-{"limit","offset","pending","query"} or any(len(v)!=1 for v in q.values()):
+                    q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=5)
+                    if set(q)-{"limit","offset","pending","query","reindex"} or any(len(v)!=1 for v in q.values()):
                         raise ValueError("invalid review page")
                     pending=q.get("pending",["1"])[0]
-                    if pending not in {"0","1"}:
+                    reindex=q.get("reindex",["0"])[0]
+                    if pending not in {"0","1"} or reindex not in {"0","1"}:
                         raise ValueError("invalid review filter")
-                    value=index.semantic_review.documents(lib,actor,collection,pending=pending=="1",
+                    value=index.semantic_review.documents(lib,actor,collection,pending=pending=="1",reindex_only=reindex=="1",
                         query=q.get("query",[""])[0],limit=int(q.get("limit",["20"])[0]),
                         offset=int(q.get("offset",["0"])[0]))
+                elif re.fullmatch("reindex-history/"+HEX,action):
+                    value=index.semantic_review.reindex_history(lib,actor,collection,action.split("/")[1])
                 elif action=="proposals":
                     value=index.semantic_consolidation.proposals(lib,actor,collection)
                 elif re.fullmatch("dossiers/"+HEX,action):

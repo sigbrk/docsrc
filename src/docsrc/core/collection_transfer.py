@@ -52,7 +52,7 @@ DIRECT = (
     "semantic_classifications", "semantic_topic_assignments", "semantic_sections", "semantic_section_topics",
     "semantic_note_projections", "semantic_note_intents",
     "semantic_review_settings", "semantic_provisional_topics",
-    "semantic_review_documents", "semantic_pending_assignments",
+    "semantic_review_documents", "semantic_pending_assignments", "semantic_reindex_results",
 )
 SCOPE = {
     "collections": "id=?",
