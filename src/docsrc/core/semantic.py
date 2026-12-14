@@ -112,6 +112,21 @@ class Taxonomy:
         return tuple(t.id for t in sorted(self.by_id.values(), key=lambda t: t.path)
                      if t.path == topic.path or t.path.startswith(topic.path + "/"))
 
+    def prune_ancestors(self, topic_ids: tuple[str, ...]) -> tuple[str, ...]:
+        """Remove redundant direct memberships, not taxonomy definitions.
+
+        Operate only on an already validated assignment set for one source.
+        Exact slash-delimited ancestry preserves siblings, independent roots,
+        and broader topics for which no descendant was assigned.
+        """
+        redundant = set()
+        for topic_id in topic_ids:
+            path = self.by_id[topic_id].path
+            while "/" in path:
+                path = path.rsplit("/", 1)[0]
+                redundant.add(self.by_path[path].id)
+        return tuple(topic_id for topic_id in topic_ids if topic_id not in redundant)
+
 
 @dataclass(frozen=True)
 class Classification:

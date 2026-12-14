@@ -309,6 +309,13 @@ class SemanticRegistry:
                 results = (Classification(expected[0],all_topics,results[0].summary),)
         elif any(sections.progress(self.db,collection,item["source_id"],item["version_id"]) for item in items):
             raise Conflict("source has unfinished section progress")
+        # One policy boundary for validated AI classifications, including the
+        # union of independently classified sections. Keep broader definitions
+        # for descendant retrieval. Manual metadata and explicit review edits
+        # bypass this boundary and retain exactly the operator's choices.
+        results = tuple(Classification(result.version_id,
+                        combined.prune_ancestors(result.topic_ids), result.summary)
+                        for result in results)
         # In automatic mode an unresolved provisional parent must not become
         # approved implicitly through creation of a descendant.
         proposed_paths = {taxonomy.by_id[tid].path for tid in provisional}

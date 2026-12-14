@@ -252,7 +252,9 @@ class SemanticPipelineTest(unittest.TestCase):
                 return Inference({"documents":{"1":{"existing_topics":[1,1],"summary":"First analysis."},
                                               "2":{"existing_topics":[],"summary":"Second analysis."}},
                                   "new_topics":[{**topic("trade","Trade"),"documents":[]},
-                                                {**topic("trade/markets","Markets"),"documents":[1,2]}]},
+                                                {**topic("trade/markets","Markets"),"documents":[1,2]},
+                                                {**topic("trade/markets/cross-border","Cross-border markets"),"documents":[1]},
+                                                {**topic("finance/funding","Funding"),"documents":[1]}]},
                                  1200,400,0.01)
             output=pipeline.infer_classification("codex",pipeline.SYSTEM,prepared["payload"],
                                                  max_output_tokens=1024,provider=fake)
@@ -261,13 +263,18 @@ class SemanticPipelineTest(unittest.TestCase):
             self.assertEqual(result["indexed"],2)
             _,taxonomy=reg.taxonomy(LOCAL_OWNER,"reference")
             self.assertEqual(taxonomy.by_path["finance"].id,seed.id)
-            self.assertEqual(len(taxonomy.by_path),3)
+            self.assertEqual(len(taxonomy.by_path),5)
             for receipt in (first,second):
                 classification=reg.classification(LOCAL_OWNER,"reference",receipt.source_id)
-                expected={taxonomy.by_path["trade/markets"].id}
-                if receipt.version_id==versions[0]:
-                    expected.add(seed.id)
+                expected=({taxonomy.by_path["trade/markets/cross-border"].id,
+                           taxonomy.by_path["finance/funding"].id}
+                          if receipt.version_id==versions[0] else {taxonomy.by_path["trade/markets"].id})
                 self.assertEqual(set(classification.topic_ids),expected)
+            # A newly discovered ancestor remains a valid definition and is
+            # retained on a different document without a narrower assignment.
+            self.assertEqual(len(reg.members(LOCAL_OWNER,"reference",taxonomy.by_path["trade"].id)),2)
+            self.assertEqual(len(reg.members(LOCAL_OWNER,"reference",taxonomy.by_path["trade/markets"].id,
+                                             descendants=False)),1)
             self.assertEqual(db.execute("SELECT count(*) FROM delivery_events").fetchone()[0],2)
 
     def test_structured_contract_failure_is_atomic_and_retains_usage(self):
@@ -477,7 +484,7 @@ class SemanticPipelineTest(unittest.TestCase):
             self.assertEqual(self.prepare(lib,budget=4000)["section"]["start"],0)
 
     def test_long_source_sections_resume_and_publish_union_only_after_final(self):
-        from docsrc.core.semantic_sections import progress
+        from docsrc.core.semantic_sections import progress, memberships
         body = ("# Funding\n\n" + "Dollar funding constraints. "*180 +
                 "\n\n# Trade\n\n" + "Trade supply chains. "*200 +
                 "\n\n# Industry\n\n" + "Industrial capacity. "*180)
@@ -489,10 +496,16 @@ class SemanticPipelineTest(unittest.TestCase):
             self.assertEqual(first["section"]["mode"],"section")
             self.assertEqual(first["section"]["start"],0)
             self.assertLess(first["section"]["end"],len(body))
-            completed=self.finish(lib,first,result(first,additions=[topic("monetary","Monetary"),
-                topic("monetary/liquidity","Liquidity")]))
+            response=result(first,additions=[topic("monetary","Monetary"),
+                topic("monetary/liquidity","Liquidity")])
+            response["documents"][0]["topics"].append("monetary")
+            completed=self.finish(lib,first,response)
             self.assertEqual(completed["indexed"],0)
-            self.assertEqual(SemanticRegistry(db).status(LOCAL_OWNER,"reference")["partial_sources"],1)
+            reg=SemanticRegistry(db)
+            _,taxonomy=reg.taxonomy(LOCAL_OWNER,"reference")
+            self.assertEqual(memberships(db,"reference",receipt.source_id,receipt.version_id),
+                             (taxonomy.by_path["monetary/liquidity"].id,))
+            self.assertEqual(reg.status(LOCAL_OWNER,"reference")["partial_sources"],1)
             self.assertEqual(pipeline.publish_pending(lib,LOCAL_OWNER,"reference")["published"],0)
             self.assertEqual((self.vault/receipt.markdown_path).read_bytes(),raw)
         # A restart resumes the next exact range, not the completed first call.
@@ -505,7 +518,14 @@ class SemanticPipelineTest(unittest.TestCase):
             reg.fail(LOCAL_OWNER,"reference",next_part["batch"]["id"],"provider_error")
             retry=self.prepare(lib,budget=4000)
             self.assertEqual(retry["section"],next_part["section"])
-            self.finish(lib,retry,result(retry,path="trade",additions=[topic("trade","Trade")]))
+            response=result(retry,path="trade",additions=[topic("trade","Trade")])
+            response["documents"][0]["topics"].append("monetary")
+            self.finish(lib,retry,response)
+            _,taxonomy=reg.taxonomy(LOCAL_OWNER,"reference")
+            # Keep the parent-only contribution in its section, then remove
+            # the redundant direct membership from the final source union.
+            self.assertIn(taxonomy.by_path["monetary"].id,
+                          memberships(db,"reference",receipt.source_id,receipt.version_id))
             parts=[first["payload"]["documents"][0]["text"],retry["payload"]["documents"][0]["text"]]
             for _ in range(30):
                 prepared=self.prepare(lib,budget=4000)

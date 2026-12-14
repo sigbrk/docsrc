@@ -192,6 +192,15 @@ provisional leaf to an existing topic, or reject a provisional leaf globally.
 Resolve children before merging or rejecting a parent. Removing a proposal
 from just one document does not delete the definition for others. Approved
 parents remain ordinary taxonomy nodes; no duplicate ancestor assignment is required.
+After validation, every new AI classification removes a direct ancestor
+membership if a more specific descendant is also assigned to the same source.
+The same rule applies to section results and their final document union, and
+to pending reindex proposals. It uses exact slash-delimited paths, not fuzzy
+similarity or tag counts. A parent assigned without an assigned descendant
+is retained. Topic definitions, sibling branches and independent topics are
+unchanged. Manual metadata tags and explicit document-review edits are not
+pruned; a reviewer may restore a parent deliberately. Previously committed
+classifications and pending results are not rewritten on upgrade.
 Only approved memberships reach dossier evidence sets; edited assignments
 invalidate affected views and publication is retriable without new inference.
 

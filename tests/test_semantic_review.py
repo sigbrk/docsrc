@@ -225,7 +225,9 @@ class SemanticReviewTest(unittest.TestCase):
             self.assertEqual(next(t for t in p["payload"]["topics"] if isinstance(t,dict) and t["path"]=="finance/liquidity")["approval"],"provisional")
             self.assertEqual(reg.status(LOCAL_OWNER,C)["indexed"],2)
             self.assertEqual(reg.status(LOCAL_OWNER,C)["pending_review_documents"],2)
-            self.assertEqual(reg.classification(LOCAL_OWNER,C,a.source_id).topic_ids,("a"*32,))
+            # The child is the only proposed membership. Its approved
+            # ancestor must not leak into the active set while it is pending.
+            self.assertEqual(reg.classification(LOCAL_OWNER,C,a.source_id).topic_ids,())
             self.assertEqual(reg.classification(LOCAL_OWNER,C,b.source_id).topic_ids,())
             with self.assertRaises(CoreError):
                 Catalog(lib).rows(LOCAL_OWNER,Selection(topics=("finance/liquidity",)),C)
@@ -253,6 +255,49 @@ class SemanticReviewTest(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM delivery_events").fetchone()[0],2)
             self.assertEqual(db.execute("SELECT count(*) FROM semantic_jobs").fetchone()[0],2)
             _check_tables(db)
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
+
+    def test_ai_ancestor_pruning_preserves_manual_tags_and_review_choices(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);reg=SemanticRegistry(db)
+            self.mode(lib,"review-all")
+            paths=["energy","energy/security","energy/security/reserves",
+                   "energy/security/supply","energy-security"]
+            review.seed_topics(lib,LOCAL_OWNER,C,self.revision(lib),paths)
+            a=self.save(lib,"a",tags=("energy",))
+            accepted=lib.read_markdown(LOCAL_OWNER,a.source_id,C)
+            self.classify(lib,paths)
+            data=review.documents(lib,LOCAL_OWNER,C)
+            item=data["items"][0]
+            expected=["energy-security","energy/security/reserves","energy/security/supply"]
+            self.assertEqual(item["pending"],expected)
+            self.assertEqual(item["approved"],[])
+            self.assertEqual(set(reg.taxonomy(LOCAL_OWNER,C)[1].by_path),set(paths))
+            self.assertIn(b'"energy"',accepted)
+            # The owner may deliberately assign both a parent and child.
+            chosen=sorted(["energy",*expected])
+            self.edit(lib,item,chosen)
+            self.assertEqual(review.documents(lib,LOCAL_OWNER,C,pending=False)["items"][0]["approved"],chosen)
+            active=reg.classification(LOCAL_OWNER,C,a.source_id)
+            visible=(self.vault/a.markdown_path).read_bytes()
+            prepared=pipeline.prepare(lib,LOCAL_OWNER,C,Selection(),"codex",
+                max_input_tokens=40000,version_ids=(a.version_id,),refresh=True)
+            response={"new_topics":[],"documents":[
+                {"version_id":a.version_id,"topics":paths,"summary":"Reindexed summary."}]}
+            out=pipeline.complete(lib,LOCAL_OWNER,C,prepared["batch"]["id"],
+                                  asdict(Inference(response,10,10,None)))
+            self.assertEqual(out["state"],"succeeded")
+            item=review.documents(lib,LOCAL_OWNER,C,reindex_only=True)["items"][0]
+            self.assertEqual(item["pending"],expected)
+            self.assertEqual(item["approved"],chosen)
+            self.assertEqual(item["reindex"]["before_tags"],chosen)
+            self.assertEqual(item["reindex"]["proposed_tags"],expected)
+            self.assertEqual(reg.classification(LOCAL_OWNER,C,a.source_id),active)
+            self.assertEqual((self.vault/a.markdown_path).read_bytes(),visible)
+            self.edit(lib,item,chosen)
+            self.assertEqual(review.documents(lib,LOCAL_OWNER,C,pending=False)["items"][0]["approved"],chosen)
+            self.assertEqual(lib.read_markdown(LOCAL_OWNER,a.source_id,C),accepted)
+            self.assertEqual(Catalog(lib).rows(LOCAL_OWNER,Selection(),C)[0]["metadata"]["tags"],["energy"])
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
 
     def test_confirmed_reset_makes_rejected_document_eligible_without_new_source_version(self):

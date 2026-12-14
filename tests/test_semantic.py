@@ -28,6 +28,20 @@ class SemanticTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             Taxonomy((self.root, self.root))
 
+    def test_prune_only_assigned_ancestors_with_exact_path_boundaries(self):
+        deeper = Topic("e"*32, "monetary/dollar-liquidity/repo", "Repo", "Repo funding")
+        sibling = Topic("f"*32, "monetary/rates", "Rates", "Interest rates")
+        similar = Topic("1"*32, "monetary-policy", "Monetary policy", "Policy")
+        taxonomy = Taxonomy((*self.taxonomy.by_id.values(), deeper, sibling, similar))
+        ids = (self.root.id, self.liquidity.id, deeper.id, sibling.id, similar.id, self.china.id)
+        expected = (deeper.id, sibling.id, similar.id, self.china.id)
+        self.assertEqual(taxonomy.prune_ancestors(ids), expected)
+        self.assertEqual(taxonomy.prune_ancestors(expected), expected)
+        self.assertEqual(taxonomy.prune_ancestors((self.root.id, similar.id)), (self.root.id, similar.id))
+        self.assertEqual(taxonomy.prune_ancestors((self.root.id, deeper.id)), (deeper.id,))
+        self.assertEqual(taxonomy.prune_ancestors(()), ())
+        self.assertEqual(len(taxonomy.by_id), 6)
+
     def test_model_batch_requires_exact_versions_and_known_topics(self):
         item = {"version_id": self.version, "topic_ids": [self.china.id], "summary": "Chinese trade."}
         self.assertEqual(validate_batch({"documents": [item]}, (self.version,), self.taxonomy)[0].topic_ids,

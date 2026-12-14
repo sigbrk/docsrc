@@ -73,6 +73,9 @@ class SemanticRegistryTest(unittest.TestCase):
             self.assertEqual(reg.complete(LOCAL_OWNER, "reference", job.id, response), 2)
             self.assertEqual(reg.status(LOCAL_OWNER, "reference")["indexed"], 2)
             self.assertEqual(len(reg.members(LOCAL_OWNER, "reference", self.root.id)), 1)
+            self.assertEqual(reg.members(LOCAL_OWNER, "reference", self.root.id, descendants=False), [])
+            self.assertEqual(reg.classification(LOCAL_OWNER, "reference", first.source_id).topic_ids,
+                             (self.liquidity.id,))
             self.assertEqual(reg.classification(LOCAL_OWNER, "reference", first.source_id).summary,
                              "Dollar funding and trade.")
             with self.assertRaises(Conflict):
