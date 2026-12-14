@@ -821,8 +821,19 @@ async function waitUntil(check, description, timeout=30000) {
       assert.equal(await previous.inputValue(),"Edited previous summary.");
       assert.equal(await proposed.inputValue(),"Edited proposed summary.");
       await previousCard.getByText("Previous summary",{exact:true}).click();
-      await reviewRow.getByRole("button",{name:"Restore dollar-funding",exact:true}).click();
-      await reviewRow.getByRole("button",{name:"Remove new-topic",exact:true}).click();
+      const restoreTag=reviewRow.getByRole("button",{name:"Restore dollar-funding",exact:true});
+      const removeTag=reviewRow.getByRole("button",{name:"Remove new-topic",exact:true});
+      assert.equal(await restoreTag.textContent(),"↶");
+      assert.equal(await restoreTag.getAttribute("title"),"Restore dollar-funding");
+      for(const action of [restoreTag,removeTag]){
+        const style=await action.evaluate(el=>{
+          const s=getComputedStyle(el);
+          return [s.width,s.height,s.borderTopWidth,s.borderTopStyle];
+        });
+        assert.deepEqual(style,["24px","24px","1px","solid"]);
+      }
+      await restoreTag.click();
+      await removeTag.click();
       await reviewRow.getByRole("button",{name:"Approve replacement",exact:true}).click();
       await waitUntil(()=>submittedReplacement!==null,"replacement review submission");
       await page.locator("#status").filter({hasText:"Review saved"}).waitFor();

@@ -3700,8 +3700,8 @@ async function reviewPanel(offset=0) {
         },"tag-edit-link");
         edit.setAttribute("aria-label","Edit tag "+tag);edit.title="Edit tag";
         const pencil=append(edit,"span","✎");pencil.className="tag-pencil";pencil.setAttribute("aria-hidden","true");
-        const remove=button(el,"×",()=>{reviewDirty=true;tags.delete(tag);clearTopicEditor(editor);render();},"quiet");
-        remove.setAttribute("aria-label","Remove "+tag);
+        const remove=button(el,"×",()=>{reviewDirty=true;tags.delete(tag);clearTopicEditor(editor);render();},"quiet tag-chip-action");
+        remove.setAttribute("aria-label","Remove "+tag);remove.title="Remove "+tag;
       }
       if(assigned){
         for(const tag of approved)chip(assigned.chips,tag);
@@ -3715,7 +3715,8 @@ async function reviewPanel(offset=0) {
         for(const tag of removed){
           const el=append(deletion.chips,"span","");el.className="semantic-tag-chip";
           append(el,"span",tag).className="semantic-tag-path";
-          button(el,item.reindex?"Restore":"Undo",()=>{tags.add(tag);reviewDirty=true;render();},"quiet").setAttribute("aria-label","Restore "+tag);
+          const restore=button(el,"↶",()=>{tags.add(tag);reviewDirty=true;render();},"quiet tag-chip-action");
+          restore.setAttribute("aria-label","Restore "+tag);restore.title="Restore "+tag;
         }
       }
       if(item.reindex){
