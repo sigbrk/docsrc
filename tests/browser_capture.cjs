@@ -364,15 +364,14 @@ async function waitUntil(check, description, timeout=30000) {
     await page.locator("#staging-nav-count").filter({hasText:/^1$/}).waitFor();
     assert.equal(await staged.locator(".rendered-markdown").count(),1);
     assert.equal(await staged.getByRole("button",{name:/Read acquired content/}).count(),0);
-    assert.equal(await staged.locator(".stage-toggle").getAttribute("aria-expanded"),"true");
+    assert.equal(await staged.locator(".stage-toggle").count(),0);
+    await staged.locator("footer").getByRole("link",{name:"Download Acquired Markdown",exact:true}).waitFor();
     await staged.locator(".stage-details summary").click();
     await staged.locator("pre").filter({hasText:"private_marker()"}).waitFor();
     assert.equal(await staged.locator("pre").last().textContent(),reason);
     assert.equal(await staged.locator("script").count(),0);
-    await staged.getByRole("button",{name:/^Close review [a-f0-9]{32}$/}).click();
-    assert.equal(await staged.locator(".rendered-markdown").count(),0);
-    await staged.getByRole("button",{name:/^Review [a-f0-9]{32}$/}).click();
-    await staged.locator(".rendered-markdown").waitFor();
+    assert.equal(await staged.getByRole("button",{name:/^(Close review|Review) [a-f0-9]{32}$/}).count(),0);
+    assert.equal(await staged.locator(".rendered-markdown").isVisible(),true);
     const aside=page.waitForResponse(r=>r.url().endsWith("/actions")&&r.status()===200);
     await staged.getByRole("button",{name:"Set aside",exact:true}).click();
     await aside;
@@ -381,7 +380,7 @@ async function waitUntil(check, description, timeout=30000) {
     await page.locator("#staging-nav-count").waitFor({state:"hidden"});
     await page.getByRole("group",{name:"Staging views"}).getByRole("button",{name:"Set aside",exact:true}).click();
     await staged.getByRole("button",{name:"Restore to inbox",exact:true}).waitFor();
-    assert.equal(await staged.locator(".rendered-markdown").count(),0);
+    await staged.locator(".rendered-markdown").filter({hasText:"A staged browser input"}).waitFor();
     assert.equal(await page.locator('[data-stage-view="filtered"]').getAttribute("aria-pressed"),"true");
     const restore=page.waitForResponse(r=>r.url().endsWith("/actions")&&r.status()===200);
     await staged.getByRole("button",{name:"Restore to inbox",exact:true}).click();
@@ -389,7 +388,7 @@ async function waitUntil(check, description, timeout=30000) {
     await page.locator("#status").filter({hasText:"Restored to Inbox."}).waitFor();
     await staged.waitFor({state:"detached"});
     await page.getByRole("group",{name:"Staging views"}).getByRole("button",{name:"Inbox",exact:true}).click();
-    await staged.getByRole("button",{name:/^Review [a-f0-9]{32}$/}).click();
+    await staged.locator(".rendered-markdown").filter({hasText:"A staged browser input"}).waitFor();
     const action=page.waitForResponse(r=>r.url().endsWith("/actions")&&r.status()===200);
     await staged.getByRole("button",{name:"Approve",exact:true}).click();
     await action;
@@ -1042,6 +1041,10 @@ async function waitUntil(check, description, timeout=30000) {
       body:JSON.stringify({items:[{...savedRow,is_current:true}]})}));
     await page.route(versionPreviewPattern,route=>route.fulfill({status:200,contentType:"application/json",
       body:JSON.stringify(savedRow.preview)}));
+    const tweetDetailPattern="**/collections/reference/staging/"+"a".repeat(32);
+    await page.route(tweetDetailPattern,route=>route.fulfill({status:200,contentType:"application/json",
+      body:JSON.stringify({candidate_id:"a".repeat(32),state:"inbox",retrieval:"unacquired",revision:1,
+        auto_acquire:false,input:{locator:preview.url,profile:"tweet"},tweet_preview:preview})}));
     const tweetActionPattern="**/collections/reference/staging/"+"a".repeat(32)+"/actions";
     await page.route(tweetActionPattern,route=>{
       assert.equal(route.request().postDataJSON().action,"save_tweet");
@@ -1060,9 +1063,9 @@ async function waitUntil(check, description, timeout=30000) {
       assert.equal(await tweet.locator(".staged-tweet-text").first().textContent(),tweetText);
       assert.equal(await tweet.locator("blockquote .staged-tweet-text").textContent(),"Quoted fixture post");
       assert.equal(await tweet.locator("script,img").count(),0);
-      assert.equal(await tweet.getByRole("button",{name:"Save",exact:true}).isVisible(),true);
+      await tweet.locator("footer").getByRole("button",{name:"Save",exact:true}).waitFor({state:"visible"});
       assert.ok(!(await tweet.getByRole("button",{name:"Set aside",exact:true}).getAttribute("class")||"").includes("quiet"));
-      assert.equal(await tweet.getByRole("button",{name:"Review "+"a".repeat(32),exact:true}).getAttribute("aria-expanded"),"false");
+      assert.equal(await tweet.getByRole("button",{name:"Review "+"a".repeat(32),exact:true}).count(),0);
       await tweet.getByRole("checkbox").check();
       assert.equal(await page.getByRole("button",{name:"Save selected",exact:true}).isVisible(),true);
       await tweet.getByRole("button",{name:"Save",exact:true}).click();
@@ -1077,7 +1080,7 @@ async function waitUntil(check, description, timeout=30000) {
         .getByRole("button",{name:"Versions",exact:true}).count(),0);
       assert.equal(await inline.locator("footer").getByRole("button",{name:"Correct metadata",exact:true}).count(),1);
     }finally{
-      for(const pattern of [stagingPattern,tweetActionPattern,librarySearchPattern,versionsPattern,versionPreviewPattern])
+      for(const pattern of [stagingPattern,tweetDetailPattern,tweetActionPattern,librarySearchPattern,versionsPattern,versionPreviewPattern])
         await page.unroute(pattern);
     }
     if(!trusted) {

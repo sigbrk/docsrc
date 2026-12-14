@@ -179,7 +179,7 @@ Each review entry displays its recorded model and explicit Codex reasoning
 effort; implicit defaults cannot be reconstructed historically. Wide review
 cards place both summaries in one shared row above aligned source and tag
 columns, stacking on narrower screens without nested scrolling. Document
-actions and original-note downloads are in the footer.
+actions and original-note downloads are in the footer. Staging likewise loads available source bodies automatically, keeps one rendered representation per output, and places its acquisition, approval and Markdown-download actions in the card footer. Evidence metadata may still be inspected separately within the card; the source text is never hidden.
 The dashboard loads the bounded taxonomy into a collection-local client cache.
 Search by path, label or alias, choose from the filtered dropdown, or create a
 new path. Edit one or several document tag sets; previously committed
