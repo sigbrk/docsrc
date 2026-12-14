@@ -304,6 +304,10 @@ serve(state,0,authentication="required")
         preview_path="/api/v2/collections/reference/library/"+item["source_id"]+"/versions/"+item["version_id"]+"/body-preview"
         preview=self.owner_call("GET",preview_path)
         self.assertEqual(preview["text"].strip(),"Original funding analysis.")
+        cards=self.owner_call("POST","/api/v2/library/search",{"dashboard_previews":True})["items"]
+        card=next(row for row in cards if row["source_id"]==item["source_id"])
+        self.assertIn("Original funding analysis.",json.dumps(card["preview"]["nodes"]))
+        self.assertFalse(card["preview"]["truncated"])
         self.assertFalse(preview["truncated"])
         self.assertEqual(self.http("GET",preview_path)[0],401)
         self.assertEqual(self.http("GET",preview_path,headers=self.bearer(reader))[0],403)

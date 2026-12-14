@@ -172,7 +172,7 @@ progress::-moz-progress-bar{background:var(--accent);border-radius:8px}
 .table-scroll tr:last-child td{border-bottom:none}
 pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:480px;overflow-y:auto;font:12px/1.65 ui-monospace,SFMono-Regular,Consolas,monospace;background:var(--surface-2);border:1px solid var(--border);border-radius:8px;padding:14px}
 pre.source-preview{font:14px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;max-height:540px}
-.source-summary{color:var(--text);line-height:1.65}
+.source-summary{color:var(--muted);line-height:1.65}
 .form-grid,#index-config,#research-form,.capture-form,#tag-form{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:start;gap:14px}
 #tag-form{grid-template-columns:minmax(0,1fr)}
 #tag-form textarea{width:100%}
@@ -580,10 +580,17 @@ pre.source-preview{font:14px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",sys
 #library-reindex-dialog{width:min(580px,calc(100% - 32px))}
 @media(max-width:480px){#library-reindex-dialog{padding:16px}}
 
-/* Keep source management adjacent to its source, clear of the sticky header. */
-#library-detail:empty{display:none}
-#library-detail{scroll-margin-top:calc(var(--top-height) + 20px)}
-#library-detail>.row-heading{align-items:center}
+/* One source card, with only task-specific dialogs when needed. */
+.library-card{scroll-margin-top:calc(var(--top-height) + 20px)}
+.library-source-body{min-width:0;margin:14px 0}
+.source-card-footer{display:flex;align-items:center;flex-wrap:wrap;gap:8px 12px;width:100%;padding-top:12px;border-top:1px solid var(--border)}
+.source-card-footer button{margin:0}
+.library-card>.source-card-footer,.review-document>.source-card-footer{margin-top:12px}
+#library-action-dialog{width:min(640px,calc(100% - 32px));max-height:calc(100dvh - 32px);overflow:auto;padding:22px;border:1px solid var(--border);border-radius:var(--radius);background:var(--surface);color:var(--text)}
+#library-action-dialog::backdrop{background:#15121b80}
+#library-action-dialog .form-grid{width:100%}
+#library-action-dialog .library-action-feedback{grid-column:1/-1}
+#library-action-dialog .library-action-feedback:empty{display:none}
 #library-all-tags .library-tag-label{flex:1;min-width:0;text-align:left}
 
 /* Review each source and its tag decisions side by side when space permits.
@@ -592,9 +599,14 @@ pre.source-preview{font:14px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",sys
 .review-split{display:grid;grid-template-columns:minmax(0,1fr);width:100%;gap:18px;align-items:start}
 .review-reading-pane,.review-tags-pane{display:grid;gap:8px;min-width:0;align-items:start}
 .review-model{margin:0 0 4px;font-size:12px;overflow-wrap:anywhere}
-.review-reading-pane .reindex-summaries{grid-template-columns:minmax(0,1fr)}
+.review-document>.reindex-summaries{width:100%;margin:4px 0 10px;align-items:stretch}
+.review-document>.review-ai-summary{margin-bottom:10px}
+.review-reading-pane .review-source-preview{border:0;margin:0;padding:0}
+.review-tags-pane .review-tag-groups{margin:0}
+@container (max-width:759px){.review-document>.reindex-summaries{grid-template-columns:minmax(0,1fr)}}
 @container (min-width:760px){
   .review-split{grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:20px}
   .review-tags-pane{border-left:1px solid var(--border);padding-left:16px}
+  .review-document>.reindex-summaries{grid-template-columns:repeat(2,minmax(0,1fr))}
   .review-tags-pane .review-tag-groups{border-top:0;padding-top:0}
 }

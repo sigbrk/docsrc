@@ -31,14 +31,14 @@ function sessionDetails(session) {
   field("trusted-warning").hidden=session.authentication!=="trusted"||["127.0.0.1","localhost"].includes(location.hostname);
 }
 function requireSignIn(message="Your session is no longer valid. Sign in again to continue.") {
-  sessionSuspended=true;
+  closeLibraryAction();sessionSuspended=true;
   field("dashboard").hidden=true;field("login-brand").hidden=false;
   field("reconnect-card").hidden=true;field("connect").hidden=false;
   field("notice").classList.remove("error");
   field("status").textContent=message;
 }
 function requireReconnect(message,reload=false) {
-  sessionSuspended=true;
+  closeLibraryAction();sessionSuspended=true;
   field("dashboard").hidden=true;field("login-brand").hidden=false;field("connect").hidden=true;
   field("reconnect-card").hidden=false;field("reconnect-message").textContent=message;
   field("reconnect").textContent=reload?"Reload workspace":"Retry connection";
@@ -486,7 +486,7 @@ async function connected(session) {
   field("token").value="";field("connect").hidden=true;field("dashboard").hidden=false;
   if(resume){
     field("status").textContent="Signed in. Your unsaved edits are unchanged.";
-    for(const p of reviewPreviews)if(p.open&&p.state==="error")setReviewPreview(p,true);
+    for(const p of reviewPreviews)if(p.state==="error")queueReviewPreview(p);
     void pumpReviewPreviews();
     return;
   }
@@ -1399,10 +1399,25 @@ async function openCapturedSource(source,version){
   const data=await call("/api/v2/library/"+source+"/versions");
   const current=data.items.find(v=>v.is_current);
   if(!current)throw Error("This source is no longer available.");
-  if(version&&!data.items.some(v=>v.version_id===version))throw Error("This saved version is no longer available.");
+  const chosen=version?data.items.find(v=>v.version_id===version):current;
+  if(!chosen)throw Error("This saved version is no longer available.");
   activeLibraryTab="sources";
   await showPage("library-page");
-  await libraryDetail({...current,source_id:source},version,data);
+  const results=field("library-results");
+  let card=[...results.children].find(el=>el.dataset.sourceId===source&&el.dataset.versionId===chosen.version_id);
+  if(!card){
+    // A receipt can refer to an exact historical version or a source
+    // outside the current page/filter. Use the same source-card renderer.
+    const epoch=libraryLoadEpoch,collection=selectedCollection;
+    const value=await call("/api/v2/library/"+source+"/versions/"+chosen.version_id+"/preview");
+    if(epoch!==libraryLoadEpoch||collection!==selectedCollection||activePage!=="library-page")return;
+    const record={...chosen,source_id:source,preview:{nodes:value.nodes,truncated:value.body_truncated??value.truncated}};
+    clearLibrarySelection();results.replaceChildren();
+    libraryRows=chosen.is_current?[record]:[];libraryNext=null;field("library-next").hidden=true;
+    card=renderLibraryCard(record,"all",!chosen.is_current);
+    results.append(card);syncLibrarySelection();
+  }
+  card.scrollIntoView({block:"start",behavior:"auto"});
 }
 async function openCapturedCandidate(id,state){
   setStageView(state==="filtered"?"filtered":"inbox");
@@ -1788,12 +1803,36 @@ function contentDisclosure(parent,label,path,initial=null){
 const MAX_LIBRARY_SELECTION=100;
 const librarySelection=new Map();
 let libraryRows=[],libraryLoadEpoch=0,libraryLoading=false,libraryBatchBusy=false,libraryBatchPlan=null,libraryFilterSignature="",libraryWithdrawn=false;
-let libraryDetailEpoch=0;
-function clearLibraryDetails(){
-  ++libraryDetailEpoch;
-  const detail=field("library-detail");
-  detail.replaceChildren();
-  field("library-next").after(detail);
+function closeLibraryAction(){
+  const dialog=field("library-action-dialog");
+  if(dialog?.open)dialog.close();
+}
+field("library-action-dialog").addEventListener("cancel",event=>{
+  if(libraryBatchBusy)event.preventDefault();
+});
+function libraryAction(title,sourceTitle){
+  const dialog=field("library-action-dialog");dialog.replaceChildren();
+  append(dialog,"h3",title).id="library-action-title";
+  quietText(dialog,sourceTitle);
+  return dialog;
+}
+async function commitLibraryAction(path,body,message){
+  const dialog=field("library-action-dialog");
+  if(!dialog.open||librarySelectionLocked())return;
+  const controls=[...dialog.querySelectorAll("button,input,textarea")];
+  const feedback=dialog.querySelector(".library-action-feedback");
+  libraryBatchBusy=true;syncLibrarySelection();
+  for(const control of controls)control.disabled=true;
+  feedback.textContent="Applying…";
+  try{await call(path,body);}
+  catch(error){
+    feedback.textContent=error.message+" Check the current source before retrying an unconfirmed action.";
+    return;
+  }finally{
+    libraryBatchBusy=false;syncLibrarySelection();
+    for(const control of controls)control.disabled=false;
+  }
+  dialog.close();await library();field("status").textContent=message;
 }
 function librarySelectionLocked(){
   return libraryLoading||libraryBatchBusy||!!libraryBatchPlan||libraryTagSelecting;
@@ -1815,6 +1854,7 @@ function syncLibrarySelection(){
     box.disabled=locked;
     box.closest("section").classList.toggle("library-selected",box.checked);
   }
+  for(const control of field("library-results").querySelectorAll(".library-card-action"))control.disabled=locked;
   field("library-next").disabled=locked;
   field("show-withdrawn").disabled=libraryBatchBusy||!!libraryBatchPlan;
   for(const el of field("library-filters").querySelectorAll("input,select,button"))el.disabled=libraryBatchBusy||!!libraryBatchPlan;
@@ -1860,7 +1900,7 @@ async function previewLibraryBatch(){
   const selection=[...librarySelection.values()],collection=selectedCollection;
   const panel=field("library-batch-confirmation");
   libraryBatchBusy=true;syncLibrarySelection();
-  clearLibraryDetails();
+  closeLibraryAction();
   panel.replaceChildren();panel.hidden=false;
   append(panel,"p","Checking deletion plans for "+selection.length+" selected sources…");
   append(panel,"progress","").setAttribute("aria-label","Checking deletion plans");
@@ -2090,7 +2130,7 @@ function syncLibraryTagChoice(){
 }
 function clearLibraryRowsForTagNavigation(){
   libraryRows=[];libraryNext=null;field("library-next").hidden=true;
-  clearLibraryDetails();field("library-results").replaceChildren();
+  closeLibraryAction();field("library-results").replaceChildren();
 }
 async function selectLibraryTag(path){
   if(libraryBatchBusy||libraryBatchPlan||libraryTagSelecting||activeLibraryTab!=="tags")return;
@@ -2200,7 +2240,7 @@ field("library-select-tags").onclick=report(()=>{
   if(libraryBatchBusy||libraryBatchPlan||libraryTagPlan)return;
   if(libraryTagSelecting)resetTagSelection();
   else{
-    clearLibrarySelection();clearLibraryDetails();
+    clearLibrarySelection();closeLibraryAction();
     libraryTagSelecting=true;renderLibraryTags();
   }
   syncLibrarySelection();
@@ -2324,33 +2364,49 @@ async function library(offset=0,keepSelection=false,refreshTags=true) {
   }
   finally{if(epoch===libraryLoadEpoch){libraryLoading=false;syncLibrarySelection();}}
   if(epoch!==libraryLoadEpoch||collection!==selectedCollection||activePage!=="library-page")return;
-  const panel=field("library-results");clearLibraryDetails();panel.replaceChildren();
+  const panel=field("library-results");closeLibraryAction();panel.replaceChildren();
   libraryRows=data.items;
   for(const row of data.items) {
     // A newly accepted version must be selected explicitly.
     if(librarySelection.has(row.source_id)&&librarySelection.get(row.source_id).version_id!==row.version_id)
       librarySelection.delete(row.source_id);
-    const section=append(panel,"section","");section.dataset.sourceId=row.source_id;
-    const heading=append(section,"div","");heading.className="library-card-heading";
-    const label=append(heading,"label","");label.className="library-select";
-    const check=append(label,"input","");check.type="checkbox";check.dataset.source=row.source_id;
-    check.setAttribute("aria-label","Select "+row.metadata.title);
-    check.onchange=report(()=>setLibrarySelected(row,check.checked));
-    append(heading,"h3",row.metadata.title);
-    quietText(section,[row.kind,row.date_key||"Unknown date",...row.metadata.authors,"Coverage: "+humanLabel(row.coverage)].filter(Boolean).join(" · "));
-    if(row.semantic_summary)append(section,"p",row.semantic_summary).className="source-summary";
-    const tags=[...new Set([...(origin==="semantic"?[]:row.metadata.tags||[]),...(origin==="manual"?[]:row.semantic_tags||[])])];
-    if(tags.length)tagList(section,tags);
-    const version="/api/v2/library/"+row.source_id+"/versions/"+row.version_id;
-    button(section,row.version_count>1?"Versions":"Manage source",()=>libraryDetail(row));
-    obsidianLink(section,row);
-    contentDisclosure(section,"Read saved content",version+"/preview",row.preview||null);
-    link(section,"Download Markdown",version+"/markdown",true);
+    panel.append(renderLibraryCard(row,origin));
   }
   if(!data.items.length)emptyState(panel,"No matching saved sources.");
   if(data.unindexed)append(panel,"p",data.unindexed+" unindexed sources require reconciliation.");
   libraryNext=data.next_offset;field("library-next").hidden=libraryNext===null;
   syncLibrarySelection();
+}
+function renderLibraryCard(row,origin,historical=false){
+  const section=document.createElement("section");section.className="library-card";
+  section.dataset.sourceId=row.source_id;section.dataset.versionId=row.version_id;
+  const heading=append(section,"div","");heading.className="library-card-heading";
+  if(!historical){
+    const label=append(heading,"label","");label.className="library-select";
+    const check=append(label,"input","");check.type="checkbox";check.dataset.source=row.source_id;
+    check.setAttribute("aria-label","Select "+row.metadata.title);
+    check.onchange=report(()=>setLibrarySelected(row,check.checked));
+  }
+  append(heading,"h3",row.metadata.title);
+  quietText(section,[historical?"Historical capture":row.kind,row.date_key||row.metadata.published_at||"Unknown date",
+    ...row.metadata.authors,"Coverage: "+humanLabel(row.coverage)].filter(Boolean).join(" · "));
+  if(row.semantic_summary)append(section,"p",row.semantic_summary).className="source-summary";
+  const tags=[...new Set([...(origin==="semantic"?[]:row.metadata.tags||[]),
+    ...(origin==="manual"?[]:row.semantic_tags||[])])];
+  if(tags.length)tagList(section,tags);
+  const base="/api/v2/library/"+row.source_id,version=base+"/versions/"+row.version_id;
+  const body=append(section,"div","");body.className="library-source-body";
+  renderSourceMarkdown(body,row.preview.nodes);
+  if(row.preview.truncated)quietText(body,"Preview limited to 64 KiB. Download the Markdown for the rest.");
+  const footer=append(section,"footer","");footer.className="toolbar source-card-footer";
+  if(!historical){
+    button(footer,"Plan permanent deletion",()=>deletionPlan(row),"danger library-card-action");
+    button(footer,"Correct metadata",()=>metadataForm(row),"library-card-action");
+    button(footer,"Reindex",()=>openReindex([{source_id:row.source_id,version_id:row.version_id,title:row.metadata.title}]),"library-card-action");
+  }
+  link(footer,"Download Markdown",version+"/markdown",true);
+  obsidianLink(footer,row);
+  return section;
 }
 field("library-filters").onsubmit=report(()=>library());
 field("library-source-tag-origin").onchange=report(()=>library());
@@ -2362,75 +2418,46 @@ field("show-withdrawn").onclick=report(async()=>{
   if(epoch!==libraryLoadEpoch||collection!==selectedCollection||activePage!=="library-page")return;
   libraryWithdrawn=true;libraryRows=[];clearLibrarySelection();
   const panel=field("library-results");
-  clearLibraryDetails();panel.replaceChildren();field("library-next").hidden=true;
-  for(const item of data.items){const row=append(panel,"section",item.source_id+" · withdrawn");
-    button(row,"Plan permanent deletion",()=>deletionPlan("/api/v2/library/"+item.source_id,field("library-detail")));}
+  closeLibraryAction();panel.replaceChildren();field("library-next").hidden=true;
+  for(const item of data.items){
+    const row=append(panel,"section",item.source_id+" · withdrawn");
+    const footer=append(row,"footer","");footer.className="toolbar source-card-footer";
+    button(footer,"Plan permanent deletion",()=>deletionPlan(item),"danger library-card-action");
+  }
   if(!data.items.length)emptyState(panel,"No withdrawn sources.");
 });
-async function libraryDetail(record,selectedVersion=null,versions=null) {
-  if(libraryTagSelecting||libraryBatchBusy||libraryBatchPlan)throw Error("Finish or cancel the current library selection first.");
-  const base="/api/v2/library/"+record.source_id,epoch=libraryLoadEpoch,collection=selectedCollection;
-  const detailEpoch=++libraryDetailEpoch;
-  const data=versions||await call(base+"/versions");
-  if(libraryTagSelecting||libraryBatchBusy||epoch!==libraryLoadEpoch||detailEpoch!==libraryDetailEpoch||
-      collection!==selectedCollection||activePage!=="library-page")return;
-  const panel=field("library-detail");panel.replaceChildren();
-  const card=[...field("library-results").querySelectorAll(":scope>section")].find(el=>el.dataset.sourceId===record.source_id);
-  if(card)card.after(panel);else field("library-next").after(panel);
-  const heading=append(panel,"div","");heading.className="row-heading";
-  append(heading,"h3",record.metadata.title);
-  button(heading,"Close",clearLibraryDetails,"quiet");
-  if(record.metadata.source_url) {
-    const url=new URL(record.metadata.source_url);
-    if(["https:","http:"].includes(url.protocol)&&!url.username&&!url.password)link(panel,"Open original",url.href);
-  }
-  const preview=append(panel,"section","");
-  for(const v of data.items) {
-    const row=append(panel,"section","");
-    badge(row,v.is_current?"current":"historical",v.is_current?"good":"neutral");
-    quietText(row,shortDate(v.accepted_at)+" · "+v.version_id+" · Coverage: "+humanLabel(v.coverage));
-    obsidianLink(row,v);
-    const version=base+"/versions/"+v.version_id;
-    const disclosure=contentDisclosure(row,"Read saved content",version+"/preview");
-    if(v.version_id===selectedVersion)disclosure.querySelector("button").click();
-    link(row,"Download Markdown",version+"/markdown",true);
-    button(row,"Artifacts",async()=>{
-      const manifests=await call(version+"/artifacts");preview.replaceChildren();
-      for(const asset of manifests.items)link(preview,"Download "+asset.name,version+"/artifact?"+
-        new URLSearchParams({role:asset.role,name:asset.name}),true);
-    });
-  }
-  button(panel,"Withdraw access",async()=>{
-    if(!confirm("Withdraw normal access? Stored files are retained. This is not deletion."))return;
-    await call(base+"/withdraw",{version_id:record.version_id});await library();
-    field("status").textContent="Source withdrawn. Files retained.";
-  });
-  button(panel,"Plan permanent deletion",()=>deletionPlan(base,preview),"danger");
-  button(panel,"Correct metadata",()=>metadataForm(record,base,preview));
-  const current=data.items.find(v=>v.is_current);
-  if(current)button(panel,"Reindex",()=>openReindex([{source_id:record.source_id,
-    version_id:current.version_id,title:record.metadata.title}]));
-  panel.scrollIntoView({block:"start",behavior:"auto"});
-}
-async function deletionPlan(base,preview) {
-  const plan=await call(base+"/delete-plan");preview.replaceChildren();
-  append(preview,"h3","Deletion plan");append(preview,"p",plan.versions.length+" versions · "+
-    plan.files.filter(f=>f.action==="delete").length+" exclusive files · "+plan.files.filter(f=>f.action==="preserve").length+" shared files retained");
+async function deletionPlan(record){
+  if(librarySelectionLocked()||activePage!=="library-page")return;
+  const base="/api/v2/library/"+record.source_id,collection=selectedCollection;
+  libraryBatchBusy=true;syncLibrarySelection();
+  let plan;
+  try{plan=await call(base+"/delete-plan");}
+  finally{libraryBatchBusy=false;syncLibrarySelection();}
+  if(collection!==selectedCollection||activePage!=="library-page")return;
+  if(plan.current_version_id!==record.version_id)throw Error("Source changed. Refresh Library before planning deletion.");
+  const dialog=libraryAction("Permanent deletion",record.metadata?.title||"Withdrawn source");
+  quietText(dialog,plan.versions.length+" versions · "+
+    plan.files.filter(f=>f.action==="delete").length+" exclusive files to delete · "+
+    plan.files.filter(f=>f.action==="preserve").length+" shared files retained");
   if(plan.blockers.length){
-    badge(preview,"Deletion blocked","danger");
-    const list=append(preview,"ul","");for(const blocker of plan.blockers)append(list,"li",blocker);
-  }else badge(preview,plan.can_delete?"Ready for confirmation":"Not ready",plan.can_delete?"warn":"neutral");
-  tableRows(preview,["File","Action"],plan.files.map(f=>[f.path,humanLabel(f.action)]));
-  detailList(collapsible(preview,"Exact plan details"),[["Plan digest",plan.digest]]);
-  if(plan.can_delete)button(preview,"Confirm exact deletion",async()=>{
-    if(!confirm("Permanently remove this source and its exclusively owned files?"))return;
-    await call(base+"/delete",{digest:plan.digest});await library();field("status").textContent="Managed source deleted.";
-  },"danger solid");
+    badge(dialog,"Deletion blocked","danger");
+    const list=append(dialog,"ul","");for(const blocker of plan.blockers)append(list,"li",blocker);
+  }else badge(dialog,plan.can_delete?"Ready for confirmation":"Not ready",plan.can_delete?"warn":"neutral");
+  const files=collapsible(dialog,"Exact files ("+plan.files.length+")");
+  tableRows(files,["File","Action"],plan.files.map(f=>[f.path,humanLabel(f.action)]));
+  detailList(collapsible(dialog,"Plan digest"),[["Digest",plan.digest]]);
+  quietText(dialog,"All versions and exclusively owned files will be permanently removed. Shared files remain.");
+  quietText(dialog,"").className="muted library-action-feedback";
+  const footer=append(dialog,"div","");footer.className="toolbar";
+  if(plan.can_delete)button(footer,"Confirm exact deletion",()=>commitLibraryAction(base+"/delete",{digest:plan.digest},"Managed source deleted."),"danger solid");
+  button(footer,"Cancel",closeLibraryAction);
+  dialog.showModal();
 }
-function metadataForm(record,base,panel) {
-  panel.replaceChildren();append(panel,"h3","Correct metadata");
-  const form=append(panel,"form","");form.className="form-grid";
-  function input(label,value,area=false) {
+function metadataForm(record){
+  if(librarySelectionLocked()||activePage!=="library-page")return;
+  const base="/api/v2/library/"+record.source_id,dialog=libraryAction("Correct metadata",record.metadata.title);
+  const form=append(dialog,"form","");form.className="form-grid";
+  function input(label,value,area=false){
     const l=append(form,"label",label+" ");
     const el=append(l,area?"textarea":"input","");
     el.value=value;return el;
@@ -2439,7 +2466,10 @@ function metadataForm(record,base,panel) {
   const authors=input("Authors (one per line)",record.metadata.authors.join("\n"),true);
   const tags=input("Tags (one per line)",record.metadata.tags.join("\n"),true);
   const date=input("Published date",record.metadata.published_at||"");
-  append(form,"button","Save metadata");
+  quietText(form,"").className="muted library-action-feedback";
+  const footer=append(form,"div","");footer.className="toolbar";
+  append(footer,"button","Save metadata").className="primary";
+  button(footer,"Cancel",closeLibraryAction);
   let previous=null;
   form.onsubmit=report(async()=>{
     const list=el=>el.value.split(/\r?\n/).map(v=>v.trim()).filter(Boolean);
@@ -2447,16 +2477,16 @@ function metadataForm(record,base,panel) {
       published_at:date.value||null,clear_date:!date.value};
     const key=JSON.stringify(body);
     if(!previous||previous.key!==key)previous={key,id:requestId()};
-    await call(base+"/metadata",{...body,request_id:previous.id});
-    await library();field("status").textContent="Metadata saved.";
+    await commitLibraryAction(base+"/metadata",{...body,request_id:previous.id},"Metadata saved.");
   });
+  dialog.showModal();
 }
 
 // Owner-only semantic research dashboard. All model calls are prepared and
 // executed by the server's existing bounded worker, never in the browser.
 let indexState, indexFormRevision=0, indexTopics=[], indexSignature, indexPollBusy=false;
 let indexTopicRevision=null,reviewRevision=null,reviewOffset=0,reviewNext=null,reviewLoaded=false,reviewDirty=false;
-let reviewPreviews=[],reviewPreviewsExpanded=true,reviewPreviewBusy=false;
+let reviewPreviews=[],reviewPreviewBusy=false;
 let reviewModeRevision=null,reviewSavedMode=null;
 const reviewSelected=new Map();
 let authorNext=null, dossierNext=null, researchNext=null, researchSelection=null;
@@ -3533,54 +3563,36 @@ function reviewPreviewsVisible(){
   return activePage==="index-page"&&activeIndexTab==="index-review-view"&&
     !field("index-review-view").hidden&&!document.hidden&&!sessionSuspended;
 }
-function updateReviewExpandControl(){
-  const control=field("review-expand-all");
-  const anyOpen=reviewPreviews.some(p=>p.open);
-  control.disabled=!reviewPreviews.length;
-  control.textContent=anyOpen?"Collapse all sources":"Expand all sources";
-}
-function setReviewPreview(p,open){
-  p.open=open;p.generation++;p.state=open?"queued":"closed";
-  p.preview.hidden=!open;p.preview.replaceChildren();
-  p.toggle.textContent=open?"Hide source":"Read source";
-  p.toggle.setAttribute("aria-expanded",String(open));
-  if(open)quietText(p.preview,"Loading source…");
+function queueReviewPreview(p){
+  p.state="queued";p.preview.replaceChildren();quietText(p.preview,"Loading source…");
 }
 async function pumpReviewPreviews(){
   if(reviewPreviewBusy||!reviewPreviewsVisible())return;
   reviewPreviewBusy=true;
   try{
     while(reviewPreviewsVisible()){
-      const p=reviewPreviews.find(x=>x.open&&x.state==="queued"&&x.preview.isConnected);
+      const p=reviewPreviews.find(x=>x.state==="queued"&&x.preview.isConnected);
       if(!p)break;
-      const generation=p.generation;p.state="loading";
+      p.state="loading";
       try{
         const value=await call(p.version+"/body-preview");
-        if(!p.open||p.generation!==generation||!p.preview.isConnected)continue;
+        if(!p.preview.isConnected)continue;
         p.preview.replaceChildren();renderSourceMarkdown(p.preview,value.nodes);
         if(value.truncated)quietText(p.preview,"Preview limited to 64 KiB. Download the original note for the rest.");
         p.state="loaded";
       }catch(error){
-        if(!p.open||p.generation!==generation||!p.preview.isConnected)continue;
+        if(!p.preview.isConnected)continue;
         p.preview.replaceChildren();quietText(p.preview,error.message);
         p.state="error";
-        button(p.preview,"Retry source",()=>{setReviewPreview(p,true);void pumpReviewPreviews();},"quiet");
+        button(p.preview,"Retry source",()=>{queueReviewPreview(p);void pumpReviewPreviews();},"quiet");
       }
     }
   }finally{
     reviewPreviewBusy=false;
-    // A fast close/reopen or sign-in can enqueue more work while the
-    // previous request is settling. Nothing is loaded off-tab.
-    if(reviewPreviewsVisible()&&reviewPreviews.some(p=>p.open&&p.state==="queued"&&p.preview.isConnected))
+    if(reviewPreviewsVisible()&&reviewPreviews.some(p=>p.state==="queued"&&p.preview.isConnected))
       void pumpReviewPreviews();
   }
 }
-field("review-expand-all").onclick=report(()=>{
-  const open=!reviewPreviews.some(p=>p.open);
-  reviewPreviewsExpanded=open;
-  for(const p of reviewPreviews)if(p.open!==open)setReviewPreview(p,open);
-  updateReviewExpandControl();void pumpReviewPreviews();
-});
 document.addEventListener("visibilitychange",()=>{if(!document.hidden)void pumpReviewPreviews();});
 
 async function reviewPanel(offset=0) {
@@ -3610,27 +3622,18 @@ async function reviewPanel(offset=0) {
     else if(item.mode==="review-all")badge(row,"Review all assignments","warn");
     quietText(row,[item.date_key,...item.authors].filter(Boolean).join(" · "));
     if(!item.reindex)quietText(row,"Indexed with "+reviewModelLabel(item.model)).classList.add("review-model");
-    const split=append(row,"div","");split.className="review-split";
-    const reading=append(split,"div","");reading.className="review-reading-pane";
-    const editing=append(split,"div","");editing.className="review-tags-pane";
-    if(item.reindex)renderReindexSummaries(reading,item.reindex);
+    if(item.reindex)renderReindexSummaries(row,item.reindex);
     else{
-      const summary=append(reading,"div","");summary.className="review-ai-summary";
+      const summary=append(row,"div","");summary.className="review-ai-summary";
       append(summary,"span","AI summary").className="summary-label";
       append(summary,"p",item.summary).className="source-summary";
     }
+    const split=append(row,"div","");split.className="review-split";
+    const reading=append(split,"div","");reading.className="review-reading-pane";
+    const editing=append(split,"div","");editing.className="review-tags-pane";
     const version="/api/v2/library/"+item.source_id+"/versions/"+item.version_id;
-    const previewControls=append(reading,"div","");previewControls.className="toolbar source-actions";
-    const preview=document.createElement("div");preview.className="review-source-preview";preview.hidden=true;
-    const p={version,preview,toggle:null,open:false,state:"closed",generation:0};
-    const toggle=button(previewControls,"Read source",()=>{
-      setReviewPreview(p,!p.open);updateReviewExpandControl();void pumpReviewPreviews();
-    },"quiet");
-    p.toggle=toggle;
-    preview.id="review-source-"+item.source_id;
-    toggle.setAttribute("aria-controls",preview.id);toggle.setAttribute("aria-expanded","false");
-    link(previewControls,"Download original note",version+"/markdown",true);
-    reading.append(preview);reviewPreviews.push(p);setReviewPreview(p,reviewPreviewsExpanded);
+    const preview=append(reading,"div","");preview.className="review-source-preview";
+    const p={version,preview,state:"queued"};reviewPreviews.push(p);queueReviewPreview(p);
     const chosen=append(editing,"div","");chosen.className="review-tag-groups";
     const editor=append(editing,"div","");editor.className="topic-inline-editor";editor.hidden=true;
     function render(){
@@ -3689,7 +3692,7 @@ async function reviewPanel(offset=0) {
     }
     render();
     topicPicker(editing,{allowNew:true,placeholder:"Search existing tags or type a new path…"},tag=>{reviewDirty=true;tags.add(tag);render();});
-    const actions=append(editing,"div","");actions.className="toolbar";
+    const actions=append(row,"footer","");actions.className="toolbar source-card-footer";
     button(actions,item.reindex?"Approve replacement":"Save / approve document tags",async()=>{
       await reviewMutation("review-documents",{edits:[documentEdit(item,tags)]});
     },"primary");
@@ -3698,11 +3701,12 @@ async function reviewPanel(offset=0) {
       if(!await confirmInline("Discard this reindex proposal? The active classification will remain unchanged.","Discard proposal"))return;
       await reviewMutation("review-documents",{edits:[{...documentEdit(item,new Set()),action:"discard"}]});
     },"quiet");
+    link(actions,"Download original note",version+"/markdown",true);
   }
   if(!data.items.length)emptyState(panel,"No documents in this review view.");
   field("semantic-review-prev").hidden=offset===0;
   field("semantic-review-next").hidden=reviewNext===null;
-  updateReviewExpandControl();void pumpReviewPreviews();
+  void pumpReviewPreviews();
 }
 async function canReloadReview() {
   return !reviewDirty||await confirmInline("This action reloads the review queue. Unsaved document tag edits will be discarded.","Discard edits and continue");

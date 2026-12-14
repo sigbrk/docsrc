@@ -394,31 +394,29 @@ async function waitUntil(check, description, timeout=30000) {
     await staged.getByRole("button",{name:"Approve",exact:true}).click();
     await action;
     await page.locator("#status").getByRole("button",{name:"Approved and saved to library. · Open in Library",exact:true}).click();
-    await page.locator("#library-detail .rendered-markdown").filter({hasText:"A staged browser input"}).waitFor();
+    await page.locator("#library-results .rendered-markdown").filter({hasText:"A staged browser input"}).waitFor();
     await page.locator("#staging-nav-count").waitFor({state:"hidden"});
     await page.locator("#library-nav-count").filter({hasText:/^1$/}).waitFor();
     const libraryCard=page.locator("#library-results>section").first();
-    assert.equal(await libraryCard.getByRole("button",{name:"Versions",exact:true}).count(),0);
-    const read=libraryCard.getByRole("button",{name:"Read saved content",exact:true});
-    await read.click();
     await libraryCard.locator(".rendered-markdown").filter({hasText:"A staged browser input"}).waitFor();
     assert.ok(!(await libraryCard.locator(".rendered-markdown").textContent()).includes("private_marker"));
-    assert.equal(await libraryCard.getByRole("button",{name:"Hide content",exact:true}).getAttribute("aria-expanded"),"true");
-    await libraryCard.getByRole("button",{name:"Hide content",exact:true}).click();
-    await libraryCard.getByRole("button",{name:"Manage source",exact:true}).click();
-    await page.locator("#library-detail").getByRole("button",{name:"Reindex",exact:true}).waitFor();
-    assert.equal(await libraryCard.evaluate(el=>el.nextElementSibling?.id),"library-detail");
-    await page.locator("#library-detail").getByRole("button",{name:"Reindex",exact:true}).click();
+    assert.equal(await libraryCard.getByRole("button",{name:/^(Versions|Manage source|Read saved content|Hide content|Withdraw access|Artifacts)$/}).count(),0);
+    const libraryFooter=libraryCard.locator("footer");
+    assert.deepEqual(await libraryFooter.locator("button").allTextContents(),["Plan permanent deletion","Correct metadata","Reindex"]);
+    await libraryFooter.getByRole("button",{name:"Correct metadata",exact:true}).click();
+    await page.locator("#library-action-dialog").getByRole("button",{name:"Save metadata",exact:true}).waitFor();
+    await page.locator("#library-action-dialog").getByRole("button",{name:"Cancel",exact:true}).click();
+    assert.equal(await libraryCard.locator(".rendered-markdown").isVisible(),true);
+    await libraryFooter.getByRole("button",{name:"Reindex",exact:true}).click();
     await page.locator("#library-reindex-dialog").waitFor({state:"visible"});
     assert.equal(await page.locator("#reindex-model").inputValue(),"codex");
     await page.locator("#reindex-reasoning").waitFor({state:"visible"});
     assert.equal(await page.locator("#reindex-reasoning").inputValue(),"");
     await page.locator("#library-reindex-cancel").click();
     await page.locator("#library-reindex-dialog").waitFor({state:"hidden"});
-    await page.locator("#library-detail").getByRole("button",{name:"Read saved content",exact:true}).click();
-    await page.locator("#library-detail .rendered-markdown").filter({hasText:"A staged browser input"}).waitFor();
+    assert.equal(await libraryCard.locator(".rendered-markdown").isVisible(),true);
     const downloaded=page.waitForEvent("download");
-    await page.locator("#library-detail").getByRole("link",{name:"Download Markdown",exact:true}).click();
+    await libraryFooter.getByRole("link",{name:"Download Markdown",exact:true}).click();
     const download=await downloaded;
     assert.ok(fs.readFileSync(await download.path(),"utf8").includes("A staged browser input"));
     assert.equal(await libraryCard.getByRole("link",{name:"Open in Obsidian",exact:true}).count(),0);
@@ -648,24 +646,20 @@ async function waitUntil(check, description, timeout=30000) {
     assert.equal(await sourcePreview.locator("script,img").count(),0);
     assert.equal(await sourcePreview.evaluate(el=>getComputedStyle(el).overflowY),"visible");
     assert.equal(await page.locator("#index-run-status").isVisible(),false);
-    await page.getByRole("button",{name:"Collapse all sources",exact:true}).click();
-    assert.equal(await sourcePreview.count(),0);
-    await page.getByRole("button",{name:"Expand all sources",exact:true}).click();
-    await sourcePreview.filter({hasText:"A staged browser input"}).waitFor();
-    await reviewRow.getByRole("button",{name:"Hide source",exact:true}).click();
-    assert.equal(await sourcePreview.count(),0);
-    // Force expired credentials and verify recovery without losing the
-    // selected review row. No mutation is automatically replayed.
+    assert.equal(await page.getByRole("button",{name:/^(Collapse all sources|Expand all sources|Hide source|Read source)$/}).count(),0);
+    assert.equal(await reviewRow.locator("footer").getByRole("link",{name:"Download original note",exact:true}).count(),1);
+    // Reauthenticate on the next explicit review refresh; source content
+    // is never hidden to trigger a read.
     await page.context().clearCookies();
-    await reviewRow.getByRole("button",{name:"Read source",exact:true}).click();
+    await page.getByRole("button",{name:"Refresh review queue",exact:true}).click();
     if(!trusted){
       await page.getByLabel("Access token").waitFor({state:"visible"});
       await page.getByLabel("Access token").fill(owner.token);
       await page.getByRole("button",{name:"Connect",exact:true}).click();
       await page.locator("#status").filter({hasText:"Signed in."}).waitFor();
+      await page.getByRole("button",{name:"Refresh review queue",exact:true}).click();
     }
     await sourcePreview.filter({hasText:"A staged browser input"}).waitFor();
-    await reviewRow.getByRole("button",{name:"Hide source",exact:true}).click();
     assert.equal(await page.locator("#status").filter({hasText:"authentication required"}).count(),0);
     // Inline rename preserves the provisional definition and all assignments.
     await reviewRow.getByRole("button",{name:"Edit tag funding",exact:true}).click();
@@ -746,6 +740,17 @@ async function waitUntil(check, description, timeout=30000) {
         return {left:left.x,right:right.x,top:left.top,rightTop:right.top};
       });
       assert.ok(panes.right>panes.left&&Math.abs(panes.top-panes.rightTop)<2,"Wide review uses aligned source and tag columns");
+      const summaryLayout=await reviewRow.evaluate(el=>{
+        const grid=el.querySelector(":scope > .reindex-summaries");
+        const [a,b]=[...grid.children].map(x=>x.getBoundingClientRect());
+        const split=el.querySelector(":scope > .review-split").getBoundingClientRect();
+        const preview=el.querySelector(".review-source-preview").getBoundingClientRect();
+        return {aligned:Math.abs(a.top-b.top)<2&&b.x>a.x&&split.top>=Math.max(a.bottom,b.bottom),
+          bodyAligned:Math.abs(preview.top-split.top)<2,
+          muted:getComputedStyle(grid.querySelector(".source-summary")).color!==getComputedStyle(el.querySelector(".rendered-markdown")||el).color};
+      });
+      assert.ok(summaryLayout.aligned&&summaryLayout.bodyAligned,"Summaries share a row before aligned text and tags");
+      assert.ok(summaryLayout.muted,"Summary is visually subordinate to the body");
       await page.setViewportSize({width:390,height:844});
       const stacked=await reviewRow.locator(".review-split").evaluate(el=>{
         const [left,right]=[...el.children].map(x=>x.getBoundingClientRect());
@@ -839,15 +844,14 @@ async function waitUntil(check, description, timeout=30000) {
     await page.getByRole("button",{name:"Enable / refresh topic views",exact:true}).click();
     await page.locator("#status").filter({hasText:"Generated author and topic views refreshed."}).waitFor();
     await page.getByRole("button",{name:"Library",exact:true}).click();
-    await page.getByRole("button",{name:"Manage source",exact:true}).click();
     const rows=cli("library","list");
     assert.equal(rows.length,1);
     assert.equal(rows[0].metadata.title,"Supplied text");
     await page.getByRole("button",{name:"Plan permanent deletion",exact:true}).click();
     await page.getByRole("button",{name:"Confirm exact deletion",exact:true}).waitFor();
-    assert.equal(await page.locator("#library-detail pre").count(),0);
-    assert.ok(await page.locator("#library-detail table").count()>0);
-    page.once("dialog",dialog=>dialog.accept());
+    assert.equal(await page.locator("#library-action-dialog pre").count(),0);
+    assert.ok(await page.locator("#library-action-dialog table").count()>0);
+    assert.equal(await page.locator("#library-detail").count(),0);
     await page.getByRole("button",{name:"Confirm exact deletion",exact:true}).click();
     await page.locator("#status").filter({hasText:"Managed source deleted."}).waitFor();
     assert.equal(cli("library","list").length,0);
@@ -864,7 +868,7 @@ async function waitUntil(check, description, timeout=30000) {
     await page.getByRole("button",{name:"Save to library",exact:true}).click();
     await page.locator("#capture-feedback").filter({hasText:"Saved to library"}).waitFor();
     await page.locator("#status").getByRole("button",{name:/Saved to library.*Open in Library/}).click();
-    await page.locator("#library-detail .rendered-markdown").filter({hasText:"Biology-only fixture"}).waitFor();
+    await page.locator("#library-results .rendered-markdown").filter({hasText:"Biology-only fixture"}).waitFor();
     assert.equal(cli("--collection","biology","library","list").length,1);
     assert.equal(cli("--collection","reference","library","list").length,0);
     const countPattern="**/collections/biology/navigation-counts";
@@ -1070,8 +1074,8 @@ async function waitUntil(check, description, timeout=30000) {
       assert.equal(await inline.locator("blockquote").textContent(),"Original parent from another author");
       assert.equal(await inline.getByRole("button",{name:"Versions",exact:true}).count(),0);
       assert.equal(await page.locator("#library-results>section").filter({hasText:"Older versions"})
-        .getByRole("button",{name:"Versions",exact:true}).count(),1);
-      await page.locator("#library-detail .rendered-markdown").filter({hasText:"Author's deep reply"}).waitFor();
+        .getByRole("button",{name:"Versions",exact:true}).count(),0);
+      assert.equal(await inline.locator("footer").getByRole("button",{name:"Correct metadata",exact:true}).count(),1);
     }finally{
       for(const pattern of [stagingPattern,tweetActionPattern,librarySearchPattern,versionsPattern,versionPreviewPattern])
         await page.unroute(pattern);

@@ -389,7 +389,7 @@ class Catalog:
 
     def search(self, actor: Actor, selection: Selection = Selection(), collection: str = "reference",
                *, query: str | None = None, limit: int = 50, offset: int = 0,
-               dashboard_preview: Callable[[bytes],dict] | None = None, tag_origin: str = "all") -> dict:
+               dashboard_preview: Callable[[bytes,str],dict] | None = None, tag_origin: str = "all") -> dict:
         if not 1<=limit<=100:
             raise ValueError("search limit must be 1–100")
         rows=self.rows(actor,selection,collection,query=query,limit=limit+1,offset=offset,tag_origin=tag_origin)
@@ -398,9 +398,9 @@ class Catalog:
             if dashboard_preview is not None:
                 row["version_count"]=self.db.execute(
                     "SELECT count(*) FROM versions WHERE source_id=?",(row["source_id"],)).fetchone()[0]
-                if row["kind"]=="tweet":
-                    # Render verified accepted bytes, not projections or scratch files.
-                    row["preview"]=dashboard_preview(verified)
+                # All dashboard source cards display the verified bounded
+                # body, without another read or disclosure request.
+                row["preview"]=dashboard_preview(verified,row["kind"])
         return {"items":rows[:limit],"next_offset":offset+limit if len(rows)>limit else None,
                 "unindexed":self.missing_count(actor,collection),
                 "semantic_coverage":self.semantic_coverage(actor,selection,collection,tag_origin=tag_origin)}

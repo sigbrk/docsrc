@@ -823,11 +823,9 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("dashboard preview page exceeds budget")
                 from .semantic import body_preview
                 from .markdown_preview import markdown_nodes
-                def preview(data: bytes) -> dict:
+                def preview(data: bytes, kind: str) -> dict:
                     body=body_preview(data)
-                    # Inline dashboard previews are currently requested only
-                    # for tweet rows by Catalog.search.
-                    return {"nodes":markdown_nodes(body["text"],tweet=True),"truncated":body["truncated"]}
+                    return {"nodes":markdown_nodes(body["text"],tweet=kind=="tweet"),"truncated":body["truncated"]}
             self._json(200,Catalog(lib).search(actor,Selection(tuple(m.author),tuple(m.tags),tuple(m.kind),m.since,m.until,tuple(m.topics)),collection,
                                                query=m.query,limit=m.limit,offset=m.offset,dashboard_preview=preview,tag_origin=m.tag_origin))
             return

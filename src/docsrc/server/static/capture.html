@@ -118,9 +118,10 @@
 <button type="button" id="library-delete-selected" class="danger" disabled>Delete selected</button>
 </div>
 <section id="library-batch-confirmation" class="inline-confirmation" aria-live="polite" hidden></section>
-<div id="library-results" class="rows"></div><button id="library-next" hidden>Next sources</button><div id="library-detail" class="detail"></div>
+<div id="library-results" class="rows"></div><button id="library-next" hidden>Next sources</button>
 </div></div>
 </section>
+<dialog id="library-action-dialog" aria-labelledby="library-action-title"></dialog>
 <dialog id="library-reindex-dialog" aria-labelledby="library-reindex-title">
 <h3 id="library-reindex-title">Reindex selected sources</h3>
 <p id="library-reindex-scope"></p>
@@ -206,7 +207,6 @@
 <button type="button" id="semantic-review-approve-reindex" hidden>Approve all reindex proposals</button>
 <input id="semantic-review-query" aria-label="Filter documents" placeholder="Filter documents…" maxlength="512">
 <button type="submit">Refresh review queue</button>
-<button id="review-expand-all" type="button" class="quiet">Collapse all sources</button>
 </form>
 <div id="semantic-review-bulk" class="toolbar" hidden></div></div>
 <div id="semantic-review-documents" class="rows review-list"></div>
