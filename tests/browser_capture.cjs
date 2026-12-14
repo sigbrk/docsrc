@@ -454,6 +454,47 @@ async function waitUntil(check, description, timeout=30000) {
     await page.getByRole("button",{name:"Scan authors",exact:true}).click();
     await page.locator("#author-review-summary").filter({hasText:"0 unresolved name groups"}).waitFor();
     await page.locator('[data-index-tab="index-build-view"]').click();
+    // Inspect a deterministic activity fixture using the actual renderer.
+    // No inference or writes: restore the live status before continuing.
+    const activity=await page.evaluate(()=>{
+      const job={id:"a".repeat(32),kind:"classify",model:"codex:fixture",state:"running",
+        created_at:"2026-01-01T00:00:00Z",elapsed_seconds:12,source_count:4,indexed_count:0};
+      const run={run_id:"b".repeat(32),state:"running",refresh:true,model:job.model,
+        selected:10,indexed:3,max_batches:null,completed_batches:1,attempted_batches:2,
+        section_batches:0,elapsed_seconds:20,documents_per_minute:9,input_tokens:100,
+        output_tokens:20,input_measured_batches:1,output_measured_batches:1,
+        job_id:job.id,last_job_id:job.id,stop_requested:false};
+      const fixture={...indexState,manual_run:run,running_job:job,recent_jobs:[job],pending_reindex_documents:3};
+      const snapshot=()=>{
+        const panel=field("index-run-status");
+        return {total:panel.querySelector(".run-total-meter strong").textContent,
+          totalSize:parseFloat(getComputedStyle(panel.querySelector(".run-total-meter strong")).fontSize),
+          batch:panel.querySelector(".run-count-metric strong").textContent,
+          batchLabel:panel.querySelector(".run-count-metric span").textContent,
+          actions:[...panel.querySelectorAll("button")].map(el=>el.textContent)};
+      };
+      try{
+        renderManualRun(fixture);
+        const running=snapshot();
+        renderManualRun({...fixture,running_job:null,
+          manual_run:{...run,state:"completed",indexed:10,job_id:null,reason:"scope_exhausted"},
+          recent_jobs:[{...job,state:"succeeded",indexed_count:4}]});
+        const completed=snapshot();
+        renderManualRun({...fixture,running_job:null,manual_run:{...run,job_id:null},
+          recent_jobs:[{...job,state:"succeeded",indexed_count:4}]});
+        return {running,completed,between:snapshot()};
+      }finally{renderManualRun(indexState);}
+    });
+    assert.equal(activity.running.total,"3 / 10");
+    assert.ok(activity.running.totalSize>=24);
+    assert.equal(activity.running.batch,"0 / 4");
+    assert.equal(activity.running.batchLabel,"Documents completed (current batch)");
+    assert.deepEqual(activity.running.actions,["Cancel run"]);
+    assert.equal(activity.completed.total,"10 / 10");
+    assert.equal(activity.completed.batch,"4 / 4");
+    assert.equal(activity.completed.batchLabel,"Documents completed (last batch)");
+    assert.deepEqual(activity.completed.actions,[]);
+    assert.deepEqual(activity.between.actions,["Cancel run"]);
     await page.locator("#index-model").fill("openai:fixture");
     // The exact Codex IDs are suggestions, not a restrictive select; a
     // previously typed OpenAI or custom model must survive refresh.

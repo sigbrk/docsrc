@@ -288,6 +288,10 @@ pre.source-preview{font:14px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",sys
 .manual-run-status .section-heading{margin:0}
 .manual-run-status .section-heading h3{margin:0 0 5px}
 .manual-run-status .meter{margin:10px 0}
+.manual-run-status .run-total-meter{margin:18px 0 12px}
+.manual-run-status .run-total-meter .meter-heading{align-items:baseline;font-size:13px}
+.manual-run-status .run-total-meter .meter-heading strong{font-size:28px;font-weight:680;line-height:1.2}
+.manual-run-status .run-total-meter progress{height:10px}
 .manual-run-status>p:last-child{margin-bottom:0}
 #index-config .index-scope-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;align-items:start}
 .index-scope-fields>label:not(.scope-all){display:flex;flex-direction:column;align-items:stretch;margin:0}
@@ -479,6 +483,7 @@ pre.source-preview{font:14px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",sys
 .throughput-metrics{gap:12px 24px}
 .throughput-metrics>div{flex:1 1 130px;max-width:none}
 .throughput-metrics strong{font-size:16px;overflow-wrap:anywhere}
+.throughput-metrics .run-count-metric strong{font-size:24px;line-height:1.25;font-weight:680}
 #index-throughput{margin:14px 0;min-width:0}
 #index-throughput .table-scroll{margin-bottom:0}
 

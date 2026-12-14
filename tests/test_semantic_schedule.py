@@ -490,6 +490,42 @@ class SchedulerTest(unittest.TestCase):
             self.assertEqual(len(self.calls),3)
             self.assertEqual(SemanticRegistry(db).status(LOCAL_OWNER,"reference")["unindexed"],1)
 
+    def test_cancel_manual_run_discards_only_in_flight_batch(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            for key in ("one","two","three"):
+                self.save(lib,key)
+            worker=self.worker(lib)
+            opts=dict(max_input_tokens=40000,max_output_tokens=1024,max_documents=1,max_batches=None)
+            started=worker.start_manual(LOCAL_OWNER,"reference","classify","openai:fixture",**opts)
+            self.finish(worker)
+            self.assertTrue(worker.tick())
+            current=worker.manual_status(LOCAL_OWNER,"reference")
+            self.assertNotEqual(current["job_id"],started["job_id"])
+            with self.assertRaises(Conflict):
+                worker.stop_manual(LOCAL_OWNER,"reference","0"*32,cancel_current=True)
+            cancelling=worker.stop_manual(LOCAL_OWNER,"reference",started["run_id"],cancel_current=True)
+            self.assertEqual(cancelling["state"],"stopping")
+            self.assertEqual(cancelling["indexed"],1)
+            self.assertEqual(db.execute("SELECT state FROM semantic_jobs WHERE id=?",
+                                        (current["job_id"],)).fetchone()[0],"cancelled")
+            self.finish(worker)
+            stopped=worker.manual_status(LOCAL_OWNER,"reference")
+            self.assertEqual((stopped["state"],stopped["reason"],stopped["indexed"]),("stopped","operator_cancelled",1))
+            self.assertFalse(worker.tick())
+            self.assertEqual(SemanticRegistry(db).status(LOCAL_OWNER,"reference")["indexed"],1)
+            self.assertEqual(len(self.calls),2)
+            # Cancelling in the gap between batches must not launch another
+            # paid request or discard the batch that has already committed.
+            started=worker.start_manual(LOCAL_OWNER,"reference","classify","openai:fixture",**opts)
+            self.finish(worker)
+            self.assertIsNone(worker.manual_status(LOCAL_OWNER,"reference")["job_id"])
+            stopped=worker.stop_manual(LOCAL_OWNER,"reference",started["run_id"],cancel_current=True)
+            self.assertEqual((stopped["state"],stopped["reason"],stopped["indexed"]),("stopped","operator_cancelled",1))
+            self.assertFalse(worker.tick())
+            self.assertEqual(len(self.calls),3)
+            self.assertEqual(SemanticRegistry(db).status(LOCAL_OWNER,"reference")["indexed"],2)
+
     def test_manual_run_stops_on_provider_failure(self):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db)

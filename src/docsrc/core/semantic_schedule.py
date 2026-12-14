@@ -303,15 +303,26 @@ class Scheduler:
             self.manual_run=None
         return self._manual_snapshot(report)
 
-    def stop_manual(self, actor: Actor, collection: str, run_id: str) -> dict:
+    def stop_manual(self, actor: Actor, collection: str, run_id: str, *, cancel_current: bool=False) -> dict:
+        """Stop this exact run, optionally discarding its in-flight result.
+
+        The writer binds cancellation to the run rather than a job ID that
+        could change while the operator is confirming the action.
+        """
         _write(self.db,actor,collection)
         run=self.manual_run
         if run is None or (run.collection,run.id)!=(collection,run_id):
             raise Conflict("manual indexing run changed; refresh status")
+        if cancel_current and run.job_id is not None:
+            row=self.db.execute("SELECT state FROM semantic_jobs WHERE collection=? AND id=?",
+                                (collection,run.job_id)).fetchone()
+            if row is not None and row["state"]=="running":
+                SemanticRegistry(self.db).cancel(actor,collection,run.job_id)
         run.stop_requested=True
+        reason="operator_cancelled" if cancel_current else "operator_stop"
         if run.job_id is None:
-            return self._report_manual(run,"stopped","operator_stop")
-        return self._report_manual(run,"stopping","operator_stop")
+            return self._report_manual(run,"stopped",reason)
+        return self._report_manual(run,"stopping",reason)
 
     def _next_manual(self, run: ManualRun, actor: Actor) -> dict:
         if run.stop_requested:

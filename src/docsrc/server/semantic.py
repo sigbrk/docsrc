@@ -70,6 +70,7 @@ class AuthorMergeInput(Strict):
 
 class StopRunInput(Strict):
     run_id: str=Field(pattern=r"^[0-9a-f]{32}$")
+    cancel_current: bool=False
 
 
 class ScheduleInput(BatchInput):

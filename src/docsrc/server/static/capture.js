@@ -2736,7 +2736,7 @@ field("index-author-pick").onchange=()=>{
 field("index-check-scope").onclick=report(()=>checkIndexScope());
 function runReason(reason){
   return ({scope_exhausted:"All selected document versions classified.",snapshot_changed:"Some selected versions changed, were withdrawn or were indexed elsewhere.",batch_limit:"Model-call limit reached.",
-    operator_stop:"Stopped at your request.",operator_cancelled:"Current batch cancelled; no further batches will start.",
+    operator_stop:"Stopped at your request.",operator_cancelled:"Cancelled by operator. No further batches in this run will start.",
     source_changed:"A source changed during indexing.",blocked_sources:"Remaining sources need attention. Run doc index preflight to check local notes, or review section/input limits.",publication_pending:"Classifications are committed; publish the remaining notes without another model call.",
     provider_error:"Model request failed.",invalid_response:"Model response failed validation.",publication_failed:"Classification committed, but note publication needs attention.",
     prepare_failed:"Could not prepare the next batch. Check scope, credentials and taxonomy/input budget.",
@@ -2780,8 +2780,10 @@ function usageLabel(tokens,measured,total){
 }
 function runMetrics(parent,items){
   const box=append(parent,"div","");box.className="count-strip throughput-metrics";
-  for(const [label,value] of items){
-    const metric=append(box,"div","");append(metric,"strong",value);append(metric,"span",label);
+  for(const [label,value,emphasis] of items){
+    const metric=append(box,"div","");
+    if(emphasis)metric.className="run-count-metric";
+    append(metric,"strong",value);append(metric,"span",label);
   }
 }
 let historyRequest=0;
@@ -2858,7 +2860,8 @@ function renderManualRun(s){
   badge(head,active?run.state:s.running_job?"running":run?.state||"idle",active?"accent":run?.state==="failed"?"danger":run?.state==="blocked"?"warn":run?.state==="completed"?"good":"neutral");
   if(run){
     quietText(left,run.model+" · "+formatNumber(run.selected)+" selected documents"+(run.max_batches===null?"":" · "+run.max_batches+" model-call limit"));
-    meter(panel,run.refresh?"Reindex proposals prepared":"Sources indexed by this run",run.indexed,run.selected);
+    meter(panel,run.refresh?"Reindex proposals prepared (total)":"Documents completed (total)",
+      run.indexed,run.selected).classList.add("run-total-meter");
     const metrics=[
       ["Elapsed (whole run)",elapsedLabel(run.elapsed_seconds)],
       ["Documents / minute",rateLabel(run.documents_per_minute)],
@@ -2880,26 +2883,41 @@ function renderManualRun(s){
         renderJobFailure(panel,run.provider_hint||run.diagnostic_hint?{...failedJob,...run,id:run.last_job_id}:failedJob||run);
       else append(panel,"p",run.refresh&&run.reason==="scope_exhausted"?"All selected sources proposed for review. Active classifications are unchanged until approval.":runReason(run.reason));
     }
-    if(run.refresh&&s.pending_reindex_documents)button(panel,"Review reindex proposals",async()=>{
-      if(!await canReloadReview())return;
-      field("semantic-review-scope").value="reindex";field("semantic-review-query").value="";
-      reviewDirty=false;reviewLoaded=false;await showIndexTab("index-review-view");
-    },"primary");
     if(run.refresh&&run.oversized?.length){
       quietText(panel,"Blocked sources retain their previous classification.");
       const details=collapsible(panel,"Blocked selected versions ("+run.oversized.length+")");
       tableRows(details,["Version","Reason","Estimated tokens"],run.oversized.map(item=>[
         item.version_id,humanLabel(item.reason),formatNumber(item.estimated_tokens)]));
     }
-    if(active)button(panel,run.stop_requested?"Stop requested":"Stop after current batch",async()=>{
-      await call(indexEndpoint("stop-run"),{run_id:run.run_id});await indexDashboard(false);
-    },"quiet").disabled=run.stop_requested;
   }else quietText(left,s.running_job?"A semantic job is running.":"No manual run in progress.");
-  if(s.running_job){
-    const job=s.recent_jobs.find(j=>j.id===s.running_job.id);
-    quietText(panel,humanLabel(s.running_job.kind)+" · "+s.running_job.model+" · "+shortDate(s.running_job.created_at));
-    if(job)runMetrics(panel,[["Current batch elapsed",elapsedLabel(job.elapsed_seconds)],
-      ["Sources in batch",job.source_count==null?"—":formatNumber(job.source_count)]]);
+  const batchId=s.running_job?.id||run?.last_job_id;
+  const job=batchId?s.recent_jobs.find(j=>j.id===batchId):null;
+  if(job){
+    const current=job.id===s.running_job?.id;
+    const label=current?"Current batch":"Last batch";
+    quietText(panel,label+" · "+(run?.refresh?"Reindex":humanLabel(job.kind))+" · "+job.model+
+      " · "+shortDate(job.created_at));
+    const metrics=[];
+    if(job.kind==="classify"){
+      const count=job.source_count==null||job.indexed_count==null?"—":
+        formatNumber(job.indexed_count)+" / "+formatNumber(job.source_count);
+      metrics.push(["Documents completed ("+label.toLowerCase()+")",count,true]);
+    }else metrics.push(["Sources in batch",job.source_count==null?"—":formatNumber(job.source_count)]);
+    metrics.push([label+" elapsed",elapsedLabel(job.elapsed_seconds)]);
+    runMetrics(panel,metrics);
+    if(job.kind==="classify"&&job.state==="running")
+      quietText(panel,"Document counts advance when the complete batch result is validated.");
+    else if(job.section_mode==="section"&&job.state==="succeeded")
+      quietText(panel,"Section completed; the document is not yet finalized.");
+  }
+  if(active){
+    const action=button(panel,run.stop_requested?
+      (run.reason==="operator_cancelled"?"Cancellation requested":"Stopping…"):"Cancel run",async()=>{
+      if(!await confirmInline("Cancel this run? Completed batches are kept, any in-flight result is discarded, and no more batches start. Requests already sent may still incur charges.","Cancel run"))return;
+      await call(indexEndpoint("stop-run"),{run_id:run.run_id,cancel_current:true});await indexDashboard(false);
+    },"danger");
+    action.disabled=run.stop_requested;
+  }else if(s.running_job){
     button(panel,"Cancel current job",async()=>{
       if(!await confirmInline("Cancel this job's result? A request already sent may still incur charges.","Cancel job"))return;
       await call(indexEndpoint("cancel"),{job_id:s.running_job.id});await indexDashboard(false);
