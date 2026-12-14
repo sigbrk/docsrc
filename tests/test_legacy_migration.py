@@ -179,7 +179,7 @@ class MigrationTest(unittest.TestCase):
             capture["normalized"]["thread_texts"]=["Own post"]
             capture["normalized"]["author_screen_name"]="other"
             body="> Own post\n"
-            self.assertIsNone(_legacy_live(lib,[artifact],body,None,identity,[]))
+            self.assertEqual(_legacy_live(lib,[artifact],body,None,identity,[]),body)
 
     def test_legacy_capture_refuses_unexplained_unquoted_suffix_and_repeated_status_text(self):
         from docsrc.core.tweet_presentation import _captured_post, _legacy_live

@@ -282,23 +282,30 @@ def _legacy_live(library,artifacts,body,note_path,identity,matched) -> str | Non
     if not isinstance(sid,str) or not re.fullmatch(r"\d{1,25}",sid):
         return None
     proposals=set()
-    uncertain_thread=False
+    block_focal_fallback=False
     for artifact in artifacts:
         if artifact["role"]!="legacy_capture":
             continue
         payload=_json(library,artifact)
         normalized=payload.get("normalized")
         capture=payload.get("capture") or {}
+        archive=normalized.get("thread_texts") if isinstance(normalized,dict) else None
+        if isinstance(archive,list) and len(archive)>1:
+            block_focal_fallback=True
         if (payload.get("schema_version")!=1 or str(payload.get("status_id"))!=sid
                 or not isinstance(normalized,dict) or not isinstance(capture,dict)):
+            block_focal_fallback=True
             continue
         try:
             if any(live_status_id(url)!=sid for url in
                    (payload.get("tweet_url"),normalized.get("url"))):
+                block_focal_fallback=True
                 continue
             if capture.get("requested_url") and live_status_id(capture["requested_url"])!=sid:
+                block_focal_fallback=True
                 continue
         except ValueError:
+            block_focal_fallback=True
             continue
         handles={key for key in (
             normalize_twitter_author_key(identity.get("author_key")),
@@ -307,11 +314,9 @@ def _legacy_live(library,artifacts,body,note_path,identity,matched) -> str | Non
             twitter_key_from_url(normalized.get("url")),
         ) if key}
         if len(handles)>1:
+            block_focal_fallback=True
             continue
         handle=next(iter(handles),"")
-        archive=normalized.get("thread_texts")
-        if isinstance(archive,list) and len(archive)>1:
-            uncertain_thread=True
         focal=normalized.get("tweet_text")
         if archive is None and isinstance(focal,str) and focal.strip():
             archive=[focal]
@@ -331,11 +336,12 @@ def _legacy_live(library,artifacts,body,note_path,identity,matched) -> str | Non
                 break
             responses[url]=raw
         if conflicting:
+            block_focal_fallback=True
             continue
         thread=_archived_thread(responses,sid) if capture.get("provider")=="fxtwitter" else []
         if thread:
             if len(thread)>1:
-                uncertain_thread=True
+                block_focal_fallback=True
             ids=[live_node_id(node) for node in thread]
             if len(thread)!=len(recorded) or not all(ids) or len(set(ids))!=len(ids) or ids.count(sid)!=1:
                 continue
@@ -346,9 +352,11 @@ def _legacy_live(library,artifacts,body,note_path,identity,matched) -> str | Non
                 return not url or (live_status_id(url)==live_node_id(node)
                                    and (not key or twitter_key_from_url(url) in ("",key)))
             if not all(consistent_author(node) for node in thread):
+                block_focal_fallback=True
                 continue
             focal_key=normalize_twitter_author_key((focal_node.get("author") or {}).get("screen_name"))
             if focal_key and handle and focal_key!=handle:
+                block_focal_fallback=True
                 continue
             handle=handle or focal_key
             options=[_post_texts(node) for node in thread]
@@ -395,7 +403,7 @@ def _legacy_live(library,artifacts,body,note_path,identity,matched) -> str | Non
     # An unresolved multi-post capture must not fall through to a focal
     # prefix guess. Retain the old isolated-focal fallback only when there
     # is no multi-post evidence. Conflicting exact matches also refuse.
-    return body if proposals or uncertain_thread else None
+    return body if proposals or block_focal_fallback else None
 
 
 def _legacy(library,artifacts,body,note_path,matched):
