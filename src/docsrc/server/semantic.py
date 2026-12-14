@@ -52,6 +52,16 @@ class BuildInput(BatchInput):
     max_batches: int|None=Field(default=1,ge=1,le=100)
 
 
+class ReindexItem(Strict):
+    source_id: str=Field(pattern=r"^[0-9a-f]{32}$")
+    version_id: str=Field(pattern=r"^[0-9a-f]{32}$")
+
+
+class ReindexInput(ModelInput):
+    items: list[ReindexItem]=Field(min_length=1,max_length=100)
+    max_documents: int=Field(default=64,ge=1,le=128)
+
+
 class AuthorMergeInput(Strict):
     alias: str=Field(min_length=1,max_length=512)
     digest: str=Field(pattern=r"^[0-9a-f]{64}$")
@@ -209,7 +219,11 @@ def start(worker,actor,collection: str,kind: str,m: ModelInput) -> dict:
         raise Conflict("semantic worker not available")
     parse_model(m.model)
     options={"max_input_tokens":m.max_input_tokens,"max_output_tokens":m.max_output_tokens}
-    if kind=="classify":
+    if kind=="reindex":
+        kind="classify"
+        options.update(selected_versions=tuple((item.source_id,item.version_id) for item in m.items),
+                       max_documents=m.max_documents,max_batches=None)
+    elif kind=="classify":
         options.update(selection=m.selection(),max_documents=m.max_documents,max_batches=m.max_batches,
                        max_sources=m.max_sources)
     elif kind=="dossier":

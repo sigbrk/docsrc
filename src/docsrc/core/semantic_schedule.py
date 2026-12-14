@@ -230,6 +230,7 @@ class ManualRun:
     job_id: str | None = None
     last_job_id: str | None = None
     stop_requested: bool = False
+    refresh: bool = False
 
 
 @dataclass(frozen=True)
@@ -286,7 +287,7 @@ class Scheduler:
     def _report_manual(self, run: ManualRun, state: str, reason: str | None=None, *, detail: dict | None=None) -> dict:
         active=state in {"running","stopping"}
         report={"run_id":run.id,"state":state,"reason":reason,"model":run.model,
-                "selected":run.selected,"indexed":run.indexed,"attempted_batches":run.attempted,
+                "selected":run.selected,"indexed":run.indexed,"refresh":run.refresh,"attempted_batches":run.attempted,
                 "completed_batches":run.completed,"section_batches":run.section_batches,"max_batches":run.max_batches,
                 "max_documents":run.max_documents,"job_id":run.job_id,"last_job_id":run.last_job_id,
                 "started_at":run.started_at,"finished_at":None if active else _stamp(self.clock()),
@@ -338,13 +339,13 @@ class Scheduler:
             stage="prepare"
             prepared=pipeline.prepare(self.library,actor,run.collection,run.selection,run.model,
                 max_input_tokens=run.max_input_tokens,max_documents=run.max_documents,
-                version_ids=tuple(sorted(run.versions)))
+                version_ids=tuple(sorted(run.versions)),refresh=run.refresh)
         except (CoreError,ValueError,OSError) as exc:
             return self._report_manual(run,"failed","publication_failed" if stage=="publication" else "prepare_failed",
                                        detail=diagnostics.prepare_detail(exc,stage))
         if prepared["batch"] is None:
             blocked=bool(prepared["oversized"] or prepared["scan_limited"])
-            state="blocked" if blocked else "completed"
+            state="blocked" if blocked or run.refresh else "completed"
             reason="blocked_sources" if blocked else "snapshot_changed"
             report=self._report_manual(run,state,reason)
             # Keep blocked-source diagnostics visible to status polling even
@@ -377,7 +378,8 @@ class Scheduler:
     def start_manual(self, actor: Actor, collection: str, kind: str, model: str, *,
                      max_input_tokens: int, max_output_tokens: int, max_documents: int=64,
                      selection: Selection=Selection(),topic: str|None=None,author: str|None=None,
-                     max_batches: int|None=1,max_sources: int|None=None) -> dict:
+                     max_batches: int|None=1,max_sources: int|None=None,
+                     selected_versions: tuple[tuple[str,str],...] | None=None) -> dict:
         """Explicit owner-triggered job; shares the one service inference worker."""
         from . import semantic_consolidation as consolidation,semantic_dossiers as dossiers
         actor.require(collection,save=True)
@@ -388,6 +390,8 @@ class Scheduler:
             raise Conflict("semantic service worker is busy; inspect indexing status")
         if not 1024<=max_output_tokens<=16384:
             raise ValueError("invalid output budget")
+        if selected_versions is not None and kind!="classify":
+            raise ValueError("selected versions require a classification job")
         if kind=="classify":
             parse_model(model)
             if (max_batches is not None and (type(max_batches) is not int or not 1<=max_batches<=100)
@@ -402,14 +406,34 @@ class Scheduler:
             if configured and configured["enabled"]:
                 raise Conflict("pause recurring indexing before starting a manual run")
             started_at,started_monotonic=_stamp(self.clock()),self.elapsed_clock()
-            scope=Catalog(self.library).indexing_scope(actor,selection,collection,snapshot=True,max_sources=max_sources)
+            catalog=Catalog(self.library)
+            refresh=selected_versions is not None
+            if refresh:
+                # Bind exactly the selected current versions. Do not change
+                # the saved ordinary indexing model or scope.
+                if (selection!=Selection() or max_sources is not None or max_batches is not None
+                        or not 1<=len(selected_versions)<=100
+                        or len({sid for sid,_ in selected_versions})!=len(selected_versions)
+                        or len({vid for _,vid in selected_versions})!=len(selected_versions)):
+                    raise ValueError("select 1–100 distinct source versions for reindexing")
+                versions={vid for _,vid in selected_versions}
+                rows=catalog.rows(actor,Selection(),collection,limit=len(versions),
+                                  version_ids=tuple(sorted(versions)))
+                if {(r["source_id"],r["version_id"]) for r in rows}!=set(selected_versions):
+                    raise Conflict("selected source versions changed or are unavailable; refresh Library")
+                indexed=sum(r["semantic_summary"] is not None for r in rows)
+                scope={"matched":len(rows),"indexed":indexed,"unindexed":len(rows)-indexed,
+                       "catalog_missing":catalog.missing_count(actor,collection)}
+            else:
+                scope=catalog.indexing_scope(actor,selection,collection,snapshot=True,max_sources=max_sources)
+                versions=set(scope.pop("versions"))
             if scope["catalog_missing"]:
                 raise CoreError("reconcile missing catalog projections before indexing")
-            versions=set(scope.pop("versions"))
-            _save_manual_config(self.library.installation.state,collection,{
-                "model":model,"selector":asdict(selection),"max_input_tokens":max_input_tokens,
-                "max_output_tokens":max_output_tokens,"max_documents":max_documents,
-                "max_sources":max_sources,"max_batches":max_batches})
+            if not refresh:
+                _save_manual_config(self.library.installation.state,collection,{
+                    "model":model,"selector":asdict(selection),"max_input_tokens":max_input_tokens,
+                    "max_output_tokens":max_output_tokens,"max_documents":max_documents,
+                    "max_sources":max_sources,"max_batches":max_batches})
             if not versions:
                 # All classifications may already exist after a crash
                 # between commit and publication. No inference is needed.
@@ -422,7 +446,7 @@ class Scheduler:
                 return {"state":"idle","reason":"no_matching_sources" if not scope["matched"] else "already_indexed",
                         "scope":scope,"oversized":[],"scan_limited":False}
             run=ManualRun(uuid4().hex,collection,model,selection,versions,len(versions),max_batches,
-                          max_documents,max_input_tokens,max_output_tokens,started_at,started_monotonic)
+                          max_documents,max_input_tokens,max_output_tokens,started_at,started_monotonic,refresh=refresh)
             self.manual_run=run
             return {**self._next_manual(run,actor),"scope":scope}
         elif kind=="consolidate":

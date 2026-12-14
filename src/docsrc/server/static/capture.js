@@ -1803,6 +1803,7 @@ function syncLibrarySelection(){
   field("library-selected-count").textContent=n+" selected"+(n>selectedHere?" ("+(n-selectedHere)+" on other pages)":"");
   field("library-clear-selection").disabled=locked||!n;
   field("library-delete-selected").disabled=locked||!n;
+  field("library-reindex-selected").disabled=locked||!n;
   for(const box of field("library-results").querySelectorAll(".library-select input")){
     box.checked=librarySelection.has(box.dataset.source);
     box.disabled=locked;
@@ -1830,7 +1831,7 @@ function setLibrarySelected(row,checked){
   if(librarySelectionLocked())return;
   if(checked){
     if(!librarySelection.has(row.source_id)&&librarySelection.size>=MAX_LIBRARY_SELECTION){
-      syncLibrarySelection();throw Error("Select at most 100 sources per deletion batch.");
+      syncLibrarySelection();throw Error("Select at most 100 sources per batch.");
     }
     librarySelection.set(row.source_id,{source_id:row.source_id,version_id:row.version_id,title:row.metadata.title});
   }else librarySelection.delete(row.source_id);
@@ -1840,7 +1841,7 @@ field("library-select-page").onchange=report(()=>{
   if(librarySelectionLocked())return;
   const checked=field("library-select-page").checked;
   if(checked&&librarySelection.size+libraryRows.filter(r=>!librarySelection.has(r.source_id)).length>MAX_LIBRARY_SELECTION){
-    syncLibrarySelection();throw Error("Select at most 100 sources per deletion batch.");
+    syncLibrarySelection();throw Error("Select at most 100 sources per batch.");
   }
   for(const row of libraryRows)setLibrarySelected(row,checked);
 });
@@ -1934,6 +1935,65 @@ async function commitLibraryBatch(){
   }
 }
 field("library-delete-selected").onclick=report(previewLibraryBatch);
+
+let libraryReindexPlan=null;
+async function openLibraryReindex(items){
+  if(librarySelectionLocked()||!items.length)return;
+  const selection=libraryBatchInput(items),collection=selectedCollection,epoch=libraryLoadEpoch;
+  libraryBatchBusy=true;syncLibrarySelection();
+  let status;
+  try{status=await call(indexEndpoint("status"));}
+  finally{libraryBatchBusy=false;syncLibrarySelection();}
+  if(collection!==selectedCollection||epoch!==libraryLoadEpoch||activePage!=="library-page")return;
+  const configured=status.manual_config||status.schedule||{};
+  const options={max_input_tokens:configured.max_input_tokens??40000,
+    max_output_tokens:configured.max_output_tokens??16384,max_documents:configured.max_documents??64};
+  const blocked=status.schedule?.enabled?"Pause recurring indexing before starting a reindex run.":
+    status.running_job||["running","stopping"].includes(status.manual_run?.state)?"An indexing job is already running.":"";
+  libraryReindexPlan={collection,selection,options,blocked};
+  field("library-reindex-title").textContent=items.length===1?"Reindex source":"Reindex selected sources";
+  field("library-reindex-scope").textContent=items.length===1?(items[0].title||"Selected source"):
+    formatNumber(items.length)+" selected current source versions";
+  field("reindex-model").value=configured.model||"codex";
+  field("library-reindex-options").textContent="Review mode: "+humanLabel(status.review_mode)+
+    " · Input limit: "+formatNumber(options.max_input_tokens)+" tokens · Output limit: "+
+    formatNumber(options.max_output_tokens)+" tokens · "+options.max_documents+" documents per batch";
+  field("library-reindex-feedback").textContent=blocked;
+  field("library-reindex-start").disabled=!!blocked;
+  field("library-reindex-cancel").disabled=false;
+  field("library-reindex-dialog").showModal();
+  updateModelCatalogHints();void loadCodexCatalog();
+}
+field("library-reindex-selected").onclick=report(()=>openLibraryReindex([...librarySelection.values()]));
+field("library-reindex-cancel").onclick=()=>field("library-reindex-dialog").close();
+field("library-reindex-dialog").addEventListener("cancel",event=>{
+  if(libraryBatchBusy)event.preventDefault();
+});
+field("library-reindex-dialog").addEventListener("close",()=>{
+  closeModelPicker(modelPickers.reindex);libraryReindexPlan=null;
+});
+field("library-reindex-form").onsubmit=report(async()=>{
+  const plan=libraryReindexPlan;
+  if(libraryBatchBusy||!plan||plan.blocked||plan.collection!==selectedCollection)return;
+  libraryBatchBusy=true;syncLibrarySelection();
+  field("library-reindex-start").disabled=true;field("library-reindex-cancel").disabled=true;
+  const feedback=field("library-reindex-feedback");
+  feedback.textContent="Starting selected-version reindexing…";
+  let result;
+  try{
+    result=await call(indexEndpoint("reindex"),{...plan.selection,...plan.options,
+      model:field("reindex-model").value.trim(),allow_hosted:true});
+  }catch(error){
+    feedback.textContent=error.message+" Check Indexing before retrying.";
+    return;
+  }finally{
+    libraryBatchBusy=false;syncLibrarySelection();
+    field("library-reindex-start").disabled=false;field("library-reindex-cancel").disabled=false;
+  }
+  field("library-reindex-dialog").close();
+  activeIndexTab="index-build-view";await showPage("index-page");
+  field("status").textContent=result.state==="running"?"Reindexing selected sources. Track progress here.":failureSummary(result);
+});
 
 function buildLibraryTagTree(items) {
   const root={children:[]}, nodes=new Map([["",root]]);
@@ -2286,6 +2346,9 @@ async function libraryDetail(record,selectedVersion=null,versions=null) {
   });
   button(panel,"Plan permanent deletion",()=>deletionPlan(base,preview),"danger");
   button(panel,"Correct metadata",()=>metadataForm(record,base,preview));
+  const current=data.items.find(v=>v.is_current);
+  if(current)button(panel,"Reindex",()=>openLibraryReindex([{source_id:record.source_id,
+    version_id:current.version_id,title:record.metadata.title}]));
 }
 async function deletionPlan(base,preview) {
   const plan=await call(base+"/delete-plan");preview.replaceChildren();
@@ -2418,7 +2481,7 @@ function updateModelCatalogHints(){
     bundled_command_failed:"Installed CLI rejected the bundled catalog command.",
     bundled_unreadable:"Bundled catalog could not be read.",
     bundled_empty:"Bundled catalog contains no picker-visible text models."};
-  for(const prefix of ["index","dossier"]){
+  for(const prefix of ["index","dossier","reindex"]){
     const input=field(prefix+"-model"),chosen=input.value.trim();
     const match=catalog?.models?.find(m=>m.value===chosen);
     let info=codexCatalogFailed?"Could not read model catalog. Retry or enter an exact model ID.":
@@ -2444,7 +2507,7 @@ async function loadCodexCatalog(force=false){
   if(!force&&codexCatalogCheckedAt&&Date.now()-codexCatalogCheckedAt<300000)return;
   const installation=browserSession?.installation;
   if(!installation||sessionSuspended)return;
-  for(const prefix of ["index","dossier"]){
+  for(const prefix of ["index","dossier","reindex"]){
     field(prefix+"-model-refresh").disabled=true;
     field(prefix+"-model-catalog-status").textContent="Reading Codex model catalog…";
   }
@@ -2456,14 +2519,14 @@ async function loadCodexCatalog(force=false){
     }catch{
       if(browserSession?.installation===installation)codexCatalogFailed=true;
     }finally{
-      for(const prefix of ["index","dossier"])field(prefix+"-model-refresh").disabled=false;
+      for(const prefix of ["index","dossier","reindex"])field(prefix+"-model-refresh").disabled=false;
       codexCatalogRequest=null;
       if(browserSession?.installation===installation)renderModelCatalog();
     }
   })();
   return codexCatalogRequest;
 }
-for(const prefix of ["index","dossier"]){
+for(const prefix of ["index","dossier","reindex"]){
   const p=modelPickers[prefix]={prefix,input:field(prefix+"-model"),browse:field(prefix+"-model-browse"),
     list:field(prefix+"-model-options"),container:field(prefix+"-model-picker"),open:false,all:false,active:-1,matches:[]};
   p.input.addEventListener("focus",()=>{
@@ -2670,11 +2733,11 @@ function renderManualRun(s){
   panel.hidden=!(run||s.running_job||s.publication_intents);
   if(panel.hidden)return;
   const head=append(panel,"div","");head.className="section-heading";
-  const left=append(head,"div","");append(left,"h3",run&&!active?"Last indexing run":"Indexing activity");
+  const left=append(head,"div","");append(left,"h3",run?.refresh?(active?"Reindexing activity":"Last reindexing run"):run&&!active?"Last indexing run":"Indexing activity");
   badge(head,active?run.state:s.running_job?"running":run?.state||"idle",active?"accent":run?.state==="failed"?"danger":run?.state==="blocked"?"warn":run?.state==="completed"?"good":"neutral");
   if(run){
     quietText(left,run.model+" · "+formatNumber(run.selected)+" selected documents"+(run.max_batches===null?"":" · "+run.max_batches+" model-call limit"));
-    meter(panel,"Sources indexed by this run",run.indexed,run.selected);
+    meter(panel,run.refresh?"Sources reindexed by this run":"Sources indexed by this run",run.indexed,run.selected);
     const metrics=[
       ["Elapsed (whole run)",elapsedLabel(run.elapsed_seconds)],
       ["Documents / minute",rateLabel(run.documents_per_minute)],
@@ -2695,6 +2758,12 @@ function renderManualRun(s){
       if(run.state==="failed"||run.state==="blocked")
         renderJobFailure(panel,run.provider_hint||run.diagnostic_hint?{...failedJob,...run,id:run.last_job_id}:failedJob||run);
       else append(panel,"p",runReason(run.reason));
+    }
+    if(run.refresh&&run.oversized?.length){
+      quietText(panel,"Blocked sources retain their previous classification.");
+      const details=collapsible(panel,"Blocked selected versions ("+run.oversized.length+")");
+      tableRows(details,["Version","Reason","Estimated tokens"],run.oversized.map(item=>[
+        item.version_id,humanLabel(item.reason),formatNumber(item.estimated_tokens)]));
     }
     if(active)button(panel,run.stop_requested?"Stop requested":"Stop after current batch",async()=>{
       await call(indexEndpoint("stop-run"),{run_id:run.run_id});await indexDashboard(false);

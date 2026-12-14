@@ -611,8 +611,9 @@ class Handler(BaseHTTPRequestHandler):
                         raise Conflict("semantic worker not available")
                     m=self._model(index.StopRunInput)
                     value=app.semantic_scheduler.stop_manual(actor,collection,m.run_id)
-                elif action in {"build","consolidate","dossier"}:
-                    model={"build":index.BuildInput,"consolidate":index.ModelInput,"dossier":index.DossierInput}[action]
+                elif action in {"build","reindex","consolidate","dossier"}:
+                    model={"build":index.BuildInput,"reindex":index.ReindexInput,
+                           "consolidate":index.ModelInput,"dossier":index.DossierInput}[action]
                     value=index.start(app.semantic_scheduler,actor,collection,
                         "classify" if action=="build" else action,self._model(model))
                 elif action=="cancel":

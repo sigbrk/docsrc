@@ -113,9 +113,23 @@
 <label><input type="checkbox" id="library-select-page">Select page</label>
 <span id="library-selected-count" class="muted" aria-live="polite">0 selected</span>
 <button type="button" id="library-clear-selection" class="quiet" disabled>Clear selection</button>
+<button type="button" id="library-reindex-selected" disabled>Reindex selected</button>
 <button type="button" id="library-delete-selected" class="danger" disabled>Delete selected</button>
 </div>
 <section id="library-batch-confirmation" class="inline-confirmation" aria-live="polite" hidden></section>
+<dialog id="library-reindex-dialog" aria-labelledby="library-reindex-title">
+<h3 id="library-reindex-title">Reindex selected sources</h3>
+<p id="library-reindex-scope"></p>
+<p class="muted">Replace semantic tags and summaries only after a successful classification. Manual metadata, accepted content and evidence remain unchanged.</p>
+<form id="library-reindex-form" class="form-grid">
+<div class="model-picker" id="reindex-model-picker"><label for="reindex-model">Reindexing model</label><div class="model-picker-input"><input id="reindex-model" required maxlength="256" autocomplete="off" spellcheck="false" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="reindex-model-options" placeholder="codex or openai:MODEL" aria-describedby="reindex-model-catalog-status"><button id="reindex-model-browse" type="button" aria-label="Browse Codex models" aria-controls="reindex-model-options" aria-expanded="false">▾</button></div><div id="reindex-model-options" class="model-options" role="listbox" aria-label="Codex model suggestions" hidden></div></div>
+<div class="model-catalog-help"><button id="reindex-model-refresh" type="button" class="quiet">Refresh model suggestions</button><p id="reindex-model-catalog-status" class="muted" role="status">Select or type an exact model ID.</p></div>
+<p id="library-reindex-options" class="muted"></p>
+<p class="muted">Full documents must fit the input budget without existing section progress. Starting authorizes model inference and possible charges.</p>
+<p id="library-reindex-feedback" role="status"></p>
+<div class="toolbar"><button type="submit" id="library-reindex-start" class="primary">Start reindexing</button><button type="button" id="library-reindex-cancel" class="quiet">Cancel</button></div>
+</form>
+</dialog>
 <div id="library-results" class="rows"></div><button id="library-next" hidden>Next sources</button><div id="library-detail" class="detail"></div>
 </div></div>
 </section>

@@ -406,6 +406,11 @@ async function waitUntil(check, description, timeout=30000) {
     assert.equal(await libraryCard.getByRole("button",{name:"Hide content",exact:true}).getAttribute("aria-expanded"),"true");
     await libraryCard.getByRole("button",{name:"Hide content",exact:true}).click();
     await libraryCard.getByRole("button",{name:"Details",exact:true}).click();
+    await page.locator("#library-detail").getByRole("button",{name:"Reindex",exact:true}).click();
+    await page.locator("#library-reindex-dialog").waitFor({state:"visible"});
+    assert.equal(await page.locator("#reindex-model").inputValue(),"codex");
+    await page.locator("#library-reindex-cancel").click();
+    await page.locator("#library-reindex-dialog").waitFor({state:"hidden"});
     await page.locator("#library-detail").getByRole("button",{name:"Read saved content",exact:true}).click();
     await page.locator("#library-detail .rendered-markdown").filter({hasText:"A staged browser input"}).waitFor();
     const downloaded=page.waitForEvent("download");
@@ -812,6 +817,12 @@ async function waitUntil(check, description, timeout=30000) {
     await page.locator("#library-results>section").filter({hasText:"Batch First fixture"}).waitFor();
     await page.locator("#library-results>section").filter({hasText:"Batch Second fixture"}).waitFor();
     await page.getByLabel("Select page",{exact:true}).check();
+    assert.equal(await page.locator("#library-selected-count").textContent(),"2 selected");
+    await page.getByRole("button",{name:"Reindex selected",exact:true}).click();
+    await page.locator("#library-reindex-dialog").waitFor({state:"visible"});
+    assert.match(await page.locator("#library-reindex-scope").textContent(),/2 selected/);
+    await page.locator("#library-reindex-cancel").click();
+    await page.locator("#library-reindex-dialog").waitFor({state:"hidden"});
     assert.equal(await page.locator("#library-selected-count").textContent(),"2 selected");
     await page.getByRole("button",{name:"Delete selected",exact:true}).click();
     const batchConfirmation=page.locator("#library-batch-confirmation");

@@ -362,12 +362,16 @@ def preflight(library, actor: Actor, collection: str, selection: Selection, *,
 def prepare(library, actor: Actor, collection: str, selection: Selection, model: str, *,
             max_input_tokens: int, max_documents: int = 64,
             schedule: tuple[int,str] | None = None,
-            version_ids: tuple[str, ...] | None = None) -> dict:
+            version_ids: tuple[str, ...] | None = None, refresh: bool = False) -> dict:
     """Select verified full bodies, then durably claim their exact versions.
 
     No provider call while holding the writer. Oversized sources are processed
     as contiguous resumable sections after ordinary documents in the selection.
+    Explicit refreshes use full bodies only; never mix old section progress
+    with a replacement classification.
     """
+    if refresh and (not version_ids or schedule is not None or selection!=Selection()):
+        raise ValueError("reindexing requires an explicit current version selection")
     parse_model(model)
     if (type(max_input_tokens) is not int or not MIN_INPUT_TOKENS <= max_input_tokens <= MAX_INPUT_TOKENS
             or type(max_documents) is not int or not 1 <= max_documents <= MAX_BATCH):
@@ -401,7 +405,7 @@ def prepare(library, actor: Actor, collection: str, selection: Selection, model:
     stop = False
     while examined < MAX_SCAN and not stop:
         rows = catalog.rows(actor, selection, collection, limit=min(128, MAX_SCAN-examined),
-                            offset=offset, semantic_unindexed=True,version_ids=version_ids)
+                            offset=offset, semantic_unindexed=not refresh,version_ids=version_ids)
         if not rows:
             break
         for row in rows:
@@ -419,6 +423,12 @@ def prepare(library, actor: Actor, collection: str, selection: Selection, model:
             fits_alone = not has_progress and tokens <= max_input_tokens + 64 and (
                 _prompt_tokens({"topics":topics,"documents":[doc]}) <= max_input_tokens)
             if not fits_alone:
+                if refresh:
+                    if len(blocked)<100:
+                        blocked.append({"source_id":row["source_id"],"version_id":row["version_id"],
+                                        "estimated_tokens":tokens,
+                                        "reason":"existing_section_progress" if has_progress else "reindex_input_budget"})
+                    continue
                 if long_candidate is None:
                     try:
                         check_publishable(library,actor,collection,row["source_id"],row["version_id"],raw=raw)
@@ -470,7 +480,8 @@ def prepare(library, actor: Actor, collection: str, selection: Selection, model:
         raise IntegrityError("semantic payload exceeded budget")
     if not revision:
         revision = reg.replace_taxonomy(actor, collection, 0, Taxonomy(()))
-    batch = reg.claim(actor, collection, revision, tuple(d["version_id"] for d in documents), model,section=section,schedule=schedule)
+    batch = reg.claim(actor, collection, revision, tuple(d["version_id"] for d in documents), model,
+                      section=section,schedule=schedule,refresh=refresh)
     return {**info, "batch": asdict(batch), "payload": payload, "estimated_input_tokens": estimated,
             "section": asdict(section) if section is not None else None}
 

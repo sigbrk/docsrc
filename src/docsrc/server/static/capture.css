@@ -550,3 +550,8 @@ pre.source-preview{font:14px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",sys
 #library-all-tags{width:100%;margin:0 0 5px}
 .library-tag-context{font-weight:600;overflow-wrap:anywhere;margin:0 0 12px}
 @media(max-width:900px){.library-layout[data-mode=tags]{grid-template-columns:1fr}#library-tag-browser{position:static;max-height:45vh}}
+
+#library-reindex-dialog{width:min(540px,calc(100% - 32px));max-height:calc(100dvh - 32px);overflow:auto;padding:22px;border:1px solid var(--border);border-radius:var(--radius);background:var(--surface);color:var(--text)}
+#library-reindex-dialog::backdrop{background:#15121b80}
+#library-reindex-dialog .form-grid{width:100%}
+#library-reindex-feedback:empty{display:none}
