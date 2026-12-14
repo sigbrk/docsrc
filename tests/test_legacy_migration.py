@@ -205,6 +205,68 @@ class MigrationTest(unittest.TestCase):
                        identity if a["role"]=="legacy_tweet_identity" else capture):
                 self.assertEqual(_legacy(Mock(),[identity_artifact,artifact],body,None,[]),body)
 
+    def test_legacy_markdown_nested_wrapper_uses_exact_current_focal_text(self):
+        from docsrc.core.tweet_presentation import _legacy_live, _legacy_markdown_body
+        from unittest.mock import Mock
+        identity={"status_id":"123","author_key":"alice","text":"Exact focal text.\n\nSecond paragraph."}
+        capture={"schema_version":1,"status_id":"123","tweet_url":URL,
+                 "normalized":{"url":URL,"author_screen_name":"alice","tweet_text":"Earlier archived wording."},
+                 "capture":{"provider":"legacy_markdown","responses":[]}}
+        artifact={"role":"legacy_capture","name":"capture.json"}
+        heading="# Tweet by Alice\n\n"
+        own="Exact focal text.\n\nSecond paragraph.\n\n![[reference/tweets/assets/photo.png|600]]"
+        quote="> [!quote] Quoting @other\n> Quoted third-party text.\n> \n> Second quoted paragraph."
+        plain=own+"\n\n"+quote
+        old="\n".join("> "+line for line in plain.split("\n"))
+        suffix="\n\n[View original]("+URL+")\n\nPersonal annotation.\n"
+        body=heading+old+suffix
+        with patch("docsrc.core.tweet_presentation._json",return_value=capture):
+            matched=[]
+            self.assertEqual(_legacy_live(Mock(),[artifact],body,None,identity,matched),
+                             heading+plain+suffix)
+            self.assertTrue(matched)
+            self.assertIsNone(_legacy_markdown_body(body,"Different text."))
+            self.assertIsNone(_legacy_markdown_body(body.replace("> Exact focal text.","> Wrong focal text."),identity["text"]))
+            self.assertIsNone(_legacy_markdown_body(body.replace("> > Second quoted paragraph.",
+                                                                "> Unknown unquoted participant."),identity["text"]))
+            self.assertIsNone(_legacy_markdown_body(body.replace("> ![[","> Unverified text.\n> ![["),identity["text"]))
+            self.assertIsNone(_legacy_markdown_body(body.replace("# Tweet by Alice","# Personal heading"),identity["text"]))
+            capture["normalized"]["author_screen_name"]="other"
+            self.assertEqual(_legacy_live(Mock(),[artifact],body,None,identity,[]),body)
+
+    def test_archived_media_only_thread_matches_exact_bindings_and_original_spacing(self):
+        from docsrc.core.tweet_presentation import _legacy_live
+        from unittest.mock import Mock
+        def node(sid,text,author,media=None):
+            result={"id":sid,"url":f"https://x.com/{author}/status/{sid}",
+                    "author":{"screen_name":author},"text":text,"lang":"en"}
+            if media:
+                result["media"]={"photos":[{"url":media}]}
+            return result
+        u1,u2="https://pbs.twimg.com/media/one.jpg","https://pbs.twimg.com/media/two.jpg"
+        p1,p2="reference/tweets/assets/one.jpg","reference/tweets/assets/two.jpg"
+        thread=[node("123","Focal text.","alice"),node("124","","alice",u1),node("125","","other",u2)]
+        posts=["Focal text.","\n\n![["+p1+"|600]]","\n\n![["+p2+"|600]]"]
+        capture={"schema_version":1,"status_id":"123","tweet_url":URL,
+                 "normalized":{"url":URL,"author_screen_name":"alice","tweet_text":"Focal text.","thread_texts":posts},
+                 "capture":{"provider":"fxtwitter","responses":[{"url":"https://api.fxtwitter.com/2/thread/123",
+                            "response":{"code":200,"status":thread[0],"thread":thread}}],
+                            "media":[{"url":u1,"local_path":p1},{"url":u2,"local_path":p2}]}}
+        identity={"status_id":"123","author_key":"alice","text":"Focal text."}
+        artifact={"role":"legacy_capture","name":"capture.json"}
+        heading="# Tweet by Alice\n\n"
+        body=heading+"\n".join("> "+line for line in "\n\n".join(posts).split("\n"))+"\n\n[View original]("+URL+")\n"
+        with patch("docsrc.core.tweet_presentation._json",return_value=capture):
+            matched=[]
+            rendered=_legacy_live(Mock(),[artifact],body,None,identity,matched)
+            self.assertTrue(matched)
+            self.assertIn("\nFocal text.\n",rendered)
+            self.assertIn("\n![["+p1+"|600]]",rendered)
+            self.assertIn("\n> ![["+p2+"|600]]",rendered)
+            self.assertTrue(rendered.endswith("\n\n[View original]("+URL+")\n"))
+            capture["capture"]["media"][1]["url"]="https://pbs.twimg.com/media/different.jpg"
+            self.assertEqual(_legacy_live(Mock(),[artifact],body,None,identity,[]),body)
+
     def test_confirmed_import_alias_and_evidence_idempotent_and_source_unchanged(self):
         doc,note,raw=self.document()
         tweet,tw,cap=self.tweet()

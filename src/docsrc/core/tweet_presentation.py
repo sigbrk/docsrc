@@ -23,7 +23,7 @@ from .filesystem import verify
 from .commands import CoreError
 from .links import resolve_asset_links
 
-PRESENTATION_VERSION = "author-aware-v3"
+PRESENTATION_VERSION = "author-aware-v4"
 
 
 def _json(library, artifact):
@@ -171,11 +171,11 @@ def _live(library,artifacts,body,note_path,matched):
 
 
 
-def _quote_forms(text: str) -> tuple[str, ...]:
+def _quote_forms(text: str, *, preserve_edges: bool=False) -> tuple[str, ...]:
     # Match only explicit quote wrappers and their blank-line spellings. Do
     # not normalize arbitrary whitespace, strip internal quotes, or alter
     # Unicode line separators in the underlying post.
-    lines=text.strip("\n").split("\n")
+    lines=(text if preserve_edges else text.strip("\n")).split("\n")
     return ("\n".join("> "+line if line else ">" for line in lines),
             "\n".join("> "+line for line in lines),
             "\n".join("> "+line if line else "" for line in lines))
@@ -187,6 +187,81 @@ def _post_texts(node: dict) -> set[str]:
     return {value for text in (raw,translated) if isinstance(text,str) and text.strip()
             for value in (text.replace("\r\n","\n").strip("\n"),
                           markdown_text(text.replace("\r\n","\n")).strip("\n"))}
+
+
+def _embed_line(line: str) -> bool:
+    return bool(re.fullmatch(r"!\[\[[^\]\n]+\]\]|!\[[^\]\n]*\]\([^\n]+\)",line))
+
+
+def _legacy_markdown_body(body: str, known: str) -> str | None:
+    """Repair the old generated single-post wrapper, not an unknown thread.
+
+    The registered focal text must match every prose line before the first
+    generated attachment or explicitly nested quote/warning. The suffix
+    may contain only attachments, blank lines and nested callout content.
+    Remove precisely one quote marker per line; retain literal content,
+    existing links and the entire remainder of the note.
+    """
+    if not isinstance(known,str) or not known.strip():
+        return None
+    heading=re.match(r"^# Tweet by [^\n]+\n\n+",body)
+    if heading is None:
+        return None
+    start=heading.end()
+    block=re.match(r"(?:(?:> [^\n]*|>)(?:\n|$))+",body[start:])
+    if block is None:
+        return None
+    old=block[0]
+    plain=re.sub(r"(?m)^> ?","",old)
+    lines=plain.split("\n")
+    def callout(line):
+        return line.startswith("> [!quote] Quoting ") or line=="> [!warning] Community Note:"
+    first=next((i for i,line in enumerate(lines) if _embed_line(line) or callout(line)),None)
+    if first is None or first==0 or lines[first-1].strip():
+        return None
+    main="\n".join(lines[:first]).strip()
+    witness=known.replace("\r\n","\n").strip()
+    if main not in (witness,markdown_text(witness)):
+        return None
+    nested=False
+    for line in lines[first:]:
+        if not line.strip():
+            continue
+        if _embed_line(line):
+            nested=False
+        elif callout(line):
+            nested=True
+        elif not (nested and (line==">" or line.startswith("> "))):
+            return None
+    return body[:start]+plain+body[start+len(old):]
+
+
+def _media_only_texts(node: dict, capture: dict, fetcher: LiveTweetFetcher) -> set[str]:
+    """Exact archived media bindings are the witness for textless posts."""
+    if (not isinstance(node.get("text"),str) or node["text"].strip()
+            or node.get("translation") or node.get("quote") or node.get("community_note")):
+        return set()
+    urls=fetcher.media_urls(node)
+    if not urls:
+        return set()
+    parts=[]
+    for url in urls:
+        records={(entry.get("local_path") or "",entry.get("requested_url") or "")
+                 for entry in capture.get("media",[]) if isinstance(entry,dict) and entry.get("url")==url}
+        if len(records)!=1:
+            return set()
+        local,remote=next(iter(records))
+        if local:
+            if not isinstance(local,str) or any(c in local for c in "[]|\n\r"):
+                return set()
+            parts.append(("![["+local+"|600]]","![["+local+"]]"))
+        elif isinstance(remote,str) and remote.startswith(("https://","http://")) and "\n" not in remote and "\r" not in remote:
+            parts.append(("![Embedded Media|600]("+remote+")","![Embedded Media]("+remote+")"))
+        else:
+            return set()
+    # Both recorded default-width and width-free renderings are exact
+    # witnesses; never infer attachment ownership from position alone.
+    return {"\n\n".join(part[style] for part in parts) for style in range(2)}
 
 
 def _captured_post(archived: str, texts: set[str], *, structured: bool) -> str | None:
@@ -212,7 +287,7 @@ def _captured_post(archived: str, texts: set[str], *, structured: bool) -> str |
                 tail=candidate[len(text)+2:]
                 if (tail.startswith(("![","> [!quote] ","> [!warning] "))
                         and all(not line or line==">" or line.startswith("> ")
-                                or re.fullmatch(r"!\[\[[^\]\n]+\]\]|!\[[^\]\n]*\]\([^\n]+\)",line)
+                                or _embed_line(line)
                                 for line in tail.split("\n"))):
                     proven.add(candidate)
     return next(iter(proven)) if len(proven)==1 else None
@@ -282,6 +357,7 @@ def _legacy_live(library,artifacts,body,note_path,identity,matched) -> str | Non
     if not isinstance(sid,str) or not re.fullmatch(r"\d{1,25}",sid):
         return None
     proposals=set()
+    markdown_proposals=set()
     block_focal_fallback=False
     for artifact in artifacts:
         if artifact["role"]!="legacy_capture":
@@ -318,12 +394,20 @@ def _legacy_live(library,artifacts,body,note_path,identity,matched) -> str | Non
             continue
         handle=next(iter(handles),"")
         focal=normalized.get("tweet_text")
+        if (capture.get("provider")=="legacy_markdown" and archive is None
+                and not capture.get("responses") and handle
+                and normalize_twitter_author_key(identity.get("author_key"))==handle):
+            repaired=_legacy_markdown_body(body,identity.get("text"))
+            if repaired is not None:
+                markdown_proposals.add(repaired)
+                continue
         if archive is None and isinstance(focal,str) and focal.strip():
             archive=[focal]
         if (not isinstance(archive,list) or not 1<=len(archive)<=50
                 or any(not isinstance(post,str) or not post.strip() for post in archive)):
             continue
-        recorded=tuple(post.replace("\r\n","\n").strip("\n") for post in archive)
+        raw_recorded=tuple(post.replace("\r\n","\n") for post in archive)
+        recorded=tuple(post.strip("\n") for post in raw_recorded)
         responses={}
         conflicting=False
         for item in capture.get("responses",[]):
@@ -359,13 +443,21 @@ def _legacy_live(library,artifacts,body,note_path,identity,matched) -> str | Non
                 block_focal_fallback=True
                 continue
             handle=handle or focal_key
-            options=[_post_texts(node) for node in thread]
+            options=[(_post_texts(node),True) for node in thread]
+            if any(not texts for texts,_ in options):
+                def no_network(*args,**kwargs):
+                    raise ValueError("presentation cannot acquire content")
+                fetcher=LiveTweetFetcher(dict(LIVE_TWEET_SETTINGS),transport=no_network,
+                    archive_media=no_network,embed_local=no_network,clock=lambda:"",warn=lambda _:None)
+                options=[(texts,structured) if texts else
+                         (_media_only_texts(node,capture,fetcher),False)
+                         for node,(texts,structured) in zip(thread,options,strict=True)]
             plain=[]
             for i,post in enumerate(recorded):
                 # Repeated text across different captured status IDs is
                 # ambiguous even if their array order happens to agree.
-                witnesses=[(n,_captured_post(post,texts,structured=True))
-                           for n,texts in enumerate(options)]
+                witnesses=[(n,_captured_post(post,texts,structured=structured))
+                           for n,(texts,structured) in enumerate(options)]
                 witnesses=[(n,value) for n,value in witnesses if value is not None]
                 if len(witnesses)!=1 or witnesses[0][0]!=i:
                     break
@@ -385,17 +477,27 @@ def _legacy_live(library,artifacts,body,note_path,identity,matched) -> str | Non
                 continue
             plain=(value,)
             thread=[{"id":sid,"author":{"screen_name":handle}}]
-        for old,posts in _legacy_link_variants(library,artifacts,capture,recorded,plain,note_path):
+        for old,posts in _legacy_link_variants(library,artifacts,capture,raw_recorded,plain,note_path):
             replacement="\n\n".join(attributed_thread(thread,sid,handle,posts,escape=markdown_text))
             combined="\n\n".join(posts)
-            prefixes={"\n\n".join(old),combined,*_quote_forms(combined)}
+            trimmed=tuple(post.strip("\n") for post in old)
+            prefixes={"\n\n".join(trimmed),combined,*_quote_forms(combined)}
             for style in range(3):
                 prefixes.add("\n\n".join(_quote_forms(post)[style] for post in posts))
+            if old!=trimmed:
+                # Media-only posts start with the renderer's literal two
+                # newlines. Historical wrappers include those blank lines.
+                joined="\n\n".join(old)
+                prefixes.update((joined,*_quote_forms(joined,preserve_edges=True)))
+                for style in range(3):
+                    prefixes.add("\n\n".join(_quote_forms(post,preserve_edges=True)[style] for post in old))
             for prefix in prefixes:
                 proof=[]
                 result=_replace_prefix(body,prefix,replacement,legacy=True,matched=proof)
                 if proof:
                     proposals.add(result)
+    if not block_focal_fallback:
+        proposals.update(markdown_proposals)
     if len(proposals)==1:
         if matched is not None:
             matched.append(True)
@@ -416,7 +518,7 @@ def _legacy(library,artifacts,body,note_path,matched):
         if result is not None:
             return result
     text=match.get("text")
-    if not isinstance(text,str) or not text.strip():
+    if not isinstance(text,str):
         return body
     # Try the retained screenshot registry projection when the exact old
     # renderer output matches. Never infer handles from display names.
@@ -436,6 +538,8 @@ def _legacy(library,artifacts,body,note_path,matched):
                 result=_replace_prefix(body,old,new,legacy=True,matched=matched)
                 if result!=body:
                     return result
+    if not text.strip():
+        return body
     # Even without full structured context, the registered exact focal text
     # proves an isolated leading quotation is the author's own post. Leave
     # subsequent context and annotations alone.
