@@ -1403,7 +1403,6 @@ async function openCapturedSource(source,version){
   activeLibraryTab="sources";
   await showPage("library-page");
   await libraryDetail({...current,source_id:source},version,data);
-  field("library-detail").scrollIntoView({block:"start"});
 }
 async function openCapturedCandidate(id,state){
   setStageView(state==="filtered"?"filtered":"inbox");
@@ -1789,6 +1788,13 @@ function contentDisclosure(parent,label,path,initial=null){
 const MAX_LIBRARY_SELECTION=100;
 const librarySelection=new Map();
 let libraryRows=[],libraryLoadEpoch=0,libraryLoading=false,libraryBatchBusy=false,libraryBatchPlan=null,libraryFilterSignature="",libraryWithdrawn=false;
+let libraryDetailEpoch=0;
+function clearLibraryDetails(){
+  ++libraryDetailEpoch;
+  const detail=field("library-detail");
+  detail.replaceChildren();
+  field("library-next").after(detail);
+}
 function librarySelectionLocked(){
   return libraryLoading||libraryBatchBusy||!!libraryBatchPlan||libraryTagSelecting;
 }
@@ -1811,7 +1817,7 @@ function syncLibrarySelection(){
   }
   field("library-next").disabled=locked;
   field("show-withdrawn").disabled=libraryBatchBusy||!!libraryBatchPlan;
-  for(const el of field("library-filters").querySelectorAll("input,button"))el.disabled=libraryBatchBusy||!!libraryBatchPlan;
+  for(const el of field("library-filters").querySelectorAll("input,select,button"))el.disabled=libraryBatchBusy||!!libraryBatchPlan;
   const tagLocked=libraryBatchBusy||!!libraryBatchPlan||!!libraryTagPlan;
   field("library-tag-controls").disabled=tagLocked;
   field("library-tag-tree-controls").disabled=tagLocked;
@@ -1854,7 +1860,7 @@ async function previewLibraryBatch(){
   const selection=[...librarySelection.values()],collection=selectedCollection;
   const panel=field("library-batch-confirmation");
   libraryBatchBusy=true;syncLibrarySelection();
-  field("library-detail").replaceChildren();
+  clearLibraryDetails();
   panel.replaceChildren();panel.hidden=false;
   append(panel,"p","Checking deletion plans for "+selection.length+" selected sources…");
   append(panel,"progress","").setAttribute("aria-label","Checking deletion plans");
@@ -2063,7 +2069,7 @@ function filterLibraryTagTree(nodes, query) {
   }
   return nodes.map(match).filter(Boolean);
 }
-let libraryTagTree=[],librarySelectedTag="",libraryTagsLoaded=false;
+let libraryTagTree=[],librarySelectedTag="",libraryTagsLoaded=false,libraryTagSourceCount=null;
 const libraryTagOrigin=()=>field("library-tag-origin").value;
 let libraryTagSelecting=false,libraryTagPlan=null,libraryTagUpdateRoot="";
 const libraryTagBranches=new Set();
@@ -2084,7 +2090,7 @@ function syncLibraryTagChoice(){
 }
 function clearLibraryRowsForTagNavigation(){
   libraryRows=[];libraryNext=null;field("library-next").hidden=true;
-  field("library-results").replaceChildren();field("library-detail").replaceChildren();
+  clearLibraryDetails();field("library-results").replaceChildren();
 }
 async function selectLibraryTag(path){
   if(libraryBatchBusy||libraryBatchPlan||libraryTagSelecting||activeLibraryTab!=="tags")return;
@@ -2114,7 +2120,12 @@ function syncTagBranchSelection(){
   field("library-select-tags").setAttribute("aria-pressed",String(libraryTagSelecting));
   field("library-tag-actions").hidden=!libraryTagSelecting;
   field("library-all-tags").hidden=libraryTagSelecting;
-  field("library-all-tags").textContent=libraryTagOrigin()==="all"?"All sources":libraryTagOrigin()==="manual"?"All manually tagged sources":"All semantically tagged sources";
+  const all=field("library-all-tags"),label=libraryTagOrigin()==="all"?"All sources":
+    libraryTagOrigin()==="manual"?"All manually tagged sources":"All semantically tagged sources";
+  all.replaceChildren();
+  append(all,"span",label).className="library-tag-label";
+  all.setAttribute("aria-label",label);
+  renderLibraryTagCount(all,libraryTagSourceCount,false);
   field("library-tag-selected-count").textContent=n+" branch"+(n===1?"":"es")+" selected (includes descendants)";
   field("library-delete-tags").disabled=locked||!n;
   field("library-tag-update-field").hidden=n!==1;
@@ -2136,6 +2147,14 @@ function resetTagSelection(){
   field("library-tag-tree-controls").hidden=false;
   renderLibraryTags();
 }
+function renderLibraryTagCount(choice,total,descendants){
+  if(!Number.isSafeInteger(total)||total<0){choice.removeAttribute("aria-description");return;}
+  const count=append(choice,"span",compactCount(total));
+  count.className="nav-count library-count library-tag-count";
+  count.title=formatNumber(total)+" sources"+(descendants?" including descendants":"");
+  count.setAttribute("aria-hidden","true");
+  choice.setAttribute("aria-description",count.title);
+}
 function renderLibraryTagNodes(parent,nodes){
   const list=append(parent,"ul","");list.className="library-tag-nodes";
   for(const node of nodes){
@@ -2149,13 +2168,7 @@ function renderLibraryTagNodes(parent,nodes){
     const choice=button(row,"",()=>libraryTagSelecting?
       setTagBranch(node.path,!tagBranchState(node.path).checked):selectLibraryTag(node.path),"quiet library-tag-choice");
     append(choice,"span",node.label).className="library-tag-label";
-    if(Number.isSafeInteger(node.sources)&&node.sources>=0){
-      const count=append(choice,"span",compactCount(node.sources));
-      count.className="nav-count library-count library-tag-count";
-      count.title=formatNumber(node.sources)+" sources including descendants";
-      count.setAttribute("aria-hidden","true");
-      choice.setAttribute("aria-description",count.title);
-    }
+    renderLibraryTagCount(choice,node.sources,true);
     choice.dataset.libraryTag=node.path;choice.title=node.path;
     choice.setAttribute("aria-label","Select tag "+node.path);
     choice.setAttribute("aria-pressed",String(node.path===librarySelectedTag));
@@ -2179,7 +2192,7 @@ async function showLibraryTab(tab){
 for(const b of document.querySelectorAll("[data-library-tab]"))b.onclick=report(()=>showLibraryTab(b.dataset.libraryTab));
 field("library-tag-search").oninput=renderLibraryTags;
 field("library-tag-origin").onchange=report(async()=>{
-  librarySelectedTag="";libraryTagTree=[];libraryTagsLoaded=false;
+  librarySelectedTag="";libraryTagTree=[];libraryTagsLoaded=false;libraryTagSourceCount=null;
   resetTagSelection();clearLibraryRowsForTagNavigation();await library();
 });
 field("library-all-tags").onclick=report(()=>selectLibraryTag(""));
@@ -2187,7 +2200,7 @@ field("library-select-tags").onclick=report(()=>{
   if(libraryBatchBusy||libraryBatchPlan||libraryTagPlan)return;
   if(libraryTagSelecting)resetTagSelection();
   else{
-    clearLibrarySelection();field("library-detail").replaceChildren();
+    clearLibrarySelection();clearLibraryDetails();
     libraryTagSelecting=true;renderLibraryTags();
   }
   syncLibrarySelection();
@@ -2286,12 +2299,13 @@ async function applyTagEdit(){
 async function library(offset=0,keepSelection=false,refreshTags=true) {
   if(libraryBatchBusy)throw Error("Finish the library deletion operation first.");
   syncLibraryTabs();
-  const mode=activeLibraryTab,tagMode=mode==="tags",origin=tagMode?libraryTagOrigin():"all";
+  const mode=activeLibraryTab,tagMode=mode==="tags",
+    origin=tagMode?libraryTagOrigin():field("library-source-tag-origin").value;
   const filters=tagMode?{query:null,author:[],tags:librarySelectedTag?[librarySelectedTag]:[],since:null,until:null,tag_origin:origin}:
     {query:field("library-keyword").value||null,
     author:field("library-author").value?[field("library-author").value]:[],
     tags:field("library-tag").value?[field("library-tag").value]:[],
-    since:field("library-since").value||null,until:field("library-until").value||null};
+    since:field("library-since").value||null,until:field("library-until").value||null,tag_origin:origin};
   const signature=JSON.stringify([mode,filters]),epoch=++libraryLoadEpoch,collection=selectedCollection;
   const scope=origin==="all"?"":origin==="manual"?"Manual tags · ":"Semantic tags · ";
   field("library-tag-context").textContent=scope+(librarySelectedTag?librarySelectedTag+" · includes child tags":origin==="all"?"All saved sources":"All sources with these tags");
@@ -2303,19 +2317,20 @@ async function library(offset=0,keepSelection=false,refreshTags=true) {
     if(tagMode&&(refreshTags||!libraryTagsLoaded)){
       const tags=await call("/api/v2/library/tags?"+new URLSearchParams({origin}));
       if(epoch!==libraryLoadEpoch||collection!==selectedCollection||activePage!=="library-page")return;
-      libraryTagTree=buildLibraryTagTree(tags.items);libraryTagsLoaded=true;renderLibraryTags();
+      libraryTagTree=buildLibraryTagTree(tags.items);libraryTagSourceCount=tags.source_count;
+      libraryTagsLoaded=true;renderLibraryTags();
     }
     data=await call("/api/v2/library/search",{...filters,limit:25,offset,dashboard_previews:true});
   }
   finally{if(epoch===libraryLoadEpoch){libraryLoading=false;syncLibrarySelection();}}
   if(epoch!==libraryLoadEpoch||collection!==selectedCollection||activePage!=="library-page")return;
-  const panel=field("library-results");panel.replaceChildren();field("library-detail").replaceChildren();
+  const panel=field("library-results");clearLibraryDetails();panel.replaceChildren();
   libraryRows=data.items;
   for(const row of data.items) {
     // A newly accepted version must be selected explicitly.
     if(librarySelection.has(row.source_id)&&librarySelection.get(row.source_id).version_id!==row.version_id)
       librarySelection.delete(row.source_id);
-    const section=append(panel,"section","");
+    const section=append(panel,"section","");section.dataset.sourceId=row.source_id;
     const heading=append(section,"div","");heading.className="library-card-heading";
     const label=append(heading,"label","");label.className="library-select";
     const check=append(label,"input","");check.type="checkbox";check.dataset.source=row.source_id;
@@ -2327,7 +2342,7 @@ async function library(offset=0,keepSelection=false,refreshTags=true) {
     const tags=[...new Set([...(origin==="semantic"?[]:row.metadata.tags||[]),...(origin==="manual"?[]:row.semantic_tags||[])])];
     if(tags.length)tagList(section,tags);
     const version="/api/v2/library/"+row.source_id+"/versions/"+row.version_id;
-    button(section,row.version_count>1?"Versions":"Details",()=>libraryDetail(row));
+    button(section,row.version_count>1?"Versions":"Manage source",()=>libraryDetail(row));
     obsidianLink(section,row);
     contentDisclosure(section,"Read saved content",version+"/preview",row.preview||null);
     link(section,"Download Markdown",version+"/markdown",true);
@@ -2338,6 +2353,7 @@ async function library(offset=0,keepSelection=false,refreshTags=true) {
   syncLibrarySelection();
 }
 field("library-filters").onsubmit=report(()=>library());
+field("library-source-tag-origin").onchange=report(()=>library());
 field("library-next").onclick=report(()=>library(libraryNext,true,false));
 field("show-withdrawn").onclick=report(async()=>{
   if(librarySelectionLocked())return;
@@ -2346,7 +2362,7 @@ field("show-withdrawn").onclick=report(async()=>{
   if(epoch!==libraryLoadEpoch||collection!==selectedCollection||activePage!=="library-page")return;
   libraryWithdrawn=true;libraryRows=[];clearLibrarySelection();
   const panel=field("library-results");
-  panel.replaceChildren();field("library-detail").replaceChildren();field("library-next").hidden=true;
+  clearLibraryDetails();panel.replaceChildren();field("library-next").hidden=true;
   for(const item of data.items){const row=append(panel,"section",item.source_id+" · withdrawn");
     button(row,"Plan permanent deletion",()=>deletionPlan("/api/v2/library/"+item.source_id,field("library-detail")));}
   if(!data.items.length)emptyState(panel,"No withdrawn sources.");
@@ -2354,10 +2370,16 @@ field("show-withdrawn").onclick=report(async()=>{
 async function libraryDetail(record,selectedVersion=null,versions=null) {
   if(libraryTagSelecting||libraryBatchBusy||libraryBatchPlan)throw Error("Finish or cancel the current library selection first.");
   const base="/api/v2/library/"+record.source_id,epoch=libraryLoadEpoch,collection=selectedCollection;
+  const detailEpoch=++libraryDetailEpoch;
   const data=versions||await call(base+"/versions");
-  if(libraryTagSelecting||libraryBatchBusy||epoch!==libraryLoadEpoch||collection!==selectedCollection||activePage!=="library-page")return;
+  if(libraryTagSelecting||libraryBatchBusy||epoch!==libraryLoadEpoch||detailEpoch!==libraryDetailEpoch||
+      collection!==selectedCollection||activePage!=="library-page")return;
   const panel=field("library-detail");panel.replaceChildren();
-  append(panel,"h3",record.metadata.title);
+  const card=[...field("library-results").querySelectorAll(":scope>section")].find(el=>el.dataset.sourceId===record.source_id);
+  if(card)card.after(panel);else field("library-next").after(panel);
+  const heading=append(panel,"div","");heading.className="row-heading";
+  append(heading,"h3",record.metadata.title);
+  button(heading,"Close",clearLibraryDetails,"quiet");
   if(record.metadata.source_url) {
     const url=new URL(record.metadata.source_url);
     if(["https:","http:"].includes(url.protocol)&&!url.username&&!url.password)link(panel,"Open original",url.href);
@@ -2388,6 +2410,7 @@ async function libraryDetail(record,selectedVersion=null,versions=null) {
   const current=data.items.find(v=>v.is_current);
   if(current)button(panel,"Reindex",()=>openReindex([{source_id:record.source_id,
     version_id:current.version_id,title:record.metadata.title}]));
+  panel.scrollIntoView({block:"start",behavior:"auto"});
 }
 async function deletionPlan(base,preview) {
   const plan=await call(base+"/delete-plan");preview.replaceChildren();
@@ -3422,12 +3445,20 @@ field("taxonomy-filter").onchange=renderIndexTopics;
 function documentEdit(item,tags) {
   return {source_id:item.source_id,version_id:item.version_id,job_id:item.job_id,tags:[...tags].sort()};
 }
+function reviewModelLabel(model){
+  if(!model)return "Model not recorded";
+  const match=/^(codex(?::[^@]+)?)@(none|minimal|low|medium|high|xhigh)$/.exec(model);
+  if(match)return match[1]+" · "+reasoningLabel(match[2])+" reasoning";
+  if(model==="codex"||model.startsWith("codex:"))return model+" · Default reasoning (level not recorded)";
+  return model;
+}
 function renderReindexSummaries(parent,snapshot){
   const grid=append(parent,"div","");grid.className="reindex-summaries";
   for(const [label,model,summary] of [["Previous summary",snapshot.before_model,snapshot.before_summary],
       ["Proposed summary",snapshot.model,snapshot.proposed_summary]]){
     const box=append(grid,"section","");box.className="review-ai-summary";
-    append(box,"span",label+(model?" · "+model:"")).className="summary-label";
+    append(box,"span",label).className="summary-label";
+    if(model)quietText(box,reviewModelLabel(model)).classList.add("review-model");
     append(box,"p",summary||"No previous classification.").className="source-summary";
   }
 }
@@ -3578,14 +3609,18 @@ async function reviewPanel(offset=0) {
     if(item.reindex)badge(row,"Reindex proposal · not yet applied","warn");
     else if(item.mode==="review-all")badge(row,"Review all assignments","warn");
     quietText(row,[item.date_key,...item.authors].filter(Boolean).join(" · "));
-    if(item.reindex)renderReindexSummaries(row,item.reindex);
+    if(!item.reindex)quietText(row,"Indexed with "+reviewModelLabel(item.model)).classList.add("review-model");
+    const split=append(row,"div","");split.className="review-split";
+    const reading=append(split,"div","");reading.className="review-reading-pane";
+    const editing=append(split,"div","");editing.className="review-tags-pane";
+    if(item.reindex)renderReindexSummaries(reading,item.reindex);
     else{
-      const summary=append(row,"div","");summary.className="review-ai-summary";
+      const summary=append(reading,"div","");summary.className="review-ai-summary";
       append(summary,"span","AI summary").className="summary-label";
       append(summary,"p",item.summary).className="source-summary";
     }
     const version="/api/v2/library/"+item.source_id+"/versions/"+item.version_id;
-    const previewControls=append(row,"div","");previewControls.className="toolbar source-actions";
+    const previewControls=append(reading,"div","");previewControls.className="toolbar source-actions";
     const preview=document.createElement("div");preview.className="review-source-preview";preview.hidden=true;
     const p={version,preview,toggle:null,open:false,state:"closed",generation:0};
     const toggle=button(previewControls,"Read source",()=>{
@@ -3595,9 +3630,9 @@ async function reviewPanel(offset=0) {
     preview.id="review-source-"+item.source_id;
     toggle.setAttribute("aria-controls",preview.id);toggle.setAttribute("aria-expanded","false");
     link(previewControls,"Download original note",version+"/markdown",true);
-    row.append(preview);reviewPreviews.push(p);setReviewPreview(p,reviewPreviewsExpanded);
-    const chosen=append(row,"div","");chosen.className="review-tag-groups";
-    const editor=append(row,"div","");editor.className="topic-inline-editor";editor.hidden=true;
+    reading.append(preview);reviewPreviews.push(p);setReviewPreview(p,reviewPreviewsExpanded);
+    const chosen=append(editing,"div","");chosen.className="review-tag-groups";
+    const editor=append(editing,"div","");editor.className="topic-inline-editor";editor.hidden=true;
     function render(){
       chosen.replaceChildren();
       const approved=[...tags].filter(tag=>item.approved.includes(tag)).sort();
@@ -3653,8 +3688,8 @@ async function reviewPanel(offset=0) {
       }
     }
     render();
-    topicPicker(row,{allowNew:true,placeholder:"Search existing tags or type a new path…"},tag=>{reviewDirty=true;tags.add(tag);render();});
-    const actions=append(row,"div","");actions.className="toolbar";
+    topicPicker(editing,{allowNew:true,placeholder:"Search existing tags or type a new path…"},tag=>{reviewDirty=true;tags.add(tag);render();});
+    const actions=append(editing,"div","");actions.className="toolbar";
     button(actions,item.reindex?"Approve replacement":"Save / approve document tags",async()=>{
       await reviewMutation("review-documents",{edits:[documentEdit(item,tags)]});
     },"primary");

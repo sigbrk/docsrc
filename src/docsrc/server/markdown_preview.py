@@ -6,10 +6,13 @@ attributes, executable HTML, or local-file navigation.
 """
 from __future__ import annotations
 
+import re
 from urllib.parse import urlsplit
 
 from markdown_it import MarkdownIt
 from markdown_it.token import Token
+
+from docsrc.export.corpus import CALLOUT, FENCE, dequote, is_tweet_media
 
 _TAGS = frozenset({"p", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote",
                    "ul", "ol", "li", "em", "strong", "s", "a", "table",
@@ -33,12 +36,58 @@ class _TooComplex(ValueError):
     pass
 
 
-def markdown_nodes(text: str) -> list:
+def _archived_media(line: str) -> bool:
+    return is_tweet_media(line) or bool(re.fullmatch(r"!\[\[docsrc-asset:[a-f0-9]{64}(?:\|[^\]\n]*)?\]\]", line))
+
+
+def _tweet_preview_text(text: str) -> str:
+    """Hide generated attachment references only in the rendered preview.
+
+    Preserve the actual post, attribution, quoted text, media descriptions,
+    ordinary links and fenced examples. Never rewrite accepted Markdown or
+    use this display filter as a semantic indexing input.
+    """
+    out = []
+    fence: tuple[str, int, int] | None = None
+    for raw in text.splitlines(keepends=True):
+        depth, line = dequote(raw.rstrip("\r\n"))
+        if fence is not None:
+            char, width, outer_depth = fence
+            _, inner = dequote(raw.rstrip("\r\n"), outer_depth)
+            out.append(raw)
+            if re.fullmatch(r" {0,3}" + re.escape(char) + r"{" + str(width) + r",}[ \t]*", inner):
+                fence = None
+            continue
+        opening = FENCE.fullmatch(line)
+        if opening:
+            marks = opening[1]
+            fence = (marks[0], len(marks), depth)
+            out.append(raw)
+            continue
+        stripped = line.strip()
+        callout = CALLOUT.fullmatch(stripped) if depth else None
+        if callout and callout[1].casefold() == "info" and callout[2].strip().casefold() == "source screenshot":
+            continue
+        if depth == 0 and stripped in {"## Screenshot evidence", "## Additional archived media",
+                                      "<!-- docsrc:screenshot-evidence -->"}:
+            continue
+        if _archived_media(stripped):
+            continue
+        source = re.fullmatch(r"\*\*Source:\*\*\s+(\[\[[^\]\n]+\]\])", stripped)
+        if source and _archived_media("!" + source[1]):
+            continue
+        out.append(raw)
+    return "".join(out)
+
+
+def markdown_nodes(text: str, *, tweet: bool = False) -> list:
     """Return compact nodes [tag, children, optional attributes] and text.
 
     The caller bounds source bytes before parsing. Large token trees fall back
     to inert, wrapped text. Raw HTML is not a parser extension.
     """
+    if tweet:
+        text = _tweet_preview_text(text)
     parser = MarkdownIt("commonmark", {"html": False, "maxNesting": 20}).enable(["table", "strikethrough"])
     root: list = []
     stack: list[list] = [root]

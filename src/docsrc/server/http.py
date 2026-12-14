@@ -825,7 +825,9 @@ class Handler(BaseHTTPRequestHandler):
                 from .markdown_preview import markdown_nodes
                 def preview(data: bytes) -> dict:
                     body=body_preview(data)
-                    return {"nodes":markdown_nodes(body["text"]),"truncated":body["truncated"]}
+                    # Inline dashboard previews are currently requested only
+                    # for tweet rows by Catalog.search.
+                    return {"nodes":markdown_nodes(body["text"],tweet=True),"truncated":body["truncated"]}
             self._json(200,Catalog(lib).search(actor,Selection(tuple(m.author),tuple(m.tags),tuple(m.kind),m.since,m.until,tuple(m.topics)),collection,
                                                query=m.query,limit=m.limit,offset=m.offset,dashboard_preview=preview,tag_origin=m.tag_origin))
             return
@@ -847,6 +849,11 @@ class Handler(BaseHTTPRequestHandler):
         match=re.fullmatch(r"/api/v2/library/("+HEX+r")/versions/("+HEX+r")/(markdown|preview|body-preview)",path)
         if match and not post:
             data=lib.read_markdown(actor,match[1],collection,version_id=match[2])
+            tweet=False
+            if match[3]!="markdown":
+                version=lib.db.execute("SELECT kind FROM versions WHERE source_id=? AND id=?",
+                                       (match[1],match[2])).fetchone()
+                tweet=version is not None and version["kind"]=="tweet"
             if match[3]=="body-preview":
                 if parsed.query:
                     raise HttpError(404,"unknown preview route")
@@ -860,7 +867,7 @@ class Handler(BaseHTTPRequestHandler):
                 from .semantic import body_preview
                 from .markdown_preview import markdown_nodes
                 value=body_preview(data)
-                self._json(200,{**value,"nodes":markdown_nodes(value["text"])})
+                self._json(200,{**value,"nodes":markdown_nodes(value["text"],tweet=tweet)})
             elif match[3]=="preview":
                 # Preserve the existing raw-text API; render the verified
                 # note body for current and historical Library disclosures.
@@ -868,7 +875,7 @@ class Handler(BaseHTTPRequestHandler):
                 from .markdown_preview import markdown_nodes
                 value=body_preview(data)
                 self._json(200,{"text":data[:65536].decode("utf-8","ignore"),"truncated":len(data)>65536,
-                                "nodes":markdown_nodes(value["text"]),"body_truncated":value["truncated"]})
+                                "nodes":markdown_nodes(value["text"],tweet=tweet),"body_truncated":value["truncated"]})
             else:
                 self._send(200,data,"text/plain; charset=utf-8",{"Content-Disposition":'attachment; filename="document.md"'})
             return

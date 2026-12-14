@@ -579,3 +579,22 @@ pre.source-preview{font:14px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",sys
 #library-reindex-form>.model-catalog-help p{margin-bottom:0}
 #library-reindex-dialog{width:min(580px,calc(100% - 32px))}
 @media(max-width:480px){#library-reindex-dialog{padding:16px}}
+
+/* Keep source management adjacent to its source, clear of the sticky header. */
+#library-detail:empty{display:none}
+#library-detail{scroll-margin-top:calc(var(--top-height) + 20px)}
+#library-detail>.row-heading{align-items:center}
+#library-all-tags .library-tag-label{flex:1;min-width:0;text-align:left}
+
+/* Review each source and its tag decisions side by side when space permits.
+   Retain ordinary document scrolling; do not introduce nested readers. */
+.review-list{container-type:inline-size}
+.review-split{display:grid;grid-template-columns:minmax(0,1fr);width:100%;gap:18px;align-items:start}
+.review-reading-pane,.review-tags-pane{display:grid;gap:8px;min-width:0;align-items:start}
+.review-model{margin:0 0 4px;font-size:12px;overflow-wrap:anywhere}
+.review-reading-pane .reindex-summaries{grid-template-columns:minmax(0,1fr)}
+@container (min-width:760px){
+  .review-split{grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:20px}
+  .review-tags-pane{border-left:1px solid var(--border);padding-left:16px}
+  .review-tags-pane .review-tag-groups{border-top:0;padding-top:0}
+}

@@ -173,7 +173,13 @@ without frontmatter. The dashboard expands source bodies by default, loads
 them serially while review is visible, and supports collapsing individual
 sources or the whole page. The bounded renderer sends allowlisted DOM nodes,
 not HTML; raw HTML remains literal and embedded media never initiates network
-requests. Downloading the original note preserves the complete evidence.
+requests. Tweet previews omit generated screenshot callouts and archived-media
+references while retaining post text, quotes, meaningful media descriptions and
+ordinary links. Downloading the original note preserves the complete evidence.
+Each review entry displays its recorded model and explicit Codex reasoning
+effort; implicit defaults cannot be reconstructed historically. Wide review
+cards place the source and tag editor side by side, stacking on narrower
+screens without nested scrolling.
 The dashboard loads the bounded taxonomy into a collection-local client cache.
 Search by path, label or alias, choose from the filtered dropdown, or create a
 new path. Edit one or several document tag sets; previously committed
@@ -346,7 +352,7 @@ New captures render the selected author's posts as ordinary Markdown and other p
 
 ### Library tag navigation
 
-The Library's Tags tab browses the collection's assigned manual and committed semantic tag paths as one connected, fully expanded tree. Implicit ancestors are selectable even when no source is assigned the exact ancestor. Search filters full tag paths while retaining their ancestors. Selecting a node uses the existing descendant-aware library search and its paginated source cards, with each source appearing once even when multiple descendant tags match. The ordinary Sources tab retains its independent filters. The tag inventory is read-only and collection-scoped; no model calls, new registry state, or corpus reindexing are required.
+The Library's Tags tab browses the collection's assigned manual and committed semantic tag paths as one connected, fully expanded tree. Implicit ancestors are selectable even when no source is assigned the exact ancestor. Search filters full tag paths while retaining their ancestors. Selecting a node uses the existing descendant-aware library search and its paginated source cards, with each source appearing once even when multiple descendant tags match. The ordinary Sources tab retains its independent filters, including an explicit tag-origin filter for manually or semantically tagged sources. Root counts show distinct matching current sources, not sums of overlapping branches; the all-source root includes untagged sources. Manage source opens the existing version and metadata controls immediately below the chosen card. The tag inventory is read-only and collection-scoped; no model calls, new registry state, or corpus reindexing are required.
 
 Select tags to select one or more complete branches, including descendants hidden by a search. Delete removes current assignments, matching taxonomy definitions (including pending and section assignments) and matching approved path-tag vocabulary entries; Update renames or moves one branch while retaining descendant suffixes and semantic topic IDs. Both operations require an exact digest-confirmed preview. Existing destination branches are not implicitly merged. No source is deleted. Manual tag changes use normal metadata revisions, preserve prior accepted bytes and reuse verified assets and semantic derivatives; a section's exact indexing body must remain unchanged. Preview checks historical fingerprint collisions and section bodies from the existing manifests, without reading large original assets; Save verifies those assets at execution. Previously acknowledged missing links carry forward only when their exact link tokens are unchanged. Semantic-only changes leave accepted versions and delivery events unchanged. Historical versions and withdrawn sources retain their original tags. A failed manual batch stops and reports partial progress; preview again after resolving blockers. Publication uses the existing note and generated-view lifecycle, with no model calls or new registry tables. Deleted paths may be created again by future acquisitions or indexing; this is not a suppression list.
 

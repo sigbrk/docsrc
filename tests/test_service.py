@@ -293,6 +293,7 @@ serve(state,0,authentication="required")
         queue=self.owner_call("GET",base+"reviews?pending=1&limit=20&offset=0&query=HF")
         self.assertEqual(queue["items"][0]["pending"],["funding","liquidity"])
         self.assertEqual(queue["items"][0]["approved"],[])
+        self.assertEqual(queue["items"][0]["model"],"openai:fixture")
         approved=self.owner_call("POST",base+"review-topic",{"revision":queue["revision"],
             "topic_id":topics[0]["id"],"action":"approve"})
         self.assertEqual(approved["changed_sources"],1)
@@ -1355,6 +1356,31 @@ class CaptureCoreTest(unittest.TestCase):
         self.assertIn("<script>alert(1)</script>",json.dumps(nodes))
         self.assertNotIn("tracker.png",json.dumps(nodes))
         self.assertIn("remote",json.dumps(nodes))
+
+    def test_tweet_preview_hides_generated_media_references_only(self):
+        from docsrc.server.markdown_preview import markdown_nodes, _tweet_preview_text
+        digest="a"*64
+        embed="![[reference/tweets/raw/"+digest+".png]]"
+        text=("Focal text.\n\n> [!quote] Quoting @fixture\n> Quote text.\n"
+              "> > Nested quote.\n> **Media:** A substantive description.\n\n"
+              "> [!info]+ Source screenshot\n> **Source:** [[reference/tweets/raw/"+digest+".png|capture.png]]\n"
+              "> "+embed+"\n\n![[reference/tweets/assets/video.mp4|600]]\n\n"
+              "> [!info] Attached media\n> - OCR description retained.\n\n"
+              "[Ordinary link](https://example.org)\n\n"
+              "<!-- docsrc:screenshot-evidence -->\n## Screenshot evidence\n\n"
+              "![[docsrc-asset:"+digest+"]]\n")
+        clean=_tweet_preview_text(text)
+        self.assertNotIn(digest,clean)
+        self.assertNotIn("video.mp4",clean)
+        self.assertNotIn("Source screenshot",clean)
+        self.assertNotIn("## Screenshot evidence",clean)
+        for phrase in ("Focal text.","> Quote text.","> > Nested quote.","A substantive description.",
+                       "OCR description retained.","[Ordinary link](https://example.org)"):
+            self.assertIn(phrase,clean)
+        self.assertNotIn(digest,json.dumps(markdown_nodes(text,tweet=True)))
+        self.assertIn(digest,json.dumps(markdown_nodes(text)))
+        code="~~~md\n> [!info]+ Source screenshot\n"+embed+"\n~~~\n"
+        self.assertEqual(_tweet_preview_text(code),code)
 
     def test_body_preview_hides_header_before_applying_byte_limit(self):
         from docsrc.server.semantic import body_preview

@@ -475,11 +475,23 @@ class Catalog:
                        substr(rest,instr(rest,'/')+1)
                 FROM branches WHERE rest<>''
             ) SELECT substr(path,1,length(path)-1) AS tag,count(DISTINCT source_id) AS sources
-              FROM branches WHERE path<>'' GROUP BY path ORDER BY tag"""
+              FROM branches WHERE path<>'' GROUP BY path"""
         else:
-            sql+=" SELECT tag,count(*) AS sources FROM tags GROUP BY tag ORDER BY tag"
-        rows=self.db.execute(sql,(collection,tag_origin,collection,tag_origin))
-        return {"items":[dict(row) for row in rows],"unindexed":self.missing_count(actor,collection)}
+            sql+=" SELECT tag,count(*) AS sources FROM tags GROUP BY tag"
+        # A root is a source filter, not the sum of its overlapping branches.
+        # The all-origin root includes untagged current sources; explicit
+        # origins count the distinct sources with that assignment origin.
+        sql+=""" UNION ALL SELECT NULL AS tag,
+            CASE WHEN ?='all' THEN (
+                SELECT count(*) FROM library_catalog c
+                JOIN sources s ON s.id=c.source_id AND s.current_version_id=c.version_id
+                JOIN artifacts m ON m.version_id=c.version_id AND m.role='markdown'
+                WHERE s.collection=? AND s.visibility='active'
+            ) ELSE count(DISTINCT source_id) END AS sources FROM tags ORDER BY tag"""
+        rows=list(self.db.execute(sql,(collection,tag_origin,collection,tag_origin,tag_origin,collection)))
+        return {"items":[dict(row) for row in rows if row["tag"] is not None],
+                "source_count":next(row["sources"] for row in rows if row["tag"] is None),
+                "unindexed":self.missing_count(actor,collection)}
 
     def vocabulary(self, actor: Actor, collection: str = "reference") -> tuple[str, ...]:
         actor.require(collection)

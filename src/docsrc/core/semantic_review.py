@@ -95,7 +95,7 @@ def documents(library, actor: Actor, collection: str, *, pending: bool=True,
         raise ValueError("invalid semantic review page")
     rows=library.db.execute("""SELECT s.id AS source_id,v.id AS version_id,
         coalesce(p.job_id,c.job_id) AS job_id,coalesce(p.proposed_summary,c.summary) AS summary,
-        v.metadata,lc.date_key,r.mode,p.job_id AS reindex_job_id,
+        j.model,v.metadata,lc.date_key,r.mode,p.job_id AS reindex_job_id,
         (SELECT json_group_array(path) FROM (SELECT t.path AS path FROM semantic_topic_assignments a
             JOIN semantic_topics t ON (t.collection,t.id)=(a.collection,a.topic_id)
             WHERE (a.collection,a.source_id)=(s.collection,s.id) ORDER BY t.path)) AS approved,
@@ -107,6 +107,7 @@ def documents(library, actor: Actor, collection: str, *, pending: bool=True,
         LEFT JOIN semantic_classifications c ON (c.collection,c.source_id,c.version_id)=(s.collection,s.id,v.id)
         LEFT JOIN semantic_review_documents r ON (r.collection,r.source_id)=(s.collection,s.id)
         LEFT JOIN semantic_reindex_results p ON (p.collection,p.source_id)=(s.collection,s.id) AND p.state='pending'
+        LEFT JOIN semantic_jobs j ON (j.collection,j.id)=(s.collection,coalesce(p.job_id,c.job_id))
         WHERE s.collection=? AND s.visibility='active' AND (c.source_id IS NOT NULL OR p.source_id IS NOT NULL)
         AND (?=0 OR r.source_id IS NOT NULL) AND (?=0 OR p.source_id IS NOT NULL)
         AND (?='' OR instr(lower(v.metadata),lower(?))>0 OR instr(lower(coalesce(p.proposed_summary,c.summary)),lower(?))>0 OR s.id=?)
@@ -115,7 +116,7 @@ def documents(library, actor: Actor, collection: str, *, pending: bool=True,
     items=[]
     for row in rows[:limit]:
         meta=json.loads(row["metadata"])
-        item={**{k:row[k] for k in ("source_id","version_id","job_id","summary","date_key","mode")},
+        item={**{k:row[k] for k in ("source_id","version_id","job_id","summary","date_key","mode","model")},
               "title":meta["title"],"authors":meta["authors"],"source_url":meta.get("source_url"),
               "approved":json.loads(row["approved"]),"pending":json.loads(row["pending"])}
         if row["reindex_job_id"]:

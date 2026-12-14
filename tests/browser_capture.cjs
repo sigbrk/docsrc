@@ -405,7 +405,9 @@ async function waitUntil(check, description, timeout=30000) {
     assert.ok(!(await libraryCard.locator(".rendered-markdown").textContent()).includes("private_marker"));
     assert.equal(await libraryCard.getByRole("button",{name:"Hide content",exact:true}).getAttribute("aria-expanded"),"true");
     await libraryCard.getByRole("button",{name:"Hide content",exact:true}).click();
-    await libraryCard.getByRole("button",{name:"Details",exact:true}).click();
+    await libraryCard.getByRole("button",{name:"Manage source",exact:true}).click();
+    await page.locator("#library-detail").getByRole("button",{name:"Reindex",exact:true}).waitFor();
+    assert.equal(await libraryCard.evaluate(el=>el.nextElementSibling?.id),"library-detail");
     await page.locator("#library-detail").getByRole("button",{name:"Reindex",exact:true}).click();
     await page.locator("#library-reindex-dialog").waitFor({state:"visible"});
     assert.equal(await page.locator("#reindex-model").inputValue(),"codex");
@@ -620,6 +622,7 @@ async function waitUntil(check, description, timeout=30000) {
     await reviewRow.locator(".review-tag-group[data-kind=proposed]").filter({hasText:"Proposed tags"}).waitFor();
     assert.equal(await reviewRow.locator('[data-kind=assigned] .semantic-tag-chip').count(),0);
     assert.equal(await reviewRow.locator('[data-kind=proposed] .semantic-tag-chip').count(),2);
+    await reviewRow.locator(".review-model").filter({hasText:"codex"}).waitFor();
     await reviewRow.getByRole("button",{name:"Reindex",exact:true}).click();
     await page.locator("#library-reindex-dialog").waitFor({state:"visible"});
     assert.equal(await page.locator("#reindex-model").inputValue(),"codex:manual-fixture");
@@ -737,6 +740,19 @@ async function waitUntil(check, description, timeout=30000) {
       assert.deepEqual(borderless,[],"Visible dashboard buttons must retain visible borders");
       await reviewRow.getByRole("checkbox",{name:"Select document",exact:true}).uncheck();
       assert.ok((await reviewRow.locator(".reindex-summaries").textContent()).includes("New fixture summary."));
+      await reviewRow.locator(".review-reading-pane").waitFor();
+      const panes=await reviewRow.locator(".review-split").evaluate(el=>{
+        const [left,right]=[...el.children].map(x=>x.getBoundingClientRect());
+        return {left:left.x,right:right.x,top:left.top,rightTop:right.top};
+      });
+      assert.ok(panes.right>panes.left&&Math.abs(panes.top-panes.rightTop)<2,"Wide review uses aligned source and tag columns");
+      await page.setViewportSize({width:390,height:844});
+      const stacked=await reviewRow.locator(".review-split").evaluate(el=>{
+        const [left,right]=[...el.children].map(x=>x.getBoundingClientRect());
+        return Math.abs(left.x-right.x)<2&&right.top>=left.bottom;
+      });
+      assert.ok(stacked,"Narrow review stacks source and tags");
+      await page.setViewportSize({width:1280,height:900});
       let retryRequest=null;
       const retryPattern="**/index/reindex";
       await page.route(retryPattern,async route=>{
@@ -823,7 +839,7 @@ async function waitUntil(check, description, timeout=30000) {
     await page.getByRole("button",{name:"Enable / refresh topic views",exact:true}).click();
     await page.locator("#status").filter({hasText:"Generated author and topic views refreshed."}).waitFor();
     await page.getByRole("button",{name:"Library",exact:true}).click();
-    await page.getByRole("button",{name:"Details",exact:true}).click();
+    await page.getByRole("button",{name:"Manage source",exact:true}).click();
     const rows=cli("library","list");
     assert.equal(rows.length,1);
     assert.equal(rows[0].metadata.title,"Supplied text");
@@ -907,6 +923,13 @@ async function waitUntil(check, description, timeout=30000) {
     assert.equal(await tagTree.getByRole("button",{name:/^Expand /}).count(),0);
     await page.locator("#library-tag-origin").selectOption("semantic");
     await tagTree.getByRole("button",{name:"Select tag batch-delete-fixture",exact:true}).waitFor({state:"detached"});
+    await page.locator("#library-all-tags .library-tag-count").filter({hasText:/^0$/}).waitFor();
+    await page.locator('[data-library-tab="sources"]').click();
+    await page.locator("#library-source-tag-origin").selectOption("semantic");
+    await page.locator("#library-results").filter({hasText:"No matching saved sources."}).waitFor();
+    await page.locator("#library-source-tag-origin").selectOption("all");
+    await page.locator("#library-results>section").filter({hasText:"Batch First fixture"}).waitFor();
+    await page.locator('[data-library-tab="tags"]').click();
     await page.locator("#library-tag-origin").selectOption("manual");
     await tagTree.getByRole("button",{name:"Select tag "+tagPath,exact:true}).waitFor();
     await page.locator("#library-tag-search").fill("hungary");

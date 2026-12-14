@@ -116,6 +116,7 @@ class SemanticReviewTest(unittest.TestCase):
             b=self.save(lib,"b",tags=())
             self.classify(lib,["finance/rates/us","other"],limit=2)
             c=self.save(lib,"c",tags=("finance/rates/eu",))
+            self.save(lib,"untagged",tags=())
             catalog=Catalog(lib)
             self.assertEqual({r["tag"]:r["sources"] for r in catalog.tags(LOCAL_OWNER,C)["items"]},
                              {"finance":1,"finance/rates/us":2,"finance/rates/eu":2,"manual-only":1,"other":2})
@@ -141,8 +142,10 @@ class SemanticReviewTest(unittest.TestCase):
                 "semantic":{"finance":2,"finance/rates":2,"finance/rates/us":2,"other":2},
             }
             for origin,expected in expected_counts.items():
-                counts={r["tag"]:r["sources"] for r in catalog.tags(
-                    LOCAL_OWNER,C,tag_origin=origin,include_descendants=True)["items"]}
+                inventory=catalog.tags(LOCAL_OWNER,C,tag_origin=origin,include_descendants=True)
+                counts={r["tag"]:r["sources"] for r in inventory["items"]}
+                self.assertEqual(inventory["source_count"],len(found(origin)))
+                self.assertEqual(inventory["source_count"],4 if origin=="all" else 2)
                 self.assertEqual(counts,expected)
                 for path,count in counts.items():
                     self.assertEqual(count,len(found(origin,(path,))))
