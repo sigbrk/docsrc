@@ -674,7 +674,27 @@ async function waitUntil(check, description, timeout=30000) {
       await page.getByRole("button",{name:"Refresh review queue",exact:true}).click();
       await reviewRow.locator('[data-kind=added]').filter({hasText:"new-topic"}).waitFor();
       await reviewRow.locator('[data-kind=removed]').filter({hasText:"dollar-funding"}).waitFor();
-      assert.equal(await reviewRow.locator("details[data-kind=assigned]").getAttribute("open"),null);
+      await reviewRow.locator('section.review-tag-group[data-kind=assigned]').getByRole("button",{name:"Edit tag finance/research",exact:true}).waitFor({state:"visible"});
+      assert.equal(await reviewRow.locator("details.review-tag-group, .review-tag-group summary").count(),0);
+      // Both the editable review and retained history expose all three
+      // membership groups without an expansion step.
+      assert.deepEqual(await page.evaluate(()=>{
+        const root=document.createElement("div");
+        renderSnapshotTags(root,["shared","old"],["shared","new"]);
+        return [...root.querySelectorAll(".review-tag-group")].map(group=>[
+          group.tagName,group.dataset.kind,group.querySelector(".semantic-tag-path").textContent]);
+      }),[["SECTION","added","new"],["SECTION","removed","old"],["SECTION","assigned","shared"]]);
+      await reviewRow.getByRole("checkbox",{name:"Select document",exact:true}).check();
+      await page.locator("#semantic-review-bulk").getByRole("button",{name:"Reindex selected",exact:true}).waitFor({state:"visible"});
+      const borderless=await page.evaluate(()=>{
+        return [...document.querySelectorAll("button")].filter(el=>el.getClientRects().length).filter(el=>{
+          const style=getComputedStyle(el);
+          return ["none","hidden"].includes(style.borderTopStyle)||parseFloat(style.borderTopWidth)===0||
+            style.borderTopColor==="transparent"||/^rgba\([^)]*,\s*0(?:\.0+)?\)$/.test(style.borderTopColor);
+        }).map(el=>el.textContent.trim()||el.getAttribute("aria-label")||el.id);
+      });
+      assert.deepEqual(borderless,[],"Visible dashboard buttons must retain visible borders");
+      await reviewRow.getByRole("checkbox",{name:"Select document",exact:true}).uncheck();
       assert.ok((await reviewRow.locator(".reindex-summaries").textContent()).includes("New fixture summary."));
       let retryRequest=null;
       const retryPattern="**/index/reindex";

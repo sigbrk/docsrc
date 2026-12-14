@@ -3418,10 +3418,10 @@ function renderSnapshotTags(parent,before,after){
   const added=after.filter(t=>!a.has(t)),removed=before.filter(t=>!b.has(t)),unchanged=after.filter(t=>a.has(t));
   const groups=append(parent,"div","");groups.className="review-tag-groups";
   for(const [label,items,kind] of [["+ Added",added,"added"],["− Removed",removed,"removed"],["Unchanged",unchanged,"assigned"]]){
-    const block=append(groups,kind==="assigned"?"details":"section","");
+    const block=append(groups,"section","");
     block.className="review-tag-group";block.dataset.kind=kind;
-    const head=append(block,kind==="assigned"?"summary":"div","");head.className="review-tag-heading";
-    append(head,"span",label);append(head,"span",String(items.length)).className="review-tag-count";
+    const head=append(block,"div","");head.className="review-tag-heading";
+    append(head,"h5",label);append(head,"span",String(items.length)).className="review-tag-count";
     const chips=append(block,"div","");chips.className="toolbar review-tag-chips";
     for(const tag of items){const chip=append(chips,"span",tag);chip.className="semantic-tag-chip semantic-tag-path";}
     if(!items.length)quietText(chips,"None");
@@ -3580,17 +3580,15 @@ async function reviewPanel(offset=0) {
     row.append(preview);reviewPreviews.push(p);setReviewPreview(p,reviewPreviewsExpanded);
     const chosen=append(row,"div","");chosen.className="review-tag-groups";
     const editor=append(row,"div","");editor.className="topic-inline-editor";editor.hidden=true;
-    let unchangedOpen=false;
     function render(){
       chosen.replaceChildren();
       const approved=[...tags].filter(tag=>item.approved.includes(tag)).sort();
       const proposed=[...tags].filter(tag=>!item.approved.includes(tag)).sort();
       const removed=item.approved.filter(tag=>!tags.has(tag)).sort();
-      function group(title,items,kind,collapsed=false){
-        const block=append(chosen,collapsed?"details":"section","");block.className="review-tag-group";block.dataset.kind=kind;
-        if(collapsed){block.open=unchangedOpen;block.ontoggle=()=>{unchangedOpen=block.open;};}
-        const head=append(block,collapsed?"summary":"div","");head.className="review-tag-heading";
-        append(head,collapsed?"span":"h5",title);append(head,"span",String(items.length)).className="review-tag-count";
+      function group(title,items,kind){
+        const block=append(chosen,"section","");block.className="review-tag-group";block.dataset.kind=kind;
+        const head=append(block,"div","");head.className="review-tag-heading";
+        append(head,"h5",title);append(head,"span",String(items.length)).className="review-tag-count";
         const chips=append(block,"div","");chips.className="toolbar review-tag-chips";
         return {block,chips};
       }
@@ -3631,7 +3629,7 @@ async function reviewPanel(offset=0) {
         }
       }
       if(item.reindex){
-        const unchanged=group("Unchanged tags",approved,"assigned",true);
+        const unchanged=group("Unchanged tags",approved,"assigned");
         for(const tag of approved)chip(unchanged.chips,tag);
         if(!approved.length)quietText(unchanged.chips,"None");
       }

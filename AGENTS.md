@@ -54,3 +54,7 @@ Reuse the installed Codex CLI and its configured model/provider/authentication/e
 ## Library batch deletion
 
 Owner-approved multi-selection and one batch confirmation use the existing exact deletion plan and durable single-source purge, not a weaker delete route. Bind the selected current versions and complete per-source plans before mutation. Preserve other owners and collections, and stop with truthful partial results on interruption. No new schema or destructive background operation.
+
+## Dashboard button and tag-review conventions
+
+The operator explicitly requires visible borders on all dashboard buttons, including secondary/quiet, bulk, navigation, inline tag and icon-only actions. Use the shared button styles in both themes; never remove a button border or make it transparent to reduce visual emphasis. Actual hyperlinks may remain text links. Do not add per-action borderless styles. Added, removed and unchanged reindex tag groups must always be fully visible, in both the review editor and job-history comparisons; no collapsible tag groups. Source-content preview controls are independent of this rule. Cover these conventions in browser regression tests.
