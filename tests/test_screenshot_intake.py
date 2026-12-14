@@ -78,6 +78,18 @@ class ScreenshotIntakeTest(unittest.TestCase):
                 "author": {"screen_name": "fixture", "name": "Fixture Writer"}}
         return json.dumps({"code": 200, "status": node, "thread": [node]}).encode()
 
+    def test_post_attribution_uses_author_only_and_exact_handles(self):
+        from docsrc.acquisition.tweet_render import attributed_post
+
+        common = {"name": "Fixture Writer", "focal_handle": "fixture"}
+        self.assertEqual(attributed_post("Earlier post.", handle="fixture", **common),
+                         "**@fixture**\n\nEarlier post.")
+        self.assertEqual(attributed_post("Final reply.", handle="fixture", focal=True, **common),
+                         "**@fixture**\n\nFinal reply.")
+        self.assertEqual(attributed_post("Different account.\n\n> Nested quotation.",
+                                         handle="fixtur", **common),
+                         "> **@fixtur**\n>\n> Different account.\n>\n> > Nested quotation.")
+
     def test_existing_screenshot_is_rerendered_without_reacquisition_or_version_change(self):
         from docsrc.acquisition.screenshot import render_screenshot_body_legacy
         from docsrc.core import author_views, semantic_notes
@@ -99,6 +111,9 @@ class ScreenshotIntakeTest(unittest.TestCase):
             self.assertIn(b"\nOwn first post\n",expected)
             self.assertIn(b"\n> Other participant\n",expected)
             self.assertIn(b"\nOwn final post\n",expected)
+            self.assertIn(b"> **@other**\n", expected)
+            self.assertNotIn(" — selected post**".encode(), expected)
+            self.assertNotIn(" — conversation context**".encode(), expected)
             self.assertLess(expected.index(b"Own first post"),expected.index(b"Other participant"))
             self.assertLess(expected.index(b"Other participant"),expected.index(b"Own final post"))
             # The explicit repair must work before any semantic indexing.

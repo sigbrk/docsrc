@@ -25,8 +25,7 @@ def attributed_post(body: str, *, handle: str | None, name: str | None,
         who += " (handle unknown)"
     if own and not label:
         return body
-    suffix = " — selected post" if focal else ("" if own else " — conversation context")
-    heading = "**" + who + suffix + "**"
+    heading = "**" + who + "**"
     text = heading + ("\n\n" + body if body else "")
     if own:
         return text

@@ -23,7 +23,7 @@ from .filesystem import verify
 from .commands import CoreError
 from .links import resolve_asset_links
 
-PRESENTATION_VERSION = "author-aware-v4"
+PRESENTATION_VERSION = "author-aware-v5"
 
 
 def _json(library, artifact):
