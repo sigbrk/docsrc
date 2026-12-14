@@ -80,6 +80,15 @@ class BatchDeleteInput(BatchDeletePlanInput):
     digest: str=Field(pattern=r"^[0-9a-f]{64}$")
 
 
+class TagEditPlanInput(Strict):
+    paths: list[str]=Field(min_length=1,max_length=128)
+    destination: str | None=Field(default=None,max_length=512)
+
+
+class TagEditInput(TagEditPlanInput):
+    digest: str=Field(pattern=r"^[0-9a-f]{64}$")
+
+
 class EmptyInput(Strict):
     pass
 
@@ -161,7 +170,7 @@ class SearchInput(Strict):
 _METADATA_GET={"/api/v2/access","/api/v2/session","/api/v2/capabilities",
                "/api/v2/collections","/api/v2/overview","/api/v2/navigation-counts","/api/v2/operations","/api/v2/models/codex",
                "/api/v2/settings","/api/v2/connectors","/api/v2/connectors/status","/api/v2/consumers",
-               "/api/v2/library","/api/v2/library/withdrawn","/api/v2/staging",
+               "/api/v2/library","/api/v2/library/tags","/api/v2/library/withdrawn","/api/v2/staging",
                "/api/v2/index/status","/api/v2/index/topics","/api/v2/index/authors","/api/v2/index/author-review",
                "/api/v2/index/proposals","/api/v2/index/dossiers"}
 
@@ -774,6 +783,17 @@ class Handler(BaseHTTPRequestHandler):
                               tags=tuple(m.tags) if m.tags is not None else None,
                               published_at=m.published_at,clear_date=m.clear_date)
             self._json(200,asdict(correct_metadata(lib,actor,edit,collection)))
+            return
+        if path in {"/api/v2/library/tags/plan","/api/v2/library/tags/apply"} and post:
+            if parsed.query:
+                raise ValueError("invalid tag edit query")
+            from docsrc.core.tag_edit import edit_branches
+            if path.endswith("/plan"):
+                m=self._model(TagEditPlanInput)
+                self._json(200,edit_branches(lib,actor,collection,m.paths,destination=m.destination))
+            else:
+                m=self._model(TagEditInput)
+                self._json(200,edit_branches(lib,actor,collection,m.paths,destination=m.destination,confirm=m.digest))
             return
         if path=="/api/v2/library/tags" and not post:
             if parsed.query:

@@ -14,7 +14,7 @@ import sqlite3
 from uuid import uuid4
 
 from .collections import require_collection_writable
-from .commands import Actor, Conflict, CoreError
+from .commands import Actor, Conflict, CoreError, IntegrityError
 from .semantic import Classification, Taxonomy, Topic, validate_batch
 from . import semantic_sections as sections
 
@@ -38,6 +38,47 @@ class Batch:
     taxonomy_revision: int
     model: str
     version_ids: tuple[str, ...]
+
+
+def advance_tag_revision(db: sqlite3.Connection, collection: str, source_id: str,
+                         previous: str, current: str) -> int:
+    """Carry semantic derivatives across a verified tag-only Save transaction.
+
+    The ordinary source-change trigger still handles all other revisions.
+    Historical model claims retain their exact original input version; only
+    current derivative rows move. Section bodies are checked before Save.
+    """
+    if not db.in_transaction:
+        raise IntegrityError("tag revision requires the Save transaction")
+    if db.execute("SELECT 1 FROM semantic_jobs WHERE collection=? AND state='running'",(collection,)).fetchone():
+        raise Conflict("settle the running semantic job before changing tags")
+    args=(collection,source_id)
+    saved=[]
+    for table in ("semantic_sections","semantic_classifications","semantic_topic_assignments",
+                  "semantic_review_documents","semantic_pending_assignments"):
+        rows=[dict(r) for r in db.execute(f"SELECT * FROM {table} WHERE collection=? AND source_id=?",args)]
+        for row in rows:
+            if "version_id" in row:
+                if row["version_id"]!=previous:
+                    raise IntegrityError("semantic derivative belongs to a different source revision")
+                row["version_id"]=current
+        saved.append((table,rows))
+    section_topics=[dict(r) for r in db.execute("""SELECT t.* FROM semantic_section_topics t
+        JOIN semantic_sections p ON (p.collection,p.job_id)=(t.collection,t.job_id)
+        WHERE p.collection=? AND p.source_id=?""",args)]
+    saved.insert(1,("semantic_section_topics",section_topics))
+    changed=db.execute("UPDATE sources SET current_version_id=? WHERE id=? AND current_version_id=?",
+                       (current,source_id,previous)).rowcount
+    if changed!=1:
+        return changed
+    # The trigger cleared these rows. Restore in dependency order, retaining
+    # summaries, pending reviews, section membership and original job IDs.
+    for table,rows in saved:
+        if rows:
+            keys=tuple(rows[0])
+            sql=f"INSERT INTO {table} ("+",".join(keys)+") VALUES ("+",".join("?" for _ in keys)+")"
+            db.executemany(sql,(tuple(row[key] for key in keys) for row in rows))
+    return changed
 
 
 class SemanticRegistry:

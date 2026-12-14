@@ -16,6 +16,11 @@ from .semantic_registry import MAX_BATCH, SemanticRegistry
 from .semantic_provider import Inference, infer, parse_model, validate_envelope
 from . import semantic_protocol as protocol
 
+def indexing_body(raw: bytes, kind: str) -> str:
+    body=strip_markdown_frontmatter(raw.decode("utf-8-sig").replace("\r\n","\n")).strip()
+    return clean_tweet_body(body) if kind=="tweet" else body
+
+
 MAX_INPUT_TOKENS = 100000
 MIN_INPUT_TOKENS = 4000
 MAX_SCAN = 512
@@ -398,9 +403,7 @@ def prepare(library, actor: Actor, collection: str, selection: Selection, model:
         for row in rows:
             examined += 1
             raw = library.read_markdown(actor, row["source_id"], collection, version_id=row["version_id"])
-            body = strip_markdown_frontmatter(raw.decode("utf-8-sig").replace("\r\n", "\n")).strip()
-            if row["kind"] == "tweet":
-                body = clean_tweet_body(body)
+            body = indexing_body(raw,row["kind"])
             doc = {"version_id": row["version_id"], "kind": row["kind"], "coverage": row["coverage"],
                    "title": row["metadata"]["title"], "date": row["date_key"], "text": body}
             tokens = sx_tokens(_json(doc))

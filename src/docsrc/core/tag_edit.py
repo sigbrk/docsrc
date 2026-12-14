@@ -1,0 +1,252 @@
+"""Explicit, collection-scoped edits of assigned tag subtrees."""
+from __future__ import annotations
+
+from dataclasses import replace
+import json
+
+from .author_views import check_inventory, invalidate, invalidate_topic_memberships, refresh, refresh_topics_enabled
+from .commands import Actor, Conflict, CoreError
+from .metadata import normalize_user_tag, normalize_path_tag_component
+from .metadata_edit import MetadataEdit, prepare_metadata_edit
+from .models import AdmissionPolicy, fingerprint
+from .commands import IntakeRequest
+from .semantic import Taxonomy
+from .semantic_registry import SemanticRegistry
+from .semantic_review import _ensure_path, _ancestors, _insert, _bump, _settle_empty, provisional_ids
+from .semantic_notes import visible_path, _publish_settled
+
+
+def _tag(value: str) -> str:
+    if not isinstance(value,str) or any(ord(c)<32 or ord(c)==127 for c in value):
+        raise ValueError("invalid tag path")
+    tag=normalize_user_tag(value)
+    if not tag or len(tag.encode())>512:
+        raise ValueError("tag path must contain 1–512 UTF-8 bytes")
+    return tag
+
+
+def _inside(path: str, root: str) -> bool:
+    return path==root or path.startswith(root+"/")
+
+
+def _roots(paths: list[str]) -> tuple[str,...]:
+    if not isinstance(paths,list) or not 1<=len(paths)<=128:
+        raise ValueError("select 1–128 tag branches")
+    roots=[]
+    for tag in sorted({_tag(p) for p in paths}):
+        if not any(_inside(tag,root) for root in roots):
+            roots.append(tag)
+    return tuple(roots)
+
+
+def edit_branches(library, actor: Actor, collection: str, paths: list[str], *,
+                  destination: str | None=None, confirm: str | None=None) -> dict:
+    """Preview exact manual/semantic membership changes, then apply once.
+
+    Manual metadata uses ordinary durable Save revisions. A semantic-only edit
+    changes no accepted bytes. If a manual revision fails, stop and report
+    committed progress; taxonomy changes are not applied to a partial batch.
+    """
+    actor.require(collection,save=True)
+    if not actor.can_manage_identity:
+        raise CoreError("tag management requires owner access")
+    if confirm is not None:
+        library.recover()
+    db=library.db
+    roots=_roots(paths)
+    target=_tag(destination) if destination is not None else None
+    if target is not None and (len(roots)!=1 or _inside(target,roots[0])):
+        raise ValueError("update one branch to a different path outside its own subtree")
+
+    def matches(tag):
+        return any(_inside(tag,root) for root in roots)
+
+    def remap(tag):
+        return target+tag[len(roots[0]):] if target is not None and matches(tag) else tag
+
+    reg=SemanticRegistry(db)
+    revision,taxonomy=reg.taxonomy(actor,collection,include_provisional=True)
+    provisional=provisional_ids(db,collection)
+    topics=[t for t in taxonomy.by_id.values() if matches(t.path)]
+    ids=sorted(t.id for t in topics)
+    encoded=json.dumps(ids)
+    all_tags=set(taxonomy.by_path)
+    manual=[]
+    for row in db.execute("""SELECT s.id AS source_id,v.id AS version_id,v.metadata
+        FROM sources s JOIN versions v ON v.id=s.current_version_id
+        WHERE s.collection=? AND s.visibility='active' ORDER BY s.id""",(collection,)):
+        tags=json.loads(row["metadata"])["tags"]
+        all_tags.update(tags)
+        if any(matches(tag) for tag in tags):
+            changed=tuple(dict.fromkeys(remap(tag) for tag in tags if target is not None or not matches(tag)))
+            if any(len(tag.encode())>512 for tag in changed):
+                raise ValueError("updated manual tag exceeds metadata limit")
+            manual.append({"source_id":row["source_id"],"version_id":row["version_id"],
+                           "before":tags,"tags":list(changed)})
+    vocabulary=[r[0] for r in db.execute("SELECT tag FROM path_tag_vocabulary WHERE collection=? ORDER BY tag",(collection,))]
+    all_tags.update(vocabulary)
+    affected=sorted(tag for tag in all_tags if matches(tag))
+    if not all(any(_inside(tag,root) for tag in affected) for root in roots):
+        raise Conflict("selected tag branch no longer exists; refresh tags")
+    if target is not None and any(_inside(tag,target) and not matches(tag) for tag in all_tags):
+        raise Conflict("destination branch already exists; choose an unused path (no implicit merge)")
+    old_vocab=[tag for tag in vocabulary if matches(tag)]
+    new_vocab=[remap(tag) for tag in old_vocab] if target is not None else []
+    if new_vocab:
+        keys={}
+        for tag in sorted((set(vocabulary)-set(old_vocab))|set(new_vocab)):
+            key=tuple(normalize_path_tag_component(p) for p in tag.split("/"))
+            if not all(key) or (key in keys and keys[key]!=tag):
+                raise ValueError("updated path vocabulary is invalid or ambiguous")
+            keys[key]=tag
+    # Validate the complete replacement tree. Missing ancestors use the same
+    # constructor as owner taxonomy edits; IDs are generated only for new nodes.
+    added=[]
+    moved=[]
+    new_provisional=set()
+    if target is not None and topics:
+        by_path={t.path:t for t in taxonomy.by_id.values() if t.id not in ids}
+        for t in topics:
+            p=remap(t.path)
+            moved.append(replace(t,path=p,label=(p.split("/")[-1].replace("-"," ").title()[:160]
+                                                  if t.path==roots[0] else t.label)))
+        if "/" in target:
+            _ensure_path(by_path,target.rsplit("/",1)[0],added)
+        root_topic=taxonomy.by_path[roots[0]]
+        if root_topic.id in provisional:
+            new_provisional={t.id for t in added}
+        for t in moved:
+            if t.path in by_path:
+                raise Conflict("destination topic already exists")
+            by_path[t.path]=t
+        Taxonomy(tuple(by_path.values()))
+        if any(t.id not in provisional and _ancestors(by_path,t.path)&(provisional|new_provisional)
+               for t in moved):
+            raise Conflict("approve the destination parent before moving an approved topic")
+    membership=[dict(r) for r in db.execute("""SELECT 'approved' AS plane,a.topic_id,a.source_id,c.version_id,c.job_id
+        FROM semantic_topic_assignments a JOIN semantic_classifications c
+            ON (c.collection,c.source_id)=(a.collection,a.source_id)
+        WHERE a.collection=? AND a.topic_id IN (SELECT value FROM json_each(?))
+        UNION ALL SELECT 'pending',a.topic_id,a.source_id,c.version_id,c.job_id
+        FROM semantic_pending_assignments a JOIN semantic_classifications c
+            ON (c.collection,c.source_id)=(a.collection,a.source_id)
+        WHERE a.collection=? AND a.topic_id IN (SELECT value FROM json_each(?))
+        UNION ALL SELECT 'section',a.topic_id,p.source_id,p.version_id,p.job_id
+        FROM semantic_section_topics a JOIN semantic_sections p ON (p.collection,p.job_id)=(a.collection,a.job_id)
+        WHERE a.collection=? AND a.topic_id IN (SELECT value FROM json_each(?))
+        ORDER BY plane,topic_id,source_id,job_id""",(collection,encoded,collection,encoded,collection,encoded))]
+    semantic_sources={r["source_id"] for r in membership if r["plane"]=="approved"}
+    affected_sources={r["source_id"] for r in membership}|{r["source_id"] for r in manual}
+    plan={"installation_id":library.installation.id,"collection":collection,"revision":revision,
+          "paths":list(roots),"destination":target,"manual":manual,"topics":ids,"memberships":membership,
+          "vocabulary":old_vocab,"affected":affected}
+    digest=fingerprint(plan)
+    summary={"tag_paths":len(affected),"sources":len(affected_sources),"manual_sources":len(manual),
+             "semantic_topics":len(ids),"semantic_assignments":sum(r["plane"]=="approved" for r in membership),
+             "pending_assignments":sum(r["plane"]=="pending" for r in membership),
+             "section_assignments":sum(r["plane"]=="section" for r in membership),"vocabulary":len(old_vocab)}
+    blockers=[]
+    try:
+        library.require_promotion_fence(collection)
+        reg._write(actor,collection)
+        if db.execute("SELECT 1 FROM semantic_jobs WHERE collection=? AND state='running'",(collection,)).fetchone():
+            raise Conflict("settle the running semantic job before editing tags")
+        check_inventory(library,collection)
+    except (CoreError,OSError,ValueError) as exc:
+        blockers.append(str(exc)[:1024])
+    # Verify affected accepted notes and visible projections, not the entire
+    # corpus. Manual Save subsequently verifies its complete artifact closure.
+    for sid in sorted(affected_sources):
+        row=db.execute("""SELECT s.current_version_id AS version_id,a.path FROM sources s JOIN artifacts a
+            ON a.version_id=s.current_version_id AND a.role='markdown'
+            WHERE s.collection=? AND s.id=? AND s.visibility='active'""",(collection,sid)).fetchone()
+        if row is None:
+            blockers.append("affected source is no longer active: "+sid)
+        else:
+            try:
+                library.read_markdown(actor,sid,collection,version_id=row["version_id"])
+                visible_path(library,collection,sid,row["version_id"],row["path"])
+            except (CoreError,OSError,ValueError) as exc:
+                blockers.append(sid+": "+str(exc)[:1024])
+        if len(blockers)>=50:
+            break
+    preview={"digest":digest,"paths":list(roots),"destination":target,"summary":summary,
+             "affected_paths":affected[:100],"blockers":blockers,"can_apply":not blockers}
+    if confirm is None:
+        return preview
+    if confirm!=digest:
+        raise Conflict("tag edit plan changed; preview the current branches again")
+    if blockers:
+        raise Conflict("tag edit is blocked; resolve the preview findings first")
+
+    completed=[]
+    error=None
+    taxonomy_applied=False
+    try:
+        if manual:
+            # A bulk metadata edit uses the normal per-source Save intents,
+            # but derived views are invalidated once and rebuilt once.
+            invalidate(library,collection)
+        for item in manual:
+            edit=MetadataEdit(item["source_id"],item["version_id"],
+                "tag-tree-"+fingerprint({"plan":digest,"source":item["source_id"]}),tags=tuple(item["tags"]))
+            packet,tag_only=prepare_metadata_edit(library,actor,edit,collection)
+            receipt=library.save(actor,IntakeRequest(edit.request_id,collection,AdmissionPolicy.AUTO_SAVE,packet),
+                                 tag_only=tag_only,defer_views=True)
+            current=db.execute("SELECT current_version_id FROM sources WHERE id=?",(item["source_id"],)).fetchone()
+            if current is None or current[0]!=receipt.version_id or receipt.source_id!=item["source_id"]:
+                raise Conflict("tag correction did not publish the expected current source")
+            completed.append(item["source_id"])
+        if ids and not manual:
+            invalidate_topic_memberships(library,collection,None)
+        with db:
+            if ids:
+                if target is None:
+                    db.execute("DELETE FROM semantic_topics WHERE collection=? AND id IN (SELECT value FROM json_each(?))",
+                               (collection,encoded))
+                    _settle_empty(db,collection)
+                else:
+                    for t in added:
+                        _insert(db,collection,t)
+                    db.executemany("INSERT INTO semantic_provisional_topics VALUES (?,?)",
+                                   ((collection,tid) for tid in sorted(new_provisional)))
+                    db.executemany("UPDATE semantic_topics SET path=? WHERE collection=? AND id=?",
+                                   (("__tag_edit__/"+t.id,collection,t.id) for t in moved))
+                    db.executemany("UPDATE semantic_topics SET path=?,label=? WHERE collection=? AND id=?",
+                                   ((t.path,t.label,collection,t.id) for t in moved))
+                _bump(db,collection,revision,semantic_sources)
+            db.executemany("DELETE FROM path_tag_vocabulary WHERE collection=? AND tag=?",
+                           ((collection,tag) for tag in old_vocab))
+            db.executemany("INSERT INTO path_tag_vocabulary VALUES (?,?)",((collection,tag) for tag in new_vocab))
+        taxonomy_applied=True
+    except (CoreError,OSError,ValueError) as exc:
+        error=str(exc)[:2048]
+    # Never continue mutations after an uncertain Save. Existing recovery
+    # settles its intent; a fresh preview covers only remaining tags.
+    if error is not None:
+        return {**preview,"status":"partial","manual_completed":len(completed),
+                "taxonomy_applied":False,"error":error}
+
+    published=0
+    failures=[]
+    for sid in sorted(semantic_sources|set(completed)):
+        row=db.execute("""SELECT v.id AS version_id,v.kind,c.source_id AS classified
+            FROM sources s JOIN versions v ON v.id=s.current_version_id
+            LEFT JOIN semantic_classifications c ON (c.collection,c.source_id,c.version_id)=(s.collection,s.id,v.id)
+            WHERE s.collection=? AND s.id=? AND s.visibility='active'""",(collection,sid)).fetchone()
+        if not row or (row["classified"] is None and row["kind"]!="tweet"):
+            continue
+        try:
+            _publish_settled(library,actor,collection,sid,row["version_id"])
+            published+=1
+        except (CoreError,OSError,ValueError):
+            failures.append(sid)
+            if db.execute("SELECT 1 FROM semantic_note_intents WHERE collection=?",(collection,)).fetchone():
+                break
+    try:
+        views=refresh(library,collection) if manual else refresh_topics_enabled(library,collection)
+    except (CoreError,OSError,ValueError):
+        views={"error_code":"view_refresh_failed"}
+    return {**preview,"status":"completed","manual_completed":len(completed),
+            "taxonomy_applied":taxonomy_applied,"publication":{"published":published,"failures":failures,
+            "views":views}}

@@ -35,8 +35,8 @@ class SemanticReviewTest(unittest.TestCase):
         self.vault=root/"vault"
         initialize(self.state,self.vault)
 
-    def save(self,lib,key,body="Synthetic source text.",request=None):
-        packet=DocumentPacket(SourceIdentity("file",key),DocumentMetadata(key,authors=("HF",),tags=("manual",)),
+    def save(self,lib,key,body="Synthetic source text.",request=None,tags=("manual",)):
+        packet=DocumentPacket(SourceIdentity("file",key),DocumentMetadata(key,authors=("HF",),tags=tags),
             body.encode(),(Artifact("original",key+".txt","text/plain",body.encode()),),
             "full_text",Provenance("supplied-document",datetime.now(timezone.utc)))
         return lib.save(LOCAL_OWNER,IntakeRequest(request or key,C,AdmissionPolicy.AUTO_SAVE,packet))
@@ -61,6 +61,50 @@ class SemanticReviewTest(unittest.TestCase):
     def edit(self,lib,item,tags,revision=None):
         return review.save_documents(lib,LOCAL_OWNER,C,self.revision(lib) if revision is None else revision,[
             {**{key:item[key] for key in ("source_id","version_id","job_id")},"tags":tags}])
+
+    def test_tag_branch_update_and_delete_preserve_other_assignments(self):
+        from docsrc.core.tag_edit import edit_branches
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);reg=SemanticRegistry(db)
+            self.mode(lib,"automatic")
+            review.seed_topics(lib,LOCAL_OWNER,C,self.revision(lib),["finance/rates/us","elsewhere"])
+            a=self.save(lib,"a",tags=("finance/rates/us","keep"))
+            b=self.save(lib,"b",tags=("manual",))
+            self.classify(lib,["finance/rates/us","elsewhere"],limit=2)
+            old_a=lib.read_markdown(LOCAL_OWNER,a.source_id,C)
+            old_b=lib.read_markdown(LOCAL_OWNER,b.source_id,C)
+            catalog=Catalog(lib)
+            preview=edit_branches(lib,LOCAL_OWNER,C,["finance"],destination="markets")
+            self.assertEqual(preview["summary"]["manual_sources"],1)
+            self.assertEqual(preview["summary"]["semantic_assignments"],2)
+            self.assertTrue(preview["can_apply"],preview["blockers"])
+            with self.assertRaises(Conflict):
+                edit_branches(lib,LOCAL_OWNER,C,["finance"],destination="elsewhere")
+            with self.assertRaises(Conflict):
+                edit_branches(lib,LOCAL_OWNER,C,["finance"],destination="markets",confirm="0"*64)
+            result=edit_branches(lib,LOCAL_OWNER,C,["finance"],destination="markets",confirm=preview["digest"])
+            self.assertEqual(result["status"],"completed",result)
+            self.assertEqual(result["publication"]["failures"],[])
+            self.assertEqual(len(catalog.rows(LOCAL_OWNER,Selection(tags=("markets",)),C)),2)
+            self.assertEqual(catalog.rows(LOCAL_OWNER,Selection(tags=("finance",)),C),[])
+            self.assertEqual(reg.status(LOCAL_OWNER,C)["indexed"],2)
+            self.assertEqual(lib.read_markdown(LOCAL_OWNER,a.source_id,C,version_id=a.version_id),old_a)
+            self.assertEqual(lib.read_markdown(LOCAL_OWNER,b.source_id,C),old_b)
+            self.assertEqual(db.execute("SELECT count(*) FROM semantic_jobs").fetchone()[0],1)
+            self.assertEqual(db.execute("SELECT count(*) FROM delivery_events").fetchone()[0],3)
+            preview=edit_branches(lib,LOCAL_OWNER,C,["markets","markets/rates"])
+            self.assertEqual(preview["paths"],["markets"])
+            result=edit_branches(lib,LOCAL_OWNER,C,["markets"],confirm=preview["digest"])
+            self.assertEqual(result["status"],"completed",result)
+            self.assertEqual(result["publication"]["failures"],[])
+            self.assertEqual(catalog.rows(LOCAL_OWNER,Selection(tags=("markets",)),C),[])
+            self.assertEqual(len(catalog.rows(LOCAL_OWNER,Selection(tags=("elsewhere",)),C)),2)
+            self.assertEqual(reg.status(LOCAL_OWNER,C)["indexed"],2)
+            self.assertEqual(db.execute("SELECT count(*) FROM sources").fetchone()[0],2)
+            self.assertNotIn(b'"markets/rates/us"',(self.vault/a.markdown_path).read_bytes())
+            self.assertNotIn(b'"markets/rates/us"',(self.vault/b.markdown_path).read_bytes())
+            self.assertIn(b'"keep"',(self.vault/a.markdown_path).read_bytes())
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
 
     def test_review_new_cross_batch_approval_and_rename(self):
         with open_installation(self.state) as (i,db):

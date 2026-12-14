@@ -457,7 +457,7 @@ field("tag-form").onsubmit=report(async()=>{
 function switchCollection(value) {
   if(libraryBatchBusy){
     field("collection-select").value=selectedCollection||"";
-    throw Error("Finish the library deletion operation before switching collections.");
+    throw Error("Finish the library operation before switching collections.");
   }
   if(pending||captureBusy) {
     field("collection-select").value=selectedCollection||"";
@@ -527,9 +527,9 @@ function rememberNavigation() {
 }
 async function showPage(page) {
   if(!selectedCollection)return;
-  if(libraryBatchBusy)throw Error("Finish the library deletion operation before navigating.");
+  if(libraryBatchBusy)throw Error("Finish the library operation before navigating.");
   if(activePage==="library-page"&&page!=="library-page"){
-    ++libraryLoadEpoch;libraryLoading=false;clearLibrarySelection();
+    ++libraryLoadEpoch;libraryLoading=false;resetTagSelection();clearLibrarySelection();
   }
   cancelIndexConfirmation();activePage=page;rememberNavigation();
   for(const p of document.querySelectorAll(".dashboard-page"))p.hidden=p.id!==page;
@@ -1790,13 +1790,13 @@ const MAX_LIBRARY_SELECTION=100;
 const librarySelection=new Map();
 let libraryRows=[],libraryLoadEpoch=0,libraryLoading=false,libraryBatchBusy=false,libraryBatchPlan=null,libraryFilterSignature="",libraryWithdrawn=false;
 function librarySelectionLocked(){
-  return libraryLoading||libraryBatchBusy||!!libraryBatchPlan;
+  return libraryLoading||libraryBatchBusy||!!libraryBatchPlan||libraryTagSelecting;
 }
 function syncLibrarySelection(){
   const locked=librarySelectionLocked(),n=librarySelection.size;
   const selectedHere=libraryRows.filter(row=>librarySelection.has(row.source_id)).length;
   const all=libraryRows.length>0&&selectedHere===libraryRows.length;
-  field("library-bulk").hidden=libraryWithdrawn||(!libraryRows.length&&!n);
+  field("library-bulk").hidden=libraryTagSelecting||libraryWithdrawn||(!libraryRows.length&&!n);
   const master=field("library-select-page");
   master.checked=all;master.indeterminate=selectedHere>0&&!all;
   master.disabled=locked||!libraryRows.length;
@@ -1811,8 +1811,9 @@ function syncLibrarySelection(){
   field("library-next").disabled=locked;
   field("show-withdrawn").disabled=libraryBatchBusy||!!libraryBatchPlan;
   for(const el of field("library-filters").querySelectorAll("input,button"))el.disabled=libraryBatchBusy||!!libraryBatchPlan;
-  field("library-tag-controls").disabled=libraryBatchBusy||!!libraryBatchPlan;
-  for(const b of document.querySelectorAll("[data-library-tab]"))b.disabled=libraryBatchBusy||!!libraryBatchPlan;
+  field("library-tag-controls").disabled=libraryBatchBusy||!!libraryBatchPlan||!!libraryTagPlan;
+  for(const b of document.querySelectorAll("[data-library-tab]"))b.disabled=libraryBatchBusy||!!libraryBatchPlan||!!libraryTagPlan;
+  syncTagBranchSelection();
 }
 function closeLibraryBatchPlan(){
   libraryBatchPlan=null;
@@ -1961,10 +1962,12 @@ function filterLibraryTagTree(nodes, query) {
   return nodes.map(match).filter(Boolean);
 }
 let libraryTagTree=[],librarySelectedTag="",libraryTagsLoaded=false;
-const libraryTagExpanded=new Set();
+let libraryTagSelecting=false,libraryTagPlan=null,libraryTagUpdateRoot="";
+const libraryTagBranches=new Set();
 function syncLibraryTabs(){
   const tags=activeLibraryTab==="tags";
   field("library-layout").dataset.mode=activeLibraryTab;
+  field("library-layout").dataset.selecting=String(libraryTagSelecting);
   field("library-tag-browser").hidden=!tags;
   field("library-tag-context").hidden=!tags;
   field("library-filters").hidden=tags;
@@ -1981,58 +1984,165 @@ function clearLibraryRowsForTagNavigation(){
   field("library-results").replaceChildren();field("library-detail").replaceChildren();
 }
 async function selectLibraryTag(path){
-  if(libraryBatchBusy||libraryBatchPlan||activeLibraryTab!=="tags")return;
+  if(libraryBatchBusy||libraryBatchPlan||libraryTagSelecting||activeLibraryTab!=="tags")return;
   librarySelectedTag=path;syncLibraryTagChoice();clearLibraryRowsForTagNavigation();
   await library(0,false,false);
 }
-function renderLibraryTagNodes(parent,nodes,searching){
+function tagBranchContains(root,path){return path===root||path.startsWith(root+"/");}
+function tagBranchState(path){
+  const selected=[...libraryTagBranches];
+  return {checked:selected.some(root=>tagBranchContains(root,path)),
+          inherited:selected.some(root=>root!==path&&tagBranchContains(root,path)),
+          partial:!selected.some(root=>tagBranchContains(root,path))&&selected.some(root=>tagBranchContains(path,root))};
+}
+function setTagBranch(path,checked){
+  if(libraryBatchBusy||libraryTagPlan||!libraryTagSelecting||tagBranchState(path).inherited)return;
+  if(checked){
+    for(const root of libraryTagBranches)if(tagBranchContains(path,root))libraryTagBranches.delete(root);
+    if(libraryTagBranches.size>=128){syncTagBranchSelection();throw Error("Select at most 128 separate branches.");}
+    libraryTagBranches.add(path);
+  }else libraryTagBranches.delete(path);
+  syncTagBranchSelection();
+}
+function syncTagBranchSelection(){
+  const n=libraryTagBranches.size,locked=libraryBatchBusy||!!libraryTagPlan||!!libraryBatchPlan;
+  field("library-layout").dataset.selecting=String(libraryTagSelecting);
+  field("library-select-tags").textContent=libraryTagSelecting?"Cancel selection":"Select tags";
+  field("library-select-tags").setAttribute("aria-pressed",String(libraryTagSelecting));
+  field("library-tag-actions").hidden=!libraryTagSelecting;
+  field("library-all-tags").hidden=libraryTagSelecting;
+  field("library-tag-selected-count").textContent=n+" branch"+(n===1?"":"es")+" selected (includes descendants)";
+  field("library-delete-tags").disabled=locked||!n;
+  field("library-tag-update-field").hidden=n!==1;
+  const root=n===1?[...libraryTagBranches][0]:"";
+  if(root!==libraryTagUpdateRoot){
+    libraryTagUpdateRoot=root;field("library-tag-destination").value=root;
+  }
+  field("library-update-tags").disabled=locked||n!==1||!field("library-tag-destination").value.trim()
+    ||field("library-tag-destination").value.trim()===root;
+  for(const check of field("library-tag-tree").querySelectorAll("[data-tag-branch]")){
+    const state=tagBranchState(check.dataset.tagBranch);
+    check.checked=state.checked;check.indeterminate=state.partial;check.disabled=locked||state.inherited;
+    check.title=state.inherited?"Included by its selected ancestor":"Select the complete subtree";
+  }
+}
+function resetTagSelection(){
+  libraryTagSelecting=false;libraryTagBranches.clear();libraryTagPlan=null;
+  const panel=field("library-tag-confirmation");panel.hidden=true;panel.replaceChildren();
+  renderLibraryTags();syncTagBranchSelection();
+}
+function renderLibraryTagNodes(parent,nodes){
   const list=append(parent,"ul","");list.className="library-tag-nodes";
   for(const node of nodes){
     const item=append(list,"li","");
     const row=append(item,"div","");row.className="library-tag-row";
-    let expanded=searching||libraryTagExpanded.has(node.path);
-    let toggle,children;
-    if(node.children.length){
-      toggle=button(row,expanded?"▾":"▸",()=>{
-        expanded=!expanded;
-        if(!searching){if(expanded)libraryTagExpanded.add(node.path);else libraryTagExpanded.delete(node.path);}
-        updateBranch();
-      },"quiet library-tag-toggle");
-      function updateBranch(){
-        toggle.textContent=expanded?"▾":"▸";
-        toggle.setAttribute("aria-expanded",String(expanded));
-        toggle.setAttribute("aria-label",(expanded?"Collapse ":"Expand ")+node.path);
-        children.replaceChildren();
-        children.hidden=!expanded;
-        if(expanded)renderLibraryTagNodes(children,node.children,searching);
-      }
-      children=append(item,"div","");updateBranch();
-    }else{
-      append(row,"span","").className="library-tag-toggle-spacer";
+    if(libraryTagSelecting){
+      const check=append(row,"input","");check.type="checkbox";check.dataset.tagBranch=node.path;
+      check.setAttribute("aria-label","Select branch "+node.path);
+      check.onchange=report(()=>setTagBranch(node.path,check.checked));
     }
-    const choice=button(row,node.label,()=>selectLibraryTag(node.path),"quiet library-tag-choice");
+    const choice=button(row,node.label,()=>libraryTagSelecting?
+      setTagBranch(node.path,!tagBranchState(node.path).checked):selectLibraryTag(node.path),"quiet library-tag-choice");
     choice.dataset.libraryTag=node.path;choice.title=node.path;
     choice.setAttribute("aria-label","Select tag "+node.path);
     choice.setAttribute("aria-pressed",String(node.path===librarySelectedTag));
+    if(node.children.length)renderLibraryTagNodes(item,node.children);
   }
 }
 function renderLibraryTags(){
   const query=field("library-tag-search").value.trim();
   const nodes=filterLibraryTagTree(libraryTagTree,query);
   const panel=field("library-tag-tree");panel.replaceChildren();
-  if(nodes.length)renderLibraryTagNodes(panel,nodes,!!query);
+  if(nodes.length)renderLibraryTagNodes(panel,nodes);
   field("library-tag-status").textContent=nodes.length?"":query?"No matching tags.":"No assigned tags yet.";
-  syncLibraryTagChoice();
+  syncLibraryTagChoice();syncTagBranchSelection();
 }
 async function showLibraryTab(tab){
   if(tab===activeLibraryTab)return;
   if(libraryBatchBusy||libraryBatchPlan)throw Error("Finish or cancel the batch deletion confirmation first.");
-  activeLibraryTab=tab;rememberNavigation();syncLibraryTabs();clearLibraryRowsForTagNavigation();
+  resetTagSelection();activeLibraryTab=tab;rememberNavigation();syncLibraryTabs();clearLibraryRowsForTagNavigation();
   await library();
 }
 for(const b of document.querySelectorAll("[data-library-tab]"))b.onclick=report(()=>showLibraryTab(b.dataset.libraryTab));
 field("library-tag-search").oninput=renderLibraryTags;
 field("library-all-tags").onclick=report(()=>selectLibraryTag(""));
+field("library-select-tags").onclick=report(()=>{
+  if(libraryBatchBusy||libraryBatchPlan||libraryTagPlan)return;
+  if(libraryTagSelecting)resetTagSelection();
+  else{
+    clearLibrarySelection();field("library-detail").replaceChildren();
+    libraryTagSelecting=true;renderLibraryTags();
+  }
+  syncLibrarySelection();
+});
+field("library-refresh-tags").onclick=report(async()=>{
+  resetTagSelection();await library();
+});
+field("library-tag-destination").oninput=syncTagBranchSelection;
+field("library-delete-tags").onclick=report(()=>previewTagEdit(null));
+field("library-update-tags").onclick=report(()=>previewTagEdit(field("library-tag-destination").value.trim()));
+
+async function previewTagEdit(destination){
+  if(libraryBatchBusy||libraryTagPlan||!libraryTagSelecting||!libraryTagBranches.size)return;
+  const input={paths:[...libraryTagBranches].sort(),destination};
+  const panel=field("library-tag-confirmation");
+  libraryBatchBusy=true;panel.hidden=false;panel.replaceChildren();
+  append(panel,"p","Checking tag branches and affected sources…");syncLibrarySelection();
+  try{
+    const plan=await call("/api/v2/library/tags/plan",input);
+    libraryTagPlan={input,plan};renderTagEditPlan();
+  }catch(error){
+    panel.replaceChildren();panel.hidden=true;throw error;
+  }finally{libraryBatchBusy=false;syncLibrarySelection();}
+}
+function renderTagEditPlan(){
+  const {input,plan}=libraryTagPlan,panel=field("library-tag-confirmation"),s=plan.summary;
+  panel.replaceChildren();panel.hidden=false;
+  append(panel,"h3",input.destination===null?"Delete tag branches":"Update tag branch");
+  for(const path of plan.paths)quietText(panel,path+(plan.destination?" → "+plan.destination:""));
+  append(panel,"p",formatNumber(s.tag_paths)+" tag paths · "+formatNumber(s.sources)+" affected sources · "+
+    formatNumber(s.manual_sources)+" manual metadata revisions");
+  quietText(panel,formatNumber(s.semantic_topics)+" semantic definitions · "+formatNumber(s.semantic_assignments)+
+    " approved assignments · "+formatNumber(s.pending_assignments)+" pending assignments · "+
+    formatNumber(s.section_assignments)+" section assignments · "+formatNumber(s.vocabulary)+" vocabulary entries");
+  quietText(panel,"Includes all descendants, even when hidden by search. Documents and historical versions are not deleted.");
+  if(plan.blockers.length){
+    const list=append(panel,"ul","");
+    for(const blocker of plan.blockers)append(list,"li",blocker);
+  }
+  const actions=append(panel,"div","");actions.className="toolbar";
+  button(actions,"Cancel",()=>{
+    libraryTagPlan=null;panel.hidden=true;panel.replaceChildren();syncLibrarySelection();
+  });
+  const apply=button(actions,input.destination===null?"Confirm tag deletion":"Confirm tag update",
+    applyTagEdit,input.destination===null?"danger":"primary");
+  apply.disabled=!plan.can_apply;
+}
+async function applyTagEdit(){
+  if(libraryBatchBusy||!libraryTagPlan?.plan.can_apply)return;
+  const {input,plan}=libraryTagPlan,panel=field("library-tag-confirmation");
+  libraryBatchBusy=true;panel.replaceChildren();append(panel,"p","Applying confirmed tag changes…");
+  append(panel,"progress","").setAttribute("aria-label","Updating tags");
+  syncLibrarySelection();
+  let result,error;
+  try{result=await call("/api/v2/library/tags/apply",{...input,digest:plan.digest});}
+  catch(e){error=e;}
+  finally{libraryBatchBusy=false;}
+  if(result?.status==="completed"&&plan.paths.some(root=>tagBranchContains(root,librarySelectedTag))){
+    librarySelectedTag=plan.destination?plan.destination+librarySelectedTag.slice(plan.paths[0].length):"";
+  }else if(error||result?.status!=="completed")librarySelectedTag="";
+  field("library-tag-search").value="";
+  resetTagSelection();libraryTagsLoaded=false;
+  try{await library();}catch(e){error=error||e;}
+  if(error)throw Error("Tag operation or refresh not confirmed. Inspect current tags and Operations before retrying. "+error.message);
+  if(result.status!=="completed")throw Error("Tag edit stopped after "+result.manual_completed+
+    " manual revisions. Semantic branch changes were not applied. "+(result.error||"Inspect Operations and preview again."));
+  const publication=result.publication||{};
+  const warning=publication.failures?.length||publication.views?.error_code;
+  field("status").textContent=(input.destination===null?"Deleted ":"Updated ")+plan.summary.tag_paths+
+    " tag paths. No documents deleted."+(warning?" Some note or view publication needs attention.":"");
+  if(warning)field("notice").classList.add("error");
+}
 
 async function library(offset=0,keepSelection=false,refreshTags=true) {
   if(libraryBatchBusy)throw Error("Finish the library deletion operation first.");
@@ -2102,7 +2212,7 @@ field("show-withdrawn").onclick=report(async()=>{
   if(!data.items.length)emptyState(panel,"No withdrawn sources.");
 });
 async function libraryDetail(record,selectedVersion=null,versions=null) {
-  if(libraryBatchBusy||libraryBatchPlan)throw Error("Finish or cancel the batch deletion confirmation first.");
+  if(libraryTagSelecting||libraryBatchBusy||libraryBatchPlan)throw Error("Finish or cancel the current library selection first.");
   const base="/api/v2/library/"+record.source_id,epoch=libraryLoadEpoch,collection=selectedCollection;
   const data=versions||await call(base+"/versions");
   if(epoch!==libraryLoadEpoch||collection!==selectedCollection||activePage!=="library-page")return;

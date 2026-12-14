@@ -368,7 +368,8 @@ class Library:
         return path, False
 
     def save(self, actor: Actor, request: IntakeRequest, *, acquisition_binding: str | None = None,
-             adoption: AdoptedPaths | None = None) -> Receipt:
+             adoption: AdoptedPaths | None = None, tag_only: bool = False,
+             defer_views: bool = False) -> Receipt:
         actor.require(request.collection, save=True)
         if request.resave_of is not None and not actor.can_delete:
             raise CoreError("explicit re-save is not authorized")
@@ -377,6 +378,9 @@ class Library:
         self.recover()
         self.require_promotion_fence(request.collection, actor_id=actor.id, request_id=request.request_id)
         packet = request.input
+        if (tag_only and (packet.provenance.producer != "metadata-reconcile" or adoption is not None
+                or packet.observation_assets) or defer_views and not tag_only):
+            raise ValueError("invalid metadata-only revision policy")
         content_key = packet_fingerprint(packet)
         adoption_binding=None
         if adoption is not None:
@@ -435,6 +439,8 @@ class Library:
         previous = None
         duplicate = False
         markdown_path = None
+        if tag_only and (source is None or tweet_match is not None):
+            raise Conflict("tag correction requires an existing exact source identity")
         if source:
             source_id = source["id"]
             require_active(self.db,source_id,request.collection)
@@ -512,11 +518,24 @@ class Library:
         observation_manifest: list[dict[str, Any]] = []
         contents: list[bytes | None] = []
 
+        # A tag-only correction has the same logical body and exact assets.
+        # Reuse the prior manifest, not a different same-digest path from history.
+        prior_assets = {(a["role"],a["name"]):a for a in self._artifacts(previous["version_id"])
+                        if a["role"]!=MARKDOWN_ROLE} if tag_only and previous else {}
+        if tag_only and not duplicate and set(prior_assets)!={(a.role,a.name) for a in packet.assets}:
+            raise IntegrityError("tag correction changed the accepted asset set")
+
         def prepare(assets: tuple[Artifact, ...], entries: list[dict[str, Any]]) -> None:
             for asset in sorted(assets, key=lambda a: (a.role, a.name)):
                 existing=adoption.assets.get((asset.role,asset.name)) if adoption is not None else None
-                path,reused=(self._adopt_asset(request.collection,asset,existing) if existing is not None
-                             else self._asset(request.collection,kind,source_id,asset,adoption=adoption is not None))
+                if tag_only and previous:
+                    old=prior_assets[(asset.role,asset.name)]
+                    if (old["sha256"],old["size"],old["media_type"])!=(asset.digest,len(asset.data),asset.media_type):
+                        raise IntegrityError("tag correction changed accepted asset bytes")
+                    path,reused=old["path"],True
+                else:
+                    path,reused=(self._adopt_asset(request.collection,asset,existing) if existing is not None
+                                 else self._asset(request.collection,kind,source_id,asset,adoption=adoption is not None))
                 entries.append({"role": asset.role, "name": asset.name, "media_type": asset.media_type,
                                 "path": path, "relative_to_note": posixpath.relpath(path, base or "."),
                                 "sha256": asset.digest, "size": len(asset.data),
@@ -551,6 +570,7 @@ class Library:
             "manifest": manifest, "observation_manifest": observation_manifest, "duplicate": duplicate,
             "tweet_match": tweet_match, "promote_from": promote_from,
             "alias_to_add": alias_to_add, "match_reason": match_reason, "resave_of": request.resave_of,
+            "tag_only": tag_only, "defer_views": defer_views,
         }
         with self.db:
             self.db.execute("INSERT INTO requests VALUES (?, ?, ?, ?, 'pending', NULL, ?)",
@@ -682,10 +702,15 @@ class Library:
                     self.db.execute("INSERT INTO artifacts VALUES (?, ?, ?, ?, ?, ?, ?)",
                                     (plan["version_id"], entry["role"], entry["name"], entry["media_type"],
                                      entry["path"], entry["sha256"], entry["size"]))
-                changed = self.db.execute(
-                    """UPDATE sources SET current_version_id=? WHERE id=? AND current_version_id IS ?""",
-                    (plan["version_id"], plan["source_id"], previous["version_id"] if previous else None),
-                ).rowcount
+                if plan.get("tag_only") and previous:
+                    from .semantic_registry import advance_tag_revision
+                    changed=advance_tag_revision(self.db,plan["collection"],plan["source_id"],
+                                                 previous["version_id"],plan["version_id"])
+                else:
+                    changed = self.db.execute(
+                        """UPDATE sources SET current_version_id=? WHERE id=? AND current_version_id IS ?""",
+                        (plan["version_id"], plan["source_id"], previous["version_id"] if previous else None),
+                    ).rowcount
                 if changed != 1:
                     raise IntegrityError("source no longer matches save intent")
                 write_projection(self.db, projection)
@@ -716,7 +741,7 @@ class Library:
                                  entry["sha256"], entry["size"]))
             self.db.execute("DELETE FROM save_intents WHERE id=?", (op,))
         self._cleanup(op)
-        if not plan["duplicate"]:
+        if not plan["duplicate"] and not plan.get("defer_views"):
             refresh_enabled(self,plan["collection"])
 
     def _cleanup(self, op: str) -> None:
