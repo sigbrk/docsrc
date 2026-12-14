@@ -558,7 +558,13 @@ pre.source-preview{font:14px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",sys
 #library-reindex-feedback:empty{display:none}
 /* Reindex review uses the same editable tag chips, with explicit diff signs. */
 .reindex-summaries{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;width:100%}
-.reindex-summaries>.review-ai-summary{min-width:0;margin:0;padding:10px 12px;border:1px solid var(--border);border-radius:7px;overflow-wrap:anywhere}
+.reindex-summaries>.review-ai-summary,.review-split>.review-ai-summary{min-width:0;margin:0;padding:10px 12px;border:1px solid var(--border);border-radius:7px;overflow-wrap:anywhere;align-self:stretch}
+.review-summary-option{position:relative;cursor:pointer}
+.review-summary-option:hover{border-color:var(--accent)}
+.review-summary-option:has(.review-summary-choice:checked){border-color:var(--accent);background:var(--accent-soft)}
+.review-summary-option:has(.review-summary-choice:focus-visible){outline:2px solid var(--focus);outline-offset:3px}
+.review-summary-choice{position:absolute;width:1px;height:1px;opacity:0;padding:0;margin:0}
+.review-summary-option textarea.source-summary{display:block;width:100%;padding:0;border:0;background:transparent;border-radius:0;resize:vertical;field-sizing:content;min-height:72px;cursor:text}
 .review-tag-group[data-kind=added]{border:1px solid color-mix(in srgb,var(--good) 28%,var(--border));background:color-mix(in srgb,var(--good-soft) 38%,var(--surface))}
 .review-tag-group[data-kind=added] .review-tag-heading{color:var(--good)}
 .review-tag-group[data-kind=added] .semantic-tag-chip{background:var(--good-soft);color:var(--good)}
@@ -598,10 +604,8 @@ pre.source-preview{font:14px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",sys
 .review-document>.review-ai-summary{margin-bottom:10px}
 .review-reading-pane .review-source-preview{border:0;margin:0;padding:0}
 .review-tags-pane .review-tag-groups{margin:0}
-@container (max-width:759px){.review-document>.reindex-summaries{grid-template-columns:minmax(0,1fr)}}
 @container (min-width:760px){
-  .review-split{grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:20px}
+  .review-split{grid-template-columns:repeat(2,minmax(0,1fr));gap:18px 20px}
   .review-tags-pane{border-left:1px solid var(--border);padding-left:16px}
-  .review-document>.reindex-summaries{grid-template-columns:repeat(2,minmax(0,1fr))}
   .review-tags-pane .review-tag-groups{border-top:0;padding-top:0}
 }

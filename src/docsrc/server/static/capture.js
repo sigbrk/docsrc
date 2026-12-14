@@ -3480,8 +3480,15 @@ field("taxonomy-add").onclick=report(()=>{
   input.focus();
 });
 field("taxonomy-filter").onchange=renderIndexTopics;
-function documentEdit(item,tags) {
-  return {source_id:item.source_id,version_id:item.version_id,job_id:item.job_id,tags:[...tags].sort()};
+function documentEdit(item,tags,draft=null) {
+  const edit={source_id:item.source_id,version_id:item.version_id,job_id:item.job_id,tags:[...tags].sort()};
+  if(draft){
+    const summary=draft[draft.selected].trim();
+    if(!summary||new TextEncoder().encode(summary).length>1024||/[\p{Cc}\p{Cs}\p{Zl}\p{Zp}]/u.test(summary))
+      throw Error("The selected summary must be a nonempty single line of at most 1024 UTF-8 bytes.");
+    edit.summary=summary;
+  }
+  return edit;
 }
 function reviewModelLabel(model){
   if(!model)return "Model not recorded";
@@ -3490,14 +3497,31 @@ function reviewModelLabel(model){
   if(model==="codex"||model.startsWith("codex:"))return model+" · Default reasoning (level not recorded)";
   return model;
 }
-function renderReindexSummaries(parent,snapshot){
-  const grid=append(parent,"div","");grid.className="reindex-summaries";
-  for(const [label,model,summary] of [["Previous summary",snapshot.before_model,snapshot.before_summary],
-      ["Proposed summary",snapshot.model,snapshot.proposed_summary]]){
+function renderReindexSummaries(parent,snapshot,draft=null,sourceId=null){
+  // History remains a read-only comparison. Review shares its source/tag grid.
+  const grid=draft?parent:append(parent,"div","");
+  if(!draft)grid.className="reindex-summaries";
+  for(const [key,label,model,summary] of [["before","Previous summary",snapshot.before_model,snapshot.before_summary],
+      ["proposed","Proposed summary",snapshot.model,snapshot.proposed_summary]]){
     const box=append(grid,"section","");box.className="review-ai-summary";
     append(box,"span",label).className="summary-label";
     if(model)quietText(box,reviewModelLabel(model)).classList.add("review-model");
-    append(box,"p",summary||"No previous classification.").className="source-summary";
+    if(!draft||summary==null){
+      append(box,"p",summary||"No previous classification.").className="source-summary";
+      continue;
+    }
+    box.classList.add("review-summary-option");
+    const choice=append(box,"input","");choice.type="radio";choice.className="review-summary-choice";
+    choice.name="review-summary-"+sourceId;choice.setAttribute("aria-label",label);
+    choice.checked=draft.selected===key;
+    function choose(){
+      if(draft.selected!==key){draft.selected=key;reviewDirty=true;}
+      choice.checked=true;
+    }
+    box.onclick=choose;choice.onchange=choose;
+    const input=append(box,"textarea","");input.className="source-summary";
+    input.setAttribute("aria-label",label);input.rows=5;input.maxLength=1024;input.value=draft[key];
+    input.oninput=()=>{draft[key]=input.value;reviewDirty=true;};
   }
 }
 function renderSnapshotTags(parent,before,after){
@@ -3532,7 +3556,7 @@ function updateReviewBulk(){
   if(reviewSelected.size)append(panel,"span",reviewSelected.size+" selected");
   if(reviewSelected.size){
     button(panel,"Save / approve selected documents",async()=>{
-      await reviewMutation("review-documents",{edits:[...reviewSelected.values()].map(x=>documentEdit(x.item,x.tags))});
+      await reviewMutation("review-documents",{edits:[...reviewSelected.values()].map(x=>documentEdit(x.item,x.tags,x.summaryDraft))});
     });
     button(panel,"Reindex selected",()=>openReindex([...reviewSelected.values()].map(x=>x.item)),"quiet");
   }
@@ -3623,22 +3647,23 @@ async function reviewPanel(offset=0) {
   const panel=field("semantic-review-documents");panel.replaceChildren();reviewPreviews=[];
   for(const item of data.items){
     const row=append(panel,"section",""),tags=new Set(item.reindex?item.pending:[...item.approved,...item.pending]);row.className="review-document";
+    const summaryDraft=item.reindex?{selected:"proposed",before:item.reindex.before_summary,proposed:item.reindex.proposed_summary}:null;
     const heading=append(row,"div","");heading.className="row-heading";
     append(heading,"h4",item.title);
     const selectLabel=append(heading,"label","Select document "),check=append(selectLabel,"input","");check.type="checkbox";
-    check.onchange=()=>{if(check.checked)reviewSelected.set(item.source_id,{item,tags});
+    check.onchange=()=>{if(check.checked)reviewSelected.set(item.source_id,{item,tags,summaryDraft});
       else reviewSelected.delete(item.source_id);updateReviewBulk();};
     if(item.reindex)badge(row,"Reindex proposal · not yet applied","warn");
     else if(item.mode==="review-all")badge(row,"Review all assignments","warn");
     quietText(row,[item.date_key,...item.authors].filter(Boolean).join(" · "));
     if(!item.reindex)quietText(row,"Indexed with "+reviewModelLabel(item.model)).classList.add("review-model");
-    if(item.reindex)renderReindexSummaries(row,item.reindex);
-    else{
+    if(!item.reindex){
       const summary=append(row,"div","");summary.className="review-ai-summary";
       append(summary,"span","AI summary").className="summary-label";
       append(summary,"p",item.summary).className="source-summary";
     }
     const split=append(row,"div","");split.className="review-split";
+    if(item.reindex)renderReindexSummaries(split,item.reindex,summaryDraft,item.source_id);
     const reading=append(split,"div","");reading.className="review-reading-pane";
     const editing=append(split,"div","");editing.className="review-tags-pane";
     const version="/api/v2/library/"+item.source_id+"/versions/"+item.version_id;
@@ -3704,7 +3729,7 @@ async function reviewPanel(offset=0) {
     topicPicker(editing,{allowNew:true,placeholder:"Search existing tags or type a new path…"},tag=>{reviewDirty=true;tags.add(tag);render();});
     const actions=append(row,"footer","");actions.className="toolbar source-card-footer";
     button(actions,item.reindex?"Approve replacement":"Save / approve document tags",async()=>{
-      await reviewMutation("review-documents",{edits:[documentEdit(item,tags)]});
+      await reviewMutation("review-documents",{edits:[documentEdit(item,tags,summaryDraft)]});
     },"primary");
     button(actions,"Reindex",()=>openReindex([item]),"quiet");
     if(item.reindex)button(actions,"Discard proposal",async()=>{
@@ -3719,7 +3744,7 @@ async function reviewPanel(offset=0) {
   void pumpReviewPreviews();
 }
 async function canReloadReview() {
-  return !reviewDirty||await confirmInline("This action reloads the review queue. Unsaved document tag edits will be discarded.","Discard edits and continue");
+  return !reviewDirty||await confirmInline("This action reloads the review queue. Unsaved document tag and summary edits will be discarded.","Discard edits and continue");
 }
 field("semantic-review-mode-form").onsubmit=report(async()=>{
   const mode=field("semantic-review-mode").value;

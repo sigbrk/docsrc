@@ -640,7 +640,7 @@ class Handler(BaseHTTPRequestHandler):
                 elif action=="review-documents":
                     m=self._model(index.ReviewDocumentsInput)
                     value=index.semantic_review.save_documents(lib,actor,collection,m.revision,
-                        [edit.model_dump() for edit in m.edits])
+                        [edit.model_dump(exclude_none=True) for edit in m.edits])
                 elif action=="publish":
                     value=index.semantic_pipeline.publish_pending(lib,actor,collection,limit=self._model(index.PublishInput).limit)
                 elif action=="author-merge":

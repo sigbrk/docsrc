@@ -149,6 +149,51 @@ class SemanticNotesTest(unittest.TestCase):
             self.assertEqual(reg.status(LOCAL_OWNER, "reference")["active_sources"], 0)
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
 
+    def test_reindex_approval_uses_selected_summary_and_preserves_comparison(self):
+        from docsrc.core import semantic_review
+        from docsrc.server.semantic import ReviewDocumentInput
+        collection="reference"
+        with open_installation(self.state) as (i, db):
+            lib=Library(i,db)
+            receipt=self.save(lib)
+            raw=lib.read_markdown(LOCAL_OWNER,receipt.source_id)
+            reg=self.classify(lib,receipt)
+            self.publish(lib,receipt)
+            previous="Funding summary."
+            for chosen in ("Funding summary.","Owner-edited previous summary.","Owner-edited proposed summary."):
+                with self.subTest(chosen=chosen):
+                    revision,_=reg.taxonomy(LOCAL_OWNER,collection)
+                    job=reg.claim(LOCAL_OWNER,collection,revision,(receipt.version_id,),"mock",refresh=True)
+                    reg.complete(LOCAL_OWNER,collection,job.id,{"documents":[
+                        {"version_id":receipt.version_id,"topic_ids":[self.topic.id],"summary":"Proposed synthesis."}]})
+                    queue=semantic_review.documents(lib,LOCAL_OWNER,collection,reindex_only=True)
+                    item=queue["items"][0]
+                    edit={**{k:item[k] for k in ("source_id","version_id","job_id")},"tags":item["pending"]}
+                    for bad in ("","two\nlines","é"*513,123):
+                        with self.assertRaises(ValueError):
+                            semantic_review.save_documents(lib,LOCAL_OWNER,collection,queue["revision"],[{**edit,"summary":bad}])
+                    with self.assertRaises(ValueError):
+                        semantic_review.save_documents(lib,LOCAL_OWNER,collection,queue["revision"],
+                            [{**edit,"tags":[],"summary":chosen,"action":"discard"}])
+                    self.assertEqual(db.execute("SELECT summary FROM semantic_classifications").fetchone()[0],previous)
+                    payload=ReviewDocumentInput(**edit,summary=chosen).model_dump(exclude_none=True)
+                    result=semantic_review.save_documents(lib,LOCAL_OWNER,collection,queue["revision"],[payload])
+                    self.assertEqual(result["publication"]["failures"],[])
+                    self.assertEqual(db.execute("SELECT summary FROM semantic_classifications").fetchone()[0],chosen)
+                    self.assertIn(chosen.encode(),(self.vault/receipt.markdown_path).read_bytes())
+                    history=semantic_review.reindex_history(lib,LOCAL_OWNER,collection,job.id)["items"][0]
+                    self.assertEqual(history["before_summary"],previous)
+                    self.assertEqual(history["proposed_summary"],"Proposed synthesis.")
+                    self.assertEqual(history["state"],"approved")
+                    self.assertEqual(lib.read_markdown(LOCAL_OWNER,receipt.source_id),raw)
+                    previous=chosen
+            queue=semantic_review.documents(lib,LOCAL_OWNER,collection,pending=False)
+            item=queue["items"][0]
+            with self.assertRaises(ValueError):
+                semantic_review.save_documents(lib,LOCAL_OWNER,collection,queue["revision"],[
+                    {**{k:item[k] for k in ("source_id","version_id","job_id")},
+                     "tags":item["approved"],"summary":"Ordinary review must not replace summaries."}])
+
     def test_delete_confirmation_covers_both_owned_notes(self):
         with open_installation(self.state) as (i, db):
             lib = Library(i, db)

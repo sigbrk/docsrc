@@ -732,30 +732,25 @@ async function waitUntil(check, description, timeout=30000) {
       });
       assert.deepEqual(borderless,[],"Visible dashboard buttons must retain visible borders");
       await reviewRow.getByRole("checkbox",{name:"Select document",exact:true}).uncheck();
-      assert.ok((await reviewRow.locator(".reindex-summaries").textContent()).includes("New fixture summary."));
+      assert.equal(await reviewRow.getByRole("textbox",{name:"Proposed summary",exact:true}).inputValue(),"New fixture summary.");
+      assert.equal(await reviewRow.getByRole("radio",{name:"Proposed summary",exact:true}).isChecked(),true);
       await reviewRow.locator(".review-reading-pane").waitFor();
-      const panes=await reviewRow.locator(".review-split").evaluate(el=>{
-        const [left,right]=[...el.children].map(x=>x.getBoundingClientRect());
-        return {left:left.x,right:right.x,top:left.top,rightTop:right.top};
+      const summaryLayout=await reviewRow.locator(".review-split").evaluate(grid=>{
+        const [a,b,left,right]=[...grid.children].map(x=>x.getBoundingClientRect());
+        const close=(x,y)=>Math.abs(x-y)<2;
+        return {aligned:close(a.top,b.top)&&close(a.bottom,b.bottom)&&close(left.top,right.top)&&
+          left.top>=Math.max(a.bottom,b.bottom)&&close(a.x,left.x)&&close(b.x,right.x)&&
+          close(a.width,left.width)&&close(b.width,right.width)&&b.x>a.x,
+          muted:getComputedStyle(grid.querySelector(".source-summary")).color!==getComputedStyle(grid.querySelector(".rendered-markdown")||grid).color};
       });
-      assert.ok(panes.right>panes.left&&Math.abs(panes.top-panes.rightTop)<2,"Wide review uses aligned source and tag columns");
-      const summaryLayout=await reviewRow.evaluate(el=>{
-        const grid=el.querySelector(":scope > .reindex-summaries");
-        const [a,b]=[...grid.children].map(x=>x.getBoundingClientRect());
-        const split=el.querySelector(":scope > .review-split").getBoundingClientRect();
-        const preview=el.querySelector(".review-source-preview").getBoundingClientRect();
-        return {aligned:Math.abs(a.top-b.top)<2&&b.x>a.x&&split.top>=Math.max(a.bottom,b.bottom),
-          bodyAligned:Math.abs(preview.top-split.top)<2,
-          muted:getComputedStyle(grid.querySelector(".source-summary")).color!==getComputedStyle(el.querySelector(".rendered-markdown")||el).color};
-      });
-      assert.ok(summaryLayout.aligned&&summaryLayout.bodyAligned,"Summaries share a row before aligned text and tags");
+      assert.ok(summaryLayout.aligned,"Both rows share exactly the same two grid columns");
       assert.ok(summaryLayout.muted,"Summary is visually subordinate to the body");
       await page.setViewportSize({width:390,height:844});
       const stacked=await reviewRow.locator(".review-split").evaluate(el=>{
-        const [left,right]=[...el.children].map(x=>x.getBoundingClientRect());
-        return Math.abs(left.x-right.x)<2&&right.top>=left.bottom;
+        const boxes=[...el.children].map(x=>x.getBoundingClientRect());
+        return boxes.every((box,i)=>i===0||(Math.abs(box.x-boxes[0].x)<2&&box.top>=boxes[i-1].bottom));
       });
-      assert.ok(stacked,"Narrow review stacks source and tags");
+      assert.ok(stacked,"Narrow review stacks summaries, source and tags");
       await page.setViewportSize({width:1280,height:900});
       let retryRequest=null;
       const retryPattern="**/index/reindex";
@@ -777,6 +772,22 @@ async function waitUntil(check, description, timeout=30000) {
         assert.equal(await page.locator("#index-review-view").isVisible(),true);
         await reviewRow.locator('[data-kind=added]').filter({hasText:"new-topic"}).waitFor();
       }finally{await page.unroute(retryPattern);}
+      const previous=reviewRow.getByRole("textbox",{name:"Previous summary",exact:true});
+      const proposed=reviewRow.getByRole("textbox",{name:"Proposed summary",exact:true});
+      const previousCard=reviewRow.locator(".review-split > .review-ai-summary").first();
+      const proposedCard=reviewRow.locator(".review-split > .review-ai-summary").nth(1);
+      await previous.fill("Edited previous summary.");
+      await proposed.fill("Edited proposed summary.");
+      await previousCard.getByText("Previous summary",{exact:true}).click();
+      assert.equal(await reviewRow.getByRole("radio",{name:"Previous summary",exact:true}).isChecked(),true);
+      const selectedBorder=await previousCard.evaluate(el=>getComputedStyle(el).borderTopColor);
+      await proposedCard.getByText("Proposed summary",{exact:true}).click();
+      assert.equal(await reviewRow.getByRole("radio",{name:"Proposed summary",exact:true}).isChecked(),true);
+      assert.equal(await proposedCard.evaluate(el=>getComputedStyle(el).borderTopColor),selectedBorder);
+      assert.notEqual(await previousCard.evaluate(el=>getComputedStyle(el).borderTopColor),selectedBorder);
+      assert.equal(await previous.inputValue(),"Edited previous summary.");
+      assert.equal(await proposed.inputValue(),"Edited proposed summary.");
+      await previousCard.getByText("Previous summary",{exact:true}).click();
       await reviewRow.getByRole("button",{name:"Restore dollar-funding",exact:true}).click();
       await reviewRow.getByRole("button",{name:"Remove new-topic",exact:true}).click();
       await reviewRow.getByRole("button",{name:"Approve replacement",exact:true}).click();
@@ -784,6 +795,15 @@ async function waitUntil(check, description, timeout=30000) {
       await page.locator("#status").filter({hasText:"Review saved"}).waitFor();
       assert.deepEqual(submittedReplacement.edits[0].tags,["dollar-funding","finance/research"]);
       assert.equal(submittedReplacement.edits[0].job_id,fixtureProposal.job_id);
+      assert.equal(submittedReplacement.edits[0].summary,"Edited previous summary.");
+      // The selected-document toolbar must carry the same per-document draft.
+      submittedReplacement=null;
+      await reviewRow.getByRole("textbox",{name:"Proposed summary",exact:true}).fill("Bulk edited proposal.");
+      await reviewRow.getByRole("checkbox",{name:"Select document",exact:true}).check();
+      await page.locator("#semantic-review-bulk").getByRole("button",{name:"Save / approve selected documents",exact:true}).click();
+      await waitUntil(()=>submittedReplacement!==null,"bulk replacement review submission");
+      await page.locator("#status").filter({hasText:"Review saved"}).waitFor();
+      assert.equal(submittedReplacement.edits[0].summary,"Bulk edited proposal.");
     }finally{
       await page.unroute(reviewPattern);await page.unroute(approvalPattern);
     }

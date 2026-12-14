@@ -133,6 +133,7 @@ class ReviewDocumentInput(Strict):
     job_id: str=Field(pattern=r"^[0-9a-f]{32}$")
     tags: list[str]
     action: Literal["approve","discard"]="approve"
+    summary: str|None=Field(default=None,min_length=1,max_length=1024)
 
 
 class ReviewDocumentsInput(Strict):

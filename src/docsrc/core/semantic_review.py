@@ -11,7 +11,7 @@ import json
 from uuid import uuid4
 
 from .commands import Actor, Conflict, CoreError
-from .semantic import Topic, Taxonomy
+from .semantic import Classification, Topic, Taxonomy
 from .semantic_registry import SemanticRegistry
 
 MODES = ("automatic", "review-new", "review-all")
@@ -388,7 +388,7 @@ def resolve_topic(library,actor: Actor,collection: str,revision: int,topic_id: s
 
 
 def save_documents(library,actor: Actor,collection: str,revision: int,edits: list[dict]) -> dict:
-    """Commit exact edited tag sets for one or more current source versions.
+    """Commit exact edited tag sets and selected reindex summaries for current versions.
 
     Selecting a provisional path explicitly approves its definition (and
     ancestors) globally; review-all memberships on other documents stay pending.
@@ -405,7 +405,7 @@ def save_documents(library,actor: Actor,collection: str,revision: int,edits: lis
     approve=set()
     removed=set()
     for edit in edits:
-        if (not isinstance(edit,dict) or set(edit)-{"action"}!={"source_id","version_id","job_id","tags"}
+        if (not isinstance(edit,dict) or set(edit)-{"action","summary"}!={"source_id","version_id","job_id","tags"}
                 or edit.get("action","approve") not in {"approve","discard"}):
             raise ValueError("invalid document review")
         sid=edit["source_id"]
@@ -423,10 +423,12 @@ def save_documents(library,actor: Actor,collection: str,revision: int,edits: lis
             raise Conflict("classified source version or reindex proposal changed; reload review")
         discard=edit.get("action")=="discard"
         if discard:
-            if row["proposal_job"] is None or edit["tags"]!=[]:
-                raise ValueError("only a pending reindex proposal can be discarded")
-            selected.append((sid,set(),row,True))
+            if row["proposal_job"] is None or edit["tags"]!=[] or "summary" in edit:
+                raise ValueError("only a pending reindex proposal can be discarded without edits")
+            selected.append((sid,set(),row,True,None))
             continue
+        if "summary" in edit and row["proposal_job"] is None:
+            raise ValueError("summary edits require a pending reindex proposal")
         tags=edit["tags"]
         if (not isinstance(tags,list) or any(not isinstance(t,str) for t in tags)
                 or len(set(tags))!=len(tags)):
@@ -439,8 +441,11 @@ def save_documents(library,actor: Actor,collection: str,revision: int,edits: lis
                                      (collection,sid))}
         if old-ids:
             removed.add(sid)
+        summary=None
+        if row["proposal_job"] is not None:
+            summary=Classification(row["version_id"],tuple(ids),edit.get("summary",row["proposed_summary"])).summary
         library.read_markdown(actor,sid,collection,version_id=row["version_id"])
-        selected.append((sid,ids,row,False))
+        selected.append((sid,ids,row,False,summary))
     Taxonomy(tuple(by_path.values()))
     # A removed membership must not remain visible in old generated topic pages.
     if removed:
@@ -450,18 +455,17 @@ def save_documents(library,actor: Actor,collection: str,revision: int,edits: lis
         for t in added:
             _insert(db,collection,t)
         changed=_promote(db,collection,approve)
-        for sid,ids,row,discard in selected:
+        for sid,ids,row,discard,summary in selected:
             if discard:
                 db.execute("DELETE FROM semantic_review_documents WHERE collection=? AND source_id=?",(collection,sid))
                 continue
             if row["proposal_job"] is not None:
-                # Publish only the explicitly approved replacement summary
-                # and edited membership set. The old classification was
-                # never removed while the proposal was awaiting review.
+                # Publish the selected summary and edited membership set.
+                # Retain the original comparison unchanged in job history.
                 db.execute("""INSERT INTO semantic_classifications VALUES (?,?,?,?,?)
                     ON CONFLICT(collection,source_id) DO UPDATE SET version_id=excluded.version_id,
                     job_id=excluded.job_id,summary=excluded.summary""",
-                    (collection,sid,row["version_id"],row["proposal_job"],row["proposed_summary"]))
+                    (collection,sid,row["version_id"],row["proposal_job"],summary))
                 paths=sorted(t.path for t in by_path.values() if t.id in ids)
                 updated=db.execute("""UPDATE semantic_reindex_results SET state='approved',approved_tags=?
                     WHERE collection=? AND source_id=? AND job_id=? AND state='pending'""",
