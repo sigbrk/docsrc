@@ -243,26 +243,9 @@ class LiveTweetFetcher:
 
     def render_thread(self, thread: list[dict], focal_id: str, focal_handle: str, *,
                       rendered: list[str] | None = None) -> list[str]:
-        from .tweet_render import attributed_post
-        result = []
-        if rendered is not None and len(rendered)!=len(thread):
-            raise ValueError("rendered thread does not match captured posts")
-        for i,node in enumerate(thread):
-            author = node.get("author") or {}
-            key = normalize_twitter_author_key(author.get("screen_name"))
-            if not key and live_node_id(node) and node.get("url"):
-                try:
-                    if live_status_id(node["url"]) == live_node_id(node):
-                        key = twitter_key_from_url(node["url"])
-                except (TypeError, ValueError):
-                    pass
-            is_focal = live_node_id(node) == focal_id
-            if is_focal and not key:
-                key = normalize_twitter_author_key(focal_handle)
-            body = self.render(node) if rendered is None else rendered[i]
-            result.append(attributed_post(body,handle=key,name=author.get("name"),
-                focal_handle=focal_handle,focal=is_focal,label=len(thread)>1,escape=self.escape_text))
-        return result
+        from .tweet_render import attributed_thread
+        posts=[self.render(node) for node in thread] if rendered is None else rendered
+        return attributed_thread(thread,focal_id,focal_handle,posts,escape=self.escape_text)
 
     @staticmethod
     def thread_nodes(response: dict, focal: dict, sid: str) -> list[dict]:

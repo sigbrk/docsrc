@@ -93,7 +93,6 @@ class MigrationTest(unittest.TestCase):
         return rel,note,data
 
     def test_legacy_live_thread_refresh_preserves_nested_quotes_and_exact_accepted_bytes(self):
-        from docsrc.acquisition.screenshot import quote_lines
         from docsrc.core.author_views import refresh
         from docsrc.core.semantic_notes import restore_current
         from docsrc.core.tweet_presentation import render_note
@@ -161,7 +160,6 @@ class MigrationTest(unittest.TestCase):
 
     def test_legacy_live_capture_prefix_conflicts_and_unknown_threads_are_not_rewritten(self):
         from docsrc.core.tweet_presentation import _legacy_live
-        from docsrc.core.models import sha256
         from unittest.mock import Mock
         lib=Mock()
         identity={"status_id":"123","author_key":"alice","text":"Own post"}
@@ -174,14 +172,14 @@ class MigrationTest(unittest.TestCase):
             self.assertEqual(_legacy_live(lib,[artifact],"> Own post\n\nPersonal annotation.\n",None,identity,[]),
                              "Own post\n\nPersonal annotation.\n")
             for body in ("> Own post changed\n","> Own post\n> Additional unknown paragraph\n"):
-                self.assertEqual(_legacy_live(lib,[artifact],body,None,identity,[]),body)
+                self.assertIsNone(_legacy_live(lib,[artifact],body,None,identity,[]))
             capture["normalized"]["thread_texts"]=["Own post","Unknown author"]
             body="> Own post\n\n> Unknown author\n"
-            self.assertEqual(_legacy_live(lib,[artifact],body,None,identity,[]),body)
+            self.assertIsNone(_legacy_live(lib,[artifact],body,None,identity,[]))
             capture["normalized"]["thread_texts"]=["Own post"]
             capture["normalized"]["author_screen_name"]="other"
             body="> Own post\n"
-            self.assertEqual(_legacy_live(lib,[artifact],body,None,identity,[]),body)
+            self.assertIsNone(_legacy_live(lib,[artifact],body,None,identity,[]))
 
     def test_confirmed_import_alias_and_evidence_idempotent_and_source_unchanged(self):
         doc,note,raw=self.document()

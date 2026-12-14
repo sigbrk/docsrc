@@ -8,7 +8,8 @@ from __future__ import annotations
 
 from typing import Callable
 
-from .tweet_identity import canonical_tweet_identity, normalize_twitter_author_key
+from .tweet_identity import (canonical_tweet_identity, normalize_twitter_author_key,
+                             live_node_id, live_status_id, twitter_key_from_url)
 
 
 def attributed_post(body: str, *, handle: str | None, name: str | None,
@@ -30,6 +31,28 @@ def attributed_post(body: str, *, handle: str | None, name: str | None,
     if own:
         return text
     return "\n".join("> " + line if line else ">" for line in text.splitlines())
+
+
+def attributed_thread(thread: list[dict], focal_id: str, focal_handle: str, posts: list[str] | tuple[str, ...],
+                      *, escape: Callable[[str], str]) -> list[str]:
+    if len(posts)!=len(thread):
+        raise ValueError("rendered thread does not match captured posts")
+    result=[]
+    for node,body in zip(thread,posts,strict=True):
+        author=node.get("author") or {}
+        key=normalize_twitter_author_key(author.get("screen_name"))
+        if not key and live_node_id(node) and node.get("url"):
+            try:
+                if live_status_id(node["url"])==live_node_id(node):
+                    key=twitter_key_from_url(node["url"])
+            except (TypeError,ValueError):
+                pass
+        is_focal=live_node_id(node)==focal_id
+        if is_focal and not key:
+            key=normalize_twitter_author_key(focal_handle)
+        result.append(attributed_post(body,handle=key,name=author.get("name"),
+            focal_handle=focal_handle,focal=is_focal,label=len(thread)>1,escape=escape))
+    return result
 
 
 def screenshot_author(post: dict) -> tuple[str | None, str | None]:

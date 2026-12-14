@@ -18,7 +18,7 @@ from docsrc.acquisition.tweet import remote_media_link
 from docsrc.acquisition.tweet_fetch import LiveTweetFetcher, LIVE_TWEET_SETTINGS
 from docsrc.acquisition.tweet_identity import (live_node_id, live_status_id, normalize_twitter_author_key,
                                                twitter_key_from_url)
-from docsrc.acquisition.tweet_render import attributed_post
+from docsrc.acquisition.tweet_render import attributed_thread
 from .filesystem import verify
 from .commands import CoreError
 from .links import resolve_asset_links
@@ -176,8 +176,9 @@ def _quote_forms(text: str) -> tuple[str, ...]:
     # not normalize arbitrary whitespace, strip internal quotes, or alter
     # Unicode line separators in the underlying post.
     lines=text.strip("\n").split("\n")
-    return tuple(dict.fromkeys(("\n".join("> "+line if line else ">" for line in lines),
-                               "\n".join("> "+line for line in lines))))
+    return ("\n".join("> "+line if line else ">" for line in lines),
+            "\n".join("> "+line for line in lines),
+            "\n".join("> "+line if line else "" for line in lines))
 
 
 def _post_texts(node: dict) -> set[str]:
@@ -198,7 +199,7 @@ def _captured_post(archived: str, texts: set[str], *, structured: bool) -> str |
     """
     candidates={archived}
     lines=archived.split("\n")
-    if all(line==">" or line.startswith("> ") for line in lines):
+    if all(line in ("",">") or line.startswith("> ") for line in lines):
         unquoted="\n".join(line[2:] if line.startswith("> ") else "" for line in lines)
         if archived in _quote_forms(unquoted):
             candidates.add(unquoted)
@@ -267,7 +268,7 @@ def _legacy_link_variants(library,artifacts,capture,recorded,plain,note_path):
         yield converted
 
 
-def _legacy_live(library,artifacts,body,note_path,identity,matched):
+def _legacy_live(library,artifacts,body,note_path,identity,matched) -> str | None:
     """Refresh only a fully matched archived live prefix.
 
     For multiple posts require the provider's ordered, distinct status IDs
@@ -277,7 +278,7 @@ def _legacy_live(library,artifacts,body,note_path,identity,matched):
     """
     sid=identity.get("status_id")
     if not isinstance(sid,str) or not re.fullmatch(r"\d{1,25}",sid):
-        return body
+        return None
     proposals=set()
     for artifact in artifacts:
         if artifact["role"]!="legacy_capture":
@@ -332,6 +333,16 @@ def _legacy_live(library,artifacts,body,note_path,identity,matched):
             if len(thread)!=len(recorded) or not all(ids) or len(set(ids))!=len(ids) or ids.count(sid)!=1:
                 continue
             focal_node=thread[ids.index(sid)]
+            for node in thread:
+                key=normalize_twitter_author_key((node.get("author") or {}).get("screen_name"))
+                url=node.get("url")
+                if url and (live_status_id(url)!=live_node_id(node)
+                            or key and twitter_key_from_url(url) not in ("",key)):
+                    break
+            else:
+                node=None
+            if node is not None:
+                continue
             focal_key=normalize_twitter_author_key((focal_node.get("author") or {}).get("screen_name"))
             if focal_key and handle and focal_key!=handle:
                 continue
@@ -363,25 +374,11 @@ def _legacy_live(library,artifacts,body,note_path,identity,matched):
             plain=(value,)
             thread=[{"id":sid,"author":{"screen_name":handle}}]
         for old,posts in _legacy_link_variants(library,artifacts,capture,recorded,plain,note_path):
-            new=[]
-            for node,post in zip(thread,posts,strict=True):
-                author=node.get("author") or {}
-                key=normalize_twitter_author_key(author.get("screen_name"))
-                if not key and node.get("url"):
-                    try:
-                        if live_status_id(node["url"])==live_node_id(node):
-                            key=twitter_key_from_url(node["url"])
-                    except ValueError:
-                        pass
-                new.append(attributed_post(post,handle=key,name=author.get("name"),
-                    focal_handle=handle,focal=live_node_id(node)==sid,label=len(thread)>1,
-                    escape=markdown_text))
-            replacement="\n\n".join(new)
+            replacement="\n\n".join(attributed_thread(thread,sid,handle,posts,escape=markdown_text))
             combined="\n\n".join(posts)
             prefixes={"\n\n".join(old),combined,*_quote_forms(combined)}
-            for style in range(2):
-                prefixes.add("\n\n".join(_quote_forms(post)[min(style,len(_quote_forms(post))-1)]
-                                         for post in posts))
+            for style in range(3):
+                prefixes.add("\n\n".join(_quote_forms(post)[style] for post in posts))
             for prefix in prefixes:
                 proof=[]
                 result=_replace_prefix(body,prefix,replacement,legacy=True,matched=proof)
@@ -391,7 +388,9 @@ def _legacy_live(library,artifacts,body,note_path,identity,matched):
         if matched is not None:
             matched.append(True)
         return next(iter(proposals))
-    return body
+    # None means insufficient new evidence; multiple exact matches with
+    # incompatible replacements mean explicitly refuse a new repair.
+    return body if proposals else None
 
 
 def _legacy(library,artifacts,body,note_path,matched):
@@ -400,7 +399,9 @@ def _legacy(library,artifacts,body,note_path,matched):
         return body
     match=_json(library,identity)
     if match.get("status_id") and any(a["role"]=="legacy_capture" for a in artifacts):
-        return _legacy_live(library,artifacts,body,note_path,match,matched)
+        result=_legacy_live(library,artifacts,body,note_path,match,matched)
+        if result is not None:
+            return result
     text=match.get("text")
     if not isinstance(text,str) or not text.strip():
         return body
