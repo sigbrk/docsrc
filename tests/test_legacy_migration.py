@@ -181,6 +181,24 @@ class MigrationTest(unittest.TestCase):
             body="> Own post\n"
             self.assertIsNone(_legacy_live(lib,[artifact],body,None,identity,[]))
 
+    def test_legacy_capture_refuses_unexplained_unquoted_suffix_and_repeated_status_text(self):
+        from docsrc.core.tweet_presentation import _captured_post, _legacy_live
+        from unittest.mock import Mock
+        self.assertIsNone(_captured_post("> Own post\n>\n> ![[photo.png]]\n>\n> Unknown paragraph.",
+                                        {"Own post"},structured=True))
+        one={"id":"122","url":"https://x.com/other/status/122","text":"Repeated",
+             "author":{"screen_name":"other"}}
+        two={"id":"123","url":URL,"text":"Repeated","author":{"screen_name":"alice"}}
+        capture={"schema_version":1,"status_id":"123","tweet_url":URL,
+                 "normalized":{"url":URL,"author_screen_name":"alice","tweet_text":"Repeated",
+                               "thread_texts":["Repeated","Repeated"]},
+                 "capture":{"provider":"fxtwitter","responses":[{"url":"https://api.fxtwitter.com/2/thread/123",
+                             "response":{"code":200,"status":two,"thread":[one,two]}}]}}
+        artifact={"role":"legacy_capture","name":"capture.json","sha256":"0"*64,"path":"fixture","size":0}
+        with patch("docsrc.core.tweet_presentation._json",return_value=capture):
+            self.assertIsNone(_legacy_live(Mock(),[artifact],"> Repeated\n\n> Repeated\n",None,
+                                          {"status_id":"123","author_key":"alice","text":"Repeated"},[]))
+
     def test_confirmed_import_alias_and_evidence_idempotent_and_source_unchanged(self):
         doc,note,raw=self.document()
         tweet,tw,cap=self.tweet()

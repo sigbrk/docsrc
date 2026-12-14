@@ -172,7 +172,7 @@ def _live(library,artifacts,body,note_path,matched):
 
 
 def _quote_forms(text: str) -> tuple[str, ...]:
-    # Both historical blank-line spellings occur in stored Markdown. Do
+    # Match only explicit quote wrappers and their blank-line spellings. Do
     # not normalize arbitrary whitespace, strip internal quotes, or alter
     # Unicode line separators in the underlying post.
     lines=text.strip("\n").split("\n")
@@ -210,7 +210,10 @@ def _captured_post(archived: str, texts: set[str], *, structured: bool) -> str |
                 proven.add(candidate)
             elif structured and candidate.startswith(text+"\n\n"):
                 tail=candidate[len(text)+2:]
-                if tail.startswith(("![","> [!quote] ","> [!warning] ")):
+                if (tail.startswith(("![","> [!quote] ","> [!warning] "))
+                        and all(not line or line==">" or line.startswith("> ")
+                                or re.fullmatch(r"!\[\[[^\]\n]+\]\]|!\[[^\]\n]*\]\([^\n]+\)",line)
+                                for line in tail.split("\n"))):
                     proven.add(candidate)
     return next(iter(proven)) if len(proven)==1 else None
 
@@ -234,7 +237,7 @@ def _legacy_link_variants(library,artifacts,capture,recorded,plain,note_path):
             owned.setdefault(artifact["sha256"],set()).add(artifact["path"])
     registry=_one(artifacts,"legacy_registry","legacy-evidence.json")
     rows=_json(library,registry).get("files",[]) if registry is not None else []
-    paths={}
+    candidates={}
     for entry in capture.get("media",[]):
         if not isinstance(entry,dict) or entry.get("local_path") not in local:
             continue
@@ -247,10 +250,9 @@ def _legacy_link_variants(library,artifacts,capture,recorded,plain,note_path):
                 and row.get("sha256") in owned}
         if entry.get("sha256") in owned:
             hashes.add(entry["sha256"])
-        if len(hashes)==1:
-            digest=next(iter(hashes))
-            if len(owned[digest])==1:
-                paths[old]=digest
+        candidates.setdefault(old,set()).update(hashes)
+    paths={old:next(iter(hashes)) for old,hashes in candidates.items()
+           if len(hashes)==1 and len(owned[next(iter(hashes))])==1}
     if not paths:
         return
     def logical(value):
@@ -333,15 +335,12 @@ def _legacy_live(library,artifacts,body,note_path,identity,matched) -> str | Non
             if len(thread)!=len(recorded) or not all(ids) or len(set(ids))!=len(ids) or ids.count(sid)!=1:
                 continue
             focal_node=thread[ids.index(sid)]
-            for node in thread:
+            def consistent_author(node):
                 key=normalize_twitter_author_key((node.get("author") or {}).get("screen_name"))
                 url=node.get("url")
-                if url and (live_status_id(url)!=live_node_id(node)
-                            or key and twitter_key_from_url(url) not in ("",key)):
-                    break
-            else:
-                node=None
-            if node is not None:
+                return not url or (live_status_id(url)==live_node_id(node)
+                                   and (not key or twitter_key_from_url(url) in ("",key)))
+            if not all(consistent_author(node) for node in thread):
                 continue
             focal_key=normalize_twitter_author_key((focal_node.get("author") or {}).get("screen_name"))
             if focal_key and handle and focal_key!=handle:
