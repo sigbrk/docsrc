@@ -230,7 +230,7 @@ pre.source-preview{font:14px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",sys
 .connector-inline-editor .form-grid>p{grid-column:1/-1;margin:0}
 .connector-inline-editor :is(input,select,textarea):disabled{background:var(--surface-3);color:var(--muted);opacity:.65;cursor:not-allowed}
 #dashboard-nav .nav-count{margin-left:auto;font-variant-numeric:tabular-nums;flex:none}
-#dashboard-nav .library-count{color:var(--muted);background:var(--surface-3)}
+.nav-count.library-count{color:var(--muted);background:var(--surface-3)}
 .watched-author .monitoring-reason{white-space:pre-wrap;margin:6px 0}
 .warning-text{color:var(--warn)}
 #connector-editor :is(input,select,textarea):disabled{background:var(--surface-3);color:var(--muted);opacity:.65;cursor:not-allowed}
@@ -324,10 +324,12 @@ pre.source-preview{font:14px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",sys
 .topic-definition-fields label{margin-top:9px}
 .topic-edit-form textarea{width:100%}
 .taxonomy-card .section-heading{align-items:center;margin:0}
+.taxonomy-card .section-heading>div{min-width:0;max-width:100%;overflow-wrap:anywhere}
+.topic-inline-editor .row-heading h4{flex:1 1 0;min-width:0;overflow-wrap:anywhere}
 .taxonomy-card .section-heading p{margin:0}
 .taxonomy-filters{margin:12px 0}
 .taxonomy-filters input{flex:1 1 240px}
-.taxonomy-topic-cell .tag-edit-link{padding:0;min-height:24px;text-align:left;border:0;color:var(--accent);background:transparent;font-size:13px;font-weight:600}
+.taxonomy-topic-cell .tag-edit-link{display:block;width:100%;max-width:100%;padding:0;min-height:24px;text-align:left;border:0;color:var(--accent);background:transparent;font-size:13px;font-weight:600;white-space:normal;overflow-wrap:anywhere;word-break:normal}
 .taxonomy-topic-cell p{margin:3px 0 0;font-size:11px}
 .taxonomy-actions button{padding:3px 6px;min-height:26px}
 .topic-list{max-height:none}
@@ -363,9 +365,14 @@ pre.source-preview{font:14px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",sys
 .stage-progress{flex:1 1 100%;min-width:80px;max-width:240px}
 .state-pill{cursor:default}
 .taxonomy-card .state-pill{white-space:nowrap;overflow-wrap:normal;word-break:normal;max-width:none;margin-right:0}
-.taxonomy-card th:nth-child(2),.taxonomy-card td:nth-child(2){min-width:104px;width:104px;white-space:nowrap}
-.taxonomy-card th:nth-child(3),.taxonomy-card th:nth-child(4),.taxonomy-card td:nth-child(3),.taxonomy-card td:nth-child(4){min-width:70px;width:70px}
-.taxonomy-topic-cell{min-width:210px}
+#index-topics table{table-layout:fixed;min-width:590px}
+#index-topics th,#index-topics td{padding:10px 8px}
+#index-topics th{white-space:nowrap;overflow-wrap:normal}
+#index-topics th:nth-child(2){width:104px}
+#index-topics th:nth-child(3),#index-topics th:nth-child(4){width:82px}
+#index-topics th:nth-child(5){width:100px}
+.taxonomy-topic-cell{overflow-wrap:anywhere;min-width:0}
+.taxonomy-actions button{max-width:100%;overflow-wrap:anywhere}
 #review-expand-all{white-space:nowrap}
 
 /* A single searchable tag control with inline ranked autocomplete. */
@@ -536,7 +543,9 @@ pre.source-preview{font:14px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",sys
 #library-tag-confirmation progress{width:100%}
 #library-tag-confirmation.tag-operation-error{border-color:var(--danger)}
 .library-layout[data-selecting=true] .library-select{visibility:hidden}
-.library-tag-choice{flex:1;min-width:0;text-align:left;overflow-wrap:anywhere;line-height:1.35;padding:5px 7px;min-height:29px}
+.library-tag-choice{display:flex;align-items:center;gap:6px;flex:1;min-width:0;text-align:left;overflow-wrap:anywhere;line-height:1.35;padding:5px 7px;min-height:29px}
+.library-tag-label{flex:1;min-width:0;overflow-wrap:anywhere}
+.library-tag-count{flex:none;margin-left:auto;white-space:nowrap;font-variant-numeric:tabular-nums}
 .library-tag-choice[aria-pressed=true]{color:var(--accent);background:var(--accent-soft);border-color:var(--border)}
 #library-all-tags{width:100%;margin:0 0 5px}
 .library-tag-context{font-weight:600;overflow-wrap:anywhere;margin:0 0 12px}

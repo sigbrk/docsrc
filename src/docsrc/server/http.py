@@ -801,7 +801,8 @@ class Handler(BaseHTTPRequestHandler):
             q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=1)
             if set(q)-{"origin"} or any(len(v)!=1 for v in q.values()):
                 raise ValueError("invalid tag list query")
-            self._json(200,Catalog(lib).tags(actor,collection,tag_origin=q.get("origin",["all"])[0]))
+            self._json(200,Catalog(lib).tags(actor,collection,tag_origin=q.get("origin",["all"])[0],
+                                            include_descendants=True))
             return
         if path=="/api/v2/library" and not post:
             q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=8)

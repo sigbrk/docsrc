@@ -647,6 +647,19 @@ async function waitUntil(check, description, timeout=30000) {
     const seededTopics=cli("index","topics").items;
     assert.equal(seededTopics.find(t=>t.path==="geopolitics/energy").direct_sources,0);
     assert.equal(seededTopics.filter(t=>t.path.startsWith("zz-fixture/")).length,140);
+    // Deep, long unbroken taxonomy paths must wrap instead of widening the page.
+    const longTopic="zz-wrap/"+ "longcomponent".repeat(6)+"/"+ "deepcomponent".repeat(5);
+    await page.getByRole("button",{name:"Add topics",exact:true}).click();
+    await page.getByLabel("Topic paths (one per line)",{exact:true}).fill(longTopic);
+    await page.getByRole("button",{name:"Create topics",exact:true}).click();
+    await page.locator("#index-topic-filter").fill(longTopic);
+    const longTopicButton=page.getByRole("button",{name:"Edit topic "+longTopic,exact:true});
+    await longTopicButton.waitFor();
+    await page.setViewportSize({width:768,height:900});
+    assert.ok(await longTopicButton.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth+1));
+    await page.setViewportSize({width:1280,height:900});
+    await page.locator("#index-topic-filter").fill("");
     await page.getByRole("button",{name:"Edit topic dollar-funding",exact:true}).click();
     await page.locator("#taxonomy-editor").getByLabel("Tag path",{exact:true}).fill("dollar-liquidity");
     await page.locator("#taxonomy-editor").getByRole("button",{name:"Save changes",exact:true}).click();
@@ -743,7 +756,12 @@ async function waitUntil(check, description, timeout=30000) {
     const tagTree=page.locator("#library-tag-tree");
     const tagPath="batch-delete-fixture/region/europe/hungary";
     await tagTree.getByRole("button",{name:"Select tag batch-delete-fixture",exact:true}).waitFor();
-    await tagTree.getByRole("button",{name:"Select tag "+tagPath,exact:true}).waitFor();
+    const parentTag=tagTree.getByRole("button",{name:"Select tag batch-delete-fixture",exact:true});
+    const leafTag=tagTree.getByRole("button",{name:"Select tag "+tagPath,exact:true});
+    await leafTag.waitFor();
+    assert.equal(await parentTag.locator(".library-tag-count").textContent(),"2");
+    assert.equal(await leafTag.locator(".library-tag-count").textContent(),"1");
+    assert.equal(await parentTag.locator(".library-tag-count").getAttribute("title"),"2 sources including descendants");
     assert.equal(await tagTree.getByRole("button",{name:/^Expand /}).count(),0);
     await page.locator("#library-tag-origin").selectOption("semantic");
     await tagTree.getByRole("button",{name:"Select tag batch-delete-fixture",exact:true}).waitFor({state:"detached"});
@@ -752,6 +770,7 @@ async function waitUntil(check, description, timeout=30000) {
     await page.locator("#library-tag-search").fill("hungary");
     await tagTree.getByRole("button",{name:"Select tag "+tagPath,exact:true}).waitFor();
     assert.equal(await tagTree.getByRole("button",{name:/Select tag .*japan$/}).count(),0);
+    assert.equal(await parentTag.locator(".library-tag-count").textContent(),"2");
     await tagTree.getByRole("button",{name:"Select tag "+tagPath,exact:true}).click();
     await page.locator("#library-results>section").filter({hasText:"Batch First fixture"}).waitFor();
     assert.equal(await page.locator("#library-results>section").count(),1);
@@ -784,6 +803,7 @@ async function waitUntil(check, description, timeout=30000) {
     await tagConfirm.getByRole("button",{name:"Confirm tag deletion",exact:true}).click();
     await page.locator("#status").filter({hasText:"Deleted 1 tag paths. No documents deleted."}).waitFor();
     assert.equal(await tagTree.getByRole("button",{name:"Select tag updated-batch-fixture/region/asia/japan",exact:true}).count(),0);
+    assert.equal(await tagTree.getByRole("button",{name:"Select tag updated-batch-fixture",exact:true}).locator(".library-tag-count").textContent(),"1");
     assert.equal(cli("--collection","biology","library","list").length,4);
     await page.locator('[data-library-tab="sources"]').click();
     await page.locator("#library-tag").fill("");

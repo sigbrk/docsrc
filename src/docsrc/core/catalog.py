@@ -443,11 +443,13 @@ class Catalog:
                              (collection,))
         return {"items":[dict(row) for row in rows],"unindexed":self.missing_count(actor,collection)}
 
-    def tags(self, actor: Actor, collection: str = "reference", *, tag_origin: str = "all") -> dict:
+    def tags(self, actor: Actor, collection: str = "reference", *, tag_origin: str = "all",
+             include_descendants: bool = False) -> dict:
+        """Count direct assignments, or distinct sources per populated subtree."""
         actor.require(collection)
         if tag_origin not in TAG_ORIGINS:
             raise ValueError("invalid tag origin")
-        rows=self.db.execute("""WITH tags AS (
+        sql="""WITH RECURSIVE tags AS (
             SELECT t.source_id,t.tag FROM library_tags t JOIN library_catalog c ON c.source_id=t.source_id
                 JOIN sources s ON s.id=c.source_id AND s.current_version_id=c.version_id
                 WHERE s.collection=? AND s.visibility='active' AND ?<>'semantic'
@@ -455,8 +457,24 @@ class Catalog:
                 JOIN semantic_topics t ON (t.collection,t.id)=(a.collection,a.topic_id)
                 JOIN semantic_classifications sc ON (sc.collection,sc.source_id)=(a.collection,a.source_id)
                 JOIN sources s ON (s.collection,s.id,s.current_version_id)=(sc.collection,sc.source_id,sc.version_id)
+                JOIN library_catalog c ON c.source_id=s.id AND c.version_id=s.current_version_id
                 WHERE s.collection=? AND s.visibility='active' AND ?<>'manual'
-        ) SELECT tag,count(*) AS sources FROM tags GROUP BY tag ORDER BY tag""",(collection,tag_origin,collection,tag_origin))
+        )"""
+        if include_descendants:
+            # Expand each membership into its path prefixes in one query.
+            # DISTINCT removes overlap between siblings, direct ancestor
+            # assignments, and the same manual/semantic assignment.
+            sql+=""", branches(source_id,path,rest) AS (
+                SELECT source_id,'',tag||'/' FROM tags
+                UNION ALL
+                SELECT source_id,path||substr(rest,1,instr(rest,'/')),
+                       substr(rest,instr(rest,'/')+1)
+                FROM branches WHERE rest<>''
+            ) SELECT substr(path,1,length(path)-1) AS tag,count(DISTINCT source_id) AS sources
+              FROM branches WHERE path<>'' GROUP BY path ORDER BY tag"""
+        else:
+            sql+=" SELECT tag,count(*) AS sources FROM tags GROUP BY tag ORDER BY tag"
+        rows=self.db.execute(sql,(collection,tag_origin,collection,tag_origin))
         return {"items":[dict(row) for row in rows],"unindexed":self.missing_count(actor,collection)}
 
     def vocabulary(self, actor: Actor, collection: str = "reference") -> tuple[str, ...]:

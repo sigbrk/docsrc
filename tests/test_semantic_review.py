@@ -112,15 +112,15 @@ class SemanticReviewTest(unittest.TestCase):
             lib=Library(i,db);reg=SemanticRegistry(db)
             self.mode(lib,"automatic")
             review.seed_topics(lib,LOCAL_OWNER,C,self.revision(lib),["finance/rates/us","other"])
-            a=self.save(lib,"a",tags=("finance/rates/us","manual-only"))
+            a=self.save(lib,"a",tags=("finance","finance/rates/us","finance/rates/eu","manual-only"))
             b=self.save(lib,"b",tags=())
             self.classify(lib,["finance/rates/us","other"],limit=2)
             c=self.save(lib,"c",tags=("finance/rates/eu",))
             catalog=Catalog(lib)
             self.assertEqual({r["tag"]:r["sources"] for r in catalog.tags(LOCAL_OWNER,C)["items"]},
-                             {"finance/rates/us":2,"finance/rates/eu":1,"manual-only":1,"other":2})
+                             {"finance":1,"finance/rates/us":2,"finance/rates/eu":2,"manual-only":1,"other":2})
             self.assertEqual({r["tag"] for r in catalog.tags(LOCAL_OWNER,C,tag_origin="manual")["items"]},
-                             {"finance/rates/us","finance/rates/eu","manual-only"})
+                             {"finance","finance/rates/us","finance/rates/eu","manual-only"})
             self.assertEqual({r["tag"] for r in catalog.tags(LOCAL_OWNER,C,tag_origin="semantic")["items"]},
                              {"finance/rates/us","other"})
             def found(origin, tags=()):
@@ -133,6 +133,19 @@ class SemanticReviewTest(unittest.TestCase):
             self.assertEqual(found("semantic"),{a.source_id,b.source_id})
             self.assertEqual(found("semantic",("manual-only",)),set())
             self.assertEqual(found("manual",("other",)),set())
+            expected_counts={
+                "all":{"finance":3,"finance/rates":3,"finance/rates/us":2,
+                       "finance/rates/eu":2,"manual-only":1,"other":2},
+                "manual":{"finance":2,"finance/rates":2,"finance/rates/us":1,
+                          "finance/rates/eu":2,"manual-only":1},
+                "semantic":{"finance":2,"finance/rates":2,"finance/rates/us":2,"other":2},
+            }
+            for origin,expected in expected_counts.items():
+                counts={r["tag"]:r["sources"] for r in catalog.tags(
+                    LOCAL_OWNER,C,tag_origin=origin,include_descendants=True)["items"]}
+                self.assertEqual(counts,expected)
+                for path,count in counts.items():
+                    self.assertEqual(count,len(found(origin,(path,))))
             plan=edit_branches(lib,LOCAL_OWNER,C,["finance/rates/us"],tag_origin="semantic")
             self.assertEqual(plan["summary"]["manual_sources"],0)
             self.assertEqual(plan["summary"]["semantic_assignments"],2)

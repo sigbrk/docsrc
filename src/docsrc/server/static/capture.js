@@ -1937,7 +1937,7 @@ field("library-delete-selected").onclick=report(previewLibraryBatch);
 
 function buildLibraryTagTree(items) {
   const root={children:[]}, nodes=new Map([["",root]]);
-  for(const {tag} of items){
+  for(const {tag,sources} of items){
     let parent=root,path="";
     for(const label of tag.split("/")){
       if(!label)continue;
@@ -1946,6 +1946,7 @@ function buildLibraryTagTree(items) {
       if(!node){node={path,label,children:[]};nodes.set(path,node);parent.children.push(node);}
       parent=node;
     }
+    parent.sources=sources;
   }
   function sort(children){
     children.sort((a,b)=>a.label.localeCompare(b.label));
@@ -2046,8 +2047,16 @@ function renderLibraryTagNodes(parent,nodes){
       check.setAttribute("aria-label","Select branch "+node.path);
       check.onchange=report(()=>setTagBranch(node.path,check.checked));
     }
-    const choice=button(row,node.label,()=>libraryTagSelecting?
+    const choice=button(row,"",()=>libraryTagSelecting?
       setTagBranch(node.path,!tagBranchState(node.path).checked):selectLibraryTag(node.path),"quiet library-tag-choice");
+    append(choice,"span",node.label).className="library-tag-label";
+    if(Number.isSafeInteger(node.sources)&&node.sources>=0){
+      const count=append(choice,"span",compactCount(node.sources));
+      count.className="nav-count library-count library-tag-count";
+      count.title=formatNumber(node.sources)+" sources including descendants";
+      count.setAttribute("aria-hidden","true");
+      choice.setAttribute("aria-description",count.title);
+    }
     choice.dataset.libraryTag=node.path;choice.title=node.path;
     choice.setAttribute("aria-label","Select tag "+node.path);
     choice.setAttribute("aria-pressed",String(node.path===librarySelectedTag));
