@@ -43,7 +43,7 @@ DIRECT = (
     "export_checkpoints", "requests", "acquisition_requests",
     "acquisition_groups", "observations", "observation_artifacts",
     "staging_limits", "stage_payloads", "stage_candidates", "stage_requests",
-    "review_requests", "lifecycle_events", "suppressed_identities",
+    "review_requests", "stage_rejected_examples", "lifecycle_events", "suppressed_identities",
     "suppressed_acquisitions", "revoked_requests", "deletion_operations",
     "capture_requests", "connector_instances", "delivery_events",
     "consumer_subscriptions", "consumer_deliveries",

@@ -275,16 +275,29 @@ async function waitUntil(check, description, timeout=30000) {
     await authorInline.getByText("Classification examples",{exact:true}).waitFor();
     await authorInline.getByLabel("Inherit negative examples",{exact:true}).uncheck();
     const examplesPattern="**/staging/examples?*";
-    await page.route(examplesPattern,route=>route.fulfill({json:{items:[{candidate_id:"fixture",
-      state:"filtered",classification:"irrelevant",excerpt:"Synthetic off-topic post",truncated:false}]}}));
+    await page.route(examplesPattern,route=>{
+      const state=new URL(route.request().url()).searchParams.get("state");
+      return route.fulfill({json:{items:state==="rejected"?[{candidate_id:"fixture",
+        state:"rejected",classification:"irrelevant",format:"text",excerpt:"Synthetic off-topic post",truncated:false}]:
+        state==="saved"?[{source_id:"fixture-saved",state:"saved",format:"markdown",
+          excerpt:"**Bold** FC\\-BGA 1\\.0",preview_nodes:[["p",[["strong",["Bold"]]," FC-BGA 1.0"]]],truncated:false}]:[]}});
+    });
     try{
       await authorInline.getByRole("button",{name:"Choose from posts",exact:true}).click();
-      await page.getByRole("dialog",{name:"Choose classification example"}).getByRole("button",{name:"Use as example",exact:true}).click();
+      const initialPicker=page.getByRole("dialog",{name:"Choose classification example"});
+      assert.equal(await initialPicker.getByRole("button",{name:"Rejected",exact:true}).getAttribute("aria-pressed"),"true");
+      assert.equal(await initialPicker.evaluate(el=>{
+        const style=getComputedStyle(el),reference=getComputedStyle(document.getElementById("library-action-dialog"));
+        return style.borderWidth==="1px"&&style.borderColor===reference.borderColor&&style.borderRadius===reference.borderRadius;
+      }),true,"Picker reuses existing dialog styling");
+      await initialPicker.getByRole("button",{name:"Use as example",exact:true}).click();
       assert.equal(await authorInline.getByLabel("Negative examples excerpt",{exact:true}).inputValue(),"Synthetic off-topic post");
       await authorInline.getByRole("button",{name:"Choose from posts",exact:true}).click();
       const picker=page.getByRole("dialog",{name:"Choose classification example"});
       await picker.getByRole("button",{name:"Saved",exact:true}).click();
       await picker.getByRole("searchbox",{name:"Search saved posts"}).waitFor();
+      await picker.locator(".rendered-markdown strong").filter({hasText:"Bold"}).waitFor();
+      assert.equal(await picker.locator(".rendered-markdown").innerText(),"Bold FC-BGA 1.0");
       await page.keyboard.press("Escape");
       await picker.waitFor({state:"detached"});
       await authorInline.getByRole("button",{name:"Choose from posts",exact:true}).click();

@@ -887,9 +887,9 @@ function chooseClassificationExample(source,key,choose){
   const results=append(dialog,"div","");results.className="classification-example-results";
   const status=append(dialog,"p","");status.className="muted";status.setAttribute("role","status");
   const more=button(dialog,"Load more",()=>load(next,true),"quiet");more.hidden=true;
-  let state=key==="positive_examples"?"saved":key==="negative_examples"?"filtered":"inbox",next=null,epoch=0,appliedQuery="";
+  let state=key==="positive_examples"?"saved":key==="negative_examples"?"rejected":"inbox",next=null,epoch=0,appliedQuery="";
   const tabs=new Map();
-  for(const [value,label] of [["saved","Saved"],["filtered","Set aside"],["inbox","Inbox"]]){
+  for(const [value,label] of [["saved","Saved"],["rejected","Rejected"],["filtered","Set aside"],["inbox","Inbox"]]){
     const tab=button(group,label,()=>{state=value;appliedQuery="";input.value="";return load(0);},"quiet");
     tabs.set(value,tab);
   }
@@ -907,8 +907,17 @@ function chooseClassificationExample(source,key,choose){
         const row=append(results,"div","");row.className="rubric-example-choice";
         if(item.title&&state==="saved"&&!item.title.startsWith("Tweet by "))append(row,"strong",item.title);
         if(item.published_at)quietText(row,shortDate(item.published_at));
-        append(row,"p",item.excerpt+(item.truncated?"…":""));
-        button(row,"Use as example",()=>{try{choose(item);dialog.close();}catch(error){status.textContent=error.message;}},"quiet");
+        else if(item.rejected_at)quietText(row,"Rejected "+shortDate(item.rejected_at));
+        const content=append(row,"div","");content.className="classification-example-content";
+        if(item.preview_nodes)renderSourceMarkdown(content,item.preview_nodes);
+        else append(content,"p",item.excerpt).className="staged-tweet-text";
+        if(item.truncated)quietText(row,"Truncated excerpt");
+        button(row,"Use as example",()=>{
+          try{
+            choose({...item,excerpt:item.preview_nodes?content.innerText.trim().slice(0,2048):item.excerpt});
+            dialog.close();
+          }catch(error){status.textContent=error.message;}
+        },"quiet");
       }
       next=data.next_offset??null;more.hidden=next===null;
       status.textContent=results.children.length?"":"No matching posts.";
@@ -1023,7 +1032,7 @@ function classifierPolicyEditor(parent,value,parentPolicy,{baseline=false,prefix
             addExample({excerpt:item.excerpt,relevance:key==="positive_examples"?"relevant":key==="negative_examples"?"irrelevant":"uncertain"});
           });
         });
-        help(browse,"Choose a saved, set-aside or inbox post from this exact author. The example is saved when you save the editor.");
+        help(browse,"Choose a saved, rejected, set-aside or inbox post from this exact author. The example is saved when you save the editor.");
       }
     }
     function refresh(){

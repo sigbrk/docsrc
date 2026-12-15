@@ -1037,8 +1037,13 @@ class Handler(BaseHTTPRequestHandler):
             q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=5)
             if not {"kind","author"}<=set(q) or set(q)-{"kind","author","state","offset","query"} or any(len(v)!=1 for v in q.values()):
                 raise ValueError("invalid classifier examples query")
-            self._json(200,staging.example_page(actor,collection,kind=q["kind"][0],author=q["author"][0],
-                state=q.get("state",["all"])[0],offset=int(q.get("offset",["0"])[0]),query=q.get("query",[""])[0]))
+            result=staging.example_page(actor,collection,kind=q["kind"][0],author=q["author"][0],
+                state=q.get("state",["all"])[0],offset=int(q.get("offset",["0"])[0]),query=q.get("query",[""])[0])
+            from .markdown_preview import markdown_nodes
+            for item in result["items"]:
+                if item["format"]=="markdown":
+                    item["preview_nodes"]=markdown_nodes(item["excerpt"],tweet=q["kind"][0]=="twitter")
+            self._json(200,result)
             return
         if path=="/api/v2/staging" and not post:
             q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=3)

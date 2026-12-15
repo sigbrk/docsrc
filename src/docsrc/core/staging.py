@@ -7,7 +7,7 @@ durable multi-output save path. No provider work runs on Stage or recovery.
 from __future__ import annotations
 
 from dataclasses import asdict, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -25,7 +25,7 @@ from .collections import require_collection_writable, validate_collection_id
 from .filesystem import checked_dir, fsync_dir, verify, write_new, read_regular
 from .models import AcquisitionRequest, AdmissionPolicy, DocumentPacket, fingerprint
 from .prepared import decode_packet, decode_request, encode_packets, encode_request
-from .retention import require_active, require_identity, require_request, require_cache
+from .retention import identity_digest, require_active, require_identity, require_request, require_cache
 from .tweet_reconciliation import choose_source
 
 if TYPE_CHECKING:
@@ -627,12 +627,14 @@ class Staging:
         else:
             raise ValueError("unsupported classifier example source")
         self._example_permission(actor,collection,kind,author)
-        if state not in {"all","inbox","filtered","saved"} or not 0<=offset<=1000000 or len(query)>200:
+        if state not in {"all","inbox","filtered","saved","rejected"} or not 0<=offset<=1000000 or len(query)>200:
             raise ValueError("invalid classifier example page")
         if state=="saved":
             return self._saved_examples(actor,collection,kind,author,offset,query.strip())
         if query:
             raise ValueError("search is available for saved examples")
+        if state=="rejected":
+            return self._rejected_examples(collection,kind,author,offset)
         return self._private_examples(collection,kind,author,state,offset)
 
     def _example_permission(self,actor,collection,kind,author_key):
@@ -646,10 +648,87 @@ class Staging:
         self._example_permission(actor,collection,kind,author_key)
         return self._private_examples(collection,kind,author_key,"all",0)["items"]
 
+    def _example_record(self,row):
+        """Verify only bounded text-bearing evidence; share extraction with discard."""
+        from .admission_classifier import _source_text
+        from docsrc.acquisition.identity_hint import acquisition_identity
+        directory,plan=self._payload(row,"input_payload")
+        if plan["kind"]=="request":
+            request=plan["request"]
+            def eligible(a):
+                return (a["role"],a["name"]) in {("tweet_record","timeline-content.json"),
+                    ("provider_record","item.xml"),("provider_record","reply-parent.json"),
+                    ("provider_record","reply-focal.json")} and 0<a["size"]<=65536
+            evidence=[a for a in request["evidence"]+request["observation_assets"] if eligible(a)]
+            if not request["locator"] or not evidence or sum(a["size"] for a in evidence)>65536:
+                return None
+            value=decode_request(directory,{**request,"file":None,
+                "evidence":[a for a in request["evidence"] if eligible(a)],
+                "observation_assets":[a for a in request["observation_assets"] if eligible(a)]})
+            metadata={}
+            identity=acquisition_identity(value)
+            format="text"
+        else:
+            if len(plan["packets"])!=1:return None
+            packet=plan["packets"][0]
+            if packet["markdown"]["size"]>65536:return None
+            value=decode_packet(directory,{**packet,"assets":[],"observation_assets":[]})
+            metadata=packet["metadata"];identity=value.identity;format="markdown"
+        try:
+            source=_source_text(value,metadata,65536,for_example=True)
+        except (ValueError,TypeError,UnicodeError,SyntaxError):
+            return None
+        if source is None or identity is None:return None
+        excerpt=source["text"][:2048]
+        return {"candidate_id":row["id"],"state":row["state"],"excerpt":excerpt,
+                "format":format,"truncated":len(source["text"])>2048,
+                "published_at":source.get("published_at"),"identity_digest":identity_digest(identity)}
+
+    def _example_authors(self,row):
+        # Scope rejected excerpts by the connector's exact author identity.
+        # No fuzzy metadata-name matching or inference on discard.
+        return self.db.execute("""SELECT DISTINCT json_extract(i.definition,'$.kind') AS kind,d.author_key
+            FROM stage_requests r JOIN admission_decisions d ON
+                (d.collection,d.actor,d.request_id)=(r.collection,r.actor,r.id)
+            JOIN connector_instances i ON i.collection=r.collection AND d.actor='connector-'||i.generation
+            WHERE r.collection=? AND r.candidate_id=? AND d.author_key IS NOT NULL
+                AND json_extract(i.definition,'$.kind') IN ('twitter','rss')""",(row["collection"],row["id"])).fetchall()
+
+    def _rejection_excerpt(self,row):
+        authors=self._example_authors(row)
+        try:
+            if len(authors)==1:
+                kind,author=authors[0]["kind"],authors[0]["author_key"]
+            elif not authors:
+                # Manual timeline submissions or retired connector
+                # generations still have a verified focal account.
+                directory,plan=self._payload(row,"input_payload")
+                preview=_timeline_preview(directory,plan["request"],detail=False) if plan["kind"]=="request" else None
+                if preview is None:return None
+                kind,author="twitter","https://x.com/"+preview["handle"]
+            else:return None
+            item=self._example_record(row)
+        except (CoreError,OSError,ValueError,TypeError,KeyError):
+            # A damaged/unreadable excerpt must not prevent discard.
+            return None
+        if item is None:return None
+        return {**item,"kind":kind,"author_key":author}
+
+    def _store_rejection(self,collection,item):
+        if item is None:return
+        # Bounded, owner-only text; no retained acquired files, media or
+        # delivery events. The candidate's normal discard remains terminal.
+        self.db.execute("""INSERT OR REPLACE INTO stage_rejected_examples
+            VALUES (?,?,?,?,?,?,?,?,?,?)""",(collection,item["candidate_id"],item["kind"],item["author_key"],
+            item["identity_digest"],item["excerpt"],item["format"],int(item["truncated"]),_now(),item["published_at"]))
+        self.db.execute("""DELETE FROM stage_rejected_examples WHERE collection=? AND candidate_id IN (
+            SELECT candidate_id FROM stage_rejected_examples WHERE collection=?
+            ORDER BY rejected_at DESC,candidate_id LIMIT -1 OFFSET 1000)""",(collection,collection))
+
     def _private_examples(self,collection,kind,author_key,state,offset):
-        """Only retained, verified private staging; expired/discarded payloads are absent."""
-        from .admission_classifier import _source_text, candidate_assessments
-        rows = self.db.execute("""SELECT DISTINCT c.* FROM stage_candidates c
+        """Only retained, verified private staging."""
+        from .admission_classifier import candidate_assessments
+        rows=self.db.execute("""SELECT DISTINCT c.* FROM stage_candidates c
             JOIN stage_requests r ON (r.collection,r.candidate_id)=(c.collection,c.id)
             JOIN admission_decisions d ON (d.collection,d.actor,d.request_id)=(r.collection,r.actor,r.id)
             JOIN connector_instances i ON i.collection=c.collection AND d.actor='connector-'||i.generation
@@ -658,37 +737,42 @@ class Staging:
             ORDER BY c.updated_at DESC,c.id LIMIT 25 OFFSET ?""",(collection,kind,author_key,state,state,offset)).fetchall()
         result=[]
         for row in rows[:24]:
-            # Prefer the original evidence the classifier assessed. Decode
-            # only text-bearing verified blobs, never media or whole pages.
-            directory,plan=self._payload(row,"input_payload")
-            if plan["kind"]=="request":
-                request=plan["request"]
-                def eligible(a):
-                    return (a["role"],a["name"]) in {("tweet_record","timeline-content.json"),
-                        ("provider_record","item.xml"),("provider_record","reply-parent.json"),("provider_record","reply-focal.json")} and 0<a["size"]<=65536
-                evidence=[a for a in request["evidence"]+request["observation_assets"] if eligible(a)]
-                if not request["locator"] or not evidence or sum(a["size"] for a in evidence)>65536:
-                    continue
-                value=decode_request(directory,{**request,"file":None,"evidence":[a for a in request["evidence"] if eligible(a)],"observation_assets":[a for a in request["observation_assets"] if eligible(a)]})
-                metadata={}
-            else:
-                if len(plan["packets"])!=1:
-                    continue
-                packet=plan["packets"][0]
-                if packet["markdown"]["size"]>65536:
-                    continue
-                value=decode_packet(directory,{**packet,"assets":[],"observation_assets":[]})
-                metadata=packet["metadata"]
-            try:
-                source=_source_text(value,metadata,65536)
-            except (ValueError,TypeError,UnicodeError,SyntaxError):
-                continue
-            if source is None:
-                continue
-            assessments=next((a["effective"]["relevance"]["label"] for a in
+            item=self._example_record(row)
+            if item is None:continue
+            item.pop("identity_digest")
+            item["classification"]=next((a["effective"]["relevance"]["label"] for a in
                 candidate_assessments(self.db,collection,row["id"]) if a["author_key"]==author_key),None)
-            result.append({"candidate_id":row["id"],"state":row["state"],"excerpt":source["text"][:2048],
-                           "truncated":len(source["text"])>2048,"classification":assessments})
+            result.append(item)
+        return {"items":result,"next_offset":offset+24 if len(rows)>24 else None}
+
+    def _rejected_examples(self,collection,kind,author_key,offset):
+        """Union recent manual discards and still retained automatic rejections."""
+        from .transient import retention
+        ttl=retention(self.db,collection)["recovery_seconds"]
+        cutoff=(datetime.now(timezone.utc)-timedelta(seconds=ttl)).isoformat() if ttl is not None else ""
+        rows=self.db.execute("""SELECT candidate_id,1 AS discarded,rejected_at AS rejected FROM stage_rejected_examples
+             WHERE collection=? AND kind=? AND author_key=? AND rejected_at>?
+             UNION ALL SELECT DISTINCT c.id,0,c.updated_at FROM stage_candidates c
+             JOIN stage_requests r ON (r.collection,r.candidate_id)=(c.collection,c.id)
+             JOIN admission_decisions d ON (d.collection,d.actor,d.request_id)=(r.collection,r.actor,r.id)
+             JOIN connector_instances i ON i.collection=c.collection AND d.actor='connector-'||i.generation
+             WHERE c.collection=? AND json_extract(i.definition,'$.kind')=? AND d.author_key=?
+             AND c.state='filtered' AND c.retrieval IN ('unacquired','ready','failed') AND d.outcome='filter'
+             AND c.updated_at>? ORDER BY rejected DESC,candidate_id LIMIT 25 OFFSET ?""",
+             (collection,kind,author_key,cutoff,collection,kind,author_key,cutoff,offset)).fetchall()
+        result=[]
+        for row in rows[:24]:
+            candidate=row["candidate_id"]
+            if row["discarded"]:
+                item=dict(self.db.execute("""SELECT candidate_id,excerpt,format,truncated,published_at,rejected_at
+                    FROM stage_rejected_examples WHERE collection=? AND candidate_id=?""",(collection,candidate)).fetchone())
+                item["truncated"]=bool(item["truncated"])
+            else:
+                item=self._example_record(self._row(collection,candidate))
+                if item is None:continue
+                item.pop("identity_digest")
+                item["rejected_at"]=row["rejected"]
+            result.append({**item,"state":"rejected","classification":None})
         return {"items":result,"next_offset":offset+24 if len(rows)>24 else None}
 
     def _saved_examples(self,actor,collection,kind,author_key,offset,query):
@@ -735,7 +819,7 @@ class Staging:
             metadata=json.loads(row["metadata"])
             result.append({"source_id":row["source_id"],"state":"saved","title":metadata["title"],
                            "published_at":metadata.get("published_at"),"excerpt":body[:2048],
-                           "truncated":len(body)>2048,"classification":None})
+                           "truncated":len(body)>2048,"classification":None,"format":"markdown"})
         return {"items":result,"next_offset":offset+24 if len(rows)>24 else None}
 
     def show(self, actor: Actor, candidate_id: str, collection: str = "reference") -> dict:
@@ -967,6 +1051,7 @@ class Staging:
                 if baseline != json.loads(row["baseline"]):
                     raise Conflict("accepted source changed since review; refresh and review again")
 
+        rejected=self._rejection_excerpt(row) if action=="discard" and actor.id!="system-recovery-expiry" else None
         with self.db:
             self.db.execute("INSERT INTO review_requests VALUES (?,?,?,?,?,?,'pending')",
                             (*args,binding,row["id"],action))
@@ -976,6 +1061,7 @@ class Staging:
                 self.db.execute("UPDATE stage_candidates SET state=? WHERE id=?",
                                 ("filtered" if action=="filter" else "inbox",row["id"]))
             elif action == "discard":
+                self._store_rejection(collection,rejected)
                 self._release(row,"discarding")
             elif action == "refresh":
                 self.db.execute("UPDATE stage_candidates SET baseline=? WHERE id=?",(_json(baseline),row["id"]))

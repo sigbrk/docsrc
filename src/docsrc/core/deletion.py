@@ -349,11 +349,15 @@ def plan_delete(library: Library, actor: Actor, source_id: str, collection: str=
     except (CoreError,OSError,ValueError) as exc:
         generated_views=[]
         blockers.append("author-view invalidation blocked: "+str(exc))
+    digests=sorted(identity_digest(i) for i in identities)
+    rejected_examples=[dict(r) for r in db.execute("""SELECT candidate_id,identity_digest
+        FROM stage_rejected_examples WHERE collection=? AND identity_digest IN
+        (SELECT value FROM json_each(?)) ORDER BY candidate_id""",(collection,json.dumps(digests)))]
     plan={"installation_id":library.installation.id,"collection":collection,"source_id":source_id,
           "consumer_deliveries":deletion_inventory(db,collection,source_id),
           "visibility":source["visibility"],"current_version_id":source["current_version_id"],
           "versions":versions,"requests":requests,"groups":groups,"candidates":candidates,
-          "staging_directories":dirs,"transients":transients,"identity_digests":sorted(identity_digest(i) for i in identities),
+          "staging_directories":dirs,"transients":transients,"identity_digests":digests,"rejected_examples":rejected_examples,
           "files":files,"generated_views_to_invalidate":generated_views,"blockers":sorted(set(blockers))}
     return {**plan,"digest":fingerprint(plan),"can_delete":not blockers}
 
@@ -487,7 +491,7 @@ def _within_batch_plan(approved: dict, current: dict, selected: set[str]) -> boo
                 "identity_digests","consumer_deliveries"):
         if current[key]!=approved[key]:
             return False
-    for key in ("groups","candidates","staging_directories"):
+    for key in ("groups","candidates","staging_directories","rejected_examples"):
         if any(value not in approved[key] for value in current[key]):
             return False
     def request_key(request: dict) -> dict:

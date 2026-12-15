@@ -276,7 +276,7 @@ def parser() -> argparse.ArgumentParser:
     examples=review_actions.add_parser("examples",help="choose verified saved or retained staging excerpts for classification")
     examples.add_argument("--kind",choices=("twitter","rss"),required=True)
     examples.add_argument("--author",required=True,help="X profile URL or exact RSS author name")
-    examples.add_argument("--state",choices=("all","inbox","filtered","saved"),default="all")
+    examples.add_argument("--state",choices=("all","inbox","filtered","saved","rejected"),default="all")
     examples.add_argument("--offset",type=int,default=0)
     examples.add_argument("--query",default="",help="Search saved examples")
     review_actions.add_parser("capacity")

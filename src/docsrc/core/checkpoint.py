@@ -399,6 +399,8 @@ def create(library: Library, *, checkpoint_dir: Path|None=None) -> dict:
     # would leak its metadata even though the payload blobs stay private.
     if checkpoint_dir is None and library.db.execute("SELECT 1 FROM delivery_ext_transients LIMIT 1").fetchone():
         raise Conflict("transient delivery state requires backup --checkpoint-dir PRIVATE_DIRECTORY outside the vault")
+    if checkpoint_dir is None and library.db.execute("SELECT 1 FROM stage_rejected_examples LIMIT 1").fetchone():
+        raise Conflict("private rejected examples require backup --checkpoint-dir PRIVATE_DIRECTORY outside the vault")
     if checkpoint_dir is not None:
         root=normalized_root(checkpoint_dir)
         if root==installation.state or root in installation.state.parents:

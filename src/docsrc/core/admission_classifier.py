@@ -128,7 +128,7 @@ def source_counts(db,collection: str,principal: str) -> tuple[dict,dict]:
     return {"outcomes":dict(aggregate),"reasons":dict(reasons)},authors
 
 
-def _source_text(value,metadata: dict,limit: int) -> dict|None:
+def _source_text(value,metadata: dict,limit: int,*,for_example: bool=False) -> dict|None:
     """Use the frozen verified record, not a fresh retrieval or an arbitrary URL."""
     text=None
     coverage=None
@@ -151,15 +151,17 @@ def _source_text(value,metadata: dict,limit: int) -> dict|None:
                 from docsrc.acquisition.tweet_fetch import LiveTweetFetcher
                 text=node["text"]
                 if any(LiveTweetFetcher.parent(node)):
-                    if not re.sub(r"https?://\S+","",text).strip():return None
+                    if not for_example and not re.sub(r"https?://\S+","",text).strip():return None
                     observations={a.name:a.data for a in value.observation_assets if a.role=="provider_record"}
                     reference,parent=retained_reply_context(node,observations)
                     if parent is None:
-                        # Missing conversation context is not a trustworthy
-                        # basis for an automatic admission decision.
-                        return None
-                    text="Focal reply:\n"+text+"\n\nReplied-to post:\n"+parent["text"]
-                    coverage="retained focal reply and exact immediate parent"
+                        # A human can select short/missing-context examples;
+                        # automated classification still requires context.
+                        if not for_example:return None
+                        coverage="retained focal reply"
+                    else:
+                        text="Focal reply:\n"+text+"\n\nReplied-to post:\n"+parent["text"]
+                        coverage="retained focal reply and exact immediate parent"
                 else:
                     reference=None
                     coverage="retained focal tweet and available quoted text"
@@ -182,7 +184,7 @@ def _source_text(value,metadata: dict,limit: int) -> dict|None:
     # URLs alone, empty material and oversize excerpts are not enough
     # evidence for an automatic rejection. Do not silently truncate.
     meaningful=re.sub(r"https?://\S+","",text).strip()
-    if len(meaningful)<12 or len(text.encode("utf-8"))>limit:
+    if (not text.strip() if for_example else len(meaningful)<12) or len(text.encode("utf-8"))>limit:
         return None
     return {"title":str(metadata.get("title",""))[:2048],
             "authors":[str(a)[:256] for a in metadata.get("authors",[])[:16]],

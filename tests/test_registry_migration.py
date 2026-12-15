@@ -20,6 +20,7 @@ V16 = (Path(__file__).parent / "fixtures" / "registry_v16.sql").read_text()
 V17 = (Path(__file__).parent / "fixtures" / "registry_v17.sql").read_text()
 V18 = (Path(__file__).parent / "fixtures" / "registry_v18.sql").read_text()
 V19 = (Path(__file__).parent / "fixtures" / "registry_v19.sql").read_text()
+V20 = (Path(__file__).parent / "fixtures" / "registry_v20.sql").read_text()
 NOW = "2026-01-01T00:00:00+00:00"
 
 
@@ -57,7 +58,7 @@ class RegistryMigrationTest(unittest.TestCase):
         self.assertEqual(code, 0, err)
         result = json.loads(out)
         self.assertEqual(result["status"], "migrated")
-        self.assertEqual(self.version(), 20)
+        self.assertEqual(self.version(), 21)
         self.assertEqual(self.cli("doctor", "--deep")[0], 0)
         self.assertEqual(migration.migrate(self.state)["status"], "up_to_date")
         self.assertEqual(len(list(self.state.glob("registry-v13-backup-*"))), 1)
@@ -126,7 +127,7 @@ class RegistryMigrationTest(unittest.TestCase):
                 migration.migrate(self.state, apply=True)
         result = migration.migrate(self.state, apply=True)
         self.assertNotEqual(result["plan_digest"], plan["plan_digest"])
-        self.assertEqual(self.version(), 20)
+        self.assertEqual(self.version(), 21)
         with sqlite3.connect(self.path) as db:
             self.assertEqual(db.execute("SELECT tag FROM path_tag_vocabulary WHERE collection='reference'").fetchone()[0], "changed")
 
@@ -138,7 +139,7 @@ class RegistryMigrationTest(unittest.TestCase):
         with sqlite3.connect(self.path) as db:
             db.execute("DROP TABLE unexpected")
             db.execute("PRAGMA user_version=14")
-        with self.assertRaisesRegex(CoreError, "only v13, v15, v16, v17, v18 and v19 are supported"):
+        with self.assertRaisesRegex(CoreError, "only v13, v15, v16, v17, v18, v19 and v20 are supported"):
             migration.migrate(self.state)
         self.assertEqual(self.version(), 14)
 
@@ -188,7 +189,7 @@ class RegistryMigrationTest(unittest.TestCase):
         plan=migration.migrate(state)
         self.assertEqual(plan["from_version"],15)
         result=migration.migrate(state,apply=True)
-        self.assertEqual(result["to_version"],20)
+        self.assertEqual(result["to_version"],21)
         self.assertIn("registry-v15-backup-",result["backup"])
         with open_installation(state) as (_,db):
             self.assertEqual(migration._data_digest(db,tables),before)
@@ -283,6 +284,20 @@ class RegistryMigrationTest(unittest.TestCase):
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
             self.assertIsNone(db.execute("SELECT 1 FROM sqlite_schema WHERE name='delivery_ext_subscriptions'").fetchone())
             self.assertEqual(db.execute("SELECT ack_id FROM consumer_deliveries WHERE subscription_id='sub'").fetchone()[0],"ack")
+
+    def test_v20_adds_rejection_excerpts_without_rewriting_existing_rows(self):
+        state,vault=self.root/"v20-state",self.root/"v20-library"
+        with patch.object(installation,"SCHEMA",V20),patch.object(installation,"SCHEMA_VERSION",20):
+            initialize(state,vault)
+        with sqlite3.connect(state/"registry.sqlite3") as db:
+            tables=migration._tables(db)
+            before=migration._data_digest(db,tables)
+        result=migration.migrate(state,apply=True)
+        self.assertEqual((result["from_version"],result["to_version"]),(20,21))
+        with open_installation(state) as (_,db):
+            self.assertEqual(migration._data_digest(db,tables),before)
+            self.assertEqual(db.execute("SELECT count(*) FROM stage_rejected_examples").fetchone()[0],0)
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
 
     def test_cli_rejects_collection_and_destination(self):
         for flag in ("--collection", "--destination"):

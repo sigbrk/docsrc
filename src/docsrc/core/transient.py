@@ -259,6 +259,8 @@ def maintain(library,collection,*,now=None):
         from .commands import ReviewCommand
         from .collections import local_collection_actor
         cutoff=_stamp(instant-timedelta(seconds=policy["recovery_seconds"]))
+        with db:
+            db.execute("DELETE FROM stage_rejected_examples WHERE collection=? AND rejected_at<=?",(collection,cutoff))
         # Only automatically classified candidates without user submissions
         # or any owner review action are subject to the recovery TTL.
         rows=db.execute("""SELECT c.id,c.revision FROM stage_candidates c

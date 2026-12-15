@@ -1,5 +1,5 @@
 """Initial unified registry schema; no legacy database is opened."""
-SCHEMA_VERSION = 20
+SCHEMA_VERSION = 21
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS installation (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -530,6 +530,21 @@ CREATE TABLE IF NOT EXISTS stage_requests (
     PRIMARY KEY (actor,collection,id),
     FOREIGN KEY (collection,candidate_id) REFERENCES stage_candidates(collection,id)
 );
+CREATE TABLE IF NOT EXISTS stage_rejected_examples (
+    collection TEXT NOT NULL,
+    candidate_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('twitter','rss')),
+    author_key TEXT NOT NULL,
+    identity_digest TEXT NOT NULL,
+    excerpt TEXT NOT NULL CHECK (length(excerpt) BETWEEN 1 AND 2048),
+    format TEXT NOT NULL CHECK (format IN ('text','markdown')),
+    truncated INTEGER NOT NULL CHECK (truncated IN (0,1)),
+    rejected_at TEXT NOT NULL,
+    published_at TEXT,
+    PRIMARY KEY (collection,candidate_id),
+    FOREIGN KEY (collection,candidate_id) REFERENCES stage_candidates(collection,id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS stage_rejected_by_author ON stage_rejected_examples(collection,kind,author_key,rejected_at);
 CREATE TABLE IF NOT EXISTS review_requests (
     actor TEXT NOT NULL,
     collection TEXT NOT NULL REFERENCES collections(id),
@@ -557,6 +572,10 @@ CREATE TABLE IF NOT EXISTS suppressed_identities (
     deleted_source_id TEXT NOT NULL,
     PRIMARY KEY (collection,digest)
 );
+CREATE TRIGGER IF NOT EXISTS stage_rejected_delete_identity AFTER INSERT ON suppressed_identities
+BEGIN
+    DELETE FROM stage_rejected_examples WHERE collection=NEW.collection AND identity_digest=NEW.digest;
+END;
 CREATE TABLE IF NOT EXISTS suppressed_acquisitions (
     collection TEXT NOT NULL REFERENCES collections(id),
     cache_key TEXT NOT NULL,

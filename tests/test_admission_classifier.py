@@ -198,6 +198,51 @@ class AdmissionIntegrationTest(unittest.TestCase):
                 "--author","https://x.com/fixture"]),0)
         self.assertEqual(json.loads(out.getvalue())["items"],tweets)
 
+    def test_rejected_example_picker_includes_manual_discard_and_automatic_rejection_until_expiry(self):
+        from test_twitter_timeline import NOW,node,page
+        self.now=NOW
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);self.configured(lib)
+            focal=node(42,text="Synthetic off-topic market joke.")
+            short=node(43,text="lol")
+            short2=node(44,text="haha")
+            scheduler=Scheduler(lib,get=lambda *_:page(focal,short,short2),clock=self.clock)
+            scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
+                settings={"accounts":[{"author_url":"https://x.com/fixture","media":"none"}]}))
+            with patch.object(classifier,"infer",return_value=result(assessment(0,relevance="irrelevant"))):
+                poll=scheduler.poll(LOCAL_OWNER,"reference-twitter")
+                self.assertIsNone(poll["error_code"],poll)
+            stage=Staging(lib)
+            args={"kind":"twitter","author":"https://x.com/fixture","state":"rejected"}
+            self.assertEqual([e["excerpt"] for e in stage.example_page(LOCAL_OWNER,"reference",**args)["items"]],[focal["text"]])
+            for candidate in stage.list(LOCAL_OWNER)["items"]:
+                receipt=stage.review(LOCAL_OWNER,ReviewCommand("reject-"+candidate["candidate_id"],candidate["candidate_id"],candidate["revision"],"discard"))
+                self.assertEqual(receipt.status,"discarded")
+                self.assertEqual(db.execute("SELECT count(*) FROM stage_payloads WHERE candidate_id=?",(candidate["candidate_id"],)).fetchone()[0],0)
+            examples=stage.example_page(LOCAL_OWNER,"reference",**args)["items"]
+            self.assertEqual({e["excerpt"] for e in examples},{focal["text"],short["text"],short2["text"]})
+            self.assertTrue(all(e["state"]=="rejected" and e["format"]=="text" for e in examples))
+            self.assertEqual(stage.example_page(LOCAL_OWNER,"reference",kind="twitter",author="https://x.com/other",state="rejected")["items"],[])
+            self.assertEqual(len(lib.list(LOCAL_OWNER)),0)
+            from docsrc.core.checkpoint import create
+            with self.assertRaisesRegex(Conflict,"private rejected examples"):
+                create(lib)
+            # An explicit library deletion must also remove an operational
+            # excerpt of that same source, rather than preserve its text.
+            from docsrc.acquisition.tweet import tweet
+            from docsrc.core.models import Artifact
+            from docsrc.core.deletion import plan_delete,delete
+            record=Artifact("tweet_record","timeline-content.json","application/json",json.dumps(short).encode())
+            packet=tweet(short["url"],record=record,include_thread=False,media_mode="none")
+            saved=lib.save(LOCAL_OWNER,IntakeRequest("archive-short","reference",AdmissionPolicy.AUTO_SAVE,packet))
+            plan=plan_delete(lib,LOCAL_OWNER,saved.source_id)
+            self.assertEqual(len(plan["rejected_examples"]),1)
+            delete(lib,LOCAL_OWNER,saved.source_id,plan["digest"])
+            self.assertEqual({e["excerpt"] for e in stage.example_page(LOCAL_OWNER,"reference",**args)["items"]},{focal["text"],short2["text"]})
+            transient.maintain(lib,"reference",now=datetime.now(timezone.utc)+timedelta(days=15))
+            self.assertEqual(stage.example_page(LOCAL_OWNER,"reference",**args)["items"],[])
+            self.assertEqual(db.execute("SELECT count(*) FROM stage_rejected_examples").fetchone()[0],0)
+
     def test_saved_author_examples_with_scope_search_and_pagination(self):
         from test_twitter_timeline import node
         from docsrc.acquisition.tweet import tweet

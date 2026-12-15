@@ -38,14 +38,14 @@ installation-wide, not collection-scoped. It refuses unexpected schemas,
 integrity errors, active writers, and incomplete operations/transfers. It revalidates the actual state under the same lock before applying. It creates a full WAL-inclusive private registry backup under the
 state directory before a single transaction upgrades the schema. v13 gains
 semantic objects and reader credentials; v15 gains nullable semantic
-provenance on note projections; v16 gains durable review-first reindex results. All supported versions (v13, v15, v16, v17, v18, v19) upgrade directly to v20, which also adds admission-classifier and private transient-delivery state; see [Admission](ADMISSION.md). The backup includes credentials and
+provenance on note projections; v16 gains durable review-first reindex results. All supported versions (v13, v15, v16, v17, v18, v19, v20) upgrade directly to v21, which also adds admission-classifier and private transient-delivery state; see [Admission](ADMISSION.md). The backup includes credentials and
 must remain private. All existing registry rows and corpus bytes are
 preserved; no inference, publication, recovery or reindexing occurs.
 The new schema version is committed only after validation. A failure rolls
-back registry changes and retains any completed backup. Already-v20
+back registry changes and retains any completed backup. Already-v21
 installations report up_to_date. Other versions are unsupported.
 
-Do not run the old binary against v20 or edit user_version. For rollback,
+Do not run the old binary against v21 or edit user_version. For rollback,
 stop all writers and restore the coordinated pre-upgrade state and vault
 backup with the original binary; a registry-only rollback after new writes may
 invalidate corpus bindings. Do not use migrate-legacy or same-schema
@@ -215,7 +215,7 @@ configuration are also available locally:
     doc index reviews
     doc index reviews --all
 
-Schema v15 adds durable review state. The explicit offline v13/v15/v16/v17/v18/v19 → v20 registry
+Schema v15 adds durable review state. The explicit offline v13/v15/v16/v17/v18/v19/v20 → v21 registry
 migration is supported; there is no automatic migration, v14 conversion or
 implicit reclassification.
 
