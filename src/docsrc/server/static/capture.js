@@ -976,6 +976,16 @@ function connectorIntakeRow(parent,source,compact=false){
     ...(!compact||progress.pending?{awaiting_intake:progress.pending}:{})}:counts;
   countsRow(parent,totals,{...connectorCountLabels,discovered:"Discovered",saved:"Saved directly",awaiting_intake:"Awaiting intake"});
   if(progress?.pending)parent.querySelector(".count-strip:last-of-type>div:last-child")?.classList.add("warning-text");
+  const acceptance=source.acceptance;
+  if(acceptance){
+    const row=parent.querySelector(".count-strip:last-of-type");
+    const metric=append(row,"div","");
+    const {accepted,discovered,unattributed}=acceptance;
+    const rate=discovered?Math.round(100*accepted/discovered)+"%":"";
+    append(metric,"strong",(unattributed?"≥":"")+formatNumber(accepted)+" / "+formatNumber(discovered));
+    append(metric,"span","Accepted"+(rate?" · "+(unattributed?"≥":"")+rate:""));
+    if(unattributed)metric.title=formatNumber(unattributed)+" older item revisions lack complete author attribution.";
+  }
 }
 function connectorCollectionMetrics(parent,item){
   const section=append(parent,"section","");section.className="connector-collection-metrics";
@@ -1892,13 +1902,19 @@ function stageCard(item){
 async function pumpStageCards(){
   if(stageReadBusy||activePage!=="staging-page"||document.hidden||sessionSuspended)return;
   stageReadBusy=true;
-  try{
+  async function reader(){
     while(activePage==="staging-page"&&!document.hidden&&!sessionSuspended){
       const card=[...stageCards.values()].find(c=>c.state==="queued"&&c.row.isConnected);
       if(!card)break;
       await loadStageCard(card);
     }
-  }finally{stageReadBusy=false;}
+  }
+  try{await Promise.all(Array.from({length:4},()=>reader()));}
+  finally{
+    stageReadBusy=false;
+    if(activePage==="staging-page"&&!document.hidden&&!sessionSuspended&&
+      [...stageCards.values()].some(c=>c.state==="queued"&&c.row.isConnected))void pumpStageCards();
+  }
 }
 async function list(offset=0,refresh=false){
   const generation=++stageGeneration;stageListBusy=true;
@@ -3959,7 +3975,7 @@ function queueReviewPreview(p){
 async function pumpReviewPreviews(){
   if(reviewPreviewBusy||!reviewPreviewsVisible())return;
   reviewPreviewBusy=true;
-  try{
+  async function reader(){
     while(reviewPreviewsVisible()){
       const p=reviewPreviews.find(x=>x.state==="queued"&&x.preview.isConnected);
       if(!p)break;
@@ -3977,7 +3993,9 @@ async function pumpReviewPreviews(){
         button(p.preview,"Retry source",()=>{queueReviewPreview(p);void pumpReviewPreviews();},"quiet");
       }
     }
-  }finally{
+  }
+  try{await Promise.all(Array.from({length:4},()=>reader()));}
+  finally{
     reviewPreviewBusy=false;
     if(reviewPreviewsVisible()&&reviewPreviews.some(p=>p.state==="queued"&&p.preview.isConnected))
       void pumpReviewPreviews();

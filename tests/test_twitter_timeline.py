@@ -488,6 +488,8 @@ class TimelineTest(unittest.TestCase):
             self.assertEqual(good["review_yield"]["pending"],1)
             self.assertIsNone(healthy["authors"][0]["review_yield"])
             self.assertEqual(good["intake_progress"],{"discovered":1,"settled":1,"pending":0})
+            self.assertEqual(good["acceptance"],{"accepted":0,"discovered":1,"unattributed":0})
+            self.assertEqual(healthy["acceptance"]["discovered"],1)
             self.assertIsNotNone(good["discovery"]["latest_published_at"])
             self.assertIsNotNone(good["discovery"]["last_new_at"])
             self.assertIsNotNone(good["coverage_lag_seconds"])

@@ -108,6 +108,9 @@ class Library:
     def __init__(self, installation: Installation, db: sqlite3.Connection):
         self.installation = installation
         self.db = db
+        # Writer-local live acquisitions are not interrupted crash recovery.
+        # Reader snapshots never share or mutate this set.
+        self.active_review_acquisitions: set[str] = set()
 
     def require_promotion_fence(self, collection: str, *, actor_id: str | None = None,
                                 request_id: str | None = None) -> None:

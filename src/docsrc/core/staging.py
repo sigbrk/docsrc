@@ -19,6 +19,7 @@ from uuid import uuid4
 
 from docsrc.acquisition.dispatch import acquisition_cache_key, produce, validate_request
 from .acquisition_group import create_group, finish_group, group_row
+from .io_steps import IO, run_inline
 from .commands import Actor, Conflict, CoreError, IntegrityError, IntakeRequest, ReviewCommand, StageReceipt
 from .collections import require_collection_writable, validate_collection_id
 from .filesystem import checked_dir, fsync_dir, verify, write_new, read_regular
@@ -318,12 +319,14 @@ class Staging:
         """Never retry an uncertain acquisition. Resume only explicit cleanup."""
         self.library.recover()
         self._cleanup()
+        active=_json(sorted(self.library.active_review_acquisitions))
         with self.db:
             self.db.execute("""UPDATE review_requests SET status='uncertain'
-                WHERE status='pending' AND action='acquire' AND EXISTS
-                (SELECT 1 FROM stage_candidates c WHERE c.id=review_requests.candidate_id AND c.retrieval='acquiring')""")
+                WHERE status='pending' AND action='acquire' AND candidate_id NOT IN (SELECT value FROM json_each(?))
+                AND EXISTS (SELECT 1 FROM stage_candidates c WHERE c.id=review_requests.candidate_id AND c.retrieval='acquiring')""",(active,))
             self.db.execute("""UPDATE stage_candidates SET retrieval='uncertain',
-                revision=revision+1,updated_at=? WHERE retrieval='acquiring'""", (_now(),))
+                revision=revision+1,updated_at=? WHERE retrieval='acquiring'
+                AND id NOT IN (SELECT value FROM json_each(?))""", (_now(),active))
 
     def _other_request(self, args: tuple[str,str,str], *, review: bool) -> bool:
         tables = ("requests", "acquisition_requests", "stage_requests" if review else "review_requests")
@@ -556,6 +559,10 @@ class Staging:
 
     def save_timeline(self,actor: Actor,request_id: str,candidate_id: str,expected_revision: int,
                       collection: str="reference") -> StageReceipt:
+        return run_inline(self.save_timeline_steps(actor,request_id,candidate_id,expected_revision,collection))
+
+    def save_timeline_steps(self,actor: Actor,request_id: str,candidate_id: str,expected_revision: int,
+                            collection: str="reference"):
         """Explicit one-click approval of a retained timeline candidate.
 
         Use the existing durable acquire and promote commands. Each has its
@@ -577,12 +584,12 @@ class Staging:
                                  (*args,promotion_id)).fetchone()
         promotion=ReviewCommand(promotion_id,candidate_id,expected_revision+int(bool(acquired)),"promote")
         if promoted:
-            return self.review(actor,promotion,collection)
+            return (yield from self.review_steps(actor,promotion,collection))
         if acquired:
             # Revalidate the acquisition binding; a failed or uncertain
             # attempt is rejected by review rather than silently retried.
-            self.review(actor,acquisition,collection)
-            return self.review(actor,promotion,collection)
+            yield from self.review_steps(actor,acquisition,collection)
+            return (yield from self.review_steps(actor,promotion,collection))
         row=self._row(collection,candidate_id)
         if row["state"]!="inbox" or row["revision"]!=expected_revision:
             raise Conflict("candidate changed; inspect before saving")
@@ -593,14 +600,17 @@ class Staging:
             raise CoreError("hosted vision requires separate authorized review")
         self.library.require_promotion_fence(collection)
         if row["retrieval"]=="ready":
-            return self.review(actor,promotion,collection)
+            return (yield from self.review_steps(actor,promotion,collection))
         if row["retrieval"] not in {"unacquired","failed","uncertain"}:
             raise Conflict("candidate acquisition is pending")
-        self.review(actor,acquisition,collection)
-        return self.review(actor,ReviewCommand(promotion_id,candidate_id,expected_revision+1,"promote"),collection)
+        yield from self.review_steps(actor,acquisition,collection)
+        return (yield from self.review_steps(actor,ReviewCommand(promotion_id,candidate_id,expected_revision+1,"promote"),collection))
 
     def review(self, actor: Actor, command: ReviewCommand,
                collection: str = "reference") -> StageReceipt:
+        return run_inline(self.review_steps(actor,command,collection))
+
+    def review_steps(self, actor: Actor, command: ReviewCommand, collection: str = "reference"):
         self._review_permission(actor, collection)
         require_collection_writable(self.db,collection)
         self.recover()
@@ -608,6 +618,8 @@ class Staging:
         require_request(self.db,*args)
         binding = fingerprint(asdict(command))
         row = self._row(collection,command.candidate_id)
+        if row["id"] in self.library.active_review_acquisitions:
+            raise Conflict("candidate acquisition is still active")
         prior = self.db.execute("SELECT * FROM review_requests WHERE actor=? AND collection=? AND id=?",args).fetchone()
         if prior:
             if prior["binding"] != binding:
@@ -678,8 +690,19 @@ class Staging:
         elif action == "promote":
             return self._promote(actor,self._row(collection,row["id"]),command)
         elif action == "acquire":
+            self.library.active_review_acquisitions.add(row["id"])
             try:
-                result = produce(request)
+                try:
+                    result = yield IO(lambda: produce(request))
+                finally:
+                    self.library.active_review_acquisitions.discard(row["id"])
+                require_collection_writable(self.db,collection)
+                require_request(self.db,*args)
+                current=self._row(collection,row["id"])
+                if (current["revision"]!=row["revision"]+1 or current["state"]!="inbox" or
+                        current["retrieval"]!="acquiring"):
+                    raise Conflict("candidate changed during acquisition")
+                require_cache(self.db,collection,cache_key)
                 packets = result if isinstance(result,tuple) else (result,)
                 if profile in {"audio","video"} and acquisition_cache_key(request,profile)!=cache_key:
                     raise CoreError("configured acquisition model changed")
@@ -693,7 +716,8 @@ class Staging:
                 payload_id,victims = self._write_payload(collection,row["id"],{"kind":"packets","packets":plan},blobs)
             except Exception as exc:
                 with self.db:
-                    self.db.execute("UPDATE stage_candidates SET retrieval='failed',updated_at=? WHERE id=?",(_now(),row["id"]))
+                    self.db.execute("""UPDATE stage_candidates SET retrieval='failed',updated_at=? WHERE id=?
+                        AND revision=? AND state='inbox' AND retrieval='acquiring'""",(_now(),row["id"],row["revision"]+1))
                     self.db.execute("UPDATE review_requests SET status='failed' WHERE actor=? AND collection=? AND id=?",args)
                 # Avoid retaining provider errors/private response text in state.
                 raise CoreError("staged acquisition failed; inspect and retry explicitly") from exc

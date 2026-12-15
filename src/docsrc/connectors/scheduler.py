@@ -25,7 +25,8 @@ from docsrc.acquisition.identity_hint import acquisition_identity
 from docsrc.acquisition.network import fetch, failure_detail, NetworkFailure, ProviderResponseError
 from docsrc.core.commands import Actor, Conflict, CoreError, IntegrityError, IntakeRequest, StageReceipt
 from docsrc.core.filesystem import MAX_PACKET_BYTES, checked_dir, fsync_dir, write_new
-from docsrc.core.intake import acquire
+from docsrc.core.intake import acquire_steps
+from docsrc.core.io_steps import IO, run_inline
 from docsrc.core.library import Library, packet_fingerprint
 from docsrc.core.models import AcquisitionRequest, AdmissionPolicy, DocumentPacket, SourceIdentity, fingerprint
 from docsrc.core.prepared import encode_packets, encode_request, decode_packet, decode_request
@@ -203,6 +204,52 @@ def _review_yield(db,collection: str,accounting: dict) -> tuple[dict,dict]:
     return summary(totals),{key:summary(counts) for key,counts in authors.items()}
 
 
+def _acceptance(db,row,accounting: dict,totals: dict,progress: dict|None) -> tuple[dict,dict]:
+    """Count accepted item revisions from durable receipts, not the bounded review sample."""
+    cohort=accounting.get("review_cohort",{}).get("candidates",[])
+    memberships={key:state["created_at"] for key,state in accounting.get("author_schedule",{}).items()}
+    # New Twitter request IDs carry their author key; historical IDs remain
+    # unchanged. The existing review cohort can attribute some older receipts.
+    groups=db.execute("""WITH cohort AS (
+        SELECT json_extract(value,'$[0]') AS candidate_id,json_extract(value,'$[1]') AS author_key
+        FROM json_each(?)
+    ), staged AS (
+        SELECT ci.observed_at,
+            CASE WHEN length(ci.request_id)>70 AND substr(ci.request_id,1,5)='poll-'
+                AND substr(ci.request_id,-65,1)='-'
+                THEN 'https://x.com/'||substr(ci.request_id,6,length(ci.request_id)-70)
+                ELSE co.author_key END AS author_key,
+            CASE WHEN c.state='promoted' OR c.id IN (
+                SELECT candidate_id FROM review_requests WHERE collection=? AND action='promote' AND status='done'
+            ) THEN 1 ELSE 0 END AS accepted
+        FROM connector_items ci
+        LEFT JOIN stage_requests sr ON sr.actor=? AND sr.collection=? AND sr.id=ci.request_id
+        LEFT JOIN stage_candidates c ON c.collection=sr.collection AND c.id=sr.candidate_id
+        LEFT JOIN cohort co ON co.candidate_id=sr.candidate_id
+        WHERE ci.instance_id=? AND ci.disposition IN ('staged','filtered','discarded')
+    )
+    SELECT s.author_key,sum(s.accepted) AS accepted,
+        sum(CASE WHEN s.observed_at>=m.value THEN s.accepted ELSE 0 END) AS current_accepted,
+        sum(CASE WHEN s.observed_at>=m.value THEN 1 ELSE 0 END) AS current_count
+    FROM staged s LEFT JOIN json_each(?) m ON m.key=s.author_key
+    GROUP BY s.author_key""",(_json(cohort),row["collection"],"connector-"+row["generation"],
+        row["collection"],row["id"],_json(memberships))).fetchall()
+    def direct(counts):
+        return counts.get("saved",0)+counts.get("promoted",0)
+    aggregate={"accepted":direct(totals)+sum(g["accepted"] for g in groups),
+               "discovered":_intake_progress(totals,progress)["discovered"],"unattributed":0}
+    by_key={g["author_key"]:g for g in groups if g["author_key"] is not None}
+    authors={}
+    for key,counts in accounting.get("intake_by_author",{}).items():
+        group=by_key.get(key)
+        staged=sum(counts.get(k,0) for k in ("staged","filtered","discarded"))
+        known=group["current_count"] if group else 0
+        approved=group["current_accepted"] if group else 0
+        authors[key]={"accepted":direct(counts)+min(staged,approved),
+                      "unattributed":max(0,staged-known)}
+    return aggregate,authors
+
+
 def _fetch(url: str,size: int,host: str) -> bytes:
     # Match the working manual tweet transport's request headers and read
     # deadlines, without relaxing the connector's scoped-origin policy.
@@ -347,6 +394,7 @@ class Scheduler:
                     counts[item["disposition"]]+=item["n"]
             progress.update(completed=sum(counts.values()),total=len(keys)+plan["replayed"],counts=dict(counts))
         review_yield,author_yield=_review_yield(self.db,row["collection"],accounting)
+        acceptance,author_acceptance=_acceptance(self.db,row,accounting,totals,progress if ready else None)
         extra={}
         if definition["kind"]=="twitter":
             model,config,schedules,selected=self._twitter_state(row)
@@ -374,6 +422,8 @@ class Scheduler:
                     "window_summary":state["counts"]["window"],"counts":state["counts"]["page"],
                     "intake_totals":author_totals,"page":cursor.get("pages",0)+1,
                     "intake_progress":_intake_progress(author_totals,author_progress),
+                    "acceptance":{**author_acceptance.get(key,{"accepted":0,"unattributed":0}),
+                        "discovered":_intake_progress(author_totals,author_progress)["discovered"]},
                     "review_yield":author_yield.get(key),
                     "discovery":state.get("discovery",{}),
                     "coverage_lag_seconds":_coverage_lag(state["last_completed_end"],now),
@@ -389,6 +439,7 @@ class Scheduler:
                 "lease_until":row["lease_until"],"failure_count":row["failure_count"],"coverage":row["coverage"],
                 "counts":accounting["page"],"window_summary":accounting["window"],"intake_totals":totals,
                 "intake_progress":_intake_progress(totals,progress if ready else None),
+                "acceptance":acceptance,
                 "review_yield":review_yield,"discovery":accounting.get("discovery",{}),
                 "last_completed_end":row["last_completed_end"],
                 "coverage_lag_seconds":_coverage_lag(row["last_completed_end"],now),
@@ -730,8 +781,11 @@ class Scheduler:
                 plan,parts=encode_request(item.input)
                 payload={"kind":"request","request":plan}
             blobs.update(parts)
+            # Keep the same item key and frozen request IDs on retries.
+            # New author-scoped receipts retain attribution without another table.
+            prefix="poll-"+(lease.author_key.rsplit("/",1)[-1]+"-" if lease.author_key else "")
             entries.append({"item_key":key,"binding":binding,
-                            "request_id":"poll-"+fingerprint([lease.generation,key]),
+                            "request_id":prefix+fingerprint([lease.generation,key]),
                             "identity":asdict(item.identity),"admission":admission.value,
                             "observed_at":_stamp(item.observed_at),**payload})
         size=sum(map(len,blobs.values()))
@@ -803,7 +857,7 @@ class Scheduler:
                 return True
         return False
 
-    def _admit(self,lease: Lease) -> dict:
+    def _admit_steps(self,lease: Lease):
         row=self.db.execute("SELECT * FROM connector_batches WHERE instance_id=? AND state='ready'",
                             (lease.instance_id,)).fetchone()
         if row is None:
@@ -830,8 +884,8 @@ class Scheduler:
             if self._suppressed(collection,actor,entry,value):
                 disposition="suppressed"
             else:
-                receipt=acquire(self.library,actor,IntakeRequest(entry["request_id"],collection,
-                                AdmissionPolicy(entry["admission"]),value))
+                receipt=yield from acquire_steps(self.library,actor,IntakeRequest(entry["request_id"],collection,
+                                AdmissionPolicy(entry["admission"]),value),before_commit=lambda:self._fence(lease))
                 disposition=receipt.status
                 if isinstance(receipt,StageReceipt):
                     candidate_id=receipt.candidate_id
@@ -909,30 +963,32 @@ class Scheduler:
         self.db.execute("UPDATE connector_runtime SET counts=?,due_at=? WHERE instance_id=?",
                         (_json(root),ts.schedule_due(config,accounts,self.clock(),pending=pending),lease.instance_id))
 
-    def _provider_get(self,lease: Lease,url: str,size: int,host: str) -> bytes:
-        self._fence(lease)
-        if lease.author_key is not None:
-            # Preserve the existing timeline pacing reservation before I/O.
-            with self.db:
-                self._fence(lease)
-                root=_poll_counts(self._row(lease.instance_id)["counts"])
-                root["provider_next_at"]=_stamp(self.clock()+timedelta(seconds=ts.PAGE_GAP_SECONDS))
-                self.db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",(_json(root),lease.instance_id))
-
+    def _provider_get(self,lease: Lease,url: str,size: int,host: str,mutate: Callable) -> bytes:
+        # The discovery worker may request short writer-owned reservations
+        # and accounting commits, but never touches the SQLite connection.
+        def reserve():
+            self._fence(lease)
+            if lease.author_key is not None:
+                with self.db:
+                    root=_poll_counts(self._row(lease.instance_id)["counts"])
+                    root["provider_next_at"]=_stamp(self.clock()+timedelta(seconds=ts.PAGE_GAP_SECONDS))
+                    self.db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",(_json(root),lease.instance_id))
+        mutate(reserve)
         started=time.monotonic()
+
         def record(error: Exception|None=None) -> None:
-            # Count completed discovery fetches, not deferred polls, budget
-            # rejections, unknown interrupted requests or admission retries.
             elapsed_ms=max(0,round((time.monotonic()-started)*1000))
             diagnostic=None if error is None else {
                 "scope":"request","author_key":lease.author_key.rsplit("/",1)[-1] if lease.author_key else None,
                 "code":_poll_error_code(error),"detail":_poll_error_detail(error),"phase":"discovery"}
-            with self.db:
-                self._fence(lease,deadline=False)
-                root=_poll_counts(self._row(lease.instance_id)["counts"])
-                _record_activity(root,self.clock(),ok=int(error is None),failed=int(error is not None),
-                                 error=diagnostic,elapsed_ms=elapsed_ms)
-                self.db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",(_json(root),lease.instance_id))
+            def commit():
+                with self.db:
+                    self._fence(lease,deadline=False)
+                    root=_poll_counts(self._row(lease.instance_id)["counts"])
+                    _record_activity(root,self.clock(),ok=int(error is None),failed=int(error is not None),
+                                     error=diagnostic,elapsed_ms=elapsed_ms)
+                    self.db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",(_json(root),lease.instance_id))
+            mutate(commit)
 
         try:
             result=self.get(url,size,host)
@@ -985,6 +1041,12 @@ class Scheduler:
 
     def poll(self,actor: Actor,instance_id: str,*,expected_revision: int | None=None,
              expected_generation: str | None=None,manual: bool=True,author_url: str | None=None) -> dict:
+        return run_inline(self.poll_steps(actor,instance_id,expected_revision=expected_revision,
+            expected_generation=expected_generation,manual=manual,author_url=author_url))
+
+    def poll_steps(self,actor: Actor,instance_id: str,*,expected_revision: int | None=None,
+                   expected_generation: str | None=None,manual: bool=True,author_url: str | None=None,
+                   mutate: Callable=lambda work:work()):
         row=self._row(instance_id)
         self._owner(actor,row["collection"])
         if (expected_revision is not None and expected_revision!=row["config_revision"] or
@@ -1021,13 +1083,13 @@ class Scheduler:
             if not pending:
                 _,adapter,config=validate(lease.definition,self.registry)
                 limits=PollLimits(**lease.definition.budget.model_dump())
-                transport=lambda url,size,host:self._provider_get(lease,url,size,host)
+                transport=lambda url,size,host:self._provider_get(lease,url,size,host,mutate)
                 get=scoped_fetch(adapter.hosts(config),transport,limits,time.monotonic()+limits.seconds)
                 context=PollContext(instance_id,lease.cursor,self.clock(),lease.deadline,lease.begin,lease.end,
                                     lease.definition.initial_mode,lease.definition.admission_default,limits,get)
-                result=adapter.poll(config,context)
+                result=yield IO(lambda: adapter.poll(config,context))
                 self._freeze(lease,result)
-            return self._admit(lease)
+            return (yield from self._admit_steps(lease))
         except LeaseLost:
             raise
         except Exception as exc:
@@ -1039,4 +1101,10 @@ class Scheduler:
             return self._fail(lease,exc)
 
     def run_due(self,actor: Actor,*,limit: int=1) -> list[dict]:
-        return [self.poll(actor,id,manual=False) for id in self.due(limit=limit,collections=actor.collections)]
+        return run_inline(self.run_due_steps(actor,limit=limit))
+
+    def run_due_steps(self,actor: Actor,*,limit: int=1,mutate: Callable=lambda work:work()):
+        results=[]
+        for id in self.due(limit=limit,collections=actor.collections):
+            results.append((yield from self.poll_steps(actor,id,manual=False,mutate=mutate)))
+        return results

@@ -342,10 +342,12 @@ async function waitUntil(check, description, timeout=30000) {
           unlisted_errors:0}))};
       const reviewYield={since:stamp,capped:false,sample:5,saved:2,discarded:1,pending:1,set_aside:1,evicted:0,other:0};
       const healthFixture={...pollResult(3),status_at:stamp,enabled:true,last_poll_error:diagnostic,poll_activity:activity,
-        intake_progress:{discovered:6,settled:5,pending:1},intake_totals:{saved:3,staged:1,duplicate:1},review_yield:reviewYield,
+        intake_progress:{discovered:6,settled:5,pending:1},intake_totals:{saved:3,staged:1,duplicate:1},
+        acceptance:{accepted:4,discovered:6,unattributed:0},review_yield:reviewYield,
         authors:corrected.authors.map((a,index)=>({...a,enabled:true,last_attempt:stamp,
           due_at:index?new Date(Date.parse(stamp)+1800000).toISOString():new Date(Date.parse(stamp)-5400000).toISOString(),
           review_yield:index?null:reviewYield,coverage_lag_seconds:index?60:600,
+          acceptance:index?{accepted:0,discovered:0,unattributed:0}:{accepted:2,discovered:3,unattributed:0},
           last_completed_end:stamp,discovery:index?{}:{latest_published_at:stamp,last_new_at:stamp},
           last_success:index?stamp:null,error_code:index?null:diagnostic.code,
           overdue_seconds:index?0:36420,failure_count:index?0:3}))};
@@ -370,6 +372,9 @@ async function waitUntil(check, description, timeout=30000) {
         const metric=metrics.locator(".count-strip>div").filter({has:page.getByText(name,{exact:true})});
         assert.equal(await metric.locator("strong").textContent(),count);
       }
+      assert.ok((await metrics.textContent()).includes("4 / 6"));
+      assert.ok((await metrics.textContent()).includes("Accepted · 67%"));
+      assert.ok((await busyAuthor.textContent()).includes("2 / 3"));
       assert.equal(await metrics.getByText("Settled",{exact:true}).count(),0);
       assert.equal(await metrics.getByText("Unsettled",{exact:true}).count(),0);
       assert.equal(await metrics.getByText("67% saved",{exact:true}).count(),1);

@@ -18,6 +18,7 @@ from pydantic import BaseModel,ConfigDict,Field,ValidationError
 from docsrc.core.catalog import Catalog,Selection
 from docsrc.core.installation import open_read_snapshot
 from docsrc.core.library import Library
+from docsrc.core.io_steps import IO,run_inline
 from docsrc.core.commands import Actor,CoreError,Conflict,IntegrityError,ReviewCommand
 from docsrc.core.collections import create_collection,select_collection
 from docsrc.core.deletion import plan_delete,delete,withdraw,withdrawn,plan_batch_delete,delete_batch,MAX_BATCH_SOURCES
@@ -28,7 +29,7 @@ from docsrc.core.metadata_edit import MetadataEdit,correct_metadata
 from docsrc.connectors.scheduler import Scheduler,MAX_CONFIG_BYTES
 from docsrc.connectors.base import ScheduleDefinition
 from .auth import AuthenticationError,AuthorizationError,Credentials,SESSION_SECONDS,TRUSTED_OWNER
-from .capture import MAX_REQUEST,MAX_IMAGE_REQUEST,capabilities,capture_status,submit,capture_acquisition_requested
+from .capture import MAX_REQUEST,MAX_IMAGE_REQUEST,capabilities,capture_status,submit_steps,capture_acquisition_requested
 from .address import allowed_peer,authority,listener_address
 
 SESSION_COOKIE="docsrc_session"
@@ -166,29 +167,36 @@ class SearchInput(Strict):
     tag_origin: str=Field(default="all",pattern=r"^(all|manual|semantic)$")
 
 
-# Exact metadata/verified-search allowlist. All other operations (including
-# content downloads, recovery, session creation, and mutations) execute on the
-# single writer thread. In particular, GET is not a blanket read permission.
+# Explicit read-only allowlist: committed metadata, verified bounded
+# previews, and synchronized in-memory session operations. Arbitrary GETs
+# (including downloads and destructive-operation planning) are not included.
 _METADATA_GET={"/api/v2/access","/api/v2/session","/api/v2/capabilities",
                "/api/v2/collections","/api/v2/overview","/api/v2/navigation-counts","/api/v2/operations","/api/v2/models/codex",
                "/api/v2/settings","/api/v2/connectors","/api/v2/connectors/status","/api/v2/consumers",
                "/api/v2/library","/api/v2/library/tags","/api/v2/library/withdrawn","/api/v2/staging",
                "/api/v2/index/status","/api/v2/index/topics","/api/v2/index/authors","/api/v2/index/author-review",
-               "/api/v2/index/proposals","/api/v2/index/dossiers"}
+               "/api/v2/index/proposals","/api/v2/index/dossiers","/api/v2/index/reviews"}
 
-def snapshot_route(method,path):
+def unscoped_route(path):
     parsed=urlsplit(path)
     if parsed.scheme or parsed.netloc or parsed.fragment or "%" in parsed.path:
-        return False
+        return None
     route=parsed.path
-    if method=="GET" and route in {"/","/capture.css","/capture.js"}:
-        return True
     scoped=re.fullmatch(r"/api/v2/collections/[a-z0-9][a-z0-9_-]{0,63}(/.*)",route)
-    if scoped:
-        route="/api/v2"+scoped[1]
+    return "/api/v2"+scoped[1] if scoped else route
+
+
+def snapshot_route(method,path):
+    route=unscoped_route(path)
+    if route is None:
+        return False
     if method=="GET":
-        return route in _METADATA_GET or route=="/api/v2/research/capabilities" or bool(re.fullmatch(r"/api/v2/library/"+HEX+r"/versions",route))
-    return method=="POST" and route in {"/api/v2/library/search","/api/v2/research/search"}
+        return (route in {"/","/capture.css","/capture.js","/api/v2/research/capabilities"} or route in _METADATA_GET
+            or bool(re.fullmatch(r"/api/v2/library/"+HEX+r"/versions(?:/"+HEX+r"/(?:preview|body-preview))?",route))
+            or bool(re.fullmatch(r"/api/v2/staging/"+HEX+r"(?:/preview)?",route))
+            or bool(re.fullmatch(r"/api/v2/index/(?:reindex-history|dossiers)/"+HEX,route)))
+    return method=="POST" and route in {"/api/v2/library/search","/api/v2/research/search",
+        "/api/v2/index/scope","/api/v2/session","/api/v2/session/logout"}
 
 
 class HttpServer(ThreadingMixIn, HTTPServer):
@@ -252,10 +260,18 @@ class Handler(BaseHTTPRequestHandler):
         return
 
     def _send(self,code: int,data: bytes,media: str,headers: dict | None=None) -> None:
+        if getattr(self,"_defer_response",False):
+            self._prepared_response=(code,data,media,headers)
+            return
         self.close_connection=True
         self.send_response(code)
         self.send_header("Content-Type",media)
         self.send_header("Content-Length",str(len(data)))
+        if hasattr(self,"_request_started"):
+            timing=f"app;dur={(time.perf_counter()-self._request_started)*1000:.2f}"
+            if hasattr(self,"_writer_wait"):
+                timing+=f", writer_queue;dur={self._writer_wait*1000:.2f}"
+            self.send_header("Server-Timing",timing)
         self.send_header("Cache-Control","no-store")
         self.send_header("X-Content-Type-Options","nosniff")
         self.send_header("X-Frame-Options","DENY")
@@ -271,6 +287,11 @@ class Handler(BaseHTTPRequestHandler):
         self._send(code,json.dumps(value,ensure_ascii=True,separators=(",",":")).encode(),"application/json",headers)
 
     def _body(self,limit: int=MAX_REQUEST) -> bytes:
+        cached=getattr(self,"_buffered_body",None)
+        if cached is not None:
+            if len(cached)>limit:
+                raise HttpError(413,"request exceeds byte budget")
+            return cached
         lengths=self.headers.get_all("Content-Length") or []
         if self.headers.get("Transfer-Encoding") is not None or self.headers.get("Expect") is not None:
             raise HttpError(400,"unsupported request framing")
@@ -407,7 +428,45 @@ class Handler(BaseHTTPRequestHandler):
             return
         raise HttpError(404,"unknown delivery route")
 
-    def _route(self) -> None:
+    def _network_mutation(self) -> bool:
+        if self.command!="POST":
+            return False
+        route=unscoped_route(self.path)
+        if route is None:
+            return False
+        if route in {"/api/v2/tweet-preview","/api/v2/captures","/api/v2/images"}:
+            # Receive bounded request bytes on the request thread.
+            self._buffered_body=self._body(MAX_IMAGE_REQUEST if route.endswith("/images") else MAX_REQUEST)
+            # Stage-only submissions never invoke a producer.
+            if route!="/api/v2/tweet-preview":
+                try:
+                    model=json.loads(self._buffered_body)
+                    stage=(model.get("handling_intent")=="stage" if route.endswith("/images") else
+                           model["items"][0].get("handling_intent")=="stage")
+                    if stage:
+                        return False
+                    if route=="/api/v2/captures":
+                        item=model["items"][0]
+                        # Supplied representations with no retrieval permission
+                        # are packets, not network acquisitions.
+                        if (item.get("text") is not None or item.get("snapshot") is not None) and (
+                                item.get("acquisition_policy")!="server_if_allowed" and
+                                item.get("capture_intent")!="url_only"):
+                            return False
+                except (ValueError,KeyError,IndexError,TypeError,AttributeError):
+                    pass
+            return True
+        if (re.fullmatch(r"/api/v2/connectors/[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}/actions",route) or
+                re.fullmatch(r"/api/v2/staging/"+HEX+r"/actions",route)):
+            self._buffered_body=self._body()
+            try:
+                action=json.loads(self._buffered_body).get("action")
+            except (ValueError,AttributeError):
+                return False
+            return action in ("poll","acquire","save_tweet")
+        return False
+
+    def _route(self):
         hosts=self.headers.get_all("Host") or []
         if len(hosts)!=1 or hosts[0] not in self.server.authorities:
             raise HttpError(400,"unexpected Host")
@@ -525,11 +584,12 @@ class Handler(BaseHTTPRequestHandler):
                 raise AuthorizationError("tweet preview requires capture permission")
             model=self._model(TweetPreviewInput)
             from docsrc.core.obsidian import public_preview
-            self._json(200,public_preview(model.locator,media=model.media))
+            value=yield IO(lambda:public_preview(model.locator,media=model.media))
+            self._json(200,value)
             return
         if path in {"/api/v2/captures","/api/v2/images"} and post:
             body=self._body(MAX_IMAGE_REQUEST if path.endswith("/images") else MAX_REQUEST)
-            result=submit(lib,actor,body,image=path.endswith("/images"))
+            result=yield from submit_steps(lib,actor,body,image=path.endswith("/images"))
             self._json(202,result)
             return
         match=re.fullmatch(r"/api/v2/captures/(?:by-request/)?([0-9a-fA-F-]{36})",path)
@@ -731,8 +791,10 @@ class Handler(BaseHTTPRequestHandler):
             if m.author_url is not None and m.action!="poll":
                 raise ValueError("author selector applies only to poll")
             if m.action=="poll":
-                result=scheduler.poll(actor,match[1],expected_revision=m.revision,expected_generation=m.generation,
-                                      author_url=m.author_url)
+                dispatch=self.server.dispatch
+                mutate=dispatch.mutate if dispatch is not None else lambda work:work()
+                result=yield from scheduler.poll_steps(actor,match[1],expected_revision=m.revision,expected_generation=m.generation,
+                                      author_url=m.author_url,mutate=mutate)
             elif m.action=="discard_pending":
                 if m.digest is None:
                     raise ValueError("batch confirmation digest required")
@@ -955,9 +1017,9 @@ class Handler(BaseHTTPRequestHandler):
                 if m.action=="save_tweet":
                     if m.allow_hosted_vision:
                         raise ValueError("timeline save does not authorize hosted vision")
-                    receipt=staging.save_timeline(actor,m.request_id,match[1],m.revision,collection)
+                    receipt=yield from staging.save_timeline_steps(actor,m.request_id,match[1],m.revision,collection)
                 else:
-                    receipt=staging.review(actor,ReviewCommand(m.request_id,match[1],m.revision,m.action,m.allow_hosted_vision),collection)
+                    receipt=yield from staging.review_steps(actor,ReviewCommand(m.request_id,match[1],m.revision,m.action,m.allow_hosted_vision),collection)
                 result=asdict(receipt)
                 if receipt.status=="promoted":
                     result["outputs"]=staging.show(actor,match[1],collection).get("outputs",[])
@@ -966,10 +1028,11 @@ class Handler(BaseHTTPRequestHandler):
         raise HttpError(404,"unknown route")
 
     def _handle(self) -> None:
+        self._request_started=time.perf_counter()
         try:
             dispatch=self.server.dispatch
             if dispatch is None:
-                self._route()
+                run_inline(self._route())
             elif snapshot_route(self.command,self.path):
                 from docsrc.core.installation import require_migration_ready
                 writer=self.server.app
@@ -980,11 +1043,21 @@ class Handler(BaseHTTPRequestHandler):
                     self._snapshot_app=replace(writer,library=Library(installation,db),
                                                credentials=Credentials(db))
                     try:
-                        self._route()
+                        run_inline(self._route())
                     finally:
                         del self._snapshot_app
             else:
-                dispatch.call(self._route)
+                network=self._network_mutation()
+                queued=time.perf_counter()
+                def begin():
+                    self._writer_wait=time.perf_counter()-queued
+                    return self._route()
+                self._defer_response=True
+                try:
+                    dispatch.call(begin,network=network)
+                finally:
+                    self._defer_response=False
+                self._send(*self._prepared_response)
         except HttpError as exc:
             self._json(exc.status,{"detail":exc.detail})
         except AuthenticationError:

@@ -176,6 +176,7 @@ class SchedulerTest(unittest.TestCase):
             result=scheduler.poll(LOCAL_OWNER,"reference-fixture")
             self.assertEqual(result["intake_progress"],{"discovered":4,"settled":4,"pending":0})
             self.assertEqual(result["review_yield"]["pending"],4)
+            self.assertEqual(result["acceptance"],{"accepted":0,"discovered":4,"unattributed":0})
             stage=Staging(lib)
             rows=db.execute("SELECT id,revision FROM stage_candidates ORDER BY id").fetchall()
             for n,action in enumerate(("promote","discard","filter")):
@@ -184,6 +185,17 @@ class SchedulerTest(unittest.TestCase):
             self.assertEqual({k:result["review_yield"][k] for k in ("sample","saved","discarded","pending","set_aside")},
                              {"sample":4,"saved":1,"discarded":1,"pending":1,"set_aside":1})
             self.assertEqual(result["intake_totals"]["staged"],4)
+            self.assertEqual(result["acceptance"],{"accepted":1,"discovered":4,"unattributed":0})
+            # The lifetime count does not depend on the recent review sample.
+            row=db.execute("SELECT counts FROM connector_runtime").fetchone()
+            counts=json.loads(row["counts"])
+            counts["review_cohort"]["candidates"]=[]
+            db.execute("UPDATE connector_runtime SET counts=?",(json.dumps(counts),))
+            db.commit()
+            self.assertEqual(scheduler.list(LOCAL_OWNER)[0]["acceptance"]["accepted"],1)
+            # Restore the recent sample to continue exercising replay semantics.
+            db.execute("UPDATE connector_runtime SET counts=?",(row["counts"],))
+            db.commit()
             result=scheduler.poll(LOCAL_OWNER,"reference-fixture")
             self.assertEqual(result["review_yield"]["sample"],4)
             self.assertEqual(result["intake_progress"]["discovered"],4)
@@ -367,11 +379,11 @@ class SchedulerTest(unittest.TestCase):
             lib=Library(i,db);scheduler=self.scheduler(lib,adapter)
             definition=self.fixture(admission_default=AdmissionPolicy.AUTO_SAVE)
             scheduler.configure(LOCAL_OWNER,definition)
-            from docsrc.connectors.scheduler import acquire as original_acquire
+            from docsrc.connectors.scheduler import acquire_steps as original_acquire
             def interrupted(*args,**kwargs):
-                original_acquire(*args,**kwargs)
+                yield from original_acquire(*args,**kwargs)
                 raise KeyboardInterrupt()
-            with patch("docsrc.connectors.scheduler.acquire",side_effect=interrupted):
+            with patch("docsrc.connectors.scheduler.acquire_steps",side_effect=interrupted):
                 with self.assertRaises(KeyboardInterrupt):
                     scheduler.poll(LOCAL_OWNER,"reference-fixture")
             self.assertEqual(len(lib.list(LOCAL_OWNER)),1)

@@ -664,7 +664,7 @@ from pathlib import Path
 from docsrc.connectors.scheduler import Scheduler
 from docsrc.server.runtime import serve
 state=Path(sys.argv[1])
-original=Scheduler.run_due
+original=Scheduler.run_due_steps
 def blocking(self,*args,**kwargs):
     trigger=state/"test-trigger"
     if trigger.exists():
@@ -678,8 +678,8 @@ def blocking(self,*args,**kwargs):
                 time.sleep(.02)
         finally:
             self.db.rollback()
-    return original(self,*args,**kwargs)
-Scheduler.run_due=blocking
+    return (yield from original(self,*args,**kwargs))
+Scheduler.run_due_steps=blocking
 serve(state,0,authentication="required")
 """
         self.start(launcher=launcher)
@@ -696,6 +696,11 @@ serve(state,0,authentication="required")
             self.assertEqual(self.owner_call("GET","/api/v2/collections")["items"],["reference"])
             self.assertEqual(self.owner_call("GET","/api/v2/overview")["sources"],0)
             self.assertEqual(self.owner_call("POST","/api/v2/library/search",{"query":"fixture"})["items"],[])
+            # The session store is synchronized and authentication is based
+            # on committed metadata, even during a blocked writer transaction.
+            self.login()
+            self.assertEqual(self.owner_call("GET","/api/v2/staging")["items"],[])
+            self.assertEqual(self.owner_call("GET","/api/v2/index/reviews")["items"],[])
             self.assertEqual(self.http("GET","/api/v2/collections",headers=self.bearer())[0],403)
             self.assertEqual(self.http("GET","/api/v2/collections")[0],401)
             cli=self.cli("collections","list")
@@ -1277,6 +1282,18 @@ serve(state,0,authentication="required")
             self.assertTrue(item["auto_acquire"])
             self.assertEqual(item["retrieval"],"acquiring")
             self.assertEqual(len(self.owner_call("GET","/api/v2/library")["items"]),1)
+            began=time.monotonic()
+            self.login()
+            detail=self.owner_call("GET","/api/v2/staging/"+item["candidate_id"])
+            self.assertEqual(detail["retrieval"],"acquiring")
+            # Neither the worker's live reservation nor a provider wait may
+            # block a local mutation or turn acquisition into crash recovery.
+            self.assertEqual(self.owner_call("POST","/api/v2/collections",{"id":"reference"})["id"],"reference")
+            self.owner_call("POST","/api/v2/collections/reference/operations/recover",{})
+            current=self.owner_call("GET","/api/v2/collections/reference/staging/"+item["candidate_id"])
+            self.assertEqual(current["retrieval"],"acquiring")
+            self.assertLess(time.monotonic()-began,4)
+            self.assertFalse(release.exists())
             self.assertEqual(self.http("GET","/api/v2/staging",headers=self.bearer())[0],403)
         finally:
             release.touch()

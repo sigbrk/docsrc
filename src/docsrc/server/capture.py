@@ -24,7 +24,8 @@ from docsrc.acquisition.media_native import video_id
 from docsrc.core.commands import Actor, Conflict, CoreError, IntegrityError, IntakeRequest, ReviewCommand
 from docsrc.core.collections import select_collection, require_collection_writable, local_installation_actor
 from docsrc.core.delivery import version_delivery_state
-from docsrc.core.intake import acquire
+from docsrc.core.intake import acquire_steps
+from docsrc.core.io_steps import run_inline
 from docsrc.core.library import Library
 from docsrc.core.models import AcquisitionRequest, AdmissionPolicy, Artifact, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity, fingerprint, sha256
 from docsrc.core.filesystem import verify
@@ -397,7 +398,11 @@ def capture_acquisition_requested(library: Library, collection: str, candidate_i
 
 
 def acquire_pending_capture(library: Library) -> bool:
-    """Run one explicitly authorized browser retrieval on the service writer.
+    return run_inline(acquire_pending_capture_steps(library))
+
+
+def acquire_pending_capture_steps(library: Library):
+    """Run one explicitly authorized browser retrieval with writer-owned admission.
 
     The persisted capture/stage binding is the queue; no second job registry
     or implicit promotion. The normal review action owns its revision,
@@ -419,7 +424,7 @@ def acquire_pending_capture(library: Library) -> bool:
         request=decode_request(directory,plan["request"])
         if request.vision_model or request.file is not None or resolve_profile(request) not in {"website","tweet","youtube"}:
             raise CoreError("invalid automatic browser retrieval request")
-        staging.review(local_installation_actor(db),
+        yield from staging.review_steps(local_installation_actor(db),
                        ReviewCommand("capture-acquire-"+row["id"]+"-"+str(row["revision"]),
                                      row["id"],row["revision"],"acquire"),row["collection"])
     except (CoreError,ValueError,OSError):
@@ -433,6 +438,10 @@ def acquire_pending_capture(library: Library) -> bool:
 
 
 def submit(library: Library,actor: Actor,raw: bytes,*,image: bool=False) -> dict:
+    return run_inline(submit_steps(library,actor,raw,image=image))
+
+
+def submit_steps(library: Library,actor: Actor,raw: bytes,*,image: bool=False):
     try:
         model=(ImageCapture if image else Capture).model_validate_json(raw)
     except ValidationError as exc:
@@ -470,7 +479,7 @@ def submit(library: Library,actor: Actor,raw: bytes,*,image: bool=False) -> dict
                                (meta["note"],meta["rationale"],actor.id,command.collection,cid))
             return status
     try:
-        acquire(library,actor,command)
+        yield from acquire_steps(library,actor,command)
     except (CoreError,ValueError,OSError):
         # A rejected submission keeps only the wire binding. Exact retry
         # can restore annotations from the original submitted bytes.

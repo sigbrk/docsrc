@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from .commands import Actor, Conflict, CoreError, IntakeRequest, Receipt, MultiReceipt, StageReceipt
 from .library import Library
+from .io_steps import IO, run_inline
 from .models import AcquisitionRequest, AdmissionPolicy, DocumentPacket, SourceIdentity, fingerprint
 from .retention import require_request, require_cache, require_identity, require_active
 from subprocess import TimeoutExpired
@@ -12,6 +13,11 @@ from docsrc.acquisition.network import failure_detail
 
 
 def acquire(library: Library, actor: Actor, command: IntakeRequest) -> Receipt | MultiReceipt | StageReceipt:
+    return run_inline(acquire_steps(library,actor,command))
+
+
+def acquire_steps(library: Library, actor: Actor, command: IntakeRequest, *, before_commit=None):
+    """Reserve on the writer, produce outside it, and revalidate before admission."""
     if command.admission in {AdmissionPolicy.STAGE, AdmissionPolicy.CLASSIFY}:
         from .staging import Staging
         return Staging(library).stage(actor,command)
@@ -117,12 +123,24 @@ def acquire(library: Library, actor: Actor, command: IntakeRequest) -> Receipt |
         with db:
             db.execute("UPDATE acquisition_requests SET vision_attempted=1 WHERE actor=? AND collection=? AND id=?", args)
     try:
-        packet = produce(request)
+        packet = yield IO(lambda: produce(request))
     except (OSError, TimeoutExpired) as exc:
         # Reservation exists, but no save command has started. Retrying the
         # identical request is safe; this is an acquisition failure, not an
         # uncertain library write.
         raise CoreError(f"retrieval or extraction I/O failed before save: {failure_detail(exc)}") from exc
+    # The producer has no registry access. Other local writes may have
+    # committed during retrieval, so never rely on its pre-I/O snapshot.
+    if before_commit is not None:
+        before_commit()
+    library.require_promotion_fence(command.collection)
+    require_request(db,*args)
+    require_cache(db,command.collection,cache_key,resave_of=command.resave_of)
+    reservation=db.execute("SELECT binding,cache_key FROM acquisition_requests WHERE actor=? AND collection=? AND id=?",args).fetchone()
+    if reservation is None or reservation["binding"]!=binding or reservation["cache_key"]!=cache_key:
+        raise Conflict("acquisition reservation changed during retrieval")
+    if hint is not None:
+        require_identity(db,command.collection,hint,resave_of=command.resave_of)
     if profile in {"audio", "video"} and acquisition_cache_key(request, profile) != cache_key:
         raise CoreError("configured transcription processor changed before save")
     if profile == "youtube" and request.youtube_audio_fallback:

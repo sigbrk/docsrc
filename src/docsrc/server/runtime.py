@@ -3,9 +3,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass,field
 from datetime import datetime,timezone
-from concurrent.futures import Future
-from queue import Queue,Empty,Full
-from threading import Thread,Lock
+from concurrent.futures import Future,ThreadPoolExecutor
+from contextvars import copy_context
+from queue import Queue,Empty
+from threading import Thread,Lock,get_ident
+from types import GeneratorType
 import json
 import os
 from pathlib import Path
@@ -24,55 +26,133 @@ from docsrc.connectors.scheduler import Scheduler
 from docsrc.core.filesystem import fsync_dir,write_new
 from docsrc.core.installation import open_installation, require_migration_ready
 from docsrc.core.library import Library
+from docsrc.core.io_steps import IO
 from .auth import Credentials,Sessions
 from .local import DESCRIPTOR,SOCKET,LocalServer,private_file
 from .http import HttpServer
-from .capture import acquire_pending_capture
+from .capture import acquire_pending_capture_steps
 from .address import listener_address
 
 
 class WriterDispatch:
-    """Bounded handoff to the service's original writer/main thread.
+    """One bounded I/O lane, one mutation thread, no shared SQLite connection.
 
-    Reader request threads never execute a write or share its connection.
-    Queued jobs are rejected on shutdown without acquiring a second writer.
+    A workflow runs on the writer until it yields an IO callable. Only that
+    callable runs on the worker; the continuation resumes on the writer.
+    Local HTTP mutations that do not need the I/O lane remain responsive.
     """
-    def __init__(self):
-        self.queue=Queue(maxsize=8)
+    def __init__(self,db=None):
+        self.queue=Queue()
+        self.network_queue=Queue()
+        self.bookkeeping=Queue()
         self.guard=Lock()
         self.closed=False
+        self.owner=get_ident()
+        self.db=db
+        self.active=None
+        self.executor=ThreadPoolExecutor(max_workers=1,thread_name_prefix="docsrc-io")
 
-    def call(self,work):
+    def submit(self,work,*,network=False):
         future=Future()
         with self.guard:
             if self.closed:
                 raise Conflict("service stopping")
-            try:
-                self.queue.put_nowait((work,future))
-            except Full as exc:
-                raise Conflict("writer queue busy") from exc
+            if self.queue.qsize()+self.network_queue.qsize()>=8:
+                raise Conflict("writer queue busy")
+            (self.network_queue if network else self.queue).put_nowait((work,future))
+        return future
+
+    def call(self,work,*,network=False):
+        return self.submit(work,network=network).result()
+
+    def mutate(self,work):
+        """Short, fenced bookkeeping requested by the single discovery worker."""
+        if get_ident()==self.owner:
+            return work()
+        future=Future()
+        with self.guard:
+            if self.closed:
+                raise Conflict("service stopping")
+            self.bookkeeping.put_nowait((work,future))
         return future.result()
+
+    def _advance(self,steps,reply,*,network,completed=None):
+        try:
+            if completed is None:
+                pending=next(steps)
+            else:
+                try:
+                    value=completed.result()
+                except BaseException as exc:
+                    pending=steps.throw(exc)
+                else:
+                    pending=steps.send(value)
+            if not network or self.active is not None or not isinstance(pending,IO):
+                raise RuntimeError("unexpected I/O suspension")
+            if self.db is not None and self.db.in_transaction:
+                raise RuntimeError("cannot suspend an open mutation transaction")
+            self.active=(steps,reply,self.executor.submit(copy_context().run,pending.work))
+        except StopIteration as done:
+            reply.set_result(done.value)
+        except BaseException as exc:
+            steps.close()
+            reply.set_exception(exc)
+
+    def _start(self,work,reply,*,network):
+        try:
+            value=work()
+            if isinstance(value,GeneratorType):
+                self._advance(value,reply,network=network)
+            else:
+                reply.set_result(value)
+        except BaseException as exc:
+            reply.set_exception(exc)
 
     def run_one(self):
         try:
-            work,future=self.queue.get_nowait()
+            work,reply=self.bookkeeping.get_nowait()
         except Empty:
-            return False
+            pass
+        else:
+            self._start(work,reply,network=False)
+            return True
+        if self.active is not None and self.active[2].done():
+            steps,reply,completed=self.active
+            self.active=None
+            self._advance(steps,reply,network=True,completed=completed)
+            return True
         try:
-            future.set_result(work())
-        except BaseException as exc:
-            future.set_exception(exc)
+            work,reply=self.queue.get_nowait()
+        except Empty:
+            if self.active is not None:
+                return False
+            try:
+                work,reply=self.network_queue.get_nowait()
+            except Empty:
+                return False
+            self._start(work,reply,network=True)
+        else:
+            self._start(work,reply,network=False)
         return True
 
     def close(self):
         with self.guard:
             self.closed=True
-            while True:
-                try:
-                    _,future=self.queue.get_nowait()
-                except Empty:
-                    break
-                future.set_exception(Conflict("service stopping"))
+            for queue in (self.queue,self.network_queue,self.bookkeeping):
+                while True:
+                    try:
+                        _,future=queue.get_nowait()
+                    except Empty:
+                        break
+                    future.set_exception(Conflict("service stopping"))
+        if self.active is not None:
+            steps,reply,_=self.active
+            self.active=None
+            steps.close()
+            reply.set_exception(Conflict("service stopping; inspect interrupted operation"))
+        # Do not release the installation lock while a producer is still
+        # running. Workers cannot commit after the writer closes its queue.
+        self.executor.shutdown(wait=True,cancel_futures=True)
 
 
 class SchedulerHeartbeat:
@@ -148,7 +228,7 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
         # The operating-system writer lock proves no old service is active.
         http=None
         listener=None
-        dispatch=WriterDispatch()
+        dispatch=WriterDispatch(db)
         local=None
         published=False
         stop=False
@@ -171,41 +251,59 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
             if lan is not None and authentication=="trusted":
                 print("WARNING: authentication disabled; every reachable private-network peer is trusted with full library and owner access.",flush=True)
             print("Docsrc service: "+http.origin+" (authentication: "+authentication+")",flush=True)
+            def recurring():
+                app.connector_heartbeat.begin()
+                failed=True
+                try:
+                    yield from scheduler.run_due_steps(local_installation_actor(db),limit=1,mutate=dispatch.mutate)
+                    failed=False
+                except (CoreError,OSError,ValueError,sqlite3.Error):
+                    pass
+                finally:
+                    app.connector_heartbeat.finish(failed)
+                try:
+                    yield from acquire_pending_capture_steps(lib)
+                except (CoreError,OSError,ValueError,sqlite3.Error):
+                    pass
+
             with selectors.DefaultSelector() as selector:
                 selector.register(local,selectors.EVENT_READ)
-                next_poll=0.0
+                next_poll=next_semantic=0.0
+                recurring_job=None
                 while not stop:
-                    # One writer retains lifecycle/recovery semantics. HTTP
-                    # metadata readers use independent committed WAL snapshots.
                     worked=dispatch.run_one()
-                    for key,_ in selector.select(0 if worked else 0.05):
-                        if stop:
-                            break
-                        key.fileobj.handle_request()
-                    if not stop and time.monotonic()>=next_poll:
-                        app.connector_heartbeat.begin()
-                        failed=False
+                    # The existing local CLI command adapter uses process-wide
+                    # cwd and output redirection. Do not run it concurrently
+                    # with a producer; its committed metadata reads still use
+                    # the independent read-snapshot path.
+                    if dispatch.active is None:
+                        for key,_ in selector.select(0 if worked else 0.05):
+                            if stop:
+                                break
+                            key.fileobj.handle_request()
+                    elif not worked:
+                        time.sleep(0.05)
+                    if stop:
+                        break
+                    now=time.monotonic()
+                    if recurring_job is not None and recurring_job.done():
                         try:
-                            scheduler.run_due(local_installation_actor(db),limit=1)
-                        except (CoreError,OSError,ValueError,sqlite3.Error):
-                            # A scheduler failure is distinct from the provider
-                            # errors recorded within each connector.
-                            failed=True
-                        finally:
-                            app.connector_heartbeat.finish(failed)
+                            recurring_job.result()
+                        except Exception:
+                            app.connector_heartbeat.finish(True)
+                        recurring_job=None
+                        next_poll=now+1
+                    if recurring_job is None and now>=next_poll:
                         try:
-                            acquire_pending_capture(lib)
-                        except (CoreError,OSError,ValueError,sqlite3.Error):
-                            # Durable staging state remains available for
-                            # explicit recovery; never start an uncertain attempt.
-                            pass
+                            recurring_job=dispatch.submit(recurring,network=True)
+                        except Conflict:
+                            next_poll=now+1
+                    if now>=next_semantic:
                         try:
                             semantic_scheduler.tick()
                         except (CoreError,OSError,ValueError,sqlite3.Error):
-                            # The durable job/schedule remains visible; never
-                            # repeat an uncertain hosted call.
                             pass
-                        next_poll=time.monotonic()+1
+                        next_semantic=time.monotonic()+1
         finally:
             dispatch.close()
             if listener is not None and listener.is_alive():
