@@ -9,8 +9,8 @@ Supersedes conflicting earlier reserved-classifier and delivery requirements. Pr
 - One restricted text-only inference per bounded batch, with separate source evidence and operator rubrics, yields a slot-indexed relevance, archival value and time sensitivity label plus confidence, optional horizon and short rationale. No agent, tools, taxonomy, media upload, source-side instructions or model-controlled disposition. Effective labels become uncertain below the respective positive relevance (.80), negative relevance (.95), archival (.80) and time sensitivity (.80) thresholds. Horizons are advisory: hours/days/weeks/unknown, never deletion deadlines. Confidence is model-reported, not calibrated.
 - Assess exact frozen records before costly acquisition where possible. Bare URLs, missing text, oversize or unavailable context do not receive confident inferred labels from a locator. No unauthorized retrieval. Inference runs outside writer ownership; durable reservation and exact input/rubric/model binding prevent duplicate paid calls after interruption. Persist proposed/effective labels, safe failure codes, rationale and decisions; invalid/stale or interrupted results become recoverable review outcomes, not irreversible rejection. Daily cost limits are conservative estimates using operator-provided token price ceilings, not guaranteed provider invoice caps.
 - Automatic archive-all archives irrespective of relevance; all-relevant requires confident relevance; relevant-and-durable additionally requires durable archival value; none never auto-archives. Review never auto-archives. Confident irrelevant discoveries not being archived go to reversible filtered staging. Uncertain or unavailable judgments requiring classification go to review. Relevant non-archival automatic discoveries with delivery enabled enter private transient custody. When archival value is uncertain, the exact candidate also remains in review. Manual Save bypasses classifier gating; owner promotion/restore/discard use existing fenced review. Independent owner delivery and archive-only approvals accept explicit label overrides with durable audit receipts.
-- v1 remains archived-only; delivery_enabled=false prevents new offers from that source, including future archived backfill. Preserve event identities, existing offers/ACKs and exact archive bytes. Expanded subscriptions explicitly opt into v2; the v1 profile is unchanged.
-- Registry v18 introduced collection-owned admission settings, inference reservations, decisions and delivery denials. No data is automatically migrated; use the existing offline plan/digest-confirmed migration from v13/15/16/17/18 to v19 after operator approval and verified backup. Existing rows remain unchanged. Transfer/checkpoint ownership includes the new registry tables and rejects running inference claims.
+- `delivery_enabled=false` prevents new offers from that source, including future archived backfill. Source forwarding is authorization, not per-consumer filtering. Each consumer can opt to receive a narrower stream without another classifier call. There is a single delivery contract.
+- Registry v18 introduced collection-owned admission settings, inference reservations, decisions and delivery denials. No data is automatically migrated; use the existing offline plan/digest-confirmed migration from v13/15/16/17/18/19 to v20 after operator approval and verified backup. Existing subscription filters, events and ACKs are preserved. Transfer/checkpoint ownership includes the new registry tables and rejects running inference claims.
 
 CLI: `doc --collection NAME connectors classifier` shows configuration, usage and outcomes. `doc --collection NAME connectors configure-classifier FILE --revision N` sets a typed JSON/TOML collection config. Use `connectors export` for portable definitions and collection defaults (no credentials or runtime checkpoint data). Existing connector configuration/import handles typed policy overrides. Example Twitter override:
 ```toml
@@ -24,19 +24,18 @@ relevance_boundaries = "Exclude unrelated personal updates"
 ```
 For a TOML array of accounts, first declare `[[settings.accounts]]` and its existing required identity/settings; the tables above extend the last account. Collection model configuration defaults to disabled.
 
-## Transient custody and delivery (v19)
+## Transient custody and delivery
 
 - The private installation owns immutable prepared packet blobs under `state/transient/<version_id>/<sha256>`. The registry holds the intent, verified manifest, association and replay receipt. No transient content enters the vault, library search, semantic indexing, navigation or archive export. Staging and transient custody share capacity and disk reserve. An explicit archival promotion uses normal Save, retains source/version/event identity and does not reoffer to a subscriber that already received the transient variant.
-- The single pull queue has four explicit v2 filters: `all_admitted`, `relevant`, `time_sensitive` (also relevant), and `archived`. Without a filter, subscriptions preserve the v1 archived-only contract. Delivery is independent of archival. Current backfill covers active archived versions only. Public effective labels, confidence, horizon and timestamps are frozen at admission; private rubrics, rationales and credentials are not exported.
+- The single pull queue defaults to `all_admitted` (all forwarded documents). Optional filters are `relevant`, `time_sensitive` (also relevant), and `archived`. No separate archived-only protocol exists. Delivery is independent of archival. Current backfill covers active archived versions only. Public effective labels, confidence, horizon and timestamps are frozen at admission; private rubrics, rationales and credentials are not exported.
 - Each new offer can have an optional maximum queue age and an optional information-horizon cap (hours → 24h, days → 7d, weeks → 28d, overridable through the API). The latter requires a timezone-qualified publication timestamp and a known effective horizon. The earlier deadline wins. Existing offers never change when settings change. Unacknowledged expiry fences leases and new ACKs; ACK replay and revocation notices remain valid. An expired offer is not a withdrawal.
 - Transient blobs are removed after all acceptance offers settle and the collection's grace period elapses (default 24h), provided no associated unresolved review remains. Automatic recovery TTL is disabled by default; explicit collection configuration can expire automatically filtered/uncertain candidates, not manually submitted or owner-reviewed items. Archival deletion remains an explicit owner operation. Recovery, transfer and checkpoint ownership include private transient files and scoped registry rows; no transient vault projection.
 
 ### Operator commands
 
 ```sh
-doc --collection finance consumers create investment-feed --backfill from_now --filter time_sensitive --max-age-seconds 86400 --expire-on-horizon
-doc --collection finance consumers resume SUBSCRIPTION_ID --revision 1
-doc --collection finance consumers configure SUBSCRIPTION_ID --revision 2 --filter relevant --max-age-seconds 172800
+doc --collection finance consumers create investment-feed --backfill from_now --activate --filter time_sensitive --max-age-seconds 86400 --expire-on-horizon
+doc --collection finance consumers configure SUBSCRIPTION_ID --revision 1 --filter relevant --max-age-seconds 172800
 doc --collection finance consumers configure-retention --revision 0 --grace-seconds 86400 --recovery-seconds 1209600
 doc --collection finance consumers transients
 doc --collection finance consumers archive-transient VERSION_ID
@@ -58,6 +57,10 @@ Keep a matching verified private backup of the state payload directories (includ
 
 ### External Git consumer
 
+The Consumers dashboard supports creation, immediate activation, pause,
+editing, revocation, token issuance and a copyable Git adapter command.
+The external process and its Git credentials remain outside Docsrc.
+
 Use a separate private repository (not the archive), with an existing branch and a dedicated local clone. Use standard Git credentials and a service-issued consumer token where required:
 
 ```sh
@@ -72,12 +75,12 @@ The script handles one event per run. Schedule independently; it uses the verifi
 
 ### Deployment and qualification
 
-Schema v19 requires the explicit offline, backup-verified migration:
+Schema v20 requires the explicit offline, backup-verified migration:
 ```sh
 doc --installation STATE migrate --plan
 doc --installation STATE migrate --apply --confirm PLAN_DIGEST
 doc --installation STATE doctor --deep
 ```
-Stop the service first. Preserve the existing classifier opt-in and v1 subscriptions. No production corpus, actual hosted classification, live remote Git credentials, or installation migration were used in synthetic tests. Evaluate real classification quality, latency, cost, queue/storage pressure and the actual target service before commissioning. No consumer-market analysis, author ranking, embeddings or taxonomy change is in scope.
+Pause any subscriptions holding live leases and stop the service first. Existing subscription IDs, filters, ACKs and tokens are retained; previously archive-only subscriptions use the archived filter on the unified contract. No production corpus, actual hosted classification, live remote Git credentials, or installation migration were used in synthetic tests. Evaluate real classification quality, latency, cost, queue/storage pressure and the actual target service before commissioning. No consumer-market analysis, author ranking, embeddings or taxonomy change is in scope.
 
 Dashboard configuration retains the shared semantic model picker and reasoning-effort control, grouped inference limits/daily budgets and confidence sliders. Source fields inherit separately and use full-width rubrics. Allow delivery means authorization for subscriptions, not archival.

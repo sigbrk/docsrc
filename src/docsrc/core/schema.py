@@ -1,5 +1,5 @@
 """Initial unified registry schema; no legacy database is opened."""
-SCHEMA_VERSION = 19
+SCHEMA_VERSION = 20
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS installation (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -681,9 +681,11 @@ CREATE TABLE IF NOT EXISTS consumer_subscriptions (
     name TEXT NOT NULL,
     state TEXT NOT NULL CHECK (state IN ('paused','active','revoked')),
     backfill TEXT NOT NULL CHECK (backfill IN ('from_now','current')),
-    profile TEXT NOT NULL CHECK (profile='version-artifacts/v1'),
     revision INTEGER NOT NULL CHECK (revision > 0),
     created_at TEXT NOT NULL,
+    filter TEXT NOT NULL CHECK (filter IN ('all_admitted','relevant','time_sensitive','archived')),
+    max_age_seconds INTEGER CHECK (max_age_seconds>0),
+    horizon_seconds TEXT,
     UNIQUE (collection,id),
     UNIQUE (collection,name)
 );
@@ -806,15 +808,7 @@ BEGIN
     WHERE collection=OLD.collection AND actor=OLD.actor AND request_id=OLD.id;
 END;
 
--- Additive delivery extension: v1 tables and immutable headers remain intact.
-CREATE TABLE IF NOT EXISTS delivery_ext_subscriptions (
-    collection TEXT NOT NULL,
-    subscription_id TEXT PRIMARY KEY,
-    filter TEXT NOT NULL CHECK (filter IN ('all_admitted','relevant','time_sensitive','archived')),
-    max_age_seconds INTEGER CHECK (max_age_seconds>0),
-    horizon_seconds TEXT,
-    FOREIGN KEY (collection,subscription_id) REFERENCES consumer_subscriptions(collection,id)
-);
+-- Frozen admission assessments and independently settled offers.
 CREATE TABLE IF NOT EXISTS delivery_ext_assessments (
     collection TEXT NOT NULL,
     event_id TEXT PRIMARY KEY,

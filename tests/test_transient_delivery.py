@@ -50,7 +50,7 @@ class TransientTest(unittest.TestCase):
         with open_installation(self.state) as (i, db):
             lib = Library(i, db); actor = local_collection_actor(db, "finance")
             before = self.snapshot()
-            legacy = start(lib, actor, "finance", "legacy")["id"]
+            all_forwarded = delivery.create_subscription(lib, actor, "finance", "default", "from_now", activate=True)["id"]
             relevant = subscribe(lib, actor, "relevant", "relevant")["id"]
             timely = subscribe(lib, actor, "timely", "time_sensitive", max_age_seconds=5)["id"]
             archived = subscribe(lib, actor, "archived", "archived")["id"]
@@ -60,12 +60,14 @@ class TransientTest(unittest.TestCase):
             self.assertEqual(self.snapshot(), before)
             self.assertEqual(db.execute("SELECT count(*) FROM sources").fetchone()[0], 0)
             self.assertEqual(transient.admit(lib, actor, "finance", packet, assessment(now))["event_id"], accepted["event_id"])
-            for sid in (legacy, archived):
-                self.assertIsNone(delivery.pull(lib, sid, now=now)["event"])
+            self.assertIsNone(delivery.pull(lib, archived, now=now)["event"])
+            all_lease=delivery.pull(lib,all_forwarded,now=now)
+            self.assertEqual(all_lease["event"]["id"],accepted["event_id"])
+            ack(lib,all_forwarded,all_lease,now=now)
             leased = delivery.pull(lib, relevant, now=now)
             expiring = delivery.pull(lib, timely, now=now)
             self.assertEqual(leased["event"], expiring["event"])
-            self.assertEqual(leased["schema"], delivery.EXT_CONTRACT)
+            self.assertEqual(leased["schema"], delivery.CONTRACT)
             for index, item in enumerate(leased["artifacts"]):
                 if item["role"] == "markdown":
                     self.assertEqual(delivery.read_artifact(lib, relevant, accepted["event_id"], leased["lease_id"], index, now=now), packet.markdown)
@@ -85,7 +87,7 @@ class TransientTest(unittest.TestCase):
     def test_promotion_keeps_identity_and_prior_offer(self):
         with open_installation(self.state) as (i, db):
             lib = Library(i, db); actor = local_collection_actor(db, "finance")
-            legacy = start(lib, actor, "finance", "legacy")["id"]
+            archived = subscribe(lib, actor, "archive", "archived")["id"]
             relevant = subscribe(lib, actor, "relevant", "relevant")["id"]
             now = datetime.now(timezone.utc)
             packet = command("finance", "call", "promotion marker").input
@@ -95,7 +97,7 @@ class TransientTest(unittest.TestCase):
             self.assertEqual(saved.source_id, accepted["source_id"])
             self.assertEqual(saved.version_id, accepted["version_id"])
             self.assertEqual(delivery.pull(lib, relevant), leased)
-            permanent = delivery.pull(lib, legacy)
+            permanent = delivery.pull(lib, archived)
             self.assertEqual(permanent["event"]["id"], accepted["event_id"])
             self.assertNotEqual(permanent["event"]["manifest_digest"], leased["event"]["manifest_digest"])
             ack(lib, relevant, leased)

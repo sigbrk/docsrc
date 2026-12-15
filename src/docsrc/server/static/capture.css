@@ -222,6 +222,7 @@ pre.source-preview{font:14px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",sys
 .provider-fields>label{display:flex;flex-direction:column;align-items:stretch;flex:1 1 200px;margin:0}
 .provider-rows{width:100%;display:grid;gap:12px}
 .provider-row,.provider-rows>fieldset{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:start;gap:12px;background:var(--surface-2);border:1px solid var(--border);border-radius:9px;padding:12px;min-width:0}
+.provider-rows>fieldset.focused-author-fields{border:0;padding:0;margin:0;background:transparent;border-radius:0}
 .provider-row label,.provider-rows label{margin:0}
 .provider-row>label,.provider-rows>fieldset>label{display:flex;flex-direction:column;align-items:stretch;gap:5px;min-width:0}
 .provider-row>label:has(input[type=checkbox]),.provider-rows>fieldset>label:has(input[type=checkbox]){flex-direction:row;align-items:center;justify-content:flex-start}
@@ -700,3 +701,11 @@ label.classifier-check{display:flex;flex-direction:row;align-items:center;justif
 
 .staged-reply-context{margin:8px 0 12px;padding:8px 12px;border-left:2px solid var(--border-strong);background:var(--surface-3);overflow-wrap:anywhere}
 .staged-reply-context>button{margin:5px 0 0}
+
+/* Subscription operations stay in one card, with no nested bordered cards. */
+.consumer-form>.form-wide{grid-column:1/-1;margin:0}
+.consumer-form>label.consumer-check{flex-direction:row;align-items:center}
+.consumer-disclosure{border:0;padding:8px 0;margin:0;background:transparent}
+.consumer-disclosure>.form-grid{margin-top:12px}
+.consumer-copy-value{display:block;width:100%;resize:vertical;font-family:ui-monospace,monospace}
+#consumer-list{margin:14px 0}

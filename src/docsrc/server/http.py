@@ -126,7 +126,8 @@ class CollectionInput(Strict):
 class ConsumerInput(Strict):
     name: str=Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")
     backfill: str=Field(pattern=r"^(from_now|current)$")
-    filter: str|None=None
+    filter: str="all_admitted"
+    activate: bool=False
     max_age_seconds: int|None=Field(default=None,ge=1,le=365*86400)
     horizon_seconds: dict[str,int]|None=None
 
@@ -752,7 +753,7 @@ class Handler(BaseHTTPRequestHandler):
             if post:
                 m=self._model(ConsumerInput)
                 self._json(200,delivery.create_subscription(lib,actor,collection,m.name,m.backfill,
-                    filter=m.filter,max_age_seconds=m.max_age_seconds,horizon_seconds=m.horizon_seconds))
+                    filter=m.filter,max_age_seconds=m.max_age_seconds,horizon_seconds=m.horizon_seconds,activate=m.activate))
             else:
                 self._json(200,{"items":delivery.list_subscriptions(lib,actor,collection)})
             return
@@ -763,6 +764,11 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200,transient.configure(lib,actor,collection,m.revision,m.grace_seconds,m.recovery_seconds))
             else:
                 self._json(200,transient.retention(lib.db,collection))
+            return
+        consumer_token=re.fullmatch(r"/api/v2/consumers/("+HEX+r")/token",path)
+        if consumer_token and post:
+            self._model(EmptyInput)
+            self._json(200,delivery.issue_token(lib,actor,collection,consumer_token[1]))
             return
         consumer_settings=re.fullmatch(r"/api/v2/consumers/("+HEX+r")/settings",path)
         if consumer_settings and post:

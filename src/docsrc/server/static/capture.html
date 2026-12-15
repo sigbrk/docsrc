@@ -255,18 +255,23 @@
 <div id="connector-classifier" class="connector-scheduler-status" hidden></div>
 <div id="connector-editor" class="detail"></div><div id="connector-list" class="rows"></div>
 </section>
-<section id="consumers-page" class="dashboard-page" hidden><p class="eyebrow">Automation</p><h2>Consumer subscriptions</h2>
-<p>New subscriptions start paused. Select whether existing current versions should be queued. Consumer acknowledgments are independent of library saves. Issue optional tokens using the local CLI.</p>
-<form id="consumer-create" class="card toolbar"><label>Name <input id="consumer-name" required maxlength="64" pattern="[a-z0-9][a-z0-9_-]{0,63}"></label>
-<label>Backfill <select id="consumer-backfill"><option value="from_now">New versions only</option><option value="current">Existing current versions</option></select></label>
-<label>Deliver <select id="consumer-filter"><option value="">Archived only (v1)</option><option value="archived">Archived only (v2)</option><option value="all_admitted">All admitted</option><option value="relevant">Relevant documents</option><option value="time_sensitive">Relevant and time-sensitive</option></select></label>
-<label>Delivery expiry (days, optional) <input id="consumer-ttl" type="number" min="1" max="365"></label>
-<label><input id="consumer-horizon" type="checkbox"> Expire using information horizon</label>
-<button class="primary">Create paused subscription</button></form><div id="consumer-list" class="rows"></div>
-<form id="delivery-retention" class="card form-grid"><h3>Private operational retention</h3>
+<section id="consumers-page" class="dashboard-page" hidden><p class="eyebrow">Automation</p><h2>Consumers</h2>
+<p class="muted">Source policies authorize delivery. Each consumer receives that stream unless you choose a narrower filter. Git and other external consumers pull and acknowledge documents independently of the archive.</p>
+<form id="consumer-create" class="card form-grid consumer-form">
+<h3 class="form-wide">Add subscription</h3>
+<label>Name <input id="consumer-name" required maxlength="64" pattern="[a-z0-9][a-z0-9_-]{0,63}" placeholder="finance-feed"></label>
+<label>Start with <select id="consumer-backfill"><option value="from_now">New documents only</option><option value="current">Include current archived documents</option></select></label>
+<label>Receive <select id="consumer-filter"><option value="all_admitted">All forwarded documents</option><option value="relevant">Relevant documents</option><option value="time_sensitive">Relevant and time-sensitive</option><option value="archived">Archived documents only</option></select></label>
+<label>Delivery expiry (days, optional) <input id="consumer-ttl" type="number" min="0.000011574074074074073" max="365" step="any" placeholder="No expiry"></label>
+<label class="consumer-check"><input id="consumer-horizon" type="checkbox"> Expire using information horizon</label>
+<label class="consumer-check"><input id="consumer-activate" type="checkbox" checked> Activate immediately</label>
+<div class="toolbar"><button class="primary" type="submit">Create subscription</button></div>
+</form>
+<div id="consumer-list" class="rows"></div>
+<form id="delivery-retention" class="card form-grid consumer-form"><h3 class="form-wide">Private operational retention</h3>
 <label>Transient recovery grace (hours) <input id="transient-grace" type="number" min="0" max="8760" required></label>
 <label>Automatic filtered/uncertain expiry (days, blank disables) <input id="recovery-ttl" type="number" min="1" max="365"></label>
-<button type="submit">Save retention settings</button></form></section>
+<div class="toolbar"><button type="submit">Save retention settings</button></div></form></section>
 <section id="settings-page" class="dashboard-page" hidden><p class="eyebrow">Administration</p><h2>Settings</h2><div id="settings" class="card"></div>
 <div class="settings-grid"><section class="card"><h3>Open notes in Obsidian</h3>
 <p class="muted">Optional mapping for this browser and installation. In Obsidian's vault switcher, copy the exact vault ID. If the Docsrc library is inside the vault, enter its path relative to the vault root. Leave the path empty only if the library itself is the vault root.</p>

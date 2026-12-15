@@ -1,4 +1,4 @@
-"""Explicit offline upgrade of bound v13, v15, v16, v17 or v18 registries to v19 (no corpus writes)."""
+"""Explicit offline upgrade of supported historical registries to v20 (no corpus writes)."""
 from __future__ import annotations
 
 from contextlib import closing
@@ -16,8 +16,8 @@ from .filesystem import fsync_dir
 from .installation import Installation, normalized_root, require_migration_ready, writer_lock
 from .schema import SCHEMA, SCHEMA_VERSION
 
-SOURCE_VERSIONS = (13, 15, 16, 17, 18)
-TARGET_VERSION = 19
+SOURCE_VERSIONS = (13, 15, 16, 17, 18, 19)
+TARGET_VERSION = 20
 REINDEX_OBJECTS = ("semantic_reindex_results", "semantic_one_pending_reindex",
                    "semantic_reindex_review_removed", "semantic_reindex_job_failed")
 
@@ -40,7 +40,24 @@ def _schemas() -> tuple[dict[int, dict], dict]:
     with closing(sqlite3.connect(":memory:")) as fresh:
         fresh.executescript(SCHEMA)
         target = _objects(fresh)
-    v18 = {name: obj for name,obj in target.items() if not name.startswith("delivery_ext_")}
+    # Reconstruct the exact previous subscription DDL solely for offline
+    # upgrades. The ordinary runtime has one subscription table and contract.
+    v19 = dict(target)
+    kind,table,sql=v19["consumer_subscriptions"]
+    sql=sql.replace("    revision INTEGER NOT NULL CHECK (revision > 0),",
+        "    profile TEXT NOT NULL CHECK (profile='version-artifacts/v1'),\n    revision INTEGER NOT NULL CHECK (revision > 0),")
+    sql=sql.replace("    filter TEXT NOT NULL CHECK (filter IN ('all_admitted','relevant','time_sensitive','archived')),\n"
+        "    max_age_seconds INTEGER CHECK (max_age_seconds>0),\n    horizon_seconds TEXT,\n","")
+    v19["consumer_subscriptions"]=kind,table,sql
+    v19["delivery_ext_subscriptions"]=("table","delivery_ext_subscriptions","""CREATE TABLE delivery_ext_subscriptions (
+    collection TEXT NOT NULL,
+    subscription_id TEXT PRIMARY KEY,
+    filter TEXT NOT NULL CHECK (filter IN ('all_admitted','relevant','time_sensitive','archived')),
+    max_age_seconds INTEGER CHECK (max_age_seconds>0),
+    horizon_seconds TEXT,
+    FOREIGN KEY (collection,subscription_id) REFERENCES consumer_subscriptions(collection,id)
+)""")
+    v18 = {name: obj for name,obj in v19.items() if not name.startswith("delivery_ext_")}
     kind,table,sql=v18["connector_items"]
     v18["connector_items"]=kind,table,sql.replace(",'transient'","")
     v17 = {name: obj for name,obj in v18.items() if not name.startswith("admission_")}
@@ -64,7 +81,7 @@ def _schemas() -> tuple[dict[int, dict], dict]:
     sql = sql.replace("role IN ('capture','reader') AND collection IS NOT NULL",
                       "role='capture' AND collection IS NOT NULL")
     old["service_credentials"] = kind, table, sql
-    return {13: old, 15: v15, 16: v16, 17: v17, 18: v18}, target
+    return {13: old, 15: v15, 16: v16, 17: v17, 18: v18, 19: v19}, target
 
 
 def _check(db: sqlite3.Connection) -> None:
@@ -125,6 +142,12 @@ def _quiescent(db: sqlite3.Connection, version: int) -> None:
             ("semantic_jobs WHERE state='running'", "unfinished semantic job"),
             ("semantic_schedules WHERE active_job_id IS NOT NULL", "unfinished semantic schedule job"),
         )
+    checks += (("consumer_deliveries WHERE state='leased'", "finish or pause outstanding consumer leases"),)
+    if version >= 19:
+        checks += (("delivery_ext_transients WHERE state IN ('writing','cleanup')", "unfinished transient payload operation"),
+                   ("delivery_ext_reviews WHERE completed_at IS NULL", "unfinished independent review"))
+    if version >= 18:
+        checks += (("admission_runs WHERE state='running'", "unfinished admission inference"),)
     for query, reason in checks:
         if db.execute("SELECT 1 FROM " + query + " LIMIT 1").fetchone():
             raise Conflict(f"{reason}; settle it with the v{version} tool before migration")
@@ -156,17 +179,66 @@ def _backup(state: Path, source: Path, tables: dict[str, tuple[int, int]], data_
         raise
 
 
+# Tables whose exact data is compared in the new unified representation.
+DELIVERY_RESHAPED = {"consumer_subscriptions","delivery_ext_subscriptions","delivery_ext_offers"}
+
+
+def _delivery_projection(db: sqlite3.Connection, version: int) -> tuple[list[tuple],list[tuple]]:
+    """Bind every old subscription/offer to its expected unified data."""
+    columns="s.rowid,s.id,s.collection,s.name,s.state,s.backfill,s.revision,s.created_at"
+    if version >= 20:
+        subscriptions=db.execute(f"SELECT {columns},s.filter,s.max_age_seconds,s.horizon_seconds FROM consumer_subscriptions s ORDER BY s.rowid").fetchall()
+    elif version == 19:
+        subscriptions=db.execute(f"""SELECT {columns},coalesce(c.filter,'archived'),c.max_age_seconds,c.horizon_seconds
+            FROM consumer_subscriptions s LEFT JOIN delivery_ext_subscriptions c ON c.subscription_id=s.id ORDER BY s.rowid""").fetchall()
+    else:
+        subscriptions=db.execute(f"SELECT {columns},'archived',NULL,NULL FROM consumer_subscriptions s ORDER BY s.rowid").fetchall()
+    offers=[]
+    if version >= 19:
+        offers=db.execute("SELECT collection,subscription_id,event_id,variant,deadline,expiry_rule,expired_at FROM delivery_ext_offers").fetchall()
+    if version < 20:
+        existing={(row[1],row[2]) for row in offers}
+        if version == 19 and db.execute("""SELECT 1 FROM consumer_deliveries d
+            JOIN delivery_events e ON e.collection=d.collection AND e.id=d.event_id
+            JOIN delivery_ext_transients t ON t.collection=e.collection AND t.event_id=coalesce(e.accepted_event_id,e.id)
+            WHERE NOT EXISTS (SELECT 1 FROM delivery_ext_offers o
+                WHERE o.subscription_id=d.subscription_id AND o.event_id=d.event_id) LIMIT 1""").fetchone():
+            raise IntegrityError("transient delivery is missing its required offer metadata")
+        offers.extend((r[0],r[1],r[2],"archive",None,None,None) for r in db.execute(
+            "SELECT collection,subscription_id,event_id FROM consumer_deliveries") if (r[1],r[2]) not in existing)
+    return [tuple(row) for row in subscriptions],sorted(map(tuple,offers))
+
+
 def _apply_schema(db: sqlite3.Connection, target: dict[str, tuple[str, str, str]]) -> None:
     version = db.execute("PRAGMA user_version").fetchone()[0]
+    mapped, _ = _delivery_projection(db,version)
     if version < 17:
         _apply_semantic_schema(db,target,version)
-    db.execute("ALTER TABLE connector_items RENAME TO connector_items_v18")
-    db.execute(target["connector_items"][2])
-    db.execute("INSERT INTO connector_items(rowid,instance_id,item_key,binding,request_id,admission,disposition,observed_at) SELECT rowid,* FROM connector_items_v18")
-    db.execute("DROP TABLE connector_items_v18")
+    if version < 19:
+        db.execute("ALTER TABLE connector_items RENAME TO connector_items_v18")
+        db.execute(target["connector_items"][2])
+        db.execute("INSERT INTO connector_items(rowid,instance_id,item_key,binding,request_id,admission,disposition,observed_at) SELECT rowid,* FROM connector_items_v18")
+        db.execute("DROP TABLE connector_items_v18")
+    # Foreign keys were disabled before taking the exclusive migration
+    # transaction; keep the existing child FK SQL targeting the new parent.
+    db.execute("PRAGMA legacy_alter_table=ON")
+    db.execute("ALTER TABLE consumer_subscriptions RENAME TO old_consumer_subscriptions")
+    db.execute(target["consumer_subscriptions"][2])
+    db.executemany("""INSERT INTO consumer_subscriptions
+        (rowid,id,collection,name,state,backfill,revision,created_at,filter,max_age_seconds,horizon_seconds)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?)""",mapped)
+    if version == 19:
+        db.execute("DROP TABLE delivery_ext_subscriptions")
+    db.execute("DROP TABLE old_consumer_subscriptions")
+    db.execute("PRAGMA legacy_alter_table=OFF")
+    # Older schemas lack the admission and transient-offer registry objects.
     for name, (_, _, sql) in target.items():
-        if name.startswith("delivery_ext_") or version < 18 and name.startswith("admission_"):
+        if version < 19 and name.startswith("delivery_ext_") or version < 18 and name.startswith("admission_"):
             db.execute(sql)
+    # Every historical queue entry gets an explicit archived representation.
+    # Existing offers (including transient deadlines) are never overwritten.
+    db.execute("""INSERT OR IGNORE INTO delivery_ext_offers
+        SELECT collection,subscription_id,event_id,'archive',NULL,NULL,NULL FROM consumer_deliveries""")
 
 
 def _apply_semantic_schema(db: sqlite3.Connection,target: dict,version: int) -> None:
@@ -223,7 +295,9 @@ def migrate(state: Path, *, apply: bool = False, confirm: str | None = None) -> 
                 raise IntegrityError("registry must be a private regular file")
             mode = "rw" if apply else "ro"
             with closing(sqlite3.connect(path.as_uri() + f"?mode={mode}", uri=True, timeout=5)) as db:
-                db.execute("PRAGMA foreign_keys=ON")
+                # The single offline writer rebuilds the parent subscription
+                # table. Validate all foreign keys before and after migration.
+                db.execute("PRAGMA foreign_keys="+("OFF" if apply else "ON"))
                 if apply:
                     db.execute("PRAGMA synchronous=FULL")
                 else:
@@ -243,7 +317,7 @@ def _migrate(db: sqlite3.Connection, state: Path, path: Path, *,
     old, target = _schemas()
     version = db.execute("PRAGMA user_version").fetchone()[0]
     if version not in (*SOURCE_VERSIONS, TARGET_VERSION):
-        raise CoreError(f"unsupported registry migration: v{version} to v{TARGET_VERSION}; only v13, v15, v16, v17 and v18 are supported")
+        raise CoreError(f"unsupported registry migration: v{version} to v{TARGET_VERSION}; only v13, v15, v16, v17, v18 and v19 are supported")
     if _objects(db) != (target if version == TARGET_VERSION else old[version]):
         raise IntegrityError("registry schema does not match the expected version; refusing migration")
     row = db.execute("SELECT id,library,bound FROM installation WHERE singleton=1").fetchone()
@@ -260,13 +334,18 @@ def _migrate(db: sqlite3.Connection, state: Path, path: Path, *,
     _quiescent(db, version)
     tables = _tables(db)
     data_digest = _data_digest(db, tables)
+    unaffected={name:info for name,info in tables.items() if name not in DELIVERY_RESHAPED}
+    retained_digest=_data_digest(db,unaffected)
+    delivery_before=_delivery_projection(db,version)
     report["changes"] = (["create semantic registry objects", "extend service credential roles to reader", "allow presentation-only note projections"]
                          if version == 13 else ["allow presentation-only note projections"] if version == 15 else [])
     if version<17:
         report["changes"].append("retain reindex comparisons and review replacement classifications before approval")
     if version < 18:
         report["changes"].append("add opt-in admission classifier configuration, usage and decision receipts; preserve existing policies and bytes")
-    report["changes"].append("add private transient custody and extended delivery settings; preserve all existing event and ACK records")
+    if version<19:
+        report["changes"].append("add private transient custody and delivery settings")
+    report["changes"].append("unify consumer subscriptions and offers; preserve existing filters, events and ACK records")
     plan_digest = hashlib.sha256(json.dumps({
         **report, "registry_data": data_digest, "target_schema": target,
     }, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode("ascii")).hexdigest()
@@ -279,8 +358,8 @@ def _migrate(db: sqlite3.Connection, state: Path, path: Path, *,
     try:
         _apply_schema(db, target)
         if _objects(db) != target:
-            raise IntegrityError("migrated registry schema does not match a fresh v19 registry")
-        if _data_digest(db, tables) != data_digest:
+            raise IntegrityError("migrated registry schema does not match a fresh v20 registry")
+        if _data_digest(db, unaffected) != retained_digest or _delivery_projection(db,TARGET_VERSION)!=delivery_before:
             raise IntegrityError("migration changed existing registry records")
         _check(db)
         db.execute(f"PRAGMA user_version={TARGET_VERSION}")

@@ -1,4 +1,4 @@
-# Docsrc consumer delivery v1
+# Docsrc consumer delivery
 
 A consumer subscribes to one domain collection. There is no domain processing
 in Docsrc, no broker database and no push worker. Save completes after its
@@ -6,18 +6,26 @@ own durable file/registry transaction, independently of consumers.
 
 ## Operator workflow
 
-A new subscription is paused. It accumulates newly accepted versions while
-paused or active. Select backfill explicitly: from_now queues only versions
+Source policy authorizes a document for delivery, independently of archival.
+A consumer defaults to all forwarded documents; it may optionally narrow
+the stream to relevant, relevant and time-sensitive, or archived-only.
+There is one delivery contract, including transient and archived custody.
+
+New subscriptions created with the CLI are paused unless `--activate` is
+specified; the dashboard offers immediate activation by default. Each
+subscription accumulates authorized, matching events while paused or active. Select backfill explicitly: from_now queues only versions
 accepted after creation; current additionally queues each active source's
 current accepted version (not withdrawn sources, private staged candidates
 or older historical versions). Later revisions have independent events.
 
-    doc --collection biology consumers create etiograph --backfill current
+    doc --collection biology consumers create etiograph --backfill current --activate
     doc --collection biology consumers list
     doc --collection biology consumers resume SUBSCRIPTION_ID --revision 1
 
-Use the Consumers page for the same controls and queue counts. The subscription
-ID is stable and distinct from the name. Pause/resume/revoke controls require
+Use the Consumers page for creation, activation, pause, configuration,
+revocation, token issuance, connection details and queue counts, without
+switching to the CLI. The external Git adapter still runs independently.
+The subscription ID is stable and distinct from the name. Pause/resume/revoke controls require
 the displayed revision. Pause cancels outstanding leases without losing their
 events; resume starts leasing again. Permanent subscription revocation cancels
 unacknowledged work and removes its token; historical ACKs remain. It does
@@ -46,11 +54,11 @@ fixed base path /api/v2/delivery/SUBSCRIPTION_ID. Authenticated clients send
 Authorization: Bearer TOKEN; trusted clients may omit it and send
 X-Docsrc-Client: 1. Discovery GET /capabilities returns:
 
-    schema: DocsrcDelivery/v1
+    schema: DocsrcDelivery/v2
     installation_id: current serving installation ID
     subscription_id: stable subscription ID
     collection: authorized domain collection
-    profile: version-artifacts/v1
+    profile: admitted-artifacts/v2
     state: paused or active
     lease_seconds: 120
     authentication: required or trusted
@@ -65,7 +73,7 @@ event's original origin_installation must not be rewritten.
 POST /pull with JSON {} returns a single event and a fenced lease:
 
     {
-      "schema": "DocsrcDelivery/v1",
+      "schema": "DocsrcDelivery/v2",
       "event": {
         "id": "32 lowercase hex digits",
         "collection": "biology",
@@ -78,6 +86,7 @@ POST /pull with JSON {} returns a single event and a fenced lease:
         "accepted_event_id": null,
         "manifest_digest": "SHA-256 hex",
         "occurred_at": "ISO 8601 UTC timestamp",
+        "assessment": {},
         "event_digest": "SHA-256 hex"
       },
       "artifacts": [
@@ -86,7 +95,10 @@ POST /pull with JSON {} returns a single event and a fenced lease:
       ],
       "lease_id": "32 lowercase hex digits",
       "lease_until": "ISO 8601 UTC timestamp",
-      "attempt": 1
+      "attempt": 1,
+      "deadline": null,
+      "expiry_rule": null,
+      "representation": "archive"
     }
 
 An empty queue (or a backed-off head) returns schema, event:null and
@@ -94,7 +106,7 @@ next_due_at (ISO timestamp or null). Only one live lease per subscription.
 A repeated pull during its validity returns that same lease. Expiry permits
 a new lease and increments attempt. Consumers must finish within the bounded
 lease or safely replay; there is no automatic renewal or concurrent leases
-in v1. Revocation notices take priority over pending acceptance; within each
+in the contract. Revocation notices take priority over pending acceptance; within each
 class preserve sequence. An existing live lease is not preempted by unrelated
 events. There is no guarantee that a consumer sees consecutive sequence
 numbers: scope, backfill and revocation determine its queue. prior_version_id
@@ -103,8 +115,8 @@ backfill skips historical versions. Consumers must not invent missing predecesso
 or silently assert complete research lineage.
 
 For an accepted event, artifacts are sorted by (role,name), contain the exact
-accepted version's canonical Markdown and registered version artifacts only,
-and exclude physical paths, private staging, review reasons, observation-only
+admitted version's exact Markdown (canonical for archive, prepared packet for
+transient) and registered version artifacts only, and exclude physical paths, private staging, review reasons, observation-only
 artifacts and credentials. SHA-256 of canonical JSON of the entire artifacts
 array is manifest_digest. Canonical JSON is UTF-8, Unicode unescaped, object
 keys sorted, separators comma and colon without spaces, as Python
@@ -139,7 +151,8 @@ succeeded but the lease expired, verify the newly leased identical header,
 then ACK the new lease without importing the payload again.
 
 GET /events/EVENT_ID returns schema, the immutable event header, delivery_state
-and current access_state (available or revoked), even after ACK. It is scoped to
+and current access_state (available, expired or revoked), even after ACK.
+Per-offer deadline and expiry_rule are included. It is scoped to
 events actually offered to this subscription and requires active subscription
 and serving authority. Availability verifies registered bytes; frozen, retired,
 incoming, paused or integrity-conflicted authorities fail closed. Consumers
@@ -165,7 +178,7 @@ reads, cancels pending/leased acceptance and queues revocation for all
 non-revoked subscriptions that were offered that version, including previously
 ACKed and uncertain leases. Local deletion does not wait for an offline
 consumer. It retains minimal technical event and ACK history; no consumer
-payload copy is stored in Docsrc. A deletion plan binds the affected delivery
+payload remains available only under its own custody/retention rules. A deletion plan binds the affected delivery
 inventory; intervening claims or ACKs invalidate stale confirmation.
 
 Consumer-side action is independent: tombstone the exact accepted version,
@@ -193,37 +206,30 @@ backfill is needed simply because the server moves.
 This is the domain-neutral producer contract. Etiograph must consume it into
 its existing private research custody, never its clinical chart or publication
 pipeline. The legacy Docbroker SourceDelivery/v1 contract is not wire-compatible
-with DocsrcDelivery/v1; adapt and test the actual Etiograph research receiver
+with the Docsrc delivery contract; adapt and test the actual Etiograph research receiver
 rather than silently mapping old receipts. End-to-end Etiograph qualification
 and periodic downstream reconciliation are separate next gates.
 
-## Admission amendment
+## Admission and expiry
 
-[Admission](ADMISSION.md) defines the prospective independent delivery policy and the remaining expanded protocol. Current version-artifacts/v1 subscriptions remain archived-only. A new classified source with delivery disabled registers its ordinary archive but does not enqueue content events (including future current backfill). Relevant transient-only material is retained for review until the expanded custody and delivery contract is implemented; no raw staging or classifier rationale is released to consumers.
+[Admission](ADMISSION.md) defines independent archival and delivery policy.
+`delivery_enabled=false` prevents offers, including current backfill. The
+optional subscription filter never overrides source authorization or
+performs new inference. Archived-only is a content filter, not a separate
+protocol.
 
-## Expanded admitted-artifact profile (v2)
+Accepted event headers always include an immutable assessment object. Its
+document attribution, effective labels and confidence/horizon values are
+independent of archive policy; an explicit owner override has null
+confidence. Missing assessment is represented by an empty object. All
+header fields except event_digest participate in its SHA-256 canonical JSON
+digest. Each offer retains its own archive or transient representation;
+promotion never changes a prior offer's digest or payload.
 
-The same queue and authorization boundary expose `DocsrcDelivery/v2` /
-`admitted-artifacts/v2` for subscriptions created with an explicit filter.
-Legacy v1 subscriptions and their existing headers, receipts and
-archived-only backfill retain their contract. See [Admission](ADMISSION.md)
-for configuration, custody, and the separate external Git adapter.
-
-Accepted v2 event headers add an immutable `assessment` object. Its
-document attribution, effective labels and confidence/horizon values are independent of archive
-policy, and an explicit owner override has null confidence. Missing
-assessment is represented by an empty object. All header fields except
-`event_digest` participate in its SHA-256 canonical JSON digest. Each
-offer carries its original archive or transient representation; a later
-promotion never changes a prior offer's digest or payload. Transient
-Markdown is the exact prepared packet; archived Markdown uses the normal
-canonical archive representation. Revocation notices contain no artifacts.
-
-The per-offer `deadline` and `expiry_rule` are reported outside the
-immutable header. Unacknowledged expired offers have `delivery_state:
-expired`; settled transient payloads may later have `access_state:
-expired` even if ACKed. Expiry is not revocation, and committed ACK replay
-does not require retained payload bytes. The queue provides at-least-once
-delivery, not exactly-once external processing. The Git adapter verifies
-its own remote delivery before ACK; a downstream processor's cursor is
-independent.
+The per-offer deadline and expiry_rule are reported outside the immutable
+header. Unacknowledged expired offers have delivery_state: expired; settled
+transient payloads may later have access_state: expired even if ACKed.
+Expiry is not revocation, and committed ACK replay does not require
+retained payload bytes. At-least-once delivery is not exactly-once external
+processing. The Git adapter verifies its remote delivery before ACK; the
+downstream processor's cursor is independent.

@@ -566,46 +566,90 @@ function applyTheme(value) {
 try{applyTheme(localStorage.getItem("docsrc-appearance")||"system");}catch{applyTheme("system");}
 field("theme-select").onchange=()=>applyTheme(field("theme-select").value);
 let retentionRevision=0;
+const consumerFilters=[["all_admitted","All forwarded documents"],["relevant","Relevant documents"],
+  ["time_sensitive","Relevant and time-sensitive"],["archived","Archived documents only"]];
+const deliveryHorizons={hours:86400,days:604800,weeks:2419200};
+function deliveryAge(seconds){
+  if(!seconds)return null;
+  for(const [unit,size] of [["day",86400],["hour",3600],["minute",60],["second",1]])
+    if(seconds%size===0){const n=seconds/size;return n+" "+unit+(n===1?"":"s");}
+  return String(seconds)+" seconds";
+}
+function copyConsumerValue(parent,label,value,{secret=false}={}){
+  const input=append(parent,"textarea","");input.value=value;input.readOnly=true;input.rows=secret?2:5;
+  input.setAttribute("aria-label",label);input.className="consumer-copy-value";
+  button(parent,secret?"Copy token":"Copy command",async()=>{
+    if(navigator.clipboard?.writeText){
+      try{await navigator.clipboard.writeText(input.value);field("status").textContent=secret?"Token copied.":"Command copied.";return;}catch{}
+    }
+    input.focus();input.select();field("status").textContent="Press Ctrl+C or Command+C to copy.";
+  },"quiet");
+}
 async function consumers() {
   const data=await call("/api/v2/consumers");
   const panel=field("consumer-list");panel.replaceChildren();
   for(const item of data.items) {
-    const row=append(panel,"section","");
-    append(row,"h3",item.name);
-    badge(row,item.state);
-    quietText(row,(item.backfill==="from_now"?"New versions only":"Existing current versions")+" · "+humanLabel(item.filter||item.profile));
-    if(item.max_age_seconds||item.horizon_seconds)quietText(row,"Expiry: "+[item.max_age_seconds?item.max_age_seconds/86400+" days":null,item.horizon_seconds?"Information horizon":null].filter(Boolean).join(" · "));
-    countsRow(row,item.counts);
-    detailList(collapsible(row,"Subscription details"),[["Subscription ID",item.id],["Token configured",item.credential_configured]]);
+    const row=append(panel,"section","");row.dataset.subscriptionId=item.id;
+    const heading=append(row,"div","");heading.className="row-heading";
+    append(heading,"h3",item.name);badge(heading,item.state);
+    const filterLabel=consumerFilters.find(([value])=>value===item.filter)?.[1]||humanLabel(item.filter);
+    quietText(row,filterLabel+" · "+(item.backfill==="from_now"?"New documents only":"Includes current archived documents"));
+    quietText(row,"Expiry: "+[deliveryAge(item.max_age_seconds),item.horizon_seconds?"Information horizon":null].filter(Boolean).join(" · ").replace(/^$/,"None"));
+    countsRow(row,{pending:0,leased:0,acked:0,expired:0,...item.counts},{acked:"Acknowledged",leased:"In progress"});
     const act=async(action)=>{
       if(action==="revoke"&&!confirm("Permanently revoke this subscription? Pending deliveries are canceled. Consumer-owned copies are not deleted."))return;
       await call("/api/v2/consumers/"+item.id+"/actions",{revision:item.revision,action});
       await consumers();
-      field("status").textContent="Consumer "+action+" completed.";
+      field("status").textContent=action==="resume"?"Subscription active.":action==="pause"?"Subscription paused.":"Subscription revoked.";
     };
     if(item.state!=="revoked") {
-      if(item.filter){
-        const settings=collapsible(row,"Edit future delivery settings");
-        const filterLabel=append(settings,"label","Deliver ");
-        const filter=append(filterLabel,"select","");
-        for(const [value,label] of [["archived","Archived only"],["all_admitted","All admitted"],["relevant","Relevant documents"],["time_sensitive","Relevant and time-sensitive"]]){
-          const option=append(filter,"option",label);option.value=value;
-        }
-        filter.value=item.filter;
-        const ageLabel=append(settings,"label","Maximum queue age (seconds, optional) ");
-        const age=append(ageLabel,"input","");age.type="number";age.min="1";age.max=String(365*86400);age.value=item.max_age_seconds??"";
-        const horizonLabel=append(settings,"label","Cap by information horizon ");
-        const horizon=append(horizonLabel,"input","");horizon.type="checkbox";horizon.checked=!!item.horizon_seconds;
-        quietText(settings,"Changes apply to future offers only.");
-        button(settings,"Save delivery settings",async()=>{
-          await call("/api/v2/consumers/"+item.id+"/settings",{revision:item.revision,filter:filter.value,
-            max_age_seconds:age.value?Number(age.value):null,
-            horizon_seconds:horizon.checked?(item.horizon_seconds||{hours:86400,days:604800,weeks:2419200}):null});
-          await consumers();
-        });
-      }
-      button(row,item.state==="active"?"Pause":"Resume",()=>act(item.state==="active"?"pause":"resume"));
-      button(row,"Revoke subscription",()=>act("revoke"),"danger");
+      const actions=append(row,"div","");actions.className="toolbar";
+      button(actions,item.state==="active"?"Pause":"Activate",()=>act(item.state==="active"?"pause":"resume"),item.state==="active"?"":"primary");
+      button(actions,"Revoke",()=>act("revoke"),"danger");
+      const settings=collapsible(row,"Delivery settings");settings.classList.add("consumer-disclosure");
+      const form=append(settings,"form","");form.className="form-grid consumer-form";
+      const receive=append(form,"label","Receive ");
+      const filter=append(receive,"select","");
+      for(const [value,label] of consumerFilters){const option=append(filter,"option",label);option.value=value;}
+      filter.value=item.filter;
+      const ageLabel=append(form,"label","Delivery expiry (days, optional) ");
+      const age=append(ageLabel,"input","");age.type="number";age.min=String(1/86400);age.max="365";age.step="any";
+      age.value=item.max_age_seconds===null?"":item.max_age_seconds/86400;
+      const horizonLabel=append(form,"label","");horizonLabel.className="consumer-check";
+      const horizon=append(horizonLabel,"input","");horizon.type="checkbox";horizon.checked=!!item.horizon_seconds;
+      horizonLabel.append(" Expire using information horizon");
+      const save=append(form,"div","");save.className="toolbar";
+      const submit=append(save,"button","Save future delivery settings");submit.type="submit";
+      form.onsubmit=report(async()=>{
+        await call("/api/v2/consumers/"+item.id+"/settings",{revision:item.revision,filter:filter.value,
+          max_age_seconds:age.value?Math.round(Number(age.value)*86400):null,
+          horizon_seconds:horizon.checked?(item.horizon_seconds||deliveryHorizons):null});
+        await consumers();field("status").textContent="Future delivery settings saved.";
+      });
+      const connect=collapsible(row,"Connect an external consumer");connect.classList.add("consumer-disclosure");
+      detailList(connect,[["Subscription ID",item.id],["Collection",item.collection],["Installation ID",browserSession?.installation],["Docsrc endpoint",location.origin]]);
+      const hasToken=append(connect,"p",item.credential_configured?"Consumer token configured.":browserSession?.authentication==="required"?"Consumer token required.":"Trusted access: token optional.");
+      const tokenBox=append(connect,"div","");
+      const issue=button(connect,item.credential_configured?"Replace consumer token":"Create consumer token",async()=>{
+        if(item.credential_configured&&!confirm("Replace this consumer token? The old token will stop working."))return;
+        issue.disabled=true;
+        try{
+          const result=await call("/api/v2/consumers/"+item.id+"/token",{});
+          item.credential_configured=true;issue.textContent="Replace consumer token";
+          hasToken.textContent="Consumer token configured.";
+          tokenBox.replaceChildren();
+          quietText(tokenBox,"Copy this token now and set DOCSRC_CONSUMER_TOKEN in the adapter's environment. It will not be shown again.");
+          copyConsumerValue(tokenBox,"Consumer token",result.token,{secret:true});
+          button(tokenBox,"Done",()=>tokenBox.replaceChildren(),"quiet");
+        }finally{issue.disabled=false;}
+      });
+      append(connect,"h4","Git adapter");
+      quietText(connect,"Create and clone a separate private repository outside the archive. Run the following command from your Docsrc checkout, replacing the clone path and remote URL. Schedule repeated runs on that machine.");
+      const command=["python clients/git-delivery/consume.py",
+        "--docsrc "+location.origin,"--installation "+browserSession?.installation,
+        "--collection "+item.collection,"--subscription "+item.id,
+        '--repo "/path/to/private-feed-clone"','--remote "PRIVATE_GIT_URL"',"--branch main","--confirm-private-destination"].join(" ");
+      copyConsumerValue(connect,"Git adapter command",command);
     }
   }
   if(!data.items.length)emptyState(panel,"No consumers configured.");
@@ -615,12 +659,13 @@ async function consumers() {
   field("recovery-ttl").value=retention.recovery_seconds===null?"":retention.recovery_seconds/86400;
 }
 field("consumer-create").onsubmit=report(async()=>{
-  const filter=field("consumer-filter").value||null;
-  await call("/api/v2/consumers",{name:field("consumer-name").value,backfill:field("consumer-backfill").value,
-    filter,max_age_seconds:field("consumer-ttl").value?Number(field("consumer-ttl").value)*86400:null,
-    horizon_seconds:field("consumer-horizon").checked?{hours:86400,days:604800,weeks:2419200}:null});
+  const result=await call("/api/v2/consumers",{name:field("consumer-name").value,backfill:field("consumer-backfill").value,
+    filter:field("consumer-filter").value,activate:field("consumer-activate").checked,
+    max_age_seconds:field("consumer-ttl").value?Math.round(Number(field("consumer-ttl").value)*86400):null,
+    horizon_seconds:field("consumer-horizon").checked?deliveryHorizons:null});
   field("consumer-name").value="";
   await consumers();
+  field("status").textContent=result.state==="active"?"Subscription created and active.":"Subscription created, paused.";
 });
 field("delivery-retention").onsubmit=report(async()=>{
   const result=await call("/api/v2/consumers/retention",{revision:retentionRevision,
@@ -629,13 +674,6 @@ field("delivery-retention").onsubmit=report(async()=>{
   retentionRevision=result.revision;
   field("status").textContent="Retention settings saved.";
 });
-field("consumer-filter").onchange=()=>{
-  const expanded=!!field("consumer-filter").value;
-  field("consumer-ttl").disabled=!expanded;
-  field("consumer-horizon").disabled=!expanded;
-  if(!expanded){field("consumer-ttl").value="";field("consumer-horizon").checked=false;}
-};
-field("consumer-filter").onchange();
 let connectorKinds=[];
 let connectorLoad=0,connectorStatusLoad=0,connectorSignature="",connectorItems=[];
 let connectorEditPanel=null,connectorScheduler=null,connectorClassifier=null,classifierSignature="";
@@ -1781,7 +1819,8 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
     const rows=append(panel,"div","");rows.className="provider-rows";const entries=[];
     function addAccount(value={},existing=false){
       if(entries.length>=100)throw Error("Maximum 100 accounts.");
-      const row=append(rows,"fieldset","");append(row,"legend","Watched account");
+      const row=append(rows,"fieldset","");
+      if(focused)row.className="focused-author-fields";else append(row,"legend","Watched account");
       const url=control(row,"Author profile URL",value.author_url,{type:"url",required:true,maxLength:2048});
       url.parentElement.classList.add("provider-wide");
       const reason=control(row,"Monitoring reason (optional)",value.monitoring_reason||"",{area:true,maxLength:2048});

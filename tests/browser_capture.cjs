@@ -112,6 +112,35 @@ async function waitUntil(check, description, timeout=30000) {
     assert.equal(await page.locator("#max-items").inputValue(),"23");
     assert.equal(await page.locator("#staging-overflow").inputValue(),"oldest-first");
     assert.equal(cli("review","capacity").overflow_policy,"oldest-first");
+    // Subscription creation, activation, editing and token issuance do
+    // not require leaving the dashboard or invoking the local CLI.
+    await page.getByRole("button",{name:"Consumers",exact:true}).click();
+    const consumerForm=page.locator("#consumer-create");
+    assert.equal(await consumerForm.getByLabel("Receive",{exact:true}).inputValue(),"all_admitted");
+    assert.equal(await consumerForm.locator("option").filter({hasText:/\(v[12]\)/}).count(),0);
+    await consumerForm.getByLabel("Name",{exact:true}).fill("fixture-feed");
+    await consumerForm.getByLabel("Activate immediately",{exact:true}).uncheck();
+    await consumerForm.getByRole("button",{name:"Create subscription",exact:true}).click();
+    const consumer=page.locator("#consumer-list>section").filter({hasText:"fixture-feed"});
+    await consumer.getByRole("button",{name:"Activate",exact:true}).click();
+    await consumer.getByRole("button",{name:"Pause",exact:true}).waitFor();
+    await consumer.getByText("Delivery settings",{exact:true}).click();
+    await consumer.getByLabel("Receive",{exact:true}).selectOption("relevant");
+    await consumer.getByRole("button",{name:"Save future delivery settings",exact:true}).click();
+    await consumer.getByText("Relevant documents · New documents only",{exact:true}).waitFor();
+    await consumer.getByText("Connect an external consumer",{exact:true}).click();
+    await consumer.getByRole("button",{name:"Create consumer token",exact:true}).click();
+    const token=consumer.getByLabel("Consumer token",{exact:true});
+    await token.waitFor();
+    assert.match(await token.inputValue(),/^[A-Za-z0-9_-]{43}$/);
+    assert.match(await consumer.getByLabel("Git adapter command",{exact:true}).inputValue(),/--subscription [0-9a-f]{32}/);
+    await consumer.getByRole("button",{name:"Done",exact:true}).click();
+    assert.equal(await token.count(),0);
+    await consumer.getByRole("button",{name:"Pause",exact:true}).click();
+    await consumer.getByRole("button",{name:"Activate",exact:true}).waitFor();
+    assert.equal(cli("consumers","list").items.find(x=>x.name==="fixture-feed").state,"paused");
+    await page.getByRole("button",{name:"Settings",exact:true}).click();
+    await page.locator("#settings h3").filter({hasText:"Installation"}).waitFor();
     const tagForm=await page.locator("#tag-form").boundingBox();
     const tagInputBox=await page.locator("#tag-input").boundingBox();
     const tagChangeBox=await page.locator("#tag-change").boundingBox();
@@ -227,6 +256,7 @@ async function waitUntil(check, description, timeout=30000) {
     assert.equal(await authorInline.getByLabel("Include replies",{exact:true}).isDisabled(),false);
     assert.equal(await authorInline.getByLabel("Monitor author",{exact:true}).count(),0);
     assert.equal(await authorInline.getByRole("button",{name:"Correct handle capitalization",exact:true}).count(),0);
+    assert.equal(await authorInline.locator(".provider-rows>fieldset").evaluate(el=>getComputedStyle(el).borderWidth),"0px");
     const handle=authorInline.getByLabel("Author profile URL",{exact:true});
     assert.equal(await handle.isEnabled(),true);
     await handle.fill("https://x.com/different");

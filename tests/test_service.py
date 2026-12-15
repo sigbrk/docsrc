@@ -390,15 +390,20 @@ serve(state,0,authentication="required")
 
     def test_consumer_http_independent_grants_and_acks(self):
         self.start(authentication="required")
+        self.login()
         def cli_json(*args):
             result=self.cli(*args)
             self.assertEqual(result.returncode,0,result.stderr)
             return json.loads(result.stdout)
-        one=cli_json("consumers","create","etiograph","--backfill","from_now")
+        one=self.owner_call("POST","/api/v2/consumers",{"name":"etiograph","backfill":"from_now","activate":True})
         two=cli_json("consumers","create","independent","--backfill","from_now")
-        for sub in (one,two):
-            cli_json("consumers","resume",sub["id"],"--revision",str(sub["revision"]))
-        token1=cli_json("consumers","token",one["id"])["token"]
+        self.assertEqual(one["state"],"active")
+        self.assertEqual(one["filter"],"all_admitted")
+        self.assertEqual(two["state"],"paused")
+        self.owner_call("POST","/api/v2/consumers/"+two["id"]+"/actions",{"action":"resume","revision":two["revision"]})
+        self.assertIn(self.http("POST","/api/v2/consumers/"+one["id"]+"/token",{},self.bearer())[0],(401,403))
+        token1=self.owner_call("POST","/api/v2/consumers/"+one["id"]+"/token",{})["token"]
+        self.assertNotIn(token1,json.dumps(self.owner_call("GET","/api/v2/consumers")))
         token2=cli_json("consumers","token",two["id"])["token"]
         base1="/api/v2/delivery/"+one["id"]
         base2="/api/v2/delivery/"+two["id"]
@@ -411,6 +416,8 @@ serve(state,0,authentication="required")
         self.assertEqual(code,200,raw)
         caps=json.loads(raw)
         self.assertEqual(caps["collection"],"reference")
+        self.assertEqual(caps["schema"],"DocsrcDelivery/v2")
+        self.assertEqual(caps["profile"],"admitted-artifacts/v2")
         self.assertEqual(caps["subscription_id"],one["id"])
         pin={"X-Docsrc-Installation":caps["installation_id"]}
         self.assertEqual(self.http("POST",base1+"/pull",{},auth1)[0],409)

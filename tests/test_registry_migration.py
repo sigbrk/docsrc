@@ -19,6 +19,7 @@ V15 = (Path(__file__).parent / "fixtures" / "registry_v15.sql").read_text()
 V16 = (Path(__file__).parent / "fixtures" / "registry_v16.sql").read_text()
 V17 = (Path(__file__).parent / "fixtures" / "registry_v17.sql").read_text()
 V18 = (Path(__file__).parent / "fixtures" / "registry_v18.sql").read_text()
+V19 = (Path(__file__).parent / "fixtures" / "registry_v19.sql").read_text()
 NOW = "2026-01-01T00:00:00+00:00"
 
 
@@ -56,7 +57,7 @@ class RegistryMigrationTest(unittest.TestCase):
         self.assertEqual(code, 0, err)
         result = json.loads(out)
         self.assertEqual(result["status"], "migrated")
-        self.assertEqual(self.version(), 19)
+        self.assertEqual(self.version(), 20)
         self.assertEqual(self.cli("doctor", "--deep")[0], 0)
         self.assertEqual(migration.migrate(self.state)["status"], "up_to_date")
         self.assertEqual(len(list(self.state.glob("registry-v13-backup-*"))), 1)
@@ -93,6 +94,8 @@ class RegistryMigrationTest(unittest.TestCase):
         self.assertTrue((self.state / "registry.sqlite3-wal").exists())
         tables = migration._tables(db)
         before = migration._data_digest(db, tables)
+        unaffected={k:v for k,v in tables.items() if k not in migration.DELIVERY_RESHAPED}
+        retained=migration._data_digest(db,unaffected)
         plan = migration.migrate(self.state)
         result = migration.migrate(self.state, apply=True, confirm=plan["plan_digest"])
         backup = Path(result["backup"])
@@ -104,7 +107,8 @@ class RegistryMigrationTest(unittest.TestCase):
         db.close()
         with open_installation(self.state) as (current, upgraded):
             self.assertEqual(current.id, self.original.id)
-            self.assertEqual(migration._data_digest(upgraded, tables), before)
+            self.assertEqual(migration._data_digest(upgraded, unaffected), retained)
+            self.assertEqual(upgraded.execute("SELECT filter FROM consumer_subscriptions WHERE id='sub'").fetchone()[0], "archived")
             self.assertEqual(upgraded.execute("SELECT title FROM library_keywords WHERE library_keywords MATCH 'corpus'").fetchone()[0], "Fixture")
             self.assertEqual(upgraded.execute("SELECT count(*) FROM semantic_classifications").fetchone()[0], 0)
             self.assertEqual(upgraded.execute("SELECT ack_id FROM consumer_deliveries").fetchone()[0], "ack")
@@ -133,7 +137,7 @@ class RegistryMigrationTest(unittest.TestCase):
         with sqlite3.connect(self.path) as db:
             db.execute("DROP TABLE unexpected")
             db.execute("PRAGMA user_version=14")
-        with self.assertRaisesRegex(CoreError, "only v13, v15, v16, v17 and v18 are supported"):
+        with self.assertRaisesRegex(CoreError, "only v13, v15, v16, v17, v18 and v19 are supported"):
             migration.migrate(self.state)
         self.assertEqual(self.version(), 14)
 
@@ -183,7 +187,7 @@ class RegistryMigrationTest(unittest.TestCase):
         plan=migration.migrate(state)
         self.assertEqual(plan["from_version"],15)
         result=migration.migrate(state,apply=True,confirm=plan["plan_digest"])
-        self.assertEqual(result["to_version"],19)
+        self.assertEqual(result["to_version"],20)
         self.assertIn("registry-v15-backup-",result["backup"])
         with open_installation(state) as (_,db):
             self.assertEqual(migration._data_digest(db,tables),before)
@@ -245,7 +249,7 @@ class RegistryMigrationTest(unittest.TestCase):
                 db.execute("INSERT INTO consumer_subscriptions VALUES ('sub','reference','reader','paused','current','version-artifacts/v1',1,?)",(NOW,))
                 db.execute("INSERT INTO delivery_events VALUES ('event','reference',1,?,'s','v',NULL,'accepted',NULL,'manifest','digest',?)",(old.id,NOW))
                 db.execute("INSERT INTO consumer_deliveries VALUES ('reference','sub','event','acked',1,?,NULL,NULL,'ack',?,'lease')",(NOW,NOW))
-            tables=migration._tables(db)
+            tables={k:v for k,v in migration._tables(db).items() if k not in migration.DELIVERY_RESHAPED}
             before=migration._data_digest(db,tables)
         plan=migration.migrate(state)
         self.assertEqual(plan["from_version"],18)
@@ -253,7 +257,31 @@ class RegistryMigrationTest(unittest.TestCase):
         with open_installation(state) as (_,db):
             self.assertEqual(migration._data_digest(db,tables),before)
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
-            self.assertEqual(db.execute("SELECT count(*) FROM delivery_ext_subscriptions").fetchone()[0],0)
+            self.assertEqual(db.execute("SELECT filter FROM consumer_subscriptions").fetchone()[0],"archived")
+            self.assertEqual(db.execute("SELECT variant FROM delivery_ext_offers").fetchone()[0],"archive")
+
+    def test_v19_upgrade_unifies_filters_and_preserves_private_offers(self):
+        state,vault=self.root/"v19-state",self.root/"v19-library"
+        with patch.object(installation,"SCHEMA",V19),patch.object(installation,"SCHEMA_VERSION",19):
+            old=initialize(state,vault)
+        with sqlite3.connect(state/"registry.sqlite3") as db:
+            with db:
+                db.execute("INSERT INTO consumer_subscriptions VALUES ('sub','reference','reader','paused','current','version-artifacts/v1',1,?)",(NOW,))
+                db.execute("INSERT INTO consumer_subscriptions VALUES ('extended','reference','finance','active','from_now','version-artifacts/v1',2,?)",(NOW,))
+                db.execute("INSERT INTO delivery_ext_subscriptions VALUES ('reference','extended','relevant',3600,NULL)")
+                db.execute("INSERT INTO delivery_events VALUES ('event','reference',1,?,'s','v',NULL,'accepted',NULL,'manifest','digest',?)",(old.id,NOW))
+                db.execute("INSERT INTO consumer_deliveries VALUES ('reference','sub','event','acked',1,?,NULL,NULL,'ack',?,'lease')",(NOW,NOW))
+                db.execute("INSERT INTO consumer_deliveries VALUES ('reference','extended','event','pending',0,?,NULL,NULL,NULL,NULL,NULL)",(NOW,))
+                db.execute("INSERT INTO delivery_ext_offers VALUES ('reference','extended','event','transient',?,'queue_age',NULL)",(NOW,))
+            before=migration._delivery_projection(db,19)
+        plan=migration.migrate(state)
+        self.assertEqual(plan["from_version"],19)
+        migration.migrate(state,apply=True,confirm=plan["plan_digest"])
+        with open_installation(state) as (_,db):
+            self.assertEqual(migration._delivery_projection(db,20),before)
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
+            self.assertIsNone(db.execute("SELECT 1 FROM sqlite_schema WHERE name='delivery_ext_subscriptions'").fetchone())
+            self.assertEqual(db.execute("SELECT ack_id FROM consumer_deliveries WHERE subscription_id='sub'").fetchone()[0],"ack")
 
     def test_cli_rejects_collection_and_destination(self):
         for flag in ("--collection", "--destination"):
