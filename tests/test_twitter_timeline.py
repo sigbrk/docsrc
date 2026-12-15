@@ -472,6 +472,48 @@ class TimelineTest(unittest.TestCase):
                 self.assertEqual(scheduler.poll(owner,"reference-twitter")["counts"]["replayed"],1)
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
 
+    def test_add_and_edit_authors_during_poll(self):
+        current=[NOW]
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            scheduler=Scheduler(lib,get=lambda *_:page(node(42,date=current[0]-timedelta(seconds=1))),
+                                clock=lambda:current[0])
+            definition=ScheduleDefinition(kind="twitter",initial_mode="available",settings={
+                "default_media":"none","accounts":[{"author_url":"https://x.com/Fixture","include_thread":False}]})
+            original=scheduler.configure(LOCAL_OWNER,definition)
+            steps=scheduler.poll_steps(LOCAL_OWNER,original["id"])
+            io=next(steps)
+            normalized=original["definition"]
+            accounts=normalized["settings"]["accounts"]
+            changed={**normalized,"settings":{**normalized["settings"],"accounts":[
+                {**accounts[0],"policy":{"admission":"automatic","archive":"all"}},
+                {"author_url":"https://x.com/second","media":"none","include_thread":False}]}}
+            queued=scheduler.configure(LOCAL_OWNER,ScheduleDefinition.model_validate(changed),expected_revision=original["revision"])
+            self.assertEqual(len(queued["authors"]),1)
+            self.assertEqual(queued["authors"][0]["effective_policy"]["admission"],"review")
+            pending=queued["pending_configuration"]
+            self.assertEqual(len(pending["definition"]["settings"]["accounts"]),2)
+            from docsrc.core.io_steps import run_inline
+            def remaining():
+                # Resume the real suspended poll through subsequent
+                # context/acquisition I/O using the ordinary driver.
+                value=yield io
+                while True:
+                    try:
+                        request=steps.send(value)
+                    except StopIteration as completed:
+                        return completed.value
+                    value=yield request
+            result=run_inline(remaining())
+            self.assertIsNone(result["error_code"],result)
+            self.assertEqual(result["counts"],{"replayed":0,"staged":1})
+            self.assertIsNone(result["pending_configuration"])
+            self.assertEqual(result["revision"],pending["revision"])
+            self.assertEqual(len(result["authors"]),2)
+            self.assertEqual(result["authors"][0]["effective_policy"]["admission"],"automatic")
+            self.assertIsNotNone(result["authors"][0]["last_completed_end"])
+            self.assertIsNone(result["authors"][1]["last_completed_end"])
+
     def test_parent_changes_update_inheriting_author_policies_and_deadlines(self):
         from docsrc.core import admission_classifier as classifier
         from docsrc.core.admission_policy import ClassifierSettings,SourcePolicy,PolicyOverride

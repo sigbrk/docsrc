@@ -352,17 +352,138 @@ class SchedulerTest(unittest.TestCase):
                 scheduler.configure(LOCAL_OWNER,definition.model_copy(update={"settings":{"stream":"different"}}),expected_revision=1)
             with self.assertRaises(Conflict):
                 scheduler.control(LOCAL_OWNER,"reference-fixture",0,enabled=True)
-            # An adapter result arriving after the config revision changed
-            # cannot create a batch or checkpoint.
-            def stale(config,context):
-                scheduler.configure(LOCAL_OWNER,definition.model_copy(update={"interval_seconds":1800}),expected_revision=1)
-                return PollResult((discovery(context,"stale"),),{"opaque":"stale"},"complete_window")
-            adapter.run=stale
-            with self.assertRaises(LeaseLost):
-                scheduler.poll(LOCAL_OWNER,"reference-fixture")
             self.assertEqual(db.execute("SELECT count(*) FROM connector_batches").fetchone()[0],0)
             self.assertEqual(db.execute("SELECT count(*) FROM connector_items").fetchone()[0],1)
             self.assertEqual(json.loads(db.execute("SELECT cursor FROM connector_runtime").fetchone()[0]),{"opaque":[1]})
+
+    def test_configuration_edits_during_discovery_keep_the_active_batch_frozen(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            adapter=FixtureAdapter()
+            scheduler=self.scheduler(lib,adapter)
+            definition=self.fixture()
+            original=scheduler.configure(LOCAL_OWNER,definition)
+            steps=scheduler.poll_steps(LOCAL_OWNER,original["id"])
+            io=next(steps)
+            active=scheduler.list(LOCAL_OWNER)[0]
+            changed=definition.model_copy(update={"interval_seconds":1800,"admission_default":AdmissionPolicy.AUTO_SAVE})
+            queued=scheduler.configure(LOCAL_OWNER,changed,expected_revision=original["revision"])
+            self.assertEqual(queued["revision"],original["revision"])
+            self.assertEqual(queued["definition"],original["definition"])
+            self.assertEqual(queued["lease_until"],active["lease_until"])
+            edit=queued["pending_configuration"]
+            self.assertEqual(edit["definition"]["interval_seconds"],1800)
+            with self.assertRaises(Conflict):
+                scheduler.configure(LOCAL_OWNER,definition,expected_revision=original["revision"])
+            changed=changed.model_copy(update={"interval_seconds":900})
+            queued=scheduler.configure(LOCAL_OWNER,changed,expected_revision=edit["revision"])
+            # A repeated request does not create a new revision.
+            self.assertEqual(scheduler.configure(LOCAL_OWNER,changed,expected_revision=queued["pending_configuration"]["revision"])["pending_configuration"],
+                             queued["pending_configuration"])
+            with self.assertRaises(StopIteration) as completed:
+                steps.send(io.work())
+            result=completed.exception.value
+            self.assertIsNone(result["error_code"],result)
+            self.assertIsNone(result["pending_configuration"])
+            self.assertEqual(result["revision"],queued["pending_configuration"]["revision"])
+            self.assertEqual(result["definition"]["interval_seconds"],900)
+            self.assertEqual(result["counts"],{"replayed":0,"staged":1})
+            self.assertEqual(result["definition"]["admission_default"],"auto_save")
+            self.assertEqual(len(Staging(lib).list(LOCAL_OWNER)["items"]),1)
+            self.now+=timedelta(minutes=1)
+            adapter.run=lambda c,x:PollResult((discovery(x,"next"),),None,"complete_window")
+            following=scheduler.poll(LOCAL_OWNER,original["id"])
+            self.assertEqual(following["counts"],{"replayed":0,"saved":1})
+
+    def test_writer_accepts_configuration_while_poll_io_is_stalled(self):
+        from threading import Event
+        from docsrc.server.http import Handler
+        from docsrc.server.runtime import WriterDispatch
+        release=Event()
+        def blocked(config,context):
+            if not release.wait(5):
+                raise RuntimeError("test poll timed out")
+            return PollResult((discovery(context),),None,"complete_window")
+        with open_installation(self.state) as (i,db):
+            scheduler=self.scheduler(Library(i,db),FixtureAdapter(blocked))
+            definition=self.fixture()
+            original=scheduler.configure(LOCAL_OWNER,definition)
+            dispatch=WriterDispatch(db)
+            try:
+                poll=dispatch.submit(lambda:scheduler.poll_steps(LOCAL_OWNER,original["id"]),network=True)
+                dispatch.run_one()
+                self.assertIsNotNone(dispatch.active)
+                handler=object.__new__(Handler)
+                handler.command="POST"
+                handler.path="/api/v2/collections/reference/connectors/configure"
+                network=handler._network_mutation()
+                self.assertFalse(network)
+                edit=dispatch.submit(lambda:scheduler.configure(LOCAL_OWNER,
+                    definition.model_copy(update={"interval_seconds":900}),expected_revision=original["revision"]),network=network)
+                dispatch.run_one()
+                self.assertTrue(edit.done())
+                self.assertFalse(poll.done())
+                pending=edit.result()["pending_configuration"]
+                self.assertIsNotNone(pending)
+                release.set()
+                deadline=time.monotonic()+5
+                while not poll.done() and time.monotonic()<deadline:
+                    if not dispatch.run_one():time.sleep(.01)
+                self.assertTrue(poll.done())
+                result=poll.result()
+                self.assertEqual(result["revision"],pending["revision"])
+                self.assertIsNone(result["pending_configuration"])
+                self.assertIsNone(result["error_code"])
+            finally:
+                release.set()
+                dispatch.close()
+
+    def test_queued_configuration_survives_restart_and_frozen_batch_retry(self):
+        adapter=FixtureAdapter(lambda c,x:PollResult((discovery(x,"one"),discovery(x,"two")),None,"complete_window"))
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);scheduler=self.scheduler(lib,adapter)
+            definition=self.fixture()
+            original=scheduler.configure(LOCAL_OWNER,definition)
+            Staging(lib).configure_limits(LOCAL_OWNER,"reference",max_items=1,max_bytes=1024*1024,overflow="reject")
+            result=scheduler.poll(LOCAL_OWNER,original["id"])
+            self.assertTrue(result["pending_batch"])
+            queued=scheduler.configure(LOCAL_OWNER,definition.model_copy(update={"interval_seconds":900,
+                "admission_default":AdmissionPolicy.AUTO_SAVE}),expected_revision=result["revision"])
+            pending=queued["pending_configuration"]
+            self.assertEqual(queued["batch_digest"],result["batch_digest"])
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);scheduler=self.scheduler(lib,adapter)
+            self.assertEqual(scheduler.list(LOCAL_OWNER)[0]["pending_configuration"],pending)
+            scheduler.run_due(LOCAL_OWNER)
+            self.assertEqual(scheduler.list(LOCAL_OWNER)[0]["pending_configuration"],pending)
+            Staging(lib).configure_limits(LOCAL_OWNER,"reference",max_items=10,max_bytes=1024*1024,overflow="reject")
+            settled=scheduler.poll(LOCAL_OWNER,original["id"])
+            self.assertIsNone(settled["error_code"],settled)
+            self.assertFalse(settled["pending_batch"])
+            self.assertIsNone(settled["pending_configuration"])
+            self.assertEqual(settled["revision"],pending["revision"])
+            self.assertEqual(settled["definition"]["interval_seconds"],900)
+            self.assertEqual(settled["intake_totals"],{"staged":2})
+            self.assertEqual(len(adapter.calls),1)
+
+    def test_queued_configuration_applies_after_abandoned_lease_expires(self):
+        with open_installation(self.state) as (i,db):
+            scheduler=self.scheduler(Library(i,db),FixtureAdapter())
+            definition=self.fixture()
+            original=scheduler.configure(LOCAL_OWNER,definition)
+            lease=scheduler._claim(LOCAL_OWNER,original["id"],original["revision"])
+            pending=scheduler.configure(LOCAL_OWNER,definition.model_copy(update={"interval_seconds":900}),
+                expected_revision=original["revision"])["pending_configuration"]
+        self.now=lease.deadline+timedelta(seconds=1)
+        with open_installation(self.state) as (i,db):
+            scheduler=self.scheduler(Library(i,db),FixtureAdapter())
+            self.assertEqual(scheduler.run_due(LOCAL_OWNER),[])
+            result=scheduler.list(LOCAL_OWNER)[0]
+            self.assertIsNone(result["pending_configuration"])
+            self.assertEqual(result["revision"],pending["revision"])
+            self.assertIsNone(result["lease_until"])
+            self.assertFalse(result["enabled"])
+            self.assertEqual(result["definition"]["interval_seconds"],900)
 
     def test_changed_immutable_revision_rejected_and_retry_delay(self):
         adapter=FixtureAdapter()

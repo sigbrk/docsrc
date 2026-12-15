@@ -191,7 +191,8 @@ async function waitUntil(check, description, timeout=30000) {
     await page.locator("#connector-editor").getByLabel("Kind",{exact:true}).selectOption("twitter");
     const editor=page.locator("#connector-editor");
     assert.equal(await editor.getByLabel("Destination collection",{exact:true}).inputValue(),"reference");
-    assert.equal(await editor.getByLabel("Default processing",{exact:true}).isVisible(),true);
+    assert.equal(await editor.getByLabel("Default processing",{exact:true}).isVisible(),false);
+    assert.equal(await editor.getByRole("button",{name:"Customize connector policy",exact:true}).isVisible(),true);
     assert.equal(await editor.getByLabel("Adaptive polling",{exact:true}).isChecked(),true);
     assert.equal(await editor.getByLabel("Minimum poll interval (minutes)",{exact:true}).inputValue(),"5");
     assert.equal(await editor.getByLabel("Maximum poll interval (minutes)",{exact:true}).inputValue(),"30");
@@ -218,7 +219,7 @@ async function waitUntil(check, description, timeout=30000) {
     await page.locator("#connector-editor").getByLabel("Include replies",{exact:true}).check();
     // Verify the new author form sends only the monitoring reason. Seed an
     // explicitly authored old research-interest value to exercise consolidation.
-    const configurePath="**/api/v2/connectors/configure";
+    const configurePath="**/api/v2/collections/reference/connectors/configure";
     await page.route(configurePath,route=>{
       const data=route.request().postDataJSON(),account=data.definition.settings.accounts[0];
       assert.equal(account.policy.classifier?.research_interests??null,null);
@@ -458,6 +459,7 @@ async function waitUntil(check, description, timeout=30000) {
     }finally{await page.unroute(modelPath);}
     const secondAuthor=twitterRow.locator(".watched-author").filter({hasText:"@second"});
     await twitterRow.getByRole("button",{name:"Connector settings",exact:true}).click();
+    await connectorInline.getByRole("button",{name:"Customize connector policy",exact:true}).click();
     await connectorInline.getByLabel("Default processing",{exact:true}).selectOption("review");
     await connectorInline.getByLabel("Archive policy",{exact:true}).selectOption("all");
     await connectorInline.getByLabel("Allow delivery",{exact:true}).selectOption("true");
@@ -545,6 +547,11 @@ async function waitUntil(check, description, timeout=30000) {
       await busyAuthor.getByLabel("Processing discovered items",{exact:true}).waitFor();
       assert.equal(await busyAuthor.getByLabel("Processing discovered items",{exact:true}).getAttribute("value"),"1");
       assert.equal(await busyAuthor.getByRole("button",{name:"Poll now",exact:true}).isDisabled(),true);
+      assert.equal(await busyAuthor.getByRole("button",{name:"Edit",exact:true}).isEnabled(),true);
+      assert.equal(await twitterRow.locator('button[data-author-add="bottom"]').isEnabled(),true);
+      await twitterRow.locator('button[data-author-add="bottom"]').click();
+      await connectorInline.getByLabel("Author profile URL",{exact:true}).fill("https://x.com/duringpoll");
+      await connectorInline.getByRole("button",{name:"Cancel",exact:true}).click();
       finishFirstPoll();
       await busyAuthor.getByRole("button",{name:"Poll now",exact:true}).and(page.locator(":enabled")).waitFor();
       assert.equal(pollCalls,2);
@@ -669,14 +676,32 @@ async function waitUntil(check, description, timeout=30000) {
       await networkStatus.getByText("OK",{exact:true}).waitFor();
       assert.ok((await networkStatus.textContent()).includes("Last recorded error"));
       assert.ok((await networkStatus.textContent()).includes("timeline provider returned invalid JSON"));
-      // A background poll must not lock the Pause control. The settings,
-      // duplicate poll and destructive actions remain fenced.
+      // Running polls leave policy and author edits enabled; duplicate
+      // polling and connector deletion still respect the active lease.
       await page.unroute(pollPath);
       const healthyIdle=health;
       health={...health,enabled:true,lease_until:new Date(Date.now()+600000).toISOString(),
         progress:{phase:"discovering",account:"https://x.com/Fixture"}};
       await twitterRow.getByText("Running",{exact:true}).first().waitFor();
-      assert.equal(await twitterRow.getByRole("button",{name:"Connector settings",exact:true}).isDisabled(),true);
+      assert.equal(await twitterRow.getByRole("button",{name:"Connector settings",exact:true}).isEnabled(),true);
+      assert.equal(await twitterRow.locator('button[data-author-add="top"]').isEnabled(),true);
+      assert.equal(await twitterRow.locator('button[data-author-add="bottom"]').isEnabled(),true);
+      await page.route(configurePath,route=>{
+        const input=route.request().postDataJSON();
+        assert.equal(input.revision,health.revision);
+        assert.equal(input.definition.settings.accounts.at(-1).author_url,"https://x.com/duringpoll");
+        health={...health,pending_configuration:{revision:health.revision+1,definition:input.definition}};
+        return route.fulfill({status:200,contentType:"application/json",body:JSON.stringify(health)});
+      });
+      try{
+        await twitterRow.locator('button[data-author-add="bottom"]').click();
+        await connectorInline.getByLabel("Author profile URL",{exact:true}).fill("https://x.com/duringpoll");
+        await connectorInline.getByRole("button",{name:"Add author",exact:true}).click();
+        const queued=twitterRow.locator(".watched-author").filter({hasText:"@duringpoll"});
+        await queued.getByText("Addition queued",{exact:true}).waitFor();
+        assert.equal(await queued.getByRole("button",{name:"Edit",exact:true}).isEnabled(),true);
+        assert.equal(await twitterRow.locator('button[data-author-add="bottom"]').isEnabled(),true);
+      }finally{await page.unroute(configurePath);}
       assert.equal(await twitterRow.getByRole("button",{name:"Run once",exact:true}).isDisabled(),true);
       assert.equal(await twitterRow.getByRole("button",{name:"Delete connector",exact:true}).isDisabled(),true);
       assert.equal(await twitterRow.getByRole("button",{name:"Pause",exact:true}).isEnabled(),true);

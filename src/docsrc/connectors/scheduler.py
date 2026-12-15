@@ -461,6 +461,7 @@ class Scheduler:
                    "provider_next_at":gate,"provider_pause_until":pause}
         return {"id":row["id"],"definition":definition,"revision":row["config_revision"],
                 "generation":row["generation"],"enabled":bool(row["enabled"]),"status_at":_stamp(now),
+                "pending_configuration":accounting.get("pending_configuration"),
                 "due_at":row["due_at"],"last_attempt":row["last_attempt"],"last_success":row["last_success"],
                 "lease_until":row["lease_until"],"failure_count":row["failure_count"],"coverage":row["coverage"],
                 "counts":accounting["page"],"window_summary":accounting["window"],"intake_totals":totals,
@@ -516,32 +517,67 @@ class Scheduler:
                 self._owner(actor,prior["collection"])
                 if expected_revision is None:
                     raise Conflict("this collection already has a "+normalized.kind+" connector; edit the existing connector")
-                if expected_revision!=prior["config_revision"]:
+                row=self._row(normalized.id)
+                accounting=_poll_counts(row["counts"])
+                pending=accounting.get("pending_configuration")
+                edit_revision=pending["revision"] if pending else row["config_revision"]
+                if expected_revision!=edit_revision:
                     raise Conflict("connector revision changed; inspect before editing")
-                if twitter:
-                    row=self._row(normalized.id)
-                    old_definition,old_config,accounts,selected=self._twitter_state(row)
-                    if prior["scope_digest"]!=scope:
-                        raise Conflict("connector identity or collection changed")
-                    if encoded!=prior["definition"]:
-                        if row["lease_until"] and row["lease_until"]>now or self.db.execute(
-                                "SELECT 1 FROM connector_batches WHERE instance_id=?",(normalized.id,)).fetchone():
-                            raise Conflict("finish the active poll or pending batch before editing watched authors")
-                        accounting=_poll_counts(row["counts"])
-                        attribution=accounting["intake_by_author"]
-                        accounts=ts.update_configuration(old_definition,old_config,normalized,config,accounts,self.clock())
-                        accounting.update(author_schedule=accounts,selected_author=selected if selected in accounts else None,
-                            intake_by_author={key:attribution.get(key,{}) for key in accounts})
-                        self.db.execute("UPDATE connector_runtime SET counts=?,due_at=? WHERE instance_id=?",
-                            (_json(accounting),ts.schedule_due(config,accounts,self.clock()),normalized.id))
-                elif scope!=prior["scope_digest"]:
-                    raise Conflict("discovery scope or initial window changed; delete the paused connector before recreating it")
-                if encoded!=prior["definition"]:
-                    self.db.execute("UPDATE connector_instances SET definition=?,scope_digest=?,config_revision=config_revision+1 WHERE id=?",
-                                    (encoded,scope,normalized.id))
-                    self.db.execute("UPDATE connector_runtime SET lease_epoch=lease_epoch+1,lease_until=NULL WHERE instance_id=?",
-                                    (normalized.id,))
+                if scope!=row["scope_digest"]:
+                    raise Conflict("connector identity or discovery scope changed; delete the paused connector before recreating it")
+                desired=pending["definition"] if pending else json.loads(row["definition"])
+                if normalized.model_dump(mode="json")!=desired:
+                    # Validate author transitions now, but recompute runtime
+                    # state at the checkpoint using the then-current cursors.
+                    self._configuration_state(row,normalized,config,_poll_counts(row["counts"]))
+                    accounting["pending_configuration"]={"definition":normalized.model_dump(mode="json"),
+                        "revision":max(edit_revision,row["config_revision"])+1}
+                    self.db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",
+                                    (_json(accounting),normalized.id))
+        self._apply_pending_configuration(normalized.id)
         return self._view(self._row(normalized.id))
+
+    def _configuration_state(self,row,definition: ScheduleDefinition,config,accounting: dict) -> str | None:
+        """Project changed settings without resetting established discovery windows."""
+        if definition.kind!="twitter" or not isinstance(config,TwitterSettings):
+            return row["due_at"]
+        old_definition,old_config,accounts,selected=self._twitter_state(row)
+        attribution=accounting["intake_by_author"]
+        accounts=ts.update_configuration(old_definition,old_config,definition,config,accounts,self.clock())
+        accounting.update(author_schedule=accounts,selected_author=selected if selected in accounts else None,
+                          intake_by_author={key:attribution.get(key,{}) for key in accounts})
+        return ts.schedule_due(config,accounts,self.clock())
+
+    def _apply_pending_configuration(self,instance_id: str) -> bool:
+        row=self._row(instance_id)
+        accounting=_poll_counts(row["counts"])
+        pending=accounting.get("pending_configuration")
+        if not pending or (row["lease_until"] and row["lease_until"]>_stamp(self.clock())):
+            return False
+        if self.db.execute("SELECT 1 FROM connector_batches WHERE instance_id=?",(instance_id,)).fetchone():
+            return False
+        from docsrc.core.collections import require_collection_writable
+        require_collection_writable(self.db,row["collection"])
+        definition,_,config=validate(ScheduleDefinition.model_validate(pending["definition"]),self.registry)
+        due=self._configuration_state(row,definition,config,accounting)
+        accounting.pop("pending_configuration")
+        with self.db:
+            self.db.execute("UPDATE connector_instances SET definition=?,config_revision=? WHERE id=?",
+                            (_json(definition.model_dump(mode="json")),pending["revision"],instance_id))
+            self.db.execute("""UPDATE connector_runtime SET counts=?,due_at=?,lease_epoch=lease_epoch+1,lease_until=NULL
+                            WHERE instance_id=?""",(_json(accounting),due,instance_id))
+        return True
+
+    def _advance_control_revision(self,row) -> None:
+        # Control operations fence active workers independently of edits.
+        # Never reuse a token that already identified a different desired definition.
+        accounting=_poll_counts(row["counts"])
+        pending=accounting.get("pending_configuration")
+        revision=max(row["config_revision"],pending["revision"] if pending else 0)+1
+        if pending:
+            pending["revision"]=revision+1
+            self.db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",(_json(accounting),row["id"]))
+        self.db.execute("UPDATE connector_instances SET config_revision=? WHERE id=?",(revision,row["id"]))
 
     def control(self,actor: Actor,instance_id: str,expected_revision: int,*,enabled: bool) -> dict:
         row=self._row(instance_id)
@@ -554,10 +590,12 @@ class Scheduler:
             pending=selected if self.db.execute("SELECT 1 FROM connector_batches WHERE instance_id=? AND state='ready'",(instance_id,)).fetchone() else None
             due=ts.schedule_due(config,accounts,self.clock(),pending=pending)
         with self.db:
-            self.db.execute("UPDATE connector_instances SET enabled=?,config_revision=config_revision+1 WHERE id=?",
+            self._advance_control_revision(row)
+            self.db.execute("UPDATE connector_instances SET enabled=? WHERE id=?",
                             (int(enabled),instance_id))
             self.db.execute("""UPDATE connector_runtime SET lease_epoch=lease_epoch+1,lease_until=NULL,
                               due_at=? WHERE instance_id=?""",(due,instance_id))
+        self._apply_pending_configuration(instance_id)
         return self._view(self._row(instance_id))
 
     def delete(self,actor: Actor,instance_id: str,expected_revision: int,generation: str) -> dict:
@@ -628,9 +666,10 @@ class Scheduler:
                 self.db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",(_json(accounting),instance_id))
             classifier.cancel_pending(self.db,collection,principal,self.clock())
             self.db.execute("UPDATE connector_batches SET state='cleanup',plan='{}' WHERE instance_id=?",(instance_id,))
-            self.db.execute("UPDATE connector_instances SET config_revision=config_revision+1 WHERE id=?",(instance_id,))
+            self._advance_control_revision(self._row(instance_id))
             self.db.execute("UPDATE connector_runtime SET error_code='operator_discarded_pending',lease_epoch=lease_epoch+1 WHERE instance_id=?",(instance_id,))
         recover_batches(self.library)
+        self._apply_pending_configuration(instance_id)
         return self._view(self._row(instance_id))
 
     def due(self, *, limit: int=1, collections: frozenset[str] | None = None) -> list[str]:
@@ -1085,6 +1124,7 @@ class Scheduler:
             if lease.author_key is not None:
                 self._checkpoint_author(lease,completed=not continuation)
         recover_batches(self.library)
+        self._apply_pending_configuration(lease.instance_id)
         return self._view(self._row(lease.instance_id))
 
     def _checkpoint_author(self,lease: Lease,*,completed: bool=False,provider_pause: str | None=None) -> None:
@@ -1194,6 +1234,7 @@ class Scheduler:
                             WHERE instance_id=?""",(failures,code,retry_at,_json(accounting),lease.instance_id))
             if lease.author_key is not None:
                 self._checkpoint_author(lease,provider_pause=retry_at if code=="rate_limited" else None)
+        self._apply_pending_configuration(lease.instance_id)
         result=self._view(self._row(lease.instance_id))
         result["error_detail"]=detail
         return result
@@ -1212,6 +1253,8 @@ class Scheduler:
                 expected_generation is not None and expected_generation!=row["generation"]):
             raise Conflict("connector revision or generation changed")
         self.library.recover()
+        if self._apply_pending_configuration(instance_id):
+            expected_revision=self._row(instance_id)["config_revision"]
         row=self._row(instance_id)
         author_key=None
         if json.loads(row["definition"])["kind"]=="twitter":
@@ -1267,6 +1310,16 @@ class Scheduler:
         return run_inline(self.run_due_steps(actor,limit=limit))
 
     def run_due_steps(self,actor: Actor,*,limit: int=1,mutate: Callable=lambda work:work()):
+        # Recover queued edits even if the connector was paused or the
+        # service stopped after checkpointing but before applying them.
+        if actor.can_manage_identity and actor.can_review:
+            for row in self.db.execute("""SELECT i.id,i.collection FROM connector_instances i
+                JOIN connector_runtime r ON r.instance_id=i.id
+                WHERE json_type(r.counts,'$.pending_configuration')='object'
+                AND NOT EXISTS (SELECT 1 FROM collection_transfers t WHERE t.collection=i.collection)""").fetchall():
+                if row["collection"] in actor.collections:
+                    self._owner(actor,row["collection"])
+                    self._apply_pending_configuration(row["id"])
         results=[]
         for id in self.due(limit=limit,collections=actor.collections):
             results.append((yield from self.poll_steps(actor,id,manual=False,mutate=mutate)))

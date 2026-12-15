@@ -789,7 +789,10 @@ async function refreshConnectors(){
     if(generation!==connectorLoad||request!==connectorStatusLoad)return;
     if(!Array.isArray(data.items))throw Error("Invalid connector status.");
     const configurationChanged=data.classifier?.revision!==connectorClassifier?.revision||
-      data.items.some(next=>connectorItems.find(item=>item.generation===next.generation)?.revision!==next.revision);
+      data.items.some(next=>{
+        const previous=connectorItems.find(item=>item.generation===next.generation);
+        return !previous||previous.revision!==next.revision||editableConnectorRevision(previous)!==editableConnectorRevision(next);
+      });
     connectorItems=data.items;
     renderConnectorScheduler(data.scheduler);
     renderConnectorClassifier(data.classifier);
@@ -868,6 +871,12 @@ function resolveSourcePolicy(parent,override){
   for(const [key] of rubricFields)rubric[key]=[rubric[key],addition[key]].filter(v=>v?.trim()).join("\n\n");
   for(const [key] of exampleGroups)rubric[key]=[...(rubric[key]||[]),...(addition[key]||[])];
   return {...parent,...fields,classifier:rubric};
+}
+function editableConnectorDefinition(item){return item.pending_configuration?.definition||item.definition;}
+function editableConnectorRevision(item){return item.pending_configuration?.revision??item.revision;}
+function hasConnectorOverrides(policy){
+  return ["admission","archive","delivery_enabled"].some(key=>policy[key]!=null)||
+    Object.values(policy.classifier||{}).some(value=>Array.isArray(value)?value.length>0:!!value?.trim());
 }
 function connectorOverrides(definition){return definition.policy??legacySourcePolicy(definition.admission_default);}
 function connectorPolicy(definition,parent=collectionPolicy()){
@@ -1606,12 +1615,14 @@ function renderConnectors(items,force=false){
     const progress=item.progress||{},localBusy=connectorBusy.has(item.generation);
     const running=["discovering","admitting"].includes(progress.phase);
     const definition=item.definition,twitter=definition.kind==="twitter"&&Array.isArray(item.authors);
+    const desired=editableConnectorDefinition(item);
     const focusedStamp=focusedChart?.generation===item.generation?focusedChart.stamp:null;
     badge(states,item.enabled?"enabled":"paused");
     if(running||localBusy)badge(states,"running","warn");
     else if(!twitter&&item.error_code)badge(states,"poll failed","danger");
     else if(!twitter&&item.coverage)badge(states,item.coverage==="provider_window"?"Window finished (provider-limited)":item.coverage);
     if(item.pending_batch&&!running)badge(states,"Pending batch","warn");
+    if(item.pending_configuration)quietText(row,"Configuration queued · applies after the current poll or pending batch settles.");
     const act=async(action,digest=null,authorUrl=null)=>{
       if(connectorBusy.has(item.generation)||connectorEditPanel)return;
       const sweep=action==="poll"&&twitter&&!authorUrl;
@@ -1632,17 +1643,21 @@ function renderConnectors(items,force=false){
           values.filter(x=>x==="continuation").length+" with more pages";
       };
       connectorBusy.add(item.generation);
-      let result,stop=null;
+      let result,stop=null,revision=item.revision,latest=item;
       try{
         while(queue.length&&stillHere()){
           const target=queue.shift(),url=target.author_url;
+          if(action==="poll"&&url&&latest!==item){
+            const currentAuthor=latest.authors?.find(a=>a.author_url.toLowerCase()===url.toLowerCase());
+            if(!currentAuthor||sweep&&!currentAuthor.enabled&&!currentAuthor.pending_batch)continue;
+          }
           if(url)connectorPollAuthor.set(item.generation,url);
           renderConnectors(connectorItems);
           if(sweep)field("status").textContent=summary()+" · Polling @"+url.split("/").pop();
           let pacingRetries=0;
           while(stillHere()){
             result=await call("/api/v2/connectors/"+item.id+"/actions",
-              {revision:item.revision,action,generation:item.generation,...(digest?{digest}:{}),...(url?{author_url:url}:{})});
+              {revision,action,generation:item.generation,...(digest?{digest}:{}),...(url?{author_url:url}:{})});
             if(!stillHere())return;
             if(action==="poll"&&!result.deferred_reason&&sweep)
               outcomes.set(url,result.error_code?"failed":result.coverage==="continuation"?"continuation":"complete");
@@ -1658,9 +1673,13 @@ function renderConnectors(items,force=false){
           }
           if(!stillHere())return;
           if(action!=="poll")break;
-          if(result.generation!==item.generation||result.revision!==item.revision){
-            stop="Connector configuration changed; refresh before continuing.";break;
+          if(result.generation!==item.generation||result.enabled!==item.enabled){
+            stop="Connector monitoring state changed; refresh before continuing.";break;
           }
+          // A queued edit can become active at this page boundary. Continue
+          // the original pass against its returned revision, skipping removed
+          // or newly paused members instead of aborting unrelated authors.
+          revision=result.revision;latest=result;
           if(result.deferred_reason){
             stop=result.deferred_reason==="provider_pacing"?"Provider pacing: retry after "+shortDate(result.deferred_until):
               "No active author eligible for polling.";
@@ -1699,12 +1718,6 @@ function renderConnectors(items,force=false){
     };
     const controls=append(row,"div","");controls.className="toolbar connector-controls";
     const edit=button(controls,twitter?"Connector settings":"Edit",()=>connectorEditor(item,row,controls.nextSibling));
-    const editBlocked=running||localBusy||item.pending_batch;
-    const editReason=item.pending_batch?"Settle the pending batch before editing.":
-      running||localBusy?"Pause recurring polling or let the current poll finish before editing.":"";
-    edit.disabled=editBlocked;edit.title=editReason;
-    if(editBlocked)quietText(row,item.pending_batch?"Settings locked until the current batch is settled.":
-      item.enabled&&!localBusy?"Polling in progress. Pause to edit settings.":"Settings locked while the current action runs.");
     quietText(row,policyLine(connectorPolicy(definition)));
     if(twitter){
       const capacity=item.provider_schedule;
@@ -1726,8 +1739,8 @@ function renderConnectors(items,force=false){
         add.classList.add("author-edit-trigger");
         add.dataset.authorAdd=position;
         const draft=authorDrafts.get(authorDraftKey(item,null));
-        add.disabled=editBlocked||item.authors.length>=100||!!draft;
-        add.title=editReason||(item.authors.length>=100?"Maximum 100 watched authors.":"");
+        add.disabled=desired.settings.accounts.length>=100||!!draft;
+        add.title=desired.settings.accounts.length>=100?"Maximum 100 watched authors.":"";
         if(draft?.position===position){
           row.append(draft.panel);
           for(const editor of draft.panel.querySelectorAll(".classifier-policy-editor,.author-provider-fields"))
@@ -1737,16 +1750,20 @@ function renderConnectors(items,force=false){
       addAuthorControl("top");
       const group=append(row,"div","");group.className="watched-authors";
       const changeAuthor=async(author,remove=false)=>{
-        if(connectorBusy.has(item.generation)||connectorEditPanel)throw Error("Finish the current connector operation first.");
-        connectorBusy.add(item.generation);renderConnectors(connectorItems);
-        try{
-          const accounts=remove?definition.settings.accounts.filter(a=>a.author_url!==author.author_url):
-            definition.settings.accounts.map(a=>a.author_url===author.author_url?{...a,enabled:!author.enabled}:a);
-          await call("/api/v2/connectors/configure",{definition:{...definition,settings:{...definition.settings,accounts}},
-            revision:item.revision});
-          await refreshConnectors();field("status").textContent=remove?"Author removed; collected content retained.":
-            author.enabled?"Author paused.":"Author resumed.";
-        }finally{connectorBusy.delete(item.generation);renderConnectors(connectorItems);}
+        if(connectorEditPanel||authorSaveBusy)throw Error("Finish saving the current edit first.");
+        const matching=a=>a.author_url.toLowerCase()===author.author_url.toLowerCase();
+        const account=desired.settings.accounts.find(matching);
+        if(!account)throw Error("Author removal is already queued.");
+        const accounts=remove?desired.settings.accounts.filter(a=>!matching(a)):
+          desired.settings.accounts.map(a=>matching(a)?{...a,enabled:!account.enabled}:a);
+        const saved=await call("/api/v2/connectors/configure",{definition:{...desired,settings:{...desired.settings,accounts}},
+          revision:editableConnectorRevision(item)});
+        ++connectorStatusLoad;
+        connectorItems=connectorItems.map(x=>x.id===saved.id?saved:x);
+        renderConnectors(connectorItems,true);
+        try{await refreshConnectors();}catch{/* committed result already shown */}
+        field("status").textContent=saved.pending_configuration?"Author change queued.":remove?"Author removed; collected content retained.":
+          account.enabled?"Author paused.":"Author resumed.";
       };
       for(const author of item.authors){
         const a=append(group,"section","");a.className="watched-author";
@@ -1791,22 +1808,36 @@ function renderConnectors(items,force=false){
         if(authorProgress||localAuthor||pending)connectorProgress(a,authorProgress,inProgress,pending);
         connectorWindowStats(a,author);
         const tools=append(a,"div","");tools.className="toolbar";
+        const desiredAuthor=desired.settings.accounts.find(x=>x.author_url.toLowerCase()===author.author_url.toLowerCase());
         const authorEdit=button(tools,"Edit",()=>authorEditor(item,author,a));authorEdit.classList.add("author-edit-trigger");
-        const pause=button(tools,author.enabled?"Pause author":"Resume author",()=>changeAuthor(author));
+        const pause=button(tools,desiredAuthor?.enabled?"Pause author":"Resume author",()=>changeAuthor(author));
         const poll=button(tools,"Poll now",()=>act("poll",null,author.author_url));
         const remove=button(tools,"Remove author",()=>deferDestructive("Removing @"+author.author_url.split("/").pop(),[a.dataset.undoKey],()=>changeAuthor(author,true)),"danger");
-        authorEdit.disabled=pause.disabled=editBlocked;
-        authorEdit.title=pause.title=editReason;
+        authorEdit.disabled=pause.disabled=!desiredAuthor;
+        if(!desiredAuthor)quietText(a,"Removal queued.");
+        else if(desiredAuthor.enabled!==author.enabled)quietText(a,desiredAuthor.enabled?"Resume queued.":"Pause queued.");
         poll.disabled=running||localBusy||(item.pending_batch&&!pending);
         if(poll.disabled)poll.title=item.pending_batch&&!pending?"Settle the other author's pending batch first.":"A poll or connector action is already in progress.";
-        remove.disabled=authorEdit.disabled||item.authors.length<=1;
-        remove.title=editReason||(item.authors.length<=1?"Keep at least one watched author.":"");
+        remove.disabled=!desiredAuthor||desired.settings.accounts.length<=1;
+        remove.title=desired.settings.accounts.length<=1?"Keep at least one watched author.":"";
         const draft=authorDrafts.get(authorDraftKey(item,author.author_url));
         if(draft){
           a.append(draft.panel);authorEdit.disabled=true;
           for(const editor of draft.panel.querySelectorAll(".classifier-policy-editor,.author-provider-fields"))
             editor.dispatchEvent(new Event("policyrefresh"));
         }
+      }
+      for(const queued of desired.settings.accounts.filter(x=>!item.authors.some(a=>a.author_url.toLowerCase()===x.author_url.toLowerCase()))){
+        const a=append(group,"section","");a.className="watched-author";
+        a.dataset.author=queued.author_url;a.dataset.undoKey="author:"+item.generation+":"+queued.author_url;
+        const heading=append(a,"div","");heading.className="row-heading";
+        append(heading,"h3","@"+queued.author_url.split("/").pop());badge(heading,"Addition queued","warn");
+        const tools=append(a,"div","");tools.className="toolbar";
+        const edit=button(tools,"Edit",()=>authorEditor(item,queued,a));edit.classList.add("author-edit-trigger");
+        const remove=button(tools,"Remove author",()=>deferDestructive("Removing @"+queued.author_url.split("/").pop(),[a.dataset.undoKey],()=>changeAuthor(queued,true)),"danger");
+        remove.disabled=desired.settings.accounts.length<=1;
+        const draft=authorDrafts.get(authorDraftKey(item,queued.author_url));
+        if(draft){a.append(draft.panel);edit.disabled=true;}
       }
       addAuthorControl("bottom");
     }else{
@@ -1875,7 +1906,7 @@ function connectorEditor(item,host=null,before=null) {
     if(value!==undefined)el.value=value;
     return el;
   }
-  const definition=item?.definition||{};
+  const definition=item?editableConnectorDefinition(item):{};
   const kind=labeled("Kind","select");
   for(const entry of connectorKinds){
     if(!item&&connectorItems.some(x=>x.definition.kind===entry.kind))continue;
@@ -1891,7 +1922,15 @@ function connectorEditor(item,host=null,before=null) {
   const mode=labeled("Initial collection","select");
   const days=labeled("Backfill days","input",definition.backfill_days||7);days.type="number";days.min="1";days.max="90";
   form.className="form-grid";
-  const readPolicy=classifierPolicyEditor(form,connectorOverrides(definition),collectionPolicyForEditor,{prefix:"Default"});
+  const overrides=connectorOverrides(definition);
+  const customizeRow=append(form,"div","");customizeRow.className="toolbar";
+  const customize=button(customizeRow,"Customize connector policy",()=>{
+    policyPanel.hidden=false;customizeRow.hidden=true;
+  });
+  help(customize,"Optional. By default, authors use the collection policy. Customize only if this connector needs different defaults.");
+  const readPolicy=classifierPolicyEditor(form,overrides,collectionPolicyForEditor,{prefix:"Default"});
+  const policyPanel=form.querySelector(".classifier-policy-editor");
+  policyPanel.hidden=!hasConnectorOverrides(overrides);customizeRow.hidden=!policyPanel.hidden;
   const settings=append(form,"fieldset","");settings.className="provider-fields";
   let readSettings;
   function updateMode(){
@@ -1937,12 +1976,12 @@ function connectorEditor(item,host=null,before=null) {
     // has begun, neither button may initiate a competing action.
     save.disabled=cancel.disabled=true;form.setAttribute("aria-busy","true");
     try{
-      const saved=await call("/api/v2/connectors/configure",{definition:updated,revision:item?.revision??null});
+      const saved=await call("/api/v2/connectors/configure",{definition:updated,revision:item?editableConnectorRevision(item):null});
       ++connectorStatusLoad;
       connectorItems=[...connectorItems.filter(x=>x.id!==saved.id),saved];
       closeConnectorEditor();
       try{await refreshConnectors();}catch{/* committed result already shown */}
-      field("status").textContent="Connector configuration saved.";
+      field("status").textContent=saved.pending_configuration?"Connector configuration queued.":"Connector configuration saved.";
     }finally{
       save.disabled=cancel.disabled=false;form.removeAttribute("aria-busy");
     }
@@ -1971,13 +2010,13 @@ function authorEditor(item,author,host,before=null,position="top"){
   syncAuthorDraftControls();
   append(panel,"h4",author?"Edit @"+author.author_url.split("/").pop():"Add watched author");
   const form=append(panel,"form","");form.className="form-grid";
-  const definition=item.definition;
+  const definition=editableConnectorDefinition(item);
   const settings=append(form,"div","");settings.className="provider-fields author-provider-fields";
-  const currentDefinition=()=>connectorItems.find(x=>x.generation===item.generation)?.definition||definition;
+  const currentDefinition=()=>{const current=connectorItems.find(x=>x.generation===item.generation);return current?editableConnectorDefinition(current):definition;};
   const read=providerSettings(settings,"twitter",definition.settings,{editing:true,definition,authorStates:item.authors,
     policyParent:()=>connectorPolicy(currentDefinition(),collectionPolicyForEditor()),
     inheritanceScope:key=>authorInheritance(connectorOverrides(currentDefinition()),key),settingsParent:()=>currentDefinition().settings,
-    authorMode:author?.author_url??null});
+    authorMode:author?definition.settings.accounts.find(a=>a.author_url.toLowerCase()===author.author_url.toLowerCase())?.author_url:null});
   const actions=append(form,"div","");actions.className="toolbar";
   const save=append(actions,"button",author?"Save changes":"Add author");save.type="submit";save.className="primary";
   function close(){
@@ -1998,21 +2037,21 @@ function authorEditor(item,author,host,before=null,position="top"){
       connectorItems=status.items;
       const current=status.items.find(x=>x.id===item.id&&x.generation===item.generation);
       if(!current)throw Error("Connector changed. Cancel and reopen the editor.");
-      if(current.pending_batch||["discovering","admitting"].includes(current.progress?.phase))throw Error("Wait for the current poll to finish.");
-      const accounts=current.definition.settings.accounts;
+      const desired=editableConnectorDefinition(current);
+      const accounts=desired.settings.accounts;
       const sameAuthor=a=>a.author_url.toLowerCase()===author?.author_url.toLowerCase();
       if(author&&JSON.stringify(accounts.find(sameAuthor))!==JSON.stringify(original.find(sameAuthor)))
         throw Error("This author was changed elsewhere. Cancel and reopen the editor.");
       if(!author&&accounts.some(a=>a.author_url.toLowerCase()===replacement.author_url.toLowerCase()))
         throw Error("This author is already configured.");
-      const updated={...current.definition,settings:{...current.definition.settings,
+      const updated={...desired,settings:{...desired.settings,
         accounts:author?accounts.map(a=>sameAuthor(a)?replacement:a):[...accounts,replacement]}};
-      const saved=await call("/api/v2/connectors/configure",{definition:updated,revision:current.revision});
+      const saved=await call("/api/v2/connectors/configure",{definition:updated,revision:editableConnectorRevision(current)});
       ++connectorStatusLoad;
       connectorItems=connectorItems.map(x=>x.id===saved.id?saved:x);
       authorSaveBusy=null;close();
       try{await refreshConnectors();}catch{/* committed result already shown */}
-      field("status").textContent=author?"Author configuration saved.":"Author added.";
+      field("status").textContent=saved.pending_configuration?"Author configuration queued.":author?"Author configuration saved.":"Author added.";
     }finally{if(authorSaveBusy===key)authorSaveBusy=null;save.disabled=cancel.disabled=false;form.removeAttribute("aria-busy");}
   });
   panel.scrollIntoView({block:"nearest"});
