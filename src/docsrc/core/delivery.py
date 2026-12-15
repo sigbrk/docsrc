@@ -79,13 +79,18 @@ def _enqueue(db: sqlite3.Connection, collection: str, subscription: str, event: 
 
 
 def register_accepted(library: Library, collection: str, source: str, version: str,
-                      prior_version: str | None, accepted_at: str) -> None:
+                      prior_version: str | None, accepted_at: str, *, delivery_enabled: bool=True) -> None:
     """Called only inside the accepted-version publication transaction."""
     db = library.db
     if not db.in_transaction:
         raise IntegrityError("delivery event requires publication transaction")
     event = _event(library, collection, source, version, prior_version, "accepted",
                    fingerprint(_manifest(db,version)), None, accepted_at)
+    # Keep the stable header for lifecycle/revocation even when no content
+    # offers are authorized. Current backfill must honor the same denial.
+    if not delivery_enabled:
+        db.execute("INSERT INTO admission_delivery_blocks VALUES (?,?)",(collection,version))
+        return
     for r in db.execute("SELECT id FROM consumer_subscriptions WHERE collection=? AND state<>'revoked'",
                         (collection,)).fetchall():
         _enqueue(db, collection, r[0], event["id"], accepted_at)
@@ -183,7 +188,9 @@ def create_subscription(library: Library, actor: Actor, collection: str, name: s
                 SELECT e.collection,?,e.id,'pending',? FROM delivery_events e
                 JOIN sources s ON s.collection=e.collection AND s.id=e.source_id
                 WHERE e.collection=? AND e.kind='accepted' AND s.visibility='active'
-                AND s.current_version_id=e.version_id""",(id,now,collection))
+                AND s.current_version_id=e.version_id
+                AND NOT EXISTS (SELECT 1 FROM admission_delivery_blocks b
+                    WHERE b.collection=e.collection AND b.version_id=e.version_id)""",(id,now,collection))
     return _view(db,_subscription(db,id,collection))
 
 

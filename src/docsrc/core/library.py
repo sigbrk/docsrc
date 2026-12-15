@@ -729,8 +729,15 @@ class Library:
                     raise IntegrityError("source no longer matches save intent")
                 write_projection(self.db, projection)
                 from .delivery import register_accepted
+                from .admission_classifier import delivery_allowed
+                allowed=delivery_allowed(self.db,plan["collection"],plan["actor"],plan["request_id"])
+                # A metadata-only correction is not new source delivery consent.
+                if previous and plan["provenance"]["producer"]=="metadata-reconcile" and self.db.execute(
+                        "SELECT 1 FROM admission_delivery_blocks WHERE collection=? AND version_id=?",
+                        (plan["collection"],previous["version_id"])).fetchone():
+                    allowed=False
                 register_accepted(self,plan["collection"],plan["source_id"],plan["version_id"],
-                                  previous["version_id"] if previous else None,plan["accepted_at"])
+                                  previous["version_id"] if previous else None,plan["accepted_at"],delivery_enabled=allowed)
                 if plan["resave_of"] is not None:
                     digest=identity_digest(SourceIdentity(**plan["identity"]))
                     changed=self.db.execute("""DELETE FROM suppressed_identities

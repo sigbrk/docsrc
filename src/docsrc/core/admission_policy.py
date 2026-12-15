@@ -1,0 +1,234 @@
+"""Typed prospective collection/source policies for admission, not semantic indexing."""
+from __future__ import annotations
+
+from typing import Literal
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from .models import AdmissionPolicy, fingerprint
+from .semantic_provider import parse_model
+
+Admission = Literal["automatic","review"]
+Archive = Literal["all","all_relevant","relevant_and_durable","none"]
+Relevance = Literal["relevant","irrelevant","uncertain"]
+ArchivalValue = Literal["durable","ephemeral","uncertain"]
+Sensitivity = Literal["time_sensitive","not_time_sensitive","uncertain"]
+Horizon = Literal["hours","days","weeks","unknown"]
+
+
+class Typed(BaseModel):
+    model_config=ConfigDict(extra="forbid",allow_inf_nan=False)
+
+
+class Example(Typed):
+    excerpt: str=Field(min_length=1,max_length=2048)
+    relevance: Relevance|None=None
+    archival_value: ArchivalValue|None=None
+    time_sensitivity: Sensitivity|None=None
+    horizon: Horizon|None=None
+    explanation: str=Field(default="",max_length=512)
+
+    @model_validator(mode="after")
+    def labels(self):
+        if not self.excerpt.strip() or not any((self.relevance,self.archival_value,self.time_sensitivity)):
+            raise ValueError("example needs text and at least one expected label")
+        if self.horizon is not None and self.time_sensitivity!="time_sensitive":
+            raise ValueError("example horizon requires a time-sensitive label")
+        return self
+
+
+class RubricOverride(Typed):
+    research_interests: str|None=Field(default=None,max_length=4096)
+    relevance_boundaries: str|None=Field(default=None,max_length=4096)
+    archival_criteria: str|None=Field(default=None,max_length=4096)
+    time_sensitivity_criteria: str|None=Field(default=None,max_length=4096)
+    positive_examples: list[Example]|None=Field(default=None,max_length=12)
+    negative_examples: list[Example]|None=Field(default=None,max_length=12)
+    borderline_examples: list[Example]|None=Field(default=None,max_length=12)
+
+
+class Rubric(RubricOverride):
+    research_interests: str=Field(default="",max_length=4096)
+    relevance_boundaries: str=Field(default="",max_length=4096)
+    archival_criteria: str=Field(default="",max_length=4096)
+    time_sensitivity_criteria: str=Field(default="",max_length=4096)
+    positive_examples: list[Example]=Field(default_factory=list,max_length=12)
+    negative_examples: list[Example]=Field(default_factory=list,max_length=12)
+    borderline_examples: list[Example]=Field(default_factory=list,max_length=12)
+
+    def render(self) -> str:
+        """Deterministic operator-authored criteria; never interpolate source text."""
+        lines=[]
+        for label,field in (
+            ("Research interests","research_interests"),("Relevance boundaries","relevance_boundaries"),
+            ("Archival criteria","archival_criteria"),("Time-sensitivity criteria","time_sensitivity_criteria"),
+        ):
+            lines.extend(("# "+label,getattr(self,field) or "(not specified)",""))
+        for label,field in (("Positive examples","positive_examples"),("Negative examples","negative_examples"),
+                            ("Borderline examples","borderline_examples")):
+            lines.append("# "+label)
+            for example in getattr(self,field):
+                lines.append("- Excerpt: "+example.excerpt)
+                lines.append("  Expected: "+", ".join(k+"="+str(v) for k,v in example.model_dump().items()
+                    if k not in {"excerpt","explanation"} and v is not None))
+                if example.explanation:
+                    lines.append("  Explanation: "+example.explanation)
+            lines.append("")
+        return "\n".join(lines)
+
+
+class PolicyOverride(Typed):
+    admission: Admission|None=None
+    archive: Archive|None=None
+    delivery_enabled: bool|None=Field(default=None,strict=True)
+    classifier: RubricOverride|None=None
+
+
+class SourcePolicy(Typed):
+    admission: Admission="review"
+    archive: Archive="all"
+    delivery_enabled: bool=Field(default=True,strict=True)
+    classifier: Rubric=Field(default_factory=Rubric)
+
+    def resolve(self,override: PolicyOverride|None) -> SourcePolicy:
+        if override is None:
+            return self.model_copy(deep=True)
+        fields=override.model_dump(exclude_none=True)
+        rubric=fields.pop("classifier",{})
+        return SourcePolicy.model_validate({**self.model_dump(),**fields,
+            "classifier":{**self.classifier.model_dump(),**rubric}})
+
+
+def legacy_override(value: AdmissionPolicy|None) -> PolicyOverride|None:
+    # Preserve existing explicit Save/Stage/Classify behavior. A newly
+    # unspecified setting inherits the collection's prospective defaults.
+    if value is None:
+        return None
+    return PolicyOverride(admission="automatic" if value==AdmissionPolicy.AUTO_SAVE else "review",
+                          archive="all" if value==AdmissionPolicy.AUTO_SAVE else None)
+
+
+class Thresholds(Typed):
+    relevance_positive: float=Field(default=.80,ge=0,le=1)
+    relevance_negative: float=Field(default=.95,ge=0,le=1)
+    archival: float=Field(default=.80,ge=0,le=1)
+    time_sensitivity: float=Field(default=.80,ge=0,le=1)
+
+
+class ClassifierSettings(Typed):
+    schema_version: Literal[1]=1
+    enabled: bool=Field(default=False,strict=True)
+    allow_hosted: bool=Field(default=False,strict=True)
+    model: str=Field(default="codex",max_length=256)
+    defaults: SourcePolicy=Field(default_factory=SourcePolicy)
+    thresholds: Thresholds=Field(default_factory=Thresholds)
+    batch_size: int=Field(default=8,ge=1,le=32,strict=True)
+    max_item_bytes: int=Field(default=8192,ge=512,le=65536,strict=True)
+    max_input_tokens: int=Field(default=32768,ge=2048,le=262144,strict=True)
+    max_output_tokens: int=Field(default=4096,ge=1024,le=16384,strict=True)
+    daily_requests: int=Field(default=100,ge=1,le=10000,strict=True)
+    daily_tokens: int=Field(default=1000000,ge=1024,le=100000000,strict=True)
+    # Optional conservative operator-supplied price ceilings. Provider cost
+    # is tracked separately; a ceiling cannot guarantee a provider invoice.
+    daily_cost_usd: float|None=Field(default=None,gt=0,le=10000)
+    input_usd_per_million: float|None=Field(default=None,ge=0,le=10000)
+    output_usd_per_million: float|None=Field(default=None,ge=0,le=10000)
+    review_recovery_days: int=Field(default=14,ge=1,le=365,strict=True)
+
+    @model_validator(mode="after")
+    def valid(self):
+        parse_model(self.model)
+        if self.enabled and not self.allow_hosted:
+            raise ValueError("enabling classifier requires explicit hosted text egress permission")
+        prices=(self.input_usd_per_million,self.output_usd_per_million)
+        if self.daily_cost_usd is not None and (None in prices or sum(p or 0 for p in prices)==0):
+            raise ValueError("estimated cost budget requires operator-supplied input/output price ceilings")
+        return self
+
+
+class RelevanceJudgment(Typed):
+    label: Relevance
+    confidence: float=Field(ge=0,le=1,strict=True)
+
+
+class ArchivalJudgment(Typed):
+    label: ArchivalValue
+    confidence: float=Field(ge=0,le=1,strict=True)
+
+
+class TimeJudgment(Typed):
+    label: Sensitivity
+    confidence: float=Field(ge=0,le=1,strict=True)
+    horizon: Horizon|None=None
+
+    @model_validator(mode="after")
+    def meaningful_horizon(self):
+        if self.label!="time_sensitive" and self.horizon not in (None,"unknown"):
+            raise ValueError("known horizon requires time-sensitive label")
+        return self
+
+
+class Judgment(Typed):
+    relevance: RelevanceJudgment
+    archival_value: ArchivalJudgment
+    time_sensitivity: TimeJudgment
+    rationale: str=Field(max_length=512)
+
+    def effective(self,thresholds: Thresholds) -> dict:
+        result=self.model_dump(exclude={"rationale"})
+        for key,minimum in (
+            ("relevance",thresholds.relevance_negative if self.relevance.label=="irrelevant" else thresholds.relevance_positive),
+            ("archival_value",thresholds.archival),("time_sensitivity",thresholds.time_sensitivity),
+        ):
+            if result[key]["confidence"]<minimum:
+                result[key]["label"]="uncertain"
+        if result["time_sensitivity"]["label"]!="time_sensitive":
+            result["time_sensitivity"]["horizon"]="unknown"
+        return result
+
+
+class SlotJudgment(Judgment):
+    slot: int=Field(ge=0,le=31,strict=True)
+
+
+class BatchJudgments(Typed):
+    results: list[SlotJudgment]=Field(min_length=1,max_length=32)
+
+    def ordered(self,count: int) -> list[Judgment]:
+        if len(self.results)!=count or {r.slot for r in self.results}!=set(range(count)):
+            raise ValueError("inference slots do not correspond to the frozen batch")
+        return [Judgment.model_validate(r.model_dump(exclude={"slot"}))
+                for r in sorted(self.results,key=lambda r:r.slot)]
+
+
+def uncertain() -> dict:
+    return {"relevance":{"label":"uncertain","confidence":0.0},
+            "archival_value":{"label":"uncertain","confidence":0.0},
+            "time_sensitivity":{"label":"uncertain","confidence":0.0,"horizon":"unknown"}}
+
+
+def disposition(policy: SourcePolicy,effective: dict,*,stale: bool=False) -> str:
+    """First-slice deterministic disposition; never delete or release raw staging.
+
+    Delivery-only material is explicitly held for review until transient
+    custody and the expanded subscription protocol are qualified.
+    """
+    if stale or policy.admission=="review":
+        return "review"
+    relevance=effective["relevance"]["label"]
+    archival=effective["archival_value"]["label"]
+    if policy.archive=="all":
+        return "archive"
+    if relevance=="uncertain":
+        return "review"
+    if relevance=="irrelevant":
+        return "filter"
+    if policy.archive=="all_relevant" or policy.archive=="relevant_and_durable" and archival=="durable":
+        return "archive"
+    if policy.archive=="relevant_and_durable" and archival=="uncertain":
+        return "review"
+    return "delivery_pending" if policy.delivery_enabled else "filter"
+
+
+def rubric_digest(policy: SourcePolicy,reason: str) -> str:
+    return fingerprint({"schema_version":1,"rubric":policy.classifier.model_dump(mode="json"),
+                        "monitoring_reason":reason})

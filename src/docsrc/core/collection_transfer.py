@@ -53,6 +53,7 @@ DIRECT = (
     "semantic_note_projections", "semantic_note_intents",
     "semantic_review_settings", "semantic_provisional_topics",
     "semantic_review_documents", "semantic_pending_assignments", "semantic_reindex_results",
+    "admission_settings", "admission_runs", "admission_decisions", "admission_delivery_blocks",
 )
 SCOPE = {
     "collections": "id=?",
@@ -131,6 +132,8 @@ def _check_quiescent(db: sqlite3.Connection, collection: str) -> list[str]:
          "pause automatic semantic indexing before transfer"),
         ("SELECT 1 FROM semantic_jobs WHERE collection=? AND state='running'",
          "settle running semantic batch before transfer"),
+        ("SELECT 1 FROM admission_runs WHERE collection=? AND state='running'",
+         "settle interrupted admission classifier batch before transfer"),
         ("SELECT 1 FROM review_requests WHERE collection=? AND status='pending'",
          "unfinished review request"),
         ("SELECT 1 FROM sources WHERE collection=? AND visibility='deleting'",

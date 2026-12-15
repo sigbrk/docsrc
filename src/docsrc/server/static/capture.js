@@ -595,7 +595,7 @@ field("consumer-create").onsubmit=report(async()=>{
 });
 let connectorKinds=[];
 let connectorLoad=0,connectorStatusLoad=0,connectorSignature="",connectorItems=[];
-let connectorEditPanel=null,connectorScheduler=null;
+let connectorEditPanel=null,connectorScheduler=null,connectorClassifier=null,classifierSignature="";
 const connectorBusy=new Set(),connectorPollAuthor=new Map(),connectorActivitySelection=new Map();
 const connectorCountLabels={replayed:"Already processed",staged:"Sent to staging",duplicate:"Library duplicates",
   saved:"Saved",discarded:"Discarded",suppressed:"Suppressed"};
@@ -640,6 +640,7 @@ async function refreshConnectors(){
     if(generation!==connectorLoad||request!==connectorStatusLoad)return;
     if(!Array.isArray(data.items))throw Error("Invalid connector status.");
     renderConnectorScheduler(data.scheduler);
+    renderConnectorClassifier(data.classifier);
     renderConnectors(data.items);
   }catch(error){
     if(generation===connectorLoad&&request===connectorStatusLoad)renderConnectorScheduler(null,true);
@@ -651,7 +652,8 @@ async function connectors() {
     await refreshConnectors();return;
   }
   const generation=++connectorLoad;
-  connectorScheduler=null;field("connector-scheduler-status").hidden=true;
+  connectorScheduler=null;connectorClassifier=null;classifierSignature="";
+  field("connector-scheduler-status").hidden=true;field("connector-classifier").hidden=true;
   const create=field("connector-new");
   create.disabled=true;
   connectorKinds=[];
@@ -674,7 +676,210 @@ async function connectors() {
   connectorKinds=data.kinds;
   connectorSignature="";
   renderConnectorScheduler(data.scheduler);
+  renderConnectorClassifier(data.classifier);
   renderConnectors(data.items);
+}
+const archiveChoices=[
+  ["all","Archive everything","Keep all authorized discoveries, regardless of relevance."],
+  ["all_relevant","Archive all relevant documents","Includes relevant short-lived updates."],
+  ["relevant_and_durable","Archive relevant material worth keeping long-term","Keep material with lasting reference value."],
+  ["none","Never archive automatically","Explicit owner archival is still possible."]
+];
+const rubricFields=[["research_interests","Research interests"],["relevance_boundaries","Relevance boundaries"],
+  ["archival_criteria","Archival criteria"],["time_sensitivity_criteria","Time-sensitivity criteria"]];
+const exampleGroups=[["positive_examples","Positive examples"],["negative_examples","Negative examples"],
+  ["borderline_examples","Borderline examples"]];
+const basePolicy={admission:"review",archive:"all",delivery_enabled:true,classifier:
+  Object.fromEntries([...rubricFields.map(([k])=>[k,""]),...exampleGroups.map(([k])=>[k,[]])])};
+function collectionPolicy(){return connectorClassifier?.config?.defaults||basePolicy;}
+function legacySourcePolicy(value){
+  return value==="auto_save"?{admission:"automatic",archive:"all"}:value?{admission:"review"}:{};
+}
+function resolveSourcePolicy(parent,override){
+  const fields=Object.fromEntries(Object.entries(override||{}).filter(([k,v])=>k!=="classifier"&&v!=null));
+  const rubric=Object.fromEntries(Object.entries(override?.classifier||{}).filter(([k,v])=>v!=null));
+  return {...parent,...fields,classifier:{...parent.classifier,...rubric}};
+}
+function connectorPolicy(definition){
+  return resolveSourcePolicy(collectionPolicy(),definition.policy??legacySourcePolicy(definition.admission_default));
+}
+function policyLine(policy){
+  return (policy.admission==="automatic"?"Automatic":"Review")+" · "+
+    archiveChoices.find(([key])=>key===policy.archive)[1]+" · "+(policy.delivery_enabled?"Delivery enabled":"Delivery disabled");
+}
+function classifierControl(parent,label,value,options={}){
+  const wrap=append(parent,"label",label);
+  const input=append(wrap,options.choices?"select":options.area?"textarea":"input","");
+  input.setAttribute("aria-label",label);
+  if(options.choices)for(const [key,name] of options.choices)input.append(new Option(name,key));
+  else if(options.type)input.type=options.type;
+  if(options.type==="checkbox")input.checked=!!value;else input.value=String(value??"");
+  if(options.area){input.rows=3;input.maxLength=options.maxLength||4096;}
+  if(options.type==="number"){input.step=options.step||"1";if(options.min!=null)input.min=options.min;if(options.max!=null)input.max=options.max;}
+  if(options.required)input.required=true;
+  return input;
+}
+function classifierPolicyEditor(parent,value,parentPolicy,{baseline=false,prefix=""}={}){
+  value=value||{};
+  const panel=append(parent,"div","");panel.className="classifier-policy-editor";
+  append(panel,"h4",baseline?"Collection defaults":prefix==="Account"?"Author policy and rubric":prefix==="Author"?"Feed author policy and rubric":"Connector defaults");
+  const fields=append(panel,"div","");fields.className="classifier-policy-fields";
+  const controls=[];
+  function pick(key,label,choices){
+    const initial=value[key]??(baseline?parentPolicy()[key]:"");
+    const input=classifierControl(fields,label,initial,{choices:baseline?choices:[["","Inherit"],...choices]});
+    controls.push({key,input,choices});return input;
+  }
+  const admission=pick("admission",(prefix?prefix+" ":"")+"admission",[["automatic","Automatic"],["review","Review"]]);
+  const archive=pick("archive","Archive policy",archiveChoices.map(([k,label])=>[k,label]));
+  const delivery=pick("delivery_enabled","Delivery enabled",[["true","Yes"],["false","No"]]);
+  const description=quietText(panel,"");
+  const rubric=value.classifier||{},editors=[];
+  for(const [key,label] of rubricFields){
+    const group=append(panel,"div","");group.className="classifier-rubric-field";
+    const header=append(group,"div","");header.className="row-heading";
+    append(header,"strong",label);
+    const toggle=baseline?null:classifierControl(header,"Inherit "+label.toLowerCase(),rubric[key]==null,{type:"checkbox"});
+    let draft=rubric[key]??parentPolicy().classifier[key]??"";
+    const input=append(group,"textarea","");input.rows=3;input.maxLength=4096;input.setAttribute("aria-label",label);input.value=draft;
+    const refresh=()=>{input.disabled=!!toggle?.checked;if(input.disabled)input.value=parentPolicy().classifier[key]||"";};
+    if(toggle)toggle.onchange=()=>{if(toggle.checked)draft=input.value;else input.value=draft;refresh();};
+    input.oninput=()=>{if(!toggle?.checked)draft=input.value;};
+    editors.push({key,read:()=>toggle?.checked?null:input.value,refresh});refresh();
+  }
+  for(const [key,label] of exampleGroups){
+    const group=append(panel,"div","");group.className="classifier-example-group";
+    const header=append(group,"div","");header.className="row-heading";append(header,"strong",label);
+    const toggle=baseline?null:classifierControl(header,"Inherit "+label.toLowerCase(),rubric[key]==null,{type:"checkbox"});
+    const body=append(group,"div","");body.className="classifier-examples";
+    let entries=[],draft=structuredClone(rubric[key]??parentPolicy().classifier[key]??[]),shown=null;
+    const readExamples=()=>entries.map(e=>e.read());
+    function addExample(example={}){
+      const row=append(body,"div","");row.className="classifier-example";
+      const excerpt=classifierControl(row,label+" excerpt",example.excerpt||"",{area:true,maxLength:2048,required:true});
+      excerpt.parentElement.classList.add("classifier-example-text");
+      const select=(name,key,labels)=>classifierControl(row,name,example[key]||"",{choices:[["","Unspecified"],...labels.map(k=>[k,humanLabel(k)])]});
+      const relevance=select("Expected relevance","relevance",["relevant","irrelevant","uncertain"]);
+      const archival=select("Expected archival value","archival_value",["durable","ephemeral","uncertain"]);
+      const time=select("Expected time sensitivity","time_sensitivity",["time_sensitive","not_time_sensitive","uncertain"]);
+      const horizon=select("Expected horizon","horizon",["hours","days","weeks","unknown"]);
+      const explanation=classifierControl(row,"Example explanation",example.explanation||"",{area:true,maxLength:512});
+      explanation.parentElement.classList.add("classifier-example-text");
+      function horizonState(){horizon.disabled=time.value!=="time_sensitive";if(horizon.disabled)horizon.value="";}
+      time.onchange=horizonState;horizonState();
+      const entry={row,read:()=>({excerpt:excerpt.value,relevance:relevance.value||null,
+        archival_value:archival.value||null,time_sensitivity:time.value||null,
+        horizon:horizon.disabled?null:horizon.value||null,explanation:explanation.value})};
+      entries.push(entry);button(row,"Remove example",()=>{entries=entries.filter(x=>x!==entry);row.remove();},"quiet danger");
+    }
+    function edit(values){
+      body.replaceChildren();entries=[];for(const example of values)addExample(example);
+      button(body,"Add example",()=>{if(entries.length>=12)throw Error("Maximum 12 examples per group.");addExample();});
+    }
+    function refresh(){
+      if(toggle?.checked){
+        const inherited=parentPolicy().classifier[key]||[],signature=JSON.stringify(inherited);
+        if(signature!==shown){
+          shown=signature;body.replaceChildren();entries=[];
+          if(inherited.length)for(const example of inherited)quietText(body,example.excerpt+" · "+
+            [example.relevance,example.archival_value,example.time_sensitivity,example.horizon].filter(Boolean).map(humanLabel).join(" · "));
+          else quietText(body,"No inherited examples.");
+        }
+      }else if(shown!==null){shown=null;edit(draft);}
+    }
+    if(toggle)toggle.onchange=()=>{if(toggle.checked)draft=readExamples();refresh();};
+    if(toggle?.checked)refresh();else edit(draft);
+    editors.push({key,read:()=>toggle?.checked?null:readExamples(),refresh});
+  }
+  function refresh(){
+    if(!panel.isConnected)return;
+    const inherited=parentPolicy();
+    if(!baseline)for(const {key,input,choices} of controls)
+      input.options[0].textContent="Inherit · "+(choices.find(([k])=>String(inherited[key])===k)?.[1]||String(inherited[key]));
+    description.textContent=archiveChoices.find(([k])=>k===(archive.value||inherited.archive))?.[2]||"";
+    editors.forEach(e=>e.refresh());
+  }
+  panel.closest("form")?.addEventListener("input",refresh);
+  panel.closest("form")?.addEventListener("change",refresh);
+  refresh();
+  return ()=>({admission:admission.value||null,archive:archive.value||null,
+    delivery_enabled:delivery.value===""?null:delivery.value==="true",
+    classifier:Object.fromEntries(editors.map(e=>[e.key,e.read()]))});
+}
+function classificationCounts(parent,classification){
+  const outcomes=classification?.outcomes||{};
+  if(!Object.keys(outcomes).length)return;
+  const parts=[["archive","archive"],["review","review"],["filter","filtered"],["delivery_pending","delivery pending"]]
+    .filter(([key])=>outcomes[key]).map(([key,label])=>formatNumber(outcomes[key])+" "+label);
+  if(parts.length)quietText(parent,"Admission decisions: "+parts.join(" · "));
+}
+function renderConnectorClassifier(value){
+  if(value)connectorClassifier=value;
+  const panel=field("connector-classifier");
+  if(!connectorClassifier){panel.hidden=true;return;}
+  if(connectorEditPanel?.isConnected&&panel.contains(connectorEditPanel))return;
+  const signature=JSON.stringify([connectorClassifier,!!connectorEditPanel]);
+  if(signature===classifierSignature&&!panel.hidden)return;
+  classifierSignature=signature;panel.hidden=false;panel.replaceChildren();
+  const config=connectorClassifier.config;
+  const heading=append(panel,"div","");heading.className="row-heading";
+  append(heading,"strong","Admission classifier");badge(heading,config.enabled?"Enabled":"Disabled",config.enabled?"good":"neutral");
+  const edit=button(heading,"Classifier settings",()=>classifierEditor(panel));edit.disabled=!!connectorEditPanel;
+  quietText(panel,policyLine(config.defaults));
+  if(config.enabled){
+    const usage=connectorClassifier.usage||{};
+    quietText(panel,config.model+" · "+formatNumber(usage.requests)+" / "+formatNumber(config.daily_requests)+" requests today · "+
+      formatNumber((usage.input_tokens||0)+(usage.output_tokens||0))+" reported tokens");
+    if(config.daily_cost_usd!=null)quietText(panel,"Estimated reserved cost: $"+Number(usage.reserved_cost||0).toFixed(3)+" / $"+config.daily_cost_usd);
+  }
+  const last=connectorClassifier.last_run;
+  if(last?.error_code)quietText(panel,"Last classifier failure: "+humanLabel(last.error_code)+" · "+shortDate(last.finished_at)).classList.add("warning-text");
+  classificationCounts(panel,connectorClassifier);
+}
+function classifierEditor(parent){
+  const snapshot=connectorClassifier;
+  if(!snapshot)throw Error("Classifier settings unavailable.");
+  const panel=append(parent,"div","");panel.className="connector-inline-editor";
+  beginConnectorEditor(panel);append(panel,"h3","Collection admission classifier");
+  const form=append(panel,"form","");form.className="form-grid";
+  const config=snapshot.config;
+  const enabled=classifierControl(form,"Enable admission classifier",config.enabled,{type:"checkbox"});
+  const hosted=classifierControl(form,"Allow hosted text inference for this collection",config.allow_hosted,{type:"checkbox"});
+  const model=classifierControl(form,"Classifier model",config.model,{required:true});model.placeholder="codex or openrouter:provider/model";
+  const numeric={};
+  for(const [key,label,min,max,step] of [
+    ["batch_size","Items per inference batch",1,32],["max_item_bytes","Maximum source text bytes",512,65536],
+    ["max_input_tokens","Maximum input tokens",2048,262144],["max_output_tokens","Maximum output tokens",1024,16384],
+    ["daily_requests","Daily inference request limit",1,10000],["daily_tokens","Daily reserved token limit",1024,100000000],
+    ["daily_cost_usd","Daily estimated cost limit (USD)",.000001,10000,"any"],
+    ["input_usd_per_million","Input USD per million tokens (ceiling)",0,10000,"any"],
+    ["output_usd_per_million","Output USD per million tokens (ceiling)",0,10000,"any"],
+    ["review_recovery_days","Review recovery days (retention phase)",1,365]
+  ]){
+    const optional=["daily_cost_usd","input_usd_per_million","output_usd_per_million"].includes(key);
+    numeric[key]=classifierControl(form,label,config[key],{type:"number",min,max,step,required:!optional});
+  }
+  const thresholds={};
+  for(const [key,label] of [["relevance_positive","Relevant confidence threshold"],["relevance_negative","Irrelevant confidence threshold"],
+    ["archival","Archival confidence threshold"],["time_sensitivity","Time-sensitivity confidence threshold"]])
+    thresholds[key]=classifierControl(form,label,config.thresholds[key],{type:"number",min:0,max:1,step:"0.01",required:true});
+  quietText(form,"Cost limits use supplied price ceilings. Review recovery days are stored; automatic expiry is not active.");
+  const readPolicy=classifierPolicyEditor(form,config.defaults,()=>basePolicy,{baseline:true});
+  const actions=append(form,"div","");actions.className="toolbar";
+  const save=append(actions,"button","Save classifier settings");save.type="submit";save.className="primary";
+  const cancel=button(actions,"Cancel",closeConnectorEditor);
+  form.onsubmit=report(async()=>{
+    if(save.disabled)return;
+    const updated={...config,enabled:enabled.checked,allow_hosted:hosted.checked,model:model.value.trim(),
+      ...Object.fromEntries(Object.entries(numeric).map(([k,el])=>[k,el.value===""?null:Number(el.value)])),
+      thresholds:Object.fromEntries(Object.entries(thresholds).map(([k,el])=>[k,Number(el.value)])),defaults:readPolicy()};
+    if(updated.enabled&&!updated.allow_hosted)throw Error("Explicit hosted text egress permission is required.");
+    save.disabled=cancel.disabled=true;
+    try{
+      connectorClassifier=await call("/api/v2/connectors/classifier",{revision:snapshot.revision,config:updated});
+      closeConnectorEditor();field("status").textContent="Classifier settings saved. Existing items are unchanged.";
+    }finally{save.disabled=cancel.disabled=false;}
+  });
 }
 function connectorProviderName(kind){
   return ({twitter:"X / Twitter",rss:"RSS",pubmed:"PubMed"})[kind]||humanLabel(kind);
@@ -992,6 +1197,7 @@ function connectorCollectionMetrics(parent,item){
   const section=append(parent,"section","");section.className="connector-collection-metrics";
   append(section,"h4","Collection reliability");
   connectorIntakeRow(section,item);
+  if(connectorClassifier?.config?.enabled)classificationCounts(section,item.classification);
   connectorReviewYield(section,item.review_yield);
 }
 function connectorDisplaySignature(items){
@@ -1004,7 +1210,7 @@ function connectorDisplaySignature(items){
     return {...stable,provider_next_at:Date.parse(provider_next_at)>connectorNow(item)?provider_next_at:null,
       due_state:dueState(item),authors:item.authors?.map(a=>({...a,due_state:dueState(a)}))};
   });
-  return JSON.stringify([view,[...connectorBusy],[...connectorPollAuthor]],(key,value)=>
+  return JSON.stringify([view,connectorClassifier?.revision,[...connectorBusy],[...connectorPollAuthor]],(key,value)=>
     key==="coverage_lag_seconds"&&value!=null?Math.floor(value/60):
       key==="overdue_seconds"&&value!=null?Math.ceil(value/60):value);
 }
@@ -1012,11 +1218,12 @@ function beginConnectorEditor(panel){
   if(connectorEditPanel?.isConnected&&connectorEditPanel.querySelector("form"))
     throw Error("Save or cancel the open connector editor first.");
   connectorEditPanel=panel;panel.replaceChildren();
-  for(const control of document.querySelectorAll("#connector-list button,#connector-new"))control.disabled=true;
+  for(const control of document.querySelectorAll("#connector-list button,#connector-new,#connector-classifier button"))control.disabled=true;
 }
 function closeConnectorEditor(){
   const panel=connectorEditPanel;connectorEditPanel=null;
-  panel?.replaceChildren();connectorSignature="";
+  panel?.replaceChildren();connectorSignature="";classifierSignature="";
+  renderConnectorClassifier(connectorClassifier);
   renderConnectors(connectorItems);
   updateConnectorCreate();
 }
@@ -1131,7 +1338,8 @@ function renderConnectors(items){
     };
     const controls=append(row,"div","");controls.className="toolbar connector-controls";
     const edit=button(controls,twitter?"Connector settings":"Edit",()=>connectorEditor(item,row,controls.nextSibling));
-    edit.disabled=running||localBusy||(twitter&&item.pending_batch);
+    edit.disabled=running||localBusy||item.pending_batch;
+    quietText(row,policyLine(connectorPolicy(definition)));
     if(twitter){
       const capacity=item.provider_schedule;
       quietText(row,item.authors.length+" watched author"+(item.authors.length===1?"":"s")+
@@ -1195,7 +1403,10 @@ function renderConnectors(items){
             (author.failure_count===1?"":"s"));
           line.classList.add("connector-author-error");
         }
+        const source=definition.settings.accounts.find(x=>x.author_url===author.author_url);
+        if(source)quietText(a,policyLine(resolveSourcePolicy(connectorPolicy(definition),source.policy??legacySourcePolicy(source.admission))));
         connectorIntakeRow(a,author,true);
+        if(connectorClassifier?.config?.enabled)classificationCounts(a,author.classification);
         connectorReviewYield(a,author.review_yield,true);
         if(authorProgress||localAuthor||pending)connectorProgress(a,authorProgress,inProgress,pending);
         connectorWindowStats(a,author);
@@ -1275,10 +1486,8 @@ function connectorEditor(item,host=null,before=null) {
   const interval=labeled("Interval (seconds)","input",definition.interval_seconds||3600);interval.type="number";interval.min="300";interval.max="604800";interval.required=true;
   const mode=labeled("Initial collection","select");
   const days=labeled("Backfill days","input",definition.backfill_days||7);days.type="number";days.min="1";days.max="90";
-  const admission=labeled("Default admission","select");
-  for(const [v,l] of [["stage","Stage"],["auto_save","Save"],["classify","Classify (stages)"]])admission.append(new Option(l,v));
-  admission.value=definition.admission_default||"stage";
   form.className="form-grid";
+  const readPolicy=classifierPolicyEditor(form,definition.policy??legacySourcePolicy(definition.admission_default),collectionPolicy,{prefix:"Default"});
   const settings=append(form,"fieldset","");settings.className="provider-fields";
   let readSettings;
   function updateMode(){
@@ -1300,10 +1509,9 @@ function connectorEditor(item,host=null,before=null) {
       else if(input===mode){input.parentElement.hidden=false;input.disabled=!!item;}
     }
     if(!twitter)updateMode();
-    admission.title=kind.value==="rss"?"Used for feed authors without an explicit policy.":"Default for authors without an explicit policy.";
     readSettings=providerSettings(settings,kind.value,item?definition.settings:{},
-      {editing:!!item,admissionDefault:definition.admission_default||"stage",definition,authorStates:item?.authors||[],
-       sharedOnly:!!item&&twitter});
+      {editing:!!item,definition,authorStates:item?.authors||[],
+       policyParent:()=>resolveSourcePolicy(collectionPolicy(),readPolicy()),sharedOnly:!!item&&twitter});
   }
   kind.onchange=updateKind;mode.onchange=updateMode;updateKind();
   if(item)quietText(form,definition.kind==="twitter"?
@@ -1319,7 +1527,7 @@ function connectorEditor(item,host=null,before=null) {
       interval_seconds:twitter?(definition.interval_seconds||3600):Number(interval.value),
       initial_mode:twitter?(definition.initial_mode||"from_now"):mode.value,
       backfill_days:twitter?(definition.backfill_days??null):mode.value==="backfill"?Number(days.value):null,
-      admission_default:admission.value,settings:readSettings()};
+      admission_default:null,policy:readPolicy(),settings:readSettings()};
     // Cancelling unsaved edits must never submit the form. Once a save
     // has begun, neither button may initiate a competing action.
     save.disabled=cancel.disabled=true;form.setAttribute("aria-busy","true");
@@ -1347,7 +1555,7 @@ function authorEditor(item,author,host,before=null){
   const definition=item.definition;
   const settings=append(form,"div","");settings.className="provider-fields author-provider-fields";
   const read=providerSettings(settings,"twitter",definition.settings,{editing:true,definition,authorStates:item.authors,
-    admissionDefault:definition.admission_default,authorMode:author?.author_url??null});
+    policyParent:()=>connectorPolicy(definition),authorMode:author?.author_url??null});
   const actions=append(form,"div","");actions.className="toolbar";
   const save=append(actions,"button",author?"Save changes":"Add author");save.type="submit";save.className="primary";
   const cancel=button(actions,"Cancel",closeConnectorEditor);
@@ -1367,10 +1575,10 @@ function authorEditor(item,author,host,before=null){
   panel.scrollIntoView({block:"nearest"});
 }
 
-function providerSettings(panel,kind,values,{editing=false,admissionDefault="stage",definition={},authorStates=[],authorMode=undefined,sharedOnly=false}={}) {
+function providerSettings(panel,kind,values,{editing=false,definition={},authorStates=[],authorMode=undefined,sharedOnly=false,
+  policyParent=()=>connectorPolicy(definition)}={}) {
   panel.replaceChildren();
   if(authorMode===undefined)append(panel,"legend","Provider settings");
-  const policies=[["stage","Stage"],["auto_save","Save"],["classify","Classify (stages)"]];
   function control(parent,label,value,opts={}) {
     const wrap=append(parent,"label",label+" "),el=append(wrap,opts.choices?"select":opts.area?"textarea":"input","");
     el.setAttribute("aria-label",label);
@@ -1391,28 +1599,29 @@ function providerSettings(panel,kind,values,{editing=false,admissionDefault="sta
   if(kind==="rss"){
     const endpoint=control(panel,"Feed URL",values.endpoint,{type:"url",required:true,maxLength:2048});
     endpoint.disabled=editing;
-    quietText(panel,"Default admission applies to feed authors without a specific policy.");
+    quietText(panel,"Unmatched feed authors inherit connector defaults.");
     const acquisition=control(panel,"Acquisition",values.acquisition||"provider_record",{choices:[
       ["provider_record","Keep feed record"],["fetch_link","Retrieve linked source"],["bookmark_link","Save link only"]]});
     const rows=append(panel,"div","");rows.className="provider-rows";
     const entries=[];
-    function addPolicy(name="",value="stage"){
+    function addPolicy(name="",value={}){
       const row=append(rows,"div","");row.className="provider-row";
       const author=control(row,"Author",name,{required:true,maxLength:256});
-      const policy=control(row,"Author admission",value,{choices:policies});
+      const policy=classifierPolicyEditor(row,value,policyParent,{prefix:"Author"});
       const entry={row,author,policy};entries.push(entry);
       button(row,"Remove author policy",()=>{entries.splice(entries.indexOf(entry),1);row.remove();},"quiet danger");
     }
-    for(const [name,value] of Object.entries(values.author_policies||{}))addPolicy(name,value);
+    const existing={...Object.fromEntries(Object.entries(values.author_policies||{}).map(([k,v])=>[k,legacySourcePolicy(v)])),...values.author_overrides};
+    for(const [name,value] of Object.entries(existing))addPolicy(name,value);
     button(panel,"Add author policy",()=>{if(entries.length>=100)throw Error("Maximum 100 author policies.");addPolicy();});
     return ()=>{
       const authors=new Set(),pairs=[];
       for(const entry of entries){
         const name=entry.author.value.trim();const key=name.toLowerCase();
         if(!name||authors.has(key))throw Error("Enter unique author names for each policy.");
-        authors.add(key);pairs.push([name,entry.policy.value]);
+        authors.add(key);pairs.push([name,entry.policy()]);
       }
-      return {endpoint:endpoint.value,acquisition:acquisition.value,author_policies:Object.fromEntries(pairs)};
+      return {endpoint:endpoint.value,acquisition:acquisition.value,author_overrides:Object.fromEntries(pairs)};
     };
   }
   if(kind==="twitter"){
@@ -1465,8 +1674,8 @@ function providerSettings(panel,kind,values,{editing=false,admissionDefault="sta
       media.onchange=updateMedia;updateMedia();
       const thread=control(row,"Include author thread",value.include_thread??true,{type:"checkbox"});
       const replies=control(row,"Include replies",value.include_replies??true,{type:"checkbox"});
-      const admission=control(row,"Account admission",value.admission??"",{choices:[["","Inherit default"],...policies]});
-      const entry={row,url,media,image,video,thread,replies,admission,reason,initial,days,interval,updateMedia,existing,value};entries.push(entry);
+      const policy=classifierPolicyEditor(row,value.policy??legacySourcePolicy(value.admission),policyParent,{prefix:"Account"});
+      const entry={row,url,media,image,video,thread,replies,policy,reason,initial,days,interval,updateMedia,existing,value};entries.push(entry);
       if(existing){
         url.disabled=true;
         replies.disabled=!!authorStates.find(a=>a.author_url===value.author_url)?.window_begin;
@@ -1501,7 +1710,7 @@ function providerSettings(panel,kind,values,{editing=false,admissionDefault="sta
         backfill_days:e.initial.value==="backfill"?Number(e.days.value):null,
         poll_interval_seconds:e.interval.value?Math.round(Number(e.interval.value)*60):null,
         media:e.media.value||null,image_max_bytes:Math.round(Number(e.image.value)*1024*1024),video_max_bytes:Math.round(Number(e.video.value)*1024*1024),
-        include_thread:e.thread.checked,include_replies:e.replies.checked,admission:e.admission.value||null}));
+        include_thread:e.thread.checked,include_replies:e.replies.checked,admission:null,policy:e.policy()}));
       if(focused)return {...values,accounts:authorMode===null?[...values.accounts,...accounts]:
         values.accounts.map(a=>a.author_url===authorMode?accounts[0]:a)};
       return {adaptive_polling:adaptive.checked,min_interval_seconds:low,max_interval_seconds:high,default_media:defaultMedia.value,
@@ -1842,7 +2051,22 @@ function stageStatus(panel,item){
     const progress=append(panel,"progress","");progress.className="stage-progress";progress.setAttribute("aria-label",label);
   }
 }
-function stageKey(item){return JSON.stringify([item.candidate_id,item.state,item.retrieval,item.revision,item.auto_acquire,!!item.tweet_preview]);}
+function stageKey(item){return JSON.stringify([item.candidate_id,item.state,item.retrieval,item.revision,item.auto_acquire,!!item.tweet_preview,item.classifications]);}
+function showAdmissionAssessment(parent,item){
+  const value=item.classifications?.[0];
+  if(!value)return;
+  if(value.reason==="classifier_disabled"&&value.policy.archive==="all"&&value.outcome!=="delivery_pending")return;
+  const panel=append(parent,"div","");panel.className="stage-classification";
+  append(panel,"strong","Admission assessment");
+  const dimensions=value.effective;
+  for(const [key,label] of [["relevance","Relevance"],["archival_value","Archival value"],["time_sensitivity","Time sensitivity"]]){
+    const d=dimensions[key],suffix=d.horizon&&d.horizon!=="unknown"?" · "+humanLabel(d.horizon):"";
+    quietText(panel,label+": "+humanLabel(d.label)+" · "+Math.round(100*d.confidence)+"%"+suffix);
+  }
+  if(value.reason)quietText(panel,humanLabel(value.reason)).classList.add("warning-text");
+  if(value.rationale)quietText(panel,value.rationale);
+  if(value.outcome==="delivery_pending")quietText(panel,"Relevant non-archival material; held privately until delivery-only admission is available.");
+}
 function showTweetPreview(parent,preview,{detail=false}={}){
   const body=append(parent,"div","");body.className="staged-tweet-preview";
   function post(target,value){
@@ -1888,6 +2112,7 @@ function stageCard(item){
   const coverage=item.outputs?.[0]?.coverage;
   if(count||coverage)quietText(main,[count,coverage?"Coverage: "+humanLabel(coverage):null].filter(Boolean).join(" · "));
   if(tweet)showTweetPreview(main,tweet);
+  showAdmissionAssessment(main,item);
   if(item.state==="filtered")quietText(main,"Kept privately. Restore to inbox to resume review.");
   else if(item.retrieval==="unacquired"&&!awaitingAcquisition(item))
     quietText(main,tweet?(tweet.include_thread?"Save retrieves available thread text"+(tweet.media_mode==="none"?"; no media downloads.":" and configured media.") :

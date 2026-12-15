@@ -333,7 +333,7 @@ class Staging:
         return any(self.db.execute(f"SELECT 1 FROM {table} WHERE actor=? AND collection=? AND id=?", args).fetchone()
                    for table in tables)
 
-    def stage(self, actor: Actor, command: IntakeRequest) -> StageReceipt:
+    def stage(self, actor: Actor, command: IntakeRequest,*,initial_filtered: bool=False) -> StageReceipt:
         actor.require(command.collection)
         require_collection_writable(self.db,command.collection)
         if not (actor.can_stage or actor.can_save):
@@ -371,7 +371,16 @@ class Staging:
             key = fingerprint(meaningful)
             baseline = self._baseline(command.collection, packets)
             retrieval = "ready"
-        binding = fingerprint({"input": key, "admission": command.admission.value})
+        # Automatic filtering is a deterministic admission decision, not an
+        # owner review action. It affects only new candidates, never replays.
+        if initial_filtered:
+            decision=self.db.execute("""SELECT outcome FROM admission_decisions
+                WHERE collection=? AND actor=? AND request_id=?""",
+                (command.collection,actor.id,command.request_id)).fetchone()
+            if decision is None or decision["outcome"]!="filter":
+                raise CoreError("automatic filtering requires a settled admission decision")
+        binding = fingerprint({"input": key, "admission": command.admission.value,
+                               **({"initial_filtered":True} if initial_filtered else {})})
         args = (actor.id, command.collection, command.request_id)
         require_request(self.db,*args)
         prior = self.db.execute("SELECT * FROM stage_requests WHERE actor=? AND collection=? AND id=?", args).fetchone()
@@ -396,8 +405,8 @@ class Staging:
             self.db.execute("UPDATE stage_payloads SET status='owned' WHERE id=? AND status='writing'", (payload_id,))
             self.db.execute("""INSERT INTO stage_candidates
                 (id,collection,fingerprint,state,retrieval,revision,input_payload,prepared_payload,baseline,created_at,updated_at)
-                VALUES (?,?,?,'inbox',?,1,?,?,?,?,?)""",
-                (candidate_id, command.collection, key, retrieval, payload_id,
+                VALUES (?,?,?,?,?,1,?,?,?,?,?)""",
+                (candidate_id, command.collection, key, "filtered" if initial_filtered else "inbox", retrieval, payload_id,
                  payload_id if retrieval == "ready" else None, _json(baseline) if baseline is not None else None, now, now))
             self.db.execute("INSERT INTO stage_requests VALUES (?,?,?,?,?,?)",
                             (*args, binding, command.admission.value, candidate_id))
@@ -437,6 +446,10 @@ class Staging:
     def _summary(self, row, *, preview: bool = False) -> dict:
         result = {"candidate_id": row["id"], "state": row["state"], "retrieval": row["retrieval"],
                   "revision": row["revision"], "created_at": row["created_at"], "updated_at": row["updated_at"]}
+        from .admission_classifier import candidate_assessments
+        assessments=candidate_assessments(self.db,row["collection"],row["id"])
+        if assessments:
+            result["classifications"]=assessments
         if row["state"] in ("discarded", "discarding", "promoted", "promoted_cleanup"):
             if row["state"] in ("discarded","discarding") and evicted(self.db,row["collection"],row["id"]):
                 result["reason_code"]="capacity_evicted"

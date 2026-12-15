@@ -8,6 +8,7 @@ from pydantic import Field, model_validator
 
 from docsrc.acquisition.network import clean_url
 from docsrc.acquisition.render import markdown_text, plain_html
+from docsrc.core.admission_policy import PolicyOverride,legacy_override
 from docsrc.core.models import (
     AcquisitionRequest, AdmissionPolicy, Artifact, DocumentMetadata, DocumentPacket,
     Provenance, SourceIdentity, fingerprint,
@@ -26,6 +27,7 @@ PODCAST = "{https://podcastindex.org/namespace/1.0}"
 class RSSSettings(Config):
     endpoint: str = Field(max_length=2048)
     author_policies: dict[str, AdmissionPolicy] = Field(default_factory=dict, max_length=100)
+    author_overrides: dict[str, PolicyOverride] = Field(default_factory=dict, max_length=100)
     acquisition: Literal["provider_record", "fetch_link", "bookmark_link"] = "provider_record"
 
     @model_validator(mode="after")
@@ -41,6 +43,13 @@ class RSSSettings(Config):
                 raise ValueError("invalid or ambiguous feed author policy")
             normalized[name] = policy
         self.author_policies = normalized
+        overrides={}
+        for key,policy in self.author_overrides.items():
+            name=key.strip().casefold()
+            if not name or len(name.encode())>256 or any(ord(c)<32 for c in name) or name in overrides:
+                raise ValueError("invalid or ambiguous feed author override")
+            overrides[name]=policy
+        self.author_overrides=overrides
         return self
 
 
@@ -137,10 +146,19 @@ class RSSConnector:
             metadata, description, retracted = _details(node)
             artifact = Artifact("provider_record", "item.xml", "application/xml", payload)
             admission = context.admission_default
-            if len(metadata.authors) == 1:
-                admission = config.author_policies.get(metadata.authors[0].casefold(), admission)
+            author_key=metadata.authors[0].strip().casefold() if len(metadata.authors)==1 else None
+            override=None
+            if author_key:
+                legacy=config.author_policies.get(author_key)
+                admission=legacy or admission
+                override=config.author_overrides.get(author_key)
+                if override is None:
+                    override=legacy_override(legacy)
+            policy=context.policy.resolve(override) if context.policy else None
             if retracted:
                 admission = AdmissionPolicy.STAGE
+                if policy is not None:
+                    policy=policy.model_copy(update={"admission":"review"})
             if config.acquisition != "provider_record" and metadata.source_url and not retracted:
                 item = AcquisitionRequest(metadata.source_url,
                     "auto" if config.acquisition == "fetch_link" else "bookmark",
@@ -148,6 +166,8 @@ class RSSConnector:
             else:
                 if config.acquisition != "provider_record":
                     admission = AdmissionPolicy.STAGE
+                    if policy is not None:
+                        policy=policy.model_copy(update={"admission":"review"})
                 body = ["# " + markdown_text(metadata.title), ""]
                 if metadata.authors:
                     body.extend(["Author: " + markdown_text(", ".join(metadata.authors)), ""])
@@ -161,7 +181,8 @@ class RSSConnector:
                     "feed_item_only", Provenance("rss_atom", context.started_at, "XML item serialization from feed response"),
                     (feed_evidence,))
             discoveries.append(Discovery(key, revision, context.started_at, identity, metadata,
-                admission, item, "retracted" if retracted else "upsert", artifact.digest))
+                admission, item, "retracted" if retracted else "upsert", artifact.digest,
+                resolved_policy=policy,author_key=author_key))
         if context.initial_mode == "from_now" and context.cursor is None:
             return PollResult((), {"baseline": revisions}, "provider_window")
         return PollResult(tuple(discoveries), context.cursor, "provider_window")

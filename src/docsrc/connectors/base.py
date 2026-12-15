@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
 
 from docsrc.acquisition.network import clean_url
+from docsrc.core.admission_policy import PolicyOverride,SourcePolicy,legacy_override
 from docsrc.core.models import (
     AcquisitionRequest, AdmissionPolicy, DocumentMetadata, DocumentPacket, SourceIdentity,
 )
@@ -35,7 +36,10 @@ class ScheduleDefinition(Config):
     # collection-kind combination is unambiguous.
     kind: str = Field(pattern=r"^[a-z][a-z0-9_]{0,62}$")
     settings: dict[str, JsonValue] = Field(default_factory=dict, max_length=32)
-    admission_default: AdmissionPolicy = AdmissionPolicy.STAGE
+    # Existing explicit Save/Stage fields are mapped to prospective policy;
+    # an unspecified connector field inherits collection defaults.
+    admission_default: AdmissionPolicy | None = None
+    policy: PolicyOverride | None = None
     interval_seconds: int = Field(default=3600, ge=300, le=604800)
     initial_mode: Literal["available", "from_now", "backfill"] = "from_now"
     backfill_days: int | None = Field(default=None, ge=1, le=90)
@@ -46,6 +50,9 @@ class ScheduleDefinition(Config):
         if (self.initial_mode == "backfill") != (self.backfill_days is not None):
             raise ValueError("backfill requires an explicit day count")
         return self
+
+    def resolve_policy(self,defaults: SourcePolicy) -> SourcePolicy:
+        return defaults.resolve(self.policy if self.policy is not None else legacy_override(self.admission_default))
 
     @property
     def id(self) -> str:
@@ -73,6 +80,7 @@ class PollContext:
     admission_default: AdmissionPolicy
     limits: PollLimits
     fetch: Fetcher
+    policy: SourcePolicy | None = None
 
 
 @dataclass(frozen=True)
@@ -88,6 +96,9 @@ class Discovery:
     # Adapter evidence independent of admission/acquisition preferences. If
     # absent, the scheduler binds the immutable generic representation.
     revision_evidence: str | None = None
+    resolved_policy: SourcePolicy | None = None
+    monitoring_reason: str = ""
+    author_key: str | None = None
 
     def __post_init__(self) -> None:
         if not (self.provider_item_id and self.revision_key
@@ -101,6 +112,10 @@ class Discovery:
             raise ValueError("invalid discovery revision evidence")
         if not isinstance(self.admission, AdmissionPolicy) or not isinstance(self.input, (AcquisitionRequest, DocumentPacket)):
             raise ValueError("invalid discovery input or admission")
+        if (self.resolved_policy is not None and not isinstance(self.resolved_policy,SourcePolicy)
+                or not isinstance(self.monitoring_reason,str) or len(self.monitoring_reason.encode())>8192
+                or self.author_key is not None and (not isinstance(self.author_key,str) or len(self.author_key.encode())>1024)):
+            raise ValueError("invalid resolved source policy")
         if isinstance(self.input, DocumentPacket) and (
             self.identity != self.input.identity or self.metadata != self.input.metadata
             or self.observed_at != self.input.provenance.observed_at

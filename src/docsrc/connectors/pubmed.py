@@ -158,7 +158,7 @@ class PubMedConnector:
             revisions.append(revision)
             if revision not in baseline:
                 result.append(Discovery(pmid, packet.assets[0].digest, context.started_at, packet.identity,
-                    packet.metadata, context.admission_default, packet))
+                    packet.metadata, context.admission_default, packet,resolved_policy=context.policy))
         if context.initial_mode == "from_now" and context.cursor is None:
             return PollResult((), {"baseline": revisions}, "provider_window")
         return PollResult(tuple(result), context.cursor if context.cursor is not None else {}, "provider_window")

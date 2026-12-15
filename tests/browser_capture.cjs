@@ -146,12 +146,12 @@ async function waitUntil(check, description, timeout=30000) {
     await page.getByLabel("Feed URL",{exact:true}).fill("https://example.org/feed");
     await page.getByRole("button",{name:"Add author policy",exact:true}).click();
     await page.locator("#connector-editor").getByLabel("Author",{exact:true}).fill("Fixture author");
-    await page.getByLabel("Author admission",{exact:true}).selectOption("auto_save");
+    await page.getByLabel("Author admission",{exact:true}).selectOption("automatic");
     await page.getByRole("button",{name:"Save connector",exact:true}).click();
     await page.locator("#connector-list").getByRole("heading",{name:"RSS",exact:true}).waitFor();
     const feed=cli("connectors","list").items[0];
     assert.equal(feed.enabled,false);
-    assert.equal(feed.definition.settings.author_policies["fixture author"],"auto_save");
+    assert.equal(feed.definition.settings.author_overrides["fixture author"].admission,"automatic");
     assert.equal(await page.locator("#connector-list pre").count(),0);
     await page.getByRole("button",{name:"New connector",exact:true}).click();
     await page.locator("#connector-editor").getByLabel("Kind",{exact:true}).selectOption("pubmed");
@@ -173,7 +173,7 @@ async function waitUntil(check, description, timeout=30000) {
     assert.equal(await editor.getByLabel("Author backfill days",{exact:true}).isVisible(),false);
     await editor.getByLabel("Author initial collection",{exact:true}).selectOption("backfill");
     await editor.getByLabel("Monitoring reason (optional)",{exact:true}).fill("Fixture hardware specialist");
-    await editor.getByLabel("Account admission",{exact:true}).selectOption("auto_save");
+    await editor.getByLabel("Account admission",{exact:true}).selectOption("automatic");
     await editor.getByLabel("Download media",{exact:true}).selectOption("all");
     assert.equal(await editor.getByLabel("Max image size (MiB)",{exact:true}).inputValue(),"8");
     await editor.getByLabel("Max image size (MiB)",{exact:true}).fill("2.5");
@@ -189,7 +189,7 @@ async function waitUntil(check, description, timeout=30000) {
     const twitter=cli("connectors","list").items.find(x=>x.definition.kind==="twitter");
     assert.equal(twitter.definition.settings.accounts[0].media,"none");
     assert.equal(twitter.definition.settings.accounts[0].include_replies,true);
-    assert.equal(twitter.definition.settings.accounts[0].admission,"auto_save");
+    assert.equal(twitter.definition.settings.accounts[0].policy.admission,"automatic");
     assert.equal(twitter.definition.settings.accounts[0].image_max_bytes,2621440);
     assert.equal(twitter.definition.settings.accounts[0].video_max_bytes,12582912);
     assert.equal(twitter.definition.settings.accounts[0].backfill_days,1);
@@ -323,7 +323,7 @@ async function waitUntil(check, description, timeout=30000) {
       await summary.filter({hasText:"Last backfill"}).waitFor();
       assert.ok((await summary.textContent()).includes("2 completed pages"));
       assert.ok((await summary.textContent()).includes("3 saved · 0 already processed"));
-      assert.ok((await summary.textContent()).includes("Last completed page:"));
+      assert.ok(!(await summary.textContent()).includes("Last completed page:"));
       assert.equal(await busyAuthor.locator(".count-strip").count(),1);
       assert.equal(await twitterRow.getByText("Collection reliability",{exact:true}).count(),1);
       assert.equal(await twitterRow.getByText("Collection watch-list totals",{exact:true}).count(),0);

@@ -1,5 +1,5 @@
 """Initial unified registry schema; no legacy database is opened."""
-SCHEMA_VERSION = 17
+SCHEMA_VERSION = 18
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS installation (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -736,4 +736,73 @@ CREATE TABLE IF NOT EXISTS replacement_cleanup (
     sha256 TEXT NOT NULL,
     size INTEGER NOT NULL
 );
+
+-- Prospective admission configuration and content-free decision receipts.
+CREATE TABLE IF NOT EXISTS admission_settings (
+    collection TEXT PRIMARY KEY REFERENCES collections(id),
+    revision INTEGER NOT NULL CHECK (revision>0),
+    config TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS admission_runs (
+    collection TEXT NOT NULL REFERENCES collections(id),
+    id TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    config_revision INTEGER NOT NULL,
+    model TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    state TEXT NOT NULL CHECK (state IN ('running','succeeded','failed','uncertain')),
+    reserved_tokens INTEGER NOT NULL CHECK (reserved_tokens>=0),
+    reserved_cost REAL NOT NULL CHECK (reserved_cost>=0),
+    input_tokens INTEGER,
+    output_tokens INTEGER,
+    cost REAL,
+    error_code TEXT,
+    PRIMARY KEY (collection,id)
+);
+CREATE INDEX IF NOT EXISTS admission_run_budget ON admission_runs(collection,started_at);
+CREATE TABLE IF NOT EXISTS admission_decisions (
+    collection TEXT NOT NULL REFERENCES collections(id),
+    actor TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    author_key TEXT,
+    input_digest TEXT NOT NULL,
+    rubric_digest TEXT NOT NULL,
+    config_revision INTEGER NOT NULL,
+    policy TEXT NOT NULL,
+    model TEXT NOT NULL,
+    run_id TEXT,
+    created_at TEXT NOT NULL,
+    finished_at TEXT,
+    proposed TEXT,
+    effective TEXT,
+    rationale TEXT,
+    outcome TEXT CHECK (outcome IN ('archive','review','filter','delivery_pending')),
+    reason TEXT,
+    PRIMARY KEY (collection,actor,request_id),
+    FOREIGN KEY (collection,run_id) REFERENCES admission_runs(collection,id)
+);
+CREATE INDEX IF NOT EXISTS admission_source_decisions ON admission_decisions(collection,actor,author_key);
+CREATE TABLE IF NOT EXISTS admission_delivery_blocks (
+    collection TEXT NOT NULL REFERENCES collections(id),
+    version_id TEXT NOT NULL,
+    PRIMARY KEY(collection,version_id)
+);
+CREATE TRIGGER IF NOT EXISTS admission_discard_redact AFTER UPDATE OF state ON stage_candidates
+WHEN NEW.state IN ('discarding','discarded')
+BEGIN
+    UPDATE admission_decisions SET rationale=NULL
+    WHERE collection=NEW.collection AND (actor,request_id) IN (
+        SELECT actor,id FROM stage_requests WHERE collection=NEW.collection AND candidate_id=NEW.id);
+END;
+CREATE TRIGGER IF NOT EXISTS admission_stage_removed BEFORE DELETE ON stage_requests
+BEGIN
+    UPDATE admission_decisions SET rationale=NULL
+    WHERE collection=OLD.collection AND actor=OLD.actor AND request_id=OLD.id;
+END;
+CREATE TRIGGER IF NOT EXISTS admission_request_removed BEFORE DELETE ON requests
+BEGIN
+    UPDATE admission_decisions SET rationale=NULL
+    WHERE collection=OLD.collection AND actor=OLD.actor AND request_id=OLD.id;
+END;
 """

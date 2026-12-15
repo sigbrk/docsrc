@@ -184,6 +184,10 @@ def parser() -> argparse.ArgumentParser:
     connector_actions.add_parser("list")
     connector_actions.add_parser("catalogue")
     connector_actions.add_parser("export",help="portable JSON definitions; no runtime cursors")
+    connector_actions.add_parser("classifier",help="collection classifier configuration, usage and decisions")
+    classifier_config=connector_actions.add_parser("configure-classifier",help="set the collection classifier from JSON or TOML")
+    classifier_config.add_argument("file",type=Path).completer=completion.files
+    classifier_config.add_argument("--revision",type=int,required=True)
     configure=connector_actions.add_parser("configure")
     configure.add_argument("file",type=Path,help="one JSON or TOML ScheduleDefinition").completer = completion.files
     configure.add_argument("--revision",type=int)
@@ -622,7 +626,7 @@ def metadata_read_command(args: argparse.Namespace) -> bool:
         or args.command=="auth" and args.auth_action=="list"
         or args.command=="config" and args.config_action=="show"
         or args.command=="consumers" and args.consumer_action=="list"
-        or args.command=="connectors" and args.connector_action in {"list","catalogue","export"}
+        or args.command=="connectors" and args.connector_action in {"list","catalogue","export","classifier"}
         or args.command=="review" and args.review_action=="capacity"
         or args.command=="search"
         or args.command=="index" and args.index_action in {"status","topics","proposals","dossiers","reviews"}
@@ -743,7 +747,25 @@ def execute(library: Library, args: argparse.Namespace) -> int:
         elif action=="catalogue":
             emit({"kinds":scheduler.catalogue()})
         elif action=="export":
-            emit({"instances":[item["definition"] for item in scheduler.list(actor)]})
+            from .core.admission_classifier import settings as classifier_settings
+            emit({"instances":[item["definition"] for item in scheduler.list(actor)],
+                  "classifiers":{name:classifier_settings(db,name)[1].model_dump(mode="json")
+                                 for name in sorted(actor.collections)}})
+        elif action in {"classifier","configure-classifier"}:
+            from .core import admission_classifier
+            from .core.admission_policy import ClassifierSettings
+            destination=select_collection(owner.collections,args.collection,library=installation.library,cwd=Path.cwd())
+            scoped=local_collection_actor(db,destination)
+            if action=="classifier":
+                emit(admission_classifier.status(library,scoped,destination))
+            else:
+                raw=read_regular(args.file,admission_classifier.MAX_SETTINGS_BYTES)
+                if args.file.suffix.lower()==".toml":
+                    import tomllib
+                    value=ClassifierSettings.model_validate(tomllib.loads(raw.decode()))
+                else:
+                    value=ClassifierSettings.model_validate_json(raw)
+                emit(admission_classifier.configure(library,scoped,destination,args.revision,value))
         elif action=="configure":
             raw=read_regular(args.file,MAX_CONFIG_BYTES)
             if args.file.suffix.lower()==".toml":

@@ -16,6 +16,8 @@ from urllib.parse import parse_qs,urlsplit
 
 from pydantic import BaseModel,ConfigDict,Field,ValidationError
 from docsrc.core.catalog import Catalog,Selection
+from docsrc.core import admission_classifier
+from docsrc.core.admission_policy import ClassifierSettings
 from docsrc.core.installation import open_read_snapshot
 from docsrc.core.library import Library
 from docsrc.core.io_steps import IO,run_inline
@@ -140,6 +142,11 @@ class DeliveryAckInput(DeliveryLeaseInput):
     manifest_digest: str=Field(pattern=r"^[0-9a-f]{64}$")
 
 
+class ClassifierConfigInput(Strict):
+    revision: int=Field(ge=0,strict=True)
+    config: ClassifierSettings
+
+
 class ConnectorConfigInput(Strict):
     definition: ScheduleDefinition
     revision: int | None=Field(default=None,ge=1)
@@ -172,7 +179,7 @@ class SearchInput(Strict):
 # (including downloads and destructive-operation planning) are not included.
 _METADATA_GET={"/api/v2/access","/api/v2/session","/api/v2/capabilities",
                "/api/v2/collections","/api/v2/overview","/api/v2/navigation-counts","/api/v2/operations","/api/v2/models/codex",
-               "/api/v2/settings","/api/v2/connectors","/api/v2/connectors/status","/api/v2/consumers",
+               "/api/v2/settings","/api/v2/connectors","/api/v2/connectors/status","/api/v2/connectors/classifier","/api/v2/consumers",
                "/api/v2/library","/api/v2/library/tags","/api/v2/library/withdrawn","/api/v2/staging",
                "/api/v2/index/status","/api/v2/index/topics","/api/v2/index/authors","/api/v2/index/author-review",
                "/api/v2/index/proposals","/api/v2/index/dossiers","/api/v2/index/reviews"}
@@ -771,12 +778,21 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200,{"items":receipts,"next_offset":offset+limit if len(rows)>limit else None})
             return
         scheduler=Scheduler(lib)
+        if path=="/api/v2/connectors/classifier":
+            if post:
+                m=self._model(ClassifierConfigInput)
+                self._json(200,admission_classifier.configure(lib,actor,collection,m.revision,m.config))
+            else:
+                self._json(200,admission_classifier.status(lib,actor,collection))
+            return
         if path=="/api/v2/connectors" and not post:
             self._json(200,{"items":scheduler.list(actor),"kinds":scheduler.catalogue(),
+                            "classifier":admission_classifier.status(lib,actor,collection),
                             "scheduler":self.app.connector_heartbeat.view()})
             return
         if path=="/api/v2/connectors/status" and not post:
-            self._json(200,{"items":scheduler.list(actor),"scheduler":self.app.connector_heartbeat.view()})
+            self._json(200,{"items":scheduler.list(actor),"scheduler":self.app.connector_heartbeat.view(),
+                            "classifier":admission_classifier.status(lib,actor,collection)})
             return
         if path=="/api/v2/connectors/configure" and post:
             m=self._model(ConnectorConfigInput)

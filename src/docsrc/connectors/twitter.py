@@ -8,6 +8,7 @@ from pydantic import Field, model_validator
 
 from docsrc.acquisition.tweet_timeline import HOST, MAX_PAGE_BYTES, canonical_author, provider_author_url, cursor_value, fetch_page
 from docsrc.core.models import AdmissionPolicy, fingerprint
+from docsrc.core.admission_policy import PolicyOverride,legacy_override
 from .base import Config, Discovery, PollContext, PollResult, PollBudgetExceeded
 
 # Each page is a separate bounded, durable scheduler poll. This ceiling
@@ -25,6 +26,7 @@ class TwitterAccount(Config):
     include_thread: bool = True
     include_replies: bool = True
     admission: AdmissionPolicy | None = None
+    policy: PolicyOverride | None = None
     enabled: bool = True
     monitoring_reason: str = Field(default="",max_length=2048)
     initial_mode: Literal["available","from_now","backfill"] | None = None
@@ -110,10 +112,12 @@ class TwitterConnector:
             image_max_bytes=account.image_max_bytes,video_max_bytes=account.video_max_bytes,
             get=context.fetch,max_page_bytes=min(MAX_PAGE_BYTES,context.limits.bytes),
             max_results=min(100,context.limits.items))
+        policy=context.policy.resolve(account.policy if account.policy is not None else legacy_override(account.admission)) if context.policy else None
         discoveries=tuple(Discovery(
             item.identity.external_id,item.revision,context.started_at,item.identity,item.metadata,
             account.admission or context.admission_default,item.request,
-            revision_evidence=item.revision) for item in page.items)
+            revision_evidence=item.revision,resolved_policy=policy,
+            monitoring_reason=account.monitoring_reason,author_key=canonical_author(account.author_url)) for item in page.items)
         # Every page settles in the common durable scheduler before cursor
         # advance. Coverage is provider_window, never complete history.
         pages+=1

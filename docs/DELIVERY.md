@@ -196,3 +196,7 @@ pipeline. The legacy Docbroker SourceDelivery/v1 contract is not wire-compatible
 with DocsrcDelivery/v1; adapt and test the actual Etiograph research receiver
 rather than silently mapping old receipts. End-to-end Etiograph qualification
 and periodic downstream reconciliation are separate next gates.
+
+## Admission amendment
+
+[Admission](ADMISSION.md) defines the prospective independent delivery policy and the remaining expanded protocol. Current version-artifacts/v1 subscriptions remain archived-only. A new classified source with delivery disabled registers its ordinary archive but does not enqueue content events (including future current backfill). Relevant transient-only material is retained for review until the expanded custody and delivery contract is implemented; no raw staging or classifier rationale is released to consumers.

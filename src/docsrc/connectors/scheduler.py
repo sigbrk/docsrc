@@ -26,6 +26,9 @@ from docsrc.acquisition.network import fetch, failure_detail, NetworkFailure, Pr
 from docsrc.core.commands import Actor, Conflict, CoreError, IntegrityError, IntakeRequest, StageReceipt
 from docsrc.core.filesystem import MAX_PACKET_BYTES, checked_dir, fsync_dir, write_new
 from docsrc.core.intake import acquire_steps
+from docsrc.core import admission_classifier as classifier
+from docsrc.core.admission_policy import ClassifierSettings,legacy_override
+from docsrc.core.staging import Staging
 from docsrc.core.io_steps import IO, run_inline
 from docsrc.core.library import Library, packet_fingerprint
 from docsrc.core.models import AcquisitionRequest, AdmissionPolicy, DocumentPacket, SourceIdentity, fingerprint
@@ -396,6 +399,7 @@ class Scheduler:
                     counts[item["disposition"]]+=item["n"]
             progress.update(completed=sum(counts.values()),total=len(keys)+plan["replayed"],counts=dict(counts))
         review_yield,author_yield=_review_yield(self.db,row["collection"],accounting)
+        classification,author_classification=classifier.source_counts(self.db,row["collection"],"connector-"+row["generation"])
         acceptance,author_acceptance=_acceptance(self.db,row,accounting,totals,progress if ready else None)
         extra={}
         if definition["kind"]=="twitter":
@@ -427,6 +431,7 @@ class Scheduler:
                     "acceptance":{**author_acceptance.get(key,{"accepted":0,"unattributed":0}),
                         "discovered":_intake_progress(author_totals,author_progress)["discovered"]},
                     "review_yield":author_yield.get(key),
+                    "classification":author_classification.get(key,{"outcomes":{},"reasons":{}}),
                     "discovery":state.get("discovery",{}),
                     "coverage_lag_seconds":_coverage_lag(state["last_completed_end"],now),
                     "progress":author_progress,
@@ -442,7 +447,7 @@ class Scheduler:
                 "counts":accounting["page"],"window_summary":accounting["window"],"intake_totals":totals,
                 "intake_progress":_intake_progress(totals,progress if ready else None),
                 "acceptance":acceptance,
-                "review_yield":review_yield,"discovery":accounting.get("discovery",{}),
+                "review_yield":review_yield,"classification":classification,"discovery":accounting.get("discovery",{}),
                 "last_completed_end":row["last_completed_end"],
                 "coverage_lag_seconds":_coverage_lag(row["last_completed_end"],now),
                 "error_code":row["error_code"],"last_poll_error":accounting.get("last_poll_error"),
@@ -602,6 +607,7 @@ class Scheduler:
             self.db.executemany("INSERT INTO connector_items VALUES (?,?,?,?,?,?,?)",entries)
             if accounting is not None:
                 self.db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",(_json(accounting),instance_id))
+            classifier.cancel_pending(self.db,collection,principal,self.clock())
             self.db.execute("UPDATE connector_batches SET state='cleanup',plan='{}' WHERE instance_id=?",(instance_id,))
             self.db.execute("UPDATE connector_instances SET config_revision=config_revision+1 WHERE id=?",(instance_id,))
             self.db.execute("UPDATE connector_runtime SET error_code='operator_discarded_pending',lease_epoch=lease_epoch+1 WHERE instance_id=?",(instance_id,))
@@ -734,7 +740,7 @@ class Scheduler:
         return fingerprint({"identity":asdict(item.identity),"metadata":asdict(item.metadata),
                             "change":item.change,"content":content})
 
-    def _freeze(self,lease: Lease,result: PollResult) -> dict:
+    def _freeze(self,lease: Lease,result: PollResult,*,classification: tuple[int,ClassifierSettings]|None=None) -> dict:
         self._fence(lease)
         if (result.coverage not in {"complete_window","provider_window","continuation"}
                 or len(result.items)>lease.definition.budget.items):
@@ -747,6 +753,8 @@ class Scheduler:
         blobs={}
         seen=set()
         replayed=0
+        revision,classification_config=classification or classifier.settings(self.db,lease.definition.collection)
+        policies={}
         activity=0
         activity_start=None
         if lease.author_key is not None:
@@ -771,6 +779,12 @@ class Scheduler:
                 if date.utcoffset() is not None and activity_start<=date<lease.end:
                     activity+=1
             admission=item.admission if item.change=="upsert" else AdmissionPolicy.STAGE
+            policy=item.resolved_policy or classification_config.defaults.resolve(legacy_override(admission))
+            if item.change!="upsert":
+                policy=policy.model_copy(update={"admission":"review"})
+            policy_snapshot={"policy":policy.model_dump(mode="json"),"monitoring_reason":item.monitoring_reason}
+            policy_key=fingerprint(policy_snapshot)
+            policies.setdefault(policy_key,policy_snapshot)
             if isinstance(item.input,DocumentPacket):
                 plan,parts=encode_packets((item.input,))
                 payload={"kind":"packet","packet":plan[0]}
@@ -789,9 +803,12 @@ class Scheduler:
             entries.append({"item_key":key,"binding":binding,
                             "request_id":prefix+fingerprint([lease.generation,key]),
                             "identity":asdict(item.identity),"admission":admission.value,
-                            "observed_at":_stamp(item.observed_at),**payload})
+                            "author_key":item.author_key or lease.author_key,"metadata":asdict(item.metadata),
+                            "policy_key":policy_key,"observed_at":_stamp(item.observed_at),**payload})
         size=sum(map(len,blobs.values()))
-        plan={"items":entries,"cursor":result.next_cursor,"coverage":result.coverage,"replayed":replayed}
+        plan={"items":entries,"cursor":result.next_cursor,"coverage":result.coverage,"replayed":replayed,
+              "classifier":{"revision":revision,"config":classification_config.model_dump(mode="json")},
+              "policies":policies}
         if lease.author_key is not None:
             plan.update(author=lease.author_key,activity=activity)
         encoded=_json(plan)
@@ -872,6 +889,20 @@ class Scheduler:
         collection=lease.definition.collection
         actor=Actor("connector-"+lease.generation,frozenset({collection}),can_save=True,can_stage=True)
         counts=Counter(replayed=plan["replayed"])
+        def load(entry):
+            return decode_packet(work,entry["packet"]) if entry["kind"]=="packet" else decode_request(work,entry["request"])
+        # Exclude replays and suppressed identities before any hosted egress.
+        # Only this page's bounded exact representations are assessed.
+        if "classifier" in plan:
+            eligible=[]
+            for entry in plan["items"]:
+                if self.db.execute("SELECT 1 FROM connector_items WHERE instance_id=? AND item_key=?",
+                                   (lease.instance_id,entry["item_key"])).fetchone():
+                    continue
+                if not self._suppressed(collection,actor,entry,load(entry)):
+                    eligible.append(entry)
+            yield from classifier.assess_steps(self.library,collection,actor.id,plan,eligible,
+                load=load,fence=lambda:self._fence(lease),clock=self.clock)
         for entry in plan["items"]:
             self._fence(lease)
             prior=self.db.execute("SELECT binding,disposition FROM connector_items WHERE instance_id=? AND item_key=?",
@@ -881,13 +912,21 @@ class Scheduler:
                     raise Conflict("frozen connector binding changed")
                 counts[prior["disposition"]]+=1
                 continue
-            value=decode_packet(work,entry["packet"]) if entry["kind"]=="packet" else decode_request(work,entry["request"])
+            value=load(entry)
             candidate_id=None
+            actual_admission=AdmissionPolicy(entry["admission"])
             if self._suppressed(collection,actor,entry,value):
                 disposition="suppressed"
             else:
-                receipt=yield from acquire_steps(self.library,actor,IntakeRequest(entry["request_id"],collection,
-                                AdmissionPolicy(entry["admission"]),value),before_commit=lambda:self._fence(lease))
+                assessment=classifier.decision(self.db,collection,actor.id,entry,plan)
+                if assessment is not None:
+                    actual_admission=AdmissionPolicy.AUTO_SAVE if assessment["outcome"]=="archive" else (
+                        AdmissionPolicy.CLASSIFY if actual_admission==AdmissionPolicy.CLASSIFY else AdmissionPolicy.STAGE)
+                command=IntakeRequest(entry["request_id"],collection,actual_admission,value)
+                if assessment is not None and assessment["outcome"]=="filter":
+                    receipt=Staging(self.library).stage(actor,command,initial_filtered=True)
+                else:
+                    receipt=yield from acquire_steps(self.library,actor,command,before_commit=lambda:self._fence(lease))
                 disposition=receipt.status
                 if isinstance(receipt,StageReceipt):
                     candidate_id=receipt.candidate_id
@@ -899,7 +938,7 @@ class Scheduler:
                 self._fence(lease,deadline=False)
                 self.db.execute("INSERT INTO connector_items VALUES (?,?,?,?,?,?,?)",
                                 (lease.instance_id,entry["item_key"],entry["binding"],entry["request_id"],
-                                 entry["admission"],disposition,entry["observed_at"]))
+                                 actual_admission.value,disposition,entry["observed_at"]))
                 if lease.author_key is not None or candidate_id is not None:
                     root=_poll_counts(self._row(lease.instance_id)["counts"])
                     if lease.author_key is not None:
@@ -1087,10 +1126,12 @@ class Scheduler:
                 limits=PollLimits(**lease.definition.budget.model_dump())
                 transport=lambda url,size,host:self._provider_get(lease,url,size,host,mutate)
                 get=scoped_fetch(adapter.hosts(config),transport,limits,time.monotonic()+limits.seconds)
+                classification=classifier.settings(self.db,lease.definition.collection)
+                policy=lease.definition.resolve_policy(classification[1].defaults)
                 context=PollContext(instance_id,lease.cursor,self.clock(),lease.deadline,lease.begin,lease.end,
-                                    lease.definition.initial_mode,lease.definition.admission_default,limits,get)
+                                    lease.definition.initial_mode,lease.definition.admission_default or AdmissionPolicy.STAGE,limits,get,policy)
                 result=yield IO(lambda: adapter.poll(config,context))
-                self._freeze(lease,result)
+                self._freeze(lease,result,classification=classification)
             return (yield from self._admit_steps(lease))
         except LeaseLost:
             raise
