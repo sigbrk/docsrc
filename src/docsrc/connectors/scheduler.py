@@ -1023,6 +1023,8 @@ class Scheduler:
                     disposition=receipt.status
                     if isinstance(receipt,StageReceipt):
                         candidate_id=receipt.candidate_id
+                if disposition=="forwarded":
+                    disposition="transient"
                 if disposition not in {"saved","duplicate","staged","filtered","promoted","discarded","transient"}:
                     raise CoreError("connector item has not reached a durable disposition")
             # Once a shared core receipt exists, its stable request key makes

@@ -281,17 +281,17 @@ def maintain(library,collection,*,now=None):
             staging.review(actor,ReviewCommand("expiry-"+row["id"],row["id"],row["revision"],"discard"),collection)
 
 
-def review(library,actor,collection,candidate_id,revision,request_id,*,disposition="delivery",labels=None):
+def review(library,actor,collection,candidate_id,revision,request_id,*,disposition="delivery",labels=None,media=None):
     from .io_steps import run_inline
     return run_inline(review_steps(library,actor,collection,candidate_id,revision,request_id,
-                                   disposition=disposition,labels=labels))
+                                   disposition=disposition,labels=labels,media=media))
 
 
-def review_steps(library,actor,collection,candidate_id,revision,request_id,*,disposition="delivery",labels=None):
-    """Forward a verified timeline post in one action, preparing it if needed.
+def review_steps(library,actor,collection,candidate_id,revision,request_id,*,disposition="delivery",labels=None,media=None):
+    """Resolve review with explicit archive and delivery choices.
 
-    Reuse the durable review acquisition receipt; no hosted vision or
-    promotion is authorized. Other inputs still require reviewed acquisition.
+    Reuse the durable acquisition receipt for verified timeline posts.
+    Hosted vision and other input acquisition require separate approval.
     """
     from .commands import ReviewCommand
     from .staging import Staging, _timeline_preview
@@ -302,8 +302,10 @@ def review_steps(library,actor,collection,candidate_id,revision,request_id,*,dis
     require_collection_writable(library.db,collection)
     ReviewCommand(request_id,candidate_id,revision,"promote")
     require_request(library.db,actor.id,collection,request_id)
-    if disposition not in ("delivery","archive_only"):
+    if disposition not in ("delivery","archive_only","save_and_forward"):
         raise ValueError("invalid independent review disposition")
+    if media not in (None,"none","all") or media is not None and disposition=="delivery":
+        raise ValueError("invalid review media choice")
     labels=labels or {}
     allowed={"relevance":{"relevant","irrelevant","uncertain"},
              "archival_value":{"durable","ephemeral","uncertain"},
@@ -312,27 +314,32 @@ def review_steps(library,actor,collection,candidate_id,revision,request_id,*,dis
     if not isinstance(labels,dict) or any(k not in allowed or v not in allowed[k] for k,v in labels.items()):
         raise ValueError("invalid manual classification override")
     db=library.db
-    if disposition=="delivery":
-        stage=Staging(library)
-        acquire=ReviewCommand("forward-acquire-"+fingerprint(request_id),candidate_id,revision,"acquire")
-        prior=db.execute("SELECT 1 FROM review_requests WHERE actor=? AND collection=? AND id=?",
-                         (actor.id,collection,acquire.request_id)).fetchone()
-        previous=db.execute("""SELECT 1 FROM delivery_ext_reviews WHERE actor=? AND collection=? AND request_id=?""",
-                            (actor.id,collection,request_id)).fetchone()
-        if prior:
-            # Validate the exact original request/revision on replay.
-            yield from stage.review_steps(actor,acquire,collection)
-            revision+=1
-        elif not previous:
-            row=stage._row(collection,candidate_id)
-            if row["revision"]==revision and row["state"]=="inbox" and row["retrieval"] in ("unacquired","failed","uncertain"):
-                directory,plan=stage._payload(row,"input_payload")
-                if (plan["kind"]=="request" and not plan["request"].get("vision_model")
-                        and _timeline_preview(directory,plan["request"],detail=False) is not None):
-                    yield from stage.review_steps(actor,acquire,collection)
-                    revision+=1
+    stage=Staging(library)
+    acquire=ReviewCommand("forward-acquire-"+fingerprint(request_id),candidate_id,revision,"acquire")
+    prior=db.execute("SELECT 1 FROM review_requests WHERE actor=? AND collection=? AND id=?",
+                     (actor.id,collection,acquire.request_id)).fetchone()
+    previous=db.execute("""SELECT 1 FROM delivery_ext_reviews WHERE actor=? AND collection=? AND request_id=?""",
+                        (actor.id,collection,request_id)).fetchone()
+    if prior:
+        yield from stage.review_steps(actor,acquire,collection,timeline_media=media)
+        revision+=1
+    elif not previous:
+        row=stage._row(collection,candidate_id)
+        if row["revision"]==revision and row["state"]=="inbox":
+            directory,plan=stage._payload(row,"input_payload")
+            timeline=(plan["kind"]=="request" and not plan["request"].get("vision_model")
+                      and _timeline_preview(directory,plan["request"],detail=False) is not None)
+            reacquire=(timeline and row["retrieval"]=="ready" and media=="all"
+                       and plan["request"]["tweet_media"]!="all")
+            if media is not None and not timeline:
+                if row["retrieval"]!="ready" or any(
+                        p.provenance.producer!="native-tweet-fetch" for p in stage._packets(row)):
+                    raise CoreError("media choice requires a verified native tweet")
+            if timeline and (reacquire or row["retrieval"] in ("unacquired","failed","uncertain")):
+                yield from stage.review_steps(actor,acquire,collection,timeline_media=media)
+                revision+=1
     return _review_ready(library,actor,collection,candidate_id,revision,request_id,
-                         disposition=disposition,labels=labels)
+                         disposition=disposition,labels=labels,media=media)
 
 
 def _forward_result(db,collection,candidate_id,revision,items):
@@ -344,7 +351,7 @@ def _forward_result(db,collection,candidate_id,revision,items):
             "items":items,"matched_subscriptions":subscriptions}
 
 
-def _review_ready(library,actor,collection,candidate_id,revision,request_id,*,disposition,labels):
+def _review_ready(library,actor,collection,candidate_id,revision,request_id,*,disposition,labels,media=None):
     """Explicit independent owner disposition of a frozen representation."""
     from dataclasses import asdict
     from .commands import ReviewCommand
@@ -353,7 +360,7 @@ def _review_ready(library,actor,collection,candidate_id,revision,request_id,*,di
     from .admission_policy import uncertain
     db=library.db
     require_collection_writable(db,collection)
-    binding=fingerprint([candidate_id,revision,disposition,labels])
+    binding=fingerprint([candidate_id,revision,disposition,labels] + ([media] if media is not None else []))
     old=db.execute("""SELECT * FROM delivery_ext_reviews WHERE collection=? AND actor=? AND request_id=?""",
                    (collection,actor.id,request_id)).fetchone()
     if old:
@@ -368,6 +375,10 @@ def _review_ready(library,actor,collection,candidate_id,revision,request_id,*,di
         is_archived=row["state"]=="promoted" and disposition=="delivery"
         if row["revision"]!=revision or not (is_archived or row["state"]=="inbox" and row["retrieval"]=="ready"):
             raise Conflict("acquire and review the current frozen candidate first")
+        if not is_archived and disposition=="delivery" and labels and db.execute("""
+                SELECT 1 FROM delivery_ext_reviews WHERE collection=? AND candidate_id=?
+                AND disposition='delivery' AND completed_at IS NOT NULL""",(collection,candidate_id)).fetchone():
+            raise Conflict("cannot change a previously forwarded classification")
         if is_archived:
             # A later delivery approval is independent of a completed archive-only
             # decision. It cannot revise an assessment already exposed to a consumer.
@@ -395,14 +406,37 @@ def _review_ready(library,actor,collection,candidate_id,revision,request_id,*,di
             effective["time_sensitivity"]["horizon"]="unknown"
         with db:
             db.execute("""INSERT INTO delivery_ext_reviews
-                (collection,candidate_id,actor,request_id,binding,assessment,disposition)
-                VALUES (?,?,?,?,?,?,?)""",(collection,candidate_id,actor.id,request_id,binding,
-                json.dumps(effective,sort_keys=True),disposition))
+                (collection,candidate_id,actor,request_id,binding,assessment,disposition,result)
+                VALUES (?,?,?,?,?,?,?,?)""",(collection,candidate_id,actor.id,request_id,binding,
+                json.dumps(effective,sort_keys=True),
+                "archive_only" if disposition=="save_and_forward" else disposition,
+                json.dumps({"save_and_forward":True}) if disposition=="save_and_forward" else None))
     staging=Staging(library)
     row=staging._row(collection,candidate_id)
-    if disposition=="archive_only":
-        receipt=staging.review(actor,ReviewCommand("archive-only-"+fingerprint(request_id),candidate_id,revision,"promote"),collection)
+    if disposition in ("archive_only","save_and_forward"):
+        from .io_steps import run_inline
+        receipt=run_inline(staging.review_steps(actor,ReviewCommand("archive-only-"+fingerprint(request_id),
+            candidate_id,revision,"promote"),collection,timeline_media=media))
         result=asdict(receipt)
+        result["outputs"]=staging._summary(staging._row(collection,candidate_id)).get("outputs",[])
+        if disposition=="save_and_forward":
+            # The persisted combined intent authorizes offers during publication.
+            # Also handle a deduplicated Save against an existing accepted version.
+            from . import delivery
+            stamp=_stamp(_now())
+            items=[]
+            with db:
+                for output in result["outputs"]:
+                    event=db.execute("SELECT id FROM delivery_events WHERE collection=? AND version_id=? AND kind='accepted'",
+                                     (collection,output["version_id"])).fetchone()
+                    if event is None:
+                        raise Conflict("saved version has no delivery event")
+                    db.execute("DELETE FROM admission_delivery_blocks WHERE collection=? AND version_id=?",
+                               (collection,output["version_id"]))
+                    delivery.offer_matching(db,collection,event[0],stamp,archived=True)
+                    items.append({**output,"event_id":event[0]})
+                result.update(_forward_result(db,collection,candidate_id,receipt.revision,items),
+                              status="saved_and_forwarded",save_and_forward=True)
     else:
         if row["revision"]!=revision:
             raise Conflict("candidate changed before independent delivery approval")
@@ -444,20 +478,34 @@ def _review_ready(library,actor,collection,candidate_id,revision,request_id,*,di
             return result
         if row["state"]!="inbox" or row["retrieval"]!="ready":
             raise Conflict("candidate changed before independent delivery approval")
-        results=[]
-        for packet in staging._packets(row):
-            assessment={"effective":effective,"published_at":packet.metadata.published_at,
-                        "observed_at":packet.provenance.observed_at.isoformat(),"assessed_at":_stamp(_now()),
-                        "owner_review":True}
-            results.append(admit(library,actor,collection,packet,assessment,candidate_id=candidate_id))
+        previous=db.execute("""SELECT result FROM delivery_ext_reviews WHERE collection=? AND candidate_id=?
+            AND disposition='delivery' AND completed_at IS NOT NULL ORDER BY rowid DESC LIMIT 1""",
+            (collection,candidate_id)).fetchone()
+        if previous:
+            if labels:
+                raise Conflict("cannot change a previously forwarded classification")
+            results=json.loads(previous["result"])["items"]
+        else:
+            results=[]
+            for packet in staging._packets(row):
+                assessment={"effective":effective,"published_at":packet.metadata.published_at,
+                            "observed_at":packet.provenance.observed_at.isoformat(),"assessed_at":_stamp(_now()),
+                            "owner_review":True}
+                results.append(admit(library,actor,collection,packet,assessment,candidate_id=candidate_id))
         result=_forward_result(db,collection,candidate_id,revision+1,results)
+        result["resolved"]=True
     with db:
         if disposition=="delivery":
             db.execute("UPDATE stage_candidates SET revision=revision+1 WHERE collection=? AND id=? AND revision=?",
                        (collection,candidate_id,revision))
+            # Release staging only after delivery custody and offers are durable.
+            # No rejection example: forwarding is a positive disposition.
+            staging._release(row,"discarding")
         db.execute("""UPDATE delivery_ext_reviews SET completed_at=?,result=?
             WHERE collection=? AND actor=? AND request_id=?""",
             (_stamp(_now()),json.dumps(result,sort_keys=True),collection,actor.id,request_id))
+    if disposition=="delivery":
+        staging._cleanup()
     return result
 
 

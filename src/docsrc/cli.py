@@ -268,7 +268,7 @@ def parser() -> argparse.ArgumentParser:
     review = commands.add_parser("review", help="review private staged candidates")
     review_actions = review.add_subparsers(dest="review_action", required=True)
     inbox = review_actions.add_parser("list")
-    inbox.add_argument("--state", choices=("inbox","filtered","promoting","promoted","discarded","all"), default="inbox")
+    inbox.add_argument("--state", choices=("inbox","filtered","promoting","promoted","discarded","forwarded","all"), default="inbox")
     inbox.add_argument("--limit",type=int,default=50)
     inbox.add_argument("--offset",type=int,default=0)
     preview = review_actions.add_parser("show")
@@ -294,12 +294,14 @@ def parser() -> argparse.ArgumentParser:
             operation.add_argument("--allow-hosted-vision",action="store_true")
         if action=="promote":
             operation.add_argument("--media",choices=("none","all"),help="explicit native-tweet attachment choice")
-    for action in ("deliver","archive-only"):
+    for action in ("deliver","archive-only","save-and-forward"):
         operation=review_actions.add_parser(action)
         operation.add_argument("candidate_id")
         operation.add_argument("--revision",type=int,required=True)
         operation.add_argument("--request-id")
         operation.add_argument("--labels",type=Path,help="optional JSON object of manual label overrides")
+        if action!="deliver":
+            operation.add_argument("--media",choices=("none","all"),help="explicit native-tweet attachment choice")
     inspect = commands.add_parser("inspect", help="inspect local document structure without saving")
     inspect.add_argument("input", type=Path).completer = completion.files
     inspect.add_argument("--profile", default="auto").completer = completion.choices(("auto", *sorted(set(IMPLEMENTED) & {"document","book","website","image","subtitles","audio","video"})))
@@ -629,12 +631,13 @@ def review_command(library: Library, args: argparse.Namespace, actor: Actor) -> 
         emit(staging.example_page(actor,args.collection,kind=args.kind,author=args.author,state=args.state,offset=args.offset,query=args.query))
     elif action == "capacity":
         emit(staging.capacity(actor,args.collection))
-    elif action in ("deliver","archive-only"):
+    elif action in ("deliver","archive-only","save-and-forward"):
         from .core import transient
         labels=json.loads(args.labels.read_text()) if args.labels else None
         emit(transient.review(library,actor,args.collection,args.candidate_id,args.revision,
                               args.request_id or uuid4().hex,
-                              disposition="delivery" if action=="deliver" else "archive_only",labels=labels))
+                              disposition={"deliver":"delivery","archive-only":"archive_only","save-and-forward":"save_and_forward"}[action],
+                              labels=labels,media=getattr(args,"media",None)))
     elif action == "limits":
         emit(staging.configure_limits(actor,args.collection,max_items=args.max_items,max_bytes=args.max_bytes,overflow=args.overflow_policy))
     else:

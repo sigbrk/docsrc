@@ -683,8 +683,10 @@ async function waitUntil(check, description, timeout=30000) {
     assert.equal(await staged.locator(".rendered-markdown").count(),1);
     assert.equal(await staged.getByRole("button",{name:/Read acquired content/}).count(),0);
     assert.equal(await staged.locator(".stage-toggle").count(),0);
-    await staged.locator("footer").getByRole("link",{name:"Download Acquired Markdown",exact:true}).waitFor();
+    assert.equal(await staged.locator("footer a").count(),0);
+    assert.equal(await staged.locator("footer").getByRole("button",{name:"Classification overrides",exact:true}).count(),0);
     await staged.locator(".stage-details summary").click();
+    await staged.locator(".stage-details").getByRole("link",{name:"Download Acquired Markdown",exact:true}).waitFor();
     await staged.locator("pre").filter({hasText:"private_marker()"}).waitFor();
     assert.equal(await staged.locator("pre").last().textContent(),reason);
     assert.equal(await staged.locator("script").count(),0);
@@ -1447,7 +1449,7 @@ async function waitUntil(check, description, timeout=30000) {
     let missingCalls=0;
     let forwarded=false,forwardFailed=false;
     function currentMissing(){
-      return forwarded?{...missingItem,revision:4,retrieval:"ready",forwarding_approved:true}:
+      return forwarded?{...missingItem,revision:4,retrieval:"none",state:"forwarded"}:
         forwardFailed?{...missingItem,revision:2,retrieval:"uncertain"}:missingItem;
     }
     await page.route(missingPattern,route=>route.fulfill({json:currentMissing()}));
@@ -1468,7 +1470,7 @@ async function waitUntil(check, description, timeout=30000) {
     await page.route(missingParentPattern,route=>{missingCalls++;return route.fulfill({json:{post:null,retained:false}});});
     const tweetActionPattern="**/collections/reference/staging/"+"a".repeat(32)+"/actions";
     await page.route(tweetActionPattern,route=>{
-      assert.equal(route.request().postDataJSON().action,"save_tweet");
+      assert.equal(route.request().postDataJSON().action,"archive_only");
       assert.equal(route.request().postDataJSON().media,"none");
       tweetSaved=true;
       return route.fulfill({status:200,contentType:"application/json",body:JSON.stringify({status:"promoted",revision:3,
@@ -1476,7 +1478,7 @@ async function waitUntil(check, description, timeout=30000) {
     });
     await page.route(stagingPattern,route=>route.fulfill({status:200,contentType:"application/json",body:JSON.stringify({
       items:tweetSaved?[]:[{candidate_id:"a".repeat(32),state:"inbox",retrieval:"unacquired",revision:1,auto_acquire:false,
-        input:{locator:preview.url,profile:"tweet"},tweet_preview:preview,classifications:[disabledAssessment]},currentMissing()],
+        input:{locator:preview.url,profile:"tweet"},tweet_preview:preview,classifications:[disabledAssessment]},...(forwarded?[]:[currentMissing()])],
       capacity:{items:tweetSaved?0:1,max_items:1000,bytes:1024,max_bytes:1048576,overflow_policy:"oldest-first"},next_offset:null})}));
     try{
       await page.getByRole("button",{name:"Staging",exact:true}).click();
@@ -1505,21 +1507,20 @@ async function waitUntil(check, description, timeout=30000) {
       await tweet.locator("footer").getByRole("button",{name:"Save",exact:true}).waitFor({state:"visible"});
       assert.equal(await tweet.getByRole("button",{name:"Save + media",exact:true}).count(),1);
       assert.equal(await missing.getByRole("button",{name:"Save + media",exact:true}).count(),0);
-      await missing.locator("footer").getByRole("button",{name:"Classification overrides",exact:true}).click();
-      await missing.locator("footer").getByLabel("Relevance",{exact:true}).selectOption("relevant");
+      await missing.locator(".stage-classification-settings").getByRole("button",{name:"Classification overrides",exact:true}).click();
+      await missing.locator(".stage-classification-settings").getByLabel("Relevance",{exact:true}).selectOption("relevant");
       await missing.locator("footer").getByRole("button",{name:"Forward",exact:true}).click();
       const failure=missing.locator(".stage-action-feedback");
       await failure.getByText(/Acquisition was interrupted/).waitFor();
       assert.equal(await failure.getByRole("button",{name:"Inspect operations",exact:true}).isVisible(),true);
       assert.equal(await missing.locator("footer").getByRole("button",{name:"Forward",exact:true}).isDisabled(),true);
       await failure.getByRole("button",{name:"Refresh item",exact:true}).click();
-      await missing.locator("footer").getByRole("button",{name:"Classification overrides",exact:true}).click();
-      await missing.locator("footer").getByLabel("Relevance",{exact:true}).selectOption("relevant");
+      await missing.locator(".stage-classification-settings").getByRole("button",{name:"Classification overrides",exact:true}).click();
+      await missing.locator(".stage-classification-settings").getByLabel("Relevance",{exact:true}).selectOption("relevant");
       await missing.locator("footer").getByRole("button",{name:"Forward",exact:true}).click();
-      await missing.locator("footer").getByText("Forwarding approved",{exact:true}).waitFor();
+      await missing.waitFor({state:"detached"});
       assert.equal(forwarded,true);
-      assert.equal(await missing.locator("footer").getByRole("button",{name:"Save",exact:true}).count(),1);
-      assert.equal(await missing.locator("footer").getByRole("button",{name:"Forward",exact:true}).count(),0);
+      assert.equal(await tweet.locator("footer").getByRole("button",{name:"Save & forward",exact:true}).count(),1);
       assert.ok(!(await tweet.getByRole("button",{name:"Set aside",exact:true}).getAttribute("class")||"").includes("quiet"));
       assert.equal(await tweet.getByRole("button",{name:"Review "+"a".repeat(32),exact:true}).count(),0);
       await tweet.getByRole("checkbox").check();

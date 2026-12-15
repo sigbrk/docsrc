@@ -498,7 +498,7 @@ class Handler(BaseHTTPRequestHandler):
                 return False
             # Forward can prepare an unacquired retained timeline before
             # admission. Its I/O suspension must use the same lane as Save.
-            return action in ("poll","acquire","save_tweet","deliver")
+            return action in ("poll","acquire","save_tweet","deliver","archive_only","save_and_forward")
         return False
 
     def _route(self):
@@ -808,14 +808,14 @@ class Handler(BaseHTTPRequestHandler):
                         WHERE s.collection=? AND s.visibility='active' AND v.id=?""",(collection,version)).fetchone()
                     if source is not None:
                         display.update(source_id=source["id"],version_id=version,title=json.loads(source["metadata"])["title"])
-                elif item["reference_state"]=="staged":
+                elif item["reference_state"] in ("staged","not_saved"):
                     candidate=lib.db.execute("""SELECT s.* FROM stage_candidates s JOIN stage_requests r ON
                         (r.candidate_id,r.collection)=(s.id,s.collection) JOIN capture_requests c ON
                         (c.actor,c.collection,c.core_id)=(r.actor,r.collection,r.id)
                         WHERE c.actor=? AND c.collection=? AND c.capture_id=?""",
                         (r["actor"],collection,r["capture_id"])).fetchone()
                     if candidate is not None:
-                        display.update(candidate_id=candidate["id"],stage_state=candidate["state"],stage_retrieval=candidate["retrieval"])
+                        display.update(candidate_id=candidate["id"],stage_state=Staging(lib)._public_state(candidate),stage_retrieval=candidate["retrieval"])
                         if item["payload_available"] and candidate["state"] in {"inbox","filtered"}:
                             summary=Staging(lib)._summary(candidate)
                             outputs=summary.get("outputs",[])
@@ -1100,24 +1100,20 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if post and match[2]=="actions":
                 m=self._model(ReviewInput)
-                if m.media is not None and m.action!="save_tweet":
+                if m.media is not None and m.action not in ("save_tweet","archive_only","save_and_forward"):
                     raise ValueError("media option requires timeline save")
-                if m.action in ("deliver","archive_only"):
+                if m.action in ("deliver","archive_only","save_tweet","save_and_forward"):
                     from docsrc.core import transient
                     if m.allow_hosted_vision:
                         raise ValueError("independent review does not authorize hosted vision")
                     result=yield from transient.review_steps(lib,actor,collection,match[1],m.revision,m.request_id,
-                        disposition="delivery" if m.action=="deliver" else "archive_only",labels=m.labels)
+                        disposition={"deliver":"delivery","save_and_forward":"save_and_forward"}.get(m.action,"archive_only"),
+                        labels=m.labels,media=m.media)
                     self._json(200,result)
                     return
                 if m.labels is not None:
                     raise ValueError("labels require independent review action")
-                if m.action=="save_tweet":
-                    if m.allow_hosted_vision:
-                        raise ValueError("timeline save does not authorize hosted vision")
-                    receipt=yield from staging.save_timeline_steps(actor,m.request_id,match[1],m.revision,collection,media=m.media)
-                else:
-                    receipt=yield from staging.review_steps(actor,ReviewCommand(m.request_id,match[1],m.revision,m.action,m.allow_hosted_vision),collection)
+                receipt=yield from staging.review_steps(actor,ReviewCommand(m.request_id,match[1],m.revision,m.action,m.allow_hosted_vision),collection)
                 result=asdict(receipt)
                 if receipt.status=="promoted":
                     result["outputs"]=staging.show(actor,match[1],collection).get("outputs",[])

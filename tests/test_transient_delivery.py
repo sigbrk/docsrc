@@ -118,9 +118,49 @@ class TransientTest(unittest.TestCase):
             lease = delivery.pull(lib, sub)
             self.assertEqual(lease["event"]["assessment"]["effective"]["relevance"]["owner_override"], True)
             self.assertEqual(self.snapshot(), before)
-            transient.review(lib, actor, "finance", staged.candidate_id, result["revision"], uuid4().hex, disposition="archive_only")
+            stage=Staging(lib)
+            self.assertEqual(stage.show(actor,staged.candidate_id,"finance")["state"],"forwarded")
+            self.assertEqual(stage.list(actor,"finance")["items"],[])
+            self.assertEqual(stage.list(actor,"finance",state="discarded")["items"],[])
+            self.assertEqual(stage.list(actor,"finance",state="forwarded")["items"][0]["candidate_id"],staged.candidate_id)
+            self.assertEqual(db.execute("SELECT count(*) FROM stage_rejected_examples").fetchone()[0],0)
+            transient.promote(lib, actor, "finance", result["items"][0]["version_id"], uuid4().hex)
             self.assertEqual(db.execute("SELECT count(*) FROM sources").fetchone()[0], 1)
             self.assertEqual(delivery.pull(lib, sub), lease)
+
+    def test_save_and_forward_resolves_and_offers_archived_version(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db); actor=local_collection_actor(db,"finance")
+            stage=Staging(lib)
+            archived=subscribe(lib,actor,"archive","archived")["id"]
+            relevant=subscribe(lib,actor,"relevant","relevant")["id"]
+            item=stage.stage(actor,command("finance","both","both marker",admission=AdmissionPolicy.STAGE))
+            result=transient.review(lib,actor,"finance",item.candidate_id,item.revision,"both",
+                disposition="save_and_forward",labels={"relevance":"relevant"})
+            self.assertEqual(result["status"],"saved_and_forwarded")
+            self.assertEqual(result["matched_subscriptions"],2)
+            self.assertEqual(result,transient.review(lib,actor,"finance",item.candidate_id,item.revision,"both",
+                disposition="save_and_forward",labels={"relevance":"relevant"}))
+            self.assertEqual(stage.show(actor,item.candidate_id,"finance")["state"],"promoted")
+            self.assertEqual(stage.list(actor,"finance")["items"],[])
+            for sub in (archived,relevant):
+                event=delivery.pull(lib,sub)["event"]
+                self.assertEqual(event["version_id"],result["outputs"][0]["version_id"])
+                self.assertEqual(event["assessment"]["effective"]["relevance"]["label"],"relevant")
+            self.assertEqual(db.execute("SELECT count(*) FROM delivery_ext_transients").fetchone()[0],0)
+            self.assertEqual(db.execute("SELECT count(*) FROM delivery_events").fetchone()[0],1)
+
+    def test_save_archive_only_blocks_all_subscriptions(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db); actor=local_collection_actor(db,"finance")
+            sub=subscribe(lib,actor,"all","all_admitted")["id"]
+            stage=Staging(lib)
+            item=stage.stage(actor,command("finance","save","save marker",admission=AdmissionPolicy.STAGE))
+            result=transient.review(lib,actor,"finance",item.candidate_id,item.revision,"save",disposition="archive_only")
+            self.assertEqual(result["status"],"promoted")
+            self.assertEqual(len(result["outputs"]),1)
+            self.assertIsNone(delivery.pull(lib,sub)["event"])
+            self.assertEqual(stage.list(actor,"finance")["items"],[])
 
     def test_forward_retained_unacquired_timeline_without_archival(self):
         from unittest.mock import patch
@@ -151,9 +191,9 @@ class TransientTest(unittest.TestCase):
             self.assertEqual(result["matched_subscriptions"],2)
             self.assertEqual(result["revision"],candidate.revision+2)
             current=stage.show(actor,candidate.candidate_id,"finance")
-            self.assertEqual(current["state"],"inbox")
-            self.assertTrue(current["forwarding_approved"])
-            self.assertEqual(current["retrieval"],"ready")
+            self.assertEqual(current["state"],"forwarded")
+            self.assertEqual(current["retrieval"],"none")
+            self.assertTrue(result["resolved"])
             self.assertEqual(self.snapshot(),before)
             self.assertEqual(db.execute("SELECT count(*) FROM sources").fetchone()[0],0)
             self.assertEqual(db.execute("SELECT count(*) FROM delivery_events").fetchone()[0],1)
@@ -161,6 +201,32 @@ class TransientTest(unittest.TestCase):
                 self.assertEqual(delivery.pull(lib,sub)["event"]["id"],result["items"][0]["event_id"])
             self.assertIsNone(delivery.pull(lib,archived)["event"])
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
+
+    def test_forward_full_acquired_thread_and_quote_markdown(self):
+        from unittest.mock import patch
+        from docsrc.acquisition.tweet_timeline import fetch_page
+        from docsrc.core.commands import IntakeRequest
+        from test_twitter_timeline import BEGIN,NOW,node,page
+        parent=node(40,text="Immediate parent context")
+        earlier=node(41,text="Earlier author context")
+        focal=node(42,text="Focal reply content",quote=node(39,"other",text="Embedded quote content"))
+        request=fetch_page("https://x.com/fixture",begin=BEGIN,end=NOW,include_thread=True,
+            media="none",get=lambda *_:page(focal)).items[0].request
+        raw=json.dumps({"code":200,"status":focal,"thread":[parent,earlier,focal]}).encode()
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db); actor=local_collection_actor(db,"finance")
+            stage=Staging(lib); before=self.snapshot()
+            sub=subscribe(lib,actor,"all","all_admitted")["id"]
+            item=stage.stage(actor,IntakeRequest("thread","finance",AdmissionPolicy.STAGE,request))
+            with patch("docsrc.acquisition.tweet.live_http",return_value=raw) as transport:
+                result=transient.review(lib,actor,"finance",item.candidate_id,item.revision,"forward-thread")
+                transport.assert_called_once()
+            leased=delivery.pull(lib,sub)
+            index=next(i for i,a in enumerate(leased["artifacts"]) if a["role"]=="markdown")
+            body=delivery.read_artifact(lib,sub,result["items"][0]["event_id"],leased["lease_id"],index).decode()
+            for text in ("Immediate parent context","Earlier author context","Focal reply content","Embedded quote content"):
+                self.assertIn(text,body)
+            self.assertEqual(self.snapshot(),before)
 
     def test_forward_http_dispatch_and_recovery_after_interrupted_acquisition(self):
         import time

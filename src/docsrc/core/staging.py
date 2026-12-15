@@ -235,8 +235,19 @@ class Staging:
             raise CoreError("unknown staged candidate")
         return row
 
+    def _public_state(self, row) -> str:
+        # Discarded is the existing custody-release state, not a rejection.
+        # The explicit completed forwarding receipt distinguishes the outcome.
+        if row["state"] in ("discarding","discarded") and self.db.execute("""
+                SELECT 1 FROM delivery_ext_reviews WHERE collection=? AND candidate_id=?
+                AND disposition='delivery' AND completed_at IS NOT NULL
+                AND json_extract(result,'$.resolved')=1""",(row["collection"],row["id"])).fetchone():
+            return "forwarded"
+        return row["state"]
+
     def _receipt(self, row, request_id: str) -> StageReceipt:
-        state = {"inbox": "staged", "promoted_cleanup": "promoting"}.get(row["state"], row["state"])
+        public=self._public_state(row)
+        state = {"inbox": "staged", "promoted_cleanup": "promoting"}.get(public, public)
         return StageReceipt(request_id, row["id"], state, row["revision"], row["retrieval"])
 
     def _usage(self, collection: str) -> dict:
@@ -538,7 +549,7 @@ class Staging:
         return self._receipt(self._row(collection,receipt.candidate_id),retry_id)
 
     def _summary(self, row, *, preview: bool = False) -> dict:
-        result = {"candidate_id": row["id"], "state": row["state"], "retrieval": row["retrieval"],
+        result = {"candidate_id": row["id"], "state": self._public_state(row), "retrieval": row["retrieval"],
                   "revision": row["revision"], "created_at": row["created_at"], "updated_at": row["updated_at"]}
         from .admission_classifier import candidate_assessments
         assessments=candidate_assessments(self.db,row["collection"],row["id"])
@@ -613,9 +624,13 @@ class Staging:
     def list(self, actor: Actor, collection: str = "reference", *, state: str = "inbox",
              limit: int = 50, offset: int = 0) -> dict:
         self._review_permission(actor, collection)
-        if state not in {"inbox","filtered","promoting","promoted","discarded","all"} or not 1 <= limit <= 100 or offset < 0:
+        if state not in {"inbox","filtered","promoting","promoted","discarded","forwarded","all"} or not 1 <= limit <= 100 or offset < 0:
             raise ValueError("invalid staging page")
-        rows = self.db.execute("""SELECT * FROM stage_candidates WHERE collection=? AND (?='all' OR state=?)
+        rows = self.db.execute("""SELECT * FROM stage_candidates c WHERE collection=? AND
+            (?='all' OR CASE WHEN state IN ('discarding','discarded') AND EXISTS (
+                SELECT 1 FROM delivery_ext_reviews r WHERE r.collection=c.collection AND r.candidate_id=c.id
+                AND r.disposition='delivery' AND r.completed_at IS NOT NULL AND json_extract(r.result,'$.resolved')=1
+            ) THEN 'forwarded' ELSE state END=?)
             ORDER BY updated_at DESC,id LIMIT ? OFFSET ?""", (collection,state,state,limit+1,offset)).fetchall()
         return {"items": [self._summary(row) for row in rows[:limit]],
                 "next_offset": offset+limit if len(rows)>limit else None, "capacity":self._usage(collection)}

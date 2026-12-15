@@ -446,12 +446,14 @@ def delivery_allowed(db,collection: str,actor: str,request_id: str) -> bool:
         JOIN admission_decisions d ON (d.collection,d.actor,d.request_id)=(r.collection,r.actor,r.id)
         WHERE a.collection=? AND a.actor=? AND a.id=?""",
         (collection,actor,request_id,collection,actor,request_id))
-    if db.execute("""SELECT 1 FROM acquisition_requests a JOIN stage_candidates c
+    manual=db.execute("""SELECT r.result FROM acquisition_requests a JOIN stage_candidates c
         ON (c.collection,c.promotion_actor,c.promotion_id)=(a.collection,a.actor,a.parent_id)
         JOIN delivery_ext_reviews r ON r.collection=c.collection AND r.candidate_id=c.id
-        WHERE a.collection=? AND a.actor=? AND a.id=? AND r.disposition='archive_only'""",
-        (collection,actor,request_id)).fetchone():
-        return False
+        WHERE a.collection=? AND a.actor=? AND a.id=? AND r.disposition='archive_only'
+        ORDER BY r.rowid DESC LIMIT 1""",
+        (collection,actor,request_id)).fetchone()
+    if manual:
+        return bool(json.loads(manual["result"] or "{}").get("save_and_forward"))
     return all(json.loads(row["policy"])["delivery_enabled"] for row in rows)
 
 
