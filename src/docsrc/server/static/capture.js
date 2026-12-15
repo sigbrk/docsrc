@@ -2888,12 +2888,16 @@ function auditCard(item){
   row.dataset.scrollKey="audit:"+item.actor+":"+item.request_id;row.dataset.undoKey=row.dataset.scrollKey;
   const head=append(row,"div","");head.className="stage-card-header no-selection";
   const main=append(head,"div","");main.className="stage-card-heading";
-  const actions={saved:"Saved",filtered:"Set aside",forwarded:"Forwarding approved",forwarded_review:"Forwarding approved · Review pending"};
+  const actions={saved:"Saved",filtered:"Set aside",forwarded:"Released for delivery",forwarded_review:"Released for delivery"};
   const tweet=item.tweet_preview;
   const labels=[item.authors?.join(", "),item.author_key].filter(Boolean);
   const title=tweet?.handle?[tweet.author,"@"+tweet.handle].filter(Boolean).join(" · "):labels[0]||item.title||"Source";
   const titleRow=sourceTitle(main,title,tweet&&(tweet.reply_to||tweet.is_reply)?["Reply"]:[]);
-  badge(titleRow,actions[item.action]||humanLabel(item.action),item.action==="filtered"?"neutral":"good");
+  const actionBadge=badge(titleRow,actions[item.action]||humanLabel(item.action),item.action==="filtered"?"neutral":"good");
+  if(item.action==="forwarded"||item.action==="forwarded_review")
+    actionBadge.title="Approved for delivery to matching consumers. Consumer receipt is tracked separately.";
+  if(item.action==="forwarded_review")
+    badge(titleRow,"Archival review requested","warn").title="Forwarding was approved independently. Only the decision to save this post permanently was sent to review.";
   quietText(main,"Processed "+shortDate(item.acted_at)+(item.action==="saved"&&item.delivery_allowed?" · Delivery allowed":""));
   const body=append(row,"div","");body.className="stage-card-body";
   if(tweet){
@@ -2916,15 +2920,28 @@ function auditCard(item){
     }
   }
   renderAdmissionAssessment(row,{proposed:true,effective:item.effective,rationale:item.rationale});
-  const actionsLabel={save:"Save",forward:"Forward only",save_and_forward:"Save & forward",archive_transient:"Save as well",
-    withdraw_irrelevant:"Withdraw as irrelevant",retract_irrelevant:"Retract as irrelevant",withdraw_ephemeral:"Withdraw as not durable",
-    feedback_relevant:"Mark relevant (feedback only)",feedback_irrelevant:"Mark irrelevant (feedback only)",
-    feedback_ephemeral:"Mark not durable (feedback only)"};
+  const correctionCopy={
+    save:{label:item.action==="forwarded_review"?"Save to library":"Save only",done:"Saved to library",
+      help:"Save permanently without initiating a new delivery."},
+    forward:{label:"Forward only",done:"Released for delivery",help:"Approve delivery without saving to the library."},
+    save_and_forward:{label:"Save & forward",done:"Saved and released for delivery"},
+    archive_transient:{label:"Save to library",done:"Saved to library",help:"Keep a permanent copy of the already forwarded post."},
+    withdraw_irrelevant:{label:"Irrelevant",effect:"Remove from library & retract delivery",done:"Irrelevant · Removed from library; delivery retracted",
+      help:"Record irrelevance, remove the source from normal library access, and retract any delivery offers. Historical bytes remain; consumers may already have processed it."},
+    retract_irrelevant:{label:"Irrelevant",effect:"Retract delivery",done:"Irrelevant · Delivery retracted",
+      help:"Record irrelevance, revoke delivery and close any associated pending archival review. Consumers may already have processed it."},
+    withdraw_ephemeral:{label:"Not worth archiving",effect:"Remove from library",done:"Not worth archiving · Removed from library",
+      help:"Record that the material is not worth keeping permanently. Withdrawal removes the saved source from normal library access and retracts any delivery offers."},
+    feedback_relevant:{label:"Relevant",effect:"Feedback only · No disposition change",done:"Relevant · Feedback recorded only"},
+    feedback_irrelevant:{label:"Irrelevant",effect:"Feedback only · No disposition change",done:"Irrelevant · Feedback recorded only"},
+    feedback_ephemeral:{label:"Not worth archiving",effect:"Feedback only · Leave library & delivery unchanged",
+      done:"Not worth archiving · Feedback recorded only",help:"Record archival feedback for future classifications. Do not remove a saved copy or retract delivery."}
+  };
   if(item.correction){
     const status=append(row,"footer","");status.className="stage-card-actions";
-    quietText(status,"Corrected · "+(actionsLabel[item.correction.action]||humanLabel(item.correction.action)));
+    quietText(status,"Corrected · "+(correctionCopy[item.correction.action]?.done||humanLabel(item.correction.action)));
   }else if(item.correction_options?.length){
-    const controls=append(row,"footer","");controls.className="stage-card-actions";
+    const controls=append(row,"footer","");controls.className="stage-card-actions audit-correction-actions";
     for(const option of item.correction_options){
       const destructive=["withdraw_irrelevant","retract_irrelevant","withdraw_ephemeral"].includes(option.action);
       const run=async()=>{
@@ -2939,16 +2956,22 @@ function auditCard(item){
           void refreshNavigationCounts();
         }finally{for(const b of controls.querySelectorAll("button"))b.disabled=false;}
       };
-      const label=option.action==="withdraw_ephemeral"&&option.retracts_delivery?"Withdraw & retract (not durable)":actionsLabel[option.action]||humanLabel(option.action);
-      const control=button(controls,label,()=>{
+      const copy=correctionCopy[option.action]||{label:humanLabel(option.action)};
+      const effect=option.action==="withdraw_ephemeral"&&option.retracts_delivery
+        ?"Remove from library & retract delivery":copy.effect;
+      const control=button(controls,copy.label,()=>{
         if(destructive)deferDestructive("Correcting classifier decision",[row.dataset.undoKey],run);
         else return run();
       },destructive?"danger":"quiet");
-      if(option.action==="withdraw_irrelevant")control.title="Withdraw the saved source from normal library access and retract existing delivery offers; historical bytes are retained.";
-      if(option.action==="withdraw_ephemeral")control.title="Withdraw the source and retract existing offers. Use archival feedback only to preserve delivery.";
-      if(option.action==="retract_irrelevant")control.title="Revoke this exact delivery and notify consumers that received it.";
-      if(option.action==="feedback_ephemeral")control.title="Record archival feedback without withdrawing a source whose delivery may be independent.";
-      if(option.action.startsWith("feedback_")&&option.action!=="feedback_ephemeral")control.title="The exact original disposition is no longer safely correctable. Record a label for future classification only.";
+      if(effect){
+        control.classList.add("audit-correction");
+        append(control,"span",effect).className="audit-correction-effect";
+        control.setAttribute("aria-label",copy.label+" — "+effect);
+      }
+      if(copy.help)control.title=copy.help;
+      else if(option.action.startsWith("feedback_"))
+        control.title="The exact original disposition is no longer safely correctable. Record feedback for future classification only.";
+
     }
   }
   return row;

@@ -113,7 +113,7 @@ with sync_playwright() as pw:
         const q=new URLSearchParams(path.split('?')[1]),offset=Number(q.get("offset"));
         const items=Array.from({length:offset?1:4},(_,i)=>({
           actor:"fixture",request_id:"request-"+(offset+i),author_key:"fixture-author",
-          authors:["Fixture Author"],title:"Research note",action:offset?"forwarded":i===0?"saved":"filtered",
+          authors:["Fixture Author"],title:"Research note",action:offset?"forwarded_review":i===0?"saved":"filtered",
           acted_at:"2026-12-15T10:00:00Z",source_url:"https://example.com/post",
           excerpt:"Fixture useful research.",preview_nodes:[["p",["Fixture ",["strong",["useful research"]],"."]]],
           rationale:"Synthetic decision rationale",truncated:false,
@@ -141,11 +141,18 @@ with sync_playwright() as pw:
     page.locator("#results .stage-card").nth(4).wait_for()
     assert abs(anchor.evaluate("el=>el.getBoundingClientRect().top")-y)<=2
     assert page.locator("#next").is_hidden()
-    assert "Forwarding approved" in page.locator("#results .stage-card").last.inner_text()
+    delivery=page.locator("#results .stage-card").last
+    assert delivery.get_by_text("Released for delivery",exact=True).get_attribute("data-tone")=="good"
+    archive_review=delivery.get_by_text("Archival review requested",exact=True)
+    assert archive_review.get_attribute("data-tone")=="warn"
+    assert "Forwarding was approved independently" in archive_review.get_attribute("title")
+    assert not delivery.get_by_text("Review pending",exact=True).count()
     page.evaluate("""()=>{
       const item={actor:"fixture",request_id:"struct",authors:["Focal"],title:"Tweet by @fixture",
         action:"saved",acted_at:"2026-12-15T10:00:00Z",delivery_allowed:true,excerpt:"",
-        correction_options:[{action:"withdraw_irrelevant",binding:"f".repeat(64)}],
+        correction_options:[{action:"withdraw_irrelevant",binding:"f".repeat(64)},
+          {action:"withdraw_ephemeral",binding:"e".repeat(64),retracts_delivery:true},
+          {action:"feedback_ephemeral",binding:"d".repeat(64)}],
         tweet_preview:{author:"Focal",handle:"fixture",text:"Focal line\\nAnother line",
           published_at:"2026-12-15T09:00:00Z",url:"https://x.com/fixture/status/42",is_reply:true,
           reply_to:{post:{author:"Parent",handle:"parent",text:"Immediate parent",url:"https://x.com/parent/status/40"}},
@@ -165,18 +172,31 @@ with sync_playwright() as pw:
     assert page.locator("#results .staged-quote-context").inner_text().find("Quoted text")>=0
     assert page.locator("#results .source-title .state-pill").first.inner_text()=="Reply"
     assert not page.locator("#results").get_by_text("Tweet by @fixture",exact=True).count()
+    irrelevant_label="Irrelevant — Remove from library & retract delivery"
+    ephemeral_label="Not worth archiving — Remove from library & retract delivery"
+    feedback_label="Not worth archiving — Feedback only · Leave library & delivery unchanged"
+    assert page.get_by_role("button",name=irrelevant_label,exact=True).is_visible()
+    assert page.get_by_role("button",name=ephemeral_label,exact=True).is_visible()
+    assert page.get_by_role("button",name=feedback_label,exact=True).is_visible()
+    assert "consumers may already have processed it" in page.get_by_role("button",name=irrelevant_label,exact=True).get_attribute("title").lower()
+    assert "Do not remove a saved copy or retract delivery" in page.get_by_role("button",name=feedback_label,exact=True).get_attribute("title")
+    page.locator("#results .audit-correction-actions").screenshot(path=".browser-runtime/audit-corrections.png")
     # Destructive correction has the same Undo window as staging/library.
-    page.get_by_role("button",name="Withdraw as irrelevant").click()
+    page.get_by_role("button",name=irrelevant_label,exact=True).click()
     assert page.locator("#undo-actions").get_by_role("button",name="Undo").is_visible()
     page.locator("#undo-actions").get_by_role("button",name="Undo").click()
     assert page.evaluate("correctionRequests.length")==0
-    page.get_by_role("button",name="Withdraw as irrelevant").click()
+    page.get_by_role("button",name=irrelevant_label,exact=True).click()
     page.clock.fast_forward(31000)
     # Allow the asynchronous service response to finish before verifying.
     page.wait_for_function("correctionRequests.length===1")
-    page.get_by_text("Corrected · Withdraw as irrelevant",exact=True).wait_for()
-    assert page.locator("#results").get_by_role("button",name="Withdraw as irrelevant").count()==0
+    page.get_by_text("Corrected · Irrelevant · Removed from library; delivery retracted",exact=True).wait_for()
+    assert page.locator("#results").get_by_role("button",name=irrelevant_label,exact=True).count()==0
     page.screenshot(path=".browser-runtime/audit.png",full_page=False)
+    # A saved post that has no offers must not imply an existing delivery is retracted.
+    page.evaluate("""()=>field("results").replaceChildren(auditCard({...auditFixture,
+      correction_options:[{action:"withdraw_ephemeral",binding:"c".repeat(64),retracts_delivery:false}]}))""")
+    assert page.get_by_role("button",name="Not worth archiving — Remove from library",exact=True).is_visible()
     assert not errors,errors
     browser.close()
 print("Browser viewport regression passed.")
