@@ -429,12 +429,18 @@ class TimelineTest(unittest.TestCase):
             with patch("docsrc.acquisition.tweet_timeline.time.sleep"):
                 failed=scheduler.poll(owner,"reference-twitter")
                 self.assertEqual(failed["authors"][0]["error_code"],"http_404")
+                self.assertEqual(failed["last_poll_error"]["author_url"],"https://x.com/bad")
+                self.assertEqual(failed["last_poll_error"]["detail"],"HTTP 404")
                 current[0]+=timedelta(seconds=150)
                 scheduler.poll(owner,"reference-twitter")
                 current[0]+=timedelta(seconds=5)
                 healthy=scheduler.poll(owner,"reference-twitter")
             self.assertEqual(healthy["authors"][0]["error_code"],"http_404")
             self.assertIsNone(healthy["authors"][1]["error_code"])
+            self.assertEqual(healthy["last_poll_error"]["author_url"],"https://x.com/bad")
+            self.assertEqual(healthy["last_poll_error"]["code"],"http_404")
+            self.assertEqual(scheduler.list(owner)[0]["last_poll_error"],healthy["last_poll_error"])
+            self.assertIsNone(healthy["provider_pause_until"])
             self.assertEqual(healthy["counts"]["staged"],1)
             second=ScheduleDefinition(collection="finance",kind="twitter",initial_mode="available",
                 settings={"accounts":[{"author_url":"https://x.com/limited"}]})
@@ -445,7 +451,14 @@ class TimelineTest(unittest.TestCase):
             cooldown=scheduler.poll(owner,"reference-twitter")
             self.assertEqual(cooldown["deferred_reason"],"provider_pacing")
             self.assertEqual(cooldown["deferred_until"],(current[0]+timedelta(seconds=600)).isoformat(timespec="microseconds"))
+            self.assertEqual(cooldown["provider_pause_until"],cooldown["deferred_until"])
+            self.assertEqual(cooldown["last_poll_error"]["author_url"],"https://x.com/bad")
+            self.assertNotIn("limited",json.dumps(cooldown["last_poll_error"]))
             self.assertEqual(calls[-1],"limited")
+            current[0]+=timedelta(seconds=601)
+            views={item["id"]:item for item in scheduler.list(owner)}
+            self.assertIsNone(views["reference-twitter"]["provider_pause_until"])
+            self.assertEqual(views["finance-twitter"]["last_poll_error"]["code"],"rate_limited")
 
     def test_initial_backfill_seeds_rate_and_author_totals_across_pages(self):
         current=[NOW]

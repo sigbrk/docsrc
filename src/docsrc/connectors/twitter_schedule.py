@@ -146,17 +146,27 @@ def update_rate(previous: float|None,count: int,seconds: float) -> float:
     return round(observed if previous is None else previous*(1-weight)+observed*weight,3)
 
 
-def provider_gate(db,now: datetime) -> str:
-    result=stamp(now)
+def provider_timing(db,now: datetime) -> tuple[str,str|None]:
+    """Return the next allowed discovery time and any active rate-limit cooldown."""
+    current=stamp(now)
+    result=current
+    pause=None
     for row in db.execute("""SELECT r.counts,r.last_attempt FROM connector_runtime r
         JOIN connector_instances i ON i.id=r.instance_id WHERE json_extract(i.definition,'$.kind')='twitter'"""):
         root=json.loads(row["counts"])
         for value in (root.get("provider_next_at"),root.get("provider_pause_until")):
             if value:
                 result=max(result,value)
+        until=root.get("provider_pause_until")
+        if until and until>current:
+            pause=max(pause or until,until)
         if row["last_attempt"]:
             result=max(result,stamp(datetime.fromisoformat(row["last_attempt"])+timedelta(seconds=PAGE_GAP_SECONDS)))
-    return result
+    return result,pause
+
+
+def provider_gate(db,now: datetime) -> str:
+    return provider_timing(db,now)[0]
 
 
 def demand(db,now: datetime,override: tuple[str,str,float|None]|None=None) -> list[tuple[str,str,int,int]]:

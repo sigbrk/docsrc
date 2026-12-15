@@ -608,7 +608,7 @@ function connectorError(code){
   return ({temporary:"Poll failed; provider or processing error.",network_dns:"DNS resolution failed.",
     network_tls:"TLS negotiation or certificate verification failed.",network_timeout:"Provider request timed out.",
     network_connection:"Provider connection failed.",network_io:"Provider transport failed.",
-    rate_limited:"Provider rate limited the request.",credential_required:"Provider denied access (HTTP 401 or 403).",
+    rate_limited:"Provider rate limited the request (HTTP 429).",credential_required:"Provider denied access (HTTP 401 or 403).",
     invalid_or_incomplete_provider_result:"Provider returned an invalid or incomplete page.",
     budget_exceeded:"Safety budget reached; the current cursor has not advanced.",
     admission_blocked:"A discovered item could not be admitted; the current batch is retained.",
@@ -684,6 +684,62 @@ function connectorWindowStats(parent,source){
     const details=collapsible(parent,"Last completed page");
     countsRow(details,source.counts,connectorCountLabels);
   }
+}
+function connectorPollStatus(parent,item,running){
+  // Twitter's top-level runtime reflects the selected author, not the
+  // entire watch list. Aggregate independent author checkpoints instead.
+  const authors=Array.isArray(item.authors)?item.authors:null;
+  const sources=authors||[item];
+  const active=item.enabled?sources.filter(s=>s.enabled):[];
+  const errors=sources.filter(s=>s.error_code);
+  const overdue=active.filter(s=>s.overdue_seconds>0);
+  const awaiting=active.filter(s=>!s.last_success);
+  const latest=key=>sources.map(s=>s[key]).filter(Boolean).sort().at(-1);
+  const label=s=>s.author_url?"@"+s.author_url.split("/").pop():null;
+  const section=append(parent,"section","");section.className="connector-poll-status";
+  section.setAttribute("aria-label","Network and polling status");
+  const heading=append(section,"div","");heading.className="row-heading";
+  append(heading,"h4","Network / polling status");
+  const [state,tone]=item.provider_pause_until?["Provider rate limited","danger"]:
+    errors.length?["Polling errors","danger"]:item.pending_batch?["Pending batch","warn"]:
+    overdue.length?["Polling overdue","warn"]:running?["Polling","warn"]:
+    !active.length?["Paused","neutral"]:awaiting.length?["Awaiting first success","neutral"]:
+    ["OK","good"];
+  section.dataset.tone=tone;badge(heading,state,tone);
+  const success=latest("last_success"),attempt=latest("last_attempt");
+  quietText(section,"Last successful page: "+(success?shortDate(success):"Never")+
+    " · Last attempt: "+(attempt?shortDate(attempt):"Never"));
+  if(authors){
+    const problems=[];
+    if(errors.length)problems.push(errors.length+" of "+authors.length+" authors with unresolved poll errors");
+    if(overdue.length)problems.push(overdue.length+" overdue (worst "+Math.ceil(Math.max(...overdue.map(s=>s.overdue_seconds))/60)+" min past maximum)");
+    if(awaiting.length)problems.push(awaiting.length+" awaiting first successful page");
+    if(problems.length)quietText(section,problems.join(" · "));
+  }
+  if(item.provider_pause_until)
+    quietText(section,"Installation-wide provider cooldown until "+shortDate(item.provider_pause_until)+".").classList.add("warning-text");
+  // Old installations may have active error codes but no retained detailed
+  // diagnostic. Report the attempt time, not an invented failure timestamp.
+  const unresolved=errors.slice().sort((a,b)=>(b.last_attempt||"").localeCompare(a.last_attempt||""))[0];
+  const last=item.last_poll_error;
+  if(last||unresolved){
+    const current=last&&errors.some(s=>s.error_code===last.code&&(!authors||
+      s.author_url.toLowerCase()===last.author_url?.toLowerCase()));
+    const who=last?label(last):label(unresolved);
+    const time=last?.at?shortDate(last.at):unresolved?.last_attempt?"attempt "+shortDate(unresolved.last_attempt):null;
+    const diagnostic=append(section,"div","");diagnostic.className="connector-last-error";
+    append(diagnostic,"strong",(current||!last?"Last error":"Last recorded error")+
+      (who?" · "+who:"")+(time?" · "+time:""));
+    const code=last?.code||unresolved.error_code,detail=last?.detail;
+    const message=connectorError(code);
+    append(diagnostic,"p",message+(detail&&!message.toLowerCase().includes(detail.toLowerCase())?" "+detail:""));
+    if(last?.phase==="admission")quietText(diagnostic,"Failure during item admission.");
+    if(unresolved&&!current&&last){
+      quietText(diagnostic,"Current unresolved error"+(label(unresolved)?" · "+label(unresolved):"")+": "+connectorError(unresolved.error_code));
+    }
+    if(unresolved&&item.enabled&&unresolved.enabled&&unresolved.due_at)
+      quietText(diagnostic,"Scheduled retry"+(label(unresolved)?" for "+label(unresolved):"")+": "+shortDate(unresolved.due_at));
+  }else quietText(section,"No poll errors recorded.");
 }
 function connectorIntakeStats(parent,counts,label){
   append(parent,"h4",label);
@@ -776,6 +832,7 @@ function renderConnectors(items){
         if(capacity.capacity_shortfall||capacity.target_exceeds_budget)
           quietText(row,"Capacity warning: configured deadlines may exceed the local request budget.").classList.add("warning-text");
       }
+      connectorPollStatus(row,item,running||localBusy);
       connectorIntakeStats(row,item.intake_totals||{},"Collection watch-list totals");
       if(Object.keys(item.removed_author_intake||{}).length){
         const removed=collapsible(row,"Intake from previous author memberships");
@@ -844,7 +901,7 @@ function renderConnectors(items){
       quietText(row,"Initial collection: "+(definition.initial_mode==="backfill"?
         "Backfill "+definition.backfill_days+" day"+(definition.backfill_days===1?"":"s"):humanLabel(definition.initial_mode)));
       if(running||localBusy||item.pending_batch)connectorProgress(row,progress,running||localBusy,item.pending_batch);
-      if(item.error_code&&!running)quietText(row,connectorError(item.error_code)+(item.failure_count?" ("+item.failure_count+" consecutive failures)":""));
+      connectorPollStatus(row,item,running||localBusy);
       connectorWindowStats(row,item);
       connectorIntakeStats(row,item.intake_totals||{},"Total intake since connector creation");
     }

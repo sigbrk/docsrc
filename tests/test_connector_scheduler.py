@@ -253,14 +253,26 @@ class SchedulerTest(unittest.TestCase):
             raise HTTPError("https://example.org/private-token",404,"secret",{},None)
         with open_installation(self.state) as (i,db):
             lib=Library(i,db);scheduler=self.scheduler(lib,FixtureAdapter(missing))
-            scheduler.configure(LOCAL_OWNER,self.fixture())
+            configured=scheduler.configure(LOCAL_OWNER,self.fixture())
+            self.assertIsNone(configured["last_poll_error"])
             failure=scheduler.poll(LOCAL_OWNER,"reference-fixture")
             self.assertEqual(failure["error_code"],"http_404")
             self.assertEqual(failure["error_detail"],"HTTP 404")
-            self.assertEqual(scheduler.list(LOCAL_OWNER)[0]["error_code"],"http_404")
+            diagnostic={"at":NOW.isoformat(timespec="microseconds"),"code":"http_404","detail":"HTTP 404",
+                        "author_url":None,"phase":"discovery"}
+            self.assertEqual(failure["last_poll_error"],diagnostic)
+            self.assertEqual(scheduler.list(LOCAL_OWNER)[0]["last_poll_error"],diagnostic)
             self.assertNotIn("private-token",json.dumps(failure))
             self.assertNotIn("secret",json.dumps(failure))
             self.assertIsNone(failure["last_success"])
+        self.now+=timedelta(seconds=60)
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);scheduler=self.scheduler(lib,FixtureAdapter())
+            self.assertEqual(scheduler.list(LOCAL_OWNER)[0]["last_poll_error"],diagnostic)
+            result=scheduler.poll(LOCAL_OWNER,"reference-fixture")
+            self.assertIsNone(result["error_code"])
+            self.assertEqual(result["last_poll_error"],diagnostic)
+            self.assertIsNotNone(result["last_success"])
 
     def test_recovery_between_shared_save_and_checkpoint_and_delete_suppression(self):
         adapter=FixtureAdapter()

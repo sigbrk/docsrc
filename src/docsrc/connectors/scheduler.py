@@ -202,15 +202,17 @@ class Scheduler:
                     "intake_totals":attribution.get(key,{}),"page":cursor.get("pages",0)+1,
                     "progress":dict(progress) if selected==key and (active or ready) else None,
                     "pending_batch":bool(ready and selected==key),"overdue_seconds":late})
+            gate,pause=ts.provider_timing(self.db,now)
             extra={"authors":authors,"provider_schedule":ts.provider_capacity(self.db,now),
                    "removed_author_intake":{k:v for k,v in removed.items() if v>0},
-                   "provider_next_at":ts.provider_gate(self.db,now)}
+                   "provider_next_at":gate,"provider_pause_until":pause}
         return {"id":row["id"],"definition":definition,"revision":row["config_revision"],
                 "generation":row["generation"],"enabled":bool(row["enabled"]),
                 "due_at":row["due_at"],"last_attempt":row["last_attempt"],"last_success":row["last_success"],
                 "lease_until":row["lease_until"],"failure_count":row["failure_count"],"coverage":row["coverage"],
                 "counts":accounting["page"],"window_summary":accounting["window"],"intake_totals":totals,
-                "error_code":row["error_code"],"progress":progress,
+                "error_code":row["error_code"],"last_poll_error":accounting.get("last_poll_error"),
+                "progress":progress,
                 "window_begin":row["window_begin"],"window_end":row["window_end"],
                 "pending_batch":ready,
                 "batch_digest":fingerprint(json.loads(batch["plan"])) if batch and batch["state"]=="ready" else None,**extra}
@@ -748,16 +750,25 @@ class Scheduler:
                     pass
         if code=="credential_required":
             delay=max(delay,1800)
+        # Retain only the latest bounded, locally generated diagnostic in
+        # existing connector accounting. Success clears the active error,
+        # not the last failure; selecting another author cannot hide it.
+        detail=failure_detail(exc)[:512] if isinstance(exc,(HTTPError,NetworkFailure,ProviderResponseError,OSError)) else None
+        now=self.clock()
+        retry_at=_stamp(now+timedelta(seconds=delay))
         with self.db:
             self._fence(lease,deadline=False)
-            self.db.execute("""UPDATE connector_runtime SET failure_count=?,error_code=?,due_at=?,lease_until=NULL
-                            WHERE instance_id=?""",(failures,code,_stamp(self.clock()+timedelta(seconds=delay)),lease.instance_id))
+            accounting=_poll_counts(self._row(lease.instance_id)["counts"])
+            admitting=self.db.execute("SELECT 1 FROM connector_batches WHERE instance_id=? AND state='ready'",
+                                      (lease.instance_id,)).fetchone() is not None
+            accounting["last_poll_error"]={"at":_stamp(now),"code":code,"detail":detail,
+                "author_url":lease.author_key,"phase":"admission" if admitting else "discovery"}
+            self.db.execute("""UPDATE connector_runtime SET failure_count=?,error_code=?,due_at=?,lease_until=NULL,counts=?
+                            WHERE instance_id=?""",(failures,code,retry_at,_json(accounting),lease.instance_id))
             if lease.author_key is not None:
-                self._checkpoint_author(lease,provider_pause=_stamp(self.clock()+timedelta(seconds=delay)) if code=="rate_limited" else None)
-        # Only locally generated network/response diagnostics may be exposed;
-        # never include arbitrary exception text, response bodies or URLs.
+                self._checkpoint_author(lease,provider_pause=retry_at if code=="rate_limited" else None)
         result=self._view(self._row(lease.instance_id))
-        result["error_detail"]=failure_detail(exc) if isinstance(exc,(HTTPError,NetworkFailure,ProviderResponseError,OSError)) else None
+        result["error_detail"]=detail
         return result
 
     def poll(self,actor: Actor,instance_id: str,*,expected_revision: int | None=None,

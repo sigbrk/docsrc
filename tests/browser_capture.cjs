@@ -196,6 +196,9 @@ async function waitUntil(check, description, timeout=30000) {
     assert.equal(twitter.definition.settings.accounts[0].monitoring_reason,"Fixture hardware specialist");
     const twitterRow=page.locator("#connector-list>section").filter({has:page.getByRole("heading",{name:"X / Twitter",exact:true})});
     assert.ok(!(await page.locator("#connector-list").innerText()).includes("reference-twitter"));
+    const networkStatus=twitterRow.locator(":scope > .connector-poll-status");
+    await networkStatus.getByText("Last successful page: Never · Last attempt: Never",{exact:true}).waitFor();
+    assert.equal(await networkStatus.getByText("No poll errors recorded.",{exact:true}).count(),1);
     const connectorInline=twitterRow.locator(":scope > .connector-inline-editor");
     await twitterRow.getByRole("button",{name:"Connector settings",exact:true}).click();
     assert.equal(await connectorInline.getByLabel("Connector name",{exact:true}).count(),0);
@@ -312,6 +315,37 @@ async function waitUntil(check, description, timeout=30000) {
       assert.equal(await summary.getByText("Already processed",{exact:true}).count(),1);
       assert.equal(await twitterRow.getByText("Collection watch-list totals",{exact:true}).count(),1);
       assert.equal(await busyAuthor.getByText("Recorded author intake",{exact:true}).count(),1);
+      // The header must surface a background failure even if a different
+      // author just succeeded, and retain the error after recovery.
+      const stamp=new Date().toISOString();
+      const diagnostic={at:stamp,code:"invalid_or_incomplete_provider_result",
+        detail:"timeline provider returned invalid JSON",author_url:"https://x.com/fixture",phase:"discovery"};
+      const healthFixture={...pollResult(3),enabled:true,last_poll_error:diagnostic,
+        authors:corrected.authors.map((a,index)=>({...a,enabled:true,last_attempt:stamp,
+          last_success:index?stamp:null,error_code:index?null:diagnostic.code,
+          overdue_seconds:index?0:36420,failure_count:index?0:3}))};
+      // Replace the status fixture alone; no manual poll should be needed.
+      await page.unroute(progressPath);
+      let health=healthFixture;
+      await page.route(progressPath,async route=>{
+        const response=await route.fetch(),data=await response.json();
+        data.items=data.items.map(item=>item.id==="reference-twitter"?health:item);
+        await route.fulfill({response,json:data});
+      });
+      await networkStatus.getByText("Polling errors",{exact:true}).waitFor();
+      assert.ok((await networkStatus.textContent()).includes("1 of 2 authors with unresolved poll errors"));
+      assert.ok((await networkStatus.textContent()).includes("607 min past maximum"));
+      assert.ok((await networkStatus.textContent()).includes("timeline provider returned invalid JSON"));
+      assert.ok((await networkStatus.textContent()).includes("@fixture"));
+      assert.ok((await networkStatus.textContent()).includes("Last successful page: "+await page.evaluate(s=>shortDate(s),stamp)));
+      health={...health,provider_pause_until:new Date(Date.now()+600000).toISOString()};
+      await networkStatus.getByText("Provider rate limited",{exact:true}).waitFor();
+      assert.ok((await networkStatus.textContent()).includes("Installation-wide provider cooldown until"));
+      health={...health,provider_pause_until:null,authors:health.authors.map(a=>({...a,error_code:null,
+        failure_count:0,last_success:stamp,overdue_seconds:0}))};
+      await networkStatus.getByText("OK",{exact:true}).waitFor();
+      assert.ok((await networkStatus.textContent()).includes("Last recorded error"));
+      assert.ok((await networkStatus.textContent()).includes("timeline provider returned invalid JSON"));
     }finally{
       finishFirstPoll();
       await page.unroute(pollPath);
