@@ -59,6 +59,7 @@ def _forwarded(db,collection,principal,request,evidence):
 
 def _targets(db,collection,item):
     if item.get("correction"):return {}
+    from .delivery import pending_offers
     principal,request=item["actor"],item["request_id"]
     target={}
     if item["action"]=="filtered":
@@ -68,14 +69,18 @@ def _targets(db,collection,item):
     elif item["action"]=="saved":
         saved=_saved(db,collection,principal,request)
         if saved:
-            target["withdraw_irrelevant"]=saved
+            target["withdraw_irrelevant"]={**saved,"pending":pending_offers(db,collection,saved["version_id"])}
             target["withdraw_ephemeral"]=saved
     elif item["action"] in {"forwarded","forwarded_review"}:
         forwarded=_forwarded(db,collection,principal,request,item)
         if forwarded:
             stage=_stage(db,collection,principal,request) if item["action"]=="forwarded_review" else None
-            if stage and stage["state"] not in {"inbox","filtered"}:return {}
-            target["retract_irrelevant"]={**forwarded,"stage":stage}
+            if stage and stage["state"] not in {"inbox","filtered"}:stage=None
+            pending=pending_offers(db,collection,forwarded["version_id"])
+            if pending or stage:
+                target["retract_irrelevant"]={**forwarded,"stage":stage,"pending":pending}
+            else:
+                target["feedback_irrelevant"]={}
             if forwarded["state"]=="owned" and not stage:
                 target["archive_transient"]=forwarded
             elif stage and stage["retrieval"]=="ready":
@@ -93,13 +98,15 @@ def _binding(collection,item,action,target):
 
 
 def options(db,collection,item):
-    return [{"action":action,"binding":_binding(collection,item,action,target)}
+    return [{"action":action,"binding":_binding(collection,item,action,target),
+             **({"pending":target["pending"]} if "pending" in target else {}),
+             **({"discard_review":bool(target["stage"])} if "stage" in target else {})}
             for action,target in _targets(db,collection,item).items()]
 
 
 def correct_steps(library,actor: Actor,collection: str,principal: str,request: str,action: str,binding: str):
     from .admission_classifier import settings,_stamp
-    from . import transient
+    from . import transient,delivery
     from .staging import Staging
     from .deletion import withdraw
     actor.require(collection,save=True)
@@ -129,9 +136,13 @@ def correct_steps(library,actor: Actor,collection: str,principal: str,request: s
         labels={"relevance":"irrelevant"}
     if action in {"withdraw_ephemeral","feedback_ephemeral"}:labels={"archival_value":"ephemeral"}
     if action in {"withdraw_irrelevant","withdraw_ephemeral"}:
-        withdraw(library,actor,target["source_id"],target["version_id"],collection,retract_delivery=action=="withdraw_irrelevant")
+        withdraw(library,actor,target["source_id"],target["version_id"],collection,
+                 delivery_policy="cancel_pending" if action=="withdraw_irrelevant" else "preserve")
     elif action=="retract_irrelevant":
-        transient.revoke(library,actor,collection,target["version_id"])
+        if not actor.can_delete:raise CoreError("delivery cancellation requires owner authority")
+        with db:
+            if not db.in_transaction:db.execute("BEGIN IMMEDIATE")
+            delivery.cancel_pending_offers(db,collection,target["version_id"])
         if target["stage"]:
             candidate=target["stage"]
             yield from stage.review_steps(actor,ReviewCommand(key+"-discard",candidate["id"],candidate["revision"],"discard"),collection)
@@ -158,7 +169,9 @@ def correct_steps(library,actor: Actor,collection: str,principal: str,request: s
     # Feedback is recorded only after a successful lifecycle operation, or
     # an explicitly labeled feedback-only action when custody is unavailable.
     require_collection_writable(db,collection)
-    correction={"action":action,"labels":labels,"corrected_at":_stamp(datetime.now(timezone.utc)),"binding":binding}
+    correction={"action":action,"labels":labels,"corrected_at":_stamp(datetime.now(timezone.utc)),"binding":binding,
+                **({"cancelled_pending":target["pending"]} if "pending" in target else {}),
+                **({"discarded_review":bool(target["stage"])} if "stage" in target else {})}
     evidence["correction"]=correction
     with db:
         changed=db.execute("""UPDATE admission_audit SET evidence=? WHERE collection=? AND actor=? AND request_id=?

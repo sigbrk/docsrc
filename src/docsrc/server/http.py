@@ -1070,12 +1070,12 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200,result)
             return
         if path=="/api/v2/staging/classifier-audit" and not post:
-            q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=3)
-            if set(q)-{"days","limit","offset"} or any(len(v)!=1 for v in q.values()):
+            q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=4)
+            if set(q)-{"days","limit","offset","outcome"} or any(len(v)!=1 for v in q.values()):
                 raise ValueError("invalid classifier audit query")
             result=admission_classifier.audit(lib,actor,collection,
                 days=int(q["days"][0]) if "days" in q else None,
-                limit=int(q.get("limit",["25"])[0]),offset=int(q.get("offset",["0"])[0]))
+                limit=int(q.get("limit",["25"])[0]),offset=int(q.get("offset",["0"])[0]),outcome=q.get("outcome",["all"])[0])
             from .markdown_preview import markdown_nodes
             for item in result["items"]:
                 if item["format"]=="markdown":

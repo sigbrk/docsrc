@@ -81,15 +81,17 @@ def _event(library: Library, collection: str, source_id: str, version: str, kind
 
 
 def withdraw(library: Library, actor: Actor, source_id: str, expected_version: str,
-             collection: str="reference", *, retract_delivery: bool=True) -> dict:
+             collection: str="reference", *, delivery_policy: str="retract") -> dict:
     _authorize(actor,collection)
     from .collections import require_collection_writable
     require_collection_writable(library.db,collection)
     source=_source(library,collection,source_id)
     if source["current_version_id"]!=expected_version:
         raise Conflict("current version changed; inspect before withdrawing")
+    if delivery_policy not in ("retract","preserve","cancel_pending"):raise ValueError("invalid withdrawal delivery policy")
+    retract_delivery=delivery_policy=="retract"
     already_withdrawn=source["visibility"]=="withdrawn"
-    if already_withdrawn and not retract_delivery:
+    if already_withdrawn and delivery_policy=="preserve":
         return {"source_id":source_id,"status":"withdrawn","version_id":expected_version}
     if source["visibility"] not in ("active","withdrawn") or _blockers(library,collection):
         raise Conflict("settle unfinished operations before withdrawal")
@@ -102,6 +104,9 @@ def withdraw(library: Library, actor: Actor, source_id: str, expected_version: s
         # Historical receipts and exact bytes remain, but normal reads are fenced.
         for row in library.db.execute("SELECT id FROM versions WHERE source_id=?",(source_id,)).fetchall():
             _event(library,collection,source_id,row["id"],"withdraw",retract_delivery=retract_delivery)
+            if delivery_policy=="cancel_pending":
+                from .delivery import cancel_pending_offers
+                cancel_pending_offers(library.db,collection,row["id"])
         if retract_delivery:
             from .delivery import register_revocation
             for row in library.db.execute("SELECT version_id FROM delivery_ext_transients WHERE collection=? AND source_id=?",

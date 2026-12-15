@@ -214,6 +214,7 @@ def parser() -> argparse.ArgumentParser:
     audit.add_argument("--days",type=int)
     audit.add_argument("--limit",type=int,default=25)
     audit.add_argument("--offset",type=int,default=0)
+    audit.add_argument("--outcome",choices=("all","saved_only","delivered_only","saved_and_delivered","pending","rejected","archival_review","undelivered","no_offers","corrected"),default="all")
     correct=connector_actions.add_parser("correct-classifier",help="apply a fenced classifier audit correction")
     correct.add_argument("actor")
     correct.add_argument("request_id")
@@ -833,7 +834,7 @@ def execute(library: Library, args: argparse.Namespace) -> int:
             if action=="classifier":
                 emit(admission_classifier.status(library,scoped,destination))
             elif action=="classifier-audit":
-                emit(admission_classifier.audit(library,scoped,destination,days=args.days,limit=args.limit,offset=args.offset))
+                emit(admission_classifier.audit(library,scoped,destination,days=args.days,limit=args.limit,offset=args.offset,outcome=args.outcome))
             elif action=="correct-classifier":
                 from .core.admission_corrections import correct_steps
                 from .core.io_steps import run_inline

@@ -36,7 +36,8 @@ with sync_playwright() as pw:
     page.clock.install()
     page.route("**/*",lambda route:route.abort())
     html=re.sub(r'<script[^>]*src="/capture.js"[^>]*></script>',"", (STATIC/"capture.html").read_text())
-    page.set_content(html)
+    page.route("http://fixture.test/dashboard",lambda route:route.fulfill(status=200,content_type="text/html",body=html))
+    page.goto("http://fixture.test/dashboard")
     page.add_style_tag(content=(STATIC/"capture.css").read_text())
     # Suppress periodic service requests; use exact scheduler-generated
     # snapshots and real render/close/undo paths.
@@ -117,7 +118,7 @@ with sync_playwright() as pw:
           acted_at:"2026-12-15T10:00:00Z",source_url:"https://example.com/post",
           excerpt:"Fixture useful research.",preview_nodes:[["p",["Fixture ",["strong",["useful research"]],"."]]],
           rationale:"Synthetic decision rationale",truncated:false,
-          delivery_allowed:true,effective:{
+          delivery_allowed:true,delivery:offset?{delivered:1,pending:0,expired:0,cancelled:0}:null,effective:{
             relevance:{label:"relevant",confidence:.99},archival_value:{label:"durable",confidence:.9},
             time_sensitivity:{label:"not_time_sensitive",confidence:.91}
           }
@@ -134,6 +135,10 @@ with sync_playwright() as pw:
     assert page.locator("#bulk").is_hidden()
     page.locator("#classifier-audit-days").select_option("1")
     page.wait_for_function("auditRequests.at(-1).includes('days=1')")
+    page.locator("#classifier-audit-outcome").select_option("saved_and_delivered")
+    page.wait_for_function("auditRequests.at(-1).includes('outcome=saved_and_delivered')")
+    page.locator("#classifier-audit-outcome").select_option("all")
+    page.wait_for_function("auditRequests.at(-1).includes('outcome=all')")
     anchor=page.locator("#results .stage-card").nth(2)
     anchor.evaluate("el=>window.scrollTo(0,window.scrollY+el.getBoundingClientRect().top-112)")
     y=anchor.evaluate("el=>el.getBoundingClientRect().top")
@@ -142,15 +147,16 @@ with sync_playwright() as pw:
     assert abs(anchor.evaluate("el=>el.getBoundingClientRect().top")-y)<=2
     assert page.locator("#next").is_hidden()
     delivery=page.locator("#results .stage-card").last
-    assert delivery.get_by_text("Released for delivery",exact=True).get_attribute("data-tone")=="good"
+    assert delivery.get_by_text("Delivered",exact=True).get_attribute("data-tone")=="good"
     archive_review=delivery.get_by_text("Archival review requested",exact=True)
     assert archive_review.get_attribute("data-tone")=="warn"
-    assert "Forwarding was approved independently" in archive_review.get_attribute("title")
+    assert "delivery is independent" in archive_review.get_attribute("title")
     assert not delivery.get_by_text("Review pending",exact=True).count()
     page.evaluate("""()=>{
       const item={actor:"fixture",request_id:"struct",authors:["Focal"],title:"Tweet by @fixture",
         action:"saved",acted_at:"2026-12-15T10:00:00Z",delivery_allowed:true,excerpt:"",
-        correction_options:[{action:"withdraw_irrelevant",binding:"f".repeat(64)},
+        delivery:{delivered:1,pending:1,expired:0,cancelled:0},
+        correction_options:[{action:"withdraw_irrelevant",binding:"f".repeat(64),pending:1},
           {action:"withdraw_ephemeral",binding:"e".repeat(64)}],
         tweet_preview:{author:"Focal",handle:"fixture",text:"Focal line\\nAnother line",
           published_at:"2026-12-15T09:00:00Z",url:"https://x.com/fixture/status/42",is_reply:true,
@@ -162,7 +168,7 @@ with sync_playwright() as pw:
       call=async(path,body)=>{
         if(!path.endsWith("/staging/classifier-audit/correct"))throw Error("Unexpected correction call: "+path);
         correctionRequests.push(body);
-        return {action:body.action,labels:{relevance:"irrelevant"},corrected_at:"2026-12-15T12:00:00Z"};
+        return {action:body.action,labels:{relevance:"irrelevant"},cancelled_pending:1,corrected_at:"2026-12-15T12:00:00Z"};
       };
       field("results").replaceChildren(auditCard(item));
       window.scrollTo(0,0);
@@ -171,13 +177,16 @@ with sync_playwright() as pw:
     assert page.locator("#results .staged-quote-context").inner_text().find("Quoted text")>=0
     assert page.locator("#results .source-title .state-pill").first.inner_text()=="Reply"
     assert not page.locator("#results").get_by_text("Tweet by @fixture",exact=True).count()
-    irrelevant_label="Irrelevant — Remove from library & retract delivery"
+    irrelevant_label="Irrelevant — Remove from library & cancel pending delivery"
     ephemeral_label="Not worth archiving — Remove from library only"
     feedback_label="Not worth archiving — Feedback only · Leave library & delivery unchanged"
     assert page.get_by_role("button",name=irrelevant_label,exact=True).is_visible()
+    assert page.locator("#results").get_by_text("Saved",exact=True).is_visible()
+    assert page.locator("#results").get_by_text("Delivered (1/2)",exact=True).is_visible()
+    assert page.locator("#results").get_by_text("Delivery pending (1)",exact=True).is_visible()
     assert page.get_by_role("button",name=ephemeral_label,exact=True).is_visible()
     assert page.get_by_role("button",name=feedback_label,exact=True).count()==0
-    assert "consumers may already have processed it" in page.get_by_role("button",name=irrelevant_label,exact=True).get_attribute("title").lower()
+    assert "acknowledged deliveries cannot be recalled" in page.get_by_role("button",name=irrelevant_label,exact=True).get_attribute("title").lower()
     assert "preserve existing consumer delivery" in page.get_by_role("button",name=ephemeral_label,exact=True).get_attribute("title")
     page.locator("#results .audit-correction-actions").screenshot(path=".browser-runtime/audit-corrections.png")
     # Destructive correction has the same Undo window as staging/library.
@@ -189,7 +198,7 @@ with sync_playwright() as pw:
     page.clock.fast_forward(31000)
     # Allow the asynchronous service response to finish before verifying.
     page.wait_for_function("correctionRequests.length===1")
-    page.get_by_text("Corrected · Irrelevant · Removed from library; delivery retracted",exact=True).wait_for()
+    page.get_by_text("Corrected · Irrelevant · Removed from library · Pending delivery cancelled",exact=True).wait_for()
     assert page.locator("#results").get_by_role("button",name=irrelevant_label,exact=True).count()==0
     page.screenshot(path=".browser-runtime/audit.png",full_page=False)
     # A saved post that has no offers must not imply an existing delivery is retracted.
@@ -211,13 +220,23 @@ with sync_playwright() as pw:
           selectedCollection='reference';browserSession={installation:'fixture'};
           field('login-brand').hidden=true;field('dashboard').hidden=false;activePage='staging-page';
           for(const p of document.querySelectorAll('.dashboard-page'))p.hidden=p.id!==activePage;
-          window.discardCalls=[];
+          window.discardCalls=[];window.correctionCalls=[];window.otherCalls=[];
+          window.auditFixture={actor:"fixture",request_id:"audit-test",action:"saved",title:"Audit correction",
+            excerpt:"Fixture",delivery_allowed:true,delivery:{delivered:1,pending:0,expired:0,cancelled:0},
+            acted_at:"2026-12-15T10:00:00Z",effective:{relevance:{label:"relevant",confidence:.99},
+            archival_value:{label:"durable",confidence:.99},time_sensitivity:{label:"not_time_sensitive",confidence:.99}},
+            correction_options:[{action:"withdraw_irrelevant",binding:"f".repeat(64),pending:0}]};
           const items=["a","b","c"].map(ch=>({candidate_id:ch.repeat(32),revision:1,
             state:"inbox",retrieval:"ready",created_at:"2026-12-15T10:00:00Z",
             tweet_preview:{author:"Fixture "+ch,handle:"fixture"+ch,text:"Test post "+ch},
             outputs:[]}));
           call=async(path,body)=>{
             if(path.includes("/navigation-counts"))return {staging:items.length,library:0};
+            if(path.endsWith("/classifier-audit/correct")){
+              correctionCalls.push(body);return {action:body.action,labels:{relevance:"irrelevant"}};
+            }
+            if(path.includes("/classifier-audit?"))return {items:[auditFixture],retention_days:14,next_offset:null};
+            if(path.includes("/test-undo")){otherCalls.push(body);return {};}
             if(path.startsWith("/api/v2/staging?")){
               if(discardCalls.length)throw Error("Simulated list refresh failure");
               return {items,capacity:{items:items.length,max_items:100,bytes:0,max_bytes:1000},next_offset:null};
@@ -228,7 +247,7 @@ with sync_playwright() as pw:
             const id=path.split("/").at(-1);
             return items.find(x=>x.candidate_id===id);
           };
-          restoreStageDiscards();return list();
+          restorePendingActions();return list();
         }""")
     prepare_staging()
     first=staging.locator('[data-candidate="'+"a"*32+'"]')
@@ -236,12 +255,12 @@ with sync_playwright() as pw:
     third=staging.locator('[data-candidate="'+"c"*32+'"]')
     first.get_by_role("button",name="Discard",exact=True).click()
     assert first.is_hidden()
-    queued=staging.evaluate("readStageDiscards()[0]")
-    assert queued["requests"][0]["candidate_id"]=="a"*32
+    queued=staging.evaluate("readPendingActions()[0]")
+    assert queued["data"]["requests"][0]["candidate_id"]=="a"*32
     staging.reload()
     prepare_staging()
     assert first.is_hidden()
-    assert staging.evaluate("readStageDiscards()[0]")==queued
+    assert staging.evaluate("readPendingActions()[0]")==queued
     # Another operation must not silently swallow the Discard click.
     staging.evaluate("stageActionBusy=true")
     second.get_by_role("button",name="Discard",exact=True).click()
@@ -255,8 +274,28 @@ with sync_playwright() as pw:
     staging.locator("#undo-actions button").last.click()
     assert third.is_visible()
     staging.clock.fast_forward(31000)
-    staging.wait_for_function("discardCalls.length===2 && readStageDiscards().length===0")
+    staging.wait_for_function("discardCalls.length===2 && readPendingActions().length===0")
     assert first.count()==0 and second.count()==0 and third.is_visible()
-    assert staging.evaluate("discardCalls[0].request_id")==queued["requests"][0]["request_id"]
+    assert staging.evaluate("discardCalls[0].request_id")==queued["data"]["requests"][0]["request_id"]
+    # The audit correction and a generic request share the same durable queue.
+    staging.get_by_role("button",name="Classifier audit",exact=True).click()
+    staging.get_by_role("button",name="Irrelevant — Remove from library only",exact=True).click()
+    staging.evaluate("""()=>queueRequest("Deleting fixture",["fixture:delete"],"/api/v2/test-undo",{digest:"exact"},"","Deleted.")""")
+    staging.evaluate("""()=>queueRequest("Restored fixture",[],"/api/v2/test-undo",{revision:2},"","Undone.",{undo:true})""")
+    jobs=staging.evaluate("readPendingActions()")
+    staging.reload()
+    prepare_staging()
+    staging.get_by_role("button",name="Classifier audit",exact=True).click()
+    assert staging.locator("#results .stage-card").is_hidden()
+    assert staging.evaluate("readPendingActions()")==jobs
+    assert staging.locator("#undo-actions .undo-action").count()==3
+    staging.locator("#undo-actions .undo-action").filter(has_text="Deleting fixture").get_by_role("button",name="Undo").click()
+    staging.locator("#undo-actions .undo-action").filter(has_text="Restored fixture").get_by_role("button",name="Undo").click()
+    staging.wait_for_function("otherCalls.length===1")
+    assert staging.evaluate("otherCalls")==[{"revision":2}]
+    staging.clock.fast_forward(31000)
+    staging.wait_for_function("correctionCalls.length===1 && readPendingActions().length===0")
+    assert staging.evaluate("correctionCalls[0].binding")=="f"*64
+    assert staging.get_by_text("Corrected · Irrelevant · Removed from library",exact=True).is_visible()
     browser.close()
 print("Browser viewport regression passed.")

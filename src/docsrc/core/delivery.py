@@ -160,6 +160,27 @@ def register_accepted(library: Library, collection: str, source: str, version: s
     offer_matching(db,collection,event["id"],accepted_at,archived=True)
 
 
+def pending_offers(db,collection,version,*,now=None) -> int:
+    """Count Unleased offers still eligible for cancellation."""
+    return db.execute("""SELECT count(*) FROM consumer_deliveries d
+        JOIN delivery_events e ON e.id=d.event_id AND e.collection=d.collection
+        JOIN delivery_ext_offers o ON o.subscription_id=d.subscription_id AND o.event_id=d.event_id
+        WHERE e.collection=? AND e.version_id=? AND e.kind='accepted' AND d.state='pending'
+        AND (o.deadline IS NULL OR o.deadline>?)""",(collection,version,_stamp(now or _now()))).fetchone()[0]
+
+
+def cancel_pending_offers(db,collection,version,*,now=None) -> int:
+    """Cancel unleased offers; neither active leases nor ACKs are recalled."""
+    if not db.in_transaction:
+        raise IntegrityError("delivery cancellation requires a transaction")
+    return db.execute("""UPDATE consumer_deliveries SET state='revoked',lease_id=NULL,lease_until=NULL
+        WHERE collection=? AND state='pending' AND event_id IN (
+            SELECT id FROM delivery_events WHERE collection=? AND version_id=? AND kind='accepted')
+        AND EXISTS (SELECT 1 FROM delivery_ext_offers o WHERE o.subscription_id=consumer_deliveries.subscription_id
+            AND o.event_id=consumer_deliveries.event_id AND (o.deadline IS NULL OR o.deadline>?))""",
+        (collection,collection,version,_stamp(now or _now()))).rowcount
+
+
 def register_revocation(library: Library, collection: str, source: str, version: str, kind: str) -> None:
     """Called inside the visibility/deletion fence transaction, before purge."""
     db = library.db

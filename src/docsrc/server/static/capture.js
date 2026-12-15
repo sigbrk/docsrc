@@ -224,7 +224,7 @@ for(const overlay of [field("notice"),field("undo-actions")])
   });
 
 // Defer irreversible actions; the original fenced request is sent only
-// after the undo window. Staging discards also persist until submitted or undone.
+// after the undo window. Pending server mutations survive reloads.
 const UNDO_MS=30000,undoActions=new Map();
 function undoScope(){return browserSession?.installation+"|"+selectedCollection;}
 function undoPending(key){return [...undoActions.values()].some(a=>a.scope===undoScope()&&a.keys.includes(key));}
@@ -240,9 +240,9 @@ function cancelPendingUndo(){
   for(const action of [...undoActions.values()])if(!action.submitted)action.cancel();
 }
 window.addEventListener("pagehide",cancelPendingUndo);
-function deferDestructive(label,keys,run,refresh=async()=>{},{deadline=Date.now()+UNDO_MS,persisted=false,onFinish=()=>{}}={}){
+function deferDestructive(label,keys,run,refresh=async()=>{},{deadline=Date.now()+UNDO_MS,id=requestId(),persisted=false,onFinish=()=>{}}={}){
   if(keys.some(undoPending))throw Error("This item already has a pending action.");
-  const id=requestId(),scope=undoScope();
+  const scope=undoScope();
   const row=append(field("undo-actions"),"div","");row.className="undo-action";
   const message=append(row,"span","");row.setAttribute("aria-label",label);
   const countdown=()=>{message.textContent=label+" in "+Math.max(0,Math.ceil((deadline-Date.now())/1000))+"s";};
@@ -266,11 +266,16 @@ function deferDestructive(label,keys,run,refresh=async()=>{},{deadline=Date.now(
   },Math.max(0,deadline-Date.now()));
   undoActions.set(id,{scope,keys,cancel:()=>finish(!persisted),submitted:false});syncUndoRows();
 }
-function offerUndo(label,undo){
+function offerUndo(label,undo,{deadline=Date.now()+UNDO_MS,id=requestId(),persisted=false,onFinish=()=>{}}={}){
   const scope=undoScope(),row=append(field("undo-actions"),"div","");row.className="undo-action";
   append(row,"span",label);
-  const timer=setTimeout(()=>removeNotice(row),UNDO_MS);
-  button(row,"Undo",async()=>{clearTimeout(timer);removeNotice(row);if(scope===undoScope()&&!sessionSuspended)await undo();});
+  const finish=(forget=true)=>{clearTimeout(timer);undoActions.delete(id);if(forget)onFinish();removeNotice(row);};
+  const timer=setTimeout(()=>finish(),Math.max(0,deadline-Date.now()));
+  button(row,"Undo",async()=>{
+    if(scope!==undoScope()||sessionSuspended){finish(!persisted);return;}
+    finish();await undo();
+  });
+  undoActions.set(id,{scope,keys:[],submitted:false,cancel:()=>finish(!persisted)});
 }
 function append(parent, tag, text) {
   const element = document.createElement(tag);
@@ -567,7 +572,7 @@ async function settings() {
     row.dataset.undoKey="credential:"+credential.credential_id;
     if(!credential.revoked_at)button(row,"Revoke",()=>{
       const path=scopedPath("/api/v2/settings/credentials/"+credential.credential_id+"/revoke");
-      deferDestructive("Revoking "+credential.label,[row.dataset.undoKey],()=>call(path,{}),async()=>{if(activePage==="settings-page")await settings();});
+      queueRequest("Revoking "+credential.label,[row.dataset.undoKey],path,{},"settings-page","Credential revoked.");
     },"danger");
   }
   if(!data.credentials.length)emptyState(panel,"No credentials configured.");syncUndoRows();
@@ -617,7 +622,7 @@ async function connected(session) {
     field("status").textContent="Signed in. Your unsaved edits are unchanged.";
     for(const p of reviewPreviews)if(p.state==="error")queueReviewPreview(p);
     for(const card of stageCards.values())if(card.state==="error")card.state="queued";
-    restoreStageDiscards();void pumpReviewPreviews();void pumpStageCards();
+    restorePendingActions();void pumpReviewPreviews();void pumpStageCards();
     return;
   }
   const available=session.collections||[];
@@ -639,7 +644,14 @@ async function connected(session) {
     if(document.querySelectorAll(".dashboard-page").length&&[...document.querySelectorAll(".dashboard-page")].some(p=>p.id===requestedPage))activePage=requestedPage;
     if([...document.querySelectorAll("[data-index-view]")].some(p=>p.id===requestedTab))activeIndexTab=requestedTab;
     if(route.get("library")==="tags")activeLibraryTab="tags";
-    restoreStageDiscards();await showPage(activePage);
+    if(activePage==="staging-page"){
+      for(const [id,key] of [["classifier-audit-days","audit-days"],["classifier-audit-outcome","audit-outcome"]]){
+        const value=route.get(key),select=field(id);
+        if([...select.options].some(o=>o.value===value))select.value=value;
+      }
+      if(route.has("stage"))setStageView(route.get("stage"));
+    }
+    restorePendingActions();await showPage(activePage);
   }
   else {
     for(const p of document.querySelectorAll(".dashboard-page"))p.hidden=true;
@@ -653,6 +665,13 @@ function rememberNavigation() {
   const route=new URLSearchParams({collection:selectedCollection,page:activePage});
   if(activePage==="index-page")route.set("index",activeIndexTab);
   if(activePage==="library-page")route.set("library",activeLibraryTab);
+  if(activePage==="staging-page"){
+    route.set("stage",stageView);
+    if(stageView==="audit"){
+      route.set("audit-days",field("classifier-audit-days").value);
+      route.set("audit-outcome",field("classifier-audit-outcome").value);
+    }
+  }
   history.replaceState(null,"","#"+route.toString());
 }
 async function showPage(page) {
@@ -760,7 +779,7 @@ async function consumers() {
     if(item.state!=="revoked") {
       const actions=append(row,"div","");actions.className="toolbar";
       button(actions,item.state==="active"?"Pause":"Activate",()=>act(item.state==="active"?"pause":"resume"),item.state==="active"?"":"primary");
-      button(actions,"Revoke",()=>deferDestructive("Revoking "+item.name,[row.dataset.undoKey],()=>act("revoke")),"danger");
+      button(actions,"Revoke",()=>queueRequest("Revoking "+item.name,[row.dataset.undoKey],"/api/v2/consumers/"+item.id+"/actions",{revision:item.revision,action:"revoke"},"consumers-page","Subscription revoked."),"danger");
       const settings=collapsible(row,"Delivery settings");settings.classList.add("consumer-disclosure");
       settings.dataset.scrollKey="consumer-settings:"+item.id;settings.open=open.has(settings.dataset.scrollKey);
       const form=append(settings,"form","");form.className="form-grid consumer-form";
@@ -1875,20 +1894,19 @@ function renderConnectorsContent(items,force=false){
       }
       addAuthorControl("top");
       const group=append(row,"div","");group.className="watched-authors";
-      const changeAuthor=async(author,remove=false,priority=false)=>{
+      const changeAuthor=async(author,priority=false)=>{
         if(connectorEditPanel||authorSaveBusy)throw Error("Finish saving the current edit first.");
         const matching=a=>a.author_url.toLowerCase()===author.author_url.toLowerCase();
         const account=desired.settings.accounts.find(matching);
         if(!account)throw Error("Author removal is already queued.");
-        const accounts=remove?desired.settings.accounts.filter(a=>!matching(a)):
-          desired.settings.accounts.map(a=>matching(a)?(priority?{...a,priority:!account.priority}:{...a,enabled:!account.enabled}):a);
+        const accounts=desired.settings.accounts.map(a=>matching(a)?(priority?{...a,priority:!account.priority}:{...a,enabled:!account.enabled}):a);
         const saved=await call("/api/v2/connectors/configure",{definition:{...desired,settings:{...desired.settings,accounts}},
           revision:editableConnectorRevision(item)});
         ++connectorStatusLoad;
         connectorItems=connectorItems.map(x=>x.id===saved.id?saved:x);
         renderConnectors(connectorItems,true);
         try{await refreshConnectors();}catch{/* committed result already shown */}
-        field("status").textContent=saved.pending_configuration?"Author change queued.":remove?"Author removed; collected content retained.":
+        field("status").textContent=saved.pending_configuration?"Author change queued.":
           priority?(account.priority?"Normal monitoring selected.":"Priority monitoring enabled."):
           account.enabled?"Author paused.":"Author resumed.";
       };
@@ -1938,7 +1956,7 @@ function renderConnectorsContent(items,force=false){
         const tools=append(a,"div","");tools.className="toolbar";
         const desiredAuthor=desired.settings.accounts.find(x=>x.author_url.toLowerCase()===author.author_url.toLowerCase());
         const authorEdit=button(tools,"Edit",()=>authorEditor(item,author,a));authorEdit.classList.add("author-edit-trigger");authorEdit.dataset.scrollKey="author-edit:"+authorDraftKey(item,author.author_url);
-        const prioritize=button(tools,desiredAuthor?.priority?"Remove priority":"Prioritize",()=>changeAuthor(author,false,true));
+        const prioritize=button(tools,desiredAuthor?.priority?"Remove priority":"Prioritize",()=>changeAuthor(author,true));
         const priorityLimit=twitterSetting(desired.settings,"priority_author_limit");
         const cap=desired.settings.accounts.filter(a=>a.priority).length>=priorityLimit;
         prioritize.disabled=!desiredAuthor||(!desiredAuthor.priority&&cap);
@@ -1946,7 +1964,7 @@ function renderConnectorsContent(items,force=false){
           "Priority authors are checked first when due, using the configured priority interval or shorter ordinary minimum.";
         const pause=button(tools,desiredAuthor?.enabled?"Pause author":"Resume author",()=>changeAuthor(author));
         const poll=button(tools,"Poll now",()=>act("poll",null,author.author_url));
-        const remove=button(tools,"Remove author",()=>deferDestructive("Removing @"+author.author_url.split("/").pop(),[a.dataset.undoKey],()=>changeAuthor(author,true)),"danger");
+        const remove=button(tools,"Remove author",()=>queuePendingAction("Removing @"+author.author_url.split("/").pop(),[a.dataset.undoKey],"author_remove",{generation:item.generation,revision:editableConnectorRevision(item),author_url:author.author_url}),"danger");
         authorEdit.disabled=pause.disabled=!desiredAuthor;
         if(!desiredAuthor)quietText(a,"Removal queued.");
         else{
@@ -1971,7 +1989,7 @@ function renderConnectorsContent(items,force=false){
         append(heading,"h3","@"+queued.author_url.split("/").pop());badge(heading,"Addition queued","warn");
         const tools=append(a,"div","");tools.className="toolbar";
         const edit=button(tools,"Edit",()=>authorEditor(item,queued,a));edit.classList.add("author-edit-trigger");edit.dataset.scrollKey="author-edit:"+authorDraftKey(item,queued.author_url);
-        const remove=button(tools,"Remove author",()=>deferDestructive("Removing @"+queued.author_url.split("/").pop(),[a.dataset.undoKey],()=>changeAuthor(queued,true)),"danger");
+        const remove=button(tools,"Remove author",()=>queuePendingAction("Removing @"+queued.author_url.split("/").pop(),[a.dataset.undoKey],"author_remove",{generation:item.generation,revision:editableConnectorRevision(item),author_url:queued.author_url}),"danger");
         remove.disabled=desired.settings.accounts.length<=1;
         const draft=authorDrafts.get(authorDraftKey(item,queued.author_url));
         if(draft){a.append(draft.panel);edit.disabled=true;}
@@ -2000,19 +2018,15 @@ function renderConnectorsContent(items,force=false){
     if(!item.enabled&&item.pending_batch){
       const discard=button(controls,"Discard pending batch",async()=>{
         const path=scopedPath("/api/v2/connectors/"+item.id+"/actions");
-        deferDestructive("Discarding pending batch",["batch:"+item.generation],async()=>{
-          await call(path,{revision:item.revision,action:"discard_pending",generation:item.generation,digest:item.batch_digest});
-          field("status").textContent="Pending batch discarded.";
-        },async()=>{if(activePage==="connectors-page")await refreshConnectors();});
+        queueRequest("Discarding pending batch",["batch:"+item.generation],path,
+          {revision:item.revision,action:"discard_pending",generation:item.generation,digest:item.batch_digest},"connectors-page","Pending batch discarded.");
       });
       discard.disabled=running||localBusy;
       if(discard.disabled)discard.title="Wait for the current action to finish.";
     }
     const remove=button(controls,"Delete connector",async()=>{
-      deferDestructive("Deleting connector",["connector:"+item.generation],async()=>{
-        await call("/api/v2/connectors/"+item.id+"/actions",{revision:item.revision,action:"delete",generation:item.generation});
-        field("status").textContent="Connector deleted. Saved and staged items retained.";
-      },async()=>{if(activePage==="connectors-page")await refreshConnectors();});
+      queueRequest("Deleting connector",["connector:"+item.generation],"/api/v2/connectors/"+item.id+"/actions",
+        {revision:item.revision,action:"delete",generation:item.generation},"connectors-page","Connector deleted. Saved and staged items retained.");
     },"danger");
     remove.disabled=item.enabled||item.pending_batch||!!item.lease_until||localBusy;
     if(remove.disabled)remove.title="Pause the connector and settle or discard pending work before deleting.";
@@ -2699,9 +2713,11 @@ function setStageView(view){
     inbox:"Review incoming sources. Items you set aside are kept privately in the Set aside tab.",
     filtered:"These items are retained privately, not saved. Automatically filtered items expire according to recovery settings (14 days by default). Restore to inbox to review them, or select their text as rubric examples from the author editor.",
     all:"All staging candidates, including approved and discarded history.",
-    audit:"Automatic classifier actions, including forwarding approval. Manual review and bypassed classification are excluded."
+    audit:"Automatic classifier actions and consumer delivery status."
   }[view];
   field("classifier-audit-window").hidden=view!=="audit";
+  field("classifier-audit-outcome-field").hidden=view!=="audit";
+  if(activePage==="staging-page")rememberNavigation();
   if(changed){
     stageGeneration++;stagePending=false;stageOffset=0;stageSignature="";
     selectedStage.clear();stageCards.clear();updateBulk();
@@ -2888,17 +2904,26 @@ function auditCard(item){
   row.dataset.scrollKey="audit:"+item.actor+":"+item.request_id;row.dataset.undoKey=row.dataset.scrollKey;
   const head=append(row,"div","");head.className="stage-card-header no-selection";
   const main=append(head,"div","");main.className="stage-card-heading";
-  const actions={saved:"Saved",filtered:"Set aside",forwarded:"Released for delivery",forwarded_review:"Released for delivery"};
+  row.auditItem=item;
+  const actions={saved:item.correction?.action?.startsWith("withdraw_")?"Originally saved":"Saved",
+    filtered:item.correction&&["save","forward","save_and_forward"].includes(item.correction.action)?"Originally rejected":"Rejected"};
   const tweet=item.tweet_preview;
   const labels=[item.authors?.join(", "),item.author_key].filter(Boolean);
   const title=tweet?.handle?[tweet.author,"@"+tweet.handle].filter(Boolean).join(" · "):labels[0]||item.title||"Source";
   const titleRow=sourceTitle(main,title,tweet&&(tweet.reply_to||tweet.is_reply)?["Reply"]:[]);
-  const actionBadge=badge(titleRow,actions[item.action]||humanLabel(item.action),item.action==="filtered"?"neutral":"good");
-  if(item.action==="forwarded"||item.action==="forwarded_review")
-    actionBadge.title="Approved for delivery to matching consumers. Consumer receipt is tracked separately.";
+  if(actions[item.action])badge(titleRow,actions[item.action],item.action==="filtered"?"neutral":"good");
+  const delivered=item.delivery;
+  if(delivered){
+    const {delivered:acked,pending,expired,cancelled}=delivered,total=acked+pending+expired+cancelled;
+    const detail=acked+" acknowledged · "+pending+" pending · "+expired+" expired · "+cancelled+" cancelled";
+    if(acked)badge(titleRow,"Delivered"+(total>acked?" ("+acked+"/"+total+")":""),"good").title=detail;
+    if(pending)badge(titleRow,"Delivery pending"+(total>1?" ("+pending+")":""),"warn").title=detail;
+    if(!acked&&!pending)badge(titleRow,total?(expired&&cancelled?"Expired / cancelled":expired?"Delivery expired":"Delivery cancelled"):"Not delivered","neutral").title=total?detail:"No delivery offers were created.";
+  }else if(["forwarded","forwarded_review"].includes(item.action)||item.action==="saved"&&item.delivery_allowed)
+    badge(titleRow,"Delivery status unavailable","neutral");
   if(item.action==="forwarded_review")
-    badge(titleRow,"Archival review requested","warn").title="Forwarding was approved independently. Only the decision to save this post permanently was sent to review.";
-  quietText(main,"Processed "+shortDate(item.acted_at)+(item.action==="saved"&&item.delivery_allowed?" · Delivery allowed":""));
+    badge(titleRow,"Archival review requested","warn").title="Only permanent archival was sent to review; delivery is independent.";
+  quietText(main,"Processed "+shortDate(item.acted_at));
   const body=append(row,"div","");body.className="stage-card-body";
   if(tweet){
     showTweetPreview(body,tweet,{detail:true});
@@ -2926,10 +2951,10 @@ function auditCard(item){
     forward:{label:"Forward only",done:"Released for delivery",help:"Approve delivery without saving to the library."},
     save_and_forward:{label:"Save & forward",done:"Saved and released for delivery"},
     archive_transient:{label:"Save to library",done:"Saved to library",help:"Keep a permanent copy of the already forwarded post."},
-    withdraw_irrelevant:{label:"Irrelevant",effect:"Remove from library & retract delivery",done:"Irrelevant · Removed from library; delivery retracted",
-      help:"Record irrelevance, remove the source from normal library access, and retract any delivery offers. Historical bytes remain; consumers may already have processed it."},
-    retract_irrelevant:{label:"Irrelevant",effect:"Retract delivery",done:"Irrelevant · Delivery retracted",
-      help:"Record irrelevance, revoke delivery and close any associated pending archival review. Consumers may already have processed it."},
+    withdraw_irrelevant:{label:"Irrelevant",effect:"Remove from library only",done:"Irrelevant · Removed from library",
+      help:"Record irrelevance and remove from normal library access. Queued deliveries can be cancelled; acknowledged deliveries cannot be recalled. In-progress deliveries are also left intact."},
+    retract_irrelevant:{label:"Irrelevant",effect:"Cancel pending delivery",done:"Irrelevant · Correction recorded",
+      help:"Record irrelevance and cancel queued delivery or archival review. In-progress and acknowledged deliveries are unaffected."},
     withdraw_ephemeral:{label:"Not worth archiving",effect:"Remove from library only",done:"Not worth archiving · Removed from library; delivery unchanged",
       help:"Remove the source from normal library access and preserve existing consumer delivery. Recorded historical bytes remain until permanent deletion."},
     feedback_relevant:{label:"Relevant",effect:"Feedback only · No disposition change",done:"Relevant · Feedback recorded only"},
@@ -2939,27 +2964,26 @@ function auditCard(item){
   };
   if(item.correction){
     const status=append(row,"footer","");status.className="stage-card-actions";
-    quietText(status,"Corrected · "+(correctionCopy[item.correction.action]?.done||humanLabel(item.correction.action)));
+    const correction=item.correction;
+    quietText(status,"Corrected · "+(correctionCopy[correction.action]?.done||humanLabel(correction.action))+
+      (correction.cancelled_pending?" · Pending delivery cancelled":"")+
+      (correction.discarded_review?" · Removed from staging":""));
   }else if(item.correction_options?.length){
     const controls=append(row,"footer","");controls.className="stage-card-actions audit-correction-actions";
     for(const option of item.correction_options){
       const destructive=["withdraw_irrelevant","retract_irrelevant","withdraw_ephemeral"].includes(option.action);
+      const body={actor:item.actor,request_id:item.request_id,action:option.action,binding:option.binding};
       const run=async()=>{
         for(const b of controls.querySelectorAll("button"))b.disabled=true;
-        try{
-          const correction=await call(scopedPath("/api/v2/staging/classifier-audit/correct"),
-            {actor:item.actor,request_id:item.request_id,action:option.action,binding:option.binding});
-          preserveViewport(()=>{
-            if(row.isConnected)row.replaceWith(auditCard({...item,correction,correction_options:[]}));
-            syncUndoRows();
-          });
-          void refreshNavigationCounts();
-        }finally{for(const b of controls.querySelectorAll("button"))b.disabled=false;}
+        try{await applyAuditCorrection(body);}
+        finally{for(const b of controls.querySelectorAll("button"))b.disabled=false;}
       };
       const copy=correctionCopy[option.action]||{label:humanLabel(option.action)};
-      const effect=copy.effect;
+      const effect=option.action==="withdraw_irrelevant"&&option.pending?"Remove from library & cancel pending delivery":
+        option.action==="retract_irrelevant"&&option.discard_review?(option.pending?"Discard from staging & cancel pending delivery":"Discard from staging"):
+        copy.effect;
       const control=button(controls,copy.label,()=>{
-        if(destructive)deferDestructive("Correcting classifier decision",[row.dataset.undoKey],run);
+        if(destructive)queuePendingAction("Correcting classifier decision",[row.dataset.undoKey],"audit",body);
         else return run();
       },destructive?"danger":"quiet");
       if(effect){
@@ -2979,6 +3003,7 @@ async function listClassifierAudit(offset=0){
   const generation=++stageGeneration;stageListBusy=true;stagePending=false;
   const query=new URLSearchParams({limit:"25",offset:String(offset)});
   const days=field("classifier-audit-days").value;if(days)query.set("days",days);
+  query.set("outcome",field("classifier-audit-outcome").value);
   let data;
   try{data=await call("/api/v2/staging/classifier-audit?"+query);}
   catch(error){if(generation===stageGeneration)field("staging-capacity").textContent="Could not load audit. Refresh to retry.";throw error;}
@@ -2988,8 +3013,8 @@ async function listClassifierAudit(offset=0){
     const panel=field("results");
     if(!offset)panel.replaceChildren();
     const existing=new Set([...panel.children].map(row=>row.dataset.scrollKey));
-    panel.append(...data.items.filter(item=>!existing.has("audit:"+item.actor+":"+item.request_id)).map(auditCard));
-    if(!panel.children.length)emptyState(panel,"No automatic classifier actions in this period.");
+    panel.append(...data.items.filter(item=>!existing.has("audit:"+item.actor+":"+item.request_id)).map(auditCard));syncUndoRows();
+    if(!panel.children.length)emptyState(panel,"No classifier actions match these filters.");
     field("staging-capacity").textContent="Retained for "+data.retention_days+" days";
     stageOffset=offset;next=data.next_offset;
     field("next").textContent="Load more decisions";field("next").hidden=next===null;
@@ -3041,25 +3066,108 @@ async function reviewAction(item,action,approval=false,actionId=requestId(),medi
   return call("/api/v2/staging/"+item.candidate_id+"/actions",
     {request_id:actionId,revision:item.revision,action,allow_hosted_vision:approval,...(media?{media}:{}),...(labels?{labels}:{})});
 }
-// Only staging discards survive a reload. Store identifiers and exact request
-// revisions, not document contents or credentials; never retarget a workspace.
-const STAGE_DISCARDS_KEY="docsrc.pending-stage-discards";
-function readStageDiscards(){
-  return JSON.parse(sessionStorage.getItem(STAGE_DISCARDS_KEY)||"[]");
+// One tab-scoped queue for exact, fenced operations. Reload retains the
+// original deadline; another tab must not independently replay an action.
+const PENDING_ACTIONS_KEY="docsrc.pending-undo-actions";
+function readPendingActions(){
+  const current=JSON.parse(sessionStorage.getItem(PENDING_ACTIONS_KEY)||"[]");
+  // Preserve discards already queued by the previous dashboard version.
+  const previous=JSON.parse(sessionStorage.getItem("docsrc.pending-stage-discards")||"[]");
+  if(previous.length){
+    current.push(...previous.map(job=>({...job,kind:"discard",
+      label:discardLabel(job.requests.length),keys:job.requests.map(r=>"stage:"+r.candidate_id)})));
+    writePendingActions(current);sessionStorage.removeItem("docsrc.pending-stage-discards");
+  }
+  return current;
 }
-function writeStageDiscards(jobs){
-  if(jobs.length)sessionStorage.setItem(STAGE_DISCARDS_KEY,JSON.stringify(jobs));
-  else sessionStorage.removeItem(STAGE_DISCARDS_KEY);
+function writePendingActions(jobs){
+  if(jobs.length)sessionStorage.setItem(PENDING_ACTIONS_KEY,JSON.stringify(jobs));
+  else sessionStorage.removeItem(PENDING_ACTIONS_KEY);
 }
-function restoreStageDiscards(){
+function forgetPendingAction(id){writePendingActions(readPendingActions().filter(j=>j.id!==id));}
+function restorePendingActions(){
   try{
-    for(const job of readStageDiscards()){
-      if(job.scope===undoScope()&&!job.requests.some(r=>undoPending("stage:"+r.candidate_id)))
-        scheduleStageDiscard(job);
+    for(const job of readPendingActions()){
+      if(job.scope===undoScope()&&!undoActions.has(job.id))schedulePendingAction(job);
     }
-  }catch(error){field("notice").classList.add("error");field("status").textContent="Could not restore pending discards: "+error.message;}
+  }catch(error){field("notice").classList.add("error");field("status").textContent="Could not restore pending actions: "+error.message;}
 }
-window.addEventListener("pageshow",()=>{if(browserSession&&!sessionSuspended&&selectedCollection)restoreStageDiscards();});
+window.addEventListener("pageshow",()=>{if(browserSession&&!sessionSuspended&&selectedCollection)restorePendingActions();});
+function queuePendingAction(label,keys,kind,data,{undo=false}={}){
+  if(keys.some(undoPending))throw Error("This item already has a pending action.");
+  const job={id:requestId(),scope:undoScope(),deadline:Date.now()+UNDO_MS,label,keys,kind,data,undo};
+  writePendingActions([...readPendingActions(),job]);schedulePendingAction(job);
+}
+function queueRequest(label,keys,path,body,page,success,{undo=false}={}){
+  queuePendingAction(label,keys,"request",{path:scopedPath(path),body,page,success},{undo});
+}
+async function refreshActionPage(page){
+  if(page==="staging-page"&&activePage===page)await list(stageOffset,true);
+  if(page==="library-page"&&activePage===page)await library(0,true);
+  if(page==="settings-page"&&activePage===page)await settings();
+  if(page==="consumers-page"&&activePage===page)await consumers();
+  if(page==="connectors-page"&&activePage===page)await refreshConnectors();
+  if(["staging-page","library-page"].includes(page))void refreshNavigationCounts();
+}
+async function applyAuditCorrection(body){
+  const correction=await call(scopedPath("/api/v2/staging/classifier-audit/correct"),body);
+  preserveViewport(()=>{
+    const row=[...field("results").querySelectorAll("[data-scroll-key]")].find(r=>r.dataset.scrollKey==="audit:"+body.actor+":"+body.request_id);
+    if(row?.auditItem){
+      const item=row.auditItem,delivery=item.delivery?{...item.delivery}:null;
+      if(delivery&&correction.cancelled_pending){
+        delivery.pending=Math.max(0,delivery.pending-correction.cancelled_pending);
+        delivery.cancelled+=correction.cancelled_pending;
+      }
+      row.replaceWith(auditCard({...item,delivery,correction,correction_options:[]}));
+    }
+    syncUndoRows();
+  });
+  void refreshNavigationCounts();
+}
+async function executePendingAction(job){
+  const data=job.data;
+  if(job.kind==="discard")return executeStageDiscard(job);
+  if(job.kind==="audit")return applyAuditCorrection(data);
+  if(job.kind==="tag_edit")return applyTagEdit(data.input,data.plan,data.route,job.scope);
+  if(job.kind==="author_remove"){
+    const current=(await call("/api/v2/connectors/status")).items.find(i=>i.generation===data.generation);
+    if(!current||editableConnectorRevision(current)!==data.revision)throw Error("Connector changed. Refresh before removing the author.");
+    const definition=editableConnectorDefinition(current);
+    const accounts=definition.settings.accounts.filter(a=>a.author_url.toLowerCase()!==data.author_url.toLowerCase());
+    if(!accounts.length||accounts.length===definition.settings.accounts.length)throw Error("Author removal target changed.");
+    const saved=await call("/api/v2/connectors/configure",{definition:{...definition,settings:{...definition.settings,accounts}},revision:data.revision});
+    field("status").textContent=saved.pending_configuration?"Author removal queued.":"Author removed; collected content retained.";
+    return;
+  }
+  if(job.kind==="batch_delete"){
+    const result=await call(data.path,data.body),completed=result.items.filter(i=>i.status==="completed").length;
+    field("status").textContent="Deleted "+completed+" of "+data.body.items.length+" selected sources.";
+    if(result.status!=="completed"){
+      field("notice").classList.add("error");
+      field("status").textContent+=" Batch stopped. "+(result.error||"Inspect Operations before retrying.");
+    }
+    return;
+  }
+  if(job.kind!=="request")throw Error("Unknown pending action.");
+  await call(data.path,data.body);field("status").textContent=data.success;
+}
+function schedulePendingAction(job){
+  const {id,deadline,keys,label,kind}=job;
+  const options={id,deadline,persisted:true,onFinish:()=>forgetPendingAction(id)};
+  const page=({discard:"staging-page",author_remove:"connectors-page",batch_delete:"library-page"})[kind]||job.data?.page;
+  const refresh=()=>refreshActionPage(page);
+  if(job.undo){
+    if(deadline<=Date.now()){forgetPendingAction(id);return;}
+    offerUndo(label,async()=>{await executePendingAction(job);await refresh();},options);
+  }else deferDestructive(label,keys,()=>executePendingAction(job),refresh,options);
+  if(kind==="discard"){
+    for(const {candidate_id:id} of job.data?.requests||job.requests){
+      selectedStage.delete(id);const check=stageCards.get(id)?.row.querySelector(".stage-select input");if(check)check.checked=false;
+    }
+    updateBulk();
+  }
+}
 function removeDiscardedCard(id){
   if(activePage!=="staging-page"||stageView==="audit")return;
   // Fence any list response started before the discard committed. A failed
@@ -3070,12 +3178,11 @@ function removeDiscardedCard(id){
     stageCards.get(id)?.row.remove();stageCards.delete(id);updateBulk();
   });
 }
-function scheduleStageDiscard(job){
-  const count=job.requests.length;
-  const ids=job.requests.map(r=>r.candidate_id);
-  deferDestructive("Discarding "+count+" "+(count===1?"item":"items"),ids.map(id=>"stage:"+id),async()=>{
+function discardLabel(count){return "Discarding "+count+" "+(count===1?"item":"items");}
+async function executeStageDiscard(job){
+  const requests=job.data?.requests||job.requests,count=requests.length;
     let completed=0,firstError="";
-    for(const {candidate_id,revision,request_id} of job.requests){
+    for(const {candidate_id,revision,request_id} of requests){
       if(job.scope!==undoScope()||sessionSuspended)break;
       const path=scopedPath("/api/v2/staging/"+candidate_id+"/actions");
       try{
@@ -3095,17 +3202,10 @@ function scheduleStageDiscard(job){
     field("notice").classList.toggle("error",completed!==count);
     field("status").textContent="Discarded "+completed+" of "+count+"."+
       (completed===count?"":" Remaining items were not discarded. "+firstError);
-  },async()=>{if(activePage==="staging-page"&&stageView!=="audit")await list(stageOffset,true);void refreshNavigationCounts();},
-  {deadline:job.deadline,persisted:true,onFinish:()=>writeStageDiscards(readStageDiscards().filter(j=>j.id!==job.id))});
-  for(const id of ids){selectedStage.delete(id);const check=stageCards.get(id)?.row.querySelector(".stage-select input");if(check)check.checked=false;}
-  updateBulk();
 }
 function queueStageDiscard(items){
-  const job={id:requestId(),scope:undoScope(),deadline:Date.now()+UNDO_MS,
-    requests:items.map(({candidate_id,revision})=>({candidate_id,revision,request_id:requestId()}))};
-  if(job.requests.some(r=>undoPending("stage:"+r.candidate_id)))throw Error("This item already has a pending action.");
-  writeStageDiscards([...readStageDiscards(),job]);
-  scheduleStageDiscard(job);
+  queuePendingAction(discardLabel(items.length),items.map(i=>"stage:"+i.candidate_id),"discard",
+    {requests:items.map(({candidate_id,revision})=>({candidate_id,revision,request_id:requestId()}))});
 }
 function reviewStatusText(item,action){
   if(item.state==="forwarded")return "Forwarding approved; review is complete.";
@@ -3168,10 +3268,10 @@ async function runStageAction(card,item,action,label,key,media=null,labels=null)
       savedNotice("Saved to library. "+forwardingMessage(receipt),receipt.outputs);
     }else if(action==="filter"||action==="restore"){
       field("status").textContent=action==="filter"?"Moved to Set aside.":"Restored to Inbox.";
-      offerUndo(action==="filter"?"Moved to Set aside":"Restored to Inbox",async()=>{
-        await reviewAction({...item,revision:receipt.revision},action==="filter"?"restore":"filter");
-        if(activePage==="staging-page")await list(stageOffset);void refreshNavigationCounts();
-      });
+      queueRequest(action==="filter"?"Moved to Set aside":"Restored to Inbox",[],
+        "/api/v2/staging/"+item.candidate_id+"/actions",{revision:receipt.revision,request_id:requestId(),
+          action:action==="filter"?"restore":"filter",allow_hosted_vision:false},"staging-page",
+        action==="filter"?"Restored to Inbox.":"Moved to Set aside.",{undo:true});
     }else field("status").textContent=label+" completed.";
     if(activePage==="staging-page")await list(stageOffset,true);
     feedback.remove();
@@ -3409,7 +3509,8 @@ for(const tab of document.querySelectorAll("[data-stage-view]"))tab.onclick=repo
   setStageView(tab.dataset.stageView);await list();
 });
 field("next").onclick=report(()=>list(next));
-field("classifier-audit-days").onchange=report(()=>list());
+field("classifier-audit-days").onchange=report(()=>{rememberNavigation();return list();});
+field("classifier-audit-outcome").onchange=report(()=>{rememberNavigation();return list();});
 setInterval(async()=>{
   if(activePage!=="staging-page"||!stagePending||stageListBusy||stageActionBusy||document.hidden||sessionSuspended)return;
   try{await list(stageOffset,true);}catch{/* Keep the last committed view; Refresh remains available. */}
@@ -3484,11 +3585,8 @@ async function commitLibraryAction(path,body,message,undoMetadata){
   }
   dialog.close();await library();field("status").textContent=message;
   if(undoMetadata&&receipt?.version_id&&receipt.version_id!==body.version_id){
-    offerUndo(message,async()=>{
-      await call(path,{...undoMetadata,version_id:receipt.version_id,request_id:requestId()});
-      if(activePage==="library-page")await library();
-      field("status").textContent="Previous metadata restored.";
-    });
+    queueRequest(message,[],path,{...undoMetadata,version_id:receipt.version_id,request_id:requestId()},
+      "library-page","Previous metadata restored.",{undo:true});
   }
 }
 function librarySelectionLocked(){
@@ -3560,15 +3658,8 @@ async function previewLibraryBatch(){
   finally{libraryBatchBusy=false;syncLibrarySelection();}
   if(collection!==selectedCollection||activePage!=="library-page")return;
   if(!plan.can_delete)throw Error("Deletion blocked: "+[...plan.blockers,...plan.items.flatMap(i=>i.blockers||[])].join("; "));
-  deferDestructive("Deleting "+selection.length+" sources",selection.map(i=>"library:"+i.source_id),async()=>{
-    const result=await call(route,{...libraryBatchInput(selection),digest:plan.digest});
-    const completed=result.items.filter(i=>i.status==="completed").length;
-    field("status").textContent="Deleted "+completed+" of "+selection.length+" selected sources.";
-    if(result.status!=="completed"){
-      field("notice").classList.add("error");
-      field("status").textContent+=" Batch stopped. "+(result.error||"Inspect Operations before retrying.");
-    }
-  },async()=>{if(activePage==="library-page")await library(0,true);void refreshNavigationCounts();});
+  queuePendingAction("Deleting "+selection.length+" sources",selection.map(i=>"library:"+i.source_id),"batch_delete",
+    {path:route,body:{...libraryBatchInput(selection),digest:plan.digest}});
   clearLibrarySelection();
 }
 field("library-delete-selected").onclick=report(previewLibraryBatch);
@@ -3864,10 +3955,9 @@ async function previewTagEdit(destination){
   try{
     const plan=await call("/api/v2/library/tags/plan",input);
     if(!plan.can_apply)throw Error(plan.blockers.join("; ")||"Tag edit blocked.");
-    const scope=undoScope(),route=scopedPath("/api/v2/library/tags/apply");
-    deferDestructive(destination===null?"Deleting selected tag branches":"Updating selected tag branch",["tag-edit"],async()=>{
-      await applyTagEdit(input,plan,route,scope);
-    });
+    const route=scopedPath("/api/v2/library/tags/apply");
+    queuePendingAction(destination===null?"Deleting selected tag branches":"Updating selected tag branch",["tag-edit"],"tag_edit",
+      {input,plan:{can_apply:plan.can_apply,digest:plan.digest,paths:plan.paths,destination:plan.destination,summary:plan.summary},route});
     resetTagSelection();
   }catch(error){
     field("library-tag-tree-controls").hidden=false;
@@ -4083,9 +4173,8 @@ async function deletionPlan(record){
   if(plan.current_version_id!==record.version_id)throw Error("Source changed. Refresh Library before planning deletion.");
   if(!plan.can_delete)throw Error("Deletion blocked: "+plan.blockers.join("; "));
   const route=scopedPath(base+"/delete");
-  deferDestructive("Deleting "+(record.metadata?.title||"withdrawn source"),["library:"+record.source_id],async()=>{
-    await call(route,{digest:plan.digest});field("status").textContent="Managed source deleted.";
-  },async()=>{if(activePage==="library-page")await library(0,true);void refreshNavigationCounts();});
+  queueRequest("Deleting "+(record.metadata?.title||"withdrawn source"),["library:"+record.source_id],
+    route,{digest:plan.digest},"library-page","Managed source deleted.");
   librarySelection.delete(record.source_id);syncLibrarySelection();
 }
 function metadataForm(record){

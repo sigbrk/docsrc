@@ -112,21 +112,76 @@ def prune_audit(library,collection: str,now: datetime) -> None:
         _prune_audit(library.db,collection,settings(library.db,collection)[1].audit_retention_days,now)
 
 
+AUDIT_OUTCOMES={
+    "all":"1",
+    "saved_only":"a.action='saved' AND (s.delivered=0 OR json_extract(a.policy,'$.delivery_enabled')=0)",
+    "delivered_only":"a.action IN ('forwarded','forwarded_review') AND s.delivered>0",
+    "saved_and_delivered":"a.action='saved' AND s.delivered>0",
+    "pending":"s.pending>0",
+    "rejected":"a.action='filtered'",
+    "archival_review":"a.action='forwarded_review'",
+    "undelivered":"s.delivered=0 AND s.pending=0 AND (s.expired+s.cancelled)>0",
+    "no_offers":"a.action IN ('saved','forwarded','forwarded_review') AND s.delivered=0 AND s.pending=0 AND s.expired=0 AND s.cancelled=0",
+    "corrected":"json_extract(a.evidence,'$.correction') IS NOT NULL",
+}
+
+
 def audit(library,actor: Actor,collection: str,*,days: int|None=None,
-          limit: int=25,offset: int=0,now: datetime|None=None) -> dict:
+          limit: int=25,offset: int=0,now: datetime|None=None,outcome: str="all") -> dict:
     actor.require(collection)
     if not actor.can_manage_identity or not actor.can_review:
         raise CoreError("classifier audit requires owner access")
-    if (days is not None and not 1<=days<=365) or not 1<=limit<=100 or offset<0:
-        raise ValueError("invalid classifier audit window or pagination")
+    if (days is not None and not 1<=days<=365) or not 1<=limit<=100 or offset<0 or outcome not in AUDIT_OUTCOMES:
+        raise ValueError("invalid classifier audit window, outcome or pagination")
     retained=settings(library.db,collection)[1].audit_retention_days
     window=min(days or retained,retained)
-    cutoff=_stamp((now or datetime.now(timezone.utc))-timedelta(days=window))
-    rows=library.db.execute("""SELECT a.actor,a.request_id,a.evidence,a.action,a.acted_at,
-        d.author_key,d.model,d.effective,d.policy
-        FROM admission_audit a JOIN admission_decisions d USING (collection,actor,request_id)
-        WHERE a.collection=? AND a.acted_at>? ORDER BY a.acted_at DESC,a.actor,a.request_id
-        LIMIT ? OFFSET ?""",(collection,cutoff,limit+1,offset)).fetchall()
+    instant=now or datetime.now(timezone.utc)
+    cutoff=_stamp(instant-timedelta(days=window))
+    # Connect the exact original saved or transient receipt to its consumer
+    # offers. Approval by the classifier is not a consumer acknowledgement.
+    rows=library.db.execute("""WITH recent AS (
+        SELECT a.*,d.author_key,d.model,d.effective,d.policy FROM admission_audit a
+        JOIN admission_decisions d USING (collection,actor,request_id)
+        WHERE a.collection=? AND a.acted_at>?
+    ), bound AS (
+        SELECT a.collection,a.actor,a.request_id,r.version_id FROM recent a
+        JOIN requests r ON (r.collection,r.actor,r.id)=(a.collection,a.actor,a.request_id)
+        WHERE a.action='saved' AND r.status='saved'
+        UNION
+        SELECT a.collection,a.actor,a.request_id,r.version_id FROM recent a
+        JOIN acquisition_requests q ON (q.collection,q.actor,q.parent_id)=(a.collection,a.actor,a.request_id)
+        JOIN requests r ON (r.collection,r.actor,r.id)=(q.collection,q.actor,q.id)
+        WHERE a.action='saved' AND r.status='saved'
+        UNION
+        SELECT a.collection,a.actor,a.request_id,j.value FROM recent a,json_each(a.evidence,'$.delivery_versions') j
+        WHERE a.action IN ('forwarded','forwarded_review')
+        UNION
+        SELECT a.collection,a.actor,a.request_id,t.version_id FROM recent a
+        JOIN delivery_ext_intakes i USING (collection,actor,request_id)
+        JOIN delivery_ext_transients t ON (t.collection,t.candidate_id)=(i.collection,i.candidate_id)
+        WHERE a.action='forwarded_review' AND coalesce(json_array_length(a.evidence,'$.delivery_versions'),0)=0
+        AND i.keep_review=1
+    ), states AS (
+        SELECT b.actor,b.request_id,d.state,
+          CASE WHEN d.state='acked' THEN 'delivered'
+               WHEN o.expired_at IS NOT NULL OR (d.state IN ('pending','leased') AND o.deadline<=?) THEN 'expired'
+               WHEN d.state IN ('pending','leased') THEN 'pending'
+               WHEN d.state='revoked' THEN 'cancelled' END AS disposition
+        FROM bound b LEFT JOIN delivery_events e ON e.collection=b.collection AND e.version_id=b.version_id AND e.kind='accepted'
+        LEFT JOIN consumer_deliveries d ON d.collection=e.collection AND d.event_id=e.id
+        LEFT JOIN delivery_ext_offers o ON o.subscription_id=d.subscription_id AND o.event_id=d.event_id
+    ), summary AS (
+        SELECT actor,request_id,
+          count(CASE WHEN disposition='delivered' THEN 1 END) AS delivered,
+          count(CASE WHEN disposition='pending' THEN 1 END) AS pending,
+          count(CASE WHEN disposition='expired' THEN 1 END) AS expired,
+          count(CASE WHEN disposition='cancelled' THEN 1 END) AS cancelled
+        FROM states GROUP BY actor,request_id
+    )
+    SELECT a.*,s.delivered,s.pending,s.expired,s.cancelled FROM recent a
+    LEFT JOIN summary s USING (actor,request_id)
+    WHERE """+AUDIT_OUTCOMES[outcome]+""" ORDER BY a.acted_at DESC,a.actor,a.request_id
+    LIMIT ? OFFSET ?""",(collection,cutoff,_stamp(instant),limit+1,offset)).fetchall()
     items=[]
     for row in rows[:limit]:
         item={k:row[k] for k in ("actor","request_id","author_key","model","action","acted_at")}
@@ -138,9 +193,10 @@ def audit(library,actor: Actor,collection: str,*,days: int|None=None,
             if preview:item["tweet_preview"]=preview
         from .admission_corrections import options
         item["correction_options"]=options(library.db,collection,item)
+        item["delivery"]={k:row[k] for k in ("delivered","pending","expired","cancelled")} if row["delivered"] is not None else None
         items.append({**item,"effective":json.loads(row["effective"]),
                       "delivery_allowed":json.loads(row["policy"])["delivery_enabled"]})
-    return {"items":items,"days":window,"retention_days":retained,
+    return {"items":items,"days":window,"retention_days":retained,"outcome":outcome,
             "next_offset":offset+limit if len(rows)>limit else None}
 
 

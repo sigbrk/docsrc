@@ -320,6 +320,7 @@ class AdmissionIntegrationTest(unittest.TestCase):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db)
             self.configured(lib)
+            delivery.create_subscription(lib,LOCAL_OWNER,"reference","consumer","from_now")
             scheduler=self.scheduler(lib,self.adapter(("saved","forwarded","filtered")))
             scheduler.configure(LOCAL_OWNER,self.fixture())
             with patch.object(classifier,"infer",return_value=result(assessment(0),assessment(1,archival="ephemeral"),
@@ -340,7 +341,8 @@ class AdmissionIntegrationTest(unittest.TestCase):
             self.assertEqual(correct(saved,"withdraw_irrelevant"),withdrawn)
             self.assertEqual(db.execute("SELECT count(*) FROM sources WHERE visibility='withdrawn'").fetchone()[0],1)
             self.assertEqual(correct(items["forwarded"],"retract_irrelevant")["labels"],{"relevance":"irrelevant"})
-            self.assertEqual(db.execute("SELECT count(*) FROM delivery_events WHERE kind='withdraw'").fetchone()[0],2)
+            self.assertEqual(db.execute("SELECT count(*) FROM delivery_events WHERE kind='withdraw'").fetchone()[0],0)
+            self.assertEqual(db.execute("SELECT count(*) FROM consumer_deliveries WHERE state='revoked'").fetchone()[0],2)
             self.assertEqual(correct(items["filtered"],"save")["labels"],{"relevance":"relevant","archival_value":"durable"})
             self.assertEqual(len(lib.list(LOCAL_OWNER)),1)
             audit=classifier.audit(lib,LOCAL_OWNER,"reference")["items"]
@@ -356,6 +358,55 @@ class AdmissionIntegrationTest(unittest.TestCase):
                 self.assertTrue(examples)
                 self.assertTrue(all(e["type"]=="explicit_correction" for e in examples))
                 self.assertLessEqual(len(examples),2)
+
+    def test_audit_delivery_outcomes_and_cancellation_preserve_acknowledgements(self):
+        from docsrc.core.admission_corrections import correct_steps
+        from docsrc.core.io_steps import run_inline
+        from uuid import uuid4
+        self.now=datetime.now(timezone.utc)
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);self.configured(lib)
+            subscriber=delivery.create_subscription(lib,LOCAL_OWNER,"reference","first","from_now")["id"]
+            second=delivery.create_subscription(lib,LOCAL_OWNER,"reference","second","from_now")["id"]
+            scheduler=self.scheduler(lib,self.adapter(("saved","forwarded","filtered")))
+            scheduler.configure(LOCAL_OWNER,self.fixture())
+            with patch.object(classifier,"infer",return_value=result(assessment(0),assessment(1,archival="ephemeral"),
+                                                                  assessment(2,relevance="irrelevant"))):
+                self.assertIsNone(scheduler.poll(LOCAL_OWNER,"reference-fixture")["error_code"])
+            def audit(outcome="all",**kwargs):
+                return classifier.audit(lib,LOCAL_OWNER,"reference",outcome=outcome,**kwargs)
+            def actions(outcome):
+                return {a["action"] for a in audit(outcome)["items"]}
+            self.assertEqual(actions("saved_only"),{"saved"})
+            self.assertEqual(actions("pending"),{"saved","forwarded"})
+            self.assertEqual(actions("rejected"),{"filtered"})
+            self.assertEqual(actions("delivered_only"),set())
+            for _ in range(2):
+                offer=delivery.pull(lib,subscriber);event=offer["event"]
+                delivery.acknowledge(lib,subscriber,event["id"],offer["lease_id"],uuid4().hex,
+                                     event["event_digest"],event["manifest_digest"])
+            self.assertEqual(actions("saved_only"),set())
+            self.assertEqual(actions("saved_and_delivered"),{"saved"})
+            self.assertEqual(actions("delivered_only"),{"forwarded"})
+            self.assertEqual(actions("pending"),{"saved","forwarded"})
+            self.assertEqual(audit("rejected",limit=1)["next_offset"],None)
+            item=audit("saved_and_delivered")["items"][0]
+            self.assertEqual(item["delivery"],{"delivered":1,"pending":1,"expired":0,"cancelled":0})
+            opt=next(o for o in item["correction_options"] if o["action"]=="withdraw_irrelevant")
+            self.assertEqual(opt["pending"],1)
+            correction=run_inline(correct_steps(lib,LOCAL_OWNER,"reference",item["actor"],item["request_id"],opt["action"],opt["binding"]))
+            self.assertEqual(correction["cancelled_pending"],1)
+            self.assertEqual(audit("saved_and_delivered")["items"][0]["delivery"],
+                             {"delivered":1,"pending":0,"expired":0,"cancelled":1})
+            self.assertEqual(actions("pending"),{"forwarded"})
+            offer=delivery.pull(lib,second);event=offer["event"]
+            delivery.acknowledge(lib,second,event["id"],offer["lease_id"],uuid4().hex,
+                                 event["event_digest"],event["manifest_digest"])
+            forwarded=audit("delivered_only")["items"][0]
+            self.assertEqual(forwarded["delivery"]["delivered"],2)
+            self.assertNotIn("retract_irrelevant",{o["action"] for o in forwarded["correction_options"]})
+            self.assertIn("feedback_irrelevant",{o["action"] for o in forwarded["correction_options"]})
+            self.assertEqual(db.execute("SELECT count(*) FROM delivery_events WHERE kind='withdraw'").fetchone()[0],0)
 
     def test_discarded_uncertain_review_is_weak_feedback_not_an_automatic_label(self):
         from test_twitter_timeline import node,page
