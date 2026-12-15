@@ -145,6 +145,44 @@ function report(fn) {
     try { await fn(); } catch (error) { field("notice").classList.add("error");field("status").textContent = error.message; }
   };
 }
+// Defer irreversible actions; the original fenced request is sent only
+// after the undo window. Closing/reloading the page cancels unsent work.
+const UNDO_MS=30000,undoActions=new Map();
+function undoScope(){return browserSession?.installation+"|"+selectedCollection;}
+function undoPending(key){return [...undoActions.values()].some(a=>a.scope===undoScope()&&a.keys.includes(key));}
+function syncUndoRows(){
+  for(const row of document.querySelectorAll("[data-candidate],[data-source-id],[data-undo-key]")){
+    const key=row.dataset.undoKey||(row.dataset.candidate?"stage:"+row.dataset.candidate:"library:"+row.dataset.sourceId);
+    row.toggleAttribute("data-undo-pending",undoPending(key));
+  }
+}
+function deferDestructive(label,keys,run,refresh=async()=>{}){
+  if(keys.some(undoPending))throw Error("This item already has a pending action.");
+  const id=requestId(),scope=undoScope(),deadline=Date.now()+UNDO_MS;
+  const row=append(field("undo-actions"),"div","");row.className="undo-action";
+  const message=append(row,"span","");row.setAttribute("aria-label",label);
+  const countdown=()=>{message.textContent=label+" in "+Math.max(0,Math.ceil((deadline-Date.now())/1000))+"s";};
+  countdown();const ticker=setInterval(countdown,1000);
+  const finish=()=>{clearInterval(ticker);clearTimeout(timer);undoActions.delete(id);row.remove();syncUndoRows();if(activePage==="library-page")syncLibrarySelection();};
+  const undo=button(row,"Undo",finish);
+  const timer=setTimeout(async()=>{
+    if(scope!==undoScope()||sessionSuspended){finish();return;}
+    clearInterval(ticker);undo.disabled=true;message.textContent=label+"…";
+    try{await run();}
+    catch(error){field("notice").classList.add("error");field("status").textContent=error.message+" Check current state before retrying.";}
+    finally{
+      finish();
+      if(scope===undoScope()&&!sessionSuspended)try{await refresh();}catch{/* next refresh reconciles */}
+    }
+  },UNDO_MS);
+  undoActions.set(id,{scope,keys});syncUndoRows();
+}
+function offerUndo(label,undo){
+  const scope=undoScope(),row=append(field("undo-actions"),"div","");row.className="undo-action";
+  append(row,"span",label);
+  const timer=setTimeout(()=>row.remove(),UNDO_MS);
+  button(row,"Undo",async()=>{clearTimeout(timer);row.remove();if(scope===undoScope()&&!sessionSuspended)await undo();});
+}
 function append(parent, tag, text) {
   const element = document.createElement(tag);
   element.textContent = text;
@@ -436,13 +474,13 @@ async function settings() {
     badge(row,credential.revoked_at?"revoked":"active");
     quietText(row,humanLabel(credential.role)+(credential.collection?" · "+credential.collection:""));
     detailList(collapsible(row,"Credential details"),[["Credential ID",credential.credential_id],["Revoked",shortDate(credential.revoked_at)]]);
-    if(!credential.revoked_at)button(row,"Revoke",async()=>{
-      if(!confirm("Revoke this credential and its sessions?"))return;
-      await call("/api/v2/settings/credentials/"+credential.credential_id+"/revoke",{});
-      await settings();
+    row.dataset.undoKey="credential:"+credential.credential_id;
+    if(!credential.revoked_at)button(row,"Revoke",()=>{
+      const path=scopedPath("/api/v2/settings/credentials/"+credential.credential_id+"/revoke");
+      deferDestructive("Revoking "+credential.label,[row.dataset.undoKey],()=>call(path,{}),async()=>{if(activePage==="settings-page")await settings();});
     },"danger");
   }
-  if(!data.credentials.length)emptyState(panel,"No credentials configured.");
+  if(!data.credentials.length)emptyState(panel,"No credentials configured.");syncUndoRows();
 }
 field("staging-limits").onsubmit=report(async()=>{
   await call("/api/v2/settings/staging-limits",{max_items:Number(field("max-items").value),
@@ -574,7 +612,6 @@ const consumerHelp={
   backfill:"New documents only starts with future offers. Include current archived documents also offers existing eligible archive versions.",
   filter:"Narrow the source-authorized stream. Relevant and time-sensitive filters require matching confident classifier labels. Archive everything bypasses classification; use All forwarded documents or Archived documents only for those sources.",
   age:"Maximum time an unacknowledged offer may wait, measured from when it enters this queue. Blank means no queue-age limit. Expiry does not delete the archive or recall delivered content.",
-  activate:"Let the external consumer pull immediately after creation. If unchecked, the subscription starts paused; offers still queue until activated or expired.",
   grace:"Keep transient payloads for this many hours after all delivery offers settle, unless an unresolved review still needs them. No archive files are affected.",
   recovery:"Keep automatically filtered or uncertain posts privately in Staging for this long; default 14 days. Manually submitted or reviewed items are protected. Blank disables automatic expiry."
 };
@@ -585,10 +622,10 @@ function help(control,description){
 function horizonHelp(values=deliveryHorizons){
   return "Expire confident time-sensitive items relative to their publication time: hours → "+deliveryAge(values.hours)+
     ", days → "+deliveryAge(values.days)+", weeks → "+deliveryAge(values.weeks)+
-    ". Unknown horizon or publication time adds no deadline. If queue expiry is also set, the earlier deadline wins. This is a cutoff, not continuous time-value decay.";
+    ". Timeless, unclassified and unknown-horizon posts are not affected. Unknown publication time adds no deadline. A separate maximum queue age can still expire any unacknowledged offer.";
 }
 for(const [id,key] of [["consumer-name","name"],["consumer-backfill","backfill"],["consumer-filter","filter"],
-  ["consumer-ttl","age"],["consumer-activate","activate"],["transient-grace","grace"],["recovery-ttl","recovery"]])
+  ["consumer-ttl","age"],["transient-grace","grace"],["recovery-ttl","recovery"]])
   help(field(id),consumerHelp[key]);
 help(field("consumer-horizon"),horizonHelp());
 function deliveryAge(seconds){
@@ -611,15 +648,14 @@ async function consumers() {
   const data=await call("/api/v2/consumers");
   const panel=field("consumer-list");panel.replaceChildren();
   for(const item of data.items) {
-    const row=append(panel,"section","");row.dataset.subscriptionId=item.id;
+    const row=append(panel,"section","");row.dataset.subscriptionId=item.id;row.dataset.undoKey="consumer:"+item.id;
     const heading=append(row,"div","");heading.className="row-heading";
     append(heading,"h3",item.name);badge(heading,item.state);
     const filterLabel=consumerFilters.find(([value])=>value===item.filter)?.[1]||humanLabel(item.filter);
     quietText(row,filterLabel+" · "+(item.backfill==="from_now"?"New documents only":"Includes current archived documents"));
-    quietText(row,"Expiry: "+[deliveryAge(item.max_age_seconds),item.horizon_seconds?"Information horizon":null].filter(Boolean).join(" · ").replace(/^$/,"None"));
+    quietText(row,"Expiry: "+[deliveryAge(item.max_age_seconds),item.horizon_seconds?"Publication age (time-sensitive only)":null].filter(Boolean).join(" · ").replace(/^$/,"None"));
     countsRow(row,{pending:0,leased:0,acked:0,expired:0,...item.counts},{acked:"Acknowledged",leased:"In progress"});
     const act=async(action)=>{
-      if(action==="revoke"&&!confirm("Permanently revoke this subscription? Pending deliveries are canceled. Consumer-owned copies are not deleted."))return;
       await call("/api/v2/consumers/"+item.id+"/actions",{revision:item.revision,action});
       await consumers();
       field("status").textContent=action==="resume"?"Subscription active.":action==="pause"?"Subscription paused.":"Subscription revoked.";
@@ -627,11 +663,11 @@ async function consumers() {
     if(item.state!=="revoked") {
       const actions=append(row,"div","");actions.className="toolbar";
       button(actions,item.state==="active"?"Pause":"Activate",()=>act(item.state==="active"?"pause":"resume"),item.state==="active"?"":"primary");
-      button(actions,"Revoke",()=>act("revoke"),"danger");
+      button(actions,"Revoke",()=>deferDestructive("Revoking "+item.name,[row.dataset.undoKey],()=>act("revoke")),"danger");
       const settings=collapsible(row,"Delivery settings");settings.classList.add("consumer-disclosure");
       const form=append(settings,"form","");form.className="form-grid consumer-form";
       const receive=append(form,"label","Receive ");
-      const filter=append(receive,"select","");
+      const filter=append(receive,"select","");filter.setAttribute("aria-label","Receive");
       for(const [value,label] of consumerFilters){const option=append(filter,"option",label);option.value=value;}
       filter.value=item.filter;
       help(filter,consumerHelp.filter);
@@ -640,7 +676,7 @@ async function consumers() {
       age.value=item.max_age_seconds===null?"":item.max_age_seconds/86400;
       const horizonLabel=append(form,"label","");horizonLabel.className="consumer-check";
       const horizon=append(horizonLabel,"input","");horizon.type="checkbox";horizon.checked=!!item.horizon_seconds;
-      horizonLabel.append(" Expire time-sensitive items by publication date");
+      horizonLabel.append(" Expire stale time-sensitive posts");
       help(age,consumerHelp.age);help(horizon,horizonHelp(item.horizon_seconds||deliveryHorizons));
       const save=append(form,"div","");save.className="toolbar";
       const submit=append(save,"button","Save future delivery settings");submit.type="submit";
@@ -676,7 +712,7 @@ async function consumers() {
       copyConsumerValue(connect,"Git adapter command",command);
     }
   }
-  if(!data.items.length)emptyState(panel,"No consumers configured.");
+  if(!data.items.length)emptyState(panel,"No consumers configured.");syncUndoRows();
   const retention=await call("/api/v2/consumers/retention");
   retentionRevision=retention.revision;
   field("transient-grace").value=retention.grace_seconds/3600;
@@ -684,12 +720,12 @@ async function consumers() {
 }
 field("consumer-create").onsubmit=report(async()=>{
   const result=await call("/api/v2/consumers",{name:field("consumer-name").value,backfill:field("consumer-backfill").value,
-    filter:field("consumer-filter").value,activate:field("consumer-activate").checked,
+    filter:field("consumer-filter").value,
     max_age_seconds:field("consumer-ttl").value?Math.round(Number(field("consumer-ttl").value)*86400):null,
     horizon_seconds:field("consumer-horizon").checked?deliveryHorizons:null});
   field("consumer-name").value="";
   await consumers();
-  field("status").textContent=result.state==="active"?"Subscription created and active.":"Subscription created, paused.";
+  field("status").textContent=result.state==="active"?"Subscription active.":"Existing subscription is paused. Resume it to start delivery.";
 });
 field("delivery-retention").onsubmit=report(async()=>{
   const result=await call("/api/v2/consumers/retention",{revision:retentionRevision,
@@ -857,7 +893,20 @@ function classifierPolicyEditor(parent,value,parentPolicy,{baseline=false,prefix
   const sharedEdit=exampleSource?null:button(panel,"Edit shared criteria for selective overrides",()=>{
     sharedEditing=true;refresh();
   },"quiet");
-  const criteria=append(panel,"div","");criteria.className="classifier-criteria";
+  const criteria=document.createElement("div");criteria.className="classifier-criteria";
+  const effectiveArchive=()=>archive.value||parentPolicy().archive;
+  function syncCriteriaVisibility(){
+    const archiveAll=effectiveArchive()==="all";
+    if(!archiveAll)sharedEditing=false;
+    criteria.hidden=archiveAll&&!sharedEditing;
+    if(criteria.hidden)criteria.remove();
+    else if(criteria.parentElement!==panel)panel.append(criteria);
+    if(sharedEdit)sharedEdit.hidden=!criteria.hidden;
+    for(const input of criteria.querySelectorAll('textarea[aria-label$=" excerpt"]'))input.required=!criteria.hidden;
+  }
+  archive.addEventListener("change",syncCriteriaVisibility);
+  archive.addEventListener("input",syncCriteriaVisibility);
+  syncCriteriaVisibility();
   append(criteria,"h5","Classification criteria");
   for(const [key,label] of rubricFields){
     const group=append(criteria,"div","");group.className="classifier-rubric-field";
@@ -882,7 +931,7 @@ function classifierPolicyEditor(parent,value,parentPolicy,{baseline=false,prefix
     const toggle=baseline?null:classifierControl(header,"Inherit "+label.toLowerCase(),rubric[key]==null,{type:"checkbox"});
     if(toggle)toggle.parentElement.lastChild.textContent="Inherit";
     const body=append(group,"div","");body.className="classifier-examples";
-    let entries=[],draft=structuredClone(rubric[key]??parentPolicy().classifier[key]??[]),shown=null;
+    let entries=[],draft=JSON.parse(JSON.stringify(rubric[key]??parentPolicy().classifier[key]??[])),shown=null;
     const readExamples=()=>entries.map(e=>e.read());
     function addExample(example={}){
       const row=append(body,"div","");row.className="classifier-example";
@@ -952,28 +1001,24 @@ function classifierPolicyEditor(parent,value,parentPolicy,{baseline=false,prefix
     editors.push({key,read:()=>toggle?.checked?null:readExamples(),refresh});
   }
   function refresh(){
-    if(!panel.isConnected)return;
+    syncCriteriaVisibility();
     const inherited=parentPolicy();
     if(!baseline)for(const {key,input,choices} of controls)
       input.options[0].textContent="Inherit · "+(choices.find(([k])=>String(inherited[key])===k)?.[1]||String(inherited[key]));
     const selectedArchive=archive.value||inherited.archive;
     description.textContent=archiveChoices.find(([k])=>k===selectedArchive)?.[2]||"";
     editors.forEach(e=>e.refresh());
-    if(selectedArchive!=="all")sharedEditing=false;
-    criteria.hidden=selectedArchive==="all"&&!sharedEditing;
-    if(sharedEdit)sharedEdit.hidden=!criteria.hidden;
-    // Hidden rubric edits must neither block submission nor overwrite the
-    // saved/inherited configuration. Restore validation when shown again.
-    for(const input of criteria.querySelectorAll('textarea[aria-label$=" excerpt"]'))input.required=!criteria.hidden;
+    syncCriteriaVisibility();
   }
   // A newly entered connector override also updates its author's inherited
   // labels. Ignore events from a removed provider editor.
-  panel.closest("form")?.addEventListener("input",refresh);
-  panel.closest("form")?.addEventListener("change",refresh);
+  const refreshAttached=()=>{if(panel.isConnected)refresh();};
+  panel.closest("form")?.addEventListener("input",refreshAttached);
+  panel.closest("form")?.addEventListener("change",refreshAttached);
   refresh();
   return ()=>({admission:admission.value||null,archive:archive.value||null,
     delivery_enabled:delivery.value===""?null:delivery.value==="true",
-    classifier:criteria.hidden?(baseline?structuredClone(value.classifier||parentPolicy().classifier):value.classifier??null):Object.fromEntries(editors.map(e=>[e.key,e.read()]))});
+    classifier:criteria.hidden?(baseline?JSON.parse(JSON.stringify(value.classifier||parentPolicy().classifier)):value.classifier??null):Object.fromEntries(editors.map(e=>[e.key,e.read()]))});
 }
 function classificationCounts(parent,classification){
   const outcomes=classification?.outcomes||{};
@@ -1465,7 +1510,7 @@ function closeConnectorEditor(){
   panel?.replaceChildren();connectorSignature="";classifierSignature="";
   renderConnectorClassifier(connectorClassifier);
   renderConnectors(connectorItems);
-  updateConnectorCreate();
+  updateConnectorCreate();syncUndoRows();
 }
 function renderConnectors(items){
   connectorItems=items;
@@ -1479,7 +1524,7 @@ function renderConnectors(items){
   const focusedChart=document.activeElement?.matches(".connector-activity-column")?document.activeElement.dataset:null;
   panel.replaceChildren();
   for(const item of items) {
-    const row=append(panel,"section","");
+    const row=append(panel,"section","");row.dataset.undoKey="connector:"+item.generation;
     append(row,"h3",connectorProviderName(item.definition.kind));
     const states=append(row,"div","");states.className="toolbar";
     const progress=item.progress||{},localBusy=connectorBusy.has(item.generation);
@@ -1605,8 +1650,7 @@ function renderConnectors(items){
       add.title=editReason||(item.authors.length>=100?"Maximum 100 watched authors.":"");
       const group=append(row,"div","");group.className="watched-authors";
       const changeAuthor=async(author,remove=false)=>{
-        if(connectorBusy.has(item.generation)||connectorEditPanel)return;
-        if(remove&&!confirm("Stop monitoring this author? Saved and staged posts remain."))return;
+        if(connectorBusy.has(item.generation)||connectorEditPanel)throw Error("Finish the current connector operation first.");
         connectorBusy.add(item.generation);renderConnectors(connectorItems);
         try{
           const accounts=remove?definition.settings.accounts.filter(a=>a.author_url!==author.author_url):
@@ -1619,7 +1663,7 @@ function renderConnectors(items){
       };
       for(const author of item.authors){
         const a=append(group,"section","");a.className="watched-author";
-        a.dataset.author=author.author_url;
+        a.dataset.author=author.author_url;a.dataset.undoKey="author:"+item.generation+":"+author.author_url;
         const heading=append(a,"div","");heading.className="row-heading";
         append(heading,"h3","@"+author.author_url.split("/").pop());
         const authorProgress=author.progress||(progress.account===author.author_url&&(running||item.pending_batch)?progress:null);
@@ -1660,7 +1704,7 @@ function renderConnectors(items){
         const authorEdit=button(tools,"Edit",()=>authorEditor(item,author,a));
         const pause=button(tools,author.enabled?"Pause author":"Resume author",()=>changeAuthor(author));
         const poll=button(tools,"Poll now",()=>act("poll",null,author.author_url));
-        const remove=button(tools,"Remove author",()=>changeAuthor(author,true),"danger");
+        const remove=button(tools,"Remove author",()=>deferDestructive("Removing @"+author.author_url.split("/").pop(),[a.dataset.undoKey],()=>changeAuthor(author,true)),"danger");
         authorEdit.disabled=pause.disabled=editBlocked;
         authorEdit.title=pause.title=editReason;
         poll.disabled=running||localBusy||(item.pending_batch&&!pending);
@@ -1690,22 +1734,26 @@ function renderConnectors(items){
     if(run.disabled)run.title=running||localBusy?"A poll or connector action is already in progress.":"No enabled authors.";
     if(!item.enabled&&item.pending_batch){
       const discard=button(controls,"Discard pending batch",async()=>{
-        if(confirm("Discard unadmitted frozen inputs without advancing the cursor? Accepted/staged items remain."))await act("discard_pending",item.batch_digest);
+        const path=scopedPath("/api/v2/connectors/"+item.id+"/actions");
+        deferDestructive("Discarding pending batch",["batch:"+item.generation],async()=>{
+          await call(path,{revision:item.revision,action:"discard_pending",generation:item.generation,digest:item.batch_digest});
+          field("status").textContent="Pending batch discarded.";
+        },async()=>{if(activePage==="connectors-page")await refreshConnectors();});
       });
       discard.disabled=running||localBusy;
       if(discard.disabled)discard.title="Wait for the current action to finish.";
     }
     const remove=button(controls,"Delete connector",async()=>{
-      if(!confirm("Delete this connector and its polling history? Saved documents and staged items will remain."))return;
-      await call("/api/v2/connectors/"+item.id+"/actions",
-        {revision:item.revision,action:"delete",generation:item.generation});
-      await connectors();field("status").textContent="Connector deleted. Saved and staged items retained.";
+      deferDestructive("Deleting connector",["connector:"+item.generation],async()=>{
+        await call("/api/v2/connectors/"+item.id+"/actions",{revision:item.revision,action:"delete",generation:item.generation});
+        field("status").textContent="Connector deleted. Saved and staged items retained.";
+      },async()=>{if(activePage==="connectors-page")await connectors();});
     },"danger");
     remove.disabled=item.enabled||item.pending_batch||!!item.lease_until||localBusy;
     if(remove.disabled)remove.title="Pause the connector and settle or discard pending work before deleting.";
   }
   if(!items.length)emptyState(panel,"No connectors configured.");
-  updateConnectorCreate();
+  updateConnectorCreate();syncUndoRows();
 }
 let connectorRefreshBusy=false;
 setInterval(async()=>{
@@ -1944,8 +1992,8 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
         replies.disabled=!!authorStates.find(a=>a.author_url===value.author_url)?.window_begin;
       }
       if(!focused)button(row,"Remove account",()=>{
-        if(existing&&!confirm("Stop monitoring this author? Saved and staged posts remain. Re-adding starts a new collection window."))return;
-        entries.splice(entries.indexOf(entry),1);row.remove();
+        const index=entries.indexOf(entry);entries.splice(index,1);row.remove();
+        offerUndo("Account removed from draft",()=>{if(rows.isConnected){entries.splice(index,0,entry);rows.insertBefore(row,rows.children[index]||null);}});
       },"quiet danger");
     }
     if(sharedOnly)rows.hidden=true;
@@ -2247,9 +2295,9 @@ async function openCapturedSource(source,version){
     // A receipt can refer to an exact historical version or a source
     // outside the current page/filter. Use the same source-card renderer.
     const epoch=libraryLoadEpoch,collection=selectedCollection;
-    const value=await call("/api/v2/library/"+source+"/versions/"+chosen.version_id+"/preview");
+    const value=chosen.kind==="book"?null:await call("/api/v2/library/"+source+"/versions/"+chosen.version_id+"/preview");
     if(epoch!==libraryLoadEpoch||collection!==selectedCollection||activePage!=="library-page")return;
-    const record={...chosen,source_id:source,preview:{nodes:value.nodes,truncated:value.body_truncated??value.truncated}};
+    const record={...chosen,source_id:source,preview:value?{nodes:value.nodes,truncated:value.body_truncated??value.truncated}:null};
     clearLibrarySelection();results.replaceChildren();
     libraryRows=chosen.is_current?[record]:[];libraryNext=null;field("library-next").hidden=true;
     card=renderLibraryCard(record,"all",!chosen.is_current);
@@ -2267,7 +2315,7 @@ async function openCapturedCandidate(id,state){
     // exact collection-scoped identity rather than opening a different card.
     const item=await call("/api/v2/staging/"+id);
     if(!["inbox","filtered"].includes(item.state))throw Error("This candidate has left the review queue. Refresh captures.");
-    card=stageCard(item);stageCards.set(id,card);field("results").prepend(card.row);
+    card=stageCard(item);stageCards.set(id,card);field("results").prepend(card.row);syncUndoRows();
     stagePending=stagePending||awaitingAcquisition(item);
   }
   void pumpStageCards();
@@ -2301,8 +2349,8 @@ function stageStatus(panel,item){
   const stateLabel=item.reason_code==="capacity_evicted"?"Evicted (capacity)":
     ({inbox:"",filtered:"Set aside",promoting:"Approving",promoted_cleanup:"Approving",promoted:"Approved",discarded:"Discarded",discarding:"Discarding"}[item.state]||"");
   if(stateLabel)badge(panel,stateLabel,item.state==="promoted"?"good":item.state==="filtered"?"neutral":"warn");
-  const label=item.retrieval==="unacquired"?(awaitingAcquisition(item)?"Retrieval queued":item.tweet_preview?"Tweet text available":"Not acquired"):
-    item.retrieval==="ready"?(item.state==="filtered"?"Acquired":"Ready for review"):item.retrieval==="acquiring"?"Acquiring":
+  const label=item.retrieval==="unacquired"?(awaitingAcquisition(item)?"Retrieval queued":item.tweet_preview?null:"Not acquired"):
+    item.retrieval==="ready"?null:item.retrieval==="acquiring"?"Acquiring":
     item.retrieval==="failed"?"Acquisition failed":item.retrieval==="uncertain"?"Acquisition uncertain":null;
   if(label)badge(panel,label,awaitingAcquisition(item)?"warn":item.retrieval==="ready"?"good":
     ["failed","uncertain"].includes(item.retrieval)?"danger":"neutral");
@@ -2314,7 +2362,7 @@ function stageKey(item){return JSON.stringify([item.candidate_id,item.state,item
 function showAdmissionAssessment(parent,item){
   const value=item.classifications?.[0];
   if(!value)return;
-  if(value.reason==="classifier_disabled"&&value.policy.archive==="all"&&value.outcome!=="delivery_pending")return;
+  if(["classifier_disabled","archive_all_bypasses_classifier"].includes(value.reason)&&value.policy.archive==="all"&&value.outcome!=="delivery_pending")return;
   const panel=append(parent,"div","");panel.className="stage-classification";
   append(panel,"strong","Admission assessment");
   const dimensions=value.effective;
@@ -2322,7 +2370,7 @@ function showAdmissionAssessment(parent,item){
     const d=dimensions[key],suffix=d.horizon&&d.horizon!=="unknown"?" · "+humanLabel(d.horizon):"";
     quietText(panel,label+": "+humanLabel(d.label)+" · "+Math.round(100*d.confidence)+"%"+suffix);
   }
-  if(value.reason)quietText(panel,humanLabel(value.reason)).classList.add("warning-text");
+  if(value.reason&&!["archive_all_bypasses_classifier","classifier_disabled"].includes(value.reason))quietText(panel,humanLabel(value.reason)).classList.add("warning-text");
   if(value.rationale)quietText(panel,value.rationale);
   if(value.outcome==="delivery_pending")quietText(panel,"Relevant non-archival material; eligible for private delivery custody.");
 }
@@ -2331,22 +2379,22 @@ function showTweetPost(target,value,{detail=false,author=false}={}){
   quietText(target,shortDate(value.published_at));
   append(target,"p",value.text).className="staged-tweet-text";
   if(value.truncated)quietText(target,detail?"Preview limited; see original post.":"Loading the longer preview…");
-  if(value.has_media)quietText(target,"Media present");
   link(target,"View original post",value.url);
 }
-function showReplyContext(context,reference,post,retained=true){
+function showReplyContext(context,reference,post){
   context.replaceChildren();
-  append(context,"strong","Replied-to post"+(!retained&&post?" · Live preview":""));
+  append(context,"strong","Replied-to post");
   if(post)showTweetPost(context,post,{detail:true,author:true});
-  else link(context,"View replied-to post",reference.url);
+  else {quietText(context,"Replied-to post unavailable");if(reference?.url)link(context,"View replied-to post",reference.url);}
 }
 function showTweetPreview(parent,preview,{detail=false}={}){
   const body=append(parent,"div","");body.className="staged-tweet-preview";
-  if(preview.reply_to){
+  if(preview.reply_to||preview.is_reply){
     const context=append(body,"blockquote","");context.className="staged-reply-context";
-    showReplyContext(context,preview.reply_to,preview.reply_to.post);
+    showReplyContext(context,preview.reply_to,preview.reply_to?.post);
   }
-  showTweetPost(body,preview,{detail,author:detail});
+  if(preview.reply_to||preview.is_reply)badge(body,"Reply");
+  showTweetPost(body,preview,{detail,author:false});
   if(preview.quote&&preview.quote.url!==preview.reply_to?.post?.url){
     const quote=append(body,"blockquote","");quote.className="staged-quote-context";
     append(quote,"strong","Quoted post · "+[preview.quote.author,"@"+preview.quote.handle].filter(Boolean).join(" · "));
@@ -2376,6 +2424,7 @@ async function pumpReplyContexts(){
       const valid=()=>scope===browserSession?.installation+"|"+selectedCollection&&
         stageCards.get(item.candidate_id)===card&&context.isConnected;
       pending.state="loading";
+      if(valid()){context.replaceChildren();append(context,"strong","Replied-to post");quietText(context,"Loading replied-to post…");}
       const key=scope+"|"+reference.url;
       let response=replyPreviewCache.get(key);
       if(!response&&(replyPreviewCooldown.get(scope)||0)<=Date.now()){
@@ -2390,7 +2439,7 @@ async function pumpReplyContexts(){
       }
       pending.state="done";
       if(valid()){
-        showReplyContext(context,reference,response?.post,response?.retained);
+        showReplyContext(context,reference,response?.post);
         if(!response?.post){
           const retry=button(context,"Load replied-to post",()=>{pending.state="queued";retry.disabled=true;void pumpReplyContexts();},"quiet");
         }
@@ -2421,15 +2470,10 @@ function stageCard(item){
   append(main,"h3",title);
   const states=append(main,"div","");states.className="stage-states";stageStatus(states,item);
   const count=item.output_count>1?item.output_count+" documents":null;
-  const coverage=item.outputs?.[0]?.coverage;
-  if(count||coverage)quietText(main,[count,coverage?"Coverage: "+humanLabel(coverage):null].filter(Boolean).join(" · "));
+  if(count)quietText(main,count);
   if(tweet)showTweetPreview(main,tweet);
   showAdmissionAssessment(main,item);
-  if(item.state==="filtered")quietText(main,"Kept privately. Restore to inbox to resume review.");
-  else if(item.retrieval==="unacquired"&&!awaitingAcquisition(item))
-    quietText(main,tweet?(tweet.include_thread?"Save retrieves available thread text"+(tweet.media_mode==="none"?"; no media downloads.":" and configured media.") :
-      tweet.media_mode==="none"?"Save uses the retained text; no additional downloads.":"Save uses retained text and downloads configured media."):"Acquire content before approval.");
-  else if(["failed","uncertain"].includes(item.retrieval))quietText(main,"Inspect the available evidence or retry acquisition.");
+
   const body=append(row,"div","");body.className="stage-card-body";
   const footer=append(row,"footer","");footer.className="source-card-footer stage-card-actions";
   const card={item,row,body,footer,state:awaitingAcquisition(item)?"waiting":"queued"};
@@ -2485,7 +2529,7 @@ async function list(offset=0,refresh=false){
     const card=refresh&&same?old:stageCard(item);
     stageCards.set(item.candidate_id,card);rows.push(card.row);
   }
-  panel.replaceChildren(...rows);
+  panel.replaceChildren(...rows);syncUndoRows();
   if(!rows.length)emptyState(panel,stageView==="filtered"?"No items set aside. Items moved here from the inbox can be restored.":stageView==="inbox"?"Inbox is empty. Check Set aside for deferred items.":"No staging history.");
   updateBulk();
   next=data.next_offset;field("next").hidden=next===null;
@@ -2496,9 +2540,24 @@ async function reviewAction(item,action,approval=false,actionId=requestId()){
   return call("/api/v2/staging/"+item.candidate_id+"/actions",
     {request_id:actionId,revision:item.revision,action,allow_hosted_vision:approval});
 }
+function queueStageDiscard(items){
+  const scope=undoScope(),ids=items.map(i=>i.candidate_id),count=items.length;
+  const requests=items.map(item=>({item,id:requestId(),path:scopedPath("/api/v2/staging/"+item.candidate_id+"/actions")}));
+  deferDestructive("Discarding "+count+" "+(count===1?"item":"items"),ids.map(id=>"stage:"+id),async()=>{
+    let completed=0;
+    for(const {item,id,path} of requests){
+      if(scope!==undoScope()||sessionSuspended)break;
+      try{await call(path,{request_id:id,revision:item.revision,action:"discard",allow_hosted_vision:false});completed++;}
+      catch(error){field("notice").classList.add("error");field("status").textContent="Discarded "+completed+" of "+count+". "+error.message;return;}
+    }
+    field("status").textContent="Discarded "+completed+" of "+count+".";
+  },async()=>{if(activePage==="staging-page")await list(stageOffset);void refreshNavigationCounts();});
+  for(const id of ids){selectedStage.delete(id);const check=stageCards.get(id)?.row.querySelector(".stage-select input");if(check)check.checked=false;}
+  updateBulk();
+}
 async function runStageAction(card,item,action,label,key){
   if(stageActionBusy)return;
-  if(action==="discard"&&!confirm("Permanently discard this private candidate?"))return;
+  if(action==="discard"){queueStageDiscard([item]);return;}
   const hosted=action==="acquire"&&!!item.input?.vision_model;
   if(hosted&&!confirm("Authorize hosted vision for this candidate (one paid call per configured model, including fallbacks)?"))return;
   stageActionBusy=true;
@@ -2513,6 +2572,12 @@ async function runStageAction(card,item,action,label,key){
     if(["save_tweet","promote"].includes(action)){
       if(receipt.status!=="promoted")throw Error("Save not confirmed; inspect current candidate state.");
       savedNotice(action==="save_tweet"?"Saved to library.":"Approved and saved to library.",receipt.outputs);
+    }else if(action==="filter"||action==="restore"){
+      field("status").textContent=action==="filter"?"Moved to Set aside.":"Restored to Inbox.";
+      offerUndo(action==="filter"?"Moved to Set aside":"Restored to Inbox",async()=>{
+        await reviewAction({...item,revision:receipt.revision},action==="filter"?"restore":"filter");
+        if(activePage==="staging-page")await list(stageOffset);void refreshNavigationCounts();
+      });
     }else field("status").textContent=action==="filter"?"Moved to Set aside. Open Staging → Set aside to restore it.":
       action==="restore"?"Restored to Inbox. Review and approve it there.":label+" completed.";
     if(activePage==="staging-page")await list(stageOffset,true);
@@ -2544,8 +2609,8 @@ async function loadStageCard(card){
       const listed=card.row.querySelector(".staged-tweet-preview");
       // Replies show the focal post and its immediate parent, even when
       // the full thread has been acquired. Keep the exact Markdown download.
-      if(!tweet.reply_to&&item.outputs?.some(output=>output.preview!==undefined))listed?.remove();
-      else if(card.item.tweet_preview?.truncated||card.item.tweet_preview?.quote?.truncated||
+      if(!tweet.reply_to&&!tweet.is_reply&&item.outputs?.some(output=>output.preview!==undefined))listed?.remove();
+      else if(tweet.reply_to||tweet.is_reply||card.item.tweet_preview?.truncated||card.item.tweet_preview?.quote?.truncated||
               card.item.tweet_preview?.reply_to?.post?.truncated||
               !!tweet.reply_to?.post!==!!card.item.tweet_preview?.reply_to?.post||!listed){
         listed?.remove();showTweetPreview(panel,tweet,{detail:true});
@@ -2559,7 +2624,7 @@ async function loadStageCard(card){
       if(item.outputs.length>1)append(panel,"h4",output.metadata?.title||"Document "+(i+1));
       if(output.preview!==undefined){
         const selector={revision:String(item.revision),output:String(i+1)};
-        const compactReply=!!tweet?.reply_to&&item.outputs.length===1;
+        const compactReply=!!(tweet?.reply_to||tweet?.is_reply)&&item.outputs.length===1;
         if(!compactReply){
           const section=append(panel,"div","");section.className="stage-document";
           let nodes=output.preview_nodes,truncated=output.preview_truncated;
@@ -2679,10 +2744,7 @@ function updateBulk(){
     if(!eligible)continue;
     button(box,label,async()=>{
       if(stageActionBusy)return;
-      if(action==="discard"&&!confirm(label+" ("+items.length+")?"))return;
-      if(action==="promote"&&!confirm("Approve "+items.length+" selected candidates into the library?"))return;
-      if(action==="save_tweet"&&!confirm("Save "+items.length+" selected tweets to the library using their configured thread/media policies?"))return;
-      if(action==="acquire"&&!confirm("Acquire content for "+items.length+" selected candidates? They remain in staging for review."))return;
+      if(action==="discard"){queueStageDiscard(items);return;}
       stageActionBusy=true;
       for(const c of box.querySelectorAll("button"))c.disabled=true;
       const progress=append(box,"progress","");progress.max=items.length;progress.value=0;progress.setAttribute("aria-label",label);
@@ -2753,7 +2815,7 @@ function contentDisclosure(parent,label,path,initial=null){
 }
 const MAX_LIBRARY_SELECTION=100;
 const librarySelection=new Map();
-let libraryRows=[],libraryLoadEpoch=0,libraryLoading=false,libraryBatchBusy=false,libraryBatchPlan=null,libraryFilterSignature="",libraryWithdrawn=false;
+let libraryRows=[],libraryLoadEpoch=0,libraryLoading=false,libraryBatchBusy=false,libraryFilterSignature="",libraryWithdrawn=false;
 function closeLibraryAction(){
   const dialog=field("library-action-dialog");
   if(dialog?.open)dialog.close();
@@ -2767,7 +2829,7 @@ function libraryAction(title,sourceTitle){
   quietText(dialog,sourceTitle);
   return dialog;
 }
-async function commitLibraryAction(path,body,message){
+async function commitLibraryAction(path,body,message,undoMetadata){
   const dialog=field("library-action-dialog");
   if(!dialog.open||librarySelectionLocked())return;
   const controls=[...dialog.querySelectorAll("button,input,textarea")];
@@ -2775,7 +2837,8 @@ async function commitLibraryAction(path,body,message){
   libraryBatchBusy=true;syncLibrarySelection();
   for(const control of controls)control.disabled=true;
   feedback.textContent="Applying…";
-  try{await call(path,body);}
+  let receipt;
+  try{receipt=await call(path,body);}
   catch(error){
     feedback.textContent=error.message+" Check the current source before retrying an unconfirmed action.";
     return;
@@ -2784,18 +2847,27 @@ async function commitLibraryAction(path,body,message){
     for(const control of controls)control.disabled=false;
   }
   dialog.close();await library();field("status").textContent=message;
+  if(undoMetadata&&receipt?.version_id&&receipt.version_id!==body.version_id){
+    offerUndo(message,async()=>{
+      await call(path,{...undoMetadata,version_id:receipt.version_id,request_id:requestId()});
+      if(activePage==="library-page")await library();
+      field("status").textContent="Previous metadata restored.";
+    });
+  }
 }
 function librarySelectionLocked(){
-  return libraryLoading||libraryBatchBusy||!!libraryBatchPlan||libraryTagSelecting;
+  return libraryLoading||libraryBatchBusy||libraryTagSelecting;
 }
 function syncLibrarySelection(){
   const locked=librarySelectionLocked(),n=librarySelection.size;
-  const selectedHere=libraryRows.filter(row=>librarySelection.has(row.source_id)).length;
-  const all=libraryRows.length>0&&selectedHere===libraryRows.length;
+  syncUndoRows();
+  const visible=libraryRows.filter(row=>!undoPending("library:"+row.source_id));
+  const selectedHere=visible.filter(row=>librarySelection.has(row.source_id)).length;
+  const all=visible.length>0&&selectedHere===visible.length;
   field("library-bulk").hidden=libraryTagSelecting||libraryWithdrawn||(!libraryRows.length&&!n);
   const master=field("library-select-page");
   master.checked=all;master.indeterminate=selectedHere>0&&!all;
-  master.disabled=locked||!libraryRows.length;
+  master.disabled=locked||!visible.length;
   field("library-selected-count").textContent=n+" selected"+(n>selectedHere?" ("+(n-selectedHere)+" on other pages)":"");
   field("library-clear-selection").disabled=locked||!n;
   field("library-delete-selected").disabled=locked||!n;
@@ -2807,25 +2879,19 @@ function syncLibrarySelection(){
   }
   for(const control of field("library-results").querySelectorAll(".library-card-action"))control.disabled=locked;
   field("library-next").disabled=locked;
-  field("show-withdrawn").disabled=libraryBatchBusy||!!libraryBatchPlan;
-  for(const el of field("library-filters").querySelectorAll("input,select,button"))el.disabled=libraryBatchBusy||!!libraryBatchPlan;
-  const tagLocked=libraryBatchBusy||!!libraryBatchPlan||!!libraryTagPlan;
+  field("show-withdrawn").disabled=libraryBatchBusy;
+  for(const el of field("library-filters").querySelectorAll("input,select,button"))el.disabled=libraryBatchBusy;
+  const tagLocked=libraryBatchBusy;
   field("library-tag-controls").disabled=tagLocked;
   field("library-tag-tree-controls").disabled=tagLocked;
-  for(const b of document.querySelectorAll("[data-library-tab]"))b.disabled=libraryBatchBusy||!!libraryBatchPlan||!!libraryTagPlan;
+  for(const b of document.querySelectorAll("[data-library-tab]"))b.disabled=libraryBatchBusy;
   syncTagBranchSelection();
 }
-function closeLibraryBatchPlan(){
-  libraryBatchPlan=null;
-  const panel=field("library-batch-confirmation");
-  panel.replaceChildren();panel.hidden=true;
-  syncLibrarySelection();
-}
 function clearLibrarySelection(){
-  librarySelection.clear();closeLibraryBatchPlan();
+  librarySelection.clear();syncLibrarySelection();
 }
 function setLibrarySelected(row,checked){
-  if(librarySelectionLocked())return;
+  if(librarySelectionLocked()||undoPending("library:"+row.source_id))return;
   if(checked){
     if(!librarySelection.has(row.source_id)&&librarySelection.size>=MAX_LIBRARY_SELECTION){
       syncLibrarySelection();throw Error("Select at most 100 sources per batch.");
@@ -2837,7 +2903,7 @@ function setLibrarySelected(row,checked){
 field("library-select-page").onchange=report(()=>{
   if(librarySelectionLocked())return;
   const checked=field("library-select-page").checked;
-  if(checked&&librarySelection.size+libraryRows.filter(r=>!librarySelection.has(r.source_id)).length>MAX_LIBRARY_SELECTION){
+  if(checked&&librarySelection.size+libraryRows.filter(r=>!undoPending("library:"+r.source_id)&&!librarySelection.has(r.source_id)).length>MAX_LIBRARY_SELECTION){
     syncLibrarySelection();throw Error("Select at most 100 sources per batch.");
   }
   for(const row of libraryRows)setLibrarySelected(row,checked);
@@ -2849,87 +2915,23 @@ function libraryBatchInput(selection){
 async function previewLibraryBatch(){
   if(librarySelectionLocked()||!librarySelection.size)return;
   const selection=[...librarySelection.values()],collection=selectedCollection;
-  const panel=field("library-batch-confirmation");
+  const route=scopedPath("/api/v2/library/batch-delete");
   libraryBatchBusy=true;syncLibrarySelection();
-  closeLibraryAction();
-  panel.replaceChildren();panel.hidden=false;
-  append(panel,"p","Checking deletion plans for "+selection.length+" selected sources…");
-  append(panel,"progress","").setAttribute("aria-label","Checking deletion plans");
-  panel.scrollIntoView({block:"nearest"});
-  try{
-    const plan=await call("/api/v2/library/batch-delete-plan",libraryBatchInput(selection));
-    if(collection!==selectedCollection||activePage!=="library-page")return;
-    libraryBatchPlan={selection,plan,collection};
-    renderLibraryBatchPlan();
-  }catch(error){
-    closeLibraryBatchPlan();throw error;
-  }finally{libraryBatchBusy=false;syncLibrarySelection();}
-}
-function renderLibraryBatchPlan(){
-  const {selection,plan}=libraryBatchPlan;
-  const panel=field("library-batch-confirmation");panel.replaceChildren();panel.hidden=false;
-  const names=new Map(selection.map(s=>[s.source_id,s.title]));
-  append(panel,"h3",plan.can_delete?"Permanently delete "+selection.length+" selected source"+(selection.length===1?"":"s")+"?":"Deletion blocked");
-  quietText(panel,"All versions of the selected sources and exclusively owned files will be deleted. Shared files needed by unselected sources remain. Deleted identities are suppressed from automatic re-collection.");
-  countsRow(panel,{versions:plan.versions,deleted_files:plan.deleted_files,preserved_shared_files:plan.preserved_shared_files,
-    ...(plan.discarded_candidates?{linked_staging:plan.discarded_candidates}:{}),
-    ...(plan.affected_consumer_deliveries?{consumer_revocations:plan.affected_consumer_deliveries}:{})},
-    {versions:"Accepted versions",deleted_files:"Files to delete",preserved_shared_files:"Shared files retained",
-     linked_staging:"Linked staged copies discarded",consumer_revocations:"Affected downstream deliveries"});
-  if(plan.affected_consumer_deliveries)quietText(panel,"Downstream revocation notices will be recorded; copies already held by consumers are not remotely erased.");
-  const sources=collapsible(panel,"Selected sources ("+selection.length+")");sources.open=true;
-  tableRows(sources,["Source","Versions","Status"],plan.items.map(item=>[
-    names.get(item.source_id)||"Selected source",item.versions,item.can_delete?"Ready":item.blockers.join("; ")]));
-  if(plan.blockers.length){
-    const issues=append(panel,"ul","");for(const issue of plan.blockers)append(issues,"li",issue);
-  }
-  const files=collapsible(panel,"Exact file plan ("+plan.files.length+" files)");
-  files.addEventListener("toggle",()=>{
-    if(files.open&&!files.querySelector("table"))tableRows(files,["File","Action"],
-      plan.files.map(e=>[e.root+":"+e.path,humanLabel(e.action)]));
-  });
-  const actions=append(panel,"div","");actions.className="toolbar";
-  if(plan.can_delete)button(actions,"Permanently delete "+selection.length+" source"+(selection.length===1?"":"s"),commitLibraryBatch,"danger solid");
-  else if(plan.items.some(i=>i.can_delete)&&plan.items.some(i=>!i.can_delete))
-    button(actions,"Exclude blocked sources",async()=>{
-      for(const item of plan.items)if(!item.can_delete)librarySelection.delete(item.source_id);
-      closeLibraryBatchPlan();await previewLibraryBatch();
-    });
-  button(actions,"Cancel",closeLibraryBatchPlan);
-}
-async function commitLibraryBatch(){
-  if(libraryBatchBusy||!libraryBatchPlan?.plan.can_delete)return;
-  const {selection,plan,collection}=libraryBatchPlan;
-  if(collection!==selectedCollection||activePage!=="library-page")throw Error("Collection changed; inspect a new deletion plan.");
-  libraryBatchBusy=true;syncLibrarySelection();
-  const panel=field("library-batch-confirmation");
-  panel.replaceChildren();append(panel,"p","Deleting "+selection.length+" confirmed sources…");
-  append(panel,"progress","").setAttribute("aria-label","Deleting selected sources");
-  let result;
-  try{
-    result=await call("/api/v2/library/batch-delete",{...libraryBatchInput(selection),digest:plan.digest});
-  }catch(error){
-    // The request may have committed some work before a transport failure.
-    // Do not retry it or leave a stale confirmation active.
-    librarySelection.clear();libraryBatchBusy=false;closeLibraryBatchPlan();
-    try{await library();}catch{}
-    void refreshNavigationCounts();
-    throw Error("Deletion result not confirmed. Check Library and Operations before retrying. "+error.message);
-  }
-  libraryBatchBusy=false;
-  const completed=new Set(result.items.filter(i=>i.status==="completed").map(i=>i.source_id));
-  for(const item of result.items)if(item.status==="completed"||item.status==="recovery_required")
-    librarySelection.delete(item.source_id);
-  closeLibraryBatchPlan();
-  await library(0,true);
-  void refreshNavigationCounts();
-  const status=field("status");
-  status.textContent="Deleted "+completed.size+" of "+selection.length+" selected sources.";
-  if(result.status!=="completed"){
-    field("notice").classList.add("error");
-    status.textContent+=" Batch stopped. "+(result.error||"Inspect Operations before retrying.");
-    if(result.items.some(i=>i.status==="recovery_required"))status.textContent+=" An unfinished deletion requires recovery.";
-  }
+  let plan;
+  try{plan=await call("/api/v2/library/batch-delete-plan",libraryBatchInput(selection));}
+  finally{libraryBatchBusy=false;syncLibrarySelection();}
+  if(collection!==selectedCollection||activePage!=="library-page")return;
+  if(!plan.can_delete)throw Error("Deletion blocked: "+[...plan.blockers,...plan.items.flatMap(i=>i.blockers||[])].join("; "));
+  deferDestructive("Deleting "+selection.length+" sources",selection.map(i=>"library:"+i.source_id),async()=>{
+    const result=await call(route,{...libraryBatchInput(selection),digest:plan.digest});
+    const completed=result.items.filter(i=>i.status==="completed").length;
+    field("status").textContent="Deleted "+completed+" of "+selection.length+" selected sources.";
+    if(result.status!=="completed"){
+      field("notice").classList.add("error");
+      field("status").textContent+=" Batch stopped. "+(result.error||"Inspect Operations before retrying.");
+    }
+  },async()=>{if(activePage==="library-page"&&activeLibraryTab==="sources")await library(0,true);void refreshNavigationCounts();});
+  clearLibrarySelection();
 }
 field("library-delete-selected").onclick=report(previewLibraryBatch);
 
@@ -3062,7 +3064,7 @@ function filterLibraryTagTree(nodes, query) {
 }
 let libraryTagTree=[],librarySelectedTag="",libraryTagsLoaded=false,libraryTagSourceCount=null;
 const libraryTagOrigin=()=>field("library-tag-origin").value;
-let libraryTagSelecting=false,libraryTagPlan=null,libraryTagUpdateRoot="";
+let libraryTagSelecting=false,libraryTagUpdateRoot="";
 const libraryTagBranches=new Set();
 function syncLibraryTabs(){
   const tags=activeLibraryTab==="tags";
@@ -3084,7 +3086,7 @@ function clearLibraryRowsForTagNavigation(){
   closeLibraryAction();field("library-results").replaceChildren();
 }
 async function selectLibraryTag(path){
-  if(libraryBatchBusy||libraryBatchPlan||libraryTagSelecting||activeLibraryTab!=="tags")return;
+  if(libraryBatchBusy||libraryTagSelecting||activeLibraryTab!=="tags")return;
   librarySelectedTag=path;syncLibraryTagChoice();clearLibraryRowsForTagNavigation();
   await library(0,false,false);
 }
@@ -3096,7 +3098,7 @@ function tagBranchState(path){
           partial:!selected.some(root=>tagBranchContains(root,path))&&selected.some(root=>tagBranchContains(path,root))};
 }
 function setTagBranch(path,checked){
-  if(libraryBatchBusy||libraryTagPlan||!libraryTagSelecting||tagBranchState(path).inherited)return;
+  if(libraryBatchBusy||!libraryTagSelecting||tagBranchState(path).inherited)return;
   if(checked){
     for(const root of libraryTagBranches)if(tagBranchContains(path,root))libraryTagBranches.delete(root);
     if(libraryTagBranches.size>=128){syncTagBranchSelection();throw Error("Select at most 128 separate branches.");}
@@ -3105,7 +3107,7 @@ function setTagBranch(path,checked){
   syncTagBranchSelection();
 }
 function syncTagBranchSelection(){
-  const n=libraryTagBranches.size,locked=libraryBatchBusy||!!libraryTagPlan||!!libraryBatchPlan;
+  const n=libraryTagBranches.size,locked=libraryBatchBusy||undoPending("tag-edit");
   field("library-layout").dataset.selecting=String(libraryTagSelecting);
   field("library-select-tags").textContent=libraryTagSelecting?"Cancel selection":"Select tags";
   field("library-select-tags").setAttribute("aria-pressed",String(libraryTagSelecting));
@@ -3133,7 +3135,7 @@ function syncTagBranchSelection(){
   }
 }
 function resetTagSelection(){
-  libraryTagSelecting=false;libraryTagBranches.clear();libraryTagPlan=null;
+  libraryTagSelecting=false;libraryTagBranches.clear();
   const panel=field("library-tag-confirmation");panel.hidden=true;panel.replaceChildren();panel.removeAttribute("aria-busy");
   field("library-tag-tree-controls").hidden=false;
   renderLibraryTags();
@@ -3176,7 +3178,7 @@ function renderLibraryTags(){
 }
 async function showLibraryTab(tab){
   if(tab===activeLibraryTab)return;
-  if(libraryBatchBusy||libraryBatchPlan)throw Error("Finish or cancel the batch deletion confirmation first.");
+  if(libraryBatchBusy)throw Error("Finish the library operation first.");
   resetTagSelection();activeLibraryTab=tab;rememberNavigation();syncLibraryTabs();clearLibraryRowsForTagNavigation();
   await library();
 }
@@ -3188,7 +3190,7 @@ field("library-tag-origin").onchange=report(async()=>{
 });
 field("library-all-tags").onclick=report(()=>selectLibraryTag(""));
 field("library-select-tags").onclick=report(()=>{
-  if(libraryBatchBusy||libraryBatchPlan||libraryTagPlan)return;
+  if(libraryBatchBusy)return;
   if(libraryTagSelecting)resetTagSelection();
   else{
     clearLibrarySelection();closeLibraryAction();
@@ -3213,55 +3215,30 @@ function showTagFeedback(message,{busy=false,error=false}={}){
   panel.focus({preventScroll:true});panel.scrollIntoView({block:"nearest",behavior:"auto"});
 }
 async function previewTagEdit(destination){
-  if(libraryBatchBusy||libraryTagPlan||!libraryTagSelecting||!libraryTagBranches.size)return;
+  if(libraryBatchBusy||undoPending("tag-edit")||!libraryTagSelecting||!libraryTagBranches.size)return;
   const input={paths:[...libraryTagBranches].sort(),destination,tag_origin:libraryTagOrigin()};
   libraryBatchBusy=true;syncLibrarySelection();
   field("library-tag-tree-controls").hidden=true;
   showTagFeedback("Checking tag branches and affected sources…",{busy:true});
   try{
     const plan=await call("/api/v2/library/tags/plan",input);
-    libraryTagPlan={input,plan};renderTagEditPlan();
+    if(!plan.can_apply)throw Error(plan.blockers.join("; ")||"Tag edit blocked.");
+    const scope=undoScope(),route=scopedPath("/api/v2/library/tags/apply");
+    deferDestructive(destination===null?"Deleting selected tag branches":"Updating selected tag branch",["tag-edit"],async()=>{
+      await applyTagEdit(input,plan,route,scope);
+    });
+    resetTagSelection();
   }catch(error){
-    libraryTagPlan=null;
     field("library-tag-tree-controls").hidden=false;
     showTagFeedback("Could not prepare tag edit: "+error.message,{error:true});
   }finally{libraryBatchBusy=false;syncLibrarySelection();}
 }
-function renderTagEditPlan(){
-  const {input,plan}=libraryTagPlan,panel=field("library-tag-confirmation"),s=plan.summary;
-  panel.replaceChildren();panel.hidden=false;panel.classList.remove("tag-operation-error");panel.setAttribute("aria-busy","false");
-  append(panel,"h3",input.destination===null?"Delete tag branches":"Update tag branch");
-  for(const path of plan.paths)quietText(panel,path+(plan.destination?" → "+plan.destination:""));
-  append(panel,"p",formatNumber(s.tag_paths)+" tag paths · "+formatNumber(s.sources)+" affected sources · "+
-    formatNumber(s.manual_sources)+" manual metadata revisions");
-  quietText(panel,formatNumber(s.semantic_topics)+" semantic definitions · "+formatNumber(s.semantic_assignments)+
-    " approved assignments · "+formatNumber(s.pending_assignments)+" pending assignments · "+
-    formatNumber(s.section_assignments)+" section assignments · "+formatNumber(s.vocabulary)+" vocabulary entries");
-  quietText(panel,plan.tag_origin==="all"?"Manual and semantic tags included.":plan.tag_origin==="manual"?"Manual tags only; semantic tags are unchanged.":"Semantic tags only; manual tags are unchanged.");
-  quietText(panel,"Includes all descendants of the selected origin, even when hidden by search. Documents and historical versions are not deleted.");
-  if(plan.blockers.length){
-    const list=append(panel,"ul","");
-    for(const blocker of plan.blockers)append(list,"li",blocker);
-  }
-  const actions=append(panel,"div","");actions.className="toolbar";
-  const cancel=button(actions,"Cancel",()=>{
-    libraryTagPlan=null;panel.hidden=true;panel.replaceChildren();field("library-tag-tree-controls").hidden=false;syncLibrarySelection();
-    field(input.destination===null?"library-delete-tags":"library-update-tags").focus();
-  });
-  const apply=button(actions,input.destination===null?"Confirm tag deletion":"Confirm tag update",
-    applyTagEdit,input.destination===null?"danger":"primary");
-  apply.disabled=!plan.can_apply;
-  // Focus the safe action, not the destructive confirmation. Keep the
-  // confirmation in the same scroll container as the originating button.
-  panel.scrollIntoView({block:"nearest",behavior:"auto"});cancel.focus();
-}
-async function applyTagEdit(){
-  if(libraryBatchBusy||!libraryTagPlan?.plan.can_apply)return;
-  const {input,plan}=libraryTagPlan;
+async function applyTagEdit(input,plan,route,scope){
+  if(libraryBatchBusy||!plan.can_apply||scope!==undoScope())throw Error("Tag operation could not be submitted; retry after current work.");
   libraryBatchBusy=true;syncLibrarySelection();
   showTagFeedback("Applying confirmed tag changes and refreshing affected notes…",{busy:true});
   let result,error;
-  try{result=await call("/api/v2/library/tags/apply",{...input,digest:plan.digest});}
+  try{result=await call(route,{...input,digest:plan.digest});}
   catch(e){error=e;}
   finally{libraryBatchBusy=false;}
   if(result?.status==="completed"&&plan.paths.some(root=>tagBranchContains(root,librarySelectedTag))){
@@ -3269,7 +3246,7 @@ async function applyTagEdit(){
   }else if(error||result?.status!=="completed")librarySelectedTag="";
   field("library-tag-search").value="";
   resetTagSelection();libraryTagsLoaded=false;
-  try{await library();}catch(e){error=error||e;}
+  if(activePage==="library-page")try{await library();}catch(e){error=error||e;}
   let message,warning;
   if(error){
     message="Tag operation or refresh not confirmed. Inspect current tags and Operations before retrying. "+error.message;warning=true;
@@ -3301,7 +3278,7 @@ async function library(offset=0,keepSelection=false,refreshTags=true) {
   const scope=origin==="all"?"":origin==="manual"?"Manual tags · ":"Semantic tags · ";
   field("library-tag-context").textContent=scope+(librarySelectedTag?librarySelectedTag+" · includes child tags":origin==="all"?"All saved sources":"All sources with these tags");
   if(!keepSelection||signature!==libraryFilterSignature||libraryWithdrawn){librarySelection.clear();offset=0;}
-  libraryFilterSignature=signature;libraryWithdrawn=false;closeLibraryBatchPlan();
+  libraryFilterSignature=signature;libraryWithdrawn=false;syncLibrarySelection();
   libraryLoading=true;syncLibrarySelection();
   let data;
   try{
@@ -3339,19 +3316,22 @@ function renderLibraryCard(row,origin,historical=false){
     check.onchange=report(()=>setLibrarySelected(row,check.checked));
   }
   append(heading,"h3",row.metadata.title);
-  quietText(section,[historical?"Historical capture":row.kind,row.date_key||row.metadata.published_at||"Unknown date",
-    ...row.metadata.authors,"Coverage: "+humanLabel(row.coverage)].filter(Boolean).join(" · "));
-  if(row.semantic_summary)append(section,"p",row.semantic_summary).className="source-summary";
+  if(row.kind==="book")quietText(section,"Book");
+  else quietText(section,[historical?"Historical capture":null,row.date_key||row.metadata.published_at,
+    ...row.metadata.authors].filter(Boolean).join(" · "));
+  if(row.semantic_summary&&row.kind!=="book")append(section,"p",row.semantic_summary).className="source-summary";
   const tags=[...new Set([...(origin==="semantic"?[]:row.metadata.tags||[]),
     ...(origin==="manual"?[]:row.semantic_tags||[])])];
-  if(tags.length)tagList(section,tags);
+  if(tags.length&&row.kind!=="book")tagList(section,tags);
   const base="/api/v2/library/"+row.source_id,version=base+"/versions/"+row.version_id;
-  const body=append(section,"div","");body.className="library-source-body";
-  renderSourceMarkdown(body,row.preview.nodes);
-  if(row.preview.truncated)quietText(body,"Preview limited to 64 KiB. Download the Markdown for the rest.");
+  if(row.kind!=="book"&&row.preview){
+    const body=append(section,"div","");body.className="library-source-body";
+    renderSourceMarkdown(body,row.preview.nodes);
+    if(row.preview.truncated)quietText(body,"Preview truncated. Download the full Markdown.");
+  }
   const footer=append(section,"footer","");footer.className="toolbar source-card-footer";
   if(!historical){
-    button(footer,"Plan permanent deletion",()=>deletionPlan(row),"danger library-card-action");
+    button(footer,"Delete",()=>deletionPlan(row),"danger library-card-action");
     button(footer,"Correct metadata",()=>metadataForm(row),"library-card-action");
     button(footer,"Reindex",()=>openReindex([{source_id:row.source_id,version_id:row.version_id,title:row.metadata.title}]),"library-card-action");
   }
@@ -3371,11 +3351,11 @@ field("show-withdrawn").onclick=report(async()=>{
   const panel=field("library-results");
   closeLibraryAction();panel.replaceChildren();field("library-next").hidden=true;
   for(const item of data.items){
-    const row=append(panel,"section",item.source_id+" · withdrawn");
+    const row=append(panel,"section",item.source_id+" · withdrawn");row.dataset.sourceId=item.source_id;
     const footer=append(row,"footer","");footer.className="toolbar source-card-footer";
-    button(footer,"Plan permanent deletion",()=>deletionPlan(item),"danger library-card-action");
+    button(footer,"Delete",()=>deletionPlan(item),"danger library-card-action");
   }
-  if(!data.items.length)emptyState(panel,"No withdrawn sources.");
+  if(!data.items.length)emptyState(panel,"No withdrawn sources.");syncUndoRows();
 });
 async function deletionPlan(record){
   if(librarySelectionLocked()||activePage!=="library-page")return;
@@ -3386,23 +3366,12 @@ async function deletionPlan(record){
   finally{libraryBatchBusy=false;syncLibrarySelection();}
   if(collection!==selectedCollection||activePage!=="library-page")return;
   if(plan.current_version_id!==record.version_id)throw Error("Source changed. Refresh Library before planning deletion.");
-  const dialog=libraryAction("Permanent deletion",record.metadata?.title||"Withdrawn source");
-  quietText(dialog,plan.versions.length+" versions · "+
-    plan.files.filter(f=>f.action==="delete").length+" exclusive files to delete · "+
-    plan.files.filter(f=>f.action==="preserve").length+" shared files retained");
-  if(plan.blockers.length){
-    badge(dialog,"Deletion blocked","danger");
-    const list=append(dialog,"ul","");for(const blocker of plan.blockers)append(list,"li",blocker);
-  }else badge(dialog,plan.can_delete?"Ready for confirmation":"Not ready",plan.can_delete?"warn":"neutral");
-  const files=collapsible(dialog,"Exact files ("+plan.files.length+")");
-  tableRows(files,["File","Action"],plan.files.map(f=>[f.path,humanLabel(f.action)]));
-  detailList(collapsible(dialog,"Plan digest"),[["Digest",plan.digest]]);
-  quietText(dialog,"All versions and exclusively owned files will be permanently removed. Shared files remain.");
-  quietText(dialog,"").className="muted library-action-feedback";
-  const footer=append(dialog,"div","");footer.className="toolbar";
-  if(plan.can_delete)button(footer,"Confirm exact deletion",()=>commitLibraryAction(base+"/delete",{digest:plan.digest},"Managed source deleted."),"danger solid");
-  button(footer,"Cancel",closeLibraryAction);
-  dialog.showModal();
+  if(!plan.can_delete)throw Error("Deletion blocked: "+plan.blockers.join("; "));
+  const route=scopedPath(base+"/delete");
+  deferDestructive("Deleting "+(record.metadata?.title||"withdrawn source"),["library:"+record.source_id],async()=>{
+    await call(route,{digest:plan.digest});field("status").textContent="Managed source deleted.";
+  },async()=>{if(activePage==="library-page"&&activeLibraryTab==="sources")await library(0,true);void refreshNavigationCounts();});
+  librarySelection.delete(record.source_id);syncLibrarySelection();
 }
 function metadataForm(record){
   if(librarySelectionLocked()||activePage!=="library-page")return;
@@ -3428,7 +3397,9 @@ function metadataForm(record){
       published_at:date.value||null,clear_date:!date.value};
     const key=JSON.stringify(body);
     if(!previous||previous.key!==key)previous={key,id:requestId()};
-    await commitLibraryAction(base+"/metadata",{...body,request_id:previous.id},"Metadata saved.");
+    await commitLibraryAction(base+"/metadata",{...body,request_id:previous.id},"Metadata saved",{
+      title:record.metadata.title,authors:record.metadata.authors,tags:record.metadata.tags,
+      published_at:record.metadata.published_at||null,clear_date:!record.metadata.published_at});
   });
   dialog.showModal();
 }

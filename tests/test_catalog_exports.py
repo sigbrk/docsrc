@@ -43,6 +43,20 @@ class CatalogExportTest(unittest.TestCase):
         return subprocess.run([sys.executable,"-m","docsrc","--installation",str(self.state),*args],
                               capture_output=True,check=False)
 
+    def test_dashboard_book_list_omits_body_without_reading_markdown(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            book=replace(packet("book","A book","Book contents"),provenance=Provenance("native-epub",datetime.now(timezone.utc)))
+            saved=self.save(lib,"book",book)
+            with patch.object(lib,"read_markdown",side_effect=AssertionError("unexpected book read")):
+                result=Catalog(lib).search(LOCAL_OWNER,dashboard_preview=lambda *_: self.fail("book preview"))["items"][0]
+            self.assertEqual(result["source_id"],saved.source_id)
+            self.assertEqual(result["kind"],"book")
+            self.assertEqual(result["metadata"]["title"],"A book")
+            self.assertEqual(result["version_count"],1)
+            self.assertNotIn("preview",result)
+            self.assertIn(b"Book contents",lib.read_markdown(LOCAL_OWNER,saved.source_id))
+
     def test_search_current_only_scope_nested_tags_and_date_precision(self):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db)

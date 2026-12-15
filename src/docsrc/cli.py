@@ -176,7 +176,6 @@ def parser() -> argparse.ArgumentParser:
     consumer_create.add_argument("--backfill",choices=("from_now","current"),required=True)
     consumer_create.add_argument("--filter",choices=("all_admitted","archived","relevant","time_sensitive"),default="all_admitted",
                                  help="optional restriction on documents already authorized for delivery")
-    consumer_create.add_argument("--activate",action="store_true",help="activate the subscription immediately")
     consumer_create.add_argument("--max-age-seconds",type=int)
     consumer_create.add_argument("--expire-on-horizon",action="store_true")
     consumer_config=consumer_actions.add_parser("configure")
@@ -896,7 +895,7 @@ def execute(library: Library, args: argparse.Namespace) -> int:
         elif action=="create":
             result=delivery.create_subscription(library,actor,args.collection,args.name,args.backfill,
                 filter=args.filter,max_age_seconds=args.max_age_seconds,
-                horizon_seconds=delivery.DEFAULT_HORIZONS if args.expire_on_horizon else None,activate=args.activate)
+                horizon_seconds=delivery.DEFAULT_HORIZONS if args.expire_on_horizon else None)
         elif action=="configure":
             result=delivery.configure_subscription(library,actor,args.collection,args.subscription_id,args.revision,
                 filter=args.filter,max_age_seconds=args.max_age_seconds,

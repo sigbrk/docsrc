@@ -249,13 +249,11 @@ def _validate_filter(filter,max_age_seconds,horizon_seconds):
 
 
 def create_subscription(library: Library, actor: Actor, collection: str, name: str,
-                        backfill: str, *, filter: str="all_admitted", max_age_seconds: int|None=None, horizon_seconds: dict|None=None, activate: bool=False) -> dict:
+                        backfill: str, *, filter: str="all_admitted", max_age_seconds: int|None=None, horizon_seconds: dict|None=None) -> dict:
     _owner(library,actor,collection,write=True)
     if not isinstance(name,str) or not NAME.fullmatch(name) or backfill not in {"from_now","current"}:
         raise ValueError("invalid consumer name or backfill policy")
     _validate_filter(filter,max_age_seconds,horizon_seconds)
-    if type(activate) is not bool:
-        raise ValueError("invalid activation setting")
     db=library.db
     prior=db.execute("SELECT * FROM consumer_subscriptions WHERE collection=? AND name=?",
                      (collection,name)).fetchone()
@@ -271,7 +269,7 @@ def create_subscription(library: Library, actor: Actor, collection: str, name: s
     with db:
         db.execute("""INSERT INTO consumer_subscriptions
             (id,collection,name,state,backfill,revision,created_at,filter,max_age_seconds,horizon_seconds)
-            VALUES (?,?,?,?,?,1,?,?,?,?)""",(id,collection,name,"active" if activate else "paused",backfill,now,
+            VALUES (?,?,?,?,?,1,?,?,?,?)""",(id,collection,name,"active",backfill,now,
                 filter,max_age_seconds,json.dumps(horizon_seconds,sort_keys=True) if horizon_seconds else None))
         if backfill=="current":
             for row in db.execute("""SELECT e.id FROM delivery_events e

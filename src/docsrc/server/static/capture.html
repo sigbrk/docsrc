@@ -7,6 +7,7 @@
 <p id="trusted-warning" class="connection-warning" hidden>Authentication disabled: every reachable private-network peer has full access.</p>
 <form id="connect" class="card login-card" hidden><h2>Connect to your workspace</h2><label>Access token <input id="token" type="password" required autocomplete="off"></label><button class="primary">Connect</button></form>
 <section id="reconnect-card" class="card login-card" hidden><h2>Workspace connection</h2><p id="reconnect-message" role="status"></p><button id="reconnect" type="button" class="primary">Retry connection</button></section>
+<div id="undo-actions" aria-label="Pending actions"></div>
 <div id="notice"><div class="notice-content"><p role="status" id="status"></p><progress id="notice-progress" aria-label="Capture in progress" hidden></progress></div><button id="dismiss-status" type="button" aria-label="Dismiss notification">×</button></div>
 <section id="dashboard" hidden>
 <aside class="sidebar">
@@ -117,7 +118,6 @@
 <button type="button" id="library-reindex-selected" disabled>Reindex selected</button>
 <button type="button" id="library-delete-selected" class="danger" disabled>Delete selected</button>
 </div>
-<section id="library-batch-confirmation" class="inline-confirmation" aria-live="polite" hidden></section>
 <div id="library-results" class="rows"></div><button id="library-next" hidden>Next sources</button>
 </div></div>
 </section>
@@ -260,11 +260,10 @@
 <form id="consumer-create" class="card form-grid consumer-form">
 <h3 class="form-wide">Add subscription</h3>
 <label>Name <input id="consumer-name" required maxlength="64" pattern="[a-z0-9][a-z0-9_-]{0,63}" placeholder="finance-feed"></label>
-<label>Start with <select id="consumer-backfill"><option value="from_now">New documents only</option><option value="current">Include current archived documents</option></select></label>
-<label>Receive <select id="consumer-filter"><option value="all_admitted">All forwarded documents</option><option value="relevant">Relevant documents</option><option value="time_sensitive">Relevant and time-sensitive</option><option value="archived">Archived documents only</option></select></label>
+<label>Start with <select id="consumer-backfill" aria-label="Start with"><option value="from_now">New documents only</option><option value="current">Include current archived documents</option></select></label>
+<label>Receive <select id="consumer-filter" aria-label="Receive"><option value="all_admitted">All forwarded documents</option><option value="relevant">Relevant documents</option><option value="time_sensitive">Relevant and time-sensitive</option><option value="archived">Archived documents only</option></select></label>
 <label>Maximum queue age (days, optional) <input id="consumer-ttl" type="number" min="0.000011574074074074073" max="365" step="any" placeholder="No expiry"></label>
-<label class="consumer-check"><input id="consumer-horizon" type="checkbox"> Expire time-sensitive items by publication date</label>
-<label class="consumer-check"><input id="consumer-activate" type="checkbox" checked> Start delivery now</label>
+<label class="consumer-check"><input id="consumer-horizon" type="checkbox"> Expire stale time-sensitive posts only</label>
 <div class="toolbar"><button class="primary" type="submit">Create subscription</button></div>
 </form>
 <div id="consumer-list" class="rows"></div>

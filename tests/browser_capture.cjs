@@ -121,11 +121,10 @@ async function waitUntil(check, description, timeout=30000) {
     await consumerForm.getByLabel("Name",{exact:true}).fill("fixture-feed");
     assert.match(await consumerForm.locator("#consumer-horizon").getAttribute("title"),/publication time/);
     assert.match(await consumerForm.locator("#consumer-ttl").getAttribute("title"),/enters this queue/);
-    await page.waitForFunction(()=>document.querySelector("#recovery-ttl").value==="14");
-    await consumerForm.getByLabel("Start delivery now",{exact:true}).uncheck();
+    await waitUntil(()=>page.locator("#recovery-ttl").inputValue().then(v=>v==="14"),"retention settings");
+    assert.equal(await consumerForm.getByLabel("Start delivery now",{exact:true}).count(),0);
     await consumerForm.getByRole("button",{name:"Create subscription",exact:true}).click();
     const consumer=page.locator("#consumer-list>section").filter({hasText:"fixture-feed"});
-    await consumer.getByRole("button",{name:"Activate",exact:true}).click();
     await consumer.getByRole("button",{name:"Pause",exact:true}).waitFor();
     await consumer.getByText("Delivery settings",{exact:true}).click();
     await consumer.getByLabel("Receive",{exact:true}).selectOption("relevant");
@@ -271,7 +270,7 @@ async function waitUntil(check, description, timeout=30000) {
       return box.width>owner.width-40;
     }),"Author rubric occupies the full form width");
     assert.equal(await authorInline.getByLabel("Author processing",{exact:true}).evaluate(el=>getComputedStyle(el.parentElement).alignItems),"stretch");
-    assert.equal(await authorInline.getByLabel("Research interests",{exact:true}).isVisible(),false);
+    assert.equal(await authorInline.locator(".classifier-criteria").count(),0);
     await authorInline.getByLabel("Archive policy",{exact:true}).selectOption("all_relevant");
     await authorInline.getByText("Rubric examples",{exact:true}).click();
     await authorInline.getByLabel("Inherit negative examples",{exact:true}).uncheck();
@@ -284,7 +283,7 @@ async function waitUntil(check, description, timeout=30000) {
       assert.equal(await authorInline.getByLabel("Negative examples excerpt",{exact:true}).inputValue(),"Synthetic off-topic post");
     }finally{await page.unroute(examplesPattern);}
     await authorInline.getByLabel("Archive policy",{exact:true}).selectOption("all");
-    assert.equal(await authorInline.getByLabel("Research interests",{exact:true}).isVisible(),false);
+    assert.equal(await authorInline.locator(".classifier-criteria").count(),0);
     await authorInline.getByLabel("Archive policy",{exact:true}).selectOption("all_relevant");
     await authorInline.getByLabel("Download media",{exact:true}).selectOption("all");
     assert.equal(await authorInline.getByLabel("Max image size (MiB)",{exact:true}).inputValue(),"2.5");
@@ -605,9 +604,9 @@ async function waitUntil(check, description, timeout=30000) {
       await page.unroute(pollPath);
       await page.unroute(progressPath);
     }
-    page.once("dialog",dialog=>dialog.accept());
     await twitterRow.getByRole("button",{name:"Delete connector",exact:true}).click();
-    await page.locator("#status").filter({hasText:"Connector deleted."}).waitFor();
+    await page.locator("#undo-actions").getByRole("button",{name:"Undo",exact:true}).waitFor();
+    await page.locator("#status").filter({hasText:"Connector deleted."}).waitFor({timeout:45000});
     assert.equal(cli("connectors","list").items.some(x=>x.id==="reference-twitter"),false);
     await page.getByRole("button",{name:"Operations",exact:true}).click();
     await page.locator("#ops").filter({hasText:"Recovery status"}).waitFor();
@@ -689,7 +688,7 @@ async function waitUntil(check, description, timeout=30000) {
     assert.ok(!(await libraryCard.locator(".rendered-markdown").textContent()).includes("private_marker"));
     assert.equal(await libraryCard.getByRole("button",{name:/^(Versions|Manage source|Read saved content|Hide content|Withdraw access|Artifacts)$/}).count(),0);
     const libraryFooter=libraryCard.locator("footer");
-    assert.deepEqual(await libraryFooter.locator("button").allTextContents(),["Plan permanent deletion","Correct metadata","Reindex"]);
+    assert.deepEqual(await libraryFooter.locator("button").allTextContents(),["Delete","Correct metadata","Reindex"]);
     await libraryFooter.getByRole("button",{name:"Correct metadata",exact:true}).click();
     await page.locator("#library-action-dialog").getByRole("button",{name:"Save metadata",exact:true}).waitFor();
     await page.locator("#library-action-dialog").getByRole("button",{name:"Cancel",exact:true}).click();
@@ -1198,13 +1197,15 @@ async function waitUntil(check, description, timeout=30000) {
     const rows=cli("library","list");
     assert.equal(rows.length,1);
     assert.equal(rows[0].metadata.title,"Supplied text");
-    await page.getByRole("button",{name:"Plan permanent deletion",exact:true}).click();
-    await page.getByRole("button",{name:"Confirm exact deletion",exact:true}).waitFor();
-    assert.equal(await page.locator("#library-action-dialog pre").count(),0);
-    assert.ok(await page.locator("#library-action-dialog table").count()>0);
-    assert.equal(await page.locator("#library-detail").count(),0);
-    await page.getByRole("button",{name:"Confirm exact deletion",exact:true}).click();
-    await page.locator("#status").filter({hasText:"Managed source deleted."}).waitFor();
+    await page.getByRole("button",{name:"Delete",exact:true}).click();
+    const undo=page.locator("#undo-actions").getByRole("button",{name:"Undo",exact:true});
+    await undo.waitFor();
+    assert.equal(await page.locator("#library-action-dialog").isVisible(),false);
+    assert.equal(cli("library","list").length,1);
+    await undo.click();
+    await page.getByRole("button",{name:"Delete",exact:true}).click();
+    await undo.waitFor();
+    await page.locator("#status").filter({hasText:"Managed source deleted."}).waitFor({timeout:45000});
     assert.equal(cli("library","list").length,0);
     // Adding a second collection exposes the selector and binds all views
     // to an explicit URL scope. No existing reference data is retargeted.
@@ -1306,25 +1307,20 @@ async function waitUntil(check, description, timeout=30000) {
     await page.locator("#library-tag-destination").fill("updated-batch-fixture");
     await page.getByRole("button",{name:"Update selected tag",exact:true}).click();
     const tagConfirm=page.locator("#library-tag-browser #library-tag-confirmation");
-    await tagConfirm.getByText("Manual tags only; semantic tags are unchanged.",{exact:true}).waitFor();
-    // A fieldset disables its descendant controls; Playwright's
-    // isDisabled check on the fieldset itself is not portable.
-    assert.equal(await page.locator("#library-tag-controls").evaluate(el=>el.disabled),true);
-    assert.equal(await page.locator("#library-tag-destination").isDisabled(),true);
-    assert.equal(await page.locator("#library-tag-tree-controls").isHidden(),true);
-    assert.equal(await tagConfirm.getByRole("button",{name:"Cancel",exact:true}).isEnabled(),true);
-    await tagConfirm.getByRole("button",{name:"Cancel",exact:true}).click();
-    assert.equal(await page.locator("#library-tag-tree-controls").isVisible(),true);
-    assert.equal(await page.locator("#library-update-tags").isEnabled(),true);
+    await undo.waitFor();
+    await undo.click();
+    await page.getByRole("button",{name:"Select tags",exact:true}).click();
+    await tagTree.getByRole("checkbox",{name:"Select branch batch-delete-fixture",exact:true}).check();
+    await page.locator("#library-tag-destination").fill("updated-batch-fixture");
     await page.getByRole("button",{name:"Update selected tag",exact:true}).click();
-    await tagConfirm.getByRole("button",{name:"Confirm tag update",exact:true}).click();
-    await tagConfirm.getByText(/Updated .* tag paths\. No documents deleted\./).waitFor();
+    await undo.waitFor();
+    await tagConfirm.getByText(/Updated .* tag paths\. No documents deleted\./).waitFor({timeout:45000});
     await tagTree.getByRole("button",{name:"Select tag updated-batch-fixture/region/europe/hungary",exact:true}).waitFor();
     await page.getByRole("button",{name:"Select tags",exact:true}).click();
     await tagTree.getByRole("checkbox",{name:"Select branch updated-batch-fixture/region/asia",exact:true}).check();
     await page.getByRole("button",{name:"Delete selected tags",exact:true}).click();
-    await tagConfirm.getByRole("button",{name:"Confirm tag deletion",exact:true}).click();
-    await page.locator("#status").filter({hasText:"Deleted 1 tag paths. No documents deleted."}).waitFor();
+    await undo.waitFor();
+    await page.locator("#status").filter({hasText:"Deleted 1 tag paths. No documents deleted."}).waitFor({timeout:45000});
     assert.equal(await tagTree.getByRole("button",{name:"Select tag updated-batch-fixture/region/asia/japan",exact:true}).count(),0);
     assert.equal(await tagTree.getByRole("button",{name:"Select tag updated-batch-fixture",exact:true}).locator(".library-tag-count").textContent(),"1");
     assert.equal(cli("--collection","biology","library","list").length,4);
@@ -1343,16 +1339,13 @@ async function waitUntil(check, description, timeout=30000) {
     await page.locator("#library-reindex-dialog").waitFor({state:"hidden"});
     assert.equal(await page.locator("#library-selected-count").textContent(),"2 selected");
     await page.getByRole("button",{name:"Delete selected",exact:true}).click();
-    const batchConfirmation=page.locator("#library-batch-confirmation");
-    await batchConfirmation.getByRole("button",{name:"Permanently delete 2 sources",exact:true}).waitFor();
-    await batchConfirmation.getByRole("button",{name:"Cancel",exact:true}).click();
+    await undo.waitFor();
     assert.equal(cli("--collection","biology","library","list").length,4);
-    await page.getByLabel("Select Batch First fixture",{exact:true}).uncheck();
-    assert.equal(await page.locator("#library-selected-count").textContent(),"1 selected");
-    await page.getByLabel("Select Batch First fixture",{exact:true}).check();
+    await undo.click();
+    await page.getByLabel("Select page",{exact:true}).check();
     await page.getByRole("button",{name:"Delete selected",exact:true}).click();
-    await batchConfirmation.getByRole("button",{name:"Permanently delete 2 sources",exact:true}).click();
-    await page.locator("#status").filter({hasText:"Deleted 2 of 2 selected sources."}).waitFor();
+    await undo.waitFor();
+    await page.locator("#status").filter({hasText:"Deleted 2 of 2 selected sources."}).waitFor({timeout:45000});
     await page.locator("#library-results").filter({hasText:"No matching saved sources."}).waitFor();
     assert.equal(cli("--collection","biology","library","list").length,2);
     assert.ok(batchFiles.every(file=>fs.existsSync(file)));
@@ -1387,7 +1380,7 @@ async function waitUntil(check, description, timeout=30000) {
     await page.route(librarySearchPattern,route=>{
       assert.equal(route.request().postDataJSON().dashboard_previews,true);
       return route.fulfill({status:200,contentType:"application/json",body:JSON.stringify({
-        items:[savedRow,{...savedRow,source_id:"d".repeat(32),version_count:2,metadata:{...savedRow.metadata,title:"Older versions"}}],
+        items:[savedRow,{...savedRow,source_id:"d".repeat(32),version_count:2,metadata:{...savedRow.metadata,title:"Older versions"}},{...savedRow,kind:"book",source_id:"e".repeat(32),metadata:{...savedRow.metadata,title:"Fixture book"}}],
         next_offset:null,unindexed:0})});
     });
     await page.route(versionsPattern,route=>route.fulfill({status:200,contentType:"application/json",
@@ -1425,6 +1418,14 @@ async function waitUntil(check, description, timeout=30000) {
       assert.equal(await tweet.locator(".staged-quote-context .staged-tweet-text").textContent(),"Quoted fixture post");
       await tweet.locator(".staged-reply-context .staged-tweet-text").filter({hasText:"Immediate parent only"}).waitFor();
       assert.equal(parentCalls,1);
+      assert.equal(await tweet.getByText("Reply",{exact:true}).count(),1);
+      assert.equal(await tweet.getByText("Tweet text available",{exact:true}).count(),0);
+      await tweet.getByRole("button",{name:"Discard",exact:true}).click();
+      await undo.waitFor();
+      assert.equal(await tweet.isVisible(),false);
+      assert.equal(tweetSaved,false);
+      await undo.click();
+      await tweet.waitFor({state:"visible"});
       assert.equal(await tweet.locator("script,img").count(),0);
       await tweet.locator("footer").getByRole("button",{name:"Save",exact:true}).waitFor({state:"visible"});
       assert.ok(!(await tweet.getByRole("button",{name:"Set aside",exact:true}).getAttribute("class")||"").includes("quiet"));
@@ -1442,6 +1443,9 @@ async function waitUntil(check, description, timeout=30000) {
       assert.equal(await page.locator("#library-results>section").filter({hasText:"Older versions"})
         .getByRole("button",{name:"Versions",exact:true}).count(),0);
       assert.equal(await inline.locator("footer").getByRole("button",{name:"Correct metadata",exact:true}).count(),1);
+      const book=page.locator("#library-results>section").filter({hasText:"Fixture book"});
+      assert.equal(await book.getByText("Book",{exact:true}).count(),1);
+      assert.equal(await book.locator(".library-source-body").count(),0);
     }finally{
       for(const pattern of [stagingPattern,tweetDetailPattern,tweetActionPattern,parentPattern,librarySearchPattern,versionsPattern,versionPreviewPattern])
         await page.unroute(pattern);

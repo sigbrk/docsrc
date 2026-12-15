@@ -11,16 +11,14 @@ A consumer defaults to all forwarded documents; it may optionally narrow
 the stream to relevant, relevant and time-sensitive, or archived-only.
 There is one delivery contract, including transient and archived custody.
 
-New subscriptions created with the CLI are paused unless `--activate` is
-specified; the dashboard offers immediate activation by default. Each
+New subscriptions are active immediately in both CLI and dashboard. Each
 subscription accumulates authorized, matching events while paused or active. Select backfill explicitly: from_now queues only versions
 accepted after creation; current additionally queues each active source's
 current accepted version (not withdrawn sources, private staged candidates
 or older historical versions). Later revisions have independent events.
 
-    doc --collection biology consumers create etiograph --backfill current --activate
+    doc --collection biology consumers create etiograph --backfill current
     doc --collection biology consumers list
-    doc --collection biology consumers resume SUBSCRIPTION_ID --revision 1
 
 Use the Consumers page for creation, activation, pause, configuration,
 revocation, token issuance, connection details and queue counts, without

@@ -127,7 +127,6 @@ class ConsumerInput(Strict):
     name: str=Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")
     backfill: str=Field(pattern=r"^(from_now|current)$")
     filter: str="all_admitted"
-    activate: bool=False
     max_age_seconds: int|None=Field(default=None,ge=1,le=365*86400)
     horizon_seconds: dict[str,int]|None=None
 
@@ -753,7 +752,7 @@ class Handler(BaseHTTPRequestHandler):
             if post:
                 m=self._model(ConsumerInput)
                 self._json(200,delivery.create_subscription(lib,actor,collection,m.name,m.backfill,
-                    filter=m.filter,max_age_seconds=m.max_age_seconds,horizon_seconds=m.horizon_seconds,activate=m.activate))
+                    filter=m.filter,max_age_seconds=m.max_age_seconds,horizon_seconds=m.horizon_seconds))
             else:
                 self._json(200,{"items":delivery.list_subscriptions(lib,actor,collection)})
             return

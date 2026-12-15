@@ -394,12 +394,15 @@ class Catalog:
             raise ValueError("search limit must be 1–100")
         rows=self.rows(actor,selection,collection,query=query,limit=limit+1,offset=offset,tag_origin=tag_origin)
         for row in rows[:limit]:
-            verified=self.library.read_markdown(actor,row["source_id"],collection,version_id=row["version_id"])
             if dashboard_preview is not None:
                 row["version_count"]=self.db.execute(
                     "SELECT count(*) FROM versions WHERE source_id=?",(row["source_id"],)).fetchone()[0]
-                # All dashboard source cards display the verified bounded
-                # body, without another read or disclosure request.
+                # Book cards show title and type only. Their exact artifacts
+                # remain available on demand; no full-book read to list them.
+                if row["kind"]=="book":
+                    continue
+            verified=self.library.read_markdown(actor,row["source_id"],collection,version_id=row["version_id"])
+            if dashboard_preview is not None:
                 row["preview"]=dashboard_preview(verified,row["kind"])
         return {"items":rows[:limit],"next_offset":offset+limit if len(rows)>limit else None,
                 "unindexed":self.missing_count(actor,collection),

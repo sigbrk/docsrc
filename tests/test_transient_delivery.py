@@ -1,6 +1,7 @@
 """Private custody, v2 offers and Git adapter qualification on synthetic fixtures."""
 from datetime import datetime, timedelta, timezone
 import importlib.util
+import json
 import shutil
 from pathlib import Path
 import subprocess
@@ -30,8 +31,7 @@ def assessment(now):
 
 
 def subscribe(lib, actor, name, filter, **kwargs):
-    created = delivery.create_subscription(lib, actor, "finance", name, "from_now", filter=filter, **kwargs)
-    return delivery.control_subscription(lib, actor, "finance", created["id"], created["revision"], "resume")
+    return delivery.create_subscription(lib, actor, "finance", name, "from_now", filter=filter, **kwargs)
 
 
 class TransientTest(unittest.TestCase):
@@ -50,7 +50,7 @@ class TransientTest(unittest.TestCase):
         with open_installation(self.state) as (i, db):
             lib = Library(i, db); actor = local_collection_actor(db, "finance")
             before = self.snapshot()
-            all_forwarded = delivery.create_subscription(lib, actor, "finance", "default", "from_now", activate=True)["id"]
+            all_forwarded = delivery.create_subscription(lib, actor, "finance", "default", "from_now")["id"]
             relevant = subscribe(lib, actor, "relevant", "relevant")["id"]
             timely = subscribe(lib, actor, "timely", "time_sensitive", max_age_seconds=5)["id"]
             archived = subscribe(lib, actor, "archived", "archived")["id"]
@@ -152,6 +152,18 @@ class TransientTest(unittest.TestCase):
             with self.assertRaises(Conflict):
                 ack(lib,sub["id"],lease,now=now+timedelta(seconds=31))
             self.assertIsNone(delivery.pull(lib,sub["id"],now=now+timedelta(seconds=31))["event"])
+
+    def test_horizon_expiry_does_not_apply_to_timeless_information(self):
+        now=datetime.now(timezone.utc)
+        config={"horizon_seconds":json.dumps(delivery.DEFAULT_HORIZONS),"max_age_seconds":None}
+        value=assessment(now)
+        value["published_at"]=(now-timedelta(days=365)).isoformat()
+        for label,horizon in (("not_time_sensitive","weeks"),("uncertain","hours"),("time_sensitive","unknown")):
+            value["effective"]["time_sensitivity"].update(label=label,horizon=horizon)
+            self.assertEqual(delivery._deadline(config,value,now.isoformat()),(None,None))
+        self.assertEqual(delivery._deadline(config,{},now.isoformat()),(None,None))
+        config["max_age_seconds"]=600
+        self.assertEqual(delivery._deadline(config,value,now.isoformat())[1],"queue_age")
 
     def test_private_checkpoint_and_restore(self):
         from docsrc.core import checkpoint

@@ -42,17 +42,19 @@ EVICTION_ACTOR = "system-stage-eviction"
 
 def _tweet_post_preview(value: object,limit: int,expected_id: str|None=None) -> dict:
     from docsrc.acquisition.tweet_identity import normalize_twitter_author_key
+    from docsrc.acquisition.tweet_fetch import LiveTweetFetcher
     from docsrc.acquisition.tweet_timeline import status_time,validate_status
     node=validate_status(value,expected_id=expected_id)
     author=node["author"]
     handle=normalize_twitter_author_key(author["screen_name"])
     name=author.get("name")
     text=node["text"]
+    parent,parent_handle=LiveTweetFetcher.parent(node)
     return {"author":name[:256] if isinstance(name,str) else "",
             "handle":handle,"published_at":status_time(node).isoformat(),
             "url":f"https://x.com/{handle}/status/{node['id']}",
             "text":text[:limit],"truncated":len(text)>limit,
-            "has_media":bool(node.get("media"))}
+            "has_media":bool(node.get("media")),"is_reply":bool(parent or parent_handle)}
 
 
 def _timeline_preview(directory: Path, request: dict, *, detail: bool) -> dict | None:
@@ -145,10 +147,10 @@ def _prepared_reply_preview(directory: Path,plan: dict,timeline: dict|None=None)
         reference=result["reply_to"]
     elif focal is not None:
         reference=reply_reference(focal)
-        if reference is None:
-            return None
         result=_tweet_post_preview(focal,32768,identity["external_id"])
-        result["reply_to"]=reference
+        if reference is None and not result["is_reply"]:
+            return None
+        if reference is not None:result["reply_to"]=reference
         if isinstance(focal.get("quote"),dict):
             try:
                 result["quote"]=_tweet_post_preview(focal["quote"],8192)
@@ -156,6 +158,7 @@ def _prepared_reply_preview(directory: Path,plan: dict,timeline: dict|None=None)
                 pass
     else:
         return None
+    if reference is None:return result
     try:
         reference["post"]=_tweet_post_preview(validate_reply_parent(nodes.get(reference["id"]),reference),8192)
     except (ValueError,TypeError,AttributeError,OverflowError):

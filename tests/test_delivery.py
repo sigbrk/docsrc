@@ -35,8 +35,7 @@ def command(collection: str, key: str, text: str, *, request: str | None=None,
 
 
 def start(lib,actor,collection,name,backfill="from_now"):
-    created=delivery.create_subscription(lib,actor,collection,name,backfill)
-    return delivery.control_subscription(lib,actor,collection,created["id"],created["revision"],"resume")
+    return delivery.create_subscription(lib,actor,collection,name,backfill)
 
 
 def ack(lib,sub,leased,*,id=None,now=None):
