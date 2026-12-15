@@ -77,7 +77,7 @@ class TimelineTest(unittest.TestCase):
                     "https://x.com/fixture?token=x","https://x.com/@fixture"):
             with self.assertRaises(ValueError):
                 author_handle(bad)
-        for payload in (page(node(11),bottom="same"),page(node(11),{**node(11),"text":"Conflicting content"}),
+        for payload in (page(node(11),bottom="same"),page(node(11),{**node(11),"created_at":NOW.isoformat()}),
                         page({**node(11),"url":"https://x.com/fixture/status/12"}),
                         b'{"code":200,"results":{}}'):
             with self.assertRaises(ValueError):
@@ -91,9 +91,28 @@ class TimelineTest(unittest.TestCase):
         self.assertEqual([item.identity.external_id for item in result.items],["42","43"])
         self.assertEqual(result.scanned,3)
         self.assertEqual(result.next_cursor,"next")
-        with self.assertRaisesRegex(ValueError,"conflicting content"):
+        variants=fetch_page("https://x.com/fixture",begin=BEGIN,end=NOW,
+            get=lambda *_:page(first,{**duplicate,"text":"Different content"},duplicate,bottom="next"))
+        self.assertEqual([item.identity.external_id for item in variants.items],["42","42"])
+        self.assertEqual(len({item.revision for item in variants.items}),2)
+        self.assertEqual(variants.next_cursor,"next")
+        with self.assertRaisesRegex(ValueError,"conflicting native identity"):
             fetch_page("https://x.com/fixture",begin=BEGIN,end=NOW,
-                       get=lambda *_:page(first,{**duplicate,"text":"Different content"}))
+                       get=lambda *_:page(first,node(42,author="other")))
+
+    def test_recurring_same_id_distinct_snapshots_are_admitted_once_per_revision(self):
+        first=node(42)
+        alternate={**first,"text":"A different valid snapshot"}
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            scheduler=Scheduler(lib,get=lambda *_:page(first,alternate,first,node(43)),clock=lambda:NOW)
+            scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
+                settings={"accounts":[{"author_url":"https://x.com/fixture","media":"none"}]}))
+            result=scheduler.poll(LOCAL_OWNER,"reference-twitter")
+            self.assertIsNone(result["error_code"])
+            self.assertEqual(result["intake_totals"],{"staged":3})
+            self.assertEqual(len(Staging(lib).list(LOCAL_OWNER)["items"]),3)
+            self.assertEqual(result["coverage"],"provider_window")
 
     def test_repeated_cursor_only_finishes_empty_or_wholly_older_page(self):
         from docsrc.acquisition.tweet_timeline import TimelinePaginationStalled
@@ -180,6 +199,45 @@ class TimelineTest(unittest.TestCase):
             self.assertEqual(sum(b["failed"] for b in buckets),0)
             self.assertEqual(sum(b["poll_errors"] for b in buckets),1)
             self.assertEqual(final["last_poll_error"],failed["last_poll_error"])
+
+    def test_stale_continuation_rewinds_without_advancing_coverage(self):
+        current=[NOW]
+        calls=[]
+        recovered=[False]
+        def get(url,*_):
+            cursor=parse_qs(urlsplit(url).query).get("cursor",[None])[0]
+            calls.append(cursor)
+            if cursor is None:
+                return page(node(1),node(1,likes=99),node(2),bottom="fresh" if recovered[0] else "stale")
+            if cursor=="stale":
+                return page(node(3),bottom="stale")
+            return page(node(3),bottom=None)
+        with open_installation(self.state) as (i,db):
+            scheduler=Scheduler(Library(i,db),get=get,clock=lambda:current[0])
+            scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
+                settings={"accounts":[{"author_url":"https://x.com/fixture","media":"none"}]}))
+            first=scheduler.poll(LOCAL_OWNER,"reference-twitter")
+            begin,end=first["authors"][0]["window_begin"],first["authors"][0]["window_end"]
+            self.assertEqual(first["intake_totals"],{"staged":2})
+            for n in range(3):
+                current[0]+=timedelta(minutes=10)
+                failed=scheduler.poll(LOCAL_OWNER,"reference-twitter")
+                author=failed["authors"][0]
+                self.assertEqual(author["error_code"],"timeline_pagination_stalled")
+                self.assertEqual((author["window_begin"],author["window_end"]),(begin,end))
+                self.assertIsNone(author["last_completed_end"])
+                self.assertEqual(author["page"],2 if n<2 else 1)
+            self.assertIn("Pagination restarted",failed["last_poll_error"]["detail"])
+            recovered[0]=True
+            current[0]+=timedelta(minutes=10)
+            restarted=scheduler.poll(LOCAL_OWNER,"reference-twitter")
+            self.assertEqual(restarted["counts"]["replayed"],2)
+            self.assertEqual(restarted["intake_totals"],{"staged":2})
+            current[0]+=timedelta(minutes=10)
+            final=scheduler.poll(LOCAL_OWNER,"reference-twitter")
+            self.assertEqual(final["authors"][0]["last_completed_end"],end)
+            self.assertEqual(final["intake_totals"],{"staged":3})
+            self.assertEqual(calls,[None,"stale","stale","stale",None,"fresh"])
 
     def test_manual_mixed_case_timeline_preserves_spelling_and_deduplicates(self):
         from urllib.error import HTTPError

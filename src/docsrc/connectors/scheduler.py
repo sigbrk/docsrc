@@ -1291,6 +1291,23 @@ class Scheduler:
                                       (lease.instance_id,)).fetchone() is not None
             accounting["last_poll_error"]={"at":_stamp(now),"code":code,"detail":detail,
                 "author_url":lease.author_key,"phase":"admission" if admitting else "discovery"}
+            # A stale opaque cursor can fail forever. Rewind only discovery
+            # after three consecutive failures on a continuation, never a
+            # ready/writing batch and never the fixed window or watermark.
+            # Already admitted revisions replay via the ordinary ledger.
+            rewind=(lease.author_key is not None and failures>=3 and
+                    isinstance(lease.cursor,dict) and bool(lease.cursor.get("cursor")) and
+                    code in {"timeline_pagination_stalled","invalid_or_incomplete_provider_result","http_404"} and
+                    not self.db.execute("SELECT 1 FROM connector_batches WHERE instance_id=?",
+                                        (lease.instance_id,)).fetchone())
+            if rewind:
+                # Preserve the original initial cutoff (including an
+                # established from-now floor) and accumulated window counts.
+                reset={**lease.cursor,"pages":0,"cursor":None,"seen":[],"older_pages":0}
+                self.db.execute("UPDATE connector_runtime SET cursor=? WHERE instance_id=?",
+                                (_json(reset),lease.instance_id))
+                detail=(detail or "Provider page unavailable.")[:440]+" Pagination restarted; incomplete window retained."
+                accounting["last_poll_error"]["detail"]=detail
             _record_activity(accounting,now,poll_errors=1,error={
                 "scope":"poll","author_key":lease.author_key.rsplit("/",1)[-1] if lease.author_key else None,
                 "code":code,"detail":detail,"phase":"admission" if admitting else "discovery"})

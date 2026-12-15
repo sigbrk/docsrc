@@ -145,16 +145,96 @@ function report(fn) {
     try { await fn(); } catch (error) { field("notice").classList.add("error");field("status").textContent = error.message; }
   };
 }
+// Preserve the currently visible document/card across synchronous DOM
+// replacement, not the position captured before an asynchronous request.
+// Native scroll anchoring can select a disappearing editor or notification;
+// use durable row identities instead, and never anchor to overlays.
+const viewportRows="[data-scroll-key],[data-undo-key],[data-candidate],[data-source-id],:scope > [id]";
+let viewportMutationDepth=0;
+function viewportKey(el){
+  for(const attr of ["data-scroll-key","data-undo-key","data-candidate","data-source-id","id"]){
+    const value=el?.getAttribute(attr);
+    if(value)return "["+attr+"="+JSON.stringify(value)+"]";
+  }
+  return null;
+}
+function visibleViewportTop(){
+  const bar=document.querySelector(".topbar");
+  return Math.max(0,bar?.getBoundingClientRect().bottom||0)+8;
+}
+function preserveViewport(change,{closing=null,returnTo=null}={}){
+  if(viewportMutationDepth)return change();
+  const page=field(activePage);
+  if(!page||page.hidden||field("dashboard").hidden)return change();
+  const y=window.scrollY,top=visibleViewportTop(),focus=document.activeElement;
+  // Use the closest visible stable row, preferring the topmost visible
+  // content to a large enclosing list. Keep alternatives when a row is removed.
+  const anchors=[...page.querySelectorAll(viewportRows)].map(el=>({el,key:viewportKey(el),rect:el.getBoundingClientRect()}))
+    .filter(a=>a.key&&a.rect.height>0&&a.rect.bottom>top&&a.rect.top<window.innerHeight)
+    .sort((a,b)=>{
+      const aAbove=a.rect.top<=top,bAbove=b.rect.top<=top;
+      return aAbove!==bAbove?(aAbove?-1:1):aAbove?b.rect.top-a.rect.top:a.rect.top-b.rect.top;
+    });
+  const closedRect=closing?.getBoundingClientRect();
+  // If the content under the viewport itself is being collapsed, return to
+  // its own control. If the user has scrolled elsewhere during a save,
+  // preserve that location instead.
+  const returnHere=!!(returnTo&&closedRect&&closedRect.top<top&&closedRect.bottom>top);
+  const restoreFocus=!!(closing&&closing.contains(focus));
+  viewportMutationDepth++;
+  try{return change();}
+  finally{
+    viewportMutationDepth--;
+    if(page.isConnected&&!page.hidden&&page===field(activePage)){
+      const target=returnTo&&page.querySelector(returnTo);
+      let desired=y;
+      if(returnHere&&target?.getClientRects().length)
+        desired=window.scrollY+target.getBoundingClientRect().top-top;
+      else if(y>0){
+        for(const anchor of anchors){
+          const current=anchor.el.isConnected&&page.contains(anchor.el)?anchor.el:page.querySelector(anchor.key);
+          if(!current?.getClientRects().length)continue;
+          const rect=current.getBoundingClientRect();
+          if(rect.height<=0)continue;
+          // A shortened card may no longer contain the previous offset.
+          // In that case keep the next surviving visible row, not a random
+          // position below it.
+          if(anchor.rect.top<top&&rect.height<=top-anchor.rect.top)continue;
+          desired=window.scrollY+rect.top-anchor.rect.top;
+          break;
+        }
+      }
+      if(restoreFocus&&target?.getClientRects().length)target.focus({preventScroll:true});
+      else if(focus?.isConnected&&focus!==document.body&&document.activeElement===document.body&&focus.getClientRects().length)
+        focus.focus({preventScroll:true});
+      const max=Math.max(0,document.scrollingElement.scrollHeight-window.innerHeight);
+      desired=Math.min(max,Math.max(0,desired));
+      if(Math.abs(window.scrollY-desired)>0.5)window.scrollTo({top:desired,behavior:"instant"});
+    }
+  }
+}
+function removeNotice(node){
+  preserveViewport(()=>{if(node.contains(document.activeElement))document.activeElement.blur();node.remove();});
+}
+// Mouse interaction with a transient overlay should not move focus to an
+// element that is about to disappear. Keyboard activation remains supported.
+for(const overlay of [field("notice"),field("undo-actions")])
+  overlay.addEventListener("mousedown",event=>{
+    if(event.target.closest("button")&&event.button===0)event.preventDefault();
+  });
+
 // Defer irreversible actions; the original fenced request is sent only
 // after the undo window. Closing/reloading the page cancels unsent work.
 const UNDO_MS=30000,undoActions=new Map();
 function undoScope(){return browserSession?.installation+"|"+selectedCollection;}
 function undoPending(key){return [...undoActions.values()].some(a=>a.scope===undoScope()&&a.keys.includes(key));}
 function syncUndoRows(){
-  for(const row of document.querySelectorAll("[data-candidate],[data-source-id],[data-undo-key]")){
-    const key=row.dataset.undoKey||(row.dataset.candidate?"stage:"+row.dataset.candidate:"library:"+row.dataset.sourceId);
-    row.toggleAttribute("data-undo-pending",undoPending(key));
-  }
+  preserveViewport(()=>{
+    for(const row of document.querySelectorAll("[data-candidate],[data-source-id],[data-undo-key]")){
+      const key=row.dataset.undoKey||(row.dataset.candidate?"stage:"+row.dataset.candidate:"library:"+row.dataset.sourceId);
+      row.toggleAttribute("data-undo-pending",undoPending(key));
+    }
+  });
 }
 function cancelPendingUndo(){
   for(const action of [...undoActions.values()])if(!action.submitted)action.cancel();
@@ -167,7 +247,10 @@ function deferDestructive(label,keys,run,refresh=async()=>{}){
   const message=append(row,"span","");row.setAttribute("aria-label",label);
   const countdown=()=>{message.textContent=label+" in "+Math.max(0,Math.ceil((deadline-Date.now())/1000))+"s";};
   countdown();const ticker=setInterval(countdown,1000);
-  const finish=()=>{clearInterval(ticker);clearTimeout(timer);undoActions.delete(id);row.remove();syncUndoRows();if(activePage==="library-page")syncLibrarySelection();};
+  const finish=()=>preserveViewport(()=>{
+    clearInterval(ticker);clearTimeout(timer);undoActions.delete(id);removeNotice(row);syncUndoRows();
+    if(activePage==="library-page")syncLibrarySelection();
+  });
   const undo=button(row,"Undo",finish);
   const timer=setTimeout(async()=>{
     if(scope!==undoScope()||sessionSuspended){finish();return;}
@@ -175,8 +258,10 @@ function deferDestructive(label,keys,run,refresh=async()=>{}){
     try{await run();}
     catch(error){field("notice").classList.add("error");field("status").textContent=error.message+" Check current state before retrying.";}
     finally{
-      finish();
+      // Keep the row hidden until the authoritative refresh has completed.
+      // Unhiding then removing it causes a layout jump above the viewport.
       if(scope===undoScope()&&!sessionSuspended)try{await refresh();}catch{/* next refresh reconciles */}
+      finish();
     }
   },UNDO_MS);
   undoActions.set(id,{scope,keys,cancel:finish,submitted:false});syncUndoRows();
@@ -184,8 +269,8 @@ function deferDestructive(label,keys,run,refresh=async()=>{}){
 function offerUndo(label,undo){
   const scope=undoScope(),row=append(field("undo-actions"),"div","");row.className="undo-action";
   append(row,"span",label);
-  const timer=setTimeout(()=>row.remove(),UNDO_MS);
-  button(row,"Undo",async()=>{clearTimeout(timer);row.remove();if(scope===undoScope()&&!sessionSuspended)await undo();});
+  const timer=setTimeout(()=>removeNotice(row),UNDO_MS);
+  button(row,"Undo",async()=>{clearTimeout(timer);removeNotice(row);if(scope===undoScope()&&!sessionSuspended)await undo();});
 }
 function append(parent, tag, text) {
   const element = document.createElement(tag);
@@ -461,6 +546,7 @@ async function settings() {
   const controls=field("staging-limits").querySelectorAll("input,select,button");
   for(const control of controls)control.disabled=true;
   const [data,index]=await Promise.all([call("/api/v2/settings"),call(indexEndpoint("status"))]);
+  preserveViewport(()=>{
   reviewSavedMode=null;updateReviewStatus(index);
   const settingsPanel=field("settings");settingsPanel.replaceChildren();
   append(settingsPanel,"h3","Installation");
@@ -485,6 +571,7 @@ async function settings() {
     },"danger");
   }
   if(!data.credentials.length)emptyState(panel,"No credentials configured.");syncUndoRows();
+  });
 }
 field("staging-limits").onsubmit=report(async()=>{
   await call("/api/v2/settings/staging-limits",{max_items:Number(field("max-items").value),
@@ -599,7 +686,10 @@ async function showPage(page) {
 }
 for(const b of document.querySelectorAll("[data-panel]"))b.onclick=report(()=>showPage(b.dataset.panel));
 field("overview-capture").onclick=report(()=>showPage("capture-page"));
-field("dismiss-status").onclick=()=>{field("status").textContent="";field("notice-progress").hidden=true;field("notice").classList.remove("error");};
+field("dismiss-status").onclick=()=>preserveViewport(()=>{
+  if(field("notice").contains(document.activeElement))document.activeElement.blur();
+  field("status").textContent="";field("notice-progress").hidden=true;field("notice").classList.remove("error");
+});
 function applyTheme(value) {
   if(!["system","light","dark"].includes(value))value="system";
   document.documentElement.dataset.theme=value;field("theme-select").value=value;
@@ -650,7 +740,10 @@ function copyConsumerValue(parent,label,value,{secret=false}={}){
 }
 async function consumers() {
   const data=await call("/api/v2/consumers");
-  const panel=field("consumer-list");panel.replaceChildren();
+  preserveViewport(()=>{
+  const panel=field("consumer-list");
+  const open=new Set([...panel.querySelectorAll("details[data-scroll-key][open]")].map(el=>el.dataset.scrollKey));
+  panel.replaceChildren();
   for(const item of data.items) {
     const row=append(panel,"section","");row.dataset.subscriptionId=item.id;row.dataset.undoKey="consumer:"+item.id;
     const heading=append(row,"div","");heading.className="row-heading";
@@ -669,6 +762,7 @@ async function consumers() {
       button(actions,item.state==="active"?"Pause":"Activate",()=>act(item.state==="active"?"pause":"resume"),item.state==="active"?"":"primary");
       button(actions,"Revoke",()=>deferDestructive("Revoking "+item.name,[row.dataset.undoKey],()=>act("revoke")),"danger");
       const settings=collapsible(row,"Delivery settings");settings.classList.add("consumer-disclosure");
+      settings.dataset.scrollKey="consumer-settings:"+item.id;settings.open=open.has(settings.dataset.scrollKey);
       const form=append(settings,"form","");form.className="form-grid consumer-form";
       const receive=append(form,"label","Receive ");
       const filter=append(receive,"select","");filter.setAttribute("aria-label","Receive");
@@ -691,6 +785,7 @@ async function consumers() {
         await consumers();field("status").textContent="Future delivery settings saved.";
       });
       const connect=collapsible(row,"Connect an external consumer");connect.classList.add("consumer-disclosure");
+      connect.dataset.scrollKey="consumer-connect:"+item.id;connect.open=open.has(connect.dataset.scrollKey);
       detailList(connect,[["Subscription ID",item.id],["Collection",item.collection],["Installation ID",browserSession?.installation],["Docsrc endpoint",location.origin]]);
       const hasToken=append(connect,"p",item.credential_configured?"Consumer token configured.":browserSession?.authentication==="required"?"Consumer token required.":"Trusted access: token optional.");
       const tokenBox=append(connect,"div","");
@@ -717,6 +812,7 @@ async function consumers() {
     }
   }
   if(!data.items.length)emptyState(panel,"No consumers configured.");syncUndoRows();
+  });
   const retention=await call("/api/v2/consumers/retention");
   retentionRevision=retention.revision;
   field("transient-grace").value=retention.grace_seconds/3600;
@@ -766,7 +862,8 @@ function connectorError(code){
     reconciliation_required:"Reconciliation required before retry.",
     operator_discarded_pending:"Pending inputs explicitly discarded."})[code]||humanLabel(code);
 }
-function renderConnectorScheduler(status,stale=false){
+function renderConnectorScheduler(status,stale=false){return preserveViewport(()=>renderConnectorSchedulerContent(status,stale));}
+function renderConnectorSchedulerContent(status,stale=false){
   const panel=field("connector-scheduler-status");
   if(!stale)connectorScheduler=status||null;
   const current=connectorScheduler;
@@ -794,11 +891,13 @@ async function refreshConnectors(){
         return !previous||previous.revision!==next.revision||editableConnectorRevision(previous)!==editableConnectorRevision(next);
       });
     connectorItems=data.items;
+    preserveViewport(()=>{
     renderConnectorScheduler(data.scheduler);
     renderConnectorClassifier(data.classifier);
     // Parent edits must refresh every card and inherited field even when
     // another author has an unsaved draft. Reattach those live forms.
     renderConnectors(data.items,configurationChanged&&authorDrafts.size>0);
+    });
   }catch(error){
     if(generation===connectorLoad&&request===connectorStatusLoad)renderConnectorScheduler(null,true);
     throw error;
@@ -1109,7 +1208,8 @@ function classificationCounts(parent,classification){
     .filter(([key])=>outcomes[key]).map(([key,label])=>formatNumber(outcomes[key])+" "+label);
   if(parts.length)quietText(parent,"Admission decisions: "+parts.join(" · "));
 }
-function renderConnectorClassifier(value){
+function renderConnectorClassifier(value){return preserveViewport(()=>renderConnectorClassifierContent(value));}
+function renderConnectorClassifierContent(value){
   const revision=connectorClassifier?.revision;
   if(value&&(revision==null||value.revision>=revision))connectorClassifier=value;
   if(connectorClassifier?.revision!==revision)refreshInheritedEditors();
@@ -1122,7 +1222,7 @@ function renderConnectorClassifier(value){
   const config=connectorClassifier.config;
   const heading=append(panel,"div","");heading.className="row-heading";
   append(heading,"strong","Admission classifier");badge(heading,config.enabled?"Enabled":"Disabled",config.enabled?"good":"neutral");
-  const edit=button(heading,"Classifier settings",()=>classifierEditor(panel));edit.disabled=!!connectorEditPanel;
+  const edit=button(heading,"Classifier settings",()=>classifierEditor(panel));edit.dataset.scrollKey="classifier-settings";edit.disabled=!!connectorEditPanel;
   quietText(panel,policyLine(config.defaults));
   if(config.enabled){
     const usage=connectorClassifier.usage||{};
@@ -1260,7 +1360,9 @@ function classifierEditor(parent){
   });
 }
 function closeClassifierEditor(){
-  const panel=classifierEditPanel;classifierEditPanel=null;readCollectionDraft=null;
+  const panel=classifierEditPanel;
+  return preserveViewport(()=>{
+  classifierEditPanel=null;readCollectionDraft=null;
   refreshInheritedEditors();
   if(modelPickers.classifier&&panel?.contains(modelPickers.classifier.container)){
     closeModelPicker(modelPickers.classifier);delete modelPickers.classifier;
@@ -1268,6 +1370,7 @@ function closeClassifierEditor(){
   panel?.remove();classifierSignature="";connectorSignature="";
   renderConnectorClassifier(connectorClassifier);
   renderConnectors(connectorItems,true);
+  },{closing:panel,returnTo:'[data-scroll-key="classifier-settings"]'});
 }
 function connectorProviderName(kind){
   return ({twitter:"X / Twitter",rss:"RSS",pubmed:"PubMed"})[kind]||humanLabel(kind);
@@ -1599,13 +1702,16 @@ function beginConnectorEditor(panel){
   renderConnectorClassifier(connectorClassifier);
 }
 function closeConnectorEditor(){
-  const panel=connectorEditPanel;connectorEditPanel=null;
-  panel?.replaceChildren();connectorSignature="";classifierSignature="";
-  renderConnectorClassifier(connectorClassifier);
-  renderConnectors(connectorItems);
-  updateConnectorCreate();syncUndoRows();
+  const panel=connectorEditPanel,returnTo=panel?.dataset.returnTo||"#connector-new";
+  return preserveViewport(()=>{
+    connectorEditPanel=null;panel?.replaceChildren();connectorSignature="";classifierSignature="";
+    renderConnectorClassifier(connectorClassifier);
+    renderConnectors(connectorItems);
+    updateConnectorCreate();syncUndoRows();
+  },{closing:panel,returnTo});
 }
-function renderConnectors(items,force=false){
+function renderConnectors(items,force=false){return preserveViewport(()=>renderConnectorsContent(items,force));}
+function renderConnectorsContent(items,force=false){
   connectorItems=items;
   // Never destroy a live inline form during the 1.5-second status refresh.
   // The last fetched snapshot is rendered as soon as the draft closes.
@@ -1729,6 +1835,7 @@ function renderConnectors(items,force=false){
     };
     const controls=append(row,"div","");controls.className="toolbar connector-controls";
     const edit=button(controls,twitter?"Connector settings":"Edit",()=>connectorEditor(item,row,controls.nextSibling));
+    edit.dataset.scrollKey="connector-settings:"+item.generation;
     quietText(row,policyLine(connectorPolicy(definition)));
     if(twitter){
       const capacity=item.provider_schedule;
@@ -1748,7 +1855,7 @@ function renderConnectors(items,force=false){
       function addAuthorControl(position){
         const add=button(row,"Add author",()=>authorEditor(item,null,row,add.nextSibling,position));
         add.classList.add("author-edit-trigger");
-        add.dataset.authorAdd=position;
+        add.dataset.authorAdd=position;add.dataset.scrollKey="author-add:"+item.generation+":"+position;
         const draft=authorDrafts.get(authorDraftKey(item,null));
         add.disabled=desired.settings.accounts.length>=100||!!draft;
         add.title=desired.settings.accounts.length>=100?"Maximum 100 watched authors.":"";
@@ -1822,7 +1929,7 @@ function renderConnectors(items,force=false){
         connectorWindowStats(a,author);
         const tools=append(a,"div","");tools.className="toolbar";
         const desiredAuthor=desired.settings.accounts.find(x=>x.author_url.toLowerCase()===author.author_url.toLowerCase());
-        const authorEdit=button(tools,"Edit",()=>authorEditor(item,author,a));authorEdit.classList.add("author-edit-trigger");
+        const authorEdit=button(tools,"Edit",()=>authorEditor(item,author,a));authorEdit.classList.add("author-edit-trigger");authorEdit.dataset.scrollKey="author-edit:"+authorDraftKey(item,author.author_url);
         const prioritize=button(tools,desiredAuthor?.priority?"Remove priority":"Prioritize",()=>changeAuthor(author,false,true));
         const priorityLimit=twitterSetting(desired.settings,"priority_author_limit");
         const cap=desired.settings.accounts.filter(a=>a.priority).length>=priorityLimit;
@@ -1855,7 +1962,7 @@ function renderConnectors(items,force=false){
         const heading=append(a,"div","");heading.className="row-heading";
         append(heading,"h3","@"+queued.author_url.split("/").pop());badge(heading,"Addition queued","warn");
         const tools=append(a,"div","");tools.className="toolbar";
-        const edit=button(tools,"Edit",()=>authorEditor(item,queued,a));edit.classList.add("author-edit-trigger");
+        const edit=button(tools,"Edit",()=>authorEditor(item,queued,a));edit.classList.add("author-edit-trigger");edit.dataset.scrollKey="author-edit:"+authorDraftKey(item,queued.author_url);
         const remove=button(tools,"Remove author",()=>deferDestructive("Removing @"+queued.author_url.split("/").pop(),[a.dataset.undoKey],()=>changeAuthor(queued,true)),"danger");
         remove.disabled=desired.settings.accounts.length<=1;
         const draft=authorDrafts.get(authorDraftKey(item,queued.author_url));
@@ -1897,7 +2004,7 @@ function renderConnectors(items,force=false){
       deferDestructive("Deleting connector",["connector:"+item.generation],async()=>{
         await call("/api/v2/connectors/"+item.id+"/actions",{revision:item.revision,action:"delete",generation:item.generation});
         field("status").textContent="Connector deleted. Saved and staged items retained.";
-      },async()=>{if(activePage==="connectors-page")await connectors();});
+      },async()=>{if(activePage==="connectors-page")await refreshConnectors();});
     },"danger");
     remove.disabled=item.enabled||item.pending_batch||!!item.lease_until||localBusy;
     if(remove.disabled)remove.title="Pause the connector and settle or discard pending work before deleting.";
@@ -1919,6 +2026,7 @@ function connectorEditor(item,host=null,before=null) {
     throw Error("Connector provider catalogue is unavailable. Reopen Connectors and retry.");
   const panel=host?append(host,"div",""):field("connector-editor");
   if(host){panel.className="connector-inline-editor";if(before)host.insertBefore(panel,before);}
+  panel.dataset.returnTo=item?'[data-scroll-key='+JSON.stringify("connector-settings:"+item.generation)+']':"#connector-new";
   beginConnectorEditor(panel);
   append(panel,"h3",item?connectorProviderName(item.definition.kind)+" settings":"Create paused connector");
   const form=append(panel,"form","");
@@ -2008,7 +2116,6 @@ function connectorEditor(item,host=null,before=null) {
       save.disabled=cancel.disabled=false;form.removeAttribute("aria-busy");
     }
   });
-  panel.scrollIntoView({block:"nearest"});
 }
 
 function syncAuthorDraftControls(){
@@ -2023,7 +2130,7 @@ function syncAuthorDraftControls(){
 function authorEditor(item,author,host,before=null,position="top"){
   if(connectorEditPanel)throw Error("Save or cancel the connector editor first.");
   const key=authorDraftKey(item,author?.author_url);
-  if(authorDrafts.has(key)){authorDrafts.get(key).panel.scrollIntoView({block:"nearest"});return;}
+  if(authorDrafts.has(key))return;
   const panel=append(host,"div","");panel.className="connector-inline-editor";
   if(before)host.insertBefore(panel,before);
   authorDrafts.set(key,{panel,position});
@@ -2042,7 +2149,10 @@ function authorEditor(item,author,host,before=null,position="top"){
   const actions=append(form,"div","");actions.className="toolbar";
   const save=append(actions,"button",author?"Save changes":"Add author");save.type="submit";save.className="primary";
   function close(){
-    authorDrafts.delete(key);panel.remove();connectorSignature="";renderConnectors(connectorItems,true);
+    const returnTo='[data-scroll-key='+JSON.stringify(author?"author-edit:"+key:"author-add:"+item.generation+":"+position)+']';
+    return preserveViewport(()=>{
+      authorDrafts.delete(key);panel.remove();connectorSignature="";renderConnectors(connectorItems,true);
+    },{closing:panel,returnTo});
   }
   const cancel=button(actions,"Cancel",close);
   form.onsubmit=report(async()=>{
@@ -2076,7 +2186,6 @@ function authorEditor(item,author,host,before=null,position="top"){
       field("status").textContent=saved.pending_configuration?"Author configuration queued.":author?"Author configuration saved.":"Author added.";
     }finally{if(authorSaveBusy===key)authorSaveBusy=null;save.disabled=cancel.disabled=false;form.removeAttribute("aria-busy");}
   });
-  panel.scrollIntoView({block:"nearest"});
 }
 
 function providerSettings(panel,kind,values,{editing=false,definition={},authorStates=[],authorMode=undefined,sharedOnly=false,effectivePacing=null,
@@ -2636,7 +2745,8 @@ function showTweetPost(target,value,{detail=false,author=false}={}){
   if(value.truncated&&detail)quietText(target,"Preview limited; see original post.");
   if(value.url)link(target,"View original post",value.url);
 }
-function showReplyContext(context,post){
+function showReplyContext(context,post){return preserveViewport(()=>showReplyContextContent(context,post));}
+function showReplyContextContent(context,post){
   context.replaceChildren();context.hidden=!post;
   if(!post)return;
   append(context,"strong","Replied-to post");
@@ -2773,6 +2883,7 @@ async function list(offset=0,refresh=false){
   stageOffset=offset;stagePending=data.items.some(awaitingAcquisition);
   const signature=JSON.stringify([stageView,data.items.map(stageKey),data.capacity.items,data.capacity.bytes,data.capacity.overflow_policy,data.capacity.evicted_count]);
   if(refresh&&signature===stageSignature)return;
+  preserveViewport(()=>{
   stageSignature=signature;
   field("staging-capacity").textContent=formatNumber(data.capacity.items)+" / "+formatNumber(data.capacity.max_items)+" candidates · "+
     formatBytes(data.capacity.bytes)+" / "+formatBytes(data.capacity.max_bytes)+
@@ -2794,6 +2905,7 @@ async function list(offset=0,refresh=false){
   if(!rows.length)emptyState(panel,stageView==="filtered"?"No items set aside. Items moved here from the inbox can be restored.":stageView==="inbox"?"Inbox is empty. Check Set aside for deferred items.":"No staging history.");
   updateBulk();
   next=data.next_offset;field("next").hidden=next===null;
+  });
   void pumpStageCards();
   void pumpReplyContexts();
 }
@@ -2896,9 +3008,11 @@ async function runStageAction(card,item,action,label,key,media=null,labels=null)
 }
 async function loadStageCard(card){
   card.state="loading";
-  const panel=card.body;card.footer.replaceChildren();
-  card.row.querySelector(".stage-classification-settings")?.remove();
-  panel.setAttribute("aria-busy","true");if(!panel.childNodes.length)quietText(panel,"Loading source…");
+  const panel=card.body;
+  preserveViewport(()=>{
+    card.footer.replaceChildren();card.row.querySelector(".stage-classification-settings")?.remove();
+    panel.setAttribute("aria-busy","true");if(!panel.childNodes.length)quietText(panel,"Loading source…");
+  });
   const collection=selectedCollection;
   const valid=()=>collection===selectedCollection&&card.row.isConnected&&
     stageCards.get(card.item.candidate_id)===card;
@@ -2907,12 +3021,13 @@ async function loadStageCard(card){
     if(!valid())return;
     if(stageKey(item)!==stageKey(card.item)){
       card.state="stale";
-      panel.replaceChildren();quietText(panel,"Candidate changed. Refreshing the current list…");
+      preserveViewport(()=>{panel.replaceChildren();quietText(panel,"Candidate changed. Refreshing the current list…");});
       if(activePage==="staging-page")await list(stageOffset,true);
       return;
     }
-    panel.replaceChildren();
     const tweet=item.tweet_preview||item.reply_preview;
+    preserveViewport(()=>{
+    panel.replaceChildren();
     if(tweet){
       if((tweet.reply_to||tweet.is_reply)&&!card.titleRow.querySelector(".state-pill"))
         badge(card.titleRow,"Reply","neutral");
@@ -2921,6 +3036,7 @@ async function loadStageCard(card){
         showTweetPreview(panel,tweet,{detail:true});
     }else if(item.retrieval==="unacquired")quietText(panel,"No acquired content. Acquire it before approval.");
     if(["failed","uncertain"].includes(item.retrieval))quietText(panel,"No verified prepared content. Retry acquisition explicitly if desired.");
+    });
     const base="/api/v2/staging/"+item.candidate_id;
     const artifacts=[];
     for(const [i,output] of (item.outputs||[]).entries()){
@@ -2939,15 +3055,18 @@ async function loadStageCard(card){
             try{const full=await call(base+"/preview?"+new URLSearchParams(selector));nodes=full.nodes;truncated=full.truncated;}
             catch(error){if(valid())quietText(section,"Could not load the longer preview: "+error.message);}
             if(!valid())return;
-            section.replaceChildren();
           }
-          expandableSource(section,target=>{renderSourceMarkdown(target,nodes);if(truncated)quietText(target,"Preview limited; download the acquired Markdown for the rest.");});
+          preserveViewport(()=>{
+            section.replaceChildren();
+            expandableSource(section,target=>{renderSourceMarkdown(target,nodes);if(truncated)quietText(target,"Preview limited; download the acquired Markdown for the rest.");});
+          });
         }
         artifacts.push({label:item.outputs.length>1?"Document "+(i+1)+" Markdown":"Acquired Markdown",url:base+"/artifact?"+new URLSearchParams({...selector,role:"markdown",name:"document.md"})});
         for(const asset of output.artifacts||[])artifacts.push({label:asset.name,url:base+"/artifact?"+new URLSearchParams({...selector,role:asset.role,name:asset.name,output:String(i+1)})});
       }
     }
     if(!valid())return;
+    preserveViewport(()=>{
     const metadata=collapsible(panel,"Source details & evidence");metadata.classList.add("stage-details");
     const markdown=artifacts.filter(a=>a.label==="Acquired Markdown"||/^Document \d+ Markdown$/.test(a.label));
     if(markdown.length){
@@ -3044,16 +3163,18 @@ async function loadStageCard(card){
       button(secondary,"Discard",()=>runStageAction(card,item,"discard","Discard",requestId()),"danger");
     }
     card.state="loaded";
+    });
     queueReplyContext(card,item);
   }catch(error){
-    if(valid()){
+    if(valid())preserveViewport(()=>{
       card.state="error";panel.replaceChildren();card.footer.replaceChildren();
       quietText(panel,error.message);
       button(card.footer,"Retry source",()=>{card.state="queued";void pumpStageCards();},"quiet");
-    }
+    });
   }finally{panel.removeAttribute("aria-busy");}
 }
-function updateBulk(){
+function updateBulk(){return preserveViewport(()=>updateBulkContent());}
+function updateBulkContent(){
   const box=field("bulk");box.replaceChildren();box.hidden=!selectedStage.size;
   if(!selectedStage.size)return;
   append(box,"strong",selectedStage.size+" selected");
@@ -3193,7 +3314,8 @@ async function commitLibraryAction(path,body,message,undoMetadata){
 function librarySelectionLocked(){
   return libraryLoading||libraryBatchBusy||libraryTagSelecting;
 }
-function syncLibrarySelection(){
+function syncLibrarySelection(){return preserveViewport(()=>syncLibrarySelectionContent());}
+function syncLibrarySelectionContent(){
   const locked=librarySelectionLocked(),n=librarySelection.size;
   syncUndoRows();
   const visible=libraryRows.filter(row=>!undoPending("library:"+row.source_id));
@@ -3504,7 +3626,8 @@ function renderLibraryTagNodes(parent,nodes){
     if(node.children.length)renderLibraryTagNodes(item,node.children);
   }
 }
-function renderLibraryTags(){
+function renderLibraryTags(){return preserveViewport(()=>renderLibraryTagsContent());}
+function renderLibraryTagsContent(){
   const query=field("library-tag-search").value.trim();
   const nodes=filterLibraryTagTree(libraryTagTree,query);
   const panel=field("library-tag-tree");panel.replaceChildren();
@@ -3542,13 +3665,15 @@ field("library-delete-tags").onclick=report(()=>previewTagEdit(null));
 field("library-update-tags").onclick=report(()=>previewTagEdit(field("library-tag-destination").value.trim()));
 
 function showTagFeedback(message,{busy=false,error=false}={}){
-  const panel=field("library-tag-confirmation");
-  panel.hidden=false;panel.replaceChildren();panel.classList.toggle("tag-operation-error",error);
-  panel.setAttribute("aria-busy",String(busy));
-  append(panel,"p",message);
-  if(busy)append(panel,"progress","").setAttribute("aria-label",message);
-  else button(panel,"Dismiss",()=>{panel.hidden=true;panel.replaceChildren();});
-  panel.focus({preventScroll:true});panel.scrollIntoView({block:"nearest",behavior:"auto"});
+  preserveViewport(()=>{
+    const panel=field("library-tag-confirmation");
+    panel.hidden=false;panel.replaceChildren();panel.classList.toggle("tag-operation-error",error);
+    panel.setAttribute("aria-busy",String(busy));
+    panel.setAttribute("role","status");
+    append(panel,"p",message);
+    if(busy)append(panel,"progress","").setAttribute("aria-label",message);
+    else button(panel,"Dismiss",()=>preserveViewport(()=>{panel.hidden=true;panel.replaceChildren();}));
+  });
 }
 async function previewTagEdit(destination){
   if(libraryBatchBusy||undoPending("tag-edit")||!libraryTagSelecting||!libraryTagBranches.size)return;
@@ -3604,7 +3729,8 @@ function resetLibraryPagination(){
   libraryNext=null;libraryApplied=null;libraryPaginationFailed=false;
   field("library-sentinel").hidden=true;field("library-pagination-status").replaceChildren();
 }
-function syncLibraryPagination(){
+function syncLibraryPagination(){return preserveViewport(()=>syncLibraryPaginationContent());}
+function syncLibraryPaginationContent(){
   const sentinel=field("library-sentinel"),status=field("library-pagination-status");
   sentinel.hidden=activePage!=="library-page"||libraryWithdrawn||libraryNext===null;
   if(sentinel.hidden)return;
@@ -3684,6 +3810,7 @@ async function library(offset=0,keepSelection=false,refreshTags=true) {
     const data=await call("/api/v2/library/search",{...filters,limit:25,offset,dashboard_previews:true});
     if(epoch!==libraryLoadEpoch||collection!==selectedCollection||activePage!=="library-page")return;
     const panel=field("library-results"),scrollPosition=appendPage?window.scrollY:null;
+    preserveViewport(()=>{
     if(!appendPage){
       closeLibraryAction();panel.replaceChildren();libraryRows=[];
     }
@@ -3698,7 +3825,8 @@ async function library(offset=0,keepSelection=false,refreshTags=true) {
     if(!appendPage&&!libraryRows.length)emptyState(panel,"No matching saved sources.");
     if(!appendPage&&data.unindexed)append(panel,"p",data.unindexed+" unindexed sources require reconciliation.");
     // The sentinel moves as rows are inserted above it; never follow that movement.
-    if(scrollPosition!==null&&window.scrollY!==scrollPosition)window.scrollTo({top:scrollPosition,behavior:"auto"});
+    if(scrollPosition!==null&&window.scrollY!==scrollPosition)window.scrollTo({top:scrollPosition,behavior:"instant"});
+    });
     libraryApplied={origin,filters,collection};
     libraryNext=Number.isSafeInteger(data.next_offset)&&data.next_offset>offset?data.next_offset:null;
     if(!appendPage&&!tagMode)void refreshLibrarySuggestions(collection);
@@ -4969,9 +5097,11 @@ async function pumpReviewPreviews(){
       try{
         const value=await call(p.version+"/body-preview");
         if(!p.preview.isConnected)continue;
-        p.preview.replaceChildren();renderSourceMarkdown(p.preview,value.nodes);
-        if(value.truncated)quietText(p.preview,"Preview limited to 64 KiB. Download the original note for the rest.");
-        p.state="loaded";
+        preserveViewport(()=>{
+          p.preview.replaceChildren();renderSourceMarkdown(p.preview,value.nodes);
+          if(value.truncated)quietText(p.preview,"Preview limited to 64 KiB. Download the original note for the rest.");
+          p.state="loaded";
+        });
       }catch(error){
         if(!p.preview.isConnected)continue;
         p.preview.replaceChildren();quietText(p.preview,error.message);

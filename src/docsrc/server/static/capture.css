@@ -25,6 +25,10 @@
   --good:#6fd6ac; --good-soft:#203a30; --warn:#edbb69; --warn-soft:#3b3020; --danger:#f3969c; --danger-soft:#3d252d;
   --shadow:none;
 }
+/* Dynamic dashboard updates restore a stable visible row explicitly. Do not
+   let a transient, focused, or replaced element become the browser anchor. */
+html{overflow-anchor:none}
+#notice,#undo-actions{overflow-anchor:none}
 *{box-sizing:border-box}
 [hidden]{display:none!important}
 body{margin:0;background:var(--bg);color:var(--text);min-width:0}

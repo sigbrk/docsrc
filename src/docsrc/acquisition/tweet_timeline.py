@@ -387,9 +387,11 @@ def fetch_page(author_url: str, *, begin: datetime, end: datetime,
     bottom=cursor_value((pagination or {}).get("bottom"))
     page_digest=sha256(raw)
     entries=[]
+    entry_nodes=[]
     other=outside=0
     dates=[]
     page_nodes={}
+    page_revisions={}
     for raw_node in results:
         if not isinstance(raw_node,dict):
             raise ProviderResponseError("invalid timeline result")
@@ -402,16 +404,28 @@ def fetch_page(author_url: str, *, begin: datetime, end: datetime,
         except (ValueError,TypeError,AttributeError,OverflowError):
             raise ProviderResponseError("timeline contains an invalid status identity, author, text or creation time") from None
         sid=live_node_id(node)
-        if sid in page_nodes:
-            # Upstream may repeat pinned or conversation results. Identical
-            # stable content is one observation, even when counters differ.
-            # A conflicting revision is not safe to choose arbitrarily.
-            if _json(_content(page_nodes[sid]))!=_json(_content(node)):
-                raise ProviderResponseError("conflicting content for duplicate status ID within timeline page")
-            continue
-        page_nodes[sid]=node
         author=node["author"]
         published=status_time(node)
+        # A native ID may occur several times (pinned results, conversation
+        # context, or differing provider snapshots). Validate immutable
+        # identity, coalesce exact content, and retain distinct valid
+        # revisions through the existing revision ledger rather than
+        # poisoning the entire page or choosing one text arbitrarily.
+        content=_json(_content(node))
+        revision=sha256(content)
+        prior=page_nodes.setdefault(sid,[])
+        if prior:
+            first=prior[0]
+            first_author=first["author"]
+            if (normalize_twitter_author_key(first_author["screen_name"])!=normalize_twitter_author_key(author["screen_name"])
+                    or status_time(first)!=published
+                    or (first_author.get("id") and author.get("id") and str(first_author["id"])!=str(author["id"]))):
+                raise ProviderResponseError("duplicate status ID has conflicting native identity")
+        revisions=page_revisions.setdefault(sid,set())
+        if revision in revisions:
+            continue
+        revisions.add(revision)
+        prior.append(node)
         dates.append(published)
         if normalize_twitter_author_key(author["screen_name"])!=handle:
             other+=1
@@ -419,7 +433,6 @@ def fetch_page(author_url: str, *, begin: datetime, end: datetime,
         if not begin<=published<end:
             outside+=1
             continue
-        content=_json(_content(node))
         evidence=_json(node)
         if len(content)>MAX_RECORD_BYTES or len(evidence)>MAX_RECORD_BYTES:
             raise ProviderResponseError("timeline status exceeds per-record byte budget")
@@ -435,19 +448,22 @@ def fetch_page(author_url: str, *, begin: datetime, end: datetime,
         metadata=DocumentMetadata("Tweet by @"+handle,source_url=url,authors=("@"+handle,),
                                   published_at=published.isoformat())
         entries.append(TimelineItem(SourceIdentity("tweet_status",sid),metadata,request,record.digest,published))
+        entry_nodes.append(node)
     # If the provider already returned the exact immediate parent, retain
     # just that observation. Context outside the window is not a discovery,
     # and never enters the focal post's canonical revision fingerprint.
     for index,item in enumerate(entries):
-        focal=page_nodes[item.identity.external_id]
+        focal=entry_nodes[index]
         reference=reply_reference(focal)
         if reference is None:
             continue
-        parent=page_nodes.get(reference["id"])
-        if parent is None:
+        parents=page_nodes.get(reference["id"],[])
+        # Multiple valid revisions of the parent have no authoritative
+        # order. Use the existing bounded parent lookup instead of guessing.
+        if len(parents)!=1:
             continue
         try:
-            parent=validate_reply_parent(parent,reference)
+            parent=validate_reply_parent(parents[0],reference)
             raw_parent=_json(parent)
             if len(raw_parent)>MAX_RECORD_BYTES:
                 continue
