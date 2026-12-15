@@ -104,21 +104,23 @@
 <p id="library-tag-context" class="library-tag-context" role="status" hidden></p>
 <form id="library-filters" class="card toolbar filter-form">
 <label>Keyword <input id="library-keyword" maxlength="200"></label>
-<label>Author <input id="library-author" maxlength="200"></label>
-<label>Tag <input id="library-tag" maxlength="200"></label>
+<label>Author <input id="library-author" maxlength="200" list="library-author-options" autocomplete="off"></label>
+<datalist id="library-author-options"></datalist>
+<label>Tag <input id="library-tag" maxlength="200" list="library-tag-options" autocomplete="off"></label>
+<datalist id="library-tag-options"></datalist>
 <label>Tag origin <select id="library-source-tag-origin"><option value="all">All sources</option><option value="manual">Manually tagged</option><option value="semantic">Semantically tagged</option></select></label>
 <label>Since <input id="library-since" placeholder="YYYY-MM-DD" maxlength="10"></label>
 <label>Until <input id="library-until" placeholder="YYYY-MM-DD" maxlength="10"></label>
 <button class="primary">Search</button></form>
-<button id="show-withdrawn" class="quiet">Withdrawn sources</button>
+<button id="show-withdrawn" type="button" class="quiet">Withdrawn sources</button>
 <div id="library-bulk" class="toolbar library-bulk" role="group" aria-label="Library batch selection" hidden>
-<label><input type="checkbox" id="library-select-page">Select page</label>
+<label><input type="checkbox" id="library-select-page">Select loaded sources</label>
 <span id="library-selected-count" class="muted" aria-live="polite">0 selected</span>
 <button type="button" id="library-clear-selection" class="quiet" disabled>Clear selection</button>
 <button type="button" id="library-reindex-selected" disabled>Reindex selected</button>
 <button type="button" id="library-delete-selected" class="danger" disabled>Delete selected</button>
 </div>
-<div id="library-results" class="rows"></div><button id="library-next" hidden>Next sources</button>
+<div id="library-results" class="rows"></div><div id="library-sentinel" hidden><p id="library-pagination-status" class="muted" role="status"></p></div>
 </div></div>
 </section>
 <dialog id="library-action-dialog" aria-labelledby="library-action-title"></dialog>

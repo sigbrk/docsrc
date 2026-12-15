@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 import json
@@ -38,7 +38,7 @@ from .base import Discovery, Fetcher, PollContext, PollLimits, PollResult, PollB
 from .registry import CONNECTORS, validate
 from . import twitter_schedule as ts
 from .twitter import TwitterSettings
-from docsrc.acquisition.tweet_timeline import canonical_author, TimelinePaginationStalled
+from docsrc.acquisition.tweet_timeline import canonical_author, TimelinePaginationStalled, enrich_reply_observation
 
 MAX_CONFIG_BYTES=65536
 MAX_CURSOR_BYTES=65536
@@ -740,6 +740,34 @@ class Scheduler:
         return fingerprint({"identity":asdict(item.identity),"metadata":asdict(item.metadata),
                             "change":item.change,"content":content})
 
+    def _reply_observations(self,lease: Lease,result: PollResult,get: Fetcher):
+        # Known revisions receive no extra context requests during overlap.
+        fresh={index for index,item in enumerate(result.items)
+            if isinstance(item.input,AcquisitionRequest)
+            and (item.resolved_policy is None or item.resolved_policy.archive!="all" or item.resolved_policy.admission=="review")
+            and not self.db.execute("SELECT 1 FROM connector_items WHERE instance_id=? AND item_key=?",
+                (lease.instance_id,fingerprint([item.provider_item_id,item.revision_key]))).fetchone()}
+        if not fresh:
+            return result
+        def enrich():
+            cache={}
+            items=list(result.items)
+            for index in sorted(fresh):
+                item=items[index]
+                try:
+                    value=enrich_reply_observation(item.input,get,cache)
+                except PollBudgetExceeded:
+                    break
+                except HTTPError as error:
+                    if error.code==429:break
+                    continue
+                except (OSError,ValueError,TypeError,AttributeError,OverflowError):
+                    continue
+                if value is not item.input:
+                    items[index]=replace(item,input=value)
+            return replace(result,items=tuple(items))
+        return (yield IO(enrich))
+
     def _freeze(self,lease: Lease,result: PollResult,*,classification: tuple[int,ClassifierSettings]|None=None) -> dict:
         self._fence(lease)
         if (result.coverage not in {"complete_window","provider_window","continuation"}
@@ -1091,6 +1119,16 @@ class Scheduler:
                 with self.db:
                     self._fence(lease,deadline=False)
                     root=_poll_counts(self._row(lease.instance_id)["counts"])
+                    if lease.author_key is not None and isinstance(error,HTTPError) and error.code==429:
+                        delay=300
+                        retry=error.headers.get("Retry-After") if error.headers else None
+                        if retry and len(retry)<=128:
+                            try:
+                                seconds=int(retry) if retry.isdecimal() else (parsedate_to_datetime(retry)-self.clock()).total_seconds()
+                                delay=min(604800,max(delay,int(seconds)))
+                            except (ValueError,TypeError,OverflowError):pass
+                        pause=_stamp(self.clock()+timedelta(seconds=delay))
+                        root["provider_pause_until"]=max(pause,root.get("provider_pause_until") or pause)
                     _record_activity(root,self.clock(),ok=int(error is None),failed=int(error is not None),
                                      error=diagnostic,elapsed_ms=elapsed_ms)
                     self.db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",(_json(root),lease.instance_id))
@@ -1196,6 +1234,8 @@ class Scheduler:
                 context=PollContext(instance_id,lease.cursor,self.clock(),lease.deadline,lease.begin,lease.end,
                                     lease.definition.initial_mode,lease.definition.admission_default or AdmissionPolicy.STAGE,limits,get,policy)
                 result=yield IO(lambda: adapter.poll(config,context))
+                if lease.author_key is not None:
+                    result=yield from self._reply_observations(lease,result,get)
                 self._freeze(lease,result,classification=classification)
             return (yield from self._admit_steps(lease))
         except LeaseLost:

@@ -662,7 +662,7 @@ async function waitUntil(check, description, timeout=30000) {
     const aside=page.waitForResponse(r=>r.url().endsWith("/actions")&&r.status()===200);
     await staged.getByRole("button",{name:"Set aside",exact:true}).click();
     await aside;
-    await page.locator("#status").filter({hasText:"Open Staging → Set aside to restore it."}).waitFor();
+    await page.locator("#status").filter({hasText:"Moved to Set aside."}).waitFor();
     await staged.waitFor({state:"detached"});
     await page.locator("#staging-nav-count").waitFor({state:"hidden"});
     await page.getByRole("group",{name:"Staging views"}).getByRole("button",{name:"Set aside",exact:true}).click();
@@ -1375,22 +1375,31 @@ async function waitUntil(check, description, timeout=30000) {
       metadata:{title:"Saved thread",authors:["@fixture"],source_url:preview.url,tags:[]},coverage:"partial",
       accepted_at:"2026-01-01T12:00:00Z",preview:{nodes:threadNodes,truncated:false}};
     const librarySearchPattern="**/collections/reference/library/search";
+    const suggestionsPattern="**/collections/reference/library/suggestions";
+    await page.route(suggestionsPattern,route=>route.fulfill({json:{authors:["Fixture Writer"],tags:["economics","economics/credit"]}}));
+    const longRow={...savedRow,kind:"document",source_id:"f".repeat(32),metadata:{...savedRow.metadata,title:"Long fixture document"},
+      preview:{nodes:Array.from({length:140},(_,n)=>["p",["Paragraph "+n+" "+("Long evidence. ".repeat(12))]]),truncated:false}};
+    const secondRow={...savedRow,source_id:"1".repeat(32),metadata:{...savedRow.metadata,title:"Automatically appended fixture"}};
+    const libraryOffsets=[];
     const versionsPattern="**/collections/reference/library/"+savedSource+"/versions";
     const versionPreviewPattern=versionsPattern+"/"+savedVersion+"/preview";
     await page.route(librarySearchPattern,route=>{
-      assert.equal(route.request().postDataJSON().dashboard_previews,true);
-      return route.fulfill({status:200,contentType:"application/json",body:JSON.stringify({
-        items:[savedRow,{...savedRow,source_id:"d".repeat(32),version_count:2,metadata:{...savedRow.metadata,title:"Older versions"}},{...savedRow,kind:"book",source_id:"e".repeat(32),metadata:{...savedRow.metadata,title:"Fixture book"}}],
-        next_offset:null,unindexed:0})});
+      const query=route.request().postDataJSON();
+      assert.equal(query.dashboard_previews,true);libraryOffsets.push(query.offset);
+      return route.fulfill({status:200,contentType:"application/json",body:JSON.stringify(query.offset?
+        {items:[secondRow],next_offset:null,unindexed:0}:
+        {items:[savedRow,{...savedRow,source_id:"d".repeat(32),version_count:2,metadata:{...savedRow.metadata,title:"Older versions"}},{...savedRow,kind:"book",source_id:"e".repeat(32),metadata:{...savedRow.metadata,title:"Fixture book"}},longRow],next_offset:25,unindexed:0})});
     });
     await page.route(versionsPattern,route=>route.fulfill({status:200,contentType:"application/json",
       body:JSON.stringify({items:[{...savedRow,is_current:true}]})}));
     await page.route(versionPreviewPattern,route=>route.fulfill({status:200,contentType:"application/json",
       body:JSON.stringify(savedRow.preview)}));
+    const disabledAssessment={reason:"classifier_disabled",policy:{archive:"all_relevant"},proposed:null,outcome:"review",
+      effective:{relevance:{label:"uncertain",confidence:0},archival_value:{label:"uncertain",confidence:0},time_sensitivity:{label:"uncertain",confidence:0}}};
     const tweetDetailPattern="**/collections/reference/staging/"+"a".repeat(32);
     await page.route(tweetDetailPattern,route=>route.fulfill({status:200,contentType:"application/json",
       body:JSON.stringify({candidate_id:"a".repeat(32),state:"inbox",retrieval:"unacquired",revision:1,
-        auto_acquire:false,input:{locator:preview.url,profile:"tweet"},tweet_preview:preview})}));
+        auto_acquire:false,input:{locator:preview.url,profile:"tweet"},tweet_preview:preview,classifications:[disabledAssessment]})}));
     const parentPattern="**/collections/reference/staging/"+"a".repeat(32)+"/reply-context";
     let parentCalls=0;
     await page.route(parentPattern,route=>{
@@ -1399,6 +1408,15 @@ async function waitUntil(check, description, timeout=30000) {
         post:{author:"Parent Writer",handle:"parent",published_at:"2026-01-01T10:00:00Z",
           text:"Immediate parent only",url:"https://x.com/parent/status/40",truncated:false,has_media:false}})});
     });
+    const missingId="9".repeat(32),missingPattern="**/collections/reference/staging/"+missingId;
+    const missingPreview={...preview,author:"Missing Context Writer",handle:"missing",url:"https://x.com/missing/status/99",is_reply:true,reply_to:undefined,quote:undefined};
+    const actualAssessment={...disabledAssessment,reason:null,proposed:{},effective:{relevance:{label:"relevant",confidence:.95},archival_value:{label:"durable",confidence:.88},time_sensitivity:{label:"not_time_sensitive",confidence:.91}},rationale:"Synthetic historic assessment."};
+    const missingItem={candidate_id:missingId,state:"inbox",retrieval:"unacquired",revision:1,auto_acquire:false,
+      input:{locator:missingPreview.url,profile:"tweet"},tweet_preview:missingPreview,classifications:[actualAssessment]};
+    let missingCalls=0;
+    await page.route(missingPattern,route=>route.fulfill({json:missingItem}));
+    const missingParentPattern=missingPattern+"/reply-context";
+    await page.route(missingParentPattern,route=>{missingCalls++;return route.fulfill({json:{post:null,retained:false}});});
     const tweetActionPattern="**/collections/reference/staging/"+"a".repeat(32)+"/actions";
     await page.route(tweetActionPattern,route=>{
       assert.equal(route.request().postDataJSON().action,"save_tweet");
@@ -1408,17 +1426,24 @@ async function waitUntil(check, description, timeout=30000) {
     });
     await page.route(stagingPattern,route=>route.fulfill({status:200,contentType:"application/json",body:JSON.stringify({
       items:tweetSaved?[]:[{candidate_id:"a".repeat(32),state:"inbox",retrieval:"unacquired",revision:1,auto_acquire:false,
-        input:{locator:preview.url,profile:"tweet"},tweet_preview:preview}],
+        input:{locator:preview.url,profile:"tweet"},tweet_preview:preview,classifications:[disabledAssessment]},missingItem],
       capacity:{items:tweetSaved?0:1,max_items:1000,bytes:1024,max_bytes:1048576,overflow_policy:"oldest-first"},next_offset:null})}));
     try{
       await page.getByRole("button",{name:"Staging",exact:true}).click();
       const tweet=page.locator("#results .stage-card").filter({hasText:"Fixture Writer"});
-      await tweet.locator(".staged-tweet-preview > .staged-tweet-text").waitFor();
-      assert.equal(await tweet.locator(".staged-tweet-preview > .staged-tweet-text").textContent(),tweetText);
+      await tweet.locator(".staged-tweet-preview > div .staged-tweet-text").waitFor();
+      assert.equal(await tweet.locator(".staged-tweet-preview > div .staged-tweet-text").textContent(),tweetText);
       assert.equal(await tweet.locator(".staged-quote-context .staged-tweet-text").textContent(),"Quoted fixture post");
       await tweet.locator(".staged-reply-context .staged-tweet-text").filter({hasText:"Immediate parent only"}).waitFor();
       assert.equal(parentCalls,1);
-      assert.equal(await tweet.getByText("Reply",{exact:true}).count(),1);
+      assert.equal(await tweet.locator(".source-title .state-pill").textContent(),"Reply");
+      assert.equal(await tweet.locator(".stage-classification").count(),0);
+      const missing=page.locator("#results .stage-card").filter({hasText:"Missing Context Writer"});
+      await waitUntil(()=>missingCalls===1,"missing-parent lookup");
+      assert.equal(await missing.locator(".staged-reply-context").isVisible(),false);
+      assert.equal(await missing.locator(".source-title .state-pill").textContent(),"Reply");
+      assert.ok(await missing.locator(".stage-classification").evaluate(el=>el.previousElementSibling.classList.contains("stage-card-body")&&el.nextElementSibling.tagName==="FOOTER"));
+      assert.equal(await missing.getByText("Replied-to post unavailable",{exact:true}).count(),0);
       assert.equal(await tweet.getByText("Tweet text available",{exact:true}).count(),0);
       await tweet.getByRole("button",{name:"Discard",exact:true}).click();
       await undo.waitFor();
@@ -1444,10 +1469,36 @@ async function waitUntil(check, description, timeout=30000) {
         .getByRole("button",{name:"Versions",exact:true}).count(),0);
       assert.equal(await inline.locator("footer").getByRole("button",{name:"Correct metadata",exact:true}).count(),1);
       const book=page.locator("#library-results>section").filter({hasText:"Fixture book"});
-      assert.equal(await book.getByText("Book",{exact:true}).count(),1);
+      assert.equal(await book.locator(".source-title .state-pill").textContent(),"Book");
       assert.equal(await book.locator(".library-source-body").count(),0);
+      const long=page.locator("#library-results>section").filter({hasText:"Long fixture document"});
+      await long.getByRole("button",{name:"Expand",exact:true}).waitFor();
+      assert.ok((await long.locator(".source-reading-clipped").textContent()).length<=1800);
+      const beforeHeight=await long.boundingBox();
+      await long.getByRole("button",{name:"Expand",exact:true}).click();
+      assert.ok((await long.boundingBox()).height>beforeHeight.height*2);
+      await long.evaluate(el=>window.scrollTo(0,el.getBoundingClientRect().top+window.scrollY+900));
+      const collapse=long.getByRole("button",{name:"Collapse",exact:true});
+      const box=await collapse.boundingBox();
+      assert.ok(box.y>=0&&box.y+box.height<=await page.evaluate(()=>innerHeight),"Collapse remains in viewport");
+      await collapse.click();
+      assert.equal(await long.getByRole("button",{name:"Expand",exact:true}).count(),1);
+      // The sentinel appends the next page without displacing existing cards
+      // or replacing the scrolled list.
+      await page.locator("#library-sentinel").evaluate(el=>el.scrollIntoView({block:"end"}));
+      await page.getByRole("heading",{name:"Automatically appended fixture",exact:true}).waitFor();
+      assert.ok(libraryOffsets.includes(25));
+      assert.equal(await inline.count(),1);
+      assert.equal(await long.count(),1);
+      assert.equal(await page.getByRole("button",{name:"Next sources",exact:true}).count(),0);
+      await page.locator('#library-author-options option[value="Fixture Writer"]').waitFor({state:"attached"});
+      await page.locator('#library-tag-options option[value="economics/credit"]').waitFor({state:"attached"});
+      await page.getByRole("button",{name:"Withdrawn sources",exact:true}).click();
+      await page.getByRole("button",{name:"Back to library",exact:true}).waitFor();
+      await page.getByRole("button",{name:"Back to library",exact:true}).click();
+      await inline.waitFor();
     }finally{
-      for(const pattern of [stagingPattern,tweetDetailPattern,tweetActionPattern,parentPattern,librarySearchPattern,versionsPattern,versionPreviewPattern])
+      for(const pattern of [stagingPattern,tweetDetailPattern,tweetActionPattern,parentPattern,librarySearchPattern,versionsPattern,versionPreviewPattern,suggestionsPattern,missingPattern,missingParentPattern])
         await page.unroute(pattern);
     }
     if(!trusted) {

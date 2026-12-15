@@ -35,6 +35,7 @@ time_sensitive means useful information loses substantial value with time, not a
 Horizon estimates useful duration from publication, not the predicted event date:
 hours (within a day), days (about a week), weeks (several weeks), or unknown.
 If evidence is insufficient for a dimension use uncertain; do not assume missing context.
+For a reply, judge the focal reply against its context, not the parent as a separate source.
 Report self-assessed confidence in [0,1] for each label and a short rationale.
 Return exactly one result for every input slot, no other fields. Use null or unknown horizon
 if unavailable. Never output policy, routing, deletion or tool instructions."""
@@ -146,10 +147,25 @@ def _source_text(value,metadata: dict,limit: int) -> dict|None:
                 node=json.loads(asset.data)
                 if not isinstance(node,dict) or not isinstance(node.get("text"),str):
                     return None
+                from docsrc.acquisition.tweet_timeline import retained_reply_context
+                from docsrc.acquisition.tweet_fetch import LiveTweetFetcher
                 text=node["text"]
-                if isinstance(node.get("quote"),dict) and isinstance(node["quote"].get("text"),str):
+                if any(LiveTweetFetcher.parent(node)):
+                    if not re.sub(r"https?://\S+","",text).strip():return None
+                    observations={a.name:a.data for a in value.observation_assets if a.role=="provider_record"}
+                    reference,parent=retained_reply_context(node,observations)
+                    if parent is None:
+                        # Missing conversation context is not a trustworthy
+                        # basis for an automatic admission decision.
+                        return None
+                    text="Focal reply:\n"+text+"\n\nReplied-to post:\n"+parent["text"]
+                    coverage="retained focal reply and exact immediate parent"
+                else:
+                    reference=None
+                    coverage="retained focal tweet and available quoted text"
+                if (isinstance(node.get("quote"),dict) and isinstance(node["quote"].get("text"),str)
+                        and str(node["quote"].get("id"))!=(reference or {}).get("id")):
                     text+="\n\nQuoted post:\n"+node["quote"]["text"]
-                coverage="retained focal tweet and available quoted text"
                 break
             if asset.role=="provider_record" and asset.name=="item.xml":
                 # Reuse feed parsing, not another HTML extraction path.

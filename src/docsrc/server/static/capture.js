@@ -572,7 +572,7 @@ async function showPage(page) {
   if(!selectedCollection)return;
   if(libraryBatchBusy)throw Error("Finish the library operation before navigating.");
   if(activePage==="library-page"&&page!=="library-page"){
-    ++libraryLoadEpoch;libraryLoading=false;resetTagSelection();clearLibrarySelection();
+    ++libraryLoadEpoch;libraryLoading=false;resetLibraryPagination();resetTagSelection();clearLibrarySelection();
   }
   cancelIndexConfirmation();activePage=page;rememberNavigation();
   for(const p of document.querySelectorAll(".dashboard-page"))p.hidden=p.id!==page;
@@ -2303,7 +2303,7 @@ async function openCapturedSource(source,version){
     if(epoch!==libraryLoadEpoch||collection!==selectedCollection||activePage!=="library-page")return;
     const record={...chosen,source_id:source,preview:value?{nodes:value.nodes,truncated:value.body_truncated??value.truncated}:null};
     clearLibrarySelection();results.replaceChildren();
-    libraryRows=chosen.is_current?[record]:[];libraryNext=null;field("library-next").hidden=true;
+    libraryRows=chosen.is_current?[record]:[];resetLibraryPagination();
     card=renderLibraryCard(record,"all",!chosen.is_current);
     results.append(card);syncLibrarySelection();
   }
@@ -2365,56 +2365,64 @@ function stageStatus(panel,item){
 function stageKey(item){return JSON.stringify([item.candidate_id,item.state,item.retrieval,item.revision,item.auto_acquire,!!item.tweet_preview,item.classifications??[]]);}
 function showAdmissionAssessment(parent,item){
   const value=item.classifications?.[0];
-  if(!value)return;
-  if(["classifier_disabled","archive_all_bypasses_classifier"].includes(value.reason)&&value.policy.archive==="all"&&value.outcome!=="delivery_pending")return;
+  if(!value||["classifier_disabled","archive_all_bypasses_classifier"].includes(value.reason))return;
   const panel=append(parent,"div","");panel.className="stage-classification";
-  append(panel,"strong","Admission assessment");
-  const dimensions=value.effective;
-  for(const [key,label] of [["relevance","Relevance"],["archival_value","Archival value"],["time_sensitivity","Time sensitivity"]]){
-    const d=dimensions[key],suffix=d.horizon&&d.horizon!=="unknown"?" · "+humanLabel(d.horizon):"";
-    quietText(panel,label+": "+humanLabel(d.label)+" · "+Math.round(100*d.confidence)+"%"+suffix);
+  if(!value.proposed){
+    // A missing inference is not three zero-confidence judgments.
+    if(value.reason)quietText(panel,"Not classified · "+humanLabel(value.reason));
+    return;
   }
-  if(value.reason&&!["archive_all_bypasses_classifier","classifier_disabled"].includes(value.reason))quietText(panel,humanLabel(value.reason)).classList.add("warning-text");
+  const dimensions=append(panel,"div","");dimensions.className="assessment-dimensions";
+  for(const [key,label] of [["relevance","Relevance"],["archival_value","Archival value"],["time_sensitivity","Time sensitivity"]]){
+    const d=value.effective[key],suffix=d.horizon&&d.horizon!=="unknown"?" · "+humanLabel(d.horizon):"";
+    const part=append(dimensions,"span","");part.className="assessment-dimension";
+    append(part,"strong",label+": ");append(part,"span",humanLabel(d.label)+" · "+Math.round(100*d.confidence)+"%"+suffix);
+  }
   if(value.rationale)quietText(panel,value.rationale);
-  if(value.outcome==="delivery_pending")quietText(panel,"Relevant non-archival material; eligible for private delivery custody.");
+}
+function sourceTitle(parent,title,types=[]){
+  const row=append(parent,"div","");row.className="source-title";
+  append(row,"h3",title);
+  for(const type of types)badge(row,type,"neutral");
+  return row;
 }
 function showTweetPost(target,value,{detail=false,author=false}={}){
   if(author)append(target,"strong",[value.author,value.handle?"@"+value.handle:null].filter(Boolean).join(" · "));
-  quietText(target,shortDate(value.published_at));
+  if(value.published_at)quietText(target,shortDate(value.published_at));
   append(target,"p",value.text).className="staged-tweet-text";
-  if(value.truncated)quietText(target,detail?"Preview limited; see original post.":"Loading the longer preview…");
-  link(target,"View original post",value.url);
+  if(value.truncated&&detail)quietText(target,"Preview limited; see original post.");
+  if(value.url)link(target,"View original post",value.url);
 }
-function showReplyContext(context,reference,post){
-  context.replaceChildren();
+function showReplyContext(context,post){
+  context.replaceChildren();context.hidden=!post;
+  if(!post)return;
   append(context,"strong","Replied-to post");
-  if(post)showTweetPost(context,post,{detail:true,author:true});
-  else {quietText(context,"Replied-to post unavailable");if(reference?.url)link(context,"View replied-to post",reference.url);}
+  expandableSource(context,target=>showTweetPost(target,post,{detail:true,author:true}));
 }
 function showTweetPreview(parent,preview,{detail=false}={}){
   const body=append(parent,"div","");body.className="staged-tweet-preview";
   if(preview.reply_to||preview.is_reply){
     const context=append(body,"blockquote","");context.className="staged-reply-context";
-    showReplyContext(context,preview.reply_to,preview.reply_to?.post);
+    showReplyContext(context,preview.reply_to?.post);
   }
-  if(preview.reply_to||preview.is_reply)badge(body,"Reply");
-  showTweetPost(body,preview,{detail,author:false});
+  const focal=append(body,"div","");
+  expandableSource(focal,target=>showTweetPost(target,preview,{detail,author:false}));
   if(preview.quote&&preview.quote.url!==preview.reply_to?.post?.url){
     const quote=append(body,"blockquote","");quote.className="staged-quote-context";
-    append(quote,"strong","Quoted post · "+[preview.quote.author,"@"+preview.quote.handle].filter(Boolean).join(" · "));
-    showTweetPost(quote,preview.quote,{detail});
+    append(quote,"strong","Quoted post · "+[preview.quote.author,preview.quote.handle?"@"+preview.quote.handle:null].filter(Boolean).join(" · "));
+    expandableSource(quote,target=>showTweetPost(target,preview.quote,{detail}));
   }
   return body;
 }
 let replyPreviewBusy=false;
 const replyPreviewCache=new Map(),replyPreviewCooldown=new Map();
 function queueReplyContext(card,item){
-  const reference=(item.tweet_preview||item.reply_preview)?.reply_to;
-  if(!reference||reference.post||!["inbox","filtered"].includes(item.state))return;
+  const preview=item.tweet_preview||item.reply_preview,reference=preview?.reply_to;
+  if(!preview||!(reference||preview.is_reply)||reference?.post||!["inbox","filtered"].includes(item.state))return;
   const context=card.row.querySelector(".staged-reply-context");
   if(!context)return;
   const scope=browserSession?.installation+"|"+selectedCollection;
-  card.replyContext={reference,context,item,scope,state:"queued"};
+  card.replyContext={reference,preview,context,item,scope,state:"queued"};
   void pumpReplyContexts();
 }
 async function pumpReplyContexts(){
@@ -2424,12 +2432,11 @@ async function pumpReplyContexts(){
     while(activePage==="staging-page"&&!document.hidden&&!sessionSuspended){
       const card=[...stageCards.values()].find(c=>c.replyContext?.state==="queued"&&c.row.isConnected);
       if(!card)break;
-      const pending=card.replyContext,{reference,context,item,scope}=pending;
+      const pending=card.replyContext,{reference,preview,context,item,scope}=pending;
       const valid=()=>scope===browserSession?.installation+"|"+selectedCollection&&
         stageCards.get(item.candidate_id)===card&&context.isConnected;
       pending.state="loading";
-      if(valid()){context.replaceChildren();append(context,"strong","Replied-to post");quietText(context,"Loading replied-to post…");}
-      const key=scope+"|"+reference.url;
+      const key=scope+"|"+(reference?.url||preview.url);
       let response=replyPreviewCache.get(key);
       if(!response&&(replyPreviewCooldown.get(scope)||0)<=Date.now()){
         try{
@@ -2439,14 +2446,12 @@ async function pumpReplyContexts(){
             replyPreviewCache.set(key,response);
             if(replyPreviewCache.size>128)replyPreviewCache.delete(replyPreviewCache.keys().next().value);
           }
-        }catch{/* Parent availability never blocks review or Save. */}
+        }catch{/* An unavailable parent is not a placeholder for content. */}
       }
       pending.state="done";
       if(valid()){
-        showReplyContext(context,reference,response?.post);
-        if(!response?.post){
-          const retry=button(context,"Load replied-to post",()=>{pending.state="queued";retry.disabled=true;void pumpReplyContexts();},"quiet");
-        }
+        showReplyContext(context,response?.post);
+        if(response?.post&&preview.quote?.url===response.post.url)card.row.querySelector(".staged-quote-context")?.remove();
       }
     }
   }finally{replyPreviewBusy=false;}
@@ -2471,18 +2476,17 @@ function stageCard(item){
   const tweet=item.tweet_preview;
   const title=tweet?[tweet.author,"@"+tweet.handle].filter(Boolean).join(" · "):
     item.outputs?.[0]?.metadata?.title||item.input?.locator||item.input?.file?.name||"Staged source";
-  append(main,"h3",title);
+  const titleRow=sourceTitle(main,title,tweet&&(tweet.reply_to||tweet.is_reply)?["Reply"]:[]);
   const states=append(main,"div","");states.className="stage-states";stageStatus(states,item);
   const count=item.output_count>1?item.output_count+" documents":null;
   if(count)quietText(main,count);
-  if(tweet)showTweetPreview(main,tweet);
-  showAdmissionAssessment(main,item);
-
   const body=append(row,"div","");body.className="stage-card-body";
+  if(tweet)showTweetPreview(body,tweet);
+  showAdmissionAssessment(row,item);
   const footer=append(row,"footer","");footer.className="source-card-footer stage-card-actions";
-  const card={item,row,body,footer,state:awaitingAcquisition(item)?"waiting":"queued"};
+  const card={item,row,body,footer,titleRow,state:awaitingAcquisition(item)?"waiting":"queued"};
   if(card.state==="waiting")quietText(body,"Acquisition is pending. The acquired text will appear here when ready.");
-  else quietText(body,"Loading source…");
+  else if(!tweet)quietText(body,"Loading source…");
   return card;
 }
 async function pumpStageCards(){
@@ -2582,8 +2586,7 @@ async function runStageAction(card,item,action,label,key){
         await reviewAction({...item,revision:receipt.revision},action==="filter"?"restore":"filter");
         if(activePage==="staging-page")await list(stageOffset);void refreshNavigationCounts();
       });
-    }else field("status").textContent=action==="filter"?"Moved to Set aside. Open Staging → Set aside to restore it.":
-      action==="restore"?"Restored to Inbox. Review and approve it there.":label+" completed.";
+    }else field("status").textContent=label+" completed.";
     if(activePage==="staging-page")await list(stageOffset,true);
     feedback.remove();
   }catch(error){
@@ -2593,8 +2596,8 @@ async function runStageAction(card,item,action,label,key){
 }
 async function loadStageCard(card){
   card.state="loading";
-  const panel=card.body;panel.replaceChildren();card.footer.replaceChildren();
-  panel.setAttribute("aria-busy","true");quietText(panel,"Loading source…");
+  const panel=card.body;card.footer.replaceChildren();
+  panel.setAttribute("aria-busy","true");if(!panel.childNodes.length)quietText(panel,"Loading source…");
   const collection=selectedCollection;
   const valid=()=>collection===selectedCollection&&card.row.isConnected&&
     stageCards.get(card.item.candidate_id)===card;
@@ -2610,15 +2613,11 @@ async function loadStageCard(card){
     panel.replaceChildren();
     const tweet=item.tweet_preview||item.reply_preview;
     if(tweet){
-      const listed=card.row.querySelector(".staged-tweet-preview");
-      // Replies show the focal post and its immediate parent, even when
-      // the full thread has been acquired. Keep the exact Markdown download.
-      if(!tweet.reply_to&&!tweet.is_reply&&item.outputs?.some(output=>output.preview!==undefined))listed?.remove();
-      else if(tweet.reply_to||tweet.is_reply||card.item.tweet_preview?.truncated||card.item.tweet_preview?.quote?.truncated||
-              card.item.tweet_preview?.reply_to?.post?.truncated||
-              !!tweet.reply_to?.post!==!!card.item.tweet_preview?.reply_to?.post||!listed){
-        listed?.remove();showTweetPreview(panel,tweet,{detail:true});
-      }
+      if((tweet.reply_to||tweet.is_reply)&&!card.titleRow.querySelector(".state-pill"))
+        badge(card.titleRow,"Reply","neutral");
+      // Prepared non-replies use their verified rendered Markdown.
+      if(tweet.reply_to||tweet.is_reply||!item.outputs?.some(output=>output.preview!==undefined))
+        showTweetPreview(panel,tweet,{detail:true});
     }else if(item.retrieval==="unacquired")quietText(panel,"No acquired content. Acquire it before approval.");
     if(["failed","uncertain"].includes(item.retrieval))quietText(panel,"No verified prepared content. Retry acquisition explicitly if desired.");
     const base="/api/v2/staging/"+item.candidate_id;
@@ -2641,8 +2640,7 @@ async function loadStageCard(card){
             if(!valid())return;
             section.replaceChildren();
           }
-          renderSourceMarkdown(section,nodes);
-          if(truncated)quietText(section,"Preview limited; download the acquired Markdown for the rest.");
+          expandableSource(section,target=>{renderSourceMarkdown(target,nodes);if(truncated)quietText(target,"Preview limited; download the acquired Markdown for the rest.");});
         }
         artifacts.push({label:item.outputs.length>1?"Document "+(i+1)+" Markdown":"Acquired Markdown",url:base+"/artifact?"+new URLSearchParams({...selector,role:"markdown",name:"document.md"})});
         for(const asset of output.artifacts||[])artifacts.push({label:asset.name,url:base+"/artifact?"+new URLSearchParams({...selector,role:asset.role,name:asset.name,output:String(i+1)})});
@@ -2820,6 +2818,7 @@ function contentDisclosure(parent,label,path,initial=null){
 const MAX_LIBRARY_SELECTION=100;
 const librarySelection=new Map();
 let libraryRows=[],libraryLoadEpoch=0,libraryLoading=false,libraryBatchBusy=false,libraryFilterSignature="",libraryWithdrawn=false;
+let libraryApplied=null,libraryPaginationFailed=false;
 function closeLibraryAction(){
   const dialog=field("library-action-dialog");
   if(dialog?.open)dialog.close();
@@ -2882,14 +2881,15 @@ function syncLibrarySelection(){
     box.closest("section").classList.toggle("library-selected",box.checked);
   }
   for(const control of field("library-results").querySelectorAll(".library-card-action"))control.disabled=locked;
-  field("library-next").disabled=locked;
   field("show-withdrawn").disabled=libraryBatchBusy;
+  field("show-withdrawn").textContent=libraryWithdrawn?"Back to library":"Withdrawn sources";
   for(const el of field("library-filters").querySelectorAll("input,select,button"))el.disabled=libraryBatchBusy;
   const tagLocked=libraryBatchBusy;
   field("library-tag-controls").disabled=tagLocked;
   field("library-tag-tree-controls").disabled=tagLocked;
   for(const b of document.querySelectorAll("[data-library-tab]"))b.disabled=libraryBatchBusy;
   syncTagBranchSelection();
+  if(!locked)requestAnimationFrame(maybeLoadMoreLibrary);
 }
 function clearLibrarySelection(){
   librarySelection.clear();syncLibrarySelection();
@@ -3076,7 +3076,7 @@ function syncLibraryTabs(){
   field("library-layout").dataset.selecting=String(libraryTagSelecting);
   field("library-tag-browser").hidden=!tags;
   field("library-tag-context").hidden=!tags;
-  field("library-filters").hidden=tags;
+  field("library-filters").hidden=tags||libraryWithdrawn;
   field("show-withdrawn").hidden=tags;
   for(const b of document.querySelectorAll("[data-library-tab]"))
     b.setAttribute("aria-pressed",String(b.dataset.libraryTab===activeLibraryTab));
@@ -3086,7 +3086,7 @@ function syncLibraryTagChoice(){
     b.setAttribute("aria-pressed",String(b.dataset.libraryTag===librarySelectedTag));
 }
 function clearLibraryRowsForTagNavigation(){
-  libraryRows=[];libraryNext=null;field("library-next").hidden=true;
+  libraryRows=[];resetLibraryPagination();
   closeLibraryAction();field("library-results").replaceChildren();
 }
 async function selectLibraryTag(path){
@@ -3268,23 +3268,67 @@ async function applyTagEdit(input,plan,route,scope){
   if(activePage==="library-page"&&activeLibraryTab==="tags")showTagFeedback(message,{error:warning});
 }
 
+function resetLibraryPagination(){
+  libraryNext=null;libraryApplied=null;libraryPaginationFailed=false;
+  field("library-sentinel").hidden=true;field("library-pagination-status").replaceChildren();
+}
+function syncLibraryPagination(){
+  const sentinel=field("library-sentinel"),status=field("library-pagination-status");
+  sentinel.hidden=activePage!=="library-page"||libraryWithdrawn||libraryNext===null;
+  if(sentinel.hidden)return;
+  status.replaceChildren();
+  if(libraryLoading)status.textContent="Loading more sources…";
+  else if(libraryPaginationFailed){
+    status.append("Could not load more sources. ");
+    button(status,"Retry",()=>{libraryPaginationFailed=false;void loadMoreLibrary();},"quiet");
+  }
+}
+async function loadMoreLibrary(){
+  if(activePage!=="library-page"||libraryWithdrawn||libraryLoading||libraryBatchBusy||libraryTagSelecting||
+      libraryNext===null||!libraryApplied||libraryPaginationFailed||sessionSuspended)return;
+  try{await library(libraryNext,true,false);}
+  catch{libraryPaginationFailed=true;syncLibraryPagination();}
+}
+function maybeLoadMoreLibrary(){
+  const sentinel=field("library-sentinel");
+  if(!sentinel.hidden&&sentinel.getBoundingClientRect().top<=window.innerHeight+200)void loadMoreLibrary();
+}
+const libraryObserver=new IntersectionObserver(entries=>{
+  if(entries.some(e=>e.isIntersecting))maybeLoadMoreLibrary();
+},{rootMargin:"0px 0px 200px 0px"});
+libraryObserver.observe(field("library-sentinel"));
+async function refreshLibrarySuggestions(collection){
+  try{
+    const data=await call("/api/v2/library/suggestions");
+    if(collection!==selectedCollection||activePage!=="library-page")return;
+    for(const [id,values] of [["library-author-options",data.authors],["library-tag-options",data.tags]]){
+      const list=field(id);
+      list.replaceChildren(...values.map(v=>{const option=document.createElement("option");option.value=v;return option;}));
+    }
+  }catch{/* Search remains usable if suggestions are unavailable. */}
+}
 async function library(offset=0,keepSelection=false,refreshTags=true) {
-  if(libraryBatchBusy)throw Error("Finish the library deletion operation first.");
-  syncLibraryTabs();
+  if(libraryBatchBusy)throw Error("Finish the library operation first.");
+  const appendPage=offset>0;
+  if(appendPage&&(libraryLoading||libraryWithdrawn||offset!==libraryNext||!libraryApplied))return;
   const mode=activeLibraryTab,tagMode=mode==="tags",
-    origin=tagMode?libraryTagOrigin():field("library-source-tag-origin").value;
-  const filters=tagMode?{query:null,author:[],tags:librarySelectedTag?[librarySelectedTag]:[],since:null,until:null,tag_origin:origin}:
+    origin=appendPage?libraryApplied.origin:tagMode?libraryTagOrigin():field("library-source-tag-origin").value;
+  // Pagination uses the last submitted filter, not unfinished edits in the search form.
+  const filters=appendPage?libraryApplied.filters:tagMode?{query:null,author:[],tags:librarySelectedTag?[librarySelectedTag]:[],since:null,until:null,tag_origin:origin}:
     {query:field("library-keyword").value||null,
     author:field("library-author").value?[field("library-author").value]:[],
     tags:field("library-tag").value?[field("library-tag").value]:[],
     since:field("library-since").value||null,until:field("library-until").value||null,tag_origin:origin};
   const signature=JSON.stringify([mode,filters]),epoch=++libraryLoadEpoch,collection=selectedCollection;
+  if(appendPage&&(signature!==libraryFilterSignature||libraryApplied.collection!==collection))return;
   const scope=origin==="all"?"":origin==="manual"?"Manual tags · ":"Semantic tags · ";
   field("library-tag-context").textContent=scope+(librarySelectedTag?librarySelectedTag+" · includes child tags":origin==="all"?"All saved sources":"All sources with these tags");
-  if(!keepSelection||signature!==libraryFilterSignature||libraryWithdrawn){librarySelection.clear();offset=0;}
-  libraryFilterSignature=signature;libraryWithdrawn=false;syncLibrarySelection();
-  libraryLoading=true;syncLibrarySelection();
-  let data;
+  if(!appendPage){
+    if(!keepSelection||signature!==libraryFilterSignature||libraryWithdrawn)librarySelection.clear();
+    resetLibraryPagination();libraryFilterSignature=signature;libraryWithdrawn=false;
+  }
+  syncLibraryTabs();
+  libraryLoading=true;syncLibrarySelection();syncLibraryPagination();
   try{
     if(tagMode&&(refreshTags||!libraryTagsLoaded)){
       const tags=await call("/api/v2/library/tags?"+new URLSearchParams({origin}));
@@ -3292,22 +3336,33 @@ async function library(offset=0,keepSelection=false,refreshTags=true) {
       libraryTagTree=buildLibraryTagTree(tags.items);libraryTagSourceCount=tags.source_count;
       libraryTagsLoaded=true;renderLibraryTags();
     }
-    data=await call("/api/v2/library/search",{...filters,limit:25,offset,dashboard_previews:true});
+    const data=await call("/api/v2/library/search",{...filters,limit:25,offset,dashboard_previews:true});
+    if(epoch!==libraryLoadEpoch||collection!==selectedCollection||activePage!=="library-page")return;
+    const panel=field("library-results"),scrollPosition=appendPage?window.scrollY:null;
+    if(!appendPage){
+      closeLibraryAction();panel.replaceChildren();libraryRows=[];
+    }
+    const existing=new Set(libraryRows.map(row=>row.source_id));
+    for(const row of data.items){
+      // An overlapping live page must not duplicate cards or silently select a changed revision.
+      if(existing.has(row.source_id))continue;
+      if(librarySelection.has(row.source_id)&&librarySelection.get(row.source_id).version_id!==row.version_id)
+        librarySelection.delete(row.source_id);
+      libraryRows.push(row);existing.add(row.source_id);panel.append(renderLibraryCard(row,origin));
+    }
+    if(!appendPage&&!libraryRows.length)emptyState(panel,"No matching saved sources.");
+    if(!appendPage&&data.unindexed)append(panel,"p",data.unindexed+" unindexed sources require reconciliation.");
+    // The sentinel moves as rows are inserted above it; never follow that movement.
+    if(scrollPosition!==null&&window.scrollY!==scrollPosition)window.scrollTo({top:scrollPosition,behavior:"auto"});
+    libraryApplied={origin,filters,collection};
+    libraryNext=Number.isSafeInteger(data.next_offset)&&data.next_offset>offset?data.next_offset:null;
+    if(!appendPage&&!tagMode)void refreshLibrarySuggestions(collection);
+  }finally{
+    if(epoch===libraryLoadEpoch){
+      libraryLoading=false;syncLibrarySelection();syncLibraryPagination();
+      requestAnimationFrame(maybeLoadMoreLibrary);
+    }
   }
-  finally{if(epoch===libraryLoadEpoch){libraryLoading=false;syncLibrarySelection();}}
-  if(epoch!==libraryLoadEpoch||collection!==selectedCollection||activePage!=="library-page")return;
-  const panel=field("library-results");closeLibraryAction();panel.replaceChildren();
-  libraryRows=data.items;
-  for(const row of data.items) {
-    // A newly accepted version must be selected explicitly.
-    if(librarySelection.has(row.source_id)&&librarySelection.get(row.source_id).version_id!==row.version_id)
-      librarySelection.delete(row.source_id);
-    panel.append(renderLibraryCard(row,origin));
-  }
-  if(!data.items.length)emptyState(panel,"No matching saved sources.");
-  if(data.unindexed)append(panel,"p",data.unindexed+" unindexed sources require reconciliation.");
-  libraryNext=data.next_offset;field("library-next").hidden=libraryNext===null;
-  syncLibrarySelection();
 }
 function renderLibraryCard(row,origin,historical=false){
   const section=document.createElement("section");section.className="library-card";
@@ -3319,9 +3374,9 @@ function renderLibraryCard(row,origin,historical=false){
     check.setAttribute("aria-label","Select "+row.metadata.title);
     check.onchange=report(()=>setLibrarySelected(row,check.checked));
   }
-  append(heading,"h3",row.metadata.title);
-  if(row.kind==="book")quietText(section,"Book");
-  else quietText(section,[historical?"Historical capture":null,row.date_key||row.metadata.published_at,
+  if(historical)heading.classList.add("no-selection");
+  sourceTitle(heading,row.metadata.title,[...(row.kind==="book"?["Book"]:[]),...(historical?["Historical capture"]:[])]);
+  if(row.kind!=="book")quietText(section,[row.date_key||row.metadata.published_at,
     ...row.metadata.authors].filter(Boolean).join(" · "));
   if(row.semantic_summary&&row.kind!=="book")append(section,"p",row.semantic_summary).className="source-summary";
   const tags=[...new Set([...(origin==="semantic"?[]:row.metadata.tags||[]),
@@ -3330,8 +3385,7 @@ function renderLibraryCard(row,origin,historical=false){
   const base="/api/v2/library/"+row.source_id,version=base+"/versions/"+row.version_id;
   if(row.kind!=="book"&&row.preview){
     const body=append(section,"div","");body.className="library-source-body";
-    renderSourceMarkdown(body,row.preview.nodes);
-    if(row.preview.truncated)quietText(body,"Preview truncated. Download the full Markdown.");
+    expandableSource(body,target=>{renderSourceMarkdown(target,row.preview.nodes);if(row.preview.truncated)quietText(target,"Preview limited; download the full Markdown.");});
   }
   const footer=append(section,"footer","");footer.className="toolbar source-card-footer";
   if(!historical){
@@ -3345,21 +3399,25 @@ function renderLibraryCard(row,origin,historical=false){
 }
 field("library-filters").onsubmit=report(()=>library());
 field("library-source-tag-origin").onchange=report(()=>library());
-field("library-next").onclick=report(()=>library(libraryNext,true,false));
 field("show-withdrawn").onclick=report(async()=>{
-  if(librarySelectionLocked())return;
+  if(libraryBatchBusy)return;
+  if(libraryWithdrawn){await library();return;}
   const epoch=++libraryLoadEpoch,collection=selectedCollection;
-  const data=await call("/api/v2/library/withdrawn");
-  if(epoch!==libraryLoadEpoch||collection!==selectedCollection||activePage!=="library-page")return;
-  libraryWithdrawn=true;libraryRows=[];clearLibrarySelection();
-  const panel=field("library-results");
-  closeLibraryAction();panel.replaceChildren();field("library-next").hidden=true;
-  for(const item of data.items){
-    const row=append(panel,"section",item.source_id+" · withdrawn");row.dataset.sourceId=item.source_id;
-    const footer=append(row,"footer","");footer.className="toolbar source-card-footer";
-    button(footer,"Delete",()=>deletionPlan(item),"danger library-card-action");
+  libraryLoading=true;resetLibraryPagination();syncLibrarySelection();
+  try{
+    const data=await call("/api/v2/library/withdrawn");
+    if(epoch!==libraryLoadEpoch||collection!==selectedCollection||activePage!=="library-page")return;
+    libraryWithdrawn=true;libraryRows=[];librarySelection.clear();syncLibraryTabs();
+    const panel=field("library-results");closeLibraryAction();panel.replaceChildren();
+    for(const item of data.items){
+      const row=append(panel,"section",item.source_id+" · withdrawn");row.dataset.sourceId=item.source_id;
+      const footer=append(row,"footer","");footer.className="toolbar source-card-footer";
+      button(footer,"Delete",()=>deletionPlan(item),"danger library-card-action");
+    }
+    if(!data.items.length)emptyState(panel,"No withdrawn sources.");
+  }finally{
+    if(epoch===libraryLoadEpoch){libraryLoading=false;syncLibrarySelection();syncLibraryPagination();}
   }
-  if(!data.items.length)emptyState(panel,"No withdrawn sources.");syncUndoRows();
 });
 async function deletionPlan(record){
   if(librarySelectionLocked()||activePage!=="library-page")return;
@@ -4491,6 +4549,39 @@ function updateReviewBulk(){
 // elements/attributes, image requests, or same-tab navigation.
 const markdownTags=new Set(["p","h1","h2","h3","h4","h5","h6","blockquote","ul","ol","li",
   "em","strong","s","a","span","code","pre","br","hr","table","thead","tbody","tr","th","td"]);
+const SOURCE_PREVIEW_CHARS=1800;
+function expandableSource(parent,render){
+  const full=document.createElement("div");full.className="source-reading-text";
+  render(full);
+  const text=full.textContent||"";
+  const long=text.length>SOURCE_PREVIEW_CHARS||
+    full.querySelectorAll("p,li,blockquote,pre,tr,h1,h2,h3,h4,h5,h6").length>24||
+    (text.match(/\n/g)||[]).length>24;
+  if(!long){parent.append(full);return;}
+  const reader=append(parent,"div","");reader.className="source-reading";
+  const clip=document.createElement("div");clip.className="source-reading-text source-reading-clipped";
+  const range=document.createRange();range.setStart(full,0);
+  let remaining=SOURCE_PREVIEW_CHARS;
+  const walker=document.createTreeWalker(full,NodeFilter.SHOW_TEXT);
+  let node;
+  while((node=walker.nextNode())){
+    if(node.length>=remaining){range.setEnd(node,remaining);break;}
+    remaining-=node.length;
+  }
+  if(!node)range.setEnd(full,full.childNodes.length);
+  clip.append(range.cloneContents());reader.append(clip);
+  const toolbar=append(reader,"div","");toolbar.className="source-reading-toggle";
+  const toggle=button(toolbar,"Expand",()=>{
+    const expanded=toggle.getAttribute("aria-expanded")==="true";
+    // Keep the reading position when collapsing from a deeply scrolled body.
+    if(expanded){
+      full.replaceWith(clip);reader.classList.remove("expanded");
+      if(reader.getBoundingClientRect().bottom<100)reader.scrollIntoView({block:"start",behavior:"auto"});
+    }else {clip.replaceWith(full);reader.classList.add("expanded");}
+    toggle.textContent=expanded?"Expand":"Collapse";toggle.setAttribute("aria-expanded",String(!expanded));
+  },"quiet");
+  toggle.setAttribute("aria-expanded","false");
+}
 function renderSourceMarkdown(parent,nodes){
   const body=document.createElement("div");body.className="rendered-markdown";
   function addChildren(target,children,depth=0){

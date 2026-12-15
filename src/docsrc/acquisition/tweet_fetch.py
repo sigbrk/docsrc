@@ -268,7 +268,7 @@ class LiveTweetFetcher:
     def parent(node):
         reply = node.get('replying_to')
         if isinstance(reply, dict):
-            return str(reply.get('post') or ''), str(reply.get('screen_name') or '').lower()
+            return str(reply.get('post') or node.get('replying_to_status') or ''), str(reply.get('screen_name') or '').lower()
         return str(node.get('replying_to_status') or ''), str(reply or '').lower()
 
     def fx_data(self, url, sid):

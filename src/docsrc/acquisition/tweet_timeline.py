@@ -142,18 +142,129 @@ def validate_reply_parent(value: object,reference: dict) -> dict:
     return node
 
 
-def fetch_reply_parent(reference: dict) -> dict:
-    """One bounded public status lookup; no thread, translation or media."""
+def _status_json(path: str, get: Fetcher | None=None) -> dict:
+    url=f"https://{HOST}/{path}"
+    raw=get(url,MAX_RECORD_BYTES,HOST) if get is not None else live_http(url,limit=MAX_RECORD_BYTES,retries=1)
+    if not isinstance(raw,bytes) or not raw or len(raw)>MAX_RECORD_BYTES:
+        raise ValueError("invalid status response size")
+    response=json.loads(raw)
+    if not isinstance(response,dict) or response.get("code")!=200:
+        raise ValueError("status unavailable")
+    return response
+
+
+def fetch_reply_parent(reference: dict, get: Fetcher | None=None) -> dict:
+    """One bounded public status lookup; no media."""
     sid=reference["id"]
     if not isinstance(sid,str) or not re.fullmatch(r"\d{1,25}",sid):
         raise ValueError("invalid replied-to status identity")
-    raw=live_http(f"https://{HOST}/i/status/{sid}",limit=MAX_RECORD_BYTES,retries=1)
-    if not isinstance(raw,bytes) or not raw or len(raw)>MAX_RECORD_BYTES:
-        raise ValueError("invalid replied-to status response size")
-    response=json.loads(raw)
-    if not isinstance(response,dict) or response.get("code")!=200:
-        raise ValueError("replied-to status unavailable")
-    return validate_reply_parent(response.get("tweet"),reference)
+    return validate_reply_parent(_status_json("i/status/"+sid,get).get("tweet"),reference)
+
+
+def _resolved_reference(focal: dict, observed: dict | None=None) -> dict | None:
+    """A supplemental focal record may supply an ID omitted by the timeline.
+    Never substitute a different focal post or guess from thread order.
+    """
+    direct=reply_reference(focal)
+    if direct is not None or observed is None:
+        return direct
+    try:
+        original=validate_status(focal)
+        fresh=validate_status(observed,expected_id=live_node_id(original))
+        handle=normalize_twitter_author_key(original["author"]["screen_name"])
+        if normalize_twitter_author_key(fresh["author"]["screen_name"])!=handle:
+            return None
+        ref=reply_reference(fresh)
+        _,parent_handle=LiveTweetFetcher.parent(original)
+        expected=normalize_twitter_author_key(parent_handle)
+        if ref is not None and (not expected or not ref["handle"] or expected==ref["handle"]):
+            if expected and not ref["handle"]:
+                ref={**ref,"handle":expected,"url":f"https://x.com/{expected}/status/{ref['id']}"}
+            return ref
+    except (ValueError,TypeError,AttributeError,OverflowError):
+        pass
+    return None
+
+
+def retained_reply_context(focal: dict, observations: dict[str,bytes]) -> tuple[dict|None,dict|None]:
+    """Read the exact verified parent from the existing observation manifest."""
+    def decode(name):
+        raw=observations.get(name)
+        if raw is not None and 0<len(raw)<=MAX_RECORD_BYTES:
+            try:return json.loads(raw)
+            except (ValueError,UnicodeError):pass
+        return None
+    reference=_resolved_reference(focal,decode("reply-focal.json"))
+    if reference is None:
+        return None,None
+    for candidate in (focal.get("quote"),decode("reply-parent.json")):
+        try:return reference,validate_reply_parent(candidate,reference)
+        except (ValueError,TypeError,AttributeError,OverflowError):pass
+    return reference,None
+
+
+def resolve_reply_context(focal: dict, *, get: Fetcher | None=None,
+                          reference: dict|None=None, cache: dict|None=None) -> tuple[dict,dict,dict|None]:
+    """Resolve the immediate parent before approval, even for handle-only replies.
+    Only an explicitly identified parent is eligible; a thread may supply it.
+    """
+    reference=reference or reply_reference(focal)
+    observed=None
+    parent=None
+    if reference is None:
+        sid=live_node_id(focal)
+        if not sid or not re.fullmatch(r"\d{1,25}",sid):
+            raise ValueError("missing focal status identity")
+        observed=_status_json("i/status/"+sid,get).get("tweet")
+        reference=_resolved_reference(focal,observed)
+        if reference is None:
+            thread=_status_json("2/thread/"+sid,get)
+            observed=thread.get("status")
+            reference=_resolved_reference(focal,observed)
+            if reference is not None and isinstance(thread.get("thread"),list):
+                for candidate in thread["thread"][:MAX_PAGE_SIZE]:
+                    try:
+                        parent=validate_reply_parent(candidate,reference)
+                        break
+                    except (ValueError,TypeError,AttributeError,OverflowError):
+                        continue
+        if reference is None:
+            raise ValueError("provider did not identify the immediate parent")
+    if parent is None:
+        try:parent=validate_reply_parent(focal.get("quote"),reference)
+        except (ValueError,TypeError,AttributeError,OverflowError):pass
+    key=(reference["id"],reference["handle"])
+    if parent is None and cache is not None:
+        parent=cache.get(key)
+    if parent is None:
+        parent=fetch_reply_parent(reference,get)
+    if cache is not None:cache[key]=parent
+    return reference,parent,observed
+
+
+def enrich_reply_observation(request: AcquisitionRequest, get: Fetcher, cache: dict) -> AcquisitionRequest:
+    """Enrich one new frozen discovery without changing its canonical revision.
+    Context remains private observation evidence, not an independent source.
+    """
+    record=next((a for a in request.evidence if a.role=="tweet_record" and a.name=="timeline-content.json"),None)
+    if record is None:
+        return request
+    focal=validate_status(json.loads(record.data))
+    if not any(LiveTweetFetcher.parent(focal)):
+        return request
+    assets={a.name:a.data for a in request.observation_assets if a.role=="provider_record"}
+    reference,parent=retained_reply_context(focal,assets)
+    if parent is not None:
+        return request
+    _,parent,observed=resolve_reply_context(focal,get=get,reference=reference,cache=cache)
+    extra=[Artifact("provider_record","reply-parent.json","application/json",_json(_content(parent)))]
+    if observed is not None:
+        extra.append(Artifact("provider_record","reply-focal.json","application/json",_json(_content(observed))))
+    if any(len(a.data)>MAX_RECORD_BYTES for a in extra):
+        raise ValueError("reply observation exceeds byte budget")
+    names={a.name for a in extra}
+    return replace(request,observation_assets=tuple(a for a in request.observation_assets
+        if not (a.role=="provider_record" and a.name in names))+tuple(extra))
 
 
 def _json(value: object) -> bytes:

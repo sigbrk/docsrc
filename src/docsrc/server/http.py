@@ -201,7 +201,7 @@ class SearchInput(Strict):
 _METADATA_GET={"/api/v2/access","/api/v2/session","/api/v2/capabilities",
                "/api/v2/collections","/api/v2/overview","/api/v2/navigation-counts","/api/v2/operations","/api/v2/models/codex",
                "/api/v2/settings","/api/v2/connectors","/api/v2/connectors/status","/api/v2/connectors/classifier","/api/v2/consumers",
-               "/api/v2/library","/api/v2/library/tags","/api/v2/library/withdrawn","/api/v2/staging","/api/v2/staging/examples",
+               "/api/v2/library","/api/v2/library/tags","/api/v2/library/suggestions","/api/v2/library/withdrawn","/api/v2/staging","/api/v2/staging/examples",
                "/api/v2/index/status","/api/v2/index/topics","/api/v2/index/authors","/api/v2/index/author-review",
                "/api/v2/index/proposals","/api/v2/index/dossiers","/api/v2/index/reviews"}
 
@@ -923,6 +923,10 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 m=self._model(TagEditInput)
                 self._json(200,edit_branches(lib,actor,collection,m.paths,destination=m.destination,confirm=m.digest,tag_origin=m.tag_origin))
+            return
+        if path=="/api/v2/library/suggestions" and not post:
+            if parsed.query:raise ValueError("invalid library suggestions query")
+            self._json(200,Catalog(lib).suggestions(actor,collection))
             return
         if path=="/api/v2/library/tags" and not post:
             q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=1)

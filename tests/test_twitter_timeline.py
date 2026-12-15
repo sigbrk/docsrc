@@ -701,6 +701,80 @@ class TimelineTest(unittest.TestCase):
                     result=run_inline(stage.reply_context_steps(LOCAL_OWNER,candidate.candidate_id,candidate.revision))
                     self.assertIsNone(result["post"])
 
+    def test_new_reply_enriches_focal_only_reference_before_inference_and_staging(self):
+        from docsrc.core import admission_classifier as classifier
+        from docsrc.core.admission_policy import ClassifierSettings,SourcePolicy,Rubric
+        from test_admission_classifier import result,assessment
+        focal=node(42,text="Yes, I agree.",replying_to="other")
+        resolved={**focal,"replying_to_status":"40"}
+        parent=node(40,author="other",text="The economic model assumes a fixed discount rate.")
+        # This item never exposes an exact parent ID: it must go to review
+        # without an LLM request or guessed ancestor.
+        missing=node(43,replying_to="missing")
+        calls=[]
+        def get(url,*_):
+            path=urlsplit(url).path;calls.append(path)
+            if path.endswith("/statuses"):return page(focal,missing)
+            if path=="/i/status/42":value={"code":200,"tweet":resolved}
+            elif path=="/i/status/40":value={"code":200,"tweet":parent}
+            elif path=="/i/status/43":value={"code":200,"tweet":missing}
+            elif path=="/2/thread/43":value={"code":200,"status":missing,"thread":[parent]}
+            else:raise AssertionError(path)
+            return json.dumps(value).encode()
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            classifier.configure(lib,LOCAL_OWNER,"reference",0,ClassifierSettings(enabled=True,allow_hosted=True,
+                defaults=SourcePolicy(admission="review",archive="all_relevant",
+                    classifier=Rubric(research_interests="Economic modelling"))))
+            now=[NOW]
+            scheduler=Scheduler(lib,get=get,clock=lambda:now[0])
+            scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
+                settings={"accounts":[{"author_url":"https://x.com/fixture","media":"none"}]}))
+            with patch.object(classifier,"infer",return_value=result(assessment())) as infer:
+                polled=scheduler.poll(LOCAL_OWNER,"reference-twitter")
+                self.assertIsNone(polled["error_code"],polled)
+                infer.assert_called_once()
+                evidence=infer.call_args.args[2]["items"]
+                self.assertEqual(len(evidence),1)
+                self.assertIn("Yes, I agree.",evidence[0]["source"]["text"])
+                self.assertIn(parent["text"],evidence[0]["source"]["text"])
+                now[0]+=timedelta(seconds=15)
+                scheduler.poll(LOCAL_OWNER,"reference-twitter")
+                infer.assert_called_once()
+            self.assertEqual(calls.count("/i/status/42"),1)
+            self.assertEqual(calls.count("/i/status/40"),1)
+            self.assertEqual(calls.count("/i/status/43"),1)
+            self.assertEqual(calls.count("/2/thread/43"),1)
+            items=Staging(lib).list(LOCAL_OWNER)["items"]
+            self.assertEqual(len(items),2)
+            previews={item["tweet_preview"]["url"].rsplit("/",1)[-1]:item for item in items}
+            self.assertEqual(previews["42"]["tweet_preview"]["reply_to"]["post"]["text"],parent["text"])
+            self.assertEqual(previews["43"]["classifications"][0]["reason"],"insufficient_evidence")
+            self.assertEqual(len(lib.list(LOCAL_OWNER)),0)
+
+    def test_existing_handle_only_reply_resolves_exact_parent_before_approval(self):
+        from docsrc.core.io_steps import run_inline
+        focal=node(42,replying_to="other")
+        parent=node(40,author="other")
+        request=fetch_page("https://x.com/fixture",begin=BEGIN,end=NOW,include_replies=True,media="none",
+                           get=lambda *_:page(focal)).items[0].request
+        with open_installation(self.state) as (i,db):
+            stage=Staging(Library(i,db))
+            candidate=stage.stage(LOCAL_OWNER,IntakeRequest("handle-only","reference",AdmissionPolicy.STAGE,request))
+            before=stage.show(LOCAL_OWNER,candidate.candidate_id)
+            self.assertTrue(before["tweet_preview"]["is_reply"])
+            self.assertNotIn("reply_to",before["tweet_preview"])
+            def get(url,**_):
+                if url.endswith("/42"):value={**focal,"replying_to_status":"40"}
+                elif url.endswith("/40"):value=parent
+                else:raise AssertionError(url)
+                return json.dumps({"code":200,"tweet":value}).encode()
+            with patch("docsrc.acquisition.tweet_timeline.live_http",side_effect=get) as transport:
+                response=run_inline(stage.reply_context_steps(LOCAL_OWNER,candidate.candidate_id,candidate.revision))
+                self.assertEqual(transport.call_count,2)
+            self.assertEqual(response["post"]["text"],parent["text"])
+            self.assertEqual(stage.show(LOCAL_OWNER,candidate.candidate_id),before)
+
     def test_timeline_save_without_downloads_and_already_prepared(self):
         from docsrc.core.commands import ReviewCommand
         with open_installation(self.state) as (i,db):

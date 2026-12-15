@@ -57,6 +57,19 @@ class CatalogExportTest(unittest.TestCase):
             self.assertNotIn("preview",result)
             self.assertIn(b"Book contents",lib.read_markdown(LOCAL_OWNER,saved.source_id))
 
+    def test_library_autocomplete_includes_known_paths_and_is_collection_scoped(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);catalog=Catalog(lib)
+            self.save(lib,"alice",packet("alice","Research","Some research",authors=("Alice",),tags=("finance/credit",)))
+            catalog.configure_vocabulary(LOCAL_OWNER,("unused/topic",))
+            with db:db.execute("INSERT INTO collections VALUES ('private')")
+            private=Actor("private",frozenset({"private"}),can_save=True)
+            self.save(lib,"private",packet("private","Private","Private material",authors=("Private Author",),tags=("secret/topic",)),private,"private")
+            self.assertEqual(catalog.suggestions(LOCAL_OWNER),{"authors":["Alice"],"tags":["finance","finance/credit","unused","unused/topic"]})
+            self.assertEqual(catalog.suggestions(private,"private"),{"authors":["Private Author"],"tags":["secret","secret/topic"]})
+            with self.assertRaises(CoreError):
+                catalog.suggestions(private,"reference")
+
     def test_search_current_only_scope_nested_tags_and_date_precision(self):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db)

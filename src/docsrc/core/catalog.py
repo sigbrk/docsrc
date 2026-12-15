@@ -450,6 +450,16 @@ class Catalog:
                              (collection,))
         return {"items":[dict(row) for row in rows],"unindexed":self.missing_count(actor,collection)}
 
+    def suggestions(self, actor: Actor, collection: str = "reference") -> dict:
+        """Collection-scoped author names and known tag paths for search."""
+        authors=sorted({row["display"] for row in self.authors(actor,collection)["items"]},key=str.casefold)
+        tags={row["tag"] for row in self.tags(actor,collection,include_descendants=True)["items"]}
+        tags.update(self.vocabulary(actor,collection))
+        tags.update(row[0] for row in self.db.execute("SELECT path FROM semantic_topics WHERE collection=?",(collection,)))
+        # Include selectable ancestor paths of defined but unassigned tags.
+        tags.update("/".join(parts[:i]) for tag in tuple(tags) for parts in [tag.split("/")] for i in range(1,len(parts)))
+        return {"authors":authors,"tags":sorted(tags,key=str.casefold)}
+
     def tags(self, actor: Actor, collection: str = "reference", *, tag_origin: str = "all",
              include_descendants: bool = False) -> dict:
         """Count direct assignments, or distinct sources per populated subtree."""

@@ -54,7 +54,8 @@ def _tweet_post_preview(value: object,limit: int,expected_id: str|None=None) -> 
             "handle":handle,"published_at":status_time(node).isoformat(),
             "url":f"https://x.com/{handle}/status/{node['id']}",
             "text":text[:limit],"truncated":len(text)>limit,
-            "has_media":bool(node.get("media")),"is_reply":bool(parent or parent_handle)}
+            "has_media":bool(node.get("media")),"is_reply":bool(parent or parent_handle),
+            "reply_handle":normalize_twitter_author_key(parent_handle)}
 
 
 def _timeline_preview(directory: Path, request: dict, *, detail: bool) -> dict | None:
@@ -62,7 +63,7 @@ def _timeline_preview(directory: Path, request: dict, *, detail: bool) -> dict |
     if request.get("profile")!="tweet":
         return None
     from docsrc.acquisition.tweet_identity import live_status_id
-    from docsrc.acquisition.tweet_timeline import MAX_RECORD_BYTES,reply_reference,validate_reply_parent
+    from docsrc.acquisition.tweet_timeline import MAX_RECORD_BYTES,retained_reply_context
     records=[entry for entry in request["evidence"]
              if (entry["role"],entry["name"])==("tweet_record","timeline-content.json")]
     if len(records)!=1 or not 0<records[0]["size"]<=MAX_RECORD_BYTES:
@@ -81,24 +82,16 @@ def _timeline_preview(directory: Path, request: dict, *, detail: bool) -> dict |
             result["quote"]=_tweet_post_preview(node["quote"],8192 if detail else 2048)
         except (ValueError,TypeError,AttributeError,OverflowError):
             pass
-    reference=reply_reference(node)
-    if reference is not None:
-        result["reply_to"]=reference
-        candidates=[node.get("quote")]
-        for entry in request.get("observation_assets",[]):
-            if ((entry["role"],entry["name"])==("provider_record","reply-parent.json")
+    observations={}
+    for entry in request.get("observation_assets",[]):
+        if (entry["role"]=="provider_record" and entry["name"] in {"reply-focal.json","reply-parent.json"}
                 and 0<entry["size"]<=MAX_RECORD_BYTES):
-                data=verify(directory/entry["sha256"],entry["sha256"],entry["size"])
-                try:
-                    candidates.append(json.loads(data))
-                except (ValueError,UnicodeError):
-                    pass
-        for parent in candidates:
-            try:
-                reference["post"]=_tweet_post_preview(validate_reply_parent(parent,reference),8192 if detail else 2048)
-                break
-            except (ValueError,TypeError,AttributeError,OverflowError):
-                continue
+            observations[entry["name"]]=verify(directory/entry["sha256"],entry["sha256"],entry["size"])
+    reference,parent=retained_reply_context(node,observations)
+    if reference is not None:
+        if parent is not None:
+            reference["post"]=_tweet_post_preview(parent,8192 if detail else 2048)
+        result["reply_to"]=reference
     return result
 
 
@@ -109,7 +102,7 @@ def _prepared_reply_preview(directory: Path,plan: dict,timeline: dict|None=None)
     only the focal post and its exact immediate parent. Never use an
     adjacent thread element as a guessed parent.
     """
-    from docsrc.acquisition.tweet_timeline import MAX_RECORD_BYTES,reply_reference,validate_reply_parent,validate_status
+    from docsrc.acquisition.tweet_timeline import MAX_RECORD_BYTES,_resolved_reference,reply_reference,validate_reply_parent,validate_status
     from docsrc.acquisition.tweet_identity import live_node_id
     if plan["kind"]!="packets" or len(plan["packets"])!=1:
         return None
@@ -117,7 +110,7 @@ def _prepared_reply_preview(directory: Path,plan: dict,timeline: dict|None=None)
     identity=packet["identity"]
     if identity["namespace"]!="tweet_status" or packet["provenance"]["producer"]!="native-tweet-fetch":
         return None
-    if timeline is not None and (not timeline.get("reply_to") or timeline["reply_to"].get("post")):
+    if timeline is not None and (not (timeline.get("is_reply") or timeline.get("reply_to")) or (timeline.get("reply_to") or {}).get("post")):
         return None
     nodes={}
     remaining=4*MAX_RECORD_BYTES
@@ -144,7 +137,13 @@ def _prepared_reply_preview(directory: Path,plan: dict,timeline: dict|None=None)
     focal=nodes.get(identity["external_id"])
     if timeline is not None:
         result=timeline
-        reference=result["reply_to"]
+        reference=result.get("reply_to")
+        if reference is None and focal is not None:
+            original={"id":identity["external_id"],"url":result["url"],"text":result["text"],
+                      "created_at":result["published_at"],"author":{"screen_name":result["handle"]},
+                      "replying_to":result.get("reply_handle")}
+            reference=_resolved_reference(original,focal)
+            if reference is not None:result["reply_to"]=reference
     elif focal is not None:
         reference=reply_reference(focal)
         result=_tweet_post_preview(focal,32768,identity["external_id"])
@@ -687,7 +686,8 @@ class Staging:
         No registry transaction is held during the bounded provider lookup.
         """
         from urllib.error import HTTPError
-        from docsrc.acquisition.tweet_timeline import fetch_reply_parent
+        from docsrc.acquisition.tweet_timeline import resolve_reply_context
+        from docsrc.acquisition.tweet_identity import live_status_id
         from docsrc.connectors.twitter_schedule import provider_timing
         self._review_permission(actor,collection)
         def current():
@@ -701,15 +701,20 @@ class Staging:
         detail=self._summary(row,preview=True)
         preview=detail.get("tweet_preview") or detail.get("reply_preview")
         reference=preview.get("reply_to") if preview else None
-        if reference is None:
-            raise CoreError("no verified replied-to post reference")
-        if reference.get("post") is not None:
+        if not preview or not (reference or preview.get("is_reply")):
+            raise CoreError("candidate has no evidenced reply")
+        if reference and reference.get("post") is not None:
             return {"post":reference["post"],"retained":True}
         _,pause=provider_timing(self.db,datetime.now(timezone.utc))
         if pause:
             return {"post":None,"retained":False,"rate_limited":True}
         try:
-            parent=yield IO(lambda:fetch_reply_parent(reference))
+            # The already verified focal projection can identify the status
+            # even when the timeline omitted its immediate parent's ID.
+            focal={"id":live_status_id(preview["url"]),"url":preview["url"],"text":preview["text"],
+                   "created_at":preview["published_at"],"author":{"screen_name":preview["handle"]},
+                   "replying_to":preview.get("reply_handle")}
+            reference,parent,_=yield IO(lambda:resolve_reply_context(focal,reference=reference))
             post=_tweet_post_preview(parent,8192,reference["id"])
         except HTTPError as exc:
             current()
