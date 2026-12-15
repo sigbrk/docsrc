@@ -455,6 +455,10 @@ class Library:
             if self.db.execute("SELECT 1 FROM semantic_jobs WHERE collection=? AND state='running'",
                                (request.collection,)).fetchone():
                 raise Conflict("settle the running semantic job before changing tags")
+        from .transient import find as transient_version, reserved_source
+        admitted=transient_version(self.db,request.collection,packet) if adoption is None and request.resave_of is None else None
+        if admitted and (source is None or source["id"]==admitted["source_id"]):
+            version_id=admitted["version_id"]
         if source:
             source_id = source["id"]
             require_active(self.db,source_id,request.collection)
@@ -470,6 +474,8 @@ class Library:
                     alias_to_add = observed_identity
                 packet, tweet_match = combine(self, source, packet, tweet_match)
                 content_key = packet_fingerprint(packet)
+                if admitted and admitted["fingerprint"]!=content_key:
+                    version_id=uuid4().hex
             version = self.db.execute(
                 "SELECT id FROM versions WHERE source_id=? AND fingerprint=?",
                 (source_id, content_key),
@@ -508,7 +514,8 @@ class Library:
                     if os.path.lexists(self._path(previous[name])):
                         raise Conflict("replacement path is already occupied")
         else:
-            source_id = uuid4().hex
+            reserved=reserved_source(self.db,request.collection,packet.identity) if request.resave_of is None else None
+            source_id = reserved[0] if reserved else uuid4().hex
             canonical = packet.identity
             kind = classify_packet(packet, canonical.namespace)
             markdown_path = self._new_note_path(request.collection, kind, packet, source_id) if adoption is None else adoption.markdown_path
@@ -729,7 +736,7 @@ class Library:
                     raise IntegrityError("source no longer matches save intent")
                 write_projection(self.db, projection)
                 from .delivery import register_accepted
-                from .admission_classifier import delivery_allowed
+                from .admission_classifier import delivery_allowed, accepted_assessment
                 allowed=delivery_allowed(self.db,plan["collection"],plan["actor"],plan["request_id"])
                 # A metadata-only correction is not new source delivery consent.
                 if previous and plan["provenance"]["producer"]=="metadata-reconcile" and self.db.execute(
@@ -737,7 +744,9 @@ class Library:
                         (plan["collection"],previous["version_id"])).fetchone():
                     allowed=False
                 register_accepted(self,plan["collection"],plan["source_id"],plan["version_id"],
-                                  previous["version_id"] if previous else None,plan["accepted_at"],delivery_enabled=allowed)
+                                  previous["version_id"] if previous else None,plan["accepted_at"],delivery_enabled=allowed,
+                                  assessment=accepted_assessment(self.db,plan["collection"],plan["actor"],plan["request_id"],
+                                                                 plan["metadata"],plan["provenance"]["observed_at"]))
                 if plan["resave_of"] is not None:
                     digest=identity_digest(SourceIdentity(**plan["identity"]))
                     changed=self.db.execute("""DELETE FROM suppressed_identities

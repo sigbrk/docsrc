@@ -565,6 +565,7 @@ function applyTheme(value) {
 }
 try{applyTheme(localStorage.getItem("docsrc-appearance")||"system");}catch{applyTheme("system");}
 field("theme-select").onchange=()=>applyTheme(field("theme-select").value);
+let retentionRevision=0;
 async function consumers() {
   const data=await call("/api/v2/consumers");
   const panel=field("consumer-list");panel.replaceChildren();
@@ -572,7 +573,8 @@ async function consumers() {
     const row=append(panel,"section","");
     append(row,"h3",item.name);
     badge(row,item.state);
-    quietText(row,(item.backfill==="from_now"?"New versions only":"Existing current versions")+" · "+humanLabel(item.profile));
+    quietText(row,(item.backfill==="from_now"?"New versions only":"Existing current versions")+" · "+humanLabel(item.filter||item.profile));
+    if(item.max_age_seconds||item.horizon_seconds)quietText(row,"Expiry: "+[item.max_age_seconds?item.max_age_seconds/86400+" days":null,item.horizon_seconds?"Information horizon":null].filter(Boolean).join(" · "));
     countsRow(row,item.counts);
     detailList(collapsible(row,"Subscription details"),[["Subscription ID",item.id],["Token configured",item.credential_configured]]);
     const act=async(action)=>{
@@ -582,23 +584,64 @@ async function consumers() {
       field("status").textContent="Consumer "+action+" completed.";
     };
     if(item.state!=="revoked") {
+      if(item.filter){
+        const settings=collapsible(row,"Edit future delivery settings");
+        const filterLabel=append(settings,"label","Deliver ");
+        const filter=append(filterLabel,"select","");
+        for(const [value,label] of [["archived","Archived only"],["all_admitted","All admitted"],["relevant","Relevant documents"],["time_sensitive","Relevant and time-sensitive"]]){
+          const option=append(filter,"option",label);option.value=value;
+        }
+        filter.value=item.filter;
+        const ageLabel=append(settings,"label","Maximum queue age (seconds, optional) ");
+        const age=append(ageLabel,"input","");age.type="number";age.min="1";age.max=String(365*86400);age.value=item.max_age_seconds??"";
+        const horizonLabel=append(settings,"label","Cap by information horizon ");
+        const horizon=append(horizonLabel,"input","");horizon.type="checkbox";horizon.checked=!!item.horizon_seconds;
+        quietText(settings,"Changes apply to future offers only.");
+        button(settings,"Save delivery settings",async()=>{
+          await call("/api/v2/consumers/"+item.id+"/settings",{revision:item.revision,filter:filter.value,
+            max_age_seconds:age.value?Number(age.value):null,
+            horizon_seconds:horizon.checked?(item.horizon_seconds||{hours:86400,days:604800,weeks:2419200}):null});
+          await consumers();
+        });
+      }
       button(row,item.state==="active"?"Pause":"Resume",()=>act(item.state==="active"?"pause":"resume"));
       button(row,"Revoke subscription",()=>act("revoke"),"danger");
     }
   }
   if(!data.items.length)emptyState(panel,"No consumers configured.");
+  const retention=await call("/api/v2/consumers/retention");
+  retentionRevision=retention.revision;
+  field("transient-grace").value=retention.grace_seconds/3600;
+  field("recovery-ttl").value=retention.recovery_seconds===null?"":retention.recovery_seconds/86400;
 }
 field("consumer-create").onsubmit=report(async()=>{
-  await call("/api/v2/consumers",{name:field("consumer-name").value,backfill:field("consumer-backfill").value});
+  const filter=field("consumer-filter").value||null;
+  await call("/api/v2/consumers",{name:field("consumer-name").value,backfill:field("consumer-backfill").value,
+    filter,max_age_seconds:field("consumer-ttl").value?Number(field("consumer-ttl").value)*86400:null,
+    horizon_seconds:field("consumer-horizon").checked?{hours:86400,days:604800,weeks:2419200}:null});
   field("consumer-name").value="";
   await consumers();
 });
+field("delivery-retention").onsubmit=report(async()=>{
+  const result=await call("/api/v2/consumers/retention",{revision:retentionRevision,
+    grace_seconds:Number(field("transient-grace").value)*3600,
+    recovery_seconds:field("recovery-ttl").value?Number(field("recovery-ttl").value)*86400:null});
+  retentionRevision=result.revision;
+  field("status").textContent="Retention settings saved.";
+});
+field("consumer-filter").onchange=()=>{
+  const expanded=!!field("consumer-filter").value;
+  field("consumer-ttl").disabled=!expanded;
+  field("consumer-horizon").disabled=!expanded;
+  if(!expanded){field("consumer-ttl").value="";field("consumer-horizon").checked=false;}
+};
+field("consumer-filter").onchange();
 let connectorKinds=[];
 let connectorLoad=0,connectorStatusLoad=0,connectorSignature="",connectorItems=[];
 let connectorEditPanel=null,connectorScheduler=null,connectorClassifier=null,classifierSignature="";
 const connectorBusy=new Set(),connectorPollAuthor=new Map(),connectorActivitySelection=new Map();
 const connectorCountLabels={replayed:"Already processed",staged:"Sent to staging",duplicate:"Library duplicates",
-  saved:"Saved",discarded:"Discarded",suppressed:"Suppressed"};
+  saved:"Saved",transient:"Admitted for delivery",discarded:"Discarded",suppressed:"Suppressed"};
 function connectorError(code){
   if(!code)return "";
   if(/^http_\d{3}$/.test(code)){
@@ -2166,7 +2209,7 @@ function showAdmissionAssessment(parent,item){
   }
   if(value.reason)quietText(panel,humanLabel(value.reason)).classList.add("warning-text");
   if(value.rationale)quietText(panel,value.rationale);
-  if(value.outcome==="delivery_pending")quietText(panel,"Relevant non-archival material; held privately until delivery-only admission is available.");
+  if(value.outcome==="delivery_pending")quietText(panel,"Relevant non-archival material; eligible for private delivery custody.");
 }
 function showTweetPost(target,value,{detail=false,author=false}={}){
   if(author)append(target,"strong",[value.author,value.handle?"@"+value.handle:null].filter(Boolean).join(" · "));
@@ -2472,6 +2515,29 @@ async function loadStageCard(card){
         action==="promote"||action==="acquire"?"primary":action==="discard"?"danger":action==="filter"?"":"quiet");
       if(action==="filter")control.title="Keep privately in Staging → Set aside; restore to Inbox later.";
       if(action==="refresh")control.title="Recheck the accepted-source baseline without downloading again.";
+    }
+    if(item.state==="inbox"&&item.retrieval==="ready"){
+      const override=append(actions,"div","");override.className="form-grid";
+      const choices=[["relevance",["relevant","irrelevant","uncertain"]],
+        ["archival_value",["durable","ephemeral","uncertain"]],
+        ["time_sensitivity",["time_sensitive","not_time_sensitive","uncertain"]],
+        ["horizon",["hours","days","weeks","unknown"]]];
+      const controls={};
+      for(const [key,values] of choices){
+        const label=append(override,"label",humanLabel(key));
+        const select=append(label,"select","");
+        const inherited=append(select,"option","Keep assessment");inherited.value="";
+        for(const value of values){const option=append(select,"option",humanLabel(value));option.value=value;}
+        controls[key]=select;
+      }
+      for(const [action,label] of [["deliver","Approve delivery only"],["archive_only","Archive only"]]){
+        button(override,label,async()=>{
+          const labels=Object.fromEntries(Object.entries(controls).filter(([,select])=>select.value).map(([key,select])=>[key,select.value]));
+          await call("/api/v2/staging/"+item.candidate_id+"/actions",
+            {request_id:requestId(),revision:item.revision,action,labels});
+          await list(stageOffset,true);
+        });
+      }
     }
     card.state="loaded";
     queueReplyContext(card,item);

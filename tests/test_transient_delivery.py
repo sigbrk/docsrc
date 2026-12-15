@@ -1,0 +1,174 @@
+"""Private custody, v2 offers and Git adapter qualification on synthetic fixtures."""
+from datetime import datetime, timedelta, timezone
+import importlib.util
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from uuid import uuid4
+
+from docsrc.core import delivery, transient
+from docsrc.core.collections import local_collection_actor
+from docsrc.core.commands import Conflict
+from docsrc.core.installation import initialize, open_installation
+from docsrc.core.library import Library
+from docsrc.core.models import AdmissionPolicy
+from docsrc.core.staging import Staging
+from docsrc.core.collection_transfer import (
+    activate_transfer, commit_transfer, export_transfer, import_transfer, plan_transfer,
+)
+from test_delivery import command, ack, start
+
+
+def assessment(now):
+    return {"effective": {
+        "relevance": {"label": "relevant", "confidence": .99},
+        "archival_value": {"label": "ephemeral", "confidence": .95},
+        "time_sensitivity": {"label": "time_sensitive", "confidence": .99, "horizon": "hours"},
+    }, "published_at": now.isoformat(), "observed_at": now.isoformat(), "assessed_at": now.isoformat()}
+
+
+def subscribe(lib, actor, name, filter, **kwargs):
+    created = delivery.create_subscription(lib, actor, "finance", name, "from_now", filter=filter, **kwargs)
+    return delivery.control_subscription(lib, actor, "finance", created["id"], created["revision"], "resume")
+
+
+class TransientTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.state = self.root / "state"
+        self.vault = self.root / "vault"
+        initialize(self.state, self.vault, collection="finance")
+
+    def snapshot(self):
+        return {str(p.relative_to(self.vault)): p.read_bytes() for p in self.vault.rglob("*") if p.is_file()}
+
+    def test_private_immutable_offers_expire_and_clean_up(self):
+        with open_installation(self.state) as (i, db):
+            lib = Library(i, db); actor = local_collection_actor(db, "finance")
+            before = self.snapshot()
+            legacy = start(lib, actor, "finance", "legacy")["id"]
+            relevant = subscribe(lib, actor, "relevant", "relevant")["id"]
+            timely = subscribe(lib, actor, "timely", "time_sensitive", max_age_seconds=5)["id"]
+            archived = subscribe(lib, actor, "archived", "archived")["id"]
+            now = datetime.now(timezone.utc)
+            packet = command("finance", "call", "private marker").input
+            accepted = transient.admit(lib, actor, "finance", packet, assessment(now), now=now)
+            self.assertEqual(self.snapshot(), before)
+            self.assertEqual(db.execute("SELECT count(*) FROM sources").fetchone()[0], 0)
+            self.assertEqual(transient.admit(lib, actor, "finance", packet, assessment(now))["event_id"], accepted["event_id"])
+            for sid in (legacy, archived):
+                self.assertIsNone(delivery.pull(lib, sid, now=now)["event"])
+            leased = delivery.pull(lib, relevant, now=now)
+            expiring = delivery.pull(lib, timely, now=now)
+            self.assertEqual(leased["event"], expiring["event"])
+            self.assertEqual(leased["schema"], delivery.EXT_CONTRACT)
+            for index, item in enumerate(leased["artifacts"]):
+                if item["role"] == "markdown":
+                    self.assertEqual(delivery.read_artifact(lib, relevant, accepted["event_id"], leased["lease_id"], index, now=now), packet.markdown)
+            receipt = ack(lib, relevant, leased, now=now)
+            future = now + timedelta(seconds=6)
+            with self.assertRaises(Conflict):
+                ack(lib, timely, expiring, now=future)
+            transient.configure(lib, actor, "finance", 0, 0, None)
+            transient.maintain(lib, "finance", now=future)
+            self.assertEqual(delivery.event_status(lib, timely, accepted["event_id"])["delivery_state"], "expired")
+            self.assertEqual(delivery.event_status(lib, relevant, accepted["event_id"])["access_state"], "expired")
+            self.assertEqual(ack(lib, relevant, leased, id=receipt["ack_id"], now=future), receipt)
+            self.assertFalse((self.state / "transient" / accepted["version_id"]).exists())
+            self.assertEqual(self.snapshot(), before)
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+
+    def test_promotion_keeps_identity_and_prior_offer(self):
+        with open_installation(self.state) as (i, db):
+            lib = Library(i, db); actor = local_collection_actor(db, "finance")
+            legacy = start(lib, actor, "finance", "legacy")["id"]
+            relevant = subscribe(lib, actor, "relevant", "relevant")["id"]
+            now = datetime.now(timezone.utc)
+            packet = command("finance", "call", "promotion marker").input
+            accepted = transient.admit(lib, actor, "finance", packet, assessment(now))
+            leased = delivery.pull(lib, relevant)
+            saved = transient.promote(lib, actor, "finance", accepted["version_id"], uuid4().hex)
+            self.assertEqual(saved.source_id, accepted["source_id"])
+            self.assertEqual(saved.version_id, accepted["version_id"])
+            self.assertEqual(delivery.pull(lib, relevant), leased)
+            permanent = delivery.pull(lib, legacy)
+            self.assertEqual(permanent["event"]["id"], accepted["event_id"])
+            self.assertNotEqual(permanent["event"]["manifest_digest"], leased["event"]["manifest_digest"])
+            ack(lib, relevant, leased)
+            self.assertIsNone(delivery.pull(lib, relevant)["event"])
+            self.assertEqual(db.execute("SELECT count(*) FROM delivery_events").fetchone()[0], 1)
+
+    def test_owner_review_independent_and_replay(self):
+        with open_installation(self.state) as (i, db):
+            lib = Library(i, db); actor = local_collection_actor(db, "finance")
+            sub = subscribe(lib, actor, "relevant", "relevant")["id"]
+            before = self.snapshot()
+            staged = Staging(lib).stage(actor, command("finance", "review", "manual", admission=AdmissionPolicy.STAGE))
+            request = uuid4().hex
+            result = transient.review(lib, actor, "finance", staged.candidate_id, staged.revision, request,
+                                      labels={"relevance": "relevant"})
+            self.assertEqual(result, transient.review(lib, actor, "finance", staged.candidate_id, staged.revision, request,
+                                                     labels={"relevance": "relevant"}))
+            lease = delivery.pull(lib, sub)
+            self.assertEqual(lease["event"]["assessment"]["effective"]["relevance"]["owner_override"], True)
+            self.assertEqual(self.snapshot(), before)
+            transient.review(lib, actor, "finance", staged.candidate_id, result["revision"], uuid4().hex, disposition="archive_only")
+            self.assertEqual(db.execute("SELECT count(*) FROM sources").fetchone()[0], 1)
+            self.assertEqual(delivery.pull(lib, sub), lease)
+
+    def test_private_payload_transfers_without_vault_projection(self):
+        with open_installation(self.state) as (i, db):
+            lib = Library(i, db); actor = local_collection_actor(db, "finance")
+            sub = subscribe(lib, actor, "all", "all_admitted")
+            now = datetime.now(timezone.utc)
+            packet = command("finance", "portable", "portable private marker").input
+            accepted = transient.admit(lib, actor, "finance", packet, assessment(now))
+            lease = delivery.pull(lib, sub["id"])
+            delivery.control_subscription(lib, actor, "finance", sub["id"], sub["revision"], "pause")
+            plan = plan_transfer(lib, "finance")
+            self.assertTrue(plan["can_export"], plan["blockers"])
+            bundle = self.root / "bundle"
+            export_transfer(lib, "finance", bundle, plan["snapshot_digest"])
+        restored = import_transfer(bundle, self.root / "restored")
+        with open_installation(self.state) as (i, db):
+            approval = commit_transfer(Library(i, db), "finance", restored["handoff"])
+        with open_installation(Path(restored["state"])) as (i, db):
+            lib = Library(i, db); actor = local_collection_actor(db, "finance")
+            activate_transfer(lib, "finance", approval)
+            delivery.control_subscription(lib, actor, "finance", sub["id"], sub["revision"] + 1, "resume")
+            replay = delivery.pull(lib, sub["id"])
+            self.assertEqual(replay["event"], lease["event"])
+            self.assertTrue((i.state / "transient" / accepted["version_id"]).is_dir())
+            self.assertEqual(db.execute("SELECT count(*) FROM sources").fetchone()[0], 0)
+
+
+class GitAdapterTest(unittest.TestCase):
+    def test_idempotent_remote_commit_and_revocation(self):
+        spec = importlib.util.spec_from_file_location("git_delivery", Path(__file__).parents[1] / "clients/git-delivery/consume.py")
+        adapter = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(adapter)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            remote, clone = root / "remote", root / "clone"
+            def git(*args):
+                return subprocess.run(["git", *map(str, args)], check=True, capture_output=True).stdout
+            git("init", "--bare", remote)
+            git("clone", remote, clone)
+            git("-C", clone, "config", "user.name", "Fixture")
+            git("-C", clone, "config", "user.email", "fixture@example.invalid")
+            git("-C", clone, "commit", "--allow-empty", "-m", "init")
+            git("-C", clone, "push", "origin", "HEAD:refs/heads/main")
+            repo = adapter.Repository(clone, str(remote), "main")
+            event = {"id": uuid4().hex, "kind": "accepted"}
+            files = {"document.md": b"private marker", "event.json": b"{}"}
+            first = repo.publish(event, files)
+            self.assertEqual(repo.publish(event, files), first)
+            self.assertEqual(git("-C", remote, "show", f"main:events/{event['id']}/document.md"), files["document.md"])
+            revoke = {"id": uuid4().hex, "kind": "withdraw", "accepted_event_id": event["id"]}
+            old = repo.publish(revoke, {"event.json": b"revoked"})
+            self.assertEqual(repo.publish(revoke, {"event.json": b"revoked"}), old)
+            self.assertFalse(repo.paths(old, "events/" + event["id"] + "/"))
+            self.assertEqual(git("-C", clone, "status", "--porcelain"), b"")

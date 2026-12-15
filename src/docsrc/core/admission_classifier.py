@@ -425,4 +425,42 @@ def delivery_allowed(db,collection: str,actor: str,request_id: str) -> bool:
         JOIN admission_decisions d ON (d.collection,d.actor,d.request_id)=(r.collection,r.actor,r.id)
         WHERE a.collection=? AND a.actor=? AND a.id=?""",
         (collection,actor,request_id,collection,actor,request_id))
+    if db.execute("""SELECT 1 FROM acquisition_requests a JOIN stage_candidates c
+        ON (c.collection,c.promotion_actor,c.promotion_id)=(a.collection,a.actor,a.parent_id)
+        JOIN delivery_ext_reviews r ON r.collection=c.collection AND r.candidate_id=c.id
+        WHERE a.collection=? AND a.actor=? AND a.id=? AND r.disposition='archive_only'""",
+        (collection,actor,request_id)).fetchone():
+        return False
     return all(json.loads(row["policy"])["delivery_enabled"] for row in rows)
+
+
+def public_assessment(row,metadata,observed_at):
+    """Only allowlisted effective judgments and times go to consumers."""
+    document={k:metadata.get(k) for k in ("title","authors","source_url")}
+    if row is None:
+        return {"document":document,"effective":uncertain(),"published_at":metadata.get("published_at"),
+                "observed_at":observed_at,"assessed_at":None}
+    return {"document":document,"effective":json.loads(row["effective"]) if isinstance(row["effective"],str) else row["effective"],
+            "published_at":metadata.get("published_at"),"observed_at":observed_at,
+            "assessed_at":row["finished_at"]}
+
+
+def accepted_assessment(db,collection,actor,request_id,metadata,observed_at):
+    row=db.execute("""SELECT d.effective,d.finished_at FROM admission_decisions d
+        WHERE d.collection=? AND d.actor=? AND d.request_id=? AND d.effective IS NOT NULL
+        UNION ALL SELECT d.effective,d.finished_at FROM acquisition_requests a JOIN stage_candidates c
+          ON (c.collection,c.promotion_actor,c.promotion_id)=(a.collection,a.actor,a.parent_id)
+        JOIN stage_requests r ON (r.collection,r.candidate_id)=(c.collection,c.id)
+        JOIN admission_decisions d ON (d.collection,d.actor,d.request_id)=(r.collection,r.actor,r.id)
+        WHERE a.collection=? AND a.actor=? AND a.id=? AND d.effective IS NOT NULL
+        ORDER BY finished_at DESC LIMIT 1""",(collection,actor,request_id,collection,actor,request_id)).fetchone()
+    manual=db.execute("""SELECT r.assessment,r.completed_at FROM acquisition_requests a JOIN stage_candidates c
+        ON (c.collection,c.promotion_actor,c.promotion_id)=(a.collection,a.actor,a.parent_id)
+        JOIN delivery_ext_reviews r ON r.collection=c.collection AND r.candidate_id=c.id
+        WHERE a.collection=? AND a.actor=? AND a.id=?
+        ORDER BY r.rowid DESC LIMIT 1""",(collection,actor,request_id)).fetchone()
+    if manual:
+        return {"document":{k:metadata.get(k) for k in ("title","authors","source_url")},
+                "effective":json.loads(manual["assessment"]),"published_at":metadata.get("published_at"),
+                "observed_at":observed_at,"assessed_at":manual["completed_at"],"owner_review":True}
+    return public_assessment(row,metadata,observed_at)

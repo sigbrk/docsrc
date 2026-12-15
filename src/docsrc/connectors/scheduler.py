@@ -23,7 +23,7 @@ from uuid import uuid4
 from docsrc.acquisition.dispatch import MULTI_PROFILES, acquisition_cache_key, validate_request
 from docsrc.acquisition.identity_hint import acquisition_identity
 from docsrc.acquisition.network import fetch, failure_detail, NetworkFailure, ProviderResponseError
-from docsrc.core.commands import Actor, Conflict, CoreError, IntegrityError, IntakeRequest, StageReceipt
+from docsrc.core.commands import Actor, Conflict, CoreError, IntegrityError, IntakeRequest, StageReceipt, ReviewCommand
 from docsrc.core.filesystem import MAX_PACKET_BYTES, checked_dir, fsync_dir, write_new
 from docsrc.core.intake import acquire_steps
 from docsrc.core import admission_classifier as classifier
@@ -923,14 +923,79 @@ class Scheduler:
                     actual_admission=AdmissionPolicy.AUTO_SAVE if assessment["outcome"]=="archive" else (
                         AdmissionPolicy.CLASSIFY if actual_admission==AdmissionPolicy.CLASSIFY else AdmissionPolicy.STAGE)
                 command=IntakeRequest(entry["request_id"],collection,actual_admission,value)
-                if assessment is not None and assessment["outcome"]=="filter":
-                    receipt=Staging(self.library).stage(actor,command,initial_filtered=True)
+                auto_delivery=False
+                if assessment is not None:
+                    policy=json.loads(assessment["policy"])
+                    effective=json.loads(assessment["effective"])
+                    auto_delivery=(policy["admission"]=="automatic" and policy["delivery_enabled"]
+                        and effective["relevance"]["label"]=="relevant" and assessment["outcome"] in {"delivery_pending","review"}
+                        and assessment["reason"] is None)
+                delivered=self.db.execute("""SELECT * FROM delivery_ext_intakes
+                    WHERE collection=? AND actor=? AND request_id=?""",(collection,actor.id,entry["request_id"])).fetchone()
+                if delivered:
+                    disposition="transient"
+                    candidate_id=delivered["candidate_id"] if delivered["keep_review"] else None
+                    if delivered["candidate_id"] and not delivered["keep_review"]:
+                        staging=Staging(self.library)
+                        row=staging._row(collection,delivered["candidate_id"])
+                        if row["state"]=="inbox":
+                            reviewer=Actor(actor.id,actor.collections,can_save=True,can_stage=True,can_review=True)
+                            yield from staging.review_steps(reviewer,ReviewCommand(
+                                "transient-release-"+fingerprint(entry["request_id"]),row["id"],row["revision"],"discard"),collection)
+                elif auto_delivery:
+                    from docsrc.core import transient
+                    staging=Staging(self.library)
+                    keep_review=assessment["outcome"]=="review"
+                    packets=(value,) if isinstance(value,DocumentPacket) else ()
+                    receipt=None
+                    if keep_review or not packets:
+                        receipt=staging.stage(actor,command)
+                        candidate_id=receipt.candidate_id
+                        row=staging._row(collection,candidate_id)
+                        # Never consume a manually submitted or explicitly
+                        # set-aside candidate merely because a connector overlaps.
+                        protected=self.db.execute("""SELECT 1 FROM stage_requests WHERE candidate_id=?
+                            AND actor NOT LIKE 'connector-%' UNION ALL SELECT 1 FROM review_requests
+                            WHERE candidate_id=? AND actor NOT LIKE 'connector-%'""",(candidate_id,candidate_id)).fetchone()
+                        if row["state"]!="inbox" or protected:
+                            packets=()
+                        else:
+                            reviewer=Actor(actor.id,actor.collections,can_save=True,can_stage=True,can_review=True)
+                            if row["retrieval"]=="unacquired":
+                                try:
+                                    yield from staging.review_steps(reviewer,ReviewCommand(
+                                        "transient-acquire-"+fingerprint(entry["request_id"]),candidate_id,row["revision"],"acquire"),collection)
+                                except CoreError:
+                                    pass
+                            row=staging._row(collection,candidate_id)
+                            packets=staging._packets(row) if row["retrieval"]=="ready" else ()
+                    if packets:
+                        self._fence(lease)
+                        for packet in packets:
+                            public=classifier.public_assessment(assessment,asdict(packet.metadata),packet.provenance.observed_at.isoformat())
+                            transient.admit(self.library,actor,collection,packet,public,
+                                            candidate_id=candidate_id if keep_review else None)
+                        with self.db:
+                            self.db.execute("INSERT INTO delivery_ext_intakes VALUES (?,?,?,?,?)",
+                                (collection,actor.id,entry["request_id"],candidate_id,int(keep_review)))
+                        disposition="transient"
+                        if candidate_id and not keep_review:
+                            row=staging._row(collection,candidate_id)
+                            reviewer=Actor(actor.id,actor.collections,can_save=True,can_stage=True,can_review=True)
+                            yield from staging.review_steps(reviewer,ReviewCommand(
+                                "transient-release-"+fingerprint(entry["request_id"]),candidate_id,row["revision"],"discard"),collection)
+                            candidate_id=None
+                    else:
+                        disposition=receipt.status if receipt else "staged"
                 else:
-                    receipt=yield from acquire_steps(self.library,actor,command,before_commit=lambda:self._fence(lease))
-                disposition=receipt.status
-                if isinstance(receipt,StageReceipt):
-                    candidate_id=receipt.candidate_id
-                if disposition not in {"saved","duplicate","staged","filtered","promoted","discarded"}:
+                    if assessment is not None and assessment["outcome"]=="filter":
+                        receipt=Staging(self.library).stage(actor,command,initial_filtered=True)
+                    else:
+                        receipt=yield from acquire_steps(self.library,actor,command,before_commit=lambda:self._fence(lease))
+                    disposition=receipt.status
+                    if isinstance(receipt,StageReceipt):
+                        candidate_id=receipt.candidate_id
+                if disposition not in {"saved","duplicate","staged","filtered","promoted","discarded","transient"}:
                     raise CoreError("connector item has not reached a durable disposition")
             # Once a shared core receipt exists, its stable request key makes
             # this small bookkeeping transaction replayable after a crash.

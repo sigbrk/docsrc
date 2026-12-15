@@ -59,6 +59,8 @@ def _blockers(library: Library, collection: str) -> list[str]:
         ("SELECT 1 FROM semantic_note_intents WHERE collection=?", "unfinished semantic note publication"),
         ("SELECT 1 FROM acquisition_groups WHERE collection=? AND completed_at IS NULL", "unfinished acquisition group"),
         ("SELECT 1 FROM stage_payloads WHERE collection=? AND status<>'owned'", "unfinished private payload cleanup"),
+        ("SELECT 1 FROM delivery_ext_transients WHERE collection=? AND state IN ('writing','cleanup')", "unfinished transient payload cleanup"),
+        ("SELECT 1 FROM delivery_ext_reviews WHERE collection=? AND completed_at IS NULL", "unfinished independent review"),
         ("SELECT 1 FROM stage_candidates WHERE collection=? AND (state IN ('promoting','promoted_cleanup','discarding') OR retrieval='acquiring')", "unfinished review action"),
         ("SELECT 1 FROM deletion_operations WHERE collection=? AND status='pending'", "unfinished source deletion"),
         ("SELECT 1 FROM connector_batches b JOIN connector_instances i ON i.id=b.instance_id WHERE i.collection=?", "unfinished connector batch; settle it before deletion"),
@@ -97,6 +99,10 @@ def withdraw(library: Library, actor: Actor, source_id: str, expected_version: s
         # Historical receipts and exact bytes remain, but normal reads are fenced.
         for row in library.db.execute("SELECT id FROM versions WHERE source_id=?",(source_id,)).fetchall():
             _event(library,collection,source_id,row["id"],"withdraw")
+        from .delivery import register_revocation
+        for row in library.db.execute("SELECT version_id FROM delivery_ext_transients WHERE collection=? AND source_id=?",
+                                      (collection,source_id)).fetchall():
+            register_revocation(library,collection,source_id,row["version_id"],"withdraw")
         library.db.execute("UPDATE sources SET visibility='withdrawn' WHERE id=?",(source_id,))
         clear_projection(library.db,source_id)
     refresh_enabled(library,collection)
@@ -302,6 +308,26 @@ def plan_delete(library: Library, actor: Actor, source_id: str, collection: str=
         groups.append({"actor":actor_id,"id":parent,"cache_key":parent_row["cache_key"],
                        "plan_digest":fingerprint(json.loads(group["plan"])),"children":siblings})
     candidates,dirs=_linked_staging(library,collection,source_id,identities,files,blockers)
+    # Transient custody is an independently verified state directory, not
+    # a vault representation. Include its exact ownership in the plan.
+    transients=[]
+    for record in db.execute("SELECT * FROM delivery_ext_transients WHERE collection=? AND source_id=? ORDER BY version_id",
+                             (collection,source_id)).fetchall():
+        transients.append({"version_id":record["version_id"],"state":record["state"]})
+        if record["state"]!="owned":
+            continue
+        relative="transient/"+record["version_id"]
+        blobs=_stage_entries(json.loads(record["plan"]))
+        try:
+            with directory(library.installation.state,path_parts(relative)) as fd:
+                if set(os.listdir(fd))!=set(blobs):
+                    raise IntegrityError("transient custody inventory changed")
+        except (CoreError,OSError) as exc:
+            blockers.append("cannot verify transient custody: "+str(exc))
+        dirs.append(relative)
+        for hash,size in sorted(blobs.items()):
+            files.append({"root":"state","path":relative+"/"+hash,"sha256":hash,"size":size,
+                          "owners":[["transient",record["version_id"]]],"action":"delete"})
     # All files are verified, even shared paths that will be preserved.
     if len(files)>MAX_FILES:
         blockers.append("deletion exceeds file count limit")
@@ -327,7 +353,7 @@ def plan_delete(library: Library, actor: Actor, source_id: str, collection: str=
           "consumer_deliveries":deletion_inventory(db,collection,source_id),
           "visibility":source["visibility"],"current_version_id":source["current_version_id"],
           "versions":versions,"requests":requests,"groups":groups,"candidates":candidates,
-          "staging_directories":dirs,"identity_digests":sorted(identity_digest(i) for i in identities),
+          "staging_directories":dirs,"transients":transients,"identity_digests":sorted(identity_digest(i) for i in identities),
           "files":files,"generated_views_to_invalidate":generated_views,"blockers":sorted(set(blockers))}
     return {**plan,"digest":fingerprint(plan),"can_delete":not blockers}
 
@@ -369,6 +395,9 @@ def delete(library: Library, actor: Actor, source_id: str, digest: str, collecti
         clear_projection(db,source_id)
         for version in plan["versions"]:
             _event(library,collection,source_id,version["id"],"delete")
+        from .delivery import register_revocation
+        for record in plan.get("transients",[]):
+            register_revocation(library,collection,source_id,record["version_id"],"delete")
         for item in plan["identity_digests"]:
             db.execute("INSERT INTO suppressed_identities VALUES (?,?,?)",(collection,item,source_id))
         for key in sorted({r["cache_key"] for r in [*plan["requests"],*plan["groups"]] if r["cache_key"]}):
@@ -613,6 +642,9 @@ def _purge_registry(library: Library, operation, plan: dict) -> None:
             db.execute("""UPDATE capture_requests SET note=NULL,rationale=NULL,confidence='unassessed' WHERE EXISTS
                 (SELECT 1 FROM stage_requests r WHERE (r.actor,r.collection,r.id)=(capture_requests.actor,capture_requests.collection,capture_requests.core_id)
                  AND r.candidate_id=?)""",(cid,))
+        for record in plan.get("transients",[]):
+            db.execute("""UPDATE delivery_ext_transients SET state='purged',plan=NULL,byte_size=0
+                WHERE collection=? AND version_id=?""",(collection,record["version_id"]))
         clear_projection(db,source)
         db.execute("DELETE FROM tweet_match_index WHERE source_id=?",(source,))
         db.execute("DELETE FROM aliases WHERE source_id=?",(source,))

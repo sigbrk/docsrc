@@ -54,6 +54,8 @@ DIRECT = (
     "semantic_review_settings", "semantic_provisional_topics",
     "semantic_review_documents", "semantic_pending_assignments", "semantic_reindex_results",
     "admission_settings", "admission_runs", "admission_decisions", "admission_delivery_blocks",
+    "delivery_ext_subscriptions", "delivery_ext_assessments", "delivery_ext_offers", "delivery_ext_archived",
+    "delivery_ext_transients", "delivery_ext_retention", "delivery_ext_reviews", "delivery_ext_intakes",
 )
 SCOPE = {
     "collections": "id=?",
@@ -132,6 +134,10 @@ def _check_quiescent(db: sqlite3.Connection, collection: str) -> list[str]:
          "pause automatic semantic indexing before transfer"),
         ("SELECT 1 FROM semantic_jobs WHERE collection=? AND state='running'",
          "settle running semantic batch before transfer"),
+        ("SELECT 1 FROM delivery_ext_reviews WHERE collection=? AND completed_at IS NULL",
+         "unfinished independent review approval"),
+        ("SELECT 1 FROM delivery_ext_transients WHERE collection=? AND state IN ('writing','cleanup')",
+         "unfinished transient payload operation"),
         ("SELECT 1 FROM admission_runs WHERE collection=? AND state='running'",
          "settle interrupted admission classifier batch before transfer"),
         ("SELECT 1 FROM review_requests WHERE collection=? AND status='pending'",
@@ -207,6 +213,18 @@ def _owned_files(db: sqlite3.Connection, collection: str, roots: dict[str, Path]
         stage_dirs.append(directory)
         for digest, size in blobs.items():
             add("state", directory + "/" + digest, digest, size)
+    for row in _rows(db,"delivery_ext_transients",collection):
+        if row["state"]=="purged":
+            continue
+        if row["state"]!="owned" or not HEX_ID.fullmatch(row["version_id"]):
+            raise IntegrityError("unsettled transient payload")
+        blobs=_stage_entries(json.loads(row["plan"]))
+        if sum(blobs.values())!=row["byte_size"]:
+            raise IntegrityError("transient payload size mismatch")
+        directory="transient/"+row["version_id"]
+        stage_dirs.append(directory)
+        for digest,size in blobs.items():
+            add("state",directory+"/"+digest,digest,size)
     if roots is not None:
         # Explicit collection settings are authoritative portable state.
         from .staging import overflow_policy, overflow_policy_path

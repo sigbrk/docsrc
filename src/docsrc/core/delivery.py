@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import hashlib
+import json
 import re
 import secrets
 import sqlite3
@@ -24,6 +25,10 @@ if TYPE_CHECKING:
 
 PROFILE = "version-artifacts/v1"
 CONTRACT = "DocsrcDelivery/v1"
+EXT_CONTRACT = "DocsrcDelivery/v2"
+EXT_PROFILE = "admitted-artifacts/v2"
+FILTERS = {"all_admitted","relevant","time_sensitive","archived"}
+DEFAULT_HORIZONS = {"hours":86400,"days":7*86400,"weeks":28*86400}
 LEASE_SECONDS = 120
 MAX_SUBSCRIPTIONS = 64
 HEX = re.compile(r"[0-9a-f]{32}")
@@ -72,28 +77,98 @@ def _event(library: Library, collection: str, source: str, version: str, prior_v
     return {**header, "event_digest":digest}
 
 
-def _enqueue(db: sqlite3.Connection, collection: str, subscription: str, event: str, due: str) -> None:
-    db.execute("""INSERT OR IGNORE INTO consumer_deliveries
+def store_assessment(db,collection,event,assessment):
+    db.execute("INSERT INTO delivery_ext_assessments VALUES (?,?,?)",
+               (collection,event,json.dumps(assessment,sort_keys=True,separators=(",",":"))))
+
+
+def assessment_for(db,collection,event):
+    row=db.execute("SELECT assessment FROM delivery_ext_assessments WHERE collection=? AND event_id=?",
+                   (collection,event)).fetchone()
+    return json.loads(row[0]) if row else {}
+
+
+def _extended(db,subscription):
+    return db.execute("SELECT * FROM delivery_ext_subscriptions WHERE subscription_id=?",(subscription,)).fetchone()
+
+
+def _schema(db,subscription):
+    return EXT_CONTRACT if _extended(db,subscription) else CONTRACT
+
+
+def _deadline(config,assessment,due):
+    if config is None:
+        return None,None
+    candidates=[]
+    if config["max_age_seconds"] is not None:
+        candidates.append((_stamp(datetime.fromisoformat(due)+timedelta(seconds=config["max_age_seconds"])),"queue_age"))
+    horizon=assessment.get("effective",{}).get("time_sensitivity",{})
+    if config["horizon_seconds"] and horizon.get("label")=="time_sensitive":
+        seconds=json.loads(config["horizon_seconds"]).get(horizon.get("horizon"))
+        try:
+            published=datetime.fromisoformat(assessment.get("published_at") or "")
+            if seconds and published.tzinfo is not None:
+                candidates.append((_stamp(published+timedelta(seconds=seconds)),"information_horizon"))
+        except (ValueError,TypeError,OverflowError):
+            pass
+    return min(candidates) if candidates else (None,None)
+
+
+def _enqueue(db,collection,subscription,event,due,*,variant="archive",content=True):
+    changed=db.execute("""INSERT OR IGNORE INTO consumer_deliveries
         (collection,subscription_id,event_id,state,due_at) VALUES (?,?,?,'pending',?)""",
-        (collection, subscription, event, due))
+        (collection,subscription,event,due)).rowcount
+    if changed:
+        deadline,rule=_deadline(_extended(db,subscription),assessment_for(db,collection,event),due) if content else (None,None)
+        db.execute("INSERT INTO delivery_ext_offers VALUES (?,?,?,?,?,?,NULL)",
+                   (collection,subscription,event,variant,deadline,rule))
+
+
+def offer_matching(db,collection,event,due,*,archived,only_subscription=None):
+    assessment=assessment_for(db,collection,event)
+    effective=assessment.get("effective",{})
+    relevance=effective.get("relevance",{}).get("label")
+    sensitivity=effective.get("time_sensitivity",{}).get("label")
+    for sub in db.execute("SELECT id FROM consumer_subscriptions WHERE collection=? AND state<>'revoked'",
+                          (collection,)).fetchall():
+        sid=sub[0]
+        if only_subscription is not None and sid!=only_subscription:
+            continue
+        config=_extended(db,sid)
+        selection=config["filter"] if config else "archived"
+        if (selection=="archived" and archived or selection=="all_admitted" or
+                selection=="relevant" and relevance=="relevant" or
+                selection=="time_sensitive" and relevance=="relevant" and sensitivity=="time_sensitive"):
+            _enqueue(db,collection,sid,event,due,variant="archive" if archived else "transient")
 
 
 def register_accepted(library: Library, collection: str, source: str, version: str,
-                      prior_version: str | None, accepted_at: str, *, delivery_enabled: bool=True) -> None:
+                      prior_version: str | None, accepted_at: str, *, delivery_enabled: bool=True,
+                      assessment: dict|None=None) -> None:
     """Called only inside the accepted-version publication transaction."""
-    db = library.db
+    db=library.db
     if not db.in_transaction:
         raise IntegrityError("delivery event requires publication transaction")
-    event = _event(library, collection, source, version, prior_version, "accepted",
-                   fingerprint(_manifest(db,version)), None, accepted_at)
-    # Keep the stable header for lifecycle/revocation even when no content
-    # offers are authorized. Current backfill must honor the same denial.
+    digest=fingerprint(_manifest(db,version))
+    existing=db.execute("SELECT * FROM delivery_events WHERE collection=? AND version_id=? AND kind='accepted'",
+                        (collection,version)).fetchone()
+    if existing:
+        if existing["source_id"]!=source or not db.execute(
+                "SELECT 1 FROM delivery_ext_transients WHERE collection=? AND version_id=?",(collection,version)).fetchone():
+            raise IntegrityError("duplicate accepted event identity")
+        # A promotion has one logical version/event. Its archived canonical
+        # bytes use the existing v1 representation; prior transient offers
+        # retain their immutable manifest and profile-specific header.
+        db.execute("INSERT INTO delivery_ext_archived VALUES (?,?,?)",(collection,existing["id"],digest))
+        event=_header(existing)
+    else:
+        event=_event(library,collection,source,version,prior_version,"accepted",digest,None,accepted_at)
+        if assessment:
+            store_assessment(db,collection,event["id"],assessment)
     if not delivery_enabled:
-        db.execute("INSERT INTO admission_delivery_blocks VALUES (?,?)",(collection,version))
+        db.execute("INSERT OR IGNORE INTO admission_delivery_blocks VALUES (?,?)",(collection,version))
         return
-    for r in db.execute("SELECT id FROM consumer_subscriptions WHERE collection=? AND state<>'revoked'",
-                        (collection,)).fetchall():
-        _enqueue(db, collection, r[0], event["id"], accepted_at)
+    offer_matching(db,collection,event["id"],accepted_at,archived=True)
 
 
 def register_revocation(library: Library, collection: str, source: str, version: str, kind: str) -> None:
@@ -122,7 +197,9 @@ def register_revocation(library: Library, collection: str, source: str, version:
         JOIN consumer_subscriptions s ON s.id=d.subscription_id
         WHERE d.collection=? AND d.event_id=? AND s.state<>'revoked'""",
         (collection,original["id"])).fetchall():
-        _enqueue(db,collection,row[0],event["id"],now)
+        variant=db.execute("SELECT variant FROM delivery_ext_offers WHERE subscription_id=? AND event_id=?",
+                           (row[0],original["id"])).fetchone()
+        _enqueue(db,collection,row[0],event["id"],now,variant=variant[0] if variant else "archive",content=False)
 
 
 def deletion_inventory(db: sqlite3.Connection, collection: str, source: str) -> list[dict]:
@@ -154,7 +231,14 @@ def _subscription(db: sqlite3.Connection, subscription: str, collection: str | N
 def _view(db: sqlite3.Connection, row: sqlite3.Row) -> dict:
     counts={r[0]:r[1] for r in db.execute("""SELECT state,count(*) FROM consumer_deliveries
         WHERE subscription_id=? GROUP BY state""",(row["id"],))}
-    return {**dict(row),"counts":counts,"credential_configured":bool(db.execute(
+    config=_extended(db,row["id"])
+    expired=db.execute("SELECT count(*) FROM delivery_ext_offers WHERE subscription_id=? AND expired_at IS NOT NULL",(row["id"],)).fetchone()[0]
+    if expired:
+        counts["expired"]=expired
+        counts["revoked"]=max(0,counts.get("revoked",0)-expired)
+    extra=({"profile":EXT_PROFILE,"filter":config["filter"],"max_age_seconds":config["max_age_seconds"],
+            "horizon_seconds":json.loads(config["horizon_seconds"]) if config["horizon_seconds"] else None} if config else {})
+    return {**dict(row),**extra,"counts":counts,"credential_configured":bool(db.execute(
         "SELECT 1 FROM consumer_credentials WHERE subscription_id=?",(row["id"],)).fetchone())}
 
 
@@ -164,16 +248,33 @@ def list_subscriptions(library: Library, actor: Actor, collection: str) -> list[
         "SELECT * FROM consumer_subscriptions WHERE collection=? ORDER BY name",(collection,))]
 
 
+def _validate_filter(filter,max_age_seconds,horizon_seconds):
+    if filter is not None and filter not in FILTERS:
+        raise ValueError("invalid delivery filter")
+    if max_age_seconds is not None and (type(max_age_seconds) is not int or not 1<=max_age_seconds<=365*86400):
+        raise ValueError("invalid delivery expiry")
+    if horizon_seconds is not None and (not isinstance(horizon_seconds,dict) or set(horizon_seconds)!=set(DEFAULT_HORIZONS)
+            or any(type(x) is not int or not 1<=x<=365*86400 for x in horizon_seconds.values())):
+        raise ValueError("invalid horizon expiry mapping")
+    if filter is None and (max_age_seconds is not None or horizon_seconds is not None):
+        raise ValueError("expiry requires explicit expanded subscription filter")
+
+
 def create_subscription(library: Library, actor: Actor, collection: str, name: str,
-                        backfill: str) -> dict:
+                        backfill: str, *, filter: str|None=None, max_age_seconds: int|None=None, horizon_seconds: dict|None=None) -> dict:
     _owner(library,actor,collection,write=True)
     if not isinstance(name,str) or not NAME.fullmatch(name) or backfill not in {"from_now","current"}:
         raise ValueError("invalid consumer name or backfill policy")
+    _validate_filter(filter,max_age_seconds,horizon_seconds)
     db=library.db
     prior=db.execute("SELECT * FROM consumer_subscriptions WHERE collection=? AND name=?",
                      (collection,name)).fetchone()
     if prior:
-        if prior["backfill"]!=backfill or prior["state"]=="revoked":
+        config=_extended(db,prior["id"])
+        if (prior["backfill"]!=backfill or prior["state"]=="revoked" or
+                (config["filter"] if config else None)!=filter or
+                (config["max_age_seconds"] if config else None)!=max_age_seconds or
+                (json.loads(config["horizon_seconds"]) if config and config["horizon_seconds"] else None)!=horizon_seconds):
             raise Conflict("consumer name already bound; use a new name")
         return _view(db,prior)
     if db.execute("SELECT count(*) FROM consumer_subscriptions WHERE collection=?",(collection,)).fetchone()[0]>=MAX_SUBSCRIPTIONS:
@@ -182,16 +283,35 @@ def create_subscription(library: Library, actor: Actor, collection: str, name: s
     with db:
         db.execute("INSERT INTO consumer_subscriptions VALUES (?,?,?,'paused',?,?,1,?)",
                    (id,collection,name,backfill,PROFILE,now))
+        if filter is not None:
+            db.execute("INSERT INTO delivery_ext_subscriptions VALUES (?,?,?,?,?)",
+                       (collection,id,filter,max_age_seconds,json.dumps(horizon_seconds,sort_keys=True) if horizon_seconds else None))
         if backfill=="current":
-            db.execute("""INSERT INTO consumer_deliveries
-                (collection,subscription_id,event_id,state,due_at)
-                SELECT e.collection,?,e.id,'pending',? FROM delivery_events e
+            for row in db.execute("""SELECT e.id FROM delivery_events e
                 JOIN sources s ON s.collection=e.collection AND s.id=e.source_id
                 WHERE e.collection=? AND e.kind='accepted' AND s.visibility='active'
                 AND s.current_version_id=e.version_id
+                AND NOT EXISTS (SELECT 1 FROM delivery_events r WHERE r.accepted_event_id=e.id AND r.kind IN ('withdraw','delete'))
                 AND NOT EXISTS (SELECT 1 FROM admission_delivery_blocks b
-                    WHERE b.collection=e.collection AND b.version_id=e.version_id)""",(id,now,collection))
+                    WHERE b.collection=e.collection AND b.version_id=e.version_id)""",(collection,)).fetchall():
+                offer_matching(db,collection,row[0],now,archived=True,only_subscription=id)
     return _view(db,_subscription(db,id,collection))
+
+
+def configure_subscription(library,actor,collection,subscription,revision,*,filter,max_age_seconds=None,horizon_seconds=None):
+    """Prospective v2 configuration; previously recorded offers are immutable."""
+    _owner(library,actor,collection,write=True)
+    _validate_filter(filter,max_age_seconds,horizon_seconds)
+    db=library.db
+    row=_subscription(db,subscription,collection)
+    if row["revision"]!=revision or row["state"]=="revoked" or not _extended(db,subscription) or filter is None:
+        raise Conflict("subscription revision changed, revoked, or not v2")
+    with db:
+        db.execute("""UPDATE delivery_ext_subscriptions SET filter=?,max_age_seconds=?,horizon_seconds=?
+            WHERE subscription_id=? AND collection=?""",(filter,max_age_seconds,
+            json.dumps(horizon_seconds,sort_keys=True) if horizon_seconds else None,subscription,collection))
+        db.execute("UPDATE consumer_subscriptions SET revision=revision+1 WHERE id=?",(subscription,))
+    return _view(db,_subscription(db,subscription,collection))
 
 
 def control_subscription(library: Library, actor: Actor, collection: str, subscription: str,
@@ -258,9 +378,9 @@ def authorize_consumer(db: sqlite3.Connection, subscription: str, *, trusted: bo
 
 def capabilities(library: Library, subscription: str) -> dict:
     row=_subscription(library.db,subscription)
-    return {"schema":CONTRACT,"installation_id":library.installation.id,
+    return {"schema":_schema(library.db,subscription),"installation_id":library.installation.id,
             "subscription_id":subscription,"collection":row["collection"],
-            "state":row["state"],"profile":row["profile"],"lease_seconds":LEASE_SECONDS}
+            "state":row["state"],"profile":EXT_PROFILE if _extended(library.db,subscription) else PROFILE,"lease_seconds":LEASE_SECONDS}
 
 
 def _active(library: Library, subscription: str) -> sqlite3.Row:
@@ -275,56 +395,107 @@ def _delivery(db: sqlite3.Connection, subscription: str, event: str) -> sqlite3.
     if not isinstance(event,str) or not HEX.fullmatch(event):
         raise CoreError("unknown delivery event")
     row=db.execute("""SELECT e.*,d.subscription_id,d.state,d.attempts,d.due_at,d.lease_id,
-        d.lease_until,d.ack_id,d.acked_at,d.ack_lease_id
+        d.lease_until,d.ack_id,d.acked_at,d.ack_lease_id,
+        coalesce(o.variant,'archive') AS variant,o.deadline,o.expiry_rule,o.expired_at
         FROM consumer_deliveries d JOIN delivery_events e ON e.id=d.event_id AND e.collection=d.collection
+        LEFT JOIN delivery_ext_offers o ON o.subscription_id=d.subscription_id AND o.event_id=d.event_id
         WHERE d.subscription_id=? AND d.event_id=?""",(subscription,event)).fetchone()
     if row is None:
         raise CoreError("unknown delivery event")
     return row
 
 
-def _verified_manifest(library: Library, row: sqlite3.Row) -> list[dict]:
+def _offer_header(db,row):
+    header=_header(row)
+    original=row["accepted_event_id"] or row["id"]
+    if row["variant"]=="archive":
+        promoted=db.execute("SELECT manifest_digest FROM delivery_ext_archived WHERE event_id=?",(original,)).fetchone()
+        if promoted:
+            header["manifest_digest"]=promoted[0]
+    if _extended(db,row["subscription_id"]) and row["kind"]=="accepted":
+        header["assessment"]=assessment_for(db,row["collection"],row["id"])
+    header.pop("event_digest")
+    return {**header,"event_digest":fingerprint(header)}
+
+
+def _verified_manifest(library,row):
     if row["kind"]!="accepted":
         return []
-    source=library.db.execute("SELECT visibility FROM sources WHERE id=? AND collection=?",
-                              (row["source_id"],row["collection"])).fetchone()
-    if source is None or source["visibility"]!="active":
+    db=library.db
+    source=db.execute("SELECT visibility FROM sources WHERE id=? AND collection=?",
+                      (row["source_id"],row["collection"])).fetchone()
+    if db.execute("""SELECT 1 FROM delivery_events WHERE accepted_event_id=? AND kind IN ('withdraw','delete')""",
+                  (row["id"],)).fetchone():
         raise Conflict("version withdrawn or deleted")
-    manifest=_manifest(library.db,row["version_id"])
-    if fingerprint(manifest)!=row["manifest_digest"]:
+    if row["variant"]=="transient":
+        from . import transient
+        record=db.execute("SELECT * FROM delivery_ext_transients WHERE collection=? AND version_id=?",
+                          (row["collection"],row["version_id"])).fetchone()
+        if record is None or record["state"]!="owned":
+            raise Conflict("transient payload expired")
+        manifest=transient.verified_manifest(library,record)
+    else:
+        if source is None or source["visibility"]!="active":
+            raise Conflict("version withdrawn or deleted")
+        manifest=_manifest(db,row["version_id"])
+        library._verify_version(row["version_id"])
+    if fingerprint(manifest)!=_offer_header(db,row)["manifest_digest"]:
         raise IntegrityError("accepted delivery manifest changed")
-    library._verify_version(row["version_id"])
     return manifest
 
 
-def event_status(library: Library, subscription: str, event: str) -> dict:
-    """Recheck current authority/visibility without claiming or changing a lease."""
-    _active(library,subscription)
+def expire_due(db,collection,stamp):
+    require_collection_writable(db,collection)
+    with db:
+        for row in db.execute("""SELECT o.subscription_id,o.event_id FROM delivery_ext_offers o
+            JOIN consumer_deliveries d ON (d.subscription_id,d.event_id)=(o.subscription_id,o.event_id)
+            WHERE o.collection=? AND o.expired_at IS NULL AND o.deadline<=?
+            AND d.state IN ('pending','leased')""",(collection,stamp)).fetchall():
+            db.execute("""UPDATE consumer_deliveries SET state='revoked',lease_id=NULL,lease_until=NULL
+                WHERE subscription_id=? AND event_id=?""",tuple(row))
+            db.execute("UPDATE delivery_ext_offers SET expired_at=? WHERE subscription_id=? AND event_id=?",
+                       (stamp,*tuple(row)))
+
+
+def event_status(library,subscription,event):
+    sub=_active(library,subscription)
     library.recover()
+    expire_due(library.db,sub["collection"],_stamp(_now()))
     row=_delivery(library.db,subscription,event)
-    header=_header(row)
-    source=library.db.execute("SELECT visibility FROM sources WHERE id=? AND collection=?",
-                              (row["source_id"],row["collection"])).fetchone()
-    available=(row["kind"]=="accepted" and row["state"]!="revoked" and
-               source is not None and source["visibility"]=="active")
-    if available:
+    header=_offer_header(library.db,row)
+    revoked=row["kind"]!="accepted" or bool(library.db.execute(
+        "SELECT 1 FROM delivery_events WHERE accepted_event_id=? AND kind IN ('withdraw','delete')",(event,)).fetchone())
+    expired=bool(row["expired_at"])
+    purged=row["variant"]=="transient" and not library.db.execute(
+        "SELECT 1 FROM delivery_ext_transients WHERE version_id=? AND state='owned'",(row["version_id"],)).fetchone()
+    access="revoked" if revoked or row["state"]=="revoked" and not expired else "expired" if expired or purged else "available"
+    if access=="available":
         _verified_manifest(library,row)
-    return {"schema":CONTRACT,"event":header,"access_state":"available" if available else "revoked",
-            "delivery_state":row["state"]}
+    schema=_schema(library.db,subscription)
+    result={"schema":schema,"event":header,"access_state":access,
+            "delivery_state":"expired" if expired else row["state"]}
+    if schema==EXT_CONTRACT:
+        result.update(deadline=row["deadline"],expiry_rule=row["expiry_rule"])
+    return result
 
 
-def _leased_view(row: sqlite3.Row, manifest: list[dict]) -> dict:
-    return {"schema":CONTRACT,"event":_header(row),"artifacts":manifest,
+def _leased_view(db,row,manifest):
+    schema=_schema(db,row["subscription_id"])
+    result={"schema":schema,"event":_offer_header(db,row),"artifacts":manifest,
             "lease_id":row["lease_id"],"lease_until":row["lease_until"],"attempt":row["attempts"]}
+    if schema==EXT_CONTRACT:
+        result.update(deadline=row["deadline"],expiry_rule=row["expiry_rule"],representation=row["variant"])
+    return result
 
 
 def pull(library: Library, subscription: str, *, now: datetime | None=None) -> dict:
-    _active(library,subscription)
+    sub=_active(library,subscription)
     # Finish a crashed publication before reading its historical paths.
     library.recover()
     db=library.db
     instant=now or _now()
     stamp=_stamp(instant)
+    expire_due(db,sub["collection"],stamp)
     with db:
         db.execute("""UPDATE consumer_deliveries SET state='pending',lease_id=NULL,lease_until=NULL
             WHERE subscription_id=? AND state='leased' AND lease_until<=?""",(subscription,stamp))
@@ -332,7 +503,7 @@ def pull(library: Library, subscription: str, *, now: datetime | None=None) -> d
         WHERE subscription_id=? AND state='leased'""",(subscription,)).fetchone()
     if row:
         leased=_delivery(db,subscription,row[0])
-        return _leased_view(leased,_verified_manifest(library,leased))
+        return _leased_view(db,leased,_verified_manifest(library,leased))
     # Revocations take priority over pending acceptance, which may be backed
     # off. Within each class, preserve event order, including historical versions.
     next_row=db.execute("""SELECT d.event_id,d.due_at FROM consumer_deliveries d
@@ -340,21 +511,21 @@ def pull(library: Library, subscription: str, *, now: datetime | None=None) -> d
         WHERE d.subscription_id=? AND d.state='pending'
         ORDER BY (e.kind='accepted'),e.sequence LIMIT 1""",(subscription,)).fetchone()
     if next_row is None or next_row["due_at"]>stamp:
-        return {"schema":CONTRACT,"event":None,
+        return {"schema":_schema(db,subscription),"event":None,
                 "next_due_at":next_row["due_at"] if next_row else None}
     event=next_row["event_id"]
     row=_delivery(db,subscription,event)
     manifest=_verified_manifest(library,row)
-    _header(row)
+    _offer_header(db,row)
     with db:
         db.execute("""UPDATE consumer_deliveries SET state='leased',attempts=attempts+1,
             lease_id=?,lease_until=? WHERE subscription_id=? AND event_id=? AND state='pending'""",
             (uuid4().hex,_stamp(instant+timedelta(seconds=LEASE_SECONDS)),subscription,event))
-    return _leased_view(_delivery(db,subscription,event),manifest)
+    return _leased_view(db,_delivery(db,subscription,event),manifest)
 
 
 def _require_lease(row: sqlite3.Row, lease: str, instant: datetime) -> None:
-    if row["state"]!="leased" or row["lease_id"]!=lease or row["lease_until"]<=_stamp(instant):
+    if row["state"]!="leased" or row["lease_id"]!=lease or row["lease_until"]<=_stamp(instant) or (row["deadline"] and row["deadline"]<=_stamp(instant)):
         raise Conflict("delivery lease is no longer valid")
 
 
@@ -370,6 +541,11 @@ def read_artifact(library: Library, subscription: str, event: str, lease: str, i
     if type(index) is not int or not 0<=index<len(manifest):
         raise CoreError("unknown delivery artifact")
     entry=manifest[index]
+    if row["variant"]=="transient":
+        from . import transient
+        record=library.db.execute("SELECT * FROM delivery_ext_transients WHERE version_id=? AND collection=?",
+                                   (row["version_id"],row["collection"])).fetchone()
+        return transient.read(library,record,entry)
     actor=Actor("consumer-"+subscription,frozenset({row["collection"]}))
     return library.read_artifact(actor,row["source_id"],row["version_id"],entry["role"],entry["name"],row["collection"])
 
@@ -383,7 +559,7 @@ def acknowledge(library: Library, subscription: str, event: str, lease: str, ack
     db=library.db
     instant=now or _now()
     row=_delivery(db,subscription,event)
-    header=_header(row)
+    header=_offer_header(db,row)
     if digest!=header["event_digest"] or manifest_digest!=header["manifest_digest"]:
         raise Conflict("acknowledgment digest differs from immutable event")
     if row["state"]=="acked":

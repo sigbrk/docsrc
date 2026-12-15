@@ -1,0 +1,396 @@
+"""Private transient custody. No paths or payloads enter the library tree."""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import json
+import os
+import shutil
+from uuid import uuid4
+
+from .collections import require_collection_writable
+from .commands import Actor, Conflict, CoreError, IntegrityError
+from .filesystem import checked_dir, fsync_dir, verify, write_new
+from .library import packet_fingerprint
+from .models import DocumentPacket, fingerprint
+from .prepared import encode_packets
+from .retention import identity_digest, require_identity, require_active, require_no_deletion
+
+
+def _now():
+    return datetime.now(timezone.utc)
+
+
+def _stamp(value):
+    return value.astimezone(timezone.utc).isoformat()
+
+
+def _root(library, *, create=False):
+    root=library.installation.state/"transient"
+    if create and not os.path.lexists(root):
+        root.mkdir(mode=0o700)
+        fsync_dir(root.parent)
+    if os.path.lexists(root):
+        checked_dir(root)
+    return root
+
+
+def _directory(library, version, *, create=False):
+    from .delivery import HEX
+    if not HEX.fullmatch(version):
+        raise IntegrityError("invalid transient version identity")
+    return _root(library,create=create)/version
+
+
+def _packet(plan):
+    if plan is None:
+        raise Conflict("transient payload expired")
+    return json.loads(plan)["packets"][0]
+
+
+def manifest(row):
+    packet=_packet(row["plan"])
+    return sorted([{"role":"markdown","name":"document.md","media_type":"text/markdown",**packet["markdown"]},
+                   *packet["assets"]],key=lambda a:(a["role"],a["name"]))
+
+
+def read(library,row,entry):
+    if row["state"]!="owned":
+        raise Conflict("transient payload unavailable")
+    directory=_directory(library,row["version_id"])
+    checked_dir(directory)
+    return verify(directory/entry["sha256"],entry["sha256"],entry["size"])
+
+
+def verified_manifest(library,row):
+    from .deletion import _stage_entries
+    if row["state"]!="owned":
+        raise Conflict("transient payload unavailable")
+    directory=_directory(library,row["version_id"])
+    checked_dir(directory)
+    expected=_stage_entries(json.loads(row["plan"]))
+    if set(os.listdir(directory))!=set(expected):
+        raise IntegrityError("transient payload inventory differs from registered custody")
+    for digest,size in expected.items():
+        verify(directory/digest,digest,size)
+    return manifest(row)
+
+
+def find(db,collection,packet):
+    return db.execute("""SELECT * FROM delivery_ext_transients
+        WHERE collection=? AND identity_digest=? AND fingerprint=?""",
+        (collection,identity_digest(packet.identity),packet_fingerprint(packet))).fetchone()
+
+
+def reserved_source(db,collection,identity):
+    return db.execute("""SELECT source_id FROM delivery_ext_transients
+        WHERE collection=? AND identity_digest=? ORDER BY created_at LIMIT 1""",
+        (collection,identity_digest(identity))).fetchone()
+
+
+def recover(library,collection):
+    """Writing/cleanup intents own only a generated private state directory."""
+    require_collection_writable(library.db,collection)
+    for row in library.db.execute("""SELECT * FROM delivery_ext_transients
+        WHERE collection=? AND state IN ('writing','cleanup')""",(collection,)).fetchall():
+        directory=_directory(library,row["version_id"])
+        if os.path.lexists(directory):
+            checked_dir(directory)
+            if row["state"]=="cleanup":
+                from .deletion import _stage_entries
+                expected=_stage_entries(json.loads(row["plan"]))
+                if not set(os.listdir(directory))<=set(expected):
+                    raise IntegrityError("unregistered transient payload files")
+                for name in os.listdir(directory):
+                    verify(directory/name,name,expected[name])
+                for name in os.listdir(directory):
+                    (directory/name).unlink()
+                fsync_dir(directory)
+                directory.rmdir()
+            else:
+                # Unpublished scratch may be incomplete; only remove the
+                # intent's allocated directory, never an unrelated path.
+                shutil.rmtree(directory)
+            fsync_dir(directory.parent)
+        with library.db:
+            if row["state"]=="writing":
+                library.db.execute("DELETE FROM delivery_ext_transients WHERE version_id=?",(row["version_id"],))
+            else:
+                library.db.execute("""UPDATE delivery_ext_transients SET state='purged',plan=NULL,byte_size=0
+                    WHERE version_id=? AND state='cleanup'""",(row["version_id"],))
+
+
+def admit(library, actor: Actor, collection: str, packet: DocumentPacket, assessment: dict,
+          *, now=None, candidate_id=None) -> dict:
+    """Admission is invoked only by authorized automatic policy or owner review.
+
+    Persist intent before creating files; publish immutable event and queue
+    entries in the same transaction as marking verified custody owned.
+    """
+    from . import delivery
+    from .staging import Staging, FREE_RESERVE
+    actor.require(collection,save=True)
+    require_collection_writable(library.db,collection)
+    require_identity(library.db,collection,packet.identity)
+    library.recover()
+    require_no_deletion(library.db,collection)
+    require_identity(library.db,collection,packet.identity)
+    recover(library,collection)
+    db=library.db
+    key=packet_fingerprint(packet)
+    prior=find(db,collection,packet)
+    if prior:
+        return {"source_id":prior["source_id"],"version_id":prior["version_id"],
+                "event_id":prior["event_id"],"status":prior["state"]}
+    source=library._source(collection,packet.identity)
+    if source:
+        require_active(db,source["id"],collection)
+        existing=db.execute("SELECT id FROM versions WHERE source_id=? AND fingerprint=?",(source["id"],key)).fetchone()
+        if existing:
+            # Already admitted as permanent content: do not read or copy
+            # its vault representation into the transient store.
+            return {"source_id":source["id"],"version_id":existing["id"],"status":"duplicate"}
+    reserved=reserved_source(db,collection,packet.identity)
+    source_id=source["id"] if source else reserved[0] if reserved else uuid4().hex
+    version=uuid4().hex
+    instant=now or _now()
+    stamp=_stamp(instant)
+    packets,blobs=encode_packets((packet,))
+    plan=json.dumps({"kind":"packets","packets":packets},sort_keys=True,separators=(",",":"))
+    size=sum(len(b) for b in blobs.values())
+    usage=Staging(library)._usage(collection)
+    # Combined private custody limits; no eviction of approved content.
+    if (usage["items"]+1>usage["max_items"] or usage["bytes"]+size>usage["max_bytes"]
+            or usage["installation_bytes"]+size>usage["installation_max_bytes"]
+            or usage["free_bytes"]<size+FREE_RESERVE):
+        raise CoreError("private transient custody capacity exceeded")
+    directory=_directory(library,version,create=True)
+    if os.path.lexists(directory):
+        raise IntegrityError("transient path already occupied")
+    with db:
+        db.execute("""INSERT INTO delivery_ext_transients
+            (collection,version_id,source_id,identity_digest,fingerprint,state,plan,byte_size,created_at,candidate_id)
+            VALUES (?,?,?,?,?,'writing',?,?,?,?)""",
+            (collection,version,source_id,identity_digest(packet.identity),key,plan,size,stamp,candidate_id))
+    directory.mkdir(mode=0o700)
+    fsync_dir(directory.parent)
+    for digest,content in blobs.items():
+        write_new(directory/digest,content)
+        verify(directory/digest,digest,len(content))
+    row=db.execute("SELECT * FROM delivery_ext_transients WHERE version_id=?",(version,)).fetchone()
+    prior_version=db.execute("""SELECT version_id FROM delivery_ext_transients
+        WHERE collection=? AND source_id=? AND state<>'writing' ORDER BY created_at DESC,version_id DESC LIMIT 1""",
+        (collection,source_id)).fetchone()
+    with db:
+        event=delivery._event(library,collection,source_id,version,
+            prior_version[0] if prior_version else source["current_version_id"] if source else None,
+            "accepted",fingerprint(manifest(row)),None,stamp)
+        # Include the admitted document attribution, not private classifier context.
+        assessment={**assessment,"document":{"title":packet.metadata.title,"authors":list(packet.metadata.authors),
+                    "source_url":packet.metadata.source_url,"coverage":packet.coverage}}
+        delivery.store_assessment(db,collection,event["id"],assessment)
+        db.execute("UPDATE delivery_ext_transients SET state='owned',event_id=? WHERE version_id=?",(event["id"],version))
+        delivery.offer_matching(db,collection,event["id"],stamp,archived=False)
+    return {"source_id":source_id,"version_id":version,"event_id":event["id"],"status":"admitted"}
+
+
+def list_transients(library,actor,collection,*,limit=100,offset=0):
+    from .delivery import _owner
+    _owner(library,actor,collection)
+    if not 1<=limit<=100 or not 0<=offset<=1000000:
+        raise ValueError("invalid transient page")
+    rows=library.db.execute("""SELECT version_id,source_id,event_id,state,byte_size,created_at,settled_at,candidate_id
+        FROM delivery_ext_transients WHERE collection=? ORDER BY created_at DESC,version_id DESC LIMIT ? OFFSET ?""",
+        (collection,limit+1,offset)).fetchall()
+    return {"items":[dict(row) for row in rows[:limit]],"has_more":len(rows)>limit}
+
+
+def retention(db,collection):
+    row=db.execute("SELECT * FROM delivery_ext_retention WHERE collection=?",(collection,)).fetchone()
+    return dict(row) if row else {"collection":collection,"revision":0,"grace_seconds":86400,"recovery_seconds":None}
+
+
+def configure(library,actor,collection,revision,grace_seconds,recovery_seconds):
+    actor.require(collection,save=True)
+    if not actor.can_review or not actor.can_manage_identity:
+        raise CoreError("retention settings require owner access")
+    require_collection_writable(library.db,collection)
+    if (type(grace_seconds) is not int or not 0<=grace_seconds<=365*86400 or
+        recovery_seconds is not None and (type(recovery_seconds) is not int or not 3600<=recovery_seconds<=365*86400)):
+        raise ValueError("invalid retention duration")
+    if retention(library.db,collection)["revision"]!=revision:
+        raise Conflict("retention configuration changed")
+    with library.db:
+        library.db.execute("""INSERT INTO delivery_ext_retention VALUES (?,?,?,?)
+            ON CONFLICT(collection) DO UPDATE SET revision=excluded.revision,
+            grace_seconds=excluded.grace_seconds,recovery_seconds=excluded.recovery_seconds""",
+            (collection,revision+1,grace_seconds,recovery_seconds))
+    return retention(library.db,collection)
+
+
+def maintain(library,collection,*,now=None):
+    """Only terminal deliveries can lose their transient payloads."""
+    from .delivery import expire_due
+    require_collection_writable(library.db,collection)
+    if library.db.execute("SELECT 1 FROM deletion_operations WHERE collection=? AND status='pending'",(collection,)).fetchone():
+        return
+    recover(library,collection)
+    db=library.db
+    instant=now or _now()
+    expire_due(db,collection,_stamp(instant))
+    policy=retention(db,collection)
+    cutoff=_stamp(instant-timedelta(seconds=policy["grace_seconds"]))
+    with db:
+        db.execute("""UPDATE delivery_ext_transients SET settled_at=?
+            WHERE collection=? AND state='owned' AND settled_at IS NULL AND NOT EXISTS
+            (SELECT 1 FROM consumer_deliveries d WHERE d.event_id=delivery_ext_transients.event_id
+             AND d.state IN ('pending','leased'))""",(_stamp(instant),collection))
+        db.execute("""UPDATE delivery_ext_transients SET state='cleanup'
+            WHERE collection=? AND state='owned' AND settled_at<=?
+            AND NOT EXISTS (SELECT 1 FROM stage_candidates c WHERE c.collection=delivery_ext_transients.collection
+              AND c.id=delivery_ext_transients.candidate_id AND c.state IN ('inbox','filtered','promoting'))
+            AND NOT EXISTS
+            (SELECT 1 FROM consumer_deliveries d JOIN delivery_ext_offers o
+             ON (o.subscription_id,o.event_id)=(d.subscription_id,d.event_id)
+             WHERE d.event_id=delivery_ext_transients.event_id AND o.variant='transient'
+             AND d.state IN ('pending','leased'))""",(collection,cutoff))
+    recover(library,collection)
+    if policy["recovery_seconds"] is not None:
+        from .staging import Staging
+        from .commands import ReviewCommand
+        from .collections import local_collection_actor
+        cutoff=_stamp(instant-timedelta(seconds=policy["recovery_seconds"]))
+        # Only automatically classified candidates without user submissions
+        # or any owner review action are subject to the recovery TTL.
+        rows=db.execute("""SELECT c.id,c.revision FROM stage_candidates c
+            WHERE c.collection=? AND c.state IN ('inbox','filtered') AND c.updated_at<=?
+            AND c.retrieval IN ('unacquired','ready','failed')
+            AND EXISTS (SELECT 1 FROM stage_requests r JOIN admission_decisions a
+              ON (a.collection,a.actor,a.request_id)=(r.collection,r.actor,r.id)
+              WHERE r.candidate_id=c.id AND r.collection=c.collection AND a.outcome IN ('filter','review')
+              AND json_extract(a.policy,'$.admission')='automatic')
+            AND NOT EXISTS (SELECT 1 FROM stage_requests r WHERE r.candidate_id=c.id AND r.actor NOT LIKE 'connector-%')
+            AND NOT EXISTS (SELECT 1 FROM review_requests r WHERE r.candidate_id=c.id)
+            AND NOT EXISTS (SELECT 1 FROM delivery_ext_reviews r WHERE r.candidate_id=c.id)
+            LIMIT 100""",(collection,cutoff)).fetchall()
+        staging=Staging(library)
+        owner=local_collection_actor(db,collection)
+        actor=Actor("system-recovery-expiry",owner.collections,can_save=True,can_review=True)
+        for row in rows:
+            staging.review(actor,ReviewCommand("expiry-"+row["id"],row["id"],row["revision"],"discard"),collection)
+
+
+def review(library,actor,collection,candidate_id,revision,request_id,*,disposition="delivery",labels=None):
+    """Explicit independent owner disposition of an exact ready representation."""
+    from dataclasses import asdict
+    from .commands import ReviewCommand
+    from .staging import Staging
+    from .admission_classifier import candidate_assessments
+    from .admission_policy import uncertain
+    from .retention import require_request
+    actor.require(collection,save=True)
+    if not actor.can_review:
+        raise CoreError("delivery approval requires owner review")
+    require_collection_writable(library.db,collection)
+    ReviewCommand(request_id,candidate_id,revision,"promote")
+    require_request(library.db,actor.id,collection,request_id)
+    if disposition not in ("delivery","archive_only"):
+        raise ValueError("invalid independent review disposition")
+    labels=labels or {}
+    allowed={"relevance":{"relevant","irrelevant","uncertain"},
+             "archival_value":{"durable","ephemeral","uncertain"},
+             "time_sensitivity":{"time_sensitive","not_time_sensitive","uncertain"},
+             "horizon":{"hours","days","weeks","unknown"}}
+    if not isinstance(labels,dict) or any(k not in allowed or v not in allowed[k] for k,v in labels.items()):
+        raise ValueError("invalid manual classification override")
+    db=library.db
+    binding=fingerprint([candidate_id,revision,disposition,labels])
+    old=db.execute("""SELECT * FROM delivery_ext_reviews WHERE collection=? AND actor=? AND request_id=?""",
+                   (collection,actor.id,request_id)).fetchone()
+    if old:
+        if old["binding"]!=binding:
+            raise Conflict("independent review ID already bound")
+        if old["completed_at"]:
+            return json.loads(old["result"])
+        effective=json.loads(old["assessment"])
+    else:
+        staging=Staging(library)
+        row=staging._row(collection,candidate_id)
+        if row["revision"]!=revision or row["state"]!="inbox" or row["retrieval"]!="ready":
+            raise Conflict("acquire and review the current frozen candidate first")
+        assessments=candidate_assessments(db,collection,candidate_id)
+        effective=assessments[0]["effective"] if assessments else uncertain()
+        for key,value in labels.items():
+            if key=="horizon":
+                continue
+            effective[key]={"label":value,"confidence":None,"owner_override":True}
+        if "horizon" in labels:
+            if effective["time_sensitivity"]["label"]!="time_sensitive" and labels["horizon"]!="unknown":
+                raise ValueError("known horizon requires time-sensitive label")
+            effective["time_sensitivity"]["horizon"]=labels["horizon"]
+        elif "time_sensitivity" in labels:
+            effective["time_sensitivity"]["horizon"]="unknown"
+        with db:
+            db.execute("""INSERT INTO delivery_ext_reviews
+                (collection,candidate_id,actor,request_id,binding,assessment,disposition)
+                VALUES (?,?,?,?,?,?,?)""",(collection,candidate_id,actor.id,request_id,binding,
+                json.dumps(effective,sort_keys=True),disposition))
+    staging=Staging(library)
+    row=staging._row(collection,candidate_id)
+    if disposition=="archive_only":
+        receipt=staging.review(actor,ReviewCommand("archive-only-"+fingerprint(request_id),candidate_id,revision,"promote"),collection)
+        result=asdict(receipt)
+    else:
+        if row["revision"]!=revision or row["state"]!="inbox" or row["retrieval"]!="ready":
+            raise Conflict("candidate changed before independent delivery approval")
+        results=[]
+        for packet in staging._packets(row):
+            assessment={"effective":effective,"published_at":packet.metadata.published_at,
+                        "observed_at":packet.provenance.observed_at.isoformat(),"assessed_at":_stamp(_now()),
+                        "owner_review":True}
+            results.append(admit(library,actor,collection,packet,assessment,candidate_id=candidate_id))
+        result={"status":"delivered","candidate_id":candidate_id,"revision":revision+1,"items":results}
+    with db:
+        if disposition=="delivery":
+            db.execute("UPDATE stage_candidates SET revision=revision+1 WHERE collection=? AND id=? AND revision=?",
+                       (collection,candidate_id,revision))
+        db.execute("""UPDATE delivery_ext_reviews SET completed_at=?,result=?
+            WHERE collection=? AND actor=? AND request_id=?""",
+            (_stamp(_now()),json.dumps(result,sort_keys=True),collection,actor.id,request_id))
+    return result
+
+
+def promote(library,actor,collection,version,request_id):
+    """Explicitly archive a retained transient representation in the normal Save lifecycle."""
+    from .prepared import decode_packet
+    from .commands import IntakeRequest
+    from .models import AdmissionPolicy
+    actor.require(collection,save=True)
+    if not actor.can_review:
+        raise CoreError("transient archival requires owner review")
+    require_collection_writable(library.db,collection)
+    row=library.db.execute("SELECT * FROM delivery_ext_transients WHERE collection=? AND version_id=?",
+                           (collection,version)).fetchone()
+    if row is None or row["state"]!="owned":
+        raise Conflict("transient payload is no longer retained")
+    if library.db.execute("SELECT 1 FROM delivery_events WHERE accepted_event_id=? AND kind IN ('withdraw','delete')",(row["event_id"],)).fetchone():
+        raise Conflict("transient version has been revoked")
+    packet=decode_packet(_directory(library,version),_packet(row["plan"]))
+    return library.save(actor,IntakeRequest(request_id,collection,AdmissionPolicy.AUTO_SAVE,packet))
+
+
+def revoke(library,actor,collection,version):
+    """Explicit owner withdrawal of a transient version; expiry is not revocation."""
+    from .delivery import register_revocation
+    actor.require(collection,save=True)
+    if not actor.can_review or not actor.can_delete:
+        raise CoreError("transient revocation requires owner authority")
+    require_collection_writable(library.db,collection)
+    row=library.db.execute("SELECT * FROM delivery_ext_transients WHERE collection=? AND version_id=?",
+                           (collection,version)).fetchone()
+    if row is None or row["event_id"] is None:
+        raise Conflict("unknown transient version")
+    if library.db.execute("SELECT 1 FROM versions WHERE id=?",(version,)).fetchone():
+        raise Conflict("archived version must be withdrawn using its existing source lifecycle")
+    with library.db:
+        register_revocation(library,collection,row["source_id"],version,"withdraw")
+    return {"version_id":version,"status":"withdrawn"}

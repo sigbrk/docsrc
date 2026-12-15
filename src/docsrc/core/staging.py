@@ -242,12 +242,17 @@ class Staging:
         size = self.db.execute("SELECT coalesce(sum(byte_size),0) FROM stage_payloads WHERE collection=?",
                                (collection,)).fetchone()[0]
         total = self.db.execute("SELECT coalesce(sum(byte_size),0) FROM stage_payloads").fetchone()[0]
+        transient_count,transient_bytes=self.db.execute("""SELECT count(*),coalesce(sum(byte_size),0)
+            FROM delivery_ext_transients WHERE collection=? AND state<>'purged'""",(collection,)).fetchone()
+        count+=transient_count
+        size+=transient_bytes
+        total+=self.db.execute("SELECT coalesce(sum(byte_size),0) FROM delivery_ext_transients WHERE state<>'purged'").fetchone()[0]
         free = shutil.disk_usage(self.root).free
         evictions=self.db.execute("""SELECT count(*) FROM review_requests
             WHERE collection=? AND actor=? AND action='discard'""",(collection,EVICTION_ACTOR)).fetchone()[0]
         return {"items": count, "bytes": size, "max_items": limits[0] if limits else DEFAULT_ITEMS,
                 "overflow_policy":overflow_policy(self.library.installation.state,collection),
-                "evicted_count":evictions,
+                "evicted_count":evictions,"transient_items":transient_count,"transient_bytes":transient_bytes,
                 "max_bytes": limits[1] if limits else DEFAULT_BYTES,
                 "installation_bytes": total, "installation_max_bytes": INSTALLATION_BYTES,
                 "free_bytes": free, "backpressure": count >= (limits[0] if limits else DEFAULT_ITEMS)

@@ -38,6 +38,8 @@ def status(library: Library, actor: Actor, collection: str = "reference") -> dic
     batches = count("SELECT count(*) FROM connector_batches b JOIN connector_instances i ON i.id=b.instance_id WHERE i.collection=?")
     stage_cleanup = count("SELECT count(*) FROM stage_payloads WHERE collection=? AND status IN ('writing','cleanup')")
     reviews = count("SELECT count(*) FROM review_requests WHERE collection=? AND status='pending'")
+    transient_cleanup=count("SELECT count(*) FROM delivery_ext_transients WHERE collection=? AND state IN ('writing','cleanup')")
+    independent_reviews=count("SELECT count(*) FROM delivery_ext_reviews WHERE collection=? AND completed_at IS NULL")
     semantic_intents = count("SELECT count(*) FROM semantic_note_intents WHERE collection=?")
     transfer=db.execute("SELECT state,transfer_id FROM collection_transfers WHERE collection=?",(collection,)).fetchone()
     return {"installation_id": installation.id, "library": str(installation.library), "collection":collection,
@@ -52,12 +54,14 @@ def status(library: Library, actor: Actor, collection: str = "reference") -> dic
           "enabled_connectors": count("SELECT count(*) FROM connector_instances WHERE collection=? AND enabled=1"),
           "pending_connector_batches": batches,
           "staging": Staging(library).capacity(actor,collection),
-          "pending_stage_payload_cleanup": stage_cleanup,
+          "pending_stage_payload_cleanup": stage_cleanup, "pending_transient_cleanup":transient_cleanup,
+          "pending_independent_reviews":independent_reviews,
+          "expired_deliveries":count("SELECT count(*) FROM delivery_ext_offers WHERE collection=? AND expired_at IS NOT NULL"),
           "pending_reviews": reviews, "pending_semantic_note_intents": semantic_intents,
           "consumer_subscriptions": count("SELECT count(*) FROM consumer_subscriptions WHERE collection=? AND state<>'revoked'"),
           "pending_deliveries": count("SELECT count(*) FROM consumer_deliveries WHERE collection=? AND state IN ('pending','leased')"),
           "acknowledged_deliveries": count("SELECT count(*) FROM consumer_deliveries WHERE collection=? AND state='acked'"),
-          "recovery_required": pending + cleanup + groups + deletions + batches + reviews + stage_cleanup + semantic_intents > 0}
+          "recovery_required": pending + cleanup + groups + deletions + batches + reviews + stage_cleanup + semantic_intents + transient_cleanup + independent_reviews > 0}
 
 
 def operations(library: Library, actor: Actor, collection: str = "reference") -> dict:
@@ -91,4 +95,6 @@ def recover_operations(library: Library, actor: Actor, collection: str = "refere
     """Resume existing file intents/cleanup only, never initiate retrieval."""
     status(library,actor,collection)
     Staging(library).recover()
+    from .transient import recover
+    recover(library,collection)
     return operations(library,actor,collection)

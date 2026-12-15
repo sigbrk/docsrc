@@ -1,5 +1,5 @@
 """Initial unified registry schema; no legacy database is opened."""
-SCHEMA_VERSION = 18
+SCHEMA_VERSION = 19
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS installation (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -641,7 +641,7 @@ CREATE TABLE IF NOT EXISTS connector_items (
     binding TEXT NOT NULL,
     request_id TEXT NOT NULL,
     admission TEXT NOT NULL CHECK (admission IN ('stage','auto_save','classify')),
-    disposition TEXT NOT NULL CHECK (disposition IN ('saved','duplicate','staged','filtered','promoted','discarded','suppressed')),
+    disposition TEXT NOT NULL CHECK (disposition IN ('saved','duplicate','staged','filtered','promoted','discarded','suppressed','transient')),
     observed_at TEXT NOT NULL,
     PRIMARY KEY(instance_id,item_key),
     UNIQUE(instance_id,request_id)
@@ -805,4 +805,85 @@ BEGIN
     UPDATE admission_decisions SET rationale=NULL
     WHERE collection=OLD.collection AND actor=OLD.actor AND request_id=OLD.id;
 END;
+
+-- Additive delivery extension: v1 tables and immutable headers remain intact.
+CREATE TABLE IF NOT EXISTS delivery_ext_subscriptions (
+    collection TEXT NOT NULL,
+    subscription_id TEXT PRIMARY KEY,
+    filter TEXT NOT NULL CHECK (filter IN ('all_admitted','relevant','time_sensitive','archived')),
+    max_age_seconds INTEGER CHECK (max_age_seconds>0),
+    horizon_seconds TEXT,
+    FOREIGN KEY (collection,subscription_id) REFERENCES consumer_subscriptions(collection,id)
+);
+CREATE TABLE IF NOT EXISTS delivery_ext_assessments (
+    collection TEXT NOT NULL,
+    event_id TEXT PRIMARY KEY,
+    assessment TEXT NOT NULL,
+    FOREIGN KEY (collection,event_id) REFERENCES delivery_events(collection,id)
+);
+CREATE TABLE IF NOT EXISTS delivery_ext_offers (
+    collection TEXT NOT NULL,
+    subscription_id TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    variant TEXT NOT NULL CHECK (variant IN ('archive','transient')),
+    deadline TEXT,
+    expiry_rule TEXT,
+    expired_at TEXT,
+    PRIMARY KEY(subscription_id,event_id),
+    FOREIGN KEY(collection,subscription_id) REFERENCES consumer_subscriptions(collection,id),
+    FOREIGN KEY(collection,event_id) REFERENCES delivery_events(collection,id)
+);
+CREATE INDEX IF NOT EXISTS delivery_ext_deadlines ON delivery_ext_offers(collection,deadline) WHERE expired_at IS NULL;
+CREATE TABLE IF NOT EXISTS delivery_ext_archived (
+    collection TEXT NOT NULL,
+    event_id TEXT PRIMARY KEY,
+    manifest_digest TEXT NOT NULL,
+    FOREIGN KEY(collection,event_id) REFERENCES delivery_events(collection,id)
+);
+CREATE TABLE IF NOT EXISTS delivery_ext_transients (
+    collection TEXT NOT NULL REFERENCES collections(id),
+    version_id TEXT PRIMARY KEY,
+    source_id TEXT NOT NULL,
+    identity_digest TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('writing','owned','cleanup','purged')),
+    plan TEXT,
+    byte_size INTEGER NOT NULL CHECK (byte_size>=0),
+    created_at TEXT NOT NULL,
+    settled_at TEXT,
+    event_id TEXT,
+    candidate_id TEXT,
+    UNIQUE(collection,identity_digest,fingerprint),
+    FOREIGN KEY(collection,event_id) REFERENCES delivery_events(collection,id)
+);
+CREATE INDEX IF NOT EXISTS delivery_ext_transient_sources ON delivery_ext_transients(collection,identity_digest);
+CREATE TABLE IF NOT EXISTS delivery_ext_retention (
+    collection TEXT PRIMARY KEY REFERENCES collections(id),
+    revision INTEGER NOT NULL,
+    grace_seconds INTEGER NOT NULL CHECK(grace_seconds>=0),
+    recovery_seconds INTEGER CHECK(recovery_seconds>0)
+);
+CREATE TABLE IF NOT EXISTS delivery_ext_reviews (
+    collection TEXT NOT NULL,
+    candidate_id TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    binding TEXT NOT NULL,
+    assessment TEXT NOT NULL,
+    disposition TEXT NOT NULL CHECK(disposition IN ('delivery','archive_only')),
+    completed_at TEXT,
+    result TEXT,
+    PRIMARY KEY(collection,actor,request_id),
+    FOREIGN KEY(collection,candidate_id) REFERENCES stage_candidates(collection,id)
+);
+CREATE INDEX IF NOT EXISTS delivery_ext_review_candidate ON delivery_ext_reviews(collection,candidate_id);
+
+CREATE TABLE IF NOT EXISTS delivery_ext_intakes (
+    collection TEXT NOT NULL REFERENCES collections(id),
+    actor TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    candidate_id TEXT,
+    keep_review INTEGER NOT NULL CHECK(keep_review IN (0,1)),
+    PRIMARY KEY(collection,actor,request_id)
+);
 """

@@ -207,11 +207,7 @@ def uncertain() -> dict:
 
 
 def disposition(policy: SourcePolicy,effective: dict,*,stale: bool=False) -> str:
-    """First-slice deterministic disposition; never delete or release raw staging.
-
-    Delivery-only material is explicitly held for review until transient
-    custody and the expanded subscription protocol are qualified.
-    """
+    """Deterministic archival decision; delivery_pending selects private custody."""
     if stale or policy.admission=="review":
         return "review"
     relevance=effective["relevance"]["label"]

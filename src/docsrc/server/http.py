@@ -60,6 +60,7 @@ class ReviewInput(Strict):
     revision: int=Field(ge=1)
     action: str=Field(max_length=16)
     allow_hosted_vision: bool=False
+    labels: dict[str,str]|None=None
 
 
 class WithdrawInput(Strict):
@@ -125,6 +126,22 @@ class CollectionInput(Strict):
 class ConsumerInput(Strict):
     name: str=Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")
     backfill: str=Field(pattern=r"^(from_now|current)$")
+    filter: str|None=None
+    max_age_seconds: int|None=Field(default=None,ge=1,le=365*86400)
+    horizon_seconds: dict[str,int]|None=None
+
+
+class ConsumerSettingsInput(Strict):
+    revision: int=Field(ge=1)
+    filter: str
+    max_age_seconds: int|None=Field(default=None,ge=1,le=365*86400)
+    horizon_seconds: dict[str,int]|None=None
+
+
+class RetentionInput(Strict):
+    revision: int=Field(ge=0)
+    grace_seconds: int=Field(ge=0,le=365*86400)
+    recovery_seconds: int|None=Field(default=None,ge=3600,le=365*86400)
 
 
 class ConsumerControlInput(Strict):
@@ -734,9 +751,24 @@ class Handler(BaseHTTPRequestHandler):
         if path=="/api/v2/consumers":
             if post:
                 m=self._model(ConsumerInput)
-                self._json(200,delivery.create_subscription(lib,actor,collection,m.name,m.backfill))
+                self._json(200,delivery.create_subscription(lib,actor,collection,m.name,m.backfill,
+                    filter=m.filter,max_age_seconds=m.max_age_seconds,horizon_seconds=m.horizon_seconds))
             else:
                 self._json(200,{"items":delivery.list_subscriptions(lib,actor,collection)})
+            return
+        if path=="/api/v2/consumers/retention":
+            from docsrc.core import transient
+            if post:
+                m=self._model(RetentionInput)
+                self._json(200,transient.configure(lib,actor,collection,m.revision,m.grace_seconds,m.recovery_seconds))
+            else:
+                self._json(200,transient.retention(lib.db,collection))
+            return
+        consumer_settings=re.fullmatch(r"/api/v2/consumers/("+HEX+r")/settings",path)
+        if consumer_settings and post:
+            m=self._model(ConsumerSettingsInput)
+            self._json(200,delivery.configure_subscription(lib,actor,collection,consumer_settings[1],m.revision,
+                filter=m.filter,max_age_seconds=m.max_age_seconds,horizon_seconds=m.horizon_seconds))
             return
         consumer_control=re.fullmatch(r"/api/v2/consumers/("+HEX+r")/actions",path)
         if consumer_control and post:
@@ -1043,6 +1075,15 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if post and match[2]=="actions":
                 m=self._model(ReviewInput)
+                if m.action in ("deliver","archive_only"):
+                    from docsrc.core import transient
+                    if m.allow_hosted_vision:
+                        raise ValueError("independent review requires frozen acquired content")
+                    self._json(200,transient.review(lib,actor,collection,match[1],m.revision,m.request_id,
+                        disposition="delivery" if m.action=="deliver" else "archive_only",labels=m.labels))
+                    return
+                if m.labels is not None:
+                    raise ValueError("labels require independent review action")
                 if m.action=="save_tweet":
                     if m.allow_hosted_vision:
                         raise ValueError("timeline save does not authorize hosted vision")

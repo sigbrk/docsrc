@@ -173,6 +173,30 @@ def parser() -> argparse.ArgumentParser:
     consumer_create=consumer_actions.add_parser("create")
     consumer_create.add_argument("name")
     consumer_create.add_argument("--backfill",choices=("from_now","current"),required=True)
+    consumer_create.add_argument("--filter",choices=("archived","all_admitted","relevant","time_sensitive"),
+                                 help="explicit expanded delivery profile; omitted preserves archived-only v1")
+    consumer_create.add_argument("--max-age-seconds",type=int)
+    consumer_create.add_argument("--expire-on-horizon",action="store_true")
+    consumer_config=consumer_actions.add_parser("configure")
+    consumer_config.add_argument("subscription_id")
+    consumer_config.add_argument("--revision",type=int,required=True)
+    consumer_config.add_argument("--filter",choices=("archived","all_admitted","relevant","time_sensitive"),required=True)
+    consumer_config.add_argument("--max-age-seconds",type=int)
+    consumer_config.add_argument("--expire-on-horizon",action="store_true")
+    transients=consumer_actions.add_parser("transients",help="list private custody metadata")
+    transients.add_argument("--limit",type=int,default=100)
+    transients.add_argument("--offset",type=int,default=0)
+    consumer_actions.add_parser("retention",help="show private custody retention settings")
+    retention=consumer_actions.add_parser("configure-retention")
+    retention.add_argument("--revision",type=int,required=True)
+    retention.add_argument("--grace-seconds",type=int,required=True)
+    retention.add_argument("--recovery-seconds",type=int,help="enable automatic recovery TTL; omit to disable")
+    consumer_actions.add_parser("maintain",help="settle configured expiries and private cleanup")
+    promote=consumer_actions.add_parser("archive-transient")
+    promote.add_argument("version_id")
+    promote.add_argument("--request-id")
+    revoke_transient=consumer_actions.add_parser("revoke-transient")
+    revoke_transient.add_argument("version_id")
     for action in ("pause","resume","revoke"):
         control=consumer_actions.add_parser(action)
         control.add_argument("subscription_id")
@@ -261,6 +285,12 @@ def parser() -> argparse.ArgumentParser:
         operation.add_argument("--request-id")
         if action=="acquire":
             operation.add_argument("--allow-hosted-vision",action="store_true")
+    for action in ("deliver","archive-only"):
+        operation=review_actions.add_parser(action)
+        operation.add_argument("candidate_id")
+        operation.add_argument("--revision",type=int,required=True)
+        operation.add_argument("--request-id")
+        operation.add_argument("--labels",type=Path,help="optional JSON object of manual label overrides")
     inspect = commands.add_parser("inspect", help="inspect local document structure without saving")
     inspect.add_argument("input", type=Path).completer = completion.files
     inspect.add_argument("--profile", default="auto").completer = completion.choices(("auto", *sorted(set(IMPLEMENTED) & {"document","book","website","image","subtitles","audio","video"})))
@@ -588,6 +618,12 @@ def review_command(library: Library, args: argparse.Namespace, actor: Actor) -> 
         emit(staging.show(actor,args.candidate_id,args.collection))
     elif action == "capacity":
         emit(staging.capacity(actor,args.collection))
+    elif action in ("deliver","archive-only"):
+        from .core import transient
+        labels=json.loads(args.labels.read_text()) if args.labels else None
+        emit(transient.review(library,actor,args.collection,args.candidate_id,args.revision,
+                              args.request_id or uuid4().hex,
+                              disposition="delivery" if action=="deliver" else "archive_only",labels=labels))
     elif action == "limits":
         emit(staging.configure_limits(actor,args.collection,max_items=args.max_items,max_bytes=args.max_bytes,overflow=args.overflow_policy))
     else:
@@ -851,7 +887,28 @@ def execute(library: Library, args: argparse.Namespace) -> int:
         if action=="list":
             result={"items":delivery.list_subscriptions(library,actor,args.collection)}
         elif action=="create":
-            result=delivery.create_subscription(library,actor,args.collection,args.name,args.backfill)
+            result=delivery.create_subscription(library,actor,args.collection,args.name,args.backfill,
+                filter=args.filter,max_age_seconds=args.max_age_seconds,
+                horizon_seconds=delivery.DEFAULT_HORIZONS if args.expire_on_horizon else None)
+        elif action=="configure":
+            result=delivery.configure_subscription(library,actor,args.collection,args.subscription_id,args.revision,
+                filter=args.filter,max_age_seconds=args.max_age_seconds,
+                horizon_seconds=delivery.DEFAULT_HORIZONS if args.expire_on_horizon else None)
+        elif action in ("retention","configure-retention","maintain","archive-transient","revoke-transient","transients"):
+            from .core import transient
+            if action=="transients":
+                result=transient.list_transients(library,actor,args.collection,limit=args.limit,offset=args.offset)
+            elif action=="retention":
+                result=transient.retention(library.db,args.collection)
+            elif action=="configure-retention":
+                result=transient.configure(library,actor,args.collection,args.revision,args.grace_seconds,args.recovery_seconds)
+            elif action=="maintain":
+                transient.maintain(library,args.collection)
+                result=Staging(library).capacity(actor,args.collection)
+            elif action=="archive-transient":
+                result=asdict(transient.promote(library,actor,args.collection,args.version_id,args.request_id or uuid4().hex))
+            else:
+                result=transient.revoke(library,actor,args.collection,args.version_id)
         elif action=="token":
             result=delivery.issue_token(library,actor,args.collection,args.subscription_id)
         else:

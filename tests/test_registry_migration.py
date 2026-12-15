@@ -18,6 +18,7 @@ V13 = (Path(__file__).parent / "fixtures" / "registry_v13.sql").read_text()
 V15 = (Path(__file__).parent / "fixtures" / "registry_v15.sql").read_text()
 V16 = (Path(__file__).parent / "fixtures" / "registry_v16.sql").read_text()
 V17 = (Path(__file__).parent / "fixtures" / "registry_v17.sql").read_text()
+V18 = (Path(__file__).parent / "fixtures" / "registry_v18.sql").read_text()
 NOW = "2026-01-01T00:00:00+00:00"
 
 
@@ -55,7 +56,7 @@ class RegistryMigrationTest(unittest.TestCase):
         self.assertEqual(code, 0, err)
         result = json.loads(out)
         self.assertEqual(result["status"], "migrated")
-        self.assertEqual(self.version(), 18)
+        self.assertEqual(self.version(), 19)
         self.assertEqual(self.cli("doctor", "--deep")[0], 0)
         self.assertEqual(migration.migrate(self.state)["status"], "up_to_date")
         self.assertEqual(len(list(self.state.glob("registry-v13-backup-*"))), 1)
@@ -132,7 +133,7 @@ class RegistryMigrationTest(unittest.TestCase):
         with sqlite3.connect(self.path) as db:
             db.execute("DROP TABLE unexpected")
             db.execute("PRAGMA user_version=14")
-        with self.assertRaisesRegex(CoreError, "only v13, v15, v16 and v17 are supported"):
+        with self.assertRaisesRegex(CoreError, "only v13, v15, v16, v17 and v18 are supported"):
             migration.migrate(self.state)
         self.assertEqual(self.version(), 14)
 
@@ -182,7 +183,7 @@ class RegistryMigrationTest(unittest.TestCase):
         plan=migration.migrate(state)
         self.assertEqual(plan["from_version"],15)
         result=migration.migrate(state,apply=True,confirm=plan["plan_digest"])
-        self.assertEqual(result["to_version"],18)
+        self.assertEqual(result["to_version"],19)
         self.assertIn("registry-v15-backup-",result["backup"])
         with open_installation(state) as (_,db):
             self.assertEqual(migration._data_digest(db,tables),before)
@@ -234,6 +235,25 @@ class RegistryMigrationTest(unittest.TestCase):
             self.assertEqual(migration._data_digest(db,tables),before)
             self.assertEqual(db.execute("SELECT count(*) FROM admission_settings").fetchone()[0],0)
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
+
+    def test_v18_upgrade_preserves_existing_delivery(self):
+        state,vault=self.root/"v18-state",self.root/"v18-library"
+        with patch.object(installation,"SCHEMA",V18),patch.object(installation,"SCHEMA_VERSION",18):
+            old=initialize(state,vault)
+        with sqlite3.connect(state/"registry.sqlite3") as db:
+            with db:
+                db.execute("INSERT INTO consumer_subscriptions VALUES ('sub','reference','reader','paused','current','version-artifacts/v1',1,?)",(NOW,))
+                db.execute("INSERT INTO delivery_events VALUES ('event','reference',1,?,'s','v',NULL,'accepted',NULL,'manifest','digest',?)",(old.id,NOW))
+                db.execute("INSERT INTO consumer_deliveries VALUES ('reference','sub','event','acked',1,?,NULL,NULL,'ack',?,'lease')",(NOW,NOW))
+            tables=migration._tables(db)
+            before=migration._data_digest(db,tables)
+        plan=migration.migrate(state)
+        self.assertEqual(plan["from_version"],18)
+        migration.migrate(state,apply=True,confirm=plan["plan_digest"])
+        with open_installation(state) as (_,db):
+            self.assertEqual(migration._data_digest(db,tables),before)
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
+            self.assertEqual(db.execute("SELECT count(*) FROM delivery_ext_subscriptions").fetchone()[0],0)
 
     def test_cli_rejects_collection_and_destination(self):
         for flag in ("--collection", "--destination"):

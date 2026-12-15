@@ -40,7 +40,7 @@ integrity errors, active writers, incomplete operations/transfers and stale
 plans. It creates a full WAL-inclusive private registry backup under the
 state directory before a single transaction upgrades the schema. v13 gains
 semantic objects and reader credentials; v15 gains nullable semantic
-provenance on note projections; v16 gains durable review-first reindex results. All supported versions (v13, v15, v16, v17) upgrade directly to v18, which also adds admission-classifier state; see [Admission](ADMISSION.md). The backup includes credentials and
+provenance on note projections; v16 gains durable review-first reindex results. All supported versions (v13, v15, v16, v17, v18) upgrade directly to v19, which also adds admission-classifier and private transient-delivery state; see [Admission](ADMISSION.md). The backup includes credentials and
 must remain private. All existing registry rows and corpus bytes are
 preserved; no inference, publication, recovery or reindexing occurs.
 The new schema version is committed only after validation. A failure rolls

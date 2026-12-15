@@ -200,3 +200,30 @@ and periodic downstream reconciliation are separate next gates.
 ## Admission amendment
 
 [Admission](ADMISSION.md) defines the prospective independent delivery policy and the remaining expanded protocol. Current version-artifacts/v1 subscriptions remain archived-only. A new classified source with delivery disabled registers its ordinary archive but does not enqueue content events (including future current backfill). Relevant transient-only material is retained for review until the expanded custody and delivery contract is implemented; no raw staging or classifier rationale is released to consumers.
+
+## Expanded admitted-artifact profile (v2)
+
+The same queue and authorization boundary expose `DocsrcDelivery/v2` /
+`admitted-artifacts/v2` for subscriptions created with an explicit filter.
+Legacy v1 subscriptions and their existing headers, receipts and
+archived-only backfill retain their contract. See [Admission](ADMISSION.md)
+for configuration, custody, and the separate external Git adapter.
+
+Accepted v2 event headers add an immutable `assessment` object. Its
+document attribution, effective labels and confidence/horizon values are independent of archive
+policy, and an explicit owner override has null confidence. Missing
+assessment is represented by an empty object. All header fields except
+`event_digest` participate in its SHA-256 canonical JSON digest. Each
+offer carries its original archive or transient representation; a later
+promotion never changes a prior offer's digest or payload. Transient
+Markdown is the exact prepared packet; archived Markdown uses the normal
+canonical archive representation. Revocation notices contain no artifacts.
+
+The per-offer `deadline` and `expiry_rule` are reported outside the
+immutable header. Unacknowledged expired offers have `delivery_state:
+expired`; settled transient payloads may later have `access_state:
+expired` even if ACKed. Expiry is not revocation, and committed ACK replay
+does not require retained payload bytes. The queue provides at-least-once
+delivery, not exactly-once external processing. The Git adapter verifies
+its own remote delivery before ACK; a downstream processor's cursor is
+independent.

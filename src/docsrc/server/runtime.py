@@ -251,7 +251,17 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
             if lan is not None and authentication=="trusted":
                 print("WARNING: authentication disabled; every reachable private-network peer is trusted with full library and owner access.",flush=True)
             print("Docsrc service: "+http.origin+" (authentication: "+authentication+")",flush=True)
+            next_maintenance=0.0
             def recurring():
+                nonlocal next_maintenance
+                if time.monotonic()>=next_maintenance:
+                    from docsrc.core.transient import maintain
+                    for row in db.execute("SELECT id FROM collections").fetchall():
+                        try:
+                            maintain(lib,row[0])
+                        except (CoreError,OSError,ValueError,sqlite3.Error):
+                            pass
+                    next_maintenance=time.monotonic()+60
                 app.connector_heartbeat.begin()
                 failed=True
                 try:

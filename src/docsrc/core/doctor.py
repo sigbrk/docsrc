@@ -115,6 +115,13 @@ def doctor(library: Library, actor: Actor, collection: str, *, deep: bool = Fals
     if health["uncertain_vision_attempts"]:
         finding("uncertain_vision_attempt")
 
+    if deep:
+        from .transient import verified_manifest
+        for transient in db.execute("SELECT * FROM delivery_ext_transients WHERE collection=? AND state='owned'",(collection,)):
+            try:
+                verified_manifest(library,transient)
+            except (CoreError,OSError,ValueError):
+                finding("transient_payload_unverified","state:transient/"+transient["version_id"])
     records = db.execute("""
         SELECT a.path,a.sha256,a.size,
                (a.role='markdown' AND s.current_version_id=v.id) AS current_markdown,
