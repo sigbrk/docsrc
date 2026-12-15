@@ -892,19 +892,16 @@ function connectorReviewYield(parent,review,compact=false){
   if(!compact)quietText(group,"Distinct recent staged candidates since "+shortDate(review.since)+
     (review.capped?" (latest 1,000 retained).":".")+" Only final save/discard decisions enter the rate.");
 }
-function connectorCollectionMetrics(parent,item,label){
+function connectorCollectionMetrics(parent,item){
   const section=append(parent,"section","");section.className="connector-collection-metrics";
   const progress=item.intake_progress;
+  const counts={saved:0,staged:0,...item.intake_totals};
   append(section,"h4","Collection reliability");
-  if(progress){
-    const strip=append(section,"div","");strip.className="connector-metric-strip";
-    for(const [title,value] of [["Discovered",progress.discovered],["Settled",progress.settled],["Unsettled",progress.pending]]){
-      const metric=append(strip,"div","");append(metric,"strong",formatNumber(value));append(metric,"span",title);
-      if(title==="Unsettled"&&value)metric.classList.add("warning-text");
-    }
-    quietText(section,"Durably discovered item revisions, excluding replays. Unsettled items are in the pending batch.");
-  }
-  connectorIntakeStats(section,item.intake_totals||{},label);
+  const totals=progress?{discovered:progress.discovered,...counts,awaiting_intake:progress.pending}:counts;
+  countsRow(section,totals,{...connectorCountLabels,discovered:"Discovered",saved:"Saved directly",
+    awaiting_intake:"Awaiting intake"});
+  if(progress?.pending)section.querySelector(".count-strip>div:last-child").classList.add("warning-text");
+  quietText(section,"Discovered item revisions since connector creation, excluding replays. Awaiting intake means not yet given a recorded intake outcome, rather than awaiting staging review.");
   connectorReviewYield(section,item.review_yield);
 }
 function connectorIntakeStats(parent,counts,label){
@@ -1048,7 +1045,7 @@ function renderConnectors(items){
       }
       const overview=append(row,"div","");overview.className="connector-overview-grid";
       connectorPollStatus(overview,item,running||localBusy,focusedStamp);
-      connectorCollectionMetrics(overview,item,"Collection watch-list totals");
+      connectorCollectionMetrics(overview,item);
       if(Object.keys(item.removed_author_intake||{}).length){
         const removed=collapsible(row,"Intake from previous author memberships");
         countsRow(removed,item.removed_author_intake,connectorCountLabels);
@@ -1103,7 +1100,7 @@ function renderConnectors(items){
           ...(newCount==null?{}:{window_new:newCount})},{...connectorCountLabels,window_new:author.window_begin?"Current window: new":"Last window: new"});
         if(author.intake_progress)
           quietText(a,"Intake: "+formatNumber(author.intake_progress.settled)+" / "+formatNumber(author.intake_progress.discovered)+
-            " settled · "+formatNumber(author.intake_progress.pending)+" unsettled");
+            " processed · "+formatNumber(author.intake_progress.pending)+" awaiting intake");
         connectorReviewYield(a,author.review_yield,true);
         if(authorProgress||localAuthor||pending)connectorProgress(a,authorProgress,!!authorRunning||localAuthor,pending);
         const details=collapsible(a,"Statistics and progress");
@@ -1128,7 +1125,7 @@ function renderConnectors(items){
       if(running||localBusy||item.pending_batch)connectorProgress(row,progress,running||localBusy,item.pending_batch);
       const overview=append(row,"div","");overview.className="connector-overview-grid";
       connectorPollStatus(overview,item,running||localBusy,focusedStamp);
-      connectorCollectionMetrics(overview,item,"Total intake since connector creation");
+      connectorCollectionMetrics(overview,item);
       connectorWindowStats(row,item);
     }
     if(!running&&!localBusy&&!item.error_code&&item.coverage==="continuation")
@@ -1261,7 +1258,7 @@ function authorEditor(item,author,host,before=null){
   append(panel,"h4",author?"Edit @"+author.author_url.split("/").pop():"Add watched author");
   const form=append(panel,"form","");form.className="form-grid";
   const definition=item.definition;
-  const settings=append(form,"fieldset","");settings.className="provider-fields";
+  const settings=append(form,"div","");settings.className="provider-fields author-provider-fields";
   const read=providerSettings(settings,"twitter",definition.settings,{editing:true,definition,authorStates:item.authors,
     admissionDefault:definition.admission_default,authorMode:author?.author_url??null});
   const actions=append(form,"div","");actions.className="toolbar";
@@ -1284,7 +1281,8 @@ function authorEditor(item,author,host,before=null){
 }
 
 function providerSettings(panel,kind,values,{editing=false,admissionDefault="stage",definition={},authorStates=[],authorMode=undefined,sharedOnly=false}={}) {
-  panel.replaceChildren();append(panel,"legend","Provider settings");
+  panel.replaceChildren();
+  if(authorMode===undefined)append(panel,"legend","Provider settings");
   const policies=[["stage","Stage"],["auto_save","Save"],["classify","Classify (stages)"]];
   function control(parent,label,value,opts={}) {
     const wrap=append(parent,"label",label+" "),el=append(wrap,opts.choices?"select":opts.area?"textarea":"input","");

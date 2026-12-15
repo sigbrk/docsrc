@@ -218,6 +218,7 @@ pre.source-preview{font:14px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",sys
 #semantic-review-filter label:last-of-type{flex:1;min-width:min(100%,230px);flex-direction:column;align-items:stretch}
 .queue-controls .muted{margin-top:12px}
 .provider-fields{display:flex;flex-wrap:wrap;gap:12px}
+.form-grid>.author-provider-fields{grid-column:1/-1;min-width:0}
 .provider-fields>label{display:flex;flex-direction:column;align-items:stretch;flex:1 1 200px;margin:0}
 .provider-rows{width:100%;display:grid;gap:12px}
 .provider-row,.provider-rows>fieldset{display:flex;flex-wrap:wrap;align-items:center;gap:10px;background:var(--surface-2);border:1px solid var(--border);border-radius:9px;padding:12px}
@@ -239,14 +240,10 @@ pre.source-preview{font:14px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",sys
 .connector-scheduler-status{padding:10px 12px;margin:0 0 12px;border:1px solid var(--border);border-radius:var(--control-radius);background:var(--surface)}
 .connector-scheduler-status>.row-heading{align-items:center;gap:8px}
 .connector-scheduler-status p{font-size:12px;margin:4px 0 0}
-.connector-overview-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,350px),1fr));align-items:start;gap:12px;margin:12px 0}
+.connector-overview-grid{display:grid;grid-template-columns:minmax(0,1fr);gap:12px;margin:12px 0}
 .connector-poll-status,.connector-collection-metrics{min-width:0;margin:0;padding:10px 12px;border:1px solid var(--border);border-radius:var(--control-radius);background:var(--surface-2)}
 .connector-collection-metrics h4,.connector-collection-metrics p{margin:0}
 .connector-collection-metrics p{margin:4px 0 10px}
-.connector-metric-strip{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;padding:10px 0;border-bottom:1px solid var(--border)}
-.connector-metric-strip strong,.connector-metric-strip span{display:block;font-variant-numeric:tabular-nums}
-.connector-metric-strip strong{font-size:20px;font-weight:650}
-.connector-metric-strip span{font-size:11px;color:var(--muted)}
 .connector-review-yield{border-top:1px solid var(--border);margin-top:10px;padding-top:9px}
 .connector-review-yield h5{font-size:12px;margin:0 0 4px}
 .connector-review-yield p{font-size:12px;margin:4px 0}

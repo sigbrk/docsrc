@@ -218,6 +218,9 @@ async function waitUntil(check, description, timeout=30000) {
     const firstAuthor=twitterRow.locator('.watched-author').filter({hasText:"@fixture"});
     await firstAuthor.getByRole("button",{name:"Edit",exact:true}).click();
     const authorInline=firstAuthor.locator(".connector-inline-editor");
+    assert.equal(await authorInline.locator("fieldset").count(),1);
+    assert.equal(await authorInline.getByText("Provider settings",{exact:true}).count(),0);
+    assert.equal(await authorInline.locator(".author-provider-fields").evaluate(el=>getComputedStyle(el).borderTopWidth),"0px");
     for(const name of ["Author initial collection","Author backfill days","Author profile URL"])
       assert.equal(await authorInline.getByLabel(name,{exact:true}).isDisabled(),true,name+" is locked");
     assert.equal(await authorInline.getByLabel("Include replies",{exact:true}).isDisabled(),false);
@@ -231,6 +234,9 @@ async function waitUntil(check, description, timeout=30000) {
     await twitterRow.locator(".monitoring-reason").filter({hasText:"AI hardware and accelerators"}).waitFor();
     await twitterRow.getByRole("button",{name:"Add author",exact:true}).click();
     const newAuthor=connectorInline.locator(".provider-rows>fieldset");
+    assert.equal(await connectorInline.locator("fieldset").count(),1);
+    assert.equal(await connectorInline.getByText("Provider settings",{exact:true}).count(),0);
+    assert.equal(await connectorInline.locator(".author-provider-fields").evaluate(el=>getComputedStyle(el).borderTopWidth),"0px");
     await newAuthor.getByLabel("Author profile URL",{exact:true}).fill("https://x.com/second");
     await newAuthor.getByLabel("Author initial collection",{exact:true}).selectOption("backfill");
     await newAuthor.getByLabel("Author backfill days",{exact:true}).fill("3");
@@ -314,7 +320,8 @@ async function waitUntil(check, description, timeout=30000) {
       await summary.filter({hasText:"Initial backfill results"}).waitFor();
       assert.equal(await summary.locator(".count-strip>div").filter({hasText:"Saved"}).locator("strong").textContent(),"3");
       assert.equal(await summary.getByText("Already processed",{exact:true}).count(),1);
-      assert.equal(await twitterRow.getByText("Collection watch-list totals",{exact:true}).count(),1);
+      assert.equal(await twitterRow.getByText("Collection reliability",{exact:true}).count(),1);
+      assert.equal(await twitterRow.getByText("Collection watch-list totals",{exact:true}).count(),0);
       assert.equal(await busyAuthor.getByText("Recorded author intake",{exact:true}).count(),1);
       // The header must surface a background failure even if a different
       // author just succeeded, and retain the error after recovery.
@@ -330,7 +337,7 @@ async function waitUntil(check, description, timeout=30000) {
           unlisted_errors:0}))};
       const reviewYield={since:stamp,capped:false,sample:5,saved:2,discarded:1,pending:1,set_aside:1,evicted:0,other:0};
       const healthFixture={...pollResult(3),enabled:true,last_poll_error:diagnostic,poll_activity:activity,
-        intake_progress:{discovered:6,settled:5,pending:1},review_yield:reviewYield,
+        intake_progress:{discovered:6,settled:5,pending:1},intake_totals:{saved:3,staged:1,duplicate:1},review_yield:reviewYield,
         authors:corrected.authors.map((a,index)=>({...a,enabled:true,last_attempt:stamp,
           review_yield:index?null:reviewYield,coverage_lag_seconds:index?60:600,
           last_completed_end:stamp,discovery:index?{}:{latest_published_at:stamp,last_new_at:stamp},
@@ -347,6 +354,18 @@ async function waitUntil(check, description, timeout=30000) {
       await networkStatus.getByText("Polling errors",{exact:true}).waitFor();
       const metrics=twitterRow.locator(".connector-collection-metrics");
       await metrics.getByText("Collection reliability",{exact:true}).waitFor();
+      const overview=twitterRow.locator(".connector-overview-grid");
+      assert.ok(await overview.evaluate(el=>{
+        const [network,intake]=[...el.children].map(child=>child.getBoundingClientRect());
+        return Math.abs(network.left-intake.left)<1&&Math.abs(network.width-intake.width)<1&&intake.top>=network.bottom;
+      }),"Polling status and collection reliability must stack as full-width rows");
+      assert.equal(await metrics.locator(".count-strip").count(),1);
+      for(const [name,count] of [["Discovered","6"],["Saved directly","3"],["Sent to staging","1"],["Library duplicates","1"],["Awaiting intake","1"]]){
+        const metric=metrics.locator(".count-strip>div").filter({has:page.getByText(name,{exact:true})});
+        assert.equal(await metric.locator("strong").textContent(),count);
+      }
+      assert.equal(await metrics.getByText("Settled",{exact:true}).count(),0);
+      assert.equal(await metrics.getByText("Unsettled",{exact:true}).count(),0);
       assert.equal(await metrics.getByText("67% saved",{exact:true}).count(),1);
       assert.ok((await metrics.textContent()).includes("2 saved · 1 discarded · 1 pending"));
       assert.ok((await busyAuthor.textContent()).includes("Latest discovered post:"));
