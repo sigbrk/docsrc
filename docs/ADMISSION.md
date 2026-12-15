@@ -42,7 +42,19 @@ doc --collection finance consumers transients
 doc --collection finance consumers archive-transient VERSION_ID
 ```
 
-Review actions include delivery-only and archive-only approval, with optional manual label overrides. Both validate the frozen candidate revision. See `doc review --help`. Review delivery does not implicitly archive, and an independent archival decision remains available.
+Review actions include delivery-only and archive-only approval, with optional manual label overrides. Both validate the frozen candidate revision. See `doc review --help`. Review delivery does not implicitly archive, and an independent archival decision remains available. A promoted candidate may also be approved for delivery later using the CLI; prior offers cannot be reclassified. Approval means enqueued where applicable, not acknowledged by a consumer.
+
+### Private registry checkpoint
+
+A registry checkpoint includes operational metadata, so once transient custody exists the vault checkpoint command refuses to publish it into the archive. Use a private directory outside the vault:
+
+```sh
+doc --installation STATE backup --checkpoint-dir PRIVATE_CHECKPOINT
+doc backup verify --vault VAULT --checkpoint-dir PRIVATE_CHECKPOINT --private-state PRIVATE_PAYLOAD_BACKUP
+doc --installation NEW_STATE backup restore --vault VAULT --checkpoint-dir PRIVATE_CHECKPOINT --private-state PRIVATE_PAYLOAD_BACKUP --confirm CHECKPOINT_DIGEST
+```
+
+Keep a matching verified private backup of the state payload directories (including `transient/` and `staging/`) separately from the vault. An archival-only installation retains the established vault checkpoint format.
 
 ### External Git consumer
 

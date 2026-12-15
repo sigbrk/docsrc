@@ -310,6 +310,18 @@ def _directory(vault: Path, *, create=False) -> Path:
     return folder
 
 
+def _checkpoint_folder(vault: Path, checkpoint_dir: Path|None, *, create=False) -> Path:
+    if checkpoint_dir is None:
+        return _directory(vault,create=create)
+    root=normalized_root(checkpoint_dir)
+    ensure_separate(root,vault)
+    checked_dir(root,create=create)
+    info=root.stat()
+    if info.st_uid!=os.getuid() or info.st_mode & 0o077:
+        raise Conflict("private checkpoint directory must be owned by the current user and mode 0700")
+    return root
+
+
 def _registry_check(path: Path, value: dict):
     # Never open the vault snapshot as a writable SQLite database. The hash
     # must match the manifest and immutable mode ignores host SQLite sidecars.
@@ -364,9 +376,9 @@ def _registry_check(path: Path, value: dict):
     return counts
 
 
-def _report(vault: Path,value: dict,counts: dict,*,private_verified: bool) -> dict:
+def _report(folder: Path,value: dict,counts: dict,*,private_verified: bool) -> dict:
     return {"ok":True,"digest":value["digest"],"installation_id":value["installation_id"],
-            "registry":str(vault/PREFIX/REGISTRY),"manifest":str(vault/PREFIX/MANIFEST),
+            "registry":str(folder/REGISTRY),"manifest":str(folder/MANIFEST),
             "collections":value["collections"],"corpus_files":len(value["corpus"]),**counts,
             "private_payload_files":len(value["private_files"]),
             "private_payload_directories":len(value["stage_directories"]),
@@ -375,7 +387,7 @@ def _report(vault: Path,value: dict,counts: dict,*,private_verified: bool) -> di
             "restore_ready":private_verified or not (value["stage_directories"] or value["private_files"])}
 
 
-def create(library: Library) -> dict:
+def create(library: Library, *, checkpoint_dir: Path|None=None) -> dict:
     """Caller holds the installation writer authority; no recovery side effects."""
     installation=library.installation
     installation.verify_binding()
@@ -383,6 +395,15 @@ def create(library: Library) -> dict:
     _quiescent(library,collections)
     _check_registry(library.db)
     vault=installation.library
+    # Once operational delivery state exists, a Git-friendly vault registry
+    # would leak its metadata even though the payload blobs stay private.
+    if checkpoint_dir is None and library.db.execute("SELECT 1 FROM delivery_ext_transients LIMIT 1").fetchone():
+        raise Conflict("transient delivery state requires backup --checkpoint-dir PRIVATE_DIRECTORY outside the vault")
+    if checkpoint_dir is not None:
+        root=normalized_root(checkpoint_dir)
+        if root==installation.state or root in installation.state.parents:
+            raise Conflict("checkpoint directory would overlap the live registry")
+        ensure_separate(root,vault)
     # The DB and complete corpus inventory are bound under the same writer
     # authority; two scans detect edits by Obsidian/sync outside that authority.
     before=_corpus(vault,collections)
@@ -419,7 +440,7 @@ def create(library: Library) -> dict:
         if _corpus(vault,collections)!=before:
             raise Conflict("corpus changed during checkpoint; stop Obsidian and sync, then retry")
         _private_files(installation.state,private,dirs,collections)
-        folder=_directory(vault,create=True)
+        folder=_checkpoint_folder(vault,checkpoint_dir,create=True)
         existing=[os.path.lexists(folder/name) for name in (REGISTRY,MANIFEST)]
         for suffix in ("-wal","-shm","-journal"):
             if os.path.lexists(folder/(REGISTRY+suffix)):
@@ -450,13 +471,13 @@ def create(library: Library) -> dict:
             raise IntegrityError("published checkpoint manifest changed")
         if _hash_file(folder/REGISTRY)!=value["registry"]:
             raise IntegrityError("published checkpoint database changed")
-    return _report(vault,value,counts,private_verified=True)
+    return _report(folder,value,counts,private_verified=True)
 
 
-def verify_checkpoint(vault: Path, *, private_state: Path|None=None) -> tuple[dict,dict]:
+def verify_checkpoint(vault: Path, *, private_state: Path|None=None, checkpoint_dir: Path|None=None) -> tuple[dict,dict]:
     """Read only, independent of the live installation or original vault path."""
     vault=normalized_root(vault)
-    folder=_directory(vault)
+    folder=_checkpoint_folder(vault,checkpoint_dir)
     value=_read_manifest(folder/MANIFEST)
     if read_regular(managed_path(vault,".docsrc/installation.json"),4096)!=marker_bytes(value["installation_id"]):
         raise IntegrityError("vault installation marker differs from checkpoint")
@@ -475,14 +496,14 @@ def verify_checkpoint(vault: Path, *, private_state: Path|None=None) -> tuple[di
     # A concurrent checkpoint must not be confused with the inspected pair.
     if _read_manifest(folder/MANIFEST)!=value or _hash_file(folder/REGISTRY)!=value["registry"]:
         raise IntegrityError("checkpoint changed during verification")
-    report=_report(vault,value,counts,private_verified=private_verified)
+    report=_report(folder,value,counts,private_verified=private_verified)
     report.update(ok=not (missing or added or changed),missing=missing,added=added,modified=changed,
                   counts={"missing":len(missing),"added":len(added),"modified":len(changed)})
     report["restore_ready"]=report["ok"] and report["restore_ready"]
     return report,value
 
 
-def restore(vault: Path,state: Path,*,confirm: str,private_state: Path|None=None) -> dict:
+def restore(vault: Path,state: Path,*,confirm: str,private_state: Path|None=None,checkpoint_dir: Path|None=None) -> dict:
     """Restore to a NEW private state directory; never overwrite a live registry."""
     vault=normalized_root(vault)
     state=normalized_root(state)
@@ -492,7 +513,7 @@ def restore(vault: Path,state: Path,*,confirm: str,private_state: Path|None=None
     if private_state is not None:
         previous=normalized_root(private_state)
         ensure_separate(previous,state)
-    report,value=verify_checkpoint(vault,private_state=private_state)
+    report,value=verify_checkpoint(vault,private_state=private_state,checkpoint_dir=checkpoint_dir)
     if not report["restore_ready"]:
         raise Conflict("checkpoint or required private files are incomplete; verify before restore")
     if confirm!=value["digest"]:
@@ -508,7 +529,7 @@ def restore(vault: Path,state: Path,*,confirm: str,private_state: Path|None=None
             _copy_exact(managed_path(normalized_root(private_state),file["path"]),
                         managed_path(staged,file["path"],create_parents=True),
                         {"sha256":file["sha256"],"size":file["size"]})
-        _copy_exact(_directory(vault)/REGISTRY,staged/"registry.sqlite3",value["registry"])
+        _copy_exact(_checkpoint_folder(vault,checkpoint_dir)/REGISTRY,staged/"registry.sqlite3",value["registry"])
         with closing(sqlite3.connect(staged/"registry.sqlite3")) as db:
             db.execute("PRAGMA foreign_keys=ON")
             with db:
@@ -532,7 +553,7 @@ def restore(vault: Path,state: Path,*,confirm: str,private_state: Path|None=None
         if read_regular(managed_path(vault,".docsrc/installation.json"),4096)!=marker_bytes(value["installation_id"]):
             raise Conflict("vault binding changed during restore")
         # Recheck the same corpus and pair immediately before publication.
-        check,_=verify_checkpoint(vault,private_state=private_state)
+        check,_=verify_checkpoint(vault,private_state=private_state,checkpoint_dir=checkpoint_dir)
         if not check["restore_ready"] or check["digest"]!=confirm:
             raise Conflict("checkpoint or corpus changed during restore")
         fsync_dir(staged)

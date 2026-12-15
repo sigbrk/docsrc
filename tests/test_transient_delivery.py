@@ -1,6 +1,7 @@
 """Private custody, v2 offers and Git adapter qualification on synthetic fixtures."""
 from datetime import datetime, timedelta, timezone
 import importlib.util
+import shutil
 from pathlib import Path
 import subprocess
 import tempfile
@@ -118,6 +119,61 @@ class TransientTest(unittest.TestCase):
             transient.review(lib, actor, "finance", staged.candidate_id, result["revision"], uuid4().hex, disposition="archive_only")
             self.assertEqual(db.execute("SELECT count(*) FROM sources").fetchone()[0], 1)
             self.assertEqual(delivery.pull(lib, sub), lease)
+
+    def test_archive_first_then_independent_delivery(self):
+        with open_installation(self.state) as (i, db):
+            lib=Library(i,db); actor=local_collection_actor(db,"finance")
+            sub=subscribe(lib,actor,"timely","time_sensitive")["id"]
+            staged=Staging(lib).stage(actor,command("finance","archive-first","archive marker",admission=AdmissionPolicy.STAGE))
+            transient.review(lib,actor,"finance",staged.candidate_id,staged.revision,uuid4().hex,disposition="archive_only")
+            self.assertIsNone(delivery.pull(lib,sub)["event"])
+            rev=Staging(lib)._row("finance",staged.candidate_id)["revision"]
+            request=uuid4().hex
+            labels={"relevance":"relevant","time_sensitivity":"time_sensitive","horizon":"hours"}
+            result=transient.review(lib,actor,"finance",staged.candidate_id,rev,request,labels=labels)
+            self.assertEqual(result,transient.review(lib,actor,"finance",staged.candidate_id,rev,request,labels=labels))
+            self.assertEqual(delivery.pull(lib,sub)["event"]["version_id"],result["items"][0]["version_id"])
+            self.assertEqual(db.execute("SELECT count(*) FROM delivery_ext_transients").fetchone()[0],0)
+
+    def test_horizon_and_prospective_settings(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db); actor=local_collection_actor(db,"finance")
+            sub=subscribe(lib,actor,"timely","time_sensitive",max_age_seconds=300,horizon_seconds=delivery.DEFAULT_HORIZONS)
+            now=datetime.now(timezone.utc)
+            value=assessment(now); value["published_at"]=(now-timedelta(hours=23,minutes=59,seconds=30)).isoformat()
+            first=transient.admit(lib,actor,"finance",command("finance","first","deadline").input,value,now=now)
+            lease=delivery.pull(lib,sub["id"],now=now)
+            self.assertEqual(lease["expiry_rule"],"information_horizon")
+            delivery.configure_subscription(lib,actor,"finance",sub["id"],sub["revision"],filter="archived")
+            self.assertEqual(delivery.pull(lib,sub["id"],now=now),lease)
+            transient.admit(lib,actor,"finance",command("finance","second","future").input,assessment(now),now=now)
+            with self.assertRaises(Conflict):
+                ack(lib,sub["id"],lease,now=now+timedelta(seconds=31))
+            self.assertIsNone(delivery.pull(lib,sub["id"],now=now+timedelta(seconds=31))["event"])
+
+    def test_private_checkpoint_and_restore(self):
+        from docsrc.core import checkpoint
+        backup=self.root/"private-checkpoint"
+        private=self.root/"payload-backup"
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db); actor=local_collection_actor(db,"finance")
+            sub=subscribe(lib,actor,"all","all_admitted")
+            accepted=transient.admit(lib,actor,"finance",command("finance","checkpoint","private checkpoint marker").input,
+                                     assessment(datetime.now(timezone.utc)))
+            before=self.snapshot()
+            with self.assertRaises(Conflict):
+                checkpoint.create(lib)
+            report=checkpoint.create(lib,checkpoint_dir=backup)
+            self.assertEqual(self.snapshot(),before)
+            self.assertTrue((backup/"registry.sqlite3").is_file())
+            shutil.copytree(self.state/"transient",private/"transient")
+        restored=self.root/"restored-checkpoint"
+        checkpoint.restore(self.vault,restored,confirm=report["digest"],private_state=private,checkpoint_dir=backup)
+        with open_installation(restored) as (i,db):
+            lib=Library(i,db);actor=local_collection_actor(db,"finance")
+            delivery.control_subscription(lib,actor,"finance",sub["id"],sub["revision"],"resume")
+            self.assertEqual(delivery.pull(lib,sub["id"])["event"]["id"],accepted["event_id"])
+            self.assertEqual(db.execute("SELECT count(*) FROM sources").fetchone()[0],0)
 
     def test_private_payload_transfers_without_vault_projection(self):
         with open_installation(self.state) as (i, db):

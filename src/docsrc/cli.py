@@ -62,13 +62,15 @@ def parser() -> argparse.ArgumentParser:
     prepare_model.add_argument("--yes", action="store_true", help="authorize the approximately 1.61 GB model download without prompting")
     from .core.corpus_audit import configure as configure_corpus_audit
     configure_corpus_audit(commands.add_parser("corpus-audit", help="read-only full reference tree snapshots and integrity comparison"))
-    backup = commands.add_parser("backup", help="save a verified registry checkpoint into the existing vault")
+    backup = commands.add_parser("backup", help="save a verified registry checkpoint")
+    backup.add_argument("--checkpoint-dir",type=Path,help="private checkpoint directory outside the vault (required with transient delivery state)")
     backup_actions = backup.add_subparsers(dest="backup_action")
     backup_verify = backup_actions.add_parser("verify", help="verify a saved checkpoint against its corpus without a live registry")
     backup_restore = backup_actions.add_parser("restore", help="restore a verified checkpoint into a new private installation")
     for action in (backup_verify,backup_restore):
         action.add_argument("--vault",type=Path,required=True)
-        action.add_argument("--private-state",type=Path,help="separate backup containing any required private staging payloads")
+        action.add_argument("--private-state",type=Path,help="separate backup containing required private staging and transient payloads")
+        action.add_argument("--checkpoint-dir",type=Path,help="private checkpoint directory outside the vault")
     backup_restore.add_argument("--confirm",required=True,metavar="CHECKPOINT_DIGEST")
     upgrade = commands.add_parser("migrate", help="offline explicit upgrade of an existing registry schema")
     upgrade_mode = upgrade.add_mutually_exclusive_group(required=True)
@@ -661,7 +663,7 @@ def metadata_read_command(args: argparse.Namespace) -> bool:
         or args.command=="operations" and not args.recover
         or args.command=="auth" and args.auth_action=="list"
         or args.command=="config" and args.config_action=="show"
-        or args.command=="consumers" and args.consumer_action=="list"
+        or args.command=="consumers" and args.consumer_action in {"list","transients","retention"}
         or args.command=="connectors" and args.connector_action in {"list","catalogue","export","classifier"}
         or args.command=="review" and args.review_action=="capacity"
         or args.command=="search"
@@ -721,7 +723,7 @@ def execute(library: Library, args: argparse.Namespace) -> int:
         if args.collection is not None or args.destination is not None or args.backup_action is not None:
             raise CoreError("backup creates an installation-wide offline checkpoint")
         from .core.checkpoint import create
-        emit(create(library))
+        emit(create(library,checkpoint_dir=args.checkpoint_dir))
         return 0
     if args.command == "collections":
         if args.collection is not None:
@@ -1081,12 +1083,12 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError("backup operates on the complete local installation, not a collection or remote destination")
             if args.backup_action=="verify":
                 from .core.checkpoint import verify_checkpoint
-                report,_=verify_checkpoint(args.vault,private_state=args.private_state)
+                report,_=verify_checkpoint(args.vault,private_state=args.private_state,checkpoint_dir=args.checkpoint_dir)
                 emit(report)
                 return int(not report["ok"])
             if args.backup_action=="restore":
                 from .core.checkpoint import restore
-                emit(restore(args.vault,args.installation,confirm=args.confirm,private_state=args.private_state))
+                emit(restore(args.vault,args.installation,confirm=args.confirm,private_state=args.private_state,checkpoint_dir=args.checkpoint_dir))
                 return 0
         if args.command == "corpus-audit":
             if args.destination is not None or args.collection is not None:

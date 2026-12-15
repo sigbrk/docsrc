@@ -169,6 +169,9 @@ class Repository:
         return [p.decode() for p in self.git("ls-tree","-r","--name-only","-z",head,"--",prefix).split(b"\0") if p]
 
     def verify(self,head,files,removed):
+        prefix="/".join(next(iter(files)).split("/")[:2])+"/"
+        if set(self.paths(head,prefix))!=set(files):
+            return False
         for path,data in files.items():
             blob=self.git("show",head+":"+path,check=False)
             if blob.returncode or blob.stdout!=data:

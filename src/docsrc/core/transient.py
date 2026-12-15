@@ -315,10 +315,24 @@ def review(library,actor,collection,candidate_id,revision,request_id,*,dispositi
     else:
         staging=Staging(library)
         row=staging._row(collection,candidate_id)
-        if row["revision"]!=revision or row["state"]!="inbox" or row["retrieval"]!="ready":
+        is_archived=row["state"]=="promoted" and disposition=="delivery"
+        if row["revision"]!=revision or not (is_archived or row["state"]=="inbox" and row["retrieval"]=="ready"):
             raise Conflict("acquire and review the current frozen candidate first")
-        assessments=candidate_assessments(db,collection,candidate_id)
-        effective=assessments[0]["effective"] if assessments else uncertain()
+        if is_archived:
+            # A later delivery approval is independent of a completed archive-only
+            # decision. It cannot revise an assessment already exposed to a consumer.
+            from .delivery import assessment_for
+            outputs=staging._summary(row).get("outputs",[])
+            events=[db.execute("SELECT id FROM delivery_events WHERE collection=? AND version_id=? AND kind='accepted'",
+                               (collection,output["version_id"])).fetchone() for output in outputs]
+            if not events or any(event is None or db.execute("SELECT 1 FROM delivery_events WHERE accepted_event_id=? AND kind IN ('withdraw','delete')",(event[0],)).fetchone() for event in events):
+                raise Conflict("archived candidate has no active accepted versions")
+            if labels and any(db.execute("SELECT 1 FROM consumer_deliveries WHERE event_id=?",(event[0],)).fetchone() for event in events):
+                raise Conflict("cannot change a previously offered classification")
+            effective=assessment_for(db,collection,events[0][0]).get("effective",uncertain())
+        else:
+            assessments=candidate_assessments(db,collection,candidate_id)
+            effective=assessments[0]["effective"] if assessments else uncertain()
         for key,value in labels.items():
             if key=="horizon":
                 continue
@@ -340,7 +354,45 @@ def review(library,actor,collection,candidate_id,revision,request_id,*,dispositi
         receipt=staging.review(actor,ReviewCommand("archive-only-"+fingerprint(request_id),candidate_id,revision,"promote"),collection)
         result=asdict(receipt)
     else:
-        if row["revision"]!=revision or row["state"]!="inbox" or row["retrieval"]!="ready":
+        if row["revision"]!=revision:
+            raise Conflict("candidate changed before independent delivery approval")
+        if row["state"]=="promoted":
+            from . import delivery
+            results=[]
+            stamp=_stamp(_now())
+            outputs=staging._summary(row).get("outputs",[])
+            if not outputs:
+                raise Conflict("archived candidate no longer has active versions")
+            for output in outputs:
+                library._verify_version(output["version_id"])
+            with db:
+                for output in outputs:
+                    version=output["version_id"]
+                    event=db.execute("SELECT * FROM delivery_events WHERE collection=? AND version_id=? AND kind='accepted'",
+                                     (collection,version)).fetchone()
+                    if not event or db.execute("SELECT 1 FROM delivery_events WHERE accepted_event_id=? AND kind IN ('withdraw','delete')",(event["id"],)).fetchone():
+                        raise Conflict("archived version unavailable or revoked")
+                    if labels and db.execute("SELECT 1 FROM consumer_deliveries WHERE event_id=?",(event["id"],)).fetchone():
+                        raise Conflict("cannot change a previously offered classification")
+                    if labels:
+                        public=delivery.assessment_for(db,collection,event["id"])
+                        public.update(effective=effective,owner_review=True,assessed_at=stamp)
+                        db.execute("""INSERT INTO delivery_ext_assessments VALUES (?,?,?)
+                            ON CONFLICT(event_id) DO UPDATE SET assessment=excluded.assessment""",
+                            (collection,event["id"],json.dumps(public,sort_keys=True,separators=(",",":"))))
+                    # Removing the original block is now an explicitly audited
+                    # owner authorization, and these offers only use vault bytes.
+                    db.execute("DELETE FROM admission_delivery_blocks WHERE collection=? AND version_id=?",(collection,version))
+                    delivery.offer_matching(db,collection,event["id"],stamp,archived=True)
+                    results.append({"source_id":output["source_id"],"version_id":version,"event_id":event["id"],"status":"admitted"})
+                result={"status":"delivery_approved","candidate_id":candidate_id,"revision":revision+1,"items":results}
+                db.execute("UPDATE stage_candidates SET revision=revision+1 WHERE collection=? AND id=? AND revision=?",
+                           (collection,candidate_id,revision))
+                db.execute("""UPDATE delivery_ext_reviews SET completed_at=?,result=?
+                    WHERE collection=? AND actor=? AND request_id=?""",
+                    (stamp,json.dumps(result,sort_keys=True),collection,actor.id,request_id))
+            return result
+        if row["state"]!="inbox" or row["retrieval"]!="ready":
             raise Conflict("candidate changed before independent delivery approval")
         results=[]
         for packet in staging._packets(row):
@@ -348,7 +400,7 @@ def review(library,actor,collection,candidate_id,revision,request_id,*,dispositi
                         "observed_at":packet.provenance.observed_at.isoformat(),"assessed_at":_stamp(_now()),
                         "owner_review":True}
             results.append(admit(library,actor,collection,packet,assessment,candidate_id=candidate_id))
-        result={"status":"delivered","candidate_id":candidate_id,"revision":revision+1,"items":results}
+        result={"status":"delivery_approved","candidate_id":candidate_id,"revision":revision+1,"items":results}
     with db:
         if disposition=="delivery":
             db.execute("UPDATE stage_candidates SET revision=revision+1 WHERE collection=? AND id=? AND revision=?",

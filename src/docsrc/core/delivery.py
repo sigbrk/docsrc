@@ -125,6 +125,8 @@ def _enqueue(db,collection,subscription,event,due,*,variant="archive",content=Tr
 
 
 def offer_matching(db,collection,event,due,*,archived,only_subscription=None):
+    if db.execute("SELECT 1 FROM delivery_events WHERE collection=? AND accepted_event_id=? AND kind IN ('withdraw','delete')",(collection,event)).fetchone():
+        return
     assessment=assessment_for(db,collection,event)
     effective=assessment.get("effective",{})
     relevance=effective.get("relevance",{}).get("label")
