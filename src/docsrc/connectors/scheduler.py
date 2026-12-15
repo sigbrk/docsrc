@@ -332,7 +332,8 @@ class Scheduler:
         totals={item["disposition"]:item["n"] for item in self.db.execute(
             "SELECT disposition,count(*) AS n FROM connector_items WHERE instance_id=? GROUP BY disposition",
             (row["id"],))}
-        active=bool(row["lease_until"] and row["lease_until"]>_stamp(self.clock()))
+        now=self.clock()
+        active=bool(row["lease_until"] and row["lease_until"]>_stamp(now))
         ready=bool(batch and batch["state"]=="ready")
         progress={"phase":"admitting" if active and ready else "discovering" if active else
                   "retry_pending" if ready else "idle","completed":0,"total":None,"counts":{}}
@@ -345,7 +346,6 @@ class Scheduler:
                         ",".join("?" for _ in keys)+") GROUP BY disposition",(row["id"],*keys)):
                     counts[item["disposition"]]+=item["n"]
             progress.update(completed=sum(counts.values()),total=len(keys)+plan["replayed"],counts=dict(counts))
-        now=self.clock()
         review_yield,author_yield=_review_yield(self.db,row["collection"],accounting)
         extra={}
         if definition["kind"]=="twitter":
@@ -384,7 +384,7 @@ class Scheduler:
                    "removed_author_intake":{k:v for k,v in removed.items() if v>0},
                    "provider_next_at":gate,"provider_pause_until":pause}
         return {"id":row["id"],"definition":definition,"revision":row["config_revision"],
-                "generation":row["generation"],"enabled":bool(row["enabled"]),
+                "generation":row["generation"],"enabled":bool(row["enabled"]),"status_at":_stamp(now),
                 "due_at":row["due_at"],"last_attempt":row["last_attempt"],"last_success":row["last_success"],
                 "lease_until":row["lease_until"],"failure_count":row["failure_count"],"coverage":row["coverage"],
                 "counts":accounting["page"],"window_summary":accounting["window"],"intake_totals":totals,
@@ -556,7 +556,11 @@ class Scheduler:
         return self._view(self._row(instance_id))
 
     def due(self, *, limit: int=1, collections: frozenset[str] | None = None) -> list[str]:
-        now=_stamp(self.clock())
+        # The idle provider gate equals its supplied clock instant. Use
+        # one sample for both sides of the comparison; otherwise every
+        # idle Twitter connector can be incorrectly considered paced.
+        instant=self.clock()
+        now=_stamp(instant)
         sql="""SELECT i.id FROM connector_instances i JOIN connector_runtime r
             ON r.instance_id=i.id WHERE i.enabled=1 AND r.due_at<=? AND (r.lease_until IS NULL OR r.lease_until<=?)
             AND NOT EXISTS (SELECT 1 FROM collection_transfers t WHERE t.collection=i.collection)"""
@@ -568,7 +572,7 @@ class Scheduler:
             args.extend(sorted(collections))
         results=[]
         twitter_candidates=[]
-        twitter_slot=ts.provider_gate(self.db,self.clock())<=now
+        twitter_slot=ts.provider_gate(self.db,instant)<=now
         for candidate in self.db.execute(sql+" ORDER BY r.due_at,i.id",args).fetchall():
             row=self._row(candidate[0])
             if json.loads(row["definition"])["kind"]=="twitter":
@@ -576,9 +580,9 @@ class Scheduler:
                 pending=selected if self.db.execute("SELECT 1 FROM connector_batches WHERE instance_id=? AND state='ready'",(row["id"],)).fetchone() else None
                 if not twitter_slot and pending is None:
                     continue
-                key=ts.choose(config,accounts,self.clock(),pending=pending)
+                key=ts.choose(config,accounts,instant,pending=pending)
                 if key is not None:
-                    twitter_candidates.append((ts.priority(config,accounts[key],self.clock(),row["id"]),row["id"],row["due_at"]))
+                    twitter_candidates.append((ts.priority(config,accounts[key],instant,row["id"]),row["id"],row["due_at"]))
             else:
                 results.append((row["due_at"],row["id"]))
         if twitter_candidates:
@@ -1000,12 +1004,13 @@ class Scheduler:
                     raise CoreError("unknown or ineligible watched author")
                 if pending is not None and pending!=requested:
                     raise Conflict("settle the pending batch for the other author first")
-            gate=ts.provider_gate(self.db,self.clock())
-            if pending is None and gate>_stamp(self.clock()):
+            instant=self.clock()
+            gate=ts.provider_gate(self.db,instant)
+            if pending is None and gate>_stamp(instant):
                 return {**self._view(row),"deferred_until":gate,"deferred_reason":"provider_pacing"}
-            author_key=requested or ts.choose(config,accounts,self.clock(),manual=manual,pending=pending)
+            author_key=requested or ts.choose(config,accounts,instant,manual=manual,pending=pending)
             if author_key is None:
-                return {**self._view(row),"deferred_until":ts.schedule_due(config,accounts,self.clock()),"deferred_reason":"no_author_due"}
+                return {**self._view(row),"deferred_until":ts.schedule_due(config,accounts,instant),"deferred_reason":"no_author_due"}
         elif author_url is not None:
             raise ValueError("author selection is only supported by Twitter connectors")
         lease=self._claim(actor,instance_id,expected_revision,expected_generation,author_key=author_key)

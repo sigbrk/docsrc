@@ -198,8 +198,9 @@ async function waitUntil(check, description, timeout=30000) {
     assert.ok(!(await page.locator("#connector-list").innerText()).includes("reference-twitter"));
     const networkStatus=twitterRow.locator(".connector-overview-grid > .connector-poll-status");
     await page.locator("#connector-scheduler-status").getByText("Scheduler",{exact:true}).waitFor();
-    await networkStatus.getByText("Last successful page: Never · Last attempt: Never",{exact:true}).waitFor();
-    assert.equal(await networkStatus.getByText("No poll errors recorded.",{exact:true}).count(),1);
+    await networkStatus.locator(".connector-facts").getByText("Never",{exact:true}).waitFor();
+    assert.equal(await networkStatus.locator(".connector-last-error").count(),0);
+    assert.equal(await networkStatus.locator(".connector-activity-column").last().getAttribute("aria-pressed"),"true");
     const connectorInline=twitterRow.locator(":scope > .connector-inline-editor");
     await twitterRow.getByRole("button",{name:"Connector settings",exact:true}).click();
     assert.equal(await connectorInline.getByLabel("Connector name",{exact:true}).count(),0);
@@ -279,10 +280,12 @@ async function waitUntil(check, description, timeout=30000) {
       window_summary:phase>=2?{begin:"2026-01-01T00:00:00Z",end:"2026-01-02T00:00:00Z",
         initial_backfill:true,pages:phase-1,counts:{saved:3,replayed:0}}:null,
       intake_totals:phase>=2?{saved:3}:{},
+      intake_progress:{discovered:phase>=2?3:0,settled:phase>=2?3:0,pending:0},
       authors:corrected.authors.map((author,index)=>index?author:{...author,
         coverage:phase===3?"provider_window":"continuation",
         counts:phase>=2?{saved:3,replayed:0}:{},
         intake_totals:phase>=2?{saved:3}:{},
+        intake_progress:{discovered:phase>=2?3:0,settled:phase>=2?3:0,pending:0},
         window_summary:phase>=2?{begin:"2026-01-01T00:00:00Z",end:"2026-01-02T00:00:00Z",
           initial_backfill:true,pages:phase-1,counts:{saved:3,replayed:0}}:null}),
       progress:phase===1?{
@@ -307,7 +310,7 @@ async function waitUntil(check, description, timeout=30000) {
     });
     try{
       const busyAuthor=twitterRow.locator(".watched-author").filter({hasText:"@Fixture"});
-      await busyAuthor.locator("details[data-author] > summary").click();
+      assert.equal(await busyAuthor.locator("details").count(),0);
       await busyAuthor.getByRole("button",{name:"Poll now",exact:true}).click();
       await busyAuthor.getByLabel("Processing discovered items",{exact:true}).waitFor();
       assert.equal(await busyAuthor.getByLabel("Processing discovered items",{exact:true}).getAttribute("value"),"1");
@@ -315,14 +318,16 @@ async function waitUntil(check, description, timeout=30000) {
       finishFirstPoll();
       await busyAuthor.getByRole("button",{name:"Poll now",exact:true}).and(page.locator(":enabled")).waitFor();
       assert.equal(pollCalls,2);
-      assert.equal(await busyAuthor.locator("details[data-author]").getAttribute("open"),"");
+      assert.equal(await busyAuthor.locator("details").count(),0);
       const summary=busyAuthor.locator(".connector-window-summary");
-      await summary.filter({hasText:"Initial backfill results"}).waitFor();
-      assert.equal(await summary.locator(".count-strip>div").filter({hasText:"Saved"}).locator("strong").textContent(),"3");
-      assert.equal(await summary.getByText("Already processed",{exact:true}).count(),1);
+      await summary.filter({hasText:"Last backfill"}).waitFor();
+      assert.ok((await summary.textContent()).includes("2 completed pages"));
+      assert.ok((await summary.textContent()).includes("3 saved · 0 already processed"));
+      assert.ok((await summary.textContent()).includes("Last completed page:"));
+      assert.equal(await busyAuthor.locator(".count-strip").count(),1);
       assert.equal(await twitterRow.getByText("Collection reliability",{exact:true}).count(),1);
       assert.equal(await twitterRow.getByText("Collection watch-list totals",{exact:true}).count(),0);
-      assert.equal(await busyAuthor.getByText("Recorded author intake",{exact:true}).count(),1);
+      assert.equal(await busyAuthor.getByText("Recorded author intake",{exact:true}).count(),0);
       // The header must surface a background failure even if a different
       // author just succeeded, and retain the error after recovery.
       const stamp=new Date().toISOString();
@@ -330,15 +335,16 @@ async function waitUntil(check, description, timeout=30000) {
         detail:"timeline provider returned invalid JSON",author_url:"https://x.com/fixture",phase:"discovery"};
       const activity={since:new Date(Date.now()-86400000).toISOString(),
         buckets:Array.from({length:24},(_,i)=>({start:new Date(Date.now()-(24-i)*3600000).toISOString(),
-          ok:i===22?8:0,failed:i===23?3:0,poll_errors:i===23?2:0,
-          latency_samples:i===23?3:0,latency_total_ms:i===23?1500:0,latency_max_ms:i===23?900:null,
-          errors:i===23?[{...diagnostic,scope:"poll",author_key:"fixture",count:2},
+          ok:i===23?8:0,failed:i===22?3:0,poll_errors:i===22?2:0,
+          latency_samples:i===22?3:0,latency_total_ms:i===22?1500:0,latency_max_ms:i===22?900:null,
+          errors:i===22?[{...diagnostic,scope:"poll",author_key:"fixture",count:2},
             {at:stamp,scope:"request",author_key:"second",code:"http_503",detail:"HTTP 503",count:3}]:[],
           unlisted_errors:0}))};
       const reviewYield={since:stamp,capped:false,sample:5,saved:2,discarded:1,pending:1,set_aside:1,evicted:0,other:0};
-      const healthFixture={...pollResult(3),enabled:true,last_poll_error:diagnostic,poll_activity:activity,
+      const healthFixture={...pollResult(3),status_at:stamp,enabled:true,last_poll_error:diagnostic,poll_activity:activity,
         intake_progress:{discovered:6,settled:5,pending:1},intake_totals:{saved:3,staged:1,duplicate:1},review_yield:reviewYield,
         authors:corrected.authors.map((a,index)=>({...a,enabled:true,last_attempt:stamp,
+          due_at:index?new Date(Date.parse(stamp)+1800000).toISOString():new Date(Date.parse(stamp)-5400000).toISOString(),
           review_yield:index?null:reviewYield,coverage_lag_seconds:index?60:600,
           last_completed_end:stamp,discovery:index?{}:{latest_published_at:stamp,last_new_at:stamp},
           last_success:index?stamp:null,error_code:index?null:diagnostic.code,
@@ -368,34 +374,57 @@ async function waitUntil(check, description, timeout=30000) {
       assert.equal(await metrics.getByText("Unsettled",{exact:true}).count(),0);
       assert.equal(await metrics.getByText("67% saved",{exact:true}).count(),1);
       assert.ok((await metrics.textContent()).includes("2 saved · 1 discarded · 1 pending"));
-      assert.ok((await busyAuthor.textContent()).includes("Latest discovered post:"));
+      assert.equal(await busyAuthor.getByText("Latest discovered post",{exact:true}).count(),1);
       assert.ok((await busyAuthor.textContent()).includes("10 min behind"));
+      assert.ok((await busyAuthor.textContent()).includes("Due · 1h 30m overdue"));
+      assert.equal(await busyAuthor.getByText("Last new discovery",{exact:true}).count(),0);
       assert.ok((await networkStatus.textContent()).includes("500 ms avg · 900 ms max"));
       assert.ok((await networkStatus.textContent()).includes("1 of 2 authors with unresolved poll errors"));
-      assert.ok((await networkStatus.textContent()).includes("607 min past maximum"));
+      assert.ok((await networkStatus.textContent()).includes("Coverage overdue"));
       assert.ok((await networkStatus.textContent()).includes("3 consecutive failures (@Fixture)"));
+      assert.ok((await networkStatus.textContent()).includes("Retry for @Fixture: Due · 1h 30m overdue"));
+      assert.ok(!(await networkStatus.textContent()).includes("Scheduled retry"));
+      assert.ok(!(await networkStatus.textContent()).includes("Transport outcomes"));
+      assert.ok(!(await metrics.textContent()).includes("excluding replays"));
       const activityChart=networkStatus.locator(".connector-activity");
       await activityChart.getByText("Discovery requests · last 24h",{exact:true}).waitFor();
-      assert.equal(await activityChart.getByText("8 OK",{exact:true}).count(),1);
-      assert.equal(await activityChart.getByText("3 failed",{exact:true}).count(),1);
-      assert.equal(await activityChart.getByText("2 poll errors",{exact:true}).count(),1);
+      const chartTotals=activityChart.locator(".connector-activity-totals");
+      assert.equal(await chartTotals.getByText("8 OK",{exact:true}).count(),1);
+      assert.equal(await chartTotals.getByText("3 failed",{exact:true}).count(),1);
+      assert.equal(await chartTotals.getByText("2 poll errors",{exact:true}).count(),1);
+      assert.equal(await activityChart.locator(".connector-activity-column").last().getAttribute("aria-pressed"),"true");
+      assert.equal(await activityChart.locator(".connector-activity-column[title]").count(),0);
       assert.equal(await activityChart.locator(".connector-activity-column").count(),24);
       assert.equal(await activityChart.locator('.connector-activity-column[data-ok="8"] > .connector-activity-ok').count(),1);
       assert.equal(await activityChart.locator('.connector-activity-column[data-failed="3"] > .connector-activity-failed').count(),1);
+      const hourDetail=activityChart.locator(".connector-activity-detail");
+      await hourDetail.getByText("No errors recorded in this slot.",{exact:true}).waitFor();
       const failedColumn=activityChart.locator('.connector-activity-column[data-failed="3"]');
       await failedColumn.click();
-      const hourDetail=activityChart.locator(".connector-activity-detail");
       assert.equal(await hourDetail.locator("li").count(),2);
-      assert.ok((await hourDetail.textContent()).includes("Poll · @fixture ×2"));
-      assert.ok((await hourDetail.textContent()).includes("Request · @second ×3 — HTTP 503"));
-      await activityChart.locator('.connector-activity-column[data-ok="8"]').click();
-      await hourDetail.getByText("No errors recorded in this hour.",{exact:true}).waitFor();
+      assert.ok((await hourDetail.textContent()).includes("@fixture — timeline provider returned invalid JSON"));
+      assert.ok((await hourDetail.textContent()).includes("2 poll errors"));
+      assert.ok((await hourDetail.textContent()).includes("@second — Provider HTTP 503"));
+      assert.ok((await hourDetail.textContent()).includes("3 requests"));
+      // Idle updates must not recreate the historical chart selection.
+      assert.ok(await page.evaluate(()=>{
+        const item=connectorItems.find(x=>x.definition.kind==="twitter");
+        const selector='.connector-activity-column[data-generation="'+item.generation+'"][aria-pressed=true]';
+        const chart=document.querySelector(selector);
+        const time=Date.parse(item.status_at);
+        const next={...item,status_at:new Date(time+1).toISOString(),provider_next_at:new Date(time+1).toISOString()};
+        renderConnectors(connectorItems.map(x=>x.id===item.id?next:x));
+        return chart===document.querySelector(selector)&&chart?.dataset.failed==="3";
+      }));
+      await activityChart.locator(".connector-activity-column").last().click();
+      await hourDetail.getByText(/Current slot/).waitFor();
+      await hourDetail.getByText("No errors recorded in this slot.",{exact:true}).waitFor();
       assert.ok((await networkStatus.textContent()).includes("timeline provider returned invalid JSON"));
       assert.ok((await networkStatus.textContent()).includes("@fixture"));
-      assert.ok((await networkStatus.textContent()).includes("Last successful page: "+await page.evaluate(s=>shortDate(s),stamp)));
+      assert.equal(await networkStatus.locator(".connector-facts").getByText(await page.evaluate(s=>shortDate(s),stamp),{exact:true}).count(),1);
       health={...health,provider_pause_until:new Date(Date.now()+600000).toISOString()};
       await networkStatus.getByText("Provider rate limited",{exact:true}).waitFor();
-      assert.ok((await networkStatus.textContent()).includes("Installation-wide provider cooldown until"));
+      assert.ok((await networkStatus.textContent()).includes("Provider cooldown until"));
       health={...health,provider_pause_until:null,authors:health.authors.map(a=>({...a,error_code:null,
         failure_count:0,last_success:stamp,overdue_seconds:0}))};
       await networkStatus.getByText("OK",{exact:true}).waitFor();

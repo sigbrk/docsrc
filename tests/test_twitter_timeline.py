@@ -298,6 +298,42 @@ class TimelineTest(unittest.TestCase):
         self.assertEqual(calls,[None,"p2","p3","p4","p5"])
         self.assertEqual(result.next_cursor["pages"],0)
 
+    def test_recurring_twitter_polls_with_advancing_clock(self):
+        # A real clock advances between calls. Fixed test clocks previously
+        # hid a comparison of the idle gate against an earlier timestamp.
+        current=[NOW]
+        calls=[]
+        def clock():
+            current[0]+=timedelta(microseconds=1)
+            return current[0]
+        def get(url,*_):
+            author=urlsplit(url).path.split("/")[-2]
+            calls.append(author)
+            return page()
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);owner=local_installation_actor(db)
+            scheduler=Scheduler(lib,get=get,clock=clock)
+            definition=ScheduleDefinition(kind="twitter",initial_mode="available",settings={"accounts":[
+                {"author_url":"https://x.com/first"},{"author_url":"https://x.com/second"}]})
+            configured=scheduler.configure(owner,definition)
+            self.assertEqual(scheduler.due(),[])
+            scheduler.control(owner,"reference-twitter",configured["revision"],enabled=True)
+            current[0]+=timedelta(seconds=200)
+            self.assertEqual(scheduler.due(),["reference-twitter"])
+            result=scheduler.run_due(owner)
+            self.assertEqual(len(result),1)
+            self.assertIsNone(result[0]["error_code"])
+            self.assertEqual(calls,["first"])
+            self.assertEqual(scheduler.due(),[]) # The real pacing reservation still applies.
+            current[0]+=timedelta(seconds=5)
+            self.assertEqual(scheduler.due(),["reference-twitter"])
+            result=scheduler.run_due(owner)
+            self.assertEqual(len(result),1)
+            self.assertIsNone(result[0]["error_code"])
+            self.assertEqual(calls,["first","second"])
+            self.assertEqual(scheduler.due(),[])
+            self.assertTrue(all(a["last_completed_end"] for a in result[0]["authors"]))
+
     def test_scheduler_multi_account_per_collection_and_restart(self):
         current=[NOW]
         recent=NOW-timedelta(minutes=1)
