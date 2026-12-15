@@ -315,6 +315,43 @@ class RegistryMigrationTest(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM admission_audit").fetchone()[0],0)
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
 
+    def test_v21_migration_requeues_only_unacknowledged_leases(self):
+        state,vault=self.root/"leased-state",self.root/"leased-library"
+        with patch.object(installation,"SCHEMA",V21),patch.object(installation,"SCHEMA_VERSION",21):
+            installed=initialize(state,vault)
+        path=state/"registry.sqlite3"
+        with sqlite3.connect(path) as db:
+            db.execute("INSERT INTO consumer_subscriptions VALUES ('sub','reference','reader','active','current',7,?,'relevant',7200,NULL)",(NOW,))
+            db.execute("INSERT INTO consumer_credentials VALUES ('sub','digest',?)",(NOW,))
+            for sequence,event in enumerate(("leased","acked","pending"),1):
+                db.execute("INSERT INTO delivery_events VALUES (?,'reference',?,?,'s',?,NULL,'accepted',NULL,'manifest','digest',?)",
+                           (event,sequence,installed.id,event,NOW))
+                db.execute("INSERT INTO delivery_ext_offers VALUES ('reference','sub',?,'archive','2026-01-02T00:00:00+00:00','queue_age',NULL)",(event,))
+            db.execute("INSERT INTO consumer_deliveries VALUES ('reference','sub','leased','leased',2,?,'live-lease',?,NULL,NULL,NULL)",(NOW,NOW))
+            db.execute("INSERT INTO consumer_deliveries VALUES ('reference','sub','acked','acked',1,?,NULL,NULL,'ack',?,'old-lease')",(NOW,NOW))
+            db.execute("INSERT INTO consumer_deliveries VALUES ('reference','sub','pending','pending',0,?,NULL,NULL,NULL,NULL,NULL)",(NOW,))
+        with sqlite3.connect(path) as db:
+            tables=migration._tables(db)
+            before=migration._data_digest(db,tables)
+            unaffected={k:v for k,v in tables.items() if k!="consumer_deliveries"}
+            retained=migration._data_digest(db,unaffected)
+            deliveries=db.execute("SELECT * FROM consumer_deliveries ORDER BY event_id").fetchall()
+        plan=migration.migrate(state)
+        self.assertEqual(plan["leases_requeued"],1)
+        with sqlite3.connect(path) as db:
+            self.assertEqual(migration._data_digest(db,tables),before)
+        applied=migration.migrate(state,apply=True)
+        self.assertEqual(applied["leases_requeued"],1)
+        with sqlite3.connect(applied["backup"]) as backup:
+            self.assertEqual(migration._data_digest(backup,tables),before)
+        with open_installation(state) as (_,db):
+            self.assertEqual(migration._data_digest(db,unaffected),retained)
+            migrated=[tuple(r) for r in db.execute("SELECT * FROM consumer_deliveries ORDER BY event_id")]
+            expected=[tuple(list(r[:3])+["pending"]+list(r[4:6])+[None,None]+list(r[8:]))
+                      if r[3]=="leased" else r for r in deliveries]
+            self.assertEqual(migrated,expected)
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
+
     def test_cli_rejects_collection_and_destination(self):
         for flag in ("--collection", "--destination"):
             code, _, err = self.cli(flag, "reference", "migrate", "--plan")

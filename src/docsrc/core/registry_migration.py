@@ -144,7 +144,6 @@ def _quiescent(db: sqlite3.Connection, version: int) -> None:
             ("semantic_jobs WHERE state='running'", "unfinished semantic job"),
             ("semantic_schedules WHERE active_job_id IS NOT NULL", "unfinished semantic schedule job"),
         )
-    checks += (("consumer_deliveries WHERE state='leased'", "finish or pause outstanding consumer leases"),)
     if version >= 19:
         checks += (("delivery_ext_transients WHERE state IN ('writing','cleanup')", "unfinished transient payload operation"),
                    ("delivery_ext_reviews WHERE completed_at IS NULL", "unfinished independent review"))
@@ -355,6 +354,10 @@ def _migrate(db: sqlite3.Connection, state: Path, path: Path, *,
     if version<21:
         report["changes"].append("retain bounded rejected-post excerpts for classification examples")
     report["changes"].append("add expiring private classifier audit snapshots; preserve durable decisions")
+    outstanding=db.execute("SELECT count(*) FROM consumer_deliveries WHERE state='leased'").fetchone()[0]
+    if outstanding:
+        report["changes"].append("return outstanding consumer leases to the pending queue without changing subscriptions")
+    report["leases_requeued"]=outstanding
     plan_digest = hashlib.sha256(json.dumps({
         **report, "registry_data": data_digest, "target_schema": target,
     }, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode("ascii")).hexdigest()
@@ -368,6 +371,15 @@ def _migrate(db: sqlite3.Connection, state: Path, path: Path, *,
             raise IntegrityError("migrated registry schema does not match a fresh v22 registry")
         if _data_digest(db, unaffected) != retained_digest or _delivery_projection(db,TARGET_VERSION)!=delivery_before:
             raise IntegrityError("migration changed existing registry records")
+        # The offline writer lock fences every service that could issue or
+        # acknowledge a lease. Verify the schema upgrade preserved all records
+        # first, then release only unacknowledged leases in the same transaction.
+        # Keep attempts, deadlines, event identities, ACKs and subscriptions.
+        if outstanding:
+            changed=db.execute("""UPDATE consumer_deliveries SET state='pending',
+                lease_id=NULL,lease_until=NULL WHERE state='leased'""").rowcount
+            if changed!=outstanding:
+                raise IntegrityError("outstanding consumer lease count changed during migration")
         _check(db)
         db.execute(f"PRAGMA user_version={TARGET_VERSION}")
         db.commit()
