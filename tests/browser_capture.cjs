@@ -393,6 +393,14 @@ async function waitUntil(check, description, timeout=30000) {
       await classifierForm.getByLabel("Processing",{exact:true}).selectOption("automatic");
       await classifierForm.getByLabel("Allow delivery",{exact:true}).selectOption("false");
       await classifierForm.getByLabel("Research interests",{exact:true}).fill("Synthetic test research");
+      // New authors preview the unsaved parent, while their inherited
+      // values stay null. Closing either draft must not persist the other.
+      await addBottom.click();
+      const pendingAuthor=connectorInline;
+      assert.equal(await pendingAuthor.getByLabel("Author processing",{exact:true}).inputValue(),"");
+      assert.equal(await pendingAuthor.getByLabel("Author processing",{exact:true}).locator("option").first().textContent(),
+        "Inherit · Automatic — apply policies (unsaved collection default)");
+      await pendingAuthor.getByRole("button",{name:"Cancel",exact:true}).click();
       // Collection and author configuration are independent drafts.
       await firstAuthor.getByRole("button",{name:"Edit",exact:true}).click();
       const alongside=firstAuthor.locator(".connector-inline-editor");
@@ -411,14 +419,20 @@ async function waitUntil(check, description, timeout=30000) {
       await inheritingAuthor.getByRole("button",{name:"Edit",exact:true}).click();
       const inherited= inheritingAuthor.locator(".connector-inline-editor");
       assert.equal(await inherited.getByLabel("Archive policy",{exact:true}).inputValue(),"");
-      assert.equal(await inherited.getByLabel("Archive policy",{exact:true}).locator("option").first().textContent(),"Inherit · Archive everything");
+      assert.equal(await inherited.getByLabel("Archive policy",{exact:true}).locator("option").first().textContent(),"Inherit · Archive relevant material worth keeping long-term (unsaved collection default)");
+      await classifierForm.getByLabel("Processing",{exact:true}).selectOption("review");
+      assert.equal(await inherited.getByLabel("Author processing",{exact:true}).locator("option").first().textContent(),
+        "Inherit · Manual approval (collection default)");
+      await classifierForm.getByLabel("Processing",{exact:true}).selectOption("automatic");
+      assert.equal(await inherited.getByLabel("Author processing",{exact:true}).locator("option").first().textContent(),
+        "Inherit · Automatic — apply policies (unsaved collection default)");
       // All test connectors remain paused; no hosted request is made.
       await classifierForm.getByLabel("Enable admission classifier",{exact:true}).check();
       await classifierForm.getByRole("button",{name:"Save classifier settings",exact:true}).click();
       await classifierForm.waitFor({state:"detached"});
       assert.equal(await alongside.getByLabel("Monitoring reason (used by classifier)",{exact:true}).inputValue(),"Unsaved author draft");
       assert.equal(await inherited.getByLabel("Archive policy",{exact:true}).inputValue(),"");
-      assert.equal(await inherited.getByLabel("Archive policy",{exact:true}).locator("option").first().textContent(),"Inherit · Archive relevant material worth keeping long-term");
+      assert.equal(await inherited.getByLabel("Archive policy",{exact:true}).locator("option").first().textContent(),"Inherit · Archive relevant material worth keeping long-term (collection default)");
       await inheritingAuthor.getByText("Automatic · Archive relevant material worth keeping long-term · No delivery",{exact:true}).waitFor();
       await firstAuthor.getByText("Automatic · Archive all relevant documents · Delivery allowed",{exact:true}).waitFor();
       await inherited.getByRole("button",{name:"Cancel",exact:true}).click();
@@ -459,6 +473,8 @@ async function waitUntil(check, description, timeout=30000) {
     assert.equal(await pausedEditor.getByLabel("Download media",{exact:true}).inputValue(),"");
     assert.equal(await pausedEditor.getByLabel("Download media",{exact:true}).locator("option").first().textContent(),"Inherit · Videos");
     assert.equal(await pausedEditor.getByLabel("Archive policy",{exact:true}).inputValue(),"");
+    assert.equal(await pausedEditor.getByLabel("Author processing",{exact:true}).locator("option").first().textContent(),
+      "Inherit · Manual approval (connector default)");
     await firstAuthor.getByRole("button",{name:"Edit",exact:true}).click();
     const simultaneous=firstAuthor.locator(".connector-inline-editor");
     await simultaneous.getByLabel("Monitoring reason (used by classifier)",{exact:true}).fill("AI hardware and accelerator research");

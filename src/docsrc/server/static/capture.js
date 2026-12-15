@@ -741,6 +741,7 @@ field("delivery-retention").onsubmit=report(async()=>{
 let connectorKinds=[];
 let connectorLoad=0,connectorStatusLoad=0,connectorSignature="",connectorItems=[];
 let connectorEditPanel=null,classifierEditPanel=null,connectorScheduler=null,connectorClassifier=null,classifierSignature="";
+let readCollectionDraft=null;
 const authorDrafts=new Map();
 let authorSaveBusy=null;
 const authorDraftKey=(item,url)=>item.generation+":"+(url||"").toLowerCase();
@@ -805,7 +806,7 @@ async function connectors() {
     await refreshConnectors();return;
   }
   const generation=++connectorLoad;
-  connectorScheduler=null;connectorClassifier=null;classifierSignature="";
+  connectorScheduler=null;connectorClassifier=null;classifierSignature="";readCollectionDraft=null;
   if(modelPickers.classifier){closeModelPicker(modelPickers.classifier);delete modelPickers.classifier;}
   field("connector-scheduler-status").hidden=true;field("connector-classifier").hidden=true;
   const create=field("connector-new");
@@ -851,6 +852,13 @@ const exampleGroups=[["positive_examples","Positive examples"],["negative_exampl
 const basePolicy={admission:"review",archive:"all",delivery_enabled:true,classifier:
   Object.fromEntries([...rubricFields.map(([k])=>[k,""]),...exampleGroups.map(([k])=>[k,[]])])};
 function collectionPolicy(){return connectorClassifier?.config?.defaults||basePolicy;}
+// Preview unsaved defaults in editors only. Cards and actual intake always
+// use committed policy. An author still saves null for an inherited field.
+function collectionPolicyForEditor(){return {...collectionPolicy(),...readCollectionDraft?.()};}
+function refreshInheritedEditors(){
+  for(const editor of document.querySelectorAll("#connector-list .classifier-policy-editor,#connector-editor .classifier-policy-editor"))
+    editor.dispatchEvent(new Event("policyrefresh"));
+}
 function legacySourcePolicy(value){
   return value==="auto_save"?{admission:"automatic",archive:"all"}:value?{admission:"review"}:{};
 }
@@ -861,8 +869,15 @@ function resolveSourcePolicy(parent,override){
   for(const [key] of exampleGroups)rubric[key]=[...(rubric[key]||[]),...(addition[key]||[])];
   return {...parent,...fields,classifier:rubric};
 }
-function connectorPolicy(definition){
-  return resolveSourcePolicy(collectionPolicy(),definition.policy??legacySourcePolicy(definition.admission_default));
+function connectorOverrides(definition){return definition.policy??legacySourcePolicy(definition.admission_default);}
+function connectorPolicy(definition,parent=collectionPolicy()){
+  return resolveSourcePolicy(parent,connectorOverrides(definition));
+}
+function collectionInheritance(key){
+  return collectionPolicyForEditor()[key]!==collectionPolicy()[key]?"unsaved collection default":"collection default";
+}
+function authorInheritance(override,key){
+  return override?.[key]!=null?"connector default":collectionInheritance(key);
 }
 function policyLine(policy){
   return (policy.admission==="automatic"?"Automatic":"Review")+" · "+
@@ -940,7 +955,8 @@ function chooseClassificationExample(source,key,choose){
   dialog.addEventListener("close",()=>{epoch++;dialog.remove();},{once:true});
   dialog.showModal();void load();
 }
-function classifierPolicyEditor(parent,value,parentPolicy,{baseline=false,prefix="",exampleSource=null}={}){
+function classifierPolicyEditor(parent,value,parentPolicy,{baseline=false,prefix="",exampleSource=null,
+  inheritanceScope=collectionInheritance}={}){
   value=value||{};
   const panel=append(parent,"div","");panel.className="classifier-policy-editor";
   append(panel,"h4",baseline?"Collection defaults":prefix==="Account"?"Author policy":prefix==="Author"?"Feed author policy":"Connector defaults");
@@ -1046,7 +1062,8 @@ function classifierPolicyEditor(parent,value,parentPolicy,{baseline=false,prefix
     syncCriteriaVisibility();
     const inherited=parentPolicy();
     if(!baseline)for(const {key,input,choices} of controls)
-      input.options[0].textContent="Inherit · "+(choices.find(([k])=>String(inherited[key])===k)?.[1]||String(inherited[key]));
+      input.options[0].textContent="Inherit · "+(choices.find(([k])=>String(inherited[key])===k)?.[1]||String(inherited[key]))+
+        " ("+inheritanceScope(key)+")";
     const selectedArchive=archive.value||inherited.archive;
     description.textContent=archiveChoices.find(([k])=>k===selectedArchive)?.[2]||"";
     syncCriteriaVisibility();
@@ -1058,14 +1075,17 @@ function classifierPolicyEditor(parent,value,parentPolicy,{baseline=false,prefix
   panel.closest("form")?.addEventListener("change",refreshAttached);
   panel.addEventListener("policyrefresh",refreshAttached);
   refresh();
-  return ()=>{
+  const readOperational=()=>({admission:admission.value||null,archive:archive.value||null,
+    delivery_enabled:delivery.value===""?null:delivery.value==="true"});
+  const read=()=>{
     const rubric=criteria.hidden?(baseline?JSON.parse(JSON.stringify(value.classifier||parentPolicy().classifier)):value.classifier?{...value.classifier}:null):Object.fromEntries(editors.map(e=>[e.key,e.read()]));
     // Previous author interests are editable in the monitoring reason;
     // saving the author leaves no duplicate field, even with hidden criteria.
     if(prefix==="Account"&&rubric)delete rubric.research_interests;
-    return {admission:admission.value||null,archive:archive.value||null,
-      delivery_enabled:delivery.value===""?null:delivery.value==="true",classifier:rubric};
+    return {...readOperational(),classifier:rubric};
   };
+  read.operational=readOperational;
+  return read;
 }
 function classificationCounts(parent,classification){
   const outcomes=classification?.outcomes||{};
@@ -1077,9 +1097,7 @@ function classificationCounts(parent,classification){
 function renderConnectorClassifier(value){
   const revision=connectorClassifier?.revision;
   if(value&&(revision==null||value.revision>=revision))connectorClassifier=value;
-  if(connectorClassifier?.revision!==revision)
-    for(const editor of document.querySelectorAll("#connector-list .classifier-policy-editor,#connector-editor .classifier-policy-editor"))
-      editor.dispatchEvent(new Event("policyrefresh"));
+  if(connectorClassifier?.revision!==revision)refreshInheritedEditors();
   const panel=field("connector-classifier");
   if(!connectorClassifier){panel.hidden=true;return;}
   if(classifierEditPanel?.isConnected)return;
@@ -1201,6 +1219,13 @@ function classifierEditor(parent){
       config.thresholds[key],v=>(v*100).toLocaleString(undefined,{maximumFractionDigits:4})+"%").read;
   }
   const readPolicy=classifierPolicyEditor(form,config.defaults,()=>basePolicy,{baseline:true});
+  readCollectionDraft=readPolicy.operational;
+  const previewDefaults=event=>{
+    if(event.target.matches(".classifier-policy-fields select"))refreshInheritedEditors();
+  };
+  form.addEventListener("input",previewDefaults);
+  form.addEventListener("change",previewDefaults);
+  refreshInheritedEditors();
   const actions=append(form,"div","");actions.className="toolbar";
   const save=append(actions,"button","Save classifier settings");save.type="submit";save.className="primary";
   const cancel=button(actions,"Cancel",closeClassifierEditor);
@@ -1220,7 +1245,8 @@ function classifierEditor(parent){
   });
 }
 function closeClassifierEditor(){
-  const panel=classifierEditPanel;classifierEditPanel=null;
+  const panel=classifierEditPanel;classifierEditPanel=null;readCollectionDraft=null;
+  refreshInheritedEditors();
   if(modelPickers.classifier&&panel?.contains(modelPickers.classifier.container)){
     closeModelPicker(modelPickers.classifier);delete modelPickers.classifier;
   }
@@ -1865,7 +1891,7 @@ function connectorEditor(item,host=null,before=null) {
   const mode=labeled("Initial collection","select");
   const days=labeled("Backfill days","input",definition.backfill_days||7);days.type="number";days.min="1";days.max="90";
   form.className="form-grid";
-  const readPolicy=classifierPolicyEditor(form,definition.policy??legacySourcePolicy(definition.admission_default),collectionPolicy,{prefix:"Default"});
+  const readPolicy=classifierPolicyEditor(form,connectorOverrides(definition),collectionPolicyForEditor,{prefix:"Default"});
   const settings=append(form,"fieldset","");settings.className="provider-fields";
   let readSettings;
   function updateMode(){
@@ -1889,7 +1915,8 @@ function connectorEditor(item,host=null,before=null) {
     if(!twitter)updateMode();
     readSettings=providerSettings(settings,kind.value,item?definition.settings:{},
       {editing:!!item,definition,authorStates:item?.authors||[],
-       policyParent:()=>resolveSourcePolicy(collectionPolicy(),readPolicy()),sharedOnly:!!item&&twitter});
+       policyParent:()=>resolveSourcePolicy(collectionPolicyForEditor(),readPolicy()),
+       inheritanceScope:key=>authorInheritance(readPolicy.operational(),key),sharedOnly:!!item&&twitter});
   }
   kind.onchange=updateKind;mode.onchange=updateMode;updateKind();
   if(item)quietText(form,definition.kind==="twitter"?
@@ -1948,7 +1975,8 @@ function authorEditor(item,author,host,before=null,position="top"){
   const settings=append(form,"div","");settings.className="provider-fields author-provider-fields";
   const currentDefinition=()=>connectorItems.find(x=>x.generation===item.generation)?.definition||definition;
   const read=providerSettings(settings,"twitter",definition.settings,{editing:true,definition,authorStates:item.authors,
-    policyParent:()=>connectorPolicy(currentDefinition()),settingsParent:()=>currentDefinition().settings,
+    policyParent:()=>connectorPolicy(currentDefinition(),collectionPolicyForEditor()),
+    inheritanceScope:key=>authorInheritance(connectorOverrides(currentDefinition()),key),settingsParent:()=>currentDefinition().settings,
     authorMode:author?.author_url??null});
   const actions=append(form,"div","");actions.className="toolbar";
   const save=append(actions,"button",author?"Save changes":"Add author");save.type="submit";save.className="primary";
@@ -1991,7 +2019,8 @@ function authorEditor(item,author,host,before=null,position="top"){
 }
 
 function providerSettings(panel,kind,values,{editing=false,definition={},authorStates=[],authorMode=undefined,sharedOnly=false,
-  policyParent=()=>connectorPolicy(definition),settingsParent=()=>values}={}) {
+  policyParent=()=>connectorPolicy(definition,collectionPolicyForEditor()),
+  inheritanceScope=key=>authorInheritance(connectorOverrides(definition),key),settingsParent=()=>values}={}) {
   panel.replaceChildren();
   if(authorMode===undefined)append(panel,"legend","Provider settings");
   function control(parent,label,value,opts={}) {
@@ -2022,7 +2051,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
     function addPolicy(name="",value={}){
       const row=append(rows,"div","");row.className="provider-row";
       const author=control(row,"Author",name,{required:true,maxLength:256});
-      const policy=classifierPolicyEditor(row,value,policyParent,{prefix:"Author",exampleSource:()=>({kind:"rss",author:author.value})});
+      const policy=classifierPolicyEditor(row,value,policyParent,{prefix:"Author",inheritanceScope,exampleSource:()=>({kind:"rss",author:author.value})});
       const entry={row,author,policy};entries.push(entry);
       button(row,"Remove author policy",()=>{entries.splice(entries.indexOf(entry),1);row.remove();},"quiet danger");
     }
@@ -2102,7 +2131,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       media.onchange=updateMedia;updateMedia();
       const thread=control(row,"Include author thread",value.include_thread??true,{type:"checkbox"});
       const replies=control(row,"Include replies",value.include_replies??true,{type:"checkbox"});
-      const policy=classifierPolicyEditor(row,value.policy??legacySourcePolicy(value.admission),policyParent,{prefix:"Account",exampleSource:()=>({kind:"twitter",author:url.value})});
+      const policy=classifierPolicyEditor(row,value.policy??legacySourcePolicy(value.admission),policyParent,{prefix:"Account",inheritanceScope,exampleSource:()=>({kind:"twitter",author:url.value})});
       const entry={row,url,media,image,video,thread,replies,policy,reason,initial,days,interval,updateMedia,existing,value};entries.push(entry);
       if(existing){
         // FxTwitter lookup can be case-sensitive. Permit spelling-case
