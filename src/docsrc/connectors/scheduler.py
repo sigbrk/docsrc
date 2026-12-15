@@ -161,6 +161,45 @@ def _remember_review_candidate(accounting: dict,now: datetime,candidate_id: str,
         cohort["capped"]=True
 
 
+# These are disjoint intake outcomes. Forwarded means durable admission or
+# authorization for delivery, not that a particular consumer has ACKed it.
+_ACCEPTANCE_KEYS=("saved_only","saved_and_forwarded","forwarded_only")
+
+
+def _accepted_counts(counts) -> dict:
+    result={key:counts[key] for key in _ACCEPTANCE_KEYS}
+    return {"accepted":sum(result.values()),**result}
+
+
+def _archived_delivery(collection: str,actor: str,root: str) -> str:
+    """SQL predicate for forwarding authorization on an accepted representation.
+
+    Only called with constant, internal SQL column references. Supports both
+    direct packet saves and grouped acquisition/promotion outputs.
+    """
+    return f"""({root} IS NOT NULL AND EXISTS (
+        SELECT 1 FROM requests r
+        JOIN delivery_events e ON e.collection=r.collection AND e.version_id=r.version_id AND e.kind='accepted'
+        WHERE r.collection={collection} AND r.actor={actor}
+        AND r.id IN (SELECT {root} UNION ALL SELECT a.id FROM acquisition_requests a
+            WHERE a.collection={collection} AND a.actor={actor} AND a.parent_id={root})
+        AND NOT EXISTS (SELECT 1 FROM admission_delivery_blocks b
+            WHERE b.collection=r.collection AND b.version_id=r.version_id)
+    ))"""
+
+
+def _candidate_delivery() -> str:
+    return f"""(c.id IS NOT NULL AND (
+        EXISTS (SELECT 1 FROM delivery_ext_reviews dr WHERE dr.collection=c.collection
+            AND dr.candidate_id=c.id AND dr.completed_at IS NOT NULL
+            AND (dr.disposition='delivery' OR json_extract(dr.result,'$.save_and_forward')=1))
+        OR ({_archived_delivery("c.collection","c.promotion_actor","c.promotion_id")}
+            AND NOT EXISTS (SELECT 1 FROM delivery_ext_reviews ar WHERE ar.collection=c.collection
+                AND ar.candidate_id=c.id AND ar.disposition='archive_only' AND ar.completed_at IS NOT NULL
+                AND coalesce(json_extract(ar.result,'$.save_and_forward'),0)=0))
+    ))"""
+
+
 def _review_yield(db,collection: str,accounting: dict) -> tuple[dict,dict]:
     """Inspect bounded distinct staged candidates; decisions remain in the core ledger."""
     from docsrc.core.staging import EVICTION_ACTOR
@@ -177,79 +216,109 @@ def _review_yield(db,collection: str,accounting: dict) -> tuple[dict,dict]:
             FROM review_requests WHERE collection=? AND status='done' AND action IN ('promote','discard')
             AND candidate_id IN (SELECT value FROM json_each(?)) GROUP BY candidate_id""",
             (EVICTION_ACTOR,EVICTION_ACTOR,collection,ids))}
-        states={r["id"]:r["state"] for r in db.execute("""SELECT id,state FROM stage_candidates
-            WHERE collection=? AND id IN (SELECT value FROM json_each(?))""",(collection,ids))}
+        states={r["id"]:r for r in db.execute(f"""SELECT c.id,c.state,({_candidate_delivery()}
+            OR c.id IN (SELECT candidate_id FROM delivery_ext_intakes WHERE collection=? AND candidate_id IS NOT NULL)) AS forwarded
+            FROM stage_candidates c WHERE c.collection=? AND c.id IN (SELECT value FROM json_each(?))""",
+            (collection,collection,ids))}
         for candidate,author in entries:
             decision=decisions.get(candidate)
-            state=states.get(candidate)
-            if decision and decision["approved"]:
-                outcome="saved"
+            current=states.get(candidate)
+            state=current["state"] if current else None
+            saved=state=="promoted" or bool(decision and decision["approved"])
+            forwarded=bool(current and current["forwarded"])
+            if saved:
+                outcome="saved_and_forwarded" if forwarded else "saved_only"
+            elif forwarded:
+                outcome="forwarded_only"
             elif decision and decision["rejected"]:
                 outcome="discarded"
             elif decision and decision["evicted"]:
                 outcome="evicted"
-            elif state=="promoted":
-                outcome="saved"
             elif state=="filtered":
                 outcome="set_aside"
             elif state in {"inbox","promoting","promoted_cleanup","discarding"}:
                 outcome="pending"
             else:
-                # Purge and unavailable candidates are not explicit rejections.
                 outcome="other"
             totals[outcome]+=1
             if author is not None:
                 authors.setdefault(author,Counter())[outcome]+=1
     def summary(counts: Counter) -> dict:
         return {"since":cohort.get("since"),"capped":cohort.get("capped",False),
-                "sample":sum(counts.values()),**{k:counts[k] for k in
-                    ("saved","discarded","pending","set_aside","evicted","other")}}
+                "sample":sum(counts.values()),**_accepted_counts(counts),**{k:counts[k] for k in
+                    ("discarded","pending","set_aside","evicted","other")}}
     return summary(totals),{key:summary(counts) for key,counts in authors.items()}
 
 
 def _acceptance(db,row,accounting: dict,totals: dict,progress: dict|None) -> tuple[dict,dict]:
-    """Count accepted item revisions from durable receipts, not the bounded review sample."""
+    """Count each discovered item revision once, independent of review sample size."""
     cohort=accounting.get("review_cohort",{}).get("candidates",[])
     memberships={key:state["created_at"] for key,state in accounting.get("author_schedule",{}).items()}
-    # New Twitter request IDs carry their author key; historical IDs remain
-    # unchanged. The existing review cohort can attribute some older receipts.
-    groups=db.execute("""WITH cohort AS (
+    groups=db.execute(f"""WITH scope AS (
+        SELECT ? AS collection,? AS actor,? AS instance_id
+    ), cohort AS (
         SELECT json_extract(value,'$[0]') AS candidate_id,json_extract(value,'$[1]') AS author_key
         FROM json_each(?)
-    ), staged AS (
-        SELECT ci.observed_at,
+    ), promoted AS (
+        SELECT candidate_id FROM review_requests WHERE collection=(SELECT collection FROM scope)
+            AND action='promote' AND status='done'
+    ), automatically_forwarded AS (
+        SELECT candidate_id FROM delivery_ext_intakes WHERE collection=(SELECT collection FROM scope)
+            AND candidate_id IS NOT NULL
+    ), items AS (
+        SELECT ci.observed_at,ci.disposition,
             CASE WHEN length(ci.request_id)>70 AND substr(ci.request_id,1,5)='poll-'
                 AND substr(ci.request_id,-65,1)='-'
                 THEN 'https://x.com/'||substr(ci.request_id,6,length(ci.request_id)-70)
                 ELSE co.author_key END AS author_key,
-            CASE WHEN c.state='promoted' OR c.id IN (
-                SELECT candidate_id FROM review_requests WHERE collection=? AND action='promote' AND status='done'
-            ) THEN 1 ELSE 0 END AS accepted
-        FROM connector_items ci
-        LEFT JOIN stage_requests sr ON sr.actor=? AND sr.collection=? AND sr.id=ci.request_id
-        LEFT JOIN stage_candidates c ON c.collection=sr.collection AND c.id=sr.candidate_id
-        LEFT JOIN cohort co ON co.candidate_id=sr.candidate_id
-        WHERE ci.instance_id=? AND ci.disposition IN ('staged','filtered','discarded')
+            (ci.disposition IN ('saved','promoted') OR c.state='promoted' OR c.id IN (SELECT candidate_id FROM promoted)) AS saved,
+            (ci.disposition='transient' OR EXISTS (
+                SELECT 1 FROM delivery_ext_intakes di WHERE (di.collection,di.actor,di.request_id)=
+                    (x.collection,x.actor,ci.request_id))
+             OR c.id IN (SELECT candidate_id FROM automatically_forwarded)
+             OR {_candidate_delivery()}
+             OR (ci.disposition IN ('saved','promoted') AND
+                    {_archived_delivery("x.collection","x.actor","ci.request_id")})) AS forwarded
+        FROM scope x JOIN connector_items ci ON ci.instance_id=x.instance_id
+        LEFT JOIN stage_requests sr ON (sr.collection,sr.actor,sr.id)=(x.collection,x.actor,ci.request_id)
+        LEFT JOIN stage_candidates c ON (c.collection,c.id)=(sr.collection,sr.candidate_id)
+        LEFT JOIN cohort co ON co.candidate_id=c.id
+        WHERE ci.disposition<>'duplicate' AND ci.disposition<>'suppressed'
+    ), routed AS (
+        SELECT *, CASE WHEN saved AND forwarded THEN 'saved_and_forwarded'
+            WHEN saved THEN 'saved_only' WHEN forwarded THEN 'forwarded_only' ELSE 'unaccepted' END AS outcome
+        FROM items
     )
-    SELECT s.author_key,sum(s.accepted) AS accepted,
-        sum(CASE WHEN s.observed_at>=m.value THEN s.accepted ELSE 0 END) AS current_accepted,
-        sum(CASE WHEN s.observed_at>=m.value THEN 1 ELSE 0 END) AS current_count
-    FROM staged s LEFT JOIN json_each(?) m ON m.key=s.author_key
-    GROUP BY s.author_key""",(_json(cohort),row["collection"],"connector-"+row["generation"],
-        row["collection"],row["id"],_json(memberships))).fetchall()
-    def direct(counts):
-        return counts.get("saved",0)+counts.get("promoted",0)
-    aggregate={"accepted":direct(totals)+sum(g["accepted"] for g in groups),
-               "discovered":_intake_progress(totals,progress)["discovered"],"unattributed":0}
-    by_key={g["author_key"]:g for g in groups if g["author_key"] is not None}
+    SELECT s.author_key,s.outcome,count(*) AS total,
+        sum(CASE WHEN s.observed_at>=m.value THEN 1 ELSE 0 END) AS current_count,
+        sum(CASE WHEN s.observed_at>=m.value AND s.disposition IN ('saved','promoted') THEN 1 ELSE 0 END) AS current_direct_saved,
+        sum(CASE WHEN s.observed_at>=m.value AND s.disposition='transient' THEN 1 ELSE 0 END) AS current_direct_forwarded
+    FROM routed s LEFT JOIN json_each(?) m ON m.key=s.author_key
+    GROUP BY s.author_key,s.outcome""",(row["collection"],"connector-"+row["generation"],row["id"],
+                                     _json(cohort),_json(memberships))).fetchall()
+    all_counts=Counter()
+    recorded={}
+    for group in groups:
+        outcome=group["outcome"]
+        all_counts[outcome]+=group["total"]
+        current=recorded.setdefault(group["author_key"],Counter())
+        current[outcome]+=group["current_count"]
+        current["direct_saved"]+=group["current_direct_saved"]
+        current["direct_forwarded"]+=group["current_direct_forwarded"]
+    aggregate={**_accepted_counts(all_counts),"discovered":_intake_progress(totals,progress)["discovered"],"unattributed":0}
     authors={}
     for key,counts in accounting.get("intake_by_author",{}).items():
-        group=by_key.get(key)
-        staged=sum(counts.get(k,0) for k in ("staged","filtered","discarded"))
-        known=group["current_count"] if group else 0
-        approved=group["current_accepted"] if group else 0
-        authors[key]={"accepted":direct(counts)+min(staged,approved),
-                      "unattributed":max(0,staged-known)}
+        current=recorded.get(key,Counter())
+        # Older direct items may lack an item-level author key. Their original
+        # intake totals still identify the minimum accepted counts. Their
+        # additional forwarding/promotion history cannot safely be attributed.
+        missing_saved=max(0,counts.get("saved",0)+counts.get("promoted",0)-current["direct_saved"])
+        missing_forwarded=max(0,counts.get("transient",0)-current["direct_forwarded"])
+        expected=sum(counts.get(k,0) for k in ("saved","promoted","transient","staged","filtered","discarded"))
+        known=sum(current[k] for k in (*_ACCEPTANCE_KEYS,"unaccepted"))
+        current["saved_only"]+=missing_saved
+        current["forwarded_only"]+=missing_forwarded
+        authors[key]={**_accepted_counts(current),"unattributed":max(0,expected-known)}
     return aggregate,authors
 
 
@@ -428,7 +497,7 @@ class Scheduler:
                     "window_summary":state["counts"]["window"],"counts":state["counts"]["page"],
                     "intake_totals":author_totals,"page":cursor.get("pages",0)+1,
                     "intake_progress":_intake_progress(author_totals,author_progress),
-                    "acceptance":{**author_acceptance.get(key,{"accepted":0,"unattributed":0}),
+                    "acceptance":{**author_acceptance.get(key,{**_accepted_counts(Counter()),"unattributed":0}),
                         "discovered":_intake_progress(author_totals,author_progress)["discovered"]},
                     "review_yield":author_yield.get(key),
                     "classification":author_classification.get(key,{"outcomes":{},"reasons":{}}),

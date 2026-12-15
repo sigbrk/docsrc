@@ -159,6 +159,7 @@ progress::-webkit-progress-value{background:var(--accent);border-radius:8px}
 progress::-moz-progress-bar{background:var(--accent);border-radius:8px}
 .count-strip{display:flex;gap:18px;flex-wrap:wrap;padding:12px 0;margin:8px 0;border-top:1px solid var(--border);border-bottom:1px solid var(--border)}
 .count-strip>div{flex:1;min-width:88px;max-width:230px}
+.count-strip>.connector-accepted-metric{min-width:min(180px,100%);max-width:320px;flex:2}
 .count-strip strong,.count-strip span{display:block;font-variant-numeric:tabular-nums}
 .count-strip strong{font-size:19px;font-weight:650}
 .count-strip span{color:var(--muted);font-size:11px}

@@ -1482,24 +1482,29 @@ function coverageAge(seconds){
   return minutes<1?"<1 min behind":minutes<60?minutes+" min behind":
     Math.floor(minutes/60)+"h "+minutes%60+"m behind";
 }
+function acceptedBreakdown(value){
+  return [formatNumber(value.saved_only)+" saved only",
+    formatNumber(value.saved_and_forwarded)+" saved & forwarded",
+    formatNumber(value.forwarded_only)+" forwarded only"].join(" · ");
+}
 function connectorReviewYield(parent,review,compact=false){
   if(compact&&!review?.sample)return;
   const group=append(parent,"div","");group.className="connector-review-yield";
   append(group,compact?"h5":"h4","Review yield");
   if(!review?.sample){quietText(group,"No tracked staged candidates yet.");return;}
-  const decided=review.saved+review.discarded;
-  const rate=decided?Math.round(100*review.saved/decided)+"% saved":null;
-  const counts=[review.saved+" saved",review.discarded+" discarded",review.pending+" pending",
+  const decided=review.accepted+review.discarded;
+  const rate=decided?Math.round(100*review.accepted/decided)+"% accepted":null;
+  const counts=[acceptedBreakdown(review),review.discarded+" discarded",review.pending+" pending",
     review.set_aside?review.set_aside+" set aside":"",review.evicted?review.evicted+" evicted":"",
     review.other?review.other+" other":""].filter(Boolean).join(" · ");
   if(compact)quietText(group,(rate?rate+" · ":"")+counts);
   else{
     if(decided){
       const result=append(group,"div","");result.className="connector-review-rate";
-      append(result,"strong",rate);append(result,"span",decided+" final decisions");
+      append(result,"strong",rate);append(result,"span",decided+" accepted or discarded");
       const bar=append(group,"div","");bar.className="connector-review-bar";bar.setAttribute("role","img");
-      bar.setAttribute("aria-label",review.saved+" saved and "+review.discarded+" discarded");
-      append(bar,"span","").style.width=100*review.saved/decided+"%";
+      bar.setAttribute("aria-label",review.accepted+" accepted and "+review.discarded+" discarded");
+      append(bar,"span","").style.width=100*review.accepted/decided+"%";
     }
     quietText(group,counts);
     quietText(group,(review.capped?"Latest "+formatNumber(review.sample)+" candidates":formatNumber(review.sample)+" tracked candidates")+
@@ -1516,12 +1521,14 @@ function connectorIntakeRow(parent,source,compact=false){
   const acceptance=source.acceptance;
   if(acceptance){
     const row=parent.querySelector(".count-strip:last-of-type");
-    const metric=append(row,"div","");
+    const metric=append(row,"div","");metric.className="connector-accepted-metric";
     const {accepted,discovered,unattributed}=acceptance;
     const rate=discovered?Math.round(100*accepted/discovered)+"%":"";
     append(metric,"strong",(unattributed?"≥":"")+formatNumber(accepted)+" / "+formatNumber(discovered));
     append(metric,"span","Accepted"+(rate?" · "+(unattributed?"≥":"")+rate:""));
-    if(unattributed)metric.title=formatNumber(unattributed)+" older item revisions lack complete author attribution.";
+    append(metric,"span",acceptedBreakdown(acceptance));
+    metric.title="Forwarded counts delivery admission or approval, not consumer acknowledgment."+
+      (unattributed?" "+formatNumber(unattributed)+" older item revisions lack complete author attribution.":"");
   }
 }
 function connectorCollectionMetrics(parent,item){

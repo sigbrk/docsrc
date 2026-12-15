@@ -120,6 +120,8 @@ class AdmissionIntegrationTest(unittest.TestCase):
                 poll=scheduler.poll(LOCAL_OWNER,"reference-fixture")
                 self.assertIsNone(poll["error_code"],poll)
                 self.assertEqual(poll["counts"],{"replayed":0,"saved":1,"transient":1,"filtered":1})
+                self.assertEqual(poll["acceptance"],{"accepted":2,"discovered":3,"unattributed":0,
+                    "saved_only":0,"saved_and_forwarded":1,"forwarded_only":1})
                 infer.assert_called_once()
                 self.assertEqual(len(infer.call_args.args[2]["items"]),3)
                 self.assertEqual(scheduler.poll(LOCAL_OWNER,"reference-fixture")["counts"],{"replayed":3})

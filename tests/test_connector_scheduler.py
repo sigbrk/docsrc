@@ -167,6 +167,34 @@ class SchedulerTest(unittest.TestCase):
             self.assertEqual(len(stored["poll_activity"]["bins"]),1)
             self.assertEqual(stored["poll_activity"]["errors"],[])
 
+    def test_collection_reliability_counts_each_review_disposition_once(self):
+        from docsrc.core import transient,delivery
+        adapter=FixtureAdapter(lambda c,x:PollResult(tuple(discovery(x,key) for key in ("save","both","forward","reject")),
+                                                      {"opaque":[1]},"complete_window"))
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);scheduler=self.scheduler(lib,adapter)
+            scheduler.configure(LOCAL_OWNER,self.fixture())
+            sub=delivery.create_subscription(lib,LOCAL_OWNER,"reference","all","from_now")
+            scheduler.poll(LOCAL_OWNER,"reference-fixture")
+            stage=Staging(lib)
+            rows=db.execute("SELECT id,revision FROM stage_candidates ORDER BY id").fetchall()
+            for row,disposition in zip(rows,("archive_only","save_and_forward","delivery")):
+                transient.review(lib,LOCAL_OWNER,"reference",row["id"],row["revision"],"outcome-"+disposition,
+                                 disposition=disposition)
+            row=rows[-1]
+            stage.review(LOCAL_OWNER,ReviewCommand("reject",row["id"],row["revision"],"discard"))
+            expected={"accepted":3,"discovered":4,"unattributed":0,
+                      "saved_only":1,"saved_and_forwarded":1,"forwarded_only":1}
+            current=scheduler.list(LOCAL_OWNER)[0]
+            self.assertEqual(current["acceptance"],expected)
+            self.assertEqual(current["review_yield"]["accepted"],3)
+            self.assertEqual(current["review_yield"]["discarded"],1)
+            self.assertEqual(current["review_yield"]["forwarded_only"],1)
+            self.assertEqual(current["review_yield"]["saved_only"],1)
+            self.assertEqual(current["review_yield"]["saved_and_forwarded"],1)
+            self.assertEqual(db.execute("SELECT count(*) FROM consumer_deliveries WHERE subscription_id=?",(sub["id"],)).fetchone()[0],2)
+            self.assertEqual(scheduler.poll(LOCAL_OWNER,"reference-fixture")["acceptance"],expected)
+
     def test_review_yield_uses_distinct_candidates_and_final_decisions(self):
         adapter=FixtureAdapter(lambda c,x:PollResult(tuple(discovery(x,key) for key in ("one","two","three","four")),
                                                       {"opaque":[1]},"complete_window"))
@@ -176,16 +204,16 @@ class SchedulerTest(unittest.TestCase):
             result=scheduler.poll(LOCAL_OWNER,"reference-fixture")
             self.assertEqual(result["intake_progress"],{"discovered":4,"settled":4,"pending":0})
             self.assertEqual(result["review_yield"]["pending"],4)
-            self.assertEqual(result["acceptance"],{"accepted":0,"discovered":4,"unattributed":0})
+            self.assertEqual(result["acceptance"],{"accepted":0,"discovered":4,"unattributed":0,"saved_only":0,"saved_and_forwarded":0,"forwarded_only":0})
             stage=Staging(lib)
             rows=db.execute("SELECT id,revision FROM stage_candidates ORDER BY id").fetchall()
             for n,action in enumerate(("promote","discard","filter")):
                 stage.review(LOCAL_OWNER,ReviewCommand("yield-"+action,rows[n]["id"],rows[n]["revision"],action))
             result=scheduler.list(LOCAL_OWNER)[0]
-            self.assertEqual({k:result["review_yield"][k] for k in ("sample","saved","discarded","pending","set_aside")},
-                             {"sample":4,"saved":1,"discarded":1,"pending":1,"set_aside":1})
+            self.assertEqual({k:result["review_yield"][k] for k in ("sample","saved_and_forwarded","discarded","pending","set_aside")},
+                             {"sample":4,"saved_and_forwarded":1,"discarded":1,"pending":1,"set_aside":1})
             self.assertEqual(result["intake_totals"]["staged"],4)
-            self.assertEqual(result["acceptance"],{"accepted":1,"discovered":4,"unattributed":0})
+            self.assertEqual(result["acceptance"],{"accepted":1,"discovered":4,"unattributed":0,"saved_only":0,"saved_and_forwarded":1,"forwarded_only":0})
             # The lifetime count does not depend on the recent review sample.
             row=db.execute("SELECT counts FROM connector_runtime").fetchone()
             counts=json.loads(row["counts"])
@@ -201,7 +229,7 @@ class SchedulerTest(unittest.TestCase):
             self.assertEqual(result["intake_progress"]["discovered"],4)
         with open_installation(self.state) as (i,db):
             result=self.scheduler(Library(i,db),adapter).list(LOCAL_OWNER)[0]
-            self.assertEqual(result["review_yield"]["saved"],1)
+            self.assertEqual(result["review_yield"]["saved_and_forwarded"],1)
             self.assertEqual(result["review_yield"]["discarded"],1)
 
     def test_activity_detail_cap_preserves_counts_and_older_unknown_errors(self):

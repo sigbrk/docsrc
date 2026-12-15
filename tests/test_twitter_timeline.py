@@ -546,7 +546,7 @@ class TimelineTest(unittest.TestCase):
             lib=Library(i,db);owner=local_installation_actor(db)
             scheduler=Scheduler(lib,get=get,clock=lambda:current[0])
             first=ScheduleDefinition(kind="twitter",initial_mode="available",settings={"accounts":[
-                {"author_url":"https://x.com/bad"},{"author_url":"https://x.com/good"}]})
+                {"author_url":"https://x.com/bad"},{"author_url":"https://x.com/good","include_thread":False,"media":"none"}]})
             scheduler.configure(owner,first)
             with patch("docsrc.acquisition.tweet_timeline.time.sleep"):
                 failed=scheduler.poll(owner,"reference-twitter")
@@ -574,12 +574,20 @@ class TimelineTest(unittest.TestCase):
             self.assertEqual(good["review_yield"]["pending"],1)
             self.assertIsNone(healthy["authors"][0]["review_yield"])
             self.assertEqual(good["intake_progress"],{"discovered":1,"settled":1,"pending":0})
-            self.assertEqual(good["acceptance"],{"accepted":0,"discovered":1,"unattributed":0})
+            self.assertEqual(good["acceptance"],{"accepted":0,"discovered":1,"unattributed":0,"saved_only":0,"saved_and_forwarded":0,"forwarded_only":0})
             self.assertEqual(healthy["acceptance"]["discovered"],1)
             self.assertIsNotNone(good["discovery"]["latest_published_at"])
             self.assertIsNotNone(good["discovery"]["last_new_at"])
             self.assertIsNotNone(good["coverage_lag_seconds"])
             self.assertGreaterEqual(sum(b["ok"] for b in healthy["poll_activity"]["buckets"]),1)
+            from docsrc.core import transient
+            staged=Staging(lib).list(owner)["items"][0]
+            transient.review(lib,owner,"reference",staged["candidate_id"],staged["revision"],"forward-good")
+            routed=scheduler.list(owner)[0]
+            self.assertEqual(routed["acceptance"],{"accepted":1,"discovered":1,"unattributed":0,
+                "saved_only":0,"saved_and_forwarded":0,"forwarded_only":1})
+            self.assertEqual(routed["authors"][1]["acceptance"],routed["acceptance"])
+            self.assertEqual(routed["authors"][0]["acceptance"]["accepted"],0)
             second=ScheduleDefinition(collection="finance",kind="twitter",initial_mode="available",
                 settings={"accounts":[{"author_url":"https://x.com/limited"}]})
             scheduler.configure(owner,second)
