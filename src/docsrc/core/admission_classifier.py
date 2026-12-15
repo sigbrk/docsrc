@@ -7,7 +7,7 @@ module does not create source versions or invoke semantic indexing.
 from __future__ import annotations
 
 from collections import Counter
-from datetime import datetime,timezone
+from datetime import datetime,timedelta,timezone
 import json
 import re
 from typing import Callable
@@ -20,7 +20,8 @@ from .admission_policy import (
 from .collections import require_collection_writable
 from .commands import Actor,Conflict,CoreError,IntegrityError
 from .io_steps import IO
-from .models import AcquisitionRequest,DocumentPacket,fingerprint
+from .models import AcquisitionRequest,DocumentPacket,SourceIdentity,fingerprint
+from .retention import identity_digest
 from .semantic_provider import Inference,ProviderError,infer
 
 MAX_SETTINGS_BYTES=65536
@@ -74,7 +75,98 @@ def configure(library,actor: Actor,collection: str,revision: int,value: Classifi
         library.db.execute("""INSERT INTO admission_settings VALUES (?,?,?)
             ON CONFLICT(collection) DO UPDATE SET revision=excluded.revision,config=excluded.config""",
             (collection,revision+1,encoded))
+        _prune_audit(library.db,collection,value.audit_retention_days,datetime.now(timezone.utc))
     return status(library,actor,collection)
+
+
+AUDIT_EXCERPT_CHARS=4096
+
+
+def _prune_audit(db,collection: str,days: int,now: datetime) -> None:
+    # Never delete durable admission decisions, bindings, usage or delivery receipts.
+    db.execute("""DELETE FROM admission_audit WHERE collection=?
+        AND coalesce(acted_at,assessed_at)<=?""",
+        (collection,_stamp(now-timedelta(days=days))))
+
+
+def prune_audit(library,collection: str,now: datetime) -> None:
+    require_collection_writable(library.db,collection)
+    with library.db:
+        _prune_audit(library.db,collection,settings(library.db,collection)[1].audit_retention_days,now)
+
+
+def audit(library,actor: Actor,collection: str,*,days: int|None=None,
+          limit: int=25,offset: int=0,now: datetime|None=None) -> dict:
+    actor.require(collection)
+    if not actor.can_manage_identity or not actor.can_review:
+        raise CoreError("classifier audit requires owner access")
+    if (days is not None and not 1<=days<=365) or not 1<=limit<=100 or offset<0:
+        raise ValueError("invalid classifier audit window or pagination")
+    retained=settings(library.db,collection)[1].audit_retention_days
+    window=min(days or retained,retained)
+    cutoff=_stamp((now or datetime.now(timezone.utc))-timedelta(days=window))
+    rows=library.db.execute("""SELECT a.actor,a.request_id,a.evidence,a.action,a.acted_at,
+        d.author_key,d.model,d.effective,d.policy
+        FROM admission_audit a JOIN admission_decisions d USING (collection,actor,request_id)
+        WHERE a.collection=? AND a.acted_at>? ORDER BY a.acted_at DESC,a.actor,a.request_id
+        LIMIT ? OFFSET ?""",(collection,cutoff,limit+1,offset)).fetchall()
+    items=[]
+    for row in rows[:limit]:
+        item={k:row[k] for k in ("actor","request_id","author_key","model","action","acted_at")}
+        items.append({**item,**json.loads(row["evidence"]),"effective":json.loads(row["effective"]),
+                      "delivery_allowed":json.loads(row["policy"])["delivery_enabled"]})
+    return {"items":items,"days":window,"retention_days":retained,
+            "next_offset":offset+limit if len(rows)>limit else None}
+
+
+def _capture_audit(db,collection,principal,entry,policy,judgment,evidence,outcome,now,identity_info):
+    # Store only judgments eligible for an automatic action, not manual review,
+    # bypassed classifiers, failed inference or uncertain-only decisions.
+    if judgment is None or policy.admission!="automatic" or evidence is None:
+        return
+    if outcome not in {"archive","filter","delivery_pending"}:
+        decision=_read(db,collection,principal,entry["request_id"])
+        if not (outcome=="review" and policy.delivery_enabled
+                and json.loads(decision["effective"])["relevance"]["label"]=="relevant"):
+            return
+    digests,body_format=identity_info
+    if any(db.execute("SELECT 1 FROM suppressed_identities WHERE collection=? AND digest=?",
+                      (collection,digest)).fetchone() for digest in digests):
+        return
+    text=evidence["text"]
+    snapshot={**{key:evidence[key] for key in ("title","authors","published_at","coverage")},
+              "source_url":entry["metadata"].get("source_url"),
+              "excerpt":text[:AUDIT_EXCERPT_CHARS],"truncated":len(text)>AUDIT_EXCERPT_CHARS,
+              "format":body_format,
+              "rationale":judgment.rationale}
+    db.execute("""INSERT INTO admission_audit
+        (collection,actor,request_id,identity_digests,evidence,assessed_at)
+        VALUES (?,?,?,?,?,?)""",
+        (collection,principal,entry["request_id"],_json(digests),_json(snapshot),_stamp(now)))
+
+
+def settle_audit(db,collection: str,principal: str,request_id: str,actual: str,now: datetime) -> None:
+    """Publish the audit only in the durable connector-item receipt transaction."""
+    row=db.execute("""SELECT d.outcome FROM admission_audit a JOIN admission_decisions d USING
+        (collection,actor,request_id) WHERE a.collection=? AND a.actor=? AND a.request_id=?
+        AND a.acted_at IS NULL""",(collection,principal,request_id)).fetchone()
+    if row is None:
+        return
+    action=None
+    if row["outcome"]=="archive" and actual in {"saved","promoted"}:
+        action="saved"
+    elif row["outcome"]=="filter" and actual=="filtered":
+        action="filtered"
+    elif actual=="transient" and row["outcome"] in {"delivery_pending","review"}:
+        action="forwarded_review" if row["outcome"]=="review" else "forwarded"
+    if action:
+        db.execute("""UPDATE admission_audit SET action=?,acted_at=?
+            WHERE collection=? AND actor=? AND request_id=? AND acted_at IS NULL""",
+            (action,_stamp(now),collection,principal,request_id))
+    else:
+        db.execute("""DELETE FROM admission_audit
+            WHERE collection=? AND actor=? AND request_id=? AND acted_at IS NULL""",
+            (collection,principal,request_id))
 
 
 def _usage(db,collection: str,now: datetime) -> dict:
@@ -257,6 +349,7 @@ def _check_binding(row,entry,policy,reason,revision):
 
 def cancel_pending(db,collection: str,principal: str,now: datetime) -> None:
     """Called when the owner explicitly discards a frozen connector batch."""
+    db.execute("DELETE FROM admission_audit WHERE collection=? AND actor=? AND acted_at IS NULL",(collection,principal))
     db.execute("""UPDATE admission_runs SET state='uncertain',finished_at=?,error_code='operator_discarded'
         WHERE collection=? AND actor=? AND state='running'""",(_stamp(now),collection,principal))
     db.execute("""UPDATE admission_decisions SET finished_at=?,effective=?,outcome='review',reason='operator_discarded'
@@ -278,6 +371,7 @@ def assess_steps(library,collection: str,principal: str,plan: dict,entries: list
     config=ClassifierSettings.model_validate(plan["classifier"]["config"])
     schema=_schema()
     pending=[]
+    audit_identities={}
 
     def settle(entry,policy,reason,code,*,stale=False,prior=None):
         fence()
@@ -313,12 +407,21 @@ def assess_steps(library,collection: str,principal: str,plan: dict,entries: list
             settle(entry,policy,reason,"rubric_not_configured")
             continue
         try:
-            evidence=_source_text(load(entry),entry["metadata"],config.max_item_bytes)
+            value=load(entry)
+            evidence=_source_text(value,entry["metadata"],config.max_item_bytes)
         except (ValueError,TypeError,ET.ParseError,UnicodeError):
             evidence=None
         if evidence is None:
             settle(entry,policy,reason,"insufficient_evidence")
             continue
+        identities=[SourceIdentity(**entry["identity"])]
+        if isinstance(value,AcquisitionRequest):
+            from docsrc.acquisition.identity_hint import acquisition_identity
+            hint=acquisition_identity(value)
+            if hint:
+                identities.append(hint)
+        audit_identities[entry["request_id"]]=(sorted({identity_digest(identity) for identity in identities}),
+            "markdown" if isinstance(value,DocumentPacket) else "text")
         pending.append((entry,policy,reason,evidence))
 
     def payload(batch):
@@ -408,9 +511,13 @@ def assess_steps(library,collection: str,principal: str,plan: dict,entries: list
                  result.output_tokens if isinstance(result,Inference) and type(result.output_tokens) is int and 0<=result.output_tokens<=10**9 else None,
                  result.cost if isinstance(result,Inference) and type(result.cost) in (int,float) and 0<=result.cost<=10**6 else None,
                  error,collection,run))
-            for i,(entry,policy,reason,_) in enumerate(batch):
-                _finish(db,collection,principal,entry,policy,config,now,
-                        judgments[i] if judgments is not None else None,error,stale=stale)
+            for i,(entry,policy,reason,evidence) in enumerate(batch):
+                judgment=judgments[i] if judgments is not None else None
+                _finish(db,collection,principal,entry,policy,config,now,judgment,error,stale=stale)
+                if judgment is not None:
+                    outcome=disposition(policy,judgment.effective(config.thresholds),stale=stale)
+                    _capture_audit(db,collection,principal,entry,policy,judgment,evidence,outcome,now,
+                                   audit_identities[entry["request_id"]])
 
 
 def decision(db,collection: str,principal: str,entry: dict,plan: dict) -> dict|None:

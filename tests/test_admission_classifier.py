@@ -195,6 +195,112 @@ class AdmissionIntegrationTest(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM admission_runs").fetchone()[0],1)
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
 
+    def test_automatic_audit_actions_expiry_and_replay(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            self.configured(lib,audit_retention_days=10)
+            scheduler=self.scheduler(lib,self.adapter(("durable","transient","irrelevant","uncertain","partial")))
+            scheduler.configure(LOCAL_OWNER,self.fixture())
+            partial=assessment(4)
+            partial["archival_value"]={"label":"durable","confidence":.2}
+            with patch.object(classifier,"infer",return_value=result(
+                assessment(0),assessment(1,archival="ephemeral"),assessment(2,relevance="irrelevant"),
+                assessment(3,confidence=.2),partial)) as infer:
+                self.assertIsNone(scheduler.poll(LOCAL_OWNER,"reference-fixture")["error_code"])
+                audit=lambda **opts:classifier.audit(lib,LOCAL_OWNER,"reference",now=self.now,**opts)
+                data=audit()
+                self.assertEqual(data["retention_days"],10)
+                self.assertEqual({a["action"] for a in data["items"]},
+                    {"saved","forwarded","filtered","forwarded_review"})
+                self.assertEqual(len(data["items"]),4)
+                self.assertTrue(all(a["rationale"]=="Synthetic source judgment." for a in data["items"]))
+                self.assertTrue(all("Meaningful synthetic source evidence" in a["excerpt"] for a in data["items"]))
+                self.assertEqual(len(audit(limit=2)["items"]),2)
+                self.assertEqual(audit(limit=2)["next_offset"],2)
+                self.assertEqual(len(audit(limit=2,offset=2)["items"]),2)
+                with self.assertRaises(CoreError):
+                    classifier.audit(lib,Actor("reviewer",frozenset({"reference"}),can_review=True),"reference")
+                from docsrc.core.collections import create_collection
+                create_collection(db,"other",library=i.library)
+                self.assertEqual(classifier.audit(lib,Actor("other-owner",frozenset({"other"}),
+                    can_review=True,can_manage_identity=True),"other",now=self.now)["items"],[])
+                self.now+=timedelta(days=2)
+                self.assertEqual(audit(days=1)["items"],[])
+                self.assertEqual(len(audit()["items"]),4)
+                # Transient payloads and audit snippets have independent lifetimes.
+                transient.maintain(lib,"reference",now=self.now)
+                self.assertEqual(len(audit()["items"]),4)
+                self.now+=timedelta(days=9)
+                self.assertEqual(audit()["items"],[])
+                transient.maintain(lib,"reference",now=self.now)
+                self.assertEqual(db.execute("SELECT count(*) FROM admission_audit").fetchone()[0],0)
+                self.assertEqual(db.execute("SELECT count(*) FROM admission_decisions").fetchone()[0],5)
+                self.assertIsNone(scheduler.poll(LOCAL_OWNER,"reference-fixture")["error_code"])
+                infer.assert_called_once()
+                self.assertEqual(audit()["items"],[])
+
+    def test_audit_owner_http_and_cli(self):
+        from email.message import Message
+        from types import SimpleNamespace
+        from docsrc.server.auth import Credentials,Sessions,AuthorizationError
+        from docsrc.server.http import Handler
+        from docsrc.core.io_steps import run_inline
+        self.now=datetime.now(timezone.utc)
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            self.configured(lib)
+            scheduler=self.scheduler(lib,self.adapter(("one",)))
+            scheduler.configure(LOCAL_OWNER,self.fixture())
+            with patch.object(classifier,"infer",return_value=result(assessment())):
+                self.assertIsNone(scheduler.poll(LOCAL_OWNER,"reference-fixture")["error_code"])
+            credentials=Credentials(db)
+            sessions=Sessions(credentials,trusted=True)
+            token,_=sessions.start(credentials.trusted_owner())
+            app=SimpleNamespace(library=lib,credentials=credentials,sessions=sessions,authentication="trusted")
+            def request(headers):
+                h=object.__new__(Handler)
+                h.server=SimpleNamespace(app=app,authorities={"127.0.0.1:8765"})
+                h.command="GET"
+                h.path="/api/v2/collections/reference/staging/classifier-audit?days=1"
+                h.headers=Message()
+                for key,value in {"Host":"127.0.0.1:8765",**headers}.items():
+                    h.headers[key]=value
+                response=[]
+                h._json=lambda status,value:response.append((status,value))
+                run_inline(h._route())
+                return response[0]
+            with self.assertRaises(AuthorizationError):
+                request({"X-Docsrc-Client":"1"})
+            code,data=request({"Cookie":"docsrc_session="+token})
+            self.assertEqual(code,200)
+            self.assertEqual(data["items"][0]["action"],"saved")
+            self.assertTrue(data["items"][0]["preview_nodes"])
+        out=io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(main(["--installation",str(self.state),"connectors","classifier-audit","--days","1"]),0)
+        self.assertEqual(json.loads(out.getvalue())["items"][0]["action"],"saved")
+
+    def test_audit_reduced_retention_and_identity_redaction(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            self.now=datetime.now(timezone.utc)
+            config=self.configured(lib)
+            scheduler=self.scheduler(lib,self.adapter(("save","reject")))
+            scheduler.configure(LOCAL_OWNER,self.fixture())
+            with patch.object(classifier,"infer",return_value=result(assessment(0),assessment(1,relevance="irrelevant"))):
+                self.assertIsNone(scheduler.poll(LOCAL_OWNER,"reference-fixture")["error_code"])
+            self.assertEqual(len(classifier.audit(lib,LOCAL_OWNER,"reference")["items"]),2)
+            row=db.execute("SELECT identity_digests FROM admission_audit WHERE action='saved'").fetchone()
+            with db:
+                db.execute("INSERT INTO suppressed_identities VALUES ('reference',?,'deleted')",
+                    (json.loads(row[0])[0],))
+                db.execute("UPDATE admission_audit SET assessed_at=?,acted_at=?",
+                    ((self.now-timedelta(days=3)).isoformat(),)*2)
+            self.assertEqual(len(classifier.audit(lib,LOCAL_OWNER,"reference")["items"]),1)
+            classifier.configure(lib,LOCAL_OWNER,"reference",1,config.model_copy(update={"audit_retention_days":1}))
+            self.assertEqual(db.execute("SELECT count(*) FROM admission_audit").fetchone()[0],0)
+            self.assertEqual(db.execute("SELECT count(*) FROM admission_decisions").fetchone()[0],2)
+
     def test_private_example_suggestions_and_default_expiry(self):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db)
@@ -355,6 +461,7 @@ class AdmissionIntegrationTest(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM consumer_deliveries").fetchone()[0],1)
             self.assertEqual(db.execute("SELECT reason FROM admission_decisions").fetchone()[0],"archive_all_bypasses_classifier")
             self.assertEqual(db.execute("SELECT count(*) FROM admission_runs").fetchone()[0],0)
+            self.assertEqual(db.execute("SELECT count(*) FROM admission_audit").fetchone()[0],0)
 
     def test_invalid_response_and_budget_recover_as_review(self):
         with open_installation(self.state) as (i,db):
@@ -369,6 +476,7 @@ class AdmissionIntegrationTest(unittest.TestCase):
                 infer.assert_called_once()
             reasons={r[0] for r in db.execute("SELECT reason FROM admission_decisions")}
             self.assertEqual(reasons,{"invalid_classifier_result","daily_budget_exhausted"})
+            self.assertEqual(db.execute("SELECT count(*) FROM admission_audit").fetchone()[0],0)
             self.assertEqual(len(lib.list(LOCAL_OWNER)),0)
 
     def test_revision_fence_during_inference(self):

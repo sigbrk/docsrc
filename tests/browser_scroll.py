@@ -100,6 +100,49 @@ with sync_playwright() as pw:
     button=target.get_by_role("button",name="Edit",exact=True)
     rect=button.bounding_box()
     assert rect and 65<=rect["y"]<150,rect
+    # Audit uses the same real dashboard, read-only endpoint and compact
+    # source/assessment presentation. Appending a page preserves reading position.
+    page.evaluate("""()=>{
+      activePage='staging-page';
+      for(const p of document.querySelectorAll('.dashboard-page'))p.hidden=p.id!==activePage;
+      window.scrollTo(0,0);
+      window.auditRequests=[];
+      call=async path=>{
+        if(!path.startsWith('/api/v2/staging/classifier-audit?'))throw Error("Unexpected audit call: "+path);
+        auditRequests.push(path);
+        const q=new URLSearchParams(path.split('?')[1]),offset=Number(q.get("offset"));
+        const items=Array.from({length:offset?1:4},(_,i)=>({
+          actor:"fixture",request_id:"request-"+(offset+i),author_key:"fixture-author",
+          authors:["Fixture Author"],title:"Research note",action:offset?"forwarded":i===0?"saved":"filtered",
+          acted_at:"2026-12-15T10:00:00Z",source_url:"https://example.com/post",
+          excerpt:"Fixture useful research.",preview_nodes:[["p",["Fixture ",["strong",["useful research"]],"."]]],
+          rationale:"Synthetic decision rationale",truncated:false,
+          delivery_allowed:true,effective:{
+            relevance:{label:"relevant",confidence:.99},archival_value:{label:"durable",confidence:.9},
+            time_sensitivity:{label:"not_time_sensitive",confidence:.91}
+          }
+        }));
+        return {items,retention_days:14,days:q.get("days")||14,next_offset:offset?null:25};
+      };
+    }""")
+    page.get_by_role("button",name="Classifier audit",exact=True).click()
+    page.locator("#results .stage-card").nth(3).wait_for()
+    assert page.locator("#results .stage-card").count()==4
+    assert page.locator("#results .rendered-markdown strong").first.inner_text()=="useful research"
+    assert page.locator("#results .stage-classification").first.inner_text().find("Synthetic decision rationale")>=0
+    assert page.locator("#staging-capacity").inner_text()=="Retained for 14 days"
+    assert page.locator("#bulk").is_hidden()
+    page.locator("#classifier-audit-days").select_option("1")
+    page.wait_for_function("auditRequests.at(-1).includes('days=1')")
+    anchor=page.locator("#results .stage-card").nth(2)
+    anchor.evaluate("el=>window.scrollTo(0,window.scrollY+el.getBoundingClientRect().top-112)")
+    y=anchor.evaluate("el=>el.getBoundingClientRect().top")
+    page.locator("#next").evaluate("el=>el.click()")
+    page.locator("#results .stage-card").nth(4).wait_for()
+    assert abs(anchor.evaluate("el=>el.getBoundingClientRect().top")-y)<=2
+    assert page.locator("#next").is_hidden()
+    assert "Forwarding approved" in page.locator("#results .stage-card").last.inner_text()
+    page.screenshot(path=".browser-runtime/audit.png",full_page=False)
     assert not errors,errors
     browser.close()
 print("Browser viewport regression passed.")

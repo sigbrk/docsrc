@@ -203,7 +203,7 @@ class SearchInput(Strict):
 _METADATA_GET={"/api/v2/access","/api/v2/session","/api/v2/capabilities",
                "/api/v2/collections","/api/v2/overview","/api/v2/navigation-counts","/api/v2/operations","/api/v2/models/codex",
                "/api/v2/settings","/api/v2/connectors","/api/v2/connectors/status","/api/v2/connectors/classifier","/api/v2/consumers",
-               "/api/v2/library","/api/v2/library/tags","/api/v2/library/suggestions","/api/v2/library/withdrawn","/api/v2/staging","/api/v2/staging/examples",
+               "/api/v2/library","/api/v2/library/tags","/api/v2/library/suggestions","/api/v2/library/withdrawn","/api/v2/staging","/api/v2/staging/examples","/api/v2/staging/classifier-audit",
                "/api/v2/index/status","/api/v2/index/topics","/api/v2/index/authors","/api/v2/index/author-review",
                "/api/v2/index/proposals","/api/v2/index/dossiers","/api/v2/index/reviews"}
 
@@ -1056,6 +1056,19 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200,delete(lib,actor,source,self._model(DeleteInput).digest,collection))
                 return
         staging=Staging(lib)
+        if path=="/api/v2/staging/classifier-audit" and not post:
+            q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=3)
+            if set(q)-{"days","limit","offset"} or any(len(v)!=1 for v in q.values()):
+                raise ValueError("invalid classifier audit query")
+            result=admission_classifier.audit(lib,actor,collection,
+                days=int(q["days"][0]) if "days" in q else None,
+                limit=int(q.get("limit",["25"])[0]),offset=int(q.get("offset",["0"])[0]))
+            from .markdown_preview import markdown_nodes
+            for item in result["items"]:
+                if item["format"]=="markdown":
+                    item["preview_nodes"]=markdown_nodes(item["excerpt"])
+            self._json(200,result)
+            return
         if path=="/api/v2/staging/examples" and not post:
             q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=5)
             if not {"kind","author"}<=set(q) or set(q)-{"kind","author","state","offset","query"} or any(len(v)!=1 for v in q.values()):

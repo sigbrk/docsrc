@@ -69,7 +69,8 @@
 <button type="button" data-stage-view="inbox" aria-pressed="true">Inbox</button>
 <button type="button" data-stage-view="filtered" aria-pressed="false">Set aside</button>
 <button type="button" data-stage-view="all" aria-pressed="false">All</button>
-</div><button type="submit" class="quiet">Refresh</button><span id="staging-capacity" class="muted"></span>
+<button type="button" data-stage-view="audit" aria-pressed="false">Classifier audit</button>
+</div><label id="classifier-audit-window" hidden>Period <select id="classifier-audit-days"><option value="1">Last 24 hours</option><option value="7">Last 7 days</option><option value="14">Last 14 days</option><option value="30">Last 30 days</option><option value="">All retained</option></select></label><button type="submit" class="quiet">Refresh</button><span id="staging-capacity" class="muted"></span>
 </form><p id="stage-view-description" class="muted">Review incoming sources. Items you set aside are kept privately in the Set aside tab.</p>
 <div id="bulk" class="toolbar staging-bulk" hidden></div>
 <div id="results" class="rows staging-rows"></div><button id="next" hidden>Next candidates</button>

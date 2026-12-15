@@ -210,6 +210,10 @@ def parser() -> argparse.ArgumentParser:
     connector_actions.add_parser("catalogue")
     connector_actions.add_parser("export",help="portable JSON definitions; no runtime cursors")
     connector_actions.add_parser("classifier",help="collection classifier configuration, usage and decisions")
+    audit=connector_actions.add_parser("classifier-audit",help="recent automatic classifier actions")
+    audit.add_argument("--days",type=int)
+    audit.add_argument("--limit",type=int,default=25)
+    audit.add_argument("--offset",type=int,default=0)
     classifier_config=connector_actions.add_parser("configure-classifier",help="set the collection classifier from JSON or TOML")
     classifier_config.add_argument("file",type=Path).completer=completion.files
     classifier_config.add_argument("--revision",type=int,required=True)
@@ -691,7 +695,7 @@ def metadata_read_command(args: argparse.Namespace) -> bool:
         or args.command=="auth" and args.auth_action=="list"
         or args.command=="config" and args.config_action=="show"
         or args.command=="consumers" and args.consumer_action in {"list","transients","retention"}
-        or args.command=="connectors" and args.connector_action in {"list","catalogue","export","classifier"}
+        or args.command=="connectors" and args.connector_action in {"list","catalogue","export","classifier","classifier-audit"}
         or args.command=="review" and args.review_action=="capacity"
         or args.command=="search"
         or args.command=="index" and args.index_action in {"status","topics","proposals","dossiers","reviews"}
@@ -816,13 +820,15 @@ def execute(library: Library, args: argparse.Namespace) -> int:
             emit({"instances":[item["definition"] for item in scheduler.list(actor)],
                   "classifiers":{name:classifier_settings(db,name)[1].model_dump(mode="json")
                                  for name in sorted(actor.collections)}})
-        elif action in {"classifier","configure-classifier"}:
+        elif action in {"classifier","configure-classifier","classifier-audit"}:
             from .core import admission_classifier
             from .core.admission_policy import ClassifierSettings
             destination=select_collection(owner.collections,args.collection,library=installation.library,cwd=Path.cwd())
             scoped=local_collection_actor(db,destination)
             if action=="classifier":
                 emit(admission_classifier.status(library,scoped,destination))
+            elif action=="classifier-audit":
+                emit(admission_classifier.audit(library,scoped,destination,days=args.days,limit=args.limit,offset=args.offset))
             else:
                 raw=read_regular(args.file,admission_classifier.MAX_SETTINGS_BYTES)
                 if args.file.suffix.lower()==".toml":

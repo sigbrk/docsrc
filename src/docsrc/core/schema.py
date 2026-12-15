@@ -1,5 +1,5 @@
 """Initial unified registry schema; no legacy database is opened."""
-SCHEMA_VERSION = 21
+SCHEMA_VERSION = 22
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS installation (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -804,6 +804,26 @@ CREATE TABLE IF NOT EXISTS admission_decisions (
     FOREIGN KEY (collection,run_id) REFERENCES admission_runs(collection,id)
 );
 CREATE INDEX IF NOT EXISTS admission_source_decisions ON admission_decisions(collection,actor,author_key);
+-- Short-lived private evidence for automated decisions; independent of replay records.
+CREATE TABLE IF NOT EXISTS admission_audit (
+    collection TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    identity_digests TEXT NOT NULL,
+    evidence TEXT NOT NULL,
+    assessed_at TEXT NOT NULL,
+    acted_at TEXT,
+    action TEXT CHECK (action IN ('saved','filtered','forwarded','forwarded_review')),
+    PRIMARY KEY (collection,actor,request_id),
+    FOREIGN KEY (collection,actor,request_id) REFERENCES admission_decisions(collection,actor,request_id) ON DELETE CASCADE,
+    CHECK ((acted_at IS NULL) = (action IS NULL))
+);
+CREATE INDEX IF NOT EXISTS admission_audit_recent ON admission_audit(collection,acted_at DESC,actor,request_id);
+CREATE TRIGGER IF NOT EXISTS admission_audit_delete_identity AFTER INSERT ON suppressed_identities
+BEGIN
+    DELETE FROM admission_audit WHERE collection=NEW.collection AND EXISTS (
+        SELECT 1 FROM json_each(identity_digests) WHERE value=NEW.digest);
+END;
 CREATE TABLE IF NOT EXISTS admission_delivery_blocks (
     collection TEXT NOT NULL REFERENCES collections(id),
     version_id TEXT NOT NULL,

@@ -1146,6 +1146,8 @@ class Scheduler:
                 self.db.execute("INSERT INTO connector_items VALUES (?,?,?,?,?,?,?)",
                                 (lease.instance_id,entry["item_key"],entry["binding"],entry["request_id"],
                                  actual_admission.value,disposition,entry["observed_at"]))
+                if "classifier" in plan:
+                    classifier.settle_audit(self.db,collection,actor.id,entry["request_id"],disposition,self.clock())
                 if lease.author_key is not None:
                     root=_poll_counts(self._row(lease.instance_id)["counts"])
                     author_counts=root["intake_by_author"].setdefault(lease.author_key,{})

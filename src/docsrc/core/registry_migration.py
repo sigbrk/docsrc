@@ -1,4 +1,4 @@
-"""Explicit offline upgrade of supported historical registries to v21 (no corpus writes)."""
+"""Explicit offline upgrade of supported historical registries to v22 (no corpus writes)."""
 from __future__ import annotations
 
 from contextlib import closing
@@ -16,8 +16,8 @@ from .filesystem import fsync_dir
 from .installation import Installation, normalized_root, require_migration_ready, writer_lock
 from .schema import SCHEMA, SCHEMA_VERSION
 
-SOURCE_VERSIONS = (13, 15, 16, 17, 18, 19, 20)
-TARGET_VERSION = 21
+SOURCE_VERSIONS = (13, 15, 16, 17, 18, 19, 20, 21)
+TARGET_VERSION = 22
 REINDEX_OBJECTS = ("semantic_reindex_results", "semantic_one_pending_reindex",
                    "semantic_reindex_review_removed", "semantic_reindex_job_failed")
 
@@ -42,7 +42,8 @@ def _schemas() -> tuple[dict[int, dict], dict]:
         target = _objects(fresh)
     # Reconstruct the exact previous subscription DDL solely for offline
     # upgrades. The ordinary runtime has one subscription table and contract.
-    v20 = {name:obj for name,obj in target.items() if not name.startswith("stage_rejected_")}
+    v21 = {name:obj for name,obj in target.items() if not name.startswith("admission_audit")}
+    v20 = {name:obj for name,obj in v21.items() if not name.startswith("stage_rejected_")}
     v19 = dict(v20)
     kind,table,sql=v19["consumer_subscriptions"]
     sql=sql.replace("    revision INTEGER NOT NULL CHECK (revision > 0),",
@@ -82,7 +83,7 @@ def _schemas() -> tuple[dict[int, dict], dict]:
     sql = sql.replace("role IN ('capture','reader') AND collection IS NOT NULL",
                       "role='capture' AND collection IS NOT NULL")
     old["service_credentials"] = kind, table, sql
-    return {13: old, 15: v15, 16: v16, 17: v17, 18: v18, 19: v19, 20: v20}, target
+    return {13: old, 15: v15, 16: v16, 17: v17, 18: v18, 19: v19, 20: v20, 21: v21}, target
 
 
 def _check(db: sqlite3.Connection) -> None:
@@ -213,9 +214,9 @@ def _delivery_projection(db: sqlite3.Connection, version: int) -> tuple[list[tup
 def _apply_schema(db: sqlite3.Connection, target: dict[str, tuple[str, str, str]]) -> None:
     version = db.execute("PRAGMA user_version").fetchone()[0]
     for name,(_,_,sql) in target.items():
-        if name.startswith("stage_rejected_"):
+        if name.startswith("admission_audit") or version<21 and name.startswith("stage_rejected_"):
             db.execute(sql)
-    if version==20:
+    if version>=20:
         return
     mapped, _ = _delivery_projection(db,version)
     if version < 17:
@@ -239,7 +240,7 @@ def _apply_schema(db: sqlite3.Connection, target: dict[str, tuple[str, str, str]
     db.execute("PRAGMA legacy_alter_table=OFF")
     # Older schemas lack the admission and transient-offer registry objects.
     for name, (_, _, sql) in target.items():
-        if version < 19 and name.startswith("delivery_ext_") or version < 18 and name.startswith("admission_"):
+        if version < 19 and name.startswith("delivery_ext_") or version < 18 and name.startswith("admission_") and not name.startswith("admission_audit"):
             db.execute(sql)
     # Every historical queue entry gets an explicit archived representation.
     # Existing offers (including transient deadlines) are never overwritten.
@@ -321,7 +322,7 @@ def _migrate(db: sqlite3.Connection, state: Path, path: Path, *,
     old, target = _schemas()
     version = db.execute("PRAGMA user_version").fetchone()[0]
     if version not in (*SOURCE_VERSIONS, TARGET_VERSION):
-        raise CoreError(f"unsupported registry migration: v{version} to v{TARGET_VERSION}; only v13, v15, v16, v17, v18, v19 and v20 are supported")
+        raise CoreError(f"unsupported registry migration: v{version} to v{TARGET_VERSION}; only v13, v15, v16, v17, v18, v19, v20 and v21 are supported")
     if _objects(db) != (target if version == TARGET_VERSION else old[version]):
         raise IntegrityError("registry schema does not match the expected version; refusing migration")
     row = db.execute("SELECT id,library,bound FROM installation WHERE singleton=1").fetchone()
@@ -351,7 +352,9 @@ def _migrate(db: sqlite3.Connection, state: Path, path: Path, *,
         report["changes"].append("add private transient custody and delivery settings")
     if version<20:
         report["changes"].append("unify consumer subscriptions and offers; preserve existing filters, events and ACK records")
-    report["changes"].append("retain bounded rejected-post excerpts for classification examples")
+    if version<21:
+        report["changes"].append("retain bounded rejected-post excerpts for classification examples")
+    report["changes"].append("add expiring private classifier audit snapshots; preserve durable decisions")
     plan_digest = hashlib.sha256(json.dumps({
         **report, "registry_data": data_digest, "target_schema": target,
     }, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode("ascii")).hexdigest()
@@ -362,7 +365,7 @@ def _migrate(db: sqlite3.Connection, state: Path, path: Path, *,
     try:
         _apply_schema(db, target)
         if _objects(db) != target:
-            raise IntegrityError("migrated registry schema does not match a fresh v21 registry")
+            raise IntegrityError("migrated registry schema does not match a fresh v22 registry")
         if _data_digest(db, unaffected) != retained_digest or _delivery_projection(db,TARGET_VERSION)!=delivery_before:
             raise IntegrityError("migration changed existing registry records")
         _check(db)

@@ -236,6 +236,8 @@ def maintain(library,collection,*,now=None):
     recover(library,collection)
     db=library.db
     instant=now or _now()
+    from .admission_classifier import prune_audit
+    prune_audit(library,collection,instant)
     expire_due(db,collection,_stamp(instant))
     policy=retention(db,collection)
     cutoff=_stamp(instant-timedelta(seconds=policy["grace_seconds"]))

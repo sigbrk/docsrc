@@ -1333,6 +1333,11 @@ function classifierEditor(parent){
     thresholds[key]=classifierSlider(thresholdGrid,label,Array.from({length:101},(_,i)=>i/100),
       config.thresholds[key],v=>(v*100).toLocaleString(undefined,{maximumFractionDigits:4})+"%").read;
   }
+  const retentionGrid=classifierSection(form,"Audit retention");
+  const auditDays=classifierControl(retentionGrid,"Keep audit entries (days)",config.audit_retention_days??14,
+    {type:"number",min:1,max:365,required:true});
+  auditDays.parentElement.title="How long the classifier audit retains excerpts and reasons. Does not change staging recovery, delivery expiry or library retention.";
+  numeric.audit_retention_days=()=>Number(auditDays.value);
   const readPolicy=classifierPolicyEditor(form,config.defaults,()=>basePolicy,{baseline:true});
   readCollectionDraft=readPolicy.operational;
   const previewDefaults=event=>{
@@ -2682,7 +2687,7 @@ let stageOffset=0,stageSignature="",stagePending=false,stageGeneration=0,stageLi
 let stageView="inbox",stageReadBusy=false;
 const stageCards=new Map();
 function setStageView(view){
-  if(!["inbox","filtered","all"].includes(view))return;
+  if(!["inbox","filtered","all","audit"].includes(view))return;
   const changed=stageView!==view;
   stageView=view;
   for(const tab of document.querySelectorAll("[data-stage-view]"))
@@ -2690,12 +2695,14 @@ function setStageView(view){
   field("stage-view-description").textContent={
     inbox:"Review incoming sources. Items you set aside are kept privately in the Set aside tab.",
     filtered:"These items are retained privately, not saved. Automatically filtered items expire according to recovery settings (14 days by default). Restore to inbox to review them, or select their text as rubric examples from the author editor.",
-    all:"All staging candidates, including approved and discarded history."
+    all:"All staging candidates, including approved and discarded history.",
+    audit:"Automatic classifier actions, including forwarding approval. Manual review and bypassed classification are excluded."
   }[view];
+  field("classifier-audit-window").hidden=view!=="audit";
   if(changed){
     stageGeneration++;stagePending=false;stageOffset=0;stageSignature="";
     selectedStage.clear();stageCards.clear();updateBulk();
-    field("results").replaceChildren();field("next").hidden=true;
+    field("results").replaceChildren();field("next").hidden=true;field("staging-capacity").textContent="";
   }
 }
 function awaitingAcquisition(item){
@@ -2718,6 +2725,9 @@ function stageKey(item){return JSON.stringify([item.candidate_id,item.state,item
 function showAdmissionAssessment(parent,item){
   const value=item.classifications?.[0];
   if(!value||["classifier_disabled","archive_all_bypasses_classifier"].includes(value.reason))return;
+  renderAdmissionAssessment(parent,value);
+}
+function renderAdmissionAssessment(parent,value){
   const panel=append(parent,"div","");panel.className="stage-classification";
   if(!value.proposed){
     // A missing inference is not three zero-confidence judgments.
@@ -2869,7 +2879,58 @@ async function pumpStageCards(){
       [...stageCards.values()].some(c=>c.state==="queued"&&c.row.isConnected))void pumpStageCards();
   }
 }
+function auditCard(item){
+  const row=document.createElement("section");row.className="stage-card";
+  row.dataset.scrollKey="audit:"+item.actor+":"+item.request_id;
+  const head=append(row,"div","");head.className="stage-card-header no-selection";
+  const main=append(head,"div","");main.className="stage-card-heading";
+  const actions={saved:"Saved",filtered:"Set aside",forwarded:"Forwarding approved",forwarded_review:"Forwarding approved · Review pending"};
+  const labels=[item.authors?.join(", "),item.author_key].filter(Boolean);
+  const title=labels[0]||item.title||"Source";
+  const titleRow=sourceTitle(main,title);
+  badge(titleRow,actions[item.action]||humanLabel(item.action),item.action==="filtered"?"neutral":"good");
+  quietText(main,"Processed "+shortDate(item.acted_at)+(item.action==="saved"&&item.delivery_allowed?" · Delivery allowed":""));
+  const body=append(row,"div","");body.className="stage-card-body";
+  if(item.title&&item.title!==title&&!item.excerpt.includes(item.title))append(body,"strong",item.title);
+  expandableSource(body,target=>{
+    if(item.preview_nodes)renderSourceMarkdown(target,item.preview_nodes);
+    else append(target,"p",item.excerpt).className="staged-tweet-text";
+    if(item.truncated)quietText(target,"Audit excerpt limited to the first 4,096 characters.");
+  });
+  if(item.source_url){
+    try{
+      const url=new URL(item.source_url);
+      if(["http:","https:"].includes(url.protocol)&&!url.username&&!url.password){
+        const a=append(body,"a","View original");a.href=url.href;a.target="_blank";a.rel="noopener noreferrer";
+      }
+    }catch{}
+  }
+  renderAdmissionAssessment(row,{proposed:true,effective:item.effective,rationale:item.rationale});
+  return row;
+}
+async function listClassifierAudit(offset=0){
+  const generation=++stageGeneration;stageListBusy=true;stagePending=false;
+  const query=new URLSearchParams({limit:"25",offset:String(offset)});
+  const days=field("classifier-audit-days").value;if(days)query.set("days",days);
+  let data;
+  try{data=await call("/api/v2/staging/classifier-audit?"+query);}
+  catch(error){if(generation===stageGeneration)field("staging-capacity").textContent="Could not load audit. Refresh to retry.";throw error;}
+  finally{if(generation===stageGeneration)stageListBusy=false;}
+  if(generation!==stageGeneration||activePage!=="staging-page"||stageView!=="audit")return;
+  preserveViewport(()=>{
+    const panel=field("results");
+    if(!offset)panel.replaceChildren();
+    const existing=new Set([...panel.children].map(row=>row.dataset.scrollKey));
+    panel.append(...data.items.filter(item=>!existing.has("audit:"+item.actor+":"+item.request_id)).map(auditCard));
+    if(!panel.children.length)emptyState(panel,"No automatic classifier actions in this period.");
+    field("staging-capacity").textContent="Retained for "+data.retention_days+" days";
+    stageOffset=offset;next=data.next_offset;
+    field("next").textContent="Load more decisions";field("next").hidden=next===null;
+  });
+}
 async function list(offset=0,refresh=false){
+  if(stageView==="audit")return listClassifierAudit(offset);
+  field("next").textContent="Next candidates";
   const generation=++stageGeneration;stageListBusy=true;
   if(!refresh){
     stagePending=false;field("staging-capacity").textContent="Loading staging…";
@@ -3230,6 +3291,7 @@ for(const tab of document.querySelectorAll("[data-stage-view]"))tab.onclick=repo
   setStageView(tab.dataset.stageView);await list();
 });
 field("next").onclick=report(()=>list(next));
+field("classifier-audit-days").onchange=report(()=>list());
 setInterval(async()=>{
   if(activePage!=="staging-page"||!stagePending||stageListBusy||stageActionBusy||document.hidden||sessionSuspended)return;
   try{await list(stageOffset,true);}catch{/* Keep the last committed view; Refresh remains available. */}

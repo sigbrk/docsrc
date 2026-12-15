@@ -102,6 +102,16 @@ class CollectionTransferTest(unittest.TestCase):
             cursor = db.execute("SELECT cursor FROM connector_runtime WHERE instance_id='biology-rss'").fetchone()[0]
             items = db.execute("SELECT count(*) FROM connector_items").fetchone()[0]
             self.assertTrue(items)
+            # Preserve only the selected collection's expiring private audit.
+            with db:
+                for collection in ("biology","finance"):
+                    db.execute("""INSERT INTO admission_decisions
+                        (collection,actor,request_id,input_digest,rubric_digest,config_revision,policy,model,created_at,outcome)
+                        VALUES (?,'connector-fixture','audit-request','input','rubric',0,'{}','fixture',?,'filter')""",
+                        (collection,NOW.isoformat()))
+                    db.execute("""INSERT INTO admission_audit VALUES
+                        (?,'connector-fixture','audit-request','[]',?,?,?,'filtered')""",
+                        (collection,json.dumps({"excerpt":collection+"-audit-marker"}),NOW.isoformat(),NOW.isoformat()))
             plan = plan_transfer(lib, "biology")
             self.assertTrue(plan["can_export"], plan)
             exported = export_transfer(lib, "biology", self.bundle, plan["snapshot_digest"])
@@ -133,12 +143,14 @@ class CollectionTransferTest(unittest.TestCase):
         # credential hashes; the bundle only carries manifest-owned files.
         db_bytes = (self.bundle / "registry.sqlite3").read_bytes()
         self.assertNotIn(b"finance-private-marker", db_bytes)
+        self.assertNotIn(b"finance-audit-marker", db_bytes)
         self.assertNotIn(old["token"].encode(), db_bytes)
         self.assertFalse((self.bundle / "library" / other.markdown_path).exists())
         self.assertFalse((self.bundle / "library" / "biology" / "untracked.txt").exists())
         with sqlite3.connect(self.bundle / "registry.sqlite3") as bundle_db:
             self.assertEqual(bundle_db.execute("SELECT id FROM collections").fetchall(), [("biology",)])
             self.assertEqual(bundle_db.execute("SELECT count(*) FROM service_credentials").fetchone()[0], 0)
+            self.assertEqual(bundle_db.execute("SELECT collection FROM admission_audit").fetchall(),[("biology",)])
             self.assertEqual(bundle_db.execute("SELECT count(*) FROM library_catalog").fetchone()[0], 0)
             self.assertEqual(bundle_db.execute("PRAGMA foreign_key_check").fetchall(), [])
 
@@ -152,6 +164,8 @@ class CollectionTransferTest(unittest.TestCase):
             self.assertEqual(lib.read_markdown(bio, first.source_id, "biology", version_id=first.version_id), previous_bytes)
             self.assertEqual(db.execute("SELECT cursor FROM connector_runtime WHERE instance_id='biology-rss'").fetchone()[0], cursor)
             self.assertEqual(db.execute("SELECT count(*) FROM connector_items").fetchone()[0], items)
+            self.assertEqual(db.execute("SELECT evidence FROM admission_audit").fetchone()[0],
+                             json.dumps({"excerpt":"biology-audit-marker"}))
             self.assertEqual(db.execute("SELECT generation FROM connector_instances WHERE id='biology-rss'").fetchone()[0], config["generation"])
             self.assertEqual(db.execute("SELECT count(*) FROM service_credentials").fetchone()[0], 0)
             self.assertEqual(Catalog(lib).vocabulary(bio, "biology"), ("biology/papers",))

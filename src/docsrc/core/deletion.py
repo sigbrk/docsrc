@@ -606,6 +606,7 @@ def _remove_file(library: Library, operation: str, row, qparts: tuple[str,...]) 
 
 def _revoke(db,actor: str,collection: str,request_id: str) -> None:
     db.execute("INSERT OR IGNORE INTO revoked_requests VALUES (?,?,?)",(actor,collection,request_id))
+    db.execute("DELETE FROM admission_audit WHERE actor=? AND collection=? AND request_id=?",(actor,collection,request_id))
     db.execute("UPDATE capture_requests SET note=NULL,rationale=NULL,confidence='unassessed' WHERE actor=? AND collection=? AND core_id=?",
                (actor,collection,request_id))
 
