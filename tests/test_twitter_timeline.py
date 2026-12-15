@@ -472,6 +472,68 @@ class TimelineTest(unittest.TestCase):
                 self.assertEqual(scheduler.poll(owner,"reference-twitter")["counts"]["replayed"],1)
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
 
+    def test_parent_changes_update_inheriting_author_policies_and_deadlines(self):
+        from docsrc.core import admission_classifier as classifier
+        from docsrc.core.admission_policy import ClassifierSettings,SourcePolicy,PolicyOverride
+        from docsrc.connectors.twitter_schedule import stamp
+        current=[NOW]
+        first="https://x.com/inherited"
+        fixed="https://x.com/fixed"
+        next_id=[0]
+        def get(url,*_):
+            name=urlsplit(url).path.split("/")[-2]
+            next_id[0]+=1
+            return page(node(100+next_id[0],author=name,date=current[0]-timedelta(seconds=1)))
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            scheduler=Scheduler(lib,get=get,clock=lambda:current[0])
+            definition=ScheduleDefinition(kind="twitter",initial_mode="available",
+                settings={"adaptive_polling":False,"default_media":"none","accounts":[
+                    {"author_url":first,"include_thread":False},
+                    {"author_url":fixed,"include_thread":False,"media":"none","poll_interval_seconds":900,
+                     "policy":{"admission":"review","archive":"all","delivery_enabled":False}}]})
+            scheduler.configure(LOCAL_OWNER,definition)
+            scheduler.poll(LOCAL_OWNER,"reference-twitter",author_url=first)
+            current[0]+=timedelta(seconds=5)
+            initial=scheduler.poll(LOCAL_OWNER,"reference-twitter",author_url=fixed)
+            self.assertEqual(initial["authors"][0]["effective_policy"],
+                {"admission":"review","archive":"all","delivery_enabled":True})
+            # Collection edits affect subsequent discovery without changing
+            # connector/author records or resetting either checkpoint.
+            classifier.configure(lib,LOCAL_OWNER,"reference",0,ClassifierSettings(
+                defaults=SourcePolicy(admission="automatic",archive="all",delivery_enabled=False)))
+            after=scheduler.list(LOCAL_OWNER)[0]
+            self.assertEqual(after["revision"],initial["revision"])
+            self.assertEqual(after["authors"][0]["effective_policy"],
+                {"admission":"automatic","archive":"all","delivery_enabled":False})
+            self.assertEqual(after["authors"][1]["effective_policy"],initial["authors"][1]["effective_policy"])
+            definition=ScheduleDefinition.model_validate(after["definition"])
+            changed=definition.model_copy(update={"policy":PolicyOverride(delivery_enabled=True),
+                "settings":{**definition.settings,"max_interval_seconds":3600}})
+            edited=scheduler.configure(LOCAL_OWNER,changed,expected_revision=after["revision"])
+            self.assertEqual(edited["authors"][0]["effective_policy"],
+                {"admission":"automatic","archive":"all","delivery_enabled":True})
+            self.assertEqual(edited["authors"][1]["effective_policy"],initial["authors"][1]["effective_policy"])
+            self.assertEqual(edited["authors"][0]["interval_seconds"],3600)
+            self.assertEqual(edited["authors"][0]["due_at"],stamp(NOW+timedelta(hours=1)))
+            self.assertEqual(edited["authors"][1]["due_at"],initial["authors"][1]["due_at"])
+            self.assertEqual(edited["authors"][0]["last_completed_end"],initial["authors"][0]["last_completed_end"])
+            changed=changed.model_copy(update={"settings":{**changed.settings,"max_interval_seconds":1200}})
+            edited=scheduler.configure(LOCAL_OWNER,changed,expected_revision=edited["revision"])
+            self.assertEqual(edited["authors"][0]["due_at"],stamp(NOW+timedelta(minutes=20)))
+            self.assertEqual(edited["authors"][1]["due_at"],initial["authors"][1]["due_at"])
+            self.assertIsNone(edited["definition"]["settings"]["accounts"][0]["policy"])
+            current[0]+=timedelta(minutes=1)
+            polled=scheduler.poll(LOCAL_OWNER,"reference-twitter",author_url=first)
+            self.assertIsNone(polled["error_code"],polled)
+            self.assertEqual(polled["counts"].get("saved"),1)
+            self.assertEqual(polled["authors"][0]["acceptance"]["accepted"],1)
+            current[0]+=timedelta(seconds=5)
+            polled=scheduler.poll(LOCAL_OWNER,"reference-twitter",author_url=fixed)
+            self.assertIsNone(polled["error_code"],polled)
+            self.assertEqual(polled["counts"].get("staged"),1)
+            self.assertEqual(polled["authors"][1]["acceptance"]["accepted"],0)
+
     def test_author_backfill_notes_and_adaptive_polling(self):
         from docsrc.core.commands import Conflict
         from docsrc.connectors.twitter_schedule import allocation,REGULAR_BUDGET
@@ -571,10 +633,10 @@ class TimelineTest(unittest.TestCase):
             self.assertIsNone(healthy["provider_pause_until"])
             self.assertEqual(healthy["counts"]["staged"],1)
             good=healthy["authors"][1]
-            self.assertEqual(good["review_yield"]["pending"],1)
-            self.assertIsNone(healthy["authors"][0]["review_yield"])
+            self.assertNotIn("review_yield",good)
             self.assertEqual(good["intake_progress"],{"discovered":1,"settled":1,"pending":0})
-            self.assertEqual(good["acceptance"],{"accepted":0,"discovered":1,"unattributed":0,"saved_only":0,"saved_and_forwarded":0,"forwarded_only":0})
+            self.assertEqual(good["acceptance"],{"accepted":0,"discovered":1,"unattributed":0,"saved_only":0,"saved_and_forwarded":0,"forwarded_only":0,
+                "discarded":0,"pending_review":1,"set_aside":0,"evicted":0})
             self.assertEqual(healthy["acceptance"]["discovered"],1)
             self.assertIsNotNone(good["discovery"]["latest_published_at"])
             self.assertIsNotNone(good["discovery"]["last_new_at"])
@@ -585,7 +647,8 @@ class TimelineTest(unittest.TestCase):
             transient.review(lib,owner,"reference",staged["candidate_id"],staged["revision"],"forward-good")
             routed=scheduler.list(owner)[0]
             self.assertEqual(routed["acceptance"],{"accepted":1,"discovered":1,"unattributed":0,
-                "saved_only":0,"saved_and_forwarded":0,"forwarded_only":1})
+                "saved_only":0,"saved_and_forwarded":0,"forwarded_only":1,
+                "discarded":0,"pending_review":0,"set_aside":0,"evicted":0})
             self.assertEqual(routed["authors"][1]["acceptance"],routed["acceptance"])
             self.assertEqual(routed["authors"][0]["acceptance"]["accepted"],0)
             second=ScheduleDefinition(collection="finance",kind="twitter",initial_mode="available",

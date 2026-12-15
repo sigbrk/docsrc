@@ -377,7 +377,9 @@ async function waitUntil(check, description, timeout=30000) {
       assert.equal(await policy.getByLabel("Processing",{exact:true}).inputValue(),"review");
       assert.equal(await policy.getByLabel("Allow delivery",{exact:true}).evaluate(el=>getComputedStyle(el.parentElement).alignItems),"stretch");
       assert.equal(await classifierForm.getByLabel("Research interests",{exact:true}).isVisible(),false);
-      await classifierForm.getByLabel("Archive policy",{exact:true}).selectOption("all_relevant");
+      await classifierForm.getByLabel("Archive policy",{exact:true}).selectOption("relevant_and_durable");
+      await classifierForm.getByLabel("Processing",{exact:true}).selectOption("automatic");
+      await classifierForm.getByLabel("Allow delivery",{exact:true}).selectOption("false");
       await classifierForm.getByLabel("Research interests",{exact:true}).fill("Synthetic test research");
       // Collection and author configuration are independent drafts.
       await firstAuthor.getByRole("button",{name:"Edit",exact:true}).click();
@@ -386,17 +388,29 @@ async function waitUntil(check, description, timeout=30000) {
       await alongside.getByLabel("Monitoring reason (used by classifier)",{exact:true}).fill("Author-specific monitoring context");
       assert.equal(await alongside.getByLabel("Relevance boundaries",{exact:true}).inputValue(),"");
       await alongside.getByLabel("Relevance boundaries",{exact:true}).fill("Exclude off-topic jokes");
+      await alongside.getByLabel("Allow delivery",{exact:true}).selectOption("true");
       assert.equal(await alongside.getByLabel("Inherit research interests",{exact:true}).count(),0);
       await alongside.getByRole("button",{name:"Save changes",exact:true}).click();
       await alongside.waitFor({state:"detached"});
       assert.equal(await classifierForm.getByLabel("Research interests",{exact:true}).inputValue(),"Synthetic test research");
       await firstAuthor.getByRole("button",{name:"Edit",exact:true}).click();
       await alongside.getByLabel("Monitoring reason (used by classifier)",{exact:true}).fill("Unsaved author draft");
+      const inheritingAuthor=twitterRow.locator(".watched-author").filter({hasText:"@second"});
+      await inheritingAuthor.getByRole("button",{name:"Edit",exact:true}).click();
+      const inherited= inheritingAuthor.locator(".connector-inline-editor");
+      assert.equal(await inherited.getByLabel("Archive policy",{exact:true}).inputValue(),"");
+      assert.equal(await inherited.getByLabel("Archive policy",{exact:true}).locator("option").first().textContent(),"Inherit · Archive everything");
       // All test connectors remain paused; no hosted request is made.
       await classifierForm.getByLabel("Enable admission classifier",{exact:true}).check();
       await classifierForm.getByRole("button",{name:"Save classifier settings",exact:true}).click();
       await classifierForm.waitFor({state:"detached"});
       assert.equal(await alongside.getByLabel("Monitoring reason (used by classifier)",{exact:true}).inputValue(),"Unsaved author draft");
+      assert.equal(await inherited.getByLabel("Archive policy",{exact:true}).inputValue(),"");
+      assert.equal(await inherited.getByLabel("Archive policy",{exact:true}).locator("option").first().textContent(),"Inherit · Archive relevant material worth keeping long-term");
+      await inheritingAuthor.getByText("Automatic · Archive relevant material worth keeping long-term · No delivery",{exact:true}).waitFor();
+      await firstAuthor.getByText("Automatic · Archive all relevant documents · Delivery allowed",{exact:true}).waitFor();
+      await inherited.getByRole("button",{name:"Cancel",exact:true}).click();
+      await inherited.waitFor({state:"detached"});
       await alongside.getByRole("button",{name:"Cancel",exact:true}).click();
       await alongside.waitFor({state:"detached"});
       const accountConfig=cli("connectors","list").items.find(x=>x.id==="reference-twitter")
@@ -417,10 +431,22 @@ async function waitUntil(check, description, timeout=30000) {
       await classifierForm.waitFor({state:"detached"});
     }finally{await page.unroute(modelPath);}
     const secondAuthor=twitterRow.locator(".watched-author").filter({hasText:"@second"});
+    await twitterRow.getByRole("button",{name:"Connector settings",exact:true}).click();
+    await connectorInline.getByLabel("Default processing",{exact:true}).selectOption("review");
+    await connectorInline.getByLabel("Archive policy",{exact:true}).selectOption("all");
+    await connectorInline.getByLabel("Allow delivery",{exact:true}).selectOption("true");
+    await connectorInline.getByLabel("Default download media",{exact:true}).selectOption("videos");
+    await connectorInline.getByRole("button",{name:"Save connector",exact:true}).click();
+    await connectorInline.locator("form").waitFor({state:"detached"});
+    await secondAuthor.getByText("Review · Archive everything · Delivery allowed",{exact:true}).waitFor();
+    await firstAuthor.getByText("Automatic · Archive all relevant documents · Delivery allowed",{exact:true}).waitFor();
     await secondAuthor.getByRole("button",{name:"Pause author",exact:true}).click();
     await secondAuthor.getByRole("button",{name:"Resume author",exact:true}).waitFor();
     await secondAuthor.getByRole("button",{name:"Edit",exact:true}).click();
     const pausedEditor=secondAuthor.locator(".connector-inline-editor");
+    assert.equal(await pausedEditor.getByLabel("Download media",{exact:true}).inputValue(),"");
+    assert.equal(await pausedEditor.getByLabel("Download media",{exact:true}).locator("option").first().textContent(),"Inherit · Videos");
+    assert.equal(await pausedEditor.getByLabel("Archive policy",{exact:true}).inputValue(),"");
     await firstAuthor.getByRole("button",{name:"Edit",exact:true}).click();
     const simultaneous=firstAuthor.locator(".connector-inline-editor");
     await simultaneous.getByLabel("Monitoring reason (used by classifier)",{exact:true}).fill("AI hardware and accelerator research");
@@ -516,14 +542,13 @@ async function waitUntil(check, description, timeout=30000) {
           errors:i===22?[{...diagnostic,scope:"poll",author_key:"fixture",count:2},
             {at:stamp,scope:"request",author_key:"second",code:"http_503",detail:"HTTP 503",count:3}]:[],
           unlisted_errors:0}))};
-      const reviewYield={since:stamp,capped:false,sample:5,accepted:2,saved_only:1,saved_and_forwarded:0,forwarded_only:1,discarded:1,pending:1,set_aside:1,evicted:0,other:0};
       const healthFixture={...pollResult(3),status_at:stamp,enabled:true,last_poll_error:diagnostic,poll_activity:activity,
         intake_progress:{discovered:6,settled:5,pending:1},intake_totals:{saved:3,staged:1,duplicate:1},
-        acceptance:{accepted:4,discovered:6,unattributed:0,saved_only:1,saved_and_forwarded:2,forwarded_only:1},review_yield:reviewYield,
+        acceptance:{accepted:4,discovered:6,unattributed:0,saved_only:1,saved_and_forwarded:2,forwarded_only:1,discarded:0,pending_review:0,set_aside:0,evicted:0},
         authors:corrected.authors.map((a,index)=>({...a,enabled:true,last_attempt:stamp,
           due_at:index?new Date(Date.parse(stamp)+1800000).toISOString():new Date(Date.parse(stamp)-5400000).toISOString(),
-          review_yield:index?null:reviewYield,coverage_lag_seconds:index?60:600,
-          acceptance:index?{accepted:0,discovered:0,unattributed:0,saved_only:0,saved_and_forwarded:0,forwarded_only:0}:{accepted:2,discovered:3,unattributed:0,saved_only:0,saved_and_forwarded:1,forwarded_only:1},
+          coverage_lag_seconds:index?60:600,
+          acceptance:index?{accepted:0,discovered:0,unattributed:0,saved_only:0,saved_and_forwarded:0,forwarded_only:0,discarded:0,pending_review:0,set_aside:0,evicted:0}:{accepted:2,discovered:3,unattributed:0,saved_only:0,saved_and_forwarded:1,forwarded_only:1,discarded:0,pending_review:1,set_aside:0,evicted:0},
           last_completed_end:stamp,discovery:index?{}:{latest_published_at:stamp,last_new_at:stamp},
           last_success:index?stamp:null,error_code:index?null:diagnostic.code,
           overdue_seconds:index?0:36420,failure_count:index?0:3}))};
@@ -554,8 +579,12 @@ async function waitUntil(check, description, timeout=30000) {
       assert.ok((await busyAuthor.textContent()).includes("2 / 3"));
       assert.equal(await metrics.getByText("Settled",{exact:true}).count(),0);
       assert.equal(await metrics.getByText("Unsettled",{exact:true}).count(),0);
-      assert.equal(await metrics.getByText("67% accepted",{exact:true}).count(),1);
-      assert.ok((await metrics.textContent()).includes("1 saved only · 0 saved & forwarded · 1 forwarded only · 1 discarded · 1 pending"));
+      assert.equal(await metrics.getByText("67% accepted",{exact:true}).count(),0);
+      assert.equal(await metrics.getByText("Review yield",{exact:true}).count(),0);
+      assert.equal(await busyAuthor.getByText("Review yield",{exact:true}).count(),0);
+      assert.equal(await metrics.locator(".connector-accepted-metric").count(),1);
+      assert.equal(await busyAuthor.locator(".connector-accepted-metric").count(),1);
+      assert.ok((await busyAuthor.locator(".connector-accepted-metric").textContent()).includes("1 awaiting review"));
       assert.equal(await busyAuthor.getByText("Latest discovered post",{exact:true}).count(),1);
       assert.ok((await busyAuthor.textContent()).includes("10 min behind"));
       assert.ok((await busyAuthor.textContent()).includes("Due · 1h 30m overdue"));

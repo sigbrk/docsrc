@@ -23,12 +23,12 @@ from uuid import uuid4
 from docsrc.acquisition.dispatch import MULTI_PROFILES, acquisition_cache_key, validate_request
 from docsrc.acquisition.identity_hint import acquisition_identity
 from docsrc.acquisition.network import fetch, failure_detail, NetworkFailure, ProviderResponseError
-from docsrc.core.commands import Actor, Conflict, CoreError, IntegrityError, IntakeRequest, StageReceipt, ReviewCommand
+from docsrc.core.commands import Actor, Conflict, CoreError, IntegrityError, IntakeRequest, ReviewCommand
 from docsrc.core.filesystem import MAX_PACKET_BYTES, checked_dir, fsync_dir, write_new
 from docsrc.core.intake import acquire_steps
 from docsrc.core import admission_classifier as classifier
 from docsrc.core.admission_policy import ClassifierSettings,legacy_override
-from docsrc.core.staging import Staging
+from docsrc.core.staging import Staging, EVICTION_ACTOR
 from docsrc.core.io_steps import IO, run_inline
 from docsrc.core.library import Library, packet_fingerprint
 from docsrc.core.models import AcquisitionRequest, AdmissionPolicy, DocumentPacket, SourceIdentity, fingerprint
@@ -51,7 +51,6 @@ ACTIVITY_SECONDS=300
 ACTIVITY_BUCKETS=86400//ACTIVITY_SECONDS
 ACTIVITY_PER_HOUR=3600//ACTIVITY_SECONDS
 MAX_ACTIVITY_ERRORS=256
-MAX_REVIEW_COHORT=1000
 
 
 def _json(value: object) -> str:
@@ -150,25 +149,15 @@ def _intake_progress(totals: dict,progress: dict|None) -> dict:
     return {"discovered":settled+pending,"settled":settled,"pending":pending}
 
 
-def _remember_review_candidate(accounting: dict,now: datetime,candidate_id: str,author_key: str|None) -> None:
-    cohort=accounting.setdefault("review_cohort",{"since":_stamp(now),"candidates":[],"capped":False})
-    entries=cohort["candidates"]
-    if any(entry[0]==candidate_id for entry in entries):
-        return
-    entries.append([candidate_id,author_key])
-    if len(entries)>MAX_REVIEW_COHORT:
-        cohort["candidates"]=entries[-MAX_REVIEW_COHORT:]
-        cohort["capped"]=True
-
-
 # These are disjoint intake outcomes. Forwarded means durable admission or
 # authorization for delivery, not that a particular consumer has ACKed it.
 _ACCEPTANCE_KEYS=("saved_only","saved_and_forwarded","forwarded_only")
+_REVIEW_KEYS=("discarded","pending_review","set_aside","evicted")
 
 
-def _accepted_counts(counts) -> dict:
+def _outcome_counts(counts) -> dict:
     result={key:counts[key] for key in _ACCEPTANCE_KEYS}
-    return {"accepted":sum(result.values()),**result}
+    return {"accepted":sum(result.values()),**result,**{key:counts[key] for key in _REVIEW_KEYS}}
 
 
 def _archived_delivery(collection: str,actor: str,root: str) -> str:
@@ -200,62 +189,14 @@ def _candidate_delivery() -> str:
     ))"""
 
 
-def _review_yield(db,collection: str,accounting: dict) -> tuple[dict,dict]:
-    """Inspect bounded distinct staged candidates; decisions remain in the core ledger."""
-    from docsrc.core.staging import EVICTION_ACTOR
-    cohort=accounting.get("review_cohort",{})
-    entries=cohort.get("candidates",[])
-    totals=Counter()
-    authors={}
-    if entries:
-        ids=_json([entry[0] for entry in entries])
-        decisions={r["candidate_id"]:r for r in db.execute("""SELECT candidate_id,
-            max(CASE WHEN action='promote' THEN 1 ELSE 0 END) AS approved,
-            max(CASE WHEN action='discard' AND actor<>? THEN 1 ELSE 0 END) AS rejected,
-            max(CASE WHEN action='discard' AND actor=? THEN 1 ELSE 0 END) AS evicted
-            FROM review_requests WHERE collection=? AND status='done' AND action IN ('promote','discard')
-            AND candidate_id IN (SELECT value FROM json_each(?)) GROUP BY candidate_id""",
-            (EVICTION_ACTOR,EVICTION_ACTOR,collection,ids))}
-        states={r["id"]:r for r in db.execute(f"""SELECT c.id,c.state,({_candidate_delivery()}
-            OR c.id IN (SELECT candidate_id FROM delivery_ext_intakes WHERE collection=? AND candidate_id IS NOT NULL)) AS forwarded
-            FROM stage_candidates c WHERE c.collection=? AND c.id IN (SELECT value FROM json_each(?))""",
-            (collection,collection,ids))}
-        for candidate,author in entries:
-            decision=decisions.get(candidate)
-            current=states.get(candidate)
-            state=current["state"] if current else None
-            saved=state=="promoted" or bool(decision and decision["approved"])
-            forwarded=bool(current and current["forwarded"])
-            if saved:
-                outcome="saved_and_forwarded" if forwarded else "saved_only"
-            elif forwarded:
-                outcome="forwarded_only"
-            elif decision and decision["rejected"]:
-                outcome="discarded"
-            elif decision and decision["evicted"]:
-                outcome="evicted"
-            elif state=="filtered":
-                outcome="set_aside"
-            elif state in {"inbox","promoting","promoted_cleanup","discarding"}:
-                outcome="pending"
-            else:
-                outcome="other"
-            totals[outcome]+=1
-            if author is not None:
-                authors.setdefault(author,Counter())[outcome]+=1
-    def summary(counts: Counter) -> dict:
-        return {"since":cohort.get("since"),"capped":cohort.get("capped",False),
-                "sample":sum(counts.values()),**_accepted_counts(counts),**{k:counts[k] for k in
-                    ("discarded","pending","set_aside","evicted","other")}}
-    return summary(totals),{key:summary(counts) for key,counts in authors.items()}
-
-
 def _acceptance(db,row,accounting: dict,totals: dict,progress: dict|None) -> tuple[dict,dict]:
     """Count each discovered item revision once, independent of review sample size."""
+    # Old request IDs did not encode the author. Keep their existing
+    # attribution evidence, but new items need no separate review cohort.
     cohort=accounting.get("review_cohort",{}).get("candidates",[])
     memberships={key:state["created_at"] for key,state in accounting.get("author_schedule",{}).items()}
     groups=db.execute(f"""WITH scope AS (
-        SELECT ? AS collection,? AS actor,? AS instance_id
+        SELECT ? AS collection,? AS actor,? AS instance_id,? AS eviction_actor
     ), cohort AS (
         SELECT json_extract(value,'$[0]') AS candidate_id,json_extract(value,'$[1]') AS author_key
         FROM json_each(?)
@@ -267,6 +208,14 @@ def _acceptance(db,row,accounting: dict,totals: dict,progress: dict|None) -> tup
             AND candidate_id IS NOT NULL
     ), items AS (
         SELECT ci.observed_at,ci.disposition,
+            CASE WHEN c.state='filtered' THEN 'set_aside'
+                WHEN c.state IN ('inbox','promoting','promoted_cleanup','discarding') THEN 'pending_review'
+                WHEN c.state='discarded' OR ci.disposition='discarded' THEN
+                    CASE WHEN EXISTS (SELECT 1 FROM review_requests rr
+                        WHERE rr.collection=c.collection AND rr.candidate_id=c.id
+                        AND rr.action='discard' AND rr.status='done' AND rr.actor=x.eviction_actor)
+                    THEN 'evicted' ELSE 'discarded' END
+                ELSE 'unaccepted' END AS review_outcome,
             CASE WHEN length(ci.request_id)>70 AND substr(ci.request_id,1,5)='poll-'
                 AND substr(ci.request_id,-65,1)='-'
                 THEN 'https://x.com/'||substr(ci.request_id,6,length(ci.request_id)-70)
@@ -286,7 +235,7 @@ def _acceptance(db,row,accounting: dict,totals: dict,progress: dict|None) -> tup
         WHERE ci.disposition<>'duplicate' AND ci.disposition<>'suppressed'
     ), routed AS (
         SELECT *, CASE WHEN saved AND forwarded THEN 'saved_and_forwarded'
-            WHEN saved THEN 'saved_only' WHEN forwarded THEN 'forwarded_only' ELSE 'unaccepted' END AS outcome
+            WHEN saved THEN 'saved_only' WHEN forwarded THEN 'forwarded_only' ELSE review_outcome END AS outcome
         FROM items
     )
     SELECT s.author_key,s.outcome,count(*) AS total,
@@ -294,7 +243,7 @@ def _acceptance(db,row,accounting: dict,totals: dict,progress: dict|None) -> tup
         sum(CASE WHEN s.observed_at>=m.value AND s.disposition IN ('saved','promoted') THEN 1 ELSE 0 END) AS current_direct_saved,
         sum(CASE WHEN s.observed_at>=m.value AND s.disposition='transient' THEN 1 ELSE 0 END) AS current_direct_forwarded
     FROM routed s LEFT JOIN json_each(?) m ON m.key=s.author_key
-    GROUP BY s.author_key,s.outcome""",(row["collection"],"connector-"+row["generation"],row["id"],
+    GROUP BY s.author_key,s.outcome""",(row["collection"],"connector-"+row["generation"],row["id"],EVICTION_ACTOR,
                                      _json(cohort),_json(memberships))).fetchall()
     all_counts=Counter()
     recorded={}
@@ -305,7 +254,7 @@ def _acceptance(db,row,accounting: dict,totals: dict,progress: dict|None) -> tup
         current[outcome]+=group["current_count"]
         current["direct_saved"]+=group["current_direct_saved"]
         current["direct_forwarded"]+=group["current_direct_forwarded"]
-    aggregate={**_accepted_counts(all_counts),"discovered":_intake_progress(totals,progress)["discovered"],"unattributed":0}
+    aggregate={**_outcome_counts(all_counts),"discovered":_intake_progress(totals,progress)["discovered"],"unattributed":0}
     authors={}
     for key,counts in accounting.get("intake_by_author",{}).items():
         current=recorded.get(key,Counter())
@@ -315,10 +264,10 @@ def _acceptance(db,row,accounting: dict,totals: dict,progress: dict|None) -> tup
         missing_saved=max(0,counts.get("saved",0)+counts.get("promoted",0)-current["direct_saved"])
         missing_forwarded=max(0,counts.get("transient",0)-current["direct_forwarded"])
         expected=sum(counts.get(k,0) for k in ("saved","promoted","transient","staged","filtered","discarded"))
-        known=sum(current[k] for k in (*_ACCEPTANCE_KEYS,"unaccepted"))
+        known=sum(current[k] for k in (*_ACCEPTANCE_KEYS,*_REVIEW_KEYS,"unaccepted"))
         current["saved_only"]+=missing_saved
         current["forwarded_only"]+=missing_forwarded
-        authors[key]={**_accepted_counts(current),"unattributed":max(0,expected-known)}
+        authors[key]={**_outcome_counts(current),"unattributed":max(0,expected-known)}
     return aggregate,authors
 
 
@@ -467,12 +416,13 @@ class Scheduler:
                         ",".join("?" for _ in keys)+") GROUP BY disposition",(row["id"],*keys)):
                     counts[item["disposition"]]+=item["n"]
             progress.update(completed=sum(counts.values()),total=len(keys)+plan["replayed"],counts=dict(counts))
-        review_yield,author_yield=_review_yield(self.db,row["collection"],accounting)
         classification,author_classification=classifier.source_counts(self.db,row["collection"],"connector-"+row["generation"])
         acceptance,author_acceptance=_acceptance(self.db,row,accounting,totals,progress if ready else None)
         extra={}
         if definition["kind"]=="twitter":
             model,config,schedules,selected=self._twitter_state(row)
+            policy_revision,collection_config=classifier.settings(self.db,row["collection"])
+            connector_policy=model.resolve_policy(collection_config.defaults)
             authors=[]
             attribution=accounting["intake_by_author"]
             removed=Counter(totals)
@@ -491,22 +441,22 @@ class Scheduler:
                 author_progress=dict(progress) if selected==key and (active or ready) else None
                 author_totals=attribution.get(key,{})
                 authors.append({"author_url":account.author_url,"enabled":account.enabled,
+                    "effective_policy":account.resolve_policy(connector_policy).model_dump(exclude={"classifier"}),
                     "monitoring_reason":account.monitoring_reason,"initial_mode":mode,"backfill_days":days,
                     **{k:state[k] for k in ("due_at","last_attempt","last_success","last_completed_end","failure_count",
                           "error_code","coverage","window_begin","window_end","rate_per_day","interval_seconds")},
                     "window_summary":state["counts"]["window"],"counts":state["counts"]["page"],
                     "intake_totals":author_totals,"page":cursor.get("pages",0)+1,
                     "intake_progress":_intake_progress(author_totals,author_progress),
-                    "acceptance":{**author_acceptance.get(key,{**_accepted_counts(Counter()),"unattributed":0}),
+                    "acceptance":{**author_acceptance.get(key,{**_outcome_counts(Counter()),"unattributed":0}),
                         "discovered":_intake_progress(author_totals,author_progress)["discovered"]},
-                    "review_yield":author_yield.get(key),
                     "classification":author_classification.get(key,{"outcomes":{},"reasons":{}}),
                     "discovery":state.get("discovery",{}),
                     "coverage_lag_seconds":_coverage_lag(state["last_completed_end"],now),
                     "progress":author_progress,
                     "pending_batch":bool(ready and selected==key),"overdue_seconds":late})
             gate,pause=ts.provider_timing(self.db,now)
-            extra={"authors":authors,"provider_schedule":ts.provider_capacity(self.db,now),
+            extra={"authors":authors,"classifier_revision":policy_revision,"provider_schedule":ts.provider_capacity(self.db,now),
                    "removed_author_intake":{k:v for k,v in removed.items() if v>0},
                    "provider_next_at":gate,"provider_pause_until":pause}
         return {"id":row["id"],"definition":definition,"revision":row["config_revision"],
@@ -516,7 +466,7 @@ class Scheduler:
                 "counts":accounting["page"],"window_summary":accounting["window"],"intake_totals":totals,
                 "intake_progress":_intake_progress(totals,progress if ready else None),
                 "acceptance":acceptance,
-                "review_yield":review_yield,"classification":classification,"discovery":accounting.get("discovery",{}),
+                "classification":classification,"discovery":accounting.get("discovery",{}),
                 "last_completed_end":row["last_completed_end"],
                 "coverage_lag_seconds":_coverage_lag(row["last_completed_end"],now),
                 "error_code":row["error_code"],"last_poll_error":accounting.get("last_poll_error"),
@@ -1031,7 +981,6 @@ class Scheduler:
                     WHERE collection=? AND actor=? AND request_id=?""",(collection,actor.id,entry["request_id"])).fetchone()
                 if delivered:
                     disposition="transient"
-                    candidate_id=delivered["candidate_id"] if delivered["keep_review"] else None
                     if delivered["candidate_id"] and not delivered["keep_review"]:
                         staging=Staging(self.library)
                         row=staging._row(collection,delivered["candidate_id"])
@@ -1090,8 +1039,6 @@ class Scheduler:
                     else:
                         receipt=yield from acquire_steps(self.library,actor,command,before_commit=lambda:self._fence(lease))
                     disposition=receipt.status
-                    if isinstance(receipt,StageReceipt):
-                        candidate_id=receipt.candidate_id
                 if disposition=="forwarded":
                     disposition="transient"
                 if disposition not in {"saved","duplicate","staged","filtered","promoted","discarded","transient"}:
@@ -1103,13 +1050,10 @@ class Scheduler:
                 self.db.execute("INSERT INTO connector_items VALUES (?,?,?,?,?,?,?)",
                                 (lease.instance_id,entry["item_key"],entry["binding"],entry["request_id"],
                                  actual_admission.value,disposition,entry["observed_at"]))
-                if lease.author_key is not None or candidate_id is not None:
+                if lease.author_key is not None:
                     root=_poll_counts(self._row(lease.instance_id)["counts"])
-                    if lease.author_key is not None:
-                        author_counts=root["intake_by_author"].setdefault(lease.author_key,{})
-                        author_counts[disposition]=author_counts.get(disposition,0)+1
-                    if candidate_id is not None:
-                        _remember_review_candidate(root,self.clock(),candidate_id,lease.author_key)
+                    author_counts=root["intake_by_author"].setdefault(lease.author_key,{})
+                    author_counts[disposition]=author_counts.get(disposition,0)+1
                     self.db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",
                                     (_json(root),lease.instance_id))
             counts[disposition]+=1

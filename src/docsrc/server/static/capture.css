@@ -244,7 +244,6 @@ pre.source-preview{font:14px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",sys
 .connector-author-policy{font-size:12px;margin:5px 0}
 .connector-author-error{color:var(--danger);font-size:12px;overflow-wrap:anywhere}
 .watched-author>.count-strip{margin:10px 0 0;padding:10px 0}
-.watched-author>.connector-review-yield{border-top:0;margin:8px 0 0;padding:0}
 .connector-window-summary{margin:10px 0 0;padding:8px 0 0;border-top:1px solid var(--border)}
 .connector-window-summary h5{font-size:12px;margin:0 0 4px}
 .connector-window-summary p{font-size:12px;margin:3px 0}
@@ -264,14 +263,6 @@ pre.source-preview{font:14px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",sys
 .connector-poll-status,.connector-collection-metrics{min-width:0;margin:0;padding:10px 12px;border:1px solid var(--border);border-radius:var(--control-radius);background:var(--surface-2)}
 .connector-collection-metrics h4,.connector-collection-metrics p{margin:0}
 .connector-collection-metrics p{margin:4px 0 10px}
-.connector-review-yield{border-top:1px solid var(--border);margin-top:10px;padding-top:9px}
-.connector-review-yield h5{font-size:12px;margin:0 0 4px}
-.connector-review-yield p{font-size:12px;margin:4px 0}
-.connector-review-rate{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap}
-.connector-review-rate strong{font-size:18px;color:var(--text)}
-.connector-review-rate span{font-size:11px;color:var(--muted)}
-.connector-review-bar{height:6px;border-radius:4px;background:var(--danger);overflow:hidden;margin:8px 0}
-.connector-review-bar span{height:100%;display:block;background:var(--good)}
 .connector-poll-status[data-tone=warn]{border-color:color-mix(in srgb,var(--warn) 35%,var(--border))}
 .connector-poll-status[data-tone=danger]{border-color:color-mix(in srgb,var(--danger) 35%,var(--border))}
 .connector-poll-status>.row-heading{align-items:center;gap:6px;margin-bottom:4px}

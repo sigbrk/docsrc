@@ -787,9 +787,14 @@ async function refreshConnectors(){
     const data=await call("/api/v2/connectors/status");
     if(generation!==connectorLoad||request!==connectorStatusLoad)return;
     if(!Array.isArray(data.items))throw Error("Invalid connector status.");
+    const configurationChanged=data.classifier?.revision!==connectorClassifier?.revision||
+      data.items.some(next=>connectorItems.find(item=>item.generation===next.generation)?.revision!==next.revision);
+    connectorItems=data.items;
     renderConnectorScheduler(data.scheduler);
     renderConnectorClassifier(data.classifier);
-    renderConnectors(data.items);
+    // Parent edits must refresh every card and inherited field even when
+    // another author has an unsaved draft. Reattach those live forms.
+    renderConnectors(data.items,configurationChanged&&authorDrafts.size>0);
   }catch(error){
     if(generation===connectorLoad&&request===connectorStatusLoad)renderConnectorScheduler(null,true);
     throw error;
@@ -1207,7 +1212,9 @@ function classifierEditor(parent){
     save.disabled=cancel.disabled=true;
     try{
       const committed=await call("/api/v2/connectors/classifier",{revision:snapshot.revision,config:updated});
+      ++connectorStatusLoad; // invalidate a pre-commit status response
       renderConnectorClassifier(committed);
+      try{await refreshConnectors();}catch{/* confirmed settings are already available */}
       closeClassifierEditor();field("status").textContent="Classifier settings saved.";
     }finally{save.disabled=cancel.disabled=false;}
   });
@@ -1496,30 +1503,6 @@ function acceptedBreakdown(value){
     formatNumber(value.saved_and_forwarded)+" saved & forwarded",
     formatNumber(value.forwarded_only)+" forwarded only"].join(" · ");
 }
-function connectorReviewYield(parent,review,compact=false){
-  if(compact&&!review?.sample)return;
-  const group=append(parent,"div","");group.className="connector-review-yield";
-  append(group,compact?"h5":"h4","Review yield");
-  if(!review?.sample){quietText(group,"No tracked staged candidates yet.");return;}
-  const decided=review.accepted+review.discarded;
-  const rate=decided?Math.round(100*review.accepted/decided)+"% accepted":null;
-  const counts=[acceptedBreakdown(review),review.discarded+" discarded",review.pending+" pending",
-    review.set_aside?review.set_aside+" set aside":"",review.evicted?review.evicted+" evicted":"",
-    review.other?review.other+" other":""].filter(Boolean).join(" · ");
-  if(compact)quietText(group,(rate?rate+" · ":"")+counts);
-  else{
-    if(decided){
-      const result=append(group,"div","");result.className="connector-review-rate";
-      append(result,"strong",rate);append(result,"span",decided+" accepted or discarded");
-      const bar=append(group,"div","");bar.className="connector-review-bar";bar.setAttribute("role","img");
-      bar.setAttribute("aria-label",review.accepted+" accepted and "+review.discarded+" discarded");
-      append(bar,"span","").style.width=100*review.accepted/decided+"%";
-    }
-    quietText(group,counts);
-    quietText(group,(review.capped?"Latest "+formatNumber(review.sample)+" candidates":formatNumber(review.sample)+" tracked candidates")+
-      " · since "+shortDate(review.since));
-  }
-}
 function connectorIntakeRow(parent,source,compact=false){
   const progress=source.intake_progress;
   const counts={saved:0,staged:0,...source.intake_totals};
@@ -1536,7 +1519,11 @@ function connectorIntakeRow(parent,source,compact=false){
     append(metric,"strong",(unattributed?"≥":"")+formatNumber(accepted)+" / "+formatNumber(discovered));
     append(metric,"span","Accepted"+(rate?" · "+(unattributed?"≥":"")+rate:""));
     append(metric,"span",acceptedBreakdown(acceptance));
-    metric.title="Forwarded counts delivery admission or approval, not consumer acknowledgment."+
+    const reviewCounts=[[acceptance.discarded,"discarded"],[acceptance.pending_review,"awaiting review"],
+      [acceptance.set_aside,"set aside"],[acceptance.evicted,"removed automatically"]]
+      .filter(([count])=>count>0).map(([count,label])=>formatNumber(count)+" "+label);
+    if(reviewCounts.length)append(metric,"span",reviewCounts.join(" · "));
+    metric.title="Accepted out of all discovered item revisions, including pending intake, pending reviews, duplicates and suppressed items in the denominator. Forwarded counts delivery admission or approval, not consumer acknowledgment."+
       (unattributed?" "+formatNumber(unattributed)+" older item revisions lack complete author attribution.":"");
   }
 }
@@ -1545,7 +1532,6 @@ function connectorCollectionMetrics(parent,item){
   append(section,"h4","Collection reliability");
   connectorIntakeRow(section,item);
   if(connectorClassifier?.config?.enabled)classificationCounts(section,item.classification);
-  connectorReviewYield(section,item.review_yield);
 }
 function connectorDisplaySignature(items){
   // Idle pacing timestamps, precise coverage ages and status timestamps
@@ -1761,10 +1747,13 @@ function renderConnectors(items,force=false){
           line.classList.add("connector-author-error");
         }
         const source=definition.settings.accounts.find(x=>x.author_url===author.author_url);
-        if(source)quietText(a,policyLine(resolveSourcePolicy(connectorPolicy(definition),source.policy??legacySourcePolicy(source.admission))));
+        if(source){
+          const policy=item.classifier_revision===connectorClassifier?.revision&&author.effective_policy?
+            author.effective_policy:resolveSourcePolicy(connectorPolicy(definition),source.policy??legacySourcePolicy(source.admission));
+          quietText(a,policyLine(policy));
+        }
         connectorIntakeRow(a,author,true);
         if(connectorClassifier?.config?.enabled)classificationCounts(a,author.classification);
-        connectorReviewYield(a,author.review_yield,true);
         if(authorProgress||localAuthor||pending)connectorProgress(a,authorProgress,inProgress,pending);
         connectorWindowStats(a,author);
         const tools=append(a,"div","");tools.className="toolbar";
@@ -1779,7 +1768,11 @@ function renderConnectors(items,force=false){
         remove.disabled=authorEdit.disabled||item.authors.length<=1;
         remove.title=editReason||(item.authors.length<=1?"Keep at least one watched author.":"");
         const draft=authorDrafts.get(authorDraftKey(item,author.author_url));
-        if(draft){a.append(draft.panel);authorEdit.disabled=true;}
+        if(draft){
+          a.append(draft.panel);authorEdit.disabled=true;
+          for(const editor of draft.panel.querySelectorAll(".classifier-policy-editor,.author-provider-fields"))
+            editor.dispatchEvent(new Event("policyrefresh"));
+        }
       }
     }else{
       quietText(row,"Initial collection: "+(definition.initial_mode==="backfill"?
@@ -1909,6 +1902,7 @@ function connectorEditor(item,host=null,before=null) {
     save.disabled=cancel.disabled=true;form.setAttribute("aria-busy","true");
     try{
       const saved=await call("/api/v2/connectors/configure",{definition:updated,revision:item?.revision??null});
+      ++connectorStatusLoad;
       connectorItems=[...connectorItems.filter(x=>x.id!==saved.id),saved];
       closeConnectorEditor();
       try{await refreshConnectors();}catch{/* committed result already shown */}
@@ -1943,8 +1937,10 @@ function authorEditor(item,author,host,before=null){
   const form=append(panel,"form","");form.className="form-grid";
   const definition=item.definition;
   const settings=append(form,"div","");settings.className="provider-fields author-provider-fields";
+  const currentDefinition=()=>connectorItems.find(x=>x.generation===item.generation)?.definition||definition;
   const read=providerSettings(settings,"twitter",definition.settings,{editing:true,definition,authorStates:item.authors,
-    policyParent:()=>connectorPolicy(definition),authorMode:author?.author_url??null});
+    policyParent:()=>connectorPolicy(currentDefinition()),settingsParent:()=>currentDefinition().settings,
+    authorMode:author?.author_url??null});
   const actions=append(form,"div","");actions.className="toolbar";
   const save=append(actions,"button",author?"Save changes":"Add author");save.type="submit";save.className="primary";
   function close(){
@@ -1975,6 +1971,7 @@ function authorEditor(item,author,host,before=null){
       const updated={...current.definition,settings:{...current.definition.settings,
         accounts:author?accounts.map(a=>sameAuthor(a)?replacement:a):[...accounts,replacement]}};
       const saved=await call("/api/v2/connectors/configure",{definition:updated,revision:current.revision});
+      ++connectorStatusLoad;
       connectorItems=connectorItems.map(x=>x.id===saved.id?saved:x);
       authorSaveBusy=null;close();
       try{await refreshConnectors();}catch{/* committed result already shown */}
@@ -1985,7 +1982,7 @@ function authorEditor(item,author,host,before=null){
 }
 
 function providerSettings(panel,kind,values,{editing=false,definition={},authorStates=[],authorMode=undefined,sharedOnly=false,
-  policyParent=()=>connectorPolicy(definition)}={}) {
+  policyParent=()=>connectorPolicy(definition),settingsParent=()=>values}={}) {
   panel.replaceChildren();
   if(authorMode===undefined)append(panel,"legend","Provider settings");
   function control(parent,label,value,opts={}) {
@@ -2081,7 +2078,9 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       image.step=video.step="any";
       image.title=video.title="Per file. 1 MiB = 1,048,576 bytes.";
       function updateMedia(){
-        const effective=media.value||defaultMedia.value;
+        const parentMedia=focused?(settingsParent().default_media||"images"):defaultMedia.value;
+        media.options[0].textContent="Inherit · "+mediaOptions.find(([key])=>key===parentMedia)[1];
+        const effective=media.value||parentMedia;
         for(const [input,visible,original] of [[image,["images","all"].includes(effective),value.image_max_bytes??8*mib],
           [video,["videos","all"].includes(effective),value.video_max_bytes??25*mib]]){
           // A hidden, disabled limit must still serialize a valid exact-byte
@@ -2118,6 +2117,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
     }else if(values.accounts?.length)for(const account of values.accounts)addAccount(account,editing);
     else addAccount();
     defaultMedia.onchange=()=>entries.forEach(e=>e.updateMedia());
+    panel.addEventListener("policyrefresh",()=>entries.forEach(e=>e.updateMedia()));
     if(!focused&&!sharedOnly)button(panel,"Add account",()=>addAccount());
     return ()=>{
       if(!sharedOnly&&!entries.length)throw Error("Add at least one watched account, or delete the connector.");

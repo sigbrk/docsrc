@@ -125,10 +125,18 @@ def update_configuration(old_definition: ScheduleDefinition,old_config: TwitterS
             raise ValueError("initial collection is fixed for an existing author; remove and re-add to start a new backfill")
         if previous.include_replies!=account.include_replies and state["window_begin"]:
             raise ValueError("finish the author's open window before changing reply discovery")
-        state["interval_seconds"]=interval(definition,config,account,state.get("rate_per_day"))
-        if not state["window_begin"] and not state["error_code"] and state["last_completed_end"]:
-            state["due_at"]=min(state["due_at"],stamp(datetime.fromisoformat(state["last_completed_end"])+
-                              timedelta(seconds=state["interval_seconds"])))
+        old_interval=interval(old_definition,old_config,previous,state.get("rate_per_day"))
+        new_interval=interval(definition,config,account,state.get("rate_per_day"))
+        # Do not reset capacity-allocated pacing on unrelated policy edits.
+        if old_interval!=new_interval or not config.min_interval_seconds<=state["interval_seconds"]<=config.max_interval_seconds:
+            state["interval_seconds"]=new_interval
+            # Recalculate in both directions for completed healthy windows.
+            # Open pagination and retry deadlines must remain untouched.
+            if not state["window_begin"] and not state["error_code"] and state["last_completed_end"]:
+                anchor=datetime.fromisoformat(state["last_success"] or state["last_completed_end"])
+                coverage=datetime.fromisoformat(state["last_completed_end"])
+                delay=PAGE_GAP_SECONDS if coverage<anchor-timedelta(seconds=new_interval) else new_interval
+                state["due_at"]=stamp(anchor+timedelta(seconds=delay))
         result[key]=state
     return result
 

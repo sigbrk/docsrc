@@ -8,7 +8,7 @@ from pydantic import Field, model_validator
 
 from docsrc.acquisition.tweet_timeline import HOST, MAX_PAGE_BYTES, canonical_author, provider_author_url, cursor_value, fetch_page
 from docsrc.core.models import AdmissionPolicy, fingerprint
-from docsrc.core.admission_policy import PolicyOverride,legacy_override
+from docsrc.core.admission_policy import PolicyOverride,ResolvedSourcePolicy,SourcePolicy,legacy_override
 from .base import Config, Discovery, PollContext, PollResult, PollBudgetExceeded
 
 # Each page is a separate bounded, durable scheduler poll. This ceiling
@@ -32,6 +32,9 @@ class TwitterAccount(Config):
     initial_mode: Literal["available","from_now","backfill"] | None = None
     backfill_days: int | None = Field(default=None,ge=1,le=90)
     poll_interval_seconds: int | None = Field(default=None,ge=300,le=604800)
+
+    def resolve_policy(self,parent: SourcePolicy) -> ResolvedSourcePolicy:
+        return parent.resolve(self.policy if self.policy is not None else legacy_override(self.admission))
 
     @model_validator(mode="after")
     def valid(self) -> TwitterAccount:
@@ -112,7 +115,7 @@ class TwitterConnector:
             image_max_bytes=account.image_max_bytes,video_max_bytes=account.video_max_bytes,
             get=context.fetch,max_page_bytes=min(MAX_PAGE_BYTES,context.limits.bytes),
             max_results=min(100,context.limits.items))
-        policy=context.policy.resolve(account.policy if account.policy is not None else legacy_override(account.admission)) if context.policy else None
+        policy=account.resolve_policy(context.policy) if context.policy else None
         discoveries=tuple(Discovery(
             item.identity.external_id,item.revision,context.started_at,item.identity,item.metadata,
             account.admission or context.admission_default,item.request,
