@@ -1201,6 +1201,31 @@ serve(Path(sys.argv[1]),port=0,authentication="required")
         self.assertEqual(inline["version_count"],1)
         self.assertIn("Quoted evidence",json.dumps(inline["preview"]["nodes"]))
 
+    def test_forward_unacquired_timeline_through_http_service(self):
+        from docsrc.acquisition.tweet_timeline import fetch_page
+        from docsrc.core import delivery
+        from docsrc.core.staging import Staging
+        from test_twitter_timeline import BEGIN,NOW,node,page
+        request=fetch_page("https://x.com/fixture",begin=BEGIN,end=NOW,
+            include_thread=False,media="none",get=lambda *_:page(node(42))).items[0].request
+        with open_installation(self.state) as (installation,db):
+            lib=Library(installation,db)
+            delivery.create_subscription(lib,LOCAL_OWNER,"reference","forward","from_now")
+            candidate=Staging(lib).stage(LOCAL_OWNER,IntakeRequest("timeline-forward","reference",AdmissionPolicy.STAGE,request))
+        self.start()
+        self.login()
+        url="/api/v2/staging/"+candidate.candidate_id
+        action={"request_id":str(uuid4()),"revision":candidate.revision,"action":"deliver"}
+        result=self.owner_call("POST",url+"/actions",action)
+        self.assertEqual(result["status"],"delivery_approved")
+        self.assertEqual(result["matched_subscriptions"],1)
+        self.assertEqual(self.owner_call("POST",url+"/actions",action),result)
+        current=self.owner_call("GET",url)
+        self.assertTrue(current["forwarding_approved"])
+        self.assertEqual(current["retrieval"],"ready")
+        self.assertEqual(self.owner_call("GET","/api/v2/library")["items"],[])
+        self.assertEqual(self.owner_call("GET","/api/v2/operations")["pending_independent_reviews"],0)
+
     def test_library_inline_preview_retains_deep_reply_chain(self):
         from datetime import timedelta
         from docsrc.acquisition.tweet_timeline import fetch_page
@@ -1365,6 +1390,25 @@ serve(state,0,authentication="required")
 
 
 class CaptureCoreTest(unittest.TestCase):
+    def test_service_failure_logs_safe_reference_without_private_exception_text(self):
+        from contextlib import redirect_stderr
+        import io
+        from docsrc.server.http import Handler
+        handler=object.__new__(Handler)
+        responses=[]
+        handler._json=lambda code,value:responses.append((code,value))
+        stream=io.StringIO()
+        with redirect_stderr(stream):
+            try:raise RuntimeError("private fixture credential and content")
+            except RuntimeError as exc:handler._service_failure(500,exc,"Internal service error")
+        self.assertEqual(responses[0][0],500)
+        self.assertIn("See Operations",responses[0][1]["detail"])
+        import re
+        reference=re.search(r"error ([a-f0-9]{12})",responses[0][1]["detail"])[1]
+        self.assertIn(reference,stream.getvalue())
+        self.assertIn("RuntimeError",stream.getvalue())
+        self.assertNotIn("private fixture credential",stream.getvalue()+str(responses))
+
     def test_source_markdown_nodes_are_structured_and_inert(self):
         from docsrc.server.markdown_preview import markdown_nodes
         text=("# Heading\n\n**Bold** and *italic* ~~strike~~\n\n"

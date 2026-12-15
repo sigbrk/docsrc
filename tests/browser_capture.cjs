@@ -1445,19 +1445,24 @@ async function waitUntil(check, description, timeout=30000) {
     const missingItem={candidate_id:missingId,state:"inbox",retrieval:"unacquired",revision:1,auto_acquire:false,
       input:{locator:missingPreview.url,profile:"tweet"},tweet_preview:missingPreview,classifications:[actualAssessment]};
     let missingCalls=0;
-    let forwarded=false;
+    let forwarded=false,forwardFailed=false;
     function currentMissing(){
-      return forwarded?{...missingItem,revision:3,retrieval:"ready",forwarding_approved:true}:missingItem;
+      return forwarded?{...missingItem,revision:4,retrieval:"ready",forwarding_approved:true}:
+        forwardFailed?{...missingItem,revision:2,retrieval:"uncertain"}:missingItem;
     }
     await page.route(missingPattern,route=>route.fulfill({json:currentMissing()}));
     const forwardPattern=missingPattern+"/actions";
     await page.route(forwardPattern,route=>{
       const action=route.request().postDataJSON();
-      assert.equal(action.action,"deliver");assert.equal(action.revision,1);
+      assert.equal(action.action,"deliver");assert.equal(action.revision,forwardFailed?2:1);
       assert.equal(action.allow_hosted_vision,false);
       assert.deepEqual(action.labels,{relevance:"relevant"});
+      if(!forwardFailed){
+        forwardFailed=true;
+        return route.fulfill({status:500,json:{detail:"Internal service error (error fixture). See Operations or the service log."}});
+      }
       forwarded=true;
-      return route.fulfill({json:{status:"delivery_approved",revision:3,matched_subscriptions:1,items:[]}});
+      return route.fulfill({json:{status:"delivery_approved",revision:4,matched_subscriptions:1,items:[]}});
     });
     const missingParentPattern=missingPattern+"/reply-context";
     await page.route(missingParentPattern,route=>{missingCalls++;return route.fulfill({json:{post:null,retained:false}});});
@@ -1500,6 +1505,14 @@ async function waitUntil(check, description, timeout=30000) {
       await tweet.locator("footer").getByRole("button",{name:"Save",exact:true}).waitFor({state:"visible"});
       assert.equal(await tweet.getByRole("button",{name:"Save + media",exact:true}).count(),1);
       assert.equal(await missing.getByRole("button",{name:"Save + media",exact:true}).count(),0);
+      await missing.locator("footer").getByRole("button",{name:"Classification overrides",exact:true}).click();
+      await missing.locator("footer").getByLabel("Relevance",{exact:true}).selectOption("relevant");
+      await missing.locator("footer").getByRole("button",{name:"Forward",exact:true}).click();
+      const failure=missing.locator(".stage-action-feedback");
+      await failure.getByText(/Acquisition was interrupted/).waitFor();
+      assert.equal(await failure.getByRole("button",{name:"Inspect operations",exact:true}).isVisible(),true);
+      assert.equal(await missing.locator("footer").getByRole("button",{name:"Forward",exact:true}).isDisabled(),true);
+      await failure.getByRole("button",{name:"Refresh item",exact:true}).click();
       await missing.locator("footer").getByRole("button",{name:"Classification overrides",exact:true}).click();
       await missing.locator("footer").getByLabel("Relevance",{exact:true}).selectOption("relevant");
       await missing.locator("footer").getByRole("button",{name:"Forward",exact:true}).click();

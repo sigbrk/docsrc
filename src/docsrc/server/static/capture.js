@@ -379,7 +379,7 @@ async function operations(data) {
   badge(state,data.recovery_required?"Recovery required":"No recovery required",data.recovery_required?"warn":"good");
   countsRow(state,{saves:data.pending_saves,acquisitions:data.pending_acquisition_groups,deletions:data.pending_deletions,
     staging_cleanup:data.pending_stage_payload_cleanup,semantic_notes:data.pending_semantic_note_intents,
-    pending_reviews:data.pending_reviews,frozen_batches:data.pending_connector_batches,uncertain_vision:data.uncertain_vision_attempts});
+    pending_reviews:data.pending_reviews,independent_reviews:data.pending_independent_reviews,transient_cleanup:data.pending_transient_cleanup,frozen_batches:data.pending_connector_batches,uncertain_vision:data.uncertain_vision_attempts});
   const actions=append(state,"div","");actions.className="toolbar";
   button(actions,"Refresh operations",()=>operations(),"quiet");
   button(actions,"Recover committed file operations (installation-wide)",async()=>{
@@ -396,7 +396,7 @@ async function operations(data) {
     else quietText(report,"All selected catalog projections verified.");
     field("status").textContent=result.indexed+" indexed · "+result.issues.length+" issues";
   });
-  const names={semantic_notes:"Semantic note publication",deliveries:"Pending consumer deliveries",connectors:"Connector runtime",saves:"Pending saves",acquisitions:"Pending acquisitions",deletions:"Pending deletions",reviews:"Review operations"};
+  const names={semantic_notes:"Semantic note publication",deliveries:"Pending consumer deliveries",connectors:"Connector runtime",saves:"Pending saves",acquisitions:"Pending acquisitions",deletions:"Pending deletions",reviews:"Review operations",independent_reviews:"Pending forwarding and archive approvals"};
   for(const [key,items] of Object.entries(data.operations)){
     const group=append(panel,"section","");group.className="card operation-group";
     append(group,"h3",names[key]||humanLabel(key));
@@ -2660,18 +2660,54 @@ function queueStageDiscard(items){
   for(const id of ids){selectedStage.delete(id);const check=stageCards.get(id)?.row.querySelector(".stage-select input");if(check)check.checked=false;}
   updateBulk();
 }
+function reviewStatusText(item,action){
+  if(action==="deliver"&&item.forwarding_approved)return "Forwarding approval is recorded. Check Consumers for delivery status.";
+  if(item.state==="promoted")return "The source is saved in the library.";
+  if(item.state==="discarded")return "The item was discarded.";
+  if(item.state==="filtered")return "The item is set aside.";
+  if(item.state==="promoting"||item.state==="promoted_cleanup")return "Saving is incomplete. Inspect Operations.";
+  return ({unacquired:"Content has not been acquired.",ready:"Content is acquired; review remains open.",
+    acquiring:"Acquisition is pending or interrupted. Inspect Operations.",
+    failed:"Acquisition failed. Refresh the item before retrying.",
+    uncertain:"Acquisition was interrupted. Refresh the item before retrying."})[item.retrieval]||"Review remains open.";
+}
+async function showStageActionFailure(card,item,action,label,error,feedback,message,controls){
+  feedback.setAttribute("role","alert");
+  field("status").textContent="";
+  selectedStage.delete(item.candidate_id);
+  const check=card.row.querySelector(".stage-select input");
+  if(check)check.checked=false;
+  updateBulk();
+  message.textContent=label+" not confirmed: "+error.message;
+  message.classList.add("error-text");
+  const current=quietText(feedback,"Checking the current item…");
+  try{
+    const value=await call("/api/v2/staging/"+item.candidate_id);
+    current.textContent=reviewStatusText(value,action);
+  }catch{
+    current.textContent="Could not read the current item. Inspect Operations or reconnect before retrying.";
+  }
+  const actions=append(feedback,"div","");actions.className="toolbar";
+  button(actions,"Refresh item",async()=>{
+    await list(stageOffset,true);
+    feedback.remove();
+    for(const c of controls)if(c.isConnected)c.disabled=false;
+  },"quiet");
+  button(actions,"Inspect operations",()=>showPage("operations-page"),"quiet");
+}
 async function runStageAction(card,item,action,label,key,media=null,labels=null){
   if(stageActionBusy)return;
   if(action==="discard"){queueStageDiscard([item]);return;}
   const hosted=action==="acquire"&&!!item.input?.vision_model;
   if(hosted&&!confirm("Authorize hosted vision for this candidate (one paid call per configured model, including fallbacks)?"))return;
   stageActionBusy=true;
-  const controls=[...card.row.querySelectorAll("button,input")];
+  const controls=[...card.row.querySelectorAll("button,input,select")];
   for(const c of controls)c.disabled=true;
   card.row.querySelector(".stage-action-feedback")?.remove();
   const feedback=append(card.row,"div","");feedback.className="stage-action-feedback";feedback.setAttribute("role","status");
   const progress=append(feedback,"progress","");progress.setAttribute("aria-label",label+" in progress");
   const message=quietText(feedback,action==="promote"?"Saving to library…":action==="acquire"?"Acquiring content…":label+" in progress…");
+  let failed=false;
   try{
     const receipt=await reviewAction(item,action,hosted,key,media,labels);
     if(["save_tweet","promote"].includes(action)){
@@ -2692,9 +2728,14 @@ async function runStageAction(card,item,action,label,key,media=null,labels=null)
     if(activePage==="staging-page")await list(stageOffset,true);
     feedback.remove();
   }catch(error){
-    message.textContent="Action not confirmed. Refresh to inspect the current revision before retrying.";
-    throw error;
-  }finally{stageActionBusy=false;progress.remove();for(const c of controls)c.disabled=false;}
+    failed=true;
+    progress.remove();
+    await showStageActionFailure(card,item,action,label,error,feedback,message,controls);
+  }finally{
+    stageActionBusy=false;
+    progress.remove();
+    if(!failed)for(const c of controls)c.disabled=false;
+  }
 }
 async function loadStageCard(card){
   card.state="loading";
@@ -2871,7 +2912,7 @@ function updateBulk(){
       stageActionBusy=true;
       for(const c of box.querySelectorAll("button"))c.disabled=true;
       const progress=append(box,"progress","");progress.max=items.length;progress.value=0;progress.setAttribute("aria-label",label);
-      let errors=0,completed=0;
+      let errors=0,completed=0,firstError="";
       const saved=[];
       try{
         for(const item of items){
@@ -2883,12 +2924,17 @@ function updateBulk(){
               saved.push(...(receipt.outputs||[]));
             }else if(action==="deliver")forwardingMessage(receipt);
             completed++;
-          }catch{errors++;}
+          }catch(error){errors++;if(!firstError)firstError=error.message;}
           progress.value=completed+errors;
         }
         if(activePage==="staging-page")await list();
         const message=completed+(action==="filter"?" moved to Set aside. Restore from the Set aside tab.":action==="restore"?" restored to Inbox.":action==="deliver"?" approved for forwarding.":["save_tweet","promote"].includes(action)?" saved to library.":" completed")+(errors?" · "+errors+" require review":"");
         if(saved.length)savedNotice(message,saved);else field("status").textContent=message;
+        if(errors){
+          field("notice").classList.add("error");
+          append(field("status"),"span"," · "+firstError+" ");
+          button(field("status"),"Inspect operations",()=>showPage("operations-page"),"quiet");
+        }
       }finally{stageActionBusy=false;progress.remove();}
     },action==="promote"||action==="save_tweet"?"primary":action==="discard"?"danger":action==="filter"?"":"quiet");
   }

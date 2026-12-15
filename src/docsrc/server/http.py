@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import secrets
 import sqlite3
+import sys
 import time
 from urllib.parse import parse_qs,urlsplit
 
@@ -495,7 +496,9 @@ class Handler(BaseHTTPRequestHandler):
                 action=json.loads(self._buffered_body).get("action")
             except (ValueError,AttributeError):
                 return False
-            return action in ("poll","acquire","save_tweet")
+            # Forward can prepare an unacquired retained timeline before
+            # admission. Its I/O suspension must use the same lane as Save.
+            return action in ("poll","acquire","save_tweet","deliver")
         return False
 
     def _route(self):
@@ -1122,6 +1125,20 @@ class Handler(BaseHTTPRequestHandler):
                 return
         raise HttpError(404,"unknown route")
 
+    def _service_failure(self,code:int,exc:Exception,detail:str) -> None:
+        # Record locations and the exception type only. Do not log exception
+        # strings, request content, paths, credentials or stack locals.
+        reference=secrets.token_hex(6)
+        frames=[]
+        cursor=exc.__traceback__
+        while cursor is not None:
+            frame=cursor.tb_frame.f_code
+            frames.append(f"{Path(frame.co_filename).name}:{cursor.tb_lineno}:{frame.co_name}")
+            cursor=cursor.tb_next
+        print(f"Docsrc service error {reference} ({type(exc).__name__}): {' -> '.join(frames[-8:])}",
+              file=sys.stderr,flush=True)
+        self._json(code,{"detail":f"{detail} (error {reference}). See Operations or the service log."})
+
     def _handle(self) -> None:
         self._request_started=time.perf_counter()
         try:
@@ -1161,12 +1178,12 @@ class Handler(BaseHTTPRequestHandler):
             self._json(403,{"detail":"operation not authorized"})
         except Conflict:
             self._json(409,{"detail":"request or revision conflict; inspect current state"})
-        except (IntegrityError,sqlite3.Error,OSError):
-            self._json(503,{"detail":"operation unavailable or uncertain; inspect status before retry"})
+        except (IntegrityError,sqlite3.Error,OSError) as exc:
+            self._service_failure(503,exc,"Operation unavailable or interrupted")
         except (ValueError,CoreError):
             self._json(422,{"detail":"request rejected; check input, scope and current state"})
-        except Exception:
-            self._json(500,{"detail":"service operation failed; inspect status before retry"})
+        except Exception as exc:
+            self._service_failure(500,exc,"Internal service error")
 
     do_GET=_handle
     do_POST=_handle

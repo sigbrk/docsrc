@@ -85,6 +85,12 @@ def operations(library: Library, actor: Actor, collection: str = "reference") ->
                       c.revision,c.state FROM review_requests r JOIN stage_candidates c ON c.id=r.candidate_id
                       WHERE r.collection=? AND r.status IN ('pending','failed','uncertain')
                       ORDER BY c.updated_at DESC,r.id LIMIT 50""",
+        "independent_reviews": """SELECT r.request_id,r.candidate_id,r.disposition AS action,
+                      c.revision,c.state,c.retrieval
+                      FROM delivery_ext_reviews r JOIN stage_candidates c
+                      ON (c.collection,c.id)=(r.collection,r.candidate_id)
+                      WHERE r.collection=? AND r.completed_at IS NULL
+                      ORDER BY c.updated_at DESC,r.request_id LIMIT 50""",
     }
     pending={name:[dict(row) for row in db.execute(sql,(collection,))]
              for name,sql in queries.items()}

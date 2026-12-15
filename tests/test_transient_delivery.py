@@ -162,6 +162,77 @@ class TransientTest(unittest.TestCase):
             self.assertIsNone(delivery.pull(lib,archived)["event"])
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
 
+    def test_forward_http_dispatch_and_recovery_after_interrupted_acquisition(self):
+        import time
+        from docsrc.acquisition.tweet_timeline import fetch_page
+        from docsrc.core.commands import IntakeRequest
+        from docsrc.core.status import operations,recover_operations
+        from docsrc.server.http import Handler
+        from docsrc.server.runtime import WriterDispatch
+        from test_twitter_timeline import BEGIN,NOW,node,page
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db); actor=local_collection_actor(db,"finance")
+            stage=Staging(lib); before=self.snapshot()
+            sub=subscribe(lib,actor,"forward","all_admitted")["id"]
+            request=fetch_page("https://x.com/fixture",begin=BEGIN,end=NOW,include_thread=False,
+                media="none",get=lambda *_:page(node(42))).items[0].request
+            candidate=stage.stage(actor,IntakeRequest("stage-twitter","finance",AdmissionPolicy.STAGE,request))
+            dispatch=WriterDispatch(db)
+            try:
+                # Reproduce the previous service bug, without network sockets:
+                # a local-only dispatcher rejects the acquisition I/O yield.
+                old=dispatch.submit(lambda:transient.review_steps(lib,actor,"finance",
+                    candidate.candidate_id,candidate.revision,"old-forward"),network=False)
+                dispatch.run_one()
+                with self.assertRaisesRegex(RuntimeError,"unexpected I/O suspension"):
+                    old.result()
+                self.assertEqual(stage.show(actor,candidate.candidate_id,"finance")["retrieval"],"acquiring")
+                pending=operations(lib,actor,"finance")["operations"]["reviews"]
+                self.assertEqual(pending[0]["status"],"pending")
+                self.assertEqual(db.execute("SELECT count(*) FROM delivery_events").fetchone()[0],0)
+                recover_operations(lib,actor,"finance")
+                recovered=stage.show(actor,candidate.candidate_id,"finance")
+                self.assertEqual(recovered["retrieval"],"uncertain")
+                # Use the actual HTTP lane selection and writer continuation.
+                handler=object.__new__(Handler)
+                handler.command="POST"
+                handler.path="/api/v2/collections/finance/staging/"+candidate.candidate_id+"/actions"
+                body={"action":"deliver","request_id":"retry-forward","revision":recovered["revision"]}
+                handler._body=lambda *args:json.dumps(body).encode()
+                network=handler._network_mutation()
+                self.assertTrue(network)
+                future=dispatch.submit(lambda:transient.review_steps(lib,actor,"finance",
+                    candidate.candidate_id,recovered["revision"],"retry-forward"),network=network)
+                deadline=time.monotonic()+5
+                while not future.done() and time.monotonic()<deadline:
+                    if not dispatch.run_one():time.sleep(.01)
+                self.assertTrue(future.done(),"forward acquisition never completed")
+                result=future.result()
+                self.assertEqual(result["status"],"delivery_approved")
+                self.assertEqual(result["matched_subscriptions"],1)
+                self.assertEqual(delivery.pull(lib,sub)["event"]["id"],result["items"][0]["event_id"])
+                self.assertEqual(self.snapshot(),before)
+                self.assertEqual(db.execute("SELECT count(*) FROM delivery_events").fetchone()[0],1)
+            finally:
+                dispatch.close()
+
+    def test_incomplete_independent_review_visible_in_operations(self):
+        from unittest.mock import patch
+        from docsrc.core.commands import CoreError
+        from docsrc.core.status import operations
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);actor=local_collection_actor(db,"finance")
+            staged=Staging(lib).stage(actor,command("finance","review","manual",admission=AdmissionPolicy.STAGE))
+            with patch.object(transient,"admit",side_effect=CoreError("synthetic interrupted delivery")):
+                with self.assertRaises(CoreError):
+                    transient.review(lib,actor,"finance",staged.candidate_id,staged.revision,"forward")
+            state=operations(lib,actor,"finance")
+            self.assertEqual(state["pending_independent_reviews"],1)
+            self.assertEqual(state["operations"]["independent_reviews"][0]["candidate_id"],staged.candidate_id)
+            self.assertEqual(state["operations"]["independent_reviews"][0]["action"],"delivery")
+            transient.review(lib,actor,"finance",staged.candidate_id,staged.revision,"forward")
+            self.assertEqual(operations(lib,actor,"finance")["operations"]["independent_reviews"],[])
+
     def test_archive_first_then_independent_delivery(self):
         with open_installation(self.state) as (i, db):
             lib=Library(i,db); actor=local_collection_actor(db,"finance")
