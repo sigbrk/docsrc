@@ -295,6 +295,9 @@ class AdmissionIntegrationTest(unittest.TestCase):
             offer=delivery.pull(lib,subscriber)
             event=offer["event"]
             before=delivery.read_artifact(lib,subscriber,event["id"],offer["lease_id"],0)
+            item=classifier.audit(lib,LOCAL_OWNER,"reference")["items"][0]
+            self.assertEqual({o["action"] for o in item["correction_options"]},{"withdraw_irrelevant","withdraw_ephemeral"})
+            self.assertEqual(next(o["pending"] for o in item["correction_options"] if o["action"]=="withdraw_irrelevant"),0)
             opt=next(o for o in item["correction_options"] if o["action"]=="withdraw_ephemeral")
             corrected=run_inline(correct_steps(lib,LOCAL_OWNER,"reference",item["actor"],
                 item["request_id"],opt["action"],opt["binding"]))
@@ -408,6 +411,62 @@ class AdmissionIntegrationTest(unittest.TestCase):
             self.assertIn("feedback_irrelevant",{o["action"] for o in forwarded["correction_options"]})
             self.assertEqual(db.execute("SELECT count(*) FROM delivery_events WHERE kind='withdraw'").fetchone()[0],0)
 
+    def test_audit_archival_review_resolves_on_manual_disposition(self):
+        from docsrc.core.io_steps import run_inline
+        self.now=datetime.now(timezone.utc)
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);self.configured(lib)
+            scheduler=self.scheduler(lib,self.adapter(("archive-after-review","discard-after-review")))
+            scheduler.configure(LOCAL_OWNER,self.fixture())
+            partials=[assessment(0),assessment(1)]
+            for partial in partials:partial["archival_value"]={"label":"durable","confidence":.2}
+            with patch.object(classifier,"infer",return_value=result(*partials)):
+                self.assertIsNone(scheduler.poll(LOCAL_OWNER,"reference-fixture")["error_code"])
+            def audit():return classifier.audit(lib,LOCAL_OWNER,"reference",outcome="archival_review")["items"]
+            items=audit()
+            self.assertEqual(len(items),2)
+            self.assertTrue(all(not item["archival_review_resolved"] for item in items))
+            for index,item in enumerate(items):
+                row=db.execute("""SELECT c.id,c.revision FROM stage_requests r
+                    JOIN stage_candidates c ON (c.collection,c.id)=(r.collection,r.candidate_id)
+                    WHERE r.collection='reference' AND r.actor=? AND r.id=?""",(item["actor"],item["request_id"])).fetchone()
+                if index==0:
+                    run_inline(transient.review_steps(lib,LOCAL_OWNER,"reference",row["id"],row["revision"],
+                        "manual-save-after-review",disposition="archive_only"))
+                else:
+                    Staging(lib).review(LOCAL_OWNER,ReviewCommand("manual-discard-after-review",row["id"],row["revision"],"discard"))
+            self.assertTrue(all(item["archival_review_resolved"] for item in audit()))
+
+    def test_saved_and_delivered_corrections_have_distinct_feedback(self):
+        from uuid import uuid4
+        from docsrc.core.admission_corrections import correct_steps
+        from docsrc.core.io_steps import run_inline
+        self.now=datetime.now(timezone.utc)
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);self.configured(lib)
+            subscriber=delivery.create_subscription(lib,LOCAL_OWNER,"reference","consumer","from_now")["id"]
+            scheduler=self.scheduler(lib,self.adapter(("saved",)))
+            scheduler.configure(LOCAL_OWNER,self.fixture())
+            with patch.object(classifier,"infer",return_value=result(assessment())):
+                self.assertIsNone(scheduler.poll(LOCAL_OWNER,"reference-fixture")["error_code"])
+            item=classifier.audit(lib,LOCAL_OWNER,"reference")["items"][0]
+            prior=next(o for o in item["correction_options"] if o["action"]=="withdraw_irrelevant")
+            offer=delivery.pull(lib,subscriber);event=offer["event"]
+            delivery.acknowledge(lib,subscriber,event["id"],offer["lease_id"],uuid4().hex,
+                                 event["event_digest"],event["manifest_digest"])
+            item=classifier.audit(lib,LOCAL_OWNER,"reference")["items"][0]
+            self.assertEqual(item["delivery"]["delivered"],1)
+            self.assertEqual({o["action"] for o in item["correction_options"]},{"withdraw_irrelevant","withdraw_ephemeral"})
+            self.assertEqual(next(o["pending"] for o in item["correction_options"] if o["action"]=="withdraw_irrelevant"),0)
+            with self.assertRaisesRegex(Conflict,"target changed"):
+                run_inline(correct_steps(lib,LOCAL_OWNER,"reference",item["actor"],item["request_id"],
+                    prior["action"],prior["binding"]))
+            opt=next(o for o in item["correction_options"] if o["action"]=="withdraw_irrelevant")
+            correction=run_inline(correct_steps(lib,LOCAL_OWNER,"reference",item["actor"],item["request_id"],opt["action"],opt["binding"]))
+            self.assertEqual(correction["labels"],{"relevance":"irrelevant"})
+            self.assertEqual(classifier.audit(lib,LOCAL_OWNER,"reference")["items"][0]["delivery"]["delivered"],1)
+            self.assertEqual(len(lib.list(LOCAL_OWNER)),0)
+
     def test_discarded_uncertain_review_is_weak_feedback_not_an_automatic_label(self):
         from test_twitter_timeline import node,page
         self.now=datetime.now(timezone.utc)
@@ -467,19 +526,21 @@ class AdmissionIntegrationTest(unittest.TestCase):
             self.assertEqual(data["items"][0]["action"],"saved")
             self.assertTrue(data["items"][0]["preview_nodes"])
             item=data["items"][0]
-            option=next(o for o in item["correction_options"] if o["action"]=="withdraw_irrelevant")
+            self.assertEqual({o["action"] for o in item["correction_options"]},{"withdraw_irrelevant","withdraw_ephemeral"})
+            self.assertEqual(next(o["pending"] for o in item["correction_options"] if o["action"]=="withdraw_irrelevant"),0)
+            option=next(o for o in item["correction_options"] if o["action"]=="withdraw_ephemeral")
             body={"actor":item["actor"],"request_id":item["request_id"],"action":option["action"],"binding":option["binding"]}
             with self.assertRaises(AuthorizationError):
                 request({"X-Docsrc-Client":"1"},body)
             code,feedback=request({"Cookie":"docsrc_session="+token,"Origin":"http://127.0.0.1:8765",
                 "X-CSRF-Token":session.csrf},body)
             self.assertEqual(code,200)
-            self.assertEqual(feedback["action"],"withdraw_irrelevant")
+            self.assertEqual(feedback["action"],"withdraw_ephemeral")
         out=io.StringIO()
         with redirect_stdout(out):
             self.assertEqual(main(["--installation",str(self.state),"connectors","classifier-audit","--days","1"]),0)
         self.assertEqual(json.loads(out.getvalue())["items"][0]["action"],"saved")
-        self.assertEqual(json.loads(out.getvalue())["items"][0]["correction"]["action"],"withdraw_irrelevant")
+        self.assertEqual(json.loads(out.getvalue())["items"][0]["correction"]["action"],"withdraw_ephemeral")
 
     def test_audit_reduced_retention_and_identity_redaction(self):
         with open_installation(self.state) as (i,db):

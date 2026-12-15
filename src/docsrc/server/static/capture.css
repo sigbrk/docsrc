@@ -5,7 +5,7 @@
   --text:#242129; --muted:#706c77; --border:#cbc7d0; --border-strong:#bcb6c3;
   --accent:#6745a1; --accent-hover:#573587; --accent-ink:#fff; --accent-soft:#eee8f6;
   --good:#147a56; --good-soft:#e2f3e9; --warn:#925c0b; --warn-soft:#fff1d9;
-  --danger:#b12d3c; --danger-soft:#fce9eb;
+  --danger:#b12d3c; --danger-soft:#fce9eb; --info:#245e9e; --info-soft:#e3eefb;
   --focus-ring:1px solid var(--accent); --focus-offset:2px; --control-radius:7px;
   --shadow:0 1px 2px #241c330b; --radius:12px; --side-width:232px; --top-height:68px;
 }
@@ -14,7 +14,7 @@
     color-scheme:dark; --bg:#141316; --sidebar:#171619; --surface:#1e1d21; --surface-2:#18171b; --surface-3:#2c2931;
     --text:#eae7ee; --muted:#aaa5b0; --border:#48424e; --border-strong:#5b5463;
     --accent:#c2a4ed; --accent-hover:#d5bdf8; --accent-ink:#251b35; --accent-soft:#373044;
-    --good:#6fd6ac; --good-soft:#203a30; --warn:#edbb69; --warn-soft:#3b3020; --danger:#f3969c; --danger-soft:#3d252d;
+    --good:#6fd6ac; --good-soft:#203a30; --warn:#edbb69; --warn-soft:#3b3020; --danger:#f3969c; --danger-soft:#3d252d; --info:#8dbbf5; --info-soft:#25384f;
     --shadow:none;
   }
 }
@@ -22,7 +22,7 @@
   color-scheme:dark; --bg:#141316; --sidebar:#171619; --surface:#1e1d21; --surface-2:#18171b; --surface-3:#2c2931;
   --text:#eae7ee; --muted:#aaa5b0; --border:#48424e; --border-strong:#5b5463;
   --accent:#c2a4ed; --accent-hover:#d5bdf8; --accent-ink:#251b35; --accent-soft:#373044;
-  --good:#6fd6ac; --good-soft:#203a30; --warn:#edbb69; --warn-soft:#3b3020; --danger:#f3969c; --danger-soft:#3d252d;
+  --good:#6fd6ac; --good-soft:#203a30; --warn:#edbb69; --warn-soft:#3b3020; --danger:#f3969c; --danger-soft:#3d252d; --info:#8dbbf5; --info-soft:#25384f;
   --shadow:none;
 }
 /* Dynamic dashboard updates restore a stable visible row explicitly. Do not
@@ -153,6 +153,7 @@ fieldset textarea{width:min(100%,620px)}
 .disclosure .detail-list{margin-bottom:0}
 .state-pill{display:inline-flex;align-items:center;padding:3px 8px;border-radius:5px;font-size:11px;font-weight:650;letter-spacing:.005em;background:var(--surface-3);color:var(--muted);border:1px solid transparent;margin-right:5px;max-width:100%;overflow-wrap:anywhere}
 .state-pill[data-tone=good]{background:var(--good-soft);color:var(--good)}
+.state-pill[data-tone=info]{background:var(--info-soft);color:var(--info)}
 .state-pill[data-tone=warn]{background:var(--warn-soft);color:var(--warn)}
 .state-pill[data-tone=danger]{background:var(--danger-soft);color:var(--danger)}
 .state-pill[data-tone=accent]{background:var(--accent-soft);color:var(--accent)}

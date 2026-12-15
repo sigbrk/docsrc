@@ -178,8 +178,10 @@ def audit(library,actor: Actor,collection: str,*,days: int|None=None,
           count(CASE WHEN disposition='cancelled' THEN 1 END) AS cancelled
         FROM states GROUP BY actor,request_id
     )
-    SELECT a.*,s.delivered,s.pending,s.expired,s.cancelled FROM recent a
+    SELECT a.*,s.delivered,s.pending,s.expired,s.cancelled,c.state AS review_state FROM recent a
     LEFT JOIN summary s USING (actor,request_id)
+    LEFT JOIN stage_requests r ON a.action='forwarded_review' AND (r.collection,r.actor,r.id)=(a.collection,a.actor,a.request_id)
+    LEFT JOIN stage_candidates c ON (c.collection,c.id)=(r.collection,r.candidate_id)
     WHERE """+AUDIT_OUTCOMES[outcome]+""" ORDER BY a.acted_at DESC,a.actor,a.request_id
     LIMIT ? OFFSET ?""",(collection,cutoff,_stamp(instant),limit+1,offset)).fetchall()
     items=[]
@@ -194,6 +196,8 @@ def audit(library,actor: Actor,collection: str,*,days: int|None=None,
         from .admission_corrections import options
         item["correction_options"]=options(library.db,collection,item)
         item["delivery"]={k:row[k] for k in ("delivered","pending","expired","cancelled")} if row["delivered"] is not None else None
+        if item["action"]=="forwarded_review":
+            item["archival_review_resolved"]=row["review_state"] in ("promoted","discarded")
         items.append({**item,"effective":json.loads(row["effective"]),
                       "delivery_allowed":json.loads(row["policy"])["delivery_enabled"]})
     return {"items":items,"days":window,"retention_days":retained,"outcome":outcome,

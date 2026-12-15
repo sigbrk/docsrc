@@ -129,6 +129,7 @@ with sync_playwright() as pw:
     page.get_by_role("button",name="Classifier audit",exact=True).click()
     page.locator("#results .stage-card").nth(3).wait_for()
     assert page.locator("#results .stage-card").count()==4
+    assert page.locator("#results").get_by_text("Rejected",exact=True).first.get_attribute("data-tone")=="danger"
     assert page.locator("#results .rendered-markdown strong").first.inner_text()=="useful research"
     assert page.locator("#results .stage-classification").first.inner_text().find("Synthetic decision rationale")>=0
     assert page.locator("#staging-capacity").inner_text()=="Retained for 14 days"
@@ -147,11 +148,13 @@ with sync_playwright() as pw:
     assert abs(anchor.evaluate("el=>el.getBoundingClientRect().top")-y)<=2
     assert page.locator("#next").is_hidden()
     delivery=page.locator("#results .stage-card").last
-    assert delivery.get_by_text("Delivered",exact=True).get_attribute("data-tone")=="good"
+    assert delivery.get_by_text("Delivered",exact=True).get_attribute("data-tone")=="info"
     archive_review=delivery.get_by_text("Archival review requested",exact=True)
     assert archive_review.get_attribute("data-tone")=="warn"
     assert "delivery is independent" in archive_review.get_attribute("title")
     assert not delivery.get_by_text("Review pending",exact=True).count()
+    delivery.evaluate("row=>row.replaceWith(auditCard({...row.auditItem,archival_review_resolved:true}))")
+    assert page.locator("#results").get_by_text("Archival review requested (resolved)",exact=True).get_attribute("data-tone")=="neutral"
     page.evaluate("""()=>{
       const item={actor:"fixture",request_id:"struct",authors:["Focal"],title:"Tweet by @fixture",
         action:"saved",acted_at:"2026-12-15T10:00:00Z",delivery_allowed:true,excerpt:"",
@@ -177,12 +180,12 @@ with sync_playwright() as pw:
     assert page.locator("#results .staged-quote-context").inner_text().find("Quoted text")>=0
     assert page.locator("#results .source-title .state-pill").first.inner_text()=="Reply"
     assert not page.locator("#results").get_by_text("Tweet by @fixture",exact=True).count()
-    irrelevant_label="Irrelevant — Remove from library & cancel pending delivery"
-    ephemeral_label="Not worth archiving — Remove from library only"
-    feedback_label="Not worth archiving — Feedback only · Leave library & delivery unchanged"
+    irrelevant_label="Irrelevant — Remove from library & cancel pending delivery · Relevance feedback"
+    ephemeral_label="Not worth archiving — Remove from library only · Archival feedback"
+    feedback_label="Not worth archiving — Feedback only · Archival value"
     assert page.get_by_role("button",name=irrelevant_label,exact=True).is_visible()
-    assert page.locator("#results").get_by_text("Saved",exact=True).is_visible()
-    assert page.locator("#results").get_by_text("Delivered (1/2)",exact=True).is_visible()
+    assert page.locator("#results").get_by_text("Saved",exact=True).get_attribute("data-tone")=="good"
+    assert page.locator("#results").get_by_text("Delivered (1/2)",exact=True).get_attribute("data-tone")=="info"
     assert page.locator("#results").get_by_text("Delivery pending (1)",exact=True).is_visible()
     assert page.get_by_role("button",name=ephemeral_label,exact=True).is_visible()
     assert page.get_by_role("button",name=feedback_label,exact=True).count()==0
@@ -201,6 +204,11 @@ with sync_playwright() as pw:
     page.get_by_text("Corrected · Irrelevant · Removed from library · Pending delivery cancelled",exact=True).wait_for()
     assert page.locator("#results").get_by_role("button",name=irrelevant_label,exact=True).count()==0
     page.screenshot(path=".browser-runtime/audit.png",full_page=False)
+    for action in ("save","archive_transient"):
+        page.evaluate("""action=>field("results").replaceChildren(auditCard({...auditFixture,action:"forwarded",
+          correction_options:[{action,binding:"c".repeat(64)}]}))""",action)
+        assert page.get_by_role("button",name="Save to library",exact=True).is_visible()
+        assert page.get_by_role("button",name="Save only",exact=True).count()==0
     # A saved post that has no offers must not imply an existing delivery is retracted.
     page.evaluate("""()=>field("results").replaceChildren(auditCard({...auditFixture,
       correction_options:[{action:"feedback_ephemeral",binding:"c".repeat(64)}]}))""")
@@ -225,7 +233,8 @@ with sync_playwright() as pw:
             excerpt:"Fixture",delivery_allowed:true,delivery:{delivered:1,pending:0,expired:0,cancelled:0},
             acted_at:"2026-12-15T10:00:00Z",effective:{relevance:{label:"relevant",confidence:.99},
             archival_value:{label:"durable",confidence:.99},time_sensitivity:{label:"not_time_sensitive",confidence:.99}},
-            correction_options:[{action:"withdraw_irrelevant",binding:"f".repeat(64),pending:0}]};
+            correction_options:[{action:"withdraw_irrelevant",binding:"e".repeat(64),pending:0},
+              {action:"withdraw_ephemeral",binding:"f".repeat(64)}]};
           const items=["a","b","c"].map(ch=>({candidate_id:ch.repeat(32),revision:1,
             state:"inbox",retrieval:"ready",created_at:"2026-12-15T10:00:00Z",
             tweet_preview:{author:"Fixture "+ch,handle:"fixture"+ch,text:"Test post "+ch},
@@ -279,7 +288,10 @@ with sync_playwright() as pw:
     assert staging.evaluate("discardCalls[0].request_id")==queued["data"]["requests"][0]["request_id"]
     # The audit correction and a generic request share the same durable queue.
     staging.get_by_role("button",name="Classifier audit",exact=True).click()
-    staging.get_by_role("button",name="Irrelevant — Remove from library only",exact=True).click()
+    assert staging.locator("#results .audit-correction-actions button").count()==2
+    assert staging.get_by_role("button",name="Irrelevant — Remove from library only · Relevance feedback",exact=True).is_visible()
+    assert staging.get_by_role("button",name="Irrelevant — Remove from library & cancel pending delivery · Relevance feedback",exact=True).count()==0
+    staging.get_by_role("button",name="Not worth archiving — Remove from library only · Archival feedback",exact=True).click()
     staging.evaluate("""()=>queueRequest("Deleting fixture",["fixture:delete"],"/api/v2/test-undo",{digest:"exact"},"","Deleted.")""")
     staging.evaluate("""()=>queueRequest("Restored fixture",[],"/api/v2/test-undo",{revision:2},"","Undone.",{undo:true})""")
     jobs=staging.evaluate("readPendingActions()")
@@ -296,6 +308,6 @@ with sync_playwright() as pw:
     staging.clock.fast_forward(31000)
     staging.wait_for_function("correctionCalls.length===1 && readPendingActions().length===0")
     assert staging.evaluate("correctionCalls[0].binding")=="f"*64
-    assert staging.get_by_text("Corrected · Irrelevant · Removed from library",exact=True).is_visible()
+    assert staging.get_by_text("Corrected · Not worth archiving · Removed from library; delivery unchanged",exact=True).is_visible()
     browser.close()
 print("Browser viewport regression passed.")

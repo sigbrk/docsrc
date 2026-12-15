@@ -2911,18 +2911,21 @@ function auditCard(item){
   const labels=[item.authors?.join(", "),item.author_key].filter(Boolean);
   const title=tweet?.handle?[tweet.author,"@"+tweet.handle].filter(Boolean).join(" · "):labels[0]||item.title||"Source";
   const titleRow=sourceTitle(main,title,tweet&&(tweet.reply_to||tweet.is_reply)?["Reply"]:[]);
-  if(actions[item.action])badge(titleRow,actions[item.action],item.action==="filtered"?"neutral":"good");
+  if(actions[item.action])badge(titleRow,actions[item.action],item.action==="filtered"?"danger":"good");
   const delivered=item.delivery;
   if(delivered){
     const {delivered:acked,pending,expired,cancelled}=delivered,total=acked+pending+expired+cancelled;
     const detail=acked+" acknowledged · "+pending+" pending · "+expired+" expired · "+cancelled+" cancelled";
-    if(acked)badge(titleRow,"Delivered"+(total>acked?" ("+acked+"/"+total+")":""),"good").title=detail;
+    if(acked)badge(titleRow,"Delivered"+(total>acked?" ("+acked+"/"+total+")":""),"info").title=detail;
     if(pending)badge(titleRow,"Delivery pending"+(total>1?" ("+pending+")":""),"warn").title=detail;
     if(!acked&&!pending)badge(titleRow,total?(expired&&cancelled?"Expired / cancelled":expired?"Delivery expired":"Delivery cancelled"):"Not delivered","neutral").title=total?detail:"No delivery offers were created.";
   }else if(["forwarded","forwarded_review"].includes(item.action)||item.action==="saved"&&item.delivery_allowed)
     badge(titleRow,"Delivery status unavailable","neutral");
-  if(item.action==="forwarded_review")
-    badge(titleRow,"Archival review requested","warn").title="Only permanent archival was sent to review; delivery is independent.";
+  if(item.action==="forwarded_review"){
+    const resolved=item.archival_review_resolved||item.correction?.action==="save"||item.correction?.discarded_review;
+    badge(titleRow,"Archival review requested"+(resolved?" (resolved)":""),resolved?"neutral":"warn").title=
+      "Only permanent archival was sent to review; delivery is independent.";
+  }
   quietText(main,"Processed "+shortDate(item.acted_at));
   const body=append(row,"div","");body.className="stage-card-body";
   if(tweet){
@@ -2946,20 +2949,20 @@ function auditCard(item){
   }
   renderAdmissionAssessment(row,{proposed:true,effective:item.effective,rationale:item.rationale});
   const correctionCopy={
-    save:{label:item.action==="forwarded_review"?"Save to library":"Save only",done:"Saved to library",
+    save:{label:"Save to library",done:"Saved to library",
       help:"Save permanently without initiating a new delivery."},
-    forward:{label:"Forward only",done:"Released for delivery",help:"Approve delivery without saving to the library."},
+    forward:{label:"Forward",done:"Released for delivery",help:"Approve delivery without saving to the library."},
     save_and_forward:{label:"Save & forward",done:"Saved and released for delivery"},
     archive_transient:{label:"Save to library",done:"Saved to library",help:"Keep a permanent copy of the already forwarded post."},
-    withdraw_irrelevant:{label:"Irrelevant",effect:"Remove from library only",done:"Irrelevant · Removed from library",
+    withdraw_irrelevant:{label:"Irrelevant",effect:"Remove from library only · Relevance feedback",done:"Irrelevant · Removed from library",
       help:"Record irrelevance and remove from normal library access. Queued deliveries can be cancelled; acknowledged deliveries cannot be recalled. In-progress deliveries are also left intact."},
     retract_irrelevant:{label:"Irrelevant",effect:"Cancel pending delivery",done:"Irrelevant · Correction recorded",
       help:"Record irrelevance and cancel queued delivery or archival review. In-progress and acknowledged deliveries are unaffected."},
-    withdraw_ephemeral:{label:"Not worth archiving",effect:"Remove from library only",done:"Not worth archiving · Removed from library; delivery unchanged",
+    withdraw_ephemeral:{label:"Not worth archiving",effect:"Remove from library only · Archival feedback",done:"Not worth archiving · Removed from library; delivery unchanged",
       help:"Remove the source from normal library access and preserve existing consumer delivery. Recorded historical bytes remain until permanent deletion."},
-    feedback_relevant:{label:"Relevant",effect:"Feedback only · No disposition change",done:"Relevant · Feedback recorded only"},
-    feedback_irrelevant:{label:"Irrelevant",effect:"Feedback only · No disposition change",done:"Irrelevant · Feedback recorded only"},
-    feedback_ephemeral:{label:"Not worth archiving",effect:"Feedback only · Leave library & delivery unchanged",
+    feedback_relevant:{label:"Relevant",effect:"Feedback only · Relevance",done:"Relevant · Feedback recorded only"},
+    feedback_irrelevant:{label:"Irrelevant",effect:"Feedback only · Relevance",done:"Irrelevant · Feedback recorded only"},
+    feedback_ephemeral:{label:"Not worth archiving",effect:"Feedback only · Archival value",
       done:"Not worth archiving · Feedback recorded only",help:"Record archival feedback for future classifications. Do not remove a saved copy or retract delivery."}
   };
   if(item.correction){
@@ -2979,7 +2982,7 @@ function auditCard(item){
         finally{for(const b of controls.querySelectorAll("button"))b.disabled=false;}
       };
       const copy=correctionCopy[option.action]||{label:humanLabel(option.action)};
-      const effect=option.action==="withdraw_irrelevant"&&option.pending?"Remove from library & cancel pending delivery":
+      const effect=option.action==="withdraw_irrelevant"&&option.pending?"Remove from library & cancel pending delivery · Relevance feedback":
         option.action==="retract_irrelevant"&&option.discard_review?(option.pending?"Discard from staging & cancel pending delivery":"Discard from staging"):
         copy.effect;
       const control=button(controls,copy.label,()=>{
