@@ -712,10 +712,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         scheduler=Scheduler(lib)
         if path=="/api/v2/connectors" and not post:
-            self._json(200,{"items":scheduler.list(actor),"kinds":scheduler.catalogue()})
+            self._json(200,{"items":scheduler.list(actor),"kinds":scheduler.catalogue(),
+                            "scheduler":self.app.connector_heartbeat.view()})
             return
         if path=="/api/v2/connectors/status" and not post:
-            self._json(200,{"items":scheduler.list(actor)})
+            self._json(200,{"items":scheduler.list(actor),"scheduler":self.app.connector_heartbeat.view()})
             return
         if path=="/api/v2/connectors/configure" and post:
             m=self._model(ConnectorConfigInput)

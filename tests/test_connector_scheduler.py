@@ -16,7 +16,7 @@ from urllib.error import HTTPError
 from docsrc.connectors.base import Config, Discovery, PollResult, ScheduleDefinition
 from docsrc.connectors.registry import CONNECTORS
 from docsrc.connectors.scheduler import Scheduler, LeaseLost
-from docsrc.core.commands import Actor, Conflict, CoreError, LOCAL_OWNER
+from docsrc.core.commands import Actor, Conflict, CoreError, LOCAL_OWNER, ReviewCommand
 from docsrc.core.deletion import delete, plan_delete
 from docsrc.core.installation import initialize, open_installation
 from docsrc.core.library import Library
@@ -136,6 +136,7 @@ class SchedulerTest(unittest.TestCase):
             self.assertEqual(counts(configured),(0,0,0))
             first=scheduler.poll(LOCAL_OWNER,"reference-rss")
             self.assertEqual(counts(first),(1,0,0))
+            self.assertEqual(sum(b["latency_samples"] for b in first["poll_activity"]["buckets"]),1)
             self.now+=timedelta(hours=1)
             scheduler.get=missing
             second=scheduler.poll(LOCAL_OWNER,"reference-rss")
@@ -147,6 +148,7 @@ class SchedulerTest(unittest.TestCase):
             scheduler.get=lambda *_:b"not valid XML"
             third=scheduler.poll(LOCAL_OWNER,"reference-rss")
             self.assertEqual(counts(third),(2,1,2))
+            self.assertEqual(sum(b["latency_samples"] for b in third["poll_activity"]["buckets"]),3)
             self.assertEqual(third["failure_count"],2)
             errors=[e for b in third["poll_activity"]["buckets"] for e in b["errors"]]
             self.assertEqual(sum(e["count"] for e in errors),3)
@@ -164,6 +166,31 @@ class SchedulerTest(unittest.TestCase):
             stored=json.loads(db.execute("SELECT counts FROM connector_runtime").fetchone()[0])
             self.assertEqual(len(stored["poll_activity"]["bins"]),1)
             self.assertEqual(stored["poll_activity"]["errors"],[])
+
+    def test_review_yield_uses_distinct_candidates_and_final_decisions(self):
+        adapter=FixtureAdapter(lambda c,x:PollResult(tuple(discovery(x,key) for key in ("one","two","three","four")),
+                                                      {"opaque":[1]},"complete_window"))
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);scheduler=self.scheduler(lib,adapter)
+            scheduler.configure(LOCAL_OWNER,self.fixture())
+            result=scheduler.poll(LOCAL_OWNER,"reference-fixture")
+            self.assertEqual(result["intake_progress"],{"discovered":4,"settled":4,"pending":0})
+            self.assertEqual(result["review_yield"]["pending"],4)
+            stage=Staging(lib)
+            rows=db.execute("SELECT id,revision FROM stage_candidates ORDER BY id").fetchall()
+            for n,action in enumerate(("promote","discard","filter")):
+                stage.review(LOCAL_OWNER,ReviewCommand("yield-"+action,rows[n]["id"],rows[n]["revision"],action))
+            result=scheduler.list(LOCAL_OWNER)[0]
+            self.assertEqual({k:result["review_yield"][k] for k in ("sample","saved","discarded","pending","set_aside")},
+                             {"sample":4,"saved":1,"discarded":1,"pending":1,"set_aside":1})
+            self.assertEqual(result["intake_totals"]["staged"],4)
+            result=scheduler.poll(LOCAL_OWNER,"reference-fixture")
+            self.assertEqual(result["review_yield"]["sample"],4)
+            self.assertEqual(result["intake_progress"]["discovered"],4)
+        with open_installation(self.state) as (i,db):
+            result=self.scheduler(Library(i,db),adapter).list(LOCAL_OWNER)[0]
+            self.assertEqual(result["review_yield"]["saved"],1)
+            self.assertEqual(result["review_yield"]["discarded"],1)
 
     def test_activity_detail_cap_preserves_counts_and_older_unknown_errors(self):
         from docsrc.connectors.scheduler import MAX_ACTIVITY_ERRORS,_activity_view,_record_activity
@@ -193,6 +220,7 @@ class SchedulerTest(unittest.TestCase):
             self.assertEqual(result["progress"]["phase"],"retry_pending")
             self.assertEqual(result["progress"]["completed"],1)
             self.assertEqual(result["progress"]["total"],2)
+            self.assertEqual(result["intake_progress"],{"discovered":2,"settled":1,"pending":1})
             self.assertEqual(result["progress"]["counts"],{"replayed":0,"staged":1})
             self.assertIsNone(db.execute("SELECT cursor FROM connector_runtime").fetchone()[0])
             self.assertEqual(db.execute("SELECT count(*) FROM connector_items").fetchone()[0],1)

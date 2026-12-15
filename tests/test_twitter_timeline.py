@@ -448,6 +448,13 @@ class TimelineTest(unittest.TestCase):
             self.assertEqual(scheduler.list(owner)[0]["last_poll_error"],healthy["last_poll_error"])
             self.assertIsNone(healthy["provider_pause_until"])
             self.assertEqual(healthy["counts"]["staged"],1)
+            good=healthy["authors"][1]
+            self.assertEqual(good["review_yield"]["pending"],1)
+            self.assertIsNone(healthy["authors"][0]["review_yield"])
+            self.assertEqual(good["intake_progress"],{"discovered":1,"settled":1,"pending":0})
+            self.assertIsNotNone(good["discovery"]["latest_published_at"])
+            self.assertIsNotNone(good["discovery"]["last_new_at"])
+            self.assertIsNotNone(good["coverage_lag_seconds"])
             self.assertGreaterEqual(sum(b["ok"] for b in healthy["poll_activity"]["buckets"]),1)
             second=ScheduleDefinition(collection="finance",kind="twitter",initial_mode="available",
                 settings={"accounts":[{"author_url":"https://x.com/limited"}]})

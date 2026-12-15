@@ -196,7 +196,8 @@ async function waitUntil(check, description, timeout=30000) {
     assert.equal(twitter.definition.settings.accounts[0].monitoring_reason,"Fixture hardware specialist");
     const twitterRow=page.locator("#connector-list>section").filter({has:page.getByRole("heading",{name:"X / Twitter",exact:true})});
     assert.ok(!(await page.locator("#connector-list").innerText()).includes("reference-twitter"));
-    const networkStatus=twitterRow.locator(":scope > .connector-poll-status");
+    const networkStatus=twitterRow.locator(".connector-overview-grid > .connector-poll-status");
+    await page.locator("#connector-scheduler-status").getByText("Scheduler",{exact:true}).waitFor();
     await networkStatus.getByText("Last successful page: Never · Last attempt: Never",{exact:true}).waitFor();
     assert.equal(await networkStatus.getByText("No poll errors recorded.",{exact:true}).count(),1);
     const connectorInline=twitterRow.locator(":scope > .connector-inline-editor");
@@ -323,11 +324,16 @@ async function waitUntil(check, description, timeout=30000) {
       const activity={since:new Date(Date.now()-86400000).toISOString(),
         buckets:Array.from({length:24},(_,i)=>({start:new Date(Date.now()-(24-i)*3600000).toISOString(),
           ok:i===22?8:0,failed:i===23?3:0,poll_errors:i===23?2:0,
+          latency_samples:i===23?3:0,latency_total_ms:i===23?1500:0,latency_max_ms:i===23?900:null,
           errors:i===23?[{...diagnostic,scope:"poll",author_key:"fixture",count:2},
             {at:stamp,scope:"request",author_key:"second",code:"http_503",detail:"HTTP 503",count:3}]:[],
           unlisted_errors:0}))};
+      const reviewYield={since:stamp,capped:false,sample:5,saved:2,discarded:1,pending:1,set_aside:1,evicted:0,other:0};
       const healthFixture={...pollResult(3),enabled:true,last_poll_error:diagnostic,poll_activity:activity,
+        intake_progress:{discovered:6,settled:5,pending:1},review_yield:reviewYield,
         authors:corrected.authors.map((a,index)=>({...a,enabled:true,last_attempt:stamp,
+          review_yield:index?null:reviewYield,coverage_lag_seconds:index?60:600,
+          last_completed_end:stamp,discovery:index?{}:{latest_published_at:stamp,last_new_at:stamp},
           last_success:index?stamp:null,error_code:index?null:diagnostic.code,
           overdue_seconds:index?0:36420,failure_count:index?0:3}))};
       // Replace the status fixture alone; no manual poll should be needed.
@@ -339,6 +345,13 @@ async function waitUntil(check, description, timeout=30000) {
         await route.fulfill({response,json:data});
       });
       await networkStatus.getByText("Polling errors",{exact:true}).waitFor();
+      const metrics=twitterRow.locator(".connector-collection-metrics");
+      await metrics.getByText("Collection reliability",{exact:true}).waitFor();
+      assert.equal(await metrics.getByText("67% saved",{exact:true}).count(),1);
+      assert.ok((await metrics.textContent()).includes("2 saved · 1 discarded · 1 pending"));
+      assert.ok((await busyAuthor.textContent()).includes("Latest discovered post:"));
+      assert.ok((await busyAuthor.textContent()).includes("10 min behind"));
+      assert.ok((await networkStatus.textContent()).includes("500 ms avg · 900 ms max"));
       assert.ok((await networkStatus.textContent()).includes("1 of 2 authors with unresolved poll errors"));
       assert.ok((await networkStatus.textContent()).includes("607 min past maximum"));
       assert.ok((await networkStatus.textContent()).includes("3 consecutive failures (@Fixture)"));

@@ -795,6 +795,9 @@ serve(state,0,authentication="required")
         self.login()
         catalogue=self.owner_call("GET","/api/v2/connectors")
         self.assertEqual({k["kind"] for k in catalogue["kinds"]},{"rss","pubmed","twitter"})
+        heartbeat=self.owner_call("GET","/api/v2/connectors/status")["scheduler"]
+        self.assertEqual(set(heartbeat),{"last_check","last_completed_check","checking","delayed","error_code"})
+        self.assertFalse(heartbeat["delayed"])
         definition={"kind":"rss","settings":{"endpoint":"https://example.org/feed"}}
         created=self.owner_call("POST","/api/v2/connectors/configure",{"definition":definition})
         self.assertFalse(created["enabled"])

@@ -1,7 +1,8 @@
 """One foreground local service holds the installation lock for its lifetime."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass,field
+from datetime import datetime,timezone
 from concurrent.futures import Future
 from queue import Queue,Empty,Full
 from threading import Thread,Lock
@@ -74,6 +75,27 @@ class WriterDispatch:
                 future.set_exception(Conflict("service stopping"))
 
 
+class SchedulerHeartbeat:
+    """Service-local snapshot of actual recurring scheduler checks."""
+    def __init__(self):
+        self._state=(None,None,None,False,None)
+
+    def begin(self) -> None:
+        _,finished,_,_,error=self._state
+        self._state=(datetime.now(timezone.utc).isoformat(),finished,time.monotonic(),True,error)
+
+    def finish(self,failed: bool=False) -> None:
+        started,_,tick,_,_=self._state
+        self._state=(started,datetime.now(timezone.utc).isoformat(),tick,False,
+                     "scheduler_check_failed" if failed else None)
+
+    def view(self) -> dict:
+        started,finished,tick,checking,error=self._state
+        delayed=tick is not None and time.monotonic()-tick>=60
+        return {"last_check":started,"last_completed_check":finished,"checking":checking,
+                "delayed":delayed,"error_code":error}
+
+
 @dataclass
 class Application:
     library: Library
@@ -83,6 +105,7 @@ class Application:
     nonce: str
     authentication: str
     semantic_scheduler: object | None = None
+    connector_heartbeat: SchedulerHeartbeat=field(default_factory=SchedulerHeartbeat)
 
 
 def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: str | None=None,
@@ -160,12 +183,16 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
                             break
                         key.fileobj.handle_request()
                     if not stop and time.monotonic()>=next_poll:
+                        app.connector_heartbeat.begin()
+                        failed=False
                         try:
                             scheduler.run_due(local_installation_actor(db),limit=1)
                         except (CoreError,OSError,ValueError,sqlite3.Error):
-                            # A core recovery or lease conflict must not kill
-                            # the local service; operation state stays visible.
-                            pass
+                            # A scheduler failure is distinct from the provider
+                            # errors recorded within each connector.
+                            failed=True
+                        finally:
+                            app.connector_heartbeat.finish(failed)
                         try:
                             acquire_pending_capture(lib)
                         except (CoreError,OSError,ValueError,sqlite3.Error):

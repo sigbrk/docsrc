@@ -236,7 +236,25 @@ pre.source-preview{font:14px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",sys
 .nav-count.library-count{color:var(--muted);background:var(--surface-3)}
 .watched-author .monitoring-reason{white-space:pre-wrap;margin:6px 0}
 .warning-text{color:var(--warn)}
-.connector-poll-status{margin:12px 0;padding:10px 12px;border:1px solid var(--border);border-radius:var(--control-radius);background:var(--surface-2)}
+.connector-scheduler-status{padding:10px 12px;margin:0 0 12px;border:1px solid var(--border);border-radius:var(--control-radius);background:var(--surface)}
+.connector-scheduler-status>.row-heading{align-items:center;gap:8px}
+.connector-scheduler-status p{font-size:12px;margin:4px 0 0}
+.connector-overview-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,350px),1fr));align-items:start;gap:12px;margin:12px 0}
+.connector-poll-status,.connector-collection-metrics{min-width:0;margin:0;padding:10px 12px;border:1px solid var(--border);border-radius:var(--control-radius);background:var(--surface-2)}
+.connector-collection-metrics h4,.connector-collection-metrics p{margin:0}
+.connector-collection-metrics p{margin:4px 0 10px}
+.connector-metric-strip{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;padding:10px 0;border-bottom:1px solid var(--border)}
+.connector-metric-strip strong,.connector-metric-strip span{display:block;font-variant-numeric:tabular-nums}
+.connector-metric-strip strong{font-size:20px;font-weight:650}
+.connector-metric-strip span{font-size:11px;color:var(--muted)}
+.connector-review-yield{border-top:1px solid var(--border);margin-top:10px;padding-top:9px}
+.connector-review-yield h5{font-size:12px;margin:0 0 4px}
+.connector-review-yield p{font-size:12px;margin:4px 0}
+.connector-review-rate{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap}
+.connector-review-rate strong{font-size:18px;color:var(--text)}
+.connector-review-rate span{font-size:11px;color:var(--muted)}
+.connector-review-bar{height:6px;border-radius:4px;background:var(--danger);overflow:hidden;margin:8px 0}
+.connector-review-bar span{height:100%;display:block;background:var(--good)}
 .connector-poll-status[data-tone=warn]{border-color:color-mix(in srgb,var(--warn) 35%,var(--border))}
 .connector-poll-status[data-tone=danger]{border-color:color-mix(in srgb,var(--danger) 35%,var(--border))}
 .connector-poll-status>.row-heading{align-items:center;gap:6px;margin-bottom:4px}

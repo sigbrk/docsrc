@@ -23,7 +23,7 @@ from uuid import uuid4
 from docsrc.acquisition.dispatch import MULTI_PROFILES, acquisition_cache_key, validate_request
 from docsrc.acquisition.identity_hint import acquisition_identity
 from docsrc.acquisition.network import fetch, failure_detail, NetworkFailure, ProviderResponseError
-from docsrc.core.commands import Actor, Conflict, CoreError, IntegrityError, IntakeRequest
+from docsrc.core.commands import Actor, Conflict, CoreError, IntegrityError, IntakeRequest, StageReceipt
 from docsrc.core.filesystem import MAX_PACKET_BYTES, checked_dir, fsync_dir, write_new
 from docsrc.core.intake import acquire
 from docsrc.core.library import Library, packet_fingerprint
@@ -47,6 +47,7 @@ ACTIVITY_SECONDS=300
 ACTIVITY_BUCKETS=86400//ACTIVITY_SECONDS
 ACTIVITY_PER_HOUR=3600//ACTIVITY_SECONDS
 MAX_ACTIVITY_ERRORS=256
+MAX_REVIEW_COHORT=1000
 
 
 def _json(value: object) -> str:
@@ -76,14 +77,18 @@ def _activity_error_key(error: dict) -> tuple:
 
 
 def _record_activity(accounting: dict,now: datetime,*,ok: int=0,failed: int=0,poll_errors: int=0,
-                     error: dict|None=None) -> None:
+                     error: dict|None=None,elapsed_ms: int|None=None) -> None:
     end=_activity_end(now)
     history=accounting.setdefault("poll_activity",{"since":_stamp(now),"bins":{}})
     bins={key:counts for key,counts in history["bins"].items()
           if end-ACTIVITY_BUCKETS<=int(key)<end}
     key=str(end-1)
-    before=bins.get(key,[0,0,0])
-    bins[key]=[before[0]+ok,before[1]+failed,before[2]+poll_errors]
+    # Older buckets contain only the three outcome counters.
+    before=bins.get(key,[])
+    before=before+[0]*(6-len(before))
+    bins[key]=[before[0]+ok,before[1]+failed,before[2]+poll_errors,
+               before[3]+int(elapsed_ms is not None),before[4]+(elapsed_ms or 0),
+               max(before[5],elapsed_ms or 0)]
     history["bins"]=bins
     # Preserve the exact aggregate counts even if the bounded detail log
     # overflows. Group repeated identical diagnostics within a five-minute bin.
@@ -105,10 +110,10 @@ def _activity_view(accounting: dict,now: datetime) -> dict:
     bins=history.get("bins",{})
     hours=[]
     for start in range(end-ACTIVITY_BUCKETS,end,ACTIVITY_PER_HOUR):
-        counts=[0,0,0]
+        counts=[0]*6
         for index in range(start,start+ACTIVITY_PER_HOUR):
             for column,n in enumerate(bins.get(str(index),())):
-                counts[column]+=n
+                counts[column]=max(counts[column],n) if column==5 else counts[column]+n
         grouped={}
         for event in history.get("errors",[]):
             if start<=event["bin"]<start+ACTIVITY_PER_HOUR:
@@ -120,12 +125,82 @@ def _activity_view(accounting: dict,now: datetime) -> dict:
         errors=sorted(grouped.values(),key=lambda e:e["at"],reverse=True)
         hours.append({"start":_stamp(datetime.fromtimestamp(start*ACTIVITY_SECONDS,timezone.utc)),
                       "ok":counts[0],"failed":counts[1],"poll_errors":counts[2],
+                      "latency_samples":counts[3],"latency_total_ms":counts[4],
+                      "latency_max_ms":counts[5] if counts[3] else None,
                       "errors":errors,"unlisted_errors":max(0,counts[1]+counts[2]-sum(e["count"] for e in errors))})
     return {"since":history.get("since"),"buckets":hours}
 
 
 def _parse(value: str) -> datetime:
     return datetime.fromisoformat(value)
+
+
+def _coverage_lag(completed: str|None,now: datetime) -> int|None:
+    return max(0,int((now-_parse(completed)).total_seconds())) if completed else None
+
+
+def _intake_progress(totals: dict,progress: dict|None) -> dict:
+    # Count durable item revisions, not unknown upstream posts or replays.
+    settled=sum(totals.values())
+    pending=max(0,progress["total"]-progress["completed"]) if progress and progress.get("total") is not None else 0
+    return {"discovered":settled+pending,"settled":settled,"pending":pending}
+
+
+def _remember_review_candidate(accounting: dict,now: datetime,candidate_id: str,author_key: str|None) -> None:
+    cohort=accounting.setdefault("review_cohort",{"since":_stamp(now),"candidates":[],"capped":False})
+    entries=cohort["candidates"]
+    if any(entry[0]==candidate_id for entry in entries):
+        return
+    entries.append([candidate_id,author_key])
+    if len(entries)>MAX_REVIEW_COHORT:
+        cohort["candidates"]=entries[-MAX_REVIEW_COHORT:]
+        cohort["capped"]=True
+
+
+def _review_yield(db,collection: str,accounting: dict) -> tuple[dict,dict]:
+    """Inspect bounded distinct staged candidates; decisions remain in the core ledger."""
+    from docsrc.core.staging import EVICTION_ACTOR
+    cohort=accounting.get("review_cohort",{})
+    entries=cohort.get("candidates",[])
+    totals=Counter()
+    authors={}
+    if entries:
+        ids=_json([entry[0] for entry in entries])
+        decisions={r["candidate_id"]:r for r in db.execute("""SELECT candidate_id,
+            max(CASE WHEN action='promote' THEN 1 ELSE 0 END) AS approved,
+            max(CASE WHEN action='discard' AND actor<>? THEN 1 ELSE 0 END) AS rejected,
+            max(CASE WHEN action='discard' AND actor=? THEN 1 ELSE 0 END) AS evicted
+            FROM review_requests WHERE collection=? AND status='done' AND action IN ('promote','discard')
+            AND candidate_id IN (SELECT value FROM json_each(?)) GROUP BY candidate_id""",
+            (EVICTION_ACTOR,EVICTION_ACTOR,collection,ids))}
+        states={r["id"]:r["state"] for r in db.execute("""SELECT id,state FROM stage_candidates
+            WHERE collection=? AND id IN (SELECT value FROM json_each(?))""",(collection,ids))}
+        for candidate,author in entries:
+            decision=decisions.get(candidate)
+            state=states.get(candidate)
+            if decision and decision["approved"]:
+                outcome="saved"
+            elif decision and decision["rejected"]:
+                outcome="discarded"
+            elif decision and decision["evicted"]:
+                outcome="evicted"
+            elif state=="promoted":
+                outcome="saved"
+            elif state=="filtered":
+                outcome="set_aside"
+            elif state in {"inbox","promoting","promoted_cleanup","discarding"}:
+                outcome="pending"
+            else:
+                # Purge and unavailable candidates are not explicit rejections.
+                outcome="other"
+            totals[outcome]+=1
+            if author is not None:
+                authors.setdefault(author,Counter())[outcome]+=1
+    def summary(counts: Counter) -> dict:
+        return {"since":cohort.get("since"),"capped":cohort.get("capped",False),
+                "sample":sum(counts.values()),**{k:counts[k] for k in
+                    ("saved","discarded","pending","set_aside","evicted","other")}}
+    return summary(totals),{key:summary(counts) for key,counts in authors.items()}
 
 
 def _fetch(url: str,size: int,host: str) -> bytes:
@@ -270,11 +345,12 @@ class Scheduler:
                         ",".join("?" for _ in keys)+") GROUP BY disposition",(row["id"],*keys)):
                     counts[item["disposition"]]+=item["n"]
             progress.update(completed=sum(counts.values()),total=len(keys)+plan["replayed"],counts=dict(counts))
+        now=self.clock()
+        review_yield,author_yield=_review_yield(self.db,row["collection"],accounting)
         extra={}
         if definition["kind"]=="twitter":
             model,config,schedules,selected=self._twitter_state(row)
             authors=[]
-            now=self.clock()
             attribution=accounting["intake_by_author"]
             removed=Counter(totals)
             for counts in attribution.values():
@@ -289,13 +365,19 @@ class Scheduler:
                 mode,days=ts.effective_initial(model,account)
                 anchor=datetime.fromisoformat(state["last_completed_end"] or state["created_at"])
                 late=max(0,int((now-anchor).total_seconds())-config.max_interval_seconds) if account.enabled and row["enabled"] else 0
+                author_progress=dict(progress) if selected==key and (active or ready) else None
+                author_totals=attribution.get(key,{})
                 authors.append({"author_url":account.author_url,"enabled":account.enabled,
                     "monitoring_reason":account.monitoring_reason,"initial_mode":mode,"backfill_days":days,
                     **{k:state[k] for k in ("due_at","last_attempt","last_success","last_completed_end","failure_count",
                           "error_code","coverage","window_begin","window_end","rate_per_day","interval_seconds")},
                     "window_summary":state["counts"]["window"],"counts":state["counts"]["page"],
-                    "intake_totals":attribution.get(key,{}),"page":cursor.get("pages",0)+1,
-                    "progress":dict(progress) if selected==key and (active or ready) else None,
+                    "intake_totals":author_totals,"page":cursor.get("pages",0)+1,
+                    "intake_progress":_intake_progress(author_totals,author_progress),
+                    "review_yield":author_yield.get(key),
+                    "discovery":state.get("discovery",{}),
+                    "coverage_lag_seconds":_coverage_lag(state["last_completed_end"],now),
+                    "progress":author_progress,
                     "pending_batch":bool(ready and selected==key),"overdue_seconds":late})
             gate,pause=ts.provider_timing(self.db,now)
             extra={"authors":authors,"provider_schedule":ts.provider_capacity(self.db,now),
@@ -306,8 +388,12 @@ class Scheduler:
                 "due_at":row["due_at"],"last_attempt":row["last_attempt"],"last_success":row["last_success"],
                 "lease_until":row["lease_until"],"failure_count":row["failure_count"],"coverage":row["coverage"],
                 "counts":accounting["page"],"window_summary":accounting["window"],"intake_totals":totals,
+                "intake_progress":_intake_progress(totals,progress if ready else None),
+                "review_yield":review_yield,"discovery":accounting.get("discovery",{}),
+                "last_completed_end":row["last_completed_end"],
+                "coverage_lag_seconds":_coverage_lag(row["last_completed_end"],now),
                 "error_code":row["error_code"],"last_poll_error":accounting.get("last_poll_error"),
-                "poll_activity":_activity_view(accounting,self.clock()),"progress":progress,
+                "poll_activity":_activity_view(accounting,now),"progress":progress,
                 "window_begin":row["window_begin"],"window_end":row["window_end"],
                 "pending_batch":ready,
                 "batch_digest":fingerprint(json.loads(batch["plan"])) if batch and batch["state"]=="ready" else None,**extra}
@@ -666,8 +752,27 @@ class Scheduler:
         fsync_dir(work.parent)
         for digest,data in blobs.items():
             write_new(work/digest,data)
+        # Validated discovery is recorded with the durable ready batch,
+        # even if admission subsequently blocks.
+        latest=None
+        for item in result.items:
+            if item.metadata.published_at:
+                try:
+                    date=_parse(item.metadata.published_at)
+                    if date.utcoffset() is not None:
+                        latest=max(latest or _stamp(date),_stamp(date))
+                except ValueError:
+                    pass
         with self.db:
             self._fence(lease)
+            accounting=_poll_counts(self._row(lease.instance_id)["counts"])
+            target=accounting["author_schedule"][lease.author_key] if lease.author_key else accounting
+            discovery=target.setdefault("discovery",{})
+            if latest:
+                discovery["latest_published_at"]=max(discovery.get("latest_published_at") or latest,latest)
+            if entries:
+                discovery["last_new_at"]=_stamp(self.clock())
+            self.db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",(_json(accounting),lease.instance_id))
             self.db.execute("UPDATE connector_batches SET state='ready' WHERE instance_id=? AND state='writing'",
                             (lease.instance_id,))
         return plan
@@ -717,12 +822,15 @@ class Scheduler:
                 counts[prior["disposition"]]+=1
                 continue
             value=decode_packet(work,entry["packet"]) if entry["kind"]=="packet" else decode_request(work,entry["request"])
+            candidate_id=None
             if self._suppressed(collection,actor,entry,value):
                 disposition="suppressed"
             else:
                 receipt=acquire(self.library,actor,IntakeRequest(entry["request_id"],collection,
                                 AdmissionPolicy(entry["admission"]),value))
                 disposition=receipt.status
+                if isinstance(receipt,StageReceipt):
+                    candidate_id=receipt.candidate_id
                 if disposition not in {"saved","duplicate","staged","filtered","promoted","discarded"}:
                     raise CoreError("connector item has not reached a durable disposition")
             # Once a shared core receipt exists, its stable request key makes
@@ -732,10 +840,13 @@ class Scheduler:
                 self.db.execute("INSERT INTO connector_items VALUES (?,?,?,?,?,?,?)",
                                 (lease.instance_id,entry["item_key"],entry["binding"],entry["request_id"],
                                  entry["admission"],disposition,entry["observed_at"]))
-                if lease.author_key is not None:
+                if lease.author_key is not None or candidate_id is not None:
                     root=_poll_counts(self._row(lease.instance_id)["counts"])
-                    author_counts=root["intake_by_author"].setdefault(lease.author_key,{})
-                    author_counts[disposition]=author_counts.get(disposition,0)+1
+                    if lease.author_key is not None:
+                        author_counts=root["intake_by_author"].setdefault(lease.author_key,{})
+                        author_counts[disposition]=author_counts.get(disposition,0)+1
+                    if candidate_id is not None:
+                        _remember_review_candidate(root,self.clock(),candidate_id,lease.author_key)
                     self.db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",
                                     (_json(root),lease.instance_id))
             counts[disposition]+=1
@@ -804,16 +915,19 @@ class Scheduler:
                 root["provider_next_at"]=_stamp(self.clock()+timedelta(seconds=ts.PAGE_GAP_SECONDS))
                 self.db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",(_json(root),lease.instance_id))
 
+        started=time.monotonic()
         def record(error: Exception|None=None) -> None:
             # Count completed discovery fetches, not deferred polls, budget
             # rejections, unknown interrupted requests or admission retries.
+            elapsed_ms=max(0,round((time.monotonic()-started)*1000))
             diagnostic=None if error is None else {
                 "scope":"request","author_key":lease.author_key.rsplit("/",1)[-1] if lease.author_key else None,
                 "code":_poll_error_code(error),"detail":_poll_error_detail(error),"phase":"discovery"}
             with self.db:
                 self._fence(lease,deadline=False)
                 root=_poll_counts(self._row(lease.instance_id)["counts"])
-                _record_activity(root,self.clock(),ok=int(error is None),failed=int(error is not None),error=diagnostic)
+                _record_activity(root,self.clock(),ok=int(error is None),failed=int(error is not None),
+                                 error=diagnostic,elapsed_ms=elapsed_ms)
                 self.db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",(_json(root),lease.instance_id))
 
         try:
