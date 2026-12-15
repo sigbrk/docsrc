@@ -16,8 +16,11 @@ from .base import Config, Discovery, PollContext, PollResult, PollBudgetExceeded
 # a completed window. 900 SHA-256 strings fit the scheduler cursor budget.
 MAX_SCAN_PAGES = 900
 OLDER_PAGE_BOUNDARY = 2
-MAX_PRIORITY_AUTHORS = 5
-PRIORITY_INTERVAL_SECONDS = 600
+DEFAULT_PRIORITY_AUTHOR_LIMIT = 5
+DEFAULT_PRIORITY_INTERVAL_SECONDS = 600
+DEFAULT_PAGE_GAP_SECONDS = 15
+DEFAULT_BACKOFF_INITIAL_SECONDS = 30
+DEFAULT_BACKOFF_MAX_SECONDS = 300
 
 
 class TwitterAccount(Config):
@@ -55,6 +58,11 @@ class TwitterSettings(Config):
     default_media: Literal["none","images","videos","all"] = "images"
     min_interval_seconds: int = Field(default=900,ge=300,le=604800)
     max_interval_seconds: int = Field(default=5400,ge=300,le=604800)
+    priority_interval_seconds: int = Field(default=DEFAULT_PRIORITY_INTERVAL_SECONDS,ge=300,le=3600)
+    priority_author_limit: int = Field(default=DEFAULT_PRIORITY_AUTHOR_LIMIT,ge=0,le=20)
+    page_gap_seconds: int = Field(default=DEFAULT_PAGE_GAP_SECONDS,ge=10,le=300)
+    backoff_initial_seconds: int = Field(default=DEFAULT_BACKOFF_INITIAL_SECONDS,ge=15,le=300)
+    backoff_max_seconds: int = Field(default=DEFAULT_BACKOFF_MAX_SECONDS,ge=60,le=1800)
     page_size: int = Field(default=20,ge=1,le=100)
 
     @model_validator(mode="after")
@@ -63,8 +71,10 @@ class TwitterSettings(Config):
             raise ValueError("duplicate watched author")
         if self.min_interval_seconds>self.max_interval_seconds:
             raise ValueError("minimum polling interval exceeds maximum")
-        if sum(a.priority for a in self.accounts)>MAX_PRIORITY_AUTHORS:
-            raise ValueError(f"at most {MAX_PRIORITY_AUTHORS} priority authors per connector")
+        if sum(a.priority for a in self.accounts)>self.priority_author_limit:
+            raise ValueError(f"at most {self.priority_author_limit} priority authors per connector")
+        if self.backoff_initial_seconds>self.backoff_max_seconds:
+            raise ValueError("initial provider backoff must not exceed maximum backoff")
         if any(a.poll_interval_seconds is not None and not
                self.min_interval_seconds<=a.poll_interval_seconds<=self.max_interval_seconds for a in self.accounts):
             raise ValueError("author polling override must be within connector interval bounds")

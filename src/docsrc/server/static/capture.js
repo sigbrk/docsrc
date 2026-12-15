@@ -874,6 +874,12 @@ function resolveSourcePolicy(parent,override){
 }
 function editableConnectorDefinition(item){return item.pending_configuration?.definition||item.definition;}
 function editableConnectorRevision(item){return item.pending_configuration?.revision??item.revision;}
+function twitterSettingSpec(key){
+  const spec=connectorKinds.find(model=>model.kind==="twitter")?.settings_schema?.properties?.[key];
+  if(!spec)throw Error("Twitter settings schema is unavailable. Refresh Connectors.");
+  return spec;
+}
+function twitterSetting(values,key){return values[key]??twitterSettingSpec(key).default;}
 function hasConnectorOverrides(policy){
   return ["admission","archive","delivery_enabled"].some(key=>policy[key]!=null)||
     Object.values(policy.classifier||{}).some(value=>Array.isArray(value)?value.length>0:!!value?.trim());
@@ -1818,10 +1824,11 @@ function renderConnectors(items,force=false){
         const desiredAuthor=desired.settings.accounts.find(x=>x.author_url.toLowerCase()===author.author_url.toLowerCase());
         const authorEdit=button(tools,"Edit",()=>authorEditor(item,author,a));authorEdit.classList.add("author-edit-trigger");
         const prioritize=button(tools,desiredAuthor?.priority?"Remove priority":"Prioritize",()=>changeAuthor(author,false,true));
-        const cap=desired.settings.accounts.filter(a=>a.priority).length>=5;
+        const priorityLimit=twitterSetting(desired.settings,"priority_author_limit");
+        const cap=desired.settings.accounts.filter(a=>a.priority).length>=priorityLimit;
         prioritize.disabled=!desiredAuthor||(!desiredAuthor.priority&&cap);
-        prioritize.title=cap&&!desiredAuthor?.priority?"Maximum five priority authors per connector.":
-          "Prioritized authors are checked first when due and normally every ten minutes or faster.";
+        prioritize.title=cap&&!desiredAuthor?.priority?"Priority author limit reached ("+priorityLimit+"). Change it in Connector settings.":
+          "Priority authors are checked first when due, using the configured priority interval or shorter ordinary minimum.";
         const pause=button(tools,desiredAuthor?.enabled?"Pause author":"Resume author",()=>changeAuthor(author));
         const poll=button(tools,"Poll now",()=>act("poll",null,author.author_url));
         const remove=button(tools,"Remove author",()=>deferDestructive("Removing @"+author.author_url.split("/").pop(),[a.dataset.undoKey],()=>changeAuthor(author,true)),"danger");
@@ -1968,7 +1975,7 @@ function connectorEditor(item,host=null,before=null) {
     }
     if(!twitter)updateMode();
     readSettings=providerSettings(settings,kind.value,item?definition.settings:{},
-      {editing:!!item,definition,authorStates:item?.authors||[],
+      {editing:!!item,definition,authorStates:item?.authors||[],effectivePacing:item?.provider_schedule,
        policyParent:()=>resolveSourcePolicy(collectionPolicyForEditor(),readPolicy()),
        inheritanceScope:key=>authorInheritance(readPolicy.operational(),key),sharedOnly:!!item&&twitter});
   }
@@ -2072,7 +2079,7 @@ function authorEditor(item,author,host,before=null,position="top"){
   panel.scrollIntoView({block:"nearest"});
 }
 
-function providerSettings(panel,kind,values,{editing=false,definition={},authorStates=[],authorMode=undefined,sharedOnly=false,
+function providerSettings(panel,kind,values,{editing=false,definition={},authorStates=[],authorMode=undefined,sharedOnly=false,effectivePacing=null,
   policyParent=()=>connectorPolicy(definition,collectionPolicyForEditor()),
   inheritanceScope=key=>authorInheritance(connectorOverrides(definition),key),settingsParent=()=>values}={}) {
   panel.replaceChildren();
@@ -2126,14 +2133,41 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
     const focused=authorMode!==undefined;
     if(!focused)quietText(panel,"One Twitter watch list per collection. Authors are scheduled independently and discovery requests share installation-wide pacing.");
     const adaptive=control(panel,"Adaptive polling",values.adaptive_polling??true,{type:"checkbox"});
-    const min=control(panel,"Minimum poll interval (minutes)",(values.min_interval_seconds??900)/60,{type:"number",min:5,max:10080,required:true});
-    const max=control(panel,"Maximum poll interval (minutes)",(values.max_interval_seconds??5400)/60,{type:"number",min:5,max:10080,required:true});
-    min.step=max.step="any";
-    help(min,"Shortest adaptive interval for ordinary authors. Priority authors use ten minutes or this minimum if shorter.");
-    help(max,"Longest adaptive interval for ordinary authors. Explicit author overrides still apply.");
+    const numericFields=[];
+    function timing(key,label,scale,description){
+      const spec=twitterSettingSpec(key);
+      const input=control(panel,label,twitterSetting(values,key)/scale,
+        {type:"number",min:spec.minimum/scale,max:spec.maximum/scale,required:true});
+      input.step=scale===1?"1":"any";
+      if(description)help(input,description);
+      const read=()=>Math.round(Number(input.value)*scale);
+      numericFields.push({key,input,read});
+      return read;
+    }
+    const readMin=timing("min_interval_seconds","Minimum poll interval (minutes)",60,
+      "Shortest adaptive interval for ordinary authors. Priority monitoring uses its configured interval or this minimum if shorter.");
+    const readMax=timing("max_interval_seconds","Maximum poll interval (minutes)",60,
+      "Longest adaptive interval for ordinary authors. Explicit author overrides still apply.");
+    timing("priority_interval_seconds","Priority poll interval (minutes)",60,
+      "Interval for priority authors unless the ordinary minimum is shorter or an explicit author override is set.");
+    const readLimit=timing("priority_author_limit","Priority author limit",1,
+      "Maximum priority authors in this connector. Set to zero to disable prioritization.");
+    const shared="All configured X connectors on this installation use the most conservative setting. ";
+    timing("page_gap_seconds","Minimum gap between polls (seconds)",1,shared+
+      "Longer spacing reduces provider request pressure and available page slots.");
+    const readInitialBackoff=timing("backoff_initial_seconds","Initial backoff (seconds)",1,shared+
+      "Wait this long after the first failed timeline query. Consecutive failures double the wait.");
+    const readMaxBackoff=timing("backoff_max_seconds","Maximum backoff (seconds)",1,shared+
+      "Cap the shared exponential cooldown. A valid timeline page resets the streak. Rate-limit cooldowns may be longer.");
+    if(!focused&&effectivePacing&&["page_gap_seconds","backoff_initial_seconds","backoff_max_seconds"]
+      .some(key=>effectivePacing[key]>twitterSetting(values,key))){
+      const line=quietText(panel,"Current shared limits: "+effectivePacing.page_gap_seconds+
+        "s between polls, "+effectivePacing.backoff_initial_seconds+"–"+effectivePacing.backoff_max_seconds+"s backoff.");
+      line.style.flexBasis="100%";
+    }
     const mediaOptions=[["none","None"],["images","Images"],["videos","Videos"],["all","All"]];
     const defaultMedia=control(panel,"Default download media",values.default_media||"images",{choices:mediaOptions});
-    if(focused)for(const input of [adaptive,min,max,defaultMedia]){
+    if(focused)for(const input of [adaptive,defaultMedia,...numericFields.map(x=>x.input)]){
       input.parentElement.hidden=true;input.disabled=true;
     }
     const rows=append(panel,"div","");rows.className="provider-rows";const entries=[];
@@ -2165,7 +2199,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       const interval=control(row,"Author poll override (minutes)",value.poll_interval_seconds==null?"":value.poll_interval_seconds/60,
         {type:"number",min:5,max:10080});interval.step="any";interval.placeholder="Automatic";
       const priority=control(row,"Priority monitoring",value.priority??false,{type:"checkbox"});
-      help(priority,"Poll this author first when due, at ten minutes or the shorter connector minimum unless a manual interval is set. Maximum five priority authors per connector.");
+      help(priority,"Poll this author first when due. Uses the configured priority interval or shorter ordinary minimum unless a manual interval is set. The connector sets the priority author limit.");
       const media=control(row,"Download media",value.media??"",{choices:[["","Inherit default"],...mediaOptions]});
       // Display binary megabytes while preserving exact byte budgets in the API.
       const mib=1024*1024;
@@ -2217,8 +2251,9 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
     if(!focused&&!sharedOnly)button(panel,"Add account",()=>addAccount());
     return ()=>{
       if(!sharedOnly&&!entries.length)throw Error("Add at least one watched account, or delete the connector.");
-      const low=Math.round(Number(min.value)*60),high=Math.round(Number(max.value)*60);
+      const low=readMin(),high=readMax();
       if(low>high)throw Error("Minimum polling interval must not exceed maximum.");
+      if(readInitialBackoff()>readMaxBackoff())throw Error("Initial backoff must not exceed maximum backoff.");
       for(const e of entries)if(e.existing&&e.url.value.toLowerCase()!==e.value.author_url.toLowerCase())
         throw Error("Remove and add the author to change its handle.");
       const accounts=sharedOnly?values.accounts:entries.map(e=>({
@@ -2230,8 +2265,9 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
         include_thread:e.thread.checked,include_replies:e.replies.checked,admission:null,policy:e.policy()}));
       if(focused)return {...values,accounts:authorMode===null?[...values.accounts,...accounts]:
         values.accounts.map(a=>a.author_url===authorMode?accounts[0]:a)};
-      return {adaptive_polling:adaptive.checked,min_interval_seconds:low,max_interval_seconds:high,default_media:defaultMedia.value,
-        page_size:values.page_size??20,accounts};
+      if(accounts.filter(a=>a.priority).length>readLimit())throw Error("Remove priority from authors before saving a lower limit.");
+      return {adaptive_polling:adaptive.checked,...Object.fromEntries(numericFields.map(x=>[x.key,x.read()])),
+        default_media:defaultMedia.value,page_size:values.page_size??20,accounts};
     };
   }
   quietText(panel,"This provider has no dashboard editor.");

@@ -196,6 +196,14 @@ async function waitUntil(check, description, timeout=30000) {
     assert.equal(await editor.getByLabel("Adaptive polling",{exact:true}).isChecked(),true);
     assert.equal(await editor.getByLabel("Minimum poll interval (minutes)",{exact:true}).inputValue(),"15");
     assert.equal(await editor.getByLabel("Maximum poll interval (minutes)",{exact:true}).inputValue(),"90");
+    for(const [name,value,lower] of [
+      ["Priority poll interval (minutes)","10","5"],["Priority author limit","5","0"],
+      ["Minimum gap between polls (seconds)","15","10"],["Initial backoff (seconds)","30","15"],
+      ["Maximum backoff (seconds)","300","60"]]){
+      const input=editor.getByLabel(name,{exact:true});
+      assert.equal(await input.inputValue(),value);
+      assert.equal(await input.getAttribute("min"),lower);
+    }
     assert.equal(await editor.getByLabel("Include replies",{exact:true}).isChecked(),true);
     assert.equal(await editor.getByLabel("Pages per account",{exact:true}).count(),0);
     assert.equal(await editor.getByLabel("Posts per page",{exact:true}).count(),0);
@@ -252,6 +260,7 @@ async function waitUntil(check, description, timeout=30000) {
     await priorityCard.getByRole("button",{name:"Remove priority",exact:true}).click();
     await priorityCard.getByRole("button",{name:"Prioritize",exact:true}).waitFor();
     assert.equal(cli("connectors","list").items.find(x=>x.definition.kind==="twitter").definition.settings.accounts[0].priority,false);
+    const afterPriority=cli("connectors","list").items.find(x=>x.id==="reference-twitter");
     const connectorInline=twitterRow.locator(":scope > .connector-inline-editor");
     await twitterRow.getByRole("button",{name:"Connector settings",exact:true}).click();
     assert.equal(await connectorInline.getByLabel("Connector name",{exact:true}).count(),0);
@@ -265,13 +274,33 @@ async function waitUntil(check, description, timeout=30000) {
     await connectorInline.getByRole("button",{name:"Cancel",exact:true}).click();
     await connectorInline.locator("form").waitFor({state:"detached"});
     const unchanged=cli("connectors","list").items.find(x=>x.id==="reference-twitter");
-    assert.equal(unchanged.revision,twitter.revision);
-    assert.deepEqual(unchanged.definition,twitter.definition);
+    assert.equal(unchanged.revision,afterPriority.revision);
+    assert.deepEqual(unchanged.definition,afterPriority.definition);
+    // Update the shared settings and read them back through the common CLI/core.
+    await twitterRow.getByRole("button",{name:"Connector settings",exact:true}).click();
+    const gap=connectorInline.getByLabel("Minimum gap between polls (seconds)",{exact:true});
+    await gap.fill("9");
+    assert.equal(await gap.evaluate(input=>input.validity.rangeUnderflow),true);
+    await gap.fill("20");
+    await connectorInline.getByLabel("Priority poll interval (minutes)",{exact:true}).fill("7");
+    await connectorInline.getByLabel("Priority author limit",{exact:true}).fill("3");
+    await connectorInline.getByLabel("Initial backoff (seconds)",{exact:true}).fill("45");
+    await connectorInline.getByLabel("Maximum backoff (seconds)",{exact:true}).fill("180");
+    await connectorInline.getByRole("button",{name:"Save connector",exact:true}).click();
+    await connectorInline.locator("form").waitFor({state:"detached"});
+    const pacing=cli("connectors","list").items.find(x=>x.id==="reference-twitter");
+    assert.equal(pacing.definition.settings.priority_interval_seconds,420);
+    assert.equal(pacing.definition.settings.priority_author_limit,3);
+    assert.equal(pacing.definition.settings.page_gap_seconds,20);
+    assert.equal(pacing.definition.settings.backoff_initial_seconds,45);
+    assert.equal(pacing.definition.settings.backoff_max_seconds,180);
+    assert.equal(pacing.provider_schedule.page_budget_per_hour,180);
     const firstAuthor=twitterRow.locator('.watched-author').filter({hasText:"@fixture"});
     await firstAuthor.getByRole("button",{name:"Edit",exact:true}).click();
     const authorInline=firstAuthor.locator(".connector-inline-editor");
     assert.equal(await authorInline.locator("fieldset").count(),1);
     assert.equal(await authorInline.getByText("Provider settings",{exact:true}).count(),0);
+    assert.equal(await authorInline.getByLabel("Priority poll interval (minutes)",{exact:true}).isVisible(),false);
     assert.equal(await authorInline.locator(".author-provider-fields").evaluate(el=>getComputedStyle(el).borderTopWidth),"0px");
     for(const name of ["Author initial collection","Author backfill days"])
       assert.equal(await authorInline.getByLabel(name,{exact:true}).isDisabled(),true,name+" is locked");

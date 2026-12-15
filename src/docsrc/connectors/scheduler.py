@@ -1101,7 +1101,7 @@ class Scheduler:
         now=self.clock()
         continuation=plan["coverage"]=="continuation"
         catchup=lease.end<now-timedelta(seconds=lease.definition.interval_seconds)
-        due=now+timedelta(seconds=(ts.PAGE_GAP_SECONDS if lease.author_key else 1) if continuation or catchup
+        due=now+timedelta(seconds=(ts.provider_pacing(self.db).page_gap_seconds if lease.author_key else 1) if continuation or catchup
                           else lease.definition.interval_seconds)
         with self.db:
             self._fence(lease)
@@ -1145,7 +1145,7 @@ class Scheduler:
             state["interval_seconds"]=ts.allocated_interval(self.db,self.clock(),definition,config,account,state.get("rate_per_day"))
         state.update({k:row[k] for k in ts.RUNTIME_FIELDS},counts={"page":root["page"],"window":root["window"]})
         if completed:
-            state["due_at"]=_stamp(self.clock()+timedelta(seconds=ts.PAGE_GAP_SECONDS if
+            state["due_at"]=_stamp(self.clock()+timedelta(seconds=ts.provider_pacing(self.db).page_gap_seconds if
                 lease.end<self.clock()-timedelta(seconds=state["interval_seconds"]) else state["interval_seconds"]))
         if provider_pause:
             root["provider_pause_until"]=max(provider_pause,root.get("provider_pause_until") or provider_pause)
@@ -1169,7 +1169,7 @@ class Scheduler:
             if lease.author_key is not None:
                 with self.db:
                     root=_poll_counts(self._row(lease.instance_id)["counts"])
-                    root["provider_next_at"]=_stamp(self.clock()+timedelta(seconds=ts.PAGE_GAP_SECONDS))
+                    root["provider_next_at"]=_stamp(self.clock()+timedelta(seconds=ts.provider_pacing(self.db).page_gap_seconds))
                     self.db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",(_json(root),lease.instance_id))
         mutate(reserve)
         started=time.monotonic()
