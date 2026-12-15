@@ -31,14 +31,14 @@ function sessionDetails(session) {
   field("trusted-warning").hidden=session.authentication!=="trusted"||["127.0.0.1","localhost"].includes(location.hostname);
 }
 function requireSignIn(message="Your session is no longer valid. Sign in again to continue.") {
-  closeLibraryAction();sessionSuspended=true;
+  closeLibraryAction();sessionSuspended=true;cancelPendingUndo();
   field("dashboard").hidden=true;field("login-brand").hidden=false;
   field("reconnect-card").hidden=true;field("connect").hidden=false;
   field("notice").classList.remove("error");
   field("status").textContent=message;
 }
 function requireReconnect(message,reload=false) {
-  closeLibraryAction();sessionSuspended=true;
+  closeLibraryAction();sessionSuspended=true;cancelPendingUndo();
   field("dashboard").hidden=true;field("login-brand").hidden=false;field("connect").hidden=true;
   field("reconnect-card").hidden=false;field("reconnect-message").textContent=message;
   field("reconnect").textContent=reload?"Reload workspace":"Retry connection";
@@ -156,6 +156,10 @@ function syncUndoRows(){
     row.toggleAttribute("data-undo-pending",undoPending(key));
   }
 }
+function cancelPendingUndo(){
+  for(const action of [...undoActions.values()])if(!action.submitted)action.cancel();
+}
+window.addEventListener("pagehide",cancelPendingUndo);
 function deferDestructive(label,keys,run,refresh=async()=>{}){
   if(keys.some(undoPending))throw Error("This item already has a pending action.");
   const id=requestId(),scope=undoScope(),deadline=Date.now()+UNDO_MS;
@@ -167,7 +171,7 @@ function deferDestructive(label,keys,run,refresh=async()=>{}){
   const undo=button(row,"Undo",finish);
   const timer=setTimeout(async()=>{
     if(scope!==undoScope()||sessionSuspended){finish();return;}
-    clearInterval(ticker);undo.disabled=true;message.textContent=label+"…";
+    undoActions.get(id).submitted=true;clearInterval(ticker);undo.disabled=true;message.textContent=label+"…";
     try{await run();}
     catch(error){field("notice").classList.add("error");field("status").textContent=error.message+" Check current state before retrying.";}
     finally{
@@ -175,7 +179,7 @@ function deferDestructive(label,keys,run,refresh=async()=>{}){
       if(scope===undoScope()&&!sessionSuspended)try{await refresh();}catch{/* next refresh reconciles */}
     }
   },UNDO_MS);
-  undoActions.set(id,{scope,keys});syncUndoRows();
+  undoActions.set(id,{scope,keys,cancel:finish,submitted:false});syncUndoRows();
 }
 function offerUndo(label,undo){
   const scope=undoScope(),row=append(field("undo-actions"),"div","");row.className="undo-action";
@@ -2547,7 +2551,7 @@ function queueStageDiscard(items){
     let completed=0;
     for(const {item,id,path} of requests){
       if(scope!==undoScope()||sessionSuspended)break;
-      try{await call(path,{request_id:id,revision:item.revision,action:"discard",allow_hosted_vision:false});completed++;}
+      try{const receipt=await call(path,{request_id:id,revision:item.revision,action:"discard",allow_hosted_vision:false});if(receipt.status!=="discarded")throw Error("Discard not confirmed.");completed++;}
       catch(error){field("notice").classList.add("error");field("status").textContent="Discarded "+completed+" of "+count+". "+error.message;return;}
     }
     field("status").textContent="Discarded "+completed+" of "+count+".";
@@ -2930,7 +2934,7 @@ async function previewLibraryBatch(){
       field("notice").classList.add("error");
       field("status").textContent+=" Batch stopped. "+(result.error||"Inspect Operations before retrying.");
     }
-  },async()=>{if(activePage==="library-page"&&activeLibraryTab==="sources")await library(0,true);void refreshNavigationCounts();});
+  },async()=>{if(activePage==="library-page")await library(0,true);void refreshNavigationCounts();});
   clearLibrarySelection();
 }
 field("library-delete-selected").onclick=report(previewLibraryBatch);
@@ -3370,7 +3374,7 @@ async function deletionPlan(record){
   const route=scopedPath(base+"/delete");
   deferDestructive("Deleting "+(record.metadata?.title||"withdrawn source"),["library:"+record.source_id],async()=>{
     await call(route,{digest:plan.digest});field("status").textContent="Managed source deleted.";
-  },async()=>{if(activePage==="library-page"&&activeLibraryTab==="sources")await library(0,true);void refreshNavigationCounts();});
+  },async()=>{if(activePage==="library-page")await library(0,true);void refreshNavigationCounts();});
   librarySelection.delete(record.source_id);syncLibrarySelection();
 }
 function metadataForm(record){
