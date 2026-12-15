@@ -239,6 +239,43 @@ class AdmissionIntegrationTest(unittest.TestCase):
                 infer.assert_called_once()
                 self.assertEqual(audit()["items"],[])
 
+    def test_audit_uses_verified_tweet_preview_and_separates_model_context(self):
+        from test_twitter_timeline import NOW,node,page
+        self.now=NOW
+        focal=node(42,text="Focal comment about a model.\nSecond line.",replying_to_status="40",
+                   replying_to="parent",quote=node(41,author="quoted",text="Quoted benchmark report."))
+        parent=node(40,author="parent",text="Exact immediate parent about economics.")
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);self.configured(lib)
+            scheduler=Scheduler(lib,get=lambda *_:page(focal,parent),clock=self.clock)
+            scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
+                settings={"accounts":[{"author_url":"https://x.com/fixture","media":"none"}]}))
+            with patch.object(classifier,"infer",return_value=result(assessment(relevance="irrelevant"))) as infer:
+                self.assertIsNone(scheduler.poll(LOCAL_OWNER,"reference-twitter")["error_code"])
+                source=infer.call_args.args[2]["items"][0]["source"]
+                self.assertEqual(source["text"],focal["text"])
+                self.assertEqual(source["reply_context"],parent["text"])
+                self.assertEqual(source["quoted_post"],focal["quote"]["text"])
+                self.assertNotIn("tweet_preview",source)
+            audit=classifier.audit(lib,LOCAL_OWNER,"reference",now=self.now)["items"][0]
+            candidate=Staging(lib).list(LOCAL_OWNER,state="filtered")["items"][0]
+            preview=Staging(lib).show(LOCAL_OWNER,candidate["candidate_id"])["tweet_preview"]
+            for part in ("text","quote","reply_to","handle","is_reply"):
+                self.assertEqual(audit["tweet_preview"][part],preview[part])
+            stored=json.loads(db.execute("SELECT evidence FROM admission_audit").fetchone()[0])
+            self.assertNotIn("excerpt",stored)
+            # Old unexpired snapshots retain their original content, not invented metadata.
+            flattened=classifier._tweet_text(preview)
+            with db:
+                stored.pop("tweet_preview")
+                stored["excerpt"]=flattened
+                db.execute("UPDATE admission_audit SET evidence=?",(json.dumps(stored),))
+            old=classifier.audit(lib,LOCAL_OWNER,"reference",now=self.now)["items"][0]["tweet_preview"]
+            self.assertEqual(old["text"],focal["text"])
+            self.assertEqual(old["reply_to"]["post"]["text"],parent["text"])
+            self.assertEqual(old["quote"]["text"],focal["quote"]["text"])
+            self.assertNotIn("handle",old["quote"])
+
     def test_audit_owner_http_and_cli(self):
         from email.message import Message
         from types import SimpleNamespace

@@ -2749,7 +2749,7 @@ function sourceTitle(parent,title,types=[]){
   return row;
 }
 function showTweetPost(target,value,{detail=false,author=false}={}){
-  if(author)append(target,"strong",[value.author,value.handle?"@"+value.handle:null].filter(Boolean).join(" · "));
+  if(author){const attribution=[value.author,value.handle?"@"+value.handle:null].filter(Boolean).join(" · ");if(attribution)append(target,"strong",attribution);}
   if(value.published_at)quietText(target,shortDate(value.published_at));
   append(target,"p",value.text).className="staged-tweet-text";
   if(value.truncated&&detail)quietText(target,"Preview limited; see original post.");
@@ -2770,9 +2770,10 @@ function showTweetPreview(parent,preview,{detail=false}={}){
   }
   const focal=append(body,"div","");
   expandableSource(focal,target=>showTweetPost(target,preview,{detail,author:false}));
-  if(preview.quote&&preview.quote.url!==preview.reply_to?.post?.url){
+  if(preview.quote&&(!preview.quote.url||preview.quote.url!==preview.reply_to?.post?.url)){
     const quote=append(body,"blockquote","");quote.className="staged-quote-context";
-    append(quote,"strong","Quoted post · "+[preview.quote.author,preview.quote.handle?"@"+preview.quote.handle:null].filter(Boolean).join(" · "));
+    const attribution=[preview.quote.author,preview.quote.handle?"@"+preview.quote.handle:null].filter(Boolean).join(" · ");
+    append(quote,"strong","Quoted post"+(attribution?" · "+attribution:""));
     expandableSource(quote,target=>showTweetPost(target,preview.quote,{detail}));
   }
   return body;
@@ -2885,25 +2886,31 @@ function auditCard(item){
   const head=append(row,"div","");head.className="stage-card-header no-selection";
   const main=append(head,"div","");main.className="stage-card-heading";
   const actions={saved:"Saved",filtered:"Set aside",forwarded:"Forwarding approved",forwarded_review:"Forwarding approved · Review pending"};
+  const tweet=item.tweet_preview;
   const labels=[item.authors?.join(", "),item.author_key].filter(Boolean);
-  const title=labels[0]||item.title||"Source";
-  const titleRow=sourceTitle(main,title);
+  const title=tweet?.handle?[tweet.author,"@"+tweet.handle].filter(Boolean).join(" · "):labels[0]||item.title||"Source";
+  const titleRow=sourceTitle(main,title,tweet&&(tweet.reply_to||tweet.is_reply)?["Reply"]:[]);
   badge(titleRow,actions[item.action]||humanLabel(item.action),item.action==="filtered"?"neutral":"good");
   quietText(main,"Processed "+shortDate(item.acted_at)+(item.action==="saved"&&item.delivery_allowed?" · Delivery allowed":""));
   const body=append(row,"div","");body.className="stage-card-body";
-  if(item.title&&item.title!==title&&!item.excerpt.includes(item.title))append(body,"strong",item.title);
-  expandableSource(body,target=>{
-    if(item.preview_nodes)renderSourceMarkdown(target,item.preview_nodes);
-    else append(target,"p",item.excerpt).className="staged-tweet-text";
-    if(item.truncated)quietText(target,"Audit excerpt limited to the first 4,096 characters.");
-  });
-  if(item.source_url){
-    try{
-      const url=new URL(item.source_url);
-      if(["http:","https:"].includes(url.protocol)&&!url.username&&!url.password){
-        const a=append(body,"a","View original");a.href=url.href;a.target="_blank";a.rel="noopener noreferrer";
-      }
-    }catch{}
+  if(tweet){
+    showTweetPreview(body,tweet,{detail:true});
+    if(item.truncated)quietText(body,"Audit excerpt limited to 4,096 characters.");
+  }else{
+    if(item.title&&item.title!==title&&!item.excerpt.includes(item.title))append(body,"strong",item.title);
+    expandableSource(body,target=>{
+      if(item.preview_nodes)renderSourceMarkdown(target,item.preview_nodes);
+      else append(target,"p",item.excerpt).className="staged-tweet-text audit-excerpt";
+      if(item.truncated)quietText(target,"Audit excerpt limited to 4,096 characters.");
+    });
+    if(item.source_url){
+      try{
+        const url=new URL(item.source_url);
+        if(["http:","https:"].includes(url.protocol)&&!url.username&&!url.password){
+          const a=append(body,"a","View original");a.href=url.href;a.target="_blank";a.rel="noopener noreferrer";
+        }
+      }catch{}
+    }
   }
   renderAdmissionAssessment(row,{proposed:true,effective:item.effective,rationale:item.rationale});
   return row;

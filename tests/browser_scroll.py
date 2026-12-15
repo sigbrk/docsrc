@@ -142,6 +142,22 @@ with sync_playwright() as pw:
     assert abs(anchor.evaluate("el=>el.getBoundingClientRect().top")-y)<=2
     assert page.locator("#next").is_hidden()
     assert "Forwarding approved" in page.locator("#results .stage-card").last.inner_text()
+    page.evaluate("""()=>{
+      const item={actor:"fixture",request_id:"struct",authors:["Focal"],title:"Tweet by @fixture",
+        action:"saved",acted_at:"2026-12-15T10:00:00Z",delivery_allowed:true,excerpt:"",
+        tweet_preview:{author:"Focal",handle:"fixture",text:"Focal line\\nAnother line",
+          published_at:"2026-12-15T09:00:00Z",url:"https://x.com/fixture/status/42",is_reply:true,
+          reply_to:{post:{author:"Parent",handle:"parent",text:"Immediate parent",url:"https://x.com/parent/status/40"}},
+          quote:{author:"Quoted",handle:"quoted",text:"Quoted text",url:"https://x.com/quoted/status/41"}},
+        effective:{relevance:{label:"relevant",confidence:.99},archival_value:{label:"durable",confidence:.99},
+          time_sensitivity:{label:"not_time_sensitive",confidence:.99}},rationale:"Fixture rationale"};
+      field("results").replaceChildren(auditCard(item));
+      window.scrollTo(0,0);
+    }""")
+    assert page.locator("#results .staged-reply-context").inner_text().find("Immediate parent")>=0
+    assert page.locator("#results .staged-quote-context").inner_text().find("Quoted text")>=0
+    assert page.locator("#results .source-title .state-pill").first.inner_text()=="Reply"
+    assert not page.locator("#results").get_by_text("Tweet by @fixture",exact=True).count()
     page.screenshot(path=".browser-runtime/audit.png",full_page=False)
     assert not errors,errors
     browser.close()

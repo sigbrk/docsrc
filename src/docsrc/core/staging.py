@@ -61,40 +61,48 @@ def _tweet_post_preview(value: object,limit: int,expected_id: str|None=None) -> 
             "reply_handle":normalize_twitter_author_key(parent_handle)}
 
 
+def timeline_post_preview(node: object,observations: dict[str,bytes],*,expected_id: str,
+                          focal_limit: int,context_limit: int) -> dict:
+    """One verified focal/parent/quote projection for staging and admission."""
+    from docsrc.acquisition.tweet_timeline import retained_reply_context
+    result=_tweet_post_preview(node,focal_limit,expected_id)
+    if isinstance(node.get("quote"),dict):
+        try:
+            result["quote"]=_tweet_post_preview(node["quote"],context_limit)
+        except (ValueError,TypeError,AttributeError,OverflowError):
+            pass
+    reference,parent=retained_reply_context(node,observations)
+    if reference is not None:
+        if parent is not None:
+            reference["post"]=_tweet_post_preview(parent,context_limit)
+        result["reply_to"]=reference
+    return result
+
+
 def _timeline_preview(directory: Path, request: dict, *, detail: bool) -> dict | None:
     """Present already retained tweet evidence without acquisition or writes."""
     if request.get("profile")!="tweet":
         return None
     from docsrc.acquisition.tweet_identity import live_status_id
-    from docsrc.acquisition.tweet_timeline import MAX_RECORD_BYTES,retained_reply_context
+    from docsrc.acquisition.tweet_timeline import MAX_RECORD_BYTES
     records=[entry for entry in request["evidence"]
              if (entry["role"],entry["name"])==("tweet_record","timeline-content.json")]
     if len(records)!=1 or not 0<records[0]["size"]<=MAX_RECORD_BYTES:
         return None
     record=records[0]
     raw=verify(directory/record["sha256"],record["sha256"],record["size"])
-    try:
-        node=json.loads(raw)
-        result=_tweet_post_preview(node,32768 if detail else 8192,live_status_id(request["locator"]))
-    except (ValueError,TypeError,AttributeError,OverflowError):
-        return None
-    result["media_mode"]=request["tweet_media"]
-    result["include_thread"]=request["tweet_thread"]
-    if isinstance(node.get("quote"),dict):
-        try:
-            result["quote"]=_tweet_post_preview(node["quote"],8192 if detail else 2048)
-        except (ValueError,TypeError,AttributeError,OverflowError):
-            pass
     observations={}
     for entry in request.get("observation_assets",[]):
         if (entry["role"]=="provider_record" and entry["name"] in {"reply-focal.json","reply-parent.json"}
                 and 0<entry["size"]<=MAX_RECORD_BYTES):
             observations[entry["name"]]=verify(directory/entry["sha256"],entry["sha256"],entry["size"])
-    reference,parent=retained_reply_context(node,observations)
-    if reference is not None:
-        if parent is not None:
-            reference["post"]=_tweet_post_preview(parent,8192 if detail else 2048)
-        result["reply_to"]=reference
+    try:
+        result=timeline_post_preview(json.loads(raw),observations,expected_id=live_status_id(request["locator"]),
+            focal_limit=32768 if detail else 8192,context_limit=8192 if detail else 2048)
+    except (ValueError,TypeError,AttributeError,OverflowError):
+        return None
+    result["media_mode"]=request["tweet_media"]
+    result["include_thread"]=request["tweet_thread"]
     return result
 
 

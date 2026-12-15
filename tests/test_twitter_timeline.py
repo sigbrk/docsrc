@@ -1093,7 +1093,9 @@ class TimelineTest(unittest.TestCase):
                 evidence=wire["items"]
                 self.assertEqual(len(evidence),1)
                 self.assertIn("Yes, I agree.",evidence[0]["source"]["text"])
-                self.assertIn(parent["text"],evidence[0]["source"]["text"])
+                self.assertEqual(parent["text"],evidence[0]["source"]["reply_context"])
+                self.assertNotIn(parent["text"],evidence[0]["source"]["text"])
+                self.assertNotIn("tweet_preview",evidence[0]["source"])
                 now[0]+=timedelta(seconds=15)
                 scheduler.poll(LOCAL_OWNER,"reference-twitter")
                 infer.assert_called_once()
