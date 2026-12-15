@@ -685,6 +685,42 @@ function connectorWindowStats(parent,source){
     countsRow(details,source.counts,connectorCountLabels);
   }
 }
+function connectorActivity(parent,activity){
+  if(!activity||!Array.isArray(activity.buckets)||activity.buckets.length!==24)return;
+  const buckets=activity.buckets;
+  const sum=key=>buckets.reduce((total,b)=>total+b[key],0);
+  const ok=sum("ok"),failed=sum("failed"),pollErrors=sum("poll_errors");
+  const chart=append(parent,"div","");chart.className="connector-activity";
+  append(chart,"h5","Discovery requests · last 24h");
+  const totals=append(chart,"div","");totals.className="connector-activity-totals";
+  append(totals,"span",formatNumber(ok)+" OK").className="connector-activity-ok";
+  append(totals,"span",formatNumber(failed)+" failed").className="connector-activity-failed";
+  append(totals,"span",formatNumber(pollErrors)+" poll error"+(pollErrors===1?"":"s"));
+  const plot=append(chart,"div","");plot.className="connector-activity-plot";
+  plot.setAttribute("role","img");
+  plot.setAttribute("aria-label","24-hour discovery requests, "+ok+" successful, "+failed+" failed. 24 hourly columns.");
+  const peak=Math.max(1,...buckets.map(b=>b.ok+b.failed));
+  for(const bucket of buckets){
+    const column=append(plot,"div","");column.className="connector-activity-column";
+    const end=new Date(Date.parse(bucket.start)+3600000);
+    column.title=shortDate(bucket.start)+" – "+shortDate(end)+" · "+bucket.ok+" OK · "+bucket.failed+" failed · "+bucket.poll_errors+" poll errors";
+    column.dataset.ok=String(bucket.ok);column.dataset.failed=String(bucket.failed);
+    if(bucket.failed){
+      const bar=append(column,"span","");bar.className="connector-activity-failed";
+      bar.style.height=(bucket.failed/peak*100)+"%";
+    }
+    if(bucket.ok){
+      const bar=append(column,"span","");bar.className="connector-activity-ok";
+      bar.style.height=(bucket.ok/peak*100)+"%";
+    }
+  }
+  const axis=append(chart,"div","");axis.className="connector-activity-axis";
+  append(axis,"span","24h ago");append(axis,"span","Now");
+  if(!activity.since)quietText(chart,"No request history recorded yet.");
+  else if(Date.parse(activity.since)>Date.parse(buckets[0].start))
+    quietText(chart,"Tracking since "+shortDate(activity.since)+". Earlier activity is unknown.");
+  quietText(chart,"Transport outcomes; poll errors also include response validation and admission failures.");
+}
 function connectorPollStatus(parent,item,running){
   // Twitter's top-level runtime reflects the selected author, not the
   // entire watch list. Aggregate independent author checkpoints instead.
@@ -709,13 +745,14 @@ function connectorPollStatus(parent,item,running){
   const success=latest("last_success"),attempt=latest("last_attempt");
   quietText(section,"Last successful page: "+(success?shortDate(success):"Never")+
     " · Last attempt: "+(attempt?shortDate(attempt):"Never"));
-  if(authors){
-    const problems=[];
-    if(errors.length)problems.push(errors.length+" of "+authors.length+" authors with unresolved poll errors");
-    if(overdue.length)problems.push(overdue.length+" overdue (worst "+Math.ceil(Math.max(...overdue.map(s=>s.overdue_seconds))/60)+" min past maximum)");
-    if(awaiting.length)problems.push(awaiting.length+" awaiting first successful page");
-    if(problems.length)quietText(section,problems.join(" · "));
-  }
+  const problems=[];
+  if(authors&&errors.length)problems.push(errors.length+" of "+authors.length+" authors with unresolved poll errors");
+  const worst=sources.reduce((a,b)=>(b.failure_count||0)>(a?.failure_count||0)?b:a,null);
+  if(worst)problems.push((authors?"Longest current streak: ":"")+worst.failure_count+" consecutive failure"+(worst.failure_count===1?"":"s")+
+    (authors?" ("+label(worst)+")":""));
+  if(overdue.length)problems.push(overdue.length+" overdue (worst "+Math.ceil(Math.max(...overdue.map(s=>s.overdue_seconds))/60)+" min past maximum)");
+  if(authors&&awaiting.length)problems.push(awaiting.length+" awaiting first successful page");
+  if(problems.length)quietText(section,problems.join(" · "));
   if(item.provider_pause_until)
     quietText(section,"Installation-wide provider cooldown until "+shortDate(item.provider_pause_until)+".").classList.add("warning-text");
   // Old installations may have active error codes but no retained detailed
@@ -740,6 +777,7 @@ function connectorPollStatus(parent,item,running){
     if(unresolved&&item.enabled&&unresolved.enabled&&unresolved.due_at)
       quietText(diagnostic,"Scheduled retry"+(label(unresolved)?" for "+label(unresolved):"")+": "+shortDate(unresolved.due_at));
   }else quietText(section,"No poll errors recorded.");
+  connectorActivity(section,item.poll_activity);
 }
 function connectorIntakeStats(parent,counts,label){
   append(parent,"h4",label);

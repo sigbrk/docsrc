@@ -320,7 +320,10 @@ async function waitUntil(check, description, timeout=30000) {
       const stamp=new Date().toISOString();
       const diagnostic={at:stamp,code:"invalid_or_incomplete_provider_result",
         detail:"timeline provider returned invalid JSON",author_url:"https://x.com/fixture",phase:"discovery"};
-      const healthFixture={...pollResult(3),enabled:true,last_poll_error:diagnostic,
+      const activity={since:new Date(Date.now()-86400000).toISOString(),
+        buckets:Array.from({length:24},(_,i)=>({start:new Date(Date.now()-(24-i)*3600000).toISOString(),
+          ok:i===22?8:0,failed:i===23?3:0,poll_errors:i===23?2:0}))};
+      const healthFixture={...pollResult(3),enabled:true,last_poll_error:diagnostic,poll_activity:activity,
         authors:corrected.authors.map((a,index)=>({...a,enabled:true,last_attempt:stamp,
           last_success:index?stamp:null,error_code:index?null:diagnostic.code,
           overdue_seconds:index?0:36420,failure_count:index?0:3}))};
@@ -335,6 +338,15 @@ async function waitUntil(check, description, timeout=30000) {
       await networkStatus.getByText("Polling errors",{exact:true}).waitFor();
       assert.ok((await networkStatus.textContent()).includes("1 of 2 authors with unresolved poll errors"));
       assert.ok((await networkStatus.textContent()).includes("607 min past maximum"));
+      assert.ok((await networkStatus.textContent()).includes("3 consecutive failures (@Fixture)"));
+      const activityChart=networkStatus.locator(".connector-activity");
+      await activityChart.getByText("Discovery requests · last 24h",{exact:true}).waitFor();
+      assert.equal(await activityChart.getByText("8 OK",{exact:true}).count(),1);
+      assert.equal(await activityChart.getByText("3 failed",{exact:true}).count(),1);
+      assert.equal(await activityChart.getByText("2 poll errors",{exact:true}).count(),1);
+      assert.equal(await activityChart.locator(".connector-activity-column").count(),24);
+      assert.equal(await activityChart.locator('.connector-activity-column[data-ok="8"] > .connector-activity-ok').count(),1);
+      assert.equal(await activityChart.locator('.connector-activity-column[data-failed="3"] > .connector-activity-failed').count(),1);
       assert.ok((await networkStatus.textContent()).includes("timeline provider returned invalid JSON"));
       assert.ok((await networkStatus.textContent()).includes("@fixture"));
       assert.ok((await networkStatus.textContent()).includes("Last successful page: "+await page.evaluate(s=>shortDate(s),stamp)));

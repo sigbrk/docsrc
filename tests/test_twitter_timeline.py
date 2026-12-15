@@ -431,6 +431,9 @@ class TimelineTest(unittest.TestCase):
                 self.assertEqual(failed["authors"][0]["error_code"],"http_404")
                 self.assertEqual(failed["last_poll_error"]["author_url"],"https://x.com/bad")
                 self.assertEqual(failed["last_poll_error"]["detail"],"HTTP 404")
+                buckets=failed["poll_activity"]["buckets"]
+                self.assertEqual(sum(b["failed"] for b in buckets),2) # The explicit 404 retry is a second request.
+                self.assertEqual(sum(b["poll_errors"] for b in buckets),1)
                 current[0]+=timedelta(seconds=150)
                 scheduler.poll(owner,"reference-twitter")
                 current[0]+=timedelta(seconds=5)
@@ -442,6 +445,7 @@ class TimelineTest(unittest.TestCase):
             self.assertEqual(scheduler.list(owner)[0]["last_poll_error"],healthy["last_poll_error"])
             self.assertIsNone(healthy["provider_pause_until"])
             self.assertEqual(healthy["counts"]["staged"],1)
+            self.assertGreaterEqual(sum(b["ok"] for b in healthy["poll_activity"]["buckets"]),1)
             second=ScheduleDefinition(collection="finance",kind="twitter",initial_mode="available",
                 settings={"accounts":[{"author_url":"https://x.com/limited"}]})
             scheduler.configure(owner,second)
@@ -450,6 +454,7 @@ class TimelineTest(unittest.TestCase):
             self.assertEqual(limited["error_code"],"rate_limited")
             cooldown=scheduler.poll(owner,"reference-twitter")
             self.assertEqual(cooldown["deferred_reason"],"provider_pacing")
+            self.assertEqual(cooldown["poll_activity"],healthy["poll_activity"])
             self.assertEqual(cooldown["deferred_until"],(current[0]+timedelta(seconds=600)).isoformat(timespec="microseconds"))
             self.assertEqual(cooldown["provider_pause_until"],cooldown["deferred_until"])
             self.assertEqual(cooldown["last_poll_error"]["author_url"],"https://x.com/bad")

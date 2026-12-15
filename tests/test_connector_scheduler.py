@@ -121,6 +121,43 @@ class SchedulerTest(unittest.TestCase):
             self.assertEqual(list(i.work.iterdir()),[])
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
 
+    def test_rolling_discovery_activity_persists_expires_and_distinguishes_poll_errors(self):
+        definition=ScheduleDefinition(kind="rss",settings={"endpoint":"https://example.org/feed"},initial_mode="available")
+        def counts(view):
+            buckets=view["poll_activity"]["buckets"]
+            self.assertEqual(len(buckets),24)
+            return tuple(sum(b[key] for b in buckets) for key in ("ok","failed","poll_errors"))
+        def missing(*_):
+            raise HTTPError("https://example.org/feed",503,"not available",None,None)
+        with open_installation(self.state) as (i,db):
+            scheduler=Scheduler(Library(i,db),get=lambda *_:FEED,clock=self.clock)
+            configured=scheduler.configure(LOCAL_OWNER,definition)
+            self.assertIsNone(configured["poll_activity"]["since"])
+            self.assertEqual(counts(configured),(0,0,0))
+            first=scheduler.poll(LOCAL_OWNER,"reference-rss")
+            self.assertEqual(counts(first),(1,0,0))
+            self.now+=timedelta(hours=1)
+            scheduler.get=missing
+            second=scheduler.poll(LOCAL_OWNER,"reference-rss")
+            self.assertEqual(counts(second),(1,1,1))
+            self.now+=timedelta(minutes=5)
+            scheduler.get=lambda *_:b"not valid XML"
+            third=scheduler.poll(LOCAL_OWNER,"reference-rss")
+            self.assertEqual(counts(third),(2,1,2))
+            self.assertEqual(third["failure_count"],2)
+        with open_installation(self.state) as (i,db):
+            scheduler=Scheduler(Library(i,db),get=lambda *_:FEED,clock=self.clock)
+            self.assertEqual(counts(scheduler.list(LOCAL_OWNER)[0]),(2,1,2))
+            result=scheduler.poll(LOCAL_OWNER,"reference-rss")
+            self.assertEqual(counts(result),(3,1,2))
+            self.assertEqual(result["failure_count"],0)
+            self.now=NOW+timedelta(hours=25,minutes=5)
+            self.assertEqual(counts(scheduler.list(LOCAL_OWNER)[0]),(0,0,0))
+            result=scheduler.poll(LOCAL_OWNER,"reference-rss")
+            self.assertEqual(counts(result),(1,0,0))
+            stored=json.loads(db.execute("SELECT counts FROM connector_runtime").fetchone()[0])
+            self.assertEqual(len(stored["poll_activity"]["bins"]),1)
+
     def test_frozen_batch_backpressure_and_restart_without_retrieval(self):
         adapter=FixtureAdapter(lambda c,x:PollResult((discovery(x,"one"),discovery(x,"two")),
                                                       {"opaque":{"page":1}},"continuation"))

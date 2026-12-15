@@ -41,6 +41,11 @@ MAX_CURSOR_BYTES=65536
 MAX_BATCH_BYTES=MAX_PACKET_BYTES
 MAX_INSTANCES=100
 OVERLAP=timedelta(days=1)
+# Sparse five-minute counters keep the rolling day bounded even during
+# a busy backfill; aggregate into 24 hourly columns for display.
+ACTIVITY_SECONDS=300
+ACTIVITY_BUCKETS=86400//ACTIVITY_SECONDS
+ACTIVITY_PER_HOUR=3600//ACTIVITY_SECONDS
 
 
 def _json(value: object) -> str:
@@ -59,6 +64,36 @@ def _stamp(value: datetime) -> str:
     if value.utcoffset() is None:
         raise ValueError("scheduler clock must be timezone-aware")
     return value.astimezone(timezone.utc).isoformat(timespec="microseconds")
+
+
+def _activity_end(now: datetime) -> int:
+    return int(now.timestamp()//ACTIVITY_SECONDS)+1
+
+
+def _record_activity(accounting: dict,now: datetime,*,ok: int=0,failed: int=0,poll_errors: int=0) -> None:
+    end=_activity_end(now)
+    history=accounting.setdefault("poll_activity",{"since":_stamp(now),"bins":{}})
+    bins={key:counts for key,counts in history["bins"].items()
+          if end-ACTIVITY_BUCKETS<=int(key)<end}
+    key=str(end-1)
+    before=bins.get(key,[0,0,0])
+    bins[key]=[before[0]+ok,before[1]+failed,before[2]+poll_errors]
+    history["bins"]=bins
+
+
+def _activity_view(accounting: dict,now: datetime) -> dict:
+    history=accounting.get("poll_activity",{})
+    end=_activity_end(now)
+    bins=history.get("bins",{})
+    hours=[]
+    for start in range(end-ACTIVITY_BUCKETS,end,ACTIVITY_PER_HOUR):
+        counts=[0,0,0]
+        for index in range(start,start+ACTIVITY_PER_HOUR):
+            for column,n in enumerate(bins.get(str(index),())):
+                counts[column]+=n
+        hours.append({"start":_stamp(datetime.fromtimestamp(start*ACTIVITY_SECONDS,timezone.utc)),
+                      "ok":counts[0],"failed":counts[1],"poll_errors":counts[2]})
+    return {"since":history.get("since"),"buckets":hours}
 
 
 def _parse(value: str) -> datetime:
@@ -212,7 +247,7 @@ class Scheduler:
                 "lease_until":row["lease_until"],"failure_count":row["failure_count"],"coverage":row["coverage"],
                 "counts":accounting["page"],"window_summary":accounting["window"],"intake_totals":totals,
                 "error_code":row["error_code"],"last_poll_error":accounting.get("last_poll_error"),
-                "progress":progress,
+                "poll_activity":_activity_view(accounting,self.clock()),"progress":progress,
                 "window_begin":row["window_begin"],"window_end":row["window_end"],
                 "pending_batch":ready,
                 "batch_digest":fingerprint(json.loads(batch["plan"])) if batch and batch["state"]=="ready" else None,**extra}
@@ -699,16 +734,32 @@ class Scheduler:
         self.db.execute("UPDATE connector_runtime SET counts=?,due_at=? WHERE instance_id=?",
                         (_json(root),ts.schedule_due(config,accounts,self.clock(),pending=pending),lease.instance_id))
 
-    def _timeline_get(self,lease: Lease,url: str,size: int,host: str) -> bytes:
-        # The installation writer serializes reservations. Record before I/O
-        # so a crash or a provider failure cannot create a request burst.
+    def _provider_get(self,lease: Lease,url: str,size: int,host: str) -> bytes:
         self._fence(lease)
-        root=_poll_counts(self._row(lease.instance_id)["counts"])
-        root["provider_next_at"]=_stamp(self.clock()+timedelta(seconds=ts.PAGE_GAP_SECONDS))
-        with self.db:
-            self._fence(lease)
-            self.db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",(_json(root),lease.instance_id))
-        return self.get(url,size,host)
+        if lease.author_key is not None:
+            # Preserve the existing timeline pacing reservation before I/O.
+            with self.db:
+                self._fence(lease)
+                root=_poll_counts(self._row(lease.instance_id)["counts"])
+                root["provider_next_at"]=_stamp(self.clock()+timedelta(seconds=ts.PAGE_GAP_SECONDS))
+                self.db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",(_json(root),lease.instance_id))
+
+        def record(ok: bool) -> None:
+            # Count completed discovery fetches, not deferred polls, budget
+            # rejections, unknown interrupted requests or admission retries.
+            with self.db:
+                self._fence(lease,deadline=False)
+                root=_poll_counts(self._row(lease.instance_id)["counts"])
+                _record_activity(root,self.clock(),ok=int(ok),failed=int(not ok))
+                self.db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",(_json(root),lease.instance_id))
+
+        try:
+            result=self.get(url,size,host)
+        except Exception:
+            record(False)
+            raise
+        record(True)
+        return result
 
     def _fail(self,lease: Lease,exc: Exception) -> dict:
         self._fence(lease,deadline=False)
@@ -763,6 +814,7 @@ class Scheduler:
                                       (lease.instance_id,)).fetchone() is not None
             accounting["last_poll_error"]={"at":_stamp(now),"code":code,"detail":detail,
                 "author_url":lease.author_key,"phase":"admission" if admitting else "discovery"}
+            _record_activity(accounting,now,poll_errors=1)
             self.db.execute("""UPDATE connector_runtime SET failure_count=?,error_code=?,due_at=?,lease_until=NULL,counts=?
                             WHERE instance_id=?""",(failures,code,retry_at,_json(accounting),lease.instance_id))
             if lease.author_key is not None:
@@ -808,7 +860,7 @@ class Scheduler:
             if not pending:
                 _,adapter,config=validate(lease.definition,self.registry)
                 limits=PollLimits(**lease.definition.budget.model_dump())
-                transport=(lambda url,size,host:self._timeline_get(lease,url,size,host)) if lease.author_key else self.get
+                transport=lambda url,size,host:self._provider_get(lease,url,size,host)
                 get=scoped_fetch(adapter.hosts(config),transport,limits,time.monotonic()+limits.seconds)
                 context=PollContext(instance_id,lease.cursor,self.clock(),lease.deadline,lease.begin,lease.end,
                                     lease.definition.initial_mode,lease.definition.admission_default,limits,get)
