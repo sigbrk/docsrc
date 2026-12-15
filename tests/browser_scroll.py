@@ -151,8 +151,7 @@ with sync_playwright() as pw:
       const item={actor:"fixture",request_id:"struct",authors:["Focal"],title:"Tweet by @fixture",
         action:"saved",acted_at:"2026-12-15T10:00:00Z",delivery_allowed:true,excerpt:"",
         correction_options:[{action:"withdraw_irrelevant",binding:"f".repeat(64)},
-          {action:"withdraw_ephemeral",binding:"e".repeat(64),retracts_delivery:true},
-          {action:"feedback_ephemeral",binding:"d".repeat(64)}],
+          {action:"withdraw_ephemeral",binding:"e".repeat(64)}],
         tweet_preview:{author:"Focal",handle:"fixture",text:"Focal line\\nAnother line",
           published_at:"2026-12-15T09:00:00Z",url:"https://x.com/fixture/status/42",is_reply:true,
           reply_to:{post:{author:"Parent",handle:"parent",text:"Immediate parent",url:"https://x.com/parent/status/40"}},
@@ -173,13 +172,13 @@ with sync_playwright() as pw:
     assert page.locator("#results .source-title .state-pill").first.inner_text()=="Reply"
     assert not page.locator("#results").get_by_text("Tweet by @fixture",exact=True).count()
     irrelevant_label="Irrelevant — Remove from library & retract delivery"
-    ephemeral_label="Not worth archiving — Remove from library & retract delivery"
+    ephemeral_label="Not worth archiving — Remove from library only"
     feedback_label="Not worth archiving — Feedback only · Leave library & delivery unchanged"
     assert page.get_by_role("button",name=irrelevant_label,exact=True).is_visible()
     assert page.get_by_role("button",name=ephemeral_label,exact=True).is_visible()
-    assert page.get_by_role("button",name=feedback_label,exact=True).is_visible()
+    assert page.get_by_role("button",name=feedback_label,exact=True).count()==0
     assert "consumers may already have processed it" in page.get_by_role("button",name=irrelevant_label,exact=True).get_attribute("title").lower()
-    assert "Do not remove a saved copy or retract delivery" in page.get_by_role("button",name=feedback_label,exact=True).get_attribute("title")
+    assert "preserve existing consumer delivery" in page.get_by_role("button",name=ephemeral_label,exact=True).get_attribute("title")
     page.locator("#results .audit-correction-actions").screenshot(path=".browser-runtime/audit-corrections.png")
     # Destructive correction has the same Undo window as staging/library.
     page.get_by_role("button",name=irrelevant_label,exact=True).click()
@@ -195,8 +194,69 @@ with sync_playwright() as pw:
     page.screenshot(path=".browser-runtime/audit.png",full_page=False)
     # A saved post that has no offers must not imply an existing delivery is retracted.
     page.evaluate("""()=>field("results").replaceChildren(auditCard({...auditFixture,
-      correction_options:[{action:"withdraw_ephemeral",binding:"c".repeat(64),retracts_delivery:false}]}))""")
-    assert page.get_by_role("button",name="Not worth archiving — Remove from library",exact=True).is_visible()
+      correction_options:[{action:"feedback_ephemeral",binding:"c".repeat(64)}]}))""")
+    assert page.get_by_role("button",name=feedback_label,exact=True).is_visible()
     assert not errors,errors
+    # Use a real origin so the browser's sessionStorage survives a real reload.
+    staging=browser.new_page(viewport={"width":1280,"height":820})
+    staging.clock.install()
+    staging.route("**/*",lambda route:route.abort())
+    staging.route("http://fixture.test/dashboard",lambda route:route.fulfill(status=200,content_type="text/html",body=html))
+    staging.goto("http://fixture.test/dashboard")
+    def prepare_staging():
+        staging.add_style_tag(content=(STATIC/"capture.css").read_text())
+        staging.evaluate("window.setInterval=()=>0")
+        staging.add_script_tag(content=js)
+        staging.evaluate("""()=>{
+          selectedCollection='reference';browserSession={installation:'fixture'};
+          field('login-brand').hidden=true;field('dashboard').hidden=false;activePage='staging-page';
+          for(const p of document.querySelectorAll('.dashboard-page'))p.hidden=p.id!==activePage;
+          window.discardCalls=[];
+          const items=["a","b","c"].map(ch=>({candidate_id:ch.repeat(32),revision:1,
+            state:"inbox",retrieval:"ready",created_at:"2026-12-15T10:00:00Z",
+            tweet_preview:{author:"Fixture "+ch,handle:"fixture"+ch,text:"Test post "+ch},
+            outputs:[]}));
+          call=async(path,body)=>{
+            if(path.includes("/navigation-counts"))return {staging:items.length,library:0};
+            if(path.startsWith("/api/v2/staging?")){
+              if(discardCalls.length)throw Error("Simulated list refresh failure");
+              return {items,capacity:{items:items.length,max_items:100,bytes:0,max_bytes:1000},next_offset:null};
+            }
+            if(path.endsWith("/actions")){
+              discardCalls.push(body);return {status:"discarded"};
+            }
+            const id=path.split("/").at(-1);
+            return items.find(x=>x.candidate_id===id);
+          };
+          restoreStageDiscards();return list();
+        }""")
+    prepare_staging()
+    first=staging.locator('[data-candidate="'+"a"*32+'"]')
+    second=staging.locator('[data-candidate="'+"b"*32+'"]')
+    third=staging.locator('[data-candidate="'+"c"*32+'"]')
+    first.get_by_role("button",name="Discard",exact=True).click()
+    assert first.is_hidden()
+    queued=staging.evaluate("readStageDiscards()[0]")
+    assert queued["requests"][0]["candidate_id"]=="a"*32
+    staging.reload()
+    prepare_staging()
+    assert first.is_hidden()
+    assert staging.evaluate("readStageDiscards()[0]")==queued
+    # Another operation must not silently swallow the Discard click.
+    staging.evaluate("stageActionBusy=true")
+    second.get_by_role("button",name="Discard",exact=True).click()
+    assert second.is_hidden()
+    staging.evaluate("stageActionBusy=false")
+    # Verify the notifications sit above the main action row, not across it.
+    rect=staging.locator("#notification-dock").bounding_box()
+    assert rect and rect["y"]<160 and rect["x"]>850,rect
+    third.get_by_role("button",name="Discard",exact=True).click()
+    assert third.is_hidden()
+    staging.locator("#undo-actions button").last.click()
+    assert third.is_visible()
+    staging.clock.fast_forward(31000)
+    staging.wait_for_function("discardCalls.length===2 && readStageDiscards().length===0")
+    assert first.count()==0 and second.count()==0 and third.is_visible()
+    assert staging.evaluate("discardCalls[0].request_id")==queued["requests"][0]["request_id"]
     browser.close()
 print("Browser viewport regression passed.")

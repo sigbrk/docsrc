@@ -419,7 +419,9 @@ def _verified_manifest(library,row):
             raise Conflict("transient payload expired")
         manifest=transient.verified_manifest(library,record)
     else:
-        if source is None or source["visibility"]!="active":
+        # Archival withdrawal need not revoke an already authorized offer.
+        # Explicit delivery revocations above still fence every content read.
+        if source is None or source["visibility"] not in ("active","withdrawn"):
             raise Conflict("version withdrawn or deleted")
         manifest=_manifest(db,row["version_id"])
         library._verify_version(row["version_id"])
@@ -524,8 +526,16 @@ def read_artifact(library: Library, subscription: str, event: str, lease: str, i
         record=library.db.execute("SELECT * FROM delivery_ext_transients WHERE version_id=? AND collection=?",
                                    (row["version_id"],row["collection"])).fetchone()
         return transient.read(library,record,entry)
-    actor=Actor("consumer-"+subscription,frozenset({row["collection"]}))
-    return library.read_artifact(actor,row["source_id"],row["version_id"],entry["role"],entry["name"],row["collection"])
+    # This is the exact immutable archived offer, checked above against
+    # the live lease, revocations, source and manifest. Do not reopen the
+    # withdrawn version to normal library readers or new subscriptions.
+    from .filesystem import verify
+    artifact=library.db.execute("""SELECT a.path,a.sha256,a.size FROM artifacts a
+        JOIN versions v ON v.id=a.version_id JOIN sources s ON s.id=v.source_id
+        WHERE s.collection=? AND s.id=? AND v.id=? AND a.role=? AND a.name=?""",
+        (row["collection"],row["source_id"],row["version_id"],entry["role"],entry["name"])).fetchone()
+    if artifact is None:raise IntegrityError("accepted delivery artifact unavailable")
+    return verify(library._path(artifact["path"]),artifact["sha256"],artifact["size"])
 
 
 def acknowledge(library: Library, subscription: str, event: str, lease: str, ack: str,

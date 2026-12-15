@@ -224,7 +224,7 @@ for(const overlay of [field("notice"),field("undo-actions")])
   });
 
 // Defer irreversible actions; the original fenced request is sent only
-// after the undo window. Closing/reloading the page cancels unsent work.
+// after the undo window. Staging discards also persist until submitted or undone.
 const UNDO_MS=30000,undoActions=new Map();
 function undoScope(){return browserSession?.installation+"|"+selectedCollection;}
 function undoPending(key){return [...undoActions.values()].some(a=>a.scope===undoScope()&&a.keys.includes(key));}
@@ -240,20 +240,20 @@ function cancelPendingUndo(){
   for(const action of [...undoActions.values()])if(!action.submitted)action.cancel();
 }
 window.addEventListener("pagehide",cancelPendingUndo);
-function deferDestructive(label,keys,run,refresh=async()=>{}){
+function deferDestructive(label,keys,run,refresh=async()=>{},{deadline=Date.now()+UNDO_MS,persisted=false,onFinish=()=>{}}={}){
   if(keys.some(undoPending))throw Error("This item already has a pending action.");
-  const id=requestId(),scope=undoScope(),deadline=Date.now()+UNDO_MS;
+  const id=requestId(),scope=undoScope();
   const row=append(field("undo-actions"),"div","");row.className="undo-action";
   const message=append(row,"span","");row.setAttribute("aria-label",label);
   const countdown=()=>{message.textContent=label+" in "+Math.max(0,Math.ceil((deadline-Date.now())/1000))+"s";};
   countdown();const ticker=setInterval(countdown,1000);
-  const finish=()=>preserveViewport(()=>{
-    clearInterval(ticker);clearTimeout(timer);undoActions.delete(id);removeNotice(row);syncUndoRows();
+  const finish=(forget=true)=>preserveViewport(()=>{
+    clearInterval(ticker);clearTimeout(timer);undoActions.delete(id);if(forget)onFinish();removeNotice(row);syncUndoRows();
     if(activePage==="library-page")syncLibrarySelection();
   });
-  const undo=button(row,"Undo",finish);
+  const undo=button(row,"Undo",()=>finish());
   const timer=setTimeout(async()=>{
-    if(scope!==undoScope()||sessionSuspended){finish();return;}
+    if(scope!==undoScope()||sessionSuspended){finish(!persisted);return;}
     undoActions.get(id).submitted=true;clearInterval(ticker);undo.disabled=true;message.textContent=label+"…";
     try{await run();}
     catch(error){field("notice").classList.add("error");field("status").textContent=error.message+" Check current state before retrying.";}
@@ -261,10 +261,10 @@ function deferDestructive(label,keys,run,refresh=async()=>{}){
       // Keep the row hidden until the authoritative refresh has completed.
       // Unhiding then removing it causes a layout jump above the viewport.
       if(scope===undoScope()&&!sessionSuspended)try{await refresh();}catch{/* next refresh reconciles */}
-      finish();
+      finish(!persisted||scope===undoScope()&&!sessionSuspended);
     }
-  },UNDO_MS);
-  undoActions.set(id,{scope,keys,cancel:finish,submitted:false});syncUndoRows();
+  },Math.max(0,deadline-Date.now()));
+  undoActions.set(id,{scope,keys,cancel:()=>finish(!persisted),submitted:false});syncUndoRows();
 }
 function offerUndo(label,undo){
   const scope=undoScope(),row=append(field("undo-actions"),"div","");row.className="undo-action";
@@ -617,7 +617,7 @@ async function connected(session) {
     field("status").textContent="Signed in. Your unsaved edits are unchanged.";
     for(const p of reviewPreviews)if(p.state==="error")queueReviewPreview(p);
     for(const card of stageCards.values())if(card.state==="error")card.state="queued";
-    void pumpReviewPreviews();void pumpStageCards();
+    restoreStageDiscards();void pumpReviewPreviews();void pumpStageCards();
     return;
   }
   const available=session.collections||[];
@@ -639,7 +639,7 @@ async function connected(session) {
     if(document.querySelectorAll(".dashboard-page").length&&[...document.querySelectorAll(".dashboard-page")].some(p=>p.id===requestedPage))activePage=requestedPage;
     if([...document.querySelectorAll("[data-index-view]")].some(p=>p.id===requestedTab))activeIndexTab=requestedTab;
     if(route.get("library")==="tags")activeLibraryTab="tags";
-    await showPage(activePage);
+    restoreStageDiscards();await showPage(activePage);
   }
   else {
     for(const p of document.querySelectorAll(".dashboard-page"))p.hidden=true;
@@ -2930,8 +2930,8 @@ function auditCard(item){
       help:"Record irrelevance, remove the source from normal library access, and retract any delivery offers. Historical bytes remain; consumers may already have processed it."},
     retract_irrelevant:{label:"Irrelevant",effect:"Retract delivery",done:"Irrelevant · Delivery retracted",
       help:"Record irrelevance, revoke delivery and close any associated pending archival review. Consumers may already have processed it."},
-    withdraw_ephemeral:{label:"Not worth archiving",effect:"Remove from library",done:"Not worth archiving · Removed from library",
-      help:"Record that the material is not worth keeping permanently. Withdrawal removes the saved source from normal library access and retracts any delivery offers."},
+    withdraw_ephemeral:{label:"Not worth archiving",effect:"Remove from library only",done:"Not worth archiving · Removed from library; delivery unchanged",
+      help:"Remove the source from normal library access and preserve existing consumer delivery. Recorded historical bytes remain until permanent deletion."},
     feedback_relevant:{label:"Relevant",effect:"Feedback only · No disposition change",done:"Relevant · Feedback recorded only"},
     feedback_irrelevant:{label:"Irrelevant",effect:"Feedback only · No disposition change",done:"Irrelevant · Feedback recorded only"},
     feedback_ephemeral:{label:"Not worth archiving",effect:"Feedback only · Leave library & delivery unchanged",
@@ -2957,8 +2957,7 @@ function auditCard(item){
         }finally{for(const b of controls.querySelectorAll("button"))b.disabled=false;}
       };
       const copy=correctionCopy[option.action]||{label:humanLabel(option.action)};
-      const effect=option.action==="withdraw_ephemeral"&&option.retracts_delivery
-        ?"Remove from library & retract delivery":copy.effect;
+      const effect=copy.effect;
       const control=button(controls,copy.label,()=>{
         if(destructive)deferDestructive("Correcting classifier decision",[row.dataset.undoKey],run);
         else return run();
@@ -3042,20 +3041,71 @@ async function reviewAction(item,action,approval=false,actionId=requestId(),medi
   return call("/api/v2/staging/"+item.candidate_id+"/actions",
     {request_id:actionId,revision:item.revision,action,allow_hosted_vision:approval,...(media?{media}:{}),...(labels?{labels}:{})});
 }
-function queueStageDiscard(items){
-  const scope=undoScope(),ids=items.map(i=>i.candidate_id),count=items.length;
-  const requests=items.map(item=>({item,id:requestId(),path:scopedPath("/api/v2/staging/"+item.candidate_id+"/actions")}));
-  deferDestructive("Discarding "+count+" "+(count===1?"item":"items"),ids.map(id=>"stage:"+id),async()=>{
-    let completed=0;
-    for(const {item,id,path} of requests){
-      if(scope!==undoScope()||sessionSuspended)break;
-      try{const receipt=await call(path,{request_id:id,revision:item.revision,action:"discard",allow_hosted_vision:false});if(receipt.status!=="discarded")throw Error("Discard not confirmed.");completed++;}
-      catch(error){field("notice").classList.add("error");field("status").textContent="Discarded "+completed+" of "+count+". "+error.message;return;}
+// Only staging discards survive a reload. Store identifiers and exact request
+// revisions, not document contents or credentials; never retarget a workspace.
+const STAGE_DISCARDS_KEY="docsrc.pending-stage-discards";
+function readStageDiscards(){
+  return JSON.parse(sessionStorage.getItem(STAGE_DISCARDS_KEY)||"[]");
+}
+function writeStageDiscards(jobs){
+  if(jobs.length)sessionStorage.setItem(STAGE_DISCARDS_KEY,JSON.stringify(jobs));
+  else sessionStorage.removeItem(STAGE_DISCARDS_KEY);
+}
+function restoreStageDiscards(){
+  try{
+    for(const job of readStageDiscards()){
+      if(job.scope===undoScope()&&!job.requests.some(r=>undoPending("stage:"+r.candidate_id)))
+        scheduleStageDiscard(job);
     }
-    field("status").textContent="Discarded "+completed+" of "+count+".";
-  },async()=>{if(activePage==="staging-page")await list(stageOffset);void refreshNavigationCounts();});
+  }catch(error){field("notice").classList.add("error");field("status").textContent="Could not restore pending discards: "+error.message;}
+}
+window.addEventListener("pageshow",()=>{if(browserSession&&!sessionSuspended&&selectedCollection)restoreStageDiscards();});
+function removeDiscardedCard(id){
+  if(activePage!=="staging-page"||stageView==="audit")return;
+  // Fence any list response started before the discard committed. A failed
+  // or superseded refresh must never make a confirmed discard reappear.
+  stageGeneration++;stageListBusy=false;stageSignature="";
+  preserveViewport(()=>{
+    selectedStage.delete(id);
+    stageCards.get(id)?.row.remove();stageCards.delete(id);updateBulk();
+  });
+}
+function scheduleStageDiscard(job){
+  const count=job.requests.length;
+  const ids=job.requests.map(r=>r.candidate_id);
+  deferDestructive("Discarding "+count+" "+(count===1?"item":"items"),ids.map(id=>"stage:"+id),async()=>{
+    let completed=0,firstError="";
+    for(const {candidate_id,revision,request_id} of job.requests){
+      if(job.scope!==undoScope()||sessionSuspended)break;
+      const path=scopedPath("/api/v2/staging/"+candidate_id+"/actions");
+      try{
+        const receipt=await call(path,{request_id,revision,action:"discard",allow_hosted_vision:false});
+        if(!["discarded","forwarded"].includes(receipt.status))throw Error("Discard not confirmed.");
+        completed++;removeDiscardedCard(candidate_id);
+      }catch(error){
+        // A lost HTTP response may follow a successful commit. Reconcile
+        // against the exact candidate, rather than resurrecting a stale row.
+        try{
+          const current=await call(scopedPath("/api/v2/staging/"+candidate_id));
+          if(["discarded","forwarded"].includes(current.state)){completed++;removeDiscardedCard(candidate_id);continue;}
+        }catch{}
+        if(!firstError)firstError=error.message;
+      }
+    }
+    field("notice").classList.toggle("error",completed!==count);
+    field("status").textContent="Discarded "+completed+" of "+count+"."+
+      (completed===count?"":" Remaining items were not discarded. "+firstError);
+  },async()=>{if(activePage==="staging-page"&&stageView!=="audit")await list(stageOffset,true);void refreshNavigationCounts();},
+  {deadline:job.deadline,persisted:true,onFinish:()=>writeStageDiscards(readStageDiscards().filter(j=>j.id!==job.id))});
   for(const id of ids){selectedStage.delete(id);const check=stageCards.get(id)?.row.querySelector(".stage-select input");if(check)check.checked=false;}
   updateBulk();
+}
+function queueStageDiscard(items){
+  const job={id:requestId(),scope:undoScope(),deadline:Date.now()+UNDO_MS,
+    requests:items.map(({candidate_id,revision})=>({candidate_id,revision,request_id:requestId()}))};
+  if(job.requests.some(r=>undoPending("stage:"+r.candidate_id)))throw Error("This item already has a pending action.");
+  writeStageDiscards([...readStageDiscards(),job]);
+  scheduleStageDiscard(job);
 }
 function reviewStatusText(item,action){
   if(item.state==="forwarded")return "Forwarding approved; review is complete.";
@@ -3094,8 +3144,8 @@ async function showStageActionFailure(card,item,action,label,error,feedback,mess
   button(actions,"Inspect operations",()=>showPage("operations-page"),"quiet");
 }
 async function runStageAction(card,item,action,label,key,media=null,labels=null){
-  if(stageActionBusy)return;
   if(action==="discard"){queueStageDiscard([item]);return;}
+  if(stageActionBusy)return;
   const hosted=action==="acquire"&&!!item.input?.vision_model;
   if(hosted&&!confirm("Authorize hosted vision for this candidate (one paid call per configured model, including fallbacks)?"))return;
   stageActionBusy=true;
@@ -3319,8 +3369,8 @@ function updateBulkContent(){
     ["Discard selected","discard",true]]){
     if(!eligible)continue;
     button(box,label,async()=>{
-      if(stageActionBusy)return;
       if(action==="discard"){queueStageDiscard(items);return;}
+      if(stageActionBusy)return;
       stageActionBusy=true;
       for(const c of box.querySelectorAll("button"))c.disabled=true;
       const progress=append(box,"progress","");progress.max=items.length;progress.value=0;progress.setAttribute("aria-label",label);

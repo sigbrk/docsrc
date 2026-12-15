@@ -276,6 +276,43 @@ class AdmissionIntegrationTest(unittest.TestCase):
             self.assertEqual(old["quote"]["text"],focal["quote"]["text"])
             self.assertNotIn("handle",old["quote"])
 
+    def test_archival_correction_preserves_existing_delivery(self):
+        from docsrc.core.admission_corrections import correct_steps
+        from docsrc.core.io_steps import run_inline
+        from docsrc.core.deletion import withdraw
+        self.now=datetime.now(timezone.utc)
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            self.configured(lib)
+            subscriber=delivery.create_subscription(lib,LOCAL_OWNER,"reference","existing","from_now")["id"]
+            scheduler=self.scheduler(lib,self.adapter(("saved",)))
+            scheduler.configure(LOCAL_OWNER,self.fixture())
+            with patch.object(classifier,"infer",return_value=result(assessment())):
+                self.assertIsNone(scheduler.poll(LOCAL_OWNER,"reference-fixture")["error_code"])
+            item=classifier.audit(lib,LOCAL_OWNER,"reference")["items"][0]
+            self.assertEqual({o["action"] for o in item["correction_options"]},
+                             {"withdraw_irrelevant","withdraw_ephemeral"})
+            offer=delivery.pull(lib,subscriber)
+            event=offer["event"]
+            before=delivery.read_artifact(lib,subscriber,event["id"],offer["lease_id"],0)
+            opt=next(o for o in item["correction_options"] if o["action"]=="withdraw_ephemeral")
+            corrected=run_inline(correct_steps(lib,LOCAL_OWNER,"reference",item["actor"],
+                item["request_id"],opt["action"],opt["binding"]))
+            self.assertEqual(corrected["labels"],{"archival_value":"ephemeral"})
+            self.assertEqual(lib.list(LOCAL_OWNER),[])
+            with self.assertRaises(CoreError):
+                lib.read_markdown(LOCAL_OWNER,event["source_id"])
+            self.assertEqual(db.execute("SELECT count(*) FROM delivery_events WHERE kind='withdraw'").fetchone()[0],0)
+            self.assertEqual(delivery.read_artifact(lib,subscriber,event["id"],offer["lease_id"],0),before)
+            from uuid import uuid4
+            delivery.acknowledge(lib,subscriber,event["id"],offer["lease_id"],uuid4().hex,
+                                 event["event_digest"],event["manifest_digest"])
+            later=delivery.create_subscription(lib,LOCAL_OWNER,"reference","later","current")["id"]
+            self.assertIsNone(delivery.pull(lib,later)["event"])
+            # A later explicit ordinary withdrawal still retracts the existing offer.
+            withdraw(lib,LOCAL_OWNER,event["source_id"],event["version_id"])
+            self.assertEqual(delivery.pull(lib,subscriber)["event"]["kind"],"withdraw")
+
     def test_explicit_corrections_change_disposition_and_feed_future_inference(self):
         from docsrc.core.admission_corrections import correct_steps
         from docsrc.core.io_steps import run_inline

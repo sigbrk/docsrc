@@ -111,7 +111,9 @@ fieldset textarea{width:min(100%,620px)}
 .login-brand h1{font-size:28px;margin:0}
 .login-card{max-width:440px;margin:auto;display:grid}
 .login-card label{display:flex;flex-direction:column;align-items:stretch}
-#notice{position:fixed;bottom:18px;right:18px;max-width:min(650px,calc(100vw - 36px));z-index:50;display:flex;align-items:center;gap:14px;border:1px solid var(--border-strong);border-left:3px solid var(--accent);border-radius:9px;background:var(--surface);padding:11px 12px;box-shadow:0 6px 25px #0002}
+#notification-dock{position:fixed;top:calc(var(--top-height) + 12px);right:12px;width:max-content;max-width:min(360px,calc(100vw - 24px));max-height:45dvh;overflow:auto;z-index:51;display:grid;gap:8px;pointer-events:none;overflow-anchor:none}
+#notification-dock :is(button,a){pointer-events:auto}
+#notice{grid-row:1;display:flex;align-items:center;gap:14px;border:1px solid var(--border-strong);border-left:3px solid var(--accent);border-radius:9px;background:var(--surface);padding:11px 12px;box-shadow:0 6px 25px #0002}
 #notice:has(#status:empty){display:none}
 #notice.error{border-left-color:var(--danger)}
 #status{margin:0;font-size:13px;overflow-wrap:anywhere}
@@ -722,7 +724,8 @@ label.classifier-check{display:flex;flex-direction:row;align-items:center;justif
 .consumer-copy-value{display:block;width:100%;resize:vertical;font-family:ui-monospace,monospace}
 #consumer-list{margin:14px 0}
 
-#undo-actions{position:fixed;bottom:92px;right:18px;max-width:min(600px,calc(100vw - 36px));z-index:51;display:grid;gap:8px}
+#undo-actions{grid-row:2;display:flex;flex-direction:column-reverse;gap:8px}
+#undo-actions:empty{display:none}
 .undo-action{display:flex;align-items:center;justify-content:space-between;gap:14px;background:var(--surface);border:1px solid var(--border-strong);border-radius:9px;padding:9px 12px;box-shadow:0 6px 25px #0002}
 [data-undo-pending],.stage-states:empty{display:none!important}
 

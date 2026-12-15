@@ -72,37 +72,41 @@ def _manifest_digest(library: Library, version: str) -> str:
     return fingerprint([dict(a) for a in library._artifacts(version)])
 
 
-def _event(library: Library, collection: str, source_id: str, version: str, kind: str) -> None:
+def _event(library: Library, collection: str, source_id: str, version: str, kind: str, *, retract_delivery: bool=True) -> None:
     library.db.execute("INSERT OR IGNORE INTO lifecycle_events VALUES (?,?,?,?,?,?,?)",
                        (uuid4().hex,collection,source_id,version,kind,_manifest_digest(library,version),_now()))
-    from .delivery import register_revocation
-    register_revocation(library,collection,source_id,version,kind)
+    if retract_delivery:
+        from .delivery import register_revocation
+        register_revocation(library,collection,source_id,version,kind)
 
 
 def withdraw(library: Library, actor: Actor, source_id: str, expected_version: str,
-             collection: str="reference") -> dict:
+             collection: str="reference", *, retract_delivery: bool=True) -> dict:
     _authorize(actor,collection)
     from .collections import require_collection_writable
     require_collection_writable(library.db,collection)
     source=_source(library,collection,source_id)
     if source["current_version_id"]!=expected_version:
         raise Conflict("current version changed; inspect before withdrawing")
-    if source["visibility"]=="withdrawn":
+    already_withdrawn=source["visibility"]=="withdrawn"
+    if already_withdrawn and not retract_delivery:
         return {"source_id":source_id,"status":"withdrawn","version_id":expected_version}
-    if source["visibility"]!="active" or _blockers(library,collection):
+    if source["visibility"] not in ("active","withdrawn") or _blockers(library,collection):
         raise Conflict("settle unfinished operations before withdrawal")
     from .author_views import invalidate, refresh_enabled
     from .semantic_notes import restore_current
-    restore_current(library,collection,source_id,expected_version)
-    invalidate(library,collection,source_id=source_id)
+    if not already_withdrawn:
+        restore_current(library,collection,source_id,expected_version)
+        invalidate(library,collection,source_id=source_id)
     with library.db:
         # Historical receipts and exact bytes remain, but normal reads are fenced.
         for row in library.db.execute("SELECT id FROM versions WHERE source_id=?",(source_id,)).fetchall():
-            _event(library,collection,source_id,row["id"],"withdraw")
-        from .delivery import register_revocation
-        for row in library.db.execute("SELECT version_id FROM delivery_ext_transients WHERE collection=? AND source_id=?",
-                                      (collection,source_id)).fetchall():
-            register_revocation(library,collection,source_id,row["version_id"],"withdraw")
+            _event(library,collection,source_id,row["id"],"withdraw",retract_delivery=retract_delivery)
+        if retract_delivery:
+            from .delivery import register_revocation
+            for row in library.db.execute("SELECT version_id FROM delivery_ext_transients WHERE collection=? AND source_id=?",
+                                          (collection,source_id)).fetchall():
+                register_revocation(library,collection,source_id,row["version_id"],"withdraw")
         library.db.execute("UPDATE sources SET visibility='withdrawn' WHERE id=?",(source_id,))
         clear_projection(library.db,source_id)
     refresh_enabled(library,collection)

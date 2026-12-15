@@ -69,13 +69,7 @@ def _targets(db,collection,item):
         saved=_saved(db,collection,principal,request)
         if saved:
             target["withdraw_irrelevant"]=saved
-            # Existing withdrawal also retracts offers. Always name that
-            # consequence in the UI; offer archival feedback without touching
-            # existing delivery when the owner wants to preserve it.
-            offers=db.execute("""SELECT 1 FROM consumer_deliveries d JOIN delivery_events e ON e.id=d.event_id
-                WHERE d.collection=? AND e.version_id=? LIMIT 1""",(collection,saved["version_id"])).fetchone()
-            target["withdraw_ephemeral"]={**saved,"has_offers":bool(offers)}
-            if offers:target["feedback_ephemeral"]={}
+            target["withdraw_ephemeral"]=saved
     elif item["action"] in {"forwarded","forwarded_review"}:
         forwarded=_forwarded(db,collection,principal,request,item)
         if forwarded:
@@ -99,8 +93,7 @@ def _binding(collection,item,action,target):
 
 
 def options(db,collection,item):
-    return [{"action":action,"binding":_binding(collection,item,action,target),
-             **({"retracts_delivery":target["has_offers"]} if action=="withdraw_ephemeral" else {})}
+    return [{"action":action,"binding":_binding(collection,item,action,target)}
             for action,target in _targets(db,collection,item).items()]
 
 
@@ -136,7 +129,7 @@ def correct_steps(library,actor: Actor,collection: str,principal: str,request: s
         labels={"relevance":"irrelevant"}
     if action in {"withdraw_ephemeral","feedback_ephemeral"}:labels={"archival_value":"ephemeral"}
     if action in {"withdraw_irrelevant","withdraw_ephemeral"}:
-        withdraw(library,actor,target["source_id"],target["version_id"],collection)
+        withdraw(library,actor,target["source_id"],target["version_id"],collection,retract_delivery=action=="withdraw_irrelevant")
     elif action=="retract_irrelevant":
         transient.revoke(library,actor,collection,target["version_id"])
         if target["stage"]:
