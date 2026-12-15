@@ -15,7 +15,7 @@ from uuid import uuid4
 import xml.etree.ElementTree as ET
 
 from .admission_policy import (
-    BatchJudgments,ClassifierSettings,Judgment,SourcePolicy,disposition,rubric_digest,uncertain,
+    BatchJudgments,ClassifierSettings,Judgment,ResolvedSourcePolicy,disposition,rubric_digest,uncertain,
 )
 from .collections import require_collection_writable
 from .commands import Actor,Conflict,CoreError,IntegrityError
@@ -208,9 +208,9 @@ def _schema() -> dict:
     return obj({"results":{"type":"array","items":item}})
 
 
-def _policy(plan: dict,entry: dict) -> tuple[SourcePolicy,str]:
+def _policy(plan: dict,entry: dict) -> tuple[ResolvedSourcePolicy,str]:
     snapshot=plan["policies"][entry["policy_key"]]
-    return SourcePolicy.model_validate(snapshot["policy"]),snapshot["monitoring_reason"]
+    return ResolvedSourcePolicy.model_validate(snapshot["policy"]),snapshot["monitoring_reason"]
 
 
 def _identity(entry: dict) -> str:

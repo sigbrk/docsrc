@@ -274,7 +274,11 @@ async function waitUntil(check, description, timeout=30000) {
     assert.equal(await authorInline.locator(".classifier-criteria").count(),0);
     await authorInline.getByLabel("Archive policy",{exact:true}).selectOption("all_relevant");
     await authorInline.getByText("Classification examples",{exact:true}).waitFor();
-    await authorInline.getByLabel("Inherit negative examples",{exact:true}).uncheck();
+    assert.equal(await authorInline.getByLabel("Inherit negative examples",{exact:true}).count(),0);
+    assert.equal(await authorInline.getByLabel("Inherit research interests",{exact:true}).count(),0);
+    assert.equal(await authorInline.getByLabel("Research interests",{exact:true}).inputValue(),"");
+    const negativeExamples=authorInline.locator(".classifier-example-group").filter({hasText:"Negative examples"});
+    assert.equal(await authorInline.getByRole("button",{name:"Choose from posts",exact:true}).count(),3);
     const examplesPattern="**/staging/examples?*";
     await page.route(examplesPattern,route=>{
       const state=new URL(route.request().url()).searchParams.get("state");
@@ -284,7 +288,7 @@ async function waitUntil(check, description, timeout=30000) {
           excerpt:"**Bold** FC\\-BGA 1\\.0",preview_nodes:[["p",[["strong",["Bold"]]," FC-BGA 1.0"]]],truncated:false}]:[]}});
     });
     try{
-      await authorInline.getByRole("button",{name:"Choose from posts",exact:true}).click();
+      await negativeExamples.getByRole("button",{name:"Choose from posts",exact:true}).click();
       const initialPicker=page.getByRole("dialog",{name:"Choose classification example"});
       assert.equal(await initialPicker.getByRole("button",{name:"Rejected",exact:true}).getAttribute("aria-pressed"),"true");
       assert.equal(await initialPicker.evaluate(el=>{
@@ -293,7 +297,7 @@ async function waitUntil(check, description, timeout=30000) {
       }),true,"Picker reuses existing dialog styling");
       await initialPicker.getByRole("button",{name:"Use as example",exact:true}).click();
       assert.equal(await authorInline.getByLabel("Negative examples excerpt",{exact:true}).inputValue(),"Synthetic off-topic post");
-      await authorInline.getByRole("button",{name:"Choose from posts",exact:true}).click();
+      await negativeExamples.getByRole("button",{name:"Choose from posts",exact:true}).click();
       const picker=page.getByRole("dialog",{name:"Choose classification example"});
       await picker.getByRole("button",{name:"Saved",exact:true}).click();
       await picker.getByRole("searchbox",{name:"Search saved posts"}).waitFor();
@@ -301,7 +305,7 @@ async function waitUntil(check, description, timeout=30000) {
       assert.equal(await picker.locator(".rendered-markdown").innerText(),"Bold FC-BGA 1.0");
       await page.keyboard.press("Escape");
       await picker.waitFor({state:"detached"});
-      await authorInline.getByRole("button",{name:"Choose from posts",exact:true}).click();
+      await negativeExamples.getByRole("button",{name:"Choose from posts",exact:true}).click();
       await picker.waitFor({state:"visible"});
       await page.mouse.click(1,1);
       await picker.waitFor({state:"detached"});
@@ -360,10 +364,28 @@ async function waitUntil(check, description, timeout=30000) {
       assert.equal(await classifierForm.getByLabel("Research interests",{exact:true}).isVisible(),false);
       await classifierForm.getByLabel("Archive policy",{exact:true}).selectOption("all_relevant");
       await classifierForm.getByLabel("Research interests",{exact:true}).fill("Synthetic test research");
+      // Collection and author configuration are independent drafts.
+      await firstAuthor.getByRole("button",{name:"Edit",exact:true}).click();
+      const alongside=firstAuthor.locator(".connector-inline-editor");
+      await alongside.getByLabel("Research interests",{exact:true}).fill("Only author-specific guidance");
+      assert.equal(await alongside.getByLabel("Relevance boundaries",{exact:true}).inputValue(),"");
+      assert.equal(await alongside.getByLabel("Inherit research interests",{exact:true}).count(),0);
+      await alongside.getByRole("button",{name:"Save changes",exact:true}).click();
+      await alongside.waitFor({state:"detached"});
+      assert.equal(await classifierForm.getByLabel("Research interests",{exact:true}).inputValue(),"Synthetic test research");
+      await firstAuthor.getByRole("button",{name:"Edit",exact:true}).click();
+      await alongside.getByLabel("Research interests",{exact:true}).fill("Unsaved author draft");
       // All test connectors remain paused; no hosted request is made.
       await classifierForm.getByLabel("Enable admission classifier",{exact:true}).check();
       await classifierForm.getByRole("button",{name:"Save classifier settings",exact:true}).click();
       await classifierForm.waitFor({state:"detached"});
+      assert.equal(await alongside.getByLabel("Research interests",{exact:true}).inputValue(),"Unsaved author draft");
+      await alongside.getByRole("button",{name:"Cancel",exact:true}).click();
+      await alongside.waitFor({state:"detached"});
+      const authorConfig=cli("connectors","list").items.find(x=>x.id==="reference-twitter")
+        .definition.settings.accounts[0].policy.classifier;
+      assert.equal(authorConfig.research_interests,"Only author-specific guidance");
+      assert.equal(authorConfig.relevance_boundaries,"");
       const config=cli("connectors","classifier");
       assert.equal(config.config.model,"codex:fixture-admission@low");
       assert.equal(config.config.enabled,true);

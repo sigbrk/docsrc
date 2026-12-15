@@ -505,7 +505,7 @@ function switchCollection(value) {
     field("collection-select").value=selectedCollection||"";
     throw Error("Resolve the pending capture before switching collections.");
   }
-  if((connectorEditPanel?.isConnected&&connectorEditPanel.querySelector("form")||authorDrafts.size)&&
+  if((connectorEditPanel?.isConnected&&connectorEditPanel.querySelector("form")||classifierEditPanel?.isConnected||authorDrafts.size)&&
       !confirm("Discard unsaved connector edits and switch collections?")){
     field("collection-select").value=selectedCollection||"";return;
   }
@@ -740,7 +740,7 @@ field("delivery-retention").onsubmit=report(async()=>{
 });
 let connectorKinds=[];
 let connectorLoad=0,connectorStatusLoad=0,connectorSignature="",connectorItems=[];
-let connectorEditPanel=null,connectorScheduler=null,connectorClassifier=null,classifierSignature="";
+let connectorEditPanel=null,classifierEditPanel=null,connectorScheduler=null,connectorClassifier=null,classifierSignature="";
 const authorDrafts=new Map();
 let authorSaveBusy=null;
 const authorDraftKey=(item,url)=>item.generation+":"+(url||"").toLowerCase();
@@ -796,7 +796,7 @@ async function refreshConnectors(){
   }
 }
 async function connectors() {
-  if(connectorEditPanel?.isConnected&&connectorEditPanel.querySelector("form")||authorDrafts.size){
+  if(connectorEditPanel?.isConnected&&connectorEditPanel.querySelector("form")||classifierEditPanel?.isConnected||authorDrafts.size){
     await refreshConnectors();return;
   }
   const generation=++connectorLoad;
@@ -807,7 +807,7 @@ async function connectors() {
   create.disabled=true;
   connectorKinds=[];
   const panel=field("connector-list");panel.replaceChildren();
-  field("connector-editor").replaceChildren();connectorEditPanel=null;
+  field("connector-editor").replaceChildren();connectorEditPanel=null;classifierEditPanel=null;
   quietText(panel,"Loading connector catalogue…");
   let data;
   try{
@@ -850,8 +850,10 @@ function legacySourcePolicy(value){
 }
 function resolveSourcePolicy(parent,override){
   const fields=Object.fromEntries(Object.entries(override||{}).filter(([k,v])=>k!=="classifier"&&v!=null));
-  const rubric=Object.fromEntries(Object.entries(override?.classifier||{}).filter(([k,v])=>v!=null));
-  return {...parent,...fields,classifier:{...parent.classifier,...rubric}};
+  const addition=override?.classifier||{},rubric={...parent.classifier};
+  for(const [key] of rubricFields)rubric[key]=[rubric[key],addition[key]].filter(v=>v?.trim()).join("\n\n");
+  for(const [key] of exampleGroups)rubric[key]=[...(rubric[key]||[]),...(addition[key]||[])];
+  return {...parent,...fields,classifier:rubric};
 }
 function connectorPolicy(definition){
   return resolveSourcePolicy(collectionPolicy(),definition.policy??legacySourcePolicy(definition.admission_default));
@@ -974,29 +976,24 @@ function classifierPolicyEditor(parent,value,parentPolicy,{baseline=false,prefix
   archive.addEventListener("input",syncCriteriaVisibility);
   syncCriteriaVisibility();
   append(criteria,"h5","Classification criteria");
+  if(!baseline)quietText(criteria,exampleSource?"Add only author-specific guidance. Collection and connector criteria and examples always apply.":
+    "Add only connector-specific guidance. Collection criteria and examples always apply.");
   for(const [key,label] of rubricFields){
     const group=append(criteria,"div","");group.className="classifier-rubric-field";
     const header=append(group,"div","");header.className="row-heading";
     append(header,"strong",label);
-    const toggle=baseline?null:classifierControl(header,"Inherit "+label.toLowerCase(),rubric[key]==null,{type:"checkbox"});
-    if(toggle)toggle.parentElement.lastChild.textContent="Inherit";
-    let draft=rubric[key]??parentPolicy().classifier[key]??"";
-    const input=append(group,"textarea","");input.rows=3;input.maxLength=4096;input.setAttribute("aria-label",label);input.value=draft;
+    const input=append(group,"textarea","");input.rows=3;input.maxLength=4096;input.setAttribute("aria-label",label);
+    input.value=rubric[key]??"";
     help(input,rubricHelp[key]);header.title=rubricHelp[key];
-    const refresh=()=>{input.disabled=!!toggle?.checked;if(input.disabled)input.value=parentPolicy().classifier[key]||"";};
-    if(toggle)toggle.onchange=()=>{if(toggle.checked)draft=input.value;else input.value=draft;refresh();};
-    input.oninput=()=>{if(!toggle?.checked)draft=input.value;};
-    editors.push({key,read:()=>toggle?.checked?null:input.value,refresh});refresh();
+    editors.push({key,read:()=>input.value});
   }
   const examples=append(criteria,"div","");examples.className="classifier-examples-section";
   append(examples,"h5","Classification examples");
   for(const [key,label] of exampleGroups){
     const group=append(examples,"div","");group.className="classifier-example-group";
     const header=append(group,"div","");header.className="row-heading";append(header,"strong",label);
-    const toggle=baseline?null:classifierControl(header,"Inherit "+label.toLowerCase(),rubric[key]==null,{type:"checkbox"});
-    if(toggle)toggle.parentElement.lastChild.textContent="Inherit";
     const body=append(group,"div","");body.className="classifier-examples";
-    let entries=[],draft=JSON.parse(JSON.stringify(rubric[key]??parentPolicy().classifier[key]??[])),shown=null;
+    let entries=[];
     const readExamples=()=>entries.map(e=>e.read());
     function addExample(example={}){
       const row=append(body,"div","");row.className="classifier-example";
@@ -1017,38 +1014,23 @@ function classifierPolicyEditor(parent,value,parentPolicy,{baseline=false,prefix
         horizon:horizon.disabled?null:horizon.value||null,explanation:explanation.value})};
       entries.push(entry);button(row,"Remove example",()=>{entries=entries.filter(x=>x!==entry);row.remove();},"quiet danger");
     }
-    function edit(values){
-      body.replaceChildren();entries=[];for(const example of values)addExample(example);
-      button(body,"Add example",()=>{if(entries.length>=12)throw Error("Maximum 12 examples per group.");addExample();});
-      if(exampleSource){
-        const browse=button(body,"Choose from posts",()=>{
-          const source=exampleSource();
-          if(!source.author.trim())throw Error("Enter an author first.");
+    for(const example of rubric[key]||[])addExample(example);
+    button(body,"Add example",()=>{if(entries.length>=12)throw Error("Maximum 12 examples per group.");addExample();});
+    if(exampleSource){
+      const browse=button(body,"Choose from posts",()=>{
+        const source=exampleSource();
+        if(!source.author.trim())throw Error("Enter an author first.");
+        if(entries.length>=12)throw Error("Maximum 12 examples per group.");
+        chooseClassificationExample(source,key,item=>{
+          if(!body.isConnected||JSON.stringify(source)!==JSON.stringify(exampleSource()))throw Error("Author changed; reopen the example picker.");
           if(entries.length>=12)throw Error("Maximum 12 examples per group.");
-          chooseClassificationExample(source,key,item=>{
-            if(!body.isConnected||JSON.stringify(source)!==JSON.stringify(exampleSource()))throw Error("Author changed; reopen the example picker.");
-            if(entries.length>=12)throw Error("Maximum 12 examples per group.");
-            if(readExamples().some(example=>example.excerpt===item.excerpt))throw Error("This example is already included.");
-            addExample({excerpt:item.excerpt,relevance:key==="positive_examples"?"relevant":key==="negative_examples"?"irrelevant":"uncertain"});
-          });
+          if(readExamples().some(example=>example.excerpt===item.excerpt))throw Error("This example is already included.");
+          addExample({excerpt:item.excerpt,relevance:key==="positive_examples"?"relevant":key==="negative_examples"?"irrelevant":"uncertain"});
         });
-        help(browse,"Choose a saved, rejected, set-aside or inbox post from this exact author. The example is saved when you save the editor.");
-      }
+      });
+      help(browse,"Choose a saved, rejected, set-aside or inbox post from this exact author. The example is saved when you save the editor.");
     }
-    function refresh(){
-      if(toggle?.checked){
-        const inherited=parentPolicy().classifier[key]||[],signature=JSON.stringify(inherited);
-        if(signature!==shown){
-          shown=signature;body.replaceChildren();entries=[];
-          if(inherited.length)for(const example of inherited)quietText(body,example.excerpt+" · "+
-            [example.relevance,example.archival_value,example.time_sensitivity,example.horizon].filter(Boolean).map(humanLabel).join(" · "));
-          else quietText(body,"No inherited examples.");
-        }
-      }else if(shown!==null){shown=null;edit(draft);}
-    }
-    if(toggle)toggle.onchange=()=>{if(toggle.checked)draft=readExamples();refresh();};
-    if(toggle?.checked)refresh();else edit(draft);
-    editors.push({key,read:()=>toggle?.checked?null:readExamples(),refresh});
+    editors.push({key,read:readExamples});
   }
   function refresh(){
     syncCriteriaVisibility();
@@ -1057,7 +1039,6 @@ function classifierPolicyEditor(parent,value,parentPolicy,{baseline=false,prefix
       input.options[0].textContent="Inherit · "+(choices.find(([k])=>String(inherited[key])===k)?.[1]||String(inherited[key]));
     const selectedArchive=archive.value||inherited.archive;
     description.textContent=archiveChoices.find(([k])=>k===selectedArchive)?.[2]||"";
-    editors.forEach(e=>e.refresh());
     syncCriteriaVisibility();
   }
   // A newly entered connector override also updates its author's inherited
@@ -1065,6 +1046,7 @@ function classifierPolicyEditor(parent,value,parentPolicy,{baseline=false,prefix
   const refreshAttached=()=>{if(panel.isConnected)refresh();};
   panel.closest("form")?.addEventListener("input",refreshAttached);
   panel.closest("form")?.addEventListener("change",refreshAttached);
+  panel.addEventListener("policyrefresh",refreshAttached);
   refresh();
   return ()=>({admission:admission.value||null,archive:archive.value||null,
     delivery_enabled:delivery.value===""?null:delivery.value==="true",
@@ -1078,17 +1060,21 @@ function classificationCounts(parent,classification){
   if(parts.length)quietText(parent,"Admission decisions: "+parts.join(" · "));
 }
 function renderConnectorClassifier(value){
-  if(value)connectorClassifier=value;
+  const revision=connectorClassifier?.revision;
+  if(value&&(revision==null||value.revision>=revision))connectorClassifier=value;
+  if(connectorClassifier?.revision!==revision)
+    for(const editor of document.querySelectorAll("#connector-list .classifier-policy-editor,#connector-editor .classifier-policy-editor"))
+      editor.dispatchEvent(new Event("policyrefresh"));
   const panel=field("connector-classifier");
   if(!connectorClassifier){panel.hidden=true;return;}
-  if(connectorEditPanel?.isConnected&&panel.contains(connectorEditPanel))return;
-  const signature=JSON.stringify([connectorClassifier,!!connectorEditPanel,authorDrafts.size>0]);
+  if(classifierEditPanel?.isConnected)return;
+  const signature=JSON.stringify([connectorClassifier,!!connectorEditPanel]);
   if(signature===classifierSignature&&!panel.hidden)return;
   classifierSignature=signature;panel.hidden=false;panel.replaceChildren();
   const config=connectorClassifier.config;
   const heading=append(panel,"div","");heading.className="row-heading";
   append(heading,"strong","Admission classifier");badge(heading,config.enabled?"Enabled":"Disabled",config.enabled?"good":"neutral");
-  const edit=button(heading,"Classifier settings",()=>classifierEditor(panel));edit.disabled=!!connectorEditPanel||authorDrafts.size>0;
+  const edit=button(heading,"Classifier settings",()=>classifierEditor(panel));edit.disabled=!!connectorEditPanel;
   quietText(panel,policyLine(config.defaults));
   if(config.enabled){
     const usage=connectorClassifier.usage||{};
@@ -1157,8 +1143,11 @@ function appendClassifierModel(parent,value){
 function classifierEditor(parent){
   const snapshot=connectorClassifier;
   if(!snapshot)throw Error("Classifier settings unavailable.");
+  if(classifierEditPanel?.isConnected)return;
   const panel=append(parent,"div","");panel.className="connector-inline-editor";
-  beginConnectorEditor(panel);append(panel,"h3","Collection admission classifier");
+  classifierEditPanel=panel;
+  const launch=parent.querySelector("button");if(launch)launch.disabled=true;
+  append(panel,"h3","Collection admission classifier");
   const form=append(panel,"form","");form.className="classifier-settings-form";
   const config=snapshot.config;
   const model=classifierSection(form,"Model");
@@ -1199,7 +1188,7 @@ function classifierEditor(parent){
   const readPolicy=classifierPolicyEditor(form,config.defaults,()=>basePolicy,{baseline:true});
   const actions=append(form,"div","");actions.className="toolbar";
   const save=append(actions,"button","Save classifier settings");save.type="submit";save.className="primary";
-  const cancel=button(actions,"Cancel",closeConnectorEditor);
+  const cancel=button(actions,"Cancel",closeClassifierEditor);
   form.onsubmit=report(async()=>{
     if(save.disabled)return;
     const updated={...config,enabled:enabled.checked,allow_hosted:enabled.checked,model:modelSelection("classifier"),
@@ -1207,10 +1196,20 @@ function classifierEditor(parent){
       thresholds:Object.fromEntries(Object.entries(thresholds).map(([k,read])=>[k,read()])),defaults:readPolicy()};
     save.disabled=cancel.disabled=true;
     try{
-      connectorClassifier=await call("/api/v2/connectors/classifier",{revision:snapshot.revision,config:updated});
-      closeConnectorEditor();field("status").textContent="Classifier settings saved.";
+      const committed=await call("/api/v2/connectors/classifier",{revision:snapshot.revision,config:updated});
+      renderConnectorClassifier(committed);
+      closeClassifierEditor();field("status").textContent="Classifier settings saved.";
     }finally{save.disabled=cancel.disabled=false;}
   });
+}
+function closeClassifierEditor(){
+  const panel=classifierEditPanel;classifierEditPanel=null;
+  if(modelPickers.classifier&&panel?.contains(modelPickers.classifier.container)){
+    closeModelPicker(modelPickers.classifier);delete modelPickers.classifier;
+  }
+  panel?.remove();classifierSignature="";connectorSignature="";
+  renderConnectorClassifier(connectorClassifier);
+  renderConnectors(connectorItems,true);
 }
 function connectorProviderName(kind){
   return ({twitter:"X / Twitter",rss:"RSS",pubmed:"PubMed"})[kind]||humanLabel(kind);
@@ -1557,13 +1556,11 @@ function beginConnectorEditor(panel){
     throw Error("Save or cancel the open connector editor first.");
   connectorEditPanel=panel;panel.replaceChildren();
   classifierSignature="";
-  for(const control of document.querySelectorAll("#connector-list button,#connector-new,#connector-classifier button"))control.disabled=true;
+  for(const control of document.querySelectorAll("#connector-list button,#connector-new"))control.disabled=true;
+  renderConnectorClassifier(connectorClassifier);
 }
 function closeConnectorEditor(){
   const panel=connectorEditPanel;connectorEditPanel=null;
-  if(modelPickers.classifier&&panel?.contains(modelPickers.classifier.container)){
-    closeModelPicker(modelPickers.classifier);delete modelPickers.classifier;
-  }
   panel?.replaceChildren();connectorSignature="";classifierSignature="";
   renderConnectorClassifier(connectorClassifier);
   renderConnectors(connectorItems);

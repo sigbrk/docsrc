@@ -10,8 +10,8 @@ from unittest.mock import patch
 from pydantic import ValidationError
 from docsrc.core import admission_classifier as classifier, delivery, transient
 from docsrc.core.admission_policy import (
-    BatchJudgments, ClassifierSettings, Judgment, PolicyOverride, Rubric, RubricOverride,
-    SourcePolicy, Thresholds, disposition, legacy_override, uncertain,
+    BatchJudgments, ClassifierSettings, Judgment, PolicyOverride, Rubric, RubricAddition,
+    SourcePolicy, ResolvedSourcePolicy, Example, Thresholds, disposition, legacy_override, uncertain,
 )
 from docsrc.core.commands import LOCAL_OWNER, Actor, Conflict, CoreError, ReviewCommand, IntakeRequest
 from docsrc.core.installation import open_installation
@@ -38,18 +38,29 @@ def result(*rows):
 
 
 class PolicyTest(unittest.TestCase):
-    def test_inheritance_and_legacy_mapping(self):
+    def test_additive_rubrics_and_independent_policy_inheritance(self):
+        first=Example(excerpt="Collection sample",relevance="relevant")
+        second=Example(excerpt="Connector sample",relevance="relevant")
+        third=Example(excerpt="Author sample",relevance="relevant")
         parent=SourcePolicy(admission="automatic",archive="all_relevant",
-                            classifier=Rubric(research_interests="Economic history",archival_criteria="Keep evidence"))
+            classifier=Rubric(research_interests="Economic history",relevance_boundaries="No spam",
+                archival_criteria="Keep evidence",positive_examples=[first],negative_examples=[first]))
         connector=parent.resolve(PolicyOverride(archive="relevant_and_durable",
-                                  classifier=RubricOverride(relevance_boundaries="No gossip")))
+            classifier=RubricAddition(research_interests="Credit cycles",relevance_boundaries="No gossip",
+                positive_examples=[second])))
         author=connector.resolve(PolicyOverride(delivery_enabled=False,
-                               classifier=RubricOverride(research_interests="Credit cycles",positive_examples=[])))
+            classifier=RubricAddition(research_interests="Market structure",archival_criteria="   ",
+                positive_examples=[third],negative_examples=[])))
         self.assertEqual(author.archive,"relevant_and_durable")
         self.assertFalse(author.delivery_enabled)
-        self.assertEqual(author.classifier.relevance_boundaries,"No gossip")
+        self.assertEqual(author.classifier.research_interests,"Economic history\n\nCredit cycles\n\nMarket structure")
+        self.assertEqual(author.classifier.relevance_boundaries,"No spam\n\nNo gossip")
         self.assertEqual(author.classifier.archival_criteria,"Keep evidence")
+        self.assertEqual(author.classifier.positive_examples,[first,second,third])
+        self.assertEqual(author.classifier.negative_examples,[first])
+        self.assertEqual(author,ResolvedSourcePolicy.model_validate(author.model_dump()))
         self.assertEqual(parent.classifier.research_interests,"Economic history")
+        self.assertEqual(parent.classifier.positive_examples,[first])
         self.assertEqual(parent.resolve(legacy_override(AdmissionPolicy.AUTO_SAVE)).archive,"all")
         self.assertEqual(parent.resolve(legacy_override(AdmissionPolicy.CLASSIFY)).admission,"review")
         self.assertEqual(SourcePolicy().admission,"review")
@@ -57,6 +68,21 @@ class PolicyTest(unittest.TestCase):
             ClassifierSettings(enabled=True)
         with self.assertRaises(ValidationError):
             ClassifierSettings(daily_cost_usd=1)
+
+    def test_additive_rubrics_keep_local_and_resolved_limits(self):
+        examples=[Example(excerpt=str(i),relevance="relevant") for i in range(12)]
+        parent=SourcePolicy(classifier=Rubric(research_interests="a"*4096,positive_examples=examples))
+        addition=PolicyOverride(classifier=RubricAddition(research_interests="b"*4096,positive_examples=examples))
+        resolved=parent.resolve(addition).resolve(addition)
+        self.assertEqual(len(resolved.classifier.research_interests),3*4096+4)
+        self.assertEqual(len(resolved.classifier.positive_examples),36)
+        self.assertEqual(ResolvedSourcePolicy.model_validate(resolved.model_dump()),resolved)
+        with self.assertRaises(ValidationError):
+            ClassifierSettings.model_validate({"defaults":resolved.model_dump()})
+        with self.assertRaises(ValidationError):
+            RubricAddition(research_interests="a"*4097)
+        with self.assertRaises(ValidationError):
+            RubricAddition(positive_examples=examples+[examples[0]])
 
     def test_thresholds_and_decisions(self):
         cases=[
@@ -108,6 +134,35 @@ class AdmissionIntegrationTest(unittest.TestCase):
         return FixtureAdapter(lambda _,ctx:PollResult(tuple(
             replace(discovery(ctx,key,text=text+" "+key),resolved_policy=ctx.policy,author_key="fixture-author")
             for key in keys),{"opaque":[1]},"complete_window"))
+
+    def test_frozen_inference_receives_all_three_rubric_scopes(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            collection=Example(excerpt="collection-example",relevance="relevant")
+            connector=Example(excerpt="connector-example",relevance="relevant")
+            author=Example(excerpt="author-example",relevance="relevant")
+            config=ClassifierSettings(enabled=True,allow_hosted=True,
+                defaults=SourcePolicy(admission="review",archive="all_relevant",
+                    classifier=Rubric(research_interests="collection-criteria",positive_examples=[collection])))
+            classifier.configure(lib,LOCAL_OWNER,"reference",0,config)
+            def discover(_,ctx):
+                effective=ctx.policy.resolve(PolicyOverride(classifier=RubricAddition(
+                    research_interests="author-criteria",positive_examples=[author])))
+                return PollResult((replace(discovery(ctx,"one",text="Meaningful synthetic evidence"),
+                    resolved_policy=effective,author_key="fixture-author"),),{"opaque":[1]},"complete_window")
+            scheduler=self.scheduler(lib,FixtureAdapter(discover))
+            definition=self.fixture().model_copy(update={"policy":PolicyOverride(classifier=RubricAddition(
+                research_interests="connector-criteria",positive_examples=[connector]))})
+            scheduler.configure(LOCAL_OWNER,definition)
+            with patch.object(classifier,"infer",return_value=result(assessment())) as infer:
+                poll=scheduler.poll(LOCAL_OWNER,"reference-fixture")
+                self.assertIsNone(poll["error_code"],poll)
+                wire=infer.call_args.args[2]
+                prompt=next(iter(wire["operator_rubrics"].values()))["rubric"]
+                for text in ("collection-criteria","connector-criteria","author-criteria",
+                             "collection-example","connector-example","author-example"):
+                    self.assertEqual(prompt.count(text),1)
+                self.assertIn("collection-criteria\n\nconnector-criteria\n\nauthor-criteria",prompt)
 
     def test_one_batch_three_independent_dispositions_and_replay(self):
         with open_installation(self.state) as (i,db):

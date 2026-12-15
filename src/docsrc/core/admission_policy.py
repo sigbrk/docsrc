@@ -36,7 +36,7 @@ class Example(Typed):
         return self
 
 
-class RubricOverride(Typed):
+class RubricAddition(Typed):
     research_interests: str|None=Field(default=None,max_length=4096)
     relevance_boundaries: str|None=Field(default=None,max_length=4096)
     archival_criteria: str|None=Field(default=None,max_length=4096)
@@ -46,7 +46,7 @@ class RubricOverride(Typed):
     borderline_examples: list[Example]|None=Field(default=None,max_length=12)
 
 
-class Rubric(RubricOverride):
+class Rubric(RubricAddition):
     research_interests: str=Field(default="",max_length=4096)
     relevance_boundaries: str=Field(default="",max_length=4096)
     archival_criteria: str=Field(default="",max_length=4096)
@@ -76,11 +76,23 @@ class Rubric(RubricOverride):
         return "\n".join(lines)
 
 
+# Local settings remain limited to 4096 characters and 12 examples per
+# group. A frozen effective rubric may contain all three bounded scopes.
+class ResolvedRubric(Rubric):
+    research_interests: str=Field(default="",max_length=3*4096+4)
+    relevance_boundaries: str=Field(default="",max_length=3*4096+4)
+    archival_criteria: str=Field(default="",max_length=3*4096+4)
+    time_sensitivity_criteria: str=Field(default="",max_length=3*4096+4)
+    positive_examples: list[Example]=Field(default_factory=list,max_length=36)
+    negative_examples: list[Example]=Field(default_factory=list,max_length=36)
+    borderline_examples: list[Example]=Field(default_factory=list,max_length=36)
+
+
 class PolicyOverride(Typed):
     admission: Admission|None=None
     archive: Archive|None=None
     delivery_enabled: bool|None=Field(default=None,strict=True)
-    classifier: RubricOverride|None=None
+    classifier: RubricAddition|None=None
 
 
 class SourcePolicy(Typed):
@@ -89,13 +101,20 @@ class SourcePolicy(Typed):
     delivery_enabled: bool=Field(default=True,strict=True)
     classifier: Rubric=Field(default_factory=Rubric)
 
-    def resolve(self,override: PolicyOverride|None) -> SourcePolicy:
-        if override is None:
-            return self.model_copy(deep=True)
-        fields=override.model_dump(exclude_none=True)
-        rubric=fields.pop("classifier",{})
-        return SourcePolicy.model_validate({**self.model_dump(),**fields,
-            "classifier":{**self.classifier.model_dump(),**rubric}})
+    def resolve(self,override: PolicyOverride|None) -> ResolvedSourcePolicy:
+        fields=override.model_dump(exclude_none=True) if override is not None else {}
+        addition=fields.pop("classifier",{})
+        rubric=self.classifier.model_dump()
+        for key in ("research_interests","relevance_boundaries","archival_criteria","time_sensitivity_criteria"):
+            rubric[key]="\n\n".join(part for part in (rubric[key],addition.get(key,"")) if part.strip())
+        for key in ("positive_examples","negative_examples","borderline_examples"):
+            rubric[key]=[*rubric[key],*addition.get(key,[])]
+        return ResolvedSourcePolicy.model_validate({**self.model_dump(),**fields,"classifier":rubric})
+
+
+class ResolvedSourcePolicy(SourcePolicy):
+    """Effective, frozen policy, never a collection or author editor input."""
+    classifier: ResolvedRubric=Field(default_factory=ResolvedRubric)
 
 
 def legacy_override(value: AdmissionPolicy|None) -> PolicyOverride|None:
