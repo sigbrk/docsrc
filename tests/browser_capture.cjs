@@ -204,7 +204,7 @@ async function waitUntil(check, description, timeout=30000) {
     await editor.getByLabel("Author initial collection",{exact:true}).selectOption("from_now");
     assert.equal(await editor.getByLabel("Author backfill days",{exact:true}).isVisible(),false);
     await editor.getByLabel("Author initial collection",{exact:true}).selectOption("backfill");
-    await editor.getByLabel("Monitoring reason (optional)",{exact:true}).fill("Fixture hardware specialist");
+    await editor.getByLabel("Monitoring reason (used by classifier)",{exact:true}).fill("Fixture hardware specialist");
     await editor.getByLabel("Author processing",{exact:true}).selectOption("automatic");
     await editor.getByLabel("Download media",{exact:true}).selectOption("all");
     assert.equal(await editor.getByLabel("Max image size (MiB)",{exact:true}).inputValue(),"8");
@@ -216,8 +216,19 @@ async function waitUntil(check, description, timeout=30000) {
     await page.locator("#connector-editor").getByLabel("Author profile URL",{exact:true}).fill("https://x.com/fixture");
     await page.locator("#connector-editor").getByLabel("Download media",{exact:true}).selectOption("none");
     await page.locator("#connector-editor").getByLabel("Include replies",{exact:true}).check();
-    await page.getByRole("button",{name:"Save connector",exact:true}).click();
-    await page.locator("#connector-list").getByRole("heading",{name:"X / Twitter",exact:true}).waitFor();
+    // Verify the new author form sends only the monitoring reason. Seed an
+    // explicitly authored old research-interest value to exercise consolidation.
+    const configurePath="**/api/v2/connectors/configure";
+    await page.route(configurePath,route=>{
+      const data=route.request().postDataJSON(),account=data.definition.settings.accounts[0];
+      assert.equal(account.policy.classifier?.research_interests??null,null);
+      account.policy.classifier={...account.policy.classifier,research_interests:"Prior distinct research context"};
+      return route.continue({postData:JSON.stringify(data)});
+    });
+    try{
+      await page.getByRole("button",{name:"Save connector",exact:true}).click();
+      await page.locator("#connector-list").getByRole("heading",{name:"X / Twitter",exact:true}).waitFor();
+    }finally{await page.unroute(configurePath);}
     const twitter=cli("connectors","list").items.find(x=>x.definition.kind==="twitter");
     assert.equal(twitter.definition.settings.accounts[0].media,"none");
     assert.equal(twitter.definition.settings.accounts[0].include_replies,true);
@@ -276,7 +287,8 @@ async function waitUntil(check, description, timeout=30000) {
     await authorInline.getByText("Classification examples",{exact:true}).waitFor();
     assert.equal(await authorInline.getByLabel("Inherit negative examples",{exact:true}).count(),0);
     assert.equal(await authorInline.getByLabel("Inherit research interests",{exact:true}).count(),0);
-    assert.equal(await authorInline.getByLabel("Research interests",{exact:true}).inputValue(),"");
+    assert.equal(await authorInline.getByLabel("Research interests",{exact:true}).count(),0);
+    assert.equal(await authorInline.getByLabel("Monitoring reason (used by classifier)",{exact:true}).inputValue(),"Fixture hardware specialist\n\nPrior distinct research context");
     const negativeExamples=authorInline.locator(".classifier-example-group").filter({hasText:"Negative examples"});
     assert.equal(await authorInline.getByRole("button",{name:"Choose from posts",exact:true}).count(),3);
     const examplesPattern="**/staging/examples?*";
@@ -315,9 +327,12 @@ async function waitUntil(check, description, timeout=30000) {
     await authorInline.getByLabel("Archive policy",{exact:true}).selectOption("all_relevant");
     await authorInline.getByLabel("Download media",{exact:true}).selectOption("all");
     assert.equal(await authorInline.getByLabel("Max image size (MiB)",{exact:true}).inputValue(),"2.5");
-    await authorInline.getByLabel("Monitoring reason (optional)",{exact:true}).fill("AI hardware and accelerators");
+    await authorInline.getByLabel("Monitoring reason (used by classifier)",{exact:true}).fill("AI hardware and accelerators\n\nPrior distinct research context");
     await authorInline.getByRole("button",{name:"Save changes",exact:true}).click();
     await twitterRow.locator(".monitoring-reason").filter({hasText:"AI hardware and accelerators"}).waitFor();
+    const consolidated=cli("connectors","list").items.find(x=>x.id==="reference-twitter").definition.settings.accounts[0];
+    assert.equal(consolidated.monitoring_reason,"AI hardware and accelerators\n\nPrior distinct research context");
+    assert.equal(consolidated.policy.classifier.research_interests??null,null);
     await twitterRow.getByRole("button",{name:"Add author",exact:true}).click();
     const newAuthor=connectorInline.locator(".provider-rows>fieldset");
     assert.equal(await connectorInline.locator("fieldset").count(),1);
@@ -326,7 +341,7 @@ async function waitUntil(check, description, timeout=30000) {
     await newAuthor.getByLabel("Author profile URL",{exact:true}).fill("https://x.com/second");
     await newAuthor.getByLabel("Author initial collection",{exact:true}).selectOption("backfill");
     await newAuthor.getByLabel("Author backfill days",{exact:true}).fill("3");
-    await newAuthor.getByLabel("Monitoring reason (optional)",{exact:true}).fill("AI model testing");
+    await newAuthor.getByLabel("Monitoring reason (used by classifier)",{exact:true}).fill("AI model testing");
     assert.equal(await newAuthor.getByLabel("Monitor author",{exact:true}).count(),0);
     await connectorInline.getByRole("button",{name:"Add author",exact:true}).click();
     await connectorInline.locator("form").waitFor({state:"detached"});
@@ -367,25 +382,28 @@ async function waitUntil(check, description, timeout=30000) {
       // Collection and author configuration are independent drafts.
       await firstAuthor.getByRole("button",{name:"Edit",exact:true}).click();
       const alongside=firstAuthor.locator(".connector-inline-editor");
-      await alongside.getByLabel("Research interests",{exact:true}).fill("Only author-specific guidance");
+      assert.equal(await alongside.getByLabel("Research interests",{exact:true}).count(),0);
+      await alongside.getByLabel("Monitoring reason (used by classifier)",{exact:true}).fill("Author-specific monitoring context");
       assert.equal(await alongside.getByLabel("Relevance boundaries",{exact:true}).inputValue(),"");
+      await alongside.getByLabel("Relevance boundaries",{exact:true}).fill("Exclude off-topic jokes");
       assert.equal(await alongside.getByLabel("Inherit research interests",{exact:true}).count(),0);
       await alongside.getByRole("button",{name:"Save changes",exact:true}).click();
       await alongside.waitFor({state:"detached"});
       assert.equal(await classifierForm.getByLabel("Research interests",{exact:true}).inputValue(),"Synthetic test research");
       await firstAuthor.getByRole("button",{name:"Edit",exact:true}).click();
-      await alongside.getByLabel("Research interests",{exact:true}).fill("Unsaved author draft");
+      await alongside.getByLabel("Monitoring reason (used by classifier)",{exact:true}).fill("Unsaved author draft");
       // All test connectors remain paused; no hosted request is made.
       await classifierForm.getByLabel("Enable admission classifier",{exact:true}).check();
       await classifierForm.getByRole("button",{name:"Save classifier settings",exact:true}).click();
       await classifierForm.waitFor({state:"detached"});
-      assert.equal(await alongside.getByLabel("Research interests",{exact:true}).inputValue(),"Unsaved author draft");
+      assert.equal(await alongside.getByLabel("Monitoring reason (used by classifier)",{exact:true}).inputValue(),"Unsaved author draft");
       await alongside.getByRole("button",{name:"Cancel",exact:true}).click();
       await alongside.waitFor({state:"detached"});
-      const authorConfig=cli("connectors","list").items.find(x=>x.id==="reference-twitter")
-        .definition.settings.accounts[0].policy.classifier;
-      assert.equal(authorConfig.research_interests,"Only author-specific guidance");
-      assert.equal(authorConfig.relevance_boundaries,"");
+      const accountConfig=cli("connectors","list").items.find(x=>x.id==="reference-twitter")
+        .definition.settings.accounts[0];
+      assert.equal(accountConfig.monitoring_reason,"Author-specific monitoring context");
+      assert.equal(accountConfig.policy.classifier.research_interests??null,null);
+      assert.equal(accountConfig.policy.classifier.relevance_boundaries,"Exclude off-topic jokes");
       const config=cli("connectors","classifier");
       assert.equal(config.config.model,"codex:fixture-admission@low");
       assert.equal(config.config.enabled,true);
@@ -405,13 +423,13 @@ async function waitUntil(check, description, timeout=30000) {
     const pausedEditor=secondAuthor.locator(".connector-inline-editor");
     await firstAuthor.getByRole("button",{name:"Edit",exact:true}).click();
     const simultaneous=firstAuthor.locator(".connector-inline-editor");
-    await simultaneous.getByLabel("Monitoring reason (optional)",{exact:true}).fill("AI hardware and accelerator research");
-    await pausedEditor.getByLabel("Monitoring reason (optional)",{exact:true}).fill("AI model testing and evaluations");
+    await simultaneous.getByLabel("Monitoring reason (used by classifier)",{exact:true}).fill("AI hardware and accelerator research");
+    await pausedEditor.getByLabel("Monitoring reason (used by classifier)",{exact:true}).fill("AI model testing and evaluations");
     await simultaneous.getByRole("button",{name:"Save changes",exact:true}).click();
     await simultaneous.waitFor({state:"detached"});
-    assert.equal(await pausedEditor.getByLabel("Monitoring reason (optional)",{exact:true}).inputValue(),"AI model testing and evaluations");
+    assert.equal(await pausedEditor.getByLabel("Monitoring reason (used by classifier)",{exact:true}).inputValue(),"AI model testing and evaluations");
     assert.equal(await pausedEditor.getByLabel("Monitor author",{exact:true}).count(),0);
-    await pausedEditor.getByLabel("Monitoring reason (optional)",{exact:true}).fill("AI model testing and evaluations");
+    await pausedEditor.getByLabel("Monitoring reason (used by classifier)",{exact:true}).fill("AI model testing and evaluations");
     await pausedEditor.getByRole("button",{name:"Save changes",exact:true}).click();
     await secondAuthor.locator(".monitoring-reason").filter({hasText:"AI model testing and evaluations"}).waitFor();
     await secondAuthor.getByRole("button",{name:"Resume author",exact:true}).waitFor();

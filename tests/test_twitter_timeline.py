@@ -733,16 +733,23 @@ class TimelineTest(unittest.TestCase):
             lib=Library(i,db)
             classifier.configure(lib,LOCAL_OWNER,"reference",0,ClassifierSettings(enabled=True,allow_hosted=True,
                 defaults=SourcePolicy(admission="review",archive="all_relevant",
-                    classifier=Rubric(research_interests="Economic modelling"))))
+                    classifier=Rubric(relevance_boundaries="Ignore unrelated personal updates"))))
             now=[NOW]
             scheduler=Scheduler(lib,get=get,clock=lambda:now[0])
             scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
-                settings={"accounts":[{"author_url":"https://x.com/fixture","media":"none"}]}))
+                settings={"accounts":[{"author_url":"https://x.com/fixture","media":"none",
+                    "monitoring_reason":"Economic modelling",
+                    "policy":{"classifier":{"relevance_boundaries":"Ignore empty replies"}}}]}))
             with patch.object(classifier,"infer",return_value=result(assessment())) as infer:
                 polled=scheduler.poll(LOCAL_OWNER,"reference-twitter")
                 self.assertIsNone(polled["error_code"],polled)
                 infer.assert_called_once()
-                evidence=infer.call_args.args[2]["items"]
+                wire=infer.call_args.args[2]
+                operator=next(iter(wire["operator_rubrics"].values()))
+                self.assertEqual(operator["monitoring_reason"],"Economic modelling")
+                self.assertNotIn("Economic modelling",operator["rubric"])
+                self.assertIn("Ignore unrelated personal updates\n\nIgnore empty replies",operator["rubric"])
+                evidence=wire["items"]
                 self.assertEqual(len(evidence),1)
                 self.assertIn("Yes, I agree.",evidence[0]["source"]["text"])
                 self.assertIn(parent["text"],evidence[0]["source"]["text"])

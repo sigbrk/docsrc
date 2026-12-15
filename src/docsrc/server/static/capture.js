@@ -836,7 +836,8 @@ const archiveChoices=[
 ];
 const rubricFields=[["research_interests","Research interests"],["relevance_boundaries","Relevance boundaries"],
   ["archival_criteria","Archival criteria"],["time_sensitivity_criteria","Time-sensitivity criteria"]];
-const rubricHelp={research_interests:"Topics and questions that matter to this collection or author.",
+const monitoringReasonLabel="Monitoring reason (used by classifier)";
+const rubricHelp={research_interests:"Topics and questions that matter to this collection or source.",
   relevance_boundaries:"What to exclude, even if the author is otherwise useful.",
   archival_criteria:"What you would keep permanently for reference, independent of immediate actionability.",
   time_sensitivity_criteria:"What loses usefulness as it ages; describe typical hours, days or weeks and give examples."};
@@ -976,9 +977,13 @@ function classifierPolicyEditor(parent,value,parentPolicy,{baseline=false,prefix
   archive.addEventListener("input",syncCriteriaVisibility);
   syncCriteriaVisibility();
   append(criteria,"h5","Classification criteria");
-  if(!baseline)quietText(criteria,exampleSource?"Add only author-specific guidance. Collection and connector criteria and examples always apply.":
+  if(!baseline)quietText(criteria,prefix==="Account"?"Add author-specific criteria only when needed. The monitoring reason, collection and connector criteria and examples always apply.":exampleSource?"Add only author-specific guidance. Collection and connector criteria and examples always apply.":
     "Add only connector-specific guidance. Collection criteria and examples always apply.");
-  for(const [key,label] of rubricFields){
+  for(const [key,fieldLabel] of rubricFields){
+    // X authors already have a monitoring reason, so they need no second
+    // research-interest input. RSS authors have no separate description.
+    if(key==="research_interests"&&prefix==="Account")continue;
+    const label=key==="research_interests"&&prefix==="Author"?monitoringReasonLabel:fieldLabel;
     const group=append(criteria,"div","");group.className="classifier-rubric-field";
     const header=append(group,"div","");header.className="row-heading";
     append(header,"strong",label);
@@ -1048,9 +1053,14 @@ function classifierPolicyEditor(parent,value,parentPolicy,{baseline=false,prefix
   panel.closest("form")?.addEventListener("change",refreshAttached);
   panel.addEventListener("policyrefresh",refreshAttached);
   refresh();
-  return ()=>({admission:admission.value||null,archive:archive.value||null,
-    delivery_enabled:delivery.value===""?null:delivery.value==="true",
-    classifier:criteria.hidden?(baseline?JSON.parse(JSON.stringify(value.classifier||parentPolicy().classifier)):value.classifier??null):Object.fromEntries(editors.map(e=>[e.key,e.read()]))});
+  return ()=>{
+    const rubric=criteria.hidden?(baseline?JSON.parse(JSON.stringify(value.classifier||parentPolicy().classifier)):value.classifier?{...value.classifier}:null):Object.fromEntries(editors.map(e=>[e.key,e.read()]));
+    // Previous author interests are editable in the monitoring reason;
+    // saving the author leaves no duplicate field, even with hidden criteria.
+    if(prefix==="Account"&&rubric)delete rubric.research_interests;
+    return {admission:admission.value||null,archive:archive.value||null,
+      delivery_enabled:delivery.value===""?null:delivery.value==="true",classifier:rubric};
+  };
 }
 function classificationCounts(parent,classification){
   const outcomes=classification?.outcomes||{};
@@ -2042,9 +2052,18 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       if(focused)row.className="focused-author-fields";else append(row,"legend","Watched account");
       const url=control(row,"Author profile URL",value.author_url,{type:"url",required:true,maxLength:2048});
       url.parentElement.classList.add("provider-wide");
-      const reason=control(row,"Monitoring reason (optional)",value.monitoring_reason||"",{area:true,maxLength:2048});
+      // Preserve both previously entered texts in the one editable field.
+      // The operator explicitly saves the consolidated value; no background
+      // rewrite, truncation or reclassification of previous decisions.
+      const context=[...new Set([value.monitoring_reason,value.policy?.classifier?.research_interests]
+        .map(text=>text?.trim()).filter(Boolean))].join("\n\n");
+      const reason=control(row,monitoringReasonLabel,context,{area:true,maxLength:2048});
       reason.parentElement.classList.add("monitoring-reason-field");
       reason.placeholder="Why this author matters to this collection";
+      help(reason,"Optional. The classifier uses this as author-specific research context alongside collection and connector criteria.");
+      function validateReason(){reason.setCustomValidity(reason.value.length>2048?
+        "Shorten the monitoring reason to 2,048 characters before saving.":"");}
+      reason.addEventListener("input",validateReason);validateReason();
       const initial=control(row,"Author initial collection",value.initial_mode||(existing?definition.initial_mode:"from_now")||"from_now",
         {choices:[["from_now","From now"],["backfill","Backfill"],["available","Available recent posts"]]});
       const days=control(row,"Author backfill days",value.backfill_days??(existing?definition.backfill_days:null)??7,

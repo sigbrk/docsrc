@@ -147,9 +147,9 @@ class AdmissionIntegrationTest(unittest.TestCase):
             classifier.configure(lib,LOCAL_OWNER,"reference",0,config)
             def discover(_,ctx):
                 effective=ctx.policy.resolve(PolicyOverride(classifier=RubricAddition(
-                    research_interests="author-criteria",positive_examples=[author])))
+                    relevance_boundaries="author-boundaries",positive_examples=[author])))
                 return PollResult((replace(discovery(ctx,"one",text="Meaningful synthetic evidence"),
-                    resolved_policy=effective,author_key="fixture-author"),),{"opaque":[1]},"complete_window")
+                    resolved_policy=effective,author_key="fixture-author",monitoring_reason="author-context"),),{"opaque":[1]},"complete_window")
             scheduler=self.scheduler(lib,FixtureAdapter(discover))
             definition=self.fixture().model_copy(update={"policy":PolicyOverride(classifier=RubricAddition(
                 research_interests="connector-criteria",positive_examples=[connector]))})
@@ -158,11 +158,14 @@ class AdmissionIntegrationTest(unittest.TestCase):
                 poll=scheduler.poll(LOCAL_OWNER,"reference-fixture")
                 self.assertIsNone(poll["error_code"],poll)
                 wire=infer.call_args.args[2]
-                prompt=next(iter(wire["operator_rubrics"].values()))["rubric"]
-                for text in ("collection-criteria","connector-criteria","author-criteria",
+                rubric=next(iter(wire["operator_rubrics"].values()))
+                prompt=rubric["rubric"]
+                self.assertEqual(rubric["monitoring_reason"],"author-context")
+                self.assertNotIn("author-context",prompt)
+                for text in ("collection-criteria","connector-criteria","author-boundaries",
                              "collection-example","connector-example","author-example"):
                     self.assertEqual(prompt.count(text),1)
-                self.assertIn("collection-criteria\n\nconnector-criteria\n\nauthor-criteria",prompt)
+                self.assertIn("collection-criteria\n\nconnector-criteria",prompt)
 
     def test_one_batch_three_independent_dispositions_and_replay(self):
         with open_installation(self.state) as (i,db):
@@ -383,6 +386,20 @@ class AdmissionIntegrationTest(unittest.TestCase):
             self.assertEqual(db.execute("SELECT reason FROM admission_decisions").fetchone()[0],"classifier_configuration_changed")
             with self.assertRaises(Conflict):
                 classifier.configure(lib,LOCAL_OWNER,"reference",1,config)
+
+    def test_blank_research_interests_and_monitoring_reason_skip_inference(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            classifier.configure(lib,LOCAL_OWNER,"reference",0,ClassifierSettings(enabled=True,allow_hosted=True,
+                defaults=SourcePolicy(admission="automatic",archive="all_relevant")))
+            scheduler=self.scheduler(lib,self.adapter(("one",)))
+            scheduler.configure(LOCAL_OWNER,self.fixture())
+            with patch.object(classifier,"infer") as infer:
+                poll=scheduler.poll(LOCAL_OWNER,"reference-fixture")
+                infer.assert_not_called()
+            self.assertIsNone(poll["error_code"],poll)
+            self.assertEqual(poll["counts"],{"replayed":0,"staged":1})
+            self.assertEqual(db.execute("SELECT reason FROM admission_decisions").fetchone()[0],"rubric_not_configured")
 
     def test_disabled_classifier_keeps_selective_item_in_review(self):
         with open_installation(self.state) as (i,db):
