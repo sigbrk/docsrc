@@ -463,6 +463,84 @@ serve(state,0,authentication="required")
         self.assertEqual(self.http("GET",base1+"/capabilities",headers=native|{"Origin":"https://evil.example"})[0],403)
         self.assertEqual(self.http("GET",base1+"/capabilities",headers=native|{"Authorization":"Bearer invalid"})[0],401)
 
+    def test_extension_monitoring_route_without_socket(self):
+        from types import SimpleNamespace
+        from email.message import Message
+        from docsrc.server.http import Handler
+        from docsrc.server.auth import AuthorizationError
+        from docsrc.connectors.scheduler import Scheduler
+        from docsrc.connectors.base import ScheduleDefinition
+        from docsrc.core.io_steps import run_inline
+        from docsrc.core.commands import Conflict
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            credentials=Credentials(db)
+            Scheduler(lib).configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",
+                settings={"accounts":[{"author_url":"https://x.com/OfflineFixture"}]}))
+            app=SimpleNamespace(library=lib,credentials=credentials,authentication="trusted")
+            route="/api/v2/collections/reference/monitoring/twitter/Example"
+            pins={"X-Docsrc-Installation":i.id,"X-Docsrc-Principal":"trusted-capture"}
+            def request(method,path,extra,body=None):
+                h=object.__new__(Handler)
+                h.server=SimpleNamespace(app=app,authorities={"127.0.0.1:8765"})
+                h.command=method
+                h.path=path
+                h.headers=Message()
+                for key,value in {"Host":"127.0.0.1:8765",**extra}.items():
+                    h.headers[key]=value
+                h._buffered_body=json.dumps(body).encode() if body is not None else None
+                response=[]
+                h._json=lambda status,value:response.append((status,value))
+                run_inline(h._route())
+                return response[0]
+            headers={"X-Docsrc-Client":"1",**pins}
+            status,view=request("GET",route,headers)
+            self.assertEqual(status,200)
+            self.assertFalse(view["monitored"])
+            body={"revision":view["revision"],"generation":view["generation"],"account":view["account"]}
+            status,saved=request("POST",route,headers,body)
+            self.assertEqual(status,200)
+            self.assertTrue(saved["monitored"])
+            self.assertFalse(saved["connector_enabled"])
+            with self.assertRaises(Conflict):
+                request("POST",route,headers,body)
+            with self.assertRaises(AuthorizationError):
+                request("GET",route,{"X-Docsrc-Client":"1"})
+            with self.assertRaises(AuthorizationError):
+                request("GET",route,self.bearer())
+            with self.assertRaises(AuthorizationError):
+                request("GET",route,{**headers,"Origin":"https://example.com"})
+
+    def test_extension_monitoring_requires_trusted_pinned_scope(self):
+        # Keep the disposable connector paused: no real provider traffic.
+        from docsrc.connectors.scheduler import Scheduler
+        from docsrc.connectors.base import ScheduleDefinition
+        with open_installation(self.state) as (i,db):
+            Scheduler(Library(i,db)).configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",
+                settings={"accounts":[{"author_url":"https://x.com/OfflineFixture"}]}))
+        self.start(authentication="trusted")
+        trusted={"X-Docsrc-Client":"1"}
+        caps=json.loads(self.http("GET","/api/v2/capabilities",headers=trusted)[2])
+        self.assertTrue(caps["author_monitoring"])
+        pin={"X-Docsrc-Installation":caps["installation_id"],"X-Docsrc-Principal":caps["principal_id"]}
+        route="/api/v2/collections/reference/monitoring/twitter/Fixture"
+        code,_,raw=self.http("GET",route,headers=trusted|pin)
+        self.assertEqual(code,200,raw)
+        view=json.loads(raw)
+        self.assertFalse(view["monitored"])
+        self.assertEqual(self.http("GET",route,headers=trusted)[0],403)
+        self.assertEqual(self.http("GET",route,headers=trusted|pin|{"Origin":"https://example.com"})[0],403)
+        bearer=self.bearer()
+        self.assertFalse(json.loads(self.http("GET","/api/v2/capabilities",headers=bearer)[2])["author_monitoring"])
+        self.assertEqual(self.http("GET",route,headers=bearer)[0],403)
+        body={"generation":view["generation"],"revision":view["revision"],"account":view["account"]}
+        body["account"]["monitoring_reason"]="Fixture"
+        code,_,raw=self.http("POST",route,body,trusted|pin)
+        self.assertEqual(code,200,raw)
+        self.assertTrue(json.loads(raw)["monitored"])
+        self.assertEqual(self.http("POST",route,body,trusted|pin)[0],409)
+        self.assertEqual(self.http("GET","/api/v2/connectors",headers=trusted)[0],403)
+
     def test_default_localhost_trusted_access_and_browser_fences(self):
         self.start(authentication=None)
         code,_,raw=self.http("GET","/api/v2/access")

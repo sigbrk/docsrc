@@ -1,0 +1,32 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {monitorProfile, monitoringPath, monitoringResult} from '../dist/js/monitoring.js';
+import {request} from '../dist/js/api.js';
+
+test('Only supported X author profiles are detected',()=>{
+    for(const url of ['https://x.com/MixedCase','https://twitter.com/MixedCase/with_replies?lang=en','https://mobile.twitter.com/MixedCase/media']){
+        const p=monitorProfile(url);
+        assert.equal(p.url,'https://x.com/MixedCase');
+        assert.equal(monitoringPath(p),'/api/v2/monitoring/twitter/MixedCase');
+    }
+    for(const url of ['https://x.com/home','https://x.com/i/bookmarks','https://x.com/Example/status/123','https://example.com/Example','https://x.com:123/Example','https://x.com@evil.com/Example','https://x.com/%41bc','https://x.com/premium']){
+        assert.equal(monitorProfile(url),undefined,url);
+    }
+});
+test('Monitoring rejects arbitrary routes and missing destination binding',async()=>{
+    const opts={base:'http://127.0.0.1:8765',development:true,destination:'reference',dashboardPath:'/',publicDefault:false};
+    await assert.rejects(request(opts,'','/api/v2/connectors/configure','{}'),/Disallowed/);
+    await assert.rejects(request(opts,'','/api/v2/monitoring/twitter/Author'),/Missing verified/);
+    await assert.rejects(request(opts,'','/api/v2/monitoring/twitter/Author/status'),/Disallowed/);
+    await assert.rejects(request(opts,'','/api/v2/monitoring/twitter/Author','x'.repeat(131073)),/body limit/);
+});
+test('Monitoring refuses mismatched identity or collection',()=>{
+    const p=monitorProfile('https://x.com/Author');
+    const response={schema:'AuthorMonitoring/v1',kind:'twitter',collection:'reference',generation:null,revision:null,
+       queued:false,monitored:false,connector_enabled:null,account:{author_url:p.url,enabled:true,priority:false,monitoring_reason:''},
+       parent_policy:{admission:'review',archive:'all',delivery_enabled:true},min_interval_seconds:900,max_interval_seconds:5400,
+       priority_count:0,priority_author_limit:5};
+    assert.equal(monitoringResult(response,p,'reference'),response);
+    assert.throws(()=>monitoringResult(response,p,'other'),/mismatched/);
+    assert.throws(()=>monitoringResult({...response,account:{...response.account,author_url:'https://x.com/Other'}},p,'reference'),/mismatched/);
+});

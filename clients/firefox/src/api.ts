@@ -12,9 +12,10 @@ export async function request(options: Options, token: string, path: string, bod
     status: number;
     data: unknown;
 }> {
-    if (path !== ROUTES.capabilities && path !== ROUTES.captures && !/^\/api\/v2\/captures\/(?:by-request\/)?[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(path))
+    const monitoring = /^\/api\/v2\/monitoring\/twitter\/[A-Za-z0-9_]{1,15}$/.test(path);
+    if (!monitoring && path !== ROUTES.capabilities && path !== ROUTES.captures && !/^\/api\/v2\/captures\/(?:by-request\/)?[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(path))
         fail('Disallowed API route.');
-    if (body !== undefined && (path !== ROUTES.captures || byteLength(body) > 2097152))
+    if (body !== undefined && (!monitoring && path !== ROUTES.captures || byteLength(body) > (monitoring ? 131072 : 2097152)))
         fail('Disallowed submission route or body limit.');
     if (path !== ROUTES.capabilities && (!options.installationId || !options.principalId || !options.destination))
         fail('Missing verified collection binding.');
@@ -37,7 +38,7 @@ export async function request(options: Options, token: string, path: string, bod
             throw new ApiError('Network, TLS, redirect or timeout error. Outcome may be unknown.');
         }
         if (!r.ok) {
-            const messages: Record<number, string> = { 401: 'Credential expired or rejected. Reconnect.', 403: 'Server denied this operation.', 404: 'Route or scope unavailable.', 409: 'Capture ID conflict; reconcile on server. Do not automatically resubmit.', 413: 'Payload too large; reduce input or use an authorized CLI route.', 422: 'Server rejected the request contract.', 429: 'Server rate limit/backlog; retry later.', 503: 'Server unavailable; retry later.' };
+            const messages: Record<number, string> = { 401: 'Credential expired or rejected. Reconnect.', 403: 'Server denied this operation.', 404: 'Route or scope unavailable.', 409: monitoring ? 'Author settings changed. Reopen the editor to load the latest settings.' : 'Capture ID conflict; reconcile on server. Do not automatically resubmit.', 413: 'Payload too large; reduce input or use an authorized CLI route.', 422: monitoring ? 'Settings rejected. Check polling bounds, priority limit and open reply-discovery windows.' : 'Server rejected the request contract.', 429: 'Server rate limit/backlog; retry later.', 503: 'Server unavailable; retry later.' };
             throw new ApiError(messages[r.status] || `Server returned HTTP ${r.status}.`, r.status, retryDelay(r.headers.get('Retry-After')));
         }
         if (!r.headers.get('Content-Type')?.toLowerCase().includes('application/json'))

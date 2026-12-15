@@ -89,6 +89,7 @@ export type Capabilities = {
     installationId: string;
     principalId: string;
     authentication: 'trusted' | 'required';
+    authorMonitoring?: boolean;
 };
 export type Draft = {
     destination: string;
@@ -324,7 +325,7 @@ export function richCapabilities(v: unknown): Capabilities {
     const installationId = installationIdentity(o.installation_id);
     const principalId = safeId(o.principal_id);
     const authentication = enumValue(o.authentication,['trusted','required'] as const);
-    return { version: 2, destinations, limits, dashboardPath, installationId, principalId, authentication };
+    return { version: 2, destinations, limits, dashboardPath, installationId, principalId, authentication, authorMonitoring: o.author_monitoring === true && authentication === 'trusted' };
 }
 export function retrievalAvailable(target: Destination, raw?: string): boolean {
     if (!target.acquisition.includes('server_if_allowed') || !raw) return false;

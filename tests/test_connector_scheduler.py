@@ -356,6 +356,68 @@ class SchedulerTest(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM connector_items").fetchone()[0],1)
             self.assertEqual(json.loads(db.execute("SELECT cursor FROM connector_runtime").fetchone()[0]),{"opaque":[1]})
 
+    def test_extension_author_monitoring_is_scoped_revisioned_and_queued(self):
+        from docsrc.server.auth import Credentials
+        from docsrc.core.collections import create_collection
+        from docsrc.core.admission_policy import ClassifierSettings, SourcePolicy
+        from docsrc.core import admission_classifier
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            scheduler=Scheduler(lib,clock=self.clock)
+            trusted=Credentials(db).trusted_capture().actor
+            def inspect(handle):
+                return scheduler.monitoring_author(trusted,"reference","twitter",handle)
+            def save(view,handle,**changes):
+                return scheduler.save_monitoring_author(trusted,"reference","twitter",handle,
+                    generation=view["generation"],revision=view["revision"],account={**view["account"],**changes})
+            revision,settings=admission_classifier.settings(db,"reference")
+            admission_classifier.configure(lib,LOCAL_OWNER,"reference",revision,
+                ClassifierSettings(defaults=SourcePolicy(admission="automatic",archive="relevant_and_durable")))
+            missing=inspect("MixedCase")
+            self.assertFalse(missing["monitored"])
+            self.assertEqual(missing["parent_policy"]["admission"],"automatic")
+            first=save(missing,"MixedCase",monitoring_reason="Research",
+                policy={"classifier":{"relevance_boundaries":"Ignore jokes",
+                    "negative_examples":[{"excerpt":"Joke","relevance":"irrelevant"}]}})
+            self.assertTrue(first["connector_enabled"])
+            self.assertTrue(inspect("mixedcase")["monitored"])
+            self.assertEqual(first["account"]["author_url"],"https://x.com/MixedCase")
+            self.assertEqual(first["account"]["policy"]["classifier"]["relevance_boundaries"],"Ignore jokes")
+            with self.assertRaises(Conflict):
+                save(missing,"MixedCase")
+            with self.assertRaises(ValueError):
+                save(first,"Other")
+            # A lease freezes the current definition; subsequent author edits
+            # merge against the queued desired revision, not the stale active one.
+            db.execute("UPDATE connector_runtime SET lease_until=? WHERE instance_id=?",
+                ((self.now+timedelta(minutes=5)).isoformat(),"reference-twitter"))
+            db.commit()
+            second=save(inspect("Second"),"Second",priority=True)
+            self.assertTrue(second["queued"])
+            changed=save(inspect("mixedcase"),"mixedcase",media="all")
+            self.assertTrue(changed["queued"])
+            self.assertTrue(inspect("Second")["account"]["priority"])
+            self.assertEqual(scheduler.list(LOCAL_OWNER)[0]["definition"]["settings"]["accounts"][0]["media"],None)
+            with self.assertRaises(Conflict):
+                save(second,"Second",monitoring_reason="stale")
+            self.now+=timedelta(minutes=6)
+            self.assertTrue(scheduler._apply_pending_configuration("reference-twitter"))
+            self.assertEqual(inspect("mixedcase")["account"]["media"],"all")
+            self.assertTrue(inspect("Second")["monitored"])
+            # Existing paused connector stays paused; capture credentials do
+            # not acquire arbitrary connector management rights.
+            active=scheduler.list(LOCAL_OWNER)[0]
+            scheduler.control(LOCAL_OWNER,active["id"],active["revision"],enabled=False)
+            self.assertFalse(save(inspect("Third"),"Third")["connector_enabled"])
+            with self.assertRaises(CoreError):
+                scheduler.configure(trusted,ScheduleDefinition(kind="rss"))
+            capture=Credentials(db).authenticate(Credentials(db).create("capture","fixture")["token"]).actor
+            with self.assertRaises(CoreError):
+                scheduler.monitoring_author(capture,"reference","twitter","Second")
+            create_collection(db,"other")
+            with self.assertRaises(CoreError):
+                scheduler.monitoring_author(trusted,"other","twitter","Second")
+
     def test_configuration_edits_during_discovery_keep_the_active_batch_frozen(self):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db)

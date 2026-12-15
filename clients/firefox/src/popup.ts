@@ -1,4 +1,5 @@
 import { type Draft, type Mode, type Observation, type Sensitivity, type Target, type Confidence, type Handling, locator } from './contracts.js';
+import { syncMonitoring } from './monitor-editor.js';
 import { contentObservation, locatorObservation } from './extraction.js';
 import { $, val, notice, action, call, setOptions, text, hide, type ViewState } from './ui.js';
 let state: ViewState;
@@ -73,6 +74,7 @@ function show(s: ViewState, showReceipt = false) {
     $<HTMLButtonElement>('submit').disabled=!s.viewBinding||busy;
     if(s.connectionError) notice(s.connectionError,true);
     updateConstraints();
+    syncMonitoring(s,target,showReceipt);
 }
 select('profileSelect').addEventListener('change',async()=>{
     if(busy||state.pending) return;

@@ -1514,7 +1514,7 @@ function connectorPollStatus(parent,item,running,focusedStamp=null){
     quietText(section,"Retrying after "+shortDate(item.provider_backoff_until)).classList.add("warning-text");
   const unresolved=errors.slice().sort((a,b)=>(b.last_attempt||"").localeCompare(a.last_attempt||""))[0];
   const last=item.last_poll_error;
-  if(last||unresolved){
+  if(!authors&&(last||unresolved)){
     const current=last&&errors.find(s=>s.error_code===last.code&&(!authors||
       s.author_url.toLowerCase()===last.author_url?.toLowerCase()));
     const who=connectorHandle(last||unresolved);

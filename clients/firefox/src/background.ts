@@ -1,6 +1,7 @@
 import { type Options, type Capabilities, type Receipt, type Target, type Mode, type Observation, validateOptions, validateToken, permissionPattern, dashboardUrl, uuid, obj, envelope, safeId, fail, LIMITS, byteLength } from './contracts.js';
-import { discover, send, status, byRequest, ApiError, checkPermissions } from './api.js';
+import { discover, send, status, byRequest, ApiError, checkPermissions, request } from './api.js';
 import { inspectTab, extract, locatorObservation } from './extraction.js';
+import { monitorProfile, monitoringPath, monitoringResult } from './monitoring.js';
 import { RECENT_LIMIT, outcome, redactReceipt, type ReceiptEntry } from './receipt-status.js';
 
 type Pin = { collection: string; principalId: string };
@@ -348,6 +349,20 @@ async function dispatch(message:unknown,sender:Sender) {
             if(mode!=='auto'&&mode!=='page'&&mode!=='selection') fail('Invalid extraction mode.');
             if(s!=='public'&&s!=='restricted'&&s!=='unknown') fail('Invalid sensitivity.');
             return extract(target as unknown as Target,mode,s,a.capabilities.limits);
+        }
+        case 'inspectAuthor':
+        case 'saveAuthor': {
+            const {server,opts,a}=await requireConnection();
+            if(m.profileId!==server.id||m.viewBinding!==a.binding) fail('Destination changed. Reopen author settings.');
+            if(!a.capabilities.authorMonitoring||a.token) fail('Author monitoring requires a trusted Docsrc server.');
+            const tab=(await browser.tabs.query({active:true,currentWindow:true}))[0];
+            const profile=tab&&!tab.incognito?monitorProfile(tab.url):undefined;
+            if(!profile||tab?.id!==m.tabId||profile.url.toLowerCase()!==String(m.authorUrl).toLowerCase())
+                fail('The active author page changed. Reopen author settings.');
+            const data=m.type==='saveAuthor'?JSON.stringify({generation:m.generation,revision:m.revision,account:m.account}):undefined;
+            const result=await request(opts,a.token,monitoringPath(profile),data);
+            if(result.status!==200) fail('Author settings were not confirmed. Reopen to inspect current settings.');
+            return monitoringResult(result.data,profile,opts.destination);
         }
         case 'submit': return submit(m.draft,m.profileId,m.viewBinding);
         case 'retry': {

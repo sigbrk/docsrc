@@ -3,3 +3,7 @@
 .receipt-list{list-style:none;margin:6px 0 0;padding:0}.receipt-row{padding:7px 0;border-top:1px solid var(--line);overflow-wrap:anywhere}.receipt-heading{display:flex;align-items:center;justify-content:space-between;gap:8px}.receipt-heading h2{margin:0}.receipt-label{font-size:13px}.receipt-label[data-status="Saved"]{color:var(--accent)}.receipt-label[data-status="Failed"]{color:var(--alert)}.receipt-label[data-status="stale"],.receipt-label[data-status="Status unknown"]{color:var(--muted)}.receipt-detail{font-size:12px;margin-top:2px}.receipt-heading button{padding:4px 8px}
 
 #submit{width:100%;margin:8px 0;padding:10px}#sourceLabel{overflow-wrap:anywhere}#pageTitle{overflow-wrap:anywhere}#notice:not(:empty){padding:8px 0}
+
+#monitorForm{margin-top:10px}#monitorForm h3{font-size:13px;margin:16px 0 4px}#monitorForm .buttons{align-items:center}#monitorForm .example{margin:8px 0;padding-top:8px;border-top:1px solid var(--line)}#monitorForm .example-label{font-weight:600}#monitorForm .hint{margin:4px 0}#monitorForm .monitor-actions{position:sticky;bottom:0;background:var(--panel);padding:8px 0 2px;z-index:1}
+
+#monitorForm .monitor-criteria{margin:0;padding:0;min-width:0;border:0}

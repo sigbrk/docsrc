@@ -609,8 +609,28 @@ class Handler(BaseHTTPRequestHandler):
         if principal.role=="reader":
             raise AuthorizationError("reader credential is research-only")
         if path=="/api/v2/capabilities" and not post:
+            from .auth import TRUSTED_CAPTURE
             self._json(200,{**capabilities(actor,capture_only=principal.role=="capture"),"installation_id":lib.installation.id,"principal_id":actor.id,
-                            "authentication":app.authentication})
+                            "authentication":app.authentication,
+                            "author_monitoring":principal.credential_id==TRUSTED_CAPTURE})
+            return
+        monitoring=re.fullmatch(r"/api/v2/monitoring/([a-z][a-z0-9_]{0,62})/([A-Za-z0-9_][A-Za-z0-9_.-]{0,127})",path)
+        if monitoring:
+            from .auth import TRUSTED_CAPTURE
+            from .monitoring import AuthorEdit
+            if principal.credential_id!=TRUSTED_CAPTURE and principal.role!="owner":
+                raise AuthorizationError("author monitoring requires trusted access or an owner session")
+            if not scoped or parsed.query or self.headers.get_all("X-Docsrc-Installation")!=[lib.installation.id] or self.headers.get_all("X-Docsrc-Principal")!=[actor.id]:
+                raise AuthorizationError("author monitoring requires pinned collection and identity")
+            collection=select_collection(actor.collections)
+            scheduler=Scheduler(lib)
+            if post:
+                m=AuthorEdit.model_validate_json(self._body(131072))
+                result=scheduler.save_monitoring_author(actor,collection,*monitoring.groups(),
+                          generation=m.generation,revision=m.revision,account=m.account)
+            else:
+                result=scheduler.monitoring_author(actor,collection,*monitoring.groups())
+            self._json(200,result)
             return
         if path=="/api/v2/tweet-preview" and post:
             collection=select_collection(actor.collections)

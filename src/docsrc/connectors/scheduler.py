@@ -485,6 +485,10 @@ class Scheduler:
 
     def configure(self,actor: Actor,definition: ScheduleDefinition,*,expected_revision: int | None=None) -> dict:
         self._owner(actor,definition.collection)
+        return self._configure(definition,expected_revision=expected_revision)
+
+    def _configure(self,definition: ScheduleDefinition,*,expected_revision: int | None=None) -> dict:
+        # Only called after authorization by configure or the single-author API.
         if not self.db.execute("SELECT 1 FROM collections WHERE id=?",(definition.collection,)).fetchone():
             raise CoreError("unknown connector collection")
         normalized,adapter,config=validate(definition,self.registry)
@@ -516,7 +520,8 @@ class Scheduler:
                 self.db.execute("INSERT INTO connector_runtime(instance_id,due_at,counts) VALUES (?,?,?)",
                                 (normalized.id,due,_json(accounting)))
             else:
-                self._owner(actor,prior["collection"])
+                if prior["collection"]!=normalized.collection:
+                    raise Conflict("connector collection changed")
                 if expected_revision is None:
                     raise Conflict("this collection already has a "+normalized.kind+" connector; edit the existing connector")
                 row=self._row(normalized.id)
@@ -538,6 +543,52 @@ class Scheduler:
                                     (_json(accounting),normalized.id))
         self._apply_pending_configuration(normalized.id)
         return self._view(self._row(normalized.id))
+
+    def _monitoring_author_access(self,actor: Actor,collection: str) -> None:
+        # Explicit trusted-listener-only authority, not an upgrade of bearer
+        # capture credentials or an owner impersonation.
+        if actor.id!="trusted-capture":
+            self._owner(actor,collection)
+        else:
+            actor.require(collection,save=True)
+            from docsrc.core.collections import require_collection_writable
+            require_collection_writable(self.db,collection)
+
+    def _author_definition(self,collection: str,kind: str):
+        from .monitoring import author_adapter
+        adapter=author_adapter(kind)
+        instance_id=f"{collection}-{kind}"
+        exists=self.db.execute("SELECT 1 FROM connector_instances WHERE id=? AND collection=?",
+                               (instance_id,collection)).fetchone()
+        row=self._row(instance_id) if exists else None
+        pending=_poll_counts(row["counts"]).get("pending_configuration") if row else None
+        definition=ScheduleDefinition.model_validate(pending["definition"] if pending else
+                    json.loads(row["definition"])) if row else None
+        rev=pending["revision"] if pending else row["config_revision"] if row else None
+        return adapter,row,definition,rev,bool(pending)
+
+    def monitoring_author(self,actor: Actor,collection: str,kind: str,handle: str) -> dict:
+        self._monitoring_author_access(actor,collection)
+        adapter,row,definition,rev,queued=self._author_definition(collection,kind)
+        _,settings=classifier.settings(self.db,collection)
+        view=adapter.inspect(definition,handle,settings.defaults)
+        return {"schema":"AuthorMonitoring/v1","kind":kind,"collection":collection,
+                "generation":row["generation"] if row else None,"revision":rev,"queued":queued,
+                "connector_enabled":bool(row["enabled"]) if row else None,**view}
+
+    def save_monitoring_author(self,actor: Actor,collection: str,kind: str,handle: str,
+                               *,generation: str|None,revision: int|None,account: dict) -> dict:
+        self._monitoring_author_access(actor,collection)
+        adapter,row,definition,rev,_=self._author_definition(collection,kind)
+        if generation!=(row["generation"] if row else None) or revision!=rev:
+            raise Conflict("Author settings changed; reopen the editor before saving.")
+        desired=adapter.upsert(collection,definition,handle,account)
+        result=self._configure(desired,expected_revision=rev)
+        # First watch-list creation is explicitly requested via Monitor author.
+        # Never resume an existing paused connector (which affects other authors).
+        if row is None:
+            self._control(self._row(result["id"]),result["revision"],enabled=True)
+        return self.monitoring_author(actor,collection,kind,handle)
 
     def _configuration_state(self,row,definition: ScheduleDefinition,config,accounting: dict) -> str | None:
         """Project changed settings without resetting established discovery windows."""
@@ -584,6 +635,10 @@ class Scheduler:
     def control(self,actor: Actor,instance_id: str,expected_revision: int,*,enabled: bool) -> dict:
         row=self._row(instance_id)
         self._owner(actor,row["collection"])
+        return self._control(row,expected_revision,enabled=enabled)
+
+    def _control(self,row,expected_revision: int,*,enabled: bool) -> dict:
+        instance_id=row["id"]
         if type(expected_revision) is not int or expected_revision!=row["config_revision"]:
             raise Conflict("connector revision changed")
         due=_stamp(self.clock())
