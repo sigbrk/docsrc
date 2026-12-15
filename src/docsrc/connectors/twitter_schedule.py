@@ -12,10 +12,12 @@ import json
 
 from docsrc.acquisition.tweet_timeline import canonical_author
 from .base import ScheduleDefinition
-from .twitter import TwitterAccount,TwitterSettings
+from .twitter import TwitterAccount,TwitterSettings,PRIORITY_INTERVAL_SECONDS
 
 # Conservative local pacing, not a claim about FxTwitter's public quota.
-PAGE_GAP_SECONDS=5
+PAGE_GAP_SECONDS=15
+BACKOFF_INITIAL_SECONDS=30
+BACKOFF_MAX_SECONDS=300
 TIMELINE_OVERLAP=timedelta(minutes=10)
 # Reserve one fifth of discovery slots for continuations/backfill.
 REGULAR_BUDGET=3600/PAGE_GAP_SECONDS*0.8
@@ -41,6 +43,8 @@ def interval(definition: ScheduleDefinition,config: TwitterSettings,account: Twi
              rate: float|None) -> int:
     if account.poll_interval_seconds is not None:
         return account.poll_interval_seconds
+    if account.priority:
+        return min(config.min_interval_seconds,PRIORITY_INTERVAL_SECONDS)
     if not config.adaptive_polling:
         return config.max_interval_seconds
     # Target a shorter interval as observed activity rises. EWMA is based on
@@ -60,7 +64,7 @@ def new_state(definition: ScheduleDefinition,config: TwitterSettings,account: Tw
 def initial_states(definition: ScheduleDefinition,config: TwitterSettings,now: datetime) -> dict:
     return {
         canonical_author(account.author_url):new_state(definition,config,account,stamp(now),
-            stamp(now+timedelta(seconds=index*config.min_interval_seconds/max(1,len(config.accounts)))))
+            stamp(now+timedelta(seconds=0 if account.priority else index*config.min_interval_seconds/max(1,len(config.accounts)))))
         for index,account in enumerate(config.accounts)
     }
 
@@ -94,8 +98,8 @@ def choose(config: TwitterSettings,accounts: dict,now: datetime,*,manual: bool=F
     due=[key for key in candidates if accounts[key]["due_at"]<=stamp(now)]
     if not due:
         return min(candidates,key=lambda k:(accounts[k]["due_at"],k),default=None) if manual else None
-    # A due regular monitor takes precedence over initial/historical scans.
-    # Among equal priority, service the earliest deadline, then stable handle.
+    # Prioritize fresh queries; historical continuation work must not
+    # monopolize the provider even for a prioritized author.
     return min(due,key=lambda key:priority(config,accounts[key],now,key))
 
 
@@ -103,7 +107,9 @@ def priority(config: TwitterSettings,state: dict,now: datetime,key: str) -> tupl
     historical=not state["last_completed_end"] or (
         state["window_end"] is not None and datetime.fromisoformat(state["window_end"])<
             now-timedelta(seconds=config.max_interval_seconds))
-    return (historical,state["due_at"],key)
+    account=next(a for a in config.accounts if canonical_author(a.author_url)==key)
+    urgent=account.priority and (not historical or not state["window_begin"])
+    return (0 if urgent else 2 if historical else 1,state["due_at"],key)
 
 
 def update_configuration(old_definition: ScheduleDefinition,old_config: TwitterSettings,
@@ -116,7 +122,7 @@ def update_configuration(old_definition: ScheduleDefinition,old_config: TwitterS
         if key not in accounts:
             # New authors get their own creation cutoff and staggered first
             # run; existing authors' window boundaries are never reset.
-            due=stamp(now+timedelta(seconds=index*config.min_interval_seconds/max(1,len(config.accounts))))
+            due=stamp(now+timedelta(seconds=0 if account.priority else index*config.min_interval_seconds/max(1,len(config.accounts))))
             result[key]=new_state(definition,config,account,stamp(now),due)
             continue
         previous=before[key]
@@ -128,7 +134,10 @@ def update_configuration(old_definition: ScheduleDefinition,old_config: TwitterS
         old_interval=interval(old_definition,old_config,previous,state.get("rate_per_day"))
         new_interval=interval(definition,config,account,state.get("rate_per_day"))
         # Do not reset capacity-allocated pacing on unrelated policy edits.
-        if old_interval!=new_interval or not config.min_interval_seconds<=state["interval_seconds"]<=config.max_interval_seconds:
+        minimum=maximum=new_interval
+        if account.poll_interval_seconds is None and not account.priority:
+            minimum,maximum=config.min_interval_seconds,config.max_interval_seconds
+        if old_interval!=new_interval or previous.priority!=account.priority or not minimum<=state["interval_seconds"]<=maximum:
             state["interval_seconds"]=new_interval
             # Recalculate in both directions for completed healthy windows.
             # Open pagination and retry deadlines must remain untouched.
@@ -137,6 +146,8 @@ def update_configuration(old_definition: ScheduleDefinition,old_config: TwitterS
                 coverage=datetime.fromisoformat(state["last_completed_end"])
                 delay=PAGE_GAP_SECONDS if coverage<anchor-timedelta(seconds=new_interval) else new_interval
                 state["due_at"]=stamp(anchor+timedelta(seconds=delay))
+            elif account.priority and not previous.priority and not state["window_begin"] and not state["error_code"]:
+                state["due_at"]=min(state["due_at"],stamp(now))
         result[key]=state
     return result
 
@@ -152,6 +163,31 @@ def update_rate(previous: float|None,count: int,seconds: float) -> float:
     # window can only estimate activity; interval bounds remain authoritative.
     weight=0.65 if previous is None or observed>previous else 0.25
     return round(observed if previous is None else previous*(1-weight)+observed*weight,3)
+
+
+def provider_health(db) -> dict:
+    """Latest shared provider outcome, persisted with its originating poll."""
+    row=db.execute("""SELECT json_extract(r.counts,'$.provider_health') AS health
+        FROM connector_runtime r JOIN connector_instances i ON i.id=r.instance_id
+        WHERE json_extract(i.definition,'$.kind')='twitter'
+        AND json_type(r.counts,'$.provider_health')='object'
+        AND NOT EXISTS (SELECT 1 FROM collection_transfers t WHERE t.collection=i.collection)
+        ORDER BY json_extract(r.counts,'$.provider_health.at') DESC,
+                 json_extract(r.counts,'$.provider_health.sequence') DESC LIMIT 1""").fetchone()
+    return json.loads(row["health"]) if row else {"failures":0,"until":None,"sequence":0}
+
+
+def discovery_outcome(db,now: datetime,success: bool) -> dict:
+    health=provider_health(db)
+    failures=0 if success else min(5,health["failures"]+1)
+    delay=min(BACKOFF_MAX_SECONDS,BACKOFF_INITIAL_SECONDS*2**(failures-1)) if failures else 0
+    return {"at":stamp(now),"sequence":health["sequence"]+1,"failures":failures,
+            "until":stamp(now+timedelta(seconds=delay)) if delay else None}
+
+
+def provider_backoff(db,now: datetime) -> str|None:
+    until=provider_health(db)["until"]
+    return until if until and until>stamp(now) else None
 
 
 def provider_timing(db,now: datetime) -> tuple[str,str|None]:
@@ -170,7 +206,8 @@ def provider_timing(db,now: datetime) -> tuple[str,str|None]:
             pause=max(pause or until,until)
         if row["last_attempt"]:
             result=max(result,stamp(datetime.fromisoformat(row["last_attempt"])+timedelta(seconds=PAGE_GAP_SECONDS)))
-    return result,pause
+    backoff=provider_backoff(db,now)
+    return max(result,backoff or current),pause
 
 
 def provider_gate(db,now: datetime) -> str:
@@ -191,7 +228,7 @@ def demand(db,now: datetime,override: tuple[str,str,float|None]|None=None) -> li
             key=canonical_author(account.author_url)
             rate=override[2] if override and override[:2]==(row["id"],key) else runtime[key].get("rate_per_day")
             desired=interval(definition,config,account,rate)
-            maximum=account.poll_interval_seconds or config.max_interval_seconds
+            maximum=desired if account.priority or account.poll_interval_seconds is not None else config.max_interval_seconds
             result.append((row["id"],key,desired,maximum))
     return result
 
@@ -224,7 +261,7 @@ def allocated_interval(db,now: datetime,definition: ScheduleDefinition,config: T
     key=canonical_author(account.author_url)
     rows=demand(db,now,(definition.id,key,rate))
     factor=allocation(rows)
-    if account.poll_interval_seconds is not None or not any(r[:2]==(definition.id,key) for r in rows):
+    if account.priority or account.poll_interval_seconds is not None or not any(r[:2]==(definition.id,key) for r in rows):
         return base
     return min(config.max_interval_seconds,max(base,round(base*factor)))
 
@@ -238,5 +275,5 @@ def provider_capacity(db,now: datetime) -> dict:
     capacity=3600/PAGE_GAP_SECONDS
     return {"active_authors":len(rows),"requested_polls_per_hour":round(requested,2),
             "target_polls_per_hour":round(target,2),"minimum_polls_per_hour":round(minimum,2),
-            "regular_budget_per_hour":int(REGULAR_BUDGET),"page_budget_per_hour":int(capacity),
+            "regular_budget_per_hour":int(REGULAR_BUDGET),"page_budget_per_hour":int(capacity),"page_gap_seconds":PAGE_GAP_SECONDS,
             "capacity_shortfall":minimum>capacity,"target_exceeds_budget":target>REGULAR_BUDGET}

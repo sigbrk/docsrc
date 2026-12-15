@@ -17,6 +17,7 @@ from docsrc.acquisition.tweet_timeline import author_handle,fetch_page
 from docsrc.cli import parser,execute
 from docsrc.connectors.base import ScheduleDefinition
 from docsrc.connectors.scheduler import Scheduler
+from docsrc.connectors.twitter_schedule import PAGE_GAP_SECONDS
 from docsrc.core.author import save_authors
 from docsrc.core.collections import create_collection,local_collection_actor,local_installation_actor
 from docsrc.core.commands import Actor,CoreError,IntakeRequest,LOCAL_OWNER
@@ -76,11 +77,23 @@ class TimelineTest(unittest.TestCase):
                     "https://x.com/fixture?token=x","https://x.com/@fixture"):
             with self.assertRaises(ValueError):
                 author_handle(bad)
-        for payload in (page(node(11),bottom="same"),page(node(11),node(11)),
+        for payload in (page(node(11),bottom="same"),page(node(11),{**node(11),"text":"Conflicting content"}),
                         page({**node(11),"url":"https://x.com/fixture/status/12"}),
                         b'{"code":200,"results":{}}'):
             with self.assertRaises(ValueError):
                 fetch_page("https://x.com/fixture",begin=BEGIN,end=NOW,cursor="same",get=lambda *_:payload)
+
+    def test_duplicate_timeline_statuses_only_coalesce_identical_stable_content(self):
+        first=node(42,likes=1)
+        duplicate=node(42,likes=100)
+        result=fetch_page("https://x.com/fixture",begin=BEGIN,end=NOW,
+                          get=lambda *_:page(first,duplicate,node(43),bottom="next"))
+        self.assertEqual([item.identity.external_id for item in result.items],["42","43"])
+        self.assertEqual(result.scanned,3)
+        self.assertEqual(result.next_cursor,"next")
+        with self.assertRaisesRegex(ValueError,"conflicting content"):
+            fetch_page("https://x.com/fixture",begin=BEGIN,end=NOW,
+                       get=lambda *_:page(first,{**duplicate,"text":"Different content"}))
 
     def test_repeated_cursor_only_finishes_empty_or_wholly_older_page(self):
         from docsrc.acquisition.tweet_timeline import TimelinePaginationStalled
@@ -117,7 +130,7 @@ class TimelineTest(unittest.TestCase):
                 settings={"accounts":[{"author_url":"https://x.com/fixture","media":"none"}]}))
             first=scheduler.poll(LOCAL_OWNER,"reference-twitter")
             self.assertEqual(first["coverage"],"continuation")
-            current[0]+=timedelta(seconds=5)
+            current[0]+=timedelta(seconds=PAGE_GAP_SECONDS)
             final=scheduler.poll(LOCAL_OWNER,"reference-twitter")
             self.assertIsNone(final["error_code"])
             self.assertIsNone(final["authors"][0]["error_code"])
@@ -146,7 +159,7 @@ class TimelineTest(unittest.TestCase):
             first=scheduler.poll(LOCAL_OWNER,"reference-twitter")
             self.assertEqual(first["coverage"],"continuation")
             self.assertEqual(first["intake_totals"],{"staged":1})
-            current[0]+=timedelta(seconds=5)
+            current[0]+=timedelta(seconds=PAGE_GAP_SECONDS)
             failed=scheduler.poll(LOCAL_OWNER,"reference-twitter")
             self.assertEqual(failed["error_code"],"timeline_pagination_stalled")
             self.assertEqual(failed["authors"][0]["error_code"],"timeline_pagination_stalled")
@@ -221,7 +234,7 @@ class TimelineTest(unittest.TestCase):
                 deferred=scheduler.poll(owner,"reference-twitter")
                 self.assertEqual(deferred["deferred_reason"],"provider_pacing")
                 self.assertEqual(len(calls),2)
-                current[0]+=timedelta(seconds=5)
+                current[0]+=timedelta(seconds=PAGE_GAP_SECONDS)
                 failed=scheduler.poll(owner,"reference-twitter")
                 self.assertEqual(failed["error_code"],"http_404")
                 self.assertEqual(failed["failure_count"],1)
@@ -404,14 +417,14 @@ class TimelineTest(unittest.TestCase):
             configured=scheduler.configure(owner,definition)
             self.assertEqual(scheduler.due(),[])
             scheduler.control(owner,"reference-twitter",configured["revision"],enabled=True)
-            current[0]+=timedelta(seconds=200)
+            current[0]+=timedelta(seconds=500)
             self.assertEqual(scheduler.due(),["reference-twitter"])
             result=scheduler.run_due(owner)
             self.assertEqual(len(result),1)
             self.assertIsNone(result[0]["error_code"])
             self.assertEqual(calls,["first"])
             self.assertEqual(scheduler.due(),[]) # The real pacing reservation still applies.
-            current[0]+=timedelta(seconds=5)
+            current[0]+=timedelta(seconds=PAGE_GAP_SECONDS)
             self.assertEqual(scheduler.due(),["reference-twitter"])
             result=scheduler.run_due(owner)
             self.assertEqual(len(result),1)
@@ -446,7 +459,7 @@ class TimelineTest(unittest.TestCase):
                 self.assertEqual(first["coverage"],"continuation")
                 self.assertEqual(first["counts"]["saved"],1)
                 self.assertEqual(scheduler.poll(owner,"finance-twitter")["deferred_reason"],"provider_pacing")
-                current[0]+=timedelta(seconds=5)
+                current[0]+=timedelta(seconds=PAGE_GAP_SECONDS)
                 self.assertEqual(scheduler.poll(owner,"finance-twitter")["counts"]["saved"],1)
                 cursor=json.loads(db.execute("SELECT cursor FROM connector_runtime WHERE instance_id='reference-twitter'").fetchone()[0])
                 self.assertEqual(cursor["cursor"],"older")
@@ -457,9 +470,9 @@ class TimelineTest(unittest.TestCase):
             lib=Library(i,db);owner=local_installation_actor(db)
             scheduler=Scheduler(lib,get=get,clock=lambda:current[0])
             with patch("docsrc.acquisition.tweet.live_http",side_effect=AssertionError("no refetch")):
-                current[0]+=timedelta(seconds=5)
+                current[0]+=timedelta(seconds=PAGE_GAP_SECONDS)
                 self.assertEqual(scheduler.poll(owner,"reference-twitter")["counts"]["saved"],1)
-                current[0]+=timedelta(seconds=5)
+                current[0]+=timedelta(seconds=PAGE_GAP_SECONDS)
                 result=scheduler.poll(owner,"reference-twitter")
                 self.assertIsNone(result["error_code"])
                 self.assertEqual(result["counts"]["staged"],1)
@@ -468,7 +481,7 @@ class TimelineTest(unittest.TestCase):
                 self.assertEqual(len(lib.list(LOCAL_OWNER)),2)
                 # Re-reading the same observations does not promote staged
                 # discoveries or produce another accepted version.
-                current[0]+=timedelta(seconds=5)
+                current[0]+=timedelta(seconds=PAGE_GAP_SECONDS)
                 self.assertEqual(scheduler.poll(owner,"reference-twitter")["counts"]["replayed"],1)
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
 
@@ -536,7 +549,7 @@ class TimelineTest(unittest.TestCase):
                      "policy":{"admission":"review","archive":"all","delivery_enabled":False}}]})
             scheduler.configure(LOCAL_OWNER,definition)
             scheduler.poll(LOCAL_OWNER,"reference-twitter",author_url=first)
-            current[0]+=timedelta(seconds=5)
+            current[0]+=timedelta(seconds=PAGE_GAP_SECONDS)
             initial=scheduler.poll(LOCAL_OWNER,"reference-twitter",author_url=fixed)
             self.assertEqual(initial["authors"][0]["effective_policy"],
                 {"admission":"review","archive":"all","delivery_enabled":True})
@@ -570,7 +583,7 @@ class TimelineTest(unittest.TestCase):
             self.assertIsNone(polled["error_code"],polled)
             self.assertEqual(polled["counts"].get("saved"),1)
             self.assertEqual(polled["authors"][0]["acceptance"]["accepted"],1)
-            current[0]+=timedelta(seconds=5)
+            current[0]+=timedelta(seconds=PAGE_GAP_SECONDS)
             polled=scheduler.poll(LOCAL_OWNER,"reference-twitter",author_url=fixed)
             self.assertIsNone(polled["error_code"],polled)
             self.assertEqual(polled["counts"].get("staged"),1)
@@ -599,13 +612,13 @@ class TimelineTest(unittest.TestCase):
                 scheduler.configure(owner,definition)
             current[0]=NOW
             first=scheduler.poll(owner,"reference-twitter")
-            self.assertEqual(first["authors"][0]["interval_seconds"],300)
+            self.assertEqual(first["authors"][0]["interval_seconds"],900)
             self.assertEqual(first["authors"][0]["monitoring_reason"],"Hardware")
             self.assertGreater(first["authors"][0]["rate_per_day"],100)
             self.assertEqual(first["authors"][0]["last_completed_end"],NOW.isoformat(timespec="microseconds"))
-            current[0]+=timedelta(seconds=5)
+            current[0]+=timedelta(seconds=PAGE_GAP_SECONDS)
             second=scheduler.poll(owner,"reference-twitter")
-            self.assertEqual(second["authors"][1]["interval_seconds"],1800)
+            self.assertEqual(second["authors"][1]["interval_seconds"],5400)
             self.assertEqual(calls,["busy","quiet"])
             definition=ScheduleDefinition.model_validate(second["definition"])
             values=definition.settings
@@ -621,17 +634,101 @@ class TimelineTest(unittest.TestCase):
             self.assertIsNone(edited["authors"][2]["last_completed_end"])
             self.assertEqual(edited["authors"][2]["backfill_days"],3)
             self.assertEqual(edited["authors"][2]["monitoring_reason"],"AI testing")
-            current[0]+=timedelta(seconds=5)
+            current[0]+=timedelta(seconds=PAGE_GAP_SECONDS)
             result=scheduler.poll(owner,"reference-twitter")
             self.assertEqual(calls[-1],"new")
             self.assertTrue(result["authors"][2]["window_summary"]["initial_backfill"])
             self.assertEqual(result["authors"][2]["window_summary"]["begin"],
-                             (NOW+timedelta(seconds=5,days=-3)).isoformat(timespec="microseconds"))
+                             (NOW+timedelta(seconds=PAGE_GAP_SECONDS,days=-3)).isoformat(timespec="microseconds"))
             self.assertEqual(len(Staging(lib).list(LOCAL_OWNER)["items"]),8)
-        rows=[("watch",str(n),300,1800) for n in range(100)]
+        rows=[("watch",str(n),300,5400) for n in range(100)]
         factor=allocation(rows)
         self.assertGreater(factor,1)
         self.assertLessEqual(sum(3600/min(hi,lo*factor) for _,_,lo,hi in rows),REGULAR_BUDGET+0.01)
+
+    def test_shared_backoff_is_bounded_and_resets_on_any_valid_timeline(self):
+        from urllib.error import HTTPError
+        from docsrc.connectors.twitter_schedule import provider_health,stamp
+        current=[NOW]
+        recovered=[False]
+        calls=[]
+        def get(url,*_):
+            handle=urlsplit(url).path.split("/")[-2]
+            calls.append(handle)
+            if recovered[0] and handle=="healthy":
+                return page()
+            # Malformed 200 responses are failures, not a reset of the streak.
+            if handle=="healthy":
+                return b"invalid timeline"
+            raise HTTPError(url,500,"temporary provider error",None,None)
+        with open_installation(self.state) as (i,db):
+            create_collection(db,"finance",library=i.library)
+            owner=local_installation_actor(db)
+            scheduler=Scheduler(Library(i,db),get=get,clock=lambda:current[0])
+            for collection,handle in [("reference","bad"),("finance","healthy")]:
+                scheduler.configure(owner,ScheduleDefinition(collection=collection,kind="twitter",
+                    initial_mode="available",settings={"accounts":[{"author_url":"https://x.com/"+handle}]}))
+            for index,seconds in enumerate([30,60,120,240,300,300]):
+                instance="reference-twitter" if index%2==0 else "finance-twitter"
+                other="finance-twitter" if index%2==0 else "reference-twitter"
+                result=scheduler.poll(owner,instance)
+                self.assertIsNotNone(result["error_code"])
+                self.assertEqual(result["provider_backoff_until"],stamp(current[0]+timedelta(seconds=seconds)))
+                before=len(calls)
+                deferred=scheduler.poll(owner,other)
+                self.assertEqual(deferred["deferred_until"],result["provider_backoff_until"])
+                self.assertEqual(len(calls),before)
+                current[0]+=timedelta(seconds=seconds)
+            self.assertEqual(provider_health(db)["failures"],5)
+        with open_installation(self.state) as (i,db):
+            scheduler=Scheduler(Library(i,db),get=get,clock=lambda:current[0])
+            self.assertEqual(provider_health(db)["failures"],5)
+            recovered[0]=True
+            healthy=scheduler.poll(owner,"finance-twitter")
+            self.assertIsNone(healthy["error_code"],healthy)
+            self.assertIsNone(healthy["provider_backoff_until"])
+            self.assertEqual(provider_health(db)["failures"],0)
+            current[0]+=timedelta(seconds=PAGE_GAP_SECONDS)
+            failed=scheduler.poll(owner,"reference-twitter")
+            self.assertEqual(failed["provider_backoff_until"],stamp(current[0]+timedelta(seconds=30)))
+            self.assertGreater(failed["authors"][0]["failure_count"],1)
+
+    def test_priority_monitoring_first_and_bounded(self):
+        from docsrc.connectors.twitter import TwitterSettings
+        from docsrc.connectors.twitter_schedule import stamp
+        current=[NOW]
+        calls=[]
+        def get(url,*_):
+            calls.append(urlsplit(url).path.split("/")[-2])
+            return page()
+        with open_installation(self.state) as (i,db):
+            scheduler=Scheduler(Library(i,db),get=get,clock=lambda:current[0])
+            definition=ScheduleDefinition(kind="twitter",initial_mode="available",settings={"accounts":[
+                {"author_url":"https://x.com/ordinary"},
+                {"author_url":"https://x.com/urgent","priority":True}]})
+            created=scheduler.configure(LOCAL_OWNER,definition)
+            self.assertEqual(created["authors"][0]["interval_seconds"],5400)
+            self.assertEqual(created["authors"][1]["interval_seconds"],600)
+            self.assertTrue(created["authors"][1]["priority"])
+            enabled=scheduler.control(LOCAL_OWNER,created["id"],created["revision"],enabled=True)
+            # Both accounts are due; urgent wins despite being listed second.
+            first=scheduler.run_due(LOCAL_OWNER)[0]
+            self.assertEqual(calls,["urgent"])
+            self.assertEqual(first["authors"][1]["due_at"],stamp(NOW+timedelta(minutes=10)))
+            self.assertEqual(scheduler.due(),[])
+            current[0]+=timedelta(seconds=PAGE_GAP_SECONDS)
+            normal=scheduler.run_due(LOCAL_OWNER)[0]
+            self.assertEqual(calls,["urgent","ordinary"])
+            self.assertEqual(normal["authors"][0]["due_at"],stamp(current[0]+timedelta(minutes=90)))
+            raw=normal["definition"]
+            edited=scheduler.configure(LOCAL_OWNER,ScheduleDefinition.model_validate({**raw,
+                "settings":{**raw["settings"],"accounts":[{**a,"priority":not a["priority"]} for a in raw["settings"]["accounts"]]}}),
+                expected_revision=normal["revision"])
+            self.assertEqual(edited["authors"][0]["interval_seconds"],600)
+            self.assertEqual(edited["authors"][1]["interval_seconds"],5400)
+            self.assertEqual(edited["authors"][0]["last_completed_end"],normal["authors"][0]["last_completed_end"])
+            with self.assertRaisesRegex(ValueError,"at most 5 priority"):
+                TwitterSettings(accounts=[{"author_url":"https://x.com/author"+str(n),"priority":True} for n in range(6)])
 
     def test_author_failure_isolated_and_provider_cooldown_shared(self):
         from urllib.error import HTTPError
@@ -664,9 +761,11 @@ class TimelineTest(unittest.TestCase):
                 self.assertEqual({(e["scope"],e["author_key"],e["code"],e["count"]) for e in errors},
                                  {("request","bad","http_404",2),("poll","bad","http_404",1)})
                 current[0]+=timedelta(seconds=150)
-                scheduler.poll(owner,"reference-twitter")
-                current[0]+=timedelta(seconds=5)
-                healthy=scheduler.poll(owner,"reference-twitter")
+                repeated=scheduler.poll(owner,"reference-twitter",author_url="https://x.com/bad")
+                self.assertIsNotNone(repeated["provider_backoff_until"])
+                current[0]+=timedelta(seconds=60)
+                healthy=scheduler.poll(owner,"reference-twitter",author_url="https://x.com/good")
+                self.assertIsNone(healthy["provider_backoff_until"])
             self.assertEqual(healthy["authors"][0]["error_code"],"http_404")
             self.assertIsNone(healthy["authors"][1]["error_code"])
             self.assertEqual(healthy["last_poll_error"]["author_url"],"https://x.com/bad")
@@ -696,7 +795,7 @@ class TimelineTest(unittest.TestCase):
             second=ScheduleDefinition(collection="finance",kind="twitter",initial_mode="available",
                 settings={"accounts":[{"author_url":"https://x.com/limited"}]})
             scheduler.configure(owner,second)
-            current[0]+=timedelta(seconds=5)
+            current[0]+=timedelta(seconds=PAGE_GAP_SECONDS)
             limited=scheduler.poll(owner,"finance-twitter")
             self.assertEqual(limited["error_code"],"rate_limited")
             cooldown=scheduler.poll(owner,"reference-twitter")
@@ -737,11 +836,11 @@ class TimelineTest(unittest.TestCase):
             self.assertIsNone(first["authors"][1]["rate_per_day"])
             self.assertEqual(first["authors"][1]["window_summary"]["pages"],1)
             self.assertEqual(scheduler.poll(owner,"reference-twitter",author_url="https://x.com/quiet")["deferred_reason"],"provider_pacing")
-            current[0]+=timedelta(seconds=5)
+            current[0]+=timedelta(seconds=PAGE_GAP_SECONDS)
             final=scheduler.poll(owner,"reference-twitter",author_url="https://x.com/busy")
             author=final["authors"][1]
             self.assertEqual(author["rate_per_day"],60)
-            self.assertEqual(author["interval_seconds"],450)
+            self.assertEqual(author["interval_seconds"],1350)
             self.assertEqual(author["window_summary"]["activity_count"],60)
             self.assertEqual(author["window_summary"]["pages"],2)
             self.assertEqual(author["intake_totals"],{"staged":60})

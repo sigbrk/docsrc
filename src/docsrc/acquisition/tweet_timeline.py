@@ -389,7 +389,6 @@ def fetch_page(author_url: str, *, begin: datetime, end: datetime,
     entries=[]
     other=outside=0
     dates=[]
-    seen=set()
     page_nodes={}
     for raw_node in results:
         if not isinstance(raw_node,dict):
@@ -403,9 +402,13 @@ def fetch_page(author_url: str, *, begin: datetime, end: datetime,
         except (ValueError,TypeError,AttributeError,OverflowError):
             raise ProviderResponseError("timeline contains an invalid status identity, author, text or creation time") from None
         sid=live_node_id(node)
-        if sid in seen:
-            raise ProviderResponseError("duplicate status ID within timeline page")
-        seen.add(sid)
+        if sid in page_nodes:
+            # Upstream may repeat pinned or conversation results. Identical
+            # stable content is one observation, even when counters differ.
+            # A conflicting revision is not safe to choose arbitrarily.
+            if _json(_content(page_nodes[sid]))!=_json(_content(node)):
+                raise ProviderResponseError("conflicting content for duplicate status ID within timeline page")
+            continue
         page_nodes[sid]=node
         author=node["author"]
         published=status_time(node)

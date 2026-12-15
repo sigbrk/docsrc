@@ -1437,10 +1437,10 @@ function connectorDue(item,source,inProgress=false){
   if(item.pending_batch&&source.author_url&&!source.pending_batch)
     return [label,"Waiting for pending batch","warn"];
   const now=connectorNow(item),due=Date.parse(source.due_at),gate=Date.parse(item.provider_next_at);
-  const cooldown=Date.parse(item.provider_pause_until);
+  const cooldown=Date.parse(item.provider_pause_until||item.provider_backoff_until);
   if(!Number.isFinite(due))return [label,"Not scheduled"];
   if(!source.pending_batch&&cooldown>now&&cooldown>=due)
-    return [label,"Cooldown until "+shortDate(item.provider_pause_until),"warn"];
+    return [label,"Cooldown until "+shortDate(item.provider_pause_until||item.provider_backoff_until),"warn"];
   if(due>now)return [label,shortDate(source.due_at)];
   if(!source.pending_batch&&gate>now)return [label,"Due · provider pacing","warn"];
   const minutes=Math.floor((now-due)/60000);
@@ -1478,7 +1478,7 @@ function connectorPollStatus(parent,item,running,focusedStamp=null){
   const heading=append(section,"div","");heading.className="row-heading";
   append(heading,"h4","Network / polling status");
   const [state,tone]=item.provider_pause_until?["Provider rate limited","danger"]:
-    errors.length?["Polling errors","danger"]:item.pending_batch?["Pending batch","warn"]:
+    item.provider_backoff_until?["Provider backoff","warn"]:errors.length?["Polling errors","danger"]:item.pending_batch?["Pending batch","warn"]:
     overdue.length?["Polling overdue","warn"]:running?["Polling","warn"]:
     !active.length?["Paused","neutral"]:awaiting.length?["Awaiting first success","neutral"]:
     ["OK","good"];
@@ -1504,6 +1504,8 @@ function connectorPollStatus(parent,item,running,focusedStamp=null){
   if(problems.length)quietText(section,problems.join(" · "));
   if(item.provider_pause_until)
     quietText(section,"Provider cooldown until "+shortDate(item.provider_pause_until)).classList.add("warning-text");
+  else if(item.provider_backoff_until)
+    quietText(section,"Retrying after "+shortDate(item.provider_backoff_until)).classList.add("warning-text");
   const unresolved=errors.slice().sort((a,b)=>(b.last_attempt||"").localeCompare(a.last_attempt||""))[0];
   const last=item.last_poll_error;
   if(last||unresolved){
@@ -1630,7 +1632,7 @@ function renderConnectors(items,force=false){
       const stillHere=()=>selectedCollection===collection&&connectorLoad===load&&activePage==="connectors-page"&&
         !sessionSuspended&&browserSession?.installation===installation;
       const pending=twitter&&item.pending_batch?item.authors.find(a=>a.pending_batch||progress.account===a.author_url):null;
-      const targets=sweep?[...(pending?[pending]:[]),...item.authors.filter(a=>a.enabled&&a!==pending)]:
+      const targets=sweep?[...(pending?[pending]:[]),...item.authors.filter(a=>a.enabled&&a!==pending).sort((a,b)=>Number(!!b.priority)-Number(!!a.priority))]:
         [{author_url:authorUrl,enabled:item.authors?.find(a=>a.author_url===authorUrl)?.enabled??true}];
       if(sweep&&item.pending_batch&&!pending)throw Error("Cannot identify the pending author. Refresh connector status first.");
       if(!targets.length)return;
@@ -1665,7 +1667,8 @@ function renderConnectors(items,force=false){
             if(!stillHere())return;
             if(action!=="poll"||result.deferred_reason!=="provider_pacing")break;
             const delay=Date.parse(result.deferred_until)-Date.now()+150;
-            if(!result.provider_pause_until&&Number.isFinite(delay)&&delay<=6000&&pacingRetries++<4){
+            const waitLimit=(result.provider_schedule?.page_gap_seconds??15)*1000+1000;
+            if(!result.provider_pause_until&&!result.provider_backoff_until&&Number.isFinite(delay)&&delay<=waitLimit&&pacingRetries++<4){
               await new Promise(resolve=>setTimeout(resolve,Math.max(150,delay)));
               continue;
             }
@@ -1689,7 +1692,9 @@ function renderConnectors(items,force=false){
             // A local discovery failure does not hide or stop other authors.
             // The shared frozen batch and provider cooldown still fence work.
             if(result.pending_batch){stop="Pending batch must be settled before polling other authors.";break;}
-            if(result.provider_pause_until&&queue.length){stop="Provider cooldown until "+shortDate(result.provider_pause_until)+".";break;}
+            if((result.provider_pause_until||result.provider_backoff_until)&&queue.length){
+              stop="Provider cooldown until "+shortDate(result.provider_pause_until||result.provider_backoff_until)+".";break;
+            }
             // On paused connectors continue open windows in rounds, so a
             // long backfill cannot monopolize the manual pass. Enabled
             // connectors already continue pages through their scheduler.
@@ -1749,13 +1754,13 @@ function renderConnectors(items,force=false){
       }
       addAuthorControl("top");
       const group=append(row,"div","");group.className="watched-authors";
-      const changeAuthor=async(author,remove=false)=>{
+      const changeAuthor=async(author,remove=false,priority=false)=>{
         if(connectorEditPanel||authorSaveBusy)throw Error("Finish saving the current edit first.");
         const matching=a=>a.author_url.toLowerCase()===author.author_url.toLowerCase();
         const account=desired.settings.accounts.find(matching);
         if(!account)throw Error("Author removal is already queued.");
         const accounts=remove?desired.settings.accounts.filter(a=>!matching(a)):
-          desired.settings.accounts.map(a=>matching(a)?{...a,enabled:!account.enabled}:a);
+          desired.settings.accounts.map(a=>matching(a)?(priority?{...a,priority:!account.priority}:{...a,enabled:!account.enabled}):a);
         const saved=await call("/api/v2/connectors/configure",{definition:{...desired,settings:{...desired.settings,accounts}},
           revision:editableConnectorRevision(item)});
         ++connectorStatusLoad;
@@ -1763,6 +1768,7 @@ function renderConnectors(items,force=false){
         renderConnectors(connectorItems,true);
         try{await refreshConnectors();}catch{/* committed result already shown */}
         field("status").textContent=saved.pending_configuration?"Author change queued.":remove?"Author removed; collected content retained.":
+          priority?(account.priority?"Normal monitoring selected.":"Priority monitoring enabled."):
           account.enabled?"Author paused.":"Author resumed.";
       };
       for(const author of item.authors){
@@ -1783,6 +1789,7 @@ function renderConnectors(items,force=false){
           author.overdue_seconds?["Coverage overdue","warn"]:author.window_begin?["Continuing","neutral"]:
           backfill?["Backfilling","neutral"]:!author.last_attempt?["Awaiting first poll","neutral"]:["Monitoring","good"];
         badge(heading,status,tone);
+        if(author.priority)badge(heading,"Priority","neutral");
         if(author.monitoring_reason)append(a,"p",author.monitoring_reason).className="monitoring-reason";
         quietText(a,(author.initial_mode==="backfill"?"Backfill "+author.backfill_days+" days":humanLabel(author.initial_mode))+
           " · Every "+Math.round(author.interval_seconds/60*10)/10+" min"+
@@ -1810,12 +1817,20 @@ function renderConnectors(items,force=false){
         const tools=append(a,"div","");tools.className="toolbar";
         const desiredAuthor=desired.settings.accounts.find(x=>x.author_url.toLowerCase()===author.author_url.toLowerCase());
         const authorEdit=button(tools,"Edit",()=>authorEditor(item,author,a));authorEdit.classList.add("author-edit-trigger");
+        const prioritize=button(tools,desiredAuthor?.priority?"Remove priority":"Prioritize",()=>changeAuthor(author,false,true));
+        const cap=desired.settings.accounts.filter(a=>a.priority).length>=5;
+        prioritize.disabled=!desiredAuthor||(!desiredAuthor.priority&&cap);
+        prioritize.title=cap&&!desiredAuthor?.priority?"Maximum five priority authors per connector.":
+          "Prioritized authors are checked first when due and normally every ten minutes or faster.";
         const pause=button(tools,desiredAuthor?.enabled?"Pause author":"Resume author",()=>changeAuthor(author));
         const poll=button(tools,"Poll now",()=>act("poll",null,author.author_url));
         const remove=button(tools,"Remove author",()=>deferDestructive("Removing @"+author.author_url.split("/").pop(),[a.dataset.undoKey],()=>changeAuthor(author,true)),"danger");
         authorEdit.disabled=pause.disabled=!desiredAuthor;
         if(!desiredAuthor)quietText(a,"Removal queued.");
-        else if(desiredAuthor.enabled!==author.enabled)quietText(a,desiredAuthor.enabled?"Resume queued.":"Pause queued.");
+        else{
+          if(desiredAuthor.enabled!==author.enabled)quietText(a,desiredAuthor.enabled?"Resume queued.":"Pause queued.");
+          if(!!desiredAuthor.priority!==!!author.priority)quietText(a,desiredAuthor.priority?"Priority change queued.":"Normal monitoring queued.");
+        }
         poll.disabled=running||localBusy||(item.pending_batch&&!pending);
         if(poll.disabled)poll.title=item.pending_batch&&!pending?"Settle the other author's pending batch first.":"A poll or connector action is already in progress.";
         remove.disabled=!desiredAuthor||desired.settings.accounts.length<=1;
@@ -2111,9 +2126,11 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
     const focused=authorMode!==undefined;
     if(!focused)quietText(panel,"One Twitter watch list per collection. Authors are scheduled independently and discovery requests share installation-wide pacing.");
     const adaptive=control(panel,"Adaptive polling",values.adaptive_polling??true,{type:"checkbox"});
-    const min=control(panel,"Minimum poll interval (minutes)",(values.min_interval_seconds??300)/60,{type:"number",min:5,max:10080,required:true});
-    const max=control(panel,"Maximum poll interval (minutes)",(values.max_interval_seconds??1800)/60,{type:"number",min:5,max:10080,required:true});
+    const min=control(panel,"Minimum poll interval (minutes)",(values.min_interval_seconds??900)/60,{type:"number",min:5,max:10080,required:true});
+    const max=control(panel,"Maximum poll interval (minutes)",(values.max_interval_seconds??5400)/60,{type:"number",min:5,max:10080,required:true});
     min.step=max.step="any";
+    help(min,"Shortest adaptive interval for ordinary authors. Priority authors use ten minutes or this minimum if shorter.");
+    help(max,"Longest adaptive interval for ordinary authors. Explicit author overrides still apply.");
     const mediaOptions=[["none","None"],["images","Images"],["videos","Videos"],["all","All"]];
     const defaultMedia=control(panel,"Default download media",values.default_media||"images",{choices:mediaOptions});
     if(focused)for(const input of [adaptive,min,max,defaultMedia]){
@@ -2147,6 +2164,8 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       initial.onchange=updateInitial;updateInitial();
       const interval=control(row,"Author poll override (minutes)",value.poll_interval_seconds==null?"":value.poll_interval_seconds/60,
         {type:"number",min:5,max:10080});interval.step="any";interval.placeholder="Automatic";
+      const priority=control(row,"Priority monitoring",value.priority??false,{type:"checkbox"});
+      help(priority,"Poll this author first when due, at ten minutes or the shorter connector minimum unless a manual interval is set. Maximum five priority authors per connector.");
       const media=control(row,"Download media",value.media??"",{choices:[["","Inherit default"],...mediaOptions]});
       // Display binary megabytes while preserving exact byte budgets in the API.
       const mib=1024*1024;
@@ -2171,7 +2190,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       const thread=control(row,"Include author thread",value.include_thread??true,{type:"checkbox"});
       const replies=control(row,"Include replies",value.include_replies??true,{type:"checkbox"});
       const policy=classifierPolicyEditor(row,value.policy??legacySourcePolicy(value.admission),policyParent,{prefix:"Account",inheritanceScope,exampleSource:()=>({kind:"twitter",author:url.value})});
-      const entry={row,url,media,image,video,thread,replies,policy,reason,initial,days,interval,updateMedia,existing,value};entries.push(entry);
+      const entry={row,url,media,image,video,thread,replies,policy,reason,initial,days,interval,priority,updateMedia,existing,value};entries.push(entry);
       if(existing){
         // FxTwitter lookup can be case-sensitive. Permit spelling-case
         // corrections inline, without a separate unlock button or identity change.
@@ -2204,7 +2223,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
         throw Error("Remove and add the author to change its handle.");
       const accounts=sharedOnly?values.accounts:entries.map(e=>({
         // Monitoring state is controlled by the author card's Pause/Resume action.
-        author_url:e.url.value,monitoring_reason:e.reason.value,enabled:e.existing?(e.value.enabled??true):true,initial_mode:e.initial.value,
+        author_url:e.url.value,monitoring_reason:e.reason.value,priority:e.priority.checked,enabled:e.existing?(e.value.enabled??true):true,initial_mode:e.initial.value,
         backfill_days:e.initial.value==="backfill"?Number(e.days.value):null,
         poll_interval_seconds:e.interval.value?Math.round(Number(e.interval.value)*60):null,
         media:e.media.value||null,image_max_bytes:Math.round(Number(e.image.value)*1024*1024),video_max_bytes:Math.round(Number(e.video.value)*1024*1024),

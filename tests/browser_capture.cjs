@@ -194,8 +194,8 @@ async function waitUntil(check, description, timeout=30000) {
     assert.equal(await editor.getByLabel("Default processing",{exact:true}).isVisible(),false);
     assert.equal(await editor.getByRole("button",{name:"Customize connector policy",exact:true}).isVisible(),true);
     assert.equal(await editor.getByLabel("Adaptive polling",{exact:true}).isChecked(),true);
-    assert.equal(await editor.getByLabel("Minimum poll interval (minutes)",{exact:true}).inputValue(),"5");
-    assert.equal(await editor.getByLabel("Maximum poll interval (minutes)",{exact:true}).inputValue(),"30");
+    assert.equal(await editor.getByLabel("Minimum poll interval (minutes)",{exact:true}).inputValue(),"15");
+    assert.equal(await editor.getByLabel("Maximum poll interval (minutes)",{exact:true}).inputValue(),"90");
     assert.equal(await editor.getByLabel("Include replies",{exact:true}).isChecked(),true);
     assert.equal(await editor.getByLabel("Pages per account",{exact:true}).count(),0);
     assert.equal(await editor.getByLabel("Posts per page",{exact:true}).count(),0);
@@ -245,6 +245,13 @@ async function waitUntil(check, description, timeout=30000) {
     await networkStatus.locator(".connector-facts").getByText("Never",{exact:true}).waitFor();
     assert.equal(await networkStatus.locator(".connector-last-error").count(),0);
     assert.equal(await networkStatus.locator(".connector-activity-column").last().getAttribute("aria-pressed"),"true");
+    const priorityCard=twitterRow.locator(".watched-author").first();
+    await priorityCard.getByRole("button",{name:"Prioritize",exact:true}).click();
+    await priorityCard.getByText("Priority",{exact:true}).waitFor();
+    assert.equal(cli("connectors","list").items.find(x=>x.definition.kind==="twitter").definition.settings.accounts[0].priority,true);
+    await priorityCard.getByRole("button",{name:"Remove priority",exact:true}).click();
+    await priorityCard.getByRole("button",{name:"Prioritize",exact:true}).waitFor();
+    assert.equal(cli("connectors","list").items.find(x=>x.definition.kind==="twitter").definition.settings.accounts[0].priority,false);
     const connectorInline=twitterRow.locator(":scope > .connector-inline-editor");
     await twitterRow.getByRole("button",{name:"Connector settings",exact:true}).click();
     assert.equal(await connectorInline.getByLabel("Connector name",{exact:true}).count(),0);
@@ -668,7 +675,10 @@ async function waitUntil(check, description, timeout=30000) {
       assert.ok((await networkStatus.textContent()).includes("timeline provider returned invalid JSON"));
       assert.ok((await networkStatus.textContent()).includes("@fixture"));
       assert.equal(await networkStatus.locator(".connector-facts").getByText(await page.evaluate(s=>shortDate(s),stamp),{exact:true}).count(),1);
-      health={...health,provider_pause_until:new Date(Date.now()+600000).toISOString()};
+      health={...health,provider_backoff_until:new Date(Date.now()+120000).toISOString()};
+      await networkStatus.getByText("Provider backoff",{exact:true}).waitFor();
+      assert.ok((await networkStatus.textContent()).includes("Retrying after"));
+      health={...health,provider_backoff_until:null,provider_pause_until:new Date(Date.now()+600000).toISOString()};
       await networkStatus.getByText("Provider rate limited",{exact:true}).waitFor();
       assert.ok((await networkStatus.textContent()).includes("Provider cooldown until"));
       health={...health,provider_pause_until:null,authors:health.authors.map(a=>({...a,error_code:null,

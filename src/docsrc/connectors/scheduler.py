@@ -437,12 +437,14 @@ class Scheduler:
                                     accounts=len(config.accounts),page=cursor.get("pages",0)+1)
                 mode,days=ts.effective_initial(model,account)
                 anchor=datetime.fromisoformat(state["last_completed_end"] or state["created_at"])
-                late=max(0,int((now-anchor).total_seconds())-config.max_interval_seconds) if account.enabled and row["enabled"] else 0
+                target=account.poll_interval_seconds or (ts.interval(model,config,account,state.get("rate_per_day"))
+                    if account.priority else config.max_interval_seconds)
+                late=max(0,int((now-anchor).total_seconds())-target) if account.enabled and row["enabled"] else 0
                 author_progress=dict(progress) if selected==key and (active or ready) else None
                 author_totals=attribution.get(key,{})
                 authors.append({"author_url":account.author_url,"enabled":account.enabled,
                     "effective_policy":account.resolve_policy(connector_policy).model_dump(exclude={"classifier"}),
-                    "monitoring_reason":account.monitoring_reason,"initial_mode":mode,"backfill_days":days,
+                    "priority":account.priority,"monitoring_reason":account.monitoring_reason,"initial_mode":mode,"backfill_days":days,
                     **{k:state[k] for k in ("due_at","last_attempt","last_success","last_completed_end","failure_count",
                           "error_code","coverage","window_begin","window_end","rate_per_day","interval_seconds")},
                     "window_summary":state["counts"]["window"],"counts":state["counts"]["page"],
@@ -458,7 +460,7 @@ class Scheduler:
             gate,pause=ts.provider_timing(self.db,now)
             extra={"authors":authors,"classifier_revision":policy_revision,"provider_schedule":ts.provider_capacity(self.db,now),
                    "removed_author_intake":{k:v for k,v in removed.items() if v>0},
-                   "provider_next_at":gate,"provider_pause_until":pause}
+                   "provider_next_at":gate,"provider_pause_until":pause,"provider_backoff_until":ts.provider_backoff(self.db,now)}
         return {"id":row["id"],"definition":definition,"revision":row["config_revision"],
                 "generation":row["generation"],"enabled":bool(row["enabled"]),"status_at":_stamp(now),
                 "pending_configuration":accounting.get("pending_configuration"),
@@ -699,7 +701,7 @@ class Scheduler:
                     continue
                 key=ts.choose(config,accounts,instant,pending=pending)
                 if key is not None:
-                    twitter_candidates.append((ts.priority(config,accounts[key],instant,row["id"]),row["id"],row["due_at"]))
+                    twitter_candidates.append((ts.priority(config,accounts[key],instant,key),row["id"],row["due_at"]))
             else:
                 results.append((row["due_at"],row["id"]))
         if twitter_candidates:
@@ -1152,6 +1154,13 @@ class Scheduler:
         self.db.execute("UPDATE connector_runtime SET counts=?,due_at=? WHERE instance_id=?",
                         (_json(root),ts.schedule_due(config,accounts,self.clock(),pending=pending),lease.instance_id))
 
+    def _record_timeline_outcome(self,lease: Lease,*,success: bool) -> None:
+        with self.db:
+            self._fence(lease,deadline=False)
+            root=_poll_counts(self._row(lease.instance_id)["counts"])
+            root["provider_health"]=ts.discovery_outcome(self.db,self.clock(),success)
+            self.db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",(_json(root),lease.instance_id))
+
     def _provider_get(self,lease: Lease,url: str,size: int,host: str,mutate: Callable) -> bytes:
         # The discovery worker may request short writer-owned reservations
         # and accounting commits, but never touches the SQLite connection.
@@ -1285,14 +1294,25 @@ class Scheduler:
             if not pending:
                 _,adapter,config=validate(lease.definition,self.registry)
                 limits=PollLimits(**lease.definition.budget.model_dump())
-                transport=lambda url,size,host:self._provider_get(lease,url,size,host,mutate)
+                queried=False
+                def transport(url,size,host):
+                    nonlocal queried
+                    queried=True
+                    return self._provider_get(lease,url,size,host,mutate)
                 get=scoped_fetch(adapter.hosts(config),transport,limits,time.monotonic()+limits.seconds)
                 classification=classifier.settings(self.db,lease.definition.collection)
                 policy=lease.definition.resolve_policy(classification[1].defaults)
                 context=PollContext(instance_id,lease.cursor,self.clock(),lease.deadline,lease.begin,lease.end,
                                     lease.definition.initial_mode,lease.definition.admission_default or AdmissionPolicy.STAGE,limits,get,policy)
-                result=yield IO(lambda: adapter.poll(config,context))
+                try:
+                    result=yield IO(lambda: adapter.poll(config,context))
+                except (OSError,ValueError):
+                    if lease.author_key is not None and queried:
+                        self._record_timeline_outcome(lease,success=False)
+                    raise
                 if lease.author_key is not None:
+                    if queried:
+                        self._record_timeline_outcome(lease,success=True)
                     result=yield from self._reply_observations(lease,result,get)
                 self._freeze(lease,result,classification=classification)
             return (yield from self._admit_steps(lease))

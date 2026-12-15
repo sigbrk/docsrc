@@ -16,6 +16,8 @@ from .base import Config, Discovery, PollContext, PollResult, PollBudgetExceeded
 # a completed window. 900 SHA-256 strings fit the scheduler cursor budget.
 MAX_SCAN_PAGES = 900
 OLDER_PAGE_BOUNDARY = 2
+MAX_PRIORITY_AUTHORS = 5
+PRIORITY_INTERVAL_SECONDS = 600
 
 
 class TwitterAccount(Config):
@@ -28,6 +30,7 @@ class TwitterAccount(Config):
     admission: AdmissionPolicy | None = None
     policy: PolicyOverride | None = None
     enabled: bool = True
+    priority: bool = False
     monitoring_reason: str = Field(default="",max_length=2048)
     initial_mode: Literal["available","from_now","backfill"] | None = None
     backfill_days: int | None = Field(default=None,ge=1,le=90)
@@ -50,8 +53,8 @@ class TwitterSettings(Config):
     accounts: list[TwitterAccount] = Field(min_length=1,max_length=100)
     adaptive_polling: bool = True
     default_media: Literal["none","images","videos","all"] = "images"
-    min_interval_seconds: int = Field(default=300,ge=300,le=604800)
-    max_interval_seconds: int = Field(default=1800,ge=300,le=604800)
+    min_interval_seconds: int = Field(default=900,ge=300,le=604800)
+    max_interval_seconds: int = Field(default=5400,ge=300,le=604800)
     page_size: int = Field(default=20,ge=1,le=100)
 
     @model_validator(mode="after")
@@ -60,6 +63,8 @@ class TwitterSettings(Config):
             raise ValueError("duplicate watched author")
         if self.min_interval_seconds>self.max_interval_seconds:
             raise ValueError("minimum polling interval exceeds maximum")
+        if sum(a.priority for a in self.accounts)>MAX_PRIORITY_AUTHORS:
+            raise ValueError(f"at most {MAX_PRIORITY_AUTHORS} priority authors per connector")
         if any(a.poll_interval_seconds is not None and not
                self.min_interval_seconds<=a.poll_interval_seconds<=self.max_interval_seconds for a in self.accounts):
             raise ValueError("author polling override must be within connector interval bounds")
