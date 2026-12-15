@@ -282,12 +282,19 @@ def maintain(library,collection,*,now=None):
 
 
 def review(library,actor,collection,candidate_id,revision,request_id,*,disposition="delivery",labels=None):
-    """Explicit independent owner disposition of an exact ready representation."""
-    from dataclasses import asdict
+    from .io_steps import run_inline
+    return run_inline(review_steps(library,actor,collection,candidate_id,revision,request_id,
+                                   disposition=disposition,labels=labels))
+
+
+def review_steps(library,actor,collection,candidate_id,revision,request_id,*,disposition="delivery",labels=None):
+    """Forward a verified timeline post in one action, preparing it if needed.
+
+    Reuse the durable review acquisition receipt; no hosted vision or
+    promotion is authorized. Other inputs still require reviewed acquisition.
+    """
     from .commands import ReviewCommand
-    from .staging import Staging
-    from .admission_classifier import candidate_assessments
-    from .admission_policy import uncertain
+    from .staging import Staging, _timeline_preview
     from .retention import require_request
     actor.require(collection,save=True)
     if not actor.can_review:
@@ -305,6 +312,47 @@ def review(library,actor,collection,candidate_id,revision,request_id,*,dispositi
     if not isinstance(labels,dict) or any(k not in allowed or v not in allowed[k] for k,v in labels.items()):
         raise ValueError("invalid manual classification override")
     db=library.db
+    if disposition=="delivery":
+        stage=Staging(library)
+        acquire=ReviewCommand("forward-acquire-"+fingerprint(request_id),candidate_id,revision,"acquire")
+        prior=db.execute("SELECT 1 FROM review_requests WHERE actor=? AND collection=? AND id=?",
+                         (actor.id,collection,acquire.request_id)).fetchone()
+        previous=db.execute("""SELECT 1 FROM delivery_ext_reviews WHERE actor=? AND collection=? AND request_id=?""",
+                            (actor.id,collection,request_id)).fetchone()
+        if prior:
+            # Validate the exact original request/revision on replay.
+            yield from stage.review_steps(actor,acquire,collection)
+            revision+=1
+        elif not previous:
+            row=stage._row(collection,candidate_id)
+            if row["revision"]==revision and row["state"]=="inbox" and row["retrieval"] in ("unacquired","failed","uncertain"):
+                directory,plan=stage._payload(row,"input_payload")
+                if (plan["kind"]=="request" and not plan["request"].get("vision_model")
+                        and _timeline_preview(directory,plan["request"],detail=False) is not None):
+                    yield from stage.review_steps(actor,acquire,collection)
+                    revision+=1
+    return _review_ready(library,actor,collection,candidate_id,revision,request_id,
+                         disposition=disposition,labels=labels)
+
+
+def _forward_result(db,collection,candidate_id,revision,items):
+    events=[item["event_id"] for item in items if item.get("event_id")]
+    subscriptions=db.execute("""SELECT COUNT(DISTINCT subscription_id) FROM consumer_deliveries
+        WHERE collection=? AND event_id IN (SELECT value FROM json_each(?))""",
+        (collection,json.dumps(events))).fetchone()[0]
+    return {"status":"delivery_approved","candidate_id":candidate_id,"revision":revision,
+            "items":items,"matched_subscriptions":subscriptions}
+
+
+def _review_ready(library,actor,collection,candidate_id,revision,request_id,*,disposition,labels):
+    """Explicit independent owner disposition of a frozen representation."""
+    from dataclasses import asdict
+    from .commands import ReviewCommand
+    from .staging import Staging
+    from .admission_classifier import candidate_assessments
+    from .admission_policy import uncertain
+    db=library.db
+    require_collection_writable(db,collection)
     binding=fingerprint([candidate_id,revision,disposition,labels])
     old=db.execute("""SELECT * FROM delivery_ext_reviews WHERE collection=? AND actor=? AND request_id=?""",
                    (collection,actor.id,request_id)).fetchone()
@@ -387,7 +435,7 @@ def review(library,actor,collection,candidate_id,revision,request_id,*,dispositi
                     db.execute("DELETE FROM admission_delivery_blocks WHERE collection=? AND version_id=?",(collection,version))
                     delivery.offer_matching(db,collection,event["id"],stamp,archived=True)
                     results.append({"source_id":output["source_id"],"version_id":version,"event_id":event["id"],"status":"admitted"})
-                result={"status":"delivery_approved","candidate_id":candidate_id,"revision":revision+1,"items":results}
+                result=_forward_result(db,collection,candidate_id,revision+1,results)
                 db.execute("UPDATE stage_candidates SET revision=revision+1 WHERE collection=? AND id=? AND revision=?",
                            (collection,candidate_id,revision))
                 db.execute("""UPDATE delivery_ext_reviews SET completed_at=?,result=?
@@ -402,7 +450,7 @@ def review(library,actor,collection,candidate_id,revision,request_id,*,dispositi
                         "observed_at":packet.provenance.observed_at.isoformat(),"assessed_at":_stamp(_now()),
                         "owner_review":True}
             results.append(admit(library,actor,collection,packet,assessment,candidate_id=candidate_id))
-        result={"status":"delivery_approved","candidate_id":candidate_id,"revision":revision+1,"items":results}
+        result=_forward_result(db,collection,candidate_id,revision+1,results)
     with db:
         if disposition=="delivery":
             db.execute("UPDATE stage_candidates SET revision=revision+1 WHERE collection=? AND id=? AND revision=?",

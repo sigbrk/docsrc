@@ -1444,7 +1444,20 @@ async function waitUntil(check, description, timeout=30000) {
     const missingItem={candidate_id:missingId,state:"inbox",retrieval:"unacquired",revision:1,auto_acquire:false,
       input:{locator:missingPreview.url,profile:"tweet"},tweet_preview:missingPreview,classifications:[actualAssessment]};
     let missingCalls=0;
-    await page.route(missingPattern,route=>route.fulfill({json:missingItem}));
+    let forwarded=false;
+    function currentMissing(){
+      return forwarded?{...missingItem,revision:3,retrieval:"ready",forwarding_approved:true}:missingItem;
+    }
+    await page.route(missingPattern,route=>route.fulfill({json:currentMissing()}));
+    const forwardPattern=missingPattern+"/actions";
+    await page.route(forwardPattern,route=>{
+      const action=route.request().postDataJSON();
+      assert.equal(action.action,"deliver");assert.equal(action.revision,1);
+      assert.equal(action.allow_hosted_vision,false);
+      assert.deepEqual(action.labels,{relevance:"relevant"});
+      forwarded=true;
+      return route.fulfill({json:{status:"delivery_approved",revision:3,matched_subscriptions:1,items:[]}});
+    });
     const missingParentPattern=missingPattern+"/reply-context";
     await page.route(missingParentPattern,route=>{missingCalls++;return route.fulfill({json:{post:null,retained:false}});});
     const tweetActionPattern="**/collections/reference/staging/"+"a".repeat(32)+"/actions";
@@ -1457,7 +1470,7 @@ async function waitUntil(check, description, timeout=30000) {
     });
     await page.route(stagingPattern,route=>route.fulfill({status:200,contentType:"application/json",body:JSON.stringify({
       items:tweetSaved?[]:[{candidate_id:"a".repeat(32),state:"inbox",retrieval:"unacquired",revision:1,auto_acquire:false,
-        input:{locator:preview.url,profile:"tweet"},tweet_preview:preview,classifications:[disabledAssessment]},missingItem],
+        input:{locator:preview.url,profile:"tweet"},tweet_preview:preview,classifications:[disabledAssessment]},currentMissing()],
       capacity:{items:tweetSaved?0:1,max_items:1000,bytes:1024,max_bytes:1048576,overflow_policy:"oldest-first"},next_offset:null})}));
     try{
       await page.getByRole("button",{name:"Staging",exact:true}).click();
@@ -1486,10 +1499,18 @@ async function waitUntil(check, description, timeout=30000) {
       await tweet.locator("footer").getByRole("button",{name:"Save",exact:true}).waitFor({state:"visible"});
       assert.equal(await tweet.getByRole("button",{name:"Save + media",exact:true}).count(),1);
       assert.equal(await missing.getByRole("button",{name:"Save + media",exact:true}).count(),0);
+      await missing.locator("footer").getByRole("button",{name:"Classification overrides",exact:true}).click();
+      await missing.locator("footer").getByLabel("Relevance",{exact:true}).selectOption("relevant");
+      await missing.locator("footer").getByRole("button",{name:"Forward",exact:true}).click();
+      await missing.locator("footer").getByText("Forwarding approved",{exact:true}).waitFor();
+      assert.equal(forwarded,true);
+      assert.equal(await missing.locator("footer").getByRole("button",{name:"Save",exact:true}).count(),1);
+      assert.equal(await missing.locator("footer").getByRole("button",{name:"Forward",exact:true}).count(),0);
       assert.ok(!(await tweet.getByRole("button",{name:"Set aside",exact:true}).getAttribute("class")||"").includes("quiet"));
       assert.equal(await tweet.getByRole("button",{name:"Review "+"a".repeat(32),exact:true}).count(),0);
       await tweet.getByRole("checkbox").check();
       assert.equal(await page.getByRole("button",{name:"Save selected",exact:true}).isVisible(),true);
+      assert.equal(await page.getByRole("button",{name:"Forward selected",exact:true}).isVisible(),true);
       await tweet.getByRole("button",{name:"Save",exact:true}).click();
       await tweet.waitFor({state:"detached"});
       assert.equal(tweetSaved,true);
@@ -1535,7 +1556,7 @@ async function waitUntil(check, description, timeout=30000) {
       await page.getByRole("button",{name:"Back to library",exact:true}).click();
       await inline.waitFor();
     }finally{
-      for(const pattern of [stagingPattern,tweetDetailPattern,tweetActionPattern,parentPattern,librarySearchPattern,versionsPattern,versionPreviewPattern,suggestionsPattern,missingPattern,missingParentPattern])
+      for(const pattern of [stagingPattern,tweetDetailPattern,tweetActionPattern,parentPattern,librarySearchPattern,versionsPattern,versionPreviewPattern,suggestionsPattern,missingPattern,missingParentPattern,forwardPattern])
         await page.unroute(pattern);
     }
     if(!trusted) {

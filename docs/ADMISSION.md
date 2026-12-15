@@ -45,7 +45,7 @@ doc --collection finance consumers transients
 doc --collection finance consumers archive-transient VERSION_ID
 ```
 
-Review actions include delivery-only and archive-only approval, with optional manual label overrides. Both validate the frozen candidate revision. See `doc review --help`. Review delivery does not implicitly archive, and an independent archival decision remains available. A promoted candidate may also be approved for delivery later using the CLI; prior offers cannot be reclassified. Approval means enqueued where applicable, not acknowledged by a consumer.
+Review actions include delivery-only and archive-only approval, with optional manual label overrides. The staging footer exposes Forward beside Save and Forward selected for eligible items. A retained native timeline post can be forwarded in one action using its configured acquisition settings; other sources must have a reviewed prepared representation. The footer's Classification overrides control is optional. Forward reports matching subscriptions rather than claiming delivery ACKs, never archives, and keeps the independent archive decision available in staging. Both validate the frozen candidate revision. See `doc review --help`. Review delivery does not implicitly archive, and an independent archival decision remains available. A promoted candidate may also be approved for delivery later using the CLI; prior offers cannot be reclassified. Approval means enqueued where applicable, not acknowledged by a consumer.
 
 ### Private registry checkpoint
 

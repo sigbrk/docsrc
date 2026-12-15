@@ -2449,7 +2449,7 @@ function stageStatus(panel,item){
     const progress=append(panel,"progress","");progress.className="stage-progress";progress.setAttribute("aria-label",label);
   }
 }
-function stageKey(item){return JSON.stringify([item.candidate_id,item.state,item.retrieval,item.revision,item.auto_acquire,!!item.tweet_preview,item.classifications??[]]);}
+function stageKey(item){return JSON.stringify([item.candidate_id,item.state,item.retrieval,item.revision,item.auto_acquire,!!item.tweet_preview,!!item.forwarding_approved,item.classifications??[]]);}
 function showAdmissionAssessment(parent,item){
   const value=item.classifications?.[0];
   if(!value||["classifier_disabled","archive_all_bypasses_classifier"].includes(value.reason))return;
@@ -2547,6 +2547,16 @@ function canSaveTweet(item){
   return (!!item.tweet_preview||item.retrieval==="ready"&&item.output_count===1&&item.outputs?.[0]?.provenance?.producer==="native-tweet-fetch")&&item.state==="inbox"&&!awaitingAcquisition(item)&&
     ["unacquired","ready","failed","uncertain"].includes(item.retrieval);
 }
+function canForwardStage(item){
+  return item.state==="inbox"&&!item.forwarding_approved&&!awaitingAcquisition(item)&&
+    (item.retrieval==="ready"||canSaveTweet(item));
+}
+function forwardingMessage(receipt){
+  if(receipt.status!=="delivery_approved")throw Error("Forwarding approval not confirmed; inspect the current candidate.");
+  const count=receipt.matched_subscriptions;
+  return count===undefined?"Forwarding approved.":count===0?"Forwarding approved; no matching subscriptions.":
+    "Forwarding approved for "+count+" matching "+(count===1?"subscription.":"subscriptions.");
+}
 function tweetHasMedia(item){
   return !!item.tweet_preview?.has_media||!!item.outputs?.some(o=>o.has_media||o.artifacts?.some(a=>a.role==="media"));
 }
@@ -2631,9 +2641,9 @@ async function list(offset=0,refresh=false){
   void pumpStageCards();
   void pumpReplyContexts();
 }
-async function reviewAction(item,action,approval=false,actionId=requestId(),media=null){
+async function reviewAction(item,action,approval=false,actionId=requestId(),media=null,labels=null){
   return call("/api/v2/staging/"+item.candidate_id+"/actions",
-    {request_id:actionId,revision:item.revision,action,allow_hosted_vision:approval,...(media?{media}:{})});
+    {request_id:actionId,revision:item.revision,action,allow_hosted_vision:approval,...(media?{media}:{}),...(labels?{labels}:{})});
 }
 function queueStageDiscard(items){
   const scope=undoScope(),ids=items.map(i=>i.candidate_id),count=items.length;
@@ -2650,7 +2660,7 @@ function queueStageDiscard(items){
   for(const id of ids){selectedStage.delete(id);const check=stageCards.get(id)?.row.querySelector(".stage-select input");if(check)check.checked=false;}
   updateBulk();
 }
-async function runStageAction(card,item,action,label,key,media=null){
+async function runStageAction(card,item,action,label,key,media=null,labels=null){
   if(stageActionBusy)return;
   if(action==="discard"){queueStageDiscard([item]);return;}
   const hosted=action==="acquire"&&!!item.input?.vision_model;
@@ -2663,10 +2673,15 @@ async function runStageAction(card,item,action,label,key,media=null){
   const progress=append(feedback,"progress","");progress.setAttribute("aria-label",label+" in progress");
   const message=quietText(feedback,action==="promote"?"Saving to library…":action==="acquire"?"Acquiring content…":label+" in progress…");
   try{
-    const receipt=await reviewAction(item,action,hosted,key,media);
+    const receipt=await reviewAction(item,action,hosted,key,media,labels);
     if(["save_tweet","promote"].includes(action)){
       if(receipt.status!=="promoted")throw Error("Save not confirmed; inspect current candidate state.");
       savedNotice("Saved to library.",receipt.outputs);
+    }else if(action==="deliver"){
+      field("status").textContent=forwardingMessage(receipt);
+    }else if(action==="archive_only"){
+      if(receipt.status!=="promoted")throw Error("Archive not confirmed.");
+      field("status").textContent="Saved to library without approving forwarding.";
     }else if(action==="filter"||action==="restore"){
       field("status").textContent=action==="filter"?"Moved to Set aside.":"Restored to Inbox.";
       offerUndo(action==="filter"?"Moved to Set aside":"Restored to Inbox",async()=>{
@@ -2766,10 +2781,21 @@ async function loadStageCard(card){
       for(const a of raw)link(links,a.label,a.url,true);
     }
     const actions=card.footer;
+    let forwardLabels=()=>null;
+    function addForward(){
+      if(item.forwarding_approved){
+        const status=quietText(actions,"Forwarding approved");
+        status.title="This item was approved for forwarding. You can still save it to the library or set it aside.";
+      }else if(canForwardStage(item)){
+        const forward=button(actions,"Forward",()=>runStageAction(card,item,"deliver","Forward",requestId(),null,forwardLabels()));
+        forward.title="Queue for matching consumers without archiving. Uses retained content or the source's configured acquisition settings. Subscription filters and expiry still apply.";
+      }
+    }
     if(item.state==="filtered")button(actions,"Restore to inbox",()=>runStageAction(card,item,"restore","Restore to inbox",requestId()),"primary");
     if(canSaveTweet(item)){
       button(actions,"Save",()=>runStageAction(card,item,"save_tweet","Save",requestId(),"none"),"primary");
       if(tweetHasMedia(item))button(actions,"Save + media",()=>runStageAction(card,item,"save_tweet","Save + media",requestId(),"all"));
+      addForward();
       button(actions,"Set aside",()=>runStageAction(card,item,"filter","Set aside",requestId()));
       button(actions,"Discard",()=>runStageAction(card,item,"discard","Discard",requestId()),"danger");
     }
@@ -2784,10 +2810,18 @@ async function loadStageCard(card){
         action==="promote"||action==="acquire"?"primary":action==="discard"?"danger":action==="filter"?"":"quiet");
       if(action==="filter")control.title="Keep privately in Staging → Set aside; restore to Inbox later.";
       if(action==="refresh")control.title="Recheck the accepted-source baseline without downloading again.";
+      if(action==="promote")addForward();
     }
-    if(item.state==="inbox"&&item.retrieval==="ready"){
-      const override=append(metadata,"div","");override.className="form-grid";
-      append(override,"h4","Delivery and classification overrides");
+    if(item.state==="inbox"&&(item.retrieval==="ready"||canForwardStage(item))){
+      const toggle=button(actions,"Classification overrides",()=>{
+        override.hidden=!override.hidden;
+        toggle.setAttribute("aria-expanded",String(!override.hidden));
+      },"quiet");
+      toggle.setAttribute("aria-expanded","false");
+      toggle.title="Optionally change the classification used by forwarding and archive-only approval.";
+      const override=append(actions,"div","");
+      override.className="form-grid stage-classification-overrides";
+      override.hidden=true;
       const choices=[["relevance",["relevant","irrelevant","uncertain"]],
         ["archival_value",["durable","ephemeral","uncertain"]],
         ["time_sensitivity",["time_sensitive","not_time_sensitive","uncertain"]],
@@ -2800,13 +2834,10 @@ async function loadStageCard(card){
         for(const value of values){const option=append(select,"option",humanLabel(value));option.value=value;}
         controls[key]=select;
       }
-      for(const [action,label] of [["deliver","Approve delivery only"],["archive_only","Archive only"]]){
-        button(override,label,async()=>{
-          const labels=Object.fromEntries(Object.entries(controls).filter(([,select])=>select.value).map(([key,select])=>[key,select.value]));
-          await call("/api/v2/staging/"+item.candidate_id+"/actions",
-            {request_id:requestId(),revision:item.revision,action,labels});
-          await list(stageOffset,true);
-        });
+      forwardLabels=()=>Object.fromEntries(Object.entries(controls).filter(([,select])=>select.value).map(([key,select])=>[key,select.value]));
+      if(item.retrieval==="ready"){
+        const archive=button(override,"Archive only",()=>runStageAction(card,item,"archive_only","Archive only",requestId(),null,forwardLabels()));
+        archive.title="Save without approving forwarding. Previously queued deliveries are not recalled.";
       }
     }
     card.state="loaded";
@@ -2828,6 +2859,7 @@ function updateBulk(){
     ["Save selected","save_tweet",items.every(canSaveTweet),"none"],
     ["Save selected + media","save_tweet",items.every(canSaveTweet)&&items.some(tweetHasMedia),"all"],
     ["Save selected","promote",items.every(i=>i.state==="inbox"&&i.retrieval==="ready")&&!items.every(canSaveTweet)],
+    ["Forward selected","deliver",items.every(canForwardStage)],
     ["Acquire selected","acquire",items.every(i=>i.state==="inbox"&&i.retrieval==="unacquired"&&!i.tweet_preview&&!i.input?.vision_model&&!awaitingAcquisition(i))],
     ["Set aside selected","filter",items.every(i=>i.state==="inbox")],
     ["Restore selected","restore",items.every(i=>i.state==="filtered")],
@@ -2849,13 +2881,13 @@ function updateBulk(){
             if(["save_tweet","promote"].includes(action)){
               if(receipt.status!=="promoted")throw Error("Save not confirmed");
               saved.push(...(receipt.outputs||[]));
-            }
+            }else if(action==="deliver")forwardingMessage(receipt);
             completed++;
           }catch{errors++;}
           progress.value=completed+errors;
         }
         if(activePage==="staging-page")await list();
-        const message=completed+(action==="filter"?" moved to Set aside. Restore from the Set aside tab.":action==="restore"?" restored to Inbox.":["save_tweet","promote"].includes(action)?" saved to library.":" completed")+(errors?" · "+errors+" require review":"");
+        const message=completed+(action==="filter"?" moved to Set aside. Restore from the Set aside tab.":action==="restore"?" restored to Inbox.":action==="deliver"?" approved for forwarding.":["save_tweet","promote"].includes(action)?" saved to library.":" completed")+(errors?" · "+errors+" require review":"");
         if(saved.length)savedNotice(message,saved);else field("status").textContent=message;
       }finally{stageActionBusy=false;progress.remove();}
     },action==="promote"||action==="save_tweet"?"primary":action==="discard"?"danger":action==="filter"?"":"quiet");

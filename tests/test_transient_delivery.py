@@ -122,6 +122,46 @@ class TransientTest(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM sources").fetchone()[0], 1)
             self.assertEqual(delivery.pull(lib, sub), lease)
 
+    def test_forward_retained_unacquired_timeline_without_archival(self):
+        from unittest.mock import patch
+        from docsrc.acquisition.tweet_timeline import fetch_page
+        from docsrc.core.commands import IntakeRequest
+        from test_twitter_timeline import BEGIN,NOW,node,page,PHOTO
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db); actor=local_collection_actor(db,"finance")
+            stage=Staging(lib); before=self.snapshot()
+            all_sub=subscribe(lib,actor,"all","all_admitted")["id"]
+            relevant=subscribe(lib,actor,"relevant","relevant")["id"]
+            archived=subscribe(lib,actor,"archive","archived")["id"]
+            request=fetch_page("https://x.com/fixture",begin=BEGIN,end=NOW,include_thread=False,
+                media="none",get=lambda *_:page(node(42,media={"photos":[{"url":PHOTO}]}))).items[0].request
+            candidate=stage.stage(actor,IntakeRequest("stage-twitter","finance",AdmissionPolicy.STAGE,request))
+            self.assertEqual(candidate.retrieval,"unacquired")
+            with patch("docsrc.acquisition.tweet.live_http",side_effect=AssertionError("no media downloads")) as transport:
+                with self.assertRaises(Conflict):
+                    transient.review(lib,actor,"finance",candidate.candidate_id,candidate.revision+1,"stale")
+                result=transient.review(lib,actor,"finance",candidate.candidate_id,candidate.revision,"forward",
+                    labels={"relevance":"relevant"})
+                self.assertEqual(result,transient.review(lib,actor,"finance",candidate.candidate_id,candidate.revision,"forward",
+                    labels={"relevance":"relevant"}))
+                with self.assertRaises(Conflict):
+                    transient.review(lib,actor,"finance",candidate.candidate_id,candidate.revision,"forward",
+                        labels={"relevance":"irrelevant"})
+                transport.assert_not_called()
+            self.assertEqual(result["matched_subscriptions"],2)
+            self.assertEqual(result["revision"],candidate.revision+2)
+            current=stage.show(actor,candidate.candidate_id,"finance")
+            self.assertEqual(current["state"],"inbox")
+            self.assertTrue(current["forwarding_approved"])
+            self.assertEqual(current["retrieval"],"ready")
+            self.assertEqual(self.snapshot(),before)
+            self.assertEqual(db.execute("SELECT count(*) FROM sources").fetchone()[0],0)
+            self.assertEqual(db.execute("SELECT count(*) FROM delivery_events").fetchone()[0],1)
+            for sub in (all_sub,relevant):
+                self.assertEqual(delivery.pull(lib,sub)["event"]["id"],result["items"][0]["event_id"])
+            self.assertIsNone(delivery.pull(lib,archived)["event"])
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
+
     def test_archive_first_then_independent_delivery(self):
         with open_installation(self.state) as (i, db):
             lib=Library(i,db); actor=local_collection_actor(db,"finance")

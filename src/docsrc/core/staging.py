@@ -544,6 +544,12 @@ class Staging:
         assessments=candidate_assessments(self.db,row["collection"],row["id"])
         if assessments:
             result["classifications"]=assessments
+        if row["state"] in ("inbox","filtered"):
+            approved=self.db.execute("""SELECT 1 FROM delivery_ext_reviews
+                WHERE collection=? AND candidate_id=? AND disposition='delivery' AND completed_at IS NOT NULL
+                ORDER BY completed_at DESC LIMIT 1""",(row["collection"],row["id"])).fetchone()
+            if approved:
+                result["forwarding_approved"]=True
         if row["state"] in ("discarded", "discarding", "promoted", "promoted_cleanup"):
             if row["state"] in ("discarded","discarding") and evicted(self.db,row["collection"],row["id"]):
                 result["reason_code"]="capacity_evicted"

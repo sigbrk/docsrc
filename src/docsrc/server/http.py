@@ -1102,9 +1102,10 @@ class Handler(BaseHTTPRequestHandler):
                 if m.action in ("deliver","archive_only"):
                     from docsrc.core import transient
                     if m.allow_hosted_vision:
-                        raise ValueError("independent review requires frozen acquired content")
-                    self._json(200,transient.review(lib,actor,collection,match[1],m.revision,m.request_id,
-                        disposition="delivery" if m.action=="deliver" else "archive_only",labels=m.labels))
+                        raise ValueError("independent review does not authorize hosted vision")
+                    result=yield from transient.review_steps(lib,actor,collection,match[1],m.revision,m.request_id,
+                        disposition="delivery" if m.action=="deliver" else "archive_only",labels=m.labels)
+                    self._json(200,result)
                     return
                 if m.labels is not None:
                     raise ValueError("labels require independent review action")
