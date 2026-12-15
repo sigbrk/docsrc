@@ -333,7 +333,17 @@ async function waitUntil(check, description, timeout=30000) {
     const consolidated=cli("connectors","list").items.find(x=>x.id==="reference-twitter").definition.settings.accounts[0];
     assert.equal(consolidated.monitoring_reason,"AI hardware and accelerators\n\nPrior distinct research context");
     assert.equal(consolidated.policy.classifier.research_interests??null,null);
-    await twitterRow.getByRole("button",{name:"Add author",exact:true}).click();
+    const addTop=twitterRow.locator('button[data-author-add="top"]');
+    const addBottom=twitterRow.locator('button[data-author-add="bottom"]');
+    assert.equal(await addTop.count(),1);
+    assert.equal(await addBottom.count(),1);
+    await addTop.click();
+    assert.equal(await addBottom.isDisabled(),true);
+    await connectorInline.getByRole("button",{name:"Cancel",exact:true}).click();
+    await addBottom.click();
+    assert.equal(await addTop.isDisabled(),true);
+    assert.equal(await addBottom.isDisabled(),true);
+    assert.equal(await connectorInline.evaluate(el=>el.previousElementSibling.dataset.authorAdd),"bottom");
     const newAuthor=connectorInline.locator(".provider-rows>fieldset");
     assert.equal(await connectorInline.locator("fieldset").count(),1);
     assert.equal(await connectorInline.getByText("Provider settings",{exact:true}).count(),0);
@@ -346,6 +356,8 @@ async function waitUntil(check, description, timeout=30000) {
     await connectorInline.getByRole("button",{name:"Add author",exact:true}).click();
     await connectorInline.locator("form").waitFor({state:"detached"});
     await twitterRow.waitFor();
+    assert.equal(await addTop.isEnabled(),true);
+    assert.equal(await addBottom.isEnabled(),true);
     assert.equal(cli("connectors","list").items.find(x=>x.id==="reference-twitter").definition.settings.accounts[1].enabled,true);
     // The classifier uses the same model picker and preserves exact
     // persisted budget values across unrelated edits.

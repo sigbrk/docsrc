@@ -1695,12 +1695,20 @@ function renderConnectors(items,force=false){
         append(removed,"h5","Intake from previous author memberships");
         countsRow(removed,item.removed_author_intake,connectorCountLabels);
       }
-      const add=button(row,"Add author",()=>authorEditor(item,null,row,add.nextSibling));
-      add.classList.add("author-edit-trigger");
-      add.disabled=editBlocked||item.authors.length>=100;
-      const addDraft=authorDrafts.get(authorDraftKey(item,null));
-      if(addDraft){row.append(addDraft.panel);add.disabled=true;}
-      add.title=editReason||(item.authors.length>=100?"Maximum 100 watched authors.":"");
+      function addAuthorControl(position){
+        const add=button(row,"Add author",()=>authorEditor(item,null,row,add.nextSibling,position));
+        add.classList.add("author-edit-trigger");
+        add.dataset.authorAdd=position;
+        const draft=authorDrafts.get(authorDraftKey(item,null));
+        add.disabled=editBlocked||item.authors.length>=100||!!draft;
+        add.title=editReason||(item.authors.length>=100?"Maximum 100 watched authors.":"");
+        if(draft?.position===position){
+          row.append(draft.panel);
+          for(const editor of draft.panel.querySelectorAll(".classifier-policy-editor,.author-provider-fields"))
+            editor.dispatchEvent(new Event("policyrefresh"));
+        }
+      }
+      addAuthorControl("top");
       const group=append(row,"div","");group.className="watched-authors";
       const changeAuthor=async(author,remove=false)=>{
         if(connectorBusy.has(item.generation)||connectorEditPanel)throw Error("Finish the current connector operation first.");
@@ -1774,6 +1782,7 @@ function renderConnectors(items,force=false){
             editor.dispatchEvent(new Event("policyrefresh"));
         }
       }
+      addAuthorControl("bottom");
     }else{
       quietText(row,"Initial collection: "+(definition.initial_mode==="backfill"?
         "Backfill "+definition.backfill_days+" day"+(definition.backfill_days===1?"":"s"):humanLabel(definition.initial_mode)));
@@ -1923,15 +1932,15 @@ function syncAuthorDraftControls(){
   updateConnectorCreate();
   renderConnectorClassifier(connectorClassifier);
 }
-function authorEditor(item,author,host,before=null){
+function authorEditor(item,author,host,before=null,position="top"){
   if(connectorEditPanel)throw Error("Save or cancel the connector editor first.");
   const key=authorDraftKey(item,author?.author_url);
   if(authorDrafts.has(key)){authorDrafts.get(key).panel.scrollIntoView({block:"nearest"});return;}
   const panel=append(host,"div","");panel.className="connector-inline-editor";
   if(before)host.insertBefore(panel,before);
-  authorDrafts.set(key,{panel});
-  const trigger=[...host.children].flatMap(el=>el.matches("button.author-edit-trigger")?[el]:el.classList.contains("toolbar")?[...el.querySelectorAll("button.author-edit-trigger")]:[])[0];
-  if(trigger)trigger.disabled=true;
+  authorDrafts.set(key,{panel,position});
+  for(const trigger of [...host.children].flatMap(el=>el.matches("button.author-edit-trigger")?[el]:el.classList.contains("toolbar")?[...el.querySelectorAll("button.author-edit-trigger")]:[]))
+    trigger.disabled=true;
   syncAuthorDraftControls();
   append(panel,"h4",author?"Edit @"+author.author_url.split("/").pop():"Add watched author");
   const form=append(panel,"form","");form.className="form-grid";
