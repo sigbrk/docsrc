@@ -26,7 +26,7 @@ from .core.models import AcquisitionRequest, AdmissionPolicy, Artifact, SourceId
 from .core.filesystem import read_regular
 from .acquisition.transcripts import MAX_CAPTION_BYTES
 from .acquisition.providers import canonical_publication_url
-from .core.catalog import Catalog, Selection, KINDS
+from .core.catalog import Catalog, Selection, FILTER_KINDS
 from .core.metadata import parse_cli_tags, explicit_import_roots, source_relpath_for_import, effective_source_tags, build_path_tag_trie, tags_from_relpath
 from .core.metadata_edit import MetadataEdit, correct_metadata
 from .export.service import ExportOptions, prepare_export, commit_checkpoint
@@ -35,7 +35,7 @@ from .export.service import ExportOptions, prepare_export, commit_checkpoint
 def filters(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--author",action="append",default=[],help="exact author name or handle; repeatable OR").completer = completion.authors
     parser.add_argument("--tag",action="append",default=[],help="tag or ancestor tag; repeatable AND").completer = completion.tags
-    parser.add_argument("--kind",action="append",choices=KINDS,default=[])
+    parser.add_argument("--kind",action="append",choices=FILTER_KINDS,default=[])
     parser.add_argument("--since",help="inclusive date or year/month")
     parser.add_argument("--until",help="inclusive date or year/month")
 
@@ -273,9 +273,12 @@ def parser() -> argparse.ArgumentParser:
     inbox.add_argument("--offset",type=int,default=0)
     preview = review_actions.add_parser("show")
     preview.add_argument("candidate_id")
-    examples=review_actions.add_parser("examples",help="suggest verified private staging excerpts for an author rubric")
+    examples=review_actions.add_parser("examples",help="choose verified saved or retained staging excerpts for classification")
     examples.add_argument("--kind",choices=("twitter","rss"),required=True)
     examples.add_argument("--author",required=True,help="X profile URL or exact RSS author name")
+    examples.add_argument("--state",choices=("all","inbox","filtered","saved"),default="all")
+    examples.add_argument("--offset",type=int,default=0)
+    examples.add_argument("--query",default="",help="Search saved examples")
     review_actions.add_parser("capacity")
     limits = review_actions.add_parser("limits")
     limits.add_argument("--max-items",type=int,required=True)
@@ -289,6 +292,8 @@ def parser() -> argparse.ArgumentParser:
         operation.add_argument("--request-id")
         if action=="acquire":
             operation.add_argument("--allow-hosted-vision",action="store_true")
+        if action=="promote":
+            operation.add_argument("--media",choices=("none","all"),help="explicit native-tweet attachment choice")
     for action in ("deliver","archive-only"):
         operation=review_actions.add_parser(action)
         operation.add_argument("candidate_id")
@@ -621,7 +626,7 @@ def review_command(library: Library, args: argparse.Namespace, actor: Actor) -> 
     elif action == "show":
         emit(staging.show(actor,args.candidate_id,args.collection))
     elif action == "examples":
-        emit({"items":staging.author_examples(actor,args.collection,kind=args.kind,author=args.author)})
+        emit(staging.example_page(actor,args.collection,kind=args.kind,author=args.author,state=args.state,offset=args.offset,query=args.query))
     elif action == "capacity":
         emit(staging.capacity(actor,args.collection))
     elif action in ("deliver","archive-only"):
@@ -650,7 +655,22 @@ def review_command(library: Library, args: argparse.Namespace, actor: Actor) -> 
             request_id=root_id if len(args.candidates)==1 else "review-"+fingerprint(
                 {"batch":root_id,"candidate":candidate,"revision":revision,"action":action})
             commands.append(ReviewCommand(request_id,candidate,revision,action,getattr(args,"allow_hosted_vision",False)))
-        if len(commands)==1:
+        media=getattr(args,"media",None)
+        if media is not None:
+            def save(command):
+                return asdict(staging.save_timeline(actor,command.request_id,command.candidate_id,
+                    command.expected_revision,args.collection,media=media))
+            if len(commands)==1:
+                emit(save(commands[0]))
+            else:
+                results=[]
+                for command in commands:
+                    try:results.append(save(command))
+                    except (CoreError,ValueError,OSError) as exc:
+                        results.append({"candidate_id":command.candidate_id,"status":"failed","error":str(exc)})
+                emit({"batch_id":root_id,"items":results})
+                return int(any(r["status"]=="failed" for r in results))
+        elif len(commands)==1:
             emit(asdict(staging.review(actor,commands[0],args.collection)))
         else:
             results=staging.bulk(actor,tuple(commands),args.collection)

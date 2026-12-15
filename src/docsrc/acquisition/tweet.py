@@ -1,10 +1,13 @@
 """Typed packet boundary for the existing tweet fetcher."""
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timezone
 import json
+import re
 import time
 from urllib.error import HTTPError
+from urllib.parse import urlsplit
 
 from docsrc.core.commands import CoreError
 from docsrc.core.filesystem import MAX_ARTIFACT_BYTES, MAX_PACKET_BYTES
@@ -35,15 +38,11 @@ def remote_media_link(url: str, *, preview: bool = False) -> str:
     return f"[Media not archived](<{url}>)"
 
 
-def tweet(locator: str, *, record: Artifact | None = None, include_thread: bool = True, media_mode: str = "all",
-          image_max_bytes: int = MAX_ARTIFACT_BYTES, video_max_bytes: int = MAX_ARTIFACT_BYTES,
-          preview: bool = False) -> DocumentPacket:
-    status_id = live_status_id(locator)
+def _bounded_transport(remaining_bytes: int = MAX_PACKET_BYTES - 8 * 1024 * 1024):
     started = time.monotonic()
-    remaining = MAX_PACKET_BYTES - 8 * 1024 * 1024
+    remaining = remaining_bytes
     requests = 0
     rate_limit: HTTPError | None = None
-    media: dict[str, Artifact] = {}
 
     def transport(url: str, *, media: bool = False, retries: int = 2, limit: int | None = None) -> bytes:
         nonlocal remaining, requests, rate_limit
@@ -65,12 +64,24 @@ def tweet(locator: str, *, record: Artifact | None = None, include_thread: bool 
         remaining -= len(data)
         return data
 
+    return transport
+
+
+def _archive_media(media: dict[str,Artifact], data: bytes, extension: str) -> str:
+    digest=sha256(data)
+    media.setdefault(digest,Artifact("media",f"{digest}.{extension}",MEDIA_TYPES[extension],data))
+    return "docsrc-asset:"+digest
+
+
+def tweet(locator: str, *, record: Artifact | None = None, include_thread: bool = True, media_mode: str = "all",
+          image_max_bytes: int = MAX_ARTIFACT_BYTES, video_max_bytes: int = MAX_ARTIFACT_BYTES,
+          preview: bool = False) -> DocumentPacket:
+    status_id = live_status_id(locator)
+    transport=_bounded_transport()
+    media: dict[str,Artifact]={}
+
     def archive(data: bytes, extension: str) -> str:
-        digest = sha256(data)
-        media.setdefault(digest, Artifact("media", f"{digest}.{extension}",
-                                         MEDIA_TYPES[extension], data))
-        # Logical reference only: the shared library resolves it to an owned path.
-        return "docsrc-asset:" + digest
+        return _archive_media(media,data,extension)
 
     def embed_local(reference: str, suffix: str) -> str:
         return f"![[{reference}{suffix}]]"
@@ -158,3 +169,68 @@ def tweet(locator: str, *, record: Artifact | None = None, include_thread: bool 
                                            authors=(author_label,), published_at=data.get("tweet_date_iso")),
                           body.encode(), tuple(assets), "partial",
                           Provenance("native-tweet-fetch", now, capture["provider"]))
+
+
+def without_tweet_media(packet: DocumentPacket) -> DocumentPacket:
+    """Keep a frozen tweet and its evidence, replacing only archived media embeds."""
+    owned={a.digest for a in packet.assets if a.role=="media"}
+    if not owned:
+        return packet
+    if packet.provenance.producer!="native-tweet-fetch":
+        raise CoreError("text-only save requires a native tweet")
+    record=next(a for a in packet.assets if (a.role,a.name)==("provenance","observation.json"))
+    evidence=json.loads(record.data)
+    links={}
+    for item in evidence["media"]:
+        local=item.pop("local_path",None)
+        if local:
+            match=re.fullmatch(r"docsrc-asset:([0-9a-f]{64})",local)
+            if not match or match[1] not in owned:
+                raise CoreError("tweet media evidence does not match owned attachments")
+            links.setdefault(match[1],[]).append(remote_media_link(item["requested_url"]))
+            item["skipped"]="media_policy"
+    if set(links)!=owned:
+        raise CoreError("tweet media evidence is incomplete")
+    body=re.sub(r"!\[\[docsrc-asset:([0-9a-f]{64})(?:\|[^\]\n]*)?\]\]",
+                lambda m:links[m[1]].pop(0),packet.markdown.decode("utf-8"))
+    if any(links.values()):
+        raise CoreError("tweet attachment embeds do not match their evidence")
+    assets=tuple(replace(a,data=json.dumps(evidence,ensure_ascii=False,sort_keys=True,separators=(",",":")).encode())
+                 if a is record else a for a in packet.assets if a.role!="media")
+    return replace(packet,markdown=body.encode("utf-8"),assets=assets)
+
+
+def complete_tweet_media(packet: DocumentPacket, *, image_max_bytes: int, video_max_bytes: int) -> DocumentPacket:
+    """Download only missing attachments recorded in an already reviewed tweet."""
+    if packet.provenance.producer!="native-tweet-fetch":
+        raise CoreError("media acquisition requires a native tweet")
+    record=next(a for a in packet.assets if (a.role,a.name)==("provenance","observation.json"))
+    evidence=json.loads(record.data)
+    media={a.digest:a for a in packet.assets if a.role=="media"}
+    remaining=MAX_PACKET_BYTES-8*1024*1024-len(packet.markdown)-sum(len(a.data) for a in (*packet.assets,*packet.observation_assets))
+    fetcher=LiveTweetFetcher(dict(LIVE_TWEET_SETTINGS,downloadMediaKinds=("image","video"),
+        imageMaxBytes=image_max_bytes,videoMaxBytes=video_max_bytes),
+        transport=_bounded_transport(remaining),archive_media=lambda data,ext:_archive_media(media,data,ext),
+        embed_local=lambda ref,suffix:f"![[{ref}{suffix}]]",clock=lambda:"",warn=lambda _:None,
+        escape_text=markdown_text,remote_embed=lambda url,_suffix:remote_media_link(url))
+    body=packet.markdown.decode("utf-8")
+    for i,item in enumerate(evidence["media"]):
+        if item.get("local_path"):continue
+        old=remote_media_link(item["requested_url"])
+        if old not in body:
+            raise CoreError("frozen tweet attachment link does not match its evidence")
+        host=urlsplit(item["url"]).hostname
+        kind="image" if host=="pbs.twimg.com" else "video" if host=="video.twimg.com" else None
+        replacement=fetcher.media_embed(item["url"],kind)
+        evidence["media"][i]=fetcher.media[-1]
+        body=body.replace(old,replacement,1)
+    if not any(item.get("skipped") for item in evidence["media"]):
+        body=body.replace("\n\n> Some media retained as links according to download policy.","")
+    if any(item.get("error") for item in evidence["media"]) and "> Media archive incomplete." not in body:
+        body=body.replace("\n\n[View source]", "\n\n> Media archive incomplete. Available attachments are retained.\n\n[View source]",1)
+    elif not any(item.get("error") for item in evidence["media"]):
+        body=body.replace("\n\n> Media archive incomplete. Available attachments are retained.","")
+    assets=tuple(replace(a,data=json.dumps(evidence,ensure_ascii=False,sort_keys=True,separators=(",",":")).encode())
+                 if a is record else a for a in packet.assets if a.role!="media")+tuple(media.values())
+    if len(assets)>64:raise CoreError("tweet artifact count exceeds budget")
+    return replace(packet,markdown=body.encode("utf-8"),assets=assets)

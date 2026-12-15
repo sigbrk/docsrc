@@ -691,11 +691,13 @@ label.classifier-check{display:flex;flex-direction:row;align-items:center;justif
 .classifier-example{padding:8px 0;border-bottom:1px solid var(--border)}
 .classifier-criteria{display:grid;gap:12px;min-width:0}
 .classifier-examples-section{min-width:0;padding:8px 0}
-.rubric-example-picker:empty{display:none}
-.rubric-example-picker{display:grid;gap:8px;min-width:0;max-height:400px;overflow:auto}
+.classification-example-dialog{width:min(720px,calc(100vw - 32px));max-height:85vh}
+.classification-example-results{max-height:52vh;overflow:auto;min-width:0;overscroll-behavior:contain}
+.classification-example-dialog .toolbar{flex-wrap:wrap}
+.classification-example-dialog button[aria-pressed="true"]{border-color:var(--accent)}
+.classification-example-dialog form[hidden]{display:none}
 .rubric-example-choice{padding:8px 0;border-bottom:1px solid var(--border);overflow-wrap:anywhere}
 .rubric-example-choice p{white-space:pre-wrap}
-.classifier-examples-section>summary{font-weight:600;cursor:pointer}
 .classifier-example-group{margin-top:12px}
 .classifier-example-group>.row-heading{margin-bottom:4px}
 .classifier-example-group p{margin:3px 0}

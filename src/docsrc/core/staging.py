@@ -6,7 +6,7 @@ durable multi-output save path. No provider work runs on Stage or recovery.
 """
 from __future__ import annotations
 
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime, timezone
 import json
 import os
@@ -50,11 +50,14 @@ def _tweet_post_preview(value: object,limit: int,expected_id: str|None=None) -> 
     name=author.get("name")
     text=node["text"]
     parent,parent_handle=LiveTweetFetcher.parent(node)
+    def has_media(post,depth=0):
+        media=post.get("media")
+        return bool(isinstance(media,dict) and any(media.get(k) for k in ("photos","videos","all"))) or (depth<12 and isinstance(post.get("quote"),dict) and has_media(post["quote"],depth+1))
     return {"author":name[:256] if isinstance(name,str) else "",
             "handle":handle,"published_at":status_time(node).isoformat(),
             "url":f"https://x.com/{handle}/status/{node['id']}",
             "text":text[:limit],"truncated":len(text)>limit,
-            "has_media":bool(node.get("media")),"is_reply":bool(parent or parent_handle),
+            "has_media":has_media(node),"is_reply":bool(parent or parent_handle),
             "reply_handle":normalize_twitter_author_key(parent_handle)}
 
 
@@ -561,6 +564,8 @@ class Staging:
             result["output_count"] = len(plan["packets"])
             for item in plan["packets"] if preview else plan["packets"][:5]:
                 output = {k: item[k] for k in ("identity", "metadata", "coverage", "provenance")}
+                if item["provenance"]["producer"]=="native-tweet-fetch":
+                    output["has_media"]=any(a["role"]=="media" for a in item["assets"])
                 if not preview:
                     output["metadata"] = {**item["metadata"], "authors": item["metadata"]["authors"][:8]}
                     output["provenance"] = {"producer":item["provenance"]["producer"]}
@@ -586,8 +591,7 @@ class Staging:
             if preview:
                 reply=_prepared_reply_preview(directory,plan,result.get("tweet_preview"))
                 if reply is not None and "tweet_preview" not in result:
-                    # This is an already prepared native tweet, not a
-                    # retained timeline request eligible for save_tweet.
+                    # This is an already prepared native tweet.
                     result["reply_preview"]=reply
         else:
             directory, plan = self._payload(row, "input_payload")
@@ -611,36 +615,49 @@ class Staging:
                 "next_offset": offset+limit if len(rows)>limit else None, "capacity":self._usage(collection)}
 
     def author_examples(self, actor: Actor, collection: str, *, kind: str, author: str) -> list[dict]:
+        return self.example_page(actor,collection,kind=kind,author=author)["items"]
+
+    def example_page(self, actor: Actor, collection: str, *, kind: str, author: str,
+                     state: str="all", offset: int=0, query: str="") -> dict:
         if kind=="twitter":
             from docsrc.acquisition.tweet_timeline import canonical_author
             author=canonical_author(author)
         elif kind=="rss":
             author=author.strip().casefold()
         else:
-            raise ValueError("unsupported rubric example source")
-        return self.rubric_examples(actor,collection,kind=kind,author_key=author)
+            raise ValueError("unsupported classifier example source")
+        self._example_permission(actor,collection,kind,author)
+        if state not in {"all","inbox","filtered","saved"} or not 0<=offset<=1000000 or len(query)>200:
+            raise ValueError("invalid classifier example page")
+        if state=="saved":
+            return self._saved_examples(actor,collection,kind,author,offset,query.strip())
+        if query:
+            raise ValueError("search is available for saved examples")
+        return self._private_examples(collection,kind,author,state,offset)
 
-    def rubric_examples(self, actor: Actor, collection: str, *, kind: str, author_key: str) -> list[dict]:
-        """Bounded, verified text suggestions from this author's private staging.
-
-        Suggestions are not trusted labels or automatically added to any rubric.
-        No acquisition, attachments, or hosted inference is needed.
-        """
-        self._review_permission(actor, collection)
+    def _example_permission(self,actor,collection,kind,author_key):
+        self._review_permission(actor,collection)
         if not actor.can_manage_identity:
-            raise CoreError("rubric examples require owner access")
+            raise CoreError("classifier examples require owner access")
         if not kind or not author_key or len(author_key)>256:
             raise ValueError("an exact connector author is required")
+
+    def rubric_examples(self, actor: Actor, collection: str, *, kind: str, author_key: str) -> list[dict]:
+        self._example_permission(actor,collection,kind,author_key)
+        return self._private_examples(collection,kind,author_key,"all",0)["items"]
+
+    def _private_examples(self,collection,kind,author_key,state,offset):
+        """Only retained, verified private staging; expired/discarded payloads are absent."""
         from .admission_classifier import _source_text, candidate_assessments
         rows = self.db.execute("""SELECT DISTINCT c.* FROM stage_candidates c
             JOIN stage_requests r ON (r.collection,r.candidate_id)=(c.collection,c.id)
             JOIN admission_decisions d ON (d.collection,d.actor,d.request_id)=(r.collection,r.actor,r.id)
             JOIN connector_instances i ON i.collection=c.collection AND d.actor='connector-'||i.generation
             WHERE c.collection=? AND json_extract(i.definition,'$.kind')=? AND d.author_key=?
-            AND c.state IN ('inbox','filtered') AND c.retrieval IN ('unacquired','ready','failed')
-            ORDER BY c.updated_at DESC,c.id LIMIT 24""",(collection,kind,author_key)).fetchall()
+            AND c.state IN ('inbox','filtered') AND (?='all' OR c.state=?) AND c.retrieval IN ('unacquired','ready','failed')
+            ORDER BY c.updated_at DESC,c.id LIMIT 25 OFFSET ?""",(collection,kind,author_key,state,state,offset)).fetchall()
         result=[]
-        for row in rows:
+        for row in rows[:24]:
             # Prefer the original evidence the classifier assessed. Decode
             # only text-bearing verified blobs, never media or whole pages.
             directory,plan=self._payload(row,"input_payload")
@@ -648,11 +665,11 @@ class Staging:
                 request=plan["request"]
                 def eligible(a):
                     return (a["role"],a["name"]) in {("tweet_record","timeline-content.json"),
-                        ("provider_record","item.xml")} and 0<a["size"]<=65536
+                        ("provider_record","item.xml"),("provider_record","reply-parent.json"),("provider_record","reply-focal.json")} and 0<a["size"]<=65536
                 evidence=[a for a in request["evidence"]+request["observation_assets"] if eligible(a)]
                 if not request["locator"] or not evidence or sum(a["size"] for a in evidence)>65536:
                     continue
-                value=decode_request(directory,{**request,"file":None,"evidence":evidence,"observation_assets":[]})
+                value=decode_request(directory,{**request,"file":None,"evidence":[a for a in request["evidence"] if eligible(a)],"observation_assets":[a for a in request["observation_assets"] if eligible(a)]})
                 metadata={}
             else:
                 if len(plan["packets"])!=1:
@@ -672,7 +689,54 @@ class Staging:
                 candidate_assessments(self.db,collection,row["id"]) if a["author_key"]==author_key),None)
             result.append({"candidate_id":row["id"],"state":row["state"],"excerpt":source["text"][:2048],
                            "truncated":len(source["text"])>2048,"classification":assessments})
-        return result
+        return {"items":result,"next_offset":offset+24 if len(rows)>24 else None}
+
+    def _saved_examples(self,actor,collection,kind,author_key,offset,query):
+        from docsrc.export.corpus import sx_key,strip_markdown_frontmatter,clean_tweet_body
+        if kind=="twitter":
+            # Native author identity, not a display-name match.
+            identity="c.kind='tweet' AND EXISTS (SELECT 1 FROM tweet_match_index t WHERE t.source_id=s.id AND t.author_key=?)"
+            args=[author_key.rsplit("/",1)[-1]]
+        else:
+            # RSS authors may point at linked articles whose own metadata has
+            # different authors. Match exact recorded connector intake lineage.
+            identity="""(EXISTS (SELECT 1 FROM requests r
+                JOIN versions original ON original.id=r.version_id
+                LEFT JOIN acquisition_requests a ON (a.collection,a.actor,a.id)=(r.collection,r.actor,r.id)
+                JOIN admission_decisions d ON (d.collection,d.actor,d.request_id)=(r.collection,r.actor,coalesce(a.parent_id,r.id))
+                JOIN connector_instances i ON i.collection=d.collection AND d.actor='connector-'||i.generation
+                WHERE r.collection=s.collection AND original.source_id=s.id AND d.author_key=? AND json_extract(i.definition,'$.kind')='rss')
+                OR EXISTS (SELECT 1 FROM requests r
+                JOIN versions original ON original.id=r.version_id
+                JOIN acquisition_requests a ON (a.collection,a.actor,a.id)=(r.collection,r.actor,r.id)
+                JOIN stage_candidates st ON (st.collection,st.promotion_actor,st.promotion_id)=(a.collection,a.actor,a.parent_id)
+                JOIN stage_requests sr ON (sr.collection,sr.candidate_id)=(st.collection,st.id)
+                JOIN admission_decisions d ON (d.collection,d.actor,d.request_id)=(sr.collection,sr.actor,sr.id)
+                JOIN connector_instances i ON i.collection=d.collection AND d.actor='connector-'||i.generation
+                WHERE r.collection=s.collection AND original.source_id=s.id AND d.author_key=? AND json_extract(i.definition,'$.kind')='rss')
+                OR (c.kind='feed' AND EXISTS (SELECT 1 FROM library_authors u WHERE u.source_id=s.id AND u.author_key=?)))"""
+            args=[author_key,author_key,sx_key(author_key)]
+        rows=self.db.execute("""SELECT s.id AS source_id,v.id AS version_id,v.metadata,c.kind
+            FROM sources s JOIN versions v ON v.id=s.current_version_id
+            JOIN library_catalog c ON c.source_id=s.id AND c.version_id=v.id
+            JOIN artifacts a ON a.version_id=v.id AND a.role='markdown'
+            JOIN library_keywords f ON f.rowid=c.rowid
+            WHERE s.collection=? AND s.visibility='active' AND a.size<=1048576 AND """+identity+"""
+            AND (?='' OR instr(f.body,?)>0 OR instr(f.title,?)>0)
+            ORDER BY v.accepted_at DESC,s.id LIMIT 25 OFFSET ?""",
+            (collection,*args,query.casefold(),query.casefold(),query.casefold(),offset)).fetchall()
+        result=[]
+        for row in rows[:24]:
+            markdown=self.library.read_markdown(actor,row["source_id"],collection,version_id=row["version_id"])
+            body=strip_markdown_frontmatter(markdown.decode("utf-8"))
+            if row["kind"]=="tweet":body=clean_tweet_body(body)
+            body=body.strip()
+            if not body:continue
+            metadata=json.loads(row["metadata"])
+            result.append({"source_id":row["source_id"],"state":"saved","title":metadata["title"],
+                           "published_at":metadata.get("published_at"),"excerpt":body[:2048],
+                           "truncated":len(body)>2048,"classification":None})
+        return {"items":result,"next_offset":offset+24 if len(rows)>24 else None}
 
     def show(self, actor: Actor, candidate_id: str, collection: str = "reference") -> dict:
         self._review_permission(actor, collection)
@@ -759,11 +823,14 @@ class Staging:
             (state,_now(),row["id"]))
         self.db.execute("UPDATE stage_payloads SET status='cleanup' WHERE candidate_id=? AND status='owned'", (row["id"],))
 
-    def _promote(self, actor: Actor, row, command: ReviewCommand) -> StageReceipt:
+    def _promote(self, actor: Actor, row, command: ReviewCommand, *, timeline_media: str|None=None) -> StageReceipt:
         actor.require(row["collection"],save=True)
         if row["promotion_actor"] != actor.id:
             raise CoreError("promotion must be resumed by its authorized reviewer")
         packets = self._packets(row)
+        if timeline_media=="none":
+            from docsrc.acquisition.tweet import without_tweet_media
+            packets=tuple(without_tweet_media(p) for p in packets)
         internal = IntakeRequest(row["promotion_id"],row["collection"],AdmissionPolicy.AUTO_SAVE,packets[0])
         reservation = self.db.execute("""SELECT binding FROM acquisition_requests
             WHERE actor=? AND collection=? AND id=?""",(actor.id,row["collection"],row["promotion_id"])).fetchone()
@@ -779,11 +846,11 @@ class Staging:
         return self._receipt(self._row(row["collection"],row["id"]),command.request_id)
 
     def save_timeline(self,actor: Actor,request_id: str,candidate_id: str,expected_revision: int,
-                      collection: str="reference") -> StageReceipt:
-        return run_inline(self.save_timeline_steps(actor,request_id,candidate_id,expected_revision,collection))
+                      collection: str="reference", *, media: str|None=None) -> StageReceipt:
+        return run_inline(self.save_timeline_steps(actor,request_id,candidate_id,expected_revision,collection,media=media))
 
     def save_timeline_steps(self,actor: Actor,request_id: str,candidate_id: str,expected_revision: int,
-                            collection: str="reference"):
+                            collection: str="reference", *, media: str|None=None):
         """Explicit one-click approval of a retained timeline candidate.
 
         Use the existing durable acquire and promote commands. Each has its
@@ -793,6 +860,8 @@ class Staging:
         self._review_permission(actor,collection)
         actor.require(collection,save=True)
         require_collection_writable(self.db,collection)
+        if media not in (None,"none","all"):
+            raise ValueError("invalid timeline save media option")
         # Validate the client ID and revision before deriving internal IDs.
         ReviewCommand(request_id,candidate_id,expected_revision,"promote")
         key=fingerprint(["timeline-save",request_id])
@@ -805,39 +874,45 @@ class Staging:
                                  (*args,promotion_id)).fetchone()
         promotion=ReviewCommand(promotion_id,candidate_id,expected_revision+int(bool(acquired)),"promote")
         if promoted:
-            return (yield from self.review_steps(actor,promotion,collection))
+            return (yield from self.review_steps(actor,promotion,collection,timeline_media=media))
         if acquired:
             # Revalidate the acquisition binding; a failed or uncertain
             # attempt is rejected by review rather than silently retried.
-            yield from self.review_steps(actor,acquisition,collection)
-            return (yield from self.review_steps(actor,promotion,collection))
+            yield from self.review_steps(actor,acquisition,collection,timeline_media=media)
+            return (yield from self.review_steps(actor,promotion,collection,timeline_media=media))
         row=self._row(collection,candidate_id)
         if row["state"]!="inbox" or row["revision"]!=expected_revision:
             raise Conflict("candidate changed; inspect before saving")
         directory,plan=self._payload(row,"input_payload")
-        if plan["kind"]!="request" or _timeline_preview(directory,plan["request"],detail=False) is None:
-            raise CoreError("direct timeline save requires verified retained tweet evidence")
-        if plan["request"].get("vision_model"):
+        timeline=plan["kind"]=="request" and _timeline_preview(directory,plan["request"],detail=False) is not None
+        if not timeline:
+            if row["retrieval"]!="ready":
+                raise CoreError("direct tweet save requires verified retained evidence")
+            _,prepared=self._payload(row,"prepared_payload")
+            if len(prepared["packets"])!=1 or prepared["packets"][0]["provenance"]["producer"]!="native-tweet-fetch":
+                raise CoreError("direct tweet save requires a native tweet")
+        if plan["kind"]=="request" and plan["request"].get("vision_model"):
             raise CoreError("hosted vision requires separate authorized review")
         self.library.require_promotion_fence(collection)
-        if row["retrieval"]=="ready":
-            return (yield from self.review_steps(actor,promotion,collection))
-        if row["retrieval"] not in {"unacquired","failed","uncertain"}:
+        reacquire=timeline and row["retrieval"]=="ready" and media=="all" and plan["request"]["tweet_media"]!="all"
+        if row["retrieval"]=="ready" and not reacquire:
+            return (yield from self.review_steps(actor,promotion,collection,timeline_media=media))
+        if not reacquire and row["retrieval"] not in {"unacquired","failed","uncertain"}:
             raise Conflict("candidate acquisition is pending")
-        yield from self.review_steps(actor,acquisition,collection)
-        return (yield from self.review_steps(actor,ReviewCommand(promotion_id,candidate_id,expected_revision+1,"promote"),collection))
+        yield from self.review_steps(actor,acquisition,collection,timeline_media=media)
+        return (yield from self.review_steps(actor,ReviewCommand(promotion_id,candidate_id,expected_revision+1,"promote"),collection,timeline_media=media))
 
     def review(self, actor: Actor, command: ReviewCommand,
                collection: str = "reference") -> StageReceipt:
         return run_inline(self.review_steps(actor,command,collection))
 
-    def review_steps(self, actor: Actor, command: ReviewCommand, collection: str = "reference"):
+    def review_steps(self, actor: Actor, command: ReviewCommand, collection: str = "reference", *, timeline_media: str|None=None):
         self._review_permission(actor, collection)
         require_collection_writable(self.db,collection)
         self.recover()
         args = (actor.id,collection,command.request_id)
         require_request(self.db,*args)
-        binding = fingerprint(asdict(command))
+        binding = fingerprint(asdict(command) if timeline_media is None else {**asdict(command),"timeline_media":timeline_media})
         row = self._row(collection,command.candidate_id)
         if row["id"] in self.library.active_review_acquisitions:
             raise Conflict("candidate acquisition is still active")
@@ -848,7 +923,7 @@ class Staging:
             if prior["status"] == "done":
                 return self._receipt(row,command.request_id)
             if prior["status"] == "pending" and prior["action"] == "promote" and row["state"] == "promoting":
-                return self._promote(actor,row,command)
+                return self._promote(actor,row,command,timeline_media=timeline_media)
             raise CoreError("review attempt did not complete; inspect the candidate and use a new request ID")
         if self._other_request(args,review=True):
             raise Conflict("request ID belongs to another intake")
@@ -865,10 +940,16 @@ class Staging:
         if action in {"refresh","promote"} and row["retrieval"] != "ready":
             raise Conflict("acquire and review the frozen representation before promotion")
         if action == "acquire":
-            if row["retrieval"] not in {"unacquired","failed","uncertain"}:
+            reacquire=timeline_media=="all" and row["retrieval"]=="ready"
+            if not reacquire and row["retrieval"] not in {"unacquired","failed","uncertain"}:
                 raise Conflict("candidate already has a frozen representation")
+            frozen=self._packets(row) if reacquire else None
+            if reacquire and self._baseline(collection,frozen)!=json.loads(row["baseline"]):
+                raise Conflict("accepted source changed since review; refresh and review again")
             directory,plan = self._payload(row,"input_payload")
             request = decode_request(directory,plan["request"])
+            if timeline_media is not None:
+                request=replace(request,tweet_media=timeline_media)
             profile = validate_request(request)
             if request.vision_model and not (actor.can_use_hosted_vision and command.allow_hosted_vision):
                 raise CoreError("hosted vision requires explicit authorized reviewer approval")
@@ -876,6 +957,9 @@ class Staging:
             require_cache(self.db,collection,cache_key)
         if action in {"refresh","promote"}:
             packets = self._packets(row)
+            if action=="promote" and timeline_media=="none":
+                from docsrc.acquisition.tweet import without_tweet_media
+                for packet in packets:without_tweet_media(packet)
             baseline = self._baseline(collection,packets)
             if action == "promote":
                 actor.require(collection,save=True)
@@ -909,12 +993,17 @@ class Staging:
         if action == "discard":
             self._cleanup()
         elif action == "promote":
-            return self._promote(actor,self._row(collection,row["id"]),command)
+            return self._promote(actor,self._row(collection,row["id"]),command,timeline_media=timeline_media)
         elif action == "acquire":
             self.library.active_review_acquisitions.add(row["id"])
             try:
                 try:
-                    result = yield IO(lambda: produce(request))
+                    if reacquire:
+                        from docsrc.acquisition.tweet import complete_tweet_media
+                        result=yield IO(lambda:tuple(complete_tweet_media(p,image_max_bytes=request.tweet_image_max_bytes,
+                            video_max_bytes=request.tweet_video_max_bytes) for p in frozen))
+                    else:
+                        result = yield IO(lambda: produce(request))
                 finally:
                     self.library.active_review_acquisitions.discard(row["id"])
                 require_collection_writable(self.db,collection)
@@ -934,6 +1023,8 @@ class Staging:
                     require_cache(self.db, collection, final_key)
                 plan,blobs = encode_packets(packets)
                 baseline = self._baseline(collection,packets)
+                if reacquire and baseline!=json.loads(row["baseline"]):
+                    raise Conflict("accepted source changed during acquisition")
                 payload_id,victims = self._write_payload(collection,row["id"],{"kind":"packets","packets":plan},blobs)
             except Exception as exc:
                 with self.db:
@@ -944,11 +1035,13 @@ class Staging:
                 raise CoreError("staged acquisition failed; inspect and retry explicitly") from exc
             with self.db:
                 self.db.execute("UPDATE stage_payloads SET status='owned' WHERE id=? AND status='writing'",(payload_id,))
+                if row["prepared_payload"] and row["prepared_payload"]!=row["input_payload"]:
+                    self.db.execute("UPDATE stage_payloads SET status='cleanup' WHERE id=?",(row["prepared_payload"],))
                 self.db.execute("""UPDATE stage_candidates SET prepared_payload=?,baseline=?,retrieval='ready',updated_at=?
                     WHERE id=?""",(payload_id,_json(baseline),_now(),row["id"]))
                 self.db.execute("UPDATE review_requests SET status='done' WHERE actor=? AND collection=? AND id=?",args)
                 self._evict(collection,victims)
-            if victims:
+            if victims or row["prepared_payload"]:
                 self._cleanup()
         return self._receipt(self._row(collection,row["id"]),command.request_id)
 

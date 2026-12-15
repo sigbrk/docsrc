@@ -796,6 +796,36 @@ class TimelineTest(unittest.TestCase):
             self.assertEqual(len(lib.list(LOCAL_OWNER)),2)
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
 
+    def test_explicit_timeline_media_saves_and_replays(self):
+        from docsrc.core.commands import ReviewCommand
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);staging=Staging(lib)
+            for sid,initial,prepared,choice,expected_downloads in (
+                    (80,"all",False,"none",0),(81,"none",False,"all",1),
+                    (82,"all",True,"none",0),(83,"none",True,"all",1)):
+                with self.subTest(sid=sid):
+                    request=fetch_page("https://x.com/fixture",begin=BEGIN,end=NOW,include_thread=False,
+                        media=initial,get=lambda *_:page(node(sid,media={"photos":[{"url":PHOTO}]}))).items[0].request
+                    candidate=staging.stage(LOCAL_OWNER,IntakeRequest(f"stage-{sid}","reference",AdmissionPolicy.STAGE,request))
+                    with patch("docsrc.acquisition.tweet.live_http",return_value=IMAGE) as transport:
+                        if prepared:
+                            candidate=staging.review(LOCAL_OWNER,ReviewCommand(f"acquire-{sid}",candidate.candidate_id,candidate.revision,"acquire"))
+                        transport.reset_mock()
+                        saved=staging.save_timeline(LOCAL_OWNER,f"save-{sid}",candidate.candidate_id,candidate.revision,media=choice)
+                        self.assertEqual(saved.status,"promoted")
+                        self.assertEqual(transport.call_count,expected_downloads)
+                        self.assertTrue(all(call.kwargs.get("media") for call in transport.call_args_list))
+                        self.assertEqual(staging.save_timeline(LOCAL_OWNER,f"save-{sid}",candidate.candidate_id,candidate.revision,media=choice),saved)
+                        with self.assertRaises(CoreError):
+                            staging.save_timeline(LOCAL_OWNER,f"save-{sid}",candidate.candidate_id,candidate.revision,media="all" if choice=="none" else "none")
+                    output=staging.show(LOCAL_OWNER,candidate.candidate_id)["outputs"][0]
+                    artifacts=lib._artifacts(output["version_id"])
+                    self.assertEqual(sum(a["role"]=="media" for a in artifacts),int(choice=="all"))
+                    markdown=lib.read_markdown(LOCAL_OWNER,output["source_id"])
+                    self.assertIn(f"Synthetic post {sid}".encode(),markdown)
+                    if choice=="none":self.assertIn(b"Media not archived",markdown)
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
+
     def test_frozen_staging_media_policy_and_authorization(self):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db)

@@ -264,3 +264,8 @@ Build against fresh installations and the actual product requirements. Choose th
 | U6 — Installation, recovery and client | Clean native install on macOS/Linux, optional service supervision, restart/reconciliation, verified portable backup/restore, Firefox packaging and cross-restart request outbox. |
 
 Use small vertical slices with real SQLite, files, synthetic native acquisition fixtures, HTTP/Chromium and independent consumer tests. Never use live credentials, private data or external publication to test routine behavior. Live provider/server commissioning is separate from implementation acceptance. Domain-specific data, analysis, clinical state and publication remain outside Docsrc.
+
+
+Library document filtering uses existing catalog categories (for example tweets, books and publications) or the registered original file extension (for example PDF and DOCX). The latter includes all current sources with that original format, irrespective of category; attachment extensions are not document types. CLI `doc library search --kind file:.pdf` uses the same filter. Author autocomplete projects one latest display label per canonical author key.
+
+A native tweet's staging Save action explicitly excludes attachment downloads (remote links and verified source evidence remain); Save + media uses the existing acquisition limits and appears when attachments are detected. CLI `doc review promote ID --revision REV --media none` (or `--media all`) uses the same approval path. For already-acquired tweets, text-only promotion removes local media from the reviewed representation without downloading again. Other document types retain their required original evidence.

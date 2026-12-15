@@ -505,7 +505,7 @@ function switchCollection(value) {
     field("collection-select").value=selectedCollection||"";
     throw Error("Resolve the pending capture before switching collections.");
   }
-  if(connectorEditPanel?.isConnected&&connectorEditPanel.querySelector("form")&&
+  if((connectorEditPanel?.isConnected&&connectorEditPanel.querySelector("form")||authorDrafts.size)&&
       !confirm("Discard unsaved connector edits and switch collections?")){
     field("collection-select").value=selectedCollection||"";return;
   }
@@ -741,6 +741,9 @@ field("delivery-retention").onsubmit=report(async()=>{
 let connectorKinds=[];
 let connectorLoad=0,connectorStatusLoad=0,connectorSignature="",connectorItems=[];
 let connectorEditPanel=null,connectorScheduler=null,connectorClassifier=null,classifierSignature="";
+const authorDrafts=new Map();
+let authorSaveBusy=null;
+const authorDraftKey=(item,url)=>item.generation+":"+(url||"").toLowerCase();
 const connectorBusy=new Set(),connectorPollAuthor=new Map(),connectorActivitySelection=new Map();
 const connectorCountLabels={replayed:"Already processed",staged:"Sent to staging",duplicate:"Library duplicates",
   saved:"Saved",transient:"Admitted for delivery",discarded:"Discarded",suppressed:"Suppressed"};
@@ -793,7 +796,7 @@ async function refreshConnectors(){
   }
 }
 async function connectors() {
-  if(connectorEditPanel?.isConnected&&connectorEditPanel.querySelector("form")){
+  if(connectorEditPanel?.isConnected&&connectorEditPanel.querySelector("form")||authorDrafts.size){
     await refreshConnectors();return;
   }
   const generation=++connectorLoad;
@@ -870,6 +873,56 @@ function classifierControl(parent,label,value,options={}){
   if(options.required)input.required=true;
   return input;
 }
+function chooseClassificationExample(source,key,choose){
+  const dialog=append(document.body,"dialog","");dialog.className="classification-example-dialog";
+  dialog.setAttribute("aria-label","Choose classification example");
+  const heading=append(dialog,"div","");heading.className="row-heading";
+  append(heading,"h3","Choose classification example");
+  button(heading,"Close",()=>dialog.close(),"quiet");
+  const toolbar=append(dialog,"div","");toolbar.className="toolbar";
+  const group=append(toolbar,"div","");group.className="toolbar";
+  const search=append(toolbar,"form","");search.className="toolbar";
+  const input=append(search,"input","");input.type="search";input.maxLength=200;input.placeholder="Search saved posts";input.setAttribute("aria-label","Search saved posts");
+  const submit=append(search,"button","Search");submit.type="submit";
+  const results=append(dialog,"div","");results.className="classification-example-results";
+  const status=append(dialog,"p","");status.className="muted";status.setAttribute("role","status");
+  const more=button(dialog,"Load more",()=>load(next,true),"quiet");more.hidden=true;
+  let state=key==="positive_examples"?"saved":key==="negative_examples"?"filtered":"inbox",next=null,epoch=0,appliedQuery="";
+  const tabs=new Map();
+  for(const [value,label] of [["saved","Saved"],["filtered","Set aside"],["inbox","Inbox"]]){
+    const tab=button(group,label,()=>{state=value;appliedQuery="";input.value="";return load(0);},"quiet");
+    tabs.set(value,tab);
+  }
+  search.onsubmit=report(()=>{appliedQuery=input.value.trim();return load(0);});
+  async function load(offset=0,appendPage=false){
+    const request=++epoch;
+    for(const [value,tab] of tabs)tab.setAttribute("aria-pressed",String(state===value));
+    search.hidden=state!=="saved";more.hidden=true;more.disabled=true;
+    if(!appendPage){results.replaceChildren();results.scrollTop=0;}
+    status.textContent="Loading posts…";
+    try{
+      const data=await call("/api/v2/staging/examples?"+new URLSearchParams({...source,state,offset:String(offset),query:state==="saved"?appliedQuery:""}));
+      if(!dialog.open||request!==epoch)return;
+      for(const item of data.items){
+        const row=append(results,"div","");row.className="rubric-example-choice";
+        if(item.title&&state==="saved"&&!item.title.startsWith("Tweet by "))append(row,"strong",item.title);
+        if(item.published_at)quietText(row,shortDate(item.published_at));
+        append(row,"p",item.excerpt+(item.truncated?"…":""));
+        button(row,"Use as example",()=>{try{choose(item);dialog.close();}catch(error){status.textContent=error.message;}},"quiet");
+      }
+      next=data.next_offset??null;more.hidden=next===null;
+      status.textContent=results.children.length?"":"No matching posts.";
+    }catch(error){if(dialog.open&&request===epoch)status.textContent=error.message;}
+    finally{if(request===epoch)more.disabled=false;}
+  }
+  dialog.addEventListener("click",event=>{
+    if(event.target!==dialog)return;
+    const rect=dialog.getBoundingClientRect();
+    if(event.clientX<rect.left||event.clientX>rect.right||event.clientY<rect.top||event.clientY>rect.bottom)dialog.close();
+  });
+  dialog.addEventListener("close",()=>{epoch++;dialog.remove();},{once:true});
+  dialog.showModal();void load();
+}
 function classifierPolicyEditor(parent,value,parentPolicy,{baseline=false,prefix="",exampleSource=null}={}){
   value=value||{};
   const panel=append(parent,"div","");panel.className="classifier-policy-editor";
@@ -926,9 +979,8 @@ function classifierPolicyEditor(parent,value,parentPolicy,{baseline=false,prefix
     input.oninput=()=>{if(!toggle?.checked)draft=input.value;};
     editors.push({key,read:()=>toggle?.checked?null:input.value,refresh});refresh();
   }
-  const examples=append(criteria,"details","");examples.className="classifier-examples-section";
-  append(examples,"summary","Rubric examples");
-  examples.addEventListener("invalid",()=>{examples.open=true;},true);
+  const examples=append(criteria,"div","");examples.className="classifier-examples-section";
+  append(examples,"h5","Classification examples");
   for(const [key,label] of exampleGroups){
     const group=append(examples,"div","");group.className="classifier-example-group";
     const header=append(group,"div","");header.className="row-heading";append(header,"strong",label);
@@ -960,33 +1012,18 @@ function classifierPolicyEditor(parent,value,parentPolicy,{baseline=false,prefix
       body.replaceChildren();entries=[];for(const example of values)addExample(example);
       button(body,"Add example",()=>{if(entries.length>=12)throw Error("Maximum 12 examples per group.");addExample();});
       if(exampleSource){
-        const picker=append(body,"div","");picker.className="rubric-example-picker";
-        const browse=button(body,"Choose from staging",async()=>{
+        const browse=button(body,"Choose from posts",()=>{
           const source=exampleSource();
           if(!source.author.trim())throw Error("Enter an author first.");
-          browse.disabled=true;
-          try{
-            const data=await call("/api/v2/staging/examples?"+new URLSearchParams(source));
-            if(!picker.isConnected||JSON.stringify(source)!==JSON.stringify(exampleSource()))return;
-            picker.replaceChildren();
-            quietText(picker,"Choose a post you agree belongs in this example group. The classifier's existing label is only a suggestion.");
-            for(const item of data.items){
-              const candidate=append(picker,"div","");candidate.className="rubric-example-choice";
-              quietText(candidate,[item.state==="filtered"?"Set aside":"Inbox",item.classification?humanLabel(item.classification):"Unclassified"].join(" · "));
-              append(candidate,"p",item.excerpt+(item.truncated?"…":""));
-              button(candidate,"Use as example",()=>{
-                if(JSON.stringify(source)!==JSON.stringify(exampleSource()))throw Error("Author changed; reopen the example picker.");
-                if(entries.length>=12)throw Error("Maximum 12 examples per group.");
-                if(readExamples().some(example=>example.excerpt===item.excerpt))throw Error("This example is already included.");
-                addExample({excerpt:item.excerpt,relevance:key==="positive_examples"?"relevant":key==="negative_examples"?"irrelevant":"uncertain"});
-                candidate.remove();
-              },"quiet");
-            }
-            if(!data.items.length)quietText(picker,"No retained text from this author in Staging.");
-            button(picker,"Close suggestions",()=>picker.replaceChildren(),"quiet");
-          }finally{browse.disabled=false;}
+          if(entries.length>=12)throw Error("Maximum 12 examples per group.");
+          chooseClassificationExample(source,key,item=>{
+            if(!body.isConnected||JSON.stringify(source)!==JSON.stringify(exampleSource()))throw Error("Author changed; reopen the example picker.");
+            if(entries.length>=12)throw Error("Maximum 12 examples per group.");
+            if(readExamples().some(example=>example.excerpt===item.excerpt))throw Error("This example is already included.");
+            addExample({excerpt:item.excerpt,relevance:key==="positive_examples"?"relevant":key==="negative_examples"?"irrelevant":"uncertain"});
+          });
         });
-        help(browse,"Browse private inbox and set-aside posts from this exact author. A selected excerpt is saved to the rubric only when you save the editor.");
+        help(browse,"Choose a saved, set-aside or inbox post from this exact author. The example is saved when you save the editor.");
       }
     }
     function refresh(){
@@ -1036,13 +1073,13 @@ function renderConnectorClassifier(value){
   const panel=field("connector-classifier");
   if(!connectorClassifier){panel.hidden=true;return;}
   if(connectorEditPanel?.isConnected&&panel.contains(connectorEditPanel))return;
-  const signature=JSON.stringify([connectorClassifier,!!connectorEditPanel]);
+  const signature=JSON.stringify([connectorClassifier,!!connectorEditPanel,authorDrafts.size>0]);
   if(signature===classifierSignature&&!panel.hidden)return;
   classifierSignature=signature;panel.hidden=false;panel.replaceChildren();
   const config=connectorClassifier.config;
   const heading=append(panel,"div","");heading.className="row-heading";
   append(heading,"strong","Admission classifier");badge(heading,config.enabled?"Enabled":"Disabled",config.enabled?"good":"neutral");
-  const edit=button(heading,"Classifier settings",()=>classifierEditor(panel));edit.disabled=!!connectorEditPanel;
+  const edit=button(heading,"Classifier settings",()=>classifierEditor(panel));edit.disabled=!!connectorEditPanel||authorDrafts.size>0;
   quietText(panel,policyLine(config.defaults));
   if(config.enabled){
     const usage=connectorClassifier.usage||{};
@@ -1172,7 +1209,7 @@ function connectorProviderName(kind){
 function updateConnectorCreate(){
   const create=field("connector-new");
   const available=connectorKinds.some(kind=>!connectorItems.some(item=>item.definition.kind===kind.kind));
-  create.disabled=!available||!!connectorEditPanel;
+  create.disabled=!available||!!connectorEditPanel||authorDrafts.size>0;
   create.title=available?"":"All supported connector types are already configured for this collection.";
 }
 function connectorProgress(parent,progress,running,pending=false){
@@ -1500,7 +1537,7 @@ function connectorDisplaySignature(items){
       key==="overdue_seconds"&&value!=null?Math.ceil(value/60):value);
 }
 function beginConnectorEditor(panel){
-  if(connectorEditPanel?.isConnected&&connectorEditPanel.querySelector("form"))
+  if(connectorEditPanel?.isConnected&&connectorEditPanel.querySelector("form")||authorDrafts.size)
     throw Error("Save or cancel the open connector editor first.");
   connectorEditPanel=panel;panel.replaceChildren();
   classifierSignature="";
@@ -1516,19 +1553,19 @@ function closeConnectorEditor(){
   renderConnectors(connectorItems);
   updateConnectorCreate();syncUndoRows();
 }
-function renderConnectors(items){
+function renderConnectors(items,force=false){
   connectorItems=items;
   // Never destroy a live inline form during the 1.5-second status refresh.
   // The last fetched snapshot is rendered as soon as the draft closes.
-  if(connectorEditPanel?.isConnected&&connectorEditPanel.querySelector("form"))return;
+  if(connectorEditPanel?.isConnected&&connectorEditPanel.querySelector("form")||authorDrafts.size&&!force)return;
   const signature=connectorDisplaySignature(items);
-  if(signature===connectorSignature)return;
+  if(!force&&signature===connectorSignature)return;
   connectorSignature=signature;
   const panel=field("connector-list");
   const focusedChart=document.activeElement?.matches(".connector-activity-column")?document.activeElement.dataset:null;
   panel.replaceChildren();
   for(const item of items) {
-    const row=append(panel,"section","");row.dataset.undoKey="connector:"+item.generation;
+    const row=append(panel,"section","");row.dataset.undoKey="connector:"+item.generation;row.dataset.generation=item.generation;
     append(row,"h3",connectorProviderName(item.definition.kind));
     const states=append(row,"div","");states.className="toolbar";
     const progress=item.progress||{},localBusy=connectorBusy.has(item.generation);
@@ -1650,7 +1687,10 @@ function renderConnectors(items){
         countsRow(removed,item.removed_author_intake,connectorCountLabels);
       }
       const add=button(row,"Add author",()=>authorEditor(item,null,row,add.nextSibling));
+      add.classList.add("author-edit-trigger");
       add.disabled=editBlocked||item.authors.length>=100;
+      const addDraft=authorDrafts.get(authorDraftKey(item,null));
+      if(addDraft){row.append(addDraft.panel);add.disabled=true;}
       add.title=editReason||(item.authors.length>=100?"Maximum 100 watched authors.":"");
       const group=append(row,"div","");group.className="watched-authors";
       const changeAuthor=async(author,remove=false)=>{
@@ -1705,7 +1745,7 @@ function renderConnectors(items){
         if(authorProgress||localAuthor||pending)connectorProgress(a,authorProgress,inProgress,pending);
         connectorWindowStats(a,author);
         const tools=append(a,"div","");tools.className="toolbar";
-        const authorEdit=button(tools,"Edit",()=>authorEditor(item,author,a));
+        const authorEdit=button(tools,"Edit",()=>authorEditor(item,author,a));authorEdit.classList.add("author-edit-trigger");
         const pause=button(tools,author.enabled?"Pause author":"Resume author",()=>changeAuthor(author));
         const poll=button(tools,"Poll now",()=>act("poll",null,author.author_url));
         const remove=button(tools,"Remove author",()=>deferDestructive("Removing @"+author.author_url.split("/").pop(),[a.dataset.undoKey],()=>changeAuthor(author,true)),"danger");
@@ -1715,6 +1755,8 @@ function renderConnectors(items){
         if(poll.disabled)poll.title=item.pending_batch&&!pending?"Settle the other author's pending batch first.":"A poll or connector action is already in progress.";
         remove.disabled=authorEdit.disabled||item.authors.length<=1;
         remove.title=editReason||(item.authors.length<=1?"Keep at least one watched author.":"");
+        const draft=authorDrafts.get(authorDraftKey(item,author.author_url));
+        if(draft){a.append(draft.panel);authorEdit.disabled=true;}
       }
     }else{
       quietText(row,"Initial collection: "+(definition.initial_mode==="backfill"?
@@ -1757,7 +1799,7 @@ function renderConnectors(items){
     if(remove.disabled)remove.title="Pause the connector and settle or discard pending work before deleting.";
   }
   if(!items.length)emptyState(panel,"No connectors configured.");
-  updateConnectorCreate();syncUndoRows();
+  updateConnectorCreate();syncAuthorDraftControls();syncUndoRows();
 }
 let connectorRefreshBusy=false;
 setInterval(async()=>{
@@ -1855,10 +1897,25 @@ function connectorEditor(item,host=null,before=null) {
   panel.scrollIntoView({block:"nearest"});
 }
 
+function syncAuthorDraftControls(){
+  // Configuration writes replace a connector definition. Keep other author
+  // editors available, while unrelated mutations wait for the drafts to close.
+  if(authorDrafts.size)for(const control of document.querySelectorAll("#connector-list button")){
+    if(!control.closest(".connector-inline-editor")&&!control.classList.contains("author-edit-trigger"))control.disabled=true;
+  }
+  updateConnectorCreate();
+  renderConnectorClassifier(connectorClassifier);
+}
 function authorEditor(item,author,host,before=null){
+  if(connectorEditPanel)throw Error("Save or cancel the connector editor first.");
+  const key=authorDraftKey(item,author?.author_url);
+  if(authorDrafts.has(key)){authorDrafts.get(key).panel.scrollIntoView({block:"nearest"});return;}
   const panel=append(host,"div","");panel.className="connector-inline-editor";
   if(before)host.insertBefore(panel,before);
-  beginConnectorEditor(panel);
+  authorDrafts.set(key,{panel});
+  const trigger=[...host.children].flatMap(el=>el.matches("button.author-edit-trigger")?[el]:el.classList.contains("toolbar")?[...el.querySelectorAll("button.author-edit-trigger")]:[])[0];
+  if(trigger)trigger.disabled=true;
+  syncAuthorDraftControls();
   append(panel,"h4",author?"Edit @"+author.author_url.split("/").pop():"Add watched author");
   const form=append(panel,"form","");form.className="form-grid";
   const definition=item.definition;
@@ -1867,18 +1924,39 @@ function authorEditor(item,author,host,before=null){
     policyParent:()=>connectorPolicy(definition),authorMode:author?.author_url??null});
   const actions=append(form,"div","");actions.className="toolbar";
   const save=append(actions,"button",author?"Save changes":"Add author");save.type="submit";save.className="primary";
-  const cancel=button(actions,"Cancel",closeConnectorEditor);
+  function close(){
+    authorDrafts.delete(key);panel.remove();connectorSignature="";renderConnectors(connectorItems,true);
+  }
+  const cancel=button(actions,"Cancel",close);
   form.onsubmit=report(async()=>{
     if(save.disabled)return;
-    const updated={...definition,settings:read()};
-    save.disabled=cancel.disabled=true;form.setAttribute("aria-busy","true");
+    if(authorSaveBusy)throw Error("Another author is being saved. Try again in a moment.");
+    const edited=read(),original=definition.settings.accounts;
+    const replacement=author?edited.accounts.find(a=>a.author_url.toLowerCase()===author.author_url.toLowerCase()):edited.accounts.at(-1);
+    if(!replacement)throw Error("Could not identify edited author.");
+    authorSaveBusy=key;save.disabled=cancel.disabled=true;form.setAttribute("aria-busy","true");
     try{
-      const saved=await call("/api/v2/connectors/configure",{definition:updated,revision:item.revision});
+      // Rebase only this author's draft onto the latest full definition,
+      // preserving other author saves and the server's revision fence.
+      const status=await call("/api/v2/connectors/status");
+      connectorItems=status.items;
+      const current=status.items.find(x=>x.id===item.id&&x.generation===item.generation);
+      if(!current)throw Error("Connector changed. Cancel and reopen the editor.");
+      if(current.pending_batch||["discovering","admitting"].includes(current.progress?.phase))throw Error("Wait for the current poll to finish.");
+      const accounts=current.definition.settings.accounts;
+      const sameAuthor=a=>a.author_url.toLowerCase()===author?.author_url.toLowerCase();
+      if(author&&JSON.stringify(accounts.find(sameAuthor))!==JSON.stringify(original.find(sameAuthor)))
+        throw Error("This author was changed elsewhere. Cancel and reopen the editor.");
+      if(!author&&accounts.some(a=>a.author_url.toLowerCase()===replacement.author_url.toLowerCase()))
+        throw Error("This author is already configured.");
+      const updated={...current.definition,settings:{...current.definition.settings,
+        accounts:author?accounts.map(a=>sameAuthor(a)?replacement:a):[...accounts,replacement]}};
+      const saved=await call("/api/v2/connectors/configure",{definition:updated,revision:current.revision});
       connectorItems=connectorItems.map(x=>x.id===saved.id?saved:x);
-      closeConnectorEditor();
+      authorSaveBusy=null;close();
       try{await refreshConnectors();}catch{/* committed result already shown */}
       field("status").textContent=author?"Author configuration saved.":"Author added.";
-    }finally{save.disabled=cancel.disabled=false;form.removeAttribute("aria-busy");}
+    }finally{if(authorSaveBusy===key)authorSaveBusy=null;save.disabled=cancel.disabled=false;form.removeAttribute("aria-busy");}
   });
   panel.scrollIntoView({block:"nearest"});
 }
@@ -2456,12 +2534,12 @@ async function pumpReplyContexts(){
     }
   }finally{replyPreviewBusy=false;}
 }
-function canSaveTimeline(item){
-  return !!item.tweet_preview&&item.state==="inbox"&&!awaitingAcquisition(item)&&
+function canSaveTweet(item){
+  return (!!item.tweet_preview||item.retrieval==="ready"&&item.output_count===1&&item.outputs?.[0]?.provenance?.producer==="native-tweet-fetch")&&item.state==="inbox"&&!awaitingAcquisition(item)&&
     ["unacquired","ready","failed","uncertain"].includes(item.retrieval);
 }
-function timelineSaveLabel(item){
-  return item.retrieval!=="ready"&&item.tweet_preview?.media_mode!=="none"?"Save + media":"Save";
+function tweetHasMedia(item){
+  return !!item.tweet_preview?.has_media||!!item.outputs?.some(o=>o.has_media||o.artifacts?.some(a=>a.role==="media"));
 }
 function stageCard(item){
   const row=document.createElement("section");row.className="stage-card";row.dataset.candidate=item.candidate_id;
@@ -2544,9 +2622,9 @@ async function list(offset=0,refresh=false){
   void pumpStageCards();
   void pumpReplyContexts();
 }
-async function reviewAction(item,action,approval=false,actionId=requestId()){
+async function reviewAction(item,action,approval=false,actionId=requestId(),media=null){
   return call("/api/v2/staging/"+item.candidate_id+"/actions",
-    {request_id:actionId,revision:item.revision,action,allow_hosted_vision:approval});
+    {request_id:actionId,revision:item.revision,action,allow_hosted_vision:approval,...(media?{media}:{})});
 }
 function queueStageDiscard(items){
   const scope=undoScope(),ids=items.map(i=>i.candidate_id),count=items.length;
@@ -2563,7 +2641,7 @@ function queueStageDiscard(items){
   for(const id of ids){selectedStage.delete(id);const check=stageCards.get(id)?.row.querySelector(".stage-select input");if(check)check.checked=false;}
   updateBulk();
 }
-async function runStageAction(card,item,action,label,key){
+async function runStageAction(card,item,action,label,key,media=null){
   if(stageActionBusy)return;
   if(action==="discard"){queueStageDiscard([item]);return;}
   const hosted=action==="acquire"&&!!item.input?.vision_model;
@@ -2576,10 +2654,10 @@ async function runStageAction(card,item,action,label,key){
   const progress=append(feedback,"progress","");progress.setAttribute("aria-label",label+" in progress");
   const message=quietText(feedback,action==="promote"?"Saving to library…":action==="acquire"?"Acquiring content…":label+" in progress…");
   try{
-    const receipt=await reviewAction(item,action,hosted,key);
+    const receipt=await reviewAction(item,action,hosted,key,media);
     if(["save_tweet","promote"].includes(action)){
       if(receipt.status!=="promoted")throw Error("Save not confirmed; inspect current candidate state.");
-      savedNotice(action==="save_tweet"?"Saved to library.":"Approved and saved to library.",receipt.outputs);
+      savedNotice("Saved to library.",receipt.outputs);
     }else if(action==="filter"||action==="restore"){
       field("status").textContent=action==="filter"?"Moved to Set aside.":"Restored to Inbox.";
       offerUndo(action==="filter"?"Moved to Set aside":"Restored to Inbox",async()=>{
@@ -2680,26 +2758,27 @@ async function loadStageCard(card){
     }
     const actions=card.footer;
     if(item.state==="filtered")button(actions,"Restore to inbox",()=>runStageAction(card,item,"restore","Restore to inbox",requestId()),"primary");
-    if(canSaveTimeline(item)){
-      const label=timelineSaveLabel(item);
-      button(actions,label,()=>runStageAction(card,item,"save_tweet",label,requestId()),"primary");
+    if(canSaveTweet(item)){
+      button(actions,"Save",()=>runStageAction(card,item,"save_tweet","Save",requestId(),"none"),"primary");
+      if(tweetHasMedia(item))button(actions,"Save + media",()=>runStageAction(card,item,"save_tweet","Save + media",requestId(),"all"));
       button(actions,"Set aside",()=>runStageAction(card,item,"filter","Set aside",requestId()));
       button(actions,"Discard",()=>runStageAction(card,item,"discard","Discard",requestId()),"danger");
     }
-    const labels={promote:"Approve",acquire:item.retrieval==="unacquired"?"Acquire content":"Retry acquisition",filter:"Set aside",discard:"Discard",refresh:"Recheck version"};
+    const labels={promote:"Save",acquire:item.retrieval==="unacquired"?"Acquire content":"Retry acquisition",filter:"Set aside",discard:"Discard",refresh:"Recheck version"};
     for(const action of ["promote","acquire","filter","discard","refresh"]){
-      if(canSaveTimeline(item)&&action!=="refresh")continue;
+      if(canSaveTweet(item)&&action!=="refresh")continue;
       const allowed=action==="discard"?["inbox","filtered"].includes(item.state):
         action==="filter"?item.state==="inbox":item.state==="inbox"&&(action==="acquire"?["unacquired","failed","uncertain"].includes(item.retrieval):item.retrieval==="ready");
       if(!allowed)continue;
       const key=requestId();
-      const control=button(actions,labels[action],()=>runStageAction(card,item,action,labels[action],key),
+      const control=button(action==="refresh"?metadata:actions,labels[action],()=>runStageAction(card,item,action,labels[action],key),
         action==="promote"||action==="acquire"?"primary":action==="discard"?"danger":action==="filter"?"":"quiet");
       if(action==="filter")control.title="Keep privately in Staging → Set aside; restore to Inbox later.";
       if(action==="refresh")control.title="Recheck the accepted-source baseline without downloading again.";
     }
     if(item.state==="inbox"&&item.retrieval==="ready"){
-      const override=append(actions,"div","");override.className="form-grid";
+      const override=append(metadata,"div","");override.className="form-grid";
+      append(override,"h4","Delivery and classification overrides");
       const choices=[["relevance",["relevant","irrelevant","uncertain"]],
         ["archival_value",["durable","ephemeral","uncertain"]],
         ["time_sensitivity",["time_sensitive","not_time_sensitive","uncertain"]],
@@ -2736,9 +2815,10 @@ function updateBulk(){
   if(!selectedStage.size)return;
   append(box,"strong",selectedStage.size+" selected");
   const items=[...selectedStage.values()];
-  for(const [label,action,eligible] of [
-    [items.some(i=>timelineSaveLabel(i)==="Save + media")?"Save selected + media":"Save selected","save_tweet",items.every(canSaveTimeline)],
-    ["Approve selected","promote",items.every(i=>i.state==="inbox"&&i.retrieval==="ready")&&!items.every(canSaveTimeline)],
+  for(const [label,action,eligible,media] of [
+    ["Save selected","save_tweet",items.every(canSaveTweet),"none"],
+    ["Save selected + media","save_tweet",items.every(canSaveTweet)&&items.some(tweetHasMedia),"all"],
+    ["Save selected","promote",items.every(i=>i.state==="inbox"&&i.retrieval==="ready")&&!items.every(canSaveTweet)],
     ["Acquire selected","acquire",items.every(i=>i.state==="inbox"&&i.retrieval==="unacquired"&&!i.tweet_preview&&!i.input?.vision_model&&!awaitingAcquisition(i))],
     ["Set aside selected","filter",items.every(i=>i.state==="inbox")],
     ["Restore selected","restore",items.every(i=>i.state==="filtered")],
@@ -2755,7 +2835,8 @@ function updateBulk(){
       try{
         for(const item of items){
           try{
-            const receipt=await reviewAction(item,action);
+            const itemAction=action==="promote"&&canSaveTweet(item)?"save_tweet":action;
+            const receipt=await reviewAction(item,itemAction,false,requestId(),itemAction!==action?"none":media||null);
             if(["save_tweet","promote"].includes(action)){
               if(receipt.status!=="promoted")throw Error("Save not confirmed");
               saved.push(...(receipt.outputs||[]));
@@ -3301,9 +3382,21 @@ async function refreshLibrarySuggestions(collection){
   try{
     const data=await call("/api/v2/library/suggestions");
     if(collection!==selectedCollection||activePage!=="library-page")return;
+    const types=field("library-kind"),selected=types.value;
+    const labels={tweet:"Tweets",book:"Books",website:"Web pages",document:"Documents",clipping:"Clippings",image:"Images",
+      transcript:"Transcripts",publication:"Publications",feed:"Feed items",bookmark:"Bookmarks",other:"Other"};
+    if(data.kinds&&data.file_types){
+      types.replaceChildren(new Option("All types",""));
+      for(const [label,options] of [["Document categories",data.kinds.map(k=>[labels[k]||humanLabel(k),k])],
+        ["Original file formats",data.file_types.map(ext=>[ext.slice(1).toUpperCase(),"file:"+ext])]]){
+        const group=append(types,"optgroup","");group.label=label;
+        for(const [name,value] of options)group.append(new Option(name,value));
+      }
+      types.value=selected;
+    }
     for(const [id,values] of [["library-author-options",data.authors],["library-tag-options",data.tags]]){
       const list=field(id);
-      list.replaceChildren(...values.map(v=>{const option=document.createElement("option");option.value=v;return option;}));
+      list.replaceChildren(...[...new Set(values)].map(v=>{const option=document.createElement("option");option.value=v;return option;}));
     }
   }catch{/* Search remains usable if suggestions are unavailable. */}
 }
@@ -3317,6 +3410,7 @@ async function library(offset=0,keepSelection=false,refreshTags=true) {
   const filters=appendPage?libraryApplied.filters:tagMode?{query:null,author:[],tags:librarySelectedTag?[librarySelectedTag]:[],since:null,until:null,tag_origin:origin}:
     {query:field("library-keyword").value||null,
     author:field("library-author").value?[field("library-author").value]:[],
+    kind:field("library-kind").value?[field("library-kind").value]:[],
     tags:field("library-tag").value?[field("library-tag").value]:[],
     since:field("library-since").value||null,until:field("library-until").value||null,tag_origin:origin};
   const signature=JSON.stringify([mode,filters]),epoch=++libraryLoadEpoch,collection=selectedCollection;

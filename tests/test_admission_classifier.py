@@ -13,7 +13,7 @@ from docsrc.core.admission_policy import (
     BatchJudgments, ClassifierSettings, Judgment, PolicyOverride, Rubric, RubricOverride,
     SourcePolicy, Thresholds, disposition, legacy_override, uncertain,
 )
-from docsrc.core.commands import LOCAL_OWNER, Actor, Conflict, CoreError, ReviewCommand
+from docsrc.core.commands import LOCAL_OWNER, Actor, Conflict, CoreError, ReviewCommand, IntakeRequest
 from docsrc.core.installation import open_installation
 from docsrc.core.library import Library
 from docsrc.core.models import AdmissionPolicy
@@ -197,6 +197,40 @@ class AdmissionIntegrationTest(unittest.TestCase):
             self.assertEqual(main(["--installation",str(self.state),"review","examples","--kind","twitter",
                 "--author","https://x.com/fixture"]),0)
         self.assertEqual(json.loads(out.getvalue())["items"],tweets)
+
+    def test_saved_author_examples_with_scope_search_and_pagination(self):
+        from test_twitter_timeline import node
+        from docsrc.acquisition.tweet import tweet
+        from docsrc.core.models import Artifact
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);staging=Staging(lib)
+            for sid,author in [(100+idx,"fixture") for idx in range(25)]+[(200,"other")]:
+                focal=node(sid,author=author)
+                record=Artifact("tweet_record","timeline-content.json","application/json",json.dumps(focal).encode())
+                packet=tweet(focal["url"],record=record,include_thread=False,media_mode="none")
+                lib.save(LOCAL_OWNER,IntakeRequest("archive-"+str(sid),"reference",AdmissionPolicy.AUTO_SAVE,packet))
+            args={"kind":"twitter","author":"https://x.com/fixture","state":"saved"}
+            first=staging.example_page(LOCAL_OWNER,"reference",**args)
+            second=staging.example_page(LOCAL_OWNER,"reference",offset=first["next_offset"],**args)
+            self.assertEqual(len(first["items"]),24)
+            self.assertEqual(len(second["items"]),1)
+            self.assertIsNone(second["next_offset"])
+            self.assertEqual(len({e["source_id"] for e in first["items"]+second["items"]}),25)
+            self.assertEqual(len(staging.example_page(LOCAL_OWNER,"reference",query="Synthetic post 122",**args)["items"]),1)
+            self.assertEqual(staging.example_page(LOCAL_OWNER,"reference",query="Synthetic post 200",**args)["items"],[])
+
+    def test_saved_rss_author_example(self):
+        from test_connectors import FEED
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);self.configured(lib,archive="all")
+            scheduler=Scheduler(lib,get=lambda *_:FEED,clock=self.clock)
+            scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="rss",initial_mode="available",
+                settings={"endpoint":"https://example.org/feed","acquisition":"provider_record"}))
+            self.assertIsNone(scheduler.poll(LOCAL_OWNER,"reference-rss")["error_code"])
+            staging=Staging(lib)
+            args={"kind":"rss","state":"saved"}
+            self.assertTrue(any("First excerpt" in e["excerpt"] for e in staging.example_page(LOCAL_OWNER,"reference",author=" A ",**args)["items"]))
+            self.assertEqual(staging.example_page(LOCAL_OWNER,"reference",author="nonexistent",**args)["items"],[])
 
     def test_archive_all_skips_inference_and_retains_forwarding(self):
         with open_installation(self.state) as (i,db):

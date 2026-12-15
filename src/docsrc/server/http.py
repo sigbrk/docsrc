@@ -61,6 +61,7 @@ class ReviewInput(Strict):
     action: str=Field(max_length=16)
     allow_hosted_vision: bool=False
     labels: dict[str,str]|None=None
+    media: str|None=Field(default=None,pattern=r"^(none|all)$")
 
 
 class WithdrawInput(Strict):
@@ -1033,11 +1034,11 @@ class Handler(BaseHTTPRequestHandler):
                 return
         staging=Staging(lib)
         if path=="/api/v2/staging/examples" and not post:
-            q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=2)
-            if set(q)!={"kind","author"} or any(len(v)!=1 for v in q.values()):
-                raise ValueError("invalid rubric examples query")
-            self._json(200,{"items":staging.author_examples(actor,collection,
-                kind=q["kind"][0],author=q["author"][0])})
+            q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=5)
+            if not {"kind","author"}<=set(q) or set(q)-{"kind","author","state","offset","query"} or any(len(v)!=1 for v in q.values()):
+                raise ValueError("invalid classifier examples query")
+            self._json(200,staging.example_page(actor,collection,kind=q["kind"][0],author=q["author"][0],
+                state=q.get("state",["all"])[0],offset=int(q.get("offset",["0"])[0]),query=q.get("query",[""])[0]))
             return
         if path=="/api/v2/staging" and not post:
             q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=3)
@@ -1091,6 +1092,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if post and match[2]=="actions":
                 m=self._model(ReviewInput)
+                if m.media is not None and m.action!="save_tweet":
+                    raise ValueError("media option requires timeline save")
                 if m.action in ("deliver","archive_only"):
                     from docsrc.core import transient
                     if m.allow_hosted_vision:
@@ -1103,7 +1106,7 @@ class Handler(BaseHTTPRequestHandler):
                 if m.action=="save_tweet":
                     if m.allow_hosted_vision:
                         raise ValueError("timeline save does not authorize hosted vision")
-                    receipt=yield from staging.save_timeline_steps(actor,m.request_id,match[1],m.revision,collection)
+                    receipt=yield from staging.save_timeline_steps(actor,m.request_id,match[1],m.revision,collection,media=m.media)
                 else:
                     receipt=yield from staging.review_steps(actor,ReviewCommand(m.request_id,match[1],m.revision,m.action,m.allow_hosted_vision),collection)
                 result=asdict(receipt)

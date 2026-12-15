@@ -11,6 +11,7 @@ import sqlite3
 import unicodedata
 from typing import TYPE_CHECKING, Any, Callable
 
+from docsrc.acquisition.dispatch import FILE_PROFILES
 from docsrc.export.corpus import SX_KINDS, clean_tweet_body, strip_markdown_frontmatter, sx_date, sx_key, sx_terms
 from .author_aliases import load_rules, project_authors
 from .commands import Actor, CoreError, IntegrityError
@@ -22,6 +23,8 @@ if TYPE_CHECKING:
     from .library import Library
 
 KINDS = SX_KINDS
+FILE_TYPES = tuple(sorted(FILE_PROFILES))
+FILTER_KINDS = (*KINDS, *(f"file:{suffix}" for suffix in FILE_TYPES))
 TAG_ORIGINS = frozenset({"all", "manual", "semantic"})
 
 
@@ -86,7 +89,7 @@ class Selection:
     topics: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
-        if any(k not in KINDS for k in self.kind):
+        if any(k not in FILTER_KINDS for k in self.kind):
             raise ValueError("unknown library kind")
         for values in (self.author, self.tags, self.topics):
             if len(values) > 32 or any(not isinstance(v,str) or not v.strip() or len(v.encode()) > 512
@@ -235,8 +238,18 @@ class Catalog:
                 alternatives.append(semantic+")")
             conditions.append("("+" OR ".join(alternatives)+")")
         if selection.kind:
-            conditions.append("c.kind IN ("+",".join("?" for _ in selection.kind)+")")
-            args.extend(selection.kind)
+            kinds=[k for k in selection.kind if k in KINDS]
+            suffixes=[k.removeprefix("file:") for k in selection.kind if k.startswith("file:")]
+            alternatives=[]
+            if kinds:
+                alternatives.append("c.kind IN (SELECT value FROM json_each(?))")
+                args.append(json.dumps(kinds))
+            if suffixes:
+                alternatives.append("""EXISTS (SELECT 1 FROM artifacts a JOIN json_each(?) ext
+                    ON substr(lower(a.name),-length(ext.value))=ext.value
+                    WHERE a.version_id=v.id AND a.role='original')""")
+                args.append(json.dumps(suffixes))
+            conditions.append("("+ " OR ".join(alternatives)+")")
         if selection.since:
             conditions.append("c.date_end>=?")
             args.append(selection.since)
@@ -452,13 +465,22 @@ class Catalog:
 
     def suggestions(self, actor: Actor, collection: str = "reference") -> dict:
         """Collection-scoped author names and known tag paths for search."""
-        authors=sorted({row["display"] for row in self.authors(actor,collection)["items"]},key=str.casefold)
+        actor.require(collection)
+        # Select a single current display per author identity, not one per
+        # year or historical spelling. Prefer the most recently accepted.
+        authors=sorted({row[0] for row in self.db.execute("""SELECT display FROM (
+            SELECT u.display,row_number() OVER (PARTITION BY u.author_key
+                ORDER BY v.accepted_at DESC,s.id) AS rank
+            FROM library_authors u JOIN library_catalog c ON c.source_id=u.source_id
+            JOIN sources s ON s.id=c.source_id AND s.current_version_id=c.version_id
+            JOIN versions v ON v.id=c.version_id
+            WHERE s.collection=? AND s.visibility='active') WHERE rank=1""",(collection,))},key=str.casefold)
         tags={row["tag"] for row in self.tags(actor,collection,include_descendants=True)["items"]}
         tags.update(self.vocabulary(actor,collection))
         tags.update(row[0] for row in self.db.execute("SELECT path FROM semantic_topics WHERE collection=?",(collection,)))
         # Include selectable ancestor paths of defined but unassigned tags.
         tags.update("/".join(parts[:i]) for tag in tuple(tags) for parts in [tag.split("/")] for i in range(1,len(parts)))
-        return {"authors":authors,"tags":sorted(tags,key=str.casefold)}
+        return {"authors":authors,"tags":sorted(tags,key=str.casefold),"kinds":list(KINDS),"file_types":list(FILE_TYPES)}
 
     def tags(self, actor: Actor, collection: str = "reference", *, tag_origin: str = "all",
              include_descendants: bool = False) -> dict:

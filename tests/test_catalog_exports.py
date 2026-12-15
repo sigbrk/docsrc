@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from docsrc.core.catalog import Catalog, Selection
+from docsrc.core.catalog import Catalog, Selection, KINDS, FILE_TYPES
 from docsrc.core.commands import Actor, Conflict, CoreError, IntegrityError, IntakeRequest, LOCAL_OWNER
 from docsrc.core.installation import initialize, open_installation
 from docsrc.core.library import Library
@@ -65,10 +65,32 @@ class CatalogExportTest(unittest.TestCase):
             with db:db.execute("INSERT INTO collections VALUES ('private')")
             private=Actor("private",frozenset({"private"}),can_save=True)
             self.save(lib,"private",packet("private","Private","Private material",authors=("Private Author",),tags=("secret/topic",)),private,"private")
-            self.assertEqual(catalog.suggestions(LOCAL_OWNER),{"authors":["Alice"],"tags":["finance","finance/credit","unused","unused/topic"]})
-            self.assertEqual(catalog.suggestions(private,"private"),{"authors":["Private Author"],"tags":["secret","secret/topic"]})
+            self.assertEqual(catalog.suggestions(LOCAL_OWNER),{"authors":["Alice"],"tags":["finance","finance/credit","unused","unused/topic"],"kinds":list(KINDS),"file_types":list(FILE_TYPES)})
+            self.assertEqual(catalog.suggestions(private,"private"),{"authors":["Private Author"],"tags":["secret","secret/topic"],"kinds":list(KINDS),"file_types":list(FILE_TYPES)})
             with self.assertRaises(CoreError):
                 catalog.suggestions(private,"reference")
+
+    def test_author_identity_suggestions_and_original_file_type_filters(self):
+        from docsrc.acquisition.tweet import tweet
+        from test_twitter_timeline import node
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);catalog=Catalog(lib)
+            for sid,name in ((42,"Harem Finacer"),(43,"Harem Finance"),(44,"Harem Financer")):
+                focal=node(sid,author="haremfinacer")
+                focal["author"]["name"]=name
+                record=Artifact("tweet_record","timeline-content.json","application/json",json.dumps(focal).encode())
+                self.save(lib,str(sid),tweet(focal["url"],record=record,include_thread=False,media_mode="none"))
+            pdf=replace(packet("pdf","PDF","PDF text"),assets=(Artifact("original","report.PDF","application/pdf",b"%PDF-test"),))
+            book=replace(pdf,identity=SourceIdentity("file","book-pdf"),provenance=Provenance("native-pdf-book",datetime.now(timezone.utc)))
+            first=self.save(lib,"pdf",pdf);second=self.save(lib,"book",book)
+            self.save(lib,"plain",packet("plain","Plain","Plain text"))
+            names=catalog.suggestions(LOCAL_OWNER)["authors"]
+            self.assertEqual(len(names),1)
+            self.assertTrue(names[0].endswith("(@haremfinacer)"))
+            self.assertEqual(len(catalog.search(LOCAL_OWNER,Selection(author=(names[0],)))["items"]),3)
+            self.assertEqual({r["source_id"] for r in catalog.search(LOCAL_OWNER,Selection(kind=("file:.pdf",)))["items"]},{first.source_id,second.source_id})
+            self.assertEqual([r["source_id"] for r in catalog.search(LOCAL_OWNER,Selection(kind=("book",)))["items"]],[second.source_id])
+            self.assertEqual(len(catalog.search(LOCAL_OWNER,Selection(kind=("file:.txt","tweet")))["items"]),4)
 
     def test_search_current_only_scope_nested_tags_and_date_precision(self):
         with open_installation(self.state) as (i,db):

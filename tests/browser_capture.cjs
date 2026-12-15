@@ -272,15 +272,25 @@ async function waitUntil(check, description, timeout=30000) {
     assert.equal(await authorInline.getByLabel("Author processing",{exact:true}).evaluate(el=>getComputedStyle(el.parentElement).alignItems),"stretch");
     assert.equal(await authorInline.locator(".classifier-criteria").count(),0);
     await authorInline.getByLabel("Archive policy",{exact:true}).selectOption("all_relevant");
-    await authorInline.getByText("Rubric examples",{exact:true}).click();
+    await authorInline.getByText("Classification examples",{exact:true}).waitFor();
     await authorInline.getByLabel("Inherit negative examples",{exact:true}).uncheck();
     const examplesPattern="**/staging/examples?*";
     await page.route(examplesPattern,route=>route.fulfill({json:{items:[{candidate_id:"fixture",
       state:"filtered",classification:"irrelevant",excerpt:"Synthetic off-topic post",truncated:false}]}}));
     try{
-      await authorInline.getByRole("button",{name:"Choose from staging",exact:true}).click();
-      await authorInline.getByRole("button",{name:"Use as example",exact:true}).click();
+      await authorInline.getByRole("button",{name:"Choose from posts",exact:true}).click();
+      await page.getByRole("dialog",{name:"Choose classification example"}).getByRole("button",{name:"Use as example",exact:true}).click();
       assert.equal(await authorInline.getByLabel("Negative examples excerpt",{exact:true}).inputValue(),"Synthetic off-topic post");
+      await authorInline.getByRole("button",{name:"Choose from posts",exact:true}).click();
+      const picker=page.getByRole("dialog",{name:"Choose classification example"});
+      await picker.getByRole("button",{name:"Saved",exact:true}).click();
+      await picker.getByRole("searchbox",{name:"Search saved posts"}).waitFor();
+      await page.keyboard.press("Escape");
+      await picker.waitFor({state:"detached"});
+      await authorInline.getByRole("button",{name:"Choose from posts",exact:true}).click();
+      await picker.waitFor({state:"visible"});
+      await page.mouse.click(1,1);
+      await picker.waitFor({state:"detached"});
     }finally{await page.unroute(examplesPattern);}
     await authorInline.getByLabel("Archive policy",{exact:true}).selectOption("all");
     assert.equal(await authorInline.locator(".classifier-criteria").count(),0);
@@ -357,6 +367,13 @@ async function waitUntil(check, description, timeout=30000) {
     await secondAuthor.getByRole("button",{name:"Resume author",exact:true}).waitFor();
     await secondAuthor.getByRole("button",{name:"Edit",exact:true}).click();
     const pausedEditor=secondAuthor.locator(".connector-inline-editor");
+    await firstAuthor.getByRole("button",{name:"Edit",exact:true}).click();
+    const simultaneous=firstAuthor.locator(".connector-inline-editor");
+    await simultaneous.getByLabel("Monitoring reason (optional)",{exact:true}).fill("AI hardware and accelerator research");
+    await pausedEditor.getByLabel("Monitoring reason (optional)",{exact:true}).fill("AI model testing and evaluations");
+    await simultaneous.getByRole("button",{name:"Save changes",exact:true}).click();
+    await simultaneous.waitFor({state:"detached"});
+    assert.equal(await pausedEditor.getByLabel("Monitoring reason (optional)",{exact:true}).inputValue(),"AI model testing and evaluations");
     assert.equal(await pausedEditor.getByLabel("Monitor author",{exact:true}).count(),0);
     await pausedEditor.getByLabel("Monitoring reason (optional)",{exact:true}).fill("AI model testing and evaluations");
     await pausedEditor.getByRole("button",{name:"Save changes",exact:true}).click();
@@ -365,7 +382,7 @@ async function waitUntil(check, description, timeout=30000) {
     const corrected=cli("connectors","list").items.find(x=>x.id==="reference-twitter");
     assert.equal(corrected.generation,twitter.generation);
     assert.equal(corrected.definition.settings.accounts[0].author_url,"https://x.com/Fixture");
-    assert.equal(corrected.definition.settings.accounts[0].monitoring_reason,"AI hardware and accelerators");
+    assert.equal(corrected.definition.settings.accounts[0].monitoring_reason,"AI hardware and accelerator research");
     assert.equal(corrected.definition.settings.accounts[1].backfill_days,3);
     assert.equal(corrected.definition.settings.accounts[1].enabled,false);
     await twitterRow.locator(".monitoring-reason").filter({hasText:"AI model testing"}).waitFor();
@@ -677,9 +694,9 @@ async function waitUntil(check, description, timeout=30000) {
     await page.getByRole("group",{name:"Staging views"}).getByRole("button",{name:"Inbox",exact:true}).click();
     await staged.locator(".rendered-markdown").filter({hasText:"A staged browser input"}).waitFor();
     const action=page.waitForResponse(r=>r.url().endsWith("/actions")&&r.status()===200);
-    await staged.getByRole("button",{name:"Approve",exact:true}).click();
+    await staged.getByRole("button",{name:"Save",exact:true}).click();
     await action;
-    await page.locator("#status").getByRole("button",{name:"Approved and saved to library. · Open in Library",exact:true}).click();
+    await page.locator("#status").getByRole("button",{name:"Saved to library. · Open in Library",exact:true}).click();
     await page.locator("#library-results .rendered-markdown").filter({hasText:"A staged browser input"}).waitFor();
     await page.locator("#staging-nav-count").waitFor({state:"hidden"});
     await page.locator("#library-nav-count").filter({hasText:/^1$/}).waitFor();
@@ -1330,7 +1347,7 @@ async function waitUntil(check, description, timeout=30000) {
     await page.locator("#library-filters").getByRole("button",{name:"Search",exact:true}).click();
     await page.locator("#library-results>section").filter({hasText:"Batch First fixture"}).waitFor();
     await page.locator("#library-results>section").filter({hasText:"Batch Second fixture"}).waitFor();
-    await page.getByLabel("Select page",{exact:true}).check();
+    await page.getByLabel("Select loaded sources",{exact:true}).check();
     assert.equal(await page.locator("#library-selected-count").textContent(),"2 selected");
     await page.getByRole("button",{name:"Reindex selected",exact:true}).click();
     await page.locator("#library-reindex-dialog").waitFor({state:"visible"});
@@ -1342,7 +1359,7 @@ async function waitUntil(check, description, timeout=30000) {
     await undo.waitFor();
     assert.equal(cli("--collection","biology","library","list").length,4);
     await undo.click();
-    await page.getByLabel("Select page",{exact:true}).check();
+    await page.getByLabel("Select loaded sources",{exact:true}).check();
     await page.getByRole("button",{name:"Delete selected",exact:true}).click();
     await undo.waitFor();
     await page.locator("#status").filter({hasText:"Deleted 2 of 2 selected sources."}).waitFor({timeout:45000});
@@ -1376,16 +1393,16 @@ async function waitUntil(check, description, timeout=30000) {
       accepted_at:"2026-01-01T12:00:00Z",preview:{nodes:threadNodes,truncated:false}};
     const librarySearchPattern="**/collections/reference/library/search";
     const suggestionsPattern="**/collections/reference/library/suggestions";
-    await page.route(suggestionsPattern,route=>route.fulfill({json:{authors:["Fixture Writer"],tags:["economics","economics/credit"]}}));
+    await page.route(suggestionsPattern,route=>route.fulfill({json:{authors:["Fixture Writer","Fixture Writer"],tags:["economics","economics/credit"],kinds:["tweet","document","book"],file_types:[".pdf",".txt"]}}));
     const longRow={...savedRow,kind:"document",source_id:"f".repeat(32),metadata:{...savedRow.metadata,title:"Long fixture document"},
       preview:{nodes:Array.from({length:140},(_,n)=>["p",["Paragraph "+n+" "+("Long evidence. ".repeat(12))]]),truncated:false}};
     const secondRow={...savedRow,source_id:"1".repeat(32),metadata:{...savedRow.metadata,title:"Automatically appended fixture"}};
-    const libraryOffsets=[];
+    const libraryOffsets=[],libraryKinds=[];
     const versionsPattern="**/collections/reference/library/"+savedSource+"/versions";
     const versionPreviewPattern=versionsPattern+"/"+savedVersion+"/preview";
     await page.route(librarySearchPattern,route=>{
       const query=route.request().postDataJSON();
-      assert.equal(query.dashboard_previews,true);libraryOffsets.push(query.offset);
+      assert.equal(query.dashboard_previews,true);libraryOffsets.push(query.offset);libraryKinds.push(query.kind);
       return route.fulfill({status:200,contentType:"application/json",body:JSON.stringify(query.offset?
         {items:[secondRow],next_offset:null,unindexed:0}:
         {items:[savedRow,{...savedRow,source_id:"d".repeat(32),version_count:2,metadata:{...savedRow.metadata,title:"Older versions"}},{...savedRow,kind:"book",source_id:"e".repeat(32),metadata:{...savedRow.metadata,title:"Fixture book"}},longRow],next_offset:25,unindexed:0})});
@@ -1409,7 +1426,7 @@ async function waitUntil(check, description, timeout=30000) {
           text:"Immediate parent only",url:"https://x.com/parent/status/40",truncated:false,has_media:false}})});
     });
     const missingId="9".repeat(32),missingPattern="**/collections/reference/staging/"+missingId;
-    const missingPreview={...preview,author:"Missing Context Writer",handle:"missing",url:"https://x.com/missing/status/99",is_reply:true,reply_to:undefined,quote:undefined};
+    const missingPreview={...preview,author:"Missing Context Writer",handle:"missing",url:"https://x.com/missing/status/99",is_reply:true,has_media:false,reply_to:undefined,quote:undefined};
     const actualAssessment={...disabledAssessment,reason:null,proposed:{},effective:{relevance:{label:"relevant",confidence:.95},archival_value:{label:"durable",confidence:.88},time_sensitivity:{label:"not_time_sensitive",confidence:.91}},rationale:"Synthetic historic assessment."};
     const missingItem={candidate_id:missingId,state:"inbox",retrieval:"unacquired",revision:1,auto_acquire:false,
       input:{locator:missingPreview.url,profile:"tweet"},tweet_preview:missingPreview,classifications:[actualAssessment]};
@@ -1420,6 +1437,7 @@ async function waitUntil(check, description, timeout=30000) {
     const tweetActionPattern="**/collections/reference/staging/"+"a".repeat(32)+"/actions";
     await page.route(tweetActionPattern,route=>{
       assert.equal(route.request().postDataJSON().action,"save_tweet");
+      assert.equal(route.request().postDataJSON().media,"none");
       tweetSaved=true;
       return route.fulfill({status:200,contentType:"application/json",body:JSON.stringify({status:"promoted",revision:3,
         outputs:[{source_id:savedSource,version_id:savedVersion}]})});
@@ -1453,6 +1471,8 @@ async function waitUntil(check, description, timeout=30000) {
       await tweet.waitFor({state:"visible"});
       assert.equal(await tweet.locator("script,img").count(),0);
       await tweet.locator("footer").getByRole("button",{name:"Save",exact:true}).waitFor({state:"visible"});
+      assert.equal(await tweet.getByRole("button",{name:"Save + media",exact:true}).count(),1);
+      assert.equal(await missing.getByRole("button",{name:"Save + media",exact:true}).count(),0);
       assert.ok(!(await tweet.getByRole("button",{name:"Set aside",exact:true}).getAttribute("class")||"").includes("quiet"));
       assert.equal(await tweet.getByRole("button",{name:"Review "+"a".repeat(32),exact:true}).count(),0);
       await tweet.getByRole("checkbox").check();
@@ -1492,6 +1512,10 @@ async function waitUntil(check, description, timeout=30000) {
       assert.equal(await long.count(),1);
       assert.equal(await page.getByRole("button",{name:"Next sources",exact:true}).count(),0);
       await page.locator('#library-author-options option[value="Fixture Writer"]').waitFor({state:"attached"});
+      assert.equal(await page.locator('#library-author-options option[value="Fixture Writer"]').count(),1);
+      await page.getByLabel("Document type",{exact:true}).selectOption("file:.pdf");
+      await page.locator("#library-filters").getByRole("button",{name:"Search",exact:true}).click();
+      await waitUntil(()=>libraryKinds.some(k=>k?.includes("file:.pdf")),"original file type filter");
       await page.locator('#library-tag-options option[value="economics/credit"]').waitFor({state:"attached"});
       await page.getByRole("button",{name:"Withdrawn sources",exact:true}).click();
       await page.getByRole("button",{name:"Back to library",exact:true}).waitFor();
