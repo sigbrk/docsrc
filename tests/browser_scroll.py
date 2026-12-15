@@ -145,12 +145,19 @@ with sync_playwright() as pw:
     page.evaluate("""()=>{
       const item={actor:"fixture",request_id:"struct",authors:["Focal"],title:"Tweet by @fixture",
         action:"saved",acted_at:"2026-12-15T10:00:00Z",delivery_allowed:true,excerpt:"",
+        correction_options:[{action:"withdraw_irrelevant",binding:"f".repeat(64)}],
         tweet_preview:{author:"Focal",handle:"fixture",text:"Focal line\\nAnother line",
           published_at:"2026-12-15T09:00:00Z",url:"https://x.com/fixture/status/42",is_reply:true,
           reply_to:{post:{author:"Parent",handle:"parent",text:"Immediate parent",url:"https://x.com/parent/status/40"}},
           quote:{author:"Quoted",handle:"quoted",text:"Quoted text",url:"https://x.com/quoted/status/41"}},
         effective:{relevance:{label:"relevant",confidence:.99},archival_value:{label:"durable",confidence:.99},
           time_sensitivity:{label:"not_time_sensitive",confidence:.99}},rationale:"Fixture rationale"};
+      window.auditFixture=item;window.correctionRequests=[];
+      call=async(path,body)=>{
+        if(!path.endsWith("/staging/classifier-audit/correct"))throw Error("Unexpected correction call: "+path);
+        correctionRequests.push(body);
+        return {action:body.action,labels:{relevance:"irrelevant"},corrected_at:"2026-12-15T12:00:00Z"};
+      };
       field("results").replaceChildren(auditCard(item));
       window.scrollTo(0,0);
     }""")
@@ -158,6 +165,17 @@ with sync_playwright() as pw:
     assert page.locator("#results .staged-quote-context").inner_text().find("Quoted text")>=0
     assert page.locator("#results .source-title .state-pill").first.inner_text()=="Reply"
     assert not page.locator("#results").get_by_text("Tweet by @fixture",exact=True).count()
+    # Destructive correction has the same Undo window as staging/library.
+    page.get_by_role("button",name="Withdraw as irrelevant").click()
+    assert page.locator("#undo-actions").get_by_role("button",name="Undo").is_visible()
+    page.locator("#undo-actions").get_by_role("button",name="Undo").click()
+    assert page.evaluate("correctionRequests.length")==0
+    page.get_by_role("button",name="Withdraw as irrelevant").click()
+    page.clock.fast_forward(31000)
+    # Allow the asynchronous service response to finish before verifying.
+    page.wait_for_function("correctionRequests.length===1")
+    page.get_by_text("Corrected · Withdraw as irrelevant",exact=True).wait_for()
+    assert page.locator("#results").get_by_role("button",name="Withdraw as irrelevant").count()==0
     page.screenshot(path=".browser-runtime/audit.png",full_page=False)
     assert not errors,errors
     browser.close()

@@ -214,6 +214,11 @@ def parser() -> argparse.ArgumentParser:
     audit.add_argument("--days",type=int)
     audit.add_argument("--limit",type=int,default=25)
     audit.add_argument("--offset",type=int,default=0)
+    correct=connector_actions.add_parser("correct-classifier",help="apply a fenced classifier audit correction")
+    correct.add_argument("actor")
+    correct.add_argument("request_id")
+    correct.add_argument("--action",required=True)
+    correct.add_argument("--binding",required=True)
     classifier_config=connector_actions.add_parser("configure-classifier",help="set the collection classifier from JSON or TOML")
     classifier_config.add_argument("file",type=Path).completer=completion.files
     classifier_config.add_argument("--revision",type=int,required=True)
@@ -820,7 +825,7 @@ def execute(library: Library, args: argparse.Namespace) -> int:
             emit({"instances":[item["definition"] for item in scheduler.list(actor)],
                   "classifiers":{name:classifier_settings(db,name)[1].model_dump(mode="json")
                                  for name in sorted(actor.collections)}})
-        elif action in {"classifier","configure-classifier","classifier-audit"}:
+        elif action in {"classifier","configure-classifier","classifier-audit","correct-classifier"}:
             from .core import admission_classifier
             from .core.admission_policy import ClassifierSettings
             destination=select_collection(owner.collections,args.collection,library=installation.library,cwd=Path.cwd())
@@ -829,6 +834,10 @@ def execute(library: Library, args: argparse.Namespace) -> int:
                 emit(admission_classifier.status(library,scoped,destination))
             elif action=="classifier-audit":
                 emit(admission_classifier.audit(library,scoped,destination,days=args.days,limit=args.limit,offset=args.offset))
+            elif action=="correct-classifier":
+                from .core.admission_corrections import correct_steps
+                from .core.io_steps import run_inline
+                emit(run_inline(correct_steps(library,scoped,destination,args.actor,args.request_id,args.action,args.binding)))
             else:
                 raw=read_regular(args.file,admission_classifier.MAX_SETTINGS_BYTES)
                 if args.file.suffix.lower()==".toml":

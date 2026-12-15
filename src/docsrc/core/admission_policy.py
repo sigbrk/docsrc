@@ -151,6 +151,7 @@ class ClassifierSettings(Typed):
     daily_cost_usd: float|None=Field(default=None,gt=0,le=10000)
     input_usd_per_million: float|None=Field(default=None,ge=0,le=10000)
     output_usd_per_million: float|None=Field(default=None,ge=0,le=10000)
+    use_recent_feedback: bool=Field(default=True,strict=True)
     audit_retention_days: int=Field(default=14,ge=1,le=365,strict=True)
     review_recovery_days: int=Field(default=14,ge=1,le=365,strict=True)
 

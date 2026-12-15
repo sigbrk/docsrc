@@ -544,5 +544,7 @@ def revoke(library,actor,collection,version):
     if library.db.execute("SELECT 1 FROM versions WHERE id=?",(version,)).fetchone():
         raise Conflict("archived version must be withdrawn using its existing source lifecycle")
     with library.db:
+        if not library.db.in_transaction:
+            library.db.execute("BEGIN IMMEDIATE")
         register_revocation(library,collection,row["source_id"],version,"withdraw")
     return {"version_id":version,"status":"withdrawn"}

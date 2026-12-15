@@ -1113,11 +1113,14 @@ class Scheduler:
                             packets=staging._packets(row) if row["retrieval"]=="ready" else ()
                     if packets:
                         self._fence(lease)
+                        versions=[]
                         for packet in packets:
                             public=classifier.public_assessment(assessment,asdict(packet.metadata),packet.provenance.observed_at.isoformat())
-                            transient.admit(self.library,actor,collection,packet,public,
+                            admitted=transient.admit(self.library,actor,collection,packet,public,
                                             candidate_id=candidate_id if keep_review else None)
+                            versions.append(admitted["version_id"])
                         with self.db:
+                            classifier.bind_delivery_versions(self.db,collection,actor.id,entry["request_id"],versions)
                             self.db.execute("INSERT INTO delivery_ext_intakes VALUES (?,?,?,?,?)",
                                 (collection,actor.id,entry["request_id"],candidate_id,int(keep_review)))
                         disposition="transient"

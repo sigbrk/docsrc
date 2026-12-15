@@ -1333,7 +1333,9 @@ function classifierEditor(parent){
     thresholds[key]=classifierSlider(thresholdGrid,label,Array.from({length:101},(_,i)=>i/100),
       config.thresholds[key],v=>(v*100).toLocaleString(undefined,{maximumFractionDigits:4})+"%").read;
   }
-  const retentionGrid=classifierSection(form,"Audit retention");
+  const retentionGrid=classifierSection(form,"Audit and feedback");
+  const recentFeedback=classifierControl(retentionGrid,"Use recent review feedback",config.use_recent_feedback??true,{type:"checkbox"});
+  recentFeedback.parentElement.title="Add a few same-author manual corrections and discarded uncertain posts as weak examples. Does not retrain the model or change the rubric.";
   const auditDays=classifierControl(retentionGrid,"Keep audit entries (days)",config.audit_retention_days??14,
     {type:"number",min:1,max:365,required:true});
   auditDays.parentElement.title="How long the classifier audit retains excerpts and reasons. Does not change staging recovery, delivery expiry or library retention.";
@@ -1352,6 +1354,7 @@ function classifierEditor(parent){
   form.onsubmit=report(async()=>{
     if(save.disabled)return;
     const updated={...config,enabled:enabled.checked,allow_hosted:enabled.checked,model:modelSelection("classifier"),
+      use_recent_feedback:recentFeedback.checked,
       ...Object.fromEntries(Object.entries(numeric).map(([k,read])=>[k,read()])),
       thresholds:Object.fromEntries(Object.entries(thresholds).map(([k,read])=>[k,read()])),defaults:readPolicy()};
     save.disabled=cancel.disabled=true;
@@ -2882,7 +2885,7 @@ async function pumpStageCards(){
 }
 function auditCard(item){
   const row=document.createElement("section");row.className="stage-card";
-  row.dataset.scrollKey="audit:"+item.actor+":"+item.request_id;
+  row.dataset.scrollKey="audit:"+item.actor+":"+item.request_id;row.dataset.undoKey=row.dataset.scrollKey;
   const head=append(row,"div","");head.className="stage-card-header no-selection";
   const main=append(head,"div","");main.className="stage-card-heading";
   const actions={saved:"Saved",filtered:"Set aside",forwarded:"Forwarding approved",forwarded_review:"Forwarding approved · Review pending"};
@@ -2913,6 +2916,41 @@ function auditCard(item){
     }
   }
   renderAdmissionAssessment(row,{proposed:true,effective:item.effective,rationale:item.rationale});
+  const actionsLabel={save:"Save",forward:"Forward only",save_and_forward:"Save & forward",archive_transient:"Save as well",
+    withdraw_irrelevant:"Withdraw as irrelevant",retract_irrelevant:"Retract as irrelevant",withdraw_ephemeral:"Withdraw as not durable",
+    feedback_relevant:"Mark relevant (feedback only)",feedback_irrelevant:"Mark irrelevant (feedback only)",
+    feedback_ephemeral:"Mark not durable (feedback only)"};
+  if(item.correction){
+    const status=append(row,"footer","");status.className="stage-card-actions";
+    quietText(status,"Corrected · "+(actionsLabel[item.correction.action]||humanLabel(item.correction.action)));
+  }else if(item.correction_options?.length){
+    const controls=append(row,"footer","");controls.className="stage-card-actions";
+    for(const option of item.correction_options){
+      const destructive=["withdraw_irrelevant","retract_irrelevant","withdraw_ephemeral"].includes(option.action);
+      const run=async()=>{
+        for(const b of controls.querySelectorAll("button"))b.disabled=true;
+        try{
+          const correction=await call(scopedPath("/api/v2/staging/classifier-audit/correct"),
+            {actor:item.actor,request_id:item.request_id,action:option.action,binding:option.binding});
+          preserveViewport(()=>{
+            if(row.isConnected)row.replaceWith(auditCard({...item,correction,correction_options:[]}));
+            syncUndoRows();
+          });
+          void refreshNavigationCounts();
+        }finally{for(const b of controls.querySelectorAll("button"))b.disabled=false;}
+      };
+      const label=option.action==="withdraw_ephemeral"&&option.retracts_delivery?"Withdraw & retract (not durable)":actionsLabel[option.action]||humanLabel(option.action);
+      const control=button(controls,label,()=>{
+        if(destructive)deferDestructive("Correcting classifier decision",[row.dataset.undoKey],run);
+        else return run();
+      },destructive?"danger":"quiet");
+      if(option.action==="withdraw_irrelevant")control.title="Withdraw the saved source from normal library access and retract existing delivery offers; historical bytes are retained.";
+      if(option.action==="withdraw_ephemeral")control.title="Withdraw the source and retract existing offers. Use archival feedback only to preserve delivery.";
+      if(option.action==="retract_irrelevant")control.title="Revoke this exact delivery and notify consumers that received it.";
+      if(option.action==="feedback_ephemeral")control.title="Record archival feedback without withdrawing a source whose delivery may be independent.";
+      if(option.action.startsWith("feedback_")&&option.action!=="feedback_ephemeral")control.title="The exact original disposition is no longer safely correctable. Record a label for future classification only.";
+    }
+  }
   return row;
 }
 async function listClassifierAudit(offset=0){

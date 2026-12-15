@@ -165,6 +165,13 @@ class ReplyContextInput(Strict):
     revision: int=Field(ge=1,strict=True)
 
 
+class ClassifierCorrectionInput(Strict):
+    actor: str=Field(pattern=r"^[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}$")
+    request_id: str=Field(pattern=r"^[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}$")
+    action: str=Field(max_length=64)
+    binding: str=Field(pattern=r"^[0-9a-f]{64}$")
+
+
 class ClassifierConfigInput(Strict):
     revision: int=Field(ge=0,strict=True)
     config: ClassifierSettings
@@ -1056,6 +1063,12 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200,delete(lib,actor,source,self._model(DeleteInput).digest,collection))
                 return
         staging=Staging(lib)
+        if path=="/api/v2/staging/classifier-audit/correct" and post:
+            from docsrc.core.admission_corrections import correct_steps
+            m=self._model(ClassifierCorrectionInput)
+            result=yield from correct_steps(lib,actor,collection,m.actor,m.request_id,m.action,m.binding)
+            self._json(200,result)
+            return
         if path=="/api/v2/staging/classifier-audit" and not post:
             q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=3)
             if set(q)-{"days","limit","offset"} or any(len(v)!=1 for v in q.values()):

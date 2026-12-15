@@ -276,6 +276,71 @@ class AdmissionIntegrationTest(unittest.TestCase):
             self.assertEqual(old["quote"]["text"],focal["quote"]["text"])
             self.assertNotIn("handle",old["quote"])
 
+    def test_explicit_corrections_change_disposition_and_feed_future_inference(self):
+        from docsrc.core.admission_corrections import correct_steps
+        from docsrc.core.io_steps import run_inline
+        self.now=datetime.now(timezone.utc)
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            self.configured(lib)
+            scheduler=self.scheduler(lib,self.adapter(("saved","forwarded","filtered")))
+            scheduler.configure(LOCAL_OWNER,self.fixture())
+            with patch.object(classifier,"infer",return_value=result(assessment(0),assessment(1,archival="ephemeral"),
+                                                                  assessment(2,relevance="irrelevant"))):
+                self.assertIsNone(scheduler.poll(LOCAL_OWNER,"reference-fixture")["error_code"])
+            audit=classifier.audit(lib,LOCAL_OWNER,"reference")["items"]
+            items={a["action"]:a for a in audit}
+            def correct(item,action):
+                opt=next(o for o in item["correction_options"] if o["action"]==action)
+                return run_inline(correct_steps(lib,LOCAL_OWNER,"reference",item["actor"],
+                                               item["request_id"],action,opt["binding"]))
+            saved=items["saved"]
+            with self.assertRaisesRegex(Conflict,"target changed"):
+                run_inline(correct_steps(lib,LOCAL_OWNER,"reference",saved["actor"],saved["request_id"],
+                                         "withdraw_irrelevant","0"*64))
+            withdrawn=correct(saved,"withdraw_irrelevant")
+            self.assertEqual(withdrawn["labels"],{"relevance":"irrelevant"})
+            self.assertEqual(correct(saved,"withdraw_irrelevant"),withdrawn)
+            self.assertEqual(db.execute("SELECT count(*) FROM sources WHERE visibility='withdrawn'").fetchone()[0],1)
+            self.assertEqual(correct(items["forwarded"],"retract_irrelevant")["labels"],{"relevance":"irrelevant"})
+            self.assertEqual(db.execute("SELECT count(*) FROM delivery_events WHERE kind='withdraw'").fetchone()[0],2)
+            self.assertEqual(correct(items["filtered"],"save")["labels"],{"relevance":"relevant","archival_value":"durable"})
+            self.assertEqual(len(lib.list(LOCAL_OWNER)),1)
+            audit=classifier.audit(lib,LOCAL_OWNER,"reference")["items"]
+            self.assertTrue(all(a.get("correction") and not a["correction_options"] for a in audit))
+            self.assertEqual({a["effective"]["relevance"]["label"] for a in audit},{"relevant","irrelevant"})
+            self.now+=timedelta(minutes=10)
+            again=self.scheduler(lib,self.adapter(("next-similar",)))
+            with patch.object(classifier,"infer",return_value=result(assessment())) as infer:
+                self.assertIsNone(again.poll(LOCAL_OWNER,"reference-fixture")["error_code"])
+                wire=infer.call_args.args[2]
+                item=wire["items"][0]
+                examples=wire["recent_manual_feedback"][item["feedback_key"]]
+                self.assertTrue(examples)
+                self.assertTrue(all(e["type"]=="explicit_correction" for e in examples))
+                self.assertLessEqual(len(examples),2)
+
+    def test_discarded_uncertain_review_is_weak_feedback_not_an_automatic_label(self):
+        from test_twitter_timeline import node,page
+        self.now=datetime.now(timezone.utc)
+        focal=node(42,date=self.now-timedelta(minutes=1),text="Synthetic ambiguous economic observation.")
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);config=self.configured(lib)
+            scheduler=Scheduler(lib,get=lambda *_:page(focal),clock=self.clock)
+            scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
+                settings={"accounts":[{"author_url":"https://x.com/fixture","media":"none"}]}))
+            with patch.object(classifier,"infer",return_value=result(assessment(confidence=.1))):
+                self.assertIsNone(scheduler.poll(LOCAL_OWNER,"reference-twitter")["error_code"])
+            stage=Staging(lib);item=stage.list(LOCAL_OWNER)["items"][0]
+            decision=db.execute("SELECT actor,author_key FROM admission_decisions").fetchone()
+            def feedback(cfg=config,author=decision["author_key"]):
+                return classifier._recent_feedback(db,"reference",decision["actor"],author,cfg,self.now+timedelta(seconds=1))
+            self.assertEqual(feedback(),[])
+            stage.review(LOCAL_OWNER,ReviewCommand("human-reject",item["candidate_id"],item["revision"],"discard"))
+            self.assertEqual(feedback(),[{"type":"discarded_uncertain_review","excerpt":focal["text"]}])
+            self.assertEqual(feedback(config.model_copy(update={"use_recent_feedback":False})),[])
+            self.assertEqual(feedback(author="another-author"),[])
+
     def test_audit_owner_http_and_cli(self):
         from email.message import Message
         from types import SimpleNamespace
@@ -292,13 +357,14 @@ class AdmissionIntegrationTest(unittest.TestCase):
                 self.assertIsNone(scheduler.poll(LOCAL_OWNER,"reference-fixture")["error_code"])
             credentials=Credentials(db)
             sessions=Sessions(credentials,trusted=True)
-            token,_=sessions.start(credentials.trusted_owner())
+            token,session=sessions.start(credentials.trusted_owner())
             app=SimpleNamespace(library=lib,credentials=credentials,sessions=sessions,authentication="trusted")
-            def request(headers):
+            def request(headers,body=None):
                 h=object.__new__(Handler)
                 h.server=SimpleNamespace(app=app,authorities={"127.0.0.1:8765"})
-                h.command="GET"
-                h.path="/api/v2/collections/reference/staging/classifier-audit?days=1"
+                h.command="POST" if body is not None else "GET"
+                h.path="/api/v2/collections/reference/staging/classifier-audit"+("/correct" if body is not None else "?days=1")
+                if body is not None:h._buffered_body=json.dumps(body).encode()
                 h.headers=Message()
                 for key,value in {"Host":"127.0.0.1:8765",**headers}.items():
                     h.headers[key]=value
@@ -312,10 +378,20 @@ class AdmissionIntegrationTest(unittest.TestCase):
             self.assertEqual(code,200)
             self.assertEqual(data["items"][0]["action"],"saved")
             self.assertTrue(data["items"][0]["preview_nodes"])
+            item=data["items"][0]
+            option=next(o for o in item["correction_options"] if o["action"]=="withdraw_irrelevant")
+            body={"actor":item["actor"],"request_id":item["request_id"],"action":option["action"],"binding":option["binding"]}
+            with self.assertRaises(AuthorizationError):
+                request({"X-Docsrc-Client":"1"},body)
+            code,feedback=request({"Cookie":"docsrc_session="+token,"Origin":"http://127.0.0.1:8765",
+                "X-CSRF-Token":session.csrf},body)
+            self.assertEqual(code,200)
+            self.assertEqual(feedback["action"],"withdraw_irrelevant")
         out=io.StringIO()
         with redirect_stdout(out):
             self.assertEqual(main(["--installation",str(self.state),"connectors","classifier-audit","--days","1"]),0)
         self.assertEqual(json.loads(out.getvalue())["items"][0]["action"],"saved")
+        self.assertEqual(json.loads(out.getvalue())["items"][0]["correction"]["action"],"withdraw_irrelevant")
 
     def test_audit_reduced_retention_and_identity_redaction(self):
         with open_installation(self.state) as (i,db):
