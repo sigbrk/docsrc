@@ -140,11 +140,17 @@ class SchedulerTest(unittest.TestCase):
             scheduler.get=missing
             second=scheduler.poll(LOCAL_OWNER,"reference-rss")
             self.assertEqual(counts(second),(1,1,1))
+            errors=[e for b in second["poll_activity"]["buckets"] for e in b["errors"]]
+            self.assertEqual({(e["scope"],e["code"],e["detail"],e["count"]) for e in errors},
+                             {("request","http_503","HTTP 503",1),("poll","http_503","HTTP 503",1)})
             self.now+=timedelta(minutes=5)
             scheduler.get=lambda *_:b"not valid XML"
             third=scheduler.poll(LOCAL_OWNER,"reference-rss")
             self.assertEqual(counts(third),(2,1,2))
             self.assertEqual(third["failure_count"],2)
+            errors=[e for b in third["poll_activity"]["buckets"] for e in b["errors"]]
+            self.assertEqual(sum(e["count"] for e in errors),3)
+            self.assertEqual(sum(b["unlisted_errors"] for b in third["poll_activity"]["buckets"]),0)
         with open_installation(self.state) as (i,db):
             scheduler=Scheduler(Library(i,db),get=lambda *_:FEED,clock=self.clock)
             self.assertEqual(counts(scheduler.list(LOCAL_OWNER)[0]),(2,1,2))
@@ -157,6 +163,22 @@ class SchedulerTest(unittest.TestCase):
             self.assertEqual(counts(result),(1,0,0))
             stored=json.loads(db.execute("SELECT counts FROM connector_runtime").fetchone()[0])
             self.assertEqual(len(stored["poll_activity"]["bins"]),1)
+            self.assertEqual(stored["poll_activity"]["errors"],[])
+
+    def test_activity_detail_cap_preserves_counts_and_older_unknown_errors(self):
+        from docsrc.connectors.scheduler import MAX_ACTIVITY_ERRORS,_activity_view,_record_activity
+        from docsrc.connectors.scheduler import _activity_end
+        accounting={"poll_activity":{"since":NOW.isoformat(),"bins":{str(_activity_end(NOW)-1):[0,2,1]}}}
+        initial=_activity_view(accounting,NOW)["buckets"][-1]
+        self.assertEqual(initial["unlisted_errors"],3)
+        for n in range(MAX_ACTIVITY_ERRORS+5):
+            _record_activity(accounting,NOW,failed=1,error={"scope":"request","author_key":f"fixture{n}",
+                "code":"http_404","detail":"HTTP 404","phase":"discovery"})
+        last=_activity_view(accounting,NOW)["buckets"][-1]
+        self.assertEqual(len(last["errors"]),MAX_ACTIVITY_ERRORS)
+        self.assertEqual(last["failed"],MAX_ACTIVITY_ERRORS+7)
+        self.assertEqual(last["unlisted_errors"],8)
+        self.assertEqual(last["errors"][-1]["detail"],"HTTP 404")
 
     def test_frozen_batch_backpressure_and_restart_without_retrieval(self):
         adapter=FixtureAdapter(lambda c,x:PollResult((discovery(x,"one"),discovery(x,"two")),

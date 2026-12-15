@@ -251,12 +251,18 @@ pre.source-preview{font:14px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",sys
 .connector-activity-totals>.connector-activity-ok{color:var(--good)}
 .connector-activity-totals>.connector-activity-failed{color:var(--danger)}
 .connector-activity-plot{display:grid;grid-template-columns:repeat(24,minmax(0,1fr));gap:3px;height:52px;align-items:stretch;margin-top:6px}
-.connector-activity-column{min-width:0;display:flex;flex-direction:column;justify-content:flex-end;border-bottom:1px solid var(--border)}
-.connector-activity-column>span{display:block;width:100%;min-height:1px}
+.connector-activity-plot>.connector-activity-column{min-width:0;min-height:0;width:100%;margin:0;padding:0;display:flex;flex-direction:column;justify-content:flex-end;border:1px solid var(--border);border-radius:3px;background:transparent;overflow:hidden}
+.connector-activity-plot>.connector-activity-column[data-poll-errors]{border-bottom:2px solid var(--danger)}
+.connector-activity-plot>.connector-activity-column:hover,.connector-activity-plot>.connector-activity-column[aria-pressed=true]{border-color:var(--accent);background:var(--accent-soft)}
+.connector-activity-column>span{display:block;width:100%;min-height:1px;flex-shrink:1}
 .connector-activity-column>.connector-activity-ok{background:var(--good)}
 .connector-activity-column>.connector-activity-failed{background:var(--danger)}
 .connector-activity-axis{display:flex;justify-content:space-between;font-size:10px;color:var(--muted);margin-top:2px}
 .connector-activity>p{font-size:11px}
+.connector-activity-detail{margin-top:6px;font-size:12px;overflow-wrap:anywhere}
+.connector-activity-detail ul{margin:5px 0;padding-left:18px}
+.connector-activity-detail li{margin:3px 0;color:var(--muted)}
+.connector-activity-detail li strong{color:var(--text)}
 #connector-editor :is(input,select,textarea):disabled{background:var(--surface-3);color:var(--muted);opacity:.65;cursor:not-allowed}
 #connector-editor label:has(> :disabled){opacity:.72}
 #connector-editor .form-grid>p{grid-column:1/-1;margin:0}

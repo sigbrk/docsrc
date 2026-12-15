@@ -322,7 +322,10 @@ async function waitUntil(check, description, timeout=30000) {
         detail:"timeline provider returned invalid JSON",author_url:"https://x.com/fixture",phase:"discovery"};
       const activity={since:new Date(Date.now()-86400000).toISOString(),
         buckets:Array.from({length:24},(_,i)=>({start:new Date(Date.now()-(24-i)*3600000).toISOString(),
-          ok:i===22?8:0,failed:i===23?3:0,poll_errors:i===23?2:0}))};
+          ok:i===22?8:0,failed:i===23?3:0,poll_errors:i===23?2:0,
+          errors:i===23?[{...diagnostic,scope:"poll",author_key:"fixture",count:2},
+            {at:stamp,scope:"request",author_key:"second",code:"http_503",detail:"HTTP 503",count:3}]:[],
+          unlisted_errors:0}))};
       const healthFixture={...pollResult(3),enabled:true,last_poll_error:diagnostic,poll_activity:activity,
         authors:corrected.authors.map((a,index)=>({...a,enabled:true,last_attempt:stamp,
           last_success:index?stamp:null,error_code:index?null:diagnostic.code,
@@ -347,6 +350,14 @@ async function waitUntil(check, description, timeout=30000) {
       assert.equal(await activityChart.locator(".connector-activity-column").count(),24);
       assert.equal(await activityChart.locator('.connector-activity-column[data-ok="8"] > .connector-activity-ok').count(),1);
       assert.equal(await activityChart.locator('.connector-activity-column[data-failed="3"] > .connector-activity-failed').count(),1);
+      const failedColumn=activityChart.locator('.connector-activity-column[data-failed="3"]');
+      await failedColumn.click();
+      const hourDetail=activityChart.locator(".connector-activity-detail");
+      assert.equal(await hourDetail.locator("li").count(),2);
+      assert.ok((await hourDetail.textContent()).includes("Poll · @fixture ×2"));
+      assert.ok((await hourDetail.textContent()).includes("Request · @second ×3 — HTTP 503"));
+      await activityChart.locator('.connector-activity-column[data-ok="8"]').click();
+      await hourDetail.getByText("No errors recorded in this hour.",{exact:true}).waitFor();
       assert.ok((await networkStatus.textContent()).includes("timeline provider returned invalid JSON"));
       assert.ok((await networkStatus.textContent()).includes("@fixture"));
       assert.ok((await networkStatus.textContent()).includes("Last successful page: "+await page.evaluate(s=>shortDate(s),stamp)));
@@ -358,6 +369,40 @@ async function waitUntil(check, description, timeout=30000) {
       await networkStatus.getByText("OK",{exact:true}).waitFor();
       assert.ok((await networkStatus.textContent()).includes("Last recorded error"));
       assert.ok((await networkStatus.textContent()).includes("timeline provider returned invalid JSON"));
+      // A watch-list pass must visit every enabled author, even if a prior
+      // author fails. Paused connector continuations rotate behind others.
+      await page.unroute(pollPath);
+      const swept=[];
+      health={...health,enabled:false,error_code:null,pending_batch:false,
+        authors:health.authors.map(a=>({...a,enabled:true,pending_batch:false}))};
+      await networkStatus.getByText("Paused",{exact:true}).waitFor();
+      let blockSweep=false;
+      await page.route(pollPath,async route=>{
+        const input=route.request().postDataJSON();
+        assert.equal(input.action,"poll");
+        assert.equal(input.revision,corrected.revision);
+        assert.equal(input.generation,corrected.generation);
+        swept.push(input.author_url);
+        const first=input.author_url==="https://x.com/Fixture";
+        const error=!first||blockSweep?"http_503":null;
+        const continuation=first&&swept.length===1&&!blockSweep;
+        health={...health,error_code:error,pending_batch:blockSweep,
+          coverage:continuation?"continuation":"provider_window",
+          authors:health.authors.map(a=>a.author_url===input.author_url?
+            {...a,error_code:error,pending_batch:blockSweep}:a)};
+        await route.fulfill({status:200,contentType:"application/json",body:JSON.stringify(health)});
+      });
+      await twitterRow.getByRole("button",{name:"Run once",exact:true}).click();
+      await page.locator("#status").filter({hasText:"Watch-list poll: 2/2 authors attempted · 1 completed · 1 failed · 0 with more pages"}).waitFor();
+      assert.deepEqual(swept,["https://x.com/Fixture","https://x.com/second","https://x.com/Fixture"]);
+      // A frozen pending batch blocks further discovery, never a false
+      // success report for the remaining authors.
+      swept.length=0;blockSweep=true;
+      await twitterRow.getByRole("button",{name:"Run once",exact:true}).click();
+      await page.locator("#status").filter({hasText:"1/2 authors attempted · 0 completed · 1 failed"}).waitFor();
+      assert.deepEqual(swept,["https://x.com/Fixture"]);
+      assert.ok((await page.locator("#status").textContent()).includes("Pending batch must be settled"));
+      await twitterRow.getByRole("button",{name:"Run once",exact:true}).and(page.locator(":enabled")).waitFor();
     }finally{
       finishFirstPoll();
       await page.unroute(pollPath);

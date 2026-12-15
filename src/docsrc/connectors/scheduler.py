@@ -46,6 +46,7 @@ OVERLAP=timedelta(days=1)
 ACTIVITY_SECONDS=300
 ACTIVITY_BUCKETS=86400//ACTIVITY_SECONDS
 ACTIVITY_PER_HOUR=3600//ACTIVITY_SECONDS
+MAX_ACTIVITY_ERRORS=256
 
 
 def _json(value: object) -> str:
@@ -70,7 +71,12 @@ def _activity_end(now: datetime) -> int:
     return int(now.timestamp()//ACTIVITY_SECONDS)+1
 
 
-def _record_activity(accounting: dict,now: datetime,*,ok: int=0,failed: int=0,poll_errors: int=0) -> None:
+def _activity_error_key(error: dict) -> tuple:
+    return tuple(error.get(k) for k in ("scope","author_key","code","detail","phase"))
+
+
+def _record_activity(accounting: dict,now: datetime,*,ok: int=0,failed: int=0,poll_errors: int=0,
+                     error: dict|None=None) -> None:
     end=_activity_end(now)
     history=accounting.setdefault("poll_activity",{"since":_stamp(now),"bins":{}})
     bins={key:counts for key,counts in history["bins"].items()
@@ -79,6 +85,18 @@ def _record_activity(accounting: dict,now: datetime,*,ok: int=0,failed: int=0,po
     before=bins.get(key,[0,0,0])
     bins[key]=[before[0]+ok,before[1]+failed,before[2]+poll_errors]
     history["bins"]=bins
+    # Preserve the exact aggregate counts even if the bounded detail log
+    # overflows. Group repeated identical diagnostics within a five-minute bin.
+    details=[e for e in history.get("errors",[]) if end-ACTIVITY_BUCKETS<=e["bin"]<end]
+    if error is not None:
+        match=next((e for e in details if e["bin"]==end-1 and
+                    _activity_error_key(e)==_activity_error_key(error)),None)
+        count=1
+        if match is not None:
+            count+=match["count"]
+            details.remove(match)
+        details.append({**error,"bin":end-1,"at":_stamp(now),"count":count})
+    history["errors"]=details[-MAX_ACTIVITY_ERRORS:]
 
 
 def _activity_view(accounting: dict,now: datetime) -> dict:
@@ -91,8 +109,18 @@ def _activity_view(accounting: dict,now: datetime) -> dict:
         for index in range(start,start+ACTIVITY_PER_HOUR):
             for column,n in enumerate(bins.get(str(index),())):
                 counts[column]+=n
+        grouped={}
+        for event in history.get("errors",[]):
+            if start<=event["bin"]<start+ACTIVITY_PER_HOUR:
+                key=_activity_error_key(event)
+                item={k:v for k,v in event.items() if k!="bin"}
+                if key in grouped:
+                    item["count"]+=grouped[key]["count"]
+                grouped[key]=item
+        errors=sorted(grouped.values(),key=lambda e:e["at"],reverse=True)
         hours.append({"start":_stamp(datetime.fromtimestamp(start*ACTIVITY_SECONDS,timezone.utc)),
-                      "ok":counts[0],"failed":counts[1],"poll_errors":counts[2]})
+                      "ok":counts[0],"failed":counts[1],"poll_errors":counts[2],
+                      "errors":errors,"unlisted_errors":max(0,counts[1]+counts[2]-sum(e["count"] for e in errors))})
     return {"since":history.get("since"),"buckets":hours}
 
 
@@ -109,6 +137,38 @@ def _fetch(url: str,size: int,host: str) -> bytes:
     if not isinstance(data,bytes):
         raise ValueError("unexpected connector fetch result")
     return data
+
+
+def _poll_error_code(exc: Exception) -> str:
+    code="temporary"
+    if isinstance(exc,HTTPError):
+        if exc.code==429:
+            code="rate_limited"
+        elif exc.code in (401,403):
+            code="credential_required"
+        elif 100<=exc.code<=599:
+            code=f"http_{exc.code}"
+    elif isinstance(exc,(NetworkFailure,OSError)):
+        detail=failure_detail(exc).lower()
+        code=("network_dns" if "dns resolution" in detail else
+              "network_tls" if "tls" in detail else
+              "network_timeout" if "timeout" in detail or "deadline" in detail else
+              "network_connection" if "connection" in detail else "network_io")
+    elif isinstance(exc,(BudgetExceeded,PollBudgetExceeded)):
+        code="budget_exceeded"
+    elif isinstance(exc,Conflict):
+        code="conflict"
+    elif isinstance(exc,IntegrityError):
+        code="reconciliation_required"
+    elif isinstance(exc,ValueError):
+        code="invalid_or_incomplete_provider_result"
+    elif isinstance(exc,CoreError):
+        code="admission_blocked"
+    return code
+
+
+def _poll_error_detail(exc: Exception) -> str|None:
+    return failure_detail(exc)[:512] if isinstance(exc,(HTTPError,NetworkFailure,ProviderResponseError,OSError)) else None
 
 
 class LeaseLost(Conflict):
@@ -744,49 +804,29 @@ class Scheduler:
                 root["provider_next_at"]=_stamp(self.clock()+timedelta(seconds=ts.PAGE_GAP_SECONDS))
                 self.db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",(_json(root),lease.instance_id))
 
-        def record(ok: bool) -> None:
+        def record(error: Exception|None=None) -> None:
             # Count completed discovery fetches, not deferred polls, budget
             # rejections, unknown interrupted requests or admission retries.
+            diagnostic=None if error is None else {
+                "scope":"request","author_key":lease.author_key.rsplit("/",1)[-1] if lease.author_key else None,
+                "code":_poll_error_code(error),"detail":_poll_error_detail(error),"phase":"discovery"}
             with self.db:
                 self._fence(lease,deadline=False)
                 root=_poll_counts(self._row(lease.instance_id)["counts"])
-                _record_activity(root,self.clock(),ok=int(ok),failed=int(not ok))
+                _record_activity(root,self.clock(),ok=int(error is None),failed=int(error is not None),error=diagnostic)
                 self.db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",(_json(root),lease.instance_id))
 
         try:
             result=self.get(url,size,host)
-        except Exception:
-            record(False)
+        except Exception as error:
+            record(error)
             raise
-        record(True)
+        record()
         return result
 
     def _fail(self,lease: Lease,exc: Exception) -> dict:
         self._fence(lease,deadline=False)
-        code="temporary"
-        if isinstance(exc,HTTPError):
-            if exc.code==429:
-                code="rate_limited"
-            elif exc.code in (401,403):
-                code="credential_required"
-            elif 100<=exc.code<=599:
-                code=f"http_{exc.code}"
-        elif isinstance(exc,(NetworkFailure,OSError)):
-            detail=failure_detail(exc).lower()
-            code=("network_dns" if "dns resolution" in detail else
-                  "network_tls" if "tls" in detail else
-                  "network_timeout" if "timeout" in detail or "deadline" in detail else
-                  "network_connection" if "connection" in detail else "network_io")
-        elif isinstance(exc,(BudgetExceeded,PollBudgetExceeded)):
-            code="budget_exceeded"
-        elif isinstance(exc,Conflict):
-            code="conflict"
-        elif isinstance(exc,IntegrityError):
-            code="reconciliation_required"
-        elif isinstance(exc,ValueError):
-            code="invalid_or_incomplete_provider_result"
-        elif isinstance(exc,CoreError):
-            code="admission_blocked"
+        code=_poll_error_code(exc)
         row=self._row(lease.instance_id)
         failures=row["failure_count"]+1
         delay=min(3600,30*2**min(failures-1,7))
@@ -804,7 +844,7 @@ class Scheduler:
         # Retain only the latest bounded, locally generated diagnostic in
         # existing connector accounting. Success clears the active error,
         # not the last failure; selecting another author cannot hide it.
-        detail=failure_detail(exc)[:512] if isinstance(exc,(HTTPError,NetworkFailure,ProviderResponseError,OSError)) else None
+        detail=_poll_error_detail(exc)
         now=self.clock()
         retry_at=_stamp(now+timedelta(seconds=delay))
         with self.db:
@@ -814,7 +854,9 @@ class Scheduler:
                                       (lease.instance_id,)).fetchone() is not None
             accounting["last_poll_error"]={"at":_stamp(now),"code":code,"detail":detail,
                 "author_url":lease.author_key,"phase":"admission" if admitting else "discovery"}
-            _record_activity(accounting,now,poll_errors=1)
+            _record_activity(accounting,now,poll_errors=1,error={
+                "scope":"poll","author_key":lease.author_key.rsplit("/",1)[-1] if lease.author_key else None,
+                "code":code,"detail":detail,"phase":"admission" if admitting else "discovery"})
             self.db.execute("""UPDATE connector_runtime SET failure_count=?,error_code=?,due_at=?,lease_until=NULL,counts=?
                             WHERE instance_id=?""",(failures,code,retry_at,_json(accounting),lease.instance_id))
             if lease.author_key is not None:

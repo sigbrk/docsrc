@@ -434,6 +434,9 @@ class TimelineTest(unittest.TestCase):
                 buckets=failed["poll_activity"]["buckets"]
                 self.assertEqual(sum(b["failed"] for b in buckets),2) # The explicit 404 retry is a second request.
                 self.assertEqual(sum(b["poll_errors"] for b in buckets),1)
+                errors=[e for b in buckets for e in b["errors"]]
+                self.assertEqual({(e["scope"],e["author_key"],e["code"],e["count"]) for e in errors},
+                                 {("request","bad","http_404",2),("poll","bad","http_404",1)})
                 current[0]+=timedelta(seconds=150)
                 scheduler.poll(owner,"reference-twitter")
                 current[0]+=timedelta(seconds=5)
