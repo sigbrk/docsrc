@@ -76,6 +76,8 @@ def save_authors(library: Library,actor: Actor,collection: str,authors: tuple[st
                 page=fetch_page(url,begin=begin,end=end,count=page_size,cursor=current,
                     include_replies=include_replies,include_thread=include_thread,media=media,image_max_bytes=image_max_bytes,
                     video_max_bytes=video_max_bytes)
+                if page.next_cursor is not None and page.next_cursor in visited:
+                    page=page.finish_at_repeated_cursor()
             except (OSError,ValueError,CoreError) as exc:
                 report["error"]="timeline page unavailable or invalid; retry this cursor"
                 report["error_detail"]=failure_detail(exc)

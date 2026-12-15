@@ -6,7 +6,7 @@ digest as private observation evidence, not the entire out-of-window page.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 import json
 import re
@@ -150,6 +150,10 @@ class TimelineItem:
     published_at: datetime
 
 
+class TimelinePaginationStalled(ProviderResponseError):
+    """The provider returned a nonterminal page without a usable continuation."""
+
+
 @dataclass(frozen=True)
 class TimelinePage:
     items: tuple[TimelineItem,...]
@@ -161,6 +165,17 @@ class TimelinePage:
     all_before_window: bool = False
     # Provider order is not guaranteed (e.g. pinned posts), so do not claim
     # complete history or stop solely because an old date appeared.
+
+    def finish_at_repeated_cursor(self) -> TimelinePage:
+        """Exhausted exposed results are not a network or polling failure.
+
+        Only an empty result array or a validated page wholly older than the
+        window can terminate a nonadvancing cursor normally. Never infer
+        inactivity from an ambiguous, filtered or still-in-window page.
+        """
+        if self.scanned==0 or self.all_before_window:
+            return replace(self,next_cursor=None)
+        raise TimelinePaginationStalled("Timeline pagination stalled; collection window incomplete.")
 
 
 def fetch_page(author_url: str, *, begin: datetime, end: datetime,
@@ -228,8 +243,6 @@ def fetch_page(author_url: str, *, begin: datetime, end: datetime,
     if pagination is not None and not isinstance(pagination,dict):
         raise ProviderResponseError("invalid timeline pagination")
     bottom=cursor_value((pagination or {}).get("bottom"))
-    if bottom is not None and bottom==cursor:
-        raise ProviderResponseError("timeline cursor did not advance")
     page_digest=sha256(raw)
     entries=[]
     other=outside=0
@@ -275,5 +288,8 @@ def fetch_page(author_url: str, *, begin: datetime, end: datetime,
         metadata=DocumentMetadata("Tweet by @"+handle,source_url=url,authors=("@"+handle,),
                                   published_at=published.isoformat())
         entries.append(TimelineItem(SourceIdentity("tweet_status",sid),metadata,request,record.digest,published))
-    return TimelinePage(tuple(entries),bottom,len(results),other,outside,page_digest,
-                        bool(dates) and all(date<begin for date in dates))
+    page=TimelinePage(tuple(entries),bottom,len(results),other,outside,page_digest,
+                      bool(dates) and all(date<begin for date in dates))
+    if bottom is not None and bottom==cursor:
+        return page.finish_at_repeated_cursor()
+    return page

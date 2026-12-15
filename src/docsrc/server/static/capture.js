@@ -610,6 +610,7 @@ function connectorError(code){
     network_connection:"Provider connection failed.",network_io:"Provider transport failed.",
     rate_limited:"Provider rate limited the request (HTTP 429).",credential_required:"Provider denied access (HTTP 401 or 403).",
     invalid_or_incomplete_provider_result:"Provider returned an invalid or incomplete page.",
+    timeline_pagination_stalled:"Timeline pagination stalled; collection window incomplete.",
     budget_exceeded:"Safety budget reached; the current cursor has not advanced.",
     admission_blocked:"A discovered item could not be admitted; the current batch is retained.",
     conflict:"Connector state or provider revision conflicts.",

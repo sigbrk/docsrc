@@ -82,6 +82,92 @@ class TimelineTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 fetch_page("https://x.com/fixture",begin=BEGIN,end=NOW,cursor="same",get=lambda *_:payload)
 
+    def test_repeated_cursor_only_finishes_empty_or_wholly_older_page(self):
+        from docsrc.acquisition.tweet_timeline import TimelinePaginationStalled
+        def read(raw):
+            return fetch_page("https://x.com/fixture",begin=BEGIN,end=NOW,
+                              cursor="same",get=lambda *_:raw)
+        for raw in (page(bottom="same"),page(node(1,date=BEGIN-timedelta(seconds=1)),bottom="same")):
+            result=read(raw)
+            self.assertEqual(result.items,())
+            self.assertIsNone(result.next_cursor)
+        for raw in (page(node(1,date=BEGIN),bottom="same"),
+                    page(node(2,author="someone_else"),bottom="same"),
+                    page(node(3,date=NOW),bottom="same"),
+                    page({"type":"tombstone"},bottom="same")):
+            with self.assertRaises(TimelinePaginationStalled):
+                read(raw)
+        # Invalid data must not be hidden by an otherwise terminal cursor.
+        with self.assertRaises(ValueError):
+            read(page({**node(4,date=BEGIN-timedelta(days=1)),"url":"https://x.com/fixture/status/5"},bottom="same"))
+        # An advancing cursor may expose more posts even after an empty page.
+        self.assertEqual(read(page(bottom="next")).next_cursor,"next")
+
+    def test_recurring_quiet_terminal_cursor_is_a_successful_poll(self):
+        current=[NOW]
+        def get(url,*_):
+            cursor=parse_qs(urlsplit(url).query).get("cursor",[None])[0]
+            if cursor is None:
+                return page(node(1,date=NOW-timedelta(days=3)),bottom="end")
+            self.assertEqual(cursor,"end")
+            return page(bottom="end")
+        with open_installation(self.state) as (i,db):
+            scheduler=Scheduler(Library(i,db),get=get,clock=lambda:current[0])
+            scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
+                settings={"accounts":[{"author_url":"https://x.com/fixture","media":"none"}]}))
+            first=scheduler.poll(LOCAL_OWNER,"reference-twitter")
+            self.assertEqual(first["coverage"],"continuation")
+            current[0]+=timedelta(seconds=5)
+            final=scheduler.poll(LOCAL_OWNER,"reference-twitter")
+            self.assertIsNone(final["error_code"])
+            self.assertIsNone(final["authors"][0]["error_code"])
+            self.assertEqual(final["authors"][0]["last_completed_end"],NOW.isoformat(timespec="microseconds"))
+            self.assertEqual(final["coverage"],"provider_window")
+            self.assertEqual(final["authors"][0]["failure_count"],0)
+            self.assertEqual(final["intake_totals"],{})
+            self.assertIsNone(final["last_poll_error"])
+            buckets=final["poll_activity"]["buckets"]
+            self.assertEqual(sum(b["ok"] for b in buckets),2)
+            self.assertEqual(sum(b["failed"]+b["poll_errors"] for b in buckets),0)
+
+    def test_recurring_live_cursor_stall_preserves_checkpoint_until_recovery(self):
+        current=[NOW]
+        exhausted=[False]
+        def get(url,*_):
+            cursor=parse_qs(urlsplit(url).query).get("cursor",[None])[0]
+            if cursor is None:
+                return page(node(1),bottom="same")
+            self.assertEqual(cursor,"same")
+            return page(node(2,date=NOW-timedelta(days=3)) if exhausted[0] else node(2),bottom="same")
+        with open_installation(self.state) as (i,db):
+            scheduler=Scheduler(Library(i,db),get=get,clock=lambda:current[0])
+            scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
+                settings={"accounts":[{"author_url":"https://x.com/fixture","media":"none"}]}))
+            first=scheduler.poll(LOCAL_OWNER,"reference-twitter")
+            self.assertEqual(first["coverage"],"continuation")
+            self.assertEqual(first["intake_totals"],{"staged":1})
+            current[0]+=timedelta(seconds=5)
+            failed=scheduler.poll(LOCAL_OWNER,"reference-twitter")
+            self.assertEqual(failed["error_code"],"timeline_pagination_stalled")
+            self.assertEqual(failed["authors"][0]["error_code"],"timeline_pagination_stalled")
+            self.assertIsNone(failed["authors"][0]["last_completed_end"])
+            self.assertEqual(failed["authors"][0]["page"],2)
+            self.assertEqual(failed["intake_totals"],{"staged":1})
+            self.assertEqual(failed["last_poll_error"]["author_url"],"https://x.com/fixture")
+            current[0]+=timedelta(seconds=31)
+            exhausted[0]=True
+            final=scheduler.poll(LOCAL_OWNER,"reference-twitter")
+            self.assertIsNone(final["error_code"])
+            self.assertIsNone(final["authors"][0]["error_code"])
+            self.assertEqual(final["authors"][0]["failure_count"],0)
+            self.assertEqual(final["coverage"],"provider_window")
+            self.assertEqual(final["intake_totals"],{"staged":1})
+            buckets=final["poll_activity"]["buckets"]
+            self.assertEqual(sum(b["ok"] for b in buckets),3)
+            self.assertEqual(sum(b["failed"] for b in buckets),0)
+            self.assertEqual(sum(b["poll_errors"] for b in buckets),1)
+            self.assertEqual(final["last_poll_error"],failed["last_poll_error"])
+
     def test_manual_mixed_case_timeline_preserves_spelling_and_deduplicates(self):
         from urllib.error import HTTPError
         def timeline(url, **kwargs):

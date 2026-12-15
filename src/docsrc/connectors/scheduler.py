@@ -35,7 +35,7 @@ from .base import Discovery, Fetcher, PollContext, PollLimits, PollResult, PollB
 from .registry import CONNECTORS, validate
 from . import twitter_schedule as ts
 from .twitter import TwitterSettings
-from docsrc.acquisition.tweet_timeline import canonical_author
+from docsrc.acquisition.tweet_timeline import canonical_author, TimelinePaginationStalled
 
 MAX_CONFIG_BYTES=65536
 MAX_CURSOR_BYTES=65536
@@ -282,6 +282,8 @@ def _poll_error_code(exc: Exception) -> str:
         code="conflict"
     elif isinstance(exc,IntegrityError):
         code="reconciliation_required"
+    elif isinstance(exc,TimelinePaginationStalled):
+        code="timeline_pagination_stalled"
     elif isinstance(exc,ValueError):
         code="invalid_or_incomplete_provider_result"
     elif isinstance(exc,CoreError):

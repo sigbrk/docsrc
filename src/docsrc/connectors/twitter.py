@@ -120,7 +120,7 @@ class TwitterConnector:
         current_digest=fingerprint(current)
         history=[*seen,current_digest]
         if page.next_cursor is not None and fingerprint(page.next_cursor) in history:
-            raise ValueError("timeline cursor cycle")
+            page=page.finish_at_repeated_cursor()
         # Provider order is imperfect (pinned posts and conversation context).
         # One old post/page is not a boundary. Two consecutive wholly older
         # pages provide a conservative stopping heuristic, not completeness.
