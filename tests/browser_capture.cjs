@@ -136,6 +136,7 @@ async function waitUntil(check, description, timeout=30000) {
     await token.waitFor();
     assert.match(await token.inputValue(),/^[A-Za-z0-9_-]{43}$/);
     assert.match(await consumer.getByLabel("Git adapter command",{exact:true}).inputValue(),/--subscription [0-9a-f]{32}/);
+    assert.equal(await consumer.getByText(/consumer stays running, checks for new deliveries/).count(),1);
     await consumer.getByRole("button",{name:"Done",exact:true}).click();
     assert.equal(await token.count(),0);
     await consumer.getByRole("button",{name:"Pause",exact:true}).click();

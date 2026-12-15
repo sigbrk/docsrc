@@ -256,10 +256,104 @@ class TransientTest(unittest.TestCase):
 
 
 class GitAdapterTest(unittest.TestCase):
-    def test_idempotent_remote_commit_and_revocation(self):
+    def adapter(self):
         spec = importlib.util.spec_from_file_location("git_delivery", Path(__file__).parents[1] / "clients/git-delivery/consume.py")
         adapter = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(adapter)
+        return adapter
+
+    def test_watch_waits_when_empty_and_drains_available_events(self):
+        from unittest.mock import Mock, patch, call
+        from contextlib import redirect_stdout, redirect_stderr
+        import io
+        adapter=self.adapter()
+        client=Mock()
+        repo=Mock()
+        idle={"event":None,"next_due_at":None}
+        events=[{"event":{"id":uuid4().hex,"kind":"accepted"}} for _ in range(2)]
+        client.pull.side_effect=[idle,{**idle,"paused":True},*events,idle,KeyboardInterrupt]
+        client.artifacts.return_value={"document.md":b"fixture"}
+        repo.publish.side_effect=["a"*40,"b"*40]
+        out,err=io.StringIO(),io.StringIO()
+        with patch.object(adapter.time,"sleep") as sleep,redirect_stdout(out),redirect_stderr(err):
+            self.assertEqual(adapter.run(client,repo),0)
+        self.assertEqual(sleep.call_args_list,[call(5),call(5),call(5)])
+        self.assertEqual(client.ack.call_args_list,[call(e) for e in events])
+        self.assertEqual([json.loads(line)["event_id"] for line in out.getvalue().splitlines()],
+                         [e["event"]["id"] for e in events])
+        self.assertIn("Watching Docsrc",err.getvalue())
+        self.assertIn("Queue empty",err.getvalue())
+        self.assertIn("Subscription paused",err.getvalue())
+        self.assertIn("Stopped.",err.getvalue())
+
+    def test_one_shot_and_retry_unverified_delivery(self):
+        from unittest.mock import Mock,patch,call
+        from contextlib import redirect_stdout,redirect_stderr
+        import io
+        adapter=self.adapter()
+        lease={"event":{"id":uuid4().hex,"kind":"accepted"}}
+        client=Mock()
+        repo=Mock()
+        client.pull.return_value={"event":None}
+        with patch.object(adapter.time,"sleep") as sleep,redirect_stdout(io.StringIO()),redirect_stderr(io.StringIO()):
+            self.assertEqual(adapter.run(client,repo,once=True),0)
+            sleep.assert_not_called()
+            repo.publish.assert_not_called()
+        client.pull.return_value=lease
+        repo.publish.side_effect=adapter.RetryableError("unverified")
+        with redirect_stdout(io.StringIO()),redirect_stderr(io.StringIO()):
+            self.assertEqual(adapter.run(client,repo,once=True),1)
+        client.ack.assert_not_called()
+        client.pull.side_effect=[lease,lease,KeyboardInterrupt]
+        repo.publish.side_effect=[adapter.RetryableError("unverified"),"a"*40]
+        out,err=io.StringIO(),io.StringIO()
+        with patch.object(adapter.time,"sleep") as sleep,redirect_stdout(out),redirect_stderr(err):
+            self.assertEqual(adapter.run(client,repo),0)
+        self.assertEqual(sleep.call_args_list,[call(5)])
+        client.ack.assert_called_once_with(lease)
+        self.assertEqual(len(out.getvalue().splitlines()),1)
+        self.assertIn("Retrying in 5s",err.getvalue())
+
+    def test_paused_capability_and_identity_fence(self):
+        from unittest.mock import Mock
+        adapter=self.adapter()
+        client=adapter.Client("http://127.0.0.1:8765","a"*32,"finance","b"*32,None)
+        cap={"schema":"DocsrcDelivery/v2","profile":"admitted-artifacts/v2",
+             "installation_id":"a"*32,"collection":"finance","subscription_id":"b"*32,
+             "state":"paused"}
+        client.json=Mock(return_value=cap)
+        self.assertTrue(client.pull()["paused"])
+        client.json.assert_called_once_with("/capabilities")
+        cap["installation_id"]="c"*32
+        with self.assertRaisesRegex(RuntimeError,"identity"):
+            client.pull()
+
+    def test_command_defaults_to_watch_and_authorization_errors_are_fatal(self):
+        from unittest.mock import Mock,patch
+        from urllib.error import HTTPError
+        adapter=self.adapter()
+        args=["--docsrc","http://127.0.0.1:8765","--installation","a"*32,
+              "--collection","finance","--subscription","b"*32,"--repo","fixture",
+              "--remote","fixture","--branch","main","--confirm-private-destination"]
+        with patch.object(adapter,"Client"),patch.object(adapter,"Repository"),patch.object(adapter,"run",return_value=0) as run:
+            self.assertEqual(adapter.main(args),0)
+            self.assertEqual(run.call_args.kwargs,{"once":False,"poll_interval":5})
+            self.assertEqual(adapter.main([*args,"--once","--poll-interval","9"]),0)
+            self.assertEqual(run.call_args.kwargs,{"once":True,"poll_interval":9})
+        client=adapter.Client("http://127.0.0.1:8765","a"*32,"finance","b"*32,"fixture-token")
+        client.opener=Mock()
+        client.opener.open.side_effect=HTTPError(client.base,401,"fixture",{},None)
+        with self.assertRaisesRegex(RuntimeError,"authorization rejected") as error:
+            client.pull()
+        self.assertNotIsInstance(error.exception,adapter.RetryableError)
+        self.assertNotIn("fixture-token",str(error.exception))
+        client.opener.open.assert_called_once()
+        client.opener.open.side_effect=HTTPError(client.base,503,"fixture",{},None)
+        with self.assertRaises(adapter.RetryableError):
+            client.pull()
+
+    def test_idempotent_remote_commit_and_revocation(self):
+        adapter=self.adapter()
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             remote, clone = root / "remote", root / "clone"
@@ -282,3 +376,8 @@ class GitAdapterTest(unittest.TestCase):
             self.assertEqual(repo.publish(revoke, {"event.json": b"revoked"}), old)
             self.assertFalse(repo.paths(old, "events/" + event["id"] + "/"))
             self.assertEqual(git("-C", clone, "status", "--porcelain"), b"")
+            # A live consumer must not follow a changed or additional push target.
+            git("-C",clone,"remote","set-url","--add","--push","origin",str(remote))
+            git("-C",clone,"remote","set-url","--add","--push","origin",str(root/"other"))
+            with self.assertRaisesRegex(RuntimeError,"Git push origin differs"):
+                repo.publish({"id":uuid4().hex,"kind":"accepted"},files)

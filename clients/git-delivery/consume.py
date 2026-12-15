@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""External DocsrcDelivery/v2 → private Git adapter (one event per call).
+"""External DocsrcDelivery/v2 → private Git consumer.
 
 No vault access, no GPT state, no token persistence. Git credentials and
 author identity are supplied by the operator's normal Git configuration.
@@ -8,14 +8,19 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import ipaddress
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
+import time
 import urllib.request
+from datetime import datetime
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from uuid import NAMESPACE_URL, uuid5
 
@@ -23,6 +28,8 @@ HEX=re.compile(r"[0-9a-f]{32}")
 SHA=re.compile(r"[0-9a-f]{64}")
 MAX_ARTIFACT=256*1024**2
 MAX_EVENT=512*1024**2
+DEFAULT_POLL_INTERVAL=5
+IDLE_HEARTBEAT_SECONDS=60
 
 
 def canonical(value):
@@ -31,6 +38,14 @@ def canonical(value):
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
+
+
+class RetryableError(RuntimeError):
+    """Operational failure; retry only after rechecking the pinned destination."""
+
+
+def report(message):
+    print(datetime.now().astimezone().isoformat(timespec="seconds")+" "+message,file=sys.stderr,flush=True)
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -67,8 +82,19 @@ class Client:
         if lease:
             headers["X-Docsrc-Lease"]=lease
         request=urllib.request.Request(self.base+path, None if body is None else canonical(body),headers)
-        with self.opener.open(request,timeout=45) as response:
-            data=response.read(limit+1)
+        try:
+            with self.opener.open(request,timeout=45) as response:
+                data=response.read(limit+1)
+        except HTTPError as exc:
+            code=exc.code
+            exc.close()
+            if code in (401,403):
+                raise RuntimeError(f"Docsrc authorization rejected (HTTP {code}); check the subscription and consumer token.") from None
+            if code in (429,500,502,503,504) or code==409 and path!="/capabilities":
+                raise RetryableError(f"Docsrc request did not complete (HTTP {code}); rechecking the subscription.") from None
+            raise RuntimeError(f"Docsrc request rejected (HTTP {code}); check the configured endpoint and subscription.") from None
+        except (URLError,TimeoutError,ConnectionError,http.client.HTTPException):
+            raise RetryableError("Docsrc connection unavailable or interrupted; check the service and endpoint.") from None
         if len(data)>limit:
             raise RuntimeError("bounded response exceeded")
         return data
@@ -79,9 +105,13 @@ class Client:
     def pull(self):
         cap=self.json("/capabilities")
         expected={"schema":"DocsrcDelivery/v2","profile":"admitted-artifacts/v2","installation_id":self.installation,
-                  "collection":self.collection,"subscription_id":self.subscription,"state":"active"}
+                  "collection":self.collection,"subscription_id":self.subscription}
         if any(cap.get(key)!=value for key,value in expected.items()):
             raise RuntimeError("unexpected delivery capability or identity")
+        if cap.get("state")=="paused":
+            return {"schema":expected["schema"],"event":None,"paused":True,"next_due_at":None}
+        if cap.get("state")!="active":
+            raise RuntimeError("subscription is not active or paused")
         value=self.json("/pull",{})
         if value.get("schema")!=expected["schema"]:
             raise RuntimeError("delivery schema changed")
@@ -142,10 +172,14 @@ class Repository:
         self.ref="refs/heads/"+branch
         self.remote=remote_url
         self.git("check-ref-format",self.ref)
-        if self.git("remote","get-url","origin").decode().strip()!=remote_url:
+        self.verify_destination()
+
+    def verify_destination(self):
+        # Revalidate on every remote operation: a long-lived consumer must
+        # never silently follow a changed origin or an additional push URL.
+        if self.git("remote","get-url","--all","origin").decode().splitlines()!=[self.remote]:
             raise RuntimeError("Git remote identity differs from configured destination")
-        # Prevent credential leaks or writes via an alternate push URL.
-        if self.git("remote","get-url","--push","origin").decode().strip()!=remote_url:
+        if self.git("remote","get-url","--push","--all","origin").decode().splitlines()!=[self.remote]:
             raise RuntimeError("Git push origin differs from configured destination")
 
     def git(self,*args,data=None,env=None,check=True):
@@ -153,13 +187,20 @@ class Repository:
         settings=dict(os.environ, GIT_TERMINAL_PROMPT="0")
         if env:
             settings.update(env)
-        result=subprocess.run(command,input=data,stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=settings,timeout=90)
+        try:
+            result=subprocess.run(command,input=data,stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=settings,timeout=90)
+        except subprocess.TimeoutExpired:
+            if args[0] in ("fetch","push"):
+                raise RetryableError("Git "+args[0]+" timed out; remote commit not yet confirmed.") from None
+            raise RuntimeError("Git operation timed out: "+args[0]) from None
         if check and result.returncode:
             raise RuntimeError("Git operation failed: "+args[0])
         return result.stdout if check else result
 
     def fetch(self):
-        self.git("fetch","--no-tags","--no-recurse-submodules","origin",self.ref)
+        self.verify_destination()
+        if self.git("fetch","--no-tags","--no-recurse-submodules","origin",self.ref,check=False).returncode:
+            raise RetryableError("Git fetch failed; check the configured remote branch, connectivity and Git credentials.")
         head=self.git("rev-parse","FETCH_HEAD").decode().strip()
         if not re.fullmatch(r"[0-9a-f]{40,64}",head):
             raise RuntimeError("invalid fetched commit")
@@ -201,14 +242,68 @@ class Repository:
             tree=self.git("write-tree",env=env).decode().strip()
             commit=self.git("commit-tree",tree,"-p",head,"-m","Docsrc "+event["kind"]+" "+event["id"]).decode().strip()
         # Always verify the remote branch, including uncertain push outcomes.
+        self.verify_destination()
         self.git("push","origin",commit+":"+self.ref,check=False)
         authoritative=self.fetch()
         if not self.verify(authoritative,files,removed):
-            raise RuntimeError("delivery commit not verified on pinned branch; no ACK")
+            raise RetryableError("Delivery commit not verified on pinned branch; no ACK.")
         return authoritative
 
 
-def main():
+def run(client,repo,*,once=False,poll_interval=DEFAULT_POLL_INTERVAL):
+    """Drain available events immediately, then poll while idle.
+
+    Only acknowledged, remotely verified commits are printed to stdout.
+    Human-readable lifecycle and error diagnostics are written to stderr.
+    """
+    if not once:
+        report(f"Watching Docsrc; checking every {poll_interval}s while idle. Ctrl-C to stop.")
+    last_idle=None
+    last_report=0.0
+    delay=poll_interval
+    try:
+        while True:
+            try:
+                lease=client.pull()
+                if lease["event"] is None:
+                    state=("paused" if lease.get("paused") else
+                           "backoff" if lease.get("next_due_at") else "empty")
+                    now=time.monotonic()
+                    if once or state!=last_idle or now-last_report>=IDLE_HEARTBEAT_SECONDS:
+                        message={"paused":"Subscription paused.","backoff":"No event due yet.","empty":"Queue empty."}[state]
+                        if not once:
+                            message+=(" Waiting for resume." if state=="paused" else " Waiting for new deliveries.")
+                        report(message)
+                        last_idle,last_report=state,now
+                    delay=poll_interval
+                    if once:
+                        return 0
+                    time.sleep(poll_interval)
+                    continue
+                last_idle=None
+                files=client.artifacts(lease)
+                event=lease["event"]
+                report("Publishing "+event["kind"]+" event "+event["id"]+" to Git.")
+                head=repo.publish(event,files)
+                client.ack(lease)
+                print(json.dumps({"event_id":event["id"],"commit":head}),flush=True)
+                delay=poll_interval
+                if once:
+                    return 0
+            except RetryableError as exc:
+                last_idle=None
+                if once:
+                    report(str(exc))
+                    return 1
+                report(f"{exc} Retrying in {delay}s.")
+                time.sleep(delay)
+                delay=min(300,2*delay)
+    except KeyboardInterrupt:
+        report("Stopped.")
+        return 0
+
+
+def main(argv=None):
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--docsrc",required=True)
     p.add_argument("--installation",required=True)
@@ -220,17 +315,23 @@ def main():
     p.add_argument("--token-env",default="DOCSRC_CONSUMER_TOKEN")
     p.add_argument("--confirm-private-destination",action="store_true",required=True,
                    help="operator confirms private repository and authorization to publish")
-    args=p.parse_args()
-    client=Client(args.docsrc,args.installation,args.collection,args.subscription,os.getenv(args.token_env))
-    repo=Repository(args.repo,args.remote,args.branch)
-    lease=client.pull()
-    if lease["event"] is None:
-        return
-    files=client.artifacts(lease)
-    head=repo.publish(lease["event"],files)
-    client.ack(lease)
-    print(json.dumps({"event_id":lease["event"]["id"],"commit":head}))
+    p.add_argument("--once",action="store_true",help="process at most one event and exit (for scheduled runs)")
+    p.add_argument("--poll-interval",type=int,default=DEFAULT_POLL_INTERVAL,metavar="SECONDS",
+                   help="delay when no event is ready, 1–300 seconds (default: %(default)s)")
+    args=p.parse_args(argv)
+    if not 1<=args.poll_interval<=300:
+        p.error("--poll-interval must be between 1 and 300 seconds")
+    try:
+        client=Client(args.docsrc,args.installation,args.collection,args.subscription,os.getenv(args.token_env))
+        repo=Repository(args.repo,args.remote,args.branch)
+        return run(client,repo,once=args.once,poll_interval=args.poll_interval)
+    except KeyboardInterrupt:
+        report("Stopped.")
+        return 0
+    except (RuntimeError,ValueError,OSError) as exc:
+        report("Stopped: "+str(exc))
+        return 1
 
 
 if __name__=="__main__":
-    main()
+    raise SystemExit(main())

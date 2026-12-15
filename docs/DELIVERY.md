@@ -22,7 +22,7 @@ or older historical versions). Later revisions have independent events.
 
 Use the Consumers page for creation, activation, pause, configuration,
 revocation, token issuance, connection details and queue counts, without
-switching to the CLI. The external Git adapter still runs independently.
+switching to the CLI. The external Git adapter still runs independently: start the dashboard's copyable command in a terminal, where it continues polling (five seconds while idle by default) and reports ACKed commits. An empty queue or paused subscription does not terminate it. Use `--once` only for scheduled one-shot execution. It revalidates its pinned identity and Git remote before publishing; transient operational failures retry with bounded backoff, while authorization and identity failures stop it.
 The subscription ID is stable and distinct from the name. Pause/resume/revoke controls require
 the displayed revision. Pause cancels outstanding leases without losing their
 events; resume starts leasing again. Permanent subscription revocation cancels

@@ -708,7 +708,7 @@ async function consumers() {
         }finally{issue.disabled=false;}
       });
       append(connect,"h4","Git adapter");
-      quietText(connect,"Create and clone a separate private repository outside the archive. Run the following command from your Docsrc checkout, replacing the clone path and remote URL. Schedule repeated runs on that machine.");
+      quietText(connect,"Create and clone a separate private repository outside the archive. Run this command from your Docsrc checkout after replacing the clone path and remote URL. The consumer stays running, checks for new deliveries every five seconds, and reports successful commits. Stop with Ctrl-C.");
       const command=["python clients/git-delivery/consume.py",
         "--docsrc "+location.origin,"--installation "+browserSession?.installation,
         "--collection "+item.collection,"--subscription "+item.id,
