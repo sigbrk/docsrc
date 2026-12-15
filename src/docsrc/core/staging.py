@@ -608,6 +608,70 @@ class Staging:
         return {"items": [self._summary(row) for row in rows[:limit]],
                 "next_offset": offset+limit if len(rows)>limit else None, "capacity":self._usage(collection)}
 
+    def author_examples(self, actor: Actor, collection: str, *, kind: str, author: str) -> list[dict]:
+        if kind=="twitter":
+            from docsrc.acquisition.tweet_timeline import canonical_author
+            author=canonical_author(author)
+        elif kind=="rss":
+            author=author.strip().casefold()
+        else:
+            raise ValueError("unsupported rubric example source")
+        return self.rubric_examples(actor,collection,kind=kind,author_key=author)
+
+    def rubric_examples(self, actor: Actor, collection: str, *, kind: str, author_key: str) -> list[dict]:
+        """Bounded, verified text suggestions from this author's private staging.
+
+        Suggestions are not trusted labels or automatically added to any rubric.
+        No acquisition, attachments, or hosted inference is needed.
+        """
+        self._review_permission(actor, collection)
+        if not actor.can_manage_identity:
+            raise CoreError("rubric examples require owner access")
+        if not kind or not author_key or len(author_key)>256:
+            raise ValueError("an exact connector author is required")
+        from .admission_classifier import _source_text, candidate_assessments
+        rows = self.db.execute("""SELECT DISTINCT c.* FROM stage_candidates c
+            JOIN stage_requests r ON (r.collection,r.candidate_id)=(c.collection,c.id)
+            JOIN admission_decisions d ON (d.collection,d.actor,d.request_id)=(r.collection,r.actor,r.id)
+            JOIN connector_instances i ON i.collection=c.collection AND d.actor='connector-'||i.generation
+            WHERE c.collection=? AND json_extract(i.definition,'$.kind')=? AND d.author_key=?
+            AND c.state IN ('inbox','filtered') AND c.retrieval IN ('unacquired','ready','failed')
+            ORDER BY c.updated_at DESC,c.id LIMIT 24""",(collection,kind,author_key)).fetchall()
+        result=[]
+        for row in rows:
+            # Prefer the original evidence the classifier assessed. Decode
+            # only text-bearing verified blobs, never media or whole pages.
+            directory,plan=self._payload(row,"input_payload")
+            if plan["kind"]=="request":
+                request=plan["request"]
+                def eligible(a):
+                    return (a["role"],a["name"]) in {("tweet_record","timeline-content.json"),
+                        ("provider_record","item.xml")} and 0<a["size"]<=65536
+                evidence=[a for a in request["evidence"]+request["observation_assets"] if eligible(a)]
+                if not request["locator"] or not evidence or sum(a["size"] for a in evidence)>65536:
+                    continue
+                value=decode_request(directory,{**request,"file":None,"evidence":evidence,"observation_assets":[]})
+                metadata={}
+            else:
+                if len(plan["packets"])!=1:
+                    continue
+                packet=plan["packets"][0]
+                if packet["markdown"]["size"]>65536:
+                    continue
+                value=decode_packet(directory,{**packet,"assets":[],"observation_assets":[]})
+                metadata=packet["metadata"]
+            try:
+                source=_source_text(value,metadata,65536)
+            except (ValueError,TypeError,UnicodeError,SyntaxError):
+                continue
+            if source is None:
+                continue
+            assessments=next((a["effective"]["relevance"]["label"] for a in
+                candidate_assessments(self.db,collection,row["id"]) if a["author_key"]==author_key),None)
+            result.append({"candidate_id":row["id"],"state":row["state"],"excerpt":source["text"][:2048],
+                           "truncated":len(source["text"])>2048,"classification":assessments})
+        return result
+
     def show(self, actor: Actor, candidate_id: str, collection: str = "reference") -> dict:
         self._review_permission(actor, collection)
         return self._summary(self._row(collection,candidate_id), preview=True)

@@ -691,7 +691,12 @@ label.classifier-check{display:flex;flex-direction:row;align-items:center;justif
 .classifier-policy-editor .row-heading{align-items:center;gap:6px}
 .classifier-policy-editor .row-heading strong{font-size:13px}
 .classifier-example{padding:8px 0;border-bottom:1px solid var(--border)}
-.classifier-examples-section{min-width:0;padding:8px 10px;border:1px solid var(--border);border-radius:var(--control-radius)}
+.classifier-criteria{display:grid;gap:12px;min-width:0}
+.classifier-examples-section{min-width:0;padding:8px 0}
+.rubric-example-picker:empty{display:none}
+.rubric-example-picker{display:grid;gap:8px;min-width:0;max-height:400px;overflow:auto}
+.rubric-example-choice{padding:8px 0;border-bottom:1px solid var(--border);overflow-wrap:anywhere}
+.rubric-example-choice p{white-space:pre-wrap}
 .classifier-examples-section>summary{font-weight:600;cursor:pointer}
 .classifier-example-group{margin-top:12px}
 .classifier-example-group>.row-heading{margin-bottom:4px}

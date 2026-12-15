@@ -202,7 +202,7 @@ class SearchInput(Strict):
 _METADATA_GET={"/api/v2/access","/api/v2/session","/api/v2/capabilities",
                "/api/v2/collections","/api/v2/overview","/api/v2/navigation-counts","/api/v2/operations","/api/v2/models/codex",
                "/api/v2/settings","/api/v2/connectors","/api/v2/connectors/status","/api/v2/connectors/classifier","/api/v2/consumers",
-               "/api/v2/library","/api/v2/library/tags","/api/v2/library/withdrawn","/api/v2/staging",
+               "/api/v2/library","/api/v2/library/tags","/api/v2/library/withdrawn","/api/v2/staging","/api/v2/staging/examples",
                "/api/v2/index/status","/api/v2/index/topics","/api/v2/index/authors","/api/v2/index/author-review",
                "/api/v2/index/proposals","/api/v2/index/dossiers","/api/v2/index/reviews"}
 
@@ -1029,6 +1029,13 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200,delete(lib,actor,source,self._model(DeleteInput).digest,collection))
                 return
         staging=Staging(lib)
+        if path=="/api/v2/staging/examples" and not post:
+            q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=2)
+            if set(q)!={"kind","author"} or any(len(v)!=1 for v in q.values()):
+                raise ValueError("invalid rubric examples query")
+            self._json(200,{"items":staging.author_examples(actor,collection,
+                kind=q["kind"][0],author=q["author"][0])})
+            return
         if path=="/api/v2/staging" and not post:
             q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=3)
             if set(q)-{"state","limit","offset"} or any(len(v)!=1 for v in q.values()):

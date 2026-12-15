@@ -28,16 +28,14 @@ unfinished operations and transfers, run `doc doctor --deep`, and make a
 coordinated private state and vault backup. Install the new tool, then run:
 
 ```sh
-doc migrate --plan
-doc migrate --apply --confirm PLAN_DIGEST
+doc migrate --apply
 doc doctor --deep
 ```
 
-Replace PLAN_DIGEST with the exact value from the plan. Use the same
+Optional: `doc migrate --plan` previews the upgrade. Use the same
 `--installation` on every command if not using the default. Migration is
 installation-wide, not collection-scoped. It refuses unexpected schemas,
-integrity errors, active writers, incomplete operations/transfers and stale
-plans. It creates a full WAL-inclusive private registry backup under the
+integrity errors, active writers, and incomplete operations/transfers. It revalidates the actual state under the same lock before applying. It creates a full WAL-inclusive private registry backup under the
 state directory before a single transaction upgrades the schema. v13 gains
 semantic objects and reader credentials; v15 gains nullable semantic
 provenance on note projections; v16 gains durable review-first reindex results. All supported versions (v13, v15, v16, v17, v18, v19) upgrade directly to v20, which also adds admission-classifier and private transient-delivery state; see [Admission](ADMISSION.md). The backup includes credentials and

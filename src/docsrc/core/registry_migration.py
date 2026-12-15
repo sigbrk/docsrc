@@ -283,9 +283,7 @@ def _apply_semantic_schema(db: sqlite3.Connection,target: dict,version: int) -> 
             db.execute(sql)
 
 
-def migrate(state: Path, *, apply: bool = False, confirm: str | None = None) -> dict:
-    if apply != (confirm is not None):
-        raise CoreError("--apply requires --confirm PLAN_DIGEST; --plan does not accept --confirm")
+def migrate(state: Path, *, apply: bool = False) -> dict:
     state = normalized_root(state)
     try:
         with writer_lock(state):
@@ -304,7 +302,7 @@ def migrate(state: Path, *, apply: bool = False, confirm: str | None = None) -> 
                     db.execute("PRAGMA query_only=ON")
                 db.execute("BEGIN IMMEDIATE" if apply else "BEGIN")
                 try:
-                    return _migrate(db, state, path, apply=apply, confirm=confirm)
+                    return _migrate(db, state, path, apply=apply)
                 finally:
                     if db.in_transaction:
                         db.rollback()
@@ -313,7 +311,7 @@ def migrate(state: Path, *, apply: bool = False, confirm: str | None = None) -> 
 
 
 def _migrate(db: sqlite3.Connection, state: Path, path: Path, *,
-             apply: bool, confirm: str | None) -> dict:
+             apply: bool) -> dict:
     old, target = _schemas()
     version = db.execute("PRAGMA user_version").fetchone()[0]
     if version not in (*SOURCE_VERSIONS, TARGET_VERSION):
@@ -352,8 +350,6 @@ def _migrate(db: sqlite3.Connection, state: Path, path: Path, *,
     report["plan_digest"] = plan_digest
     if not apply:
         return {**report, "status": "planned"}
-    if confirm != plan_digest:
-        raise Conflict("migration plan changed or confirmation is incorrect; run doc migrate --plan again")
     backup = _backup(state, path, tables, data_digest, version)
     try:
         _apply_schema(db, target)

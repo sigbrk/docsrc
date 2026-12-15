@@ -227,7 +227,7 @@ digest. Each offer retains its own archive or transient representation;
 promotion never changes a prior offer's digest or payload.
 
 The per-offer deadline and expiry_rule are reported outside the immutable
-header. Unacknowledged expired offers have delivery_state: expired; settled
+header. Maximum queue age starts at enqueue time. Publication-date expiry applies only to confidently time-sensitive documents with known publication time and horizon (default hours: 24h, days: 7d, weeks: 28d). The earlier deadline wins. This is a hard cutoff rather than a continuous time-value score. A paused subscription still queues offers but cannot pull them until activated. Unacknowledged expired offers have delivery_state: expired; settled
 transient payloads may later have access_state: expired even if ACKed.
 Expiry is not revocation, and committed ACK replay does not require
 retained payload bytes. At-least-once delivery is not exactly-once external

@@ -206,7 +206,7 @@ def list_transients(library,actor,collection,*,limit=100,offset=0):
 
 def retention(db,collection):
     row=db.execute("SELECT * FROM delivery_ext_retention WHERE collection=?",(collection,)).fetchone()
-    return dict(row) if row else {"collection":collection,"revision":0,"grace_seconds":86400,"recovery_seconds":None}
+    return dict(row) if row else {"collection":collection,"revision":0,"grace_seconds":86400,"recovery_seconds":14*86400}
 
 
 def configure(library,actor,collection,revision,grace_seconds,recovery_seconds):
@@ -269,7 +269,7 @@ def maintain(library,collection,*,now=None):
               WHERE r.candidate_id=c.id AND r.collection=c.collection AND a.outcome IN ('filter','review')
               AND json_extract(a.policy,'$.admission')='automatic')
             AND NOT EXISTS (SELECT 1 FROM stage_requests r WHERE r.candidate_id=c.id AND r.actor NOT LIKE 'connector-%')
-            AND NOT EXISTS (SELECT 1 FROM review_requests r WHERE r.candidate_id=c.id)
+            AND NOT EXISTS (SELECT 1 FROM review_requests r WHERE r.candidate_id=c.id AND r.actor NOT LIKE 'connector-%')
             AND NOT EXISTS (SELECT 1 FROM delivery_ext_reviews r WHERE r.candidate_id=c.id)
             LIMIT 100""",(collection,cutoff)).fetchall()
         staging=Staging(library)

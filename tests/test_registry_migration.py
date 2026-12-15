@@ -53,7 +53,7 @@ class RegistryMigrationTest(unittest.TestCase):
         self.assertEqual(plan["status"], "planned")
         self.assertEqual(self.version(), 13)
         self.assertFalse(list(self.state.glob("registry-v13-backup-*")))
-        code, out, err = self.cli("migrate", "--apply", "--confirm", plan["plan_digest"])
+        code, out, err = self.cli("migrate", "--apply")
         self.assertEqual(code, 0, err)
         result = json.loads(out)
         self.assertEqual(result["status"], "migrated")
@@ -97,7 +97,7 @@ class RegistryMigrationTest(unittest.TestCase):
         unaffected={k:v for k,v in tables.items() if k not in migration.DELIVERY_RESHAPED}
         retained=migration._data_digest(db,unaffected)
         plan = migration.migrate(self.state)
-        result = migration.migrate(self.state, apply=True, confirm=plan["plan_digest"])
+        result = migration.migrate(self.state, apply=True)
         backup = Path(result["backup"])
         self.assertEqual(backup.stat().st_mode & 0o777, 0o600)
         self.assertEqual(backup.parent.stat().st_mode & 0o777, 0o700)
@@ -117,17 +117,18 @@ class RegistryMigrationTest(unittest.TestCase):
         self.assertEqual(note.read_bytes(), body)
         self.assertEqual(self.original.marker.read_bytes(), marker_before)
 
-    def test_stale_plan_and_writer_lock(self):
+    def test_apply_revalidates_current_state_and_writer_lock(self):
         plan = migration.migrate(self.state)
         with sqlite3.connect(self.path) as db:
             db.execute("INSERT INTO path_tag_vocabulary VALUES ('reference','changed')")
-        with self.assertRaisesRegex(Conflict, "plan changed"):
-            migration.migrate(self.state, apply=True, confirm=plan["plan_digest"])
-        self.assertEqual(self.version(), 13)
-        self.assertFalse(list(self.state.glob("registry-v13-backup-*")))
         with writer_lock(self.state):
             with self.assertRaisesRegex(Conflict, "stop the installation service"):
-                migration.migrate(self.state)
+                migration.migrate(self.state, apply=True)
+        result = migration.migrate(self.state, apply=True)
+        self.assertNotEqual(result["plan_digest"], plan["plan_digest"])
+        self.assertEqual(self.version(), 20)
+        with sqlite3.connect(self.path) as db:
+            self.assertEqual(db.execute("SELECT tag FROM path_tag_vocabulary WHERE collection='reference'").fetchone()[0], "changed")
 
     def test_unsupported_schema_and_version_fail_closed(self):
         with sqlite3.connect(self.path) as db:
@@ -151,7 +152,7 @@ class RegistryMigrationTest(unittest.TestCase):
 
         with patch.object(migration, "_apply_schema", side_effect=fail):
             with self.assertRaisesRegex(CoreError, "synthetic failure"):
-                migration.migrate(self.state, apply=True, confirm=plan["plan_digest"])
+                migration.migrate(self.state, apply=True)
         self.assertEqual(self.version(), 13)
         with sqlite3.connect(self.path) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM sqlite_schema WHERE name='semantic_topics'").fetchone()[0], 0)
@@ -186,7 +187,7 @@ class RegistryMigrationTest(unittest.TestCase):
             before = migration._data_digest(db,tables)
         plan=migration.migrate(state)
         self.assertEqual(plan["from_version"],15)
-        result=migration.migrate(state,apply=True,confirm=plan["plan_digest"])
+        result=migration.migrate(state,apply=True)
         self.assertEqual(result["to_version"],20)
         self.assertIn("registry-v15-backup-",result["backup"])
         with open_installation(state) as (_,db):
@@ -219,7 +220,7 @@ class RegistryMigrationTest(unittest.TestCase):
             before=migration._data_digest(db,tables)
         plan=migration.migrate(state)
         self.assertEqual(plan["from_version"],16)
-        migration.migrate(state,apply=True,confirm=plan["plan_digest"])
+        migration.migrate(state,apply=True)
         with open_installation(state) as (_,db):
             self.assertEqual(migration._data_digest(db,tables),before)
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
@@ -234,7 +235,7 @@ class RegistryMigrationTest(unittest.TestCase):
             before=migration._data_digest(db,tables)
         plan=migration.migrate(state)
         self.assertEqual(plan["from_version"],17)
-        migration.migrate(state,apply=True,confirm=plan["plan_digest"])
+        migration.migrate(state,apply=True)
         with open_installation(state) as (_,db):
             self.assertEqual(migration._data_digest(db,tables),before)
             self.assertEqual(db.execute("SELECT count(*) FROM admission_settings").fetchone()[0],0)
@@ -253,7 +254,7 @@ class RegistryMigrationTest(unittest.TestCase):
             before=migration._data_digest(db,tables)
         plan=migration.migrate(state)
         self.assertEqual(plan["from_version"],18)
-        migration.migrate(state,apply=True,confirm=plan["plan_digest"])
+        migration.migrate(state,apply=True)
         with open_installation(state) as (_,db):
             self.assertEqual(migration._data_digest(db,tables),before)
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
@@ -276,7 +277,7 @@ class RegistryMigrationTest(unittest.TestCase):
             before=migration._delivery_projection(db,19)
         plan=migration.migrate(state)
         self.assertEqual(plan["from_version"],19)
-        migration.migrate(state,apply=True,confirm=plan["plan_digest"])
+        migration.migrate(state,apply=True)
         with open_installation(state) as (_,db):
             self.assertEqual(migration._delivery_projection(db,20),before)
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])

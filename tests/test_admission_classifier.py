@@ -1,23 +1,27 @@
 """Admission classifier contract and frozen-poll integration (no hosted calls)."""
 from dataclasses import replace
-from datetime import timedelta
+from contextlib import redirect_stdout
+import io
+from datetime import datetime, timedelta, timezone
 import json
 import unittest
 from unittest.mock import patch
 
 from pydantic import ValidationError
-from docsrc.core import admission_classifier as classifier, delivery
+from docsrc.core import admission_classifier as classifier, delivery, transient
 from docsrc.core.admission_policy import (
     BatchJudgments, ClassifierSettings, Judgment, PolicyOverride, Rubric, RubricOverride,
     SourcePolicy, Thresholds, disposition, legacy_override, uncertain,
 )
-from docsrc.core.commands import LOCAL_OWNER, Conflict
+from docsrc.core.commands import LOCAL_OWNER, Actor, Conflict, CoreError, ReviewCommand
 from docsrc.core.installation import open_installation
 from docsrc.core.library import Library
 from docsrc.core.models import AdmissionPolicy
 from docsrc.core.semantic_provider import Inference
 from docsrc.core.staging import Staging
-from docsrc.connectors.base import PollResult
+from docsrc.connectors.base import PollResult, ScheduleDefinition
+from docsrc.connectors.scheduler import Scheduler
+from docsrc.cli import main
 import test_connector_scheduler as fixtures
 from test_connector_scheduler import FixtureAdapter, discovery
 
@@ -130,6 +134,88 @@ class AdmissionIntegrationTest(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM admission_runs").fetchone()[0],1)
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
 
+    def test_private_example_suggestions_and_default_expiry(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            self.configured(lib)
+            scheduler=self.scheduler(lib,self.adapter(("reject","keep","uncertain")))
+            scheduler.configure(LOCAL_OWNER,self.fixture())
+            with patch.object(classifier,"infer",return_value=result(
+                    assessment(0,relevance="irrelevant"),assessment(1,relevance="irrelevant"),
+                    assessment(2,confidence=.1))):
+                self.assertIsNone(scheduler.poll(LOCAL_OWNER,"reference-fixture")["error_code"])
+            staging=Staging(lib)
+            self.assertEqual(transient.retention(db,"reference")["recovery_seconds"],14*86400)
+            def examples(author="fixture-author"):
+                return staging.rubric_examples(LOCAL_OWNER,"reference",kind="fixture",author_key=author)
+            items=examples()
+            self.assertEqual(len(items),3)
+            self.assertEqual(examples("other-author"),[])
+            self.assertEqual(staging.rubric_examples(LOCAL_OWNER,"reference",kind="rss",author_key="fixture-author"),[])
+            self.assertEqual({e["classification"] for e in items},{"irrelevant","uncertain"})
+            self.assertEqual(len(classifier.settings(db,"reference")[1].defaults.classifier.negative_examples),0)
+            with self.assertRaisesRegex(CoreError,"owner access"):
+                staging.rubric_examples(Actor("reviewer",frozenset({"reference"}),can_review=True),
+                    "reference",kind="fixture",author_key="fixture-author")
+            keep=next(e for e in items if "keep" in e["excerpt"])
+            candidate=staging.show(LOCAL_OWNER,keep["candidate_id"])
+            staging.review(LOCAL_OWNER,ReviewCommand("keep-for-review",candidate["candidate_id"],candidate["revision"],"restore"))
+            now=datetime.now(timezone.utc)
+            transient.maintain(lib,"reference",now=now+timedelta(days=13))
+            self.assertEqual(len(examples()),3)
+            transient.maintain(lib,"reference",now=now+timedelta(days=15))
+            self.assertEqual([e["candidate_id"] for e in examples()],[keep["candidate_id"]])
+            self.assertEqual(len(lib.list(LOCAL_OWNER)),0)
+
+    def test_real_connector_evidence_suggested_without_acquisition(self):
+        from test_connectors import FEED
+        from test_twitter_timeline import NOW, node, page
+        self.now=NOW
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            self.configured(lib)
+            scheduler=Scheduler(lib,get=lambda *_:FEED,clock=self.clock)
+            scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="rss",initial_mode="available",
+                settings={"endpoint":"https://example.org/feed","acquisition":"fetch_link"}))
+            with patch.object(classifier,"infer",return_value=result(assessment(0,relevance="irrelevant"))):
+                self.assertIsNone(scheduler.poll(LOCAL_OWNER,"reference-rss")["error_code"])
+            staging=Staging(lib)
+            rss=staging.author_examples(LOCAL_OWNER,"reference",kind="rss",author=" A ")
+            self.assertEqual([e["excerpt"] for e in rss],["First excerpt"])
+            self.assertEqual(staging.author_examples(LOCAL_OWNER,"reference",kind="rss",author="B"),[])
+            scheduler.get=lambda *_:page(node(123))
+            scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
+                settings={"accounts":[{"author_url":"https://x.com/fixture","media":"none"}]}))
+            with patch.object(classifier,"infer",return_value=result(assessment(0,relevance="irrelevant"))):
+                poll=scheduler.poll(LOCAL_OWNER,"reference-twitter")
+                self.assertIsNone(poll["error_code"],poll)
+            tweets=staging.author_examples(LOCAL_OWNER,"reference",kind="twitter",author="https://twitter.com/Fixture")
+            self.assertEqual([e["excerpt"] for e in tweets],["Synthetic post 123"])
+            self.assertEqual(len(lib.list(LOCAL_OWNER)),0)
+        out=io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(main(["--installation",str(self.state),"review","examples","--kind","twitter",
+                "--author","https://x.com/fixture"]),0)
+        self.assertEqual(json.loads(out.getvalue())["items"],tweets)
+
+    def test_archive_all_skips_inference_and_retains_forwarding(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            self.configured(lib,archive="all")
+            for name,filter in (("all","all_admitted"),("relevant","relevant"),("timely","time_sensitive")):
+                delivery.create_subscription(lib,LOCAL_OWNER,"reference",name,"from_now",filter=filter)
+            scheduler=self.scheduler(lib,self.adapter(("one",)))
+            scheduler.configure(LOCAL_OWNER,self.fixture())
+            with patch.object(classifier,"infer") as infer:
+                poll=scheduler.poll(LOCAL_OWNER,"reference-fixture")
+                infer.assert_not_called()
+            self.assertIsNone(poll["error_code"],poll)
+            self.assertEqual(poll["counts"],{"replayed":0,"saved":1})
+            self.assertEqual(db.execute("SELECT name FROM consumer_subscriptions s JOIN consumer_deliveries d ON d.subscription_id=s.id").fetchall()[0][0],"all")
+            self.assertEqual(db.execute("SELECT count(*) FROM consumer_deliveries").fetchone()[0],1)
+            self.assertEqual(db.execute("SELECT reason FROM admission_decisions").fetchone()[0],"archive_all_bypasses_classifier")
+            self.assertEqual(db.execute("SELECT count(*) FROM admission_runs").fetchone()[0],0)
+
     def test_invalid_response_and_budget_recover_as_review(self):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db)
@@ -148,7 +234,7 @@ class AdmissionIntegrationTest(unittest.TestCase):
     def test_revision_fence_during_inference(self):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db)
-            config=self.configured(lib,archive="all")
+            config=self.configured(lib,archive="all_relevant")
             scheduler=self.scheduler(lib,self.adapter(("one",)))
             scheduler.configure(LOCAL_OWNER,self.fixture())
             def stale(*args,**kwargs):
@@ -182,8 +268,9 @@ class AdmissionIntegrationTest(unittest.TestCase):
             delivery.create_subscription(lib,LOCAL_OWNER,"reference","existing","current")
             scheduler=self.scheduler(lib,self.adapter(("one",)))
             scheduler.configure(LOCAL_OWNER,self.fixture())
-            with patch.object(classifier,"infer",return_value=result(assessment())):
+            with patch.object(classifier,"infer") as infer:
                 poll=scheduler.poll(LOCAL_OWNER,"reference-fixture")
+                infer.assert_not_called()
             self.assertIsNone(poll["error_code"],poll)
             self.assertEqual(poll["counts"],{"replayed":0,"saved":1})
             delivery.create_subscription(lib,LOCAL_OWNER,"reference","later","current")

@@ -281,6 +281,9 @@ def assess_steps(library,collection: str,principal: str,plan: dict,entries: list
         if current!=revision:
             settle(entry,policy,reason,"classifier_configuration_changed",stale=True)
             continue
+        if policy.archive=="all":
+            settle(entry,policy,reason,"archive_all_bypasses_classifier")
+            continue
         if not config.enabled or not config.allow_hosted:
             settle(entry,policy,reason,"classifier_disabled")
             continue

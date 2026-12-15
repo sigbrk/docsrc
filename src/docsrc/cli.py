@@ -74,9 +74,8 @@ def parser() -> argparse.ArgumentParser:
     backup_restore.add_argument("--confirm",required=True,metavar="CHECKPOINT_DIGEST")
     upgrade = commands.add_parser("migrate", help="offline explicit upgrade of an existing registry schema")
     upgrade_mode = upgrade.add_mutually_exclusive_group(required=True)
-    upgrade_mode.add_argument("--plan", action="store_true")
-    upgrade_mode.add_argument("--apply", action="store_true")
-    upgrade.add_argument("--confirm", metavar="PLAN_DIGEST")
+    upgrade_mode.add_argument("--plan", action="store_true", help="inspect the upgrade without applying it (optional)")
+    upgrade_mode.add_argument("--apply", action="store_true", help="validate, back up and upgrade in one offline operation")
     migration = commands.add_parser("migrate-legacy",help="offline non-destructive migration of legacy ingest-source vault")
     migration.add_argument("--vault",type=Path,required=True)
     migration.add_argument("--db",type=Path,help="explicit legacy SQLite snapshot; default VAULT/reference/.ingest/index.sqlite")
@@ -275,6 +274,9 @@ def parser() -> argparse.ArgumentParser:
     inbox.add_argument("--offset",type=int,default=0)
     preview = review_actions.add_parser("show")
     preview.add_argument("candidate_id")
+    examples=review_actions.add_parser("examples",help="suggest verified private staging excerpts for an author rubric")
+    examples.add_argument("--kind",choices=("twitter","rss"),required=True)
+    examples.add_argument("--author",required=True,help="X profile URL or exact RSS author name")
     review_actions.add_parser("capacity")
     limits = review_actions.add_parser("limits")
     limits.add_argument("--max-items",type=int,required=True)
@@ -619,6 +621,8 @@ def review_command(library: Library, args: argparse.Namespace, actor: Actor) -> 
         emit(staging.list(actor,args.collection,state=args.state,limit=args.limit,offset=args.offset))
     elif action == "show":
         emit(staging.show(actor,args.candidate_id,args.collection))
+    elif action == "examples":
+        emit({"items":staging.author_examples(actor,args.collection,kind=args.kind,author=args.author)})
     elif action == "capacity":
         emit(staging.capacity(actor,args.collection))
     elif action in ("deliver","archive-only"):
@@ -1063,7 +1067,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.collection is not None or args.destination is not None:
                 raise CoreError("registry migration is installation-wide and local only")
             from .core.registry_migration import migrate
-            emit(migrate(args.installation, apply=args.apply, confirm=args.confirm))
+            emit(migrate(args.installation, apply=args.apply))
             return 0
         if args.command=="migrate-legacy" and args.normalize_paths:
             if args.destination is not None or args.collection is not None or args.db is not None or args.raw_root or args.allow_partial or args.reconcile_stale or args.stage_failed or args.vision_model or args.cleanup_plan:

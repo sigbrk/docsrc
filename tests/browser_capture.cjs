@@ -119,7 +119,10 @@ async function waitUntil(check, description, timeout=30000) {
     assert.equal(await consumerForm.getByLabel("Receive",{exact:true}).inputValue(),"all_admitted");
     assert.equal(await consumerForm.locator("option").filter({hasText:/\(v[12]\)/}).count(),0);
     await consumerForm.getByLabel("Name",{exact:true}).fill("fixture-feed");
-    await consumerForm.getByLabel("Activate immediately",{exact:true}).uncheck();
+    assert.match(await consumerForm.locator("#consumer-horizon").getAttribute("title"),/publication time/);
+    assert.match(await consumerForm.locator("#consumer-ttl").getAttribute("title"),/enters this queue/);
+    await page.waitForFunction(()=>document.querySelector("#recovery-ttl").value==="14");
+    await consumerForm.getByLabel("Start delivery now",{exact:true}).uncheck();
     await consumerForm.getByRole("button",{name:"Create subscription",exact:true}).click();
     const consumer=page.locator("#consumer-list>section").filter({hasText:"fixture-feed"});
     await consumer.getByRole("button",{name:"Activate",exact:true}).click();
@@ -175,7 +178,7 @@ async function waitUntil(check, description, timeout=30000) {
     await page.getByLabel("Feed URL",{exact:true}).fill("https://example.org/feed");
     await page.getByRole("button",{name:"Add author policy",exact:true}).click();
     await page.locator("#connector-editor").getByLabel("Author",{exact:true}).fill("Fixture author");
-    await page.getByLabel("Author admission",{exact:true}).selectOption("automatic");
+    await page.getByLabel("Author processing",{exact:true}).selectOption("automatic");
     await page.getByRole("button",{name:"Save connector",exact:true}).click();
     await page.locator("#connector-list").getByRole("heading",{name:"RSS",exact:true}).waitFor();
     const feed=cli("connectors","list").items[0];
@@ -188,7 +191,7 @@ async function waitUntil(check, description, timeout=30000) {
     await page.locator("#connector-editor").getByLabel("Kind",{exact:true}).selectOption("twitter");
     const editor=page.locator("#connector-editor");
     assert.equal(await editor.getByLabel("Destination collection",{exact:true}).inputValue(),"reference");
-    assert.equal(await editor.getByLabel("Default admission",{exact:true}).isVisible(),true);
+    assert.equal(await editor.getByLabel("Default processing",{exact:true}).isVisible(),true);
     assert.equal(await editor.getByLabel("Adaptive polling",{exact:true}).isChecked(),true);
     assert.equal(await editor.getByLabel("Minimum poll interval (minutes)",{exact:true}).inputValue(),"5");
     assert.equal(await editor.getByLabel("Maximum poll interval (minutes)",{exact:true}).inputValue(),"30");
@@ -202,7 +205,7 @@ async function waitUntil(check, description, timeout=30000) {
     assert.equal(await editor.getByLabel("Author backfill days",{exact:true}).isVisible(),false);
     await editor.getByLabel("Author initial collection",{exact:true}).selectOption("backfill");
     await editor.getByLabel("Monitoring reason (optional)",{exact:true}).fill("Fixture hardware specialist");
-    await editor.getByLabel("Account admission",{exact:true}).selectOption("automatic");
+    await editor.getByLabel("Author processing",{exact:true}).selectOption("automatic");
     await editor.getByLabel("Download media",{exact:true}).selectOption("all");
     assert.equal(await editor.getByLabel("Max image size (MiB)",{exact:true}).inputValue(),"8");
     await editor.getByLabel("Max image size (MiB)",{exact:true}).fill("2.5");
@@ -267,7 +270,22 @@ async function waitUntil(check, description, timeout=30000) {
       const box=el.getBoundingClientRect(),owner=el.closest("fieldset").getBoundingClientRect();
       return box.width>owner.width-40;
     }),"Author rubric occupies the full form width");
-    assert.equal(await authorInline.getByLabel("Account admission",{exact:true}).evaluate(el=>getComputedStyle(el.parentElement).alignItems),"stretch");
+    assert.equal(await authorInline.getByLabel("Author processing",{exact:true}).evaluate(el=>getComputedStyle(el.parentElement).alignItems),"stretch");
+    assert.equal(await authorInline.getByLabel("Research interests",{exact:true}).isVisible(),false);
+    await authorInline.getByLabel("Archive policy",{exact:true}).selectOption("all_relevant");
+    await authorInline.getByText("Rubric examples",{exact:true}).click();
+    await authorInline.getByLabel("Inherit negative examples",{exact:true}).uncheck();
+    const examplesPattern="**/staging/examples?*";
+    await page.route(examplesPattern,route=>route.fulfill({json:{items:[{candidate_id:"fixture",
+      state:"filtered",classification:"irrelevant",excerpt:"Synthetic off-topic post",truncated:false}]}}));
+    try{
+      await authorInline.getByRole("button",{name:"Choose from staging",exact:true}).click();
+      await authorInline.getByRole("button",{name:"Use as example",exact:true}).click();
+      assert.equal(await authorInline.getByLabel("Negative examples excerpt",{exact:true}).inputValue(),"Synthetic off-topic post");
+    }finally{await page.unroute(examplesPattern);}
+    await authorInline.getByLabel("Archive policy",{exact:true}).selectOption("all");
+    assert.equal(await authorInline.getByLabel("Research interests",{exact:true}).isVisible(),false);
+    await authorInline.getByLabel("Archive policy",{exact:true}).selectOption("all_relevant");
     await authorInline.getByLabel("Download media",{exact:true}).selectOption("all");
     assert.equal(await authorInline.getByLabel("Max image size (MiB)",{exact:true}).inputValue(),"2.5");
     await authorInline.getByLabel("Monitoring reason (optional)",{exact:true}).fill("AI hardware and accelerators");
@@ -314,8 +332,10 @@ async function waitUntil(check, description, timeout=30000) {
       assert.equal(await batch.getAttribute("aria-valuetext"),"16");
       assert.equal(await classifierForm.getByLabel("Relevant",{exact:true}).getAttribute("aria-valuetext"),"80%");
       const policy=classifierForm.locator(".classifier-policy-fields");
-      assert.equal(await policy.getByLabel("Admission",{exact:true}).inputValue(),"review");
+      assert.equal(await policy.getByLabel("Processing",{exact:true}).inputValue(),"review");
       assert.equal(await policy.getByLabel("Allow delivery",{exact:true}).evaluate(el=>getComputedStyle(el.parentElement).alignItems),"stretch");
+      assert.equal(await classifierForm.getByLabel("Research interests",{exact:true}).isVisible(),false);
+      await classifierForm.getByLabel("Archive policy",{exact:true}).selectOption("all_relevant");
       await classifierForm.getByLabel("Research interests",{exact:true}).fill("Synthetic test research");
       // All test connectors remain paused; no hosted request is made.
       await classifierForm.getByLabel("Enable admission classifier",{exact:true}).check();

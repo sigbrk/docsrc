@@ -569,6 +569,28 @@ let retentionRevision=0;
 const consumerFilters=[["all_admitted","All forwarded documents"],["relevant","Relevant documents"],
   ["time_sensitive","Relevant and time-sensitive"],["archived","Archived documents only"]];
 const deliveryHorizons={hours:86400,days:604800,weeks:2419200};
+const consumerHelp={
+  name:"A name for this independent pull queue, not the external program or Git repository.",
+  backfill:"New documents only starts with future offers. Include current archived documents also offers existing eligible archive versions.",
+  filter:"Narrow the source-authorized stream. Relevant and time-sensitive filters require matching confident classifier labels. Archive everything bypasses classification; use All forwarded documents or Archived documents only for those sources.",
+  age:"Maximum time an unacknowledged offer may wait, measured from when it enters this queue. Blank means no queue-age limit. Expiry does not delete the archive or recall delivered content.",
+  activate:"Let the external consumer pull immediately after creation. If unchecked, the subscription starts paused; offers still queue until activated or expired.",
+  grace:"Keep transient payloads for this many hours after all delivery offers settle, unless an unresolved review still needs them. No archive files are affected.",
+  recovery:"Keep automatically filtered or uncertain posts privately in Staging for this long; default 14 days. Manually submitted or reviewed items are protected. Blank disables automatic expiry."
+};
+function help(control,description){
+  control.title=description;
+  if(control.parentElement?.tagName==="LABEL")control.parentElement.title=description;
+}
+function horizonHelp(values=deliveryHorizons){
+  return "Expire confident time-sensitive items relative to their publication time: hours → "+deliveryAge(values.hours)+
+    ", days → "+deliveryAge(values.days)+", weeks → "+deliveryAge(values.weeks)+
+    ". Unknown horizon or publication time adds no deadline. If queue expiry is also set, the earlier deadline wins. This is a cutoff, not continuous time-value decay.";
+}
+for(const [id,key] of [["consumer-name","name"],["consumer-backfill","backfill"],["consumer-filter","filter"],
+  ["consumer-ttl","age"],["consumer-activate","activate"],["transient-grace","grace"],["recovery-ttl","recovery"]])
+  help(field(id),consumerHelp[key]);
+help(field("consumer-horizon"),horizonHelp());
 function deliveryAge(seconds){
   if(!seconds)return null;
   for(const [unit,size] of [["day",86400],["hour",3600],["minute",60],["second",1]])
@@ -612,12 +634,14 @@ async function consumers() {
       const filter=append(receive,"select","");
       for(const [value,label] of consumerFilters){const option=append(filter,"option",label);option.value=value;}
       filter.value=item.filter;
-      const ageLabel=append(form,"label","Delivery expiry (days, optional) ");
+      help(filter,consumerHelp.filter);
+      const ageLabel=append(form,"label","Maximum queue age (days, optional) ");
       const age=append(ageLabel,"input","");age.type="number";age.min=String(1/86400);age.max="365";age.step="any";
       age.value=item.max_age_seconds===null?"":item.max_age_seconds/86400;
       const horizonLabel=append(form,"label","");horizonLabel.className="consumer-check";
       const horizon=append(horizonLabel,"input","");horizon.type="checkbox";horizon.checked=!!item.horizon_seconds;
-      horizonLabel.append(" Expire using information horizon");
+      horizonLabel.append(" Expire time-sensitive items by publication date");
+      help(age,consumerHelp.age);help(horizon,horizonHelp(item.horizon_seconds||deliveryHorizons));
       const save=append(form,"div","");save.className="toolbar";
       const submit=append(save,"button","Save future delivery settings");submit.type="submit";
       form.onsubmit=report(async()=>{
@@ -762,13 +786,17 @@ async function connectors() {
   renderConnectors(data.items);
 }
 const archiveChoices=[
-  ["all","Archive everything","Keep all authorized discoveries, regardless of relevance."],
+  ["all","Archive everything","No admission LLM call. Automatic processing archives all discoveries; manual review still requires approval."],
   ["all_relevant","Archive all relevant documents","Includes relevant short-lived updates."],
   ["relevant_and_durable","Archive relevant material worth keeping long-term","Keep material with lasting reference value."],
   ["none","Never archive automatically","Explicit owner archival is still possible."]
 ];
 const rubricFields=[["research_interests","Research interests"],["relevance_boundaries","Relevance boundaries"],
   ["archival_criteria","Archival criteria"],["time_sensitivity_criteria","Time-sensitivity criteria"]];
+const rubricHelp={research_interests:"Topics and questions that matter to this collection or author.",
+  relevance_boundaries:"What to exclude, even if the author is otherwise useful.",
+  archival_criteria:"What you would keep permanently for reference, independent of immediate actionability.",
+  time_sensitivity_criteria:"What loses usefulness as it ages; describe typical hours, days or weeks and give examples."};
 const exampleGroups=[["positive_examples","Positive examples"],["negative_examples","Negative examples"],
   ["borderline_examples","Borderline examples"]];
 const basePolicy={admission:"review",archive:"all",delivery_enabled:true,classifier:
@@ -802,10 +830,10 @@ function classifierControl(parent,label,value,options={}){
   if(options.required)input.required=true;
   return input;
 }
-function classifierPolicyEditor(parent,value,parentPolicy,{baseline=false,prefix=""}={}){
+function classifierPolicyEditor(parent,value,parentPolicy,{baseline=false,prefix="",exampleSource=null}={}){
   value=value||{};
   const panel=append(parent,"div","");panel.className="classifier-policy-editor";
-  append(panel,"h4",baseline?"Collection defaults":prefix==="Account"?"Author policy and rubric":prefix==="Author"?"Feed author policy and rubric":"Connector defaults");
+  append(panel,"h4",baseline?"Collection defaults":prefix==="Account"?"Author policy":prefix==="Author"?"Feed author policy":"Connector defaults");
   const fields=append(panel,"div","");fields.className="classifier-policy-fields";
   const controls=[];
   function pick(key,label,choices){
@@ -813,28 +841,39 @@ function classifierPolicyEditor(parent,value,parentPolicy,{baseline=false,prefix
     const input=classifierControl(fields,label,initial,{choices:baseline?choices:[["","Inherit"],...choices]});
     controls.push({key,input,choices});return input;
   }
-  const admission=pick("admission",prefix?prefix+" admission":"Admission",[["automatic","Automatic"],["review","Review"]]);
+  const admission=pick("admission",baseline?"Processing":prefix==="Default"?"Default processing":"Author processing",[
+    ["automatic","Automatic — apply policies"],["review","Manual approval"]]);
+  help(admission,"Automatic applies archival and forwarding policies without waiting for review. Manual approval stages documents for your decision before archival or delivery. Inherit uses the parent policy.");
   const delivery=pick("delivery_enabled","Allow delivery",[["true","Yes"],["false","No"]]);
-  delivery.title="Allow admitted documents from this source to be offered to authorized consumer subscriptions.";
+  help(delivery,"Authorize delivery to consumer subscriptions independently of archival. Manual approval still applies. Each consumer can narrow the authorized stream.");
   const archive=pick("archive","Archive policy",archiveChoices.map(([k,label])=>[k,label]));
   archive.parentElement.classList.add("classifier-archive-field");
+  help(archive,"Choose what is worth saving permanently. Archive everything skips admission inference, including relevance and time-sensitivity labels. Never archive automatically still permits delivery and manual archival.");
   const description=quietText(panel,"");
   const rubric=value.classifier||{},editors=[];
-  append(panel,"h5","Classification criteria");
+  // A collection/connector can supply inherited criteria to a selective
+  // child even when its own default bypasses classification.
+  let sharedEditing=false;
+  const sharedEdit=exampleSource?null:button(panel,"Edit shared criteria for selective overrides",()=>{
+    sharedEditing=true;refresh();
+  },"quiet");
+  const criteria=append(panel,"div","");criteria.className="classifier-criteria";
+  append(criteria,"h5","Classification criteria");
   for(const [key,label] of rubricFields){
-    const group=append(panel,"div","");group.className="classifier-rubric-field";
+    const group=append(criteria,"div","");group.className="classifier-rubric-field";
     const header=append(group,"div","");header.className="row-heading";
     append(header,"strong",label);
     const toggle=baseline?null:classifierControl(header,"Inherit "+label.toLowerCase(),rubric[key]==null,{type:"checkbox"});
     if(toggle)toggle.parentElement.lastChild.textContent="Inherit";
     let draft=rubric[key]??parentPolicy().classifier[key]??"";
     const input=append(group,"textarea","");input.rows=3;input.maxLength=4096;input.setAttribute("aria-label",label);input.value=draft;
+    help(input,rubricHelp[key]);header.title=rubricHelp[key];
     const refresh=()=>{input.disabled=!!toggle?.checked;if(input.disabled)input.value=parentPolicy().classifier[key]||"";};
     if(toggle)toggle.onchange=()=>{if(toggle.checked)draft=input.value;else input.value=draft;refresh();};
     input.oninput=()=>{if(!toggle?.checked)draft=input.value;};
     editors.push({key,read:()=>toggle?.checked?null:input.value,refresh});refresh();
   }
-  const examples=append(panel,"details","");examples.className="classifier-examples-section";
+  const examples=append(criteria,"details","");examples.className="classifier-examples-section";
   append(examples,"summary","Rubric examples");
   examples.addEventListener("invalid",()=>{examples.open=true;},true);
   for(const [key,label] of exampleGroups){
@@ -854,6 +893,7 @@ function classifierPolicyEditor(parent,value,parentPolicy,{baseline=false,prefix
       const archival=select("Expected archival value","archival_value",["durable","ephemeral","uncertain"]);
       const time=select("Expected time sensitivity","time_sensitivity",["time_sensitive","not_time_sensitive","uncertain"]);
       const horizon=select("Expected horizon","horizon",["hours","days","weeks","unknown"]);
+      help(horizon,"How long a time-sensitive example remains useful after publication. Choose unknown if no reasonable horizon can be determined.");
       const explanation=classifierControl(row,"Example explanation",example.explanation||"",{area:true,maxLength:512});
       explanation.parentElement.classList.add("classifier-example-text");
       function horizonState(){horizon.disabled=time.value!=="time_sensitive";if(horizon.disabled)horizon.value="";}
@@ -866,6 +906,35 @@ function classifierPolicyEditor(parent,value,parentPolicy,{baseline=false,prefix
     function edit(values){
       body.replaceChildren();entries=[];for(const example of values)addExample(example);
       button(body,"Add example",()=>{if(entries.length>=12)throw Error("Maximum 12 examples per group.");addExample();});
+      if(exampleSource){
+        const picker=append(body,"div","");picker.className="rubric-example-picker";
+        const browse=button(body,"Choose from staging",async()=>{
+          const source=exampleSource();
+          if(!source.author.trim())throw Error("Enter an author first.");
+          browse.disabled=true;
+          try{
+            const data=await call("/api/v2/staging/examples?"+new URLSearchParams(source));
+            if(!picker.isConnected||JSON.stringify(source)!==JSON.stringify(exampleSource()))return;
+            picker.replaceChildren();
+            quietText(picker,"Choose a post you agree belongs in this example group. The classifier's existing label is only a suggestion.");
+            for(const item of data.items){
+              const candidate=append(picker,"div","");candidate.className="rubric-example-choice";
+              quietText(candidate,[item.state==="filtered"?"Set aside":"Inbox",item.classification?humanLabel(item.classification):"Unclassified"].join(" · "));
+              append(candidate,"p",item.excerpt+(item.truncated?"…":""));
+              button(candidate,"Use as example",()=>{
+                if(JSON.stringify(source)!==JSON.stringify(exampleSource()))throw Error("Author changed; reopen the example picker.");
+                if(entries.length>=12)throw Error("Maximum 12 examples per group.");
+                if(readExamples().some(example=>example.excerpt===item.excerpt))throw Error("This example is already included.");
+                addExample({excerpt:item.excerpt,relevance:key==="positive_examples"?"relevant":key==="negative_examples"?"irrelevant":"uncertain"});
+                candidate.remove();
+              },"quiet");
+            }
+            if(!data.items.length)quietText(picker,"No retained text from this author in Staging.");
+            button(picker,"Close suggestions",()=>picker.replaceChildren(),"quiet");
+          }finally{browse.disabled=false;}
+        });
+        help(browse,"Browse private inbox and set-aside posts from this exact author. A selected excerpt is saved to the rubric only when you save the editor.");
+      }
     }
     function refresh(){
       if(toggle?.checked){
@@ -887,8 +956,15 @@ function classifierPolicyEditor(parent,value,parentPolicy,{baseline=false,prefix
     const inherited=parentPolicy();
     if(!baseline)for(const {key,input,choices} of controls)
       input.options[0].textContent="Inherit · "+(choices.find(([k])=>String(inherited[key])===k)?.[1]||String(inherited[key]));
-    description.textContent=archiveChoices.find(([k])=>k===(archive.value||inherited.archive))?.[2]||"";
+    const selectedArchive=archive.value||inherited.archive;
+    description.textContent=archiveChoices.find(([k])=>k===selectedArchive)?.[2]||"";
     editors.forEach(e=>e.refresh());
+    if(selectedArchive!=="all")sharedEditing=false;
+    criteria.hidden=selectedArchive==="all"&&!sharedEditing;
+    if(sharedEdit)sharedEdit.hidden=!criteria.hidden;
+    // Hidden rubric edits must neither block submission nor overwrite the
+    // saved/inherited configuration. Restore validation when shown again.
+    for(const input of criteria.querySelectorAll('textarea[aria-label$=" excerpt"]'))input.required=!criteria.hidden;
   }
   // A newly entered connector override also updates its author's inherited
   // labels. Ignore events from a removed provider editor.
@@ -897,7 +973,7 @@ function classifierPolicyEditor(parent,value,parentPolicy,{baseline=false,prefix
   refresh();
   return ()=>({admission:admission.value||null,archive:archive.value||null,
     delivery_enabled:delivery.value===""?null:delivery.value==="true",
-    classifier:Object.fromEntries(editors.map(e=>[e.key,e.read()]))});
+    classifier:criteria.hidden?(baseline?structuredClone(value.classifier||parentPolicy().classifier):value.classifier??null):Object.fromEntries(editors.map(e=>[e.key,e.read()]))});
 }
 function classificationCounts(parent,classification){
   const outcomes=classification?.outcomes||{};
@@ -1787,7 +1863,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
     function addPolicy(name="",value={}){
       const row=append(rows,"div","");row.className="provider-row";
       const author=control(row,"Author",name,{required:true,maxLength:256});
-      const policy=classifierPolicyEditor(row,value,policyParent,{prefix:"Author"});
+      const policy=classifierPolicyEditor(row,value,policyParent,{prefix:"Author",exampleSource:()=>({kind:"rss",author:author.value})});
       const entry={row,author,policy};entries.push(entry);
       button(row,"Remove author policy",()=>{entries.splice(entries.indexOf(entry),1);row.remove();},"quiet danger");
     }
@@ -1856,7 +1932,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       media.onchange=updateMedia;updateMedia();
       const thread=control(row,"Include author thread",value.include_thread??true,{type:"checkbox"});
       const replies=control(row,"Include replies",value.include_replies??true,{type:"checkbox"});
-      const policy=classifierPolicyEditor(row,value.policy??legacySourcePolicy(value.admission),policyParent,{prefix:"Account"});
+      const policy=classifierPolicyEditor(row,value.policy??legacySourcePolicy(value.admission),policyParent,{prefix:"Account",exampleSource:()=>({kind:"twitter",author:url.value})});
       const entry={row,url,media,image,video,thread,replies,policy,reason,initial,days,interval,updateMedia,existing,value};entries.push(entry);
       if(existing){
         // FxTwitter lookup can be case-sensitive. Permit spelling-case
@@ -2209,7 +2285,7 @@ function setStageView(view){
     tab.setAttribute("aria-pressed",String(tab.dataset.stageView===view));
   field("stage-view-description").textContent={
     inbox:"Review incoming sources. Items you set aside are kept privately in the Set aside tab.",
-    filtered:"These items are retained privately, not saved. Restore to inbox to review and approve them.",
+    filtered:"These items are retained privately, not saved. Automatically filtered items expire according to recovery settings (14 days by default). Restore to inbox to review them, or select their text as rubric examples from the author editor.",
     all:"All staging candidates, including approved and discarded history."
   }[view];
   if(changed){
