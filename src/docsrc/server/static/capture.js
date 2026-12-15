@@ -1338,7 +1338,12 @@ function renderConnectors(items){
     };
     const controls=append(row,"div","");controls.className="toolbar connector-controls";
     const edit=button(controls,twitter?"Connector settings":"Edit",()=>connectorEditor(item,row,controls.nextSibling));
-    edit.disabled=running||localBusy||item.pending_batch;
+    const editBlocked=running||localBusy||item.pending_batch;
+    const editReason=item.pending_batch?"Settle the pending batch before editing.":
+      running||localBusy?"Pause recurring polling or let the current poll finish before editing.":"";
+    edit.disabled=editBlocked;edit.title=editReason;
+    if(editBlocked)quietText(row,item.pending_batch?"Settings locked until the current batch is settled.":
+      item.enabled&&!localBusy?"Polling in progress. Pause to edit settings.":"Settings locked while the current action runs.");
     quietText(row,policyLine(connectorPolicy(definition)));
     if(twitter){
       const capacity=item.provider_schedule;
@@ -1356,7 +1361,8 @@ function renderConnectors(items){
         countsRow(removed,item.removed_author_intake,connectorCountLabels);
       }
       const add=button(row,"Add author",()=>authorEditor(item,null,row,add.nextSibling));
-      add.disabled=running||localBusy||item.pending_batch||item.authors.length>=100;
+      add.disabled=editBlocked||item.authors.length>=100;
+      add.title=editReason||(item.authors.length>=100?"Maximum 100 watched authors.":"");
       const group=append(row,"div","");group.className="watched-authors";
       const changeAuthor=async(author,remove=false)=>{
         if(connectorBusy.has(item.generation)||connectorEditPanel)return;
@@ -1415,9 +1421,12 @@ function renderConnectors(items){
         const pause=button(tools,author.enabled?"Pause author":"Resume author",()=>changeAuthor(author));
         const poll=button(tools,"Poll now",()=>act("poll",null,author.author_url));
         const remove=button(tools,"Remove author",()=>changeAuthor(author,true),"danger");
-        authorEdit.disabled=pause.disabled=running||localBusy||item.pending_batch;
+        authorEdit.disabled=pause.disabled=editBlocked;
+        authorEdit.title=pause.title=editReason;
         poll.disabled=running||localBusy||(item.pending_batch&&!pending);
+        if(poll.disabled)poll.title=item.pending_batch&&!pending?"Settle the other author's pending batch first.":"A poll or connector action is already in progress.";
         remove.disabled=authorEdit.disabled||item.authors.length<=1;
+        remove.title=editReason||(item.authors.length<=1?"Keep at least one watched author.":"");
       }
     }else{
       quietText(row,"Initial collection: "+(definition.initial_mode==="backfill"?
@@ -1429,13 +1438,23 @@ function renderConnectors(items){
       connectorWindowStats(row,item);
     }
     const control=button(controls,item.enabled?"Pause":"Resume",()=>act(item.enabled?"pause":"resume"));
-    control.disabled=running||localBusy;
+    // An automatic poll is not a browser-owned action. Pause must remain
+    // available: the central writer fences the old lease and retains any
+    // frozen batch. Continue to serialize overlapping browser actions.
+    control.disabled=localBusy||(!item.enabled&&running);
+    control.title=item.enabled?"Stop recurring polling; retain frozen inputs and completed work.":
+      control.disabled?"Wait for the current action to finish.":"Resume recurring polling.";
     const run=button(controls,"Run once",()=>act("poll"));
     if(twitter)run.title="Poll all enabled authors once; settle any pending batch first";
     run.disabled=running||localBusy||(item.authors?.every(a=>!a.enabled)&&!item.pending_batch);
-    if(!item.enabled&&item.pending_batch)button(controls,"Discard pending batch",async()=>{
-      if(confirm("Discard unadmitted frozen inputs without advancing the cursor? Accepted/staged items remain."))await act("discard_pending",item.batch_digest);
-    });
+    if(run.disabled)run.title=running||localBusy?"A poll or connector action is already in progress.":"No enabled authors.";
+    if(!item.enabled&&item.pending_batch){
+      const discard=button(controls,"Discard pending batch",async()=>{
+        if(confirm("Discard unadmitted frozen inputs without advancing the cursor? Accepted/staged items remain."))await act("discard_pending",item.batch_digest);
+      });
+      discard.disabled=running||localBusy;
+      if(discard.disabled)discard.title="Wait for the current action to finish.";
+    }
     const remove=button(controls,"Delete connector",async()=>{
       if(!confirm("Delete this connector and its polling history? Saved documents and staged items will remain."))return;
       await call("/api/v2/connectors/"+item.id+"/actions",

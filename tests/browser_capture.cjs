@@ -435,9 +435,33 @@ async function waitUntil(check, description, timeout=30000) {
       await networkStatus.getByText("OK",{exact:true}).waitFor();
       assert.ok((await networkStatus.textContent()).includes("Last recorded error"));
       assert.ok((await networkStatus.textContent()).includes("timeline provider returned invalid JSON"));
+      // A background poll must not lock the Pause control. The settings,
+      // duplicate poll and destructive actions remain fenced.
+      await page.unroute(pollPath);
+      const healthyIdle=health;
+      health={...health,enabled:true,lease_until:new Date(Date.now()+600000).toISOString(),
+        progress:{phase:"discovering",account:"https://x.com/Fixture"}};
+      await twitterRow.getByText("Running",{exact:true}).first().waitFor();
+      assert.equal(await twitterRow.getByRole("button",{name:"Connector settings",exact:true}).isDisabled(),true);
+      assert.equal(await twitterRow.getByRole("button",{name:"Run once",exact:true}).isDisabled(),true);
+      assert.equal(await twitterRow.getByRole("button",{name:"Delete connector",exact:true}).isDisabled(),true);
+      assert.equal(await twitterRow.getByRole("button",{name:"Pause",exact:true}).isEnabled(),true);
+      let pausedDuringPoll=false;
+      await page.route(pollPath,route=>{
+        const input=route.request().postDataJSON();
+        assert.equal(input.action,"pause");
+        assert.equal(input.revision,corrected.revision);
+        pausedDuringPoll=true;
+        health={...healthyIdle,enabled:false,revision:corrected.revision+1,lease_until:null};
+        return route.fulfill({status:200,contentType:"application/json",body:JSON.stringify(health)});
+      });
+      await twitterRow.getByRole("button",{name:"Pause",exact:true}).click();
+      await twitterRow.getByRole("button",{name:"Connector settings",exact:true}).and(page.locator(":enabled")).waitFor();
+      assert.equal(pausedDuringPoll,true);
+      await page.unroute(pollPath);
       // A watch-list pass must visit every enabled author, even if a prior
       // author fails. Paused connector continuations rotate behind others.
-      await page.unroute(pollPath);
+      health=healthyIdle;
       const swept=[];
       health={...health,enabled:false,error_code:null,pending_batch:false,
         authors:health.authors.map(a=>({...a,enabled:true,pending_batch:false}))};

@@ -807,7 +807,11 @@ serve(state,0,authentication="required")
         created=self.owner_call("POST","/api/v2/connectors/configure",{"definition":definition})
         self.assertFalse(created["enabled"])
         self.assertEqual(created["revision"],1)
-        self.assertEqual(created["definition"]["admission_default"],"stage")
+        # A new unspecified connector inherits the collection's review
+        # default; it no longer hard-codes the legacy Stage admission.
+        self.assertIsNone(created["definition"]["admission_default"])
+        self.assertEqual(catalogue["classifier"]["config"]["defaults"]["admission"],"review")
+        self.assertFalse(catalogue["classifier"]["config"]["enabled"])
         self.assertEqual(self.owner_call("GET","/api/v2/overview")["scheduler"],"idle")
         self.assertEqual(created["id"],"reference-rss")
         self.assertEqual(json.loads(self.cli("connectors","list").stdout)["items"][0]["id"],"reference-rss")

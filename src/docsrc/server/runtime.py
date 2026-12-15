@@ -22,7 +22,7 @@ from uuid import uuid4
 from docsrc.core.commands import CoreError,Conflict
 from docsrc.acquisition.model_download import model_download_consent
 from docsrc.core.collections import local_installation_actor
-from docsrc.connectors.scheduler import Scheduler
+from docsrc.connectors.scheduler import Scheduler,LeaseLost
 from docsrc.core.filesystem import fsync_dir,write_new
 from docsrc.core.installation import open_installation, require_migration_ready
 from docsrc.core.library import Library
@@ -256,6 +256,11 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
                 failed=True
                 try:
                     yield from scheduler.run_due_steps(local_installation_actor(db),limit=1,mutate=dispatch.mutate)
+                    failed=False
+                except LeaseLost:
+                    # An owner can pause while discovery/inference is on
+                    # the I/O worker. The stale continuation is expected to
+                    # be fenced, not reported as a scheduler failure.
                     failed=False
                 except (CoreError,OSError,ValueError,sqlite3.Error):
                     pass

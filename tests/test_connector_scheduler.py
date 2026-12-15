@@ -294,6 +294,30 @@ class SchedulerTest(unittest.TestCase):
             self.assertEqual(next_window["window_summary"]["pages"],1)
             self.assertEqual(next_window["intake_totals"],{"staged":1})
 
+    def test_pause_during_discovery_fences_worker_and_preserves_window(self):
+        with open_installation(self.state) as (i,db):
+            scheduler=self.scheduler(Library(i,db),FixtureAdapter())
+            configured=scheduler.configure(LOCAL_OWNER,self.fixture())
+            enabled=scheduler.control(LOCAL_OWNER,"reference-fixture",configured["revision"],enabled=True)
+            steps=scheduler.poll_steps(LOCAL_OWNER,"reference-fixture",manual=False)
+            io=next(steps)
+            active=scheduler.list(LOCAL_OWNER)[0]
+            self.assertEqual(active["progress"]["phase"],"discovering")
+            paused=scheduler.control(LOCAL_OWNER,active["id"],enabled["revision"],enabled=False)
+            self.assertFalse(paused["enabled"])
+            self.assertIsNone(paused["lease_until"])
+            self.assertEqual(paused["window_begin"],active["window_begin"])
+            self.assertEqual(paused["window_end"],active["window_end"])
+            with self.assertRaises(LeaseLost):
+                steps.send(io.work())
+            self.assertEqual(db.execute("SELECT count(*) FROM connector_items").fetchone()[0],0)
+            self.assertEqual(db.execute("SELECT count(*) FROM connector_batches").fetchone()[0],0)
+            self.assertEqual(scheduler.due(),[])
+            result=scheduler.poll(LOCAL_OWNER,"reference-fixture",expected_revision=paused["revision"])
+            self.assertIsNone(result["error_code"])
+            self.assertFalse(result["enabled"])
+            self.assertEqual(result["intake_totals"],{"staged":1})
+
     def test_expired_lease_and_config_revision_fences(self):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db)
