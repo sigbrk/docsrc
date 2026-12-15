@@ -222,12 +222,22 @@ async function waitUntil(check, description, timeout=30000) {
     assert.equal(await authorInline.locator("fieldset").count(),1);
     assert.equal(await authorInline.getByText("Provider settings",{exact:true}).count(),0);
     assert.equal(await authorInline.locator(".author-provider-fields").evaluate(el=>getComputedStyle(el).borderTopWidth),"0px");
-    for(const name of ["Author initial collection","Author backfill days","Author profile URL"])
+    for(const name of ["Author initial collection","Author backfill days"])
       assert.equal(await authorInline.getByLabel(name,{exact:true}).isDisabled(),true,name+" is locked");
     assert.equal(await authorInline.getByLabel("Include replies",{exact:true}).isDisabled(),false);
     assert.equal(await authorInline.getByLabel("Monitor author",{exact:true}).count(),0);
-    await authorInline.getByRole("button",{name:"Correct handle capitalization",exact:true}).click();
-    await authorInline.getByLabel("Author profile URL",{exact:true}).fill("https://x.com/Fixture");
+    assert.equal(await authorInline.getByRole("button",{name:"Correct handle capitalization",exact:true}).count(),0);
+    const handle=authorInline.getByLabel("Author profile URL",{exact:true});
+    assert.equal(await handle.isEnabled(),true);
+    await handle.fill("https://x.com/different");
+    assert.equal(await handle.evaluate(el=>el.validity.valid),false);
+    await handle.fill("https://x.com/Fixture");
+    assert.equal(await handle.evaluate(el=>el.validity.valid),true);
+    assert.ok(await authorInline.locator(".classifier-policy-editor").evaluate(el=>{
+      const box=el.getBoundingClientRect(),owner=el.closest("fieldset").getBoundingClientRect();
+      return box.width>owner.width-40;
+    }),"Author rubric occupies the full form width");
+    assert.equal(await authorInline.getByLabel("Account admission",{exact:true}).evaluate(el=>getComputedStyle(el.parentElement).alignItems),"stretch");
     await authorInline.getByLabel("Download media",{exact:true}).selectOption("all");
     assert.equal(await authorInline.getByLabel("Max image size (MiB)",{exact:true}).inputValue(),"2.5");
     await authorInline.getByLabel("Monitoring reason (optional)",{exact:true}).fill("AI hardware and accelerators");
@@ -247,6 +257,52 @@ async function waitUntil(check, description, timeout=30000) {
     await connectorInline.locator("form").waitFor({state:"detached"});
     await twitterRow.waitFor();
     assert.equal(cli("connectors","list").items.find(x=>x.id==="reference-twitter").definition.settings.accounts[1].enabled,true);
+    // The classifier uses the same model picker and preserves exact
+    // persisted budget values across unrelated edits.
+    const classifierPanel=page.locator("#connector-classifier");
+    await classifierPanel.getByRole("button",{name:"Classifier settings",exact:true}).and(page.locator(":enabled")).waitFor();
+    await classifierPanel.getByRole("button",{name:"Classifier settings",exact:true}).click();
+    const classifierForm=classifierPanel.locator("form");
+    assert.equal(await classifierForm.getByLabel("Allow hosted text inference for this collection",{exact:true}).count(),0);
+    for(const name of ["Model","Inference limits","Daily budget","Confidence thresholds"])
+      assert.equal(await classifierForm.getByRole("heading",{name,exact:true}).count(),1);
+    const modelPath="**/api/v2/models/codex";
+    await page.route(modelPath,route=>route.fulfill({status:200,contentType:"application/json",
+      body:JSON.stringify({source:"cache",models:[{id:"fixture-admission",value:"codex:fixture-admission",
+        display_name:"Fixture Admission",reasoning_efforts:["low","high"],default_reasoning_effort:"low"}]})}));
+    try{
+      await classifierForm.locator("#classifier-model-refresh:enabled").waitFor();
+      await classifierForm.locator("#classifier-model-refresh").click();
+      await classifierForm.locator("#classifier-model-catalog-status").filter({hasText:"1 model IDs"}).waitFor();
+      await classifierForm.locator("#classifier-model").fill("codex:fixture-admission");
+      await classifierForm.locator("#classifier-model-options").getByRole("option").first().click();
+      await classifierForm.locator("#classifier-reasoning").selectOption("low");
+      const batch=classifierForm.getByLabel("Items per batch",{exact:true});
+      assert.equal(await batch.getAttribute("type"),"range");
+      assert.equal(await batch.getAttribute("aria-valuetext"),"8");
+      await batch.focus();await batch.press("ArrowRight");
+      assert.equal(await batch.getAttribute("aria-valuetext"),"16");
+      assert.equal(await classifierForm.getByLabel("Relevant",{exact:true}).getAttribute("aria-valuetext"),"80%");
+      const policy=classifierForm.locator(".classifier-policy-fields");
+      assert.equal(await policy.getByLabel("Admission",{exact:true}).inputValue(),"review");
+      assert.equal(await policy.getByLabel("Allow delivery",{exact:true}).evaluate(el=>getComputedStyle(el.parentElement).alignItems),"stretch");
+      await classifierForm.getByLabel("Research interests",{exact:true}).fill("Synthetic test research");
+      // All test connectors remain paused; no hosted request is made.
+      await classifierForm.getByLabel("Enable admission classifier",{exact:true}).check();
+      await classifierForm.getByRole("button",{name:"Save classifier settings",exact:true}).click();
+      await classifierForm.waitFor({state:"detached"});
+      const config=cli("connectors","classifier");
+      assert.equal(config.config.model,"codex:fixture-admission@low");
+      assert.equal(config.config.enabled,true);
+      assert.equal(config.config.allow_hosted,true);
+      assert.equal(config.config.batch_size,16);
+      assert.equal(config.config.daily_requests,100);
+      assert.equal(config.config.daily_tokens,1000000);
+      await classifierPanel.getByRole("button",{name:"Classifier settings",exact:true}).click();
+      await classifierForm.getByLabel("Enable admission classifier",{exact:true}).uncheck();
+      await classifierForm.getByRole("button",{name:"Save classifier settings",exact:true}).click();
+      await classifierForm.waitFor({state:"detached"});
+    }finally{await page.unroute(modelPath);}
     const secondAuthor=twitterRow.locator(".watched-author").filter({hasText:"@second"});
     await secondAuthor.getByRole("button",{name:"Pause author",exact:true}).click();
     await secondAuthor.getByRole("button",{name:"Resume author",exact:true}).waitFor();
@@ -461,7 +517,8 @@ async function waitUntil(check, description, timeout=30000) {
       await page.unroute(pollPath);
       // A watch-list pass must visit every enabled author, even if a prior
       // author fails. Paused connector continuations rotate behind others.
-      health=healthyIdle;
+      const sweepRevision=health.revision;
+      health={...healthyIdle,revision:sweepRevision};
       const swept=[];
       health={...health,enabled:false,error_code:null,pending_batch:false,
         authors:health.authors.map(a=>({...a,enabled:true,pending_batch:false}))};
@@ -470,7 +527,7 @@ async function waitUntil(check, description, timeout=30000) {
       await page.route(pollPath,async route=>{
         const input=route.request().postDataJSON();
         assert.equal(input.action,"poll");
-        assert.equal(input.revision,corrected.revision);
+        assert.equal(input.revision,sweepRevision);
         assert.equal(input.generation,corrected.generation);
         swept.push(input.author_url);
         const first=input.author_url==="https://x.com/Fixture";
@@ -1265,6 +1322,7 @@ async function waitUntil(check, description, timeout=30000) {
     const tweetText="Already retained tweet <script>fixture()</script>\nSecond line";
     const preview={author:"Fixture Writer",handle:"fixture",published_at:"2026-01-01T12:00:00Z",
       text:tweetText,url:"https://x.com/fixture/status/42",truncated:false,has_media:true,media_mode:"none",include_thread:false,
+      reply_to:{id:"40",handle:"parent",url:"https://x.com/parent/status/40"},
       quote:{author:"Other Writer",handle:"other",published_at:"2026-01-01T11:00:00Z",
         text:"Quoted fixture post",url:"https://x.com/other/status/41",truncated:false,has_media:false}};
     let tweetSaved=false;
@@ -1290,6 +1348,14 @@ async function waitUntil(check, description, timeout=30000) {
     await page.route(tweetDetailPattern,route=>route.fulfill({status:200,contentType:"application/json",
       body:JSON.stringify({candidate_id:"a".repeat(32),state:"inbox",retrieval:"unacquired",revision:1,
         auto_acquire:false,input:{locator:preview.url,profile:"tweet"},tweet_preview:preview})}));
+    const parentPattern="**/collections/reference/staging/"+"a".repeat(32)+"/reply-context";
+    let parentCalls=0;
+    await page.route(parentPattern,route=>{
+      parentCalls++;assert.equal(route.request().postDataJSON().revision,1);
+      return route.fulfill({status:200,contentType:"application/json",body:JSON.stringify({retained:false,
+        post:{author:"Parent Writer",handle:"parent",published_at:"2026-01-01T10:00:00Z",
+          text:"Immediate parent only",url:"https://x.com/parent/status/40",truncated:false,has_media:false}})});
+    });
     const tweetActionPattern="**/collections/reference/staging/"+"a".repeat(32)+"/actions";
     await page.route(tweetActionPattern,route=>{
       assert.equal(route.request().postDataJSON().action,"save_tweet");
@@ -1304,9 +1370,11 @@ async function waitUntil(check, description, timeout=30000) {
     try{
       await page.getByRole("button",{name:"Staging",exact:true}).click();
       const tweet=page.locator("#results .stage-card").filter({hasText:"Fixture Writer"});
-      await tweet.locator(".staged-tweet-text").first().waitFor();
-      assert.equal(await tweet.locator(".staged-tweet-text").first().textContent(),tweetText);
-      assert.equal(await tweet.locator("blockquote .staged-tweet-text").textContent(),"Quoted fixture post");
+      await tweet.locator(".staged-tweet-preview > .staged-tweet-text").waitFor();
+      assert.equal(await tweet.locator(".staged-tweet-preview > .staged-tweet-text").textContent(),tweetText);
+      assert.equal(await tweet.locator(".staged-quote-context .staged-tweet-text").textContent(),"Quoted fixture post");
+      await tweet.locator(".staged-reply-context .staged-tweet-text").filter({hasText:"Immediate parent only"}).waitFor();
+      assert.equal(parentCalls,1);
       assert.equal(await tweet.locator("script,img").count(),0);
       await tweet.locator("footer").getByRole("button",{name:"Save",exact:true}).waitFor({state:"visible"});
       assert.ok(!(await tweet.getByRole("button",{name:"Set aside",exact:true}).getAttribute("class")||"").includes("quiet"));
@@ -1325,7 +1393,7 @@ async function waitUntil(check, description, timeout=30000) {
         .getByRole("button",{name:"Versions",exact:true}).count(),0);
       assert.equal(await inline.locator("footer").getByRole("button",{name:"Correct metadata",exact:true}).count(),1);
     }finally{
-      for(const pattern of [stagingPattern,tweetDetailPattern,tweetActionPattern,librarySearchPattern,versionsPattern,versionPreviewPattern])
+      for(const pattern of [stagingPattern,tweetDetailPattern,tweetActionPattern,parentPattern,librarySearchPattern,versionsPattern,versionPreviewPattern])
         await page.unroute(pattern);
     }
     if(!trusted) {

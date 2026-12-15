@@ -640,6 +640,67 @@ class TimelineTest(unittest.TestCase):
             self.assertEqual(result["authors"][1]["intake_totals"],{"staged":60})
             self.assertEqual(result["authors"][1]["rate_per_day"],60)
 
+    def test_reply_preview_retains_exact_parent_without_admitting_ancestors(self):
+        from docsrc.core.io_steps import run_inline
+        parent=node(40,author="other",replying_to_status="39",replying_to="ancestor")
+        focal=node(42,replying_to_status="40",replying_to="other")
+        calls=[]
+        def get(*args):
+            calls.append(args)
+            return page(focal,parent,node(39,author="ancestor"))
+        discovery=fetch_page("https://x.com/fixture",begin=BEGIN,end=NOW,include_replies=True,media="none",get=get)
+        self.assertEqual(len(calls),1)
+        self.assertEqual([x.identity.external_id for x in discovery.items],["42"])
+        without=fetch_page("https://x.com/fixture",begin=BEGIN,end=NOW,include_replies=True,
+                           media="none",get=lambda *_:page(focal)).items[0]
+        self.assertEqual(discovery.items[0].revision,without.revision)
+        with open_installation(self.state) as (i,db):
+            stage=Staging(Library(i,db))
+            candidate=stage.stage(LOCAL_OWNER,IntakeRequest("reply","reference",AdmissionPolicy.STAGE,
+                                 discovery.items[0].request))
+            preview=stage.show(LOCAL_OWNER,candidate.candidate_id)["tweet_preview"]
+            self.assertEqual(preview["text"],"Synthetic post 42")
+            self.assertEqual(preview["reply_to"]["post"]["text"],"Synthetic post 40")
+            self.assertNotIn("Synthetic post 39",json.dumps(preview))
+            with patch("docsrc.acquisition.tweet_timeline.live_http",side_effect=AssertionError("no lookup needed")):
+                result=run_inline(stage.reply_context_steps(LOCAL_OWNER,candidate.candidate_id,candidate.revision))
+            self.assertTrue(result["retained"])
+            self.assertEqual(result["post"]["handle"],"other")
+            self.assertEqual(len(stage.list(LOCAL_OWNER)["items"]),1)
+
+    def test_existing_reply_preview_fetches_only_parent_and_does_not_change_revision(self):
+        from docsrc.core.io_steps import run_inline
+        from docsrc.core.commands import Conflict
+        focal=node(42,replying_to={"post":"40","screen_name":"other"})
+        request=fetch_page("https://x.com/fixture",begin=BEGIN,end=NOW,include_replies=True,media="none",
+                           get=lambda *_:page(focal)).items[0].request
+        parent=node(40,author="other",replying_to_status="39",replying_to="ancestor")
+        with open_installation(self.state) as (i,db):
+            stage=Staging(Library(i,db))
+            candidate=stage.stage(LOCAL_OWNER,IntakeRequest("reply","reference",AdmissionPolicy.STAGE,request))
+            before=stage.show(LOCAL_OWNER,candidate.candidate_id)
+            self.assertNotIn("post",before["tweet_preview"]["reply_to"])
+            def response(url,**kwargs):
+                self.assertEqual(url,"https://api.fxtwitter.com/i/status/40")
+                self.assertEqual(kwargs["retries"],1)
+                return json.dumps({"code":200,"tweet":parent}).encode()
+            with patch("docsrc.acquisition.tweet_timeline.live_http",side_effect=response) as get:
+                with self.assertRaises(CoreError):
+                    run_inline(stage.reply_context_steps(Actor("denied",frozenset()),candidate.candidate_id,candidate.revision))
+                with self.assertRaises(Conflict):
+                    run_inline(stage.reply_context_steps(LOCAL_OWNER,candidate.candidate_id,candidate.revision+1))
+                get.assert_not_called()
+                result=run_inline(stage.reply_context_steps(LOCAL_OWNER,candidate.candidate_id,candidate.revision))
+                get.assert_called_once()
+            self.assertFalse(result["retained"])
+            self.assertEqual(result["post"]["text"],"Synthetic post 40")
+            self.assertNotIn("Synthetic post 39",json.dumps(result))
+            self.assertEqual(stage.show(LOCAL_OWNER,candidate.candidate_id),before)
+            for wrong in (node(41,author="other"),node(40,author="wrong")):
+                with patch("docsrc.acquisition.tweet_timeline.live_http",return_value=json.dumps({"code":200,"tweet":wrong}).encode()):
+                    result=run_inline(stage.reply_context_steps(LOCAL_OWNER,candidate.candidate_id,candidate.revision))
+                    self.assertIsNone(result["post"])
+
     def test_timeline_save_without_downloads_and_already_prepared(self):
         from docsrc.core.commands import ReviewCommand
         with open_installation(self.state) as (i,db):

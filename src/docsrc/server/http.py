@@ -142,6 +142,10 @@ class DeliveryAckInput(DeliveryLeaseInput):
     manifest_digest: str=Field(pattern=r"^[0-9a-f]{64}$")
 
 
+class ReplyContextInput(Strict):
+    revision: int=Field(ge=1,strict=True)
+
+
 class ClassifierConfigInput(Strict):
     revision: int=Field(ge=0,strict=True)
     config: ClassifierSettings
@@ -462,6 +466,9 @@ class Handler(BaseHTTPRequestHandler):
                             return False
                 except (ValueError,KeyError,IndexError,TypeError,AttributeError):
                     pass
+            return True
+        if re.fullmatch(r"/api/v2/staging/"+HEX+r"/reply-context",route):
+            self._buffered_body=self._body()
             return True
         if (re.fullmatch(r"/api/v2/connectors/[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}/actions",route) or
                 re.fullmatch(r"/api/v2/staging/"+HEX+r"/actions",route)):
@@ -992,6 +999,12 @@ class Handler(BaseHTTPRequestHandler):
                                 limit=int(q.get("limit",["25"])[0]),offset=int(q.get("offset",["0"])[0]))
             for item in result["items"]:
                 item["auto_acquire"]=capture_acquisition_requested(lib,collection,item["candidate_id"])
+            self._json(200,result)
+            return
+        match=re.fullmatch(r"/api/v2/staging/("+HEX+r")/reply-context",path)
+        if match and post:
+            m=self._model(ReplyContextInput)
+            result=yield from staging.reply_context_steps(actor,match[1],m.revision,collection)
             self._json(200,result)
             return
         match=re.fullmatch(r"/api/v2/staging/("+HEX+r")/preview",path)

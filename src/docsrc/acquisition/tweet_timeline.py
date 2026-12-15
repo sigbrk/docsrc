@@ -16,7 +16,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlencode, urlsplit
 
 from docsrc.core.models import AcquisitionRequest, Artifact, DocumentMetadata, SourceIdentity, fingerprint, sha256
-from .tweet_fetch import live_http
+from .tweet_fetch import live_http,LiveTweetFetcher
 from .network import ProviderResponseError
 from .tweet_identity import live_status_id, live_node_id, live_date_fields, normalize_twitter_author_key
 
@@ -123,6 +123,37 @@ def validate_status(node: object, *, expected_id: str | None=None) -> dict:
         raise ValueError("missing timeline status text")
     status_time(node)
     return node
+
+
+def reply_reference(node: dict) -> dict | None:
+    """The exact immediate parent, never an arbitrary ancestor or reply."""
+    parent,handle=LiveTweetFetcher.parent(node)
+    if not re.fullmatch(r"\d{1,25}",parent) or parent==live_node_id(node):
+        return None
+    key=normalize_twitter_author_key(handle)
+    return {"id":parent,"handle":key,"url":f"https://x.com/{key or 'i'}/status/{parent}"}
+
+
+def validate_reply_parent(value: object,reference: dict) -> dict:
+    node=validate_status(value,expected_id=reference["id"])
+    actual=normalize_twitter_author_key(node["author"]["screen_name"])
+    if reference.get("handle") and actual!=reference["handle"]:
+        raise ValueError("replied-to post author does not match retained reference")
+    return node
+
+
+def fetch_reply_parent(reference: dict) -> dict:
+    """One bounded public status lookup; no thread, translation or media."""
+    sid=reference["id"]
+    if not isinstance(sid,str) or not re.fullmatch(r"\d{1,25}",sid):
+        raise ValueError("invalid replied-to status identity")
+    raw=live_http(f"https://{HOST}/i/status/{sid}",limit=MAX_RECORD_BYTES,retries=1)
+    if not isinstance(raw,bytes) or not raw or len(raw)>MAX_RECORD_BYTES:
+        raise ValueError("invalid replied-to status response size")
+    response=json.loads(raw)
+    if not isinstance(response,dict) or response.get("code")!=200:
+        raise ValueError("replied-to status unavailable")
+    return validate_reply_parent(response.get("tweet"),reference)
 
 
 def _json(value: object) -> bytes:
@@ -248,6 +279,7 @@ def fetch_page(author_url: str, *, begin: datetime, end: datetime,
     other=outside=0
     dates=[]
     seen=set()
+    page_nodes={}
     for raw_node in results:
         if not isinstance(raw_node,dict):
             raise ProviderResponseError("invalid timeline result")
@@ -263,6 +295,7 @@ def fetch_page(author_url: str, *, begin: datetime, end: datetime,
         if sid in seen:
             raise ProviderResponseError("duplicate status ID within timeline page")
         seen.add(sid)
+        page_nodes[sid]=node
         author=node["author"]
         published=status_time(node)
         dates.append(published)
@@ -288,6 +321,27 @@ def fetch_page(author_url: str, *, begin: datetime, end: datetime,
         metadata=DocumentMetadata("Tweet by @"+handle,source_url=url,authors=("@"+handle,),
                                   published_at=published.isoformat())
         entries.append(TimelineItem(SourceIdentity("tweet_status",sid),metadata,request,record.digest,published))
+    # If the provider already returned the exact immediate parent, retain
+    # just that observation. Context outside the window is not a discovery,
+    # and never enters the focal post's canonical revision fingerprint.
+    for index,item in enumerate(entries):
+        focal=page_nodes[item.identity.external_id]
+        reference=reply_reference(focal)
+        if reference is None:
+            continue
+        parent=page_nodes.get(reference["id"])
+        if parent is None:
+            continue
+        try:
+            parent=validate_reply_parent(parent,reference)
+            raw_parent=_json(parent)
+            if len(raw_parent)>MAX_RECORD_BYTES:
+                continue
+            asset=Artifact("provider_record","reply-parent.json","application/json",raw_parent)
+        except (ValueError,TypeError,AttributeError,OverflowError):
+            continue
+        request=replace(item.request,observation_assets=(*item.request.observation_assets,asset))
+        entries[index]=replace(item,request=request)
     page=TimelinePage(tuple(entries),bottom,len(results),other,outside,page_digest,
                       bool(dates) and all(date<begin for date in dates))
     if bottom is not None and bottom==cursor:

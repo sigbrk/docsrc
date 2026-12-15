@@ -40,42 +40,126 @@ OVERFLOW_POLICIES = ("reject", "oldest-first")
 EVICTION_ACTOR = "system-stage-eviction"
 
 
+def _tweet_post_preview(value: object,limit: int,expected_id: str|None=None) -> dict:
+    from docsrc.acquisition.tweet_identity import normalize_twitter_author_key
+    from docsrc.acquisition.tweet_timeline import status_time,validate_status
+    node=validate_status(value,expected_id=expected_id)
+    author=node["author"]
+    handle=normalize_twitter_author_key(author["screen_name"])
+    name=author.get("name")
+    text=node["text"]
+    return {"author":name[:256] if isinstance(name,str) else "",
+            "handle":handle,"published_at":status_time(node).isoformat(),
+            "url":f"https://x.com/{handle}/status/{node['id']}",
+            "text":text[:limit],"truncated":len(text)>limit,
+            "has_media":bool(node.get("media"))}
+
+
 def _timeline_preview(directory: Path, request: dict, *, detail: bool) -> dict | None:
     """Present already retained tweet evidence without acquisition or writes."""
     if request.get("profile")!="tweet":
         return None
-    from docsrc.acquisition.tweet_identity import live_status_id, normalize_twitter_author_key
-    from docsrc.acquisition.tweet_timeline import MAX_RECORD_BYTES, status_time, validate_status
+    from docsrc.acquisition.tweet_identity import live_status_id
+    from docsrc.acquisition.tweet_timeline import MAX_RECORD_BYTES,reply_reference,validate_reply_parent
     records=[entry for entry in request["evidence"]
              if (entry["role"],entry["name"])==("tweet_record","timeline-content.json")]
     if len(records)!=1 or not 0<records[0]["size"]<=MAX_RECORD_BYTES:
         return None
     record=records[0]
     raw=verify(directory/record["sha256"],record["sha256"],record["size"])
-    def post(value: object, limit: int, expected_id: str | None=None) -> dict:
-        node=validate_status(value,expected_id=expected_id)
-        author=node["author"]
-        handle=normalize_twitter_author_key(author["screen_name"])
-        name=author.get("name")
-        text=node["text"]
-        return {"author":name[:256] if isinstance(name,str) else "",
-                "handle":handle,"published_at":status_time(node).isoformat(),
-                "url":f"https://x.com/{handle}/status/{node['id']}",
-                "text":text[:limit],"truncated":len(text)>limit,
-                "has_media":bool(node.get("media"))}
     try:
         node=json.loads(raw)
-        result=post(node,32768 if detail else 8192,live_status_id(request["locator"]))
+        result=_tweet_post_preview(node,32768 if detail else 8192,live_status_id(request["locator"]))
     except (ValueError,TypeError,AttributeError,OverflowError):
-        # A malformed provider record is not a verified preview.
         return None
     result["media_mode"]=request["tweet_media"]
     result["include_thread"]=request["tweet_thread"]
     if isinstance(node.get("quote"),dict):
         try:
-            result["quote"]=post(node["quote"],8192 if detail else 2048)
+            result["quote"]=_tweet_post_preview(node["quote"],8192 if detail else 2048)
         except (ValueError,TypeError,AttributeError,OverflowError):
             pass
+    reference=reply_reference(node)
+    if reference is not None:
+        result["reply_to"]=reference
+        candidates=[node.get("quote")]
+        for entry in request.get("observation_assets",[]):
+            if ((entry["role"],entry["name"])==("provider_record","reply-parent.json")
+                and 0<entry["size"]<=MAX_RECORD_BYTES):
+                data=verify(directory/entry["sha256"],entry["sha256"],entry["size"])
+                try:
+                    candidates.append(json.loads(data))
+                except (ValueError,UnicodeError):
+                    pass
+        for parent in candidates:
+            try:
+                reference["post"]=_tweet_post_preview(validate_reply_parent(parent,reference),8192 if detail else 2048)
+                break
+            except (ValueError,TypeError,AttributeError,OverflowError):
+                continue
+    return result
+
+
+def _prepared_reply_preview(directory: Path,plan: dict,timeline: dict|None=None) -> dict|None:
+    """Reuse verified native response artifacts for a single prepared tweet.
+
+    Read at most four MiB of existing JSON on the detail path, and expose
+    only the focal post and its exact immediate parent. Never use an
+    adjacent thread element as a guessed parent.
+    """
+    from docsrc.acquisition.tweet_timeline import MAX_RECORD_BYTES,reply_reference,validate_reply_parent,validate_status
+    from docsrc.acquisition.tweet_identity import live_node_id
+    if plan["kind"]!="packets" or len(plan["packets"])!=1:
+        return None
+    packet=plan["packets"][0]
+    identity=packet["identity"]
+    if identity["namespace"]!="tweet_status" or packet["provenance"]["producer"]!="native-tweet-fetch":
+        return None
+    if timeline is not None and (not timeline.get("reply_to") or timeline["reply_to"].get("post")):
+        return None
+    nodes={}
+    remaining=4*MAX_RECORD_BYTES
+    for entry in packet["assets"]:
+        if (entry["role"]!="provider_response" or not entry["name"].startswith("response-")
+                or not 0<entry["size"]<=min(MAX_RECORD_BYTES,remaining)):
+            continue
+        remaining-=entry["size"]
+        raw=verify(directory/entry["sha256"],entry["sha256"],entry["size"])
+        try:
+            response=json.loads(raw)
+            if not isinstance(response,dict) or response.get("code")!=200:
+                continue
+            thread=response.get("thread")
+            candidates=[response.get("status"),response.get("tweet"),*(thread[:100] if isinstance(thread,list) else [])]
+            for value in candidates:
+                try:
+                    node=validate_status(value)
+                    nodes.setdefault(live_node_id(node),node)
+                except (ValueError,TypeError,AttributeError,OverflowError):
+                    pass
+        except (ValueError,TypeError,UnicodeError):
+            pass
+    focal=nodes.get(identity["external_id"])
+    if timeline is not None:
+        result=timeline
+        reference=result["reply_to"]
+    elif focal is not None:
+        reference=reply_reference(focal)
+        if reference is None:
+            return None
+        result=_tweet_post_preview(focal,32768,identity["external_id"])
+        result["reply_to"]=reference
+        if isinstance(focal.get("quote"),dict):
+            try:
+                result["quote"]=_tweet_post_preview(focal["quote"],8192)
+            except (ValueError,TypeError,AttributeError,OverflowError):
+                pass
+    else:
+        return None
+    try:
+        reference["post"]=_tweet_post_preview(validate_reply_parent(nodes.get(reference["id"]),reference),8192)
+    except (ValueError,TypeError,AttributeError,OverflowError):
+        pass
     return result
 
 
@@ -492,6 +576,12 @@ class Staging:
                     timeline=_timeline_preview(original,input_plan["request"],detail=preview)
                     if timeline is not None:
                         result["tweet_preview"]=timeline
+            if preview:
+                reply=_prepared_reply_preview(directory,plan,result.get("tweet_preview"))
+                if reply is not None and "tweet_preview" not in result:
+                    # This is an already prepared native tweet, not a
+                    # retained timeline request eligible for save_tweet.
+                    result["reply_preview"]=reply
         else:
             directory, plan = self._payload(row, "input_payload")
             request = plan["request"]
@@ -516,6 +606,47 @@ class Staging:
     def show(self, actor: Actor, candidate_id: str, collection: str = "reference") -> dict:
         self._review_permission(actor, collection)
         return self._summary(self._row(collection,candidate_id), preview=True)
+
+    def reply_context_steps(self,actor: Actor,candidate_id: str,revision: int,collection: str="reference"):
+        """Read one verified immediate parent for an existing timeline reply.
+
+        Only the exact parent derived from retained evidence can be fetched.
+        The result is a live preview, not new admitted or archived content.
+        No registry transaction is held during the bounded provider lookup.
+        """
+        from urllib.error import HTTPError
+        from docsrc.acquisition.tweet_timeline import fetch_reply_parent
+        from docsrc.connectors.twitter_schedule import provider_timing
+        self._review_permission(actor,collection)
+        def current():
+            row=self._row(collection,candidate_id)
+            if row["revision"]!=revision or row["state"] not in {"inbox","filtered"}:
+                raise Conflict("candidate changed or is not available for review")
+            return row
+        row=current()
+        # Use the same verified detail projection for both retained
+        # timeline requests and native prepared packets.
+        detail=self._summary(row,preview=True)
+        preview=detail.get("tweet_preview") or detail.get("reply_preview")
+        reference=preview.get("reply_to") if preview else None
+        if reference is None:
+            raise CoreError("no verified replied-to post reference")
+        if reference.get("post") is not None:
+            return {"post":reference["post"],"retained":True}
+        _,pause=provider_timing(self.db,datetime.now(timezone.utc))
+        if pause:
+            return {"post":None,"retained":False,"rate_limited":True}
+        try:
+            parent=yield IO(lambda:fetch_reply_parent(reference))
+            post=_tweet_post_preview(parent,8192,reference["id"])
+        except HTTPError as exc:
+            current()
+            return {"post":None,"retained":False,"rate_limited":exc.code==429}
+        except (OSError,ValueError,TypeError,AttributeError,OverflowError,CoreError):
+            current()
+            return {"post":None,"retained":False}
+        current()
+        return {"post":post,"retained":False}
 
     def read_artifact(self, actor: Actor, candidate_id: str, revision: int, role: str,
                       name: str, collection: str = "reference", *, output: int = 1) -> bytes:

@@ -653,6 +653,7 @@ async function connectors() {
   }
   const generation=++connectorLoad;
   connectorScheduler=null;connectorClassifier=null;classifierSignature="";
+  if(modelPickers.classifier){closeModelPicker(modelPickers.classifier);delete modelPickers.classifier;}
   field("connector-scheduler-status").hidden=true;field("connector-classifier").hidden=true;
   const create=field("connector-new");
   create.disabled=true;
@@ -705,15 +706,16 @@ function connectorPolicy(definition){
 }
 function policyLine(policy){
   return (policy.admission==="automatic"?"Automatic":"Review")+" · "+
-    archiveChoices.find(([key])=>key===policy.archive)[1]+" · "+(policy.delivery_enabled?"Delivery enabled":"Delivery disabled");
+    archiveChoices.find(([key])=>key===policy.archive)[1]+" · "+(policy.delivery_enabled?"Delivery allowed":"No delivery");
 }
 function classifierControl(parent,label,value,options={}){
   const wrap=append(parent,"label",label);
+  wrap.className=options.type==="checkbox"?"classifier-check":"classifier-field";
   const input=append(wrap,options.choices?"select":options.area?"textarea":"input","");
   input.setAttribute("aria-label",label);
   if(options.choices)for(const [key,name] of options.choices)input.append(new Option(name,key));
   else if(options.type)input.type=options.type;
-  if(options.type==="checkbox")input.checked=!!value;else input.value=String(value??"");
+  if(options.type==="checkbox"){input.checked=!!value;wrap.prepend(input);}else input.value=String(value??"");
   if(options.area){input.rows=3;input.maxLength=options.maxLength||4096;}
   if(options.type==="number"){input.step=options.step||"1";if(options.min!=null)input.min=options.min;if(options.max!=null)input.max=options.max;}
   if(options.required)input.required=true;
@@ -730,16 +732,20 @@ function classifierPolicyEditor(parent,value,parentPolicy,{baseline=false,prefix
     const input=classifierControl(fields,label,initial,{choices:baseline?choices:[["","Inherit"],...choices]});
     controls.push({key,input,choices});return input;
   }
-  const admission=pick("admission",(prefix?prefix+" ":"")+"admission",[["automatic","Automatic"],["review","Review"]]);
+  const admission=pick("admission",prefix?prefix+" admission":"Admission",[["automatic","Automatic"],["review","Review"]]);
+  const delivery=pick("delivery_enabled","Allow delivery",[["true","Yes"],["false","No"]]);
+  delivery.title="Allow admitted documents from this source to be offered to authorized consumer subscriptions.";
   const archive=pick("archive","Archive policy",archiveChoices.map(([k,label])=>[k,label]));
-  const delivery=pick("delivery_enabled","Delivery enabled",[["true","Yes"],["false","No"]]);
+  archive.parentElement.classList.add("classifier-archive-field");
   const description=quietText(panel,"");
   const rubric=value.classifier||{},editors=[];
+  append(panel,"h5","Classification criteria");
   for(const [key,label] of rubricFields){
     const group=append(panel,"div","");group.className="classifier-rubric-field";
     const header=append(group,"div","");header.className="row-heading";
     append(header,"strong",label);
     const toggle=baseline?null:classifierControl(header,"Inherit "+label.toLowerCase(),rubric[key]==null,{type:"checkbox"});
+    if(toggle)toggle.parentElement.lastChild.textContent="Inherit";
     let draft=rubric[key]??parentPolicy().classifier[key]??"";
     const input=append(group,"textarea","");input.rows=3;input.maxLength=4096;input.setAttribute("aria-label",label);input.value=draft;
     const refresh=()=>{input.disabled=!!toggle?.checked;if(input.disabled)input.value=parentPolicy().classifier[key]||"";};
@@ -747,10 +753,14 @@ function classifierPolicyEditor(parent,value,parentPolicy,{baseline=false,prefix
     input.oninput=()=>{if(!toggle?.checked)draft=input.value;};
     editors.push({key,read:()=>toggle?.checked?null:input.value,refresh});refresh();
   }
+  const examples=append(panel,"details","");examples.className="classifier-examples-section";
+  append(examples,"summary","Rubric examples");
+  examples.addEventListener("invalid",()=>{examples.open=true;},true);
   for(const [key,label] of exampleGroups){
-    const group=append(panel,"div","");group.className="classifier-example-group";
+    const group=append(examples,"div","");group.className="classifier-example-group";
     const header=append(group,"div","");header.className="row-heading";append(header,"strong",label);
     const toggle=baseline?null:classifierControl(header,"Inherit "+label.toLowerCase(),rubric[key]==null,{type:"checkbox"});
+    if(toggle)toggle.parentElement.lastChild.textContent="Inherit";
     const body=append(group,"div","");body.className="classifier-examples";
     let entries=[],draft=structuredClone(rubric[key]??parentPolicy().classifier[key]??[]),shown=null;
     const readExamples=()=>entries.map(e=>e.read());
@@ -799,6 +809,8 @@ function classifierPolicyEditor(parent,value,parentPolicy,{baseline=false,prefix
     description.textContent=archiveChoices.find(([k])=>k===(archive.value||inherited.archive))?.[2]||"";
     editors.forEach(e=>e.refresh());
   }
+  // A newly entered connector override also updates its author's inherited
+  // labels. Ignore events from a removed provider editor.
   panel.closest("form")?.addEventListener("input",refresh);
   panel.closest("form")?.addEventListener("change",refresh);
   refresh();
@@ -836,48 +848,115 @@ function renderConnectorClassifier(value){
   if(last?.error_code)quietText(panel,"Last classifier failure: "+humanLabel(last.error_code)+" · "+shortDate(last.finished_at)).classList.add("warning-text");
   classificationCounts(panel,connectorClassifier);
 }
+function classifierSection(form,title){
+  const section=append(form,"section","");section.className="classifier-settings-section";
+  append(section,"h4",title);
+  const grid=append(section,"div","");grid.className="classifier-settings-grid";
+  return grid;
+}
+function classifierSlider(parent,label,choices,value,display){
+  // A legacy or CLI-entered value may be between powers of two. Keep it as
+  // a selectable notch so unrelated edits never silently change a budget.
+  const numbers=[...new Set([...choices.filter(v=>v!==null),...(value==null?[]:[value])])].sort((a,b)=>a-b);
+  const values=choices.includes(null)?[null,...numbers]:numbers;
+  const wrap=append(parent,"label","");wrap.className="classifier-slider";
+  const head=append(wrap,"span","");head.className="classifier-slider-heading";
+  append(head,"span",label);
+  const output=append(head,"output","");
+  const input=append(wrap,"input","");input.type="range";input.min="0";input.max=String(values.length-1);input.step="1";
+  input.setAttribute("aria-label",label);input.value=String(Math.max(0,values.indexOf(value)));
+  const read=()=>values[Number(input.value)];
+  const refresh=()=>{const v=read();output.textContent=display(v);input.setAttribute("aria-valuetext",display(v));};
+  input.addEventListener("input",refresh);refresh();
+  return {input,read};
+}
+function powersOfTwo(min,max){
+  const values=[min,max];
+  for(let n=2**Math.ceil(Math.log2(min));n<=max;n*=2)values.push(n);
+  return values;
+}
+function classifierTokenLabel(value){
+  if(value>=1000000)return (value/1000000).toLocaleString(undefined,{maximumFractionDigits:6})+"M";
+  if(value>=1000)return (value/1000).toLocaleString(undefined,{maximumFractionDigits:3})+"k";
+  return formatNumber(value);
+}
+function appendClassifierModel(parent,value){
+  // Reuse the same markup, suggestion cache, keyboard navigation and
+  // reasoning selector as the established reindex model picker.
+  const templates=[field("reindex-model-picker"),field("reindex-reasoning-field"),field("reindex-model-refresh").parentElement];
+  for(const template of templates){
+    const node=template.cloneNode(true);
+    for(const el of [node,...node.querySelectorAll("*")]){
+      for(const attr of ["id","for","aria-controls","aria-describedby","aria-activedescendant"]){
+        if(el.hasAttribute(attr))el.setAttribute(attr,el.getAttribute(attr).replaceAll("reindex-","classifier-"));
+      }
+    }
+    parent.append(node);
+  }
+  field("classifier-model-picker").querySelector("label").textContent="Classifier model";
+  field("classifier-model-options").replaceChildren();
+  field("classifier-model-refresh").disabled=false;
+  initModelPicker("classifier");
+  closeModelPicker(modelPickers.classifier);
+  setModelSelection("classifier",value);
+  updateModelCatalogHints();
+  void loadCodexCatalog();
+}
 function classifierEditor(parent){
   const snapshot=connectorClassifier;
   if(!snapshot)throw Error("Classifier settings unavailable.");
   const panel=append(parent,"div","");panel.className="connector-inline-editor";
   beginConnectorEditor(panel);append(panel,"h3","Collection admission classifier");
-  const form=append(panel,"form","");form.className="form-grid";
+  const form=append(panel,"form","");form.className="classifier-settings-form";
   const config=snapshot.config;
-  const enabled=classifierControl(form,"Enable admission classifier",config.enabled,{type:"checkbox"});
-  const hosted=classifierControl(form,"Allow hosted text inference for this collection",config.allow_hosted,{type:"checkbox"});
-  const model=classifierControl(form,"Classifier model",config.model,{required:true});model.placeholder="codex or openrouter:provider/model";
+  const model=classifierSection(form,"Model");
+  const enabled=classifierControl(model,"Enable admission classifier",config.enabled,{type:"checkbox"});
+  enabled.parentElement.classList.add("classifier-wide");
+  enabled.title="Enabling sends permitted source text to the selected model provider.";
+  appendClassifierModel(model,config.model);
+  const limits=classifierSection(form,"Inference limits"),daily=classifierSection(form,"Daily budget");
   const numeric={};
-  for(const [key,label,min,max,step] of [
-    ["batch_size","Items per inference batch",1,32],["max_item_bytes","Maximum source text bytes",512,65536],
-    ["max_input_tokens","Maximum input tokens",2048,262144],["max_output_tokens","Maximum output tokens",1024,16384],
-    ["daily_requests","Daily inference request limit",1,10000],["daily_tokens","Daily reserved token limit",1024,100000000],
-    ["daily_cost_usd","Daily estimated cost limit (USD)",.000001,10000,"any"],
-    ["input_usd_per_million","Input USD per million tokens (ceiling)",0,10000,"any"],
-    ["output_usd_per_million","Output USD per million tokens (ceiling)",0,10000,"any"],
-    ["review_recovery_days","Review recovery days (retention phase)",1,365]
-  ]){
-    const optional=["daily_cost_usd","input_usd_per_million","output_usd_per_million"].includes(key);
-    numeric[key]=classifierControl(form,label,config[key],{type:"number",min,max,step,required:!optional});
+  for(const [key,label,min,max,display,host] of [
+    ["batch_size","Items per batch",1,32,formatNumber,limits],
+    ["max_item_bytes","Source text limit",512,65536,formatBytes,limits],
+    ["max_input_tokens","Input tokens per batch",2048,262144,classifierTokenLabel,limits],
+    ["max_output_tokens","Output tokens per batch",1024,16384,classifierTokenLabel,limits],
+    ["daily_requests","Requests per day",1,10000,formatNumber,daily],
+    ["daily_tokens","Reserved tokens per day",1024,100000000,classifierTokenLabel,daily]
+  ])numeric[key]=classifierSlider(host,label,powersOfTwo(min,max),config[key],display).read;
+  const cap=classifierSlider(daily,"Estimated daily cost limit",[null,...powersOfTwo(1/64,10000)],config.daily_cost_usd,
+    v=>v==null?"Off":"$"+v.toLocaleString(undefined,{maximumFractionDigits:6}));
+  numeric.daily_cost_usd=cap.read;
+  const priceFields=append(daily,"div","");priceFields.className="classifier-price-fields classifier-wide";
+  for(const [key,label] of [["input_usd_per_million","Input USD / million tokens"],["output_usd_per_million","Output USD / million tokens"]]){
+    const input=classifierControl(priceFields,label,config[key],{type:"number",min:0,max:10000,step:"any"});
+    numeric[key]=()=>input.value===""?null:Number(input.value);
   }
+  const updateCost=()=>{
+    priceFields.hidden=cap.read()==null;
+    for(const input of priceFields.querySelectorAll("input"))input.required=cap.read()!=null;
+  };
+  cap.input.addEventListener("input",updateCost);updateCost();
+  const thresholdGrid=classifierSection(form,"Confidence thresholds");
   const thresholds={};
-  for(const [key,label] of [["relevance_positive","Relevant confidence threshold"],["relevance_negative","Irrelevant confidence threshold"],
-    ["archival","Archival confidence threshold"],["time_sensitivity","Time-sensitivity confidence threshold"]])
-    thresholds[key]=classifierControl(form,label,config.thresholds[key],{type:"number",min:0,max:1,step:"0.01",required:true});
-  quietText(form,"Cost limits use supplied price ceilings. Review recovery days are stored; automatic expiry is not active.");
+  for(const [key,label] of [["relevance_positive","Relevant"],["relevance_negative","Irrelevant"],
+    ["archival","Archival value"],["time_sensitivity","Time sensitivity"]]){
+    thresholds[key]=classifierSlider(thresholdGrid,label,Array.from({length:101},(_,i)=>i/100),
+      config.thresholds[key],v=>(v*100).toLocaleString(undefined,{maximumFractionDigits:4})+"%").read;
+  }
   const readPolicy=classifierPolicyEditor(form,config.defaults,()=>basePolicy,{baseline:true});
   const actions=append(form,"div","");actions.className="toolbar";
   const save=append(actions,"button","Save classifier settings");save.type="submit";save.className="primary";
   const cancel=button(actions,"Cancel",closeConnectorEditor);
   form.onsubmit=report(async()=>{
     if(save.disabled)return;
-    const updated={...config,enabled:enabled.checked,allow_hosted:hosted.checked,model:model.value.trim(),
-      ...Object.fromEntries(Object.entries(numeric).map(([k,el])=>[k,el.value===""?null:Number(el.value)])),
-      thresholds:Object.fromEntries(Object.entries(thresholds).map(([k,el])=>[k,Number(el.value)])),defaults:readPolicy()};
-    if(updated.enabled&&!updated.allow_hosted)throw Error("Explicit hosted text egress permission is required.");
+    const updated={...config,enabled:enabled.checked,allow_hosted:enabled.checked,model:modelSelection("classifier"),
+      ...Object.fromEntries(Object.entries(numeric).map(([k,read])=>[k,read()])),
+      thresholds:Object.fromEntries(Object.entries(thresholds).map(([k,read])=>[k,read()])),defaults:readPolicy()};
     save.disabled=cancel.disabled=true;
     try{
       connectorClassifier=await call("/api/v2/connectors/classifier",{revision:snapshot.revision,config:updated});
-      closeConnectorEditor();field("status").textContent="Classifier settings saved. Existing items are unchanged.";
+      closeConnectorEditor();field("status").textContent="Classifier settings saved.";
     }finally{save.disabled=cancel.disabled=false;}
   });
 }
@@ -1218,10 +1297,14 @@ function beginConnectorEditor(panel){
   if(connectorEditPanel?.isConnected&&connectorEditPanel.querySelector("form"))
     throw Error("Save or cancel the open connector editor first.");
   connectorEditPanel=panel;panel.replaceChildren();
+  classifierSignature="";
   for(const control of document.querySelectorAll("#connector-list button,#connector-new,#connector-classifier button"))control.disabled=true;
 }
 function closeConnectorEditor(){
   const panel=connectorEditPanel;connectorEditPanel=null;
+  if(modelPickers.classifier&&panel?.contains(modelPickers.classifier.container)){
+    closeModelPicker(modelPickers.classifier);delete modelPickers.classifier;
+  }
   panel?.replaceChildren();connectorSignature="";classifierSignature="";
   renderConnectorClassifier(connectorClassifier);
   renderConnectors(connectorItems);
@@ -1552,10 +1635,8 @@ function connectorEditor(item,host=null,before=null) {
     save.disabled=cancel.disabled=true;form.setAttribute("aria-busy","true");
     try{
       const saved=await call("/api/v2/connectors/configure",{definition:updated,revision:item?.revision??null});
-      connectorEditPanel=null;panel.replaceChildren();
-      connectorItems=[...connectorItems.filter(x=>x.id!==saved.id),saved];connectorSignature="";
-      renderConnectors(connectorItems);
-      updateConnectorCreate();
+      connectorItems=[...connectorItems.filter(x=>x.id!==saved.id),saved];
+      closeConnectorEditor();
       try{await refreshConnectors();}catch{/* committed result already shown */}
       field("status").textContent="Connector configuration saved.";
     }finally{
@@ -1584,9 +1665,8 @@ function authorEditor(item,author,host,before=null){
     save.disabled=cancel.disabled=true;form.setAttribute("aria-busy","true");
     try{
       const saved=await call("/api/v2/connectors/configure",{definition:updated,revision:item.revision});
-      connectorEditPanel=null;panel.replaceChildren();
-      connectorItems=connectorItems.map(x=>x.id===saved.id?saved:x);connectorSignature="";
-      renderConnectors(connectorItems);updateConnectorCreate();
+      connectorItems=connectorItems.map(x=>x.id===saved.id?saved:x);
+      closeConnectorEditor();
       try{await refreshConnectors();}catch{/* committed result already shown */}
       field("status").textContent=author?"Author configuration saved.":"Author added.";
     }finally{save.disabled=cancel.disabled=false;form.removeAttribute("aria-busy");}
@@ -1660,6 +1740,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       if(entries.length>=100)throw Error("Maximum 100 accounts.");
       const row=append(rows,"fieldset","");append(row,"legend","Watched account");
       const url=control(row,"Author profile URL",value.author_url,{type:"url",required:true,maxLength:2048});
+      url.parentElement.classList.add("provider-wide");
       const reason=control(row,"Monitoring reason (optional)",value.monitoring_reason||"",{area:true,maxLength:2048});
       reason.parentElement.classList.add("monitoring-reason-field");
       reason.placeholder="Why this author matters to this collection";
@@ -1696,12 +1777,13 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       const policy=classifierPolicyEditor(row,value.policy??legacySourcePolicy(value.admission),policyParent,{prefix:"Account"});
       const entry={row,url,media,image,video,thread,replies,policy,reason,initial,days,interval,updateMedia,existing,value};entries.push(entry);
       if(existing){
-        url.disabled=true;
+        // FxTwitter lookup can be case-sensitive. Permit spelling-case
+        // corrections inline, without a separate unlock button or identity change.
+        const validateHandle=()=>url.setCustomValidity(url.value.toLowerCase()===value.author_url.toLowerCase()?"":
+          "Only capitalization can change. Remove and add a different author.");
+        url.addEventListener("input",validateHandle);
+        url.title="Only handle capitalization can change for an existing author.";
         replies.disabled=!!authorStates.find(a=>a.author_url===value.author_url)?.window_begin;
-        button(row,"Correct handle capitalization",()=>{
-          url.disabled=false;url.focus();
-        },"quiet");
-        url.title="Only capitalization corrections of the same account are allowed; remove and add to replace it.";
       }
       if(!focused)button(row,"Remove account",()=>{
         if(existing&&!confirm("Stop monitoring this author? Saved and staged posts remain. Re-adding starts a new collection window."))return;
@@ -2070,7 +2152,7 @@ function stageStatus(panel,item){
     const progress=append(panel,"progress","");progress.className="stage-progress";progress.setAttribute("aria-label",label);
   }
 }
-function stageKey(item){return JSON.stringify([item.candidate_id,item.state,item.retrieval,item.revision,item.auto_acquire,!!item.tweet_preview,item.classifications]);}
+function stageKey(item){return JSON.stringify([item.candidate_id,item.state,item.retrieval,item.revision,item.auto_acquire,!!item.tweet_preview,item.classifications??[]]);}
 function showAdmissionAssessment(parent,item){
   const value=item.classifications?.[0];
   if(!value)return;
@@ -2086,24 +2168,77 @@ function showAdmissionAssessment(parent,item){
   if(value.rationale)quietText(panel,value.rationale);
   if(value.outcome==="delivery_pending")quietText(panel,"Relevant non-archival material; held privately until delivery-only admission is available.");
 }
+function showTweetPost(target,value,{detail=false,author=false}={}){
+  if(author)append(target,"strong",[value.author,value.handle?"@"+value.handle:null].filter(Boolean).join(" · "));
+  quietText(target,shortDate(value.published_at));
+  append(target,"p",value.text).className="staged-tweet-text";
+  if(value.truncated)quietText(target,detail?"Preview limited; see original post.":"Loading the longer preview…");
+  if(value.has_media)quietText(target,"Media present");
+  link(target,"View original post",value.url);
+}
+function showReplyContext(context,reference,post,retained=true){
+  context.replaceChildren();
+  append(context,"strong","Replied-to post"+(!retained&&post?" · Live preview":""));
+  if(post)showTweetPost(context,post,{detail:true,author:true});
+  else link(context,"View replied-to post",reference.url);
+}
 function showTweetPreview(parent,preview,{detail=false}={}){
   const body=append(parent,"div","");body.className="staged-tweet-preview";
-  function post(target,value){
-    const author=[value.author,value.handle?"@"+value.handle:null].filter(Boolean).join(" · ");
-    if(detail)append(target,"strong",author);
-    quietText(target,shortDate(value.published_at));
-    append(target,"p",value.text).className="staged-tweet-text";
-    if(value.truncated)quietText(target,detail?"Preview limit reached. Original evidence is available below.":"Loading the longer preview…");
-    if(value.has_media)quietText(target,"Media present in timeline record.");
-    link(target,"View original post",value.url);
+  if(preview.reply_to){
+    const context=append(body,"blockquote","");context.className="staged-reply-context";
+    showReplyContext(context,preview.reply_to,preview.reply_to.post);
   }
-  post(body,preview);
-  if(preview.quote){
-    const quote=append(body,"blockquote","");
+  showTweetPost(body,preview,{detail,author:detail});
+  if(preview.quote&&preview.quote.url!==preview.reply_to?.post?.url){
+    const quote=append(body,"blockquote","");quote.className="staged-quote-context";
     append(quote,"strong","Quoted post · "+[preview.quote.author,"@"+preview.quote.handle].filter(Boolean).join(" · "));
-    post(quote,preview.quote);
+    showTweetPost(quote,preview.quote,{detail});
   }
   return body;
+}
+let replyPreviewBusy=false;
+const replyPreviewCache=new Map(),replyPreviewCooldown=new Map();
+function queueReplyContext(card,item){
+  const reference=(item.tweet_preview||item.reply_preview)?.reply_to;
+  if(!reference||reference.post||!["inbox","filtered"].includes(item.state))return;
+  const context=card.row.querySelector(".staged-reply-context");
+  if(!context)return;
+  const scope=browserSession?.installation+"|"+selectedCollection;
+  card.replyContext={reference,context,item,scope,state:"queued"};
+  void pumpReplyContexts();
+}
+async function pumpReplyContexts(){
+  if(replyPreviewBusy||activePage!=="staging-page"||document.hidden||sessionSuspended)return;
+  replyPreviewBusy=true;
+  try{
+    while(activePage==="staging-page"&&!document.hidden&&!sessionSuspended){
+      const card=[...stageCards.values()].find(c=>c.replyContext?.state==="queued"&&c.row.isConnected);
+      if(!card)break;
+      const pending=card.replyContext,{reference,context,item,scope}=pending;
+      const valid=()=>scope===browserSession?.installation+"|"+selectedCollection&&
+        stageCards.get(item.candidate_id)===card&&context.isConnected;
+      pending.state="loading";
+      const key=scope+"|"+reference.url;
+      let response=replyPreviewCache.get(key);
+      if(!response&&(replyPreviewCooldown.get(scope)||0)<=Date.now()){
+        try{
+          response=await call("/api/v2/staging/"+item.candidate_id+"/reply-context",{revision:item.revision});
+          if(response?.rate_limited)replyPreviewCooldown.set(scope,Date.now()+300000);
+          if(response?.post){
+            replyPreviewCache.set(key,response);
+            if(replyPreviewCache.size>128)replyPreviewCache.delete(replyPreviewCache.keys().next().value);
+          }
+        }catch{/* Parent availability never blocks review or Save. */}
+      }
+      pending.state="done";
+      if(valid()){
+        showReplyContext(context,reference,response?.post,response?.retained);
+        if(!response?.post){
+          const retry=button(context,"Load replied-to post",()=>{pending.state="queued";retry.disabled=true;void pumpReplyContexts();},"quiet");
+        }
+      }
+    }
+  }finally{replyPreviewBusy=false;}
 }
 function canSaveTimeline(item){
   return !!item.tweet_preview&&item.state==="inbox"&&!awaitingAcquisition(item)&&
@@ -2197,6 +2332,7 @@ async function list(offset=0,refresh=false){
   updateBulk();
   next=data.next_offset;field("next").hidden=next===null;
   void pumpStageCards();
+  void pumpReplyContexts();
 }
 async function reviewAction(item,action,approval=false,actionId=requestId()){
   return call("/api/v2/staging/"+item.candidate_id+"/actions",
@@ -2245,13 +2381,16 @@ async function loadStageCard(card){
       return;
     }
     panel.replaceChildren();
-    if(item.tweet_preview){
+    const tweet=item.tweet_preview||item.reply_preview;
+    if(tweet){
       const listed=card.row.querySelector(".staged-tweet-preview");
-      // Prefer the verified acquired representation. Otherwise show the
-      // retained timeline text once, using the longer available preview.
-      if(item.outputs?.some(output=>output.preview!==undefined))listed?.remove();
-      else if(card.item.tweet_preview?.truncated||card.item.tweet_preview?.quote?.truncated||!listed){
-        listed?.remove();showTweetPreview(panel,item.tweet_preview,{detail:true});
+      // Replies show the focal post and its immediate parent, even when
+      // the full thread has been acquired. Keep the exact Markdown download.
+      if(!tweet.reply_to&&item.outputs?.some(output=>output.preview!==undefined))listed?.remove();
+      else if(card.item.tweet_preview?.truncated||card.item.tweet_preview?.quote?.truncated||
+              card.item.tweet_preview?.reply_to?.post?.truncated||
+              !!tweet.reply_to?.post!==!!card.item.tweet_preview?.reply_to?.post||!listed){
+        listed?.remove();showTweetPreview(panel,tweet,{detail:true});
       }
     }else if(item.retrieval==="unacquired")quietText(panel,"No acquired content. Acquire it before approval.");
     if(["failed","uncertain"].includes(item.retrieval))quietText(panel,"No verified prepared content. Retry acquisition explicitly if desired.");
@@ -2261,20 +2400,23 @@ async function loadStageCard(card){
       if(!valid())return;
       if(item.outputs.length>1)append(panel,"h4",output.metadata?.title||"Document "+(i+1));
       if(output.preview!==undefined){
-        const section=append(panel,"div","");section.className="stage-document";
         const selector={revision:String(item.revision),output:String(i+1)};
-        let nodes=output.preview_nodes,truncated=output.preview_truncated;
-        // Keep one reader per output. Expand the bounded initial summary
-        // automatically, with at most four 64 KiB previews per review.
-        if(truncated&&i<4){
-          quietText(section,"Loading acquired text…");
-          try{const full=await call(base+"/preview?"+new URLSearchParams(selector));nodes=full.nodes;truncated=full.truncated;}
-          catch(error){if(valid())quietText(section,"Could not load the longer preview: "+error.message);}
-          if(!valid())return;
-          section.replaceChildren();
+        const compactReply=!!tweet?.reply_to&&item.outputs.length===1;
+        if(!compactReply){
+          const section=append(panel,"div","");section.className="stage-document";
+          let nodes=output.preview_nodes,truncated=output.preview_truncated;
+          // Keep one reader per output. Expand the bounded initial summary
+          // automatically, with at most four 64 KiB previews per review.
+          if(truncated&&i<4){
+            quietText(section,"Loading acquired text…");
+            try{const full=await call(base+"/preview?"+new URLSearchParams(selector));nodes=full.nodes;truncated=full.truncated;}
+            catch(error){if(valid())quietText(section,"Could not load the longer preview: "+error.message);}
+            if(!valid())return;
+            section.replaceChildren();
+          }
+          renderSourceMarkdown(section,nodes);
+          if(truncated)quietText(section,"Preview limited; download the acquired Markdown for the rest.");
         }
-        renderSourceMarkdown(section,nodes);
-        if(truncated)quietText(section,"Preview limited; download the acquired Markdown for the rest.");
         artifacts.push({label:item.outputs.length>1?"Document "+(i+1)+" Markdown":"Acquired Markdown",url:base+"/artifact?"+new URLSearchParams({...selector,role:"markdown",name:"document.md"})});
         for(const asset of output.artifacts||[])artifacts.push({label:asset.name,url:base+"/artifact?"+new URLSearchParams({...selector,role:asset.role,name:asset.name,output:String(i+1)})});
       }
@@ -2332,6 +2474,7 @@ async function loadStageCard(card){
       if(action==="refresh")control.title="Recheck the accepted-source baseline without downloading again.";
     }
     card.state="loaded";
+    queueReplyContext(card,item);
   }catch(error){
     if(valid()){
       card.state="error";panel.replaceChildren();card.footer.replaceChildren();
@@ -3233,7 +3376,7 @@ function openModelPicker(p,all=false){
 }
 function renderModelCatalog(){
   updateModelCatalogHints();
-  for(const p of Object.values(modelPickers))renderModelPicker(p);
+  for(const prefix of activeModelPrefixes())renderModelPicker(modelPickers[prefix]);
 }
 function updateModelCatalogHints(){
   const catalog=codexCatalog;
@@ -3249,7 +3392,7 @@ function updateModelCatalogHints(){
     bundled_command_failed:"Installed CLI rejected the bundled catalog command.",
     bundled_unreadable:"Bundled catalog could not be read.",
     bundled_empty:"Bundled catalog contains no picker-visible text models."};
-  for(const prefix of ["index","dossier","reindex"]){
+  for(const prefix of activeModelPrefixes()){
     const input=field(prefix+"-model"),chosen=input.value.trim();
     const match=catalog?.models?.find(m=>m.value===chosen||(chosen==="codex"&&m.id===catalog?.configured_model));
     updateReasoningPicker(prefix);
@@ -3278,7 +3421,7 @@ async function loadCodexCatalog(force=false){
   if(!force&&codexCatalogCheckedAt&&Date.now()-codexCatalogCheckedAt<300000)return;
   const installation=browserSession?.installation;
   if(!installation||sessionSuspended)return;
-  for(const prefix of ["index","dossier","reindex"]){
+  for(const prefix of activeModelPrefixes()){
     field(prefix+"-model-refresh").disabled=true;
     field(prefix+"-model-catalog-status").textContent="Reading Codex model catalog…";
   }
@@ -3290,14 +3433,17 @@ async function loadCodexCatalog(force=false){
     }catch{
       if(browserSession?.installation===installation)codexCatalogFailed=true;
     }finally{
-      for(const prefix of ["index","dossier","reindex"])field(prefix+"-model-refresh").disabled=false;
+      for(const prefix of activeModelPrefixes())field(prefix+"-model-refresh").disabled=false;
       codexCatalogRequest=null;
       if(browserSession?.installation===installation)renderModelCatalog();
     }
   })();
   return codexCatalogRequest;
 }
-for(const prefix of ["index","dossier","reindex"]){
+function activeModelPrefixes(){
+  return Object.keys(modelPickers).filter(prefix=>modelPickers[prefix].container.isConnected);
+}
+function initModelPicker(prefix){
   const p=modelPickers[prefix]={prefix,input:field(prefix+"-model"),browse:field(prefix+"-model-browse"),
     list:field(prefix+"-model-options"),container:field(prefix+"-model-picker"),open:false,all:false,active:-1,matches:[]};
   p.input.addEventListener("focus",()=>{
@@ -3337,8 +3483,11 @@ for(const prefix of ["index","dossier","reindex"]){
   field(prefix+"-reasoning").onchange=()=>updateModelCatalogHints();
   updateReasoningPicker(prefix,"");
 }
+for(const prefix of ["index","dossier","reindex"])initModelPicker(prefix);
 document.addEventListener("pointerdown",event=>{
-  for(const p of Object.values(modelPickers))if(p.open&&!p.container.contains(event.target))closeModelPicker(p);
+  for(const prefix of activeModelPrefixes()){
+    const p=modelPickers[prefix];if(p.open&&!p.container.contains(event.target))closeModelPicker(p);
+  }
 });
 const countOf=n=>Number(n||0).toLocaleString();
 function indexTable(panel,headers,rows) {

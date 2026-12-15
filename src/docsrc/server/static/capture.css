@@ -221,10 +221,14 @@ pre.source-preview{font:14px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",sys
 .form-grid>.author-provider-fields{grid-column:1/-1;min-width:0}
 .provider-fields>label{display:flex;flex-direction:column;align-items:stretch;flex:1 1 200px;margin:0}
 .provider-rows{width:100%;display:grid;gap:12px}
-.provider-row,.provider-rows>fieldset{display:flex;flex-wrap:wrap;align-items:center;gap:10px;background:var(--surface-2);border:1px solid var(--border);border-radius:9px;padding:12px}
+.provider-row,.provider-rows>fieldset{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:start;gap:12px;background:var(--surface-2);border:1px solid var(--border);border-radius:9px;padding:12px;min-width:0}
 .provider-row label,.provider-rows label{margin:0}
-.provider-rows .monitoring-reason-field{width:100%;display:flex;flex-direction:column;align-items:stretch}
+.provider-row>label,.provider-rows>fieldset>label{display:flex;flex-direction:column;align-items:stretch;gap:5px;min-width:0}
+.provider-row>label:has(input[type=checkbox]),.provider-rows>fieldset>label:has(input[type=checkbox]){flex-direction:row;align-items:center;justify-content:flex-start}
+.provider-rows :is(.provider-wide,.monitoring-reason-field,.classifier-policy-editor){grid-column:1/-1;min-width:0;width:100%}
 .provider-rows .monitoring-reason-field textarea{width:100%}
+.provider-rows>fieldset>button,.provider-row>button{grid-column:1/-1;justify-self:start}
+@media(max-width:600px){.provider-row,.provider-rows>fieldset{grid-template-columns:minmax(0,1fr)}}
 .watched-authors{display:grid;gap:8px;margin:12px 0}
 .watched-author{border:1px solid var(--border);border-radius:8px;padding:14px 16px;background:var(--surface-2);min-width:0}
 .watched-author .row-heading{align-items:center;margin-bottom:6px}
@@ -667,12 +671,32 @@ pre.source-preview{font:14px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",sys
 }
 
 /* Admission policy/rubric controls share the connector form layout. */
-.classifier-policy-editor{grid-column:1/-1;min-width:0;display:grid;gap:12px;border-top:1px solid var(--border);padding-top:12px}
-.classifier-policy-fields,.classifier-example{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,220px),1fr));gap:10px;align-items:start}
-.classifier-policy-fields label,.classifier-example label{min-width:0;display:flex;flex-direction:column;gap:4px}
+.classifier-settings-form{display:grid;gap:14px;min-width:0}
+.classifier-settings-section{min-width:0;padding:12px 0 0;border-top:1px solid var(--border)}
+.classifier-settings-section h4,.classifier-policy-editor h4,.classifier-policy-editor h5{margin:0 0 8px}
+.classifier-settings-grid,.classifier-policy-fields,.classifier-example,.classifier-price-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 16px;align-items:start;min-width:0}
+.classifier-wide,.classifier-archive-field,.classifier-example-text,.classifier-settings-grid>.model-catalog-help{grid-column:1/-1}
+.classifier-field,.classifier-settings-grid>label.model-reasoning,.classifier-policy-fields label,.classifier-example label{min-width:0;display:flex;flex-direction:column;align-items:stretch;gap:5px;margin:0;text-align:left}
+.classifier-field :is(input,select,textarea),.classifier-settings-grid select{width:100%;min-width:0}
+label.classifier-check{display:flex;flex-direction:row;align-items:center;justify-content:flex-start;gap:7px;margin:0}
+.classifier-slider{display:flex;flex-direction:column;align-items:stretch;gap:4px;min-width:0;margin:0}
+.classifier-slider-heading{display:flex;justify-content:space-between;gap:8px;align-items:baseline}
+.classifier-slider output{color:var(--text);font-variant-numeric:tabular-nums;white-space:nowrap;font-weight:600}
+.classifier-slider input[type=range]{width:100%;accent-color:var(--accent);border:0;background:transparent;padding:0;cursor:pointer;min-height:20px}
+.classifier-policy-editor{grid-column:1/-1;min-width:0;width:100%;display:grid;gap:10px;border-top:1px solid var(--border);padding-top:12px}
+.classifier-policy-editor>p{margin:0}
 .classifier-policy-editor textarea{width:100%;box-sizing:border-box;resize:vertical}
 .classifier-rubric-field,.classifier-example-group{min-width:0;display:grid;gap:6px}
-.classifier-example-text{grid-column:1/-1}
+.classifier-policy-editor .row-heading{align-items:center;gap:6px}
+.classifier-policy-editor .row-heading strong{font-size:13px}
 .classifier-example{padding:8px 0;border-bottom:1px solid var(--border)}
+.classifier-examples-section{min-width:0;padding:8px 10px;border:1px solid var(--border);border-radius:var(--control-radius)}
+.classifier-examples-section>summary{font-weight:600;cursor:pointer}
+.classifier-example-group{margin-top:12px}
 .classifier-example-group>.row-heading{margin-bottom:4px}
+.classifier-example-group p{margin:3px 0}
 .stage-classification{margin-top:8px;padding:8px 0;border-top:1px solid var(--border)}
+@media(max-width:600px){.classifier-settings-grid,.classifier-policy-fields,.classifier-example,.classifier-price-fields{grid-template-columns:minmax(0,1fr)}}
+
+.staged-reply-context{margin:8px 0 12px;padding:8px 12px;border-left:2px solid var(--border-strong);background:var(--surface-3);overflow-wrap:anywhere}
+.staged-reply-context>button{margin:5px 0 0}
