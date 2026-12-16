@@ -552,7 +552,11 @@ class TimelineTest(unittest.TestCase):
                 settings={"accounts":[{"author_url":"https://x.com/fixture","media":"none"}]}))
             self.assertIsNone(scheduler.poll(owner,"reference-twitter")["error_code"])
             stage=Staging(lib)
-            self.assertEqual(len(stage.list(owner,query="distinctive focal",author="@fixture")["items"]),1)
+            self.assertEqual(len(stage.list(owner,query="distinctive focal",author="@fixture",kind="tweet")["items"]),1)
+            self.assertEqual(stage.list(owner,kind="tweet")["total"],1)
+            self.assertEqual(stage.list(owner,kind="publication")["total"],0)
+            self.assertIn("@fixture",stage.suggestions(owner)["authors"])
+            self.assertNotIn("@quoted",stage.suggestions(owner)["authors"])
             self.assertEqual(stage.list(owner,query="quoted separate")["items"],[])
             self.assertEqual(stage.list(owner,author="@quoted")["items"],[])
             selected=stage.list(owner,query="distinctive focal",author="@fixture",selection=True)["items"]

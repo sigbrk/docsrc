@@ -29,26 +29,31 @@ TAG_ORIGINS = frozenset({"all", "manual", "semantic"})
 
 
 def classify_packet(packet: DocumentPacket, namespace: str) -> str:
+    return classify_metadata(namespace,packet.coverage,packet.provenance.producer)
+
+
+def classify_metadata(namespace: str, coverage: str, producer: str) -> str:
+    """Shared document category, including metadata-only staged packet plans."""
     if namespace in {"tweet_status", "tweet_screenshot"}:
         return "tweet"
-    legacy_kind=packet.provenance.producer.removeprefix("legacy-ingest-")
-    if packet.provenance.producer.startswith("legacy-ingest-") and legacy_kind in {"website","document","book","clipping","image","transcript"}:
+    legacy_kind=producer.removeprefix("legacy-ingest-")
+    if producer.startswith("legacy-ingest-") and legacy_kind in {"website","document","book","clipping","image","transcript"}:
         return legacy_kind
     if namespace in {"web", "reddit_post"}:
         return "website"
     if namespace in {"pubmed", "doi"}:
         return "publication"
     if namespace == "feed_item":
-        return "transcript" if packet.coverage == "transcript" else "feed"
-    if packet.coverage == "bookmark":
+        return "transcript" if coverage == "transcript" else "feed"
+    if coverage == "bookmark":
         return "bookmark"
-    if packet.coverage == "transcript":
+    if coverage == "transcript":
         return "transcript"
-    if packet.provenance.producer in {"native-pdf-book", "native-epub", "native-calibre-ebook"}:
+    if producer in {"native-pdf-book", "native-epub", "native-calibre-ebook"}:
         return "book"
-    if packet.provenance.producer == "native-clipping":
+    if producer == "native-clipping":
         return "clipping"
-    if packet.provenance.producer == "native-local-ocr" or packet.coverage == "image":
+    if producer == "native-local-ocr" or coverage == "image":
         return "image"
     if namespace == "file":
         return "document"
@@ -309,10 +314,10 @@ class Catalog:
                 (*args,max_sources if max_sources is not None else -1)))
         return result
 
-    def rows(self, actor: Actor, selection: Selection, collection: str = "reference",
+    def _rows_sql(self, actor: Actor, selection: Selection, collection: str = "reference",
              *, query: str | None = None, limit: int = 100, offset: int = 0,
              semantic_unindexed: bool = False,
-             version_ids: tuple[str, ...] | None = None, tag_origin: str = "all") -> list[dict]:
+             version_ids: tuple[str, ...] | None = None, tag_origin: str = "all"):
         actor.require(collection)
         if not 1 <= limit <= 10001 or not 0 <= offset <= 1_000_000:
             raise ValueError("invalid library page")
@@ -382,7 +387,7 @@ class Catalog:
             # Multiple independent signals outrank isolated hits. Preserve
             # ordinary FTS BM25 ordering when no semantic metadata matches.
             order="(2*topic_match+summary_match+lexical_match) DESC,score,s.id"
-        sql=prefix+"""SELECT s.id AS source_id,s.namespace,s.external_id,v.id AS version_id,
+        columns="""SELECT s.id AS source_id,s.namespace,s.external_id,v.id AS version_id,
                   v.coverage,v.metadata,v.accepted_at,c.kind,c.date_key,c.year,a.path AS markdown_path,
                   a.sha256 AS markdown_sha256,coalesce(p.path,a.path) AS visible_markdown_path,
                   sc.summary AS semantic_summary,
@@ -391,21 +396,37 @@ class Catalog:
                     ON (st.collection,st.id)=(sta.collection,sta.topic_id)
                     WHERE sta.collection=s.collection AND sta.source_id=s.id AND sc.version_id=v.id
                     ORDER BY st.path)) AS semantic_tags,"""+signals+"""
-               FROM sources s JOIN versions v ON v.id=s.current_version_id
+        """
+        source=""" FROM sources s JOIN versions v ON v.id=s.current_version_id
                JOIN library_catalog c ON c.source_id=s.id AND c.version_id=v.id
                JOIN artifacts a ON a.version_id=v.id AND a.role='markdown'
                LEFT JOIN semantic_note_projections p ON (p.collection,p.source_id,p.version_id)=(s.collection,s.id,v.id)
                LEFT JOIN semantic_classifications sc ON (sc.collection,sc.source_id,sc.version_id)=(s.collection,s.id,v.id)"""+joins+"""
-               WHERE """+" AND ".join(conditions)+" ORDER BY "+order+" LIMIT ? OFFSET ?"
+               WHERE """+" AND ".join(conditions)
+        return (prefix+columns+source+" ORDER BY "+order+" LIMIT ? OFFSET ?",
+                (*leading,*args,limit,offset),prefix+"SELECT count(*)"+source,(*leading,*args))
+
+    def rows(self, actor: Actor, selection: Selection, collection: str = "reference",
+             *, query: str | None = None, limit: int = 100, offset: int = 0,
+             semantic_unindexed: bool = False,
+             version_ids: tuple[str, ...] | None = None, tag_origin: str = "all") -> list[dict]:
+        sql,args,_,_=self._rows_sql(actor,selection,collection,query=query,limit=limit,offset=offset,
+            semantic_unindexed=semantic_unindexed,version_ids=version_ids,tag_origin=tag_origin)
+        return self._page_rows(sql,args)
+
+    def _page_rows(self,sql,args) -> list[dict]:
         return [{**dict(r),"metadata":json.loads(r["metadata"]),"semantic_tags":json.loads(r["semantic_tags"])}
-                for r in self.db.execute(sql,(*leading,*args,limit,offset))]
+                for r in self.db.execute(sql,args)]
 
     def search(self, actor: Actor, selection: Selection = Selection(), collection: str = "reference",
                *, query: str | None = None, limit: int = 50, offset: int = 0,
                dashboard_preview: Callable[[bytes,str],dict] | None = None, tag_origin: str = "all") -> dict:
         if not 1<=limit<=100:
             raise ValueError("search limit must be 1–100")
-        rows=self.rows(actor,selection,collection,query=query,limit=limit+1,offset=offset,tag_origin=tag_origin)
+        sql,args,count_sql,count_args=self._rows_sql(actor,selection,collection,query=query,
+            limit=limit+1,offset=offset,tag_origin=tag_origin)
+        rows=self._page_rows(sql,args)
+        total=len(rows) if not offset and len(rows)<=limit else self.db.execute(count_sql,count_args).fetchone()[0]
         for row in rows[:limit]:
             if dashboard_preview is not None:
                 row["version_count"]=self.db.execute(
@@ -418,7 +439,7 @@ class Catalog:
             if dashboard_preview is not None:
                 row["preview"]=dashboard_preview(verified,row["kind"])
         return {"items":rows[:limit],"next_offset":offset+limit if len(rows)>limit else None,
-                "unindexed":self.missing_count(actor,collection),
+                "total":total,"unindexed":self.missing_count(actor,collection),
                 "semantic_coverage":self.semantic_coverage(actor,selection,collection,tag_origin=tag_origin)}
 
     def rebuild(self, actor: Actor, collection: str = "reference") -> dict:

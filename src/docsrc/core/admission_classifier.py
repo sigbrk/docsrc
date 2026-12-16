@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections import Counter
 from datetime import datetime,timedelta,timezone
 import json
+from pathlib import Path
 import re
 from typing import Callable
 from uuid import uuid4
@@ -127,11 +128,12 @@ AUDIT_OUTCOMES={
 
 
 def audit(library,actor: Actor,collection: str,*,days: int|None=None,
-          limit: int=25,offset: int=0,now: datetime|None=None,outcome: str="all",query: str="",author: str="") -> dict:
+          limit: int=25,offset: int=0,now: datetime|None=None,outcome: str="all",query: str="",author: str="",kind: str="") -> dict:
     actor.require(collection)
     if not actor.can_manage_identity or not actor.can_review:
         raise CoreError("classifier audit requires owner access")
-    if (days is not None and not 1<=days<=365) or not 1<=limit<=100 or offset<0 or outcome not in AUDIT_OUTCOMES or len(query)>200 or len(author)>200:
+    from .catalog import FILTER_KINDS
+    if (kind and kind not in FILTER_KINDS) or (days is not None and not 1<=days<=365) or not 1<=limit<=100 or offset<0 or outcome not in AUDIT_OUTCOMES or len(query)>200 or len(author)>200:
         raise ValueError("invalid classifier audit window, outcome or pagination")
     retained=settings(library.db,collection)[1].audit_retention_days
     window=min(days or retained,retained)
@@ -139,17 +141,30 @@ def audit(library,actor: Actor,collection: str,*,days: int|None=None,
     cutoff=_stamp(instant-timedelta(days=window))
     # Connect the exact original saved or transient receipt to its consumer
     # offers. Approval by the classifier is not a consumer acknowledgement.
-    author=author.strip().lower().removeprefix("@")
+    author=author.strip().lower()
+    exact_handle=author.startswith(("@","https://x.com/","https://twitter.com/"))
+    author=author.removeprefix("@")
     if author.startswith(("https://x.com/","https://twitter.com/")):
         author=author.split("/",3)[-1].rstrip("/")
-    rows=library.db.execute("""WITH recent AS (
+    sql="""WITH recent AS (
         SELECT a.*,d.author_key,d.model,d.effective,d.policy FROM admission_audit a
         JOIN admission_decisions d USING (collection,actor,request_id)
         WHERE a.collection=? AND a.acted_at>?
         AND (?='' OR instr(lower(a.evidence),?)>0 OR instr(lower(coalesce(d.author_key,'')),?)>0)
-        AND (?='' OR instr(lower(coalesce(d.author_key,'')),?)>0
-            OR instr(lower(coalesce(json_extract(a.evidence,'$.authors'),'')),?)>0
-            OR lower(json_extract(a.evidence,'$.tweet_preview.handle'))=?)
+        AND (?='' OR CASE WHEN ? THEN lower(d.author_key) IN (?,?) OR lower(json_extract(a.evidence,'$.tweet_preview.handle'))=?
+            OR instr(lower(coalesce(json_extract(a.evidence,'$.source_url'),'')),?)=1
+            OR instr(lower(coalesce(json_extract(a.evidence,'$.source_url'),'')),?)=1
+            ELSE instr(lower(coalesce(d.author_key,'')),?)>0
+            OR EXISTS (SELECT 1 FROM json_each(a.evidence,'$.authors') x WHERE instr(lower(x.value),?)>0)
+            OR lower(json_extract(a.evidence,'$.tweet_preview.handle'))=? END)
+        AND (?='' OR CASE WHEN substr(?,1,5)='file:' THEN EXISTS (
+            SELECT 1 FROM json_each(a.evidence,'$.file_types') f WHERE f.value=substr(?,6))
+            ELSE coalesce(json_extract(a.evidence,'$.document_kind'),
+                CASE WHEN json_extract(a.evidence,'$.tweet_preview') IS NOT NULL
+                  OR lower(d.author_key) LIKE 'https://x.com/%'
+                  OR lower(json_extract(a.evidence,'$.source_url')) LIKE 'https://x.com/%/status/%'
+                  OR lower(json_extract(a.evidence,'$.source_url')) LIKE 'https://twitter.com/%/status/%' THEN 'tweet'
+                END)=? END)
     ), bound AS (
         SELECT a.collection,a.actor,a.request_id,r.version_id FROM recent a
         JOIN requests r ON (r.collection,r.actor,r.id)=(a.collection,a.actor,a.request_id)
@@ -196,8 +211,12 @@ def audit(library,actor: Actor,collection: str,*,days: int|None=None,
     LEFT JOIN summary s USING (actor,request_id)
     LEFT JOIN stage_requests r ON a.action='forwarded_review' AND (r.collection,r.actor,r.id)=(a.collection,a.actor,a.request_id)
     LEFT JOIN stage_candidates c ON (c.collection,c.id)=(r.collection,r.candidate_id)
-    WHERE """+AUDIT_OUTCOMES[outcome]+""" ORDER BY a.acted_at DESC,a.actor,a.request_id
-    LIMIT ? OFFSET ?""",(collection,cutoff,*([query.strip().lower()]*3),*([author]*4),_stamp(instant),limit+1,offset)).fetchall()
+    WHERE """+AUDIT_OUTCOMES[outcome]
+    args=(collection,cutoff,*([query.strip().lower()]*3),author,exact_handle,author,"https://x.com/"+author,author,
+          "https://x.com/"+author+"/status/","https://twitter.com/"+author+"/status/",author,author,author,
+          kind,kind,kind,kind,_stamp(instant))
+    rows=library.db.execute(sql+" ORDER BY a.acted_at DESC,a.actor,a.request_id LIMIT ? OFFSET ?",(*args,limit+1,offset)).fetchall()
+    total=len(rows) if not offset and len(rows)<=limit else library.db.execute("SELECT count(*) FROM ("+sql+")",args).fetchone()[0]
     items=[]
     for row in rows[:limit]:
         item={k:row[k] for k in ("actor","request_id","author_key","model","action","acted_at")}
@@ -214,7 +233,7 @@ def audit(library,actor: Actor,collection: str,*,days: int|None=None,
             item["archival_review_resolved"]=row["review_state"] in ("promoted","discarded")
         items.append({**item,"effective":json.loads(row["effective"]),
                       "delivery_allowed":json.loads(row["policy"])["delivery_enabled"]})
-    return {"items":items,"days":window,"retention_days":retained,"outcome":outcome,
+    return {"items":items,"days":window,"retention_days":retained,"outcome":outcome,"total":total,
             "next_offset":offset+limit if len(rows)>limit else None}
 
 
@@ -238,6 +257,16 @@ def _capture_audit(db,collection,principal,entry,policy,judgment,evidence,outcom
               "excerpt":text[:AUDIT_EXCERPT_CHARS],"truncated":len(text)>AUDIT_EXCERPT_CHARS,
               "format":body_format,
               "rationale":judgment.rationale}
+    # Retain the document category and original formats in the existing
+    # short-lived audit metadata, never in a separate index or payload copy.
+    from .catalog import classify_metadata
+    from .staging import Staging
+    packet=entry.get("packet")
+    request=entry.get("request")
+    snapshot["document_kind"]=entry.get("document_kind") or (Staging._packet_kind(packet) if packet else
+        Staging._request_kind(request) if request else classify_metadata(entry["identity"]["namespace"],evidence["coverage"],""))
+    snapshot["file_types"]=entry.get("file_types",[]) or ([Path(a["name"]).suffix.lower() for a in packet["assets"]
+        if a["role"]=="original"] if packet else [])
     if evidence.get("tweet_preview"):
         snapshot["tweet_preview"],snapshot["truncated"]=_bounded_tweet_preview(evidence["tweet_preview"])
         snapshot.pop("excerpt")
@@ -923,7 +952,11 @@ def classify_staged_steps(library,actor: Actor,collection: str,items: list[tuple
                     snapshot={"policy":policy.model_dump(mode="json"),"monitoring_reason":reason}
                     key=fingerprint(snapshot)
                     policies[key]=snapshot
-                    entries.append({"binding":fingerprint([candidate,version,row["input_payload"]]),
+                    from .catalog import classify_packet
+                    document_kind=(classify_packet(value,identity.namespace) if isinstance(value,DocumentPacket)
+                        else staging._request_kind({"profile":value.profile,"locator":value.locator,
+                            "file":{"name":value.file.name} if value.file else None}))
+                    entries.append({"document_kind":document_kind,"binding":fingerprint([candidate,version,row["input_payload"]]),
                         "kind":"staged","staged":{"candidate_id":candidate,"revision":version},
                         "candidate_id":candidate,"request_id":request_id,"identity":{"namespace":identity.namespace,
                         "external_id":identity.external_id},"metadata":metadata,"policy_key":key,

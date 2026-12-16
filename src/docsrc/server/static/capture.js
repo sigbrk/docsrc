@@ -1,5 +1,5 @@
 const field = id => document.getElementById(id);
-let pending, csrf, next, selectedCollection;
+let pending, csrf, selectedCollection;
 let browserSession=null,sessionRenewal=null,sessionSuspended=false,dashboardStarting=false;
 const SESSION_CHECK_MS=5*60*1000;
 let activePage = "overview-page", activeIndexTab="index-build-view", activeLibraryTab="sources", libraryNext, captureNext;
@@ -180,7 +180,7 @@ function preserveViewport(change,{closing=null,returnTo=null}={}){
   // its own control. If the user has scrolled elsewhere during a save,
   // preserve that location instead.
   const returnHere=!!(returnTo&&closedRect&&closedRect.top<top&&closedRect.bottom>top);
-  const restoreFocus=!!(closing&&closing.contains(focus));
+  const restoreFocus=!!(closing&&(closing.contains(focus)||returnTo&&focus?.matches(returnTo)));
   viewportMutationDepth++;
   try{return change();}
   finally{
@@ -285,6 +285,11 @@ function append(parent, tag, text) {
 }
 function button(parent,label,fn,kind="") {
   const el=append(parent,"button",label);el.type="button";el.className=kind;el.onclick=report(fn);return el;
+}
+function panelToggleState(control,expanded,label,closeLabel){
+  control.classList.add("panel-toggle");
+  control.setAttribute("aria-expanded",String(expanded));
+  control.textContent=expanded?closeLabel:label;
 }
 function link(parent,label,url,download=false) {
   const a=append(parent,"a",label);a.href=scopedPath(url);
@@ -654,7 +659,7 @@ async function connected(session) {
         const value=route.get(key),select=field(id);
         if([...select.options].some(o=>o.value===value))select.value=value;
       }
-      stageApplied={query:(route.get("stage-query")||"").slice(0,200),author:(route.get("stage-author")||"").slice(0,200)};
+      stageApplied={query:(route.get("stage-query")||"").slice(0,200),author:(route.get("stage-author")||"").slice(0,200),kind:(route.get("stage-kind")||"").slice(0,32)};
       field("stage-keyword").value=stageApplied.query;field("stage-author").value=stageApplied.author;
       if(route.has("stage"))setStageView(route.get("stage"));
     }
@@ -676,6 +681,7 @@ function rememberNavigation() {
     route.set("stage",stageView);
     if(stageApplied.query)route.set("stage-query",stageApplied.query);
     if(stageApplied.author)route.set("stage-author",stageApplied.author);
+    if(stageApplied.kind)route.set("stage-kind",stageApplied.kind);
     if(stageView==="audit"){
       route.set("audit-days",field("classifier-audit-days").value);
       route.set("audit-outcome",field("classifier-audit-outcome").value);
@@ -686,6 +692,9 @@ function rememberNavigation() {
 async function showPage(page) {
   if(!selectedCollection)return;
   if(libraryBatchBusy||stageActionBusy)throw Error("Finish the batch operation before navigating.");
+  if(activePage==="staging-page"&&page!=="staging-page"){
+    ++stageGeneration;stageListBusy=false;resetStagePagination();
+  }
   if(activePage==="library-page"&&page!=="library-page"){
     ++libraryLoadEpoch;libraryLoading=false;resetLibraryPagination();resetTagSelection();clearLibrarySelection();
   }
@@ -700,7 +709,7 @@ async function showPage(page) {
   void refreshNavigationCounts();
   if(page==="overview-page")await overview();
   else if(page==="capture-page")await captures();
-  else if(page==="staging-page")await list();
+  else if(page==="staging-page"){void refreshSearchSuggestions("stage",selectedCollection);await list();}
   else if(page==="library-page")await library();
   else if(page==="index-page"){await indexDashboard(true);await showIndexTab(activeIndexTab);}
   else if(page==="connectors-page")await connectors();
@@ -1252,15 +1261,14 @@ function renderConnectorClassifierContent(value){
   const title=append(heading,"div","");title.className="status-title";
   append(title,"strong","Admission classifier");badge(title,config.enabled?"Enabled":"Disabled",config.enabled?"good":"neutral");
   const edit=button(heading,"Classifier settings",()=>classifierEditor(panel));edit.dataset.scrollKey="classifier-settings";edit.disabled=!!connectorEditPanel;
+  panelToggleState(edit,false,"Classifier settings","Close settings");
   quietText(panel,policyLine(config.defaults));
-  if(config.enabled){
-    const usage=connectorClassifier.usage||{};
-    quietText(panel,config.model+" · "+formatNumber(usage.requests)+" / "+formatNumber(config.daily_requests)+" requests today · "+
-      formatNumber(usage.input_tokens||0)+" input · "+formatNumber(usage.output_tokens||0)+" output tokens reported");
-    if(config.daily_cost_usd!=null)quietText(panel,"Estimated reserved cost: $"+Number(usage.reserved_cost||0).toFixed(3)+" / $"+config.daily_cost_usd);
-  }
-  const last=connectorClassifier.last_run;
-  quietText(panel,"Last run: "+(last?shortDate(last.started_at):"Never"));
+  const usage=connectorClassifier.usage||{},last=connectorClassifier.last_run;
+  const facts=[["Model",config.model],["Last run",last?shortDate(last.started_at):"Never"],
+    ["Requests today",formatNumber(usage.requests||0)+" / "+formatNumber(config.daily_requests)],
+    ["Input tokens today",formatNumber(usage.input_tokens||0)],["Output tokens today",formatNumber(usage.output_tokens||0)]];
+  if(config.daily_cost_usd!=null)facts.push(["Estimated reserved cost","$"+Number(usage.reserved_cost||0).toFixed(3)+" / $"+config.daily_cost_usd]);
+  connectorFacts(panel,facts);
   if(last?.error_code)quietText(panel,"Last classifier failure: "+humanLabel(last.error_code)).classList.add("warning-text");
   classificationCounts(panel,connectorClassifier);
 }
@@ -1321,10 +1329,14 @@ function appendClassifierModel(parent,value){
 function classifierEditor(parent){
   const snapshot=connectorClassifier;
   if(!snapshot)throw Error("Classifier settings unavailable.");
-  if(classifierEditPanel?.isConnected)return;
+  if(classifierEditPanel?.isConnected){
+    if(classifierEditPanel.querySelector('[aria-busy="true"]'))return;
+    return closeClassifierEditor();
+  }
   const panel=append(parent,"div","");panel.className="connector-inline-editor";
   classifierEditPanel=panel;
-  const launch=parent.querySelector("button");if(launch)launch.disabled=true;
+  const launch=parent.querySelector('[data-scroll-key="classifier-settings"]');
+  panelToggleState(launch,true,"Classifier settings","Close settings");
   append(panel,"h3","Collection admission classifier");
   const form=append(panel,"form","");form.className="classifier-settings-form";
   const config=snapshot.config;
@@ -1387,14 +1399,14 @@ function classifierEditor(parent){
       use_recent_feedback:recentFeedback.checked,
       ...Object.fromEntries(Object.entries(numeric).map(([k,read])=>[k,read()])),
       thresholds:Object.fromEntries(Object.entries(thresholds).map(([k,read])=>[k,read()])),defaults:readPolicy()};
-    save.disabled=cancel.disabled=true;
+    save.disabled=cancel.disabled=launch.disabled=true;form.setAttribute("aria-busy","true");
     try{
       const committed=await call("/api/v2/connectors/classifier",{revision:snapshot.revision,config:updated});
       ++connectorStatusLoad; // invalidate a pre-commit status response
       renderConnectorClassifier(committed);
       try{await refreshConnectors();}catch{/* confirmed settings are already available */}
       closeClassifierEditor();field("status").textContent="Classifier settings saved.";
-    }finally{save.disabled=cancel.disabled=false;}
+    }finally{save.disabled=cancel.disabled=launch.disabled=false;form.removeAttribute("aria-busy");}
   });
 }
 function closeClassifierEditor(){
@@ -1416,8 +1428,10 @@ function connectorProviderName(kind){
 function updateConnectorCreate(){
   const create=field("connector-new");
   const available=connectorKinds.some(kind=>!connectorItems.some(item=>item.definition.kind===kind.kind));
-  create.disabled=!available||!!connectorEditPanel||authorDrafts.size>0;
-  create.title=available?"":"All supported connector types are already configured for this collection.";
+  const expanded=connectorEditPanel===field("connector-editor");
+  panelToggleState(create,expanded,"New connector","Close new connector");
+  create.disabled=expanded?!!connectorEditPanel.querySelector('[aria-busy="true"]'):!available||!!connectorEditPanel||authorDrafts.size>0;
+  create.title=available||expanded?"":"All supported connector types are already configured for this collection.";
 }
 function connectorProgress(parent,progress,running,pending=false){
   const status=append(parent,"div","");status.setAttribute("role","status");status.className="connector-progress";
@@ -1700,8 +1714,8 @@ function connectorIntakeRow(parent,source,compact=false){
     const metric=append(row,"div","");metric.className="connector-accepted-metric";
     const {accepted,discovered,unattributed}=acceptance;
     const rate=discovered?Math.round(100*accepted/discovered)+"%":"";
-    append(metric,"strong",(unattributed?"≥":"")+formatNumber(accepted)+" / "+formatNumber(discovered));
-    append(metric,"span","Accepted"+(rate?" · "+(unattributed?"≥":"")+rate:""));
+    append(metric,"strong",(unattributed?"≥":"")+formatNumber(accepted)+" / "+formatNumber(discovered)+(rate?" ("+(unattributed?"≥":"")+rate+")":""));
+    append(metric,"span","Accepted");
     append(metric,"span",acceptedBreakdown(acceptance));
     const reviewCounts=[[acceptance.discarded,"discarded"],[acceptance.pending_review,"awaiting review"],
       [acceptance.set_aside,"set aside"],[acceptance.evicted,"removed automatically"]]
@@ -1731,12 +1745,13 @@ function connectorDisplaySignature(items){
     key==="coverage_lag_seconds"&&value!=null?Math.floor(value/60):
       key==="overdue_seconds"&&value!=null?Math.ceil(value/60):value);
 }
-function beginConnectorEditor(panel){
+function beginConnectorEditor(panel,launch,openLabel,closeLabel){
   if(connectorEditPanel?.isConnected&&connectorEditPanel.querySelector("form")||authorDrafts.size)
     throw Error("Save or cancel the open connector editor first.");
   connectorEditPanel=panel;panel.replaceChildren();
   classifierSignature="";
   for(const control of document.querySelectorAll("#connector-list button,#connector-new"))control.disabled=true;
+  panelToggleState(launch,true,openLabel,closeLabel);launch.disabled=false;
   renderConnectorClassifier(connectorClassifier);
 }
 function closeConnectorEditor(){
@@ -1879,6 +1894,7 @@ function renderConnectorsContent(items,force=false){
     const controls=append(row,"div","");controls.className="toolbar connector-controls";
     const edit=button(controls,twitter?"Connector settings":"Edit",()=>connectorEditor(item,row,controls.nextSibling));
     edit.dataset.scrollKey="connector-settings:"+item.generation;
+    panelToggleState(edit,false,twitter?"Connector settings":"Edit","Close settings");
     quietText(row,policyLine(connectorPolicy(definition)));
     if(twitter){
       const capacity=item.provider_schedule;
@@ -1899,8 +1915,8 @@ function renderConnectorsContent(items,force=false){
         const add=button(row,"Add author",()=>authorEditor(item,null,row,add.nextSibling,position));
         add.classList.add("author-edit-trigger");
         add.dataset.authorAdd=position;add.dataset.scrollKey="author-add:"+item.generation+":"+position;
-        const draft=authorDrafts.get(authorDraftKey(item,null));
-        add.disabled=desired.settings.accounts.length>=100||!!draft;
+        const key=authorDraftKey(item,null),draft=authorDrafts.get(key);
+        add.dataset.authorDraftKey=key;add.dataset.unavailable=String(desired.settings.accounts.length>=100);
         add.title=desired.settings.accounts.length>=100?"Maximum 100 watched authors.":"";
         if(draft?.position===position){
           row.append(draft.panel);
@@ -1979,6 +1995,7 @@ function renderConnectorsContent(items,force=false){
         const tools=append(a,"div","");tools.className="toolbar";
         const desiredAuthor=desired.settings.accounts.find(x=>x.author_url.toLowerCase()===author.author_url.toLowerCase());
         const authorEdit=button(tools,"Edit",()=>authorEditor(item,author,a));authorEdit.classList.add("author-edit-trigger");authorEdit.dataset.scrollKey="author-edit:"+authorDraftKey(item,author.author_url);
+        authorEdit.dataset.authorDraftKey=authorDraftKey(item,author.author_url);
         const prioritize=button(tools,desiredAuthor?.priority?"Remove priority":"Prioritize",()=>changeAuthor(author,true));
         const priorityLimit=twitterSetting(desired.settings,"priority_author_limit");
         const cap=desired.settings.accounts.filter(a=>a.priority).length>=priorityLimit;
@@ -1988,7 +2005,7 @@ function renderConnectorsContent(items,force=false){
         const pause=button(tools,desiredAuthor?.enabled?"Pause author":"Resume author",()=>changeAuthor(author));
         const poll=button(tools,"Poll now",()=>act("poll",null,author.author_url));
         const remove=button(tools,"Remove author",()=>queuePendingAction("Removing @"+author.author_url.split("/").pop(),[a.dataset.undoKey],"author_remove",{generation:item.generation,revision:editableConnectorRevision(item),author_url:author.author_url}),"danger");
-        authorEdit.disabled=pause.disabled=!desiredAuthor;
+        authorEdit.dataset.unavailable=String(!desiredAuthor);pause.disabled=!desiredAuthor;
         if(!desiredAuthor)quietText(a,"Removal queued.");
         else{
           if(desiredAuthor.enabled!==author.enabled)quietText(a,desiredAuthor.enabled?"Resume queued.":"Pause queued.");
@@ -2000,7 +2017,7 @@ function renderConnectorsContent(items,force=false){
         remove.title=desired.settings.accounts.length<=1?"Keep at least one watched author.":"";
         const draft=authorDrafts.get(authorDraftKey(item,author.author_url));
         if(draft){
-          a.append(draft.panel);authorEdit.disabled=true;
+          a.append(draft.panel);
           for(const editor of draft.panel.querySelectorAll(".classifier-policy-editor,.author-provider-fields"))
             editor.dispatchEvent(new Event("policyrefresh"));
         }
@@ -2012,10 +2029,11 @@ function renderConnectorsContent(items,force=false){
         append(heading,"h3","@"+queued.author_url.split("/").pop());badge(heading,"Addition queued","warn");
         const tools=append(a,"div","");tools.className="toolbar";
         const edit=button(tools,"Edit",()=>authorEditor(item,queued,a));edit.classList.add("author-edit-trigger");edit.dataset.scrollKey="author-edit:"+authorDraftKey(item,queued.author_url);
+        edit.dataset.authorDraftKey=authorDraftKey(item,queued.author_url);
         const remove=button(tools,"Remove author",()=>queuePendingAction("Removing @"+queued.author_url.split("/").pop(),[a.dataset.undoKey],"author_remove",{generation:item.generation,revision:editableConnectorRevision(item),author_url:queued.author_url}),"danger");
         remove.disabled=desired.settings.accounts.length<=1;
         const draft=authorDrafts.get(authorDraftKey(item,queued.author_url));
-        if(draft){a.append(draft.panel);edit.disabled=true;}
+        if(draft)a.append(draft.panel);
       }
       pausedTitle.textContent="Paused authors ("+pausedGroup.children.length+")";
       pausedSection.hidden=!pausedGroup.children.length;
@@ -2072,10 +2090,18 @@ field("connector-new").onclick=report(()=>connectorEditor(null));
 function connectorEditor(item,host=null,before=null) {
   if(!connectorKinds.length||item&&!connectorKinds.some(model=>model.kind===item.definition.kind))
     throw Error("Connector provider catalogue is unavailable. Reopen Connectors and retry.");
+  const returnTo=item?'[data-scroll-key='+JSON.stringify("connector-settings:"+item.generation)+']':"#connector-new";
+  if(connectorEditPanel?.isConnected){
+    if(connectorEditPanel.dataset.returnTo!==returnTo)throw Error("Close the open connector settings first.");
+    if(!connectorEditPanel.querySelector('[aria-busy="true"]'))return closeConnectorEditor();
+    return;
+  }
+  if(authorDrafts.size)throw Error("Close the open author editors first.");
+  const launch=document.querySelector(returnTo),openLabel=item?(item.definition.kind==="twitter"?"Connector settings":"Edit"):"New connector";
   const panel=host?append(host,"div",""):field("connector-editor");
   if(host){panel.className="connector-inline-editor";if(before)host.insertBefore(panel,before);}
-  panel.dataset.returnTo=item?'[data-scroll-key='+JSON.stringify("connector-settings:"+item.generation)+']':"#connector-new";
-  beginConnectorEditor(panel);
+  panel.dataset.returnTo=returnTo;
+  beginConnectorEditor(panel,launch,openLabel,item?"Close settings":"Close new connector");
   append(panel,"h3",item?connectorProviderName(item.definition.kind)+" settings":"Create paused connector");
   const form=append(panel,"form","");
   function labeled(label,tag,value) {
@@ -2103,12 +2129,19 @@ function connectorEditor(item,host=null,before=null) {
   const overrides=connectorOverrides(definition);
   const customizeRow=append(form,"div","");customizeRow.className="toolbar";
   const customize=button(customizeRow,"Customize connector policy",()=>{
-    policyPanel.hidden=false;customizeRow.hidden=true;
+    policyPanel.hidden=!policyPanel.hidden;
+    panelToggleState(customize,!policyPanel.hidden,"Customize connector policy","Hide connector policy");
   });
   help(customize,"Optional. By default, authors use the collection policy. Customize only if this connector needs different defaults.");
   const readPolicy=classifierPolicyEditor(form,overrides,collectionPolicyForEditor,{prefix:"Default"});
   const policyPanel=form.querySelector(".classifier-policy-editor");
-  policyPanel.hidden=!hasConnectorOverrides(overrides);customizeRow.hidden=!policyPanel.hidden;
+  policyPanel.hidden=!hasConnectorOverrides(overrides);
+  panelToggleState(customize,!policyPanel.hidden,"Customize connector policy","Hide connector policy");
+  form.addEventListener("invalid",event=>{
+    if(policyPanel.hidden&&policyPanel.contains(event.target)){
+      policyPanel.hidden=false;panelToggleState(customize,true,"Customize connector policy","Hide connector policy");
+    }
+  },true);
   const settings=append(form,"fieldset","");settings.className="provider-fields";
   let readSettings;
   function updateMode(){
@@ -2152,7 +2185,7 @@ function connectorEditor(item,host=null,before=null) {
       admission_default:null,policy:readPolicy(),settings:readSettings()};
     // Cancelling unsaved edits must never submit the form. Once a save
     // has begun, neither button may initiate a competing action.
-    save.disabled=cancel.disabled=true;form.setAttribute("aria-busy","true");
+    save.disabled=cancel.disabled=launch.disabled=true;form.setAttribute("aria-busy","true");
     try{
       const saved=await call("/api/v2/connectors/configure",{definition:updated,revision:item?editableConnectorRevision(item):null});
       ++connectorStatusLoad;
@@ -2162,6 +2195,7 @@ function connectorEditor(item,host=null,before=null) {
       field("status").textContent=saved.pending_configuration?"Connector configuration queued.":"Connector configuration saved.";
     }finally{
       save.disabled=cancel.disabled=false;form.removeAttribute("aria-busy");
+      if(connectorEditPanel===panel)launch.disabled=false;
     }
   });
 }
@@ -2169,8 +2203,12 @@ function connectorEditor(item,host=null,before=null) {
 function syncAuthorDraftControls(){
   // Configuration writes replace a connector definition. Keep other author
   // editors available, while unrelated mutations wait for the drafts to close.
-  if(authorDrafts.size)for(const control of document.querySelectorAll("#connector-list button")){
-    if(!control.closest(".connector-inline-editor")&&!control.classList.contains("author-edit-trigger"))control.disabled=true;
+  for(const control of document.querySelectorAll("#connector-list button")){
+    if(control.classList.contains("author-edit-trigger")){
+      const key=control.dataset.authorDraftKey,expanded=authorDrafts.has(key),adding=!!control.dataset.authorAdd;
+      panelToggleState(control,expanded,adding?"Add author":"Edit",adding?"Close add author":"Close editor");
+      control.disabled=expanded?authorSaveBusy===key:control.dataset.unavailable==="true";
+    }else if(authorDrafts.size&&!control.closest(".connector-inline-editor"))control.disabled=true;
   }
   updateConnectorCreate();
   renderConnectorClassifier(connectorClassifier);
@@ -2178,12 +2216,11 @@ function syncAuthorDraftControls(){
 function authorEditor(item,author,host,before=null,position="top"){
   if(connectorEditPanel)throw Error("Save or cancel the connector editor first.");
   const key=authorDraftKey(item,author?.author_url);
-  if(authorDrafts.has(key))return;
+  const draft=authorDrafts.get(key);
+  if(draft){if(authorSaveBusy!==key)return draft.close(position);return;}
   const panel=append(host,"div","");panel.className="connector-inline-editor";
   if(before)host.insertBefore(panel,before);
-  authorDrafts.set(key,{panel,position});
-  for(const trigger of [...host.children].flatMap(el=>el.matches("button.author-edit-trigger")?[el]:el.classList.contains("toolbar")?[...el.querySelectorAll("button.author-edit-trigger")]:[]))
-    trigger.disabled=true;
+  authorDrafts.set(key,{panel,position,close});
   syncAuthorDraftControls();
   append(panel,"h4",author?"Edit @"+author.author_url.split("/").pop():"Add watched author");
   const form=append(panel,"form","");form.className="form-grid";
@@ -2196,8 +2233,8 @@ function authorEditor(item,author,host,before=null,position="top"){
     authorMode:author?definition.settings.accounts.find(a=>a.author_url.toLowerCase()===author.author_url.toLowerCase())?.author_url:null});
   const actions=append(form,"div","");actions.className="toolbar";
   const save=append(actions,"button",author?"Save changes":"Add author");save.type="submit";save.className="primary";
-  function close(){
-    const returnTo='[data-scroll-key='+JSON.stringify(author?"author-edit:"+key:"author-add:"+item.generation+":"+position)+']';
+  function close(triggerPosition=position){
+    const returnTo='[data-scroll-key='+JSON.stringify(author?"author-edit:"+key:"author-add:"+item.generation+":"+triggerPosition)+']';
     return preserveViewport(()=>{
       authorDrafts.delete(key);panel.remove();connectorSignature="";renderConnectors(connectorItems,true);
     },{closing:panel,returnTo});
@@ -2209,7 +2246,7 @@ function authorEditor(item,author,host,before=null,position="top"){
     const edited=read(),original=definition.settings.accounts;
     const replacement=author?edited.accounts.find(a=>a.author_url.toLowerCase()===author.author_url.toLowerCase()):edited.accounts.at(-1);
     if(!replacement)throw Error("Could not identify edited author.");
-    authorSaveBusy=key;save.disabled=cancel.disabled=true;form.setAttribute("aria-busy","true");
+    authorSaveBusy=key;save.disabled=cancel.disabled=true;form.setAttribute("aria-busy","true");syncAuthorDraftControls();
     try{
       // Rebase only this author's draft onto the latest full definition,
       // preserving other author saves and the server's revision fence.
@@ -2232,7 +2269,7 @@ function authorEditor(item,author,host,before=null,position="top"){
       authorSaveBusy=null;close();
       try{await refreshConnectors();}catch{/* committed result already shown */}
       field("status").textContent=saved.pending_configuration?"Author configuration queued.":author?"Author configuration saved.":"Author added.";
-    }finally{if(authorSaveBusy===key)authorSaveBusy=null;save.disabled=cancel.disabled=false;form.removeAttribute("aria-busy");}
+    }finally{if(authorSaveBusy===key)authorSaveBusy=null;save.disabled=cancel.disabled=false;form.removeAttribute("aria-busy");syncAuthorDraftControls();}
   });
 }
 
@@ -2355,8 +2392,6 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       initial.onchange=updateInitial;updateInitial();
       const interval=control(row,"Author poll override (minutes)",value.poll_interval_seconds==null?"":value.poll_interval_seconds/60,
         {type:"number",min:5,max:10080});interval.step="any";interval.placeholder="Automatic";
-      const priority=control(row,"Priority monitoring",value.priority??false,{type:"checkbox"});
-      help(priority,"Poll this author first when due. Uses the configured priority interval or shorter ordinary minimum unless a manual interval is set. The connector sets the priority author limit.");
       const media=control(row,"Download media",value.media??"",{choices:[["","Inherit default"],...mediaOptions]});
       // Display binary megabytes while preserving exact byte budgets in the API.
       const mib=1024*1024;
@@ -2378,8 +2413,11 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
         }
       }
       media.onchange=updateMedia;updateMedia();
-      const thread=control(row,"Include author thread",value.include_thread??true,{type:"checkbox"});
-      const replies=control(row,"Include replies",value.include_replies??true,{type:"checkbox"});
+      const checks=append(row,"div","");checks.className="provider-checks provider-wide";
+      const priority=control(checks,"Priority monitoring",value.priority??false,{type:"checkbox"});
+      help(priority,"Poll this author first when due. Uses the configured priority interval or shorter ordinary minimum unless a manual interval is set. The connector sets the priority author limit.");
+      const thread=control(checks,"Include author thread",value.include_thread??true,{type:"checkbox"});
+      const replies=control(checks,"Include replies",value.include_replies??true,{type:"checkbox"});
       const policy=classifierPolicyEditor(row,value.policy??legacySourcePolicy(value.admission),policyParent,{prefix:"Account",inheritanceScope,exampleSource:()=>({kind:"twitter",author:url.value})});
       const entry={row,url,media,image,video,thread,replies,policy,reason,initial,days,interval,priority,updateMedia,existing,value};entries.push(entry);
       if(existing){
@@ -2726,9 +2764,43 @@ async function openCapturedCandidate(id,state){
   card.row.scrollIntoView({block:"start"});
 }
 
-let stageOffset=0,stageSignature="",stagePending=false,stageGeneration=0,stageListBusy=false,stageActionBusy=false;
+let stageOffset=0,stagePending=false,stageGeneration=0,stageListBusy=false,stageActionBusy=false;
 let stageView="inbox",stageReadBusy=false;
-let stageApplied={query:"",author:""};
+let stageApplied={query:"",author:"",kind:""};
+let stageNext=null,stagePaginationFailed=false,stageLoaded=0;
+function resetStagePagination(){
+  stageNext=null;stageLoaded=0;stagePaginationFailed=false;
+  field("stage-sentinel").hidden=true;field("stage-pagination-status").replaceChildren();
+  field("stage-match-count").textContent="";
+}
+function matchCount(id,total){
+  const label=Number.isSafeInteger(total)?formatNumber(total)+" matching "+(total===1?"result":"results"):"";
+  if(field(id).textContent!==label)field(id).textContent=label;
+}
+function syncStagePagination(){
+  const sentinel=field("stage-sentinel"),status=field("stage-pagination-status");
+  sentinel.hidden=stageNext===null;
+  status.replaceChildren();
+  if(sentinel.hidden)return;
+  if(stageListBusy)status.textContent="Loading more…";
+  else if(stagePaginationFailed){
+    status.append("Could not load more results. ");
+    button(status,"Retry",()=>{stagePaginationFailed=false;void loadMoreStage();},"quiet");
+  }
+}
+async function loadMoreStage(){
+  if(activePage!=="staging-page"||stageActionBusy||stageListBusy||stageNext===null||stagePaginationFailed||sessionSuspended)return;
+  try{await list(stageNext);}
+  catch{stagePaginationFailed=true;syncStagePagination();}
+}
+function maybeLoadMoreStage(){
+  const sentinel=field("stage-sentinel");
+  if(!sentinel.hidden&&sentinel.getBoundingClientRect().top<=window.innerHeight+200)void loadMoreStage();
+}
+const stageObserver=new IntersectionObserver(entries=>{
+  if(entries.some(e=>e.isIntersecting))maybeLoadMoreStage();
+},{rootMargin:"0px 0px 200px 0px"});
+stageObserver.observe(field("stage-sentinel"));
 function stageQuery(params={}){return new URLSearchParams({...stageApplied,...params});}
 function selectableStage(item){return ["inbox","filtered"].includes(item.state)&&!awaitingAcquisition(item)&&!undoPending("stage:"+item.candidate_id);}
 function syncStageSelection(){
@@ -2741,6 +2813,7 @@ function syncStageSelection(){
   for(const id of ["stage-select-all","stage-clear-selection","stage-classify","stage-refresh"])
     field(id).disabled=stageActionBusy||stageListBusy||id==="stage-clear-selection"&&!selectedStage.size;
   updateBulk();
+  if(!stageActionBusy&&!stageListBusy)requestAnimationFrame(maybeLoadMoreStage);
 }
 function clearStageSelection(){selectedStage.clear();syncStageSelection();}
 async function allMatchingStage(){
@@ -2777,9 +2850,9 @@ function setStageView(view){
   field("stage-selection").hidden=view==="audit";field("stage-classify").hidden=view!=="inbox";
   if(activePage==="staging-page")rememberNavigation();
   if(changed){
-    stageGeneration++;stagePending=false;stageOffset=0;stageSignature="";
+    stageGeneration++;stagePending=false;stageOffset=0;
     selectedStage.clear();stageCards.clear();syncStageSelection();
-    field("results").replaceChildren();field("next").hidden=true;field("staging-capacity").textContent="";
+    field("results").replaceChildren();resetStagePagination();field("staging-capacity").textContent="";
   }
 }
 function awaitingAcquisition(item){
@@ -2812,10 +2885,17 @@ function renderAdmissionAssessment(parent,value){
     return;
   }
   const dimensions=append(panel,"div","");dimensions.className="assessment-dimensions";
-  for(const [key,label] of [["relevance","Relevance"],["archival_value","Archival value"],["time_sensitivity","Time sensitivity"]]){
+  for(const [key,label,positive,negative] of [["relevance","Relevance","relevant","irrelevant"],
+    ["archival_value","Archival value","durable","ephemeral"],["time_sensitivity","Time sensitivity","time_sensitive","not_time_sensitive"]]){
     const d=value.effective[key],suffix=d.horizon&&d.horizon!=="unknown"?" · "+humanLabel(d.horizon):"";
+    const score=d.label===positive?Math.round(100*d.confidence):d.label===negative?Math.round(100*(1-d.confidence)):null;
     const part=append(dimensions,"span","");part.className="assessment-dimension";
-    append(part,"strong",label+": ");append(part,"span",humanLabel(d.label)+" · "+Math.round(100*d.confidence)+"%"+suffix);
+    append(part,"span",label).className="assessment-label";
+    append(part,"strong",score===null?"Uncertain":score+"%").className="assessment-value";
+    if(suffix)append(part,"span",suffix.slice(3)).className="assessment-horizon";
+    part.dataset.tone=score===null?"warn":key==="relevance"?(d.label===positive?"good":"danger"):"neutral";
+    part.title=humanLabel(d.label)+" · "+Math.round(100*d.confidence)+"% confidence"+suffix+
+      (score===null?"":" · Directional display, not a calibrated probability.");
   }
   if(value.rationale)quietText(panel,value.rationale);
 }
@@ -3063,67 +3143,77 @@ function auditCard(item){
   }
   return row;
 }
-async function listClassifierAudit(offset=0){
-  const generation=++stageGeneration;stageListBusy=true;stagePending=false;
-  const query=stageQuery({limit:"25",offset:String(offset)});
-  const days=field("classifier-audit-days").value;if(days)query.set("days",days);
-  query.set("outcome",field("classifier-audit-outcome").value);
-  let data;
-  try{data=await call("/api/v2/staging/classifier-audit?"+query);}
-  catch(error){if(generation===stageGeneration)field("staging-capacity").textContent="Could not load audit. Refresh to retry.";throw error;}
-  finally{if(generation===stageGeneration){stageListBusy=false;syncStageSelection();}}
-  if(generation!==stageGeneration||activePage!=="staging-page"||stageView!=="audit")return;
-  preserveViewport(()=>{
-    const panel=field("results");
-    if(!offset)panel.replaceChildren();
-    const existing=new Set([...panel.children].map(row=>row.dataset.scrollKey));
-    panel.append(...data.items.filter(item=>!existing.has("audit:"+item.actor+":"+item.request_id)).map(auditCard));syncUndoRows();
-    if(!panel.children.length)emptyState(panel,"No classifier actions match these filters.");
-    field("staging-capacity").textContent="Retained for "+data.retention_days+" days";
-    stageOffset=offset;next=data.next_offset;
-    field("next").textContent="Load more decisions";field("next").hidden=next===null;
-  });
-}
 async function list(offset=0,refresh=false){
-  if(stageView==="audit")return listClassifierAudit(offset);
-  field("next").textContent="Next candidates";
-  const generation=++stageGeneration;stageListBusy=true;
-  if(!refresh){
-    stagePending=false;field("staging-capacity").textContent="Loading staging…";
+  const audit=stageView==="audit",appendPage=offset>0&&!refresh;
+  if(appendPage&&(stageListBusy||offset!==stageNext))return;
+  const generation=++stageGeneration,collection=selectedCollection,view=stageView;
+  const target=refresh?Math.max(25,stageLoaded):25;
+  if(!appendPage&&!refresh){resetStagePagination();stagePending=false;}
+  stageListBusy=true;syncStagePagination();syncStageSelection();
+  const current=()=>generation===stageGeneration&&collection===selectedCollection&&activePage==="staging-page"&&stageView===view;
+  const params=stageQuery(audit?{}:{state:view});
+  if(audit){
+    const days=field("classifier-audit-days").value;if(days)params.set("days",days);
+    params.set("outcome",field("classifier-audit-outcome").value);
   }
-  const query=stageQuery({limit:"25",offset:String(offset),state:stageView});
-  let data;
-  try{data=await call("/api/v2/staging?"+query);}
-  catch(error){if(generation===stageGeneration)field("staging-capacity").textContent="Could not load staging. Refresh to retry.";throw error;}
-  finally{if(generation===stageGeneration){stageListBusy=false;syncStageSelection();}}
-  if(generation!==stageGeneration||activePage!=="staging-page")return;
-  stageOffset=offset;stagePending=data.items.some(awaitingAcquisition);
-  const signature=JSON.stringify([stageView,data.items.map(stageKey),data.capacity.items,data.capacity.bytes,data.capacity.overflow_policy,data.capacity.evicted_count]);
-  if(refresh&&signature===stageSignature)return;
-  preserveViewport(()=>{
-  stageSignature=signature;
-  field("staging-capacity").textContent=formatNumber(data.capacity.items)+" / "+formatNumber(data.capacity.max_items)+" candidates · "+
-    formatBytes(data.capacity.bytes)+" / "+formatBytes(data.capacity.max_bytes)+
-    (data.capacity.overflow_policy==="oldest-first"?" · Oldest-first eviction":" · Reject overflow")+
-    (data.capacity.evicted_count?" · "+formatNumber(data.capacity.evicted_count)+" evicted":"")+
-    (data.capacity.backpressure?" · Capacity limit reached":"");
-  const previous=new Map(stageCards),panel=field("results"),rows=[];
-  stageCards.clear();
-
-  for(const item of data.items){
-    const old=previous.get(item.candidate_id),same=old&&stageKey(old.item)===stageKey(item);
-    const selected=selectedStage.get(item.candidate_id);
-    if(selected&&(selected.revision!==item.revision||!selectableStage(item)))selectedStage.delete(item.candidate_id); // never silently approve a changed revision
-    const card=refresh&&same?old:stageCard(item);
-    stageCards.set(item.candidate_id,card);rows.push(card.row);
+  let data,items=[],cursor=refresh?0:offset;
+  try{
+    // Replace the already-loaded range on explicit/live refresh only.
+    // Appending never destroys a card, source reader or selection.
+    do{
+      params.set("offset",String(cursor));
+      params.set("limit",String(refresh?Math.min(100,target-items.length):25));
+      data=await call((audit?"/api/v2/staging/classifier-audit?":"/api/v2/staging?")+params);
+      if(!current())return;
+      items.push(...data.items);
+      cursor=data.next_offset;
+    }while(refresh&&cursor!==null&&items.length<target);
+    preserveViewport(()=>{
+      const panel=field("results");
+      matchCount("stage-match-count",data.total);
+      if(audit){
+        if(!appendPage)panel.replaceChildren();
+        const existing=new Set([...panel.children].map(row=>row.dataset.scrollKey));
+        panel.append(...items.filter(item=>!existing.has("audit:"+item.actor+":"+item.request_id)).map(auditCard));
+        if(!panel.children.length)emptyState(panel,"No classifier actions match these filters.");
+        field("staging-capacity").textContent="Retained for "+data.retention_days+" days";
+      }else{
+        field("staging-capacity").textContent=formatNumber(data.capacity.items)+" / "+formatNumber(data.capacity.max_items)+" candidates · "+
+          formatBytes(data.capacity.bytes)+" / "+formatBytes(data.capacity.max_bytes)+
+          (data.capacity.overflow_policy==="oldest-first"?" · Oldest-first eviction":" · Reject overflow")+
+          (data.capacity.evicted_count?" · "+formatNumber(data.capacity.evicted_count)+" evicted":"")+
+          (data.capacity.backpressure?" · Capacity limit reached":"");
+        const previous=new Map(stageCards),rows=[];
+        if(!appendPage)stageCards.clear();
+        for(const item of items){
+          if(appendPage&&stageCards.has(item.candidate_id))continue;
+          const old=previous.get(item.candidate_id),same=old&&stageKey(old.item)===stageKey(item);
+          const selected=selectedStage.get(item.candidate_id);
+          if(selected&&(selected.revision!==item.revision||!selectableStage(item)))selectedStage.delete(item.candidate_id);
+          const card=refresh&&same?old:stageCard(item);
+          stageCards.set(item.candidate_id,card);rows.push(card.row);
+        }
+        if(appendPage)panel.append(...rows);else panel.replaceChildren(...rows);
+        if(!panel.children.length)emptyState(panel,Object.values(stageApplied).some(Boolean)?"No candidates match this search.":
+          view==="filtered"?"No items set aside.":view==="inbox"?"Inbox is empty. Check Set aside for deferred items.":"No staging history.");
+        stagePending=[...stageCards.values()].some(c=>awaitingAcquisition(c.item));
+      }
+      syncUndoRows();
+      stageLoaded=(appendPage?offset:0)+items.length;
+      stageOffset=Math.max(0,stageLoaded-25);
+      stageNext=Number.isSafeInteger(cursor)&&cursor>(refresh?0:offset)?cursor:null;
+      stagePaginationFailed=false;
+      syncStagePagination();
+    });
+    if(!audit){void pumpStageCards();void pumpReplyContexts();}
+  }catch(error){
+    if(current()&&!appendPage)field("staging-capacity").textContent="Could not load results. Refresh to retry.";
+    throw error;
+  }finally{
+    if(current()){
+      stageListBusy=false;syncStageSelection();syncStagePagination();requestAnimationFrame(maybeLoadMoreStage);
+    }
   }
-  panel.replaceChildren(...rows);syncUndoRows();
-  if(!rows.length)emptyState(panel,stageApplied.query||stageApplied.author?"No candidates match this search.":stageView==="filtered"?"No items set aside. Items moved here from the inbox can be restored.":stageView==="inbox"?"Inbox is empty. Check Set aside for deferred items.":"No staging history.");
-  syncStageSelection();
-  next=data.next_offset;field("next").hidden=next===null;
-  });
-  void pumpStageCards();
-  void pumpReplyContexts();
 }
 async function reviewAction(item,action,approval=false,actionId=requestId(),media=null,labels=null){
   return call("/api/v2/staging/"+item.candidate_id+"/actions",
@@ -3235,7 +3325,7 @@ function removeDiscardedCard(id){
   if(activePage!=="staging-page"||stageView==="audit")return;
   // Fence any list response started before the discard committed. A failed
   // or superseded refresh must never make a confirmed discard reappear.
-  stageGeneration++;stageListBusy=false;stageSignature="";
+  stageGeneration++;stageListBusy=false;
   preserveViewport(()=>{
     selectedStage.delete(id);
     stageCards.get(id)?.row.remove();stageCards.delete(id);updateBulk();
@@ -3571,10 +3661,10 @@ function updateBulkContent(){
 }
 field("filters").onsubmit=report(async()=>{
   if(stageActionBusy)return;
-  stageApplied={query:field("stage-keyword").value.trim(),author:field("stage-author").value.trim()};
+  stageApplied={query:field("stage-keyword").value.trim(),author:field("stage-author").value.trim(),kind:field("stage-kind").value};
   clearStageSelection();rememberNavigation();await list();
 });
-field("stage-refresh").onclick=report(()=>{if(!stageActionBusy)return stageView==="audit"?list():list(stageOffset,true);});
+field("stage-refresh").onclick=report(()=>{if(!stageActionBusy){void refreshSearchSuggestions("stage",selectedCollection);return list(stageOffset,true);}});
 field("stage-select-all").onclick=report(selectAllStage);
 field("stage-clear-selection").onclick=clearStageSelection;
 field("stage-classify").onclick=report(classifyUnclassified);
@@ -3608,7 +3698,6 @@ for(const tab of document.querySelectorAll("[data-stage-view]"))tab.onclick=repo
   if(stageActionBusy)return;
   setStageView(tab.dataset.stageView);await list();
 });
-field("next").onclick=report(()=>{if(!stageActionBusy)return list(next);});
 field("classifier-audit-days").onchange=report(()=>{rememberNavigation();return list();});
 field("classifier-audit-outcome").onchange=report(()=>{rememberNavigation();return list();});
 setInterval(async()=>{
@@ -4125,11 +4214,17 @@ const libraryObserver=new IntersectionObserver(entries=>{
   if(entries.some(e=>e.isIntersecting))maybeLoadMoreLibrary();
 },{rootMargin:"0px 0px 200px 0px"});
 libraryObserver.observe(field("library-sentinel"));
-async function refreshLibrarySuggestions(collection){
+async function refreshSearchSuggestions(prefix,collection){
+  const staging=prefix==="stage",page=staging?"staging-page":"library-page";
+  const authors=field(prefix+"-author-options");
+  if(authors.dataset.collection!==collection){
+    authors.replaceChildren();authors.dataset.collection=collection;
+    if(!staging)field("library-tag-options").replaceChildren();
+  }
   try{
-    const data=await call("/api/v2/library/suggestions");
-    if(collection!==selectedCollection||activePage!=="library-page")return;
-    const types=field("library-kind"),selected=types.value;
+    const data=await call(staging?"/api/v2/staging/suggestions":"/api/v2/library/suggestions");
+    if(collection!==selectedCollection||activePage!==page)return;
+    const types=field(prefix+"-kind"),selected=types.value||(staging?stageApplied.kind:"");
     const labels={tweet:"Tweets",book:"Books",website:"Web pages",document:"Documents",clipping:"Clippings",image:"Images",
       transcript:"Transcripts",publication:"Publications",feed:"Feed items",bookmark:"Bookmarks",other:"Other"};
     if(data.kinds&&data.file_types){
@@ -4139,11 +4234,11 @@ async function refreshLibrarySuggestions(collection){
         const group=append(types,"optgroup","");group.label=label;
         for(const [name,value] of options)group.append(new Option(name,value));
       }
-      types.value=selected;
+      if([...types.options].some(o=>o.value===selected))types.value=selected;
     }
-    for(const [id,values] of [["library-author-options",data.authors],["library-tag-options",data.tags]]){
+    for(const [id,values] of [[prefix+"-author-options",data.authors],...(!staging?[["library-tag-options",data.tags]]:[])]){
       const list=field(id);
-      list.replaceChildren(...[...new Set(values)].map(v=>{const option=document.createElement("option");option.value=v;return option;}));
+      list.replaceChildren(...[...new Set(values||[])].map(v=>{const option=document.createElement("option");option.value=v;if(id.endsWith("-author-options")&&data.author_labels?.[v])option.label=data.author_labels[v];return option;}));
     }
   }catch{/* Search remains usable if suggestions are unavailable. */}
 }
@@ -4181,6 +4276,7 @@ async function library(offset=0,keepSelection=false,refreshTags=true) {
     if(epoch!==libraryLoadEpoch||collection!==selectedCollection||activePage!=="library-page")return;
     const panel=field("library-results"),scrollPosition=appendPage?window.scrollY:null;
     preserveViewport(()=>{
+    matchCount("library-match-count",data.total);
     if(!appendPage){
       closeLibraryAction();panel.replaceChildren();libraryRows=[];
     }
@@ -4199,7 +4295,7 @@ async function library(offset=0,keepSelection=false,refreshTags=true) {
     });
     libraryApplied={origin,filters,collection};
     libraryNext=Number.isSafeInteger(data.next_offset)&&data.next_offset>offset?data.next_offset:null;
-    if(!appendPage&&!tagMode)void refreshLibrarySuggestions(collection);
+    if(!appendPage&&!tagMode)void refreshSearchSuggestions("library",collection);
   }finally{
     if(epoch===libraryLoadEpoch){
       libraryLoading=false;syncLibrarySelection();syncLibraryPagination();
@@ -4251,7 +4347,7 @@ field("show-withdrawn").onclick=report(async()=>{
     const data=await call("/api/v2/library/withdrawn");
     if(epoch!==libraryLoadEpoch||collection!==selectedCollection||activePage!=="library-page")return;
     libraryWithdrawn=true;libraryRows=[];librarySelection.clear();syncLibraryTabs();
-    const panel=field("library-results");closeLibraryAction();panel.replaceChildren();
+    const panel=field("library-results");closeLibraryAction();panel.replaceChildren();matchCount("library-match-count",data.items.length);
     for(const item of data.items){
       const row=append(panel,"section",item.source_id+" · withdrawn");row.dataset.sourceId=item.source_id;
       const footer=append(row,"footer","");footer.className="toolbar source-card-footer";
@@ -4918,7 +5014,7 @@ async function authorIdentityReview(offset=0){
     const data=await call(indexEndpoint("author-review")+"?"+q);
     if(generation!==authorReviewGeneration)return;
     authorReviewOffset=offset;authorReviewNext=data.next_offset;
-    field("author-review-summary").textContent=formatNumber(data.unresolved)+" unresolved name groups · "+
+    field("author-review-summary").textContent=formatNumber(data.total)+" matching results · "+formatNumber(data.unresolved)+" unresolved name groups · "+
       formatNumber(data.mapped)+" approved mappings · "+formatNumber(data.known_accounts)+" evidenced accounts";
     panel.replaceChildren();
     for(const group of data.items){
@@ -5508,6 +5604,7 @@ async function reviewPanel(offset=0) {
   }
   reviewRevision=data.revision;reviewOffset=offset;reviewNext=data.next_offset;reviewLoaded=true;reviewDirty=false;
   updateReviewStatus({...indexState,...data,taxonomy_revision:data.revision});
+  matchCount("semantic-review-match-count",data.total);
   reviewSelected.clear();updateReviewBulk();
   const panel=field("semantic-review-documents");panel.replaceChildren();reviewPreviews=[];
   for(const item of data.items){
@@ -5725,6 +5822,7 @@ async function researchSearch(offset=0) {
   const response=await call("/api/v2/research/search",{...researchSelection,limit:25,offset});
   const data=response.result,panel=field("research-results");panel.replaceChildren();
   showResearchCoverage(data.semantic_coverage);
+  if(Number.isSafeInteger(data.total))field("research-coverage").prepend(formatNumber(data.total)+" matching results · ");
   for(const item of data.items){
     const row=append(panel,"section","");append(row,"h3",item.metadata.title);
     append(row,"p",[item.date_key,...item.metadata.authors,item.coverage].filter(Boolean).join(" · "));

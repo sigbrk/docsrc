@@ -73,8 +73,11 @@
 </div><label id="classifier-audit-window" hidden>Period <select id="classifier-audit-days"><option value="1">Last 24 hours</option><option value="7">Last 7 days</option><option value="14">Last 14 days</option><option value="30">Last 30 days</option><option value="">All retained</option></select></label><label id="classifier-audit-outcome-field" hidden>Outcome <select id="classifier-audit-outcome"><option value="all">All outcomes</option><option value="saved_only">Saved only</option><option value="delivered_only">Delivered only</option><option value="saved_and_delivered">Saved &amp; delivered</option><option value="pending">Delivery pending</option><option value="rejected">Rejected</option><option value="archival_review">Archival review requested</option><option value="undelivered">Expired / cancelled delivery</option><option value="no_offers">No delivery offers</option><option value="corrected">Corrected</option></select></label><button type="button" id="stage-refresh" class="quiet">Refresh</button><span id="staging-capacity" class="muted"></span>
 <div class="staging-search toolbar filter-form">
 <label>Keyword <input id="stage-keyword" maxlength="200" placeholder="Title, URL, tag or post text"></label>
-<label>Author <input id="stage-author" maxlength="200" placeholder="Name or @handle" autocomplete="off"></label>
+<label>Author <input id="stage-author" maxlength="200" list="stage-author-options" placeholder="Name or @handle" autocomplete="off"></label>
+<datalist id="stage-author-options"></datalist>
+<label>Document type <select id="stage-kind"><option value="">All types</option></select></label>
 <button class="primary" type="submit">Search</button>
+<span id="stage-match-count" class="muted search-result-count" role="status"></span>
 </div></form><p id="stage-view-description" class="muted">Review incoming sources. Items you set aside are kept privately in the Set aside tab.</p>
 <div id="stage-selection" class="toolbar" role="group" aria-label="Staging batch selection">
 <button type="button" id="stage-select-all">Select all matching</button>
@@ -82,7 +85,7 @@
 <button type="button" id="stage-classify" class="quiet" title="Retry classification of matching unclassified Inbox items using current criteria and inference budgets. Applies the configured automatic admission policy; uncertain and manual-review items stay in review.">Classify unclassified</button>
 </div>
 <div id="bulk" class="toolbar staging-bulk" hidden></div>
-<div id="results" class="rows staging-rows"></div><button id="next" hidden>Next candidates</button>
+<div id="results" class="rows staging-rows"></div><div id="stage-sentinel" hidden><p id="stage-pagination-status" class="muted" role="status"></p></div>
 </section>
 <section id="library-page" class="dashboard-page" hidden>
 <p class="eyebrow">Workspace</p><h2>Library</h2><p class="muted">Browse accepted sources, versions, metadata and original evidence.</p>
@@ -123,6 +126,7 @@
 <label>Since <input id="library-since" placeholder="YYYY-MM-DD" maxlength="10"></label>
 <label>Until <input id="library-until" placeholder="YYYY-MM-DD" maxlength="10"></label>
 <button class="primary">Search</button></form>
+<p id="library-match-count" class="muted search-result-count" role="status"></p>
 <button id="show-withdrawn" type="button" class="quiet">Withdrawn sources</button>
 <div id="library-bulk" class="toolbar library-bulk" role="group" aria-label="Library batch selection" hidden>
 <label><input type="checkbox" id="library-select-page">Select loaded sources</label>
@@ -219,7 +223,7 @@
 <select id="semantic-review-scope" aria-label="Review filter"><option value="1">Pending review</option><option value="reindex">Reindex proposals</option><option value="0">All indexed documents</option></select>
 <button type="button" id="semantic-review-approve-reindex" hidden>Approve all reindex proposals</button>
 <input id="semantic-review-query" aria-label="Filter documents" placeholder="Filter documents…" maxlength="512">
-<button type="submit">Refresh review queue</button>
+<button type="submit">Refresh review queue</button><span id="semantic-review-match-count" class="muted search-result-count" role="status"></span>
 </form>
 <div id="semantic-review-bulk" class="toolbar" hidden></div></div>
 <div id="semantic-review-documents" class="rows review-list"></div>

@@ -10,6 +10,7 @@ from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import sqlite3
@@ -22,6 +23,7 @@ from .acquisition_group import create_group, finish_group, group_row
 from .io_steps import IO, run_inline
 from .commands import Actor, Conflict, CoreError, IntegrityError, IntakeRequest, ReviewCommand, StageReceipt
 from .collections import require_collection_writable, validate_collection_id
+from .catalog import FILTER_KINDS, KINDS, FILE_TYPES, classify_metadata
 from .filesystem import checked_dir, fsync_dir, verify, write_new, read_regular
 from .models import AcquisitionRequest, AdmissionPolicy, DocumentPacket, fingerprint
 from .prepared import decode_packet, decode_request, encode_packets, encode_request
@@ -634,6 +636,117 @@ class Staging:
                 result["input"]["evidence"] = [*request["evidence"], *request["observation_assets"]]
         return result
 
+    @staticmethod
+    def _request_kind(request: dict) -> str:
+        from docsrc.acquisition.dispatch import FILE_PROFILES,url_profile
+        profile=request.get("profile","auto")
+        if profile=="auto":
+            profile=url_profile(request["locator"]) if request.get("locator") else FILE_PROFILES.get(
+                Path(request["file"]["name"]).suffix.lower(),"other")
+        return {"tweet-screenshot":"tweet","tweet-author":"tweet","subtitles":"transcript","youtube":"transcript",
+            "audio":"transcript","video":"transcript","podcast":"transcript","reddit":"website"}.get(profile,profile)
+
+    @staticmethod
+    def _packet_kind(packet: dict) -> str:
+        return classify_metadata(packet["identity"]["namespace"],packet["coverage"],packet["provenance"]["producer"])
+
+    @staticmethod
+    def _handle(value: str|None) -> str|None:
+        match=re.fullmatch(r"https?://(?:www\.)?(?:x|twitter)\.com/([A-Za-z0-9_]{1,15})(?:/status/\d+)?/?",value or "",re.I)
+        return "@"+match.group(1) if match else None
+
+    def _retained_plans(self,row):
+        # The registry stores immutable plan metadata; do not read any
+        # private payload bytes just to provide suggestions or type filters.
+        for payload in self.db.execute("""SELECT plan FROM stage_payloads
+                WHERE id IN (?,?) AND collection=? AND candidate_id=? AND status='owned'""",
+                (row["input_payload"],row["prepared_payload"],row["collection"],row["id"])):
+            yield json.loads(payload["plan"])
+
+    def _matches_kind(self,row,kind: str) -> bool:
+        if not kind:return True
+        plans=list(self._retained_plans(row))
+        packets=[p for plan in plans if plan["kind"]=="packets" for p in plan["packets"]]
+        requests=[plan["request"] for plan in plans if plan["kind"]=="request"]
+        if kind.startswith("file:"):
+            suffix=kind[5:]
+            if any((r.get("file") or {}).get("name","").lower().endswith(suffix) for r in requests):return True
+            if any(a["role"]=="original" and a["name"].lower().endswith(suffix)
+                   for p in packets for a in p["assets"]):return True
+            return bool(self.db.execute("""SELECT 1 FROM acquisition_requests a
+                JOIN requests r ON (r.collection,r.actor,r.id)=(a.collection,a.actor,a.id)
+                JOIN artifacts f ON f.version_id=r.version_id AND f.role='original'
+                WHERE a.collection=? AND a.actor=? AND a.parent_id=? AND substr(lower(f.name),-length(?))=?""",
+                (row["collection"],row["promotion_actor"],row["promotion_id"],suffix,suffix)).fetchone())
+        if packets:return any(self._packet_kind(p)==kind for p in packets)
+        categories={self._request_kind(r) for r in requests}
+        if categories:return kind in categories
+        # Terminal rows may no longer have plans. Use retained exact saved
+        # lineage or independently retained X/rejection attribution only.
+        if self.db.execute("""SELECT 1 FROM acquisition_requests a
+            JOIN requests r ON (r.collection,r.actor,r.id)=(a.collection,a.actor,a.id)
+            JOIN versions v ON v.id=r.version_id
+            WHERE a.collection=? AND a.actor=? AND a.parent_id=? AND v.kind=?""",
+            (row["collection"],row["promotion_actor"],row["promotion_id"],kind)).fetchone():return True
+        if kind=="tweet":
+            return bool(self.db.execute("""SELECT 1 FROM stage_requests r
+                JOIN admission_decisions d ON (d.collection,d.actor,d.request_id)=(r.collection,r.actor,r.id)
+                WHERE r.collection=? AND r.candidate_id=? AND lower(d.author_key) LIKE 'https://x.com/%'
+                UNION SELECT 1 FROM stage_rejected_examples e WHERE e.collection=? AND e.candidate_id=? AND e.kind='twitter'""",
+                (row["collection"],row["id"],row["collection"],row["id"])).fetchone())
+        return False
+
+    def suggestions(self,actor: Actor,collection: str="reference") -> dict:
+        self._review_permission(actor,collection)
+        authors={};labels={}
+        def add(value,label=None):
+            if isinstance(value,str) and value.strip():
+                value=self._handle(value) or value.strip()
+                key=authors.setdefault(value.casefold(),value)
+                if isinstance(label,str) and label.strip() and label.casefold()!=key.casefold():
+                    labels.setdefault(key,label.strip()[:256])
+        for r in self.db.execute("""SELECT DISTINCT d.author_key FROM admission_decisions d
+            WHERE d.collection=? AND d.author_key IS NOT NULL AND (EXISTS (
+                SELECT 1 FROM stage_requests r WHERE (r.collection,r.actor,r.id)=(d.collection,d.actor,d.request_id))
+                OR EXISTS (SELECT 1 FROM admission_audit a WHERE (a.collection,a.actor,a.request_id)=(d.collection,d.actor,d.request_id)
+                AND a.acted_at IS NOT NULL))""",(collection,)):
+            add(r[0])
+        # Prefer verified display names, but bound file reads to one focal
+        # retained record per distinct handle. Autocomplete values stay exact
+        # handles, as duplicate names can belong to different accounts.
+        inspected=set()
+        for r in self.db.execute("""SELECT p.id AS payload_id,p.plan FROM stage_candidates c JOIN stage_payloads p
+            ON p.id IN (c.input_payload,c.prepared_payload) AND p.collection=c.collection
+            AND p.candidate_id=c.id AND p.status='owned' WHERE c.collection=? ORDER BY c.updated_at DESC""",(collection,)):
+            plan=json.loads(r["plan"])
+            if plan["kind"]=="request":
+                request=plan["request"];handle=self._handle(request.get("locator"))
+                add(handle)
+                if handle and handle.casefold() not in inspected:
+                    inspected.add(handle.casefold())
+                    try:
+                        directory=self.root/r["payload_id"]
+                        checked_dir(directory)
+                        preview=_timeline_preview(directory,request,detail=False)
+                        if preview and "@"+preview["handle"].casefold()==handle.casefold():add(handle,preview["author"])
+                    except (CoreError,OSError,ValueError,TypeError):
+                        pass
+            else:
+                for packet in plan["packets"]:
+                    meta=packet["metadata"]
+                    handle=self._handle(meta.get("source_url"))
+                    if handle:add(handle,", ".join(meta["authors"]))
+                    else:
+                        for author in meta["authors"]:add(author)
+        for r in self.db.execute("SELECT evidence FROM admission_audit WHERE collection=? AND acted_at IS NOT NULL",(collection,)):
+            evidence=json.loads(r[0])
+            handle=(evidence.get("tweet_preview") or {}).get("handle")
+            handle="@"+handle if handle else self._handle(evidence.get("source_url"))
+            if handle:add(handle,(evidence.get("tweet_preview") or {}).get("author") or ", ".join(evidence.get("authors",[])))
+            else:
+                for author in evidence.get("authors",[]):add(author)
+        return {"authors":sorted(authors.values(),key=str.casefold),"author_labels":labels,"kinds":list(KINDS),"file_types":list(FILE_TYPES)}
+
     def _matching_rows(self, collection: str, state: str, query: str, author: str,
                        *, selectable: bool = False):
         """Filter private retained metadata before pagination, without reading payload bytes."""
@@ -695,7 +808,7 @@ class Staging:
             clauses.append("("+" OR ".join(matches)+")")
         return "SELECT c.* FROM stage_candidates c WHERE "+" AND ".join(clauses)+" ORDER BY c.updated_at DESC,c.id",args
 
-    def _search_rows(self, collection: str,state: str,query: str,author: str,*,selection: bool=False):
+    def _search_rows(self, collection: str,state: str,query: str,author: str,kind: str="",*,selection: bool=False):
         """Search retained focal tweet text/display names in addition to metadata.
 
         No index or additional copy of private content. An explicit search
@@ -706,7 +819,7 @@ class Staging:
         author=author.strip()
         sql,args=self._matching_rows(collection,state,"","",selectable=selection)
         if not query and not author:
-            yield from self.db.execute(sql,args)
+            yield from (row for row in self.db.execute(sql,args) if self._matches_kind(row,kind))
             return
         def matching_ids(keyword,name):
             stmt,params=self._matching_rows(collection,state,keyword,name,selectable=selection)
@@ -715,6 +828,7 @@ class Staging:
         author_matches=matching_ids("",author) if author else set()
         handle_search=author.startswith(("@","https://x.com/","https://twitter.com/"))
         for row in self.db.execute(sql,args):
+            if not self._matches_kind(row,kind):continue
             keyword_ok=not query or row["id"] in query_matches
             author_ok=not author or row["id"] in author_matches
             if keyword_ok and author_ok:
@@ -737,17 +851,17 @@ class Staging:
 
     def list(self, actor: Actor, collection: str = "reference", *, state: str = "inbox",
              limit: int = 50, offset: int = 0, query: str = "", author: str = "",
-             selection: bool = False) -> dict:
+             kind: str = "", selection: bool = False) -> dict:
         self._review_permission(actor, collection)
-        if not 1 <= limit <= 100 or offset < 0:
+        if not 1 <= limit <= 100 or offset < 0 or kind and kind not in FILTER_KINDS:
             raise ValueError("invalid staging page")
         sql,args=self._matching_rows(collection,state,query,author,selectable=selection)
-        filtered=bool(query.strip() or author.strip())
+        filtered=bool(query.strip() or author.strip() or kind)
         if selection:
             # One read snapshot across all matching pages. Return only fields
             # needed for eligibility and fenced batch actions, not excerpts.
             items=[]
-            for row in self._search_rows(collection,state,query,author,selection=True):
+            for row in self._search_rows(collection,state,query,author,kind,selection=True):
                 item=self._summary(row)
                 item["classified"]=any(a["proposed"] is not None for a in item.pop("classifications",[]))
                 if item.get("tweet_preview"):
@@ -756,14 +870,17 @@ class Staging:
                     output.pop("metadata",None)
                 items.append({k:item[k] for k in ("candidate_id","revision","state","retrieval",
                     "classified","forwarding_approved","tweet_preview","output_count","outputs","input") if k in item})
-            return {"items":items}
+            return {"items":items,"total":len(items)}
         if filtered:
-            from itertools import islice
-            rows=list(islice(self._search_rows(collection,state,query,author),offset,offset+limit+1))
+            rows=[];total=0
+            for row in self._search_rows(collection,state,query,author,kind):
+                if offset<=total<offset+limit:rows.append(row)
+                total+=1
         else:
-            rows=self.db.execute(sql+" LIMIT ? OFFSET ?",(*args,limit+1,offset)).fetchall()
-        return {"items": [self._summary(row) for row in rows[:limit]],
-                "next_offset": offset+limit if len(rows)>limit else None, "capacity":self._usage(collection)}
+            rows=self.db.execute(sql+" LIMIT ? OFFSET ?",(*args,limit,offset)).fetchall()
+            total=self.db.execute("SELECT count(*) FROM ("+sql.partition(" ORDER BY ")[0]+")",args).fetchone()[0]
+        return {"items": [self._summary(row) for row in rows],"total":total,
+                "next_offset": offset+limit if offset+limit<total else None, "capacity":self._usage(collection)}
 
     def author_examples(self, actor: Actor, collection: str, *, kind: str, author: str) -> list[dict]:
         return self.example_page(actor,collection,kind=kind,author=author)["items"]

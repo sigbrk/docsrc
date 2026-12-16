@@ -228,7 +228,7 @@ Plan and report deletion of personal files visible in Obsidian if those files ar
 
 ## 8. Dashboard is a first-class server function
 
-Starting doc serve makes the authenticated web dashboard available alongside the API. Use simple HTML, CSS and JavaScript, without a mandatory frontend framework. Visible navigation, dedicated pages/full-size tabs, clear primary actions, compact tables and no false progress animation. Status and type badges belong immediately beside their corresponding title, using the shared wrapping title group throughout the dashboard; keep action controls separate. Scope every view and mutation to the authenticated actor/collection. Direct CLI equivalents remain available; no UI-only state machine.
+Starting doc serve makes the authenticated web dashboard available alongside the API. Use simple HTML, CSS and JavaScript, without a mandatory frontend framework. Visible navigation, dedicated pages/full-size tabs, clear primary actions, compact tables and no false progress animation. Status and type badges belong immediately beside their corresponding title, using the shared wrapping title group throughout the dashboard; keep action controls separate. Scrolling search lists append pages automatically without shifting existing content and display the exact filtered result count. The same inline-editor trigger opens and closes its panel; use a shared native disclosure heading and chevron for collapsed groups. Scope every view and mutation to the authenticated actor/collection. Direct CLI equivalents remain available; no UI-only state machine.
 
 | Page | MVP |
 |---|---|

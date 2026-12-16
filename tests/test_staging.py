@@ -63,6 +63,12 @@ class StagingTest(unittest.TestCase):
             first=stage.list(LOCAL_OWNER,query="research",author="fixture",limit=25)
             self.assertEqual(len(first["items"]),25)
             self.assertEqual(first["next_offset"],25)
+            self.assertEqual(first["total"],30)
+            self.assertEqual(stage.list(LOCAL_OWNER,query="research",author="fixture",limit=25,offset=100)["total"],30)
+            self.assertEqual(stage.list(LOCAL_OWNER,kind="other")["total"],31)
+            self.assertEqual(stage.list(LOCAL_OWNER,kind="file:.txt",author="fixture")["total"],30)
+            self.assertEqual(stage.list(LOCAL_OWNER,kind="tweet")["total"],0)
+            self.assertEqual(stage.suggestions(LOCAL_OWNER)["authors"],["Fixture Author","Other Author"])
             self.assertEqual(len(stage.list(LOCAL_OWNER,query="research",author="fixture",limit=25,offset=25)["items"]),5)
             selected=stage.list(LOCAL_OWNER,query="research",author="fixture",selection=True)["items"]
             self.assertEqual({item["candidate_id"] for item in selected},{r.candidate_id for r in matches[1:]})
@@ -73,6 +79,7 @@ class StagingTest(unittest.TestCase):
             owner=Actor("other-owner",frozenset({"other"}),can_save=True,can_review=True)
             stage.stage(owner,command("other-match",packet("other-match"),collection="other"))
             self.assertEqual(len(stage.list(owner,"other",author="fixture",selection=True)["items"]),1)
+            self.assertEqual(stage.suggestions(owner,"other")["authors"],["Fixture Author"])
             self.assertEqual(len(stage.list(LOCAL_OWNER,author="fixture",selection=True)["items"]),30)
 
     def test_stage_is_private_and_replay_never_changes_policy(self):

@@ -93,7 +93,7 @@ def documents(library, actor: Actor, collection: str, *, pending: bool=True,
             or not 1<=limit<=128 or not 0<=offset<=1000000
             or not isinstance(query,str) or len(query.encode())>512):
         raise ValueError("invalid semantic review page")
-    rows=library.db.execute("""SELECT s.id AS source_id,v.id AS version_id,
+    sql="""SELECT s.id AS source_id,v.id AS version_id,
         coalesce(p.job_id,c.job_id) AS job_id,coalesce(p.proposed_summary,c.summary) AS summary,
         j.model,v.metadata,lc.date_key,r.mode,p.job_id AS reindex_job_id,
         (SELECT json_group_array(path) FROM (SELECT t.path AS path FROM semantic_topic_assignments a
@@ -111,8 +111,10 @@ def documents(library, actor: Actor, collection: str, *, pending: bool=True,
         WHERE s.collection=? AND s.visibility='active' AND (c.source_id IS NOT NULL OR p.source_id IS NOT NULL)
         AND (?=0 OR r.source_id IS NOT NULL) AND (?=0 OR p.source_id IS NOT NULL)
         AND (?='' OR instr(lower(v.metadata),lower(?))>0 OR instr(lower(coalesce(p.proposed_summary,c.summary)),lower(?))>0 OR s.id=?)
-        ORDER BY v.accepted_at DESC,s.id LIMIT ? OFFSET ?""",
-        (collection,int(pending),int(reindex_only),query,query,query,query,limit+1,offset)).fetchall()
+        """
+    args=(collection,int(pending),int(reindex_only),query,query,query,query)
+    rows=library.db.execute(sql+" ORDER BY v.accepted_at DESC,s.id LIMIT ? OFFSET ?",(*args,limit+1,offset)).fetchall()
+    total=len(rows) if not offset and len(rows)<=limit else library.db.execute("SELECT count(*) FROM ("+sql+")",args).fetchone()[0]
     items=[]
     for row in rows[:limit]:
         meta=json.loads(row["metadata"])
@@ -126,7 +128,7 @@ def documents(library, actor: Actor, collection: str, *, pending: bool=True,
                 (collection,row["job_id"],row["source_id"])).fetchone()
             item["reindex"]=_reindex_snapshot(proposal)
         items.append(item)
-    return {"revision":revision,"items":items,"next_offset":offset+limit if len(rows)>limit else None,
+    return {"revision":revision,"items":items,"total":total,"next_offset":offset+limit if len(rows)>limit else None,
             **review_status(library.db,collection)}
 
 

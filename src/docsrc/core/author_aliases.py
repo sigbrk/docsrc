@@ -216,7 +216,7 @@ def review(library, actor: Actor, collection: str, *, limit: int=25, offset: int
             matches.append({k:v for k,v in a.items() if k!="names"})
         items.append({k:v for k,v in group.items() if k not in {"members","candidates"}}|
                      {"sources":len(group["members"]),"candidate_count":len(group["candidates"]),"candidates":matches})
-    return {"items":items,"next_offset":offset+limit if len(candidates)>offset+limit else None,
+    return {"items":items,"total":len(candidates),"next_offset":offset+limit if len(candidates)>offset+limit else None,
             "unresolved":sum(not g["mapping"] for g in groups.values()),
             "mapped":sum(bool(g["mapping"]) for g in groups.values()),"known_accounts":len(accounts)}
 

@@ -790,8 +790,12 @@ class AdmissionIntegrationTest(unittest.TestCase):
             self.assertEqual(len(stage.list(LOCAL_OWNER,state="forwarded")["items"]),1)
             self.assertEqual(sum(bool(item.get("forwarding_approved")) for item in current),1)
             self.assertEqual(db.execute("SELECT count(*) FROM delivery_events").fetchone()[0],3)
+            audit_page=classifier.audit(lib,LOCAL_OWNER,"reference",limit=1)
+            self.assertEqual(audit_page["total"],4)
+            self.assertEqual(classifier.audit(lib,LOCAL_OWNER,"reference",limit=1,offset=7)["total"],4)
             audit=classifier.audit(lib,LOCAL_OWNER,"reference")["items"]
             self.assertEqual({item["action"] for item in audit},{"saved","filtered","forwarded","forwarded_review"})
+            self.assertEqual(classifier.audit(lib,LOCAL_OWNER,"reference",kind="tweet")["total"],0)
             saved=next(item for item in audit if item["action"]=="saved")
             self.assertTrue(any(opt["action"]=="withdraw_ephemeral" for opt in saved["correction_options"]))
             self.assertEqual(db.execute("SELECT count(*) FROM admission_runs").fetchone()[0],1)

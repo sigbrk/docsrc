@@ -61,8 +61,30 @@ with sync_playwright() as pw:
     }""")
     classifier_panel=page.locator("#connector-classifier")
     assert classifier_panel.locator(".status-title").get_by_text("Enabled",exact=True).is_visible()
-    assert "1,250 input · 250 output tokens reported" in classifier_panel.inner_text()
-    assert classifier_panel.get_by_text("Last run:",exact=False).is_visible()
+    facts=classifier_panel.locator(".connector-facts")
+    assert facts.get_by_text("Input tokens today",exact=True).is_visible()
+    assert facts.get_by_text("1,250",exact=True).is_visible()
+    assert facts.get_by_text("250",exact=True).is_visible()
+    assert facts.get_by_text("Last run",exact=True).is_visible()
+    classifier_panel.get_by_role("button",name="Classifier settings",exact=True).click()
+    assert classifier_panel.get_by_role("button",name="Close settings",exact=True).get_attribute("aria-expanded")=="true"
+    classifier_panel.get_by_role("button",name="Close settings",exact=True).click()
+    assert not classifier_panel.locator(".connector-inline-editor").count()
+    connector=page.locator("#connector-list>section").first
+    connector.get_by_role("button",name="Connector settings",exact=True).click()
+    assert connector.get_by_role("button",name="Close settings",exact=True).is_enabled()
+    connector.get_by_role("button",name="Close settings",exact=True).click()
+    assert not connector.locator(".connector-inline-editor").count()
+    connector.get_by_role("button",name="Add author",exact=True).first.click()
+    assert connector.get_by_role("button",name="Close add author",exact=True).first.is_enabled()
+    connector.get_by_role("button",name="Close add author",exact=True).first.click()
+    assert not connector.locator(".connector-inline-editor").count()
+    page.evaluate("""()=>{
+      const n={accepted:4,discovered:15,unattributed:0,saved_only:0,saved_and_forwarded:4,
+        forwarded_only:0,discarded:1,pending_review:10,set_aside:0,evicted:0};
+      connectorItems[0].authors[0].acceptance=n;renderConnectors(connectorItems,true);
+    }""")
+    assert page.locator(".watched-author .connector-accepted-metric strong").first.inner_text()=="4 / 15 (27%)"
     assert classifier_panel.locator(".count-strip").get_by_text("Archive",exact=True).is_visible()
     assert page.locator("#connector-scheduler-status .status-title").get_by_text("Active",exact=True).is_visible()
     assert page.locator("#connector-list>section>.status-title .state-pill").first.is_visible()
@@ -119,6 +141,14 @@ with sync_playwright() as pw:
     target.get_by_role("button",name="Edit",exact=True).evaluate("el=>el.click()")
     editor=target.locator(".connector-inline-editor")
     editor.wait_for()
+    checks=editor.locator(".provider-checks label")
+    assert checks.count()==3
+    assert all(abs(checks.nth(i).bounding_box()["y"]-checks.first.bounding_box()["y"])<=2 for i in range(3))
+    assert target.get_by_role("button",name="Close editor",exact=True).is_enabled()
+    target.get_by_role("button",name="Close editor",exact=True).click()
+    editor.wait_for(state="detached")
+    target.get_by_role("button",name="Edit",exact=True).click()
+    editor.wait_for()
     editor.evaluate("el=>window.scrollTo(0,window.scrollY+el.getBoundingClientRect().top+150)")
     editor.get_by_role("button",name="Cancel",exact=True).evaluate("el=>el.click()")
     editor.wait_for(state="detached")
@@ -147,7 +177,7 @@ with sync_playwright() as pw:
             time_sensitivity:{label:"not_time_sensitive",confidence:.91}
           }
         }));
-        return {items,retention_days:14,days:q.get("days")||14,next_offset:offset?null:25};
+        return {items,total:5,retention_days:14,days:q.get("days")||14,next_offset:offset?null:25};
       };
     }""")
     page.get_by_role("button",name="Classifier audit",exact=True).click()
@@ -156,6 +186,8 @@ with sync_playwright() as pw:
     assert page.locator("#results").get_by_text("Rejected",exact=True).first.get_attribute("data-tone")=="danger"
     assert page.locator("#results .rendered-markdown strong").first.inner_text()=="useful research"
     assert page.locator("#results .stage-classification").first.inner_text().find("Synthetic decision rationale")>=0
+    assert page.locator("#results .assessment-value").first.inner_text()=="99%"
+    assert page.locator("#results .assessment-dimension").first.get_attribute("title").startswith("Relevant · 99% confidence")
     assert page.locator("#staging-capacity").inner_text()=="Retained for 14 days"
     assert page.locator("#bulk").is_hidden()
     page.locator("#classifier-audit-days").select_option("1")
@@ -167,10 +199,13 @@ with sync_playwright() as pw:
     anchor=page.locator("#results .stage-card").nth(2)
     anchor.evaluate("el=>window.scrollTo(0,window.scrollY+el.getBoundingClientRect().top-112)")
     y=anchor.evaluate("el=>el.getBoundingClientRect().top")
-    page.locator("#next").evaluate("el=>el.click()")
+    # Infinite paging triggers when the sentinel nears the viewport.
+    page.evaluate("window.scrollTo(0,document.scrollingElement.scrollHeight-window.innerHeight)")
+    y=anchor.evaluate("el=>el.getBoundingClientRect().top")
     page.locator("#results .stage-card").nth(4).wait_for()
     assert abs(anchor.evaluate("el=>el.getBoundingClientRect().top")-y)<=2
-    assert page.locator("#next").is_hidden()
+    assert page.locator("#stage-sentinel").is_hidden()
+    assert page.locator("#stage-match-count").inner_text()=="5 matching results"
     delivery=page.locator("#results .stage-card").last
     assert delivery.get_by_text("Delivered",exact=True).get_attribute("data-tone")=="info"
     archive_review=delivery.get_by_text("Archival review requested",exact=True)
@@ -243,6 +278,37 @@ with sync_playwright() as pw:
       correction_options:[{action:"feedback_ephemeral",binding:"c".repeat(64)}]}))""")
     assert page.get_by_role("button",name=feedback_label,exact=True).is_visible()
     assert not errors,errors
+    # The Inbox appends subsequent pages without replacing earlier cards or
+    # losing selection. Use bounded metadata-only rows in a staged fixture.
+    page.evaluate("""()=>{
+      window.stagePageRequests=[];
+      const entries=Array.from({length:31},(_,i)=>({
+        candidate_id:i.toString(16).padStart(32,"0"),revision:1,state:"inbox",retrieval:"ready",
+        created_at:"2026-12-15T10:00:00Z",tweet_preview:{author:"Fixture",handle:"fixture",text:"Post "+i},
+        outputs:[]}));
+      call=async path=>{
+        if(path.startsWith("/api/v2/staging?")){
+          const p=new URLSearchParams(path.split("?")[1]),offset=Number(p.get("offset")||0),limit=Number(p.get("limit")||25);
+          stagePageRequests.push(path);
+          return {items:entries.slice(offset,offset+limit),total:entries.length,
+            capacity:{items:31,max_items:100,bytes:0,max_bytes:1000},next_offset:offset+limit<entries.length?offset+limit:null};
+        }
+        return entries.find(x=>x.candidate_id===path.split("/").at(-1));
+      };
+      stageApplied={query:"",author:"@fixture",kind:"tweet"};
+      setStageView("inbox");window.scrollTo(0,0);return list();
+    }""")
+    assert page.locator("#results .stage-card").count()==25
+    assert page.locator("#stage-match-count").inner_text()=="31 matching results"
+    keep=page.locator("#results .stage-card").first
+    keep.locator("input[type=checkbox]").check()
+    page.evaluate("window.firstStageNode=document.querySelector('#results .stage-card')")
+    page.evaluate("window.scrollTo(0,document.scrollingElement.scrollHeight-window.innerHeight)")
+    page.wait_for_function("document.querySelectorAll('#results .stage-card').length===31")
+    assert page.evaluate("document.querySelector('#results .stage-card')===firstStageNode")
+    assert keep.locator("input[type=checkbox]").is_checked()
+    assert page.locator("#stage-sentinel").is_hidden()
+    assert "kind=tweet" in page.evaluate("stagePageRequests.at(-1)")
     # Use a real origin so the browser's sessionStorage survives a real reload.
     staging=browser.new_page(viewport={"width":1280,"height":820})
     staging.clock.install()
@@ -276,11 +342,12 @@ with sync_playwright() as pw:
             if(path.endsWith("/classifier-audit/correct")){
               correctionCalls.push(body);return {action:body.action,labels:{relevance:"irrelevant"}};
             }
-            if(path.includes("/classifier-audit?"))return {items:[auditFixture],retention_days:14,next_offset:null};
+            if(path.includes("/classifier-audit?"))return {items:[auditFixture],total:1,retention_days:14,next_offset:null};
+            if(path.endsWith("/staging/suggestions"))return {authors:["@fixturea","@fixtureb","@fixturec"],kinds:["tweet","publication"],file_types:[".pdf"]};
             if(path.includes("/test-undo")){otherCalls.push(body);return {};}
             if(path.startsWith("/api/v2/staging?")){
               if(discardCalls.length)throw Error("Simulated list refresh failure");
-              return {items,capacity:{items:items.length,max_items:100,bytes:0,max_bytes:1000},next_offset:null};
+              return {items,total:items.length,capacity:{items:items.length,max_items:100,bytes:0,max_bytes:1000},next_offset:null};
             }
             if(path.endsWith("/actions")){
               discardCalls.push(body);return {status:"discarded"};
@@ -288,11 +355,15 @@ with sync_playwright() as pw:
             const id=path.split("/").at(-1);
             return items.find(x=>x.candidate_id===id);
           };
-          restorePendingActions();return list();
+          restorePendingActions();return Promise.all([refreshSearchSuggestions("stage",selectedCollection),list()]);
         }""")
     prepare_staging()
-    staging.locator("#stage-author").fill("fixture")
+    assert staging.locator("#stage-author").get_attribute("list")=="stage-author-options"
+    assert staging.locator("#stage-author-options option").count()==3
+    staging.locator("#stage-author").fill("@fixturea")
+    staging.locator("#stage-kind").select_option("tweet")
     staging.get_by_role("button",name="Search",exact=True).click()
+    assert staging.locator("#stage-match-count").inner_text()=="3 matching results"
     staging.get_by_role("button",name="Select all matching").click()
     staging.wait_for_function("selectedStage.size===3")
     assert staging.locator("#bulk").get_by_text("3 selected",exact=True).is_visible()
