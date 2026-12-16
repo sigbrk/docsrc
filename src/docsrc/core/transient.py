@@ -272,8 +272,10 @@ def maintain(library,collection,*,now=None):
               ON (a.collection,a.actor,a.request_id)=(r.collection,r.actor,r.id)
               WHERE r.candidate_id=c.id AND r.collection=c.collection AND a.outcome IN ('filter','review')
               AND json_extract(a.policy,'$.admission')='automatic')
-            AND NOT EXISTS (SELECT 1 FROM stage_requests r WHERE r.candidate_id=c.id AND r.actor NOT LIKE 'connector-%')
-            AND NOT EXISTS (SELECT 1 FROM review_requests r WHERE r.candidate_id=c.id AND r.actor NOT LIKE 'connector-%')
+            AND NOT EXISTS (SELECT 1 FROM stage_requests r WHERE r.candidate_id=c.id
+                AND r.actor NOT LIKE 'connector-%' AND r.actor NOT LIKE 'stage-classifier-%')
+            AND NOT EXISTS (SELECT 1 FROM review_requests r WHERE r.candidate_id=c.id
+                AND r.actor NOT LIKE 'connector-%' AND r.actor NOT LIKE 'stage-classifier-%')
             AND NOT EXISTS (SELECT 1 FROM delivery_ext_reviews r WHERE r.candidate_id=c.id)
             LIMIT 100""",(collection,cutoff)).fetchall()
         staging=Staging(library)

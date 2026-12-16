@@ -543,6 +543,38 @@ class TimelineTest(unittest.TestCase):
                 self.assertEqual(scheduler.poll(owner,"reference-twitter")["counts"]["replayed"],1)
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
 
+    def test_staging_search_matches_focal_text_and_exact_handle(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);owner=local_installation_actor(db)
+            scheduler=Scheduler(lib,get=lambda *_:page(node(42,text="Synthetic distinctive focal wording",
+                quote=node(41,author="quoted",text="Quoted separate context"))),clock=lambda:NOW)
+            scheduler.configure(owner,ScheduleDefinition(kind="twitter",initial_mode="available",
+                settings={"accounts":[{"author_url":"https://x.com/fixture","media":"none"}]}))
+            self.assertIsNone(scheduler.poll(owner,"reference-twitter")["error_code"])
+            stage=Staging(lib)
+            self.assertEqual(len(stage.list(owner,query="distinctive focal",author="@fixture")["items"]),1)
+            self.assertEqual(stage.list(owner,query="quoted separate")["items"],[])
+            self.assertEqual(stage.list(owner,author="@quoted")["items"],[])
+            selected=stage.list(owner,query="distinctive focal",author="@fixture",selection=True)["items"]
+            self.assertEqual(len(selected),1)
+            self.assertIn("tweet_preview",selected[0])
+            self.assertNotIn("text",selected[0]["tweet_preview"])
+
+    def test_individually_paused_author_survives_connector_resume(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);owner=local_installation_actor(db)
+            scheduler=Scheduler(lib,clock=lambda:NOW)
+            definition=ScheduleDefinition(kind="twitter",settings={"accounts":[
+                {"author_url":"https://x.com/active"},
+                {"author_url":"https://x.com/paused","enabled":False}]})
+            item=scheduler.configure(owner,definition)
+            item=scheduler.control(owner,item["id"],item["revision"],enabled=True)
+            item=scheduler.control(owner,item["id"],item["revision"],enabled=False)
+            item=scheduler.control(owner,item["id"],item["revision"],enabled=True)
+            self.assertEqual({a["author_url"]:a["enabled"] for a in item["authors"]},
+                {"https://x.com/active":True,"https://x.com/paused":False})
+            self.assertTrue(item["enabled"])
+
     def test_add_and_edit_authors_during_poll(self):
         current=[NOW]
         with open_installation(self.state) as (i,db):

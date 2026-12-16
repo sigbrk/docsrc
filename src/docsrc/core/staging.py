@@ -249,7 +249,9 @@ class Staging:
         if row["state"] in ("discarding","discarded") and self.db.execute("""
                 SELECT 1 FROM delivery_ext_reviews WHERE collection=? AND candidate_id=?
                 AND disposition='delivery' AND completed_at IS NOT NULL
-                AND json_extract(result,'$.resolved')=1""",(row["collection"],row["id"])).fetchone():
+                AND json_extract(result,'$.resolved')=1
+                UNION ALL SELECT 1 FROM delivery_ext_intakes WHERE collection=? AND candidate_id=? AND keep_review=0""",
+                (row["collection"],row["id"],row["collection"],row["id"])).fetchone():
             return "forwarded"
         return row["state"]
 
@@ -432,6 +434,8 @@ class Staging:
         """Never retry an uncertain acquisition. Resume only explicit cleanup."""
         self.library.recover()
         self._cleanup()
+        from .admission_classifier import recover_staged_classification
+        recover_staged_classification(self.library)
         active=_json(sorted(self.library.active_review_acquisitions))
         with self.db:
             self.db.execute("""UPDATE review_requests SET status='uncertain'
@@ -566,7 +570,8 @@ class Staging:
         if row["state"] in ("inbox","filtered"):
             approved=self.db.execute("""SELECT 1 FROM delivery_ext_reviews
                 WHERE collection=? AND candidate_id=? AND disposition='delivery' AND completed_at IS NOT NULL
-                ORDER BY completed_at DESC LIMIT 1""",(row["collection"],row["id"])).fetchone()
+                UNION ALL SELECT 1 FROM delivery_ext_intakes WHERE collection=? AND candidate_id=?
+                LIMIT 1""",(row["collection"],row["id"],row["collection"],row["id"])).fetchone()
             if approved:
                 result["forwarding_approved"]=True
         if row["state"] in ("discarded", "discarding", "promoted", "promoted_cleanup"):
@@ -580,7 +585,7 @@ class Staging:
                     ORDER BY a.ordinal""", (row["promotion_actor"], row["collection"], row["promotion_id"]))]
             return result
         result["submissions"] = [dict(r) for r in self.db.execute("""SELECT actor,admission FROM stage_requests
-            WHERE candidate_id=? GROUP BY actor,admission ORDER BY actor,admission LIMIT 100""", (row["id"],))]
+            WHERE candidate_id=? AND actor NOT LIKE 'stage-classifier-%' GROUP BY actor,admission ORDER BY actor,admission LIMIT 100""", (row["id"],))]
         if row["prepared_payload"]:
             directory, plan = self._payload(row, "prepared_payload")
             outputs = []
@@ -629,17 +634,134 @@ class Staging:
                 result["input"]["evidence"] = [*request["evidence"], *request["observation_assets"]]
         return result
 
+    def _matching_rows(self, collection: str, state: str, query: str, author: str,
+                       *, selectable: bool = False):
+        """Filter private retained metadata before pagination, without reading payload bytes."""
+        if state not in {"inbox","filtered","promoting","promoted","discarded","forwarded","all"}:
+            raise ValueError("invalid staging view")
+        if len(query)>200 or len(author)>200:
+            raise ValueError("invalid staging search")
+        clauses=["c.collection=?", """(?='all' OR CASE WHEN c.state IN ('discarding','discarded') AND EXISTS (
+            SELECT 1 FROM delivery_ext_reviews r WHERE r.collection=c.collection AND r.candidate_id=c.id
+            AND r.disposition='delivery' AND r.completed_at IS NOT NULL AND json_extract(r.result,'$.resolved')=1
+            UNION ALL SELECT 1 FROM delivery_ext_intakes i WHERE i.collection=c.collection AND i.candidate_id=c.id AND i.keep_review=0
+        ) THEN 'forwarded' ELSE c.state END=?)"""]
+        args=[collection,state,state]
+        if selectable:
+            clauses.append("c.state IN ('inbox','filtered') AND c.retrieval!='acquiring'")
+        # Retained plan metadata is private, collection-scoped and already
+        # registered. Terminal rows with released payloads can only match
+        # retained author attribution; never reconstruct deleted content.
+        for term,author_only in ((query.strip(),False),(author.strip(),True)):
+            if not term:
+                continue
+            handle=term.lower().removeprefix("@")
+            if handle.startswith(("https://x.com/","https://twitter.com/")):
+                handle=handle.split("/",3)[-1].rstrip("/")
+            exact_handle=author_only and (term.startswith("@") or term.startswith("https://"))
+            author_match=("lower(d.author_key)=? OR lower(d.author_key)=?" if exact_handle
+                          else "instr(lower(d.author_key),?)>0 OR lower(d.author_key)=?")
+            matches=["""EXISTS (SELECT 1 FROM stage_requests r JOIN admission_decisions d
+                ON (d.collection,d.actor,d.request_id)=(r.collection,r.actor,r.id)
+                WHERE r.collection=c.collection AND r.candidate_id=c.id AND ("""+author_match+"))"]
+            args.extend((handle,"https://x.com/"+handle))
+            locator="lower(coalesce(json_extract(p.plan,'$.request.locator'),''))"
+            if author_only:
+                # Exact native handle component, never the quoted/replied-to author.
+                matches.append("""EXISTS (SELECT 1 FROM stage_payloads p WHERE p.id=c.input_payload
+                    AND (instr("""+locator+""",?)=1 OR instr("""+locator+""",?)=1))""")
+                args.extend(("https://x.com/"+handle+"/status/","https://twitter.com/"+handle+"/status/"))
+                packet_clause="""EXISTS (SELECT 1 FROM json_each(j.value,'$.metadata.authors') a
+                    WHERE instr(lower(a.value),?)>0)"""
+                if exact_handle:
+                    packet_clause="""EXISTS (SELECT 1 FROM json_each(j.value,'$.metadata.authors') a
+                        WHERE lower(ltrim(a.value,'@'))=?)"""
+                packet_clause="("+packet_clause+""" OR instr(lower(coalesce(json_extract(j.value,'$.metadata.source_url'),'')),?)=1
+                    OR instr(lower(coalesce(json_extract(j.value,'$.metadata.source_url'),'')),?)=1)"""
+                args.extend((handle,"https://x.com/"+handle+"/status/","https://twitter.com/"+handle+"/status/"))
+            else:
+                matches.append("""EXISTS (SELECT 1 FROM stage_payloads p WHERE p.id=c.input_payload
+                    AND instr(lower(coalesce(json_extract(p.plan,'$.request.locator'),'')||' '||
+                       coalesce(json_extract(p.plan,'$.request.tags'),'')||' '||
+                       coalesce(json_extract(p.plan,'$.request.file.name'),'')),?)>0)""")
+                args.append(term.lower())
+                packet_clause="""instr(lower(coalesce(json_extract(j.value,'$.metadata.title'),'')||' '||
+                    coalesce(json_extract(j.value,'$.metadata.source_url'),'')||' '||
+                    coalesce(json_extract(j.value,'$.metadata.authors'),'')||' '||
+                    coalesce(json_extract(j.value,'$.metadata.tags'),'')),?)>0"""
+                args.append(term.lower())
+            matches.append("""EXISTS (SELECT 1 FROM stage_payloads p,json_each(p.plan,'$.packets') j
+                WHERE p.id=c.prepared_payload AND ("""+packet_clause+"))")
+            clauses.append("("+" OR ".join(matches)+")")
+        return "SELECT c.* FROM stage_candidates c WHERE "+" AND ".join(clauses)+" ORDER BY c.updated_at DESC,c.id",args
+
+    def _search_rows(self, collection: str,state: str,query: str,author: str,*,selection: bool=False):
+        """Search retained focal tweet text/display names in addition to metadata.
+
+        No index or additional copy of private content. An explicit search
+        may inspect bounded verified timeline records in the requested view;
+        exact handle searches use the registered author/locator directly.
+        """
+        query=query.strip()
+        author=author.strip()
+        sql,args=self._matching_rows(collection,state,"","",selectable=selection)
+        if not query and not author:
+            yield from self.db.execute(sql,args)
+            return
+        def matching_ids(keyword,name):
+            stmt,params=self._matching_rows(collection,state,keyword,name,selectable=selection)
+            return {r[0] for r in self.db.execute(stmt.replace("SELECT c.*","SELECT c.id",1),params)}
+        query_matches=matching_ids(query,"") if query else set()
+        author_matches=matching_ids("",author) if author else set()
+        handle_search=author.startswith(("@","https://x.com/","https://twitter.com/"))
+        for row in self.db.execute(sql,args):
+            keyword_ok=not query or row["id"] in query_matches
+            author_ok=not author or row["id"] in author_matches
+            if keyword_ok and author_ok:
+                yield row
+                continue
+            if (handle_search and not author_ok) or not row["input_payload"]:
+                continue
+            directory,plan=self._payload(row,"input_payload")
+            if plan["kind"]!="request" or plan["request"].get("profile")!="tweet":
+                continue
+            tweet=_timeline_preview(directory,plan["request"],detail=False)
+            if tweet is None:
+                continue
+            if not author_ok:
+                author_ok=author.casefold() in (tweet["author"]+" "+tweet["handle"]).casefold()
+            if not keyword_ok:
+                keyword_ok=query.casefold() in (tweet["text"]+" "+tweet["author"]+" "+tweet["handle"]).casefold()
+            if keyword_ok and author_ok:
+                yield row
+
     def list(self, actor: Actor, collection: str = "reference", *, state: str = "inbox",
-             limit: int = 50, offset: int = 0) -> dict:
+             limit: int = 50, offset: int = 0, query: str = "", author: str = "",
+             selection: bool = False) -> dict:
         self._review_permission(actor, collection)
-        if state not in {"inbox","filtered","promoting","promoted","discarded","forwarded","all"} or not 1 <= limit <= 100 or offset < 0:
+        if not 1 <= limit <= 100 or offset < 0:
             raise ValueError("invalid staging page")
-        rows = self.db.execute("""SELECT * FROM stage_candidates c WHERE collection=? AND
-            (?='all' OR CASE WHEN state IN ('discarding','discarded') AND EXISTS (
-                SELECT 1 FROM delivery_ext_reviews r WHERE r.collection=c.collection AND r.candidate_id=c.id
-                AND r.disposition='delivery' AND r.completed_at IS NOT NULL AND json_extract(r.result,'$.resolved')=1
-            ) THEN 'forwarded' ELSE state END=?)
-            ORDER BY updated_at DESC,id LIMIT ? OFFSET ?""", (collection,state,state,limit+1,offset)).fetchall()
+        sql,args=self._matching_rows(collection,state,query,author,selectable=selection)
+        filtered=bool(query.strip() or author.strip())
+        if selection:
+            # One read snapshot across all matching pages. Return only fields
+            # needed for eligibility and fenced batch actions, not excerpts.
+            items=[]
+            for row in self._search_rows(collection,state,query,author,selection=True):
+                item=self._summary(row)
+                item["classified"]=any(a["proposed"] is not None for a in item.pop("classifications",[]))
+                if item.get("tweet_preview"):
+                    item["tweet_preview"]={"has_media":item["tweet_preview"].get("has_media",False)}
+                for output in item.get("outputs",[]):
+                    output.pop("metadata",None)
+                items.append({k:item[k] for k in ("candidate_id","revision","state","retrieval",
+                    "classified","forwarding_approved","tweet_preview","output_count","outputs","input") if k in item})
+            return {"items":items}
+        if filtered:
+            from itertools import islice
+            rows=list(islice(self._search_rows(collection,state,query,author),offset,offset+limit+1))
+        else:
+            rows=self.db.execute(sql+" LIMIT ? OFFSET ?",(*args,limit+1,offset)).fetchall()
         return {"items": [self._summary(row) for row in rows[:limit]],
                 "next_offset": offset+limit if len(rows)>limit else None, "capacity":self._usage(collection)}
 
@@ -677,9 +799,8 @@ class Staging:
         self._example_permission(actor,collection,kind,author_key)
         return self._private_examples(collection,kind,author_key,"all",0)["items"]
 
-    def _example_record(self,row):
-        """Verify only bounded text-bearing evidence; share extraction with discard."""
-        from .admission_classifier import _source_text
+    def _classification_input(self,row):
+        """Load only bounded verified text-bearing evidence, never media or new I/O."""
         from docsrc.acquisition.identity_hint import acquisition_identity
         directory,plan=self._payload(row,"input_payload")
         if plan["kind"]=="request":
@@ -694,7 +815,7 @@ class Staging:
             value=decode_request(directory,{**request,"file":None,
                 "evidence":[a for a in request["evidence"] if eligible(a)],
                 "observation_assets":[a for a in request["observation_assets"] if eligible(a)]})
-            metadata={}
+            metadata={"source_url":value.locator}
             identity=acquisition_identity(value)
             format="text"
         else:
@@ -703,6 +824,14 @@ class Staging:
             if packet["markdown"]["size"]>65536:return None
             value=decode_packet(directory,{**packet,"assets":[],"observation_assets":[]})
             metadata=packet["metadata"];identity=value.identity;format="markdown"
+        return value,metadata,identity,format
+
+    def _example_record(self,row):
+        """Verify only bounded text-bearing evidence; share extraction with discard."""
+        from .admission_classifier import _source_text
+        loaded=self._classification_input(row)
+        if loaded is None:return None
+        value,metadata,identity,format=loaded
         try:
             source=_source_text(value,metadata,65536,for_example=True)
         except (ValueError,TypeError,UnicodeError,SyntaxError):
@@ -1080,7 +1209,9 @@ class Staging:
                 if baseline != json.loads(row["baseline"]):
                     raise Conflict("accepted source changed since review; refresh and review again")
 
-        rejected=self._rejection_excerpt(row) if action=="discard" and actor.id!="system-recovery-expiry" else None
+        forwarded=action=="discard" and self.db.execute("""SELECT 1 FROM delivery_ext_intakes
+            WHERE collection=? AND candidate_id=? AND keep_review=0""",(collection,row["id"])).fetchone()
+        rejected=self._rejection_excerpt(row) if action=="discard" and actor.id!="system-recovery-expiry" and not forwarded else None
         with self.db:
             self.db.execute("INSERT INTO review_requests VALUES (?,?,?,?,?,?,'pending')",
                             (*args,binding,row["id"],action))

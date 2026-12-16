@@ -25,9 +25,13 @@ def _saved(db,collection,principal,request):
     rows=db.execute("""SELECT DISTINCT s.id AS source_id,v.id AS version_id,s.visibility,s.current_version_id
         FROM requests r JOIN versions v ON v.id=r.version_id JOIN sources s ON s.id=v.source_id
         LEFT JOIN acquisition_requests a ON (a.collection,a.actor,a.id)=(r.collection,r.actor,r.id)
-        WHERE r.collection=? AND r.actor=? AND (r.id=? OR a.parent_id=?)
+        WHERE r.collection=? AND r.actor=? AND (r.id=? OR a.parent_id=? OR EXISTS (
+            SELECT 1 FROM stage_requests sr JOIN stage_candidates c
+            ON (c.collection,c.id)=(sr.collection,sr.candidate_id)
+            WHERE sr.collection=r.collection AND sr.actor=r.actor AND sr.id=?
+            AND c.promotion_actor=r.actor AND c.promotion_id=a.parent_id AND sr.actor LIKE 'stage-classifier-%'))
         AND s.collection=r.collection AND r.status='saved'""",
-        (collection,principal,request,request)).fetchall()
+        (collection,principal,request,request,request)).fetchall()
     if len(rows)!=1:return None
     row=dict(rows[0])
     if row["visibility"]!="active" or row["version_id"]!=row["current_version_id"]:

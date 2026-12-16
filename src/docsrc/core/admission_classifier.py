@@ -127,11 +127,11 @@ AUDIT_OUTCOMES={
 
 
 def audit(library,actor: Actor,collection: str,*,days: int|None=None,
-          limit: int=25,offset: int=0,now: datetime|None=None,outcome: str="all") -> dict:
+          limit: int=25,offset: int=0,now: datetime|None=None,outcome: str="all",query: str="",author: str="") -> dict:
     actor.require(collection)
     if not actor.can_manage_identity or not actor.can_review:
         raise CoreError("classifier audit requires owner access")
-    if (days is not None and not 1<=days<=365) or not 1<=limit<=100 or offset<0 or outcome not in AUDIT_OUTCOMES:
+    if (days is not None and not 1<=days<=365) or not 1<=limit<=100 or offset<0 or outcome not in AUDIT_OUTCOMES or len(query)>200 or len(author)>200:
         raise ValueError("invalid classifier audit window, outcome or pagination")
     retained=settings(library.db,collection)[1].audit_retention_days
     window=min(days or retained,retained)
@@ -139,10 +139,17 @@ def audit(library,actor: Actor,collection: str,*,days: int|None=None,
     cutoff=_stamp(instant-timedelta(days=window))
     # Connect the exact original saved or transient receipt to its consumer
     # offers. Approval by the classifier is not a consumer acknowledgement.
+    author=author.strip().lower().removeprefix("@")
+    if author.startswith(("https://x.com/","https://twitter.com/")):
+        author=author.split("/",3)[-1].rstrip("/")
     rows=library.db.execute("""WITH recent AS (
         SELECT a.*,d.author_key,d.model,d.effective,d.policy FROM admission_audit a
         JOIN admission_decisions d USING (collection,actor,request_id)
         WHERE a.collection=? AND a.acted_at>?
+        AND (?='' OR instr(lower(a.evidence),?)>0 OR instr(lower(coalesce(d.author_key,'')),?)>0)
+        AND (?='' OR instr(lower(coalesce(d.author_key,'')),?)>0
+            OR instr(lower(coalesce(json_extract(a.evidence,'$.authors'),'')),?)>0
+            OR lower(json_extract(a.evidence,'$.tweet_preview.handle'))=?)
     ), bound AS (
         SELECT a.collection,a.actor,a.request_id,r.version_id FROM recent a
         JOIN requests r ON (r.collection,r.actor,r.id)=(a.collection,a.actor,a.request_id)
@@ -152,6 +159,13 @@ def audit(library,actor: Actor,collection: str,*,days: int|None=None,
         JOIN acquisition_requests q ON (q.collection,q.actor,q.parent_id)=(a.collection,a.actor,a.request_id)
         JOIN requests r ON (r.collection,r.actor,r.id)=(q.collection,q.actor,q.id)
         WHERE a.action='saved' AND r.status='saved'
+        UNION
+        SELECT a.collection,a.actor,a.request_id,r.version_id FROM recent a
+        JOIN stage_requests sr ON (sr.collection,sr.actor,sr.id)=(a.collection,a.actor,a.request_id)
+        JOIN stage_candidates c ON (c.collection,c.id)=(sr.collection,sr.candidate_id) AND c.promotion_actor=a.actor
+        JOIN acquisition_requests q ON (q.collection,q.actor,q.parent_id)=(c.collection,c.promotion_actor,c.promotion_id)
+        JOIN requests r ON (r.collection,r.actor,r.id)=(q.collection,q.actor,q.id)
+        WHERE a.action='saved' AND r.status='saved' AND a.actor LIKE 'stage-classifier-%'
         UNION
         SELECT a.collection,a.actor,a.request_id,j.value FROM recent a,json_each(a.evidence,'$.delivery_versions') j
         WHERE a.action IN ('forwarded','forwarded_review')
@@ -183,7 +197,7 @@ def audit(library,actor: Actor,collection: str,*,days: int|None=None,
     LEFT JOIN stage_requests r ON a.action='forwarded_review' AND (r.collection,r.actor,r.id)=(a.collection,a.actor,a.request_id)
     LEFT JOIN stage_candidates c ON (c.collection,c.id)=(r.collection,r.candidate_id)
     WHERE """+AUDIT_OUTCOMES[outcome]+""" ORDER BY a.acted_at DESC,a.actor,a.request_id
-    LIMIT ? OFFSET ?""",(collection,cutoff,_stamp(instant),limit+1,offset)).fetchall()
+    LIMIT ? OFFSET ?""",(collection,cutoff,*([query.strip().lower()]*3),*([author]*4),_stamp(instant),limit+1,offset)).fetchall()
     items=[]
     for row in rows[:limit]:
         item={k:row[k] for k in ("actor","request_id","author_key","model","action","acted_at")}
@@ -460,8 +474,9 @@ def _source_text(value,metadata: dict,limit: int,*,for_example: bool=False) -> d
     if (not text.strip() if for_example else len(meaningful)<12) or len(text.encode("utf-8"))>limit:
         return None
     return {"title":str(metadata.get("title",""))[:2048],
-            "authors":[str(a)[:256] for a in metadata.get("authors",[])[:16]],
-            "published_at":metadata.get("published_at"),"coverage":coverage,"text":text,
+            "authors":[str(a)[:256] for a in metadata.get("authors",[])[:16]] or
+                ([preview["author"] or preview["handle"]] if preview else []),
+            "published_at":metadata.get("published_at") or (preview["published_at"] if preview else None),"coverage":coverage,"text":text,
             **({"tweet_preview":preview} if preview else {})}
 
 
@@ -505,6 +520,9 @@ def _claim(db,collection,principal,entry,policy,reason,revision,config,now,run_i
         (collection,principal,entry["request_id"],entry.get("author_key"),_identity(entry),
          rubric_digest(policy,reason),revision,_json(policy.model_dump(exclude={"classifier"})),
          config.model,run_id,_stamp(now)))
+    if "candidate_id" in entry:
+        db.execute("INSERT INTO stage_requests VALUES (?,?,?,?,?,?)",
+            (principal,collection,entry["request_id"],entry["binding"],"classify",entry["candidate_id"]))
 
 
 def _finish(db,collection,principal,entry,policy,config,now,judgment=None,reason=None,stale=False):
@@ -525,14 +543,14 @@ def _check_binding(row,entry,policy,reason,revision):
         raise Conflict("frozen classifier decision binding changed")
 
 
-def cancel_pending(db,collection: str,principal: str,now: datetime) -> None:
+def cancel_pending(db,collection: str,principal: str,now: datetime,*,reason: str="operator_discarded") -> None:
     """Called when the owner explicitly discards a frozen connector batch."""
     db.execute("DELETE FROM admission_audit WHERE collection=? AND actor=? AND acted_at IS NULL",(collection,principal))
-    db.execute("""UPDATE admission_runs SET state='uncertain',finished_at=?,error_code='operator_discarded'
-        WHERE collection=? AND actor=? AND state='running'""",(_stamp(now),collection,principal))
-    db.execute("""UPDATE admission_decisions SET finished_at=?,effective=?,outcome='review',reason='operator_discarded'
+    db.execute("""UPDATE admission_runs SET state='uncertain',finished_at=?,error_code=?
+        WHERE collection=? AND actor=? AND state='running'""",(_stamp(now),reason,collection,principal))
+    db.execute("""UPDATE admission_decisions SET finished_at=?,effective=?,outcome='review',reason=?
         WHERE collection=? AND actor=? AND outcome IS NULL""",
-        (_stamp(now),_json(uncertain()),collection,principal))
+        (_stamp(now),_json(uncertain()),reason,collection,principal))
 
 
 def _recent_feedback(db,collection: str,principal: str,author: str,config: ClassifierSettings,now: datetime) -> list[dict]:
@@ -657,9 +675,11 @@ def assess_steps(library,collection: str,principal: str,plan: dict,entries: list
             rubrics.setdefault(digest,{"rubric":policy.classifier.render(),"monitoring_reason":reason})
             source=_model_source(evidence)
             author=entry.get("author_key")
-            if author not in feedback_by_author:
-                feedback_by_author[author]=_recent_feedback(db,collection,principal,author,config,clock())
-            feedback=_feedback_for_source(feedback_by_author[author],source)
+            feedback_actor=entry.get("feedback_actor",principal)
+            feedback_key=(feedback_actor,author)
+            if feedback_key not in feedback_by_author:
+                feedback_by_author[feedback_key]=_recent_feedback(db,collection,feedback_actor,author,config,clock())
+            feedback=_feedback_for_source(feedback_by_author[feedback_key],source)
             item={"slot":slot,"rubric":digest,"source":source}
             if feedback:
                 key=fingerprint(feedback)
@@ -754,6 +774,243 @@ def assess_steps(library,collection: str,principal: str,plan: dict,entries: list
                     outcome=disposition(policy,judgment.effective(config.thresholds),stale=stale)
                     _capture_audit(db,collection,principal,entry,policy,judgment,evidence,outcome,now,
                                    audit_identities[entry["request_id"]])
+
+
+def automatic_delivery(assessment: dict|None) -> bool:
+    """The same independent forwarding decision for new and retried intake."""
+    if assessment is None or assessment["reason"] is not None:
+        return False
+    policy=json.loads(assessment["policy"])
+    effective=json.loads(assessment["effective"])
+    return (policy["admission"]=="automatic" and policy["delivery_enabled"]
+        and effective["relevance"]["label"]=="relevant" and assessment["outcome"] in {"delivery_pending","review"})
+
+
+def admit_automatic_delivery(library,actor: Actor,collection: str,request_id: str,
+                            assessment: dict,packets: tuple[DocumentPacket,...],candidate_id: str|None) -> list[str]:
+    """Canonical automatic transient intake, with exact audit and custody receipts."""
+    from dataclasses import asdict
+    from . import transient
+    keep_review=assessment["outcome"]=="review"
+    versions=[]
+    for packet in packets:
+        public=public_assessment(assessment,asdict(packet.metadata),packet.provenance.observed_at.isoformat())
+        admitted=transient.admit(library,actor,collection,packet,public,candidate_id=candidate_id if keep_review else None)
+        versions.append(admitted["version_id"])
+    with library.db:
+        bind_delivery_versions(library.db,collection,actor.id,request_id,versions)
+        library.db.execute("INSERT INTO delivery_ext_intakes VALUES (?,?,?,?,?)",
+            (collection,actor.id,request_id,candidate_id,int(keep_review)))
+    return versions
+
+
+def recover_staged_classification(library) -> None:
+    """Settle interrupted explicit retries without repeating a paid call."""
+    db=library.db
+    with db:
+        for row in db.execute("""SELECT DISTINCT collection,actor FROM admission_runs
+                WHERE state='running' AND actor LIKE 'stage-classifier-%'""").fetchall():
+            if row["actor"] not in library.active_stage_classifications:
+                require_collection_writable(db,row["collection"])
+                cancel_pending(db,row["collection"],row["actor"],datetime.now(timezone.utc),
+                               reason="interrupted_inference")
+
+
+def _staged_policy(db,collection: str,candidate: str,config: ClassifierSettings):
+    """Resolve the committed collection/connector/author criteria for a new attempt."""
+    from docsrc.connectors.base import ScheduleDefinition
+    from docsrc.connectors.twitter import TwitterSettings
+    from docsrc.connectors.rss import RSSSettings
+    from docsrc.acquisition.tweet_timeline import canonical_author
+    from .admission_policy import legacy_override
+    source=db.execute("""SELECT r.actor,d.author_key,i.definition FROM stage_requests r
+        LEFT JOIN admission_decisions d ON (d.collection,d.actor,d.request_id)=(r.collection,r.actor,r.id)
+        LEFT JOIN connector_instances i ON i.collection=r.collection AND r.actor='connector-'||i.generation
+        WHERE r.collection=? AND r.candidate_id=? AND r.actor LIKE 'connector-%'
+        ORDER BY d.created_at,r.id LIMIT 1""",(collection,candidate)).fetchone()
+    policy=config.defaults.resolve(None)
+    reason=""
+    author=source["author_key"] if source else None
+    if source:
+        # A deleted connector or removed watch-list member has no current
+        # source rubric. Do not guess its criteria from another connector.
+        if not source["definition"]:
+            return None
+        definition=ScheduleDefinition.model_validate_json(source["definition"])
+        policy=definition.resolve_policy(config.defaults)
+        if definition.kind=="twitter":
+            account=next((a for a in TwitterSettings.model_validate(definition.settings).accounts
+                if canonical_author(a.author_url)==author),None)
+            if account is None:return None
+            policy=account.resolve_policy(policy)
+            reason=account.monitoring_reason
+        elif definition.kind=="rss" and author:
+            rss=RSSSettings.model_validate(definition.settings)
+            policy=policy.resolve(rss.author_overrides.get(author) or legacy_override(rss.author_policies.get(author)))
+    # Never turn an explicitly submitted or already owner-reviewed item into
+    # an automatic intake. A connector backlog uses its actual current rules.
+    protected=db.execute("""SELECT 1 FROM stage_requests WHERE collection=? AND candidate_id=?
+        AND actor NOT LIKE 'connector-%' AND actor NOT LIKE 'stage-classifier-%'
+        UNION ALL SELECT 1 FROM review_requests WHERE collection=? AND candidate_id=?
+        AND actor NOT LIKE 'connector-%' AND actor NOT LIKE 'stage-classifier-%'""",
+        (collection,candidate,collection,candidate)).fetchone()
+    if source is None or protected:
+        policy=policy.model_copy(update={"admission":"review"})
+    return policy,reason,author,source["actor"] if source else None
+
+
+def classify_staged_steps(library,actor: Actor,collection: str,items: list[tuple[str,int]],*,provider=None):
+    """Retry unclassified Inbox candidates using the existing inference lane.
+
+    Each explicit attempt has a separate durable decision linked to the exact
+    candidate and revision. Original automatic decisions remain untouched.
+    """
+    from .staging import Staging
+    from .retention import require_identity,require_active
+    from .commands import ReviewCommand
+    actor.require(collection,save=True)
+    if not actor.can_review or not actor.can_manage_identity:
+        raise CoreError("classifier retry requires owner review")
+    if not 1<=len(items)<=50 or len({candidate for candidate,_ in items})!=len(items):
+        raise ValueError("select 1–50 distinct candidates per classifier retry")
+    for candidate,expected in items:
+        ReviewCommand("classify",candidate,expected,"filter")
+    db=library.db
+    require_collection_writable(db,collection)
+    staging=Staging(library)
+    staging.recover()
+    revision,config=settings(db,collection)
+    if not config.enabled or not config.allow_hosted:
+        raise CoreError("Enable the admission classifier before classifying inbox items.")
+    principal="stage-classifier-"+uuid4().hex
+    active=library.active_stage_classifications
+    locked=set().union(*active.values()) if active else set()
+    if any(candidate in locked for candidate,_ in items):
+        raise Conflict("classification of a selected candidate is already running")
+    active[principal]={candidate for candidate,_ in items}
+    classified=0; reasons=Counter(); routed=Counter()
+    reviewer=Actor(principal,frozenset({collection}),can_save=True,can_stage=True,can_review=True)
+    try:
+        for start in range(0,len(items),config.batch_size):
+            entries=[]; policies={}; values={}; expected={}
+            for candidate,version in items[start:start+config.batch_size]:
+                try:
+                    row=staging._row(collection,candidate)
+                    if (row["state"]!="inbox" or row["revision"]!=version or row["retrieval"]=="acquiring"
+                        or candidate in library.active_review_acquisitions or db.execute("""SELECT 1 FROM stage_requests r
+                        JOIN admission_decisions d ON (d.collection,d.actor,d.request_id)=(r.collection,r.actor,r.id)
+                        WHERE r.collection=? AND r.candidate_id=? AND d.proposed IS NOT NULL""",(collection,candidate)).fetchone()
+                        or db.execute("""SELECT 1 FROM delivery_ext_reviews WHERE collection=? AND candidate_id=?
+                        AND disposition='delivery' AND completed_at IS NOT NULL""",(collection,candidate)).fetchone()
+                        or db.execute("""SELECT 1 FROM delivery_ext_intakes WHERE collection=? AND candidate_id=?""",
+                            (collection,candidate)).fetchone()):
+                        continue
+                    resolved=_staged_policy(db,collection,candidate,config)
+                    if resolved is None:continue
+                    policy,reason,author,feedback_actor=resolved
+                    if policy.archive=="all":continue
+                    loaded=staging._classification_input(row)
+                    if loaded is None:continue
+                    value,metadata,identity,format=loaded
+                    if identity is None:continue
+                    # Native prepared tweet Markdown can include an ancestor
+                    # chain. Classify only the verified retained timeline record.
+                    if format=="markdown" and identity.namespace=="tweet_status":continue
+                    require_identity(db,collection,identity)
+                    found=library._source(collection,identity)
+                    if found:require_active(db,found["id"],collection)
+                    request_id="classify-"+fingerprint([principal,candidate,version])
+                    snapshot={"policy":policy.model_dump(mode="json"),"monitoring_reason":reason}
+                    key=fingerprint(snapshot)
+                    policies[key]=snapshot
+                    entries.append({"binding":fingerprint([candidate,version,row["input_payload"]]),
+                        "kind":"staged","staged":{"candidate_id":candidate,"revision":version},
+                        "candidate_id":candidate,"request_id":request_id,"identity":{"namespace":identity.namespace,
+                        "external_id":identity.external_id},"metadata":metadata,"policy_key":key,
+                        "author_key":author,"feedback_actor":feedback_actor or principal})
+                    values[request_id]=value
+                    expected[candidate]=version
+                except (CoreError,ValueError,TypeError,UnicodeError):
+                    continue
+            def fence():
+                require_collection_writable(db,collection)
+                for candidate,version in expected.items():
+                    row=staging._row(collection,candidate)
+                    if row["revision"]!=version or row["state"]!="inbox":
+                        raise Conflict("candidate changed during classification")
+            plan={"classifier":{"revision":revision,"config":config.model_dump(mode="json")},"policies":policies}
+            try:
+                yield from assess_steps(library,collection,principal,plan,entries,
+                    load=lambda entry:values[entry["request_id"]],fence=fence,
+                    clock=lambda:datetime.now(timezone.utc),provider=provider)
+            except Conflict:
+                with db:
+                    cancel_pending(db,collection,principal,datetime.now(timezone.utc),reason="candidate_changed")
+            for entry in entries:
+                request=entry["request_id"];candidate=entry["candidate_id"]
+                decision=_read(db,collection,principal,request)
+                if decision is None:continue
+                row=staging._row(collection,candidate)
+                if row["revision"]!=expected[candidate] or row["state"]!="inbox":
+                    reasons["candidate_changed"]+=1
+                    continue
+                if decision["reason"]:reasons[decision["reason"]]+=1
+                if not decision["proposed"]:
+                    with db:
+                        db.execute("""UPDATE stage_candidates SET revision=revision+1
+                            WHERE collection=? AND id=? AND revision=? AND state='inbox'""",
+                            (collection,candidate,expected[candidate]))
+                    continue
+                classified+=1
+                actual="staged"
+                try:
+                    require_collection_writable(db,collection)
+                    current,_=settings(db,collection)
+                    if current!=revision:
+                        raise Conflict("classifier settings changed")
+                    outcome=decision["outcome"]
+                    if outcome=="filter":
+                        receipt=yield from staging.review_steps(reviewer,ReviewCommand(
+                            "retry-filter-"+fingerprint(request),candidate,row["revision"],"filter"),collection)
+                        actual=receipt.status
+                    elif outcome=="archive" or automatic_delivery(dict(decision)):
+                        if row["retrieval"]=="unacquired":
+                            receipt=yield from staging.review_steps(reviewer,ReviewCommand(
+                                "retry-acquire-"+fingerprint(request),candidate,row["revision"],"acquire"),collection)
+                            row=staging._row(collection,candidate)
+                            if row["revision"]!=receipt.revision or row["state"]!="inbox":
+                                raise Conflict("candidate changed after acquisition")
+                        if row["retrieval"]!="ready":
+                            raise CoreError("acquisition did not produce a ready candidate")
+                        if outcome=="archive":
+                            receipt=yield from staging.review_steps(reviewer,ReviewCommand(
+                                "retry-promote-"+fingerprint(request),candidate,row["revision"],"promote"),collection)
+                            actual=receipt.status
+                        else:
+                            admit_automatic_delivery(library,reviewer,collection,request,dict(decision),
+                                staging._packets(row),candidate)
+                            if outcome!="review":
+                                yield from staging.review_steps(reviewer,ReviewCommand(
+                                    "transient-release-"+fingerprint(request),candidate,row["revision"],"discard"),collection)
+                            actual="transient"
+                except (CoreError,ValueError):
+                    # Inference is complete; failed acquisition or promotion
+                    # remains available for the existing explicit recovery path.
+                    reasons["disposition_requires_review"]+=1
+                with db:
+                    # Inference updates the review surface even when routing leaves
+                    # an already-ready candidate in the Inbox.
+                    db.execute("""UPDATE stage_candidates SET revision=revision+1
+                        WHERE collection=? AND id=? AND revision=? AND state='inbox'""",
+                        (collection,candidate,expected[candidate]))
+                    settle_audit(db,collection,principal,request,actual,datetime.now(timezone.utc))
+                routed["forwarded_review" if actual=="transient" and outcome=="review" else actual]+=1
+    finally:
+        active.pop(principal,None)
+        with db:
+            require_collection_writable(db,collection)
+            cancel_pending(db,collection,principal,datetime.now(timezone.utc),reason="interrupted_inference")
+    return {"classified":classified,"skipped":len(items)-classified,"reasons":dict(reasons),"dispositions":dict(routed)}
 
 
 def decision(db,collection: str,principal: str,entry: dict,plan: dict) -> dict|None:

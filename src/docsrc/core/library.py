@@ -111,6 +111,7 @@ class Library:
         # Writer-local live acquisitions are not interrupted crash recovery.
         # Reader snapshots never share or mutate this set.
         self.active_review_acquisitions: set[str] = set()
+        self.active_stage_classifications: dict[str,set[str]] = {}
 
     def require_promotion_fence(self, collection: str, *, actor_id: str | None = None,
                                 request_id: str | None = None) -> None:

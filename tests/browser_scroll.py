@@ -24,7 +24,7 @@ with tempfile.TemporaryDirectory() as root:
         lib=Library(installation,db)
         scheduler=Scheduler(lib)
         item=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",settings={
-            "accounts":[{"author_url":f"https://x.com/Fixture{i}"} for i in range(12)]}))
+            "accounts":[{"author_url":f"https://x.com/Fixture{i}","enabled":i<10} for i in range(12)]}))
         fixture={"items":[item],"kinds":scheduler.catalogue(),"classifier":status(lib,LOCAL_OWNER,"reference")}
 
 with sync_playwright() as pw:
@@ -50,8 +50,32 @@ with sync_playwright() as pw:
       activePage='connectors-page';
       for(const p of document.querySelectorAll('.dashboard-page'))p.hidden=p.id!==activePage;
       connectorKinds=fixture.kinds;connectorClassifier=fixture.classifier;
+      renderConnectorScheduler({last_check:"2026-12-15T10:00:00Z"});
       renderConnectorClassifier(connectorClassifier);renderConnectors(fixture.items,true);
     }""",fixture)
+    page.evaluate("""()=>{
+      const value={...connectorClassifier,config:{...connectorClassifier.config,enabled:true},
+        usage:{...connectorClassifier.usage,input_tokens:1250,output_tokens:250},outcomes:{archive:3,review:7,filter:2},
+        last_run:{started_at:"2026-12-15T10:00:00Z",state:"succeeded"}};
+      renderConnectorClassifier(value);
+    }""")
+    classifier_panel=page.locator("#connector-classifier")
+    assert classifier_panel.locator(".status-title").get_by_text("Enabled",exact=True).is_visible()
+    assert "1,250 input · 250 output tokens reported" in classifier_panel.inner_text()
+    assert classifier_panel.get_by_text("Last run:",exact=False).is_visible()
+    assert classifier_panel.locator(".count-strip").get_by_text("Archive",exact=True).is_visible()
+    assert page.locator("#connector-scheduler-status .status-title").get_by_text("Active",exact=True).is_visible()
+    assert page.locator("#connector-list>section>.status-title .state-pill").first.is_visible()
+    assert page.locator(".watched-author>.status-title .state-pill").first.is_visible()
+    assert page.locator(".connector-poll-status>.status-title .state-pill").first.is_visible()
+    assert page.get_by_role("heading",name="Monitored authors").is_visible()
+    paused=page.locator(".paused-authors")
+    assert paused.locator("summary").inner_text()=="Paused authors (2)"
+    assert not paused.locator(".watched-author").first.is_visible()
+    paused.locator("summary").click()
+    page.evaluate("renderConnectors(connectorItems,true)")
+    assert paused.locator(".watched-author").first.is_visible()
+    paused.locator("summary").click()
     target=page.locator('[data-author="https://x.com/Fixture7"]')
     target.wait_for()
     target.evaluate("el=>window.scrollTo(0,window.scrollY+el.getBoundingClientRect().top-112)")
@@ -179,6 +203,11 @@ with sync_playwright() as pw:
     assert page.locator("#results .staged-reply-context").inner_text().find("Immediate parent")>=0
     assert page.locator("#results .staged-quote-context").inner_text().find("Quoted text")>=0
     assert page.locator("#results .source-title .state-pill").first.inner_text()=="Reply"
+    focal=page.locator("#results .staged-tweet-preview > div").first
+    stamp=focal.locator(".tweet-timestamp a")
+    assert stamp.get_attribute("href")=="https://x.com/fixture/status/42"
+    assert stamp.bounding_box()["y"]>focal.locator(".staged-tweet-text").bounding_box()["y"]
+    assert not page.locator("#results").get_by_text("View original post",exact=True).count()
     assert not page.locator("#results").get_by_text("Tweet by @fixture",exact=True).count()
     irrelevant_label="Irrelevant — Remove from library & cancel pending delivery · Relevance feedback"
     ephemeral_label="Not worth archiving — Remove from library only · Archival feedback"
@@ -228,7 +257,7 @@ with sync_playwright() as pw:
           selectedCollection='reference';browserSession={installation:'fixture'};
           field('login-brand').hidden=true;field('dashboard').hidden=false;activePage='staging-page';
           for(const p of document.querySelectorAll('.dashboard-page'))p.hidden=p.id!==activePage;
-          window.discardCalls=[];window.correctionCalls=[];window.otherCalls=[];
+          window.discardCalls=[];window.correctionCalls=[];window.otherCalls=[];window.classificationCalls=[];
           window.auditFixture={actor:"fixture",request_id:"audit-test",action:"saved",title:"Audit correction",
             excerpt:"Fixture",delivery_allowed:true,delivery:{delivered:1,pending:0,expired:0,cancelled:0},
             acted_at:"2026-12-15T10:00:00Z",effective:{relevance:{label:"relevant",confidence:.99},
@@ -241,6 +270,9 @@ with sync_playwright() as pw:
             outputs:[]}));
           call=async(path,body)=>{
             if(path.includes("/navigation-counts"))return {staging:items.length,library:0};
+            if(path.endsWith("/staging/classify-unclassified")){
+              classificationCalls.push(body);return {classified:3,skipped:0,reasons:{},dispositions:{promoted:1,filtered:1,transient:1}};
+            }
             if(path.endsWith("/classifier-audit/correct")){
               correctionCalls.push(body);return {action:body.action,labels:{relevance:"irrelevant"}};
             }
@@ -259,6 +291,18 @@ with sync_playwright() as pw:
           restorePendingActions();return list();
         }""")
     prepare_staging()
+    staging.locator("#stage-author").fill("fixture")
+    staging.get_by_role("button",name="Search",exact=True).click()
+    staging.get_by_role("button",name="Select all matching").click()
+    staging.wait_for_function("selectedStage.size===3")
+    assert staging.locator("#bulk").get_by_text("3 selected",exact=True).is_visible()
+    staging.get_by_role("button",name="Clear selection").click()
+    assert staging.locator("#bulk").is_hidden()
+    assert staging.locator("#stage-classify").is_visible()
+    staging.locator("#stage-classify").click()
+    staging.wait_for_function("classificationCalls.length===1 && !stageActionBusy")
+    assert len(staging.evaluate("classificationCalls[0].items"))==3
+    assert "Saved: 1" in staging.locator("#status").inner_text()
     first=staging.locator('[data-candidate="'+"a"*32+'"]')
     second=staging.locator('[data-candidate="'+"b"*32+'"]')
     third=staging.locator('[data-candidate="'+"c"*32+'"]')

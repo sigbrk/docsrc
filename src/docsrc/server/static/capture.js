@@ -419,8 +419,9 @@ async function overview() {
   const health=append(panel,"section","");health.className="health-banner";
   const htext=append(health,"div","");
   const needsAttention=data.recovery_required||index.catalog_missing>0||data.uncertain_vision_attempts>0||index.publication_intents>0;
-  badge(htext,needsAttention?"Needs attention":"No recovery required",needsAttention?"warn":"good");
-  append(htext,"h3",needsAttention?"Some operations require attention":"Workspace ready");
+  const healthTitle=append(htext,"div","");healthTitle.className="status-title";
+  append(healthTitle,"h3",needsAttention?"Some operations require attention":"Workspace ready");
+  badge(healthTitle,needsAttention?"Needs attention":"No recovery required",needsAttention?"warn":"good");
   quietText(htext,needsAttention?"Inspect pending work and reconcile the library before retrying affected operations.":"The registry reports no interrupted operations requiring recovery.");
   if(needsAttention)overviewAction(health,"Inspect operations","operations-page");
   const metrics=append(panel,"div","");metrics.className="metric-grid";
@@ -438,15 +439,17 @@ async function overview() {
     ["Review policy",humanLabel(index.review_mode)]]);
   overviewAction(research,"Open research","index-page","index-search-view");
   const capacity=append(grid,"section","");capacity.className="card";
-  append(capacity,"h3","Private staging");
-  if(data.staging.backpressure)badge(capacity,"Capacity limit reached","warn");
+  const capacityTitle=append(capacity,"div","");capacityTitle.className="status-title";
+  append(capacityTitle,"h3","Private staging");
+  if(data.staging.backpressure)badge(capacityTitle,"Capacity limit reached","warn");
   meter(capacity,"Candidates",data.staging.items,data.staging.max_items);
   meter(capacity,"Collection storage",data.staging.bytes,data.staging.max_bytes,formatBytes(data.staging.bytes)+" / "+formatBytes(data.staging.max_bytes));
   quietText(capacity,formatBytes(data.staging.free_bytes)+" free disk space · "+formatBytes(data.staging.installation_bytes)+" installation staging usage");
   overviewAction(capacity,"Staging limits","settings-page");
   const auto=append(grid,"section","");auto.className="card";
-  append(auto,"h3","Source connectors");
-  badge(auto,data.enabled_connectors?"Enabled":"Idle",data.enabled_connectors?"good":"neutral");
+  const autoTitle=append(auto,"div","");autoTitle.className="status-title";
+  append(autoTitle,"h3","Source connectors");
+  badge(autoTitle,data.enabled_connectors?"Enabled":"Idle",data.enabled_connectors?"good":"neutral");
   detailList(auto,[["Configured",formatNumber(data.connectors)],["Enabled",formatNumber(data.enabled_connectors)],["Frozen batches",formatNumber(data.pending_connector_batches)]]);
   overviewAction(auto,"Manage connectors","connectors-page");
   const delivery=append(grid,"section","");delivery.className="card";
@@ -465,8 +468,9 @@ async function operations(data) {
   data=data||await call("/api/v2/operations");
   const panel=field("ops");panel.replaceChildren();
   const state=append(panel,"section","");state.className="card";
-  append(state,"h3","Recovery status");
-  badge(state,data.recovery_required?"Recovery required":"No recovery required",data.recovery_required?"warn":"good");
+  const stateTitle=append(state,"div","");stateTitle.className="status-title";
+  append(stateTitle,"h3","Recovery status");
+  badge(stateTitle,data.recovery_required?"Recovery required":"No recovery required",data.recovery_required?"warn":"good");
   countsRow(state,{saves:data.pending_saves,acquisitions:data.pending_acquisition_groups,deletions:data.pending_deletions,
     staging_cleanup:data.pending_stage_payload_cleanup,semantic_notes:data.pending_semantic_note_intents,
     pending_reviews:data.pending_reviews,independent_reviews:data.pending_independent_reviews,transient_cleanup:data.pending_transient_cleanup,frozen_batches:data.pending_connector_batches,uncertain_vision:data.uncertain_vision_attempts});
@@ -565,8 +569,9 @@ async function settings() {
   const panel=field("credentials");panel.replaceChildren();
   for(const credential of data.credentials) {
     const row=append(panel,"section","");
-    append(row,"h3",credential.label);
-    badge(row,credential.revoked_at?"revoked":"active");
+    const title=append(row,"div","");title.className="status-title";
+    append(title,"h3",credential.label);
+    badge(title,credential.revoked_at?"revoked":"active");
     quietText(row,humanLabel(credential.role)+(credential.collection?" · "+credential.collection:""));
     detailList(collapsible(row,"Credential details"),[["Credential ID",credential.credential_id],["Revoked",shortDate(credential.revoked_at)]]);
     row.dataset.undoKey="credential:"+credential.credential_id;
@@ -589,9 +594,9 @@ field("tag-form").onsubmit=report(async()=>{
   field("tag-input").value="";await settings();field("status").textContent="Tag vocabulary updated.";
 });
 function switchCollection(value) {
-  if(libraryBatchBusy){
+  if(libraryBatchBusy||stageActionBusy){
     field("collection-select").value=selectedCollection||"";
-    throw Error("Finish the library operation before switching collections.");
+    throw Error("Finish the batch operation before switching collections.");
   }
   if(pending||captureBusy) {
     field("collection-select").value=selectedCollection||"";
@@ -649,6 +654,8 @@ async function connected(session) {
         const value=route.get(key),select=field(id);
         if([...select.options].some(o=>o.value===value))select.value=value;
       }
+      stageApplied={query:(route.get("stage-query")||"").slice(0,200),author:(route.get("stage-author")||"").slice(0,200)};
+      field("stage-keyword").value=stageApplied.query;field("stage-author").value=stageApplied.author;
       if(route.has("stage"))setStageView(route.get("stage"));
     }
     restorePendingActions();await showPage(activePage);
@@ -667,6 +674,8 @@ function rememberNavigation() {
   if(activePage==="library-page")route.set("library",activeLibraryTab);
   if(activePage==="staging-page"){
     route.set("stage",stageView);
+    if(stageApplied.query)route.set("stage-query",stageApplied.query);
+    if(stageApplied.author)route.set("stage-author",stageApplied.author);
     if(stageView==="audit"){
       route.set("audit-days",field("classifier-audit-days").value);
       route.set("audit-outcome",field("classifier-audit-outcome").value);
@@ -676,7 +685,7 @@ function rememberNavigation() {
 }
 async function showPage(page) {
   if(!selectedCollection)return;
-  if(libraryBatchBusy)throw Error("Finish the library operation before navigating.");
+  if(libraryBatchBusy||stageActionBusy)throw Error("Finish the batch operation before navigating.");
   if(activePage==="library-page"&&page!=="library-page"){
     ++libraryLoadEpoch;libraryLoading=false;resetLibraryPagination();resetTagSelection();clearLibrarySelection();
   }
@@ -765,7 +774,7 @@ async function consumers() {
   panel.replaceChildren();
   for(const item of data.items) {
     const row=append(panel,"section","");row.dataset.subscriptionId=item.id;row.dataset.undoKey="consumer:"+item.id;
-    const heading=append(row,"div","");heading.className="row-heading";
+    const heading=append(row,"div","");heading.className="status-title";
     append(heading,"h3",item.name);badge(heading,item.state);
     const filterLabel=consumerFilters.find(([value])=>value===item.filter)?.[1]||humanLabel(item.filter);
     quietText(row,filterLabel+" · "+(item.backfill==="from_now"?"New documents only":"Includes current archived documents"));
@@ -890,7 +899,7 @@ function renderConnectorSchedulerContent(status,stale=false){
   const [state,tone]=stale?["Status unavailable","warn"]:!current?.last_check?["Starting","neutral"]:
     current.checking?[current.delayed?"Long-running check":"Checking","warn"]:
     current.error_code?["Check failed","danger"]:current.delayed?["Check delayed","warn"]:["Active","good"];
-  const heading=append(panel,"div","");heading.className="row-heading";
+  const heading=append(panel,"div","");heading.className="status-title";
   append(heading,"strong","Scheduler");badge(heading,state,tone);
   if(current?.last_check)quietText(panel,"Last check: "+shortDate(current.last_check)+
     (current.checking&&current.last_completed_check?" · Last completed: "+shortDate(current.last_completed_check):""));
@@ -1223,9 +1232,9 @@ function classifierPolicyEditor(parent,value,parentPolicy,{baseline=false,prefix
 function classificationCounts(parent,classification){
   const outcomes=classification?.outcomes||{};
   if(!Object.keys(outcomes).length)return;
-  const parts=[["archive","archive"],["review","review"],["filter","filtered"],["delivery_pending","delivery pending"]]
-    .filter(([key])=>outcomes[key]).map(([key,label])=>formatNumber(outcomes[key])+" "+label);
-  if(parts.length)quietText(parent,"Admission decisions: "+parts.join(" · "));
+  const labels={archive:"Archive",review:"Review",filter:"Set aside",delivery_pending:"Delivery pending"};
+  quietText(parent,"Admission decisions").classList.add("admission-count-label");
+  countsRow(parent,Object.fromEntries(Object.keys(labels).map(key=>[key,outcomes[key]||0])),labels);
 }
 function renderConnectorClassifier(value){return preserveViewport(()=>renderConnectorClassifierContent(value));}
 function renderConnectorClassifierContent(value){
@@ -1240,17 +1249,19 @@ function renderConnectorClassifierContent(value){
   classifierSignature=signature;panel.hidden=false;panel.replaceChildren();
   const config=connectorClassifier.config;
   const heading=append(panel,"div","");heading.className="row-heading";
-  append(heading,"strong","Admission classifier");badge(heading,config.enabled?"Enabled":"Disabled",config.enabled?"good":"neutral");
+  const title=append(heading,"div","");title.className="status-title";
+  append(title,"strong","Admission classifier");badge(title,config.enabled?"Enabled":"Disabled",config.enabled?"good":"neutral");
   const edit=button(heading,"Classifier settings",()=>classifierEditor(panel));edit.dataset.scrollKey="classifier-settings";edit.disabled=!!connectorEditPanel;
   quietText(panel,policyLine(config.defaults));
   if(config.enabled){
     const usage=connectorClassifier.usage||{};
     quietText(panel,config.model+" · "+formatNumber(usage.requests)+" / "+formatNumber(config.daily_requests)+" requests today · "+
-      formatNumber((usage.input_tokens||0)+(usage.output_tokens||0))+" reported tokens");
+      formatNumber(usage.input_tokens||0)+" input · "+formatNumber(usage.output_tokens||0)+" output tokens reported");
     if(config.daily_cost_usd!=null)quietText(panel,"Estimated reserved cost: $"+Number(usage.reserved_cost||0).toFixed(3)+" / $"+config.daily_cost_usd);
   }
   const last=connectorClassifier.last_run;
-  if(last?.error_code)quietText(panel,"Last classifier failure: "+humanLabel(last.error_code)+" · "+shortDate(last.finished_at)).classList.add("warning-text");
+  quietText(panel,"Last run: "+(last?shortDate(last.started_at):"Never"));
+  if(last?.error_code)quietText(panel,"Last classifier failure: "+humanLabel(last.error_code)).classList.add("warning-text");
   classificationCounts(panel,connectorClassifier);
 }
 function classifierSection(form,title){
@@ -1611,7 +1622,7 @@ function connectorPollStatus(parent,item,running,focusedStamp=null){
   const latest=key=>sources.map(s=>s[key]).filter(Boolean).sort().at(-1);
   const section=append(parent,"section","");section.className="connector-poll-status";
   section.setAttribute("aria-label","Network and polling status");
-  const heading=append(section,"div","");heading.className="row-heading";
+  const heading=append(section,"div","");heading.className="status-title";
   append(heading,"h4","Network / polling status");
   const [state,tone]=item.provider_pause_until?["Provider rate limited","danger"]:
     item.provider_backoff_until?["Provider backoff","warn"]:errors.length?["Polling errors","danger"]:item.pending_batch?["Pending batch","warn"]:
@@ -1738,6 +1749,7 @@ function closeConnectorEditor(){
   },{closing:panel,returnTo});
 }
 function renderConnectors(items,force=false){return preserveViewport(()=>renderConnectorsContent(items,force));}
+const openPausedAuthors=new Set();
 function renderConnectorsContent(items,force=false){
   connectorItems=items;
   // Never destroy a live inline form during the 1.5-second status refresh.
@@ -1748,11 +1760,15 @@ function renderConnectorsContent(items,force=false){
   connectorSignature=signature;
   const panel=field("connector-list");
   const focusedChart=document.activeElement?.matches(".connector-activity-column")?document.activeElement.dataset:null;
+  for(const details of panel.querySelectorAll(".paused-authors")){
+    const generation=details.closest("[data-generation]")?.dataset.generation;
+    if(generation){if(details.open)openPausedAuthors.add(generation);else openPausedAuthors.delete(generation);}
+  }
   panel.replaceChildren();
   for(const item of items) {
     const row=append(panel,"section","");row.dataset.undoKey="connector:"+item.generation;row.dataset.generation=item.generation;
-    append(row,"h3",connectorProviderName(item.definition.kind));
-    const states=append(row,"div","");states.className="toolbar";
+    const states=append(row,"div","");states.className="status-title";
+    append(states,"h3",connectorProviderName(item.definition.kind));
     const progress=item.progress||{},localBusy=connectorBusy.has(item.generation);
     const running=["discovering","admitting"].includes(progress.phase);
     const definition=item.definition,twitter=definition.kind==="twitter"&&Array.isArray(item.authors);
@@ -1892,8 +1908,15 @@ function renderConnectorsContent(items,force=false){
             editor.dispatchEvent(new Event("policyrefresh"));
         }
       }
+      const authorsHeading=append(row,"h4","Monitored authors");authorsHeading.className="monitored-authors-heading";
       addAuthorControl("top");
       const group=append(row,"div","");group.className="watched-authors";
+      const pausedSection=append(row,"details","");pausedSection.className="paused-authors";pausedSection.open=openPausedAuthors.has(item.generation);
+      const pausedTitle=append(pausedSection,"summary","Paused authors");
+      const pausedGroup=append(pausedSection,"div","");pausedGroup.className="watched-authors";
+      pausedSection.ontoggle=()=>{if(pausedSection.isConnected){
+        if(pausedSection.open)openPausedAuthors.add(item.generation);else openPausedAuthors.delete(item.generation);
+      }};
       const changeAuthor=async(author,priority=false)=>{
         if(connectorEditPanel||authorSaveBusy)throw Error("Finish saving the current edit first.");
         const matching=a=>a.author_url.toLowerCase()===author.author_url.toLowerCase();
@@ -1911,9 +1934,9 @@ function renderConnectorsContent(items,force=false){
           account.enabled?"Author paused.":"Author resumed.";
       };
       for(const author of item.authors){
-        const a=append(group,"section","");a.className="watched-author";
+        const a=append(author.enabled?group:pausedGroup,"section","");a.className="watched-author";
         a.dataset.author=author.author_url;a.dataset.undoKey="author:"+item.generation+":"+author.author_url;
-        const heading=append(a,"div","");heading.className="row-heading";
+        const heading=append(a,"div","");heading.className="status-title";
         append(heading,"h3","@"+author.author_url.split("/").pop());
         const authorProgress=author.progress||(progress.account===author.author_url&&(running||item.pending_batch)?progress:null);
         const localAuthor=connectorPollAuthor.get(item.generation)===author.author_url;
@@ -1983,9 +2006,9 @@ function renderConnectorsContent(items,force=false){
         }
       }
       for(const queued of desired.settings.accounts.filter(x=>!item.authors.some(a=>a.author_url.toLowerCase()===x.author_url.toLowerCase()))){
-        const a=append(group,"section","");a.className="watched-author";
+        const a=append(queued.enabled?group:pausedGroup,"section","");a.className="watched-author";
         a.dataset.author=queued.author_url;a.dataset.undoKey="author:"+item.generation+":"+queued.author_url;
-        const heading=append(a,"div","");heading.className="row-heading";
+        const heading=append(a,"div","");heading.className="status-title";
         append(heading,"h3","@"+queued.author_url.split("/").pop());badge(heading,"Addition queued","warn");
         const tools=append(a,"div","");tools.className="toolbar";
         const edit=button(tools,"Edit",()=>authorEditor(item,queued,a));edit.classList.add("author-edit-trigger");edit.dataset.scrollKey="author-edit:"+authorDraftKey(item,queued.author_url);
@@ -1994,6 +2017,9 @@ function renderConnectorsContent(items,force=false){
         const draft=authorDrafts.get(authorDraftKey(item,queued.author_url));
         if(draft){a.append(draft.panel);edit.disabled=true;}
       }
+      pausedTitle.textContent="Paused authors ("+pausedGroup.children.length+")";
+      pausedSection.hidden=!pausedGroup.children.length;
+      if([...pausedGroup.children].some(a=>a.querySelector(".connector-inline-editor")))pausedSection.open=true;
       addAuthorControl("bottom");
     }else{
       quietText(row,"Initial collection: "+(definition.initial_mode==="backfill"?
@@ -2635,7 +2661,7 @@ async function captures(offset=0,refresh=false) {
   for(const capture of data.items) {
     const item=capture.items[0],d=capture.dashboard||{},p=receiptPresentation(capture),row=append(panel,"section","");
     row.className="capture-receipt";
-    const head=append(row,"div","");head.className="row-heading";
+    const head=append(row,"div","");head.className="status-title";
     append(head,"h3",d.title||"Capture · "+shortDate(capture.received_at));badge(head,p.title,p.tone);
     quietText(row,[shortDate(capture.received_at),item.coverage?"Coverage: "+humanLabel(item.coverage):null].filter(Boolean).join(" · "));
     if(p.detail&&item.reference_state!=="saved")quietText(row,p.detail);
@@ -2702,6 +2728,37 @@ async function openCapturedCandidate(id,state){
 
 let stageOffset=0,stageSignature="",stagePending=false,stageGeneration=0,stageListBusy=false,stageActionBusy=false;
 let stageView="inbox",stageReadBusy=false;
+let stageApplied={query:"",author:""};
+function stageQuery(params={}){return new URLSearchParams({...stageApplied,...params});}
+function selectableStage(item){return ["inbox","filtered"].includes(item.state)&&!awaitingAcquisition(item)&&!undoPending("stage:"+item.candidate_id);}
+function syncStageSelection(){
+  for(const [id,card] of stageCards){
+    const check=card.row.querySelector(".stage-select input");
+    if(check){check.checked=selectedStage.has(id);check.disabled=stageActionBusy;}
+  }
+  field("stage-selection").hidden=stageView==="audit";
+  field("stage-classify").hidden=stageView!=="inbox";
+  for(const id of ["stage-select-all","stage-clear-selection","stage-classify","stage-refresh"])
+    field(id).disabled=stageActionBusy||stageListBusy||id==="stage-clear-selection"&&!selectedStage.size;
+  updateBulk();
+}
+function clearStageSelection(){selectedStage.clear();syncStageSelection();}
+async function allMatchingStage(){
+  const scope=undoScope(),generation=stageGeneration;
+  const data=await call("/api/v2/staging?"+stageQuery({state:stageView,selection:"1"}));
+  if(scope!==undoScope()||generation!==stageGeneration||activePage!=="staging-page")
+    throw Error("Staging filters changed; retry the selection.");
+  return data.items.filter(selectableStage);
+}
+async function selectAllStage(){
+  if(stageActionBusy||stageListBusy)return;
+  stageActionBusy=true;syncStageSelection();
+  try{
+    const items=await allMatchingStage();
+    selectedStage.clear();
+    for(const item of items)selectedStage.set(item.candidate_id,item);
+  }finally{stageActionBusy=false;syncStageSelection();}
+}
 const stageCards=new Map();
 function setStageView(view){
   if(!["inbox","filtered","all","audit"].includes(view))return;
@@ -2717,17 +2774,18 @@ function setStageView(view){
   }[view];
   field("classifier-audit-window").hidden=view!=="audit";
   field("classifier-audit-outcome-field").hidden=view!=="audit";
+  field("stage-selection").hidden=view==="audit";field("stage-classify").hidden=view!=="inbox";
   if(activePage==="staging-page")rememberNavigation();
   if(changed){
     stageGeneration++;stagePending=false;stageOffset=0;stageSignature="";
-    selectedStage.clear();stageCards.clear();updateBulk();
+    selectedStage.clear();stageCards.clear();syncStageSelection();
     field("results").replaceChildren();field("next").hidden=true;field("staging-capacity").textContent="";
   }
 }
 function awaitingAcquisition(item){
   return item.state==="inbox"&&(item.retrieval==="acquiring"||(item.retrieval==="unacquired"&&item.auto_acquire));
 }
-function stageStatus(panel,item){
+function stageStatus(panel,item,progressParent){
   const stateLabel=item.reason_code==="capacity_evicted"?"Evicted (capacity)":
     ({inbox:"",filtered:"Set aside",promoting:"Approving",promoted_cleanup:"Approving",promoted:"Saved",forwarded:"Forwarded",discarded:"Discarded",discarding:"Discarding"}[item.state]||"");
   if(stateLabel)badge(panel,stateLabel,["promoted","forwarded"].includes(item.state)?"good":item.state==="filtered"?"neutral":"warn");
@@ -2737,7 +2795,7 @@ function stageStatus(panel,item){
   if(label)badge(panel,label,awaitingAcquisition(item)?"warn":item.retrieval==="ready"?"good":
     ["failed","uncertain"].includes(item.retrieval)?"danger":"neutral");
   if(awaitingAcquisition(item)){
-    const progress=append(panel,"progress","");progress.className="stage-progress";progress.setAttribute("aria-label",label);
+    const progress=append(progressParent,"progress","");progress.className="stage-progress";progress.setAttribute("aria-label",label);
   }
 }
 function stageKey(item){return JSON.stringify([item.candidate_id,item.state,item.retrieval,item.revision,item.auto_acquire,!!item.tweet_preview,!!item.forwarding_approved,item.classifications??[]]);}
@@ -2769,10 +2827,13 @@ function sourceTitle(parent,title,types=[]){
 }
 function showTweetPost(target,value,{detail=false,author=false}={}){
   if(author){const attribution=[value.author,value.handle?"@"+value.handle:null].filter(Boolean).join(" · ");if(attribution)append(target,"strong",attribution);}
-  if(value.published_at)quietText(target,shortDate(value.published_at));
   append(target,"p",value.text).className="staged-tweet-text";
   if(value.truncated&&detail)quietText(target,"Preview limited; see original post.");
-  if(value.url)link(target,"View original post",value.url);
+  if(value.published_at||value.url){
+    const date=append(target,"p","");date.className="tweet-timestamp";
+    if(value.url)link(date,value.published_at?shortDate(value.published_at):"Original post",value.url);
+    else date.textContent=shortDate(value.published_at);
+  }
 }
 function showReplyContext(context,post){return preserveViewport(()=>showReplyContextContent(context,post));}
 function showReplyContextContent(context,post){
@@ -2863,14 +2924,14 @@ function stageCard(item){
     const selection=append(head,"label","");selection.className="stage-select";
     const check=append(selection,"input","");check.type="checkbox";check.checked=selectedStage.has(item.candidate_id);
     check.setAttribute("aria-label","Select "+item.candidate_id);
-    check.onchange=()=>{if(check.checked)selectedStage.set(item.candidate_id,item);else selectedStage.delete(item.candidate_id);updateBulk();};
+    check.onchange=()=>{if(check.checked)selectedStage.set(item.candidate_id,item);else selectedStage.delete(item.candidate_id);syncStageSelection();};
   }else head.classList.add("no-selection");
   const main=append(head,"div","");main.className="stage-card-heading";
   const tweet=item.tweet_preview;
   const title=tweet?[tweet.author,"@"+tweet.handle].filter(Boolean).join(" · "):
     item.outputs?.[0]?.metadata?.title||item.input?.locator||item.input?.file?.name||"Staged source";
   const titleRow=sourceTitle(main,title,tweet&&(tweet.reply_to||tweet.is_reply)?["Reply"]:[]);
-  const states=append(main,"div","");states.className="stage-states";stageStatus(states,item);
+  stageStatus(titleRow,item,main);
   const count=item.output_count>1?item.output_count+" documents":null;
   if(count)quietText(main,count);
   const body=append(row,"div","");body.className="stage-card-body";
@@ -3004,13 +3065,13 @@ function auditCard(item){
 }
 async function listClassifierAudit(offset=0){
   const generation=++stageGeneration;stageListBusy=true;stagePending=false;
-  const query=new URLSearchParams({limit:"25",offset:String(offset)});
+  const query=stageQuery({limit:"25",offset:String(offset)});
   const days=field("classifier-audit-days").value;if(days)query.set("days",days);
   query.set("outcome",field("classifier-audit-outcome").value);
   let data;
   try{data=await call("/api/v2/staging/classifier-audit?"+query);}
   catch(error){if(generation===stageGeneration)field("staging-capacity").textContent="Could not load audit. Refresh to retry.";throw error;}
-  finally{if(generation===stageGeneration)stageListBusy=false;}
+  finally{if(generation===stageGeneration){stageListBusy=false;syncStageSelection();}}
   if(generation!==stageGeneration||activePage!=="staging-page"||stageView!=="audit")return;
   preserveViewport(()=>{
     const panel=field("results");
@@ -3030,11 +3091,11 @@ async function list(offset=0,refresh=false){
   if(!refresh){
     stagePending=false;field("staging-capacity").textContent="Loading staging…";
   }
-  const query=new URLSearchParams({limit:"25",offset:String(offset),state:stageView});
+  const query=stageQuery({limit:"25",offset:String(offset),state:stageView});
   let data;
   try{data=await call("/api/v2/staging?"+query);}
   catch(error){if(generation===stageGeneration)field("staging-capacity").textContent="Could not load staging. Refresh to retry.";throw error;}
-  finally{if(generation===stageGeneration)stageListBusy=false;}
+  finally{if(generation===stageGeneration){stageListBusy=false;syncStageSelection();}}
   if(generation!==stageGeneration||activePage!=="staging-page")return;
   stageOffset=offset;stagePending=data.items.some(awaitingAcquisition);
   const signature=JSON.stringify([stageView,data.items.map(stageKey),data.capacity.items,data.capacity.bytes,data.capacity.overflow_policy,data.capacity.evicted_count]);
@@ -3048,18 +3109,17 @@ async function list(offset=0,refresh=false){
     (data.capacity.backpressure?" · Capacity limit reached":"");
   const previous=new Map(stageCards),panel=field("results"),rows=[];
   stageCards.clear();
-  if(!refresh)selectedStage.clear();
-  const ids=new Set(data.items.map(i=>i.candidate_id));
-  for(const id of selectedStage.keys())if(!ids.has(id))selectedStage.delete(id);
+
   for(const item of data.items){
     const old=previous.get(item.candidate_id),same=old&&stageKey(old.item)===stageKey(item);
-    if(!same)selectedStage.delete(item.candidate_id); // never silently approve a changed revision
+    const selected=selectedStage.get(item.candidate_id);
+    if(selected&&(selected.revision!==item.revision||!selectableStage(item)))selectedStage.delete(item.candidate_id); // never silently approve a changed revision
     const card=refresh&&same?old:stageCard(item);
     stageCards.set(item.candidate_id,card);rows.push(card.row);
   }
   panel.replaceChildren(...rows);syncUndoRows();
-  if(!rows.length)emptyState(panel,stageView==="filtered"?"No items set aside. Items moved here from the inbox can be restored.":stageView==="inbox"?"Inbox is empty. Check Set aside for deferred items.":"No staging history.");
-  updateBulk();
+  if(!rows.length)emptyState(panel,stageApplied.query||stageApplied.author?"No candidates match this search.":stageView==="filtered"?"No items set aside. Items moved here from the inbox can be restored.":stageView==="inbox"?"Inbox is empty. Check Set aside for deferred items.":"No staging history.");
+  syncStageSelection();
   next=data.next_offset;field("next").hidden=next===null;
   });
   void pumpStageCards();
@@ -3311,7 +3371,7 @@ async function loadStageCard(card){
     preserveViewport(()=>{
     panel.replaceChildren();
     if(tweet){
-      if((tweet.reply_to||tweet.is_reply)&&!card.titleRow.querySelector(".state-pill"))
+      if((tweet.reply_to||tweet.is_reply)&&![...card.titleRow.querySelectorAll(".state-pill")].some(label=>label.textContent==="Reply"))
         badge(card.titleRow,"Reply","neutral");
       // Prepared non-replies use their verified rendered Markdown.
       if(tweet.reply_to||tweet.is_reply||!item.outputs?.some(output=>output.preview!==undefined))
@@ -3349,6 +3409,7 @@ async function loadStageCard(card){
     }
     if(!valid())return;
     preserveViewport(()=>{
+    append(panel,"hr","").className="stage-source-separator";
     const metadata=collapsible(panel,"Source details & evidence");metadata.classList.add("stage-details");
     const markdown=artifacts.filter(a=>a.label==="Acquired Markdown"||/^Document \d+ Markdown$/.test(a.label));
     if(markdown.length){
@@ -3472,9 +3533,10 @@ function updateBulkContent(){
     ["Discard selected","discard",true]]){
     if(!eligible)continue;
     button(box,label,async()=>{
-      if(action==="discard"){queueStageDiscard(items);return;}
       if(stageActionBusy)return;
+      if(action==="discard"){queueStageDiscard(items);return;}
       stageActionBusy=true;
+      field("stage-select-all").disabled=field("stage-clear-selection").disabled=field("stage-classify").disabled=true;
       for(const c of box.querySelectorAll("button"))c.disabled=true;
       const progress=append(box,"progress","");progress.max=items.length;progress.value=0;progress.setAttribute("aria-label",label);
       let errors=0,completed=0,firstError="";
@@ -3494,6 +3556,7 @@ function updateBulkContent(){
           }catch(error){errors++;if(!firstError)firstError=error.message;}
           progress.value=completed+errors;
         }
+        selectedStage.clear();
         if(activePage==="staging-page")await list();
         const message=completed+(action==="filter"?" moved to Set aside. Restore from the Set aside tab.":action==="restore"?" restored to Inbox.":action==="deliver"?" approved for forwarding.":action==="archive_only"?" saved to library.":action==="save_and_forward"?" saved and approved for forwarding.":" completed")+(errors?" · "+errors+" require review":"");
         if(saved.length)savedNotice(message,saved);else field("status").textContent=message;
@@ -3502,16 +3565,50 @@ function updateBulkContent(){
           append(field("status"),"span"," · "+firstError+" ");
           button(field("status"),"Inspect operations",()=>showPage("operations-page"),"quiet");
         }
-      }finally{stageActionBusy=false;progress.remove();}
-    },action==="archive_only"?"primary":action==="discard"?"danger":action==="filter"?"":"quiet");
+      }finally{stageActionBusy=false;progress.remove();syncStageSelection();}
+    },action==="archive_only"?"primary":action==="discard"?"danger":action==="filter"?"":"quiet").disabled=stageActionBusy;
   }
 }
-field("filters").onsubmit=report(()=>list());
+field("filters").onsubmit=report(async()=>{
+  if(stageActionBusy)return;
+  stageApplied={query:field("stage-keyword").value.trim(),author:field("stage-author").value.trim()};
+  clearStageSelection();rememberNavigation();await list();
+});
+field("stage-refresh").onclick=report(()=>{if(!stageActionBusy)return stageView==="audit"?list():list(stageOffset,true);});
+field("stage-select-all").onclick=report(selectAllStage);
+field("stage-clear-selection").onclick=clearStageSelection;
+field("stage-classify").onclick=report(classifyUnclassified);
+async function classifyUnclassified(){
+  if(stageActionBusy||stageListBusy||stageView!=="inbox")return;
+  stageActionBusy=true;syncStageSelection();
+  let classified=0,skipped=0;const reasons={},dispositions={};
+  try{
+    const items=(await allMatchingStage()).filter(i=>!i.classified&&!i.forwarding_approved);
+    if(!items.length){field("status").textContent="No unclassified matching Inbox items.";return;}
+    for(let i=0;i<items.length;i+=50){
+      field("status").textContent="Classifying "+Math.min(i+50,items.length)+" of "+items.length+" items…";
+      const result=await call("/api/v2/staging/classify-unclassified",{
+        items:items.slice(i,i+50).map(({candidate_id,revision})=>({candidate_id,revision}))});
+      classified+=result.classified;skipped+=result.skipped;
+      for(const [reason,count] of Object.entries(result.reasons||{}))reasons[reason]=(reasons[reason]||0)+count;
+      for(const [state,count] of Object.entries(result.dispositions||{}))dispositions[state]=(dispositions[state]||0)+count;
+    }
+    field("status").textContent=classified+" classified · "+skipped+" still unclassified."+
+      Object.entries(reasons).map(([reason,count])=>" · "+humanLabel(reason)+": "+count).join("")+
+      Object.entries(dispositions).map(([state,count])=>" · "+({promoted:"Saved",filtered:"Set aside",transient:"Forwarded",forwarded_review:"Forwarded; archival review",staged:"Review"}[state]||humanLabel(state))+": "+count).join("");
+  }catch(error){
+    throw Error(classified+" classified before interruption · "+error.message);
+  }finally{
+    stageActionBusy=false;selectedStage.clear();
+    if(activePage==="staging-page")try{await list();}catch{/* keep the last confirmed classifications */}
+    syncStageSelection();
+  }
+}
 for(const tab of document.querySelectorAll("[data-stage-view]"))tab.onclick=report(async()=>{
   if(stageActionBusy)return;
   setStageView(tab.dataset.stageView);await list();
 });
-field("next").onclick=report(()=>list(next));
+field("next").onclick=report(()=>{if(!stageActionBusy)return list(next);});
 field("classifier-audit-days").onchange=report(()=>{rememberNavigation();return list();});
 field("classifier-audit-outcome").onchange=report(()=>{rememberNavigation();return list();});
 setInterval(async()=>{
@@ -4589,7 +4686,8 @@ async function openReindexHistory(jobId){
   append(heading,"h3","Reindex comparison");button(heading,"Close",clearReindexHistory,"quiet");
   for(const item of data.items){
     const block=append(panel,"section","");block.className="review-document";
-    append(block,"h4",item.title);badge(block,humanLabel(item.state));
+    const title=append(block,"div","");title.className="status-title";
+    append(title,"h4",item.title);badge(title,humanLabel(item.state));
     renderReindexSummaries(block,item);
     quietText(block,"Original model proposal");
     renderSnapshotTags(block,item.before_tags,item.proposed_tags);
@@ -4644,8 +4742,10 @@ function renderManualRun(s){
   panel.hidden=!(run||s.running_job||s.publication_intents);
   if(panel.hidden)return;
   const head=append(panel,"div","");head.className="section-heading";
-  const left=append(head,"div","");append(left,"h3",run?.refresh?(active?"Reindexing activity":"Last reindexing run"):run&&!active?"Last indexing run":"Indexing activity");
-  badge(head,active?run.state:s.running_job?"running":run?.state||"idle",active?"accent":run?.state==="failed"?"danger":run?.state==="blocked"?"warn":run?.state==="completed"?"good":"neutral");
+  const left=append(head,"div","");
+  const title=append(left,"div","");title.className="status-title";
+  append(title,"h3",run?.refresh?(active?"Reindexing activity":"Last reindexing run"):run&&!active?"Last indexing run":"Indexing activity");
+  badge(title,active?run.state:s.running_job?"running":run?.state||"idle",active?"accent":run?.state==="failed"?"danger":run?.state==="blocked"?"warn":run?.state==="completed"?"good":"neutral");
   if(run){
     quietText(left,run.model+" · "+formatNumber(run.selected)+" selected documents"+(run.max_batches===null?"":" · "+run.max_batches+" model-call limit"));
     meter(panel,run.refresh?"Reindex proposals prepared (total)":"Documents completed (total)",
@@ -4760,9 +4860,10 @@ async function indexStatus() {
   renderManualRun(s);
   renderRecentThroughput(s);
   const config=field("index-schedule");config.replaceChildren();
+  const scheduleTitle=field("index-schedule-heading");scheduleTitle.querySelector(".state-pill")?.remove();
   if(s.schedule){
     const q=s.schedule;
-    badge(config,q.enabled?"active":"paused");quietText(config,humanLabel(q.last_status)+" · revision "+q.revision);
+    badge(scheduleTitle,q.enabled?"active":"paused");quietText(config,humanLabel(q.last_status)+" · revision "+q.revision);
     append(config,"p","Scope: "+(q.selector.author.join(", ")||"all authors")+
       (q.selector.tags.length?" · tags "+q.selector.tags.join(", "):"")+
       (q.selector.kind.length?" · kinds "+q.selector.kind.join(", "):"")+
@@ -4822,7 +4923,7 @@ async function authorIdentityReview(offset=0){
     panel.replaceChildren();
     for(const group of data.items){
       const card=append(panel,"section","");card.className="author-identity-card";
-      const head=append(card,"div","");head.className="row-heading";
+      const head=append(card,"div","");head.className="status-title";
       append(head,"h3",group.display);
       badge(head,group.mapping?"Mapped":group.candidate_count===1?"Suggested match":group.candidate_count?"Ambiguous name":"No exact match",
         group.mapping?"good":group.candidate_count>1?"warn":"neutral");
@@ -5413,11 +5514,12 @@ async function reviewPanel(offset=0) {
     const row=append(panel,"section",""),tags=new Set(item.reindex?item.pending:[...item.approved,...item.pending]);row.className="review-document";
     const summaryDraft=item.reindex?{selected:"proposed",before:item.reindex.before_summary,proposed:item.reindex.proposed_summary}:null;
     const heading=append(row,"div","");heading.className="row-heading";
-    append(heading,"h4",item.title);
+    const title=append(heading,"div","");title.className="status-title";
+    append(title,"h4",item.title);
     const selectLabel=append(heading,"label","Select document "),check=append(selectLabel,"input","");check.type="checkbox";
     check.onchange=()=>{if(check.checked)reviewSelected.set(item.source_id,{item,tags,summaryDraft});
       else reviewSelected.delete(item.source_id);updateReviewBulk();};
-    if(!item.reindex&&item.mode==="review-all")badge(row,"Review all assignments","warn");
+    if(!item.reindex&&item.mode==="review-all")badge(title,"Review all assignments","warn");
     quietText(row,[item.date_key,...item.authors].filter(Boolean).join(" · "));
     if(!item.reindex)quietText(row,"Indexed with "+reviewModelLabel(item.model)).classList.add("review-model");
     if(!item.reindex){

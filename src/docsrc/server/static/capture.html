@@ -70,8 +70,17 @@
 <button type="button" data-stage-view="filtered" aria-pressed="false">Set aside</button>
 <button type="button" data-stage-view="all" aria-pressed="false">All</button>
 <button type="button" data-stage-view="audit" aria-pressed="false">Classifier audit</button>
-</div><label id="classifier-audit-window" hidden>Period <select id="classifier-audit-days"><option value="1">Last 24 hours</option><option value="7">Last 7 days</option><option value="14">Last 14 days</option><option value="30">Last 30 days</option><option value="">All retained</option></select></label><label id="classifier-audit-outcome-field" hidden>Outcome <select id="classifier-audit-outcome"><option value="all">All outcomes</option><option value="saved_only">Saved only</option><option value="delivered_only">Delivered only</option><option value="saved_and_delivered">Saved &amp; delivered</option><option value="pending">Delivery pending</option><option value="rejected">Rejected</option><option value="archival_review">Archival review requested</option><option value="undelivered">Expired / cancelled delivery</option><option value="no_offers">No delivery offers</option><option value="corrected">Corrected</option></select></label><button type="submit" class="quiet">Refresh</button><span id="staging-capacity" class="muted"></span>
-</form><p id="stage-view-description" class="muted">Review incoming sources. Items you set aside are kept privately in the Set aside tab.</p>
+</div><label id="classifier-audit-window" hidden>Period <select id="classifier-audit-days"><option value="1">Last 24 hours</option><option value="7">Last 7 days</option><option value="14">Last 14 days</option><option value="30">Last 30 days</option><option value="">All retained</option></select></label><label id="classifier-audit-outcome-field" hidden>Outcome <select id="classifier-audit-outcome"><option value="all">All outcomes</option><option value="saved_only">Saved only</option><option value="delivered_only">Delivered only</option><option value="saved_and_delivered">Saved &amp; delivered</option><option value="pending">Delivery pending</option><option value="rejected">Rejected</option><option value="archival_review">Archival review requested</option><option value="undelivered">Expired / cancelled delivery</option><option value="no_offers">No delivery offers</option><option value="corrected">Corrected</option></select></label><button type="button" id="stage-refresh" class="quiet">Refresh</button><span id="staging-capacity" class="muted"></span>
+<div class="staging-search toolbar filter-form">
+<label>Keyword <input id="stage-keyword" maxlength="200" placeholder="Title, URL, tag or post text"></label>
+<label>Author <input id="stage-author" maxlength="200" placeholder="Name or @handle" autocomplete="off"></label>
+<button class="primary" type="submit">Search</button>
+</div></form><p id="stage-view-description" class="muted">Review incoming sources. Items you set aside are kept privately in the Set aside tab.</p>
+<div id="stage-selection" class="toolbar" role="group" aria-label="Staging batch selection">
+<button type="button" id="stage-select-all">Select all matching</button>
+<button type="button" id="stage-clear-selection" class="quiet">Clear selection</button>
+<button type="button" id="stage-classify" class="quiet" title="Retry classification of matching unclassified Inbox items using current criteria and inference budgets. Applies the configured automatic admission policy; uncertain and manual-review items stay in review.">Classify unclassified</button>
+</div>
 <div id="bulk" class="toolbar staging-bulk" hidden></div>
 <div id="results" class="rows staging-rows"></div><button id="next" hidden>Next candidates</button>
 </section>
@@ -182,7 +191,7 @@
 </form>
 <p class="muted">Use provider credentials in the server process environment. Manual runs stop at the chosen limit or when the selection is exhausted, and are independent of the daily recurring limit.</p>
 </section>
-<section class="card"><h3>Recurring indexing</h3><p class="muted">Optional. Save the source and model settings from the run form as a recurring schedule. Saving does not start inference.</p>
+<section class="card"><div id="index-schedule-heading" class="status-title"><h3>Recurring indexing</h3></div><p class="muted">Optional. Save the source and model settings from the run form as a recurring schedule. Saving does not start inference.</p>
 <form id="index-schedule-config" class="form-grid">
 <label>Interval (seconds) <input id="index-interval" type="number" min="10" max="86400" value="60" required></label>
 <label>Daily scheduled batches <input id="index-daily" type="number" min="1" max="100" value="10" required></label>

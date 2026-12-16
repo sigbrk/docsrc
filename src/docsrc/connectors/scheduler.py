@@ -1066,13 +1066,7 @@ class Scheduler:
                     actual_admission=AdmissionPolicy.AUTO_SAVE if assessment["outcome"]=="archive" else (
                         AdmissionPolicy.CLASSIFY if actual_admission==AdmissionPolicy.CLASSIFY else AdmissionPolicy.STAGE)
                 command=IntakeRequest(entry["request_id"],collection,actual_admission,value)
-                auto_delivery=False
-                if assessment is not None:
-                    policy=json.loads(assessment["policy"])
-                    effective=json.loads(assessment["effective"])
-                    auto_delivery=(policy["admission"]=="automatic" and policy["delivery_enabled"]
-                        and effective["relevance"]["label"]=="relevant" and assessment["outcome"] in {"delivery_pending","review"}
-                        and assessment["reason"] is None)
+                auto_delivery=classifier.automatic_delivery(assessment)
                 delivered=self.db.execute("""SELECT * FROM delivery_ext_intakes
                     WHERE collection=? AND actor=? AND request_id=?""",(collection,actor.id,entry["request_id"])).fetchone()
                 if delivered:
@@ -1085,7 +1079,6 @@ class Scheduler:
                             yield from staging.review_steps(reviewer,ReviewCommand(
                                 "transient-release-"+fingerprint(entry["request_id"]),row["id"],row["revision"],"discard"),collection)
                 elif auto_delivery:
-                    from docsrc.core import transient
                     staging=Staging(self.library)
                     keep_review=assessment["outcome"]=="review"
                     packets=(value,) if isinstance(value,DocumentPacket) else ()
@@ -1097,8 +1090,8 @@ class Scheduler:
                         # Never consume a manually submitted or explicitly
                         # set-aside candidate merely because a connector overlaps.
                         protected=self.db.execute("""SELECT 1 FROM stage_requests WHERE candidate_id=?
-                            AND actor NOT LIKE 'connector-%' UNION ALL SELECT 1 FROM review_requests
-                            WHERE candidate_id=? AND actor NOT LIKE 'connector-%'""",(candidate_id,candidate_id)).fetchone()
+                            AND actor NOT LIKE 'connector-%' AND actor NOT LIKE 'stage-classifier-%' UNION ALL SELECT 1 FROM review_requests
+                            WHERE candidate_id=? AND actor NOT LIKE 'connector-%' AND actor NOT LIKE 'stage-classifier-%'""",(candidate_id,candidate_id)).fetchone()
                         if row["state"]!="inbox" or protected:
                             packets=()
                         else:
@@ -1113,16 +1106,8 @@ class Scheduler:
                             packets=staging._packets(row) if row["retrieval"]=="ready" else ()
                     if packets:
                         self._fence(lease)
-                        versions=[]
-                        for packet in packets:
-                            public=classifier.public_assessment(assessment,asdict(packet.metadata),packet.provenance.observed_at.isoformat())
-                            admitted=transient.admit(self.library,actor,collection,packet,public,
-                                            candidate_id=candidate_id if keep_review else None)
-                            versions.append(admitted["version_id"])
-                        with self.db:
-                            classifier.bind_delivery_versions(self.db,collection,actor.id,entry["request_id"],versions)
-                            self.db.execute("INSERT INTO delivery_ext_intakes VALUES (?,?,?,?,?)",
-                                (collection,actor.id,entry["request_id"],candidate_id,int(keep_review)))
+                        classifier.admit_automatic_delivery(self.library,actor,collection,entry["request_id"],
+                            assessment,packets,candidate_id)
                         disposition="transient"
                         if candidate_id and not keep_review:
                             row=staging._row(collection,candidate_id)

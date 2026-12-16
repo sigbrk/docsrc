@@ -165,6 +165,15 @@ class ReplyContextInput(Strict):
     revision: int=Field(ge=1,strict=True)
 
 
+class StagedClassifierSelection(Strict):
+    candidate_id: str=Field(pattern=r"^[0-9a-f]{32}$")
+    revision: int=Field(ge=1)
+
+
+class StagedClassifierInput(Strict):
+    items: list[StagedClassifierSelection]=Field(min_length=1,max_length=50)
+
+
 class ClassifierCorrectionInput(Strict):
     actor: str=Field(pattern=r"^[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}$")
     request_id: str=Field(pattern=r"^[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}$")
@@ -492,6 +501,9 @@ class Handler(BaseHTTPRequestHandler):
                             return False
                 except (ValueError,KeyError,IndexError,TypeError,AttributeError):
                     pass
+            return True
+        if route=="/api/v2/staging/classify-unclassified":
+            self._buffered_body=self._body()
             return True
         if re.fullmatch(r"/api/v2/staging/"+HEX+r"/reply-context",route):
             self._buffered_body=self._body()
@@ -1063,6 +1075,12 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200,delete(lib,actor,source,self._model(DeleteInput).digest,collection))
                 return
         staging=Staging(lib)
+        if path=="/api/v2/staging/classify-unclassified" and post:
+            m=self._model(StagedClassifierInput)
+            result=yield from admission_classifier.classify_staged_steps(lib,actor,collection,
+                [(item.candidate_id,item.revision) for item in m.items])
+            self._json(200,result)
+            return
         if path=="/api/v2/staging/classifier-audit/correct" and post:
             from docsrc.core.admission_corrections import correct_steps
             m=self._model(ClassifierCorrectionInput)
@@ -1070,12 +1088,13 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200,result)
             return
         if path=="/api/v2/staging/classifier-audit" and not post:
-            q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=4)
-            if set(q)-{"days","limit","offset","outcome"} or any(len(v)!=1 for v in q.values()):
+            q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=6)
+            if set(q)-{"days","limit","offset","outcome","query","author"} or any(len(v)!=1 for v in q.values()):
                 raise ValueError("invalid classifier audit query")
             result=admission_classifier.audit(lib,actor,collection,
                 days=int(q["days"][0]) if "days" in q else None,
-                limit=int(q.get("limit",["25"])[0]),offset=int(q.get("offset",["0"])[0]),outcome=q.get("outcome",["all"])[0])
+                limit=int(q.get("limit",["25"])[0]),offset=int(q.get("offset",["0"])[0]),outcome=q.get("outcome",["all"])[0],
+                query=q.get("query",[""])[0],author=q.get("author",[""])[0])
             from .markdown_preview import markdown_nodes
             for item in result["items"]:
                 if item["format"]=="markdown":
@@ -1095,11 +1114,13 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200,result)
             return
         if path=="/api/v2/staging" and not post:
-            q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=3)
-            if set(q)-{"state","limit","offset"} or any(len(v)!=1 for v in q.values()):
+            q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=6)
+            if set(q)-{"state","limit","offset","query","author","selection"} or any(len(v)!=1 for v in q.values()):
                 raise ValueError("invalid staging query")
             result=staging.list(actor,collection,state=q.get("state",["inbox"])[0],
-                                limit=int(q.get("limit",["25"])[0]),offset=int(q.get("offset",["0"])[0]))
+                                limit=int(q.get("limit",["25"])[0]),offset=int(q.get("offset",["0"])[0]),
+                                query=q.get("query",[""])[0],author=q.get("author",[""])[0],
+                                selection=q.get("selection",["0"])[0]=="1")
             for item in result["items"]:
                 item["auto_acquire"]=capture_acquisition_requested(lib,collection,item["candidate_id"])
             self._json(200,result)

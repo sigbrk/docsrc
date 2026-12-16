@@ -206,7 +206,8 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
         require_migration_ready(installation)
         lib=Library(installation,db)
         # An interrupted provider attempt is uncertain, never requeued.
-        if db.execute("SELECT 1 FROM stage_candidates WHERE retrieval='acquiring' LIMIT 1").fetchone():
+        if (db.execute("SELECT 1 FROM stage_candidates WHERE retrieval='acquiring' LIMIT 1").fetchone()
+            or db.execute("SELECT 1 FROM admission_runs WHERE state='running' AND actor LIKE 'stage-classifier-%' LIMIT 1").fetchone()):
             from docsrc.core.staging import Staging
             Staging(lib).recover()
         # Only explicitly enabled connectors are due. No new provider work
