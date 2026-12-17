@@ -22,6 +22,7 @@ V18 = (Path(__file__).parent / "fixtures" / "registry_v18.sql").read_text()
 V19 = (Path(__file__).parent / "fixtures" / "registry_v19.sql").read_text()
 V20 = (Path(__file__).parent / "fixtures" / "registry_v20.sql").read_text()
 V21 = (Path(__file__).parent / "fixtures" / "registry_v21.sql").read_text()
+V22 = (Path(__file__).parent / "fixtures" / "registry_v22.sql").read_text()
 NOW = "2026-01-01T00:00:00+00:00"
 
 
@@ -59,7 +60,7 @@ class RegistryMigrationTest(unittest.TestCase):
         self.assertEqual(code, 0, err)
         result = json.loads(out)
         self.assertEqual(result["status"], "migrated")
-        self.assertEqual(self.version(), 22)
+        self.assertEqual(self.version(), 23)
         self.assertEqual(self.cli("doctor", "--deep")[0], 0)
         self.assertEqual(migration.migrate(self.state)["status"], "up_to_date")
         self.assertEqual(len(list(self.state.glob("registry-v13-backup-*"))), 1)
@@ -128,7 +129,7 @@ class RegistryMigrationTest(unittest.TestCase):
                 migration.migrate(self.state, apply=True)
         result = migration.migrate(self.state, apply=True)
         self.assertNotEqual(result["plan_digest"], plan["plan_digest"])
-        self.assertEqual(self.version(), 22)
+        self.assertEqual(self.version(), 23)
         with sqlite3.connect(self.path) as db:
             self.assertEqual(db.execute("SELECT tag FROM path_tag_vocabulary WHERE collection='reference'").fetchone()[0], "changed")
 
@@ -140,7 +141,7 @@ class RegistryMigrationTest(unittest.TestCase):
         with sqlite3.connect(self.path) as db:
             db.execute("DROP TABLE unexpected")
             db.execute("PRAGMA user_version=14")
-        with self.assertRaisesRegex(CoreError, "only v13, v15, v16, v17, v18, v19, v20 and v21 are supported"):
+        with self.assertRaisesRegex(CoreError, "only v13, v15, v16, v17, v18, v19, v20, v21 and v22 are supported"):
             migration.migrate(self.state)
         self.assertEqual(self.version(), 14)
 
@@ -190,7 +191,7 @@ class RegistryMigrationTest(unittest.TestCase):
         plan=migration.migrate(state)
         self.assertEqual(plan["from_version"],15)
         result=migration.migrate(state,apply=True)
-        self.assertEqual(result["to_version"],22)
+        self.assertEqual(result["to_version"],23)
         self.assertIn("registry-v15-backup-",result["backup"])
         with open_installation(state) as (_,db):
             self.assertEqual(migration._data_digest(db,tables),before)
@@ -294,7 +295,7 @@ class RegistryMigrationTest(unittest.TestCase):
             tables=migration._tables(db)
             before=migration._data_digest(db,tables)
         result=migration.migrate(state,apply=True)
-        self.assertEqual((result["from_version"],result["to_version"]),(20,22))
+        self.assertEqual((result["from_version"],result["to_version"]),(20,23))
         with open_installation(state) as (_,db):
             self.assertEqual(migration._data_digest(db,tables),before)
             self.assertEqual(db.execute("SELECT count(*) FROM stage_rejected_examples").fetchone()[0],0)
@@ -309,7 +310,7 @@ class RegistryMigrationTest(unittest.TestCase):
             tables=migration._tables(db)
             before=migration._data_digest(db,tables)
         result=migration.migrate(state,apply=True)
-        self.assertEqual((result["from_version"],result["to_version"]),(21,22))
+        self.assertEqual((result["from_version"],result["to_version"]),(21,23))
         with open_installation(state) as (_,db):
             self.assertEqual(migration._data_digest(db,tables),before)
             self.assertEqual(db.execute("SELECT count(*) FROM admission_audit").fetchone()[0],0)
@@ -358,6 +359,59 @@ class RegistryMigrationTest(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertIn("installation-wide", err)
         self.assertEqual(self.version(), 13)
+
+
+    def test_v22_recovers_exact_staged_post_types_without_changing_receipts(self):
+        from datetime import datetime, timedelta, timezone
+        from test_twitter_timeline import node,page
+        from docsrc.core.commands import LOCAL_OWNER
+        from docsrc.core.library import Library
+        from docsrc.connectors.scheduler import Scheduler
+        from docsrc.connectors.base import ScheduleDefinition
+
+        state,vault=self.root/"v22-state",self.root/"v22-library"
+        initialize(state,vault)
+        now=datetime.now(timezone.utc)
+        first=node(42,date=now-timedelta(minutes=3))
+        second=node(43,date=now-timedelta(minutes=2),replying_to="fixture",replying_to_status="42")
+        third=node(44,date=now-timedelta(minutes=1))
+        with open_installation(state) as (i,db):
+            lib=Library(i,db)
+            sched=Scheduler(lib,get=lambda *_:page(first,second,third),clock=lambda:now)
+            sched.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
+                settings={"accounts":[{"author_url":"https://x.com/fixture","media":"none"}]}))
+            poll=sched.poll(LOCAL_OWNER,"reference-twitter")
+            self.assertIsNone(poll["error_code"],poll)
+            self.assertEqual(poll["acceptance"]["by_post_type"]["reply"]["discovered"],1)
+            # Reconstruct the genuine previous receipt layout and IDs.
+            # Keep exact linked staging bytes for two old records; the
+            # remaining receipt keeps its previously encoded native type.
+            with db:
+                requests=db.execute("SELECT actor,id,candidate_id FROM stage_requests ORDER BY id").fetchall()
+                for row in (requests[0],requests[-1]):
+                    old=row["id"]
+                    new=old.replace("-post-","-").replace("-reply-","-")
+                    db.execute("UPDATE stage_requests SET id=? WHERE actor=? AND id=?",(new,row["actor"],old))
+                    db.execute("UPDATE admission_decisions SET request_id=? WHERE actor=? AND request_id=?",(new,row["actor"],old))
+                    db.execute("UPDATE connector_items SET request_id=? WHERE request_id=?",(new,old))
+            receipts=[tuple(r) for r in db.execute("SELECT instance_id,item_key,binding,request_id,admission,disposition,observed_at FROM connector_items ORDER BY rowid")]
+        with sqlite3.connect(":memory:") as fixture:
+            fixture.executescript(V22)
+            old_receipts=fixture.execute("SELECT sql FROM sqlite_schema WHERE name='connector_items'").fetchone()[0]
+        with sqlite3.connect(state/"registry.sqlite3") as db:
+            db.execute("ALTER TABLE connector_items RENAME TO connector_items_v23")
+            db.execute(old_receipts)
+            db.execute("""INSERT INTO connector_items SELECT instance_id,item_key,binding,request_id,admission,disposition,observed_at
+                FROM connector_items_v23 ORDER BY rowid""")
+            db.execute("DROP TABLE connector_items_v23")
+            db.execute("PRAGMA user_version=22")
+        report=migration.migrate(state,apply=True)
+        self.assertEqual(report["x_post_types"],{"post":2,"reply":1,"unavailable":0})
+        with open_installation(state) as (i,db):
+            self.assertEqual([tuple(r) for r in db.execute("SELECT instance_id,item_key,binding,request_id,admission,disposition,observed_at FROM connector_items ORDER BY rowid")],receipts)
+            view=Scheduler(Library(i,db),clock=lambda:now).list(LOCAL_OWNER)[0]
+            self.assertEqual(view["acceptance"]["by_post_type"],{
+                "post":{"accepted":0,"discovered":2},"reply":{"accepted":0,"discovered":1},"unknown":{"accepted":0,"discovered":0}})
 
 
 if __name__ == "__main__":

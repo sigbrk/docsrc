@@ -1,4 +1,4 @@
-"""Explicit offline upgrade of supported historical registries to v22 (no corpus writes)."""
+"""Explicit offline upgrade of supported historical registries to v23 (no corpus writes)."""
 from __future__ import annotations
 
 from contextlib import closing
@@ -16,8 +16,8 @@ from .filesystem import fsync_dir
 from .installation import Installation, normalized_root, require_migration_ready, writer_lock
 from .schema import SCHEMA, SCHEMA_VERSION
 
-SOURCE_VERSIONS = (13, 15, 16, 17, 18, 19, 20, 21)
-TARGET_VERSION = 22
+SOURCE_VERSIONS = (13, 15, 16, 17, 18, 19, 20, 21, 22)
+TARGET_VERSION = 23
 REINDEX_OBJECTS = ("semantic_reindex_results", "semantic_one_pending_reindex",
                    "semantic_reindex_review_removed", "semantic_reindex_job_failed")
 
@@ -42,7 +42,10 @@ def _schemas() -> tuple[dict[int, dict], dict]:
         target = _objects(fresh)
     # Reconstruct the exact previous subscription DDL solely for offline
     # upgrades. The ordinary runtime has one subscription table and contract.
-    v21 = {name:obj for name,obj in target.items() if not name.startswith("admission_audit")}
+    v22=dict(target)
+    kind,table,sql=v22["connector_items"]
+    v22["connector_items"]=kind,table,sql.replace("    post_type TEXT CHECK (post_type IN ('post','reply')),\n","")
+    v21 = {name:obj for name,obj in v22.items() if not name.startswith("admission_audit")}
     v20 = {name:obj for name,obj in v21.items() if not name.startswith("stage_rejected_")}
     v19 = dict(v20)
     kind,table,sql=v19["consumer_subscriptions"]
@@ -83,7 +86,7 @@ def _schemas() -> tuple[dict[int, dict], dict]:
     sql = sql.replace("role IN ('capture','reader') AND collection IS NOT NULL",
                       "role='capture' AND collection IS NOT NULL")
     old["service_credentials"] = kind, table, sql
-    return {13: old, 15: v15, 16: v16, 17: v17, 18: v18, 19: v19, 20: v20, 21: v21}, target
+    return {13: old, 15: v15, 16: v16, 17: v17, 18: v18, 19: v19, 20: v20, 21: v21, 22: v22}, target
 
 
 def _check(db: sqlite3.Connection) -> None:
@@ -213,18 +216,20 @@ def _delivery_projection(db: sqlite3.Connection, version: int) -> tuple[list[tup
 def _apply_schema(db: sqlite3.Connection, target: dict[str, tuple[str, str, str]]) -> None:
     version = db.execute("PRAGMA user_version").fetchone()[0]
     for name,(_,_,sql) in target.items():
-        if name.startswith("admission_audit") or version<21 and name.startswith("stage_rejected_"):
+        if version<22 and name.startswith("admission_audit") or version<21 and name.startswith("stage_rejected_"):
             db.execute(sql)
+    # Rebuild the receipt table once; explicit projection preserves every
+    # original row and request binding, while adding canonical focal type.
+    db.execute("ALTER TABLE connector_items RENAME TO connector_items_old")
+    db.execute(target["connector_items"][2])
+    columns="rowid,instance_id,item_key,binding,request_id,admission,disposition,observed_at"
+    db.execute(f"INSERT INTO connector_items({columns}) SELECT {columns} FROM connector_items_old")
+    db.execute("DROP TABLE connector_items_old")
     if version>=20:
         return
     mapped, _ = _delivery_projection(db,version)
     if version < 17:
         _apply_semantic_schema(db,target,version)
-    if version < 19:
-        db.execute("ALTER TABLE connector_items RENAME TO connector_items_v18")
-        db.execute(target["connector_items"][2])
-        db.execute("INSERT INTO connector_items(rowid,instance_id,item_key,binding,request_id,admission,disposition,observed_at) SELECT rowid,* FROM connector_items_v18")
-        db.execute("DROP TABLE connector_items_v18")
     # Foreign keys were disabled before taking the exclusive migration
     # transaction; keep the existing child FK SQL targeting the new parent.
     db.execute("PRAGMA legacy_alter_table=ON")
@@ -321,7 +326,7 @@ def _migrate(db: sqlite3.Connection, state: Path, path: Path, *,
     old, target = _schemas()
     version = db.execute("PRAGMA user_version").fetchone()[0]
     if version not in (*SOURCE_VERSIONS, TARGET_VERSION):
-        raise CoreError(f"unsupported registry migration: v{version} to v{TARGET_VERSION}; only v13, v15, v16, v17, v18, v19, v20 and v21 are supported")
+        raise CoreError(f"unsupported registry migration: v{version} to v{TARGET_VERSION}; only v13, v15, v16, v17, v18, v19, v20, v21 and v22 are supported")
     if _objects(db) != (target if version == TARGET_VERSION else old[version]):
         raise IntegrityError("registry schema does not match the expected version; refusing migration")
     row = db.execute("SELECT id,library,bound FROM installation WHERE singleton=1").fetchone()
@@ -338,7 +343,18 @@ def _migrate(db: sqlite3.Connection, state: Path, path: Path, *,
     _quiescent(db, version)
     tables = _tables(db)
     data_digest = _data_digest(db, tables)
-    unaffected={name:info for name,info in tables.items() if name not in DELIVERY_RESHAPED}
+    unaffected={name:info for name,info in tables.items() if name not in DELIVERY_RESHAPED|{"connector_items"}}
+    receipt_columns="rowid,instance_id,item_key,binding,request_id,admission,disposition,observed_at"
+    def receipt_digest():
+        digest=hashlib.sha256()
+        for receipt in db.execute(f"SELECT {receipt_columns} FROM connector_items ORDER BY rowid"):
+            digest.update(json.dumps(receipt,ensure_ascii=True,separators=(",",":")).encode())
+            digest.update(b"\n")
+        return digest.hexdigest()
+    receipts_before=receipt_digest()
+    from .post_type_recovery import recover
+    post_types,type_report=recover(db,installation,version)
+    report["x_post_types"]=type_report
     retained_digest=_data_digest(db,unaffected)
     delivery_before=_delivery_projection(db,version)
     report["changes"] = (["create semantic registry objects", "extend service credential roles to reader", "allow presentation-only note projections"]
@@ -353,7 +369,8 @@ def _migrate(db: sqlite3.Connection, state: Path, path: Path, *,
         report["changes"].append("unify consumer subscriptions and offers; preserve existing filters, events and ACK records")
     if version<21:
         report["changes"].append("retain bounded rejected-post excerpts for classification examples")
-    report["changes"].append("add expiring private classifier audit snapshots; preserve durable decisions")
+    if version<22:report["changes"].append("add expiring private classifier audit snapshots; preserve durable decisions")
+    report["changes"].append("recover and persist focal X post/reply types from retained exact source evidence")
     outstanding=db.execute("SELECT count(*) FROM consumer_deliveries WHERE state='leased'").fetchone()[0]
     if outstanding:
         report["changes"].append("return outstanding consumer leases to the pending queue without changing subscriptions")
@@ -367,8 +384,11 @@ def _migrate(db: sqlite3.Connection, state: Path, path: Path, *,
     backup = _backup(state, path, tables, data_digest, version)
     try:
         _apply_schema(db, target)
+        db.executemany("UPDATE connector_items SET post_type=? WHERE rowid=?",post_types)
         if _objects(db) != target:
-            raise IntegrityError("migrated registry schema does not match a fresh v22 registry")
+            raise IntegrityError("migrated registry schema does not match a fresh v23 registry")
+        if receipt_digest()!=receipts_before:
+            raise IntegrityError("migration changed existing connector receipt bindings")
         if _data_digest(db, unaffected) != retained_digest or _delivery_projection(db,TARGET_VERSION)!=delivery_before:
             raise IntegrityError("migration changed existing registry records")
         # The offline writer lock fences every service that could issue or

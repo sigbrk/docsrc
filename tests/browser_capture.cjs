@@ -1624,7 +1624,7 @@ async function waitUntil(check, description, timeout=30000) {
       const action=route.request().postDataJSON();
       assert.equal(action.action,"deliver");assert.equal(action.revision,forwardFailed?2:1);
       assert.equal(action.allow_hosted_vision,false);
-      assert.deepEqual(action.labels,{relevance:"relevant"});
+      assert.ok(!action.labels||Object.keys(action.labels).length===0);
       if(!forwardFailed){
         forwardFailed=true;
         return route.fulfill({status:500,json:{detail:"Internal service error (error fixture). See Operations or the service log."}});
@@ -1673,16 +1673,12 @@ async function waitUntil(check, description, timeout=30000) {
       await tweet.locator("footer").getByRole("button",{name:"Save",exact:true}).waitFor({state:"visible"});
       assert.equal(await tweet.getByRole("button",{name:"Save + media",exact:true}).count(),1);
       assert.equal(await missing.getByRole("button",{name:"Save + media",exact:true}).count(),0);
-      await missing.locator(".stage-classification-settings").getByRole("button",{name:"Classification overrides",exact:true}).click();
-      await missing.locator(".stage-classification-settings").getByLabel("Relevance",{exact:true}).selectOption("relevant");
       await missing.locator("footer").getByRole("button",{name:"Forward",exact:true}).click();
       const failure=missing.locator(".stage-action-feedback");
       await failure.getByText(/Acquisition was interrupted/).waitFor();
       assert.equal(await failure.getByRole("button",{name:"Inspect operations",exact:true}).isVisible(),true);
       assert.equal(await missing.locator("footer").getByRole("button",{name:"Forward",exact:true}).isDisabled(),true);
       await failure.getByRole("button",{name:"Refresh item",exact:true}).click();
-      await missing.locator(".stage-classification-settings").getByRole("button",{name:"Classification overrides",exact:true}).click();
-      await missing.locator(".stage-classification-settings").getByLabel("Relevance",{exact:true}).selectOption("relevant");
       await missing.locator("footer").getByRole("button",{name:"Forward",exact:true}).click();
       await missing.waitFor({state:"detached"});
       assert.equal(forwarded,true);

@@ -125,6 +125,38 @@ with sync_playwright() as pw:
       Object.assign(connectorItems[0],{acceptance:n,intake_totals:a.intake_totals,intake_progress:a.intake_progress});
       renderConnectors(connectorItems,true);
     }""")
+    # Filter by resolved signal, not by pending review size.
+    filter_bar=page.locator(".author-filter-bar").first
+    filter_bar.get_by_role("button",name="Awaiting review",exact=True).click()
+    assert page.locator(".watched-authors > .watched-author:visible").count()==1
+    filter_bar.get_by_role("button",name="High signal",exact=True).click()
+    assert page.get_by_text("No active authors match this filter.",exact=True).is_visible()
+    filter_bar.get_by_role("button",name="All authors",exact=True).click()
+    assert page.locator(".connector-overview-grid > .connector-collection-metrics.connector-poll-status").count()==1
+    # Current slot displays three newest distinct errors without growing
+    # to fit older entries, and retains a reachable scroll region.
+    page.evaluate("""()=>{
+      const item=connectorItems[0],slot=item.poll_activity.buckets.at(-1);
+      slot.failed=5;slot.errors=Array.from({length:5},(_,i)=>({
+        scope:"request",code:"http_404",author_key:"fixture"+i,detail:"HTTP 404",phase:"discovery",count:1,
+        at:new Date(Date.parse(slot.start)+i*1000).toISOString()}));
+      renderConnectors(connectorItems,true);
+    }""")
+    page.clock.run_for(50)
+    slot_errors=page.locator(".connector-slot-errors").first
+    assert slot_errors.locator("li").count()==5
+    assert slot_errors.evaluate("el=>el.scrollHeight>el.clientHeight")
+    assert slot_errors.locator("li").nth(2).evaluate("el=>el.getBoundingClientRect().bottom<=el.parentElement.getBoundingClientRect().bottom+1")
+    slot_errors.evaluate("el=>el.scrollTop=el.scrollHeight")
+    page.clock.run_for(50)
+    assert slot_errors.evaluate("el=>el.scrollTop>0")
+    page.evaluate("renderConnectors(connectorItems,true)")
+    page.clock.run_for(50)
+    assert slot_errors.evaluate("el=>el.scrollTop>0")
+    # Last completed remains present during and between checks.
+    for state in (True,False):
+        page.evaluate("""checking=>renderConnectorScheduler({checking,last_check:"2026-12-15T10:00:05Z",last_completed_check:"2026-12-15T10:00:00Z"})""",state)
+        assert page.locator("#connector-scheduler-status .connector-facts dt").all_text_contents()==["Last check","Last completed"]
     author_card=page.locator(".watched-author").first
     assert author_card.locator(".connector-accepted-metric strong").inner_text()=="4 / 15 (27%)"
     assert author_card.locator(".acceptance-by-type b").all_text_contents()==["3 / 5 (60%)","1 / 10 (10%)"]

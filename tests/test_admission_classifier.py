@@ -443,7 +443,7 @@ class AdmissionIntegrationTest(unittest.TestCase):
                 examples=wire["recent_manual_feedback"][item["feedback_key"]]
                 self.assertTrue(examples)
                 self.assertTrue(all(e["type"]=="explicit_correction" for e in examples))
-                self.assertLessEqual(len(examples),2)
+                self.assertLessEqual(len(examples),4)
 
     def test_audit_delivery_outcomes_and_cancellation_preserve_acknowledgements(self):
         from docsrc.core.admission_corrections import correct_steps
@@ -519,6 +519,9 @@ class AdmissionIntegrationTest(unittest.TestCase):
                 else:
                     Staging(lib).review(LOCAL_OWNER,ReviewCommand("manual-discard-after-review",row["id"],row["revision"],"discard"))
             self.assertTrue(all(item["archival_review_resolved"] for item in audit()))
+            corrections={item["correction"]["action"]:item["correction"] for item in audit()}
+            self.assertEqual(corrections["save"]["labels"],{"relevance":"relevant","archival_value":"durable"})
+            self.assertEqual(corrections["dont_archive"]["labels"],{"archival_value":"ephemeral"})
 
     def test_close_automatic_archival_review_never_readmits_or_reforwards(self):
         self.now=datetime.now(timezone.utc)
@@ -550,7 +553,9 @@ class AdmissionIntegrationTest(unittest.TestCase):
             self.assertEqual(lib.list(LOCAL_OWNER),[])
             self.assertEqual([tuple(r) for r in db.execute("SELECT * FROM consumer_deliveries")],offers)
             self.assertEqual([tuple(r) for r in db.execute("SELECT * FROM delivery_events")],events)
-            self.assertTrue(classifier.audit(lib,LOCAL_OWNER,"reference")["items"][0]["archival_review_resolved"])
+            audited=classifier.audit(lib,LOCAL_OWNER,"reference")["items"][0]
+            self.assertTrue(audited["archival_review_resolved"])
+            self.assertEqual(audited["correction"]["labels"],{"archival_value":"ephemeral"})
 
     def test_saved_and_delivered_corrections_have_distinct_feedback(self):
         from uuid import uuid4
@@ -599,7 +604,13 @@ class AdmissionIntegrationTest(unittest.TestCase):
                 return classifier._recent_feedback(db,"reference",decision["actor"],author,cfg,self.now+timedelta(seconds=1))
             self.assertEqual(feedback(),[])
             stage.review(LOCAL_OWNER,ReviewCommand("human-reject",item["candidate_id"],item["revision"],"discard"))
-            self.assertEqual(feedback(),[{"type":"discarded_uncertain_review","excerpt":focal["text"]}])
+            self.assertEqual(feedback(),[{"type":"manual_discard","labels":{},"excerpt":focal["text"]}])
+            audit=classifier.audit(lib,LOCAL_OWNER,"reference",outcome="corrected")["items"]
+            self.assertEqual(len(audit),1)
+            self.assertEqual(audit[0]["correction"]["action"],"discard")
+            self.assertEqual(audit[0]["correction"]["utility"],"negative")
+            self.assertTrue(audit[0]["classified"])
+            self.assertEqual(audit[0]["effective"]["relevance"]["label"],"uncertain")
             self.assertEqual(feedback(config.model_copy(update={"use_recent_feedback":False})),[])
             self.assertEqual(feedback(author="another-author"),[])
 
@@ -916,6 +927,13 @@ class AdmissionIntegrationTest(unittest.TestCase):
             saved=next(item for item in audit if item["action"]=="saved")
             self.assertTrue(any(opt["action"]=="withdraw_ephemeral" for opt in saved["correction_options"]))
             self.assertEqual(db.execute("SELECT count(*) FROM admission_runs").fetchone()[0],1)
+            # One decision per original intake, not five budget-failed
+            # reviews plus five replacement decisions. Connector and global
+            # counters must agree after the backlog has been routed.
+            expected={"archive":1,"filter":1,"delivery_pending":1,"review":2}
+            self.assertEqual(classifier.status(lib,LOCAL_OWNER,"reference")["outcomes"],expected)
+            self.assertEqual(scheduler.list(LOCAL_OWNER)[0]["classification"]["outcomes"],expected)
+            self.assertNotIn("daily_budget_exhausted",classifier.status(lib,LOCAL_OWNER,"reference")["reasons"])
             with patch.object(classifier,"infer") as infer:
                 retry=run_inline(classifier.classify_staged_steps(lib,LOCAL_OWNER,"reference",
                     [(item["candidate_id"],item["revision"]) for item in current]))

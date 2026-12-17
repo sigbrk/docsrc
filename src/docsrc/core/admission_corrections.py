@@ -127,7 +127,7 @@ def correct_steps(library,actor: Actor,collection: str,principal: str,request: s
     item={**dict(row),**evidence}
     if evidence.get("correction"):
         previous=evidence["correction"]
-        if previous["action"]==action and previous["binding"]==binding:return previous
+        if previous["action"]==action and previous.get("binding")==binding:return previous
         raise Conflict("audit entry already corrected; inspect its current disposition")
     target=_targets(db,collection,item).get(action)
     if target is None or _binding(collection,item,action,target)!=binding:
@@ -149,7 +149,7 @@ def correct_steps(library,actor: Actor,collection: str,principal: str,request: s
             delivery.cancel_pending_offers(db,collection,target["version_id"])
         if target["stage"]:
             candidate=target["stage"]
-            yield from stage.review_steps(actor,ReviewCommand(key+"-discard",candidate["id"],candidate["revision"],"discard"),collection)
+            yield from stage.review_steps(actor,ReviewCommand(key+"-discard",candidate["id"],candidate["revision"],"discard"),collection,record_feedback=False)
     elif action=="archive_transient":
         transient.promote(library,actor,collection,target["version_id"],key)
     elif action in {"save","forward","save_and_forward"}:
@@ -167,7 +167,7 @@ def correct_steps(library,actor: Actor,collection: str,principal: str,request: s
                 revision=acquired.revision
         result=yield from transient.review_steps(library,actor,collection,candidate,revision,key,
             disposition={"save":"archive_only","forward":"delivery","save_and_forward":"save_and_forward"}[action],
-            labels=labels)
+            labels=labels,record_feedback=False)
         if result.get("status") not in {"promoted","delivery_approved","saved_and_forwarded"}:
             raise Conflict("correction did not reach a completed disposition; inspect staging")
     # Feedback is recorded only after a successful lifecycle operation, or

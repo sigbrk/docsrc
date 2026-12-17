@@ -223,11 +223,7 @@ def _acceptance(db,row,accounting: dict,totals: dict,progress: dict|None) -> tup
                 WHEN length(ci.request_id)>70 AND substr(ci.request_id,1,5)='poll-' AND substr(ci.request_id,-65,1)='-'
                 THEN 'https://x.com/'||substr(ci.request_id,6,length(ci.request_id)-70)
                 ELSE co.author_key END AS author_key,
-            CASE WHEN substr(ci.request_id,-71,7)='-reply-' THEN 'reply'
-                WHEN substr(ci.request_id,-70,6)='-post-' THEN 'post'
-                WHEN json_type(a.evidence,'$.tweet_preview.is_reply')='true' THEN 'reply'
-                WHEN json_type(a.evidence,'$.tweet_preview.is_reply')='false' THEN 'post'
-                ELSE 'unknown' END AS post_type,
+            coalesce(ci.post_type,'unknown') AS post_type,
             (ci.disposition IN ('saved','promoted') OR c.state='promoted' OR c.id IN (SELECT candidate_id FROM promoted)) AS saved,
             (ci.disposition='transient' OR EXISTS (
                 SELECT 1 FROM delivery_ext_intakes di WHERE (di.collection,di.actor,di.request_id)=
@@ -240,7 +236,6 @@ def _acceptance(db,row,accounting: dict,totals: dict,progress: dict|None) -> tup
         LEFT JOIN stage_requests sr ON (sr.collection,sr.actor,sr.id)=(x.collection,x.actor,ci.request_id)
         LEFT JOIN stage_candidates c ON (c.collection,c.id)=(sr.collection,sr.candidate_id)
         LEFT JOIN cohort co ON co.candidate_id=c.id
-        LEFT JOIN admission_audit a ON (a.collection,a.actor,a.request_id)=(x.collection,x.actor,ci.request_id)
     ), routed AS (
         SELECT *, CASE WHEN disposition IN ('duplicate','suppressed') THEN 'not_admitted'
             WHEN saved AND forwarded THEN 'saved_and_forwarded'
@@ -774,7 +769,7 @@ class Scheduler:
                 raise Conflict("finish the existing review first")
             disposition=request["status"] if request else ({"inbox":"staged"}.get(stage["state"],stage["state"]) if stage else "discarded")
             entries.append((instance_id,entry["item_key"],entry["binding"],entry["request_id"],
-                            entry["admission"],disposition,entry["observed_at"]))
+                            entry["admission"],disposition,entry["observed_at"],entry.get("post_type")))
         accounting=None
         if json.loads(row["definition"])["kind"]=="twitter":
             definition,config,accounts,selected=self._twitter_state(row)
@@ -787,7 +782,7 @@ class Scheduler:
                 accounts[selected]["error_code"]="operator_discarded_pending"
             accounting.update(author_schedule=accounts,selected_author=selected,intake_by_author=attribution)
         with self.db:
-            self.db.executemany("INSERT INTO connector_items VALUES (?,?,?,?,?,?,?)",entries)
+            self.db.executemany("INSERT INTO connector_items VALUES (?,?,?,?,?,?,?,?)",entries)
             if accounting is not None:
                 self.db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",(_json(accounting),instance_id))
             classifier.cancel_pending(self.db,collection,principal,self.clock())
@@ -985,11 +980,17 @@ class Scheduler:
                 raise ValueError("duplicate item revision in connector batch")
             seen.add(key)
             binding=self._binding(item)
-            prior=self.db.execute("SELECT binding FROM connector_items WHERE instance_id=? AND item_key=?",
+            prior=self.db.execute("SELECT binding,post_type FROM connector_items WHERE instance_id=? AND item_key=?",
                                   (lease.instance_id,key)).fetchone()
             if prior:
                 if prior["binding"]!=binding:
                     raise Conflict("provider revision key binds different immutable content")
+                if item.post_type and prior["post_type"]!=item.post_type:
+                    if prior["post_type"] is not None:raise Conflict("provider revision changed focal post type")
+                    with self.db:
+                        self._fence(lease)
+                        self.db.execute("UPDATE connector_items SET post_type=? WHERE instance_id=? AND item_key=?",
+                                        (item.post_type,lease.instance_id,key))
                 replayed+=1
                 continue
             if activity_start is not None and item.metadata.published_at:
@@ -1207,9 +1208,9 @@ class Scheduler:
             # this small bookkeeping transaction replayable after a crash.
             with self.db:
                 self._fence(lease,deadline=False)
-                self.db.execute("INSERT INTO connector_items VALUES (?,?,?,?,?,?,?)",
+                self.db.execute("INSERT INTO connector_items VALUES (?,?,?,?,?,?,?,?)",
                                 (lease.instance_id,entry["item_key"],entry["binding"],entry["request_id"],
-                                 actual_admission.value,disposition,entry["observed_at"]))
+                                 actual_admission.value,disposition,entry["observed_at"],entry.get("post_type")))
                 if "classifier" in plan:
                     classifier.settle_audit(self.db,collection,actor.id,entry["request_id"],disposition,self.clock())
                 if lease.author_key is not None:

@@ -291,7 +291,7 @@ def review(library,actor,collection,candidate_id,revision,request_id,*,dispositi
                                    disposition=disposition,labels=labels,media=media))
 
 
-def review_steps(library,actor,collection,candidate_id,revision,request_id,*,disposition="delivery",labels=None,media=None):
+def review_steps(library,actor,collection,candidate_id,revision,request_id,*,disposition="delivery",labels=None,media=None,record_feedback=True):
     """Resolve review with explicit archive and delivery choices.
 
     Reuse the durable acquisition receipt for verified timeline posts.
@@ -343,7 +343,7 @@ def review_steps(library,actor,collection,candidate_id,revision,request_id,*,dis
                 yield from stage.review_steps(actor,acquire,collection,timeline_media=media)
                 revision+=1
     return _review_ready(library,actor,collection,candidate_id,revision,request_id,
-                         disposition=disposition,labels=labels,media=media)
+                         disposition=disposition,labels=labels,media=media,record_feedback=record_feedback)
 
 
 def _forward_result(db,collection,candidate_id,revision,items):
@@ -355,12 +355,12 @@ def _forward_result(db,collection,candidate_id,revision,items):
             "items":items,"matched_subscriptions":subscriptions}
 
 
-def _review_ready(library,actor,collection,candidate_id,revision,request_id,*,disposition,labels,media=None):
+def _review_ready(library,actor,collection,candidate_id,revision,request_id,*,disposition,labels,media=None,record_feedback=True):
     """Explicit independent owner disposition of a frozen representation."""
     from dataclasses import asdict
     from .commands import ReviewCommand
     from .staging import Staging
-    from .admission_classifier import candidate_assessments
+    from .admission_classifier import candidate_assessments,record_manual_feedback
     from .admission_policy import uncertain
     db=library.db
     require_collection_writable(db,collection)
@@ -400,7 +400,12 @@ def _review_ready(library,actor,collection,candidate_id,revision,request_id,*,di
         else:
             assessments=candidate_assessments(db,collection,candidate_id)
             effective=assessments[0]["effective"] if assessments else uncertain()
-        for key,value in labels.items():
+        effective_labels=dict(labels)
+        if record_feedback and not is_archived and not automatic_approval:
+            effective_labels.setdefault("relevance","relevant")
+            if disposition in ("archive_only","save_and_forward"):
+                effective_labels.setdefault("archival_value","durable")
+        for key,value in effective_labels.items():
             if key=="horizon":
                 continue
             effective[key]={"label":value,"confidence":None,"owner_override":True}
@@ -422,7 +427,7 @@ def _review_ready(library,actor,collection,candidate_id,revision,request_id,*,di
     if disposition in ("archive_only","save_and_forward"):
         from .io_steps import run_inline
         receipt=run_inline(staging.review_steps(actor,ReviewCommand("archive-only-"+fingerprint(request_id),
-            candidate_id,revision,"promote"),collection,timeline_media=media))
+            candidate_id,revision,"promote"),collection,timeline_media=media,record_feedback=record_feedback))
         result=asdict(receipt)
         result["outputs"]=staging._summary(staging._row(collection,candidate_id)).get("outputs",[])
         if disposition=="save_and_forward":
@@ -478,6 +483,8 @@ def _review_ready(library,actor,collection,candidate_id,revision,request_id,*,di
                 result=_forward_result(db,collection,candidate_id,revision+1,results)
                 db.execute("UPDATE stage_candidates SET revision=revision+1 WHERE collection=? AND id=? AND revision=?",
                            (collection,candidate_id,revision))
+                if record_feedback:
+                    record_manual_feedback(library,actor,row,"save_and_forward",versions=[item["version_id"] for item in results])
                 db.execute("""UPDATE delivery_ext_reviews SET completed_at=?,result=?
                     WHERE collection=? AND actor=? AND request_id=?""",
                     (stamp,json.dumps(result,sort_keys=True),collection,actor.id,request_id))
@@ -527,7 +534,13 @@ def _review_ready(library,actor,collection,candidate_id,revision,request_id,*,di
                        (collection,candidate_id,revision))
             # Release staging only after delivery custody and offers are durable.
             # No rejection example: forwarding is a positive disposition.
+            if record_feedback:
+                closing=previous or automatic_approval
+                record_manual_feedback(library,actor,row,"dont_archive" if closing else "forward",
+                    versions=None if closing else [item["version_id"] for item in results])
             staging._release(row,"discarding")
+        if record_feedback and disposition=="save_and_forward":
+            record_manual_feedback(library,actor,row,"save_and_forward",versions=[item["version_id"] for item in result["items"]])
         db.execute("""UPDATE delivery_ext_reviews SET completed_at=?,result=?
             WHERE collection=? AND actor=? AND request_id=?""",
             (_stamp(_now()),json.dumps(result,sort_keys=True),collection,actor.id,request_id))

@@ -252,7 +252,7 @@ class Staging:
                 SELECT 1 FROM delivery_ext_reviews WHERE collection=? AND candidate_id=?
                 AND disposition='delivery' AND completed_at IS NOT NULL
                 AND json_extract(result,'$.resolved')=1
-                UNION ALL SELECT 1 FROM delivery_ext_intakes WHERE collection=? AND candidate_id=? AND keep_review=0""",
+                UNION ALL SELECT 1 FROM delivery_ext_intakes WHERE collection=? AND candidate_id=?""",
                 (row["collection"],row["id"],row["collection"],row["id"])).fetchone():
             return "forwarded"
         return row["state"]
@@ -762,7 +762,7 @@ class Staging:
         clauses=["c.collection=?", """(?='all' OR CASE WHEN c.state IN ('discarding','discarded') AND EXISTS (
             SELECT 1 FROM delivery_ext_reviews r WHERE r.collection=c.collection AND r.candidate_id=c.id
             AND r.disposition='delivery' AND r.completed_at IS NOT NULL AND json_extract(r.result,'$.resolved')=1
-            UNION ALL SELECT 1 FROM delivery_ext_intakes i WHERE i.collection=c.collection AND i.candidate_id=c.id AND i.keep_review=0
+            UNION ALL SELECT 1 FROM delivery_ext_intakes i WHERE i.collection=c.collection AND i.candidate_id=c.id
         ) THEN 'forwarded' ELSE c.state END=?)"""]
         args=[collection,state,state]
         if selectable:
@@ -1187,7 +1187,7 @@ class Staging:
             (state,_now(),row["id"]))
         self.db.execute("UPDATE stage_payloads SET status='cleanup' WHERE candidate_id=? AND status='owned'", (row["id"],))
 
-    def _promote(self, actor: Actor, row, command: ReviewCommand, *, timeline_media: str|None=None) -> StageReceipt:
+    def _promote(self, actor: Actor, row, command: ReviewCommand, *, timeline_media: str|None=None, record_feedback: bool=True) -> StageReceipt:
         actor.require(row["collection"],save=True)
         if row["promotion_actor"] != actor.id:
             raise CoreError("promotion must be resumed by its authorized reviewer")
@@ -1205,6 +1205,13 @@ class Staging:
         else:
             finish_group(self.library,actor,internal)
         with self.db:
+            if record_feedback:
+                from .admission_classifier import record_manual_feedback
+                versions=[v[0] for v in self.db.execute("""SELECT r.version_id FROM acquisition_requests a
+                    JOIN requests r ON (r.collection,r.actor,r.id)=(a.collection,a.actor,a.id)
+                    WHERE (a.collection,a.actor,a.parent_id)=(?,?,?) AND r.version_id IS NOT NULL""",
+                    (row["collection"],row["promotion_actor"],row["promotion_id"]))]
+                record_manual_feedback(self.library,actor,row,"save",versions=versions)
             self._release(row,"promoted_cleanup")
         self._cleanup()
         return self._receipt(self._row(row["collection"],row["id"]),command.request_id)
@@ -1270,7 +1277,7 @@ class Staging:
                collection: str = "reference") -> StageReceipt:
         return run_inline(self.review_steps(actor,command,collection))
 
-    def review_steps(self, actor: Actor, command: ReviewCommand, collection: str = "reference", *, timeline_media: str|None=None):
+    def review_steps(self, actor: Actor, command: ReviewCommand, collection: str = "reference", *, timeline_media: str|None=None, record_feedback: bool=True):
         self._review_permission(actor, collection)
         require_collection_writable(self.db,collection)
         self.recover()
@@ -1287,7 +1294,7 @@ class Staging:
             if prior["status"] == "done":
                 return self._receipt(row,command.request_id)
             if prior["status"] == "pending" and prior["action"] == "promote" and row["state"] == "promoting":
-                return self._promote(actor,row,command,timeline_media=timeline_media)
+                return self._promote(actor,row,command,timeline_media=timeline_media,record_feedback=record_feedback)
             raise CoreError("review attempt did not complete; inspect the candidate and use a new request ID")
         if self._other_request(args,review=True):
             raise Conflict("request ID belongs to another intake")
@@ -1332,7 +1339,7 @@ class Staging:
                     raise Conflict("accepted source changed since review; refresh and review again")
 
         forwarded=action=="discard" and self.db.execute("""SELECT 1 FROM delivery_ext_intakes
-            WHERE collection=? AND candidate_id=? AND keep_review=0""",(collection,row["id"])).fetchone()
+            WHERE collection=? AND candidate_id=?""",(collection,row["id"])).fetchone()
         rejected=self._rejection_excerpt(row) if action=="discard" and actor.id!="system-recovery-expiry" and not forwarded else None
         with self.db:
             self.db.execute("INSERT INTO review_requests VALUES (?,?,?,?,?,?,'pending')",
@@ -1344,6 +1351,9 @@ class Staging:
                                 ("filtered" if action=="filter" else "inbox",row["id"]))
             elif action == "discard":
                 self._store_rejection(collection,rejected)
+                if record_feedback:
+                    from .admission_classifier import record_manual_feedback
+                    record_manual_feedback(self.library,actor,row,"dont_archive" if forwarded else "discard")
                 self._release(row,"discarding")
             elif action == "refresh":
                 self.db.execute("UPDATE stage_candidates SET baseline=? WHERE id=?",(_json(baseline),row["id"]))
@@ -1361,7 +1371,7 @@ class Staging:
         if action == "discard":
             self._cleanup()
         elif action == "promote":
-            return self._promote(actor,self._row(collection,row["id"]),command,timeline_media=timeline_media)
+            return self._promote(actor,self._row(collection,row["id"]),command,timeline_media=timeline_media,record_feedback=record_feedback)
         elif action == "acquire":
             self.library.active_review_acquisitions.add(row["id"])
             try:
