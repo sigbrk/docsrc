@@ -674,6 +674,7 @@ async function waitUntil(check, description, timeout=30000) {
         authors:corrected.authors.map((a,index)=>({...a,enabled:true,last_attempt:stamp,
           due_at:index?new Date(Date.parse(stamp)+1800000).toISOString():new Date(Date.parse(stamp)-5400000).toISOString(),
           coverage_lag_seconds:index?60:600,
+          intake_progress:{discovered:index?0:3,settled:index?0:3,pending:0},
           acceptance:index?{accepted:0,discovered:0,unattributed:0,saved_only:0,saved_and_forwarded:0,forwarded_only:0,discarded:0,pending_review:0,set_aside:0,evicted:0}:{accepted:2,discovered:3,unattributed:0,saved_only:0,saved_and_forwarded:1,forwarded_only:1,discarded:0,pending_review:1,set_aside:0,evicted:0},
           last_completed_end:stamp,discovery:index?{}:{latest_published_at:stamp,last_new_at:stamp},
           last_success:index?stamp:null,error_code:index?null:diagnostic.code,
