@@ -939,3 +939,15 @@ select option:disabled{color:var(--muted)}
   .overview-alert>button{grid-column:2;justify-self:start}
 }
 .overview-connector-period{margin-left:auto!important}
+
+/* The connector Overview reuses the dashboard intake chart and health table
+   inside its existing collection-wide reliability card. */
+.overview-periods{flex-wrap:wrap}
+.overview-provider-button{display:inline-flex;align-items:center;gap:6px}
+.overview-provider-button .source-platform-icon{width:16px;height:16px;flex:none}
+#connector-collection-status .overview-intake-strip{margin-bottom:18px}
+#connector-collection-status .overview-chart-heading p{margin:0}
+#connector-collection-status .connector-activity-updated{font-size:11px;margin:0 0 6px;color:var(--muted)}
+#connector-collection-status[data-stale=true] .connector-activity-updated{color:var(--warn)}
+.connector-health-summary{border-top:1px solid var(--border);padding-top:12px;margin-top:14px}
+.connector-health-summary>.panel-heading{margin-bottom:8px}

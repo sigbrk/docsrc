@@ -264,6 +264,39 @@ async function assertConnectorPanels(group,watchList){
     assert.equal(await overviewTab.getAttribute("aria-controls"),"connector-overview");
     assert.equal(await ytConnector.isHidden(),true);
     assert.equal(await page.locator("#connector-overview").isVisible(),true);
+    const collectionActivity=page.locator("#connector-collection-status");
+    const connectorChart=collectionActivity.locator(".overview-chart");
+    await connectorChart.waitFor();
+    assert.equal(await connectorChart.locator(".overview-chart-column").count(),24);
+    assert.equal(await collectionActivity.locator(".overview-intake-strip [data-metric]").count(),6);
+    const providerHealth=collectionActivity.locator(".overview-connector-table");
+    await providerHealth.getByRole("button",{name:"YouTube",exact:true}).waitFor();
+    for(const [period,slots] of [["7d",7],["30d",30],["Lifetime",0],["24h",24]]){
+      await collectionActivity.getByRole("button",{name:period,exact:true}).click();
+      await waitUntil(()=>collectionActivity.getByRole("button",{name:period,exact:true}).getAttribute("aria-pressed").then(v=>v==="true"),"connector activity period "+period);
+      assert.equal(await collectionActivity.locator(".overview-chart-column").count(),slots);
+    }
+    // Shared chart interaction, selection and focus survive the connector
+    // status refresh, and stale activity is not presented as current.
+    const selectedConnectorSlot=connectorChart.locator('.overview-chart-column[aria-pressed="true"]');
+    await selectedConnectorSlot.focus();
+    await page.keyboard.press("ArrowLeft");
+    await page.evaluate(()=>refreshConnectorActivity(true));
+    assert.equal(await selectedConnectorSlot.getAttribute("data-bucket"),"22");
+    assert.ok(await selectedConnectorSlot.evaluate(el=>document.activeElement===el));
+    const connectorActivityPath="**/collections/reference/connectors/activity?days=1";
+    await page.route(connectorActivityPath,route=>route.fulfill({status:503,json:{detail:"fixture failure"}}));
+    try{
+      await page.evaluate(()=>refreshConnectorActivity(true));
+      assert.equal(await collectionActivity.getAttribute("data-stale"),"true");
+      assert.equal(await connectorChart.locator(".overview-chart-column").count(),24);
+    }finally{await page.unroute(connectorActivityPath);}
+    await page.evaluate(()=>refreshConnectorActivity(true));
+    assert.equal(await collectionActivity.getAttribute("data-stale"),null);
+    await providerHealth.getByRole("button",{name:"YouTube",exact:true}).click();
+    assert.equal(await youtubeTab.getAttribute("aria-selected"),"true");
+    assert.equal(await ytConnector.isVisible(),true);
+    await overviewTab.click();
     await overviewTab.press("ArrowRight");
     assert.equal(await youtubeTab.getAttribute("aria-selected"),"true");
     assert.equal(await page.locator("#connector-collection-status").isHidden(),true);
@@ -313,16 +346,32 @@ async function assertConnectorPanels(group,watchList){
     assert.equal(await ytConnector.getByText("0 failed requests",{exact:true}).count(),1);
     assert.equal(await ytConnector.getByText("1 poll error",{exact:true}).count(),1);
     assert.ok((await ytConnector.locator(".connector-activity-detail").textContent()).includes("@Fixture1 — YouTube authentication required"));
+    // The lifetime option reuses the canonical full intake ledger, including
+    // outstanding discoveries that are intentionally excluded from the time chart.
+    const videoActivityPath="**/collections/reference/connectors/activity?days=lifetime";
+    await page.route(videoActivityPath,async route=>{
+      const response=await route.fetch(),data=await response.json();
+      data.lifetime={intake_totals:videoFixture.intake_totals,intake_progress:videoIntake,acceptance:videoAcceptance};
+      data.connectors=data.connectors.map(item=>item.kind==="youtube"?{
+        ...item,awaiting_intake:2,waiting_captions:1,totals:{discovered:3,accepted:0,unattributed:0}
+      }:item);
+      await route.fulfill({response,json:data});
+    });
     for(const [tab,panel] of [[overviewTab,page.locator("#connector-collection-status")],
                               [youtubeTab,ytConnector.locator(":scope > .connector-collection-metrics")],
                               [youtubeTab,firstChannel.locator(":scope > .connector-collection-metrics")]]){
       await tab.click();
       await panel.waitFor();
+      if(tab===overviewTab){
+        await panel.getByRole("button",{name:"Lifetime",exact:true}).click();
+        await waitUntil(()=>panel.getByRole("button",{name:"Lifetime",exact:true}).getAttribute("aria-pressed").then(v=>v==="true"),"lifetime intake");
+      }
       assert.equal(await panel.locator('[data-metric="discovered"] strong').innerText(),"3");
       assert.equal(await panel.locator('[data-metric="awaiting_intake"] strong').innerText(),"2");
       assert.equal(await panel.locator('[data-metric="waiting_captions"] strong').innerText(),"1");
       assert.ok((await panel.locator(".connector-accepted-metric").textContent()).includes("0 / 3"));
     }
+    await page.unroute(videoActivityPath);
     const pendingUploads=firstChannel.locator("details").filter({has:page.getByText("Uploads awaiting intake (2)",{exact:true})});
     await pendingUploads.locator("summary").click();
     await pendingUploads.getByRole("link",{name:"First pending upload",exact:true}).waitFor();
@@ -676,6 +725,16 @@ async function assertConnectorPanels(group,watchList){
     assert.equal(await rssCard.isHidden(),true);
     assert.equal(await twitterCard.isHidden(),true);
     await page.locator("#connector-collection-status").waitFor();
+    await providerHealth.getByRole("button",{name:"RSS",exact:true}).waitFor();
+    await providerHealth.getByRole("button",{name:"RSS",exact:true}).click();
+    assert.equal(await rssTab.getAttribute("aria-selected"),"true");
+    await overviewTab.click();
+    await providerHealth.getByRole("button",{name:"X / Twitter",exact:true}).waitFor();
+    await providerHealth.getByRole("button",{name:"X / Twitter",exact:true}).click();
+    assert.equal(await twitterTab.getAttribute("aria-selected"),"true");
+    await overviewTab.click();
+    await collectionActivity.getByRole("button",{name:"24h",exact:true}).click();
+    await connectorChart.waitFor();
     await page.locator("#connector-classifier").waitFor();
     await page.locator("#connector-scheduler-status").getByText("Scheduler",{exact:true}).waitFor();
     // Finder remains available from the collection-only overview.

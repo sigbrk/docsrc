@@ -47,10 +47,25 @@ class OverviewTest(unittest.TestCase):
                 self.assertEqual(value["activity"]["connectors"],[])
                 self.assertEqual(value["index"]["active_sources"],0)
                 self.assertIn("last_check",value["scheduler_status"])
-            for query in ("days=2","days=1&days=7","other=1","days=bad"):
-                handler.path="/api/v2/overview?"+query
-                with self.assertRaises(ValueError):
-                    run_inline(handler._route())
+            for days,slots in ((1,24),(7,7),(30,30),("lifetime",0)):
+                handler.path=f"/api/v2/collections/reference/connectors/activity?days={days}"
+                self.assertTrue(snapshot_route("GET",handler.path))
+                run_inline(handler._route())
+                code,pulse=result.pop()
+                self.assertEqual(code,200)
+                self.assertEqual(pulse["days"],days)
+                self.assertEqual(len(pulse["buckets"]),slots)
+                self.assertEqual(pulse["connectors"],[])
+                self.assertNotIn("consumers",pulse)
+                self.assertNotIn("classifier",pulse)
+                if days=="lifetime":
+                    self.assertEqual(pulse["lifetime"]["intake_progress"]["discovered"],0)
+                    self.assertEqual(pulse["lifetime"]["acceptance"]["accepted"],0)
+            for path in ("/api/v2/overview","/api/v2/connectors/activity"):
+                for query in ("days=2","days=1&days=7","other=1","days=bad"):
+                    handler.path=path+"?"+query
+                    with self.assertRaises(ValueError):
+                        run_inline(handler._route())
             self.assertEqual(db.total_changes,0)
 
     def test_eligible_backlog_ignores_live_leases_and_expired_offers(self):

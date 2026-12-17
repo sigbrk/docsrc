@@ -192,7 +192,7 @@ class SchedulerTest(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM consumer_deliveries WHERE subscription_id=?",(sub["id"],)).fetchone()[0],2)
             self.assertEqual(scheduler.poll(LOCAL_OWNER,"reference-fixture")["acceptance"],expected)
             # The dashboard must use the very same disjoint outcome ledger.
-            from docsrc.core.overview import activity
+            from docsrc.core.overview import activity,connector_activity
             before=db.total_changes
             pulse=activity(lib,LOCAL_OWNER,"reference",now=self.now)
             totals=pulse["connectors"][0]["totals"]
@@ -202,6 +202,15 @@ class SchedulerTest(unittest.TestCase):
             self.assertEqual(sum(b["discovered"] for b in pulse["buckets"]),4)
             self.assertEqual(sum(b["acknowledged"] for b in pulse["buckets"]),0)
             self.assertEqual(pulse["consumers"][0]["counts"]["pending"],2)
+            scoped=connector_activity(lib,LOCAL_OWNER,"reference",now=self.now)
+            self.assertEqual(scoped["connectors"],pulse["connectors"])
+            self.assertEqual(scoped["buckets"],[{k:v for k,v in b.items() if k not in ("acknowledged","indexed")}
+                                               for b in pulse["buckets"]])
+            lifetime=connector_activity(lib,LOCAL_OWNER,"reference",days="lifetime",now=self.now+timedelta(days=100))
+            self.assertEqual(lifetime["lifetime"]["acceptance"],expected)
+            self.assertEqual(lifetime["lifetime"]["intake_progress"]["discovered"],4)
+            self.assertEqual(lifetime["connectors"][0]["totals"],{"discovered":4,"accepted":3,"unattributed":0})
+            self.assertEqual(lifetime["buckets"],[])
             self.assertEqual(db.total_changes,before)
             # A settled revision is not another discovery when replayed.
             for days,slots in ((1,24),(7,7),(30,30)):
@@ -260,6 +269,13 @@ class SchedulerTest(unittest.TestCase):
             result=scheduler.poll(LOCAL_OWNER,"reference-fixture")
             self.assertEqual(result["error_code"],"admission_blocked")
             self.assertTrue(result["pending_batch"])
+            from docsrc.core.overview import connector_activity
+            lifetime=connector_activity(lib,LOCAL_OWNER,"reference",days="lifetime",now=self.now)
+            self.assertEqual(lifetime["lifetime"]["intake_progress"],{
+                "discovered":2,"settled":1,"pending":1,"waiting_captions":0})
+            recent=connector_activity(lib,LOCAL_OWNER,"reference",now=self.now)
+            self.assertEqual(sum(b["discovered"] for b in recent["buckets"]),1)
+            self.assertEqual(recent["connectors"][0]["awaiting_intake"],1)
             self.assertEqual(result["progress"]["phase"],"retry_pending")
             self.assertEqual(result["progress"]["completed"],1)
             self.assertEqual(result["progress"]["total"],2)

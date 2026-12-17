@@ -589,8 +589,8 @@ class Scheduler:
             "SELECT id,collection FROM connector_instances ORDER BY id").fetchall()
                 if r["collection"] in actor.collections and actor.can_manage_identity and actor.can_review]
 
-    def overview(self,actor: Actor,collection: str,*,start: int,end: int,step: int) -> list[dict]:
-        """Collection-scoped compact read projection for the operations dashboard."""
+    def overview(self,actor: Actor,collection: str,*,start: int|None,end: int,step: int) -> list[dict]:
+        """Collection-scoped compact health and period activity (or lifetime reliability)."""
         actor.require(collection,save=True)
         if not actor.can_manage_identity or not actor.can_review:
             raise CoreError("connector status requires owner access")
@@ -624,7 +624,9 @@ class Scheduler:
                 "provider_backoff_until":item.get("provider_backoff_until"),
                 "awaiting_intake":item["intake_progress"]["pending"],
                 "waiting_captions":item["intake_progress"].get("waiting_captions",0),
-                "activity":_intake_activity(self.db,row,_poll_counts(row["counts"]),start,end,step),
+                **({"activity":_intake_activity(self.db,row,_poll_counts(row["counts"]),start,end,step)}
+                   if start is not None else {"lifetime":{key:item[key] for key in
+                       ("intake_totals","intake_progress","acceptance")}}),
             })
         return summaries
 

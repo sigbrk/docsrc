@@ -14,31 +14,72 @@ from .commands import Actor
 from .library import Library
 
 
-def activity(library: Library,actor: Actor,collection: str,*,days: int=1,
-             now: datetime|None=None) -> dict:
-    """Bounded rolling activity and current subsystem status, without writes."""
+_INTAKE_KEYS=("discovered","classified","accepted","saved_only","saved_and_forwarded","forwarded_only",
+              "discarded","set_aside","evicted","pending_review","not_admitted","unaccepted")
+
+
+def _intake(library: Library,actor: Actor,collection: str,days: int|str,instant: datetime) -> dict:
+    """One shared projection of connector activity, health and lifetime intake."""
     actor.require(collection,save=True)
     if not actor.can_manage_identity or not actor.can_review:
         raise ValueError("overview requires owner access")
+    lifetime=days=="lifetime"
+    if not lifetime and (type(days) is not int or days not in {1,7,30}):
+        raise ValueError("overview period must be 1, 7, 30 days or lifetime")
+    # Include the current second; all bounded charts share one rolling window.
+    end=int(instant.timestamp())+1
+    start=None if lifetime else end-days*86400
+    step=3600 if days==1 else 86400
+    size=0 if lifetime else (end-start)//step
+    connectors=Scheduler(library,clock=lambda:instant).overview(actor,collection,start=start,end=end,step=step)
+    intake=[Counter() for _ in range(size)]
+    lifetime_counts={key:Counter() for key in ("intake_totals","intake_progress","acceptance")}
+    for connector in connectors:
+        if lifetime:
+            counts=connector.pop("lifetime")
+            for key,values in lifetime_counts.items():
+                values.update({k:v for k,v in counts[key].items() if type(v) is int})
+            connector["totals"]={key:counts["acceptance"][key] for key in ("discovered","accepted","unattributed")}
+            continue
+        buckets=connector.pop("activity")
+        totals=Counter()
+        for total,bucket in zip(intake,buckets,strict=True):
+            totals.update(bucket)
+            total.update(bucket)
+        connector["totals"]=dict(totals)
+    buckets=[{"start":datetime.fromtimestamp(start+i*step,timezone.utc).isoformat(),
+              **{key:bucket[key] for key in _INTAKE_KEYS}} for i,bucket in enumerate(intake)]
+    result={"as_of":instant.isoformat(),"days":days,"bucket_seconds":step if not lifetime else None,
+            "buckets":buckets,"connectors":connectors}
+    if lifetime:
+        result["lifetime"]={
+            "intake_totals":dict(lifetime_counts["intake_totals"]),
+            "intake_progress":{key:lifetime_counts["intake_progress"][key] for key in
+                               ("discovered","settled","pending","waiting_captions")},
+            "acceptance":{key:lifetime_counts["acceptance"][key] for key in
+                          ("accepted","discovered","unattributed","saved_only","saved_and_forwarded",
+                           "forwarded_only","discarded","pending_review","set_aside","evicted")}}
+    return result
+
+
+def connector_activity(library: Library,actor: Actor,collection: str,*,days: int|str=1,
+                       now: datetime|None=None) -> dict:
+    """The collection-only intake projection; no delivery or semantic queries."""
+    return _intake(library,actor,collection,days,now or datetime.now(timezone.utc))
+
+
+def activity(library: Library,actor: Actor,collection: str,*,days: int=1,
+             now: datetime|None=None) -> dict:
+    """Bounded rolling activity and current subsystem status, without writes."""
     if type(days) is not int or days not in {1,7,30}:
         raise ValueError("overview period must be 1, 7 or 30 days")
     instant=now or datetime.now(timezone.utc)
-    # Include the current second; all charts share the same exact rolling window.
+    pulse=connector_activity(library,actor,collection,days=days,now=instant)
     end=int(instant.timestamp())+1
     start=end-days*86400
-    step=3600 if days==1 else 86400
-    size=(end-start)//step
+    step=pulse["bucket_seconds"]
+    size=len(pulse["buckets"])
     db=library.db
-    connectors=Scheduler(library,clock=lambda:instant).overview(actor,collection,start=start,end=end,step=step)
-    intake=[Counter() for _ in range(size)]
-    for connector in connectors:
-        buckets=connector.pop("activity")
-        totals=Counter()
-        for bucket in buckets:
-            totals.update(bucket)
-        connector["totals"]=dict(totals)
-        for total,bucket in zip(intake,buckets,strict=True):
-            total.update(bucket)
 
     # Subscription receipts are separate from authorization for delivery.
     # Keep ACKs of accepted content and revocation notices; both confirm receipt.
@@ -86,14 +127,10 @@ def activity(library: Library,actor: Actor,collection: str,*,days: int=1,
     last_indexed_batch=db.execute("""SELECT max(finished_at) FROM semantic_jobs
         WHERE collection=? AND kind='classify' AND state='succeeded'""",(collection,)).fetchone()[0]
 
-    keys=("discovered","classified","accepted","saved_only","saved_and_forwarded","forwarded_only",
-          "discarded","set_aside","evicted","pending_review","not_admitted","unaccepted")
-    buckets=[{"start":datetime.fromtimestamp(start+i*step,timezone.utc).isoformat(),
-              **{key:bucket[key] for key in keys},"acknowledged":acked[i],"indexed":indexed[i]}
-             for i,bucket in enumerate(intake)]
+    for bucket,ack_count,index_count in zip(pulse["buckets"],acked,indexed,strict=True):
+        bucket.update(acknowledged=ack_count,indexed=index_count)
     classifier=admission_classifier.status(library,actor,collection)
-    return {"as_of":instant.isoformat(),"days":days,"bucket_seconds":step,"buckets":buckets,
-            "connectors":connectors,"consumers":consumers,"last_indexed_batch":last_indexed_batch,
+    return {**pulse,"consumers":consumers,"last_indexed_batch":last_indexed_batch,
             "classifier":{"enabled":classifier["config"]["enabled"],
                           "daily_requests":classifier["config"]["daily_requests"],
                           "daily_tokens":classifier["config"]["daily_tokens"],
