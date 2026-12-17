@@ -106,6 +106,81 @@ class SubscriberTest(unittest.TestCase):
                 with self.assertRaises(SubstackAccessError):
                     session_cookie(HOST,installation_state=state)
 
+    def test_credential_diagnostics_are_specific_safe_and_actionable(self):
+        with TemporaryDirectory() as tmp, patch.dict(os.environ,{}):
+            os.environ.pop(COOKIES_ENV,None)
+            state,notes=Path(tmp)/"selected-state",Path(tmp)/"notes"
+            initialize(state,notes)
+            root=state/"cookies"
+            directory=root/"substack.com"
+            shared=directory/"substack.com.cookie"
+            secret="private-test-cookie"
+            def check(pattern,host=HOST):
+                with self.assertRaisesRegex(SubstackAccessError,pattern) as error:
+                    session_cookie(host,installation_state=state)
+                self.assertNotIn(str(state),str(error.exception))
+                self.assertNotIn(secret,str(error.exception))
+            check(r"state cookies/ directory is missing")
+            root.mkdir(mode=0o755)
+            check(r"state cookies/ directory.*chmod 700")
+            root.chmod(0o700)
+            check(r"cookies/substack.com/ directory is missing")
+            directory.mkdir(mode=0o755)
+            check(r"cookies/substack.com/ directory.*chmod 700")
+            directory.chmod(0o700)
+            check(r"cookie file is missing.*substack.com.cookie")
+            check(r"newsletter.example.org.cookie","newsletter.example.org")
+            shared.write_text(secret)
+            shared.chmod(0o644)
+            check(r"cookie file.*chmod 600")
+            shared.chmod(0o600)
+            check(r"Invalid format.*substack.sid=VALUE")
+            shared.write_text("")
+            check(r"cookie file is empty")
+            shared.write_text("x"*8193)
+            check(r"8,192-byte limit")
+            shared.write_bytes(f"substack.sid={secret}\r\n".encode())
+            self.assertEqual(session_cookie(HOST,installation_state=state),f"substack.sid={secret}")
+            with patch.dict(os.environ,{COOKIES_ENV:""}):
+                check(r"lookup is disabled.*Unset it")
+            with patch.dict(os.environ,{COOKIES_ENV:"relative"}):
+                check(r"override must be an absolute filesystem path")
+            exact=directory/(HOST+".cookie")
+            exact.symlink_to(shared)
+            check(r"not a symbolic link")
+            exact.unlink()
+            with patch("docsrc.acquisition.substack.fetch",side_effect=HTTPError(API,403,secret,None,None)):
+                with self.assertRaisesRegex(SubstackAccessError,r"rejected the authenticated request \(HTTP 403\)") as error:
+                    fetch_post(API,1024,HOST,installation_state=state)
+                self.assertNotIn(secret,str(error.exception))
+
+    def test_poll_reports_permissions_and_retries_after_fix_without_restart(self):
+        with TemporaryDirectory() as tmp, patch.dict(os.environ,{}):
+            os.environ.pop(COOKIES_ENV,None)
+            state,notes=Path(tmp)/"state",Path(tmp)/"notes"
+            initialize(state,notes)
+            root=state/"cookies"
+            root.mkdir(mode=0o700)
+            directory=root/"substack.com"
+            directory.mkdir(mode=0o700)
+            cookie=directory/"substack.com.cookie"
+            cookie.write_text("substack.sid=private-cookie-fixture")
+            cookie.chmod(0o644)
+            with open_installation(state) as (i,db), patch("docsrc.acquisition.substack.fetch",return_value=response()) as transport:
+                scheduler=Scheduler(Library(i,db),clock=lambda:NOW,get=lambda *_:RAW)
+                config=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="substack",initial_mode="available",
+                    settings={"endpoint":HOME,"acquisition":"subscriber","admission":"auto_save"}))
+                failed=scheduler.poll(LOCAL_OWNER,config["id"])
+                self.assertEqual(failed["error_code"],"substack_access_unverified")
+                self.assertIn("chmod 600",failed["error_detail"])
+                self.assertNotIn(str(cookie),json.dumps(failed))
+                self.assertNotIn("private-cookie-fixture",json.dumps(failed))
+                transport.assert_not_called()
+                cookie.chmod(0o600)
+                recovered=scheduler.poll(LOCAL_OWNER,config["id"])
+                self.assertIsNone(recovered["error_code"],recovered)
+                transport.assert_called_once()
+
     def test_subscriber_response_budget_is_configurable(self):
         from docsrc.acquisition.substack import default_post_bytes
         with patch.dict(os.environ,{"DOCSRC_SUBSTACK_MAX_POST_MIB":"4"}):

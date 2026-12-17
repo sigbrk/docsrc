@@ -1002,7 +1002,7 @@ async function settings() {
   reviewSavedMode=null;updateReviewStatus(index);
   const settingsPanel=field("settings");settingsPanel.replaceChildren();
   append(settingsPanel,"h3","Installation");
-  detailList(settingsPanel,[["Library",data.library],["Installation ID",data.installation_id],["Service origin",data.origin],
+  detailList(settingsPanel,[["Library",data.library],["State directory",data.state_directory],["Installation ID",data.installation_id],["Service origin",data.origin],
     ["Authentication",humanLabel(data.authentication)],["Private LAN HTTP",data.lan_http]]);
   field("max-items").value=String(data.staging.max_items);
   field("max-bytes").value=String(data.staging.max_bytes);
@@ -3512,7 +3512,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
     if(sharedOnly)return ()=>values;
     const focused=authorMode!==undefined;
     const substack=kind==="substack",noun=substack?"publication":"feed";
-    if(!focused)quietText(panel,substack?"Monitor public Substack publication feeds. From now skips posts visible at the first successful poll. Subscriber acquisition is optional and requires a local session file.":"Monitor public RSS or Atom feeds. From now skips the items visible at the first successful poll.");
+    if(!focused)quietText(panel,substack?"Monitor public Substack publication feeds. From now skips posts visible at the first successful poll. Subscriber retrieval is optional.":"Monitor public RSS or Atom feeds. From now skips the items visible at the first successful poll.");
     const entries=[],rows=append(panel,"div","");rows.className="provider-rows";
     function addFeed(value={},existing=false){
       if(entries.length>=100)throw Error("Maximum 100 feeds.");
@@ -3539,7 +3539,14 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
           description:"Maximum authenticated article response bytes. Default 1M unless configured on the server."});
         skipPreviews=control(row,"Skip likely paid previews",value.skip_paid_previews??false,{type:"checkbox"});
         help(skipPreviews,"Exclude detected public paid previews. Missing preview markers do not establish full text.");
-        const credentialHelp=quietText(row,"Requires a private session file on the Docsrc server. Native publications can share a Substack session; custom domains require their own cookie. Unverified access is reported as a polling error.");
+        const credentialHelp=collapsible(row,"Subscriber cookie setup");
+        credentialHelp.classList.add("provider-wide");
+        const steps=append(credentialHelp,"ol","");
+        append(steps,"li","Open a paid article while signed in. In browser developer tools (Storage/Application → Cookies), find substack.sid or connect.sid. Copy the actual name and value; do not share them.");
+        append(steps,"li","On the Docsrc server, create cookies/substack.com/ inside the state directory shown in Settings → Installation (default Linux: ~/.local/state/docsrc; macOS: ~/Library/Application Support/Docsrc).");
+        append(steps,"li","Save the session as substack.com.cookie for a shared .substack.com cookie, or PUBLICATION.substack.com.cookie for a host-specific cookie. Custom domains require their exact hostname, e.g. newsletter.example.org.cookie. Use a local text editor: substack.sid=VALUE or connect.sid=VALUE; separate both with a semicolon if needed.");
+        append(steps,"li","The service user must own the cookie directories (chmod 700) and regular cookie file (chmod 600). No symlinks. Poll again after saving or refreshing the cookie; no restart needed.");
+        quietText(credentialHelp,"Optional: DOCSRC_SUBSTACK_COOKIES_DIR overrides the directory with an absolute path. Restart Docsrc only when changing that environment variable. An empty override disables cookie lookup.");
         const updateHelp=()=>{
           const authenticated=acquisition.value==="subscriber";
           credentialHelp.hidden=!authenticated;

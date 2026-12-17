@@ -17,7 +17,7 @@ import wave
 from docsrc.core.commands import CoreError
 from docsrc.core.filesystem import MAX_ARTIFACT_BYTES, read_regular
 from docsrc.core.models import AcquisitionRequest, Artifact, DocumentMetadata, DocumentPacket, Provenance, DocumentIdentity, fingerprint
-from .cookies import cookie_directory, read_private_cookie
+from .cookies import CookieAccessError, CookieMissingError, cookie_directory, read_private_cookie
 from .documents import subtitles, _timestamp
 from .media_native import (
     CAPTION_LANGUAGE, NoCaptionTrack, YouTubeAcquisitionError, canonical_video_url,
@@ -109,7 +109,7 @@ def _youtube_auth_error(authenticated: bool, completed_only: bool) -> YouTubeAcq
     if authenticated:
         detail = "YouTube rejected the configured session or requires additional verification. Refresh the local YouTube cookie file and retry."
     elif completed_only:
-        detail = "YouTube requires sign-in or bot verification. Place a private YouTube cookie file in the installation cookies/youtube.com directory (or set DOCSRC_YOUTUBE_COOKIES_FILE), or retry later."
+        detail = "YouTube requires sign-in or bot verification. Save a YouTube-only Netscape-format cookie file at cookies/youtube.com/youtube.com.cookie in the Docsrc server state directory (directories 0700, file 0600, service user owner), or retry later. DOCSRC_YOUTUBE_COOKIES_FILE optionally overrides this path."
     else:
         detail = "YouTube requires sign-in or bot verification. Public retrieval is blocked; supply authorized captions or retry later."
     return YouTubeAcquisitionError(detail, authentication_required=True)
@@ -132,7 +132,7 @@ def _youtube_cookie_copy(scratch: Path, *, installation_state: Path | None = Non
                 return None
         lines = raw.decode("utf-8").splitlines()
         if not lines or lines[0] not in ("# Netscape HTTP Cookie File", "# HTTP Cookie File"):
-            raise ValueError("Netscape cookie file required")
+            raise CookieAccessError("Expected a Netscape-format cookie file (first line: # Netscape HTTP Cookie File).")
         count = 0
         for line in lines[1:]:
             if line.startswith("#HttpOnly_"):
@@ -142,19 +142,27 @@ def _youtube_cookie_copy(scratch: Path, *, installation_state: Path | None = Non
             fields = line.split("\t")
             domain = fields[0].casefold().removeprefix(".")
             if len(fields) != 7 or not (domain == "youtube.com" or domain.endswith(".youtube.com")):
-                raise ValueError("only YouTube cookies permitted")
+                raise CookieAccessError("The file contains a malformed row or non-YouTube cookie. Export only YouTube cookies in Netscape format.")
             count += 1
         if not count:
-            raise ValueError("empty cookie file")
+            raise CookieAccessError("The file contains no YouTube cookies.")
         # yt-dlp can rewrite its cookie jar. Never pass the operator's file
         # directly, or carry updated cookies into the corpus or another job.
         target = scratch / "youtube.cookies"
         with os.fdopen(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
             stream.write(raw)
         return target
+    except (CookieAccessError,CookieMissingError) as exc:
+        location = ("the DOCSRC_YOUTUBE_COOKIES_FILE override" if configured is not None
+                    else "cookies/youtube.com/youtube.com.cookie in the selected Docsrc state directory")
+        raise YouTubeAcquisitionError(
+            f"Invalid local YouTube cookie file. {exc} Check {location}, then retry.",
+            authentication_required=True) from None
     except (OSError, ValueError, CoreError):
         raise YouTubeAcquisitionError(
-            "Invalid local YouTube cookie file. Use a private (0600), owner-owned Netscape cookie file under cookies/youtube.com/youtube.com.cookie in the installation, or set DOCSRC_YOUTUBE_COOKIES_FILE to its absolute path. Only YouTube cookies are permitted.",
+            "Invalid local YouTube cookie file. Save a readable, private (0600), owner-owned YouTube-only "
+            "Netscape-format file at cookies/youtube.com/youtube.com.cookie in the selected Docsrc state "
+            "directory or at the absolute DOCSRC_YOUTUBE_COOKIES_FILE override, then retry.",
             authentication_required=True) from None
 
 

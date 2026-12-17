@@ -1023,6 +1023,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path=="/api/v2/settings" and not post:
             self._json(200,{"installation_id":lib.installation.id,"library":str(lib.installation.library),
+                            "state_directory":str(lib.installation.state),
                             "origin":self.request_origin,"lan_http":self.server.bind!="127.0.0.1","authentication":app.authentication,
                             "staging":Staging(lib).capacity(actor,collection),"tag_vocabulary":Catalog(lib).vocabulary(actor,collection),
                             "credentials":app.credentials.list()})

@@ -135,6 +135,7 @@ async function assertConnectorPanels(group,watchList){
     await page.evaluate(()=>{browserSession.expiresAt=Date.now()-1;});
     await page.getByRole("button",{name:"Settings",exact:true}).click();
     await page.locator("#settings h3").filter({hasText:"Installation"}).waitFor();
+    assert.equal(await page.locator("#settings dt").filter({hasText:"State directory"}).count(),1);
     assert.equal(await page.evaluate(()=>csrf),csrfBefore);
     assert.equal(await page.locator("#connect").isVisible(),false);
     assert.equal(await page.locator("#reconnect-card").isVisible(),false);
@@ -589,13 +590,24 @@ async function assertConnectorPanels(group,watchList){
     const skipPreviews=page.getByLabel("Skip likely paid previews",{exact:true});
     await skipPreviews.check();
     await subAcquisition.selectOption("subscriber");
-    await page.getByText("Requires a private session file on the Docsrc server",{exact:false}).waitFor();
+    const cookieSetup=page.getByText("Subscriber cookie setup",{exact:true});
+    await cookieSetup.waitFor();
+    const setup=cookieSetup.locator("..");
+    assert.equal(await setup.getAttribute("open"),null);
+    await cookieSetup.click();
+    assert.match(await setup.innerText(),/substack\.sid=VALUE/);
+    assert.match(await setup.innerText(),/Settings → Installation/);
+    assert.match(await setup.innerText(),/chmod 700/);
+    assert.match(await setup.innerText(),/chmod 600/);
+    assert.match(await setup.innerText(),/no restart needed/);
+    await cookieSetup.click();
     await skipPreviews.waitFor({state:"hidden"});
     const subscriberLimit=page.getByLabel("Max subscriber article size",{exact:true});
     assert.equal(await subscriberLimit.getAttribute("aria-valuetext"),"Server default");
     await setByteSlider(subscriberLimit,2*mib,"2M");
     await subAcquisition.selectOption("provider_record");
     await skipPreviews.waitFor({state:"visible"});
+    assert.equal(await cookieSetup.isHidden(),true);
     assert.equal(await skipPreviews.isChecked(),true);
     // Simulate a precise limit previously set via the CLI, including the
     // one-extra-byte case that used to render as 3.00000095367432 MiB.

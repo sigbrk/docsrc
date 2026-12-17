@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 
 from .network import clean_url, fetch, ProviderResponseError, configured_mib
 from .render import plain_html
-from .cookies import cookie_directory, read_private_cookie
+from .cookies import CookieAccessError, CookieMissingError, cookie_directory, read_private_cookie
 
 COOKIES_ENV = "DOCSRC_SUBSTACK_COOKIES_DIR"
 DEFAULT_POST_BYTES = 1024 * 1024
@@ -56,26 +56,43 @@ def post_endpoint(locator: str, host: str) -> tuple[str, str]:
 
 def session_cookie(host: str, *, installation_state: Path | None = None) -> str:
     """Read an exact-host override or explicitly shared native-domain session."""
+    if not publication_host(host):
+        raise SubstackAccessError("Invalid Substack publication hostname.")
+    configured = os.environ.get(COOKIES_ENV)
+    if configured == "":
+        raise SubstackAccessError(
+            "Substack cookie lookup is disabled by an empty DOCSRC_SUBSTACK_COOKIES_DIR override. "
+            "Unset it or set an absolute directory in the Docsrc service environment, then restart.")
+    location = ("the directory selected by DOCSRC_SUBSTACK_COOKIES_DIR" if configured is not None
+                else "cookies/substack.com/ in the selected Docsrc state directory")
+    host_file = host + ".cookie"
+    expected = (f"{host_file} or {SHARED_COOKIE}" if native_host(host) else host_file)
+    filename = expected
     try:
-        if not publication_host(host):
-            raise ValueError
-        configured = os.environ.get(COOKIES_ENV)
-        # An explicitly empty override disables credential lookup.
-        if configured == "":
-            raise ValueError
         with cookie_directory("substack.com", state=installation_state,
                               override=Path(configured) if configured is not None else None) as parent:
+            filename = host_file
             try:
-                raw = read_private_cookie(host + ".cookie", 8192, directory=parent)
+                raw = read_private_cookie(filename, 8192, directory=parent)
             except FileNotFoundError:
-                # Only an explicitly shared .substack.com session may be
-                # sent to other native publication subdomains.
+                # Only native publication subdomains may use the shared session.
                 if not native_host(host):
                     raise
-                raw = read_private_cookie(SHARED_COOKIE, 8192, directory=parent)
-        values = {}
-        for pair in raw.decode("ascii").strip("\n").split(";"):
-            name, sep, value = pair.strip(" ").partition("=")
+                filename = SHARED_COOKIE
+                raw = read_private_cookie(filename, 8192, directory=parent)
+    except CookieMissingError as exc:
+        raise SubstackAccessError(
+            f"{exc} Create {expected} under {location} on the Docsrc server "
+            "(directories 0700, cookie file 0600), then retry. Check the selected installation and any path override.") from None
+    except CookieAccessError as exc:
+        raise SubstackAccessError(f"{exc} Check {filename} under {location}, then retry.") from None
+    except OSError:
+        raise SubstackAccessError(f"Cannot read {filename} under {location}. Check the server's file permissions and retry.") from None
+
+    values = {}
+    try:
+        for pair in raw.decode("ascii").strip(" \t\r\n").split(";"):
+            name, sep, value = pair.strip(" \t").partition("=")
             # RFC 6265 cookie-octet (no separators, quotes or controls).
             if (not sep or name not in SESSION_NAMES or name in values
                     or not re.fullmatch(r"[\x21\x23-\x2b\x2d-\x3a\x3c-\x5b\x5d-\x7e]+", value)):
@@ -83,11 +100,12 @@ def session_cookie(host: str, *, installation_state: Path | None = None) -> str:
             values[name] = value
         if not values:
             raise ValueError
-        return "; ".join(f"{name}={value}" for name,value in values.items())
-    except (OSError, ValueError):
+    except ValueError:
         raise SubstackAccessError(
-            "Configure a private local Substack session under the installation cookies/substack.com directory or DOCSRC_SUBSTACK_COOKIES_DIR; see the connector guide."
-        ) from None
+            f"Invalid format in {filename} under {location}. Paste the actual cookie name and value as "
+            "substack.sid=VALUE or connect.sid=VALUE (separate both with a semicolon). "
+            "Use a local editor, not JSON, a browser export or only the value. Then retry.") from None
+    return "; ".join(f"{name}={value}" for name,value in values.items())
 
 
 def fetch_post(url: str, size: int, host: str, *, authenticated: bool = True,
@@ -97,8 +115,15 @@ def fetch_post(url: str, size: int, host: str, *, authenticated: bool = True,
             rf"https://{re.escape(host)}/api/v1/posts/[A-Za-z0-9_-]{{1,512}}", url)):
         raise SubstackAccessError("Invalid authenticated Substack endpoint.")
     cookie = session_cookie(host, installation_state=installation_state) if authenticated else None
-    return fetch(url, size, host, content_type="application/json",
-                 accept="application/json", http_errors=True, cookie_header=cookie)
+    try:
+        return fetch(url, size, host, content_type="application/json",
+                     accept="application/json", http_errors=True, cookie_header=cookie)
+    except HTTPError as exc:
+        if authenticated and exc.code in (401, 403):
+            raise SubstackAccessError(
+                f"Substack rejected the authenticated request (HTTP {exc.code}). Open the paid post in your signed-in "
+                "browser, confirm the subscription permits access, refresh the local session cookie and retry.") from None
+        raise
 
 
 @dataclass(frozen=True)
@@ -143,12 +168,14 @@ def parse_post(raw: bytes, canonical: str) -> Post:
 
 
 def verify_body(post: Post, preview: str) -> None:
-    if not post.text or not post.corroborated:
-        raise SubstackAccessError("Substack did not return a body consistent with the reported article length.")
+    if not post.text:
+        raise SubstackAccessError("Substack returned no article body. Confirm you can read the paid post in your signed-in browser, refresh the local session cookie and retry.")
+    if not post.corroborated:
+        raise SubstackAccessError("Substack returned a body whose length does not match the reported article length. Full retrieval cannot be verified; check paid access in your browser and refresh the local session cookie before retrying.")
     if post.audience in PAID_AUDIENCES and (
             post.words <= len(preview.split()) + (2 if preview else 0)
             or " ".join(post.text.split()) == " ".join(preview.split())):
-        raise SubstackAccessError("Subscriber body could not be distinguished from the public preview; refresh the session or check access.")
+        raise SubstackAccessError("Substack still returned text indistinguishable from the public preview. Confirm paid access in your signed-in browser, refresh the local session cookie and retry.")
 
 
 def probe(locator: str, *, ending: str | None = None, installation_state: Path | None = None) -> dict:
