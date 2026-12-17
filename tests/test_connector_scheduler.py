@@ -191,6 +191,23 @@ class SchedulerTest(unittest.TestCase):
             self.assertNotIn("review_yield",current)
             self.assertEqual(db.execute("SELECT count(*) FROM consumer_deliveries WHERE subscription_id=?",(sub["id"],)).fetchone()[0],2)
             self.assertEqual(scheduler.poll(LOCAL_OWNER,"reference-fixture")["acceptance"],expected)
+            # The dashboard must use the very same disjoint outcome ledger.
+            from docsrc.core.overview import activity
+            before=db.total_changes
+            pulse=activity(lib,LOCAL_OWNER,"reference",now=self.now)
+            totals=pulse["connectors"][0]["totals"]
+            self.assertEqual({key:totals[key] for key in expected if key!="unattributed"},
+                             {key:value for key,value in expected.items() if key!="unattributed"})
+            self.assertEqual(totals["classified"],0)
+            self.assertEqual(sum(b["discovered"] for b in pulse["buckets"]),4)
+            self.assertEqual(sum(b["acknowledged"] for b in pulse["buckets"]),0)
+            self.assertEqual(pulse["consumers"][0]["counts"]["pending"],2)
+            self.assertEqual(db.total_changes,before)
+            # A settled revision is not another discovery when replayed.
+            for days,slots in ((1,24),(7,7),(30,30)):
+                pulse=activity(lib,LOCAL_OWNER,"reference",days=days,now=self.now+timedelta(days=2))
+                self.assertEqual(len(pulse["buckets"]),slots)
+                self.assertEqual(sum(b["discovered"] for b in pulse["buckets"]),0 if days==1 else 4)
 
     def test_lifetime_acceptance_uses_one_ledger_for_review_outcomes(self):
         adapter=FixtureAdapter(lambda c,x:PollResult(tuple(discovery(x,key) for key in ("one","two","three","four")),

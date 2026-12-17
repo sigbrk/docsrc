@@ -83,10 +83,30 @@ async function assertConnectorPanels(group,watchList){
       await page.getByRole("button",{name:"Connect",exact:true}).click();
     }
     if(lan){await page.locator("#lan-warning").waitFor({state:"visible"});assert.equal(await page.evaluate(()=>isSecureContext),false);}
-    await page.locator("#overview .metric-card").first().waitFor();
-    assert.equal(await page.locator("#overview .metric-card").count(),4);
+    await page.locator("#overview .overview-health").waitFor();
     assert.equal(await page.locator("#overview pre").count(),0);
-    assert.equal(await page.locator("#overview .health-banner").count(),1);
+    assert.equal(await page.locator("#overview .overview-intake-strip [data-metric]").count(),6);
+    assert.equal(await page.locator("#overview .overview-chart").count(),3);
+    assert.match(await page.locator("#overview .overview-health").innerText(),/No operational alerts/);
+    const intake=page.locator("#overview .overview-chart").first();
+    assert.equal(await intake.locator(".overview-chart-column").count(),24);
+    // Changing the period updates all activity series, not current backlog.
+    for(const [label,slots] of [["7d",7],["30d",30],["24h",24]]){
+      await page.locator("#overview").getByRole("button",{name:label,exact:true}).click();
+      await waitUntil(()=>intake.locator(".overview-chart-column").count().then(n=>n===slots),"overview period "+label);
+      assert.equal(await page.locator("#overview").getByRole("button",{name:label,exact:true}).getAttribute("aria-pressed"),"true");
+      assert.equal(await page.locator("#overview .overview-chart-column").count(),slots*3);
+    }
+    const selected=intake.locator('.overview-chart-column[aria-pressed="true"]');
+    await selected.focus();
+    await page.keyboard.press("ArrowLeft");
+    assert.equal(await selected.getAttribute("data-bucket"),"22");
+    const recovery=page.locator('[data-scroll-key="overview-recovery"]');
+    await recovery.locator("summary").click();
+    await page.evaluate(()=>overview());
+    assert.equal(await recovery.getAttribute("open"),"");
+    assert.equal(await intake.locator('.overview-chart-column[aria-pressed="true"]').getAttribute("data-bucket"),"22");
+    await recovery.locator("summary").click();
     await page.getByLabel("Appearance",{exact:true}).selectOption("dark");
     assert.equal(await page.locator("html").getAttribute("data-theme"),"dark");
     await page.setViewportSize({width:390,height:844});
