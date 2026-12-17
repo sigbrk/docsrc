@@ -7740,7 +7740,8 @@ function setSourceDirectoryEditing(editing,trigger){
   }
 }
 function sourceEditorField(form,label,control){
-  const wrapper=append(form,"label",label);wrapper.append(control);return control;
+  const wrapper=append(form,"label",label);
+  control.setAttribute("aria-label",label);wrapper.append(control);return control;
 }
 function closeSourceDirectoryEditor(){
   const editor=sourceDirectoryEditor;
