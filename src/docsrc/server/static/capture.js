@@ -411,8 +411,27 @@ function countsRow(parent,counts,labels={}) {
   if(!counts||!Object.keys(counts).length)return;
   const box=append(parent,"div","");box.className="count-strip";
   for(const [key,n] of Object.entries(counts)){
-    const metric=append(box,"div","");append(metric,"span",labels[key]||humanLabel(key));append(metric,"strong",formatNumber(n));
+    const metric=append(box,"div","");metric.dataset.metric=key;
+    append(metric,"span",labels[key]||humanLabel(key));append(metric,"strong",formatNumber(n));
   }
+  return box;
+}
+function panelHeading(parent,title,tag="h3"){
+  const header=append(parent,"div","");header.className="panel-heading";
+  const identity=append(header,"div","");identity.className="status-title";
+  append(identity,tag,title);
+  return {header,identity};
+}
+function statSection(parent,title,{secondary=false,flat=false}={}){
+  const section=append(parent,"section","");section.className="panel-stat-section";
+  if(secondary)section.classList.add("secondary-stat-section");
+  if(flat)section.classList.add("stat-section-flat");
+  append(section,"h4",title);
+  return section;
+}
+function panelActions(parent){
+  const actions=append(parent,"div","");actions.className="toolbar panel-actions";
+  return actions;
 }
 function metricCard(parent,label,value,caption,tone,action) {
   const card=append(parent,"section","");card.className="metric-card";card.dataset.tone=tone||"neutral";
@@ -470,11 +489,11 @@ async function overview() {
   const autoTitle=append(auto,"div","");autoTitle.className="status-title";
   append(autoTitle,"h3","Source connectors");
   badge(autoTitle,data.enabled_connectors?"Enabled":"Idle",data.enabled_connectors?"good":"neutral");
-  detailList(auto,[["Configured",formatNumber(data.connectors)],["Enabled",formatNumber(data.enabled_connectors)],["Frozen batches",formatNumber(data.pending_connector_batches)]]);
+  countsRow(auto,{configured:data.connectors,enabled:data.enabled_connectors,frozen_batches:data.pending_connector_batches});
   overviewAction(auto,"Manage connectors","connectors-page");
   const delivery=append(grid,"section","");delivery.className="card";
   append(delivery,"h3","Consumer delivery");
-  detailList(delivery,[["Subscriptions",formatNumber(data.consumer_subscriptions)],["Pending deliveries",formatNumber(data.pending_deliveries)],["Acknowledged",formatNumber(data.acknowledged_deliveries)]]);
+  countsRow(delivery,{subscriptions:data.consumer_subscriptions,pending_deliveries:data.pending_deliveries,acknowledged:data.acknowledged_deliveries});
   overviewAction(delivery,"Manage consumers","consumers-page");
   const technical=collapsible(panel,"Installation and recovery details");
   detailList(technical,[["Collection",data.collection],["Library",data.library],["Installation ID",data.installation_id],
@@ -798,19 +817,20 @@ async function consumers() {
   panel.replaceChildren();
   for(const item of data.items) {
     const row=append(panel,"section","");row.dataset.subscriptionId=item.id;row.dataset.undoKey="consumer:"+item.id;
-    const heading=append(row,"div","");heading.className="status-title";
-    append(heading,"h3",item.name);badge(heading,item.state);
+    const {identity:heading}=panelHeading(row,item.name);badge(heading,item.state);
+    row.classList.add("consumer-card");
     const filterLabel=consumerFilters.find(([value])=>value===item.filter)?.[1]||humanLabel(item.filter);
-    quietText(row,filterLabel+" · "+(item.backfill==="from_now"?"New documents only":"Includes current archived documents"));
-    quietText(row,"Expiry: "+[deliveryAge(item.max_age_seconds),item.horizon_seconds?"Publication age (time-sensitive only)":null].filter(Boolean).join(" · ").replace(/^$/,"None"));
-    countsRow(row,{pending:0,leased:0,acked:0,expired:0,...item.counts},{acked:"Acknowledged",leased:"In progress"});
+    connectorFacts(row,[["Receives",filterLabel],["Initial delivery",item.backfill==="from_now"?"New documents only":"Includes current archived documents"],
+      ["Expiry",[deliveryAge(item.max_age_seconds),item.horizon_seconds?"Publication age (time-sensitive only)":null].filter(Boolean).join(" · ")||"None"]]);
+    const delivery=statSection(row,"Delivery status");
+    countsRow(delivery,{pending:0,leased:0,acked:0,expired:0,...item.counts},{acked:"Acknowledged",leased:"In progress"});
     const act=async(action)=>{
       await call("/api/v2/consumers/"+item.id+"/actions",{revision:item.revision,action});
       await consumers();
       field("status").textContent=action==="resume"?"Subscription active.":action==="pause"?"Subscription paused.":"Subscription revoked.";
     };
     if(item.state!=="revoked") {
-      const actions=append(row,"div","");actions.className="toolbar";
+      const actions=panelActions(row);
       button(actions,item.state==="active"?"Pause":"Activate",()=>act(item.state==="active"?"pause":"resume"),item.state==="active"?"":"primary");
       button(actions,"Revoke",()=>queueRequest("Revoking "+item.name,[row.dataset.undoKey],"/api/v2/consumers/"+item.id+"/actions",{revision:item.revision,action:"revoke"},"consumers-page","Subscription revoked."),"danger");
       const settings=collapsible(row,"Delivery settings");settings.classList.add("consumer-disclosure");
@@ -861,6 +881,7 @@ async function consumers() {
         "--collection "+item.collection,"--subscription "+item.id,
         '--repo "/path/to/private-feed-clone"','--remote "PRIVATE_GIT_URL"',"--branch main","--confirm-private-destination"].join(" ");
       copyConsumerValue(connect,"Git adapter command",command);
+      row.append(actions);
     }
   }
   if(!data.items.length)emptyState(panel,"No consumers configured.");syncUndoRows();
@@ -923,10 +944,13 @@ function renderConnectorSchedulerContent(status,stale=false){
   const [state,tone]=stale?["Status unavailable","warn"]:!current?.last_check?["Starting","neutral"]:
     current.checking?[current.delayed?"Long-running check":"Checking","warn"]:
     current.error_code?["Check failed","danger"]:current.delayed?["Check delayed","warn"]:["Active","good"];
-  const heading=append(panel,"div","");heading.className="status-title";
-  append(heading,"strong","Scheduler");badge(heading,state,tone);
-  if(current?.last_check)quietText(panel,"Last check: "+shortDate(current.last_check)+
-    (current.checking&&current.last_completed_check?" · Last completed: "+shortDate(current.last_completed_check):""));
+  const {identity:heading}=panelHeading(panel,"Scheduler");
+  badge(heading,state,tone);
+  if(current?.last_check){
+    const facts=[["Last check",shortDate(current.last_check)]];
+    if(current.checking&&current.last_completed_check)facts.push(["Last completed",shortDate(current.last_completed_check)]);
+    connectorFacts(panel,facts);
+  }
   if(stale)quietText(panel,"Could not refresh status. Showing last confirmed information.");
   else if(current?.delayed)quietText(panel,"Check delayed by at least 60 seconds; the shared writer may be busy.");
   if(current?.error_code)quietText(panel,"Scheduler check failed. Inspect recovery status.");
@@ -1258,8 +1282,8 @@ function classificationCounts(parent,classification){
   const outcomes=classification?.outcomes||{};
   if(!Object.keys(outcomes).length)return;
   const labels={archive:"Archive",review:"Review",filter:"Set aside",delivery_pending:"Delivery pending"};
-  quietText(parent,"Admission decisions").classList.add("admission-count-label");
-  countsRow(parent,Object.fromEntries(Object.keys(labels).map(key=>[key,outcomes[key]||0])),labels);
+  const section=statSection(parent,"Admission decisions",{secondary:true});
+  countsRow(section,Object.fromEntries(Object.keys(labels).map(key=>[key,outcomes[key]||0])),labels);
 }
 function renderConnectorClassifier(value){return preserveViewport(()=>renderConnectorClassifierContent(value));}
 function renderConnectorClassifierContent(value){
@@ -1273,9 +1297,8 @@ function renderConnectorClassifierContent(value){
   if(signature===classifierSignature&&!panel.hidden)return;
   classifierSignature=signature;panel.hidden=false;panel.replaceChildren();
   const config=connectorClassifier.config;
-  const heading=append(panel,"div","");heading.className="row-heading";
-  const title=append(heading,"div","");title.className="status-title";
-  append(title,"strong","Admission classifier");badge(title,config.enabled?"Enabled":"Disabled",config.enabled?"good":"neutral");
+  const {header:heading,identity:title}=panelHeading(panel,"Admission classifier");
+  badge(title,config.enabled?"Enabled":"Disabled",config.enabled?"good":"neutral");
   const edit=button(heading,"Classifier settings",()=>classifierEditor(panel));edit.dataset.scrollKey="classifier-settings";edit.disabled=!!connectorEditPanel;
   panelToggleState(edit,false,"Classifier settings","Close settings");
   quietText(panel,policyLine(config.defaults));
@@ -1499,26 +1522,43 @@ function connectorDateRange(begin,end){
   return shortDate(begin)+" – "+(a.toDateString()===b.toDateString()?
     b.toLocaleTimeString(undefined,{hour:"numeric",minute:"2-digit"}):shortDate(end));
 }
-function connectorWindowStats(parent,source){
+const openConnectorWindows=new Set();
+function connectorWindowStats(parent,source,key){
   const summary=source.window_summary;
-  if(!summary)return;
-  const group=append(parent,"div","");group.className="connector-window-summary";
-  const label=summary.initial_backfill?(source.window_begin?"Backfill window":"Last backfill"):
-    source.window_begin?"Current window":"Last window";
-  append(group,"h5",label);
+  const pollDetails=connectorPollTimes(source,!!source.progress&&["discovering","admitting"].includes(source.progress.phase))
+    .filter(([label])=>label==="Last attempt");
+  if(source.last_completed_end)pollDetails.push(["Completed coverage",shortDate(source.last_completed_end)]);
+  if(!summary&&!pollDetails.length)return;
+  const group=append(parent,"details","");group.className="connector-window-summary";group.dataset.scrollKey="connector-window:"+key;
+  group.open=openConnectorWindows.has(group.dataset.scrollKey);
+  group.ontoggle=()=>{if(group.isConnected){
+    if(group.open)openConnectorWindows.add(group.dataset.scrollKey);else openConnectorWindows.delete(group.dataset.scrollKey);
+  }};
+  const heading=append(group,"summary","");
+  const label=summary?(summary.initial_backfill?(source.window_begin?"Backfill window":"Last backfill"):
+    source.window_begin?"Current window":"Last window"):"Polling details";
+  append(heading,"span",label).className="window-title";
   function outcomes(counts){
     const entries=Object.entries(counts||{}).filter(([k,n])=>k!=="replayed"&&n>0);
     const labels={saved:"saved",staged:"staged",duplicate:"duplicates",suppressed:"suppressed",
       filtered:"set aside",promoted:"promoted",discarded:"discarded"};
-    const outcomes=entries.map(([key,n])=>formatNumber(n)+" "+(labels[key]||humanLabel(key).toLowerCase()));
-    if(!outcomes.length)outcomes.push("0 new");
-    outcomes.push(formatNumber(counts?.replayed||0)+" already processed");
-    return outcomes.join(" · ");
+    const values=entries.map(([key,n])=>formatNumber(n)+" "+(labels[key]||humanLabel(key).toLowerCase()));
+    if(!values.length)values.push("0 new");
+    values.push(formatNumber(counts?.replayed||0)+" already processed");
+    return values.join(" · ");
   }
-  quietText(group,connectorDateRange(summary.begin,summary.end)+" · "+summary.pages+
-    " completed page"+(summary.pages===1?"":"s")+(summary.pages?" · "+outcomes(summary.counts):""));
-  if(summary.pages>1&&Object.keys(source.counts||{}).length&&outcomes(source.counts)!==outcomes(summary.counts))
-    quietText(group,"Last completed page: "+outcomes(source.counts));
+  if(summary){
+    const processed=Object.entries(summary.counts||{}).filter(([key])=>key!=="replayed").reduce((sum,[,n])=>sum+n,0);
+    append(heading,"span",connectorDateRange(summary.begin,summary.end)+" · "+formatNumber(summary.pages)+
+      " page"+(summary.pages===1?"":"s")+(summary.pages?" · "+(processed?formatNumber(processed)+" processed":"0 new"):"")).className="window-overview";
+  }
+  const content=append(group,"div","");content.className="window-details";
+  if(summary){
+    quietText(content,"Window outcomes: "+outcomes(summary.counts));
+    if(summary.pages>1&&Object.keys(source.counts||{}).length&&outcomes(source.counts)!==outcomes(summary.counts))
+      quietText(content,"Last completed page: "+outcomes(source.counts));
+  }
+  if(pollDetails.length)connectorFacts(content,pollDetails);
 }
 function connectorDiagnostic(code,detail){
   const message=connectorError(code);
@@ -1664,6 +1704,7 @@ function connectorFacts(parent,entries){
     append(pair,"dt",label);
     const content=append(pair,"dd",value);
     if(tone==="warn")content.classList.add("warning-text");
+    else if(tone==="good")content.classList.add("good-text");
   }
   return list;
 }
@@ -1747,49 +1788,58 @@ function coverageAge(seconds){
     Math.floor(minutes/60)+"h "+minutes%60+"m behind";
 }
 function acceptedBreakdown(value){
-  return [formatNumber(value.saved_only)+" saved only",
-    formatNumber(value.saved_and_forwarded)+" saved & forwarded",
-    formatNumber(value.forwarded_only)+" forwarded only"].join(" · ");
+  return [[value.saved_only,"saved only"],[value.saved_and_forwarded,"saved & forwarded"],[value.forwarded_only,"forwarded only"]]
+    .filter(([n])=>n>0).map(([n,label])=>formatNumber(n)+" "+label).join(" · ");
 }
-function connectorIntakeRow(parent,source,compact=false){
+function connectorIntakeRow(parent,source){
   const progress=source.intake_progress;
-  const counts={saved:0,staged:0,...source.intake_totals};
+  const ledger=source.intake_totals||{};
+  // Consistent core headings keep adjacent connector/author cards comparable.
+  const counts={saved:0,staged:0,filtered:0,transient:0};
+  for(const key of Object.keys(counts))counts[key]=ledger[key]||0;
+  for(const [key,value] of Object.entries(ledger))if(!(key in counts)&&value)counts[key]=value;
   const totals=progress?{discovered:progress.discovered,...counts,
-    ...(!compact||progress.pending?{awaiting_intake:progress.pending}:{})}:counts;
-  countsRow(parent,totals,{...connectorCountLabels,discovered:"Discovered",saved:"Saved directly",awaiting_intake:"Awaiting intake"});
-  if(progress?.pending)parent.querySelector(".count-strip:last-of-type>div:last-child")?.classList.add("warning-text");
+    ...(progress.pending?{awaiting_intake:progress.pending}:{})}:counts;
+  const row=countsRow(parent,totals,{...connectorCountLabels,discovered:"Discovered",saved:"Saved directly",awaiting_intake:"Awaiting intake"});
+  row.classList.add("intake-strip");
+  if(progress?.pending)row.querySelector('[data-metric="awaiting_intake"]')?.classList.add("warning-text");
   const acceptance=source.acceptance;
   if(acceptance){
-    const row=parent.querySelector(".count-strip:last-of-type");
     const metric=append(row,"div","");metric.className="connector-accepted-metric";
     const {accepted,discovered,unattributed}=acceptance;
     append(metric,"span","Accepted");
     const rate=discovered?Math.round(100*accepted/discovered)+"%":"";
     append(metric,"strong",(unattributed?"≥":"")+formatNumber(accepted)+" / "+formatNumber(discovered)+(rate?" ("+(unattributed?"≥":"")+rate+")":""));
-    append(metric,"span",acceptedBreakdown(acceptance));
-    const reviewCounts=[[acceptance.discarded,"discarded"],[acceptance.pending_review,"awaiting review"],
-      [acceptance.set_aside,"set aside"],[acceptance.evicted,"removed automatically"]]
-      .filter(([count])=>count>0).map(([count,label])=>formatNumber(count)+" "+label);
-    if(reviewCounts.length)append(metric,"span",reviewCounts.join(" · "));
     if(acceptance.by_post_type){
       const breakdown=append(metric,"div","");breakdown.className="acceptance-by-type";
       for(const [key,label] of [["post","Posts"],["reply","Replies"],["unknown","Unknown"]]){
         const typed=acceptance.by_post_type[key];
         if(!typed||key==="unknown"&&!typed.discovered)continue;
         const rate=typed.discovered?" ("+Math.round(100*typed.accepted/typed.discovered)+"%)":"";
-        append(breakdown,"span",label+": "+formatNumber(typed.accepted)+" / "+formatNumber(typed.discovered)+rate);
+        append(breakdown,"span",label);
+        append(breakdown,"b",formatNumber(typed.accepted)+" / "+formatNumber(typed.discovered)+rate);
       }
       breakdown.title="Accepted / discovered revisions by verified focal post type. Older revisions without retained type evidence are Unknown.";
+    }
+    const reviewCounts=[[acceptance.discarded,"discarded"],[acceptance.pending_review,"awaiting review"],
+      [acceptance.set_aside,"set aside"],[acceptance.evicted,"removed automatically"]]
+      .filter(([count])=>count>0).map(([count,label])=>formatNumber(count)+" "+label);
+    const acceptedNotes=acceptedBreakdown(acceptance);
+    if(acceptedNotes||reviewCounts.length){
+      const notes=append(metric,"div","");notes.className="acceptance-notes";
+      if(acceptedNotes)append(notes,"span",acceptedNotes);
+      if(reviewCounts.length)append(notes,"span",reviewCounts.join(" · "));
     }
     metric.title="Accepted out of all discovered item revisions, including pending intake, pending reviews, duplicates and suppressed items in the denominator. Forwarded counts delivery admission or approval, not consumer acknowledgment."+
       (unattributed?" "+formatNumber(unattributed)+" older item revisions lack complete author attribution.":"");
   }
+  row.dataset.coreOnly=String(Object.keys(totals).length===5&&!!acceptance);
 }
-function connectorCollectionMetrics(parent,item){
-  const section=append(parent,"section","");section.className="connector-collection-metrics";
-  append(section,"h4","Collection reliability");
+function connectorCollectionMetrics(parent,item,{flat=false}={}){
+  const section=statSection(parent,"Collection reliability",{flat});
+  section.classList.add("connector-collection-metrics");
   connectorIntakeRow(section,item);
-  if(connectorClassifier?.config?.enabled)classificationCounts(section,item.classification);
+  if(connectorClassifier?.config?.enabled)classificationCounts(parent,item.classification);
 }
 function connectorDisplaySignature(items){
   // Idle pacing timestamps, precise coverage ages and status timestamps
@@ -1839,7 +1889,7 @@ function renderCollectionReliability(items){
   const signature=JSON.stringify(total);
   if(panel.dataset.signature===signature&&!panel.hidden)return;
   panel.dataset.signature=signature;panel.hidden=false;panel.replaceChildren();
-  append(panel,"h3","Collection reliability");
+  panelHeading(panel,"Collection reliability");
   connectorIntakeRow(panel,total);
   panel.title="Discovered item revisions across all configured connectors in this collection, including paused connectors.";
 }
@@ -1857,11 +1907,15 @@ function renderConnectorsContent(items,force=false){
     const generation=details.closest("[data-generation]")?.dataset.generation;
     if(generation){if(details.open)openPausedAuthors.add(generation);else openPausedAuthors.delete(generation);}
   }
+  for(const details of panel.querySelectorAll(".connector-window-summary[data-scroll-key]")){
+    if(details.open)openConnectorWindows.add(details.dataset.scrollKey);
+    else openConnectorWindows.delete(details.dataset.scrollKey);
+  }
   panel.replaceChildren();
   for(const item of items) {
     const row=append(panel,"section","");row.dataset.undoKey="connector:"+item.generation;row.dataset.generation=item.generation;
-    const states=append(row,"div","");states.className="status-title";
-    append(states,"h3",connectorProviderName(item.definition.kind));
+    row.classList.add("connector-card");
+    const {header:connectorHeader,identity:states}=panelHeading(row,connectorProviderName(item.definition.kind));
     const progress=item.progress||{},localBusy=connectorBusy.has(item.generation);
     const running=["discovering","admitting"].includes(progress.phase);
     const definition=item.definition,twitter=definition.kind==="twitter"&&Array.isArray(item.authors);
@@ -1969,28 +2023,29 @@ function renderConnectorsContent(items,force=false){
         void refreshNavigationCounts();
       }
     };
-    const controls=append(row,"div","");controls.className="toolbar connector-controls";
-    const edit=button(controls,twitter?"Connector settings":"Edit",()=>connectorEditor(item,row,controls.nextSibling));
+    const edit=button(connectorHeader,twitter?"Connector settings":"Edit",()=>connectorEditor(item,row,connectorHeader.nextSibling));
+    const controls=panelActions(row);controls.classList.add("connector-controls");
     edit.dataset.scrollKey="connector-settings:"+item.generation;
     panelToggleState(edit,false,twitter?"Connector settings":"Edit","Close settings");
-    quietText(row,policyLine(connectorPolicy(definition)));
+    const policyText=quietText(row,policyLine(connectorPolicy(definition)));policyText.classList.add("connector-author-policy");
+    row.insertBefore(policyText,controls);
     if(twitter){
       const capacity=item.provider_schedule;
-      quietText(row,item.authors.length+" watched author"+(item.authors.length===1?"":"s")+
+      const capacityText=quietText(row,item.authors.length+" watched author"+(item.authors.length===1?"":"s")+
         " · "+item.authors.filter(a=>a.enabled).length+" enabled"+(capacity?
           " · "+capacity.target_polls_per_hour+" planned polls/h · "+capacity.page_budget_per_hour+" page slots/h":""));
+      row.insertBefore(capacityText,controls);
       if(capacity&&(capacity.capacity_shortfall||capacity.target_exceeds_budget))
         quietText(row,"Configured deadlines may exceed the local request budget.").classList.add("warning-text");
       const overview=append(row,"div","");overview.className="connector-overview-grid";
       connectorPollStatus(overview,item,running||localBusy,focusedStamp);
-      connectorCollectionMetrics(overview,item);
+      connectorCollectionMetrics(overview,item,{flat:true});
       if(Object.keys(item.removed_author_intake||{}).length){
-        const removed=append(row,"div","");removed.className="connector-window-summary";
-        append(removed,"h5","Intake from previous author memberships");
+        const removed=statSection(row,"Intake from previous author memberships",{secondary:true});
         countsRow(removed,item.removed_author_intake,connectorCountLabels);
       }
-      function addAuthorControl(position){
-        const add=button(row,"Add author",()=>authorEditor(item,null,row,add.nextSibling,position));
+      function addAuthorControl(position,container=row){
+        const add=button(container,"Add author",()=>authorEditor(item,null,row,container===row?add.nextSibling:container.nextSibling,position));
         add.classList.add("author-edit-trigger");
         add.dataset.authorAdd=position;add.dataset.scrollKey="author-add:"+item.generation+":"+position;
         const key=authorDraftKey(item,null),draft=authorDrafts.get(key);
@@ -2002,8 +2057,9 @@ function renderConnectorsContent(items,force=false){
             editor.dispatchEvent(new Event("policyrefresh"));
         }
       }
-      const authorsHeading=append(row,"h4","Monitored authors");authorsHeading.className="monitored-authors-heading";
-      addAuthorControl("top");
+      const {header:authorsHeading}=panelHeading(row,"Monitored authors","h4");
+      authorsHeading.classList.add("monitored-authors-heading");
+      addAuthorControl("top",authorsHeading);
       const group=append(row,"div","");group.className="watched-authors";
       const pausedSection=append(row,"details","");pausedSection.className="paused-authors";pausedSection.open=openPausedAuthors.has(item.generation);
       const pausedTitle=append(pausedSection,"summary","Paused authors");
@@ -2030,8 +2086,9 @@ function renderConnectorsContent(items,force=false){
       for(const author of item.authors){
         const a=append(author.enabled?group:pausedGroup,"section","");a.className="watched-author";
         a.dataset.author=author.author_url;a.dataset.undoKey="author:"+item.generation+":"+author.author_url;
-        const heading=append(a,"div","");heading.className="status-title";
-        append(heading,"h3","@"+author.author_url.split("/").pop());
+        const {header:authorHeader,identity:heading}=panelHeading(a,"@"+author.author_url.split("/").pop());
+        const authorEdit=button(authorHeader,"Edit",()=>authorEditor(item,author,a,authorHeader.nextSibling));authorEdit.classList.add("author-edit-trigger");authorEdit.dataset.scrollKey="author-edit:"+authorDraftKey(item,author.author_url);
+        authorEdit.dataset.authorDraftKey=authorDraftKey(item,author.author_url);
         const authorProgress=author.progress||(progress.account===author.author_url&&(running||item.pending_batch)?progress:null);
         const localAuthor=connectorPollAuthor.get(item.generation)===author.author_url;
         const authorRunning=authorProgress&&["discovering","admitting"].includes(authorProgress.phase);
@@ -2047,33 +2104,33 @@ function renderConnectorsContent(items,force=false){
         badge(heading,status,tone);
         if(author.priority)badge(heading,"Priority","neutral");
         if(author.monitoring_reason)append(a,"p",author.monitoring_reason).className="monitoring-reason";
-        quietText(a,(author.initial_mode==="backfill"?"Backfill "+author.backfill_days+" days":humanLabel(author.initial_mode))+
-          " · Every "+Math.round(author.interval_seconds/60*10)/10+" min"+
-          (author.rate_per_day==null?"":" · "+Math.round(author.rate_per_day*10)/10+" posts/day")).classList.add("connector-author-policy");
-        const facts=[due,...connectorPollTimes(author,inProgress)];
-        facts.push(["Coverage",author.last_completed_end?shortDate(author.last_completed_end)+" · "+coverageAge(author.coverage_lag_seconds):
-          "Not established"+(author.overdue_seconds?" · "+connectorMinutes(Math.ceil(author.overdue_seconds/60))+" overdue":""),author.overdue_seconds?"warn":null]);
-        facts.push(["Latest discovered post",author.discovery?.latest_published_at?shortDate(author.discovery.latest_published_at):"Not recorded"]);
-        connectorFacts(a,facts);
-        if(author.error_code){
-          const line=quietText(a,connectorError(author.error_code)+" · "+author.failure_count+" consecutive failure"+
-            (author.failure_count===1?"":"s"));
-          line.classList.add("connector-author-error");
-        }
+        const context=[(author.initial_mode==="backfill"?"Backfill "+author.backfill_days+" days":humanLabel(author.initial_mode)),
+          "Every "+Math.round(author.interval_seconds/60*10)/10+" min"];
+        if(author.rate_per_day!=null)context.push(Math.round(author.rate_per_day*10)/10+" posts/day");
         const source=definition.settings.accounts.find(x=>x.author_url===author.author_url);
         if(source){
           const policy=item.classifier_revision===connectorClassifier?.revision&&author.effective_policy?
             author.effective_policy:resolveSourcePolicy(connectorPolicy(definition),source.policy??legacySourcePolicy(source.admission));
-          quietText(a,policyLine(policy));
+          context.push(policyLine(policy));
         }
-        connectorIntakeRow(a,author,true);
-        if(connectorClassifier?.config?.enabled)classificationCounts(a,author.classification);
+        quietText(a,context.join(" · ")).classList.add("connector-author-policy");
+        const coverage=author.last_completed_end?coverageAge(author.coverage_lag_seconds):
+          "Not established"+(author.overdue_seconds?" · "+connectorMinutes(Math.ceil(author.overdue_seconds/60))+" overdue":"");
+        const coverageTone=author.overdue_seconds?"warn":author.last_completed_end&&author.coverage_lag_seconds!=null&&!paused&&!author.error_code?"good":null;
+        const facts=[["Coverage",coverage,coverageTone],due,
+          ["Last successful page",author.last_success?shortDate(author.last_success):"Never"],
+          ["Latest discovered post",author.discovery?.latest_published_at?shortDate(author.discovery.latest_published_at):"Not recorded"]];
+        const factsList=connectorFacts(a,facts);
+        if(author.last_completed_end)factsList.firstElementChild.title="Completed coverage: "+shortDate(author.last_completed_end);
+        if(author.error_code){
+          const line=quietText(a,connectorError(author.error_code)+" · "+author.failure_count+" consecutive failure"+
+            (author.failure_count===1?"":"s"));line.classList.add("connector-author-error");
+        }
+        connectorCollectionMetrics(a,author);
         if(authorProgress||localAuthor||pending)connectorProgress(a,authorProgress,inProgress,pending);
-        connectorWindowStats(a,author);
-        const tools=append(a,"div","");tools.className="toolbar";
+        connectorWindowStats(a,author,item.generation+":"+author.author_url);
+        const tools=panelActions(a);
         const desiredAuthor=desired.settings.accounts.find(x=>x.author_url.toLowerCase()===author.author_url.toLowerCase());
-        const authorEdit=button(tools,"Edit",()=>authorEditor(item,author,a));authorEdit.classList.add("author-edit-trigger");authorEdit.dataset.scrollKey="author-edit:"+authorDraftKey(item,author.author_url);
-        authorEdit.dataset.authorDraftKey=authorDraftKey(item,author.author_url);
         const prioritize=button(tools,desiredAuthor?.priority?"Remove priority":"Prioritize",()=>changeAuthor(author,true));
         const priorityLimit=twitterSetting(desired.settings,"priority_author_limit");
         const cap=desired.settings.accounts.filter(a=>a.priority).length>=priorityLimit;
@@ -2084,10 +2141,15 @@ function renderConnectorsContent(items,force=false){
         const poll=button(tools,"Poll now",()=>act("poll",null,author.author_url));
         const remove=button(tools,"Remove author",()=>queuePendingAction("Removing @"+author.author_url.split("/").pop(),[a.dataset.undoKey],"author_remove",{generation:item.generation,revision:editableConnectorRevision(item),author_url:author.author_url}),"danger");
         authorEdit.dataset.unavailable=String(!desiredAuthor);pause.disabled=!desiredAuthor;
-        if(!desiredAuthor)quietText(a,"Removal queued.");
+        const queuedMessages=[];
+        if(!desiredAuthor)queuedMessages.push("Removal queued.");
         else{
-          if(desiredAuthor.enabled!==author.enabled)quietText(a,desiredAuthor.enabled?"Resume queued.":"Pause queued.");
-          if(!!desiredAuthor.priority!==!!author.priority)quietText(a,desiredAuthor.priority?"Priority change queued.":"Normal monitoring queued.");
+          if(desiredAuthor.enabled!==author.enabled)queuedMessages.push(desiredAuthor.enabled?"Resume queued.":"Pause queued.");
+          if(!!desiredAuthor.priority!==!!author.priority)queuedMessages.push(desiredAuthor.priority?"Priority change queued.":"Normal monitoring queued.");
+        }
+        if(queuedMessages.length){
+          const queuedStatus=quietText(a,queuedMessages.join(" "));
+          queuedStatus.classList.add("warning-text");a.insertBefore(queuedStatus,tools);
         }
         poll.disabled=running||localBusy||(item.pending_batch&&!pending);
         if(poll.disabled)poll.title=item.pending_batch&&!pending?"Settle the other author's pending batch first.":"A poll or connector action is already in progress.";
@@ -2095,7 +2157,7 @@ function renderConnectorsContent(items,force=false){
         remove.title=desired.settings.accounts.length<=1?"Keep at least one watched author.":"";
         const draft=authorDrafts.get(authorDraftKey(item,author.author_url));
         if(draft){
-          a.append(draft.panel);
+          a.insertBefore(draft.panel,authorHeader.nextSibling);
           for(const editor of draft.panel.querySelectorAll(".classifier-policy-editor,.author-provider-fields"))
             editor.dispatchEvent(new Event("policyrefresh"));
         }
@@ -2103,15 +2165,15 @@ function renderConnectorsContent(items,force=false){
       for(const queued of desired.settings.accounts.filter(x=>!item.authors.some(a=>a.author_url.toLowerCase()===x.author_url.toLowerCase()))){
         const a=append(queued.enabled?group:pausedGroup,"section","");a.className="watched-author";
         a.dataset.author=queued.author_url;a.dataset.undoKey="author:"+item.generation+":"+queued.author_url;
-        const heading=append(a,"div","");heading.className="status-title";
-        append(heading,"h3","@"+queued.author_url.split("/").pop());badge(heading,"Addition queued","warn");
-        const tools=append(a,"div","");tools.className="toolbar";
-        const edit=button(tools,"Edit",()=>authorEditor(item,queued,a));edit.classList.add("author-edit-trigger");edit.dataset.scrollKey="author-edit:"+authorDraftKey(item,queued.author_url);
+        const {header:authorHeader,identity:heading}=panelHeading(a,"@"+queued.author_url.split("/").pop());
+        badge(heading,"Addition queued","warn");
+        const edit=button(authorHeader,"Edit",()=>authorEditor(item,queued,a,authorHeader.nextSibling));edit.classList.add("author-edit-trigger");edit.dataset.scrollKey="author-edit:"+authorDraftKey(item,queued.author_url);
         edit.dataset.authorDraftKey=authorDraftKey(item,queued.author_url);
+        const tools=panelActions(a);
         const remove=button(tools,"Remove author",()=>queuePendingAction("Removing @"+queued.author_url.split("/").pop(),[a.dataset.undoKey],"author_remove",{generation:item.generation,revision:editableConnectorRevision(item),author_url:queued.author_url}),"danger");
         remove.disabled=desired.settings.accounts.length<=1;
         const draft=authorDrafts.get(authorDraftKey(item,queued.author_url));
-        if(draft)a.append(draft.panel);
+        if(draft)a.insertBefore(draft.panel,authorHeader.nextSibling);
       }
       pausedTitle.textContent="Paused authors ("+pausedGroup.children.length+")";
       pausedSection.hidden=!pausedGroup.children.length;
@@ -2123,8 +2185,8 @@ function renderConnectorsContent(items,force=false){
       if(running||localBusy||item.pending_batch)connectorProgress(row,progress,running||localBusy,item.pending_batch);
       const overview=append(row,"div","");overview.className="connector-overview-grid";
       connectorPollStatus(overview,item,running||localBusy,focusedStamp);
-      connectorCollectionMetrics(overview,item);
-      connectorWindowStats(row,item);
+      connectorCollectionMetrics(overview,item,{flat:true});
+      connectorWindowStats(row,item,item.generation);
     }
     const control=button(controls,item.enabled?"Pause":"Resume",()=>act(item.enabled?"pause":"resume"));
     // An automatic poll is not a browser-owned action. Pause must remain
@@ -5043,8 +5105,8 @@ async function indexStatus() {
   metricCard(panel,"Pending publication",formatNumber(s.pending_publication),formatNumber(s.stale_projections)+" stale notes",s.pending_publication?"warn":"neutral");
   const progress=append(panel,"section","");progress.className="card index-progress";
   meter(progress,"Semantic indexing coverage",s.indexed,s.active_sources);
-  countsRow(progress,{partial_sources:s.partial_sources,failed_jobs:s.jobs.failed||0,
-    reported_input_tokens:s.usage.input_tokens||0,reported_output_tokens:s.usage.output_tokens||0});
+  connectorFacts(progress,[["Partial sources",formatNumber(s.partial_sources)],["Failed jobs",formatNumber(s.jobs.failed||0)],
+    ["Reported input / output tokens",formatNumber(s.usage.input_tokens||0)+" / "+formatNumber(s.usage.output_tokens||0)]]);
   quietText(progress,s.usage.priced_batches?s.usage.reported_cost.toLocaleString(undefined,{maximumFractionDigits:6})+
     " reported provider cost across "+s.usage.priced_batches+" priced jobs (not a complete bill).":"No provider cost reported.");
   if(s.catalog_missing)badge(progress,s.catalog_missing+" catalog sources require reconciliation","warn");
@@ -5055,13 +5117,14 @@ async function indexStatus() {
   const scheduleTitle=field("index-schedule-heading");scheduleTitle.querySelector(".state-pill")?.remove();
   if(s.schedule){
     const q=s.schedule;
-    badge(scheduleTitle,q.enabled?"active":"paused");quietText(config,humanLabel(q.last_status)+" · revision "+q.revision);
+    badge(scheduleTitle,q.enabled?"active":"paused");
+    connectorFacts(config,[["Last status",humanLabel(q.last_status)],["Model",q.model],
+      ["Attempted batches",q.attempts_today+" / "+q.max_batches_per_day+(q.usage_day?" · "+q.usage_day:"")],
+      ["Next check",q.due_at?shortDate(q.due_at):"Not scheduled"]]);
     append(config,"p","Scope: "+(q.selector.author.join(", ")||"all authors")+
       (q.selector.tags.length?" · tags "+q.selector.tags.join(", "):"")+
       (q.selector.kind.length?" · kinds "+q.selector.kind.join(", "):"")+
       (q.selector.since?" · since "+q.selector.since:"")+(q.selector.until?" · until "+q.selector.until:""));
-    append(config,"p",q.model+" · "+q.attempts_today+"/"+q.max_batches_per_day+" attempted batches on "+(q.usage_day||"no usage day"));
-    if(q.due_at)append(config,"p","Next check: "+q.due_at);
     const failedJob=!q.enabled&&s.recent_jobs.find(j=>j.id===q.last_job_id&&j.state==="failed");
     if(failedJob)renderJobFailure(config,failedJob);
     if(!q.enabled)quietText(config,"Resuming authorizes recurring requests to "+q.model+"; provider charges may apply.");

@@ -55,7 +55,7 @@ with sync_playwright() as pw:
     }""",fixture)
     page.evaluate("""()=>{
       const value={...connectorClassifier,config:{...connectorClassifier.config,enabled:true},
-        usage:{...connectorClassifier.usage,input_tokens:1250,output_tokens:250},outcomes:{archive:3,review:7,filter:2},
+        usage:{...connectorClassifier.usage,input_tokens:664311,output_tokens:13514},outcomes:{archive:3,review:7,filter:2},
         last_run:{started_at:"2026-12-15T10:00:00Z",state:"succeeded"}};
       renderConnectorClassifier(value);
     }""")
@@ -63,8 +63,12 @@ with sync_playwright() as pw:
     assert classifier_panel.locator(".status-title").get_by_text("Enabled",exact=True).is_visible()
     facts=classifier_panel.locator(".connector-facts")
     assert facts.get_by_text("Input / output tokens today",exact=True).is_visible()
-    assert facts.get_by_text("1,250 / 250",exact=True).is_visible()
-    assert page.locator("#connector-collection-status .count-strip").is_visible()
+    assert facts.get_by_text("664,311 / 13,514",exact=True).is_visible()
+    assert facts.locator("dt").count()==4
+    assert facts.locator("dt").all_text_contents()==["Model","Last run","Requests today","Input / output tokens today"]
+    collection_strip=page.locator("#connector-collection-status .count-strip")
+    assert collection_strip.is_visible()
+    assert page.locator("#connector-collection-status").bounding_box()["y"] < page.locator("#connector-scheduler-status").bounding_box()["y"]
     assert facts.get_by_text("Last run",exact=True).is_visible()
     classifier_panel.get_by_role("button",name="Classifier settings",exact=True).click()
     assert classifier_panel.get_by_role("button",name="Close settings",exact=True).get_attribute("aria-expanded")=="true"
@@ -83,14 +87,56 @@ with sync_playwright() as pw:
     assert not connector.locator(".connector-inline-editor").count()
     page.evaluate("""()=>{
       const n={accepted:4,discovered:15,unattributed:0,saved_only:0,saved_and_forwarded:4,
-        forwarded_only:0,discarded:1,pending_review:10,set_aside:0,evicted:0};
-      connectorItems[0].authors[0].acceptance=n;renderConnectors(connectorItems,true);
+        forwarded_only:0,discarded:1,pending_review:10,set_aside:0,evicted:0,
+        by_post_type:{post:{accepted:3,discovered:5},reply:{accepted:1,discovered:10},unknown:{accepted:0,discovered:0}}};
+      const a=connectorItems[0].authors[0];
+      Object.assign(a,{acceptance:n,intake_totals:{saved:0,staged:10,filtered:1,transient:4},
+        intake_progress:{discovered:15,settled:15,pending:0},
+        monitoring_reason:"Synthetic monitoring reason: evaluation of research discussion.",
+        last_success:"2026-12-15T10:00:00Z",last_completed_end:"2026-12-15T10:00:00Z",coverage_lag_seconds:240,
+        discovery:{latest_published_at:"2026-12-15T09:00:00Z"},
+        classification:{outcomes:{archive:4,review:10,filter:1}},
+        window_summary:{begin:"2026-12-15T09:00:00Z",end:"2026-12-15T10:00:00Z",pages:2,counts:{staged:10,replayed:2}}});
+      Object.assign(connectorItems[0],{acceptance:n,intake_totals:a.intake_totals,intake_progress:a.intake_progress});
+      renderConnectors(connectorItems,true);
     }""")
-    assert page.locator(".watched-author .connector-accepted-metric strong").first.inner_text()=="4 / 15 (27%)"
+    author_card=page.locator(".watched-author").first
+    assert author_card.locator(".connector-accepted-metric strong").inner_text()=="4 / 15 (27%)"
+    assert author_card.locator(".acceptance-by-type b").all_text_contents()==["3 / 5 (60%)","1 / 10 (10%)"]
+    assert collection_strip.locator(".connector-accepted-metric strong").inner_text()=="4 / 15 (27%)"
+    assert author_card.locator(".panel-heading button").inner_text()=="Edit"
+    assert author_card.locator(":scope > .connector-facts dt").all_text_contents()==["Coverage","Next poll","Last successful page","Latest discovered post"]
+    assert author_card.locator(":scope > .connector-facts dd").first.inner_text()=="4 min behind"
+    assert author_card.locator(".panel-stat-section>h4").all_text_contents()==["Collection reliability","Admission decisions"]
+    window=author_card.locator(".connector-window-summary")
+    assert window.locator("summary").inner_text().startswith("Last window")
+    assert not window.locator(".window-details").is_visible()
+    window.locator("summary").click()
+    assert window.locator(".window-details").get_by_text("Window outcomes:",exact=False).is_visible()
+    page.evaluate("renderConnectors(connectorItems,true)")
+    assert window.locator(".window-details").is_visible()
+    window.locator("summary").click()
+    page.evaluate("renderConnectors(connectorItems,true)")
+    assert not window.locator(".window-details").is_visible()
+    # At the smaller desktop viewport both the combined usage metric and the collection
+    # strip remain visible, and the monitoring and action layout stays within its card.
+    page.set_viewport_size({"width":980,"height":780})
+    assert facts.get_by_text("664,311 / 13,514",exact=True).is_visible()
+    assert facts.locator("dt").count()==4
+    assert facts.evaluate("(el)=>new Set([...el.children].map(child=>Math.round(child.getBoundingClientRect().top))).size===1")
+    for selector in ("#connector-collection-status",".watched-author","#connector-classifier"):
+        assert page.locator(selector).first.evaluate("(el)=>el.scrollWidth<=el.clientWidth+1")
+    page.set_viewport_size({"width":1280,"height":820})
+    if os.environ.get("CAPTURE_TEST_SCREENSHOTS"):
+        page.emulate_media(color_scheme="dark")
+        author_card.evaluate("el=>window.scrollTo(0,window.scrollY+el.getBoundingClientRect().top-78)")
+        author_card.screenshot(path=os.path.join(os.environ["CAPTURE_TEST_SCREENSHOTS"],"author-card.png"))
+        page.locator("#connector-collection-status").screenshot(path=os.path.join(os.environ["CAPTURE_TEST_SCREENSHOTS"],"collection-strip.png"))
+        classifier_panel.screenshot(path=os.path.join(os.environ["CAPTURE_TEST_SCREENSHOTS"],"classifier.png"))
     assert classifier_panel.locator(".count-strip").get_by_text("Archive",exact=True).is_visible()
     assert page.locator("#connector-scheduler-status .status-title").get_by_text("Active",exact=True).is_visible()
-    assert page.locator("#connector-list>section>.status-title .state-pill").first.is_visible()
-    assert page.locator(".watched-author>.status-title .state-pill").first.is_visible()
+    assert page.locator("#connector-list>section>.panel-heading>.status-title .state-pill").first.is_visible()
+    assert page.locator(".watched-author>.panel-heading>.status-title .state-pill").first.is_visible()
     assert page.locator(".connector-poll-status>.status-title .state-pill").first.is_visible()
     assert page.get_by_role("heading",name="Monitored authors").is_visible()
     paused=page.locator(".paused-authors")
