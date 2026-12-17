@@ -288,7 +288,7 @@ async function waitUntil(check, description, timeout=30000) {
     assert.equal(twitter.definition.settings.accounts[0].monitoring_reason,"Fixture hardware specialist");
     const twitterRow=page.locator("#connector-list>section").filter({has:page.getByRole("heading",{name:"X / Twitter",exact:true})});
     assert.ok(!(await page.locator("#connector-list").innerText()).includes("reference-twitter"));
-    const networkStatus=twitterRow.locator(".connector-overview-grid > .connector-poll-status");
+    const networkStatus=twitterRow.locator('.connector-overview-grid > [aria-label="Network and polling status"]');
     await page.locator("#connector-scheduler-status").getByText("Scheduler",{exact:true}).waitFor();
     await networkStatus.locator(".connector-facts").getByText("Never",{exact:true}).waitFor();
     assert.equal(await networkStatus.locator(".connector-last-error").count(),0);
