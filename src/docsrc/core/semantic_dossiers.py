@@ -52,7 +52,7 @@ def topic_digest(taxonomy: Taxonomy, topic_id: str) -> str:
 
 
 def member_digest(rows: list[dict]) -> str:
-    return fingerprint(sorted((r["source_id"],r["version_id"],r["markdown_sha256"]) for r in rows))
+    return fingerprint(sorted((r["document_id"],r["version_id"],r["markdown_sha256"]) for r in rows))
 
 
 def _author(value: str | None) -> str:
@@ -69,7 +69,7 @@ def _members(library, actor: Actor, collection: str, topic_id: str, author_key: 
                       topics=(topic_id,)),collection,limit=MAX_SOURCES+1)
     if len(rows)>MAX_SOURCES:
         raise CoreError("dossier exceeds source count budget; choose a narrower topic or author")
-    return sorted(rows,key=lambda r:(not r["date_key"],r["date_key"],r["source_id"]))
+    return sorted(rows,key=lambda r:(not r["date_key"],r["date_key"],r["document_id"]))
 
 
 def _cache(db, collection: str, topic_id: str, author_key: str):
@@ -88,10 +88,10 @@ def cache_rows(db,collection: str) -> dict:
 
 def cache_info(db, row, definition_digest: str, members: list[dict]) -> dict:
     """Stale synthesis may be displayed only for pure additions to its inputs."""
-    old={r["source_id"]:r["version_id"] for r in db.execute("""SELECT source_id,version_id
+    old={r["document_id"]:r["version_id"] for r in db.execute("""SELECT document_id,version_id
         FROM semantic_job_items WHERE collection=? AND job_id=?""",(row["collection"],row["job_id"]))}
-    current={r["source_id"]:r for r in members}
-    if len(old)!=row["source_count"]:
+    current={r["document_id"]:r for r in members}
+    if len(old)!=row["document_count"]:
         raise IntegrityError("dossier provenance incomplete")
     retained=[current[sid] for sid,vid in old.items()
               if sid in current and current[sid]["version_id"]==vid]
@@ -99,8 +99,8 @@ def cache_info(db, row, definition_digest: str, members: list[dict]) -> dict:
             and len(retained)==len(old) and member_digest(retained)==row["member_digest"])
     fresh=usable and len(current)==len(old)
     return {"topic_id":row["topic_id"],"author":row["author_key"] or None,"job_id":row["job_id"],
-            "model":row["model"],"generated_at":row["finished_at"],"source_count":len(old),
-            "current_source_count":len(current),"state":"fresh" if fresh else "stale","usable":usable}
+            "model":row["model"],"generated_at":row["finished_at"],"document_count":len(old),
+            "current_document_count":len(current),"state":"fresh" if fresh else "stale","usable":usable}
 
 
 def validate_result(value: object, versions: set[str]) -> dict:
@@ -155,7 +155,7 @@ def prepare(library,actor: Actor,collection: str,topic: str,author: str | None,m
     td=topic_digest(taxonomy,tid)
     md=member_digest(rows)
     info={"installation_id":library.installation.id,"collection":collection,"topic_id":tid,
-          "author":author_key or None,"source_count":len(rows),
+          "author":author_key or None,"document_count":len(rows),
           "semantic_coverage":Catalog(library).semantic_coverage(actor,selection,collection)}
     cached=_cache(library.db,collection,tid,author_key)
     if cached is not None:
@@ -165,7 +165,7 @@ def prepare(library,actor: Actor,collection: str,topic: str,author: str | None,m
             # Verify current evidence before returning cached content. No
             # provider key or request is needed on a hit.
             for r in rows:
-                library.read_markdown(actor,r["source_id"],collection,version_id=r["version_id"])
+                library.read_markdown(actor,r["document_id"],collection,version_id=r["version_id"])
             from .author_views import refresh_topics_enabled
             return {**info,"state":"cached","job_id":None,"cache":state,
                     "synthesis":validate_result(json.loads(cached["result"]),{r["version_id"] for r in rows}),
@@ -178,7 +178,7 @@ def prepare(library,actor: Actor,collection: str,topic: str,author: str | None,m
     payload={"topic":asdict(taxonomy.by_id[tid]),"author":author_key or None,"documents":[]}
     estimated=sx_tokens(SYSTEM)+sx_tokens(json.dumps(payload,ensure_ascii=False))+256
     for row in rows:
-        raw=library.read_markdown(actor,row["source_id"],collection,version_id=row["version_id"])
+        raw=library.read_markdown(actor,row["document_id"],collection,version_id=row["version_id"])
         body=strip_markdown_frontmatter(raw.decode("utf-8-sig").replace("\r\n","\n")).strip()
         if row["kind"]=="tweet":
             body=clean_tweet_body(body)
@@ -197,10 +197,10 @@ def prepare(library,actor: Actor,collection: str,topic: str,author: str | None,m
             (collection,id,taxonomy_revision,model,kind,state,created_at)
             VALUES (?,?,?,?,'dossier','running',?)""",(collection,job_id,revision,model,_now()))
         library.db.executemany("INSERT INTO semantic_job_items VALUES (?,?,?,?,?)",
-            ((collection,job_id,r["source_id"],r["version_id"],n) for n,r in enumerate(rows)))
+            ((collection,job_id,r["document_id"],r["version_id"],n) for n,r in enumerate(rows)))
         library.db.execute("""INSERT INTO semantic_dossier_runs
             (collection,job_id,topic_id,author_key,topic_digest,member_digest,prompt_digest,
-            max_input_tokens,max_output_tokens,source_count) VALUES (?,?,?,?,?,?,?,?,?,?)""",
+            max_input_tokens,max_output_tokens,document_count) VALUES (?,?,?,?,?,?,?,?,?,?)""",
             (collection,job_id,tid,author_key,td,md,PROMPT_DIGEST,max_input_tokens,max_output_tokens,len(rows)))
     return {**info,"state":"prepared","job_id":job_id,"estimated_input_tokens":estimated,"payload":payload}
 
@@ -218,7 +218,7 @@ def complete(library,actor: Actor,collection: str,job_id: str,envelope: object) 
         raise Conflict("dossier job scope or generation changed")
     rows=_members(library,actor,collection,run["topic_id"],run["author_key"])
     if (topic_digest(taxonomy,run["topic_id"])!=run["topic_digest"]
-            or member_digest(rows)!=run["member_digest"] or len(rows)!=run["source_count"]):
+            or member_digest(rows)!=run["member_digest"] or len(rows)!=run["document_count"]):
         reg.cancel(actor,collection,job_id)
         raise Conflict("dossier source set changed during inference")
     expected={r["version_id"] for r in rows}
@@ -240,7 +240,7 @@ def complete(library,actor: Actor,collection: str,job_id: str,envelope: object) 
     # Re-verify exact inputs before accepting the output. No previous
     # synthesis is ever part of an inference payload.
     for r in rows:
-        library.read_markdown(actor,r["source_id"],collection,version_id=r["version_id"])
+        library.read_markdown(actor,r["document_id"],collection,version_id=r["version_id"])
     with library.db:
         library.db.execute("""DELETE FROM semantic_dossier_runs WHERE collection=? AND topic_id=?
             AND author_key=? AND result IS NOT NULL""",(collection,run["topic_id"],run["author_key"]))
@@ -253,7 +253,7 @@ def complete(library,actor: Actor,collection: str,job_id: str,envelope: object) 
             raise Conflict("dossier job changed during commit")
     from .author_views import refresh_topics_enabled
     return {"state":"succeeded","job_id":job_id,"topic_id":run["topic_id"],
-            "author":run["author_key"] or None,"source_count":len(rows),"synthesis":result,
+            "author":run["author_key"] or None,"document_count":len(rows),"synthesis":result,
             "topic_views":refresh_topics_enabled(library,collection)}
 
 
@@ -272,7 +272,7 @@ def status(library,actor: Actor,collection: str,*,limit: int=100,offset: int=0) 
             item=cache_info(library.db,row,topic_digest(taxonomy,tid),members)
         except CoreError:
             item={"topic_id":tid,"author":row["author_key"] or None,"job_id":row["job_id"],
-                  "model":row["model"],"source_count":row["source_count"],"state":"stale","usable":False}
+                  "model":row["model"],"document_count":row["document_count"],"state":"stale","usable":False}
         items.append({**item,"topic":taxonomy.by_id[tid].path})
     return {"items":items,"total":len(caches),"next_offset":offset+limit if len(caches)>offset+limit else None}
 
@@ -284,7 +284,7 @@ def render_cached(db,row,definition_digest: str,members: list[dict],path: str) -
     if not info["usable"]:
         return ["**Synthesis:** Outdated; hidden because its evidence or topic definition changed. Regenerate on demand."]
     label="Current" if info["state"]=="fresh" else "Outdated — additional sources are not yet included"
-    lines=["**Synthesis:** "+label+f" ({info['source_count']}/{info['current_source_count']} sources).",
+    lines=["**Synthesis:** "+label+f" ({info['document_count']}/{info['current_document_count']} sources).",
            "Model: "+markdown_text(info["model"])+" · Generated "+info["generated_at"],
            "LLM-generated synthesis; verify claims against the cited sources."]
     by_version={r["version_id"]:r for r in members}

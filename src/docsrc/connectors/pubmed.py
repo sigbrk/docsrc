@@ -12,7 +12,7 @@ from pydantic import Field
 
 from docsrc.acquisition.render import markdown_text
 from docsrc.core.models import (
-    Artifact, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity, fingerprint,
+    Artifact, DocumentMetadata, DocumentPacket, Provenance, DocumentIdentity, fingerprint,
 )
 from .base import Config, Discovery, Fetcher, PollContext, PollResult
 
@@ -96,7 +96,7 @@ def parse_record(pmid: str, raw: bytes, observed_at: datetime, *, expected_doi: 
         for part in article.findall("Abstract/AbstractText"):
             label = part.get("Label", "")
             abstract.append((label + ": " if label else "") + _text(part))
-    identity = SourceIdentity("pubmed", pmid)
+    identity = DocumentIdentity("pubmed", pmid)
     metadata = DocumentMetadata(title, f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/", tuple(authors), year)
     body = ["# " + markdown_text(title), "", f"PMID: {pmid}"]
     if doi:

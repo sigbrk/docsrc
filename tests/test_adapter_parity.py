@@ -18,7 +18,7 @@ from docsrc.core.intake import acquire
 from docsrc.core.library import Library
 from docsrc.core.links import relative_wikilink
 from docsrc.core.metadata_edit import MetadataEdit,correct_metadata
-from docsrc.core.models import AcquisitionRequest,AdmissionPolicy,Artifact,DocumentMetadata,DocumentPacket,Provenance,SourceIdentity
+from docsrc.core.models import AcquisitionRequest,AdmissionPolicy,Artifact,DocumentMetadata,DocumentPacket,Provenance,DocumentIdentity
 from docsrc.core.representation import read_packet
 
 
@@ -72,10 +72,10 @@ class AdapterParityTest(unittest.TestCase):
                 lib=Library(i,db)
                 asset=Artifact("media","photo.png","image/png",b"synthetic")
                 body=f"Text.\n\n![[docsrc-asset:{asset.digest}|600]]\n\n[Ordinary link](docsrc-asset:{asset.digest})\n"
-                packet=DocumentPacket(SourceIdentity("fixture","one"),DocumentMetadata("Fixture"),
+                packet=DocumentPacket(DocumentIdentity("fixture","one"),DocumentMetadata("Fixture"),
                     body.encode(),(asset,),"partial",Provenance("fixture",datetime.now(timezone.utc)))
                 receipt=acquire(lib,LOCAL_OWNER,IntakeRequest("save","reference",AdmissionPolicy.AUTO_SAVE,packet))
-                note=lib.read_markdown(LOCAL_OWNER,receipt.source_id).decode()
+                note=lib.read_markdown(LOCAL_OWNER,receipt.document_id).decode()
                 target=next(a["path"] for a in lib._artifacts(receipt.version_id) if a["role"]=="media")
                 from pathlib import PurePosixPath
                 import posixpath
@@ -83,9 +83,9 @@ class AdapterParityTest(unittest.TestCase):
                 from docsrc.core.links import wiki_path
                 self.assertIn(f"![[{wiki_path(rel)}|600]]",note)
                 self.assertEqual((notes/receipt.markdown_path).parent.joinpath(rel).resolve(),(notes/target).resolve())
-                self.assertEqual(read_packet(lib,receipt.source_id,receipt.version_id).markdown,body.encode())
-                edit=MetadataEdit(receipt.source_id,receipt.version_id,"edit",title="Corrected")
+                self.assertEqual(read_packet(lib,receipt.document_id,receipt.version_id).markdown,body.encode())
+                edit=MetadataEdit(receipt.document_id,receipt.version_id,"edit",title="Corrected")
                 updated=correct_metadata(lib,LOCAL_OWNER,edit)
-                self.assertIn(f"![[{wiki_path(rel)}|600]]",lib.read_markdown(LOCAL_OWNER,updated.source_id).decode())
+                self.assertIn(f"![[{wiki_path(rel)}|600]]",lib.read_markdown(LOCAL_OWNER,updated.document_id).decode())
                 self.assertEqual(relative_wikilink(receipt.markdown_path,"reference/_views/authors/fixture.md","Source"),
                                  f"[[../../{receipt.markdown_path.split('/',1)[1]}|Source]]")

@@ -124,12 +124,12 @@ def prune(library, actor, collection, *, confirm=None, discard_generated_conflic
     files=_files(root)
     owned={_norm(p) for p in _owned(library)}
     scope=(collection+"/",".docsrc/assets/"+collection+"/")
-    rows=list(library.db.execute("""SELECT a.path,a.sha256,a.size,s.id AS source_id,a.role,
+    rows=list(library.db.execute("""SELECT a.path,a.sha256,a.size,s.id AS document_id,a.role,
              s.current_version_id=v.id AS current
-        FROM artifacts a JOIN versions v ON a.version_id=v.id JOIN sources s ON s.id=v.source_id
+        FROM artifacts a JOIN versions v ON a.version_id=v.id JOIN documents s ON s.id=v.document_id
         WHERE s.collection=?
         UNION ALL SELECT path,sha256,size,NULL,NULL,0 FROM observation_artifacts WHERE collection=?
-        UNION ALL SELECT path,sha256,size,source_id,'markdown',1 FROM semantic_note_projections WHERE collection=?""",
+        UNION ALL SELECT path,sha256,size,document_id,'markdown',1 FROM semantic_note_projections WHERE collection=?""",
         (collection,collection,collection)))
     by_size=defaultdict(list)
     canonical={}
@@ -138,7 +138,7 @@ def prune(library, actor, collection, *, confirm=None, discard_generated_conflic
             raise IntegrityError("out-of-scope registered artifact")
         by_size[row["size"]].append(row)
         if row["role"]=="markdown" and row["current"]:
-            canonical[_norm(row["path"])]=row["source_id"]
+            canonical[_norm(row["path"])]=row["document_id"]
     views=inventory(library,collection)
     current_views={}
     legacy={}
@@ -188,7 +188,7 @@ def prune(library, actor, collection, *, confirm=None, discard_generated_conflic
             continue
         expected=_hash_file(file)
         matches=[row for row in by_size[expected["size"]] if row["sha256"]==expected["sha256"]
-                 and (not source or row["source_id"]==source and row["role"]=="markdown")]
+                 and (not source or row["document_id"]==source and row["role"]=="markdown")]
         surviving=None
         for row in sorted(matches,key=lambda row:row["path"]):
             try:

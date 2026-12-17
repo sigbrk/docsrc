@@ -79,7 +79,7 @@ class DeleteInput(Strict):
 
 
 class LibrarySelection(Strict):
-    source_id: str=Field(pattern=r"^[0-9a-f]{32}$")
+    document_id: str=Field(validation_alias="source_id",pattern=r"^[0-9a-f]{32}$")
     version_id: str=Field(pattern=r"^[0-9a-f]{32}$")
 
 
@@ -339,7 +339,8 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def _json(self,code: int,value: object,headers: dict | None=None) -> None:
-        self._send(code,json.dumps(value,ensure_ascii=True,separators=(",",":")).encode(),"application/json",headers)
+        from docsrc.core.commands import wire_document_fields
+        self._send(code,json.dumps(wire_document_fields(value),ensure_ascii=True,separators=(",",":")).encode(),"application/json",headers)
 
     def _body(self,limit: int=MAX_REQUEST) -> bytes:
         cached=getattr(self,"_buffered_body",None)
@@ -863,10 +864,10 @@ class Handler(BaseHTTPRequestHandler):
                 display={}
                 if item["reference_state"]=="saved" and item["native_commit_verified"] and item["source_version_id"]:
                     version=item["source_version_id"].replace("-","")
-                    source=lib.db.execute("""SELECT s.id,v.metadata FROM versions v JOIN sources s ON s.id=v.source_id
+                    source=lib.db.execute("""SELECT s.id,v.metadata FROM versions v JOIN documents s ON s.id=v.document_id
                         WHERE s.collection=? AND s.visibility='active' AND v.id=?""",(collection,version)).fetchone()
                     if source is not None:
-                        display.update(source_id=source["id"],version_id=version,title=json.loads(source["metadata"])["title"])
+                        display.update(document_id=source["id"],version_id=version,title=json.loads(source["metadata"])["title"])
                 elif item["reference_state"] in ("staged","not_saved"):
                     candidate=lib.db.execute("""SELECT s.* FROM stage_candidates s JOIN stage_requests r ON
                         (r.candidate_id,r.collection)=(s.id,s.collection) JOIN capture_requests c ON
@@ -1029,11 +1030,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path=="/api/v2/library/batch-delete-plan" and post:
             m=self._model(BatchDeletePlanInput)
-            self._json(200,plan_batch_delete(lib,actor,tuple((i.source_id,i.version_id) for i in m.items),collection))
+            self._json(200,plan_batch_delete(lib,actor,tuple((i.document_id,i.version_id) for i in m.items),collection))
             return
         if path=="/api/v2/library/batch-delete" and post:
             m=self._model(BatchDeleteInput)
-            self._json(200,delete_batch(lib,actor,tuple((i.source_id,i.version_id) for i in m.items),m.digest,collection))
+            self._json(200,delete_batch(lib,actor,tuple((i.document_id,i.version_id) for i in m.items),m.digest,collection))
             return
         if path=="/api/v2/library/withdrawn" and not post:
             self._json(200,{"items":withdrawn(lib,actor,collection)})
@@ -1047,7 +1048,7 @@ class Handler(BaseHTTPRequestHandler):
             data=lib.read_markdown(actor,match[1],collection,version_id=match[2])
             tweet=False
             if match[3]!="markdown":
-                version=lib.db.execute("SELECT kind FROM versions WHERE source_id=? AND id=?",
+                version=lib.db.execute("SELECT kind FROM versions WHERE document_id=? AND id=?",
                                        (match[1],match[2])).fetchone()
                 tweet=version is not None and version["kind"]=="tweet"
             if match[3]=="body-preview":
@@ -1055,7 +1056,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise HttpError(404,"unknown preview route")
                 # Semantic review shows only the current accepted body, never
                 # the registry's metadata or an editable visible projection.
-                current=lib.db.execute("""SELECT 1 FROM sources WHERE collection=? AND id=?
+                current=lib.db.execute("""SELECT 1 FROM documents WHERE collection=? AND id=?
                     AND current_version_id=? AND visibility='active'""",
                     (collection,match[1],match[2])).fetchone()
                 if current is None:

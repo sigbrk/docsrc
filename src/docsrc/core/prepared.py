@@ -8,7 +8,7 @@ from pathlib import Path
 from .commands import CoreError
 from .filesystem import packet_limit, exceeds, checked_dir, verify
 from .library import packet_fingerprint
-from .models import AcquisitionRequest, Artifact, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity, sha256
+from .models import AcquisitionRequest, Artifact, DocumentMetadata, DocumentPacket, Provenance, DocumentIdentity, sha256
 
 
 def encode_packets(packets: tuple[DocumentPacket, ...]) -> tuple[list[dict], dict[str, bytes]]:
@@ -43,7 +43,7 @@ def decode_packet(work: Path, plan: dict) -> DocumentPacket:
     p = plan["provenance"]
     metadata = plan["metadata"]
     return DocumentPacket(
-        SourceIdentity(**plan["identity"]),
+        DocumentIdentity(**plan["identity"]),
         DocumentMetadata(**{**metadata, "authors": tuple(metadata["authors"]), "tags": tuple(metadata["tags"])}),
         read(plan["markdown"]),
         tuple(Artifact(a["role"], a["name"], a["media_type"], read(a)) for a in plan["assets"]),

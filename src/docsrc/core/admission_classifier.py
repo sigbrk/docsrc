@@ -21,7 +21,7 @@ from .admission_policy import (
 from .collections import require_collection_writable
 from .commands import Actor,Conflict,CoreError,IntegrityError
 from .io_steps import IO
-from .models import AcquisitionRequest,DocumentPacket,SourceIdentity,fingerprint
+from .models import AcquisitionRequest,DocumentPacket,DocumentIdentity,fingerprint
 from .retention import identity_digest
 from .semantic_provider import Inference,ProviderError,infer
 
@@ -311,7 +311,7 @@ def audit(library,actor: Actor,collection: str,*,days: int|None=None,
         url=(evidence.get("tweet_preview") or {}).get("url") or evidence.get("source_url")
         from docsrc.acquisition.tweet_identity import live_status_id
         try:
-            digest=identity_digest(SourceIdentity("tweet_status",live_status_id(url)))
+            digest=identity_digest(DocumentIdentity("tweet_status",live_status_id(url)))
         except ValueError:
             return None
         return digest if digest in json.loads(row["identity_digests"]) else None
@@ -959,7 +959,7 @@ def assess_steps(library,collection: str,principal: str,plan: dict,entries: list
         if evidence is None:
             settle(entry,policy,reason,"insufficient_evidence")
             continue
-        identities=[SourceIdentity(**entry["identity"])]
+        identities=[DocumentIdentity(**entry["identity"])]
         if isinstance(value,AcquisitionRequest):
             from docsrc.acquisition.identity_hint import acquisition_identity
             hint=acquisition_identity(value)
@@ -1357,7 +1357,7 @@ def classify_staged_steps(library,actor: Actor,collection: str,items: list[tuple
                     # chain. Classify only the verified retained timeline record.
                     if format=="markdown" and identity.namespace=="tweet_status":continue
                     require_identity(db,collection,identity)
-                    found=library._source(collection,identity)
+                    found=library._document(collection,identity)
                     if found:require_active(db,found["id"],collection)
                     request_id="classify-"+fingerprint([principal,candidate,version])
                     origin={"discovery_context":discovery_context} if discovery_context else {}

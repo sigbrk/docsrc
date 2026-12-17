@@ -32,7 +32,7 @@ from docsrc.core.admission_policy import ClassifierSettings,legacy_override
 from docsrc.core.staging import Staging, EVICTION_ACTOR
 from docsrc.core.io_steps import IO, run_inline
 from docsrc.core.library import Library, packet_fingerprint
-from docsrc.core.models import AcquisitionRequest, AdmissionPolicy, DocumentPacket, SourceIdentity, fingerprint
+from docsrc.core.models import AcquisitionRequest, AdmissionPolicy, DocumentPacket, DocumentIdentity, fingerprint
 from docsrc.core.prepared import encode_packets, encode_request, decode_packet, decode_request
 from docsrc.core.retention import identity_digest
 from .base import Discovery, Fetcher, PollContext, PollLimits, PollResult, PollBudgetExceeded, ScheduleDefinition, SourceConnector, scoped_fetch
@@ -1130,7 +1130,7 @@ class Scheduler:
         if self.db.execute("SELECT 1 FROM revoked_requests WHERE actor=? AND collection=? AND id=?",
                            (actor.id,collection,entry["request_id"])).fetchone():
             return True
-        identities=[SourceIdentity(**entry["identity"])]
+        identities=[DocumentIdentity(**entry["identity"])]
         if isinstance(value,AcquisitionRequest):
             hint=acquisition_identity(value)
             if hint:
@@ -1143,7 +1143,7 @@ class Scheduler:
             if self.db.execute("SELECT 1 FROM suppressed_identities WHERE collection=? AND digest=?",
                                (collection,identity_digest(identity))).fetchone():
                 return True
-            source=self.library._source(collection,identity)
+            source=self.library._document(collection,identity)
             if source is not None and source["visibility"]!="active":
                 return True
         return False

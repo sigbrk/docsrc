@@ -89,14 +89,14 @@ def _handles(text: str) -> set[str]:
     return {match.casefold() for match in HANDLE.findall(text)}
 
 
-def _catalog(library, collection: str, source_id: str) -> dict:
+def _catalog(library, collection: str, document_id: str) -> dict:
     rows=library.db.execute("""
         SELECT a.author_key,min(a.display) AS display
-        FROM library_authors a JOIN library_catalog c ON c.source_id=a.source_id
-        JOIN sources s ON s.id=a.source_id AND s.current_version_id=c.version_id
+        FROM library_authors a JOIN library_catalog c ON c.document_id=a.document_id
+        JOIN documents s ON s.id=a.document_id AND s.current_version_id=c.version_id
         WHERE s.collection=? AND s.visibility='active' AND s.id<>?
         GROUP BY a.author_key ORDER BY a.author_key LIMIT 1000
-    """,(collection,source_id))
+    """,(collection,document_id))
     catalog={}
     for row in rows:
         key,display=row["author_key"],row["display"]
@@ -164,14 +164,14 @@ def validate_suggestion(parsed: dict, *, candidate: str | None, title: str,
             "confidence":confidence,"evidence":evidence}
 
 
-def suggest_author(library, actor: Actor, collection: str, source_id: str, version_id: str,
+def suggest_author(library, actor: Actor, collection: str, document_id: str, version_id: str,
                    *, model: str | None=None, candidate: str | None=None) -> dict:
     actor.require(collection)
     if not actor.can_manage_identity or not actor.can_use_hosted_vision:
         raise CoreError("author suggestions require explicit owner authorization")
-    row=library.db.execute("""SELECT v.metadata FROM sources s JOIN versions v ON v.id=s.current_version_id
+    row=library.db.execute("""SELECT v.metadata FROM documents s JOIN versions v ON v.id=s.current_version_id
         WHERE s.id=? AND s.collection=? AND s.visibility='active' AND v.id=?""",
-        (source_id,collection,version_id)).fetchone()
+        (document_id,collection,version_id)).fetchone()
     if row is None:
         raise Conflict("source unavailable or current version changed")
     meta=json.loads(row["metadata"])
@@ -182,7 +182,7 @@ def suggest_author(library, actor: Actor, collection: str, source_id: str, versi
         if len(authors)>1:
             raise ValueError("multiple authors; select one exact --candidate")
         candidate=authors[0] if authors else None
-    result={"source_id":source_id,"version_id":version_id,"current_authors":authors,
+    result={"document_id":document_id,"version_id":version_id,"current_authors":authors,
             "applied":False,"suggestion":None}
     if candidate and _handles(candidate):
         return {**result,"reason":"explicit handle is immutable; no model called"}
@@ -191,9 +191,9 @@ def suggest_author(library, actor: Actor, collection: str, source_id: str, versi
         raise CoreError("configure an author model or supply --model explicitly")
     if len(vision_models(model))!=1:
         raise ValueError("author resolution selects one model")
-    raw=library.read_markdown(actor,source_id,collection,version_id=version_id)
+    raw=library.read_markdown(actor,document_id,collection,version_id=version_id)
     excerpt=strip_markdown_frontmatter(raw.decode("utf-8"))[:5000]
-    catalog=_catalog(library,collection,source_id)
+    catalog=_catalog(library,collection,document_id)
     title=meta["title"]
     source_url=meta.get("source_url") or ""
     prompt=author_llm_prompt(candidate=candidate,title=title,source_url=source_url,

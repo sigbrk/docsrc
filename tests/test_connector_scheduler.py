@@ -20,7 +20,7 @@ from docsrc.core.commands import Actor, Conflict, CoreError, LOCAL_OWNER, Review
 from docsrc.core.deletion import delete, plan_delete
 from docsrc.core.installation import initialize, open_installation
 from docsrc.core.library import Library
-from docsrc.core.models import AdmissionPolicy, Artifact, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity
+from docsrc.core.models import AdmissionPolicy, Artifact, DocumentMetadata, DocumentPacket, Provenance, DocumentIdentity
 from docsrc.core.staging import Staging
 from test_connectors import FEED, XML
 
@@ -34,7 +34,7 @@ class FixtureSettings(Config):
 
 def discovery(context, key="one", *, revision="1", text="Fixture content", admission=None, change="upsert"):
     metadata=DocumentMetadata("Fixture "+key)
-    identity=SourceIdentity("fixture",key)
+    identity=DocumentIdentity("fixture",key)
     packet=DocumentPacket(identity,metadata,text.encode(),
                           (Artifact("original","fixture.txt","text/plain",text.encode()),),
                           "full_text",Provenance("fixture",context.end))
@@ -611,7 +611,7 @@ class SchedulerTest(unittest.TestCase):
             self.assertEqual(len(lib.list(LOCAL_OWNER)),1)
             saved=lib.list(LOCAL_OWNER)[0]
             self.assertEqual(db.execute("SELECT count(*) FROM connector_items").fetchone()[0],0)
-            self.assertFalse(plan_delete(lib,LOCAL_OWNER,saved["source_id"])["can_delete"])
+            self.assertFalse(plan_delete(lib,LOCAL_OWNER,saved["document_id"])["can_delete"])
         self.now+=timedelta(seconds=601)
         with open_installation(self.state) as (i,db):
             lib=Library(i,db);scheduler=self.scheduler(lib,FixtureAdapter(lambda *_: (_ for _ in ()).throw(AssertionError("must not fetch"))))
@@ -619,9 +619,9 @@ class SchedulerTest(unittest.TestCase):
             self.assertIsNone(result["error_code"])
             self.assertEqual(len(lib.list(LOCAL_OWNER)),1)
             self.assertEqual(db.execute("SELECT count(*) FROM versions").fetchone()[0],1)
-            plan=plan_delete(lib,LOCAL_OWNER,saved["source_id"])
+            plan=plan_delete(lib,LOCAL_OWNER,saved["document_id"])
             self.assertTrue(plan["can_delete"],plan["blockers"])
-            delete(lib,LOCAL_OWNER,saved["source_id"],plan["digest"])
+            delete(lib,LOCAL_OWNER,saved["document_id"],plan["digest"])
             revised=FixtureAdapter(lambda c,x:PollResult((discovery(x,revision="2",text="Updated provider content"),),
                                                         {"opaque":"next"},"complete_window"))
             result=self.scheduler(lib,revised).poll(LOCAL_OWNER,"reference-fixture")
@@ -664,7 +664,7 @@ class SchedulerTest(unittest.TestCase):
             staged=Staging(lib).list(LOCAL_OWNER)["items"]
             self.assertEqual(len(sources),1)
             self.assertEqual(len(staged),1)
-            markdown=lib.read_markdown(LOCAL_OWNER,sources[0]["source_id"])
+            markdown=lib.read_markdown(LOCAL_OWNER,sources[0]["document_id"])
             generation=configured["generation"]
             with self.assertRaises(CoreError):
                 scheduler.delete(Actor("denied",frozenset()),"reference-fixture",1,generation)
@@ -682,7 +682,7 @@ class SchedulerTest(unittest.TestCase):
                              {"id":"reference-fixture","deleted":True})
             self.assertEqual(scheduler.list(LOCAL_OWNER),[])
             self.assertEqual(lib.list(LOCAL_OWNER),sources)
-            self.assertEqual(lib.read_markdown(LOCAL_OWNER,sources[0]["source_id"]),markdown)
+            self.assertEqual(lib.read_markdown(LOCAL_OWNER,sources[0]["document_id"]),markdown)
             self.assertEqual(Staging(lib).list(LOCAL_OWNER)["items"],staged)
             self.assertEqual(db.execute("SELECT count(*) FROM connector_items").fetchone()[0],0)
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
@@ -718,7 +718,7 @@ class SchedulerTest(unittest.TestCase):
                 self.assertIsNone(pub.poll(LOCAL_OWNER,"reference-pubmed")["error_code"])
             row=lib.list(LOCAL_OWNER)[0]
             self.assertEqual(row["namespace"],"pubmed")
-            self.assertEqual(lib.read_artifact(LOCAL_OWNER,row["source_id"],row["version_id"],"provider_record","pubmed.xml"),XML)
+            self.assertEqual(lib.read_artifact(LOCAL_OWNER,row["document_id"],row["version_id"],"provider_record","pubmed.xml"),XML)
             # Retraction cannot inherit an auto-save policy even from a new adapter.
             fake=FixtureAdapter(lambda c,x:PollResult((discovery(x,change="retracted",admission=AdmissionPolicy.AUTO_SAVE),),{},"provider_window"))
             core=self.scheduler(lib,fake)

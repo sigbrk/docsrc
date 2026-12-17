@@ -15,7 +15,7 @@ from .tls import tls_context
 from typing import Any
 
 from docsrc.core.commands import CoreError
-from docsrc.core.models import AcquisitionRequest, Artifact, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity, fingerprint, sha256, vision_models
+from docsrc.core.models import AcquisitionRequest, Artifact, DocumentMetadata, DocumentPacket, Provenance, DocumentIdentity, fingerprint, sha256, vision_models
 from .image_io import image_for_api, ocr_text
 from .native_io import conversion_budget
 from .render import markdown_text
@@ -243,7 +243,7 @@ def _tweet_packets(original: Artifact, parsed: dict, raw: Artifact, model: str) 
         # The original fingerprint identifies the focal observation; lacking a
         # verified provider ID, scope it to the exact image and post ordinal.
         # Cross-image reconciliation uses the original conservative matcher.
-        identity = SourceIdentity("tweet_screenshot", fingerprint({
+        identity = DocumentIdentity("tweet_screenshot", fingerprint({
             "image": original.digest, "ordinal": ordinal, "focal": tweet_fingerprint(t),
         }))
         author = t.get("author") or ("@" + t["author_key"] if t.get("author_key") else "Unknown author")
@@ -336,7 +336,7 @@ def _screenshot_packets(original: Artifact, profile: str, parsed: dict,
     title = fields["heading"] or fields["work"] or PurePath(original.name).stem
     author = fields["author"].encode()[:512].decode("utf-8", "ignore")
     return (DocumentPacket(
-        SourceIdentity("file", original.digest),
+        DocumentIdentity("file", original.digest),
         DocumentMetadata(title.encode()[:4096].decode("utf-8", "ignore"), authors=(author,) if author else ()),
         (body + "\n\n" + _source_image(original) + "\n").encode(),
         (original, raw, _json_asset("clipping_extraction", "clipping.json", fields)),
@@ -352,7 +352,7 @@ def image(original: Artifact) -> DocumentPacket:
         path.write_bytes(original.data)
         text = ocr_text(path)
     body = text if text else "_No text recognized by local OCR._"
-    return DocumentPacket(SourceIdentity("file", original.digest),
+    return DocumentPacket(DocumentIdentity("file", original.digest),
                           DocumentMetadata(PurePath(original.name).stem),
                           (body + "\n\n" + _source_image(original) + "\n").encode(),
                           (original,), "partial" if text else "image",

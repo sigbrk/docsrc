@@ -25,7 +25,7 @@ from docsrc.core.installation import initialize, open_installation
 from docsrc.core.library import Library
 from docsrc.core.models import (
     AcquisitionRequest, AdmissionPolicy, Artifact, DocumentMetadata,
-    DocumentPacket, Provenance, SourceIdentity,
+    DocumentPacket, Provenance, DocumentIdentity,
 )
 from docsrc.core.staging import Staging
 from docsrc.export.service import ExportOptions, prepare_export
@@ -38,7 +38,7 @@ NOW = datetime(2026, 1, 1, tzinfo=timezone.utc)
 
 
 def packet(key: str, text: str) -> DocumentPacket:
-    return DocumentPacket(SourceIdentity("fixture", key), DocumentMetadata("Fixture " + key),
+    return DocumentPacket(DocumentIdentity("fixture", key), DocumentMetadata("Fixture " + key),
                           ("# " + text + "\n").encode(),
                           (Artifact("original", "source.txt", "text/plain", text.encode()),),
                           "full_text", Provenance("fixture", NOW))
@@ -75,10 +75,10 @@ class CollectionTransferTest(unittest.TestCase):
             fin = local_collection_actor(db, "finance")
             first = lib.save(bio, command("paper", "original biological text"))
             current = lib.save(bio, command("paper", "updated biological text", request="new"))
-            self.assertEqual(first.source_id, current.source_id)
+            self.assertEqual(first.document_id, current.document_id)
             self.assertNotEqual(first.version_id, current.version_id)
-            previous_bytes = lib.read_markdown(bio, first.source_id, "biology", version_id=first.version_id)
-            lib.add_alias(bio, first.source_id, SourceIdentity("fixture", "alias"), "owner evidence", "biology")
+            previous_bytes = lib.read_markdown(bio, first.document_id, "biology", version_id=first.version_id)
+            lib.add_alias(bio, first.document_id, DocumentIdentity("fixture", "alias"), "owner evidence", "biology")
             other = lib.save(fin, command("paper", "finance-private-marker", collection="finance"))
             (i.library / "biology" / "untracked.txt").write_text("untracked-private-marker")
             Staging(lib).configure_limits(bio, "biology", max_items=20, max_bytes=1024**2, overflow="oldest-first")
@@ -88,9 +88,9 @@ class CollectionTransferTest(unittest.TestCase):
                 "locator", "biology", AdmissionPolicy.STAGE, AcquisitionRequest("https://example.org/paper")))
             Catalog(lib).configure_vocabulary(bio, ("biology/papers",), collection="biology")
             gone = lib.save(bio, command("gone", "delete me"))
-            delete(lib, bio, gone.source_id, plan_delete(lib, bio, gone.source_id, "biology")["digest"], "biology")
+            delete(lib, bio, gone.document_id, plan_delete(lib, bio, gone.document_id, "biology")["digest"], "biology")
             hidden = lib.save(bio, command("hidden", "withdrawn text"))
-            withdraw(lib, bio, hidden.source_id, hidden.version_id, "biology")
+            withdraw(lib, bio, hidden.document_id, hidden.version_id, "biology")
             credentials = Credentials(db)
             old = credentials.create("capture", "old capture", collection="biology")
             old_actor = credentials.authenticate(old["token"]).actor
@@ -117,7 +117,7 @@ class CollectionTransferTest(unittest.TestCase):
             exported = export_transfer(lib, "biology", self.bundle, plan["snapshot_digest"])
             self.assertEqual(exported["status"], "frozen")
             # Freeze survives restart; source bytes are retained for reading.
-            self.assertEqual(lib.read_markdown(bio, first.source_id, "biology", version_id=first.version_id), previous_bytes)
+            self.assertEqual(lib.read_markdown(bio, first.document_id, "biology", version_id=first.version_id), previous_bytes)
 
         with open_installation(self.state) as (i, db):
             lib = Library(i, db)
@@ -127,8 +127,8 @@ class CollectionTransferTest(unittest.TestCase):
                 lambda: lib.save(bio, command("blocked", "blocked")),
                 lambda: Staging(lib).stage(bio, command("blocked", "blocked", admission=AdmissionPolicy.STAGE)),
                 lambda: Staging(lib).review(bio, ReviewCommand("blocked-review", staged.candidate_id, staged.revision, "discard"), "biology"),
-                lambda: withdraw(lib, bio, current.source_id, current.version_id, "biology"),
-                lambda: delete(lib, bio, current.source_id, "0"*64, "biology"),
+                lambda: withdraw(lib, bio, current.document_id, current.version_id, "biology"),
+                lambda: delete(lib, bio, current.document_id, "0"*64, "biology"),
                 lambda: Catalog(lib).configure_vocabulary(bio, ("blocked",), collection="biology"),
                 lambda: Scheduler(lib).poll(bio, "biology-rss"),
                 lambda: prepare_export(lib, bio, ExportOptions(checkpoint="blocked"), "biology"),
@@ -161,7 +161,7 @@ class CollectionTransferTest(unittest.TestCase):
         with open_installation(target_state) as (i, db):
             lib = Library(i, db)
             bio = local_collection_actor(db, "biology")
-            self.assertEqual(lib.read_markdown(bio, first.source_id, "biology", version_id=first.version_id), previous_bytes)
+            self.assertEqual(lib.read_markdown(bio, first.document_id, "biology", version_id=first.version_id), previous_bytes)
             self.assertEqual(db.execute("SELECT cursor FROM connector_runtime WHERE instance_id='biology-rss'").fetchone()[0], cursor)
             self.assertEqual(db.execute("SELECT count(*) FROM connector_items").fetchone()[0], items)
             self.assertEqual(db.execute("SELECT evidence FROM admission_audit").fetchone()[0],

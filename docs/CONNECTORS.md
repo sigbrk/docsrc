@@ -35,7 +35,7 @@ class Discovery:
     provider_item_id: str
     revision_key: str
     observed_at: datetime
-    identity: SourceIdentity
+    identity: DocumentIdentity
     metadata: DocumentMetadata
     admission: AdmissionPolicy
     input: AcquisitionRequest | DocumentPacket

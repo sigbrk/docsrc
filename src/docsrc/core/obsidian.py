@@ -71,10 +71,10 @@ def local_embed(library, actor: Actor, collection: str, locator: str, *,
         raise CoreError("unexpected single tweet receipt")
     # A cache hit may refer to an older accepted revision. Return its exact
     # verified text and path, without claiming that it is the current version.
-    verified=library.read_markdown(actor,result.source_id,collection,version_id=result.version_id)
-    row=library.db.execute("""SELECT v.metadata,v.coverage FROM versions v JOIN sources s ON s.id=v.source_id
+    verified=library.read_markdown(actor,result.document_id,collection,version_id=result.version_id)
+    row=library.db.execute("""SELECT v.metadata,v.coverage FROM versions v JOIN documents s ON s.id=v.document_id
         WHERE v.id=? AND s.id=? AND s.collection=? AND s.visibility='active'""",
-        (result.version_id,result.source_id,collection)).fetchone()
+        (result.version_id,result.document_id,collection)).fetchone()
     if row is None:
         raise CoreError("saved tweet version is not available")
     import json
@@ -86,7 +86,7 @@ def local_embed(library, actor: Actor, collection: str, locator: str, *,
     if root is not None and (library.installation.library==root or root in library.installation.library.parents):
         # Return the exact verified revision's path, not an unverified current note.
         from .semantic_notes import visible_path
-        note_path=visible_path(library,collection,result.source_id,result.version_id,result.markdown_path)
+        note_path=visible_path(library,collection,result.document_id,result.version_id,result.markdown_path)
         path=(library.installation.library/note_path).relative_to(root).as_posix()
         new={a["sha256"]:Path(os.path.relpath(library.installation.library/a["path"],base)).as_posix() for a in assets}
         logical=resolve_asset_links(logical,new)

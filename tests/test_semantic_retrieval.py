@@ -14,7 +14,7 @@ from docsrc.core.collections import create_collection, local_collection_actor
 from docsrc.core.deletion import withdraw
 from docsrc.core.installation import initialize, open_installation
 from docsrc.core.library import Library
-from docsrc.core.models import AdmissionPolicy, Artifact, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity
+from docsrc.core.models import AdmissionPolicy, Artifact, DocumentMetadata, DocumentPacket, Provenance, DocumentIdentity
 from docsrc.core.semantic import Taxonomy, Topic
 from docsrc.core.semantic_registry import SemanticRegistry
 from docsrc.export.service import ExportOptions, prepare_export
@@ -31,7 +31,7 @@ class SemanticRetrievalTest(unittest.TestCase):
 
     def save(self,lib,key,text,*,author="HF",collection="reference",request=None,tags=()):
         actor=local_collection_actor(lib.db,collection)
-        packet=DocumentPacket(SourceIdentity("file",key),DocumentMetadata(key,authors=(author,),tags=tags),
+        packet=DocumentPacket(DocumentIdentity("file",key),DocumentMetadata(key,authors=(author,),tags=tags),
             text.encode(),(Artifact("original",key+".txt","text/plain",text.encode()),),
             "full_text",Provenance("supplied-document",datetime.now(timezone.utc)))
         return lib.save(actor,IntakeRequest(request or key,collection,AdmissionPolicy.AUTO_SAVE,packet))
@@ -64,12 +64,12 @@ class SemanticRetrievalTest(unittest.TestCase):
             cat=Catalog(lib)
             scoped=Selection(author=("HF",))
             result=cat.search(LOCAL_OWNER,scoped,query="dollar liquidity")
-            rows={r["source_id"]:r for r in result["items"]}
-            self.assertEqual(set(rows),{semantic.source_id,summary.source_id,lexical.source_id})
-            self.assertTrue(rows[semantic.source_id]["topic_match"])
-            self.assertFalse(rows[semantic.source_id]["lexical_match"])
-            self.assertTrue(rows[summary.source_id]["summary_match"])
-            self.assertTrue(rows[lexical.source_id]["lexical_match"])
+            rows={r["document_id"]:r for r in result["items"]}
+            self.assertEqual(set(rows),{semantic.document_id,summary.document_id,lexical.document_id})
+            self.assertTrue(rows[semantic.document_id]["topic_match"])
+            self.assertFalse(rows[semantic.document_id]["lexical_match"])
+            self.assertTrue(rows[summary.document_id]["summary_match"])
+            self.assertTrue(rows[lexical.document_id]["lexical_match"])
             self.assertEqual(result["semantic_coverage"]["sources"],4)
             self.assertEqual(result["semantic_coverage"]["indexed"],3)
             self.assertEqual(result["semantic_coverage"]["unindexed"],1)
@@ -77,7 +77,7 @@ class SemanticRetrievalTest(unittest.TestCase):
                         Selection(topics=("USD funding stress",)),
                         Selection(tags=("monetary",))):
                 matched=cat.search(LOCAL_OWNER,sel)
-                self.assertEqual([r["source_id"] for r in matched["items"]],[semantic.source_id])
+                self.assertEqual([r["document_id"] for r in matched["items"]],[semantic.document_id])
                 self.assertIn("monetary/liquidity",matched["items"][0]["semantic_tags"])
             with self.assertRaises(CoreError):
                 cat.search(LOCAL_OWNER,Selection(topics=("missing topic",)))
@@ -88,7 +88,7 @@ class SemanticRetrievalTest(unittest.TestCase):
             rest=cat.search(LOCAL_OWNER,scoped,query="dollar liquidity",limit=2,offset=1)
             self.assertEqual(first["next_offset"],1)
             self.assertEqual(len(rest["items"]),2)
-            self.assertNotIn(first["items"][0]["source_id"],{r["source_id"] for r in rest["items"]})
+            self.assertNotIn(first["items"][0]["document_id"],{r["document_id"] for r in rest["items"]})
 
     def test_manual_and_semantic_tags_share_paths_without_double_counting(self):
         with open_installation(self.state) as (i,db):
@@ -108,15 +108,15 @@ class SemanticRetrievalTest(unittest.TestCase):
             self.assertEqual(pipeline.publish_pending(lib,LOCAL_OWNER,"reference")["published"],2)
             cat=Catalog(lib)
             selected=cat.search(LOCAL_OWNER,Selection(tags=("monetary",)))
-            self.assertEqual({r["source_id"] for r in selected["items"]},
-                             {both.source_id,generated.source_id,manual.source_id})
+            self.assertEqual({r["document_id"] for r in selected["items"]},
+                             {both.document_id,generated.document_id,manual.document_id})
             self.assertEqual(selected["semantic_coverage"]["sources"],4)
             self.assertEqual(selected["semantic_coverage"]["indexed"],2)
             exact=cat.search(LOCAL_OWNER,Selection(topics=(child.path,)))
-            self.assertEqual({r["source_id"] for r in exact["items"]},
-                             {both.source_id,generated.source_id})
+            self.assertEqual({r["document_id"] for r in exact["items"]},
+                             {both.document_id,generated.document_id})
             scoped=cat.search(LOCAL_OWNER,Selection(tags=("manual","monetary")))
-            self.assertEqual({r["source_id"] for r in scoped["items"]},{both.source_id,manual.source_id})
+            self.assertEqual({r["document_id"] for r in scoped["items"]},{both.document_id,manual.document_id})
             self.assertEqual(scoped["semantic_coverage"]["sources"],2)
             self.assertEqual(scoped["semantic_coverage"]["indexed"],1)
             counts={r["tag"]:r["sources"] for r in cat.tags(LOCAL_OWNER)["items"]}
@@ -136,7 +136,7 @@ class SemanticRetrievalTest(unittest.TestCase):
                 result,_=prepare_export(lib,LOCAL_OWNER,ExportOptions(
                     Selection(author=("HF",)),query="dollar liquidity",tokens=5000))
             self.assertEqual({c.args[1] for c in read.call_args_list},
-                             {semantic.source_id,summary.source_id,lexical.source_id})
+                             {semantic.document_id,summary.document_id,lexical.document_id})
             self.assertEqual(result.sources,3)
             self.assertEqual(result.candidate_sources,3)
             self.assertEqual(result.omitted_sources,0)
@@ -172,10 +172,10 @@ class SemanticRetrievalTest(unittest.TestCase):
             with open_installation(restored) as (ri,rdb):
                 rcat=Catalog(Library(ri,rdb))
                 self.assertEqual(rcat.semantic_coverage(LOCAL_OWNER,scoped)["searchable_summaries"],3)
-                self.assertIn(summary.source_id,{r["source_id"] for r in rcat.search(LOCAL_OWNER,scoped,query="dollar liquidity")["items"]})
+                self.assertIn(summary.document_id,{r["document_id"] for r in rcat.search(LOCAL_OWNER,scoped,query="dollar liquidity")["items"]})
             replacement=self.save(lib,"summary","New unrelated material.",request="revision")
-            withdraw(lib,LOCAL_OWNER,semantic.source_id,semantic.version_id)
+            withdraw(lib,LOCAL_OWNER,semantic.document_id,semantic.version_id)
             matches=cat.search(LOCAL_OWNER,scoped,query="dollar liquidity")
-            self.assertEqual([r["source_id"] for r in matches["items"]],[lexical.source_id])
+            self.assertEqual([r["document_id"] for r in matches["items"]],[lexical.document_id])
             self.assertEqual(db.execute("SELECT count(*) FROM semantic_summary_keywords").fetchone()[0],1)
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])

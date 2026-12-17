@@ -15,7 +15,7 @@ from typing import Callable
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 
-from docsrc.core.models import AcquisitionRequest, Artifact, DocumentMetadata, SourceIdentity, fingerprint, sha256
+from docsrc.core.models import AcquisitionRequest, Artifact, DocumentMetadata, DocumentIdentity, fingerprint, sha256
 from .tweet_fetch import live_http,LiveTweetFetcher
 from .author_urls import TWITTER_HOSTS, TWITTER_TABS, profile_route
 from .network import ProviderResponseError
@@ -287,7 +287,7 @@ def _content(node: dict, depth: int=0) -> dict:
 
 @dataclass(frozen=True)
 class TimelineItem:
-    identity: SourceIdentity
+    identity: DocumentIdentity
     metadata: DocumentMetadata
     request: AcquisitionRequest
     revision: str
@@ -451,7 +451,7 @@ def fetch_page(author_url: str, *, begin: datetime, end: datetime,
             tweet_caption_language=caption_language)
         metadata=DocumentMetadata("Tweet by @"+handle,source_url=url,authors=("@"+handle,),
                                   published_at=published.isoformat())
-        entries.append(TimelineItem(SourceIdentity("tweet_status",sid),metadata,request,record.digest,published,any(LiveTweetFetcher.parent(node))))
+        entries.append(TimelineItem(DocumentIdentity("tweet_status",sid),metadata,request,record.digest,published,any(LiveTweetFetcher.parent(node))))
         entry_nodes.append(node)
     # If the provider already returned the exact immediate parent, retain
     # just that observation. Context outside the window is not a discovery,

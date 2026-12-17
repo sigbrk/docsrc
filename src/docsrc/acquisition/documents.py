@@ -6,7 +6,7 @@ from pathlib import PurePath
 import re
 
 from docsrc.core.commands import CoreError
-from docsrc.core.models import Artifact, Coverage, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity
+from docsrc.core.models import Artifact, Coverage, DocumentMetadata, DocumentPacket, Provenance, DocumentIdentity
 from .attribution import parse_frontmatter_text, supplied_metadata
 from .vtt import parse_webvtt, webvtt_to_prose
 from .structured import structured_document
@@ -23,7 +23,7 @@ def _packet(asset: Artifact, body: str, coverage: Coverage, producer: str) -> Do
     if not body.strip():
         raise CoreError("no readable content extracted")
     return DocumentPacket(
-        SourceIdentity("file", asset.digest), DocumentMetadata(PurePath(asset.name).stem),
+        DocumentIdentity("file", asset.digest), DocumentMetadata(PurePath(asset.name).stem),
         body.encode(), (asset,), coverage, Provenance(producer, datetime.now(timezone.utc)),
     )
 
@@ -45,7 +45,7 @@ def document(asset: Artifact, *, preserve_layout: bool = False, page_markers: bo
     metadata = supplied_metadata(asset.name,meta,body)
     if not body.strip():
         raise CoreError("no readable content extracted")
-    return DocumentPacket(SourceIdentity("file",asset.digest),metadata,body.encode(),(asset,),
+    return DocumentPacket(DocumentIdentity("file",asset.digest),metadata,body.encode(),(asset,),
                           "full_text",Provenance("supplied-document",datetime.now(timezone.utc)))
 
 

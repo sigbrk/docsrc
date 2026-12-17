@@ -127,7 +127,7 @@ def doctor(library: Library, actor: Actor, collection: str, *, deep: bool = Fals
                (a.role='markdown' AND s.current_version_id=v.id) AS current_markdown,
                (s.visibility='active' AND s.current_version_id=v.id) AS active_artifact
           FROM artifacts a JOIN versions v ON a.version_id=v.id
-          JOIN sources s ON v.source_id=s.id WHERE s.collection=?
+          JOIN documents s ON v.document_id=s.id WHERE s.collection=?
         UNION ALL SELECT path,sha256,size,0,0 FROM observation_artifacts WHERE collection=?
         UNION ALL SELECT path,sha256,size,1,0 FROM semantic_note_projections WHERE collection=?
         ORDER BY path
@@ -291,7 +291,7 @@ def doctor(library: Library, actor: Actor, collection: str, *, deep: bool = Fals
             finding("link_audit_unverified_note",path)
     duplicate_groups = db.execute("""
         SELECT count(*) FROM (
-            SELECT a.sha256 FROM artifacts a JOIN sources s ON s.current_version_id=a.version_id
+            SELECT a.sha256 FROM artifacts a JOIN documents s ON s.current_version_id=a.version_id
             WHERE s.collection=? AND s.visibility='active' AND a.role='original'
             GROUP BY a.sha256 HAVING count(DISTINCT s.id)>1
         )

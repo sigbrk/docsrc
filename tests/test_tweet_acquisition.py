@@ -58,7 +58,7 @@ class TweetAcquisitionTest(unittest.TestCase):
                 first = acquire(lib, LOCAL_OWNER, command("first", url))
                 alias = acquire(lib, LOCAL_OWNER, command("alias", url.replace("x.com", "twitter.com") + "?s=20"))
                 replay = acquire(lib, LOCAL_OWNER, command("first", url))
-                self.assertEqual(first.source_id, alias.source_id)
+                self.assertEqual(first.document_id, alias.document_id)
                 self.assertEqual(first.version_id, alias.version_id)
                 self.assertEqual(first, replay)
                 self.assertEqual(alias.status, "duplicate")
@@ -72,11 +72,11 @@ class TweetAcquisitionTest(unittest.TestCase):
                 self.assertTrue(paths["provider_response"].startswith("reference/tweets/raw/"))
                 self.assertTrue(paths["media"].startswith("reference/tweets/assets/"))
                 self.assertFalse((self.notes / ".docsrc/assets").exists())
-                self.assertEqual(lib.read_artifact(LOCAL_OWNER, first.source_id, first.version_id,
+                self.assertEqual(lib.read_artifact(LOCAL_OWNER, first.document_id, first.version_id,
                                                    "provider_response", "response-000.json"), response)
                 name = sha256(image) + ".jpg"
-                self.assertEqual(lib.read_artifact(LOCAL_OWNER, first.source_id, first.version_id, "media", name), image)
-                note = lib.read_markdown(LOCAL_OWNER, first.source_id).decode()
+                self.assertEqual(lib.read_artifact(LOCAL_OWNER, first.document_id, first.version_id, "media", name), image)
+                note = lib.read_markdown(LOCAL_OWNER, first.document_id).decode()
                 self.assertEqual(note.count("Focal text"), 1)
                 self.assertIn("Earlier context", note)
                 self.assertIn("Quoted text", note)
@@ -105,7 +105,7 @@ class TweetAcquisitionTest(unittest.TestCase):
                     LiveTweetFetcher,"render_thread",old_render):
                 receipt=acquire(lib,LOCAL_OWNER,IntakeRequest("quoted-style","reference",AdmissionPolicy.AUTO_SAVE,
                     AcquisitionRequest("https://x.com/fixture/status/42")))
-            accepted=lib.read_markdown(LOCAL_OWNER,receipt.source_id)
+            accepted=lib.read_markdown(LOCAL_OWNER,receipt.document_id)
             self.assertIn(b"> Own focal post",accepted)
             with patch("docsrc.acquisition.tweet.live_http",side_effect=AssertionError("no refetch")):
                 result=refresh(lib,"reference",enable=True,refresh_notes=True)
@@ -114,7 +114,7 @@ class TweetAcquisitionTest(unittest.TestCase):
             visible=(self.notes/receipt.markdown_path).read_bytes()
             self.assertIn(b"\nOwn focal post\n",visible)
             self.assertIn(b"> Quoted text",visible)
-            self.assertEqual(lib.read_markdown(LOCAL_OWNER,receipt.source_id),accepted)
+            self.assertEqual(lib.read_markdown(LOCAL_OWNER,receipt.document_id),accepted)
 
     def test_unmatched_tweet_is_reported_without_rewriting_accepted_note(self):
         from docsrc.acquisition.tweet_fetch import LiveTweetFetcher
@@ -128,13 +128,13 @@ class TweetAcquisitionTest(unittest.TestCase):
                     LiveTweetFetcher,"render_thread",return_value=["> Unmatched historical text"]):
                 receipt=acquire(lib,LOCAL_OWNER,IntakeRequest("unmatched-style","reference",AdmissionPolicy.AUTO_SAVE,
                     AcquisitionRequest("https://x.com/fixture/status/42")))
-            accepted=lib.read_markdown(LOCAL_OWNER,receipt.source_id)
+            accepted=lib.read_markdown(LOCAL_OWNER,receipt.document_id)
             with patch("docsrc.acquisition.tweet.live_http",side_effect=AssertionError("no refetch")):
                 result=refresh(lib,"reference",enable=True,refresh_notes=True)
             self.assertEqual(result["tweet_notes_checked"],1)
             self.assertEqual(result["tweet_notes_updated"],0)
             self.assertEqual(result["tweet_notes_unmatched"],1)
-            self.assertEqual(result["tweet_notes_unmatched_items"][0]["source_id"],receipt.source_id)
+            self.assertEqual(result["tweet_notes_unmatched_items"][0]["document_id"],receipt.document_id)
             self.assertEqual((self.notes/receipt.markdown_path).read_bytes(),accepted)
             self.assertEqual(db.execute("SELECT count(*) FROM semantic_note_projections").fetchone()[0],0)
 
@@ -155,7 +155,7 @@ class TweetAcquisitionTest(unittest.TestCase):
                     LiveTweetFetcher,"render_thread",old_render):
                 receipt=acquire(lib,LOCAL_OWNER,IntakeRequest("legacy-style","reference",AdmissionPolicy.AUTO_SAVE,
                     AcquisitionRequest("https://x.com/fixture/status/42")))
-            accepted=lib.read_markdown(LOCAL_OWNER,receipt.source_id)
+            accepted=lib.read_markdown(LOCAL_OWNER,receipt.document_id)
             with patch("docsrc.acquisition.tweet.live_http",side_effect=AssertionError("no refetch")):
                 rendered=render_note(lib,receipt.version_id,accepted)
             self.assertIn(b"\nOwn first post\n",rendered)
@@ -171,11 +171,11 @@ class TweetAcquisitionTest(unittest.TestCase):
             self.assertEqual(result["tweet_notes_updated"],1)
             self.assertEqual(result["tweet_notes_unmatched"],0)
             self.assertEqual((self.notes/receipt.markdown_path).read_bytes(),rendered)
-            self.assertEqual(lib.read_markdown(LOCAL_OWNER,receipt.source_id),accepted)
+            self.assertEqual(lib.read_markdown(LOCAL_OWNER,receipt.document_id),accepted)
             self.assertEqual(db.execute("SELECT count(*) FROM semantic_jobs").fetchone()[0],0)
             self.assertEqual(SemanticRegistry(db).status(LOCAL_OWNER,"reference")["pending_publication"],0)
             self.assertEqual(db.execute("SELECT count(*) FROM delivery_events").fetchone()[0],1)
-            self.assertEqual(lib.read_markdown(LOCAL_OWNER,receipt.source_id),accepted)
+            self.assertEqual(lib.read_markdown(LOCAL_OWNER,receipt.document_id),accepted)
 
     def test_conservative_original_matcher(self) -> None:
         candidate = {"status_id": None, "author_key": "fixture",
@@ -221,7 +221,7 @@ class TweetAcquisitionTest(unittest.TestCase):
                 self.assertEqual(lib.list(LOCAL_OWNER), [])
             with patch("docsrc.acquisition.tweet.live_http", side_effect=transport):
                 receipt = acquire(lib, LOCAL_OWNER, command("fallback"))
-            note = lib.read_markdown(LOCAL_OWNER, receipt.source_id).decode()
+            note = lib.read_markdown(LOCAL_OWNER, receipt.document_id).decode()
             self.assertIn("Fallback content", note)
             self.assertIn("Partial capture", note)
             self.assertEqual(lib.list(LOCAL_OWNER)[0]["coverage"], "partial")

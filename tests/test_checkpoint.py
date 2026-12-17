@@ -20,12 +20,12 @@ from docsrc.core.commands import Conflict,CoreError,IntegrityError,IntakeRequest
 from docsrc.core.installation import initialize,open_installation
 from docsrc.core.legacy_migration import migrate
 from docsrc.core.library import Library
-from docsrc.core.models import AdmissionPolicy,Artifact,DocumentMetadata,DocumentPacket,Provenance,SourceIdentity
+from docsrc.core.models import AdmissionPolicy,Artifact,DocumentMetadata,DocumentPacket,Provenance,DocumentIdentity
 from docsrc.core.staging import Staging
 
 
 def packet(key, text):
-    return DocumentPacket(SourceIdentity("fixture",key),
+    return DocumentPacket(DocumentIdentity("fixture",key),
                           DocumentMetadata(key,authors=("Fixture Author",)),
                           text.encode(),(Artifact("original","source.txt","text/plain",text.encode()),),
                           "full_text",Provenance("fixture",datetime.now(timezone.utc)))
@@ -68,7 +68,7 @@ class CheckpointTest(unittest.TestCase):
                            ("test-credential","owner","test",secret,"2024-01-01",None,None))
                 # Give the catalog an explicit rowid gap; its FTS rowid join
                 # must survive the sanitized checkpoint VACUUM.
-                rowid=db.execute("SELECT rowid FROM library_catalog WHERE source_id=?",(doc.source_id,)).fetchone()[0]
+                rowid=db.execute("SELECT rowid FROM library_catalog WHERE document_id=?",(doc.document_id,)).fetchone()[0]
                 db.execute("UPDATE library_catalog SET rowid=500 WHERE rowid=?",(rowid,))
                 db.execute("UPDATE library_keywords SET rowid=500 WHERE rowid=?",(rowid,))
             self.assertTrue((self.state/"registry.sqlite3-wal").exists())
@@ -109,9 +109,9 @@ class CheckpointTest(unittest.TestCase):
             self.assertEqual(i.id,self.install.id)
             self.assertEqual(i.library,copied)
             lib=Library(i,db)
-            self.assertIn(b"searchable alpha text",lib.read_markdown(LOCAL_OWNER,doc.source_id))
-            self.assertIn(b"independent gamma text",lib.read_markdown(local_collection_actor(db,"science"),sci.source_id,"science"))
-            self.assertEqual(Catalog(lib).search(LOCAL_OWNER,query="alpha")["items"][0]["source_id"],doc.source_id)
+            self.assertIn(b"searchable alpha text",lib.read_markdown(LOCAL_OWNER,doc.document_id))
+            self.assertIn(b"independent gamma text",lib.read_markdown(local_collection_actor(db,"science"),sci.document_id,"science"))
+            self.assertEqual(Catalog(lib).search(LOCAL_OWNER,query="alpha")["items"][0]["document_id"],doc.document_id)
             self.assertEqual(Catalog(lib).search(LOCAL_OWNER,query="beta")["items"][0]["metadata"]["title"],"second")
             self.assertEqual(db.execute("SELECT count(*) FROM service_credentials").fetchone()[0],0)
             self.assertTrue(refresh(lib,"reference")["enabled"])
@@ -146,7 +146,7 @@ class CheckpointTest(unittest.TestCase):
         with open_installation(self.state) as (i,db):
             with self.assertRaises(Conflict):
                 checkpoint.create(Library(i,db))
-            self.assertEqual(Library(i,db).read_markdown(LOCAL_OWNER,doc.source_id),original)
+            self.assertEqual(Library(i,db).read_markdown(LOCAL_OWNER,doc.document_id),original)
         path.write_bytes(data)
         self.assertTrue(checkpoint.verify_checkpoint(self.vault)[0]["ok"])
 
@@ -247,7 +247,7 @@ class CheckpointTest(unittest.TestCase):
             lib=Library(i,db)
             from docsrc.core.installation import require_migration_ready
             require_migration_ready(i)
-            self.assertEqual(lib.read_markdown(LOCAL_OWNER,result["imported"][0]["source_id"]),note)
+            self.assertEqual(lib.read_markdown(LOCAL_OWNER,result["imported"][0]["document_id"]),note)
 
     def test_cli_verification_and_offline_writer_fence(self):
         with open_installation(self.state) as (i,db):

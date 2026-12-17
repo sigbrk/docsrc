@@ -16,7 +16,7 @@ import wave
 
 from docsrc.core.commands import CoreError
 from docsrc.core.filesystem import MAX_ARTIFACT_BYTES, read_regular
-from docsrc.core.models import AcquisitionRequest, Artifact, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity, fingerprint
+from docsrc.core.models import AcquisitionRequest, Artifact, DocumentMetadata, DocumentPacket, Provenance, DocumentIdentity, fingerprint
 from .documents import subtitles, _timestamp
 from .media_native import (
     CAPTION_LANGUAGE, NoCaptionTrack, canonical_video_url,
@@ -153,7 +153,7 @@ def youtube(request: AcquisitionRequest) -> DocumentPacket:
     heading = (f"**Caption track:** {kind_label} ({markdown_text(actual_language)}), {provenance}.\n\n"
                "Transcript of the available caption track; video/audio was not downloaded or analyzed.\n\n"
                f"[Original WebVTT](docsrc-asset:{track.digest}) · [View source]({origin})\n\n")
-    return DocumentPacket(SourceIdentity("youtube_video", sid),
+    return DocumentPacket(DocumentIdentity("youtube_video", sid),
                           DocumentMetadata(title, source_url=origin, authors=(channel,) if channel else (),
                                            published_at=published),
                           (heading + body).encode(), (*tracks, info), "transcript",
@@ -203,7 +203,7 @@ def _youtube_audio(request: AcquisitionRequest, metadata: dict) -> DocumentPacke
         "requested_caption_language": caption_language(request), "audio_sha256": audio.digest,
         "title": title, "channel": channel, "published_at": published,
     })
-    return replace(packet, identity=SourceIdentity("youtube_video", sid),
+    return replace(packet, identity=DocumentIdentity("youtube_video", sid),
                    metadata=DocumentMetadata(title, source_url=origin, authors=(channel,) if channel else (),
                                              published_at=published),
                    markdown=header.encode() + packet.markdown,
@@ -405,7 +405,7 @@ def transcribe(request: AcquisitionRequest, profile: str) -> DocumentPacket:
             + ("No visual analysis was performed.\n\n" if profile == "video" else "\n\n")
             + f"[Original media](docsrc-asset:{original.digest}) · [Timed transcript JSON](docsrc-asset:{transcript.digest})\n\n"
             + text + "\n")
-    return DocumentPacket(SourceIdentity("file", original.digest), DocumentMetadata(PurePath(original.name).stem),
+    return DocumentPacket(DocumentIdentity("file", original.digest), DocumentMetadata(PurePath(original.name).stem),
                           body.encode(), (original, transcript, info), "transcript",
                           Provenance("native-mlx-whisper", datetime.now(timezone.utc),
                                      f"{profile}; {model.name}; revision={model.revision}; language={language}"))

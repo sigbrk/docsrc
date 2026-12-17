@@ -17,9 +17,9 @@ from uuid import uuid4
 
 from docsrc.acquisition.identity_hint import acquisition_identity
 from .catalog import clear_projection
-from .commands import Actor, Conflict, CoreError, IntegrityError
+from .commands import read_document_fields, wire_document_fields, Actor, Conflict, CoreError, IntegrityError
 from .deletion_io import directory, exists, inspect_file, path_parts, quarantine, remove_empty, verify_at
-from .models import SourceIdentity, fingerprint
+from .models import DocumentIdentity, fingerprint
 from .prepared import decode_request
 from .retention import identity_digest
 
@@ -45,8 +45,8 @@ def _authorize(actor: Actor, collection: str) -> None:
         raise CoreError("source retention management is not authorized")
 
 
-def _source(library: Library, collection: str, source_id: str):
-    row=library.db.execute("SELECT * FROM sources WHERE id=? AND collection=?",(source_id,collection)).fetchone()
+def _document(library: Library, collection: str, document_id: str):
+    row=library.db.execute("SELECT * FROM documents WHERE id=? AND collection=?",(document_id,collection)).fetchone()
     if row is None:
         raise CoreError("unknown source")
     return row
@@ -72,74 +72,74 @@ def _manifest_digest(library: Library, version: str) -> str:
     return fingerprint([dict(a) for a in library._artifacts(version)])
 
 
-def _event(library: Library, collection: str, source_id: str, version: str, kind: str, *, retract_delivery: bool=True) -> None:
+def _event(library: Library, collection: str, document_id: str, version: str, kind: str, *, retract_delivery: bool=True) -> None:
     library.db.execute("INSERT OR IGNORE INTO lifecycle_events VALUES (?,?,?,?,?,?,?)",
-                       (uuid4().hex,collection,source_id,version,kind,_manifest_digest(library,version),_now()))
+                       (uuid4().hex,collection,document_id,version,kind,_manifest_digest(library,version),_now()))
     if retract_delivery:
         from .delivery import register_revocation
-        register_revocation(library,collection,source_id,version,kind)
+        register_revocation(library,collection,document_id,version,kind)
 
 
-def withdraw(library: Library, actor: Actor, source_id: str, expected_version: str,
+def withdraw(library: Library, actor: Actor, document_id: str, expected_version: str,
              collection: str="reference", *, delivery_policy: str="retract") -> dict:
     _authorize(actor,collection)
     from .collections import require_collection_writable
     require_collection_writable(library.db,collection)
-    source=_source(library,collection,source_id)
+    source=_document(library,collection,document_id)
     if source["current_version_id"]!=expected_version:
         raise Conflict("current version changed; inspect before withdrawing")
     if delivery_policy not in ("retract","preserve","cancel_pending"):raise ValueError("invalid withdrawal delivery policy")
     retract_delivery=delivery_policy=="retract"
     already_withdrawn=source["visibility"]=="withdrawn"
     if already_withdrawn and delivery_policy=="preserve":
-        return {"source_id":source_id,"status":"withdrawn","version_id":expected_version}
+        return {"document_id":document_id,"status":"withdrawn","version_id":expected_version}
     if source["visibility"] not in ("active","withdrawn") or _blockers(library,collection):
         raise Conflict("settle unfinished operations before withdrawal")
     from .author_views import invalidate, refresh_enabled
     from .semantic_notes import restore_current
     if not already_withdrawn:
-        restore_current(library,collection,source_id,expected_version)
-        invalidate(library,collection,source_id=source_id)
+        restore_current(library,collection,document_id,expected_version)
+        invalidate(library,collection,document_id=document_id)
     with library.db:
         # Historical receipts and exact bytes remain, but normal reads are fenced.
-        for row in library.db.execute("SELECT id FROM versions WHERE source_id=?",(source_id,)).fetchall():
-            _event(library,collection,source_id,row["id"],"withdraw",retract_delivery=retract_delivery)
+        for row in library.db.execute("SELECT id FROM versions WHERE document_id=?",(document_id,)).fetchall():
+            _event(library,collection,document_id,row["id"],"withdraw",retract_delivery=retract_delivery)
             if delivery_policy=="cancel_pending":
                 from .delivery import cancel_pending_offers
                 cancel_pending_offers(library.db,collection,row["id"])
         if retract_delivery:
             from .delivery import register_revocation
-            for row in library.db.execute("SELECT version_id FROM delivery_ext_transients WHERE collection=? AND source_id=?",
-                                          (collection,source_id)).fetchall():
-                register_revocation(library,collection,source_id,row["version_id"],"withdraw")
-        library.db.execute("UPDATE sources SET visibility='withdrawn' WHERE id=?",(source_id,))
-        clear_projection(library.db,source_id)
+            for row in library.db.execute("SELECT version_id FROM delivery_ext_transients WHERE collection=? AND document_id=?",
+                                          (collection,document_id)).fetchall():
+                register_revocation(library,collection,document_id,row["version_id"],"withdraw")
+        library.db.execute("UPDATE documents SET visibility='withdrawn' WHERE id=?",(document_id,))
+        clear_projection(library.db,document_id)
     refresh_enabled(library,collection)
-    return {"source_id":source_id,"status":"withdrawn","version_id":expected_version}
+    return {"document_id":document_id,"status":"withdrawn","version_id":expected_version}
 
 
 def withdrawn(library: Library, actor: Actor, collection: str="reference") -> list[dict]:
     _authorize(actor,collection)
-    return [dict(row) for row in library.db.execute("""SELECT id AS source_id,current_version_id AS version_id
-        FROM sources WHERE collection=? AND visibility='withdrawn' ORDER BY id LIMIT 1000""",(collection,))]
+    return [dict(row) for row in library.db.execute("""SELECT id AS document_id,current_version_id AS version_id
+        FROM documents WHERE collection=? AND visibility='withdrawn' ORDER BY id LIMIT 1000""",(collection,))]
 
 
-def _request_rows(library: Library, source_id: str) -> list[dict]:
+def _request_rows(library: Library, document_id: str) -> list[dict]:
     return [dict(row) for row in library.db.execute("""SELECT r.actor,r.collection,r.id,r.version_id,r.binding,
           a.parent_id,a.cache_key,a.relative_path
           FROM requests r JOIN versions v ON v.id=r.version_id
           LEFT JOIN acquisition_requests a ON (a.actor,a.collection,a.id)=(r.actor,r.collection,r.id)
-          WHERE v.source_id=? ORDER BY r.actor,r.id""",(source_id,))]
+          WHERE v.document_id=? ORDER BY r.actor,r.id""",(document_id,))]
 
 
-def _identity_set(library: Library, source) -> set[SourceIdentity]:
+def _identity_set(library: Library, source) -> set[DocumentIdentity]:
     db=library.db
-    values={SourceIdentity(source["namespace"],source["external_id"])}
-    for row in db.execute("SELECT namespace,external_id FROM aliases WHERE source_id=?",(source["id"],)):
-        values.add(SourceIdentity(row[0],row[1]))
+    values={DocumentIdentity(source["namespace"],source["external_id"])}
+    for row in db.execute("SELECT namespace,external_id FROM document_aliases WHERE document_id=?",(source["id"],)):
+        values.add(DocumentIdentity(row[0],row[1]))
     for row in db.execute("""SELECT o.observed_namespace,o.observed_external_id FROM observations o
-        JOIN versions v ON v.id=o.version_id WHERE v.source_id=?""",(source["id"],)):
-        values.add(SourceIdentity(row[0],row[1]))
+        JOIN versions v ON v.id=o.version_id WHERE v.document_id=?""",(source["id"],)):
+        values.add(DocumentIdentity(row[0],row[1]))
     return values
 
 
@@ -160,13 +160,13 @@ def _stage_entries(plan: dict) -> dict[str,int]:
     return blobs
 
 
-def _linked_staging(library: Library, collection: str, source_id: str, identities: set[SourceIdentity],
+def _linked_staging(library: Library, collection: str, document_id: str, identities: set[DocumentIdentity],
                     files: list[dict], blockers: list[str]) -> tuple[list[dict],list[str]]:
     db=library.db
     candidates=[]
     directories=[]
     originals={r[0] for r in db.execute("""SELECT DISTINCT a.sha256 FROM artifacts a
-        JOIN versions v ON v.id=a.version_id WHERE v.source_id=? AND a.role='original'""",(source_id,))}
+        JOIN versions v ON v.id=a.version_id WHERE v.document_id=? AND a.role='original'""",(document_id,))}
     for row in db.execute("""SELECT * FROM stage_candidates WHERE collection=? AND state IN ('inbox','filtered')
                             ORDER BY id""",(collection,)).fetchall():
         payloads=db.execute("SELECT * FROM stage_payloads WHERE candidate_id=? ORDER BY id",(row["id"],)).fetchall()
@@ -179,8 +179,8 @@ def _linked_staging(library: Library, collection: str, source_id: str, identitie
                 if plan["kind"]=="packets":
                     matches=[]
                     for i,p in enumerate(plan["packets"]):
-                        matches.append(SourceIdentity(**p["identity"]) in identities or
-                                       (i<len(baseline) and baseline[i] is not None and baseline[i][0]==source_id))
+                        matches.append(DocumentIdentity(**p["identity"]) in identities or
+                                       (i<len(baseline) and baseline[i] is not None and baseline[i][0]==document_id))
                     if any(matches):
                         linked=True
                         mixed |= not all(matches)
@@ -214,36 +214,36 @@ def _linked_staging(library: Library, collection: str, source_id: str, identitie
     return candidates,directories
 
 
-def plan_delete(library: Library, actor: Actor, source_id: str, collection: str="reference") -> dict:
+def plan_delete(library: Library, actor: Actor, document_id: str, collection: str="reference") -> dict:
     """Read only: no recovery, cleanup, new directories, reservations or fences."""
     _authorize(actor,collection)
     db=library.db
-    source=_source(library,collection,source_id)
+    source=_document(library,collection,document_id)
     blockers=_blockers(library,collection)
     if source["visibility"]=="deleting":
         blockers.append("source already has a deletion intent")
     versions=[{"id":r["id"],"fingerprint":r["fingerprint"]} for r in db.execute(
-        "SELECT id,fingerprint FROM versions WHERE source_id=? ORDER BY id",(source_id,))]
-    requests=_request_rows(library,source_id)
+        "SELECT id,fingerprint FROM versions WHERE document_id=? ORDER BY id",(document_id,))]
+    requests=_request_rows(library,document_id)
     identities=_identity_set(library,source)
     # Every physical path is checked against the complete authoritative owner
     # inventory, including observation-only artifacts and historical versions.
-    owners=db.execute("""SELECT 'version' AS plane,s.id AS source_id,s.collection,v.id AS owner,
+    owners=db.execute("""SELECT 'version' AS plane,s.id AS document_id,s.collection,v.id AS owner,
         '' AS actor,a.role,a.name,a.path,a.sha256,a.size
-        FROM artifacts a JOIN versions v ON v.id=a.version_id JOIN sources s ON s.id=v.source_id
-        WHERE a.path IN (SELECT a2.path FROM artifacts a2 JOIN versions v2 ON v2.id=a2.version_id WHERE v2.source_id=?
+        FROM artifacts a JOIN versions v ON v.id=a.version_id JOIN documents s ON s.id=v.document_id
+        WHERE a.path IN (SELECT a2.path FROM artifacts a2 JOIN versions v2 ON v2.id=a2.version_id WHERE v2.document_id=?
                          UNION SELECT oa.path FROM observation_artifacts oa JOIN observations o
                          ON (oa.actor,oa.collection,oa.request_id)=(o.actor,o.collection,o.request_id)
-                         JOIN versions v3 ON v3.id=o.version_id WHERE v3.source_id=?)
+                         JOIN versions v3 ON v3.id=o.version_id WHERE v3.document_id=?)
         UNION ALL SELECT 'observation',s.id,s.collection,o.request_id,o.actor,a.role,a.name,a.path,a.sha256,a.size
         FROM observation_artifacts a JOIN observations o
         ON (a.actor,a.collection,a.request_id)=(o.actor,o.collection,o.request_id)
-        JOIN versions v ON v.id=o.version_id JOIN sources s ON s.id=v.source_id
-        WHERE a.path IN (SELECT a2.path FROM artifacts a2 JOIN versions v2 ON v2.id=a2.version_id WHERE v2.source_id=?
+        JOIN versions v ON v.id=o.version_id JOIN documents s ON s.id=v.document_id
+        WHERE a.path IN (SELECT a2.path FROM artifacts a2 JOIN versions v2 ON v2.id=a2.version_id WHERE v2.document_id=?
                          UNION SELECT oa.path FROM observation_artifacts oa JOIN observations o2
                          ON (oa.actor,oa.collection,oa.request_id)=(o2.actor,o2.collection,o2.request_id)
-                         JOIN versions v3 ON v3.id=o2.version_id WHERE v3.source_id=?)
-        ORDER BY path,plane,source_id,owner,actor,role,name""",(source_id,)*4).fetchall()
+                         JOIN versions v3 ON v3.id=o2.version_id WHERE v3.document_id=?)
+        ORDER BY path,plane,document_id,owner,actor,role,name""",(document_id,)*4).fetchall()
     paths={}
     for row in owners:
         paths.setdefault(row["path"],[]).append(dict(row))
@@ -251,10 +251,10 @@ def plan_delete(library: Library, actor: Actor, source_id: str, collection: str=
     from .library import legacy_owned_path
     from .storage_layout import native_note_path, native_asset_path
     adopted=bool(db.execute("""SELECT 1 FROM artifacts a JOIN versions v ON v.id=a.version_id
-                              WHERE v.source_id=? AND a.role='legacy_representation'""",(source_id,)).fetchone())
+                              WHERE v.document_id=? AND a.role='legacy_representation'""",(document_id,)).fetchone())
     for path,refs in sorted(paths.items()):
         first=refs[0]
-        exclusive=all(r["source_id"]==source_id for r in refs)
+        exclusive=all(r["document_id"]==document_id for r in refs)
         entry={"root":"library","path":path,"sha256":first["sha256"],"size":first["size"],
                "owners":refs,"action":"delete" if exclusive else "preserve"}
         files.append(entry)
@@ -264,7 +264,7 @@ def plan_delete(library: Library, actor: Actor, source_id: str, collection: str=
             if not exclusive or len(refs)!=1:
                 blockers.append("canonical Markdown has conflicting owners: "+path)
             parts=path_parts(path)
-            native=(len(parts)==4 and parts[0]==collection and parts[2]==source_id
+            native=(len(parts)==4 and parts[0]==collection and parts[2]==document_id
                     and parts[3] in {"document.md",".version-"+first["owner"]+".md"})
             legacy=(adopted and legacy_owned_path(collection,path)
                     and parts[-1].lower().endswith(".md")
@@ -279,8 +279,8 @@ def plan_delete(library: Library, actor: Actor, source_id: str, collection: str=
                 blockers.append("unexpected registered artifact path: "+path)
     # The visible enrichment is owned separately; include it in the same
     # exact confirmation and durable quarantine/purge, not an untracked file.
-    projection=db.execute("SELECT * FROM semantic_note_projections WHERE collection=? AND source_id=?",
-                          (collection,source_id)).fetchone()
+    projection=db.execute("SELECT * FROM semantic_note_projections WHERE collection=? AND document_id=?",
+                          (collection,document_id)).fetchone()
     if projection:
         path=projection["path"]
         accepted=db.execute("""SELECT path FROM artifacts WHERE version_id=?
@@ -293,7 +293,7 @@ def plan_delete(library: Library, actor: Actor, source_id: str, collection: str=
         if (path in paths or db.execute("SELECT 1 FROM artifacts WHERE path=? UNION ALL SELECT 1 FROM observation_artifacts WHERE path=?",
                                        (path,path)).fetchone()):
             blockers.append("semantic projection has conflicting ownership: "+path)
-        owner={"plane":"semantic","source_id":source_id,"collection":collection,
+        owner={"plane":"semantic","document_id":document_id,"collection":collection,
                "owner":projection["version_id"],"actor":"","role":"semantic_markdown","name":"document.md",
                "path":path,"sha256":projection["sha256"],"size":projection["size"]}
         files.append({"root":"library","path":path,"sha256":projection["sha256"],"size":projection["size"],
@@ -310,18 +310,18 @@ def plan_delete(library: Library, actor: Actor, source_id: str, collection: str=
             blockers.append("completed acquisition still has private work bytes; replay it before deletion")
         parent_row=db.execute("SELECT cache_key FROM acquisition_requests WHERE actor=? AND collection=? AND id=?",
                               (actor_id,collection,parent)).fetchone()
-        siblings=[dict(r) for r in db.execute("""SELECT a.id,r.version_id,v.source_id FROM acquisition_requests a
+        siblings=[dict(r) for r in db.execute("""SELECT a.id,r.version_id,v.document_id FROM acquisition_requests a
             LEFT JOIN requests r ON (a.actor,a.collection,a.id)=(r.actor,r.collection,r.id)
             LEFT JOIN versions v ON v.id=r.version_id WHERE a.actor=? AND a.collection=? AND a.parent_id=?
             ORDER BY a.ordinal""",(actor_id,collection,parent))]
         groups.append({"actor":actor_id,"id":parent,"cache_key":parent_row["cache_key"],
                        "plan_digest":fingerprint(json.loads(group["plan"])),"children":siblings})
-    candidates,dirs=_linked_staging(library,collection,source_id,identities,files,blockers)
+    candidates,dirs=_linked_staging(library,collection,document_id,identities,files,blockers)
     # Transient custody is an independently verified state directory, not
     # a vault representation. Include its exact ownership in the plan.
     transients=[]
-    for record in db.execute("SELECT * FROM delivery_ext_transients WHERE collection=? AND source_id=? ORDER BY version_id",
-                             (collection,source_id)).fetchall():
+    for record in db.execute("SELECT * FROM delivery_ext_transients WHERE collection=? AND document_id=? ORDER BY version_id",
+                             (collection,document_id)).fetchall():
         transients.append({"version_id":record["version_id"],"state":record["state"]})
         if record["state"]!="owned":
             continue
@@ -348,7 +348,7 @@ def plan_delete(library: Library, actor: Actor, source_id: str, collection: str=
             blockers.append("cannot verify "+entry["root"]+":"+entry["path"]+": "+str(exc))
     # A source without a registered note for every accepted version is not
     # a valid deletion target, even if it currently has no files on disk.
-    notes={r["owner"] for r in owners if r["source_id"]==source_id and r["plane"]=="version" and r["role"]=="markdown"}
+    notes={r["owner"] for r in owners if r["document_id"]==document_id and r["plane"]=="version" and r["role"]=="markdown"}
     if not versions or notes!={v["id"] for v in versions}:
         blockers.append("incomplete canonical version manifest")
     from .delivery import deletion_inventory
@@ -362,59 +362,59 @@ def plan_delete(library: Library, actor: Actor, source_id: str, collection: str=
     rejected_examples=[dict(r) for r in db.execute("""SELECT candidate_id,identity_digest
         FROM stage_rejected_examples WHERE collection=? AND identity_digest IN
         (SELECT value FROM json_each(?)) ORDER BY candidate_id""",(collection,json.dumps(digests)))]
-    plan={"installation_id":library.installation.id,"collection":collection,"source_id":source_id,
-          "consumer_deliveries":deletion_inventory(db,collection,source_id),
+    plan={"installation_id":library.installation.id,"collection":collection,"document_id":document_id,
+          "consumer_deliveries":deletion_inventory(db,collection,document_id),
           "visibility":source["visibility"],"current_version_id":source["current_version_id"],
           "versions":versions,"requests":requests,"groups":groups,"candidates":candidates,
           "staging_directories":dirs,"transients":transients,"identity_digests":digests,"rejected_examples":rejected_examples,
           "files":files,"generated_views_to_invalidate":generated_views,"blockers":sorted(set(blockers))}
-    return {**plan,"digest":fingerprint(plan),"can_delete":not blockers}
+    return {**plan,"digest":fingerprint(wire_document_fields(plan)),"can_delete":not blockers}
 
 
 def _summary(plan: dict) -> dict:
-    return {"source_id":plan["source_id"],"versions":len(plan["versions"]),
+    return {"document_id":plan["document_id"],"versions":len(plan["versions"]),
             "deleted_files":sum(e["action"]=="delete" for e in plan["files"]),
             "preserved_shared_files":sum(e["action"]=="preserve" for e in plan["files"]),
             "discarded_candidates":len(plan["candidates"]),"revoked_groups":len(plan["groups"]),
             "affected_consumer_deliveries":len(plan["consumer_deliveries"])}
 
 
-def delete(library: Library, actor: Actor, source_id: str, digest: str, collection: str="reference") -> dict:
+def delete(library: Library, actor: Actor, document_id: str, digest: str, collection: str="reference") -> dict:
     _authorize(actor,collection)
     from .collections import require_collection_writable
     require_collection_writable(library.db,collection)
     db=library.db
-    previous=db.execute("SELECT * FROM deletion_operations WHERE source_id=? AND collection=?",
-                        (source_id,collection)).fetchone()
+    previous=db.execute("SELECT * FROM deletion_operations WHERE document_id=? AND collection=?",
+                        (document_id,collection)).fetchone()
     if previous:
         if previous["digest"]!=digest:
             raise Conflict("deletion confirmation differs from recorded operation")
         if previous["status"]!="completed":
             _finish(library,previous)
         row=db.execute("SELECT * FROM deletion_operations WHERE id=?",(previous["id"],)).fetchone()
-        return {"operation_id":row["id"],"status":row["status"],**json.loads(row["summary"])}
-    plan=plan_delete(library,actor,source_id,collection)
+        return {"operation_id":row["id"],"status":row["status"],**read_document_fields(json.loads(row["summary"]))}
+    plan=plan_delete(library,actor,document_id,collection)
     if plan["digest"]!=digest:
         raise Conflict("deletion plan is stale; inspect a new plan")
     if not plan["can_delete"]:
         raise Conflict("deletion has blockers; resolve them and inspect a new plan")
     from .author_views import invalidate
-    invalidate(library,collection,source_id=source_id)
+    invalidate(library,collection,document_id=document_id)
     operation=uuid4().hex
     with db:
         db.execute("INSERT INTO deletion_operations VALUES (?,?,?,?,'pending',?,?,?,NULL)",
-                   (operation,collection,source_id,digest,_json(plan),_json(_summary(plan)),_now()))
-        db.execute("UPDATE sources SET visibility='deleting' WHERE id=?",(source_id,))
-        clear_projection(db,source_id)
+                   (operation,collection,document_id,digest,_json(wire_document_fields(plan)),_json(wire_document_fields(_summary(plan))),_now()))
+        db.execute("UPDATE documents SET visibility='deleting' WHERE id=?",(document_id,))
+        clear_projection(db,document_id)
         for version in plan["versions"]:
-            _event(library,collection,source_id,version["id"],"delete")
+            _event(library,collection,document_id,version["id"],"delete")
         from .delivery import register_revocation
         for record in plan.get("transients",[]):
-            register_revocation(library,collection,source_id,record["version_id"],"delete")
+            register_revocation(library,collection,document_id,record["version_id"],"delete")
         for item in plan["identity_digests"]:
-            db.execute("INSERT INTO suppressed_identities VALUES (?,?,?)",(collection,item,source_id))
+            db.execute("INSERT INTO suppressed_identities VALUES (?,?,?)",(collection,item,document_id))
         for key in sorted({r["cache_key"] for r in [*plan["requests"],*plan["groups"]] if r["cache_key"]}):
-            db.execute("INSERT OR IGNORE INTO suppressed_acquisitions VALUES (?,?,?)",(collection,key,source_id))
+            db.execute("INSERT OR IGNORE INTO suppressed_acquisitions VALUES (?,?,?)",(collection,key,document_id))
         for candidate in plan["candidates"]:
             db.execute("UPDATE stage_candidates SET state='discarding',revision=revision+1,updated_at=? WHERE id=?",
                        (_now(),candidate["id"]))
@@ -461,7 +461,7 @@ def _batch_plans(library: Library, actor: Actor, selection: tuple[tuple[str,str]
                 # A file shared only by selected sources is exclusive to the
                 # batch. The last of its owners will delete it, not the first.
                 exclusive=entry["action"]=="delete" or (
-                    entry["root"]=="library" and all(o["source_id"] in selected for o in entry["owners"]))
+                    entry["root"]=="library" and all(o["document_id"] in selected for o in entry["owners"]))
                 files[key]={k:entry[k] for k in ("root","path","sha256","size")}
                 files[key]["action"]="delete" if exclusive else "preserve"
                 if exclusive and entry["action"]=="preserve":
@@ -496,7 +496,7 @@ def _within_batch_plan(approved: dict, current: dict, selected: set[str]) -> boo
     Never admit additional source versions, evidence, staging or delivery
     targets, or a file not covered by the original confirmation.
     """
-    for key in ("source_id","collection","visibility","current_version_id","versions",
+    for key in ("document_id","collection","visibility","current_version_id","versions",
                 "identity_digests","consumer_deliveries"):
         if current[key]!=approved[key]:
             return False
@@ -515,7 +515,7 @@ def _within_batch_plan(approved: dict, current: dict, selected: set[str]) -> boo
                 or any(owner not in old["owners"] for owner in entry["owners"])):
             return False
         if entry["action"]=="delete" and old["action"]!="delete" and (
-                entry["root"]!="library" or any(owner["source_id"] not in selected for owner in old["owners"])):
+                entry["root"]!="library" or any(owner["document_id"] not in selected for owner in old["owners"])):
             return False
     return True
 
@@ -537,9 +537,9 @@ def delete_batch(library: Library, actor: Actor, selection: tuple[tuple[str,str]
     results=[]
     error=None
     for approved in plans:
-        source=approved["source_id"]
+        source=approved["document_id"]
         if error is not None:
-            results.append({"source_id":source,"status":"not_attempted"})
+            results.append({"document_id":source,"status":"not_attempted"})
             continue
         try:
             current=plan_delete(library,actor,source,collection) if results else approved
@@ -548,13 +548,13 @@ def delete_batch(library: Library, actor: Actor, selection: tuple[tuple[str,str]
             results.append(delete(library,actor,source,current["digest"],collection))
         except (CoreError,OSError,ValueError) as exc:
             operation=library.db.execute(
-                "SELECT * FROM deletion_operations WHERE collection=? AND source_id=?",(collection,source)).fetchone()
+                "SELECT * FROM deletion_operations WHERE collection=? AND document_id=?",(collection,source)).fetchone()
             error=str(exc)[:2048]
             if operation and operation["status"]=="completed":
                 results.append({"operation_id":operation["id"],"status":"completed",
-                                **json.loads(operation["summary"])})
+                                **read_document_fields(json.loads(operation["summary"]))})
             else:
-                results.append({"source_id":source,"status":"recovery_required" if operation else "failed"})
+                results.append({"document_id":source,"status":"recovery_required" if operation else "failed"})
     completed=sum(item["status"]=="completed" for item in results)
     return {"status":"completed" if completed==len(plans) and error is None else "partial",
             "completed":completed,"items":results,"error":error}
@@ -622,7 +622,7 @@ def _revoke(db,actor: str,collection: str,request_id: str) -> None:
 
 def _purge_registry(library: Library, operation, plan: dict) -> None:
     db=library.db
-    source=operation["source_id"]
+    source=operation["document_id"]
     collection=operation["collection"]
     with db:
         # Promotion groups can span several sources. Revoke only the parent
@@ -660,12 +660,12 @@ def _purge_registry(library: Library, operation, plan: dict) -> None:
             db.execute("""UPDATE delivery_ext_transients SET state='purged',plan=NULL,byte_size=0
                 WHERE collection=? AND version_id=?""",(collection,record["version_id"]))
         clear_projection(db,source)
-        db.execute("DELETE FROM tweet_match_index WHERE source_id=?",(source,))
-        db.execute("DELETE FROM aliases WHERE source_id=?",(source,))
-        db.execute("UPDATE sources SET current_version_id=NULL WHERE id=?",(source,))
-        db.execute("DELETE FROM artifacts WHERE version_id IN (SELECT id FROM versions WHERE source_id=?)",(source,))
-        db.execute("DELETE FROM versions WHERE source_id=?",(source,))
-        db.execute("DELETE FROM sources WHERE id=?",(source,))
+        db.execute("DELETE FROM tweet_match_index WHERE document_id=?",(source,))
+        db.execute("DELETE FROM document_aliases WHERE document_id=?",(source,))
+        db.execute("UPDATE documents SET current_version_id=NULL WHERE id=?",(source,))
+        db.execute("DELETE FROM artifacts WHERE version_id IN (SELECT id FROM versions WHERE document_id=?)",(source,))
+        db.execute("DELETE FROM versions WHERE document_id=?",(source,))
+        db.execute("DELETE FROM documents WHERE id=?",(source,))
         db.execute("DELETE FROM deletion_files WHERE operation_id=?",(operation["id"],))
         db.execute("UPDATE deletion_operations SET status='completed',plan=NULL,completed_at=? WHERE id=?",
                    (_now(),operation["id"]))
@@ -674,10 +674,10 @@ def _purge_registry(library: Library, operation, plan: dict) -> None:
 def _finish(library: Library, operation) -> None:
     if operation["status"]=="completed":
         return
-    plan=json.loads(operation["plan"])
+    plan=read_document_fields(json.loads(operation["plan"]))
     op=operation["id"]
     db=library.db
-    if fingerprint({k:v for k,v in plan.items() if k not in {"digest","can_delete"}})!=operation["digest"]:
+    if fingerprint(wire_document_fields({k:v for k,v in plan.items() if k not in {"digest","can_delete"}}))!=operation["digest"]:
         raise IntegrityError("deletion intent digest mismatch")
     roots={"library":library.installation.library,"state":library.installation.state}
     locations={"library":(".docsrc",),"state":("staging",)}

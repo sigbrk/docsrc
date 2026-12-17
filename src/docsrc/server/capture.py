@@ -27,7 +27,7 @@ from docsrc.core.delivery import version_delivery_state
 from docsrc.core.intake import acquire_steps
 from docsrc.core.io_steps import run_inline
 from docsrc.core.library import Library
-from docsrc.core.models import AcquisitionRequest, AdmissionPolicy, Artifact, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity, fingerprint, sha256
+from docsrc.core.models import AcquisitionRequest, AdmissionPolicy, Artifact, DocumentMetadata, DocumentPacket, Provenance, DocumentIdentity, fingerprint, sha256
 from docsrc.core.filesystem import verify
 from docsrc.core.prepared import decode_packet,decode_request
 from docsrc.core.staging import Staging, evicted
@@ -197,7 +197,7 @@ def _packet(item: Item, locator: str | None, scope: str, tags: tuple[str,...],
     # Supplied snapshots are observations, not independently verified full
     # provider records. A partial browser snapshot must not replace a complete
     # native tweet or transcript. Later identity reconciliation is explicit.
-    identity=SourceIdentity("browser_snapshot",fingerprint({"locator":locator,"scope":scope,"sha256":sha256(data)}))
+    identity=DocumentIdentity("browser_snapshot",fingerprint({"locator":locator,"scope":scope,"sha256":sha256(data)}))
     name="browser.md" if snapshot and snapshot.format=="markdown" else "browser.txt"
     title=item.metadata.get("title") or ("Browser capture" if locator else "Supplied text")
     author=item.metadata.get("author")
@@ -378,13 +378,13 @@ def capture_status(library: Library,actor: Actor,capture_id: str,collection: str
                 receipt_args=None
         if receipt_args:
             records=db.execute("""SELECT r.id,r.status,v.id AS version_id,v.coverage,s.visibility
-                FROM requests r JOIN versions v ON v.id=r.version_id JOIN sources s ON s.id=v.source_id
+                FROM requests r JOIN versions v ON v.id=r.version_id JOIN documents s ON s.id=v.document_id
                 WHERE r.actor=? AND r.collection=? AND r.id=?""",receipt_args).fetchall()
             if not records and db.execute("""SELECT 1 FROM acquisition_groups
                 WHERE actor=? AND collection=? AND id=? AND completed_at IS NOT NULL""",receipt_args).fetchone():
                 records=db.execute("""SELECT r.id,r.status,v.id AS version_id,v.coverage,s.visibility
                     FROM acquisition_requests a JOIN requests r ON (a.actor,a.collection,a.id)=(r.actor,r.collection,r.id)
-                    JOIN versions v ON v.id=r.version_id JOIN sources s ON s.id=v.source_id
+                    JOIN versions v ON v.id=r.version_id JOIN documents s ON s.id=v.document_id
                     WHERE a.actor=? AND a.collection=? AND a.parent_id=? ORDER BY a.ordinal""",receipt_args).fetchall()
             if records and any(r["visibility"]!="active" for r in records):
                 result.update(processing_state="dismissed",reference_state="withdrawn",retention="unavailable",

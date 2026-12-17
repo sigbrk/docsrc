@@ -84,10 +84,10 @@ class ProviderTest(unittest.TestCase):
             self.assertEqual(direct.version_id,doi.version_id)
             self.assertEqual(doi.status,"duplicate")
             self.assertEqual(lib.read_observation_artifact(LOCAL_OWNER,"reference","doi","provider_response","doi-search.json"),SEARCH)
-            self.assertEqual(lib.read_artifact(LOCAL_OWNER,doi.source_id,doi.version_id,"provider_record","pubmed.xml"),XML)
+            self.assertEqual(lib.read_artifact(LOCAL_OWNER,doi.document_id,doi.version_id,"provider_record","pubmed.xml"),XML)
             self.assertEqual(len(lib.list(LOCAL_OWNER)),1)
             self.assertEqual(lib.list(LOCAL_OWNER)[0]["coverage"],"bibliographic_record")
-            self.assertEqual(len(lib.versions(LOCAL_OWNER,doi.source_id)),1)
+            self.assertEqual(len(lib.versions(LOCAL_OWNER,doi.document_id)),1)
 
     def test_crossref_only_and_ambiguous_or_wrong_doi(self):
         with open_installation(self.state) as (i, db):
@@ -97,8 +97,8 @@ class ProviderTest(unittest.TestCase):
                 self.assertEqual(get.call_count,2)
             self.assertEqual(lib.list(LOCAL_OWNER)[0]["namespace"],"doi")
             self.assertEqual(lib.list(LOCAL_OWNER)[0]["metadata"]["authors"],["A Writer"])
-            self.assertEqual(lib.read_artifact(LOCAL_OWNER,receipt.source_id,receipt.version_id,"provider_record","crossref.json"),CROSSREF)
-            note=lib.read_markdown(LOCAL_OWNER,receipt.source_id)
+            self.assertEqual(lib.read_artifact(LOCAL_OWNER,receipt.document_id,receipt.version_id,"provider_record","crossref.json"),CROSSREF)
+            note=lib.read_markdown(LOCAL_OWNER,receipt.document_id)
             self.assertIn(b"Supplied abstract",note)
             self.assertNotIn(b"hidden()",note)
             with patch("docsrc.acquisition.providers.fetch",return_value=b'{"esearchresult":{"count":"2","idlist":["7","8"]}}'):
@@ -174,11 +174,11 @@ class ProviderTest(unittest.TestCase):
             lib=Library(i,db)
             feed=acquire(lib,LOCAL_OWNER,self.command("feed",FEED_URL))
             pod=acquire(lib,LOCAL_OWNER,self.command("podcast",FEED_URL,profile="podcast",episode="episode-1",language="en",podcast_transcript=True))
-            self.assertEqual(pod.items[0].source_id,feed.items[0].source_id)
+            self.assertEqual(pod.items[0].document_id,feed.items[0].document_id)
             self.assertEqual(fetch.call_count,3)
             r=pod.items[0]
-            self.assertEqual(lib.read_artifact(LOCAL_OWNER,r.source_id,r.version_id,"transcript","episode.vtt"),VTT)
-            self.assertIn(b"Episode transcript words",lib.read_markdown(LOCAL_OWNER,r.source_id))
+            self.assertEqual(lib.read_artifact(LOCAL_OWNER,r.document_id,r.version_id,"transcript","episode.vtt"),VTT)
+            self.assertIn(b"Episode transcript words",lib.read_markdown(LOCAL_OWNER,r.document_id))
             with self.assertRaisesRegex(CoreError,"no unique"):
                 acquire(lib,LOCAL_OWNER,self.command("unknown",FEED_URL,profile="podcast",episode="missing"))
 
@@ -188,18 +188,18 @@ class ProviderTest(unittest.TestCase):
         with open_installation(self.state) as (i,db), patch("docsrc.acquisition.providers.fetch",side_effect=AssertionError("supplied evidence must not retrieve")):
             lib=Library(i,db)
             packet=acquire(lib,LOCAL_OWNER,self.command("reddit","https://old.reddit.com/r/test/comments/abc123/title/",evidence=(supplied,)))
-            note=lib.read_markdown(LOCAL_OWNER,packet.source_id)
+            note=lib.read_markdown(LOCAL_OWNER,packet.document_id)
             self.assertIn(b"Focal post body",note)
             self.assertIn(b"Separate discussion",note)
             self.assertIn(b"Nested reply",note)
             self.assertIn(b"parent t1",note)
-            self.assertEqual(lib.read_artifact(LOCAL_OWNER,packet.source_id,packet.version_id,"provider_record","reddit.json"),raw)
+            self.assertEqual(lib.read_artifact(LOCAL_OWNER,packet.document_id,packet.version_id,"provider_record","reddit.json"),raw)
             duplicate=acquire(lib,LOCAL_OWNER,self.command("reddit-canonical","https://www.reddit.com/comments/abc123/",evidence=(supplied,)))
             self.assertEqual(packet.version_id,duplicate.version_id)
             with self.assertRaises(ValueError):
                 acquire(lib,LOCAL_OWNER,self.command("wrong-reddit","https://www.reddit.com/comments/xyz/",evidence=(supplied,)))
             pub=acquire(lib,LOCAL_OWNER,self.command("supplied-pubmed",PUBMED,evidence=(Artifact("provider_record","record.xml","application/xml",XML),)))
-            self.assertEqual(lib.read_artifact(LOCAL_OWNER,pub.source_id,pub.version_id,"provider_record","pubmed.xml"),XML)
+            self.assertEqual(lib.read_artifact(LOCAL_OWNER,pub.document_id,pub.version_id,"provider_record","pubmed.xml"),XML)
             self.assertEqual(len(lib.list(LOCAL_OWNER)),2)
 
     def test_reddit_denial_does_not_fallback(self):
@@ -207,7 +207,7 @@ class ProviderTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"access denied"):
                 acquire(Library(i,db),LOCAL_OWNER,self.command("denied","https://www.reddit.com/comments/abc123/"))
             fetch.assert_called_once()
-            self.assertEqual(db.execute("SELECT count(*) FROM sources").fetchone()[0],0)
+            self.assertEqual(db.execute("SELECT count(*) FROM documents").fetchone()[0],0)
 
     def test_tombstones_do_not_replace_saved_item(self):
         feed=b'<feed xmlns="http://www.w3.org/2005/Atom" xmlns:at="http://purl.org/atompub/tombstones/1.0"><entry><id>a</id><title>A</title></entry></feed>'
@@ -231,7 +231,7 @@ class ProviderTest(unittest.TestCase):
             lib=Library(i,db)
             receipt=acquire(lib,LOCAL_OWNER,IntakeRequest("linked","reference",AdmissionPolicy.AUTO_SAVE,discovery.input))
             fetch.assert_called_once()
-            self.assertEqual(lib.read_artifact(LOCAL_OWNER,receipt.source_id,receipt.version_id,"provider_record","pubmed.xml"),XML)
+            self.assertEqual(lib.read_artifact(LOCAL_OWNER,receipt.document_id,receipt.version_id,"provider_record","pubmed.xml"),XML)
             self.assertEqual(lib.read_observation_artifact(LOCAL_OWNER,"reference","linked","provider_response","feed.xml"),raw)
 
     def test_cli_supplied_record(self):

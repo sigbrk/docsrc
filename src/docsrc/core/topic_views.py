@@ -37,8 +37,8 @@ def is_topic_page(collection: str, value: str) -> bool:
                  or (directory is not None and p.parent == directory / "topics")))
 
 
-def source_marker(source_id: str) -> bytes:
-    return ("<!-- docsrc-source: " + source_id + " ").encode("ascii")
+def document_marker(document_id: str) -> bytes:
+    return ("<!-- docsrc-source: " + document_id + " ").encode("ascii")
 
 
 def _name(topic) -> str:
@@ -72,61 +72,61 @@ def render(library, collection: str, folders: dict[str,str] | None = None) -> di
         return {}
     # One row per active classified source; no repeated source body in the
     # projection. Incomplete section-only results are not document summaries.
-    rows = library.db.execute("""SELECT s.id AS source_id,v.id AS version_id,
+    rows = library.db.execute("""SELECT s.id AS document_id,v.id AS version_id,
         v.metadata,c.date_key,sc.summary,a.path AS accepted_path,a.sha256 AS markdown_sha256
-        FROM semantic_classifications sc JOIN sources s
-        ON (s.collection,s.id,s.current_version_id)=(sc.collection,sc.source_id,sc.version_id)
+        FROM semantic_classifications sc JOIN documents s
+        ON (s.collection,s.id,s.current_version_id)=(sc.collection,sc.document_id,sc.version_id)
         JOIN versions v ON v.id=sc.version_id
-        JOIN library_catalog c ON c.source_id=s.id AND c.version_id=v.id
+        JOIN library_catalog c ON c.document_id=s.id AND c.version_id=v.id
         JOIN artifacts a ON a.version_id=v.id AND a.role='markdown'
         WHERE sc.collection=? AND s.visibility='active'
         AND EXISTS (SELECT 1 FROM semantic_topic_assignments t
-                    WHERE (t.collection,t.source_id)=(sc.collection,sc.source_id))
+                    WHERE (t.collection,t.document_id)=(sc.collection,sc.document_id))
         ORDER BY c.date_key='',c.date_key,s.id LIMIT ?""",(collection,MAX_SOURCES+1)).fetchall()
     if len(rows)>MAX_SOURCES:
         raise CoreError("topic views exceed source budget")
-    by_source = {r["source_id"]:dict(r) for r in rows}
+    by_source = {r["document_id"]:dict(r) for r in rows}
     assignments: dict[str,set[str]] = defaultdict(set)
     assignment_count=0
-    for r in library.db.execute("""SELECT a.source_id,a.topic_id FROM semantic_topic_assignments a
-        JOIN semantic_classifications sc ON (sc.collection,sc.source_id)=(a.collection,a.source_id)
-        JOIN sources s ON (s.collection,s.id,s.current_version_id)=(sc.collection,sc.source_id,sc.version_id)
-        WHERE a.collection=? AND s.visibility='active' ORDER BY a.source_id,a.topic_id LIMIT ?""",
+    for r in library.db.execute("""SELECT a.document_id,a.topic_id FROM semantic_topic_assignments a
+        JOIN semantic_classifications sc ON (sc.collection,sc.document_id)=(a.collection,a.document_id)
+        JOIN documents s ON (s.collection,s.id,s.current_version_id)=(sc.collection,sc.document_id,sc.version_id)
+        WHERE a.collection=? AND s.visibility='active' ORDER BY a.document_id,a.topic_id LIMIT ?""",
         (collection,MAX_MEMBERSHIPS+1)):
         assignment_count+=1
         if assignment_count>MAX_MEMBERSHIPS:
             raise CoreError("topic views exceed membership budget")
-        if r["source_id"] not in by_source:
+        if r["document_id"] not in by_source:
             raise IntegrityError("topic membership lacks a current catalog source")
         topic=taxonomy.by_id.get(r["topic_id"])
         if topic is None:
             raise IntegrityError("topic membership lacks taxonomy definition")
         parts=topic.path.split("/")
         for n in range(1,len(parts)+1):
-            assignments[r["source_id"]].add(taxonomy.by_path["/".join(parts[:n])].id)
-        if len(assignments[r["source_id"]])>len(taxonomy.by_id):
+            assignments[r["document_id"]].add(taxonomy.by_path["/".join(parts[:n])].id)
+        if len(assignments[r["document_id"]])>len(taxonomy.by_id):
             raise IntegrityError("invalid topic hierarchy")
     authors: dict[str,dict[str,str]] = defaultdict(dict)
-    for row in library.db.execute("""SELECT u.source_id,u.author_key,u.display
-        FROM library_authors u JOIN semantic_classifications sc ON sc.source_id=u.source_id
-        JOIN sources s ON (s.collection,s.id,s.current_version_id)=(sc.collection,sc.source_id,sc.version_id)
-        WHERE sc.collection=? AND s.visibility='active' ORDER BY u.source_id,u.author_key""",(collection,)):
-        if row["source_id"] in by_source:
-            authors[row["source_id"]][row["author_key"]]=row["display"]
+    for row in library.db.execute("""SELECT u.document_id,u.author_key,u.display
+        FROM library_authors u JOIN semantic_classifications sc ON sc.document_id=u.document_id
+        JOIN documents s ON (s.collection,s.id,s.current_version_id)=(sc.collection,sc.document_id,sc.version_id)
+        WHERE sc.collection=? AND s.visibility='active' ORDER BY u.document_id,u.author_key""",(collection,)):
+        if row["document_id"] in by_source:
+            authors[row["document_id"]][row["author_key"]]=row["display"]
     groups: dict[tuple[str | None,str],list[dict]] = defaultdict(list)
     displays={}
     memberships=0
-    for source_id,row in by_source.items():
-        if not assignments[source_id]:
+    for document_id,row in by_source.items():
+        if not assignments[document_id]:
             raise IntegrityError("missing topic membership")
-        library.read_markdown(actor,source_id,collection,version_id=row["version_id"])
-        row["path"]=visible_path(library,collection,source_id,row["version_id"],row["accepted_path"])
+        library.read_markdown(actor,document_id,collection,version_id=row["version_id"])
+        row["path"]=visible_path(library,collection,document_id,row["version_id"],row["accepted_path"])
         row["title"]=sx_line(json.loads(row["metadata"])["title"])
-        for key in authors[source_id]:
-            label=authors[source_id][key]
+        for key in authors[document_id]:
+            label=authors[document_id][key]
             displays[key]=min(displays.get(key,label),label)
-        for tid in sorted(assignments[source_id]):
-            for key in (None,*authors[source_id]):
+        for tid in sorted(assignments[document_id]):
+            for key in (None,*authors[document_id]):
                 groups[(key,tid)].append(row)
                 memberships+=1
                 if memberships>MAX_MEMBERSHIPS or len(groups)>MAX_PAGES:
@@ -165,7 +165,7 @@ def render(library, collection: str, folders: dict[str,str] | None = None) -> di
         lines.append("## Sources")
         for row in members:
             lines.extend([
-                "<!-- docsrc-source: "+row["source_id"]+" "+row["version_id"]+" -->",
+                "<!-- docsrc-source: "+row["document_id"]+" "+row["version_id"]+" -->",
                 "### "+(row["date_key"] or "Unknown date")+" — "+markdown_text(row["title"]),
                 relative_wikilink(row["path"],path,"Original source")+" · Version "+row["version_id"],
                 markdown_text(row["summary"]),

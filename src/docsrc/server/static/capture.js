@@ -404,7 +404,7 @@ async function refreshNavigationCounts(force=false){
     }
     if(Number.isSafeInteger(counts.library)&&counts.library>=0){
       const el=field("library-nav-count");el.textContent=compactCount(counts.library);
-      el.title=formatNumber(counts.library)+" active sources";el.hidden=counts.library===0;
+      el.title=formatNumber(counts.library)+" active documents";el.hidden=counts.library===0;
     }
     const displayed=renderNavigationStaging();
     return displayed===null?counts:{...counts,staging:displayed};
@@ -530,16 +530,16 @@ async function overview() {
   quietText(htext,needsAttention?"Inspect pending work and reconcile the library before retrying affected operations.":"The registry reports no interrupted operations requiring recovery.");
   if(needsAttention)overviewAction(health,"Inspect operations","operations-page");
   const metrics=append(panel,"div","");metrics.className="metric-grid";
-  metricCard(metrics,"Saved sources",formatNumber(data.sources),formatNumber(data.versions)+" accepted versions","good",["Browse library",()=>showPage("library-page")]);
+  metricCard(metrics,"Saved documents",formatNumber(data.sources),formatNumber(data.versions)+" accepted versions","good",["Browse library",()=>showPage("library-page")]);
   metricCard(metrics,"Staging Inbox",formatNumber(data.staging.inbox_items),"Awaiting review",data.staging.inbox_items?"warn":"neutral",["Review staging",()=>showPage("staging-page")]);
-  metricCard(metrics,"Semantically indexed",formatNumber(index.indexed),"Of "+formatNumber(index.active_sources)+" active sources","accent",["Manage indexing",()=>showPage("index-page")]);
+  metricCard(metrics,"Semantically indexed",formatNumber(index.indexed),"Of "+formatNumber(index.active_sources)+" active documents","accent",["Manage indexing",()=>showPage("index-page")]);
   metricCard(metrics,"Pending tag reviews",formatNumber(index.pending_review_documents),formatNumber(index.provisional_topics)+" provisional topics",index.pending_review_documents||index.provisional_topics?"warn":"neutral",["Review topics",async()=>{await showPage("index-page");await showIndexTab("index-review-view");}]);
   const grid=append(panel,"div","");grid.className="overview-grid";
   const research=append(grid,"section","");research.className="card";
   append(research,"h3","Semantic index");
-  quietText(research,"Coverage of accepted sources in this collection.");
-  meter(research,"Indexed sources",index.indexed,index.active_sources);
-  detailList(research,[["Approved topics",formatNumber(index.topics)],["Unindexed sources",formatNumber(index.unindexed)],
+  quietText(research,"Coverage of accepted documents in this collection.");
+  meter(research,"Indexed documents",index.indexed,index.active_sources);
+  detailList(research,[["Approved topics",formatNumber(index.topics)],["Unindexed documents",formatNumber(index.unindexed)],
     ["Partial sources",formatNumber(index.partial_sources)],["Awaiting publication",formatNumber(index.pending_publication)],
     ["Review policy",humanLabel(index.review_mode)]]);
   overviewAction(research,"Open research","index-page","index-search-view");
@@ -566,7 +566,7 @@ async function overview() {
   const technical=collapsible(panel,"Installation and recovery details");
   detailList(technical,[["Collection",data.collection],["Library",data.library],["Installation ID",data.installation_id],
     ["Transfer",data.transfer?humanLabel(data.transfer.state):"None"],["Transfer ID",data.transfer?.transfer_id],
-    ["Withdrawn sources",data.withdrawn_sources],["Pending saves",data.pending_saves],["Save cleanup",data.pending_save_cleanup],
+    ["Withdrawn documents",data.withdrawn_sources],["Pending saves",data.pending_saves],["Save cleanup",data.pending_save_cleanup],
     ["Pending acquisitions",data.pending_acquisition_groups],["Uncertain vision attempts",data.uncertain_vision_attempts],
     ["Pending deletions",data.pending_deletions],["Staging cleanup",data.pending_stage_payload_cleanup],
     ["Pending staging reviews",data.pending_reviews],["Semantic note intents",data.pending_semantic_note_intents]]);
@@ -3134,7 +3134,7 @@ function savedNotice(message,outputs){
     /^[a-f0-9]{32}$/.test(o.version_id||"")).map(o=>[o.source_id+":"+o.version_id,o])).values()];
   if(destinations.length===1){
     const target=destinations[0];
-    button(status,message+" · Open in Library",()=>openCapturedSource(target.source_id,target.version_id),"notice-link");
+    button(status,message+" · Open in Library",()=>openCapturedDocument(target.source_id,target.version_id),"notice-link");
   }else if(destinations.length>1){
     button(status,message+" · Open Library",()=>showPage("library-page"),"notice-link");
   }else status.textContent=message;
@@ -3143,7 +3143,7 @@ function captureReceiptActions(parent,receipt){
   const item=receipt.items[0],d=receipt.dashboard||{};
   if(item.reference_state==="saved"&&item.native_commit_verified){
     if(d.source_id&&d.version_id){
-      button(parent,"Open in Library",()=>openCapturedSource(d.source_id,d.version_id),"primary");
+      button(parent,"Open in Library",()=>openCapturedDocument(d.source_id,d.version_id),"primary");
     }else button(parent,"View library",()=>showPage("library-page"),"primary");
   }else if(item.reference_state==="staged"){
     const aside=d.stage_state==="filtered"||item.disposition==="filtered";
@@ -3300,7 +3300,7 @@ setInterval(async()=>{
   if(!currentPending&&!(activePage==="capture-page"&&captureHistoryPending))return;
   try{await captures(activePage==="capture-page"?captureOffset:0,true);}catch{/* retain last confirmed receipt */}
 },1800);
-async function openCapturedSource(source,version){
+async function openCapturedDocument(source,version){
   const data=await call("/api/v2/library/"+source+"/versions");
   const current=data.items.find(v=>v.is_current);
   if(!current)throw Error("This source is no longer available.");
@@ -3938,7 +3938,7 @@ function auditCard(item){
     retract_irrelevant:{label:"Irrelevant",effect:"Cancel pending delivery",done:"Irrelevant · Correction recorded",
       help:"Record irrelevance and cancel queued delivery or archival review. In-progress and acknowledged deliveries are unaffected."},
     withdraw_ephemeral:{label:"Not worth archiving",effect:"Remove from library only · Archival feedback",done:"Not worth archiving · Removed from library; delivery unchanged",
-      help:"Remove the source from normal library access and preserve existing consumer delivery. Recorded historical bytes remain until permanent deletion."},
+      help:"Remove the document from normal library access and preserve existing consumer delivery. Recorded historical bytes remain until permanent deletion."},
     feedback_relevant:{label:"Relevant",effect:"Feedback only · Relevance",done:"Relevant · Feedback recorded only"},
     feedback_irrelevant:{label:"Irrelevant",effect:"Feedback only · Relevance",done:"Irrelevant · Feedback recorded only"},
     feedback_ephemeral:{label:"Not worth archiving",effect:"Feedback only · Archival value",
@@ -4197,7 +4197,7 @@ async function executePendingAction(job){
   }
   if(job.kind==="batch_delete"){
     const result=await call(data.path,data.body),completed=result.items.filter(i=>i.status==="completed").length;
-    field("status").textContent="Deleted "+completed+" of "+data.body.items.length+" selected sources.";
+    field("status").textContent="Deleted "+completed+" of "+data.body.items.length+" selected documents.";
     if(result.status!=="completed"){
       field("notice").classList.add("error");
       field("status").textContent+=" Batch stopped. "+(result.error||"Inspect Operations before retrying.");
@@ -4270,7 +4270,7 @@ function reviewStatusText(item,action){
   if(item.state==="forwarded"||action==="deliver"&&item.forwarding_approved)
     return deliveryStatuses(item.delivery,true).map(x=>x[0]).join(" · ")+
       (item.state==="forwarded"?"; review is complete.":"; archival review remains open.");
-  if(item.state==="promoted")return "The source is saved in the library.";
+  if(item.state==="promoted")return "The document is saved in the library.";
   if(item.state==="discarded")return "The item was discarded.";
   if(item.state==="filtered")return "The item is set aside.";
   if(item.state==="promoting"||item.state==="promoted_cleanup")return "Saving is incomplete. Inspect Operations.";
@@ -4793,7 +4793,7 @@ function syncLibrarySelectionContent(){
   }
   for(const control of field("library-results").querySelectorAll(".library-card-action"))control.disabled=locked;
   field("show-withdrawn").disabled=libraryBatchBusy;
-  field("show-withdrawn").textContent=libraryWithdrawn?"Back to library":"Withdrawn sources";
+  field("show-withdrawn").textContent=libraryWithdrawn?"Back to library":"Withdrawn documents";
   for(const el of field("library-filters").querySelectorAll("input,select,button"))el.disabled=libraryBatchBusy;
   const tagLocked=libraryBatchBusy;
   field("library-tag-controls").disabled=tagLocked;
@@ -4809,7 +4809,7 @@ function setLibrarySelected(row,checked){
   if(librarySelectionLocked()||undoPending("library:"+row.source_id))return;
   if(checked){
     if(!librarySelection.has(row.source_id)&&librarySelection.size>=MAX_LIBRARY_SELECTION){
-      syncLibrarySelection();throw Error("Select at most 100 sources per batch.");
+      syncLibrarySelection();throw Error("Select at most 100 documents per batch.");
     }
     librarySelection.set(row.source_id,{source_id:row.source_id,version_id:row.version_id,title:row.metadata.title});
   }else librarySelection.delete(row.source_id);
@@ -4819,7 +4819,7 @@ field("library-select-page").onchange=report(()=>{
   if(librarySelectionLocked())return;
   const checked=field("library-select-page").checked;
   if(checked&&librarySelection.size+libraryRows.filter(r=>!undoPending("library:"+r.source_id)&&!librarySelection.has(r.source_id)).length>MAX_LIBRARY_SELECTION){
-    syncLibrarySelection();throw Error("Select at most 100 sources per batch.");
+    syncLibrarySelection();throw Error("Select at most 100 documents per batch.");
   }
   for(const row of libraryRows)setLibrarySelected(row,checked);
 });
@@ -4837,7 +4837,7 @@ async function previewLibraryBatch(){
   finally{libraryBatchBusy=false;syncLibrarySelection();}
   if(collection!==selectedCollection||activePage!=="library-page")return;
   if(!plan.can_delete)throw Error("Deletion blocked: "+[...plan.blockers,...plan.items.flatMap(i=>i.blockers||[])].join("; "));
-  queuePendingAction("Deleting "+selection.length+" sources",selection.map(i=>"library:"+i.source_id),"batch_delete",
+  queuePendingAction("Deleting "+selection.length+" documents",selection.map(i=>"library:"+i.source_id),"batch_delete",
     {path:route,body:{...libraryBatchInput(selection),digest:plan.digest}});
   clearLibrarySelection();
 }
@@ -4864,9 +4864,9 @@ async function openReindex(items){
   const blocked=status.schedule?.enabled?"Pause recurring indexing before starting a reindex run.":
     status.running_job||["running","stopping"].includes(status.manual_run?.state)?"An indexing job is already running.":"";
   reindexPlan={collection,selection,options,blocked,fromReview};
-  field("library-reindex-title").textContent=items.length===1?"Reindex source":"Reindex selected sources";
-  field("library-reindex-scope").textContent=items.length===1?(items[0].title||"Selected source"):
-    formatNumber(items.length)+" selected current source versions";
+  field("library-reindex-title").textContent=items.length===1?"Reindex document":"Reindex selected documents";
+  field("library-reindex-scope").textContent=items.length===1?(items[0].title||"Selected document"):
+    formatNumber(items.length)+" selected current document versions";
   setModelSelection("reindex",configured.model||"codex");
   field("library-reindex-options").textContent="Review all changes before approval"+
     " · Input limit: "+formatNumber(options.max_input_tokens)+" tokens · Output limit: "+
@@ -4906,7 +4906,7 @@ field("library-reindex-form").onsubmit=report(async()=>{
   field("library-reindex-dialog").close();
   if(plan.fromReview){
     const running=result.state==="running";
-    field("status").textContent=running?"Reindexing selected sources. The existing review is retained until the replacement succeeds.":failureSummary(result);
+    field("status").textContent=running?"Reindexing selected documents. The existing review is retained until the replacement succeeds.":failureSummary(result);
     if(running){
       reviewReindexRun={collection:plan.collection,id:result.run_id};
       // The operator already confirmed discarding any unsaved editor
@@ -4917,7 +4917,7 @@ field("library-reindex-form").onsubmit=report(async()=>{
     await settleReviewReindex(indexState);
   }else{
     activeIndexTab="index-build-view";await showPage("index-page");
-    field("status").textContent=result.state==="running"?"Reindexing selected sources. Track progress here.":failureSummary(result);
+    field("status").textContent=result.state==="running"?"Reindexing selected documents. Track progress here.":failureSummary(result);
   }
 });
 
@@ -5021,8 +5021,8 @@ function syncTagBranchSelection(){
   field("library-select-tags").setAttribute("aria-pressed",String(libraryTagSelecting));
   field("library-tag-actions").hidden=!libraryTagSelecting;
   field("library-all-tags").hidden=libraryTagSelecting;
-  const all=field("library-all-tags"),label=libraryTagOrigin()==="all"?"All sources":
-    libraryTagOrigin()==="manual"?"All manually tagged sources":"All semantically tagged sources";
+  const all=field("library-all-tags"),label=libraryTagOrigin()==="all"?"All documents":
+    libraryTagOrigin()==="manual"?"All manually tagged documents":"All semantically tagged documents";
   all.replaceChildren();
   append(all,"span",label).className="library-tag-label";
   all.setAttribute("aria-label",label);
@@ -5184,7 +5184,7 @@ function syncLibraryPaginationContent(){
   sentinel.hidden=activePage!=="library-page"||libraryWithdrawn||libraryNext===null;
   if(sentinel.hidden)return;
   status.replaceChildren();
-  if(libraryLoading)status.textContent="Loading more sources…";
+  if(libraryLoading)status.textContent="Loading more documents…";
   else if(libraryPaginationFailed){
     status.append("Could not load more sources. ");
     button(status,"Retry",()=>{libraryPaginationFailed=false;void loadMoreLibrary();},"quiet");
@@ -5258,7 +5258,7 @@ async function library(offset=0,keepSelection=false,refreshTags=true) {
   const signature=JSON.stringify([mode,filters]),epoch=++libraryLoadEpoch,collection=selectedCollection;
   if(appendPage&&(signature!==libraryFilterSignature||libraryApplied.collection!==collection))return;
   const scope=origin==="all"?"":origin==="manual"?"Manual tags · ":"Semantic tags · ";
-  field("library-tag-context").textContent=scope+(librarySelectedTag?librarySelectedTag+" · includes child tags":origin==="all"?"All saved sources":"All sources with these tags");
+  field("library-tag-context").textContent=scope+(librarySelectedTag?librarySelectedTag+" · includes child tags":origin==="all"?"All saved documents":"All documents with these tags");
   if(!appendPage){
     if(!keepSelection||signature!==libraryFilterSignature||libraryWithdrawn)librarySelection.clear();
     resetLibraryPagination();libraryFilterSignature=signature;libraryWithdrawn=false;
@@ -5288,8 +5288,8 @@ async function library(offset=0,keepSelection=false,refreshTags=true) {
         librarySelection.delete(row.source_id);
       libraryRows.push(row);existing.add(row.source_id);panel.append(renderLibraryCard(row,origin));
     }
-    if(!appendPage&&!libraryRows.length)emptyState(panel,"No matching saved sources.");
-    if(!appendPage&&data.unindexed)append(panel,"p",data.unindexed+" unindexed sources require reconciliation.");
+    if(!appendPage&&!libraryRows.length)emptyState(panel,"No matching saved documents.");
+    if(!appendPage&&data.unindexed)append(panel,"p",data.unindexed+" unindexed documents require reconciliation.");
     // The sentinel moves as rows are inserted above it; never follow that movement.
     if(scrollPosition!==null&&window.scrollY!==scrollPosition)window.scrollTo({top:scrollPosition,behavior:"instant"});
     });
@@ -5353,7 +5353,7 @@ field("show-withdrawn").onclick=report(async()=>{
       const footer=append(row,"footer","");footer.className="toolbar source-card-footer";
       button(footer,"Delete",()=>deletionPlan(item),"danger library-card-action");
     }
-    if(!data.items.length)emptyState(panel,"No withdrawn sources.");
+    if(!data.items.length)emptyState(panel,"No withdrawn documents.");
   }finally{
     if(epoch===libraryLoadEpoch){libraryLoading=false;syncLibrarySelection();syncLibraryPagination();}
   }
@@ -5366,11 +5366,11 @@ async function deletionPlan(record){
   try{plan=await call(base+"/delete-plan");}
   finally{libraryBatchBusy=false;syncLibrarySelection();}
   if(collection!==selectedCollection||activePage!=="library-page")return;
-  if(plan.current_version_id!==record.version_id)throw Error("Source changed. Refresh Library before planning deletion.");
+  if(plan.current_version_id!==record.version_id)throw Error("Document changed. Refresh Library before planning deletion.");
   if(!plan.can_delete)throw Error("Deletion blocked: "+plan.blockers.join("; "));
   const route=scopedPath(base+"/delete");
-  queueRequest("Deleting "+(record.metadata?.title||"withdrawn source"),["library:"+record.source_id],
-    route,{digest:plan.digest},"library-page","Managed source deleted.");
+  queueRequest("Deleting "+(record.metadata?.title||"withdrawn document"),["library:"+record.source_id],
+    route,{digest:plan.digest},"library-page","Managed document deleted.");
   librarySelection.delete(record.source_id);syncLibrarySelection();
 }
 function metadataForm(record){
@@ -5697,17 +5697,17 @@ function markScopeUnchecked(){
   const scope=scopeOptions(),extra=field("index-extra-scope");
   const parts=[scope.since?"Since "+scope.since:"",scope.until?"Until "+scope.until:""].filter(Boolean);
   extra.hidden=!parts.length;extra.textContent=parts.length?"Also using saved selection filters: "+parts.join(" · "):"";
-  field("index-scope-result").textContent="Check matching sources before running.";
+  field("index-scope-result").textContent="Check matching documents before running.";
 }
 async function checkIndexScope(scope=scopeOptions()){
   const any=scope.author.length||scope.tags.length||scope.kind.length||scope.since||scope.until;
-  if(scope.all_sources&&any)throw Error("Clear the source filters or uncheck all sources.");
-  if(!scope.all_sources&&!any)throw Error("Choose a source filter, or explicitly select all sources.");
+  if(scope.all_sources&&any)throw Error("Clear the document filters or uncheck all documents.");
+  if(!scope.all_sources&&!any)throw Error("Choose a document filter, or explicitly select all documents.");
   const result=await call(indexEndpoint("scope"),scope);
   const el=field("index-scope-result");el.replaceChildren();
   if(result.catalog_missing)badge(el,result.catalog_missing+" catalog projections need reconciliation","warn");
-  else if(!result.matched)badge(el,"No matching sources","warn");
-  else if(!result.unindexed)badge(el,"All matching sources already indexed","good");
+  else if(!result.matched)badge(el,"No matching documents","warn");
+  else if(!result.unindexed)badge(el,"All matching documents already indexed","good");
   else badge(el,formatNumber(result.unindexed)+" ready to index","good");
   append(el,"span"," "+formatNumber(result.matched)+" matched · "+formatNumber(result.indexed)+" already indexed"+
     (result.awaiting_reindex_review?" · "+formatNumber(result.awaiting_reindex_review)+" awaiting reindex review":""));
@@ -5748,7 +5748,7 @@ function renderJobFailure(parent,value,{showId=true}={}){
     value.provider_exit_status!=null&&"Exit status "+value.provider_exit_status,
     value.provider_output_tokens!=null&&formatNumber(value.provider_output_tokens)+" output tokens",
     value.provider_output_budget!=null&&formatNumber(value.provider_output_budget)+" output budget",
-    value.source_count!=null&&formatNumber(value.source_count)+" selected sources"
+    value.source_count!=null&&formatNumber(value.source_count)+" selected documents"
   ].filter(Boolean);
   if(meta.length)quietText(block,meta.join(" · "));
   if(!value.provider_hint&&!value.diagnostic_hint&&value.error_code==="provider_error")
@@ -5799,7 +5799,7 @@ async function openReindexHistory(jobId){
       quietText(block,"Final approved changes");renderSnapshotTags(block,item.before_tags,item.approved_tags);
     }
   }
-  if(!data.items.length)emptyState(panel,"No retained comparisons for active sources.");
+  if(!data.items.length)emptyState(panel,"No retained comparisons for active documents.");
   panel.scrollIntoView({block:"nearest"});
 }
 function renderJobTable(panel,jobs){
@@ -5873,7 +5873,7 @@ function renderManualRun(s){
       const failedJob=run.last_job_id&&s.recent_jobs.find(j=>j.id===run.last_job_id&&j.state==="failed");
       if(run.state==="failed"||run.state==="blocked")
         renderJobFailure(panel,run.provider_hint||run.diagnostic_hint?{...failedJob,...run,id:run.last_job_id}:failedJob||run);
-      else append(panel,"p",run.refresh&&run.reason==="scope_exhausted"?"All selected sources proposed for review. Active classifications are unchanged until approval.":runReason(run.reason));
+      else append(panel,"p",run.refresh&&run.reason==="scope_exhausted"?"All selected documents proposed for review. Active classifications are unchanged until approval.":runReason(run.reason));
     }
     if(run.refresh&&run.oversized?.length){
       quietText(panel,"Blocked sources retain their previous classification.");
@@ -5894,7 +5894,7 @@ function renderManualRun(s){
       const count=job.source_count==null||job.indexed_count==null?"—":
         formatNumber(job.indexed_count)+" / "+formatNumber(job.source_count);
       metrics.push(["Documents completed ("+label.toLowerCase()+")",count,true]);
-    }else metrics.push(["Sources in batch",job.source_count==null?"—":formatNumber(job.source_count)]);
+    }else metrics.push(["Documents in batch",job.source_count==null?"—":formatNumber(job.source_count)]);
     metrics.push([label+" elapsed",elapsedLabel(job.elapsed_seconds)]);
     runMetrics(panel,metrics);
     if(job.kind==="classify"&&job.state==="running")
@@ -5949,7 +5949,7 @@ async function indexStatus() {
       ["completed","stopped"].includes(run.state)&&activePage==="index-page"&&activeIndexTab==="index-build-view")
     field("status").textContent=(run.refresh?"Reindexing ":"Indexing ")+run.state+" · "+formatNumber(run.indexed)+(run.refresh?" proposals prepared.":" documents indexed.");
   const panel=field("index-progress");panel.replaceChildren();
-  metricCard(panel,"Indexed sources",formatNumber(s.indexed)+" / "+formatNumber(s.active_sources),formatNumber(s.unindexed)+" awaiting classification","accent");
+  metricCard(panel,"Indexed documents",formatNumber(s.indexed)+" / "+formatNumber(s.active_sources),formatNumber(s.unindexed)+" awaiting classification","accent");
   metricCard(panel,"Approved topics",formatNumber(s.topics),formatNumber(s.provisional_topics)+" provisional definitions","good");
   metricCard(panel,"Pending reviews",formatNumber(s.pending_review_documents),"Documents requiring approval",s.pending_review_documents?"warn":"neutral",["Open review",()=>showIndexTab("index-review-view")]);
   metricCard(panel,"Pending publication",formatNumber(s.pending_publication),formatNumber(s.stale_projections)+" stale notes",s.pending_publication?"warn":"neutral");
@@ -6035,7 +6035,7 @@ async function authorIdentityReview(offset=0){
       quietText(card,formatNumber(group.sources)+" display-name-only screenshots");
       if(group.mapping)quietText(card,"Approved mapping → "+group.mapping.display);
       const evidence=append(card,"div","");evidence.className="toolbar";
-      if(group.sample)button(evidence,"Inspect screenshot",()=>openCapturedSource(group.sample.source_id,group.sample.version_id),"quiet");
+      if(group.sample)button(evidence,"Inspect screenshot",()=>openCapturedDocument(group.sample.source_id,group.sample.version_id),"quiet");
       if(group.candidates.length){
         append(card,"h4","Matching account evidence");
         const matches=append(card,"div","");matches.className="author-match-list";
@@ -6044,7 +6044,7 @@ async function authorIdentityReview(offset=0){
           const left=append(line,"div","");append(left,"strong",account.display);
           quietText(left,formatNumber(account.sources)+" registered sources with @"+account.handle);
           const actions=append(line,"div","");actions.className="toolbar";
-          button(actions,"Inspect source",()=>openCapturedSource(account.sample.source_id,account.sample.version_id),"quiet");
+          button(actions,"Inspect source",()=>openCapturedDocument(account.sample.source_id,account.sample.version_id),"quiet");
           if(!group.mapping)button(actions,"Select @"+account.handle,()=>{target.value="@"+account.handle;target.focus();},"quiet");
         }
         if(group.candidate_count>group.candidates.length)quietText(card,"More exact-name matches exist. Enter the correct evidenced handle manually.");
@@ -6151,7 +6151,7 @@ async function dossierPanel(offset=0) {
     const row=append(panel,"section","");
     append(row,"h3",item.topic+(item.author?" · "+item.author:" · all authors"));
     append(row,"p",item.state+(item.usable?"":" · evidence changed; synthesis hidden")+" · "+item.model+
-      " · "+item.source_count+" input sources"+(item.current_source_count!==undefined?" / "+item.current_source_count+" current":""));
+      " · "+item.source_count+" input documents"+(item.current_source_count!==undefined?" / "+item.current_source_count+" current":""));
     if(item.usable)button(row,"Read cached synthesis",()=>dossierDetail(item.job_id));
     button(row,"Select for regeneration",()=>{
       field("dossier-topic").value=item.topic;field("dossier-author").value=item.author||"";
@@ -6785,7 +6785,7 @@ async function runIndex(all){
     const result=await call(indexEndpoint("build"),{...body,max_sources,max_batches,allow_hosted:true});
     await indexDashboard(false);
     field("status").textContent=result.state==="idle"?
-      (result.reason==="no_matching_sources"?"No matching sources.":"All matching sources already indexed."):
+      (result.reason==="no_matching_sources"?"No matching documents.":"All matching documents already indexed."):
       result.state==="running"?"Indexing run started. You may reload or close this page.":failureSummary(result);
     if(result.state==="failed")field("notice").classList.add("error");
   }finally{
@@ -6840,7 +6840,7 @@ async function researchSearch(offset=0) {
     if(item.semantic_tags.length)tagList(row,item.semantic_tags);
     link(row,"Download original Markdown","/api/v2/library/"+item.source_id+"/versions/"+item.version_id+"/markdown",true);
   }
-  if(!data.items.length)emptyState(panel,"No matching saved sources.");
+  if(!data.items.length)emptyState(panel,"No matching saved documents.");
   researchNext=data.next_offset;field("research-next").hidden=researchNext===null;
 }
 field("research-form").onsubmit=report(()=>researchSearch());

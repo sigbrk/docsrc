@@ -1,5 +1,5 @@
 """Initial unified registry schema; no legacy database is opened."""
-SCHEMA_VERSION = 23
+SCHEMA_VERSION = 24
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS installation (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -27,7 +27,7 @@ CREATE TABLE IF NOT EXISTS collection_lineage (
     target_installation TEXT NOT NULL,
     snapshot_digest TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS sources (
+CREATE TABLE IF NOT EXISTS documents (
     id TEXT PRIMARY KEY,
     collection TEXT NOT NULL REFERENCES collections(id),
     namespace TEXT NOT NULL,
@@ -36,18 +36,18 @@ CREATE TABLE IF NOT EXISTS sources (
     visibility TEXT NOT NULL DEFAULT 'active' CHECK (visibility IN ('active','withdrawn','deleting')),
     UNIQUE (collection, namespace, external_id),
     UNIQUE (collection, id),
-    FOREIGN KEY (id, current_version_id) REFERENCES versions(source_id, id)
+    FOREIGN KEY (id, current_version_id) REFERENCES versions(document_id, id)
 );
 CREATE TABLE IF NOT EXISTS versions (
     id TEXT PRIMARY KEY,
-    source_id TEXT NOT NULL REFERENCES sources(id),
+    document_id TEXT NOT NULL REFERENCES documents(id),
     fingerprint TEXT NOT NULL,
     metadata TEXT NOT NULL,
     coverage TEXT NOT NULL,
     accepted_at TEXT NOT NULL,
     kind TEXT NOT NULL,
-    UNIQUE (source_id, fingerprint),
-    UNIQUE (source_id, id)
+    UNIQUE (document_id, fingerprint),
+    UNIQUE (document_id, id)
 );
 CREATE TABLE IF NOT EXISTS artifacts (
     version_id TEXT NOT NULL REFERENCES versions(id),
@@ -62,7 +62,7 @@ CREATE TABLE IF NOT EXISTS artifacts (
 CREATE INDEX IF NOT EXISTS artifacts_by_path ON artifacts(path);
 CREATE UNIQUE INDEX IF NOT EXISTS markdown_paths ON artifacts(path) WHERE role='markdown';
 CREATE TABLE IF NOT EXISTS library_catalog (
-    source_id TEXT PRIMARY KEY REFERENCES sources(id) ON DELETE CASCADE,
+    document_id TEXT PRIMARY KEY REFERENCES documents(id) ON DELETE CASCADE,
     version_id TEXT NOT NULL REFERENCES versions(id),
     kind TEXT NOT NULL,
     date_key TEXT NOT NULL,
@@ -71,18 +71,18 @@ CREATE TABLE IF NOT EXISTS library_catalog (
     year TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS library_authors (
-    source_id TEXT NOT NULL REFERENCES library_catalog(source_id) ON DELETE CASCADE,
+    document_id TEXT NOT NULL REFERENCES library_catalog(document_id) ON DELETE CASCADE,
     author_key TEXT NOT NULL,
     display TEXT NOT NULL,
-    PRIMARY KEY (source_id, author_key)
+    PRIMARY KEY (document_id, author_key)
 );
-CREATE INDEX IF NOT EXISTS library_author_lookup ON library_authors(author_key,source_id);
+CREATE INDEX IF NOT EXISTS library_author_lookup ON library_authors(author_key,document_id);
 CREATE TABLE IF NOT EXISTS library_tags (
-    source_id TEXT NOT NULL REFERENCES library_catalog(source_id) ON DELETE CASCADE,
+    document_id TEXT NOT NULL REFERENCES library_catalog(document_id) ON DELETE CASCADE,
     tag TEXT NOT NULL,
-    PRIMARY KEY (source_id,tag)
+    PRIMARY KEY (document_id,tag)
 );
-CREATE INDEX IF NOT EXISTS library_tag_lookup ON library_tags(tag,source_id);
+CREATE INDEX IF NOT EXISTS library_tag_lookup ON library_tags(tag,document_id);
 CREATE VIRTUAL TABLE IF NOT EXISTS library_keywords USING fts5(
     title, authors, tags, body, tokenize='unicode61 remove_diacritics 0'
 );
@@ -170,16 +170,16 @@ CREATE UNIQUE INDEX IF NOT EXISTS semantic_one_running_job
 CREATE TABLE IF NOT EXISTS semantic_job_items (
     collection TEXT NOT NULL,
     job_id TEXT NOT NULL,
-    source_id TEXT NOT NULL,
+    document_id TEXT NOT NULL,
     version_id TEXT NOT NULL,
     ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
-    PRIMARY KEY (collection,job_id,source_id),
+    PRIMARY KEY (collection,job_id,document_id),
     UNIQUE (collection,job_id,ordinal),
     FOREIGN KEY (collection,job_id) REFERENCES semantic_jobs(collection,id) ON DELETE CASCADE,
-    FOREIGN KEY (collection,source_id) REFERENCES sources(collection,id) ON DELETE CASCADE,
-    FOREIGN KEY (source_id,version_id) REFERENCES versions(source_id,id) ON DELETE CASCADE
+    FOREIGN KEY (collection,document_id) REFERENCES documents(collection,id) ON DELETE CASCADE,
+    FOREIGN KEY (document_id,version_id) REFERENCES versions(document_id,id) ON DELETE CASCADE
 );
-CREATE INDEX IF NOT EXISTS semantic_jobs_by_source ON semantic_job_items(collection,source_id,job_id);
+CREATE INDEX IF NOT EXISTS semantic_jobs_by_document ON semantic_job_items(collection,document_id,job_id);
 
 
 -- Dossier provenance uses the exact input versions in semantic_job_items.
@@ -194,7 +194,7 @@ CREATE TABLE IF NOT EXISTS semantic_dossier_runs (
     prompt_digest TEXT NOT NULL,
     max_input_tokens INTEGER NOT NULL CHECK (max_input_tokens BETWEEN 4000 AND 100000),
     max_output_tokens INTEGER NOT NULL CHECK (max_output_tokens BETWEEN 1024 AND 16384),
-    source_count INTEGER NOT NULL CHECK (source_count BETWEEN 1 AND 1000),
+    document_count INTEGER NOT NULL CHECK (document_count BETWEEN 1 AND 1000),
     result TEXT,
     PRIMARY KEY (collection,job_id),
     FOREIGN KEY (collection,job_id) REFERENCES semantic_jobs(collection,id) ON DELETE CASCADE,
@@ -207,7 +207,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS semantic_dossier_latest
 CREATE TABLE IF NOT EXISTS semantic_sections (
     collection TEXT NOT NULL,
     job_id TEXT NOT NULL,
-    source_id TEXT NOT NULL,
+    document_id TEXT NOT NULL,
     version_id TEXT NOT NULL,
     mode TEXT NOT NULL CHECK (mode IN ('section','final')),
     body_sha256 TEXT NOT NULL,
@@ -216,13 +216,13 @@ CREATE TABLE IF NOT EXISTS semantic_sections (
     end_char INTEGER NOT NULL CHECK (end_char <= total_chars AND end_char >= start_char),
     summary TEXT,
     PRIMARY KEY (collection,job_id),
-    FOREIGN KEY (collection,job_id,source_id) REFERENCES semantic_job_items(collection,job_id,source_id) ON DELETE CASCADE,
-    FOREIGN KEY (source_id,version_id) REFERENCES versions(source_id,id) ON DELETE CASCADE,
+    FOREIGN KEY (collection,job_id,document_id) REFERENCES semantic_job_items(collection,job_id,document_id) ON DELETE CASCADE,
+    FOREIGN KEY (document_id,version_id) REFERENCES versions(document_id,id) ON DELETE CASCADE,
     CHECK ((mode='section' AND start_char<end_char) OR
            (mode='final' AND start_char=end_char AND end_char=total_chars))
 );
-CREATE INDEX IF NOT EXISTS semantic_sections_source
-    ON semantic_sections(collection,source_id,version_id,start_char);
+CREATE INDEX IF NOT EXISTS semantic_sections_document
+    ON semantic_sections(collection,document_id,version_id,start_char);
 CREATE TABLE IF NOT EXISTS semantic_section_topics (
     collection TEXT NOT NULL,
     job_id TEXT NOT NULL,
@@ -234,25 +234,25 @@ CREATE TABLE IF NOT EXISTS semantic_section_topics (
 
 CREATE TABLE IF NOT EXISTS semantic_classifications (
     collection TEXT NOT NULL,
-    source_id TEXT NOT NULL,
+    document_id TEXT NOT NULL,
     version_id TEXT NOT NULL,
     job_id TEXT NOT NULL,
     summary TEXT NOT NULL,
-    PRIMARY KEY (collection,source_id),
-    FOREIGN KEY (collection,source_id) REFERENCES sources(collection,id) ON DELETE CASCADE,
-    FOREIGN KEY (source_id,version_id) REFERENCES versions(source_id,id) ON DELETE CASCADE,
+    PRIMARY KEY (collection,document_id),
+    FOREIGN KEY (collection,document_id) REFERENCES documents(collection,id) ON DELETE CASCADE,
+    FOREIGN KEY (document_id,version_id) REFERENCES versions(document_id,id) ON DELETE CASCADE,
     FOREIGN KEY (collection,job_id) REFERENCES semantic_jobs(collection,id)
 );
 
 -- Rebuildable full-text summary projection, never a source/delivery artifact.
 CREATE VIRTUAL TABLE IF NOT EXISTS semantic_summary_keywords USING fts5(
-    summary, collection UNINDEXED, source_id UNINDEXED, version_id UNINDEXED,
+    summary, collection UNINDEXED, document_id UNINDEXED, version_id UNINDEXED,
     tokenize='unicode61 remove_diacritics 0'
 );
 CREATE TRIGGER IF NOT EXISTS semantic_summary_insert AFTER INSERT ON semantic_classifications
 BEGIN
-    INSERT INTO semantic_summary_keywords(rowid,summary,collection,source_id,version_id)
-    VALUES (NEW.rowid,NEW.summary,NEW.collection,NEW.source_id,NEW.version_id);
+    INSERT INTO semantic_summary_keywords(rowid,summary,collection,document_id,version_id)
+    VALUES (NEW.rowid,NEW.summary,NEW.collection,NEW.document_id,NEW.version_id);
 END;
 CREATE TRIGGER IF NOT EXISTS semantic_summary_delete AFTER DELETE ON semantic_classifications
 BEGIN
@@ -261,19 +261,19 @@ END;
 CREATE TRIGGER IF NOT EXISTS semantic_summary_update AFTER UPDATE ON semantic_classifications
 BEGIN
     DELETE FROM semantic_summary_keywords WHERE rowid=OLD.rowid;
-    INSERT INTO semantic_summary_keywords(rowid,summary,collection,source_id,version_id)
-    VALUES (NEW.rowid,NEW.summary,NEW.collection,NEW.source_id,NEW.version_id);
+    INSERT INTO semantic_summary_keywords(rowid,summary,collection,document_id,version_id)
+    VALUES (NEW.rowid,NEW.summary,NEW.collection,NEW.document_id,NEW.version_id);
 END;
 
 CREATE TABLE IF NOT EXISTS semantic_topic_assignments (
     collection TEXT NOT NULL,
-    source_id TEXT NOT NULL,
+    document_id TEXT NOT NULL,
     topic_id TEXT NOT NULL,
-    PRIMARY KEY (collection,source_id,topic_id),
-    FOREIGN KEY (collection,source_id) REFERENCES semantic_classifications(collection,source_id) ON DELETE CASCADE,
+    PRIMARY KEY (collection,document_id,topic_id),
+    FOREIGN KEY (collection,document_id) REFERENCES semantic_classifications(collection,document_id) ON DELETE CASCADE,
     FOREIGN KEY (collection,topic_id) REFERENCES semantic_topics(collection,id) ON DELETE CASCADE
 );
-CREATE INDEX IF NOT EXISTS semantic_topic_lookup ON semantic_topic_assignments(collection,topic_id,source_id);
+CREATE INDEX IF NOT EXISTS semantic_topic_lookup ON semantic_topic_assignments(collection,topic_id,document_id);
 
 -- Provisional definitions are reusable by inference, not by research or publication.
 CREATE TABLE IF NOT EXISTS semantic_review_settings (
@@ -289,28 +289,28 @@ CREATE TABLE IF NOT EXISTS semantic_provisional_topics (
 -- Review-all also needs a queue entry for a document with zero proposed tags.
 CREATE TABLE IF NOT EXISTS semantic_review_documents (
     collection TEXT NOT NULL,
-    source_id TEXT NOT NULL,
+    document_id TEXT NOT NULL,
     mode TEXT NOT NULL CHECK (mode IN ('review-new','review-all')),
-    PRIMARY KEY (collection,source_id),
-    FOREIGN KEY (collection,source_id) REFERENCES sources(collection,id) ON DELETE CASCADE
+    PRIMARY KEY (collection,document_id),
+    FOREIGN KEY (collection,document_id) REFERENCES documents(collection,id) ON DELETE CASCADE
 );
 CREATE TABLE IF NOT EXISTS semantic_pending_assignments (
     collection TEXT NOT NULL,
-    source_id TEXT NOT NULL,
+    document_id TEXT NOT NULL,
     topic_id TEXT NOT NULL,
-    PRIMARY KEY (collection,source_id,topic_id),
-    FOREIGN KEY (collection,source_id) REFERENCES semantic_review_documents(collection,source_id) ON DELETE CASCADE,
+    PRIMARY KEY (collection,document_id,topic_id),
+    FOREIGN KEY (collection,document_id) REFERENCES semantic_review_documents(collection,document_id) ON DELETE CASCADE,
     FOREIGN KEY (collection,topic_id) REFERENCES semantic_topics(collection,id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS semantic_pending_topic_lookup
-    ON semantic_pending_assignments(collection,topic_id,source_id);
+    ON semantic_pending_assignments(collection,topic_id,document_id);
 
 -- One compact, job-owned comparison per explicitly reindexed source.
 -- Topic paths in the snapshots are historical display data, not memberships.
 CREATE TABLE IF NOT EXISTS semantic_reindex_results (
     collection TEXT NOT NULL,
     job_id TEXT NOT NULL,
-    source_id TEXT NOT NULL,
+    document_id TEXT NOT NULL,
     before_model TEXT,
     before_summary TEXT,
     before_tags TEXT NOT NULL,
@@ -318,19 +318,19 @@ CREATE TABLE IF NOT EXISTS semantic_reindex_results (
     proposed_tags TEXT,
     approved_tags TEXT,
     state TEXT NOT NULL CHECK (state IN ('running','pending','approved','discarded')),
-    PRIMARY KEY (collection,job_id,source_id),
-    FOREIGN KEY (collection,job_id,source_id) REFERENCES semantic_job_items(collection,job_id,source_id) ON DELETE CASCADE,
+    PRIMARY KEY (collection,job_id,document_id),
+    FOREIGN KEY (collection,job_id,document_id) REFERENCES semantic_job_items(collection,job_id,document_id) ON DELETE CASCADE,
     CHECK ((state='running')=(proposed_summary IS NULL)),
     CHECK ((proposed_summary IS NULL)=(proposed_tags IS NULL)),
     CHECK ((state='approved')=(approved_tags IS NOT NULL))
 );
 CREATE UNIQUE INDEX IF NOT EXISTS semantic_one_pending_reindex
-    ON semantic_reindex_results(collection,source_id) WHERE state='pending';
+    ON semantic_reindex_results(collection,document_id) WHERE state='pending';
 CREATE TRIGGER IF NOT EXISTS semantic_reindex_review_removed
 AFTER DELETE ON semantic_review_documents
 BEGIN
     UPDATE semantic_reindex_results SET state='discarded'
-    WHERE collection=OLD.collection AND source_id=OLD.source_id AND state='pending';
+    WHERE collection=OLD.collection AND document_id=OLD.document_id AND state='pending';
 END;
 CREATE TRIGGER IF NOT EXISTS semantic_reindex_job_failed
 AFTER UPDATE OF state ON semantic_jobs
@@ -343,50 +343,50 @@ END;
 -- NULL taxonomy/job denotes deterministic presentation without enrichment.
 CREATE TABLE IF NOT EXISTS semantic_note_projections (
     collection TEXT NOT NULL,
-    source_id TEXT NOT NULL,
+    document_id TEXT NOT NULL,
     version_id TEXT NOT NULL,
     path TEXT NOT NULL UNIQUE,
     sha256 TEXT NOT NULL,
     size INTEGER NOT NULL CHECK (size >= 0),
     taxonomy_revision INTEGER CHECK (taxonomy_revision > 0),
     job_id TEXT,
-    PRIMARY KEY (collection,source_id),
-    FOREIGN KEY (collection,source_id) REFERENCES sources(collection,id) ON DELETE CASCADE,
-    FOREIGN KEY (source_id,version_id) REFERENCES versions(source_id,id) ON DELETE CASCADE,
+    PRIMARY KEY (collection,document_id),
+    FOREIGN KEY (collection,document_id) REFERENCES documents(collection,id) ON DELETE CASCADE,
+    FOREIGN KEY (document_id,version_id) REFERENCES versions(document_id,id) ON DELETE CASCADE,
     FOREIGN KEY (collection,job_id) REFERENCES semantic_jobs(collection,id),
     CHECK ((taxonomy_revision IS NULL) = (job_id IS NULL))
 );
 CREATE TABLE IF NOT EXISTS semantic_note_intents (
     collection TEXT NOT NULL,
-    source_id TEXT NOT NULL,
+    document_id TEXT NOT NULL,
     version_id TEXT NOT NULL,
     id TEXT NOT NULL UNIQUE,
     digest TEXT NOT NULL,
     phase TEXT NOT NULL CHECK (phase IN ('pending','cleanup')),
     plan TEXT NOT NULL,
-    PRIMARY KEY (collection,source_id),
-    FOREIGN KEY (collection,source_id) REFERENCES sources(collection,id),
-    FOREIGN KEY (source_id,version_id) REFERENCES versions(source_id,id)
+    PRIMARY KEY (collection,document_id),
+    FOREIGN KEY (collection,document_id) REFERENCES documents(collection,id),
+    FOREIGN KEY (document_id,version_id) REFERENCES versions(document_id,id)
 );
 
-CREATE TRIGGER IF NOT EXISTS semantic_source_changed
-AFTER UPDATE OF current_version_id,visibility ON sources
+CREATE TRIGGER IF NOT EXISTS semantic_document_changed
+AFTER UPDATE OF current_version_id,visibility ON documents
 WHEN OLD.current_version_id IS NOT NEW.current_version_id OR NEW.visibility<>'active'
 BEGIN
     -- Cancel uncertain in-flight results before they can enter the index.
     UPDATE semantic_jobs SET state='cancelled',error_code='source_changed',
         finished_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
     WHERE collection=NEW.collection AND state='running' AND id IN (
-        SELECT job_id FROM semantic_job_items WHERE collection=NEW.collection AND source_id=NEW.id
+        SELECT job_id FROM semantic_job_items WHERE collection=NEW.collection AND document_id=NEW.id
     );
     -- Withdrawn/deleted evidence may not survive inside a cached synthesis,
     -- even if the source was not directly cited or had since been revised.
     DELETE FROM semantic_dossier_runs WHERE collection=NEW.collection AND NEW.visibility<>'active'
-    AND job_id IN (SELECT job_id FROM semantic_job_items WHERE collection=NEW.collection AND source_id=NEW.id);
-    DELETE FROM semantic_sections WHERE collection=NEW.collection AND source_id=NEW.id;
-    DELETE FROM semantic_review_documents WHERE collection=NEW.collection AND source_id=NEW.id;
-    DELETE FROM semantic_reindex_results WHERE collection=NEW.collection AND source_id=NEW.id AND NEW.visibility<>'active';
-    DELETE FROM semantic_classifications WHERE collection=NEW.collection AND source_id=NEW.id;
+    AND job_id IN (SELECT job_id FROM semantic_job_items WHERE collection=NEW.collection AND document_id=NEW.id);
+    DELETE FROM semantic_sections WHERE collection=NEW.collection AND document_id=NEW.id;
+    DELETE FROM semantic_review_documents WHERE collection=NEW.collection AND document_id=NEW.id;
+    DELETE FROM semantic_reindex_results WHERE collection=NEW.collection AND document_id=NEW.id AND NEW.visibility<>'active';
+    DELETE FROM semantic_classifications WHERE collection=NEW.collection AND document_id=NEW.id;
 END;
 
 CREATE TABLE IF NOT EXISTS path_tag_vocabulary (
@@ -404,7 +404,7 @@ CREATE TABLE IF NOT EXISTS export_checkpoints (
     PRIMARY KEY (actor,collection,name)
 );
 CREATE TABLE IF NOT EXISTS tweet_match_index (
-    source_id TEXT PRIMARY KEY REFERENCES sources(id),
+    document_id TEXT PRIMARY KEY REFERENCES documents(id),
     status_id TEXT,
     author_key TEXT NOT NULL,
     timestamp_minute TEXT,
@@ -412,16 +412,16 @@ CREATE TABLE IF NOT EXISTS tweet_match_index (
     text TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS tweet_match_lookup ON tweet_match_index(author_key,timestamp_date);
-CREATE TABLE IF NOT EXISTS aliases (
+CREATE TABLE IF NOT EXISTS document_aliases (
     collection TEXT NOT NULL,
     namespace TEXT NOT NULL,
     external_id TEXT NOT NULL,
-    source_id TEXT NOT NULL,
+    document_id TEXT NOT NULL,
     verified_by TEXT NOT NULL,
     evidence TEXT NOT NULL,
     verified_at TEXT NOT NULL,
     PRIMARY KEY (collection, namespace, external_id),
-    FOREIGN KEY (collection, source_id) REFERENCES sources(collection, id)
+    FOREIGN KEY (collection, document_id) REFERENCES documents(collection, id)
 );
 CREATE TABLE IF NOT EXISTS requests (
     actor TEXT NOT NULL,
@@ -559,17 +559,17 @@ CREATE TABLE IF NOT EXISTS review_requests (
 CREATE TABLE IF NOT EXISTS lifecycle_events (
     id TEXT PRIMARY KEY,
     collection TEXT NOT NULL REFERENCES collections(id),
-    source_id TEXT NOT NULL,
+    document_id TEXT NOT NULL,
     version_id TEXT NOT NULL,
     kind TEXT NOT NULL CHECK (kind IN ('withdraw','delete')),
     manifest_digest TEXT NOT NULL,
     occurred_at TEXT NOT NULL
 );
-CREATE UNIQUE INDEX IF NOT EXISTS lifecycle_event_once ON lifecycle_events(source_id,version_id,kind);
+CREATE UNIQUE INDEX IF NOT EXISTS lifecycle_event_once ON lifecycle_events(document_id,version_id,kind);
 CREATE TABLE IF NOT EXISTS suppressed_identities (
     collection TEXT NOT NULL REFERENCES collections(id),
     digest TEXT NOT NULL,
-    deleted_source_id TEXT NOT NULL,
+    deleted_document_id TEXT NOT NULL,
     PRIMARY KEY (collection,digest)
 );
 CREATE TRIGGER IF NOT EXISTS stage_rejected_delete_identity AFTER INSERT ON suppressed_identities
@@ -579,7 +579,7 @@ END;
 CREATE TABLE IF NOT EXISTS suppressed_acquisitions (
     collection TEXT NOT NULL REFERENCES collections(id),
     cache_key TEXT NOT NULL,
-    deleted_source_id TEXT NOT NULL,
+    deleted_document_id TEXT NOT NULL,
     PRIMARY KEY (collection,cache_key)
 );
 CREATE TABLE IF NOT EXISTS revoked_requests (
@@ -591,7 +591,7 @@ CREATE TABLE IF NOT EXISTS revoked_requests (
 CREATE TABLE IF NOT EXISTS deletion_operations (
     id TEXT PRIMARY KEY,
     collection TEXT NOT NULL REFERENCES collections(id),
-    source_id TEXT NOT NULL UNIQUE,
+    document_id TEXT NOT NULL UNIQUE,
     digest TEXT NOT NULL,
     status TEXT NOT NULL CHECK (status IN ('pending','completed')),
     plan TEXT,
@@ -680,7 +680,7 @@ CREATE TABLE IF NOT EXISTS delivery_events (
     collection TEXT NOT NULL REFERENCES collections(id),
     sequence INTEGER NOT NULL CHECK (sequence > 0),
     origin_installation TEXT NOT NULL,
-    source_id TEXT NOT NULL,
+    document_id TEXT NOT NULL,
     version_id TEXT NOT NULL,
     prior_version_id TEXT,
     kind TEXT NOT NULL CHECK (kind IN ('accepted','withdraw','delete')),
@@ -694,7 +694,7 @@ CREATE TABLE IF NOT EXISTS delivery_events (
     FOREIGN KEY (collection,accepted_event_id) REFERENCES delivery_events(collection,id),
     CHECK ((kind='accepted')=(accepted_event_id IS NULL))
 );
-CREATE INDEX IF NOT EXISTS delivery_events_source ON delivery_events(collection,source_id);
+CREATE INDEX IF NOT EXISTS delivery_events_document ON delivery_events(collection,document_id);
 CREATE TABLE IF NOT EXISTS consumer_subscriptions (
     id TEXT PRIMARY KEY,
     collection TEXT NOT NULL REFERENCES collections(id),
@@ -877,7 +877,7 @@ CREATE TABLE IF NOT EXISTS delivery_ext_archived (
 CREATE TABLE IF NOT EXISTS delivery_ext_transients (
     collection TEXT NOT NULL REFERENCES collections(id),
     version_id TEXT PRIMARY KEY,
-    source_id TEXT NOT NULL,
+    document_id TEXT NOT NULL,
     identity_digest TEXT NOT NULL,
     fingerprint TEXT NOT NULL,
     state TEXT NOT NULL CHECK (state IN ('writing','owned','cleanup','purged')),
@@ -890,7 +890,7 @@ CREATE TABLE IF NOT EXISTS delivery_ext_transients (
     UNIQUE(collection,identity_digest,fingerprint),
     FOREIGN KEY(collection,event_id) REFERENCES delivery_events(collection,id)
 );
-CREATE INDEX IF NOT EXISTS delivery_ext_transient_sources ON delivery_ext_transients(collection,identity_digest);
+CREATE INDEX IF NOT EXISTS delivery_ext_transient_documents ON delivery_ext_transients(collection,identity_digest);
 CREATE TABLE IF NOT EXISTS delivery_ext_retention (
     collection TEXT PRIMARY KEY REFERENCES collections(id),
     revision INTEGER NOT NULL,

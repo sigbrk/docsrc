@@ -60,7 +60,7 @@ class TranscriptIntakeTest(unittest.TestCase):
         return IntakeRequest(key, "reference", AdmissionPolicy.AUTO_SAVE, AcquisitionRequest(**options))
 
     def info(self, lib, receipt, name):
-        return json.loads(lib.read_artifact(LOCAL_OWNER, receipt.source_id, receipt.version_id, "provenance", name))
+        return json.loads(lib.read_artifact(LOCAL_OWNER, receipt.document_id, receipt.version_id, "provenance", name))
 
     def test_original_creator_priority_and_safe_native_command(self):
         self.assertEqual(media_native.choose_caption({"subtitles":{"en-GB":[]}, "automatic_captions":{"en":[]}}),
@@ -102,7 +102,7 @@ class TranscriptIntakeTest(unittest.TestCase):
             with patch("docsrc.acquisition.transcripts.require"), patch("docsrc.acquisition.transcripts.bounded_stdout", side_effect=command):
                 first = acquire(lib, LOCAL_OWNER, self.command("first", locator="https://youtu.be/"+VIDEO))
                 other = acquire(lib, LOCAL_OWNER, self.command("alias", locator=URL, language="en"))
-                self.assertEqual(first.source_id, other.source_id)
+                self.assertEqual(first.document_id, other.document_id)
                 self.assertEqual(first.version_id, other.version_id)
                 self.assertEqual(other.status, "duplicate")
                 self.assertEqual(len(calls), 2)
@@ -114,13 +114,13 @@ class TranscriptIntakeTest(unittest.TestCase):
             self.assertEqual(row["metadata"]["title"], "Fixture lecture")
             self.assertEqual(row["metadata"]["authors"], ["Fixture Channel"])
             self.assertEqual(row["metadata"]["published_at"], "2024-01-02")
-            self.assertEqual(lib.read_artifact(LOCAL_OWNER, first.source_id, first.version_id, "caption", "creator.vtt"), VTT)
+            self.assertEqual(lib.read_artifact(LOCAL_OWNER, first.document_id, first.version_id, "caption", "creator.vtt"), VTT)
             info = self.info(lib, first, "caption-info.json")
             self.assertEqual(info["language"], "en-US")
             self.assertEqual(info["declared_language"], "en")
             self.assertEqual(info["track_kind"], "creator")
             self.assertNotIn("token", json.dumps(info))
-            note = lib.read_markdown(LOCAL_OWNER, first.source_id).decode()
+            note = lib.read_markdown(LOCAL_OWNER, first.document_id).decode()
             self.assertIn("We will begin today", note)
             self.assertIn("00:00:01.000", note)
             self.assertIn(sha256(VTT)+".vtt", note)
@@ -161,7 +161,7 @@ class TranscriptIntakeTest(unittest.TestCase):
             self.assertEqual(acquire(lib, LOCAL_OWNER, command), saved)
             self.assertEqual(self.info(lib, saved, "caption-info.json")["origin"], "supplied")
             self.assertEqual(self.info(lib, saved, "caption-info.json")["selected_caption"], "creator.vtt")
-            self.assertEqual(lib.read_artifact(LOCAL_OWNER, saved.source_id, saved.version_id, "caption", "automatic.vtt"), automatic.data)
+            self.assertEqual(lib.read_artifact(LOCAL_OWNER, saved.document_id, saved.version_id, "caption", "automatic.vtt"), automatic.data)
             changed = replace(command, input=replace(command.input, evidence=(automatic,)))
             with self.assertRaises(Conflict):
                 acquire(lib, LOCAL_OWNER, changed)
@@ -214,9 +214,9 @@ class TranscriptIntakeTest(unittest.TestCase):
             self.assertEqual(result.version_id, duplicate.version_id)
             self.assertEqual(len(native_calls), 2)
             self.assertEqual(len(whisper_calls), 1)
-            self.assertEqual(lib.read_artifact(LOCAL_OWNER, result.source_id, result.version_id,
+            self.assertEqual(lib.read_artifact(LOCAL_OWNER, result.document_id, result.version_id,
                                               "original", VIDEO+".m4a"), raw)
-            self.assertIn(b"Audio-only stream transcribed locally", lib.read_markdown(LOCAL_OWNER, result.source_id))
+            self.assertIn(b"Audio-only stream transcribed locally", lib.read_markdown(LOCAL_OWNER, result.document_id))
 
     def test_default_model_download_is_consent_gated_and_reusable(self):
         from docsrc.acquisition import model_download
@@ -295,16 +295,16 @@ class TranscriptIntakeTest(unittest.TestCase):
                                                             language="English", continuous_context=True,
                                                             transcription_model="fixture-whisper"))
             self.assertNotEqual(explicit.version_id, first.version_id)
-            self.assertEqual(explicit.source_id, first.source_id)
+            self.assertEqual(explicit.document_id, first.document_id)
             self.assertEqual(calls[1][calls[1].index("--language")+1], "English")
             self.assertEqual(calls[1][calls[1].index("--condition-on-previous-text")+1], "True")
             info = self.info(lib, explicit, "transcript-info.json")
             self.assertEqual(info["detected_language"], "en")
             self.assertEqual(info["segments"], 1)
             self.assertAlmostEqual(info["decoded_duration_seconds"], 1)
-            self.assertEqual(lib.read_artifact(LOCAL_OWNER, first.source_id, first.version_id, "original", "recording.wav"), data)
-            self.assertEqual(lib.read_artifact(LOCAL_OWNER, first.source_id, first.version_id, "transcript", "transcript.json"), TRANSCRIPT)
-            self.assertIn(b"Local fixture speech", lib.read_markdown(LOCAL_OWNER, explicit.source_id))
+            self.assertEqual(lib.read_artifact(LOCAL_OWNER, first.document_id, first.version_id, "original", "recording.wav"), data)
+            self.assertEqual(lib.read_artifact(LOCAL_OWNER, first.document_id, first.version_id, "transcript", "transcript.json"), TRANSCRIPT)
+            self.assertIn(b"Local fixture speech", lib.read_markdown(LOCAL_OWNER, explicit.document_id))
             # Model revision is bound to actual weights, not just a user label.
             (self.model / "model.safetensors").write_bytes(b"changed synthetic weights")
             changed = acquire(lib, LOCAL_OWNER, self.command("new-model", file=asset, profile="audio"))
@@ -336,10 +336,10 @@ class TranscriptIntakeTest(unittest.TestCase):
             data = video.read_bytes()
             asset = Artifact("original", "fixture.mp4", "video/mp4", data)
             saved = acquire(lib, LOCAL_OWNER, self.command("video", file=asset, profile="video"))
-            self.assertIn(b"No visual analysis", lib.read_markdown(LOCAL_OWNER, saved.source_id))
-            self.assertEqual(lib.read_artifact(LOCAL_OWNER, saved.source_id, saved.version_id, "original", "fixture.mp4"), data)
+            self.assertIn(b"No visual analysis", lib.read_markdown(LOCAL_OWNER, saved.document_id))
+            self.assertEqual(lib.read_artifact(LOCAL_OWNER, saved.document_id, saved.version_id, "original", "fixture.mp4"), data)
             audio_result = acquire(lib, LOCAL_OWNER, self.command("audio-track", file=asset, profile="audio"))
-            self.assertEqual(audio_result.source_id, saved.source_id)
+            self.assertEqual(audio_result.document_id, saved.document_id)
             self.assertEqual(self.info(lib, audio_result, "transcript-info.json")["source_profile"], "audio")
             with self.assertRaisesRegex(CoreError, "no audio track"):
                 acquire(lib, LOCAL_OWNER, self.command("silent", file=Artifact("original", "silent.mp4", "video/mp4", silent.read_bytes()), profile="video"))

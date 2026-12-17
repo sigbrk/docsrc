@@ -17,12 +17,12 @@ from .acquisition.dispatch import IMPLEMENTED, UnsupportedProfile, produce, url_
 from . import completion
 from .core.intake import acquire
 from .core.collections import create_collection, list_collections, local_collection_actor, local_installation_actor, select_collection
-from .core.commands import Actor, CoreError, IntegrityError, IntakeRequest, ReviewCommand, WriterActive
+from .core.commands import Actor, CoreError, IntegrityError, IntakeRequest, ReviewCommand, WriterActive, wire_document_fields
 from .core.staging import Staging
 from .core.deletion import plan_delete, delete, withdraw, withdrawn
 from .core.installation import default_state, initialize, open_installation, open_read_snapshot
 from .core.library import Library
-from .core.models import AcquisitionRequest, AdmissionPolicy, Artifact, SourceIdentity, fingerprint
+from .core.models import AcquisitionRequest, AdmissionPolicy, Artifact, DocumentIdentity, fingerprint
 from .core.filesystem import read_regular
 from .acquisition.transcripts import MAX_CAPTION_BYTES
 from .acquisition.providers import canonical_publication_url
@@ -341,10 +341,10 @@ def parser() -> argparse.ArgumentParser:
     ops=commands.add_parser("operations",help="inspect durable pending operations")
     ops.add_argument("--recover",action="store_true",help="recover existing file intents and cleanup, never start retrieval")
     withdraw_command=commands.add_parser("withdraw",help="block normal reads/exports while retaining managed bytes")
-    withdraw_command.add_argument("source_id")
+    withdraw_command.add_argument("document_id")
     withdraw_command.add_argument("--version",required=True,help="expected current version")
     deletion=commands.add_parser("delete",help="plan or explicitly confirm permanent managed-source deletion")
-    deletion.add_argument("source_id")
+    deletion.add_argument("document_id")
     mode=deletion.add_mutually_exclusive_group(required=True)
     mode.add_argument("--plan",action="store_true")
     mode.add_argument("--confirm",metavar="PLAN_DIGEST")
@@ -379,7 +379,7 @@ def parser() -> argparse.ArgumentParser:
     audit_screenshots = actions.add_parser("audit-screenshots", help="audit screenshot dates and split candidates")
     audit_screenshots.add_argument("--author")
     reprocess_screenshot = actions.add_parser("reprocess-screenshot", help="stage a fresh extraction from a verified archived screenshot")
-    reprocess_screenshot.add_argument("source_id")
+    reprocess_screenshot.add_argument("document_id")
     reprocess_screenshot.add_argument("--version", required=True)
     reprocess_screenshot.add_argument("--image-sha256")
     reprocess_screenshot.add_argument("--vision-model", required=True)
@@ -390,12 +390,12 @@ def parser() -> argparse.ArgumentParser:
     vocab.add_argument("--add",action="append")
     vocab.add_argument("--remove",action="append")
     author_resolution = actions.add_parser("resolve-author",help="request an optional hosted author suggestion; never apply automatically")
-    author_resolution.add_argument("source_id")
+    author_resolution.add_argument("document_id")
     author_resolution.add_argument("--version",required=True)
     author_resolution.add_argument("--candidate",help="exact current author when a source has several")
     author_resolution.add_argument("--model",help="override configured author model")
     edit = actions.add_parser("metadata",help="explicit version-fenced metadata correction")
-    edit.add_argument("source_id")
+    edit.add_argument("document_id")
     edit.add_argument("--version",required=True)
     edit.add_argument("--request-id",default=None)
     edit.add_argument("--title")
@@ -420,12 +420,12 @@ def parser() -> argparse.ArgumentParser:
     export.add_argument("--checkpoint")
     export.add_argument("--output",type=Path,help="new external Markdown file with rebased managed asset links")
     show = actions.add_parser("show", help="write verified Markdown to stdout")
-    show.add_argument("source_id")
+    show.add_argument("document_id")
     show.add_argument("--version", help="exact historical or current version ID")
     versions = actions.add_parser("versions")
-    versions.add_argument("source_id")
+    versions.add_argument("document_id")
     alias = actions.add_parser("alias", help="register an explicitly verified identity alias")
-    alias.add_argument("source_id")
+    alias.add_argument("document_id")
     alias.add_argument("namespace")
     alias.add_argument("external_id")
     alias.add_argument("--evidence", required=True, help="private evidence of identity equivalence")
@@ -433,7 +433,7 @@ def parser() -> argparse.ArgumentParser:
 
 
 def emit(value: object) -> None:
-    print(json.dumps(value, ensure_ascii=True, indent=2))
+    print(json.dumps(wire_document_fields(value), ensure_ascii=True, indent=2))
 
 
 def save_inputs(library: Library, args: argparse.Namespace, actor: Actor) -> int:
@@ -749,7 +749,7 @@ def execute_metadata_read(library: Library, args: argparse.Namespace) -> int:
     elif args.action=="tags":
         emit(Catalog(library).tags(actor,args.collection))
     elif args.action=="versions":
-        emit(library.versions(actor,args.source_id,args.collection))
+        emit(library.versions(actor,args.document_id,args.collection))
     elif args.action=="tag-vocabulary":
         emit({"tags":Catalog(library).vocabulary(actor,args.collection)})
     else:
@@ -969,13 +969,13 @@ def execute(library: Library, args: argparse.Namespace) -> int:
     # Planning must not execute existing recovery or modify the registry.
     if args.command == "delete":
         if args.plan:
-            result=plan_delete(library,actor,args.source_id,args.collection)
+            result=plan_delete(library,actor,args.document_id,args.collection)
             emit(result)
             return int(not result["can_delete"])
-        emit(delete(library,actor,args.source_id,args.confirm,args.collection))
+        emit(delete(library,actor,args.document_id,args.confirm,args.collection))
         return 0
     if args.command == "withdraw":
-        emit(withdraw(library,actor,args.source_id,args.version,args.collection))
+        emit(withdraw(library,actor,args.document_id,args.version,args.collection))
         return 0
     if args.command == "status":
         from .core.status import status
@@ -1056,7 +1056,7 @@ def execute(library: Library, args: argparse.Namespace) -> int:
         return int(bool(result["date_count"] or result["unverified_count"]))
     elif args.action == "reprocess-screenshot":
         from .core.screenshot_maintenance import stage_reprocess
-        emit(asdict(stage_reprocess(library,actor,args.collection,args.source_id,args.version,
+        emit(asdict(stage_reprocess(library,actor,args.collection,args.document_id,args.version,
                                    args.vision_model,args.request_id or uuid4().hex,args.image_sha256)))
     elif args.action == "reconcile":
         result=Catalog(library).rebuild(actor,args.collection)
@@ -1070,22 +1070,22 @@ def execute(library: Library, args: argparse.Namespace) -> int:
             emit({"tags":catalog.vocabulary(actor,args.collection)})
     elif args.action == "resolve-author":
         from .core.author_resolution import suggest_author
-        emit(suggest_author(library,actor,args.collection,args.source_id,args.version,
+        emit(suggest_author(library,actor,args.collection,args.document_id,args.version,
                             model=args.model,candidate=args.candidate))
     elif args.action == "metadata":
-        edit=MetadataEdit(args.source_id,args.version,args.request_id or uuid4().hex,title=args.title,
+        edit=MetadataEdit(args.document_id,args.version,args.request_id or uuid4().hex,title=args.title,
             authors=() if args.clear_authors else tuple(args.author) if args.author is not None else None,
             tags=() if args.clear_tags else tuple(parse_cli_tags(args.tag)) if args.tag is not None else None,
             published_at=args.published_at,clear_date=args.clear_date)
         emit(asdict(correct_metadata(library,actor,edit,args.collection)))
     elif args.action == "show":
-        sys.stdout.buffer.write(library.read_markdown(actor, args.source_id, args.collection, version_id=args.version))
+        sys.stdout.buffer.write(library.read_markdown(actor, args.document_id, args.collection, version_id=args.version))
     elif args.action == "versions":
-        emit(library.versions(actor, args.source_id, args.collection))
+        emit(library.versions(actor, args.document_id, args.collection))
     elif args.action == "alias":
-        library.add_alias(actor, args.source_id,
-                          SourceIdentity(args.namespace, args.external_id), args.evidence, args.collection)
-        emit({"source_id": args.source_id, "namespace": args.namespace,
+        library.add_alias(actor, args.document_id,
+                          DocumentIdentity(args.namespace, args.external_id), args.evidence, args.collection)
+        emit({"document_id": args.document_id, "namespace": args.namespace,
               "external_id": args.external_id, "status": "registered"})
     return 0
 

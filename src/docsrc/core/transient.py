@@ -82,7 +82,7 @@ def find(db,collection,packet):
 
 
 def reserved_source(db,collection,identity):
-    return db.execute("""SELECT source_id FROM delivery_ext_transients
+    return db.execute("""SELECT document_id FROM delivery_ext_transients
         WHERE collection=? AND identity_digest=? ORDER BY created_at LIMIT 1""",
         (collection,identity_digest(identity))).fetchone()
 
@@ -142,18 +142,18 @@ def admit(library, actor: Actor, collection: str, packet: DocumentPacket, assess
     key=packet_fingerprint(packet)
     prior=find(db,collection,packet)
     if prior:
-        return {"source_id":prior["source_id"],"version_id":prior["version_id"],
+        return {"document_id":prior["document_id"],"version_id":prior["version_id"],
                 "event_id":prior["event_id"],"status":prior["state"]}
-    source=library._source(collection,packet.identity)
+    source=library._document(collection,packet.identity)
     if source:
         require_active(db,source["id"],collection)
-        existing=db.execute("SELECT id FROM versions WHERE source_id=? AND fingerprint=?",(source["id"],key)).fetchone()
+        existing=db.execute("SELECT id FROM versions WHERE document_id=? AND fingerprint=?",(source["id"],key)).fetchone()
         if existing:
             # Already admitted as permanent content: do not read or copy
             # its vault representation into the transient store.
-            return {"source_id":source["id"],"version_id":existing["id"],"status":"duplicate"}
+            return {"document_id":source["id"],"version_id":existing["id"],"status":"duplicate"}
     reserved=reserved_source(db,collection,packet.identity)
-    source_id=source["id"] if source else reserved[0] if reserved else uuid4().hex
+    document_id=source["id"] if source else reserved[0] if reserved else uuid4().hex
     version=uuid4().hex
     instant=now or _now()
     stamp=_stamp(instant)
@@ -171,9 +171,9 @@ def admit(library, actor: Actor, collection: str, packet: DocumentPacket, assess
         raise IntegrityError("transient path already occupied")
     with db:
         db.execute("""INSERT INTO delivery_ext_transients
-            (collection,version_id,source_id,identity_digest,fingerprint,state,plan,byte_size,created_at,candidate_id)
+            (collection,version_id,document_id,identity_digest,fingerprint,state,plan,byte_size,created_at,candidate_id)
             VALUES (?,?,?,?,?,'writing',?,?,?,?)""",
-            (collection,version,source_id,identity_digest(packet.identity),key,plan,size,stamp,candidate_id))
+            (collection,version,document_id,identity_digest(packet.identity),key,plan,size,stamp,candidate_id))
     directory.mkdir(mode=0o700)
     fsync_dir(directory.parent)
     for digest,content in blobs.items():
@@ -181,10 +181,10 @@ def admit(library, actor: Actor, collection: str, packet: DocumentPacket, assess
         verify(directory/digest,digest,len(content))
     row=db.execute("SELECT * FROM delivery_ext_transients WHERE version_id=?",(version,)).fetchone()
     prior_version=db.execute("""SELECT version_id FROM delivery_ext_transients
-        WHERE collection=? AND source_id=? AND state<>'writing' ORDER BY created_at DESC,version_id DESC LIMIT 1""",
-        (collection,source_id)).fetchone()
+        WHERE collection=? AND document_id=? AND state<>'writing' ORDER BY created_at DESC,version_id DESC LIMIT 1""",
+        (collection,document_id)).fetchone()
     with db:
-        event=delivery._event(library,collection,source_id,version,
+        event=delivery._event(library,collection,document_id,version,
             prior_version[0] if prior_version else source["current_version_id"] if source else None,
             "accepted",fingerprint(manifest(row)),None,stamp)
         # Include the admitted document attribution, not private classifier context.
@@ -193,7 +193,7 @@ def admit(library, actor: Actor, collection: str, packet: DocumentPacket, assess
         delivery.store_assessment(db,collection,event["id"],assessment,manifest=manifest(row),variant="transient")
         db.execute("UPDATE delivery_ext_transients SET state='owned',event_id=? WHERE version_id=?",(event["id"],version))
         delivery.offer_matching(db,collection,event["id"],stamp,archived=False)
-    return {"source_id":source_id,"version_id":version,"event_id":event["id"],"status":"admitted"}
+    return {"document_id":document_id,"version_id":version,"event_id":event["id"],"status":"admitted"}
 
 
 def list_transients(library,actor,collection,*,limit=100,offset=0):
@@ -201,7 +201,7 @@ def list_transients(library,actor,collection,*,limit=100,offset=0):
     _owner(library,actor,collection)
     if not 1<=limit<=100 or not 0<=offset<=1000000:
         raise ValueError("invalid transient page")
-    rows=library.db.execute("""SELECT version_id,source_id,event_id,state,byte_size,created_at,settled_at,candidate_id
+    rows=library.db.execute("""SELECT version_id,document_id,event_id,state,byte_size,created_at,settled_at,candidate_id
         FROM delivery_ext_transients WHERE collection=? ORDER BY created_at DESC,version_id DESC LIMIT ? OFFSET ?""",
         (collection,limit+1,offset)).fetchall()
     return {"items":[dict(row) for row in rows[:limit]],"has_more":len(rows)>limit}
@@ -365,7 +365,7 @@ def _forward_result(db,collection,candidate_id,revision,items):
 def _review_ready(library,actor,collection,candidate_id,revision,request_id,*,disposition,labels,media=None,record_feedback=True,user_context=None):
     """Explicit independent owner disposition of a frozen representation."""
     from dataclasses import asdict
-    from .commands import ReviewCommand
+    from .commands import ReviewCommand, read_document_fields, wire_document_fields
     from .staging import Staging
     from .admission_classifier import candidate_assessments,record_manual_feedback
     from .admission_policy import uncertain
@@ -381,7 +381,7 @@ def _review_ready(library,actor,collection,candidate_id,revision,request_id,*,di
         if old["binding"]!=binding:
             raise Conflict("independent review ID already bound")
         if old["completed_at"]:
-            return json.loads(old["result"])
+            return read_document_fields(json.loads(old["result"]))
         effective=json.loads(old["assessment"])
         effective.pop("_user_context",None)
     else:
@@ -400,14 +400,14 @@ def _review_ready(library,actor,collection,candidate_id,revision,request_id,*,di
                 raise Conflict("User context requires a single document")
             packet=packets[0]
             from .tweet_reconciliation import choose_source, combine
-            source=library._source(collection,packet.identity)
+            source=library._document(collection,packet.identity)
             prior=find(db,collection,packet)
             if disposition=="save_and_forward":
                 source,match,_=choose_source(library,collection,packet,source)
                 if source is not None and match is not None:
                     packet,_=combine(library,source,packet,match)
             if prior or source and db.execute(
-                    "SELECT 1 FROM versions WHERE source_id=? AND fingerprint=?",
+                    "SELECT 1 FROM versions WHERE document_id=? AND fingerprint=?",
                     (source["id"],packet_fingerprint(packet))).fetchone():
                 raise Conflict("Cannot attach user context to an already admitted version")
         if not is_archived and disposition=="delivery" and labels and (automatic_approval or db.execute("""
@@ -513,7 +513,7 @@ def _review_ready(library,actor,collection,candidate_id,revision,request_id,*,di
                     # owner authorization, and these offers only use vault bytes.
                     db.execute("DELETE FROM admission_delivery_blocks WHERE collection=? AND version_id=?",(collection,version))
                     delivery.offer_matching(db,collection,event["id"],stamp,archived=True)
-                    results.append({"source_id":output["source_id"],"version_id":version,"event_id":event["id"],"status":"admitted"})
+                    results.append({"document_id":output["document_id"],"version_id":version,"event_id":event["id"],"status":"admitted"})
                 result=_forward_result(db,collection,candidate_id,revision+1,results)
                 db.execute("UPDATE stage_candidates SET revision=revision+1 WHERE collection=? AND id=? AND revision=?",
                            (collection,candidate_id,revision))
@@ -521,7 +521,7 @@ def _review_ready(library,actor,collection,candidate_id,revision,request_id,*,di
                     record_manual_feedback(library,actor,row,"save_and_forward",versions=[item["version_id"] for item in results])
                 db.execute("""UPDATE delivery_ext_reviews SET completed_at=?,result=?
                     WHERE collection=? AND actor=? AND request_id=?""",
-                    (stamp,json.dumps(result,sort_keys=True),collection,actor.id,request_id))
+                    (stamp,json.dumps(wire_document_fields(result),sort_keys=True),collection,actor.id,request_id))
             return result
         if row["state"]!="inbox" or row["retrieval"]!="ready":
             raise Conflict("candidate changed before independent delivery approval")
@@ -531,7 +531,7 @@ def _review_ready(library,actor,collection,candidate_id,revision,request_id,*,di
         if previous:
             if labels:
                 raise Conflict("cannot change a previously forwarded classification")
-            results=json.loads(previous["result"])["items"]
+            results=read_document_fields(json.loads(previous["result"]))["items"]
         elif automatic_approval:
             # The classifier already made a durable forwarding approval.
             # Closing its remaining archival review must never offer again
@@ -542,16 +542,16 @@ def _review_ready(library,actor,collection,candidate_id,revision,request_id,*,di
             for packet in staging._packets(row):
                 prior=find(db,collection,packet)
                 if prior:
-                    results.append({**{k:prior[k] for k in ("source_id","version_id","event_id")},
+                    results.append({**{k:prior[k] for k in ("document_id","version_id","event_id")},
                                     "status":prior["state"]})
                 else:
                     # Automatic intake can also have found an already saved
                     # exact version. Report that duplicate without offering it.
-                    source=library._source(collection,packet.identity)
-                    existing=db.execute("SELECT id FROM versions WHERE source_id=? AND fingerprint=?",
+                    source=library._document(collection,packet.identity)
+                    existing=db.execute("SELECT id FROM versions WHERE document_id=? AND fingerprint=?",
                         (source["id"],packet_fingerprint(packet))).fetchone() if source else None
                     if existing:
-                        results.append({"source_id":source["id"],"version_id":existing["id"],"status":"duplicate"})
+                        results.append({"document_id":source["id"],"version_id":existing["id"],"status":"duplicate"})
         else:
             results=[]
             for packet in staging._packets(row):
@@ -585,7 +585,7 @@ def _review_ready(library,actor,collection,candidate_id,revision,request_id,*,di
             record_manual_feedback(library,actor,row,"save_and_forward",versions=[item["version_id"] for item in result["items"]])
         db.execute("""UPDATE delivery_ext_reviews SET completed_at=?,result=?,assessment=?
             WHERE collection=? AND actor=? AND request_id=?""",
-            (_stamp(_now()),json.dumps(result,sort_keys=True),json.dumps(effective,sort_keys=True),collection,actor.id,request_id))
+            (_stamp(_now()),json.dumps(wire_document_fields(result),sort_keys=True),json.dumps(effective,sort_keys=True),collection,actor.id,request_id))
     if disposition=="delivery":
         staging._cleanup()
     return result
@@ -626,5 +626,5 @@ def revoke(library,actor,collection,version):
     with library.db:
         if not library.db.in_transaction:
             library.db.execute("BEGIN IMMEDIATE")
-        register_revocation(library,collection,row["source_id"],version,"withdraw")
+        register_revocation(library,collection,row["document_id"],version,"withdraw")
     return {"version_id":version,"status":"withdrawn"}

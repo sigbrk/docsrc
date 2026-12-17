@@ -401,7 +401,7 @@ class Staging:
         result = []
         for packet in packets:
             require_identity(self.db,collection,packet.identity)
-            source = self.library._source(collection, packet.identity)
+            source = self.library._document(collection, packet.identity)
             source, _, _ = choose_source(self.library, collection, packet, source)
             if source is not None:
                 require_active(self.db,source["id"],collection)
@@ -475,7 +475,7 @@ class Staging:
             hint = acquisition_identity(request)
             if hint is not None:
                 require_identity(self.db,command.collection,hint)
-                existing_source = self.library._source(command.collection,hint)
+                existing_source = self.library._document(command.collection,hint)
                 if existing_source is not None:
                     require_active(self.db,existing_source["id"],command.collection)
             body, blobs = encode_request(request)
@@ -596,9 +596,9 @@ class Staging:
             if row["state"] in ("discarded","discarding") and evicted(self.db,row["collection"],row["id"]):
                 result["reason_code"]="capacity_evicted"
             if row["state"] == "promoted":
-                result["outputs"] = [dict(r) for r in self.db.execute("""SELECT r.version_id,v.source_id
+                result["outputs"] = [dict(r) for r in self.db.execute("""SELECT r.version_id,v.document_id
                     FROM acquisition_requests a JOIN requests r ON (r.actor,r.collection,r.id)=(a.actor,a.collection,a.id)
-                    JOIN versions v ON v.id=r.version_id JOIN sources s ON s.id=v.source_id
+                    JOIN versions v ON v.id=r.version_id JOIN documents s ON s.id=v.document_id
                     WHERE a.actor=? AND a.collection=? AND a.parent_id=? AND s.visibility='active'
                     ORDER BY a.ordinal""", (row["promotion_actor"], row["collection"], row["promotion_id"]))]
             return result
@@ -1107,7 +1107,7 @@ class Staging:
         from docsrc.export.corpus import sx_key,strip_markdown_frontmatter,clean_tweet_body
         if kind=="twitter":
             # Native author identity, not a display-name match.
-            identity="c.kind='tweet' AND EXISTS (SELECT 1 FROM tweet_match_index t WHERE t.source_id=s.id AND t.author_key=?)"
+            identity="c.kind='tweet' AND EXISTS (SELECT 1 FROM tweet_match_index t WHERE t.document_id=s.id AND t.author_key=?)"
             args=[author_key.rsplit("/",1)[-1]]
         else:
             # RSS authors may point at linked articles whose own metadata has
@@ -1117,7 +1117,7 @@ class Staging:
                 LEFT JOIN acquisition_requests a ON (a.collection,a.actor,a.id)=(r.collection,r.actor,r.id)
                 JOIN admission_decisions d ON (d.collection,d.actor,d.request_id)=(r.collection,r.actor,coalesce(a.parent_id,r.id))
                 JOIN connector_instances i ON i.collection=d.collection AND d.actor='connector-'||i.generation
-                WHERE r.collection=s.collection AND original.source_id=s.id AND d.author_key=? AND json_extract(i.definition,'$.kind')='rss')
+                WHERE r.collection=s.collection AND original.document_id=s.id AND d.author_key=? AND json_extract(i.definition,'$.kind')='rss')
                 OR EXISTS (SELECT 1 FROM requests r
                 JOIN versions original ON original.id=r.version_id
                 JOIN acquisition_requests a ON (a.collection,a.actor,a.id)=(r.collection,r.actor,r.id)
@@ -1125,12 +1125,12 @@ class Staging:
                 JOIN stage_requests sr ON (sr.collection,sr.candidate_id)=(st.collection,st.id)
                 JOIN admission_decisions d ON (d.collection,d.actor,d.request_id)=(sr.collection,sr.actor,sr.id)
                 JOIN connector_instances i ON i.collection=d.collection AND d.actor='connector-'||i.generation
-                WHERE r.collection=s.collection AND original.source_id=s.id AND d.author_key=? AND json_extract(i.definition,'$.kind')='rss')
-                OR (c.kind='feed' AND EXISTS (SELECT 1 FROM library_authors u WHERE u.source_id=s.id AND u.author_key=?)))"""
+                WHERE r.collection=s.collection AND original.document_id=s.id AND d.author_key=? AND json_extract(i.definition,'$.kind')='rss')
+                OR (c.kind='feed' AND EXISTS (SELECT 1 FROM library_authors u WHERE u.document_id=s.id AND u.author_key=?)))"""
             args=[author_key,author_key,sx_key(author_key)]
-        rows=self.db.execute("""SELECT s.id AS source_id,v.id AS version_id,v.metadata,c.kind
-            FROM sources s JOIN versions v ON v.id=s.current_version_id
-            JOIN library_catalog c ON c.source_id=s.id AND c.version_id=v.id
+        rows=self.db.execute("""SELECT s.id AS document_id,v.id AS version_id,v.metadata,c.kind
+            FROM documents s JOIN versions v ON v.id=s.current_version_id
+            JOIN library_catalog c ON c.document_id=s.id AND c.version_id=v.id
             JOIN artifacts a ON a.version_id=v.id AND a.role='markdown'
             JOIN library_keywords f ON f.rowid=c.rowid
             WHERE s.collection=? AND s.visibility='active' AND a.size<=1048576 AND """+identity+"""
@@ -1139,13 +1139,13 @@ class Staging:
             (collection,*args,query.casefold(),query.casefold(),query.casefold(),offset)).fetchall()
         result=[]
         for row in rows[:24]:
-            markdown=self.library.read_markdown(actor,row["source_id"],collection,version_id=row["version_id"])
+            markdown=self.library.read_markdown(actor,row["document_id"],collection,version_id=row["version_id"])
             body=strip_markdown_frontmatter(markdown.decode("utf-8"))
             if row["kind"]=="tweet":body=clean_tweet_body(body)
             body=body.strip()
             if not body:continue
             metadata=json.loads(row["metadata"])
-            result.append({"source_id":row["source_id"],"state":"saved","title":metadata["title"],
+            result.append({"document_id":row["document_id"],"state":"saved","title":metadata["title"],
                            "published_at":metadata.get("published_at"),"excerpt":body[:2048],
                            "truncated":len(body)>2048,"classification":None,"format":"markdown"})
         return {"items":result,"next_offset":offset+24 if len(rows)>24 else None}

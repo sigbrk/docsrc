@@ -172,10 +172,10 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(status["current_projections"],1)
 
     def test_dashboard_semantic_jobs_and_research_controls(self):
-        from docsrc.core.models import Artifact,DocumentMetadata,DocumentPacket,Provenance,SourceIdentity
+        from docsrc.core.models import Artifact,DocumentMetadata,DocumentPacket,Provenance,DocumentIdentity
         with open_installation(self.state) as (i,db):
             body=b"Original funding analysis."
-            packet=DocumentPacket(SourceIdentity("file","funding"),DocumentMetadata("Fixture funding",authors=("HF",)),
+            packet=DocumentPacket(DocumentIdentity("file","funding"),DocumentMetadata("Fixture funding",authors=("HF",)),
                 body,(Artifact("original","funding.txt","text/plain",body),),"full_text",
                 Provenance("supplied-document",datetime.now(timezone.utc)))
             first=Library(i,db).save(LOCAL_OWNER,IntakeRequest("first","reference",AdmissionPolicy.AUTO_SAVE,packet))
@@ -343,7 +343,7 @@ serve(state,0,authentication="required")
         self.assertEqual(reused["cache"]["job_id"],cached["job_id"])
         self.assertNotIn("payload",reused)
         self.assertEqual(self.owner_call("GET",base+"status")["jobs"]["succeeded"],3)
-        self.owner_call("POST","/api/v2/collections/reference/library/"+first.source_id+"/withdraw",{"version_id":first.version_id})
+        self.owner_call("POST","/api/v2/collections/reference/library/"+first.document_id+"/withdraw",{"version_id":first.version_id})
         self.assertEqual(self.owner_call("GET",base+"dossiers")["total"],0)
         self.assertEqual(self.http("GET",base+"dossiers/"+cached["job_id"],headers=auth)[0],422)
 
@@ -488,7 +488,7 @@ serve(state,0,authentication="required")
         from docsrc.server.auth import AuthorizationError
         from docsrc.core.catalog import Catalog
         from docsrc.core.collections import create_collection, local_collection_actor
-        from docsrc.core.models import Artifact, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity
+        from docsrc.core.models import Artifact, DocumentMetadata, DocumentPacket, Provenance, DocumentIdentity
         from docsrc.core.semantic import Taxonomy, Topic
         from docsrc.core.semantic_registry import SemanticRegistry
         from docsrc.core.io_steps import run_inline
@@ -500,7 +500,7 @@ serve(state,0,authentication="required")
             catalog=Catalog(lib)
             catalog.configure_vocabulary(LOCAL_OWNER,("research/ai",))
             catalog.configure_vocabulary(local_collection_actor(db,"private"),("secret/tag",),collection="private")
-            packet=DocumentPacket(SourceIdentity("file","tagfixture"),DocumentMetadata("Tagged",tags=("manual/finance",)),
+            packet=DocumentPacket(DocumentIdentity("file","tagfixture"),DocumentMetadata("Tagged",tags=("manual/finance",)),
                 b"Fixture text",(Artifact("original","fixture.txt","text/plain",b"Fixture text"),),
                 "full_text",Provenance("supplied-document",datetime.now(timezone.utc)))
             lib.save(LOCAL_OWNER,IntakeRequest("tagfixture","reference",AdmissionPolicy.AUTO_SAVE,packet))
@@ -705,14 +705,14 @@ serve(state,0,authentication="required")
 
     def test_remote_research_is_collection_scoped_and_read_only(self):
         from docsrc.core.collections import create_collection,local_collection_actor
-        from docsrc.core.models import Artifact,DocumentMetadata,DocumentPacket,Provenance,SourceIdentity
+        from docsrc.core.models import Artifact,DocumentMetadata,DocumentPacket,Provenance,DocumentIdentity
         from docsrc.core.semantic import Taxonomy,Topic
         from docsrc.core.semantic_registry import SemanticRegistry
         with open_installation(self.state) as (i,db):
             lib=Library(i,db)
             create_collection(db,"private",library=i.library)
             def saved(collection,key,body):
-                packet=DocumentPacket(SourceIdentity("file",key),DocumentMetadata(key,authors=("HF",)),
+                packet=DocumentPacket(DocumentIdentity("file",key),DocumentMetadata(key,authors=("HF",)),
                     body.encode(),(Artifact("original",key+".txt","text/plain",body.encode()),),
                     "full_text",Provenance("supplied-document",datetime.now(timezone.utc)))
                 return lib.save(local_collection_actor(db,collection),IntakeRequest(key,collection,AdmissionPolicy.AUTO_SAVE,packet))
@@ -741,7 +741,7 @@ serve(state,0,authentication="required")
         self.assertNotIn(reader["token"],(client/"remote-clients.json").read_text())
         self.assertFalse((client/"registry.sqlite3").exists())
         search=json.loads(remote("--destination","research","search","dollar liquidity","--author","HF").stdout)
-        self.assertEqual([r["source_id"] for r in search["items"]],[first.source_id])
+        self.assertEqual([r["source_id"] for r in search["items"]],[first.document_id])
         local=self.cli("--collection","reference","search","dollar liquidity","--author","HF")
         self.assertEqual(local.returncode,0,local.stderr)
         self.assertEqual(search,json.loads(local.stdout))

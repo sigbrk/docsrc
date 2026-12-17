@@ -121,7 +121,7 @@ def check_inventory(library, collection: str) -> list[dict]:
     return existing
 
 
-def invalidate(library, collection: str, *, source_id: str | None = None) -> None:
+def invalidate(library, collection: str, *, document_id: str | None = None) -> None:
     """Remove affected pages before an accepted source can change visibility.
 
     New-source additions need no invalidation. Revisions/withdrawals remove
@@ -133,15 +133,15 @@ def invalidate(library, collection: str, *, source_id: str | None = None) -> Non
         return
     entries = check_inventory(library, collection)
     folders=None
-    from .topic_views import collection_root,is_topic_page,source_marker
+    from .topic_views import collection_root,is_topic_page,document_marker
     affected=set()
-    if source_id is not None:
-        keys={r[0] for r in library.db.execute("SELECT author_key FROM library_authors WHERE source_id=?",(source_id,))}
+    if document_id is not None:
+        keys={r[0] for r in library.db.execute("SELECT author_key FROM library_authors WHERE document_id=?",(document_id,))}
         folders=set()
-        targets={r[0] for r in library.db.execute("""SELECT a.path FROM sources s JOIN artifacts a
+        targets={r[0] for r in library.db.execute("""SELECT a.path FROM documents s JOIN artifacts a
             ON a.version_id=s.current_version_id WHERE s.id=? AND s.collection=? AND a.role='markdown'
-            UNION SELECT p.path FROM semantic_note_projections p WHERE p.source_id=? AND p.collection=?""",
-            (source_id,collection,source_id,collection))}
+            UNION SELECT p.path FROM semantic_note_projections p WHERE p.document_id=? AND p.collection=?""",
+            (document_id,collection,document_id,collection))}
         # Match actual manifested ownership and content, not a re-derived
         # folder slug. This also invalidates old duplicate-key views during
         # the transition and after an interrupted catalog repair.
@@ -149,7 +149,7 @@ def invalidate(library, collection: str, *, source_id: str | None = None) -> Non
             rel=entry["path"]
             p=PurePosixPath(rel)
             data=verify(managed_path(library.installation.library,rel),entry["sha256"],entry["size"])
-            contains=source_marker(source_id) in data
+            contains=document_marker(document_id) in data
             author_dir=author_directory(collection,p)
             if author_dir is not None:
                 if not contains and not is_topic_page(collection,rel):
@@ -180,25 +180,25 @@ def invalidate(library, collection: str, *, source_id: str | None = None) -> Non
     _prune_empty_author_dirs(library,collection,removed)
 
 
-def invalidate_topic_memberships(library, collection: str, source_ids: set[str] | None) -> None:
+def invalidate_topic_memberships(library, collection: str, document_ids: set[str] | None) -> None:
     """Remove affected topic pages, or all topic pages for a taxonomy edit.
 
     Annual pages remain untouched. A definition change can invalidate an
     ancestor dossier even when that definition has no direct assignments.
     """
-    if source_ids == set() or inventory(library,collection) is None:
+    if document_ids == set() or inventory(library,collection) is None:
         return
     require_collection_writable(library.db,collection)
     entries=check_inventory(library,collection)
-    from .topic_views import collection_root,is_topic_page,source_marker
-    markers=tuple(source_marker(sid) for sid in sorted(source_ids or ()))
+    from .topic_views import collection_root,is_topic_page,document_marker
+    markers=tuple(document_marker(sid) for sid in sorted(document_ids or ()))
     affected=set()
     for entry in entries:
         if not is_topic_page(collection,entry["path"]):
             continue
         path=managed_path(library.installation.library,entry["path"])
         data=verify(path,entry["sha256"],entry["size"])
-        if source_ids is None or any(marker in data for marker in markers):
+        if document_ids is None or any(marker in data for marker in markers):
             affected.add(entry["path"])
             affected.add(PurePosixPath(entry["path"]).with_name("index.md").as_posix())
             affected.add((collection_root(collection)/"index.md").as_posix())
@@ -246,9 +246,9 @@ def author_folders(library, collection: str, prior: dict[str,dict] | None = None
     labels={}
     handles=set()
     for row in library.db.execute("""SELECT DISTINCT u.author_key,u.display,c.kind,t.author_key AS observed
-        FROM library_authors u JOIN library_catalog c ON c.source_id=u.source_id
-        JOIN sources s ON s.id=c.source_id AND s.current_version_id=c.version_id
-        LEFT JOIN tweet_match_index t ON t.source_id=s.id
+        FROM library_authors u JOIN library_catalog c ON c.document_id=u.document_id
+        JOIN documents s ON s.id=c.document_id AND s.current_version_id=c.version_id
+        LEFT JOIN tweet_match_index t ON t.document_id=s.id
         WHERE s.collection=? AND s.visibility='active'
         ORDER BY u.author_key,u.display""",(collection,)):
         key=row["author_key"]
@@ -329,17 +329,17 @@ def _header(title: str, key: str, year: str | None = None) -> str:
 
 
 def _render(library, collection: str, folders: dict[str,str] | None = None) -> dict[str, bytes]:
-    from .topic_views import source_marker
+    from .topic_views import document_marker
     folders=author_folders(library,collection) if folders is None else folders
     actor = local_collection_actor(library.db, collection)
     rows = library.db.execute("""
-        SELECT u.author_key,u.display,c.kind,c.year,c.date_key,s.id AS source_id,
+        SELECT u.author_key,u.display,c.kind,c.year,c.date_key,s.id AS document_id,
                v.id AS version_id,v.metadata,coalesce(p.path,a.path) AS markdown_path
-        FROM library_authors u JOIN library_catalog c ON c.source_id=u.source_id
-        JOIN sources s ON s.id=c.source_id AND s.current_version_id=c.version_id
+        FROM library_authors u JOIN library_catalog c ON c.document_id=u.document_id
+        JOIN documents s ON s.id=c.document_id AND s.current_version_id=c.version_id
         JOIN versions v ON v.id=c.version_id
         JOIN artifacts a ON a.version_id=v.id AND a.role='markdown'
-        LEFT JOIN semantic_note_projections p ON (p.collection,p.source_id,p.version_id)=(s.collection,s.id,v.id)
+        LEFT JOIN semantic_note_projections p ON (p.collection,p.document_id,p.version_id)=(s.collection,s.id,v.id)
         WHERE s.collection=? AND s.visibility='active'
         ORDER BY u.author_key,c.kind,c.date_key='',c.date_key,s.id
     """, (collection,))
@@ -364,11 +364,11 @@ def _render(library, collection: str, folders: dict[str,str] | None = None) -> d
             lines.append(f"## {markdown_text(kind.title())} ({len(entries)})\n")
             for item in entries:
                 # Verify the note before generating a navigational link.
-                library.read_markdown(actor,item["source_id"],collection,version_id=item["version_id"])
+                library.read_markdown(actor,item["document_id"],collection,version_id=item["version_id"])
                 title = json.loads(item["metadata"])["title"]
                 date = item["date_key"] or "undated"
                 lines.append("- " + relative_wikilink(item["markdown_path"],index,title) + " — " + date
-                    + " " + source_marker(item["source_id"]).decode("ascii") + item["version_id"] + " -->")
+                    + " " + document_marker(item["document_id"]).decode("ascii") + item["version_id"] + " -->")
             lines.append("")
         lines.append(f"## Tweets ({sum(map(len,years.values()))})\n")
         for year, entries in sorted(years.items()):
@@ -376,7 +376,7 @@ def _render(library, collection: str, folders: dict[str,str] | None = None) -> d
             lines.append("- " + relative_wikilink(annual,index,year) + f" ({len(entries)})")
             body = [_header("Tweets by " + display + " — " + year,key,year)]
             for item in entries:
-                content = library.read_markdown(actor,item["source_id"],collection,version_id=item["version_id"])
+                content = library.read_markdown(actor,item["document_id"],collection,version_id=item["version_id"])
                 from .representation import logical_body
                 from .tweet_presentation import render_body
                 raw = render_body(library,item["version_id"],
@@ -387,7 +387,7 @@ def _render(library, collection: str, folders: dict[str,str] | None = None) -> d
                 # are not inferred or silently rewritten.
                 new = {a["sha256"]:posixpath.relpath(a["path"],new_dir) for a in assets}
                 raw = resolve_asset_links(raw,new)
-                body.extend([source_marker(item["source_id"]).decode("ascii")+item["version_id"]+" -->",
+                body.extend([document_marker(item["document_id"]).decode("ascii")+item["version_id"]+" -->",
                              "**Date:** " + (item["date_key"] or "undated"),
                              relative_wikilink(item["markdown_path"],annual,"Canonical source"), raw, "---"])
             pages[annual] = ("\n\n".join(body).rstrip() + "\n").encode()
@@ -413,19 +413,19 @@ def refresh(library, collection: str, *, enable: bool = False, refresh_notes: bo
         library.recover()
         library.require_promotion_fence(collection)
         actor=local_collection_actor(library.db,collection)
-        rows=library.db.execute("""SELECT s.id AS source_id,v.id AS version_id FROM sources s
+        rows=library.db.execute("""SELECT s.id AS document_id,v.id AS version_id FROM documents s
             JOIN versions v ON v.id=s.current_version_id
             WHERE s.collection=? AND s.visibility='active' AND v.kind='tweet' ORDER BY s.id""",
             (collection,)).fetchall()
         changed=unmatched=0
         unmatched_items=[]
         for row in rows:
-            result=_publish_settled(library,actor,collection,row["source_id"],row["version_id"])
+            result=_publish_settled(library,actor,collection,row["document_id"],row["version_id"])
             changed+=int(result["changed"])
             if not result["presentation_matched"]:
                 unmatched+=1
                 if len(unmatched_items)<100:
-                    unmatched_items.append({"source_id":row["source_id"],"path":result["path"]})
+                    unmatched_items.append({"document_id":row["document_id"],"path":result["path"]})
         note_stats={"tweet_notes_checked":len(rows),"tweet_notes_updated":changed,
                     "tweet_notes_unchanged":len(rows)-changed,"tweet_notes_unmatched":unmatched,
                     "tweet_notes_unmatched_items":unmatched_items,
@@ -481,9 +481,9 @@ def restore_notes(library, collection: str) -> dict:
     require_collection_writable(library.db,collection)
     library.recover()
     library.require_promotion_fence(collection)
-    rows=library.db.execute("""SELECT source_id,version_id FROM semantic_note_projections
-        WHERE collection=? ORDER BY source_id""",(collection,)).fetchall()
-    restored=sum(restore_current(library,collection,row["source_id"],row["version_id"]) for row in rows)
+    rows=library.db.execute("""SELECT document_id,version_id FROM semantic_note_projections
+        WHERE collection=? ORDER BY document_id""",(collection,)).fetchall()
+    restored=sum(restore_current(library,collection,row["document_id"],row["version_id"]) for row in rows)
     return {"note_projections_restored":restored}
 
 

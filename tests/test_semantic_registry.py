@@ -13,7 +13,7 @@ from docsrc.core.commands import Actor, Conflict, CoreError, IntakeRequest, LOCA
 from docsrc.core.deletion import delete, plan_delete, withdraw
 from docsrc.core.installation import initialize, open_installation
 from docsrc.core.library import Library
-from docsrc.core.models import AdmissionPolicy, Artifact, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity
+from docsrc.core.models import AdmissionPolicy, Artifact, DocumentMetadata, DocumentPacket, Provenance, DocumentIdentity
 from docsrc.core.schema import SCHEMA
 from docsrc.core.semantic import Taxonomy, Topic
 from docsrc.core.semantic_registry import SemanticRegistry
@@ -21,7 +21,7 @@ from docsrc.core.semantic_registry import SemanticRegistry
 
 def packet(key: str, body: str) -> DocumentPacket:
     original = Artifact("original", key + ".txt", "text/plain", body.encode())
-    return DocumentPacket(SourceIdentity("file", key), DocumentMetadata(key, authors=("Author",)),
+    return DocumentPacket(DocumentIdentity("file", key), DocumentMetadata(key, authors=("Author",)),
                           body.encode(), (original,), "full_text",
                           Provenance("supplied-document", datetime.now(timezone.utc)))
 
@@ -55,7 +55,7 @@ class SemanticRegistryTest(unittest.TestCase):
             reg = SemanticRegistry(db)
             first = self.save(lib, "a", "Dollar funding.", "first")
             second = self.save(lib, "b", "Trade.", "second")
-            before = lib.read_markdown(LOCAL_OWNER, first.source_id, version_id=first.version_id)
+            before = lib.read_markdown(LOCAL_OWNER, first.document_id, version_id=first.version_id)
             artifacts = [tuple(r) for r in db.execute("SELECT * FROM artifacts ORDER BY version_id,role,name")]
             delivery = [tuple(r) for r in db.execute("SELECT * FROM delivery_events ORDER BY id")]
             self.assertEqual(reg.replace_taxonomy(LOCAL_OWNER, "reference", 0, self.taxonomy), 1)
@@ -74,18 +74,18 @@ class SemanticRegistryTest(unittest.TestCase):
             self.assertEqual(reg.status(LOCAL_OWNER, "reference")["indexed"], 2)
             self.assertEqual(len(reg.members(LOCAL_OWNER, "reference", self.root.id)), 1)
             self.assertEqual(reg.members(LOCAL_OWNER, "reference", self.root.id, descendants=False), [])
-            self.assertEqual(reg.classification(LOCAL_OWNER, "reference", first.source_id).topic_ids,
+            self.assertEqual(reg.classification(LOCAL_OWNER, "reference", first.document_id).topic_ids,
                              (self.liquidity.id,))
-            self.assertEqual(reg.classification(LOCAL_OWNER, "reference", first.source_id).summary,
+            self.assertEqual(reg.classification(LOCAL_OWNER, "reference", first.document_id).summary,
                              "Dollar funding and trade.")
             with self.assertRaises(Conflict):
                 reg.complete(LOCAL_OWNER, "reference", job.id, response)
             with self.assertRaises(Conflict):
                 self.start(reg, first)
-            self.assertEqual(lib.read_markdown(LOCAL_OWNER, first.source_id, version_id=first.version_id), before)
+            self.assertEqual(lib.read_markdown(LOCAL_OWNER, first.document_id, version_id=first.version_id), before)
             self.assertEqual([tuple(r) for r in db.execute("SELECT * FROM artifacts ORDER BY version_id,role,name")], artifacts)
             self.assertEqual([tuple(r) for r in db.execute("SELECT * FROM delivery_events ORDER BY id")], delivery)
-            self.assertEqual(len(lib.versions(LOCAL_OWNER, first.source_id)), 1)
+            self.assertEqual(len(lib.versions(LOCAL_OWNER, first.document_id)), 1)
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
 
     def test_version_change_withdraw_and_delete_invalidate_results(self):
@@ -98,22 +98,22 @@ class SemanticRegistryTest(unittest.TestCase):
             reg.complete(LOCAL_OWNER, "reference", job.id, {"documents": [self.result(first)]})
             stale = self.start(reg, first, refresh=True)
             changed = self.save(lib, "a", "Changed.", "changed")
-            self.assertEqual(first.source_id, changed.source_id)
-            self.assertIsNone(reg.classification(LOCAL_OWNER, "reference", first.source_id))
+            self.assertEqual(first.document_id, changed.document_id)
+            self.assertIsNone(reg.classification(LOCAL_OWNER, "reference", first.document_id))
             self.assertEqual(reg.status(LOCAL_OWNER, "reference")["jobs"]["cancelled"], 1)
             with self.assertRaises(Conflict):
                 reg.complete(LOCAL_OWNER, "reference", stale.id, {"documents": [self.result(first)]})
             job = self.start(reg, changed)
             reg.complete(LOCAL_OWNER, "reference", job.id, {"documents": [self.result(changed)]})
             late = self.start(reg, changed, refresh=True)
-            withdraw(lib, LOCAL_OWNER, changed.source_id, changed.version_id)
-            self.assertIsNone(reg.classification(LOCAL_OWNER, "reference", changed.source_id))
+            withdraw(lib, LOCAL_OWNER, changed.document_id, changed.version_id)
+            self.assertIsNone(reg.classification(LOCAL_OWNER, "reference", changed.document_id))
             self.assertEqual(reg.members(LOCAL_OWNER, "reference", self.root.id), [])
             with self.assertRaises(Conflict):
                 reg.complete(LOCAL_OWNER, "reference", late.id, {"documents": [self.result(changed)]})
-            plan = plan_delete(lib, LOCAL_OWNER, changed.source_id)
+            plan = plan_delete(lib, LOCAL_OWNER, changed.document_id)
             self.assertTrue(plan["can_delete"], plan)
-            delete(lib, LOCAL_OWNER, changed.source_id, plan["digest"])
+            delete(lib, LOCAL_OWNER, changed.document_id, plan["digest"])
             self.assertEqual(db.execute("SELECT count(*) FROM semantic_classifications").fetchone()[0], 0)
             self.assertEqual(db.execute("SELECT count(*) FROM semantic_job_items").fetchone()[0], 0)
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
@@ -133,9 +133,9 @@ class SemanticRegistryTest(unittest.TestCase):
                 reg.replace_taxonomy(LOCAL_OWNER, "reference", 1, new)
             self.assertEqual(reg.replace_taxonomy(LOCAL_OWNER, "reference", 1, new,
                                                  merges={self.trade.id: renamed.id}), 2)
-            self.assertEqual(reg.classification(LOCAL_OWNER, "reference", first.source_id).topic_ids,
+            self.assertEqual(reg.classification(LOCAL_OWNER, "reference", first.document_id).topic_ids,
                              (renamed.id,))
-            self.assertEqual(reg.members(LOCAL_OWNER, "reference", self.root.id)[0]["source_id"], first.source_id)
+            self.assertEqual(reg.members(LOCAL_OWNER, "reference", self.root.id)[0]["document_id"], first.document_id)
             self.assertEqual(reg.status(LOCAL_OWNER, "reference")["indexed"], 1)
             self.assertEqual(reg.replace_taxonomy(LOCAL_OWNER, "reference", 2, new), 2)
             with self.assertRaises(Conflict):
@@ -172,7 +172,7 @@ class SemanticRegistryTest(unittest.TestCase):
             _copy_rows(db, target, "reference")
             copied = SemanticRegistry(target)
             self.assertEqual(copied.status(LOCAL_OWNER, "reference")["indexed"], 1)
-            self.assertIsNone(copied.classification(LOCAL_OWNER, "reference", private.source_id))
+            self.assertIsNone(copied.classification(LOCAL_OWNER, "reference", private.document_id))
             self.assertEqual(target.execute("SELECT DISTINCT collection FROM semantic_jobs").fetchall()[0][0],
                              "reference")
             self.assertEqual(target.execute("PRAGMA foreign_key_check").fetchall(), [])

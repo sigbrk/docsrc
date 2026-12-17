@@ -53,7 +53,7 @@ class BuildInput(BatchInput):
 
 
 class ReindexItem(Strict):
-    source_id: str=Field(pattern=r"^[0-9a-f]{32}$")
+    document_id: str=Field(validation_alias="source_id",pattern=r"^[0-9a-f]{32}$")
     version_id: str=Field(pattern=r"^[0-9a-f]{32}$")
 
 
@@ -128,7 +128,7 @@ class SeedTopicsInput(Strict):
 
 
 class ReviewDocumentInput(Strict):
-    source_id: str=Field(pattern=r"^[0-9a-f]{32}$")
+    document_id: str=Field(validation_alias="source_id",pattern=r"^[0-9a-f]{32}$")
     version_id: str=Field(pattern=r"^[0-9a-f]{32}$")
     job_id: str=Field(pattern=r"^[0-9a-f]{32}$")
     tags: list[str]
@@ -181,18 +181,18 @@ def authors(library,actor,collection: str,*,limit: int=50,offset: int=0) -> dict
     if not 1<=limit<=100 or not 0<=offset<=1000000:
         raise ValueError("invalid author coverage page")
     rows=[dict(r) for r in library.db.execute("""SELECT u.author_key,min(u.display) AS display,
-        count(*) AS sources,count(c.source_id) AS indexed,
-        coalesce(sum(c.source_id IS NULL AND EXISTS (
+        count(*) AS sources,count(c.document_id) AS indexed,
+        coalesce(sum(c.document_id IS NULL AND EXISTS (
             SELECT 1 FROM semantic_job_items ji JOIN semantic_jobs j
                 ON (j.collection,j.id)=(ji.collection,ji.job_id)
-            WHERE ji.collection=s.collection AND ji.source_id=s.id AND ji.version_id=s.current_version_id
+            WHERE ji.collection=s.collection AND ji.document_id=s.id AND ji.version_id=s.current_version_id
                 AND j.kind='classify' AND j.state='failed')),0) AS failed_unindexed,
         coalesce(sum(p.job_id IS NOT NULL AND (p.version_id IS NOT c.version_id OR
-             p.job_id IS NOT c.job_id OR p.taxonomy_revision IS NOT t.revision OR c.source_id IS NULL)),0) AS stale_projections
-        FROM library_authors u JOIN sources s ON s.id=u.source_id
-        JOIN library_catalog lc ON lc.source_id=s.id AND lc.version_id=s.current_version_id
-        LEFT JOIN semantic_classifications c ON (c.collection,c.source_id,c.version_id)=(s.collection,s.id,s.current_version_id)
-        LEFT JOIN semantic_note_projections p ON (p.collection,p.source_id)=(s.collection,s.id)
+             p.job_id IS NOT c.job_id OR p.taxonomy_revision IS NOT t.revision OR c.document_id IS NULL)),0) AS stale_projections
+        FROM library_authors u JOIN documents s ON s.id=u.document_id
+        JOIN library_catalog lc ON lc.document_id=s.id AND lc.version_id=s.current_version_id
+        LEFT JOIN semantic_classifications c ON (c.collection,c.document_id,c.version_id)=(s.collection,s.id,s.current_version_id)
+        LEFT JOIN semantic_note_projections p ON (p.collection,p.document_id)=(s.collection,s.id)
         LEFT JOIN semantic_taxonomies t ON t.collection=s.collection
         WHERE s.collection=? AND s.visibility='active'
         GROUP BY u.author_key ORDER BY u.author_key LIMIT ? OFFSET ?""",(collection,limit+1,offset))]
@@ -224,7 +224,7 @@ def start(worker,actor,collection: str,kind: str,m: ModelInput) -> dict:
     options={"max_input_tokens":m.max_input_tokens,"max_output_tokens":m.max_output_tokens}
     if kind=="reindex":
         kind="classify"
-        options.update(selected_versions=tuple((item.source_id,item.version_id) for item in m.items),
+        options.update(selected_versions=tuple((item.document_id,item.version_id) for item in m.items),
                        max_documents=m.max_documents,max_batches=None)
     elif kind=="classify":
         options.update(selection=m.selection(),max_documents=m.max_documents,max_batches=m.max_batches,
@@ -261,8 +261,8 @@ def dossier_detail(library,actor,collection: str,job_id: str) -> dict:
     sources=[]
     for member in members:
         if member["version_id"] in versions:
-            library.read_markdown(actor,member["source_id"],collection,version_id=member["version_id"])
-            sources.append({"source_id":member["source_id"],"version_id":member["version_id"],
+            library.read_markdown(actor,member["document_id"],collection,version_id=member["version_id"])
+            sources.append({"document_id":member["document_id"],"version_id":member["version_id"],
                             "title":member["metadata"]["title"],"date":member["date_key"]})
     return {"cache":info,"sources":sources,
             "synthesis":semantic_dossiers.validate_result(json.loads(row["result"]),versions)}

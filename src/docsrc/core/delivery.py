@@ -57,7 +57,8 @@ def _manifest(db: sqlite3.Connection, version: str) -> list[dict]:
 
 
 def _header(row: sqlite3.Row | dict) -> dict:
-    header = {k:row[k] for k in HEADER_FIELDS}
+    # Preserve the signed DocsrcDelivery/v2 header key and digest.
+    header = {k:row["document_id" if k=="source_id" else k] for k in HEADER_FIELDS}
     if fingerprint(header) != row["event_digest"]:
         raise IntegrityError("delivery event header digest mismatch")
     return {**header, "event_digest": row["event_digest"]}
@@ -72,7 +73,7 @@ def _event(library: Library, collection: str, source: str, version: str, prior_v
                    source, version, prior_version, kind, accepted_event_id, manifest_digest, occurred_at), strict=True))
     digest = fingerprint(header)
     db.execute("""INSERT INTO delivery_events
-        (id,collection,sequence,origin_installation,source_id,version_id,prior_version_id,kind,
+        (id,collection,sequence,origin_installation,document_id,version_id,prior_version_id,kind,
          accepted_event_id,manifest_digest,occurred_at,event_digest) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
         (*header.values(), digest))
     return {**header, "event_digest":digest}
@@ -216,7 +217,7 @@ def register_accepted(library: Library, collection: str, source: str, version: s
     existing=db.execute("SELECT * FROM delivery_events WHERE collection=? AND version_id=? AND kind='accepted'",
                         (collection,version)).fetchone()
     if existing:
-        if existing["source_id"]!=source or not db.execute(
+        if existing["document_id"]!=source or not db.execute(
                 "SELECT 1 FROM delivery_ext_transients WHERE collection=? AND version_id=?",(collection,version)).fetchone():
             raise IntegrityError("duplicate accepted event identity")
         # A promotion has one logical version/event. Its archived canonical
@@ -267,7 +268,7 @@ def register_revocation(library: Library, collection: str, source: str, version:
     if not db.in_transaction or kind not in {"withdraw","delete"}:
         raise IntegrityError("invalid revocation transaction")
     accepted = db.execute("""SELECT * FROM delivery_events WHERE collection=? AND version_id=?
-                             AND source_id=? AND kind='accepted'""", (collection,version,source)).fetchone()
+                             AND document_id=? AND kind='accepted'""", (collection,version,source)).fetchone()
     if accepted is None:
         raise IntegrityError("missing accepted delivery header")
     original = _header(accepted)
@@ -300,7 +301,7 @@ def deletion_inventory(db: sqlite3.Connection, collection: str, source: str) -> 
     return [dict(row) for row in db.execute("""SELECT d.subscription_id,d.event_id,d.state,d.attempts,
         d.lease_id,d.ack_id,e.kind FROM consumer_deliveries d
         JOIN delivery_events e ON e.id=d.event_id AND e.collection=d.collection
-        WHERE e.collection=? AND e.source_id=? ORDER BY d.subscription_id,e.sequence""",
+        WHERE e.collection=? AND e.document_id=? ORDER BY d.subscription_id,e.sequence""",
         (collection,source))]
 
 
@@ -375,7 +376,7 @@ def create_subscription(library: Library, actor: Actor, collection: str, name: s
                 filter,max_age_seconds,json.dumps(horizon_seconds,sort_keys=True) if horizon_seconds else None))
         if backfill=="current":
             for row in db.execute("""SELECT e.id FROM delivery_events e
-                JOIN sources s ON s.collection=e.collection AND s.id=e.source_id
+                JOIN documents s ON s.collection=e.collection AND s.id=e.document_id
                 WHERE e.collection=? AND e.kind='accepted' AND s.visibility='active'
                 AND s.current_version_id=e.version_id
                 AND NOT EXISTS (SELECT 1 FROM delivery_events r WHERE r.accepted_event_id=e.id AND r.kind IN ('withdraw','delete'))
@@ -511,8 +512,8 @@ def _verified_manifest(library,row):
     if row["kind"]!="accepted":
         return []
     db=library.db
-    source=db.execute("SELECT visibility FROM sources WHERE id=? AND collection=?",
-                      (row["source_id"],row["collection"])).fetchone()
+    source=db.execute("SELECT visibility FROM documents WHERE id=? AND collection=?",
+                      (row["document_id"],row["collection"])).fetchone()
     if db.execute("""SELECT 1 FROM delivery_events WHERE accepted_event_id=? AND kind IN ('withdraw','delete')""",
                   (row["id"],)).fetchone():
         raise Conflict("version withdrawn or deleted")
@@ -643,9 +644,9 @@ def read_artifact(library: Library, subscription: str, event: str, lease: str, i
     # withdrawn version to normal library readers or new subscriptions.
     from .filesystem import verify
     artifact=library.db.execute("""SELECT a.path,a.sha256,a.size FROM artifacts a
-        JOIN versions v ON v.id=a.version_id JOIN sources s ON s.id=v.source_id
+        JOIN versions v ON v.id=a.version_id JOIN documents s ON s.id=v.document_id
         WHERE s.collection=? AND s.id=? AND v.id=? AND a.role=? AND a.name=?""",
-        (row["collection"],row["source_id"],row["version_id"],entry["role"],entry["name"])).fetchone()
+        (row["collection"],row["document_id"],row["version_id"],entry["role"],entry["name"])).fetchone()
     if artifact is None:raise IntegrityError("accepted delivery artifact unavailable")
     return verify(library._path(artifact["path"]),artifact["sha256"],artifact["size"])
 

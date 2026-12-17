@@ -13,7 +13,7 @@ from docsrc.acquisition.media_native import CAPTION_LANGUAGE, resolve_youtube_ch
 from docsrc.acquisition.author_urls import YOUTUBE_CHANNEL_ID as CHANNEL_ID, YOUTUBE_HOST as HOST, youtube_channel_locator
 from docsrc.acquisition.native_io import conversion_budget
 from docsrc.core.admission_policy import PolicyOverride, SourcePolicy, legacy_override
-from docsrc.core.models import AcquisitionRequest, AdmissionPolicy, Artifact, DocumentMetadata, SourceIdentity, fingerprint
+from docsrc.core.models import AcquisitionRequest, AdmissionPolicy, Artifact, DocumentMetadata, DocumentIdentity, fingerprint
 from .base import Config, Discovery, PollContext, PollResult
 from .rss import ATOM, MAX_FEED, _bounded, _text, feed_nodes
 import xml.etree.ElementTree as ET
@@ -223,7 +223,7 @@ class YouTubeConnector:
             request = AcquisitionRequest(locator=url, profile="youtube", language=language,
                                          observation_assets=(evidence,), youtube_completed_only=True)
             revision = fingerprint([asdict(metadata), language])
-            discoveries.append(Discovery(sid, revision, context.started_at, SourceIdentity("youtube_video", sid),
+            discoveries.append(Discovery(sid, revision, context.started_at, DocumentIdentity("youtube_video", sid),
                 metadata, channel.admission or context.admission_default, request, resolved_policy=policy,
                 monitoring_reason=channel.monitoring_reason, author_key=channel.author_url))
             recorded.append(sid)

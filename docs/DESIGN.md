@@ -122,6 +122,10 @@ New canonical notes use the established human-readable filenames and type direct
 
 A library root may be elsewhere, e.g. the actual local Obsidian vault. Keep credentials, private annotations, staging, session state and active SQLite files outside the document library and any synced/published trees. Back up both state and library together. An operator may copy just the Markdown/required assets one-way to another device; this is not a writable replica, another authoritative registry or a required output. Remote consumers use the API, not a mounted database or direct server-file mutation.
 
+### Domain terminology
+
+`documents` is the collection-scoped registry of captured items; `document_id` is its stable ID, `DocumentIdentity` is the provider identity of a document, and `document_aliases` records alternate document identities. A monitored source is an author, publisher or other discovery origin, not a document. Connector source policies and provider source URLs retain their meaning. The v24 registry rename changes no identities, content, paths, or delivery bindings. HTTP/CLI JSON document-ID fields (`source_id`), Markdown frontmatter (`docsrc_source_id`) and generated-view markers (`docsrc-source:`) remain the established serialized contracts, not alternate registry names. Delivery event header digests retain their original keys. See the [offline upgrade](SEMANTIC-INDEXING.md#upgrade-an-existing-v13-v15-or-v16-installation).
+
 ### Authority and duplication
 
 - The filesystem holds authoritative document content: finalized Markdown and available original/attachment bytes. Markdown has portable identity, source metadata, provenance, dates and coverage in safe frontmatter; relative asset references remain usable after relocation. No credentials or private review reasons in portable notes.
@@ -148,7 +152,7 @@ Core types (illustrative, actual models defined during implementation):
 ~~~python
 @dataclass(frozen=True)
 class DocumentPacket:
-    identity: SourceIdentity
+    identity: DocumentIdentity
     metadata: DocumentMetadata
     markdown: bytes             # finalized UTF-8 source representation
     assets: tuple[Artifact, ...] # originals and attachments, typed bytes/streams

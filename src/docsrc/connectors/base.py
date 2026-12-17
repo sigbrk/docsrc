@@ -13,7 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
 from docsrc.acquisition.network import clean_url
 from docsrc.core.admission_policy import PolicyOverride,SourcePolicy,legacy_override
 from docsrc.core.models import (
-    AcquisitionRequest, AdmissionPolicy, DocumentMetadata, DocumentPacket, SourceIdentity,
+    AcquisitionRequest, AdmissionPolicy, DocumentMetadata, DocumentPacket, DocumentIdentity,
 )
 
 Fetcher = Callable[[str, int, str], bytes]
@@ -89,7 +89,7 @@ class Discovery:
     provider_item_id: str
     revision_key: str
     observed_at: datetime
-    identity: SourceIdentity
+    identity: DocumentIdentity
     metadata: DocumentMetadata
     admission: AdmissionPolicy
     input: AcquisitionRequest | DocumentPacket

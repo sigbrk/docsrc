@@ -39,7 +39,7 @@ DIGEST = re.compile(r"[0-9a-f]{64}")
 # Explicit ownership rules, including children whose scope is indirect.
 # Every new authoritative table must be classified before export can run.
 DIRECT = (
-    "collection_lineage", "sources", "aliases", "path_tag_vocabulary",
+    "collection_lineage", "documents", "document_aliases", "path_tag_vocabulary",
     "export_checkpoints", "requests", "acquisition_requests",
     "acquisition_groups", "observations", "observation_artifacts",
     "staging_limits", "stage_payloads", "stage_candidates", "stage_requests",
@@ -60,10 +60,10 @@ DIRECT = (
 SCOPE = {
     "collections": "id=?",
     **{name: "collection=?" for name in DIRECT},
-    "versions": "source_id IN (SELECT id FROM sources WHERE collection=?)",
+    "versions": "document_id IN (SELECT id FROM documents WHERE collection=?)",
     "artifacts": """version_id IN (SELECT v.id FROM versions v
-        JOIN sources s ON s.id=v.source_id WHERE s.collection=?)""",
-    "tweet_match_index": "source_id IN (SELECT id FROM sources WHERE collection=?)",
+        JOIN documents s ON s.id=v.document_id WHERE s.collection=?)""",
+    "tweet_match_index": "document_id IN (SELECT id FROM documents WHERE collection=?)",
     "deletion_files": "operation_id IN (SELECT id FROM deletion_operations WHERE collection=?)",
     **{name: "instance_id IN (SELECT id FROM connector_instances WHERE collection=?)"
        for name in ("connector_runtime", "connector_items", "connector_batches")},
@@ -142,7 +142,7 @@ def _check_quiescent(db: sqlite3.Connection, collection: str) -> list[str]:
          "settle interrupted admission classifier batch before transfer"),
         ("SELECT 1 FROM review_requests WHERE collection=? AND status='pending'",
          "unfinished review request"),
-        ("SELECT 1 FROM sources WHERE collection=? AND visibility='deleting'",
+        ("SELECT 1 FROM documents WHERE collection=? AND visibility='deleting'",
          "unfinished source deletion"),
     ]
     return [message for sql, message in checks if db.execute(sql, (collection,)).fetchone()]
@@ -179,10 +179,10 @@ def _owned_files(db: sqlite3.Connection, collection: str, roots: dict[str, Path]
             add("library", row["path"], row["sha256"], row["size"])
     for row in _rows(db, "semantic_note_projections", collection):
         visible = PurePosixPath(row["path"])
-        accepted = db.execute("""SELECT a.path FROM sources s JOIN artifacts a ON a.version_id=s.current_version_id
+        accepted = db.execute("""SELECT a.path FROM documents s JOIN artifacts a ON a.version_id=s.current_version_id
             WHERE s.collection=? AND s.id=? AND s.visibility='active'
             AND a.version_id=? AND a.role='markdown' AND a.name='document.md'""",
-            (collection,row["source_id"],row["version_id"])).fetchone()
+            (collection,row["document_id"],row["version_id"])).fetchone()
         if (("library",row["path"]) in entries or not visible.parts or visible.parts[0]!=collection
                 or visible.name.startswith(".") or visible.suffix.lower()!=".md" or accepted is None
                 or accepted["path"]!=visible.with_name(".version-"+row["version_id"]+".md").as_posix()):
@@ -191,7 +191,7 @@ def _owned_files(db: sqlite3.Connection, collection: str, roots: dict[str, Path]
     # Refuse a corrupt registry claiming another collection's file even if
     # the selected collection's path prefix looks correct.
     for row in db.execute("""SELECT a.path FROM artifacts a JOIN versions v ON v.id=a.version_id
-        JOIN sources s ON s.id=v.source_id WHERE s.collection<>?
+        JOIN documents s ON s.id=v.document_id WHERE s.collection<>?
         UNION ALL SELECT path FROM observation_artifacts WHERE collection<>?
         UNION ALL SELECT path FROM semantic_note_projections WHERE collection<>?""",
         (collection, collection, collection)):

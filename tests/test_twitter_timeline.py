@@ -555,7 +555,7 @@ class TimelineTest(unittest.TestCase):
                 self.assertEqual(cursor["cursor"],"older")
                 self.assertEqual(len(lib.list(LOCAL_OWNER)),1)
                 self.assertEqual(len(lib.list(owner,"finance")),1)
-                self.assertNotEqual(lib.list(LOCAL_OWNER)[0]["source_id"],lib.list(owner,"finance")[0]["source_id"])
+                self.assertNotEqual(lib.list(LOCAL_OWNER)[0]["document_id"],lib.list(owner,"finance")[0]["document_id"])
         with open_installation(self.state) as (i,db):
             lib=Library(i,db);owner=local_installation_actor(db)
             scheduler=Scheduler(lib,get=get,clock=lambda:current[0])
@@ -1395,7 +1395,7 @@ class TimelineTest(unittest.TestCase):
                     output=staging.show(LOCAL_OWNER,candidate.candidate_id)["outputs"][0]
                     artifacts=lib._artifacts(output["version_id"])
                     self.assertEqual(sum(a["role"]=="media" for a in artifacts),int(choice=="all"))
-                    markdown=lib.read_markdown(LOCAL_OWNER,output["source_id"])
+                    markdown=lib.read_markdown(LOCAL_OWNER,output["document_id"])
                     self.assertIn(f"Synthetic post {sid}".encode(),markdown)
                     if choice=="none":self.assertIn(b"Media not archived",markdown)
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])

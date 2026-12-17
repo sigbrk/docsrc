@@ -84,7 +84,7 @@
 </select></label>
 <button class="primary" type="submit">Search</button>
 <span id="stage-match-count" class="muted search-result-count" role="status"></span>
-</div></form><p id="stage-view-description" class="muted">Review incoming sources. Items you set aside are kept privately in the Set aside tab.</p>
+</div></form><p id="stage-view-description" class="muted">Review incoming documents. Items you set aside are kept privately in the Set aside tab.</p>
 <div id="stage-selection" class="toolbar" role="group" aria-label="Staging batch selection">
 <button type="button" id="stage-select-all">Select all matching</button>
 <button type="button" id="stage-clear-selection" class="quiet">Clear selection</button>
@@ -95,9 +95,9 @@
 <div id="results" class="rows staging-rows"></div><div id="stage-sentinel" hidden><p id="stage-pagination-status" class="muted" role="status"></p></div>
 </section>
 <section id="library-page" class="dashboard-page" hidden>
-<p class="eyebrow">Workspace</p><h2>Library</h2><p class="muted">Browse accepted sources, versions, metadata and original evidence.</p>
+<p class="eyebrow">Workspace</p><h2>Library</h2><p class="muted">Browse accepted documents, versions, metadata and original evidence.</p>
 <div class="index-nav" role="group" aria-label="Library views">
-<button type="button" data-library-tab="sources" aria-pressed="true">Sources</button>
+<button type="button" data-library-tab="sources" aria-pressed="true">Documents</button>
 <button type="button" data-library-tab="tags" aria-pressed="false">Tags</button>
 </div>
 <div id="library-layout" class="library-layout" data-mode="sources">
@@ -115,7 +115,7 @@
 </fieldset>
 <section id="library-tag-confirmation" class="inline-confirmation" aria-live="polite" tabindex="-1" hidden></section>
 <fieldset id="library-tag-tree-controls">
-<button id="library-all-tags" class="quiet library-tag-choice" type="button" data-library-tag="" aria-pressed="true">All sources</button>
+<button id="library-all-tags" class="quiet library-tag-choice" type="button" data-library-tag="" aria-pressed="true">All documents</button>
 <div id="library-tag-tree"></div>
 </fieldset>
 <p id="library-tag-status" class="muted" role="status"></p>
@@ -129,14 +129,14 @@
 <label>Tag <input id="library-tag" maxlength="200" list="library-tag-options" autocomplete="off"></label>
 <datalist id="library-tag-options"></datalist>
 <label>Document type <select id="library-kind"><option value="">All types</option></select></label>
-<label>Tag origin <select id="library-source-tag-origin"><option value="all">All sources</option><option value="manual">Manually tagged</option><option value="semantic">Semantically tagged</option></select></label>
+<label>Tag origin <select id="library-source-tag-origin"><option value="all">All documents</option><option value="manual">Manually tagged</option><option value="semantic">Semantically tagged</option></select></label>
 <label>Since <input id="library-since" placeholder="YYYY-MM-DD" maxlength="10"></label>
 <label>Until <input id="library-until" placeholder="YYYY-MM-DD" maxlength="10"></label>
 <button class="primary">Search</button></form>
 <p id="library-match-count" class="muted search-result-count" role="status"></p>
-<button id="show-withdrawn" type="button" class="quiet">Withdrawn sources</button>
+<button id="show-withdrawn" type="button" class="quiet">Withdrawn documents</button>
 <div id="library-bulk" class="toolbar library-bulk" role="group" aria-label="Library batch selection" hidden>
-<label><input type="checkbox" id="library-select-page">Select loaded sources</label>
+<label><input type="checkbox" id="library-select-page">Select loaded documents</label>
 <span id="library-selected-count" class="muted" aria-live="polite">0 selected</span>
 <button type="button" id="library-clear-selection" class="quiet" disabled>Clear selection</button>
 <button type="button" id="library-reindex-selected" disabled>Reindex selected</button>
@@ -147,9 +147,9 @@
 </section>
 <dialog id="library-action-dialog" aria-labelledby="library-action-title"></dialog>
 <dialog id="library-reindex-dialog" aria-labelledby="library-reindex-title">
-<h3 id="library-reindex-title">Reindex selected sources</h3>
+<h3 id="library-reindex-title">Reindex selected documents</h3>
 <p id="library-reindex-scope"></p>
-<p class="muted">Review the proposed replacement tags and summary before approving. Your active classification, manual metadata and accepted source remain unchanged until approval. An earlier pending proposal is replaced only when the new result succeeds.</p>
+<p class="muted">Review the proposed replacement tags and summary before approving. Your active classification, manual metadata and accepted document remain unchanged until approval. An earlier pending proposal is replaced only when the new result succeeds.</p>
 <form id="library-reindex-form" class="form-grid">
 <div class="model-picker" id="reindex-model-picker"><label for="reindex-model">Reindexing model</label><div class="model-picker-input"><input id="reindex-model" required maxlength="256" autocomplete="off" spellcheck="false" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="reindex-model-options" placeholder="codex or openai:MODEL" aria-describedby="reindex-model-catalog-status"><button id="reindex-model-browse" type="button" aria-label="Browse Codex models" aria-controls="reindex-model-options" aria-expanded="false">▾</button></div><div id="reindex-model-options" class="model-options" role="listbox" aria-label="Codex model suggestions" hidden></div></div>
 <label id="reindex-reasoning-field" class="model-reasoning" hidden>Reasoning effort <select id="reindex-reasoning" aria-describedby="reindex-reasoning-hint"><option value="">Default</option></select><span id="reindex-reasoning-hint" class="muted"></span></label>
@@ -178,16 +178,16 @@
 <section id="index-throughput" class="card" hidden></section>
 <div class="toolbar"><button id="index-publish" type="button">Retry note publication</button><button id="index-views" type="button">Enable / refresh topic views</button></div>
 <div class="research-grid build-grid">
-<section class="card"><h3>Run indexing</h3><p class="muted">Choose the sources, then index a limited number of documents or finish the current selection.</p>
+<section class="card"><h3>Run indexing</h3><p class="muted">Choose documents, then index a limited number of them or finish the current selection.</p>
 <form id="index-config">
-<fieldset class="index-scope-fields"><legend>Source selection</legend>
+<fieldset class="index-scope-fields"><legend>Document selection</legend>
 <label>Authors <textarea id="index-authors" rows="2" maxlength="4096" placeholder="Exact author keys, one per line"></textarea></label>
 <label>Choose an existing author <select id="index-author-pick"><option value="">Choose from registered authors…</option></select></label>
 <label>Tags <textarea id="index-tags" rows="2" maxlength="4096" placeholder="One tag per line"></textarea></label>
 <label>Document type <select id="index-kind"><option value="">All types</option></select></label>
-<label class="scope-all"><input id="index-all" type="checkbox"> All accepted sources in this collection</label>
+<label class="scope-all"><input id="index-all" type="checkbox"> All accepted documents in this collection</label>
 <p id="index-extra-scope" class="muted" hidden></p>
-<div class="toolbar"><button id="index-check-scope" type="button">Check selection</button><span id="index-scope-result" role="status" class="muted">Check matching sources before running.</span></div>
+<div class="toolbar"><button id="index-check-scope" type="button">Check selection</button><span id="index-scope-result" role="status" class="muted">Check matching documents before running.</span></div>
 </fieldset>
 <div class="model-picker" id="index-model-picker"><label for="index-model">Indexing model</label><div class="model-picker-input"><input id="index-model" required maxlength="256" autocomplete="off" spellcheck="false" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="index-model-options" placeholder="codex or openai:MODEL" aria-describedby="index-model-catalog-status"><button id="index-model-browse" type="button" aria-label="Browse Codex models" aria-controls="index-model-options" aria-expanded="false">▾</button></div><div id="index-model-options" class="model-options" role="listbox" aria-label="Codex model suggestions" hidden></div></div>
 <label id="index-reasoning-field" class="model-reasoning" hidden>Reasoning effort <select id="index-reasoning" aria-describedby="index-reasoning-hint"><option value="">Default</option></select><span id="index-reasoning-hint" class="muted"></span></label>
@@ -197,13 +197,13 @@
 <label>Documents per batch <input id="index-documents" type="number" min="1" max="128" value="64" required></label>
 <label>Total documents (limited run) <input id="index-total-documents" type="number" min="1" max="2147483647" value="20" placeholder="No document limit"></label>
 <label>Maximum model calls (optional) <input id="index-batches" type="number" min="1" max="100" placeholder="No call limit"></label>
-<p class="muted hosted-action-note">Starting a run authorizes sending the selected sources and taxonomy to the configured model; provider charges may apply.</p>
-<div class="toolbar"><button id="index-build" type="button" class="primary">Run limited</button><button id="index-build-all" type="button">Run all matching sources</button></div>
+<p class="muted hosted-action-note">Starting a run authorizes sending the selected documents and taxonomy to the configured model; provider charges may apply.</p>
+<div class="toolbar"><button id="index-build" type="button" class="primary">Run limited</button><button id="index-build-all" type="button">Run all matching documents</button></div>
 <p class="muted index-run-help">Documents per batch controls each request. Run limited uses your total document limit. Run all ignores that limit and selects every currently unindexed matching version. Both respect the optional call limit; long documents can require several requests.</p>
 </form>
 <p class="muted">Use provider credentials in the server process environment. Manual runs stop at the chosen limit or when the selection is exhausted, and are independent of the daily recurring limit.</p>
 </section>
-<section class="card"><div id="index-schedule-heading" class="status-title"><h3>Recurring indexing</h3></div><p class="muted">Optional. Save the source and model settings from the run form as a recurring schedule. Saving does not start inference.</p>
+<section class="card"><div id="index-schedule-heading" class="status-title"><h3>Recurring indexing</h3></div><p class="muted">Optional. Save the document selection and model settings from the run form as a recurring schedule. Saving does not start inference.</p>
 <form id="index-schedule-config" class="form-grid">
 <label>Interval (seconds) <input id="index-interval" type="number" min="10" max="86400" value="60" required></label>
 <label>Daily scheduled batches <input id="index-daily" type="number" min="1" max="100" value="10" required></label>
@@ -254,7 +254,7 @@
 <div class="section-heading"><div><h3>Taxonomy</h3><p id="taxonomy-count" class="muted"></p></div><div class="toolbar"><button id="taxonomy-add" type="button" class="primary">Add topics</button><button id="index-consolidate" type="button" class="quiet">Suggest merges</button></div></div>
 <div class="toolbar taxonomy-filters"><input id="index-topic-filter" aria-label="Filter topics" placeholder="Search paths, labels or aliases…" maxlength="200"><select id="taxonomy-filter" aria-label="Topic status"><option value="all">All topics</option><option value="provisional">Proposed</option><option value="approved">Approved</option></select></div>
 <div id="taxonomy-editor" class="topic-inline-editor" hidden></div>
-<p class="muted hosted-action-note">Suggest merges sends the taxonomy, not the source text, to the configured model.</p>
+<p class="muted hosted-action-note">Suggest merges sends the taxonomy, not the document text, to the configured model.</p>
 <div id="index-topics" class="table-scroll topic-list"></div></div><div id="index-proposals" class="rows"></div>
 </section>
 <section id="index-dossiers-view" data-index-view hidden><h3>Thematic dossiers</h3>
@@ -266,7 +266,7 @@
 <div class="model-catalog-help"><button id="dossier-model-refresh" type="button" class="quiet">Refresh model suggestions</button><p id="dossier-model-catalog-status" class="muted" role="status">Select or type an exact model ID.</p></div>
 <label>Synthesis input tokens <input id="dossier-input" type="number" min="4000" max="100000" value="100000" required></label>
 <label>Synthesis output tokens <input id="dossier-output" type="number" min="1024" max="16384" value="8192" required></label>
-<p class="muted hosted-action-note">If no matching dossier is cached, generation sends the selected source texts to the configured model and may incur charges.</p>
+<p class="muted hosted-action-note">If no matching dossier is cached, generation sends the selected document texts to the configured model and may incur charges.</p>
 <button type="submit" class="primary">Generate / reuse dossier</button>
 </form>
 <p class="muted">Matching cached syntheses cost no inference. New or changed evidence requires explicit regeneration. Originals, not earlier summaries, are used.</p>
@@ -333,7 +333,7 @@
 <label title="Includes Inbox, Set aside, in-progress candidates and retained delivery copies (not classifier audit entries).">Maximum retained items <input id="max-items" type="number" min="1" max="10000" required disabled></label>
 <label>Maximum bytes <input id="max-bytes" type="number" min="1" max="2147483648" required disabled></label>
 <label>When staging is full <select id="staging-overflow" disabled><option value="oldest-first">Evict oldest inbox candidates (default)</option><option value="reject">Reject new candidates</option></select></label>
-<p class="muted capture-wide">Eviction permanently discards eligible old inbox content when new content needs room. Set-aside items and unfinished operations are protected. Accepted library sources are never affected.</p>
+<p class="muted capture-wide">Eviction permanently discards eligible old inbox content when new content needs room. Set-aside items and unfinished operations are protected. Accepted library documents are never affected.</p>
 <button class="primary" disabled>Save limits</button></form></section>
 <section class="card"><h3>Approved path tags</h3><div id="tag-vocabulary"></div>
 <form id="tag-form"><label>Tags (one per line) <textarea id="tag-input" rows="3"></textarea></label>
@@ -341,5 +341,5 @@
 <button>Update vocabulary</button></form></section></div>
 <h3>Credentials</h3><p>Issue tokens with the trusted local CLI. Tokens are never displayed here.</p><div id="credentials" class="rows"></div>
 </section>
-<section id="operations-page" class="dashboard-page" hidden><p class="eyebrow">Administration</p><h2>Operations</h2><p class="muted">Inspect durable work and recover interrupted operations without acquiring new sources.</p><div id="ops"></div></section>
+<section id="operations-page" class="dashboard-page" hidden><p class="eyebrow">Administration</p><h2>Operations</h2><p class="muted">Inspect durable work and recover interrupted operations without acquiring new documents.</p><div id="ops"></div></section>
 </div></div></section></main><script src="/capture.js" defer></script></html>

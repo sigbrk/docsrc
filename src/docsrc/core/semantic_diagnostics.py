@@ -242,7 +242,7 @@ def recent_jobs(library,actor,collection: str,*,limit: int=20) -> list[dict]:
     now=datetime.now(timezone.utc)
     for row in library.db.execute("""SELECT j.id,j.kind,j.model,j.state,j.created_at,j.finished_at,
         j.input_tokens,j.output_tokens,j.cost,j.error_code,
-        (SELECT count(*) FROM semantic_job_items i WHERE i.collection=j.collection AND i.job_id=j.id) AS source_count,
+        (SELECT count(*) FROM semantic_job_items i WHERE i.collection=j.collection AND i.job_id=j.id) AS document_count,
         (SELECT count(*) FROM semantic_reindex_results rp WHERE rp.collection=j.collection AND rp.job_id=j.id AND rp.state<>'running') AS reindex_count,
         (SELECT p.mode FROM semantic_sections p WHERE p.collection=j.collection AND p.job_id=j.id) AS section_mode
         FROM semantic_jobs j WHERE j.collection=? ORDER BY j.created_at DESC,j.id LIMIT ?""",(collection,limit)):
@@ -251,7 +251,7 @@ def recent_jobs(library,actor,collection: str,*,limit: int=20) -> list[dict]:
         value["elapsed_seconds"]=elapsed
         count=None
         if value["kind"]=="classify":
-            count=(value["source_count"] if value["state"]=="succeeded" and value["section_mode"]!="section" else 0)
+            count=(value["document_count"] if value["state"]=="succeeded" and value["section_mode"]!="section" else 0)
         value["indexed_count"]=count
         value["documents_per_minute"]=(round(60*count/elapsed,3)
             if count is not None and value["state"]=="succeeded" and elapsed is not None and elapsed>0 else None)

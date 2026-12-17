@@ -1060,7 +1060,7 @@ async function waitUntil(check, description, timeout=30000) {
     assert.equal(await page.locator("#index-total-documents").inputValue(),"20");
     assert.equal(await page.locator("#index-batches").inputValue(),"");
     await page.getByRole("button",{name:"Run limited",exact:true}).waitFor();
-    await page.getByRole("button",{name:"Run all matching sources",exact:true}).waitFor();
+    await page.getByRole("button",{name:"Run all matching documents",exact:true}).waitFor();
     let buildRequest=null,runDialog=false;
     const unexpectedRunDialog=dialog=>{runDialog=true;void dialog.dismiss();};
     const buildPattern="**/index/build";
@@ -1070,7 +1070,7 @@ async function waitUntil(check, description, timeout=30000) {
     });
     page.on("dialog",unexpectedRunDialog);
     await page.getByRole("button",{name:"Run limited",exact:true}).click();
-    await page.locator("#status").filter({hasText:"All matching sources already indexed."}).waitFor();
+    await page.locator("#status").filter({hasText:"All matching documents already indexed."}).waitFor();
     assert.equal(buildRequest.allow_hosted,true);
     assert.equal(buildRequest.model,"codex:fixture-sol@high");
     assert.equal(runDialog,false,"Starting a run must not open a browser dialog");
@@ -1092,7 +1092,7 @@ async function waitUntil(check, description, timeout=30000) {
     await page.locator("#index-total-documents").fill("13");
     await page.locator("#index-batches").fill("2");
     await page.getByRole("button",{name:"Run limited",exact:true}).click();
-    await page.locator("#status").filter({hasText:"No matching sources."}).waitFor();
+    await page.locator("#status").filter({hasText:"No matching documents."}).waitFor();
     await page.reload();
     await waitUntil(()=>page.locator("#index-model").inputValue().then(value=>value==="codex:manual-fixture"),"restored manual indexing settings");
     assert.equal(await page.locator("#index-reasoning").inputValue(),"medium");
@@ -1431,7 +1431,7 @@ async function waitUntil(check, description, timeout=30000) {
     await page.locator("#index-tags").fill("");
     await page.locator("#index-all").check();
     await page.getByRole("button",{name:"Check selection",exact:true}).click();
-    await page.locator("#index-scope-result").filter({hasText:"All matching sources already indexed"}).waitFor();
+    await page.locator("#index-scope-result").filter({hasText:"All matching documents already indexed"}).waitFor();
     await page.getByRole("button",{name:"Enable / refresh topic views",exact:true}).click();
     await page.locator("#status").filter({hasText:"Generated author and topic views refreshed."}).waitFor();
     await page.getByRole("button",{name:"Library",exact:true}).click();
@@ -1446,7 +1446,7 @@ async function waitUntil(check, description, timeout=30000) {
     await undo.click();
     await page.getByRole("button",{name:"Delete",exact:true}).click();
     await undo.waitFor();
-    await page.locator("#status").filter({hasText:"Managed source deleted."}).waitFor({timeout:45000});
+    await page.locator("#status").filter({hasText:"Managed document deleted."}).waitFor({timeout:45000});
     assert.equal(cli("library","list").length,0);
     // Adding a second collection exposes the selector and binds all views
     // to an explicit URL scope. No existing reference data is retargeted.
@@ -1468,7 +1468,7 @@ async function waitUntil(check, description, timeout=30000) {
     await page.route(countPattern,route=>route.fulfill({status:200,contentType:"application/json",body:JSON.stringify({library:12400,staging:0})}));
     try{
       await page.locator("#library-nav-count").filter({hasText:"12.4k"}).waitFor();
-      assert.equal(await page.locator("#library-nav-count").getAttribute("title"),"12,400 active sources");
+      assert.equal(await page.locator("#library-nav-count").getAttribute("title"),"12,400 active documents");
     }finally{await page.unroute(countPattern);}
     await page.locator("#library-nav-count").filter({hasText:/^1$/}).waitFor();
     // The capture producer intentionally escapes supplied plain text.
@@ -1516,14 +1516,14 @@ async function waitUntil(check, description, timeout=30000) {
     await leafTag.waitFor();
     assert.equal(await parentTag.locator(".library-tag-count").textContent(),"2");
     assert.equal(await leafTag.locator(".library-tag-count").textContent(),"1");
-    assert.equal(await parentTag.locator(".library-tag-count").getAttribute("title"),"2 sources including descendants");
+    assert.equal(await parentTag.locator(".library-tag-count").getAttribute("title"),"2 documents including descendants");
     assert.equal(await tagTree.getByRole("button",{name:/^Expand /}).count(),0);
     await page.locator("#library-tag-origin").selectOption("semantic");
     await tagTree.getByRole("button",{name:"Select tag batch-delete-fixture",exact:true}).waitFor({state:"detached"});
     await page.locator("#library-all-tags .library-tag-count").filter({hasText:/^0$/}).waitFor();
     await page.locator('[data-library-tab="sources"]').click();
     await page.locator("#library-source-tag-origin").selectOption("semantic");
-    await page.locator("#library-results").filter({hasText:"No matching saved sources."}).waitFor();
+    await page.locator("#library-results").filter({hasText:"No matching saved documents."}).waitFor();
     await page.locator("#library-source-tag-origin").selectOption("all");
     await page.locator("#library-results>section").filter({hasText:"Batch First fixture"}).waitFor();
     await page.locator('[data-library-tab="tags"]').click();
@@ -1571,7 +1571,7 @@ async function waitUntil(check, description, timeout=30000) {
     await page.locator("#library-filters").getByRole("button",{name:"Search",exact:true}).click();
     await page.locator("#library-results>section").filter({hasText:"Batch First fixture"}).waitFor();
     await page.locator("#library-results>section").filter({hasText:"Batch Second fixture"}).waitFor();
-    await page.getByLabel("Select loaded sources",{exact:true}).check();
+    await page.getByLabel("Select loaded documents",{exact:true}).check();
     assert.equal(await page.locator("#library-selected-count").textContent(),"2 selected");
     await page.getByRole("button",{name:"Reindex selected",exact:true}).click();
     await page.locator("#library-reindex-dialog").waitFor({state:"visible"});
@@ -1583,18 +1583,18 @@ async function waitUntil(check, description, timeout=30000) {
     await undo.waitFor();
     assert.equal(cli("--collection","biology","library","list").length,4);
     await undo.click();
-    await page.getByLabel("Select loaded sources",{exact:true}).check();
+    await page.getByLabel("Select loaded documents",{exact:true}).check();
     await page.getByRole("button",{name:"Delete selected",exact:true}).click();
     await undo.waitFor();
-    await page.locator("#status").filter({hasText:"Deleted 2 of 2 selected sources."}).waitFor({timeout:45000});
-    await page.locator("#library-results").filter({hasText:"No matching saved sources."}).waitFor();
+    await page.locator("#status").filter({hasText:"Deleted 2 of 2 selected documents."}).waitFor({timeout:45000});
+    await page.locator("#library-results").filter({hasText:"No matching saved documents."}).waitFor();
     assert.equal(cli("--collection","biology","library","list").length,2);
     assert.ok(batchFiles.every(file=>fs.existsSync(file)));
     await page.locator("#library-keyword").fill("");
     await page.locator("#collection-select").selectOption("reference");
     await page.locator('#collection-select option[value="reference"]:checked').waitFor({state:"attached"});
     await page.getByRole("button",{name:"Library",exact:true}).click();
-    await page.locator("#library-results").filter({hasText:"No matching saved sources."}).waitFor();
+    await page.locator("#library-results").filter({hasText:"No matching saved documents."}).waitFor();
     await page.locator('[data-library-tab="tags"]').click();
     await page.locator("#library-tag-status").filter({hasText:"No assigned tags yet."}).waitFor();
     assert.equal(await page.locator("#library-tag-tree").getByRole("button").count(),0);
@@ -1772,7 +1772,7 @@ async function waitUntil(check, description, timeout=30000) {
       await page.locator("#library-filters").getByRole("button",{name:"Search",exact:true}).click();
       await waitUntil(()=>libraryKinds.some(k=>k?.includes("file:.pdf")),"original file type filter");
       await page.locator('#library-tag-options option[value="economics/credit"]').waitFor({state:"attached"});
-      await page.getByRole("button",{name:"Withdrawn sources",exact:true}).click();
+      await page.getByRole("button",{name:"Withdrawn documents",exact:true}).click();
       await page.getByRole("button",{name:"Back to library",exact:true}).waitFor();
       await page.getByRole("button",{name:"Back to library",exact:true}).click();
       await inline.waitFor();

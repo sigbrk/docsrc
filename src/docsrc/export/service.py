@@ -128,7 +128,7 @@ def prepare_export(library: Library, actor: Actor, options: ExportOptions,
     rows=[]
     total=0
     for row in records:
-        raw=library.read_markdown(actor,row["source_id"],collection,version_id=row["version_id"])
+        raw=library.read_markdown(actor,row["document_id"],collection,version_id=row["version_id"])
         total+=len(raw)
         if total>MAX_EXPORT_BYTES:
             raise CoreError("export selection exceeds byte budget; narrow the filters")
@@ -148,13 +148,13 @@ def prepare_export(library: Library, actor: Actor, options: ExportOptions,
         section_ranges=None
         if semantic_match:
             from docsrc.core import semantic_sections as sections
-            parts=sections.progress(library.db,collection,row["source_id"],row["version_id"])
+            parts=sections.progress(library.db,collection,row["document_id"],row["version_id"])
             if parts and parts[-1]["end_char"]==len(body) and parts[0]["body_sha256"]==sections.digest(body):
                 by_job={}
                 for item in library.db.execute("""SELECT a.job_id,a.topic_id FROM semantic_section_topics a
                     JOIN semantic_sections p ON (p.collection,p.job_id)=(a.collection,a.job_id)
-                    WHERE p.collection=? AND p.source_id=? AND p.version_id=?""",
-                    (collection,row["source_id"],row["version_id"])):
+                    WHERE p.collection=? AND p.document_id=? AND p.version_id=?""",
+                    (collection,row["document_id"],row["version_id"])):
                     by_job.setdefault(item["job_id"],set()).add(item["topic_id"])
                 terms=set(sx_terms(options.query))
                 section_ranges=[(p["start_char"],p["end_char"],

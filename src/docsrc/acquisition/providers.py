@@ -15,7 +15,7 @@ from docsrc.connectors.base import PollContext, PollLimits, scoped_fetch
 from docsrc.connectors.pubmed import HOST as PUBMED_HOST, bookmark_identifier, checked_pmid, fetch_record, normalized_doi, parse_record
 from docsrc.connectors.rss import MAX_FEED, PODCAST, RSSConnector, RSSSettings, feed_nodes, item_key
 from docsrc.core.commands import CoreError
-from docsrc.core.models import AcquisitionRequest, AdmissionPolicy, Artifact, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity
+from docsrc.core.models import AcquisitionRequest, AdmissionPolicy, Artifact, DocumentMetadata, DocumentPacket, Provenance, DocumentIdentity
 from .documents import readable_text, subtitles
 from .network import clean_url, fetch
 from .render import markdown_text, plain_html
@@ -109,7 +109,7 @@ def _crossref(doi: str, raw: bytes, now: datetime) -> DocumentPacket:
     if abstract.strip():
         lines += ["", "## Abstract", "", markdown_text(abstract)]
     lines += ["", "Coverage: bibliographic record (not full text)."]
-    return DocumentPacket(SourceIdentity("doi", doi),
+    return DocumentPacket(DocumentIdentity("doi", doi),
                           DocumentMetadata(title, url, tuple(authors), published),
                           ("\n".join(lines) + "\n").encode(),
                           (Artifact("provider_record", "crossref.json", "application/json", raw),),
@@ -362,7 +362,7 @@ def reddit(request: AcquisitionRequest) -> DocumentPacket:
             published = datetime.fromtimestamp(created, timezone.utc).isoformat()
         except (ValueError, OSError, OverflowError):
             pass
-    return DocumentPacket(SourceIdentity("reddit_post", sid),
+    return DocumentPacket(DocumentIdentity("reddit_post", sid),
                           DocumentMetadata(title, origin, (author,) if author and author != "[deleted]" else (), published),
                           ("\n".join(lines) + "\n").encode(),
                           (Artifact("provider_record", "reddit.json", "application/json", raw),),
