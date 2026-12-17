@@ -3542,7 +3542,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
         const credentialHelp=collapsible(row,"Subscriber cookie setup");
         credentialHelp.classList.add("provider-wide");
         const steps=append(credentialHelp,"ol","");
-        append(steps,"li","Open a paid article while signed in. In browser developer tools (Storage/Application → Cookies), find substack.sid or connect.sid. Copy the actual name and value; do not share them.");
+        append(steps,"li","Open a subscriber-only article while signed in. In browser developer tools (Storage/Application → Cookies), find substack.sid or connect.sid. Copy the actual name and value; do not share them.");
         append(steps,"li","On the Docsrc server, create cookies/substack.com/ inside the state directory shown in Settings → Installation (default Linux: ~/.local/state/docsrc; macOS: ~/Library/Application Support/Docsrc).");
         append(steps,"li","Save the session as substack.com.cookie for a shared .substack.com cookie, or PUBLICATION.substack.com.cookie for a host-specific cookie. Custom domains require their exact hostname, e.g. newsletter.example.org.cookie. Use a local text editor: substack.sid=VALUE or connect.sid=VALUE; separate both with a semicolon if needed.");
         append(steps,"li","The service user must own the cookie directories (chmod 700) and regular cookie file (chmod 600). No symlinks. Poll again after saving or refreshing the cookie; no restart needed.");

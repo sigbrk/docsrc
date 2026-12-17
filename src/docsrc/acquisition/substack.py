@@ -23,7 +23,9 @@ DEFAULT_POST_BYTES = 1024 * 1024
 SESSION_NAMES = frozenset({"substack.sid", "connect.sid"})
 SHARED_COOKIE = "substack.com.cookie"
 PAID_AUDIENCES = frozenset({"only_paid", "founding"})
-KNOWN_AUDIENCES = PAID_AUDIENCES | {"everyone", "only_free"}
+FREE_SUBSCRIBER_AUDIENCES = frozenset({"only_free", "only_subscribers"})
+GATED_AUDIENCES = PAID_AUDIENCES | FREE_SUBSCRIBER_AUDIENCES
+KNOWN_AUDIENCES = GATED_AUDIENCES | {"everyone"}
 
 
 class SubstackAccessError(ProviderResponseError):
@@ -122,7 +124,7 @@ def fetch_post(url: str, size: int, host: str, *, authenticated: bool = True,
     except HTTPError as exc:
         if authenticated and exc.code in (401, 403):
             raise SubstackAccessError(
-                f"Substack rejected the authenticated request (HTTP {exc.code}). Open the paid post in your signed-in "
+                f"Substack rejected the authenticated request (HTTP {exc.code}). Open the post in your signed-in "
                 "browser, confirm the subscription permits access, refresh the local session cookie and retry.") from None
         raise
 
@@ -176,8 +178,12 @@ def parse_post(raw: bytes, canonical: str) -> Post:
     if returned_canonical != canonical:
         raise invalid("the API canonical_url points to a different post than the RSS entry.")
     audience = data.get("audience")
-    if not isinstance(audience, str) or audience not in KNOWN_AUDIENCES:
-        raise invalid("missing or unsupported audience field. Subscriber access cannot be verified.")
+    if audience is None or audience == "":
+        raise invalid("the API response has no audience field value. Subscriber access cannot be verified.")
+    if not isinstance(audience, str):
+        raise invalid("the API audience field is not a string. Subscriber access cannot be verified.")
+    if audience not in KNOWN_AUDIENCES:
+        raise invalid("the API returned an unrecognized audience field value. Subscriber access cannot be verified.")
     words = data.get("wordcount")
     if type(words) is not int or words <= 0:
         raise invalid("missing or invalid wordcount. The API did not supply a positive article word count to verify retrieval.")
@@ -197,11 +203,11 @@ def parse_post(raw: bytes, canonical: str) -> Post:
 
 def verify_body(post: Post, preview: str) -> None:
     if not post.text:
-        raise SubstackAccessError("Substack returned no article body. Confirm you can read the paid post in your signed-in browser, refresh the local session cookie and retry.")
-    if post.audience in PAID_AUDIENCES and (
+        raise SubstackAccessError("Substack returned no article body. Confirm you can read the post in your signed-in browser, refresh the local session cookie and retry.")
+    if post.audience in GATED_AUDIENCES and (
             post.words <= len(preview.split()) + (2 if preview else 0)
             or " ".join(post.text.split()) == " ".join(preview.split())):
-        raise SubstackAccessError("Substack still returned text indistinguishable from the public preview. Confirm paid access in your signed-in browser, refresh the local session cookie and retry.")
+        raise SubstackAccessError("Substack still returned text indistinguishable from the public preview. Confirm subscriber access in your signed-in browser, refresh the local session cookie and retry.")
     if not post.corroborated:
         raise SubstackAccessError(
             f"Substack returned {post.words:,} visible words but reported {post.reported_words:,}. "
@@ -227,14 +233,14 @@ def probe(locator: str, *, ending: str | None = None, installation_state: Path |
     verified = False
     try:
         verify_body(subscriber, public.text if public is not None else "")
-        verified = subscriber.audience in PAID_AUDIENCES
+        verified = subscriber.audience in GATED_AUDIENCES
     except SubstackAccessError:
         pass
     report = {"audience": subscriber.audience, "public_status": public_status,
             "public_words": public.words if public is not None else 0,
             "subscriber_words": subscriber.words, "reported_words": subscriber.reported_words,
             "subscriber_length_corroborated": subscriber.corroborated,
-            "paid_body_distinguished": verified}
+            "subscriber_body_distinguished": verified}
     if ending is not None:
         normalized = " ".join(ending.split())
         report["ending_matches"] = bool(normalized and " ".join(subscriber.text.split()).endswith(normalized))
@@ -242,17 +248,17 @@ def probe(locator: str, *, ending: str | None = None, installation_state: Path |
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Probe one paid Substack article without saving its content.")
+    parser = argparse.ArgumentParser(description="Probe one subscriber-only Substack article without saving its content.")
     parser.add_argument("post_url")
     parser.add_argument("--installation", type=Path, help="Docsrc private state directory (defaults to the normal installation)")
     parser.add_argument("--check-ending", action="store_true",
                         help="Compare an ending copied locally from your signed-in browser; print only a boolean.")
     args = parser.parse_args()
     try:
-        ending = input("Paste the final sentence of the paid article: ") if args.check_ending else None
+        ending = input("Paste the final sentence of the subscriber article: ") if args.check_ending else None
         report = probe(args.post_url, ending=ending, installation_state=args.installation)
         print(json.dumps(report, indent=2))
-        return 0 if report["paid_body_distinguished"] and report.get("ending_matches", True) else 1
+        return 0 if report["subscriber_body_distinguished"] and report.get("ending_matches", True) else 1
     except HTTPError as error:
         print(f"Substack probe: HTTP {error.code}")
     except SubstackAccessError as error:

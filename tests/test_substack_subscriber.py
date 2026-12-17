@@ -188,7 +188,7 @@ class SubscriberTest(unittest.TestCase):
             self.assertEqual(SubstackSettings(endpoint=HOME).feeds[0].max_article_bytes,4*1024*1024)
             self.assertEqual(SubstackSettings(endpoint=HOME,max_article_bytes=7).feeds[0].max_article_bytes,7)
             with patch("docsrc.acquisition.substack.fetch_post",side_effect=[response(PREVIEW),response()]) as get:
-                self.assertTrue(probe(POST)["paid_body_distinguished"])
+                self.assertTrue(probe(POST)["subscriber_body_distinguished"])
                 self.assertTrue(all(call.args[1]==4*1024*1024 for call in get.call_args_list))
         with patch("docsrc.acquisition.substack.session_cookie",return_value="substack.sid=local"), \
                 patch("docsrc.acquisition.substack.fetch",return_value=b"{}") as get:
@@ -207,7 +207,8 @@ class SubscriberTest(unittest.TestCase):
         for url in (POST+"/", POST+"?utm_source=rss", POST+"/#comments",
                     POST.replace(HOST,HOST.upper()+":443")):
             self.assertEqual(parse_post(response(canonical_url=url),POST),post)
-        self.assertEqual(parse_post(response(audience="only_free"),POST).audience,"only_free")
+        for audience in ("only_free", "only_subscribers"):
+            self.assertEqual(parse_post(response(audience=audience),POST).audience,audience)
         for changes in ({"canonical_url": HOME+"/p/other"},{"id":True},{"audience":"unknown"},
                         {"wordcount": None},{"slug":"different"}):
             with self.assertRaises(SubstackAccessError):
@@ -223,13 +224,13 @@ class SubscriberTest(unittest.TestCase):
             verify_body(post,BODY)
         with patch("docsrc.acquisition.substack.fetch_post",side_effect=[response(PREVIEW),response()]):
             report=probe(POST,ending="an important conclusion.")
-        self.assertTrue(report["paid_body_distinguished"])
+        self.assertTrue(report["subscriber_body_distinguished"])
         self.assertTrue(report["ending_matches"])
         self.assertNotIn("must-not-persist", json.dumps(report))
         denied=HTTPError(API,401,"denied",None,None)
         with patch("docsrc.acquisition.substack.fetch_post",side_effect=[denied,response()]):
             report=probe(POST)
-        self.assertTrue(report["paid_body_distinguished"])
+        self.assertTrue(report["subscriber_body_distinguished"])
         self.assertEqual(report["public_status"],401)
 
     def test_post_validation_diagnostics_are_specific_and_safe(self):
@@ -244,6 +245,8 @@ class SubscriberTest(unittest.TestCase):
             (response(canonical_url=f"{HOME}/p/{private}"),"different post"),
             (response(canonical_url=POST+f"?token={private}"),"canonical_url"),
             (response(audience=[private]),"audience field"),
+            (response(audience=None),"no audience field value"),
+            (response(audience=private),"unrecognized audience field value"),
             (response(wordcount=None),"wordcount"),
             (response(body_html={"secret":private}),"body_html"),
             (response(body_html=False),"body_html"),
@@ -360,6 +363,37 @@ class SubscriberTest(unittest.TestCase):
                 result=scheduler.poll(LOCAL_OWNER,config["id"])
                 self.assertIsNone(result["error_code"],result)
                 self.assertEqual(Catalog(lib).search(LOCAL_OWNER)["total"],1)
+
+    def test_free_subscriber_gate_requires_verified_body_without_paid_tag(self):
+        for audience in ("only_subscribers", "only_free"):
+            with self.subTest(audience=audience), TemporaryDirectory() as tmp:
+                state,notes=Path(tmp)/"state",Path(tmp)/"notes"
+                initialize(state,notes)
+                with open_installation(state) as (i,db):
+                    lib=Library(i,db)
+                    scheduler=Scheduler(lib,clock=lambda:NOW,get=lambda *_:RAW,
+                        subscriber_get=lambda *_:response(PREVIEW,audience=audience,wordcount=len(PREVIEW.split())))
+                    config=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="substack",initial_mode="available",
+                        settings={"endpoint":HOME,"acquisition":"subscriber","admission":"auto_save"}))
+                    # Even a preview consistent with its reported length must not be saved.
+                    failed=scheduler.poll(LOCAL_OWNER,config["id"])
+                    self.assertEqual(failed["error_code"],"substack_access_unverified",failed)
+                    self.assertIn("public preview",failed["error_detail"])
+                    self.assertEqual(db.execute("SELECT count(*) FROM connector_items").fetchone()[0],0)
+                    scheduler.subscriber_get=lambda *_:response(audience=audience,
+                        body_html=f'<p>{BODY}</p><a href="{POST}">Read more</a>',wordcount=len(BODY.split())+2)
+                    failed=scheduler.poll(LOCAL_OWNER,config["id"])
+                    self.assertEqual(failed["error_code"],"substack_access_unverified",failed)
+                    self.assertIn("public preview marker",failed["error_detail"])
+                    self.assertEqual(Catalog(lib).search(LOCAL_OWNER)["total"],0)
+                    scheduler.subscriber_get=lambda *_:response(audience=audience)
+                    result=scheduler.poll(LOCAL_OWNER,config["id"])
+                    self.assertIsNone(result["error_code"],result)
+                    self.assertEqual(Catalog(lib).search(LOCAL_OWNER)["items"][0]["metadata"]["tags"],
+                        ["substack/subscriber-acquired"])
+                with patch("docsrc.acquisition.substack.fetch_post",side_effect=[
+                        response(PREVIEW,audience=audience),response(audience=audience)]):
+                    self.assertTrue(probe(POST)["subscriber_body_distinguished"])
 
     def test_denial_does_not_checkpoint_or_save_preview_as_subscriber(self):
         with TemporaryDirectory() as tmp:
