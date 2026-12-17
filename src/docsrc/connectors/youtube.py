@@ -22,6 +22,7 @@ YT = "{http://www.youtube.com/xml/schemas/2015}"
 MEDIA = "{http://search.yahoo.com/mrss/}"
 VIDEO_ID = re.compile(r"[A-Za-z0-9_-]{11}")
 MAX_SEEN = 1000
+MAX_BACKFILL_UPLOADS = 15
 DEFAULT_CAPTION_DELAY = 30 * 3600
 MAX_PENDING_CURSOR_BYTES = 65536
 CAPTION_RETRY_WINDOW = timedelta(days=3)
@@ -48,7 +49,9 @@ class YouTubeChannel(SourceMetadata):
     admission: AdmissionPolicy | None = None
     policy: PolicyOverride | None = None
     initial_mode: Literal["available", "from_now", "backfill"] | None = None
+    # Day-based backfill remains readable for previously saved definitions.
     backfill_days: int | None = Field(default=None, ge=1, le=90)
+    backfill_uploads: int | None = Field(default=None, ge=1, le=MAX_BACKFILL_UPLOADS, strict=True)
     poll_interval_seconds: int | None = Field(default=None, ge=300, le=604800)
 
     @property
@@ -64,6 +67,8 @@ class YouTubeChannel(SourceMetadata):
             if (info.context or {}).get("resolve_channel_urls") else channel_id(self.channel_id))
         if (self.initial_mode == "backfill") != (self.backfill_days is not None):
             raise ValueError("backfill requires a day count")
+        if self.backfill_uploads is not None and self.initial_mode != "available":
+            raise ValueError("upload-count backfill requires available initial collection")
         if self.language is not None and not CAPTION_LANGUAGE.fullmatch(self.language):
             raise ValueError("invalid caption language")
         return self
@@ -179,6 +184,7 @@ class YouTubeConnector:
                 raise ValueError("invalid YouTube feed entry identity")
 
         delay = timedelta(seconds=config.caption_delay_seconds)
+        entries = []
         for node in nodes:
             sid = _text(node, YT + "videoId")
             validate_entry(node, sid)
@@ -186,9 +192,18 @@ class YouTubeConnector:
                 raise ValueError("duplicate YouTube feed entry identity")
             current.append(sid)
             published = _date(_text(node, ATOM + "published"))
+            entries.append((sid, node, published))
+        # Limit only the first poll. Sort verified publication timestamps
+        # rather than assuming the feed is in upload order.
+        count = channel.backfill_uploads if state is None else None
+        selected = ({sid for sid, _, _ in sorted(
+            (entry for entry in entries if entry[2] <= context.end),
+            key=lambda entry: entry[2], reverse=True)[:count]}
+            if count is not None else None)
+        for sid, node, published in entries:
             if published > context.end:
                 continue
-            if sid in seen or floor is not None and published < floor:
+            if sid in seen or (selected is not None and sid not in selected) or (floor is not None and published < floor):
                 recorded.append(sid)
                 continue
             if sid not in pending:
@@ -226,6 +241,11 @@ class YouTubeConnector:
             del pending[sid]
         gap = bool(state and (state["gap_detected"] or (state["last_ids"] and len(current) >= 15
                    and not set(current).intersection(state["last_ids"]))))
+        # Do not expand a count-limited initial backfill when older uploads
+        # reappear in subsequent feed windows. Already selected delayed
+        # entries remain in pending and are processed independently.
+        if selected is not None:
+            floor = context.end
         next_state = {"floor": floor.isoformat() if floor else None,
                       "seen": list(dict.fromkeys(recorded + seen))[:MAX_SEEN],
                       "last_ids": current, "gap_detected": gap, "pending": pending}

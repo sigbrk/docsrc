@@ -493,7 +493,7 @@ class Scheduler:
                     "priority":account.priority,"monitoring_reason":reasons[key],"initial_mode":mode,"backfill_days":days,
                     "monitoring_started_at":state["created_at"],
                     **({"reply_mode":account.reply_mode} if definition["kind"]=="twitter" else {"channel_id":account.channel_id,"gap_detected":cursor.get("gap_detected",False),
-                        "pending_captions":len(cursor.get("pending",{}))}),
+                        "pending_captions":len(cursor.get("pending",{})), "backfill_uploads":account.backfill_uploads}),
                     **{k:state[k] for k in ("due_at","last_attempt","last_success","last_completed_end","failure_count",
                           "error_code","coverage","window_begin","window_end","rate_per_day","interval_seconds")},
                     "window_summary":state["counts"]["window"],"counts":state["counts"]["page"],
@@ -938,7 +938,8 @@ class Scheduler:
         epoch=row["lease_epoch"]+1
         if not row["window_begin"]:
             accounting["window"]={"begin":_stamp(begin),"end":_stamp(end),"pages":0,"counts":{},
-                "initial_backfill":not row["last_completed_end"] and definition.initial_mode=="backfill"}
+                "initial_backfill":not row["last_completed_end"] and (definition.initial_mode=="backfill" or
+                    definition.kind=="youtube" and watch and account.backfill_uploads is not None)}
         elif accounting["window"] is None:
             raise IntegrityError("open connector window lacks accounting")
         if watch:
