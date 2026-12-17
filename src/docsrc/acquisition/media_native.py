@@ -7,11 +7,11 @@ import tempfile
 from pathlib import Path
 import re
 from typing import Callable
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from docsrc.core.commands import CoreError
 from .native_io import bounded_stdout, require, run
-from .author_urls import YOUTUBE_CHANNEL_ID, youtube_channel_locator
+from .author_urls import YOUTUBE_CHANNEL_ID, YOUTUBE_HOST, youtube_channel_locator
 from .network import clean_url
 
 
@@ -49,6 +49,14 @@ def resolve_youtube_channel(locator: str) -> str:
     target = youtube_channel_locator(locator)
     if YOUTUBE_CHANNEL_ID.fullmatch(target):
         return target
+    return _youtube_channel_metadata(target)["channel_id"]
+
+
+def _youtube_channel_metadata(locator: str) -> dict:
+    target = youtube_channel_locator(locator)
+    expected = target if YOUTUBE_CHANNEL_ID.fullmatch(target) else None
+    if expected:
+        target = f"https://{YOUTUBE_HOST}/channel/{expected}"
     require("yt-dlp", "Install current yt-dlp to resolve YouTube channel URLs.")
     flags = [arg for arg in YTDLP if arg != "--no-playlist"]
     # The about tab exists even for livestream-only and empty channels.
@@ -67,11 +75,34 @@ def resolve_youtube_channel(locator: str) -> str:
                 or info.get("_type") != "playlist"):
             raise ValueError("missing verified channel metadata")
         canonical = info.get("channel_url")
-        if canonical and youtube_channel_locator(canonical) != sid:
+        if (expected and sid != expected) or (canonical and youtube_channel_locator(canonical) != sid):
             raise ValueError("channel metadata identity mismatch")
-        return sid
+        return info
     except (CoreError, OSError, ValueError, TypeError) as exc:
         raise CoreError("Could not resolve the YouTube channel URL. Retry or supply its UC channel ID.") from exc
+
+
+def youtube_channel_profile(locator: str) -> dict:
+    """Resolve verified presentation metadata without changing the native channel ID."""
+    target = youtube_channel_locator(locator)
+    if not YOUTUBE_CHANNEL_ID.fullmatch(target):
+        raise ValueError("expected a canonical YouTube channel ID")
+    info = _youtube_channel_metadata(target)
+    handles = []
+    for field in ("uploader_id", "uploader_url"):
+        value = info.get(field)
+        if not value:
+            continue
+        if field == "uploader_id":
+            if not isinstance(value, str) or not value.startswith("@"):
+                continue
+            value = f"https://{YOUTUBE_HOST}/{value}"
+        normalized = youtube_channel_locator(value)
+        if normalized.startswith(f"https://{YOUTUBE_HOST}/@"):
+            handles.append(normalized)
+    if not handles or any(unquote(h).casefold() != unquote(handles[0]).casefold() for h in handles):
+        return {}
+    return {"display_name": unquote(handles[0].rsplit("/", 1)[-1]), "profile_url": handles[0]}
 
 
 def video_id(locator: str) -> str:

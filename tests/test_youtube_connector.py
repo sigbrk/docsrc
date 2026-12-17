@@ -256,6 +256,68 @@ class YouTubeTest(unittest.TestCase):
             self.assertEqual(scheduler.list(LOCAL_OWNER)[0]["revision"],updated["revision"])
             self.assertEqual(scheduler.list(LOCAL_OWNER)[0]["definition"]["settings"]["caption_delay_seconds"],3600)
 
+    def test_bounded_backfill_and_removal_preserve_other_checkpoint_and_content(self):
+        from docsrc.core.source_directory import list_sources
+        self.raw[A]=feed(A,[(ONE,NOW-timedelta(days=3)),(TWO,NOW-timedelta(days=8))])
+        self.raw[B]=feed(B,[(THREE,NOW-timedelta(days=10))])
+        definition=self.definition()
+        definition.settings["caption_delay_seconds"]=30*3600
+        definition.settings["channels"][0].update(initial_mode="backfill",backfill_days=7)
+        with open_installation(self.state) as (installation,db), patch("docsrc.acquisition.transcripts.require"), patch(
+                "docsrc.acquisition.transcripts.bounded_stdout",side_effect=self.downloader):
+            lib=Library(installation,db)
+            scheduler=Scheduler(lib,get=self.get,clock=lambda:self.now)
+            cfg=scheduler.configure(LOCAL_OWNER,definition)
+            self.assertEqual(cfg["authors"][0]["backfill_days"],7)
+            self.assertEqual(cfg["authors"][0]["initial_mode"],"backfill")
+            polled=scheduler.poll(LOCAL_OWNER,cfg["id"],author_url=A)
+            self.assertIsNone(polled["error_code"],polled.get("last_poll_error"))
+            self.assertEqual({r["external_id"] for r in lib.list(LOCAL_OWNER)},{ONE})
+            polled=scheduler.poll(LOCAL_OWNER,cfg["id"],author_url=B)
+            self.assertIsNone(polled["error_code"],polled.get("last_poll_error"))
+            self.assertEqual({r["external_id"] for r in lib.list(LOCAL_OWNER)},{ONE,THREE})
+            self.now+=timedelta(hours=1)
+            proposed=ScheduleDefinition.model_validate(polled["definition"])
+            proposed.settings["channels"][0]["backfill_days"]=30
+            with self.assertRaisesRegex(ValueError,"initial collection is fixed"):
+                scheduler.configure(LOCAL_OWNER,proposed,expected_revision=polled["revision"])
+            proposed.settings["channels"].pop(0)
+            removed=scheduler.configure(LOCAL_OWNER,proposed,expected_revision=polled["revision"])
+            self.assertEqual([a["channel_id"] for a in removed["authors"]],[B])
+            self.assertEqual(removed["authors"][0]["last_completed_end"],polled["authors"][1]["last_completed_end"])
+            self.assertEqual({r["external_id"] for r in lib.list(LOCAL_OWNER)},{ONE,THREE})
+            endpoints=[ep for source in list_sources(db,LOCAL_OWNER,"reference")["items"] for ep in source["endpoints"]]
+            self.assertEqual(next(ep["status"] for ep in endpoints if ep["locator"]=="https://www.youtube.com/channel/"+A),"removed")
+        for mode,days in (("backfill",None),("from_now",7),("backfill",0),("backfill",91)):
+            with self.subTest(mode=mode,days=days),self.assertRaises(ValueError):
+                YouTubeSettings(channels=[{"channel_id":A,"initial_mode":mode,"backfill_days":days}])
+
+    def test_existing_channel_state_without_backfill_field_remains_readable(self):
+        self.raw[A]=feed(A,[(ONE,NOW)])
+        with open_installation(self.state) as (installation,db), patch("docsrc.acquisition.transcripts.require"), patch(
+                "docsrc.acquisition.transcripts.bounded_stdout",side_effect=self.downloader):
+            lib=Library(installation,db)
+            scheduler=Scheduler(lib,get=self.get,clock=lambda:self.now)
+            cfg=scheduler.configure(LOCAL_OWNER,self.definition())
+            before=scheduler.poll(LOCAL_OWNER,cfg["id"],author_url=A)
+            self.assertIsNone(before["error_code"])
+            # Mimic a definition persisted by the previous release: channel
+            # initial modes exist, but no channel has a backfill_days field.
+            with db:
+                stored=json.loads(db.execute("SELECT definition FROM connector_instances WHERE id=?",(cfg["id"],)).fetchone()[0])
+                for channel in stored["settings"]["channels"]:
+                    channel.pop("backfill_days",None)
+                db.execute("UPDATE connector_instances SET definition=? WHERE id=?",(json.dumps(stored),cfg["id"]))
+            reread=scheduler.list(LOCAL_OWNER)[0]
+            self.assertEqual(reread["authors"][0]["backfill_days"],None)
+            self.assertEqual(reread["authors"][0]["last_completed_end"],before["authors"][0]["last_completed_end"])
+            updated=ScheduleDefinition.model_validate(reread["definition"])
+            updated.settings["channels"][0]["priority"]=True
+            after=scheduler.configure(LOCAL_OWNER,updated,expected_revision=reread["revision"])
+            self.assertEqual(after["authors"][0]["last_completed_end"],before["authors"][0]["last_completed_end"])
+            self.assertEqual(after["authors"][1]["initial_mode"],"available")
+            self.assertEqual({r["external_id"] for r in lib.list(LOCAL_OWNER)},{ONE})
+
     def test_bad_channel_and_feed_identity(self):
         for value in ("@example", "https://youtube.com.evil/channel/"+A):
             with self.assertRaises(ValueError):

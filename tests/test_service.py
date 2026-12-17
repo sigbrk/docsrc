@@ -1193,6 +1193,9 @@ serve(Path(sys.argv[1]),port=0,authentication="required")
             time.sleep(.02)
         self.assertEqual(profiles,{"items":[{"platform":"twitter","locator":"https://x.com/fixture",
             "display_name":"Fixture profile","description":"Public bio"}],"pending":False})
+        self.assertEqual(self.owner_call("GET",path+"/profiles?platform=youtube"),{"items":[],"pending":False})
+        self.assertEqual(self.owner_call("GET",path+"/profiles?platform=twitter"),profiles)
+        self.assertEqual(self.http("GET",path+"/profiles?platform=invalid",headers={"Cookie":self.cookie})[0],400)
         self.assertEqual(self.owner_call("GET",path),result)
         x,rss=sorted(result["items"],key=lambda s:s["name"])
         body={"id":x["id"],"revision":x["revision"],"name":"Fixture analyst","kind":"person",

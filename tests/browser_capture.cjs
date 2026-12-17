@@ -182,9 +182,14 @@ async function waitUntil(check, description, timeout=30000) {
     await page.getByRole("button",{name:"Add channel",exact:true}).click();
     assert.equal(await page.locator("#connector-editor").getByRole("checkbox",{name:"Enabled",exact:true}).count(),0);
     const channelIds=["UC"+"a".repeat(22),"UC"+"b".repeat(22),"UC"+"c".repeat(22)];
+    const youtubeProfiles=channelIds.map((channel,i)=>({platform:"youtube",locator:"https://www.youtube.com/channel/"+channel,
+      display_name:"@Fixture"+(i+1),profile_url:"https://www.youtube.com/@Fixture"+(i+1)}));
+    await page.route(/\/sources\/profiles(?:\?platform=youtube)?$/,route=>route.fulfill({json:{pending:false,items:youtubeProfiles}}));
     const channelInputs=page.locator("#connector-editor").getByLabel("Channel URL or ID",{exact:true});
     await channelInputs.nth(0).fill("https://www.youtube.com/channel/"+channelIds[0]+"/streams?si=x#top");
     await channelInputs.nth(1).fill(channelIds[1]);
+    await page.locator("#connector-editor .provider-rows").getByLabel("Initial collection",{exact:true}).nth(0).selectOption("backfill");
+    await page.locator("#connector-editor").getByLabel("Channel backfill days",{exact:true}).nth(0).fill("7");
     await page.locator("#connector-editor").getByLabel("Monitoring reason",{exact:true}).nth(0).fill("Fixture video research");
     await page.getByRole("button",{name:"Save connector",exact:true}).click();
     const ytConnector=page.locator("#connector-list .connector-card").filter({has:page.getByRole("heading",{name:"YouTube",exact:true})});
@@ -193,12 +198,27 @@ async function waitUntil(check, description, timeout=30000) {
     assert.equal(ytConfig().enabled,false,"New connectors remain paused");
     assert.deepEqual(ytConfig().definition.settings.channels.map(c=>c.channel_id),channelIds.slice(0,2));
     assert.deepEqual(ytConfig().definition.settings.channels.map(c=>c.enabled),[true,true]);
-    const firstChannel=ytConnector.locator(".watched-author").filter({hasText:channelIds[0]});
+    assert.equal(ytConfig().definition.settings.channels[0].backfill_days,7);
+    const firstChannel=ytConnector.locator(".watched-author").filter({has:page.getByRole("heading",{name:"@Fixture1",exact:true})});
+    await firstChannel.waitFor();
+    assert.equal(await firstChannel.getByRole("link",{name:"https://www.youtube.com/@Fixture1",exact:true}).count(),1);
+    assert.equal(await ytConnector.evaluate(el=>{
+      const overview=el.querySelector(".connector-overview-grid"),channels=el.querySelector(".monitored-authors-heading");
+      return !!overview.querySelector(".connector-poll-status")&&!!overview.querySelector(".connector-collection-metrics")&&
+        !!(overview.compareDocumentPosition(channels)&Node.DOCUMENT_POSITION_FOLLOWING);
+    }),true,"Network and collection metrics precede monitored channels");
+    await page.getByRole("button",{name:"Sources",exact:true}).click();
+    const source=page.locator("#sources-page .source-directory-card").filter({has:page.getByRole("heading",{name:"@Fixture1",exact:true})});
+    await source.getByRole("link",{name:"https://www.youtube.com/@Fixture1",exact:true}).waitFor();
+    await page.getByRole("button",{name:"Connectors",exact:true}).click();
+    await firstChannel.waitFor();
     await firstChannel.getByRole("button",{name:"Pause channel",exact:true}).click();
     await firstChannel.getByRole("button",{name:"Resume channel",exact:true}).waitFor();
-    await ytConnector.getByRole("button",{name:"Edit",exact:true}).click();
+    await ytConnector.getByRole("button",{name:"Connector settings",exact:true}).click();
     const editChannels=ytConnector.locator(".connector-inline-editor");
     assert.equal(await editChannels.getByRole("checkbox",{name:"Enabled",exact:true}).count(),0);
+    assert.equal(await editChannels.getByLabel("Channel URL or ID",{exact:true}).nth(0).inputValue(),"https://www.youtube.com/@Fixture1");
+    assert.equal(await editChannels.getByLabel("Channel backfill days",{exact:true}).nth(0).inputValue(),"7");
     await editChannels.getByRole("button",{name:"Add channel",exact:true}).click();
     await editChannels.getByLabel("Channel URL or ID",{exact:true}).nth(2).fill(channelIds[2]);
     const videoSource=cli("sources","list").items.find(s=>s.name===channelIds[0]);
@@ -212,10 +232,19 @@ async function waitUntil(check, description, timeout=30000) {
     assert.equal(ytConfig().definition.settings.channels[2].monitoring_reason,"Fixture video research");
     await firstChannel.getByRole("button",{name:"Resume channel",exact:true}).click();
     await firstChannel.getByRole("button",{name:"Pause channel",exact:true}).waitFor();
+    assert.deepEqual(ytConfig().definition.settings.channels.map(c=>c.enabled),[true,true,true]);
+    const third=ytConnector.locator(".watched-author").filter({has:page.getByRole("heading",{name:"@Fixture3",exact:true})});
+    await third.getByRole("button",{name:"Remove channel",exact:true}).click();
+    const channelUndo=page.locator("#undo-actions").getByRole("button",{name:"Undo",exact:true});
+    await channelUndo.click();
+    assert.equal(ytConfig().definition.settings.channels.length,3);
+    await third.getByRole("button",{name:"Remove channel",exact:true}).click();
+    await third.waitFor({state:"detached",timeout:45000});
     const yt=ytConfig();
-    assert.deepEqual(yt.definition.settings.channels.map(c=>c.enabled),[true,true,true]);
+    assert.deepEqual(yt.definition.settings.channels.map(c=>c.channel_id),channelIds.slice(0,2));
     cli("connectors","delete",yt.id,"--revision",String(yt.revision),"--confirm",yt.generation);
     await ytConnector.waitFor({state:"detached"});
+    await page.unroute(/\/sources\/profiles(?:\?platform=youtube)?$/);
     await page.getByRole("button",{name:"New connector",exact:true}).click();
     await page.getByLabel("Kind",{exact:true}).selectOption("rss");
     assert.equal(await page.getByLabel("Connector name",{exact:true}).count(),0);

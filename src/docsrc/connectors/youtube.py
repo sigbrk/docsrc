@@ -47,16 +47,13 @@ class YouTubeChannel(SourceMetadata):
     language: str | None = Field(default=None, max_length=32)
     admission: AdmissionPolicy | None = None
     policy: PolicyOverride | None = None
-    initial_mode: Literal["available", "from_now"] | None = None
+    initial_mode: Literal["available", "from_now", "backfill"] | None = None
+    backfill_days: int | None = Field(default=None, ge=1, le=90)
     poll_interval_seconds: int | None = Field(default=None, ge=300, le=604800)
 
     @property
     def author_url(self) -> str:
         return channel_key(self.channel_id)
-
-    @property
-    def backfill_days(self) -> None:
-        return None
 
     def resolve_policy(self, parent: SourcePolicy):
         return parent.resolve(self.policy if self.policy is not None else legacy_override(self.admission))
@@ -65,6 +62,8 @@ class YouTubeChannel(SourceMetadata):
     def valid(self, info: ValidationInfo) -> YouTubeChannel:
         self.channel_id = (youtube_channel_locator(self.channel_id)
             if (info.context or {}).get("resolve_channel_urls") else channel_id(self.channel_id))
+        if (self.initial_mode == "backfill") != (self.backfill_days is not None):
+            raise ValueError("backfill requires a day count")
         if self.language is not None and not CAPTION_LANGUAGE.fullmatch(self.language):
             raise ValueError("invalid caption language")
         return self
@@ -123,7 +122,7 @@ class YouTubeConnector:
     label = "YouTube channels"
     config_model = YouTubeSettings
     contract_version = 1
-    start_modes = ("from_now", "available")
+    start_modes = ("from_now", "backfill", "available")
 
     def hosts(self, config: YouTubeSettings) -> frozenset[str]:
         return frozenset({HOST})
@@ -195,7 +194,7 @@ class YouTubeConnector:
             if sid not in pending:
                 # Old entries encountered on an explicit initial backfill
                 # need not sit through another caption-generation delay.
-                observed = (published if state is None and context.initial_mode == "available"
+                observed = (published if state is None and context.initial_mode in {"available", "backfill"}
                             and published <= context.started_at - delay else context.started_at)
                 pending[sid] = {"observed_at": observed.isoformat(),
                                 "xml": ET.tostring(node, encoding="unicode")}

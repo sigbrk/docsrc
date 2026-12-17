@@ -18,6 +18,9 @@ import unicodedata
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
 from docsrc.acquisition import network
+from docsrc.acquisition.author_urls import YOUTUBE_CHANNEL_ID, youtube_channel_locator
+from docsrc.acquisition.media_native import youtube_channel_profile
+from docsrc.core.commands import CoreError
 from docsrc.acquisition.tweet_fetch import live_media_extension
 from docsrc.acquisition.tweet_timeline import HOST, author_handle, provider_author_url
 
@@ -156,7 +159,9 @@ def _lookup(platform: str, locator: str) -> dict:
             return twitter_profile(locator)
         if platform == "rss":
             return website_profile(locator)
-    except (OSError, ValueError, TypeError, UnicodeError):
+        if platform == "youtube":
+            return youtube_channel_profile(locator)
+    except (CoreError, OSError, ValueError, TypeError, UnicodeError):
         pass
     return {}
 
@@ -189,8 +194,9 @@ class SourceProfileCache:
             entry.ready_at = now + (SUCCESS_TTL if result else FAILURE_TTL)
             entry.pending = None
 
-    def profiles(self, collection: str, directory: dict) -> dict:
+    def profiles(self, collection: str, directory: dict, *, platform: str | None = None) -> dict:
         """Read immediately, scheduling bounded work for tracked endpoints."""
+        selected_platform = platform
         now = time.monotonic()
         items, pending = [], False
         with self._lock:
@@ -199,7 +205,7 @@ class SourceProfileCache:
             for source in directory["items"]:
                 for endpoint in source["endpoints"]:
                     platform, locator = endpoint["platform"], endpoint["locator"]
-                    if platform not in {"twitter", "rss"}:
+                    if platform not in {"twitter", "rss", "youtube"} or (selected_platform and platform != selected_platform):
                         continue
                     if platform == "rss":
                         try:
@@ -213,6 +219,14 @@ class SourceProfileCache:
                             continue
                         key = (collection, platform, origin)
                         request = origin
+                    elif platform == "youtube":
+                        try:
+                            if not YOUTUBE_CHANNEL_ID.fullmatch(youtube_channel_locator(locator)):
+                                continue
+                        except ValueError:
+                            continue
+                        key = (collection, platform, locator)
+                        request = locator
                     else:
                         key = (collection, platform, locator)
                         label = endpoint.get("label", "")

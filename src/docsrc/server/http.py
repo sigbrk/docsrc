@@ -732,10 +732,13 @@ class Handler(BaseHTTPRequestHandler):
             from docsrc.core.source_directory import list_sources
             self._json(200, list_sources(lib.db, actor, collection))
             return
-        if path == "/api/v2/sources/profiles" and not post and not parsed.query:
+        if path == "/api/v2/sources/profiles" and not post:
             from docsrc.core.source_directory import list_sources
             directory=list_sources(lib.db,actor,collection)
-            self._json(200,app.source_profiles.profiles(collection,directory))
+            query = parse_qs(parsed.query, keep_blank_values=True)
+            if query and (set(query) != {"platform"} or query["platform"] not in (["twitter"], ["rss"], ["youtube"])):
+                raise HttpError(400, "invalid source profile platform")
+            self._json(200,app.source_profiles.profiles(collection,directory,platform=query.get("platform",[None])[0]))
             return
         if path.startswith("/api/v2/sources/") and post and not parsed.query:
             from docsrc.core import source_directory as directory

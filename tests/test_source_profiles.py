@@ -99,6 +99,47 @@ class SourceProfilesTest(unittest.TestCase):
             self.assertEqual(lookup_mock.call_count,1)
             self.assertTrue(cache.profiles("another",endpoints)["pending"])
 
+    def test_youtube_handles_verified_against_stable_channel_id(self):
+        from docsrc.acquisition.media_native import youtube_channel_profile
+        from docsrc.core.commands import CoreError
+        channel="UC"+"a"*22
+        locator="https://www.youtube.com/channel/"+channel
+        metadata={"_type":"playlist","channel_id":channel,"channel_url":locator,
+                  "uploader_id":"@TraderXO","uploader_url":"https://www.youtube.com/@TraderXO"}
+        with patch("docsrc.acquisition.media_native.require"),patch(
+                "docsrc.acquisition.media_native.bounded_stdout",return_value=json.dumps(metadata).encode()) as probe:
+            expected={"display_name":"@TraderXO","profile_url":"https://www.youtube.com/@TraderXO"}
+            self.assertEqual(youtube_channel_profile(locator),expected)
+            argv=probe.call_args.args[0]
+            self.assertEqual(argv[-1],locator+"/about")
+            self.assertEqual(argv[argv.index("--playlist-items")+1],"0")
+            self.assertIn("--skip-download",argv)
+            probe.return_value=json.dumps({**metadata,"channel_id":"UC"+"b"*22}).encode()
+            with self.assertRaises(CoreError):youtube_channel_profile(locator)
+            probe.return_value=json.dumps({**metadata,"uploader_url":"https://www.youtube.com/@Other"}).encode()
+            self.assertEqual(youtube_channel_profile(locator),{})
+            probe.return_value=json.dumps({**metadata,"uploader_id":None,"uploader_url":None}).encode()
+            self.assertEqual(youtube_channel_profile(locator),{})
+            probe.return_value=json.dumps({**metadata,"uploader_url":"https://evil.example/@TraderXO"}).encode()
+            self.assertEqual(profiles._lookup("youtube",locator),{})
+
+    def test_youtube_scoped_lookup_only_schedules_youtube(self):
+        cache=profiles.SourceProfileCache()
+        self.addCleanup(cache.close)
+        channel="UC"+"a"*22
+        locator="https://www.youtube.com/channel/"+channel
+        endpoints=directory(("twitter","https://x.com/fixture","@fixture","monitoring"),
+            ("youtube",locator,channel,"paused"))
+        expected={"display_name":"@TraderXO","profile_url":"https://www.youtube.com/@TraderXO"}
+        with patch.object(profiles,"youtube_channel_profile",return_value=expected) as lookup,patch.object(profiles,"twitter_profile") as x:
+            for _ in range(100):
+                data=cache.profiles("reference",endpoints,platform="youtube")
+                if not data["pending"]:break
+                time.sleep(.01)
+            self.assertEqual(data,{"items":[{"platform":"youtube","locator":locator,**expected}],"pending":False})
+            lookup.assert_called_once_with(locator)
+            x.assert_not_called()
+
     def test_negative_results_are_cached(self):
         cache=profiles.SourceProfileCache()
         self.addCleanup(cache.close)
