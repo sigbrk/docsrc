@@ -131,14 +131,75 @@ class SubstackTest(unittest.TestCase):
         self.assertEqual(result.id, "reference-substack")
         self.assertEqual([f.endpoint for f in config.feeds], [A,B])
         self.assertEqual(SubstackSettings(endpoint=A+"/").feeds[0].endpoint,A)
+        self.assertEqual(SubstackSettings(endpoint="https://other.example").feeds[0].endpoint,B)
+        self.assertEqual(SubstackSettings(endpoint="https://www.other.example/").feeds[0].endpoint,
+                         "https://www.other.example/feed")
         for endpoint in ["http://study.substack.com","https://substack.com","https://www.substack.com/feed",
                          HOME+"/p/article", HOME+"/feed?token=private", HOME+"/feed#fragment",
-                         "https://u:p@study.substack.com", "https://other.example",
+                         "https://u:p@study.substack.com", "https://other.example/p/article",
                          "https://127.0.0.1/feed"]:
             with self.subTest(endpoint=endpoint), self.assertRaises(ValueError):
                 SubstackSettings(endpoint=endpoint)
         with self.assertRaises(ValueError):
             SubstackSettings(feeds=[{"endpoint":HOME},{"endpoint":A}])
+
+    def test_skip_detected_previews_only(self):
+        import xml.etree.ElementTree as ET
+        preview = preview_feed(f'<p>Excerpt</p><p><a href="{POST}">Read more</a></p>')
+        root = ET.fromstring(preview)
+        full = ET.fromstring(preview_feed("<p>Complete article.</p>",key="2"))
+        root.find("channel").append(full.find("channel/item"))
+        raw = ET.tostring(root)
+        for acquisition in ("provider_record","fetch_link","bookmark_link"):
+            settings = SubstackSettings(endpoint=HOME,skip_paid_previews=True,acquisition=acquisition)
+            result = SubstackConnector().poll(settings,context(lambda *_:raw))
+            self.assertEqual([item.provider_item_id for item in result.items],["2"])
+            self.assertEqual(result.next_cursor,{"baseline_ids":[]})
+        # Authenticated acquisition must not skip paid previews that it could upgrade.
+        settings=SubstackSettings(endpoint=HOME,skip_paid_previews=True,acquisition="subscriber")
+        self.assertEqual(len(SubstackConnector().poll(settings,context(lambda *_:raw)).items),2)
+        # Skipped previews can be picked up when the setting changes.
+        settings=SubstackSettings(endpoint=HOME,skip_paid_previews=False)
+        self.assertEqual(len(SubstackConnector().poll(settings,context(lambda *_:raw)).items),2)
+        with tempfile.TemporaryDirectory() as tmp:
+            state,notes=Path(tmp)/"state",Path(tmp)/"notes"
+            initialize(state,notes)
+            with open_installation(state) as (i,db):
+                lib=Library(i,db)
+                scheduler=Scheduler(lib,clock=lambda:NOW,get=lambda *_:raw)
+                definition=ScheduleDefinition(kind="substack",initial_mode="available",
+                    settings={"endpoint":HOME,"skip_paid_previews":True,"admission":"auto_save"})
+                config=scheduler.configure(LOCAL_OWNER,definition)
+                result=scheduler.poll(LOCAL_OWNER,config["id"])
+                self.assertIsNone(result["error_code"],result)
+                self.assertEqual(Catalog(lib).search(LOCAL_OWNER)["total"],1)
+                self.assertEqual(db.execute("SELECT count(*) FROM connector_items").fetchone()[0],1)
+                updated=definition.model_copy(update={"settings":{"endpoint":HOME,"skip_paid_previews":False,"admission":"auto_save"}})
+                scheduler.configure(LOCAL_OWNER,updated,expected_revision=config["revision"])
+                result=scheduler.poll(LOCAL_OWNER,config["id"])
+                self.assertIsNone(result["error_code"],result)
+                self.assertEqual(Catalog(lib).search(LOCAL_OWNER)["total"],2)
+
+    def test_large_rss_feed_with_full_articles(self):
+        from docsrc.connectors.rss import MAX_FEED
+        from dataclasses import replace
+        body="<p>"+("Lorem ipsum text. " * 45000)+"</p>"
+        root=ET.fromstring(preview_feed(body))
+        root.find("channel").append(ET.fromstring(preview_feed(body,key="2")).find("channel/item"))
+        raw=ET.tostring(root)
+        self.assertGreater(len(raw),1024*1024)
+        calls=[]
+        def get(url,size,host):
+            calls.append(size)
+            self.assertLessEqual(len(raw),size)
+            return raw
+        result=SubstackConnector().poll(SubstackSettings(endpoint=HOME),context(get))
+        self.assertEqual(len(result.items),2)
+        self.assertEqual(calls,[MAX_FEED])
+        ctx=context(get)
+        ctx=replace(ctx,limits=replace(ctx.limits,bytes=3*1024*1024))
+        SubstackConnector().poll(SubstackSettings(endpoint=HOME),ctx)
+        self.assertEqual(calls[-1],3*1024*1024)
 
     def test_shared_feed_identity_and_coverage(self):
         raw = FEED.replace(b"https://example.org/1", (HOME+"/p/example").encode())

@@ -549,9 +549,14 @@ async function assertConnectorPanels(group,watchList){
     await page.getByLabel("Kind",{exact:true}).selectOption("substack");
     await page.getByLabel("Publication URL",{exact:true}).fill("https://fixture.substack.com");
     const subAcquisition=page.getByLabel("Acquisition",{exact:true});
+    const skipPreviews=page.getByLabel("Skip likely paid previews",{exact:true});
+    await skipPreviews.check();
     await subAcquisition.selectOption("subscriber");
     await page.getByText("Requires a private session file on the Docsrc server",{exact:false}).waitFor();
+    await skipPreviews.waitFor({state:"hidden"});
     await subAcquisition.selectOption("provider_record");
+    await skipPreviews.waitFor({state:"visible"});
+    assert.equal(await skipPreviews.isChecked(),true);
     await page.getByRole("button",{name:"Save connector",exact:true}).click();
     const subCard=page.locator('#connector-list > [data-connector-kind="substack"]');
     await subCard.getByRole("heading",{name:"Substack",exact:true}).waitFor();
@@ -561,6 +566,7 @@ async function assertConnectorPanels(group,watchList){
     const subConfig=()=>cli("connectors","list").items.find(x=>x.definition.kind==="substack");
     assert.equal(subConfig().enabled,false);
     assert.equal(subConfig().definition.settings.feeds[0].endpoint,"https://fixture.substack.com/feed");
+    assert.equal(subConfig().definition.settings.feeds[0].skip_paid_previews,true);
     const subPublication=subCard.locator(".watched-author").first();
     await subPublication.getByRole("link",{name:"https://fixture.substack.com",exact:true}).waitFor();
     await subPublication.getByRole("button",{name:"Pause publication",exact:true}).click();

@@ -10,13 +10,13 @@ from typing import Literal
 from urllib.parse import urljoin, urlsplit
 import xml.etree.ElementTree as ET
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, field_validator
 
 from docsrc.acquisition.html_text import PageText
 from docsrc.acquisition.network import clean_url
 from docsrc.acquisition.render import plain_html, markdown_text
 from docsrc.acquisition.substack import (MAX_POST, PAID_AUDIENCES, SubstackAccessError,
-    native_host, post_endpoint, parse_post, verify_body)
+    publication_host, post_endpoint, parse_post, verify_body)
 from docsrc.core.models import Artifact, DocumentMetadata, DocumentPacket, Provenance, fingerprint
 from .base import Discovery, Fetcher, PollContext, PollResult
 from .rss import CONTENT, RSSConnector, RSSFeed, RSSSettings, feed_endpoint, _text
@@ -29,29 +29,20 @@ def subscriber_revision(revision: str) -> str:
 
 
 def publication_feed(value: str) -> str:
-    """Accept a publication homepage or an explicit public /feed endpoint.
+    """Normalize the explicitly selected native or custom publication origin.
 
-    Custom domains require an explicit feed URL; do not guess whether an
-    arbitrary site's homepage belongs to Substack.
+    The subsequent anonymous poll validates its actual XML feed; no inferred
+    provider association or cross-origin redirect is trusted here.
     """
     url = urlsplit(feed_endpoint(value))
-    host = url.hostname or ""
-    native = host.endswith(".substack.com") and host.count(".") == 2 and host != "www.substack.com"
-    if url.path in ("/feed", "/feed/") and host not in {"substack.com", "www.substack.com"}:
-        return url._replace(path="/feed").geturl()
-    if native and url.path == "/":
+    if publication_host(url.hostname or "") and url.path in ("/", "/feed", "/feed/"):
         return url._replace(path="/feed").geturl()
     raise ValueError("expected a Substack publication homepage or explicit HTTPS /feed URL")
 
 
 class SubstackPublication(RSSFeed):
     acquisition: Literal["provider_record", "fetch_link", "bookmark_link", "subscriber"] = "provider_record"
-
-    @model_validator(mode="after")
-    def subscriber_origin(self):
-        if self.acquisition == "subscriber" and not native_host(urlsplit(self.endpoint).hostname or ""):
-            raise ValueError("subscriber acquisition currently requires a native Substack publication")
-        return self
+    skip_paid_previews: bool = False
 
     @field_validator("endpoint")
     @classmethod
@@ -146,7 +137,13 @@ class SubstackConnector(RSSConnector):
             raise ValueError("each Substack poll requires one selected publication")
         publication = config.feeds[0]
         if publication.acquisition != "subscriber":
-            return super().poll(config, context)
+            result = super().poll(config, context)
+            if publication.skip_paid_previews:
+                # A prospective filter, not a permanent GUID baseline: a
+                # revised or subsequently authorized post remains eligible.
+                result = replace(result, items=tuple(item for item in result.items
+                    if LIKELY_PAID_PREVIEW not in item.intake_tags))
+            return result
         # Discovery is still anonymous RSS; preserve its GUID identity and
         # cursor. A separate receipt revision permits an existing preview to
         # be upgraded without replaying it or producing a second document.

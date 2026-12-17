@@ -22,8 +22,10 @@ ATOM = "{http://www.w3.org/2005/Atom}"
 DC = "{http://purl.org/dc/elements/1.1/}"
 TOMBSTONE = "{http://purl.org/atompub/tombstones/1.0}deleted-entry"
 FEED_KINDS = frozenset({"rss", "substack"})
-MAX_FEED = 1024 * 1024
-MAX_ITEM = 512 * 1024
+# Full-text feeds may include several dozen lengthy articles; retain
+# bounded parsing while allowing materially larger legitimate responses.
+MAX_FEED = 8 * 1024 * 1024
+MAX_ITEM = 2 * 1024 * 1024
 CONTENT = "{http://purl.org/rss/1.0/modules/content/}"
 PODCAST = "{https://podcastindex.org/namespace/1.0}"
 
@@ -208,7 +210,7 @@ class RSSConnector:
         if len(config.feeds) != 1:
             raise ValueError("each RSS poll requires one selected feed")
         config = config.feeds[0]
-        raw = context.fetch(config.endpoint, MAX_FEED, urlsplit(config.endpoint).hostname or "")
+        raw = context.fetch(config.endpoint, min(MAX_FEED, context.limits.bytes), urlsplit(config.endpoint).hostname or "")
         nodes = feed_nodes(raw, context.limits.items)
         feed_evidence = Artifact("provider_response", "feed.xml", "application/xml", raw)
         discoveries = []

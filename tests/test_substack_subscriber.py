@@ -96,11 +96,46 @@ class SubscriberTest(unittest.TestCase):
         self.assertTrue(report["paid_body_distinguished"])
         self.assertEqual(report["public_status"],401)
 
-    def test_only_substack_native_supports_subscriber(self):
-        self.assertEqual(SubstackSettings(endpoint=HOME,acquisition="subscriber").feeds[0].acquisition,"subscriber")
-        for model, url in [(RSSSettings,A),(SubstackSettings,"https://custom.example/feed")]:
-            with self.assertRaises(ValueError):
-                model(endpoint=url,acquisition="subscriber")
+    def test_only_substack_connector_supports_subscriber(self):
+        for url in (HOME,"https://custom.example","https://custom.example/feed"):
+            self.assertEqual(SubstackSettings(endpoint=url,acquisition="subscriber").feeds[0].acquisition,"subscriber")
+        with self.assertRaises(ValueError):
+            RSSSettings(endpoint=A,acquisition="subscriber")
+
+    def test_shared_session_and_custom_domain_isolation(self):
+        custom="newsletter.example.org"
+        custom_post=f"https://{custom}/p/example"
+        custom_api=f"https://{custom}/api/v1/posts/example"
+        with TemporaryDirectory() as tmp, patch.dict(os.environ, {COOKIES_ENV: tmp}):
+            directory=Path(tmp)
+            shared=directory/"substack.com.cookie"
+            shared.write_text("substack.sid=shared")
+            shared.chmod(0o600)
+            self.assertEqual(session_cookie(HOST),"substack.sid=shared")
+            self.assertEqual(session_cookie("another.substack.com"),"substack.sid=shared")
+            for host in (custom,"substack.com","www.substack.com","substack.com.evil.example"):
+                with self.assertRaises(SubstackAccessError):
+                    session_cookie(host)
+            override=directory/(HOST+".cookie")
+            override.write_text("connect.sid=override")
+            override.chmod(0o600)
+            self.assertEqual(session_cookie(HOST),"connect.sid=override")
+            # Unsafe overrides never silently fall back to the shared file.
+            override.chmod(0o644)
+            with self.assertRaises(SubstackAccessError):
+                session_cookie(HOST)
+            cookie=directory/(custom+".cookie")
+            cookie.write_text("substack.sid=custom")
+            cookie.chmod(0o600)
+            self.assertEqual(post_endpoint(custom_post,custom),(custom_post,custom_api))
+            with patch("docsrc.acquisition.substack.fetch",return_value=b"{}") as fetch:
+                fetch_post(custom_api,100,custom)
+                self.assertEqual(fetch.call_args.kwargs["cookie_header"],"substack.sid=custom")
+                with self.assertRaises(SubstackAccessError):
+                    fetch_post(custom_api,100,HOST)
+                self.assertEqual(fetch.call_count,1)
+            self.assertEqual(session_cookie("another.substack.com"),"substack.sid=shared")
+
 
     def test_preview_upgrades_same_document_and_replays_without_session(self):
         with TemporaryDirectory() as tmp:
@@ -146,6 +181,27 @@ class SubscriberTest(unittest.TestCase):
                 result=scheduler.poll(LOCAL_OWNER,config["id"])
                 self.assertIsNone(result["error_code"],result)
                 self.assertEqual(db.execute("SELECT count(*) FROM versions").fetchone()[0],2)
+
+    def test_custom_domain_subscriber_poll(self):
+        custom="https://newsletter.example.org"
+        raw=RAW.replace(HOME.encode(),custom.encode())
+        with TemporaryDirectory() as tmp:
+            state,notes=Path(tmp)/"state",Path(tmp)/"notes"
+            initialize(state,notes)
+            with open_installation(state) as (i,db):
+                lib=Library(i,db)
+                def get(url,*_):
+                    self.assertEqual(url,custom+"/feed")
+                    return raw
+                def subscriber(url,*_):
+                    self.assertEqual(url,custom+"/api/v1/posts/example")
+                    return response(canonical_url=custom+"/p/example")
+                scheduler=Scheduler(lib,clock=lambda:NOW,get=get,subscriber_get=subscriber)
+                config=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="substack",initial_mode="available",
+                    settings={"endpoint":custom,"acquisition":"subscriber","admission":"auto_save"}))
+                result=scheduler.poll(LOCAL_OWNER,config["id"])
+                self.assertIsNone(result["error_code"],result)
+                self.assertEqual(Catalog(lib).search(LOCAL_OWNER)["total"],1)
 
     def test_denial_does_not_checkpoint_or_save_preview_as_subscriber(self):
         with TemporaryDirectory() as tmp:

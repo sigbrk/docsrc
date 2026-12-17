@@ -3430,7 +3430,7 @@ function connectorSourceControl(parent,value,reason,existing,locator,platform,co
       if(platform==="twitter")return value.toLowerCase().replace(/^https?:\/\/(?:www\.)?twitter\.com\//,"https://x.com/").replace(/\/$/,"");
       if(platform==="substack"){
         try{const url=new URL(value);if(url.protocol==="https:"&&!url.search&&!url.hash&&
-          (["/feed","/feed/"].includes(url.pathname)||url.pathname==="/"&&url.hostname.endsWith(".substack.com")))return url.origin+"/feed";}
+          (["/","/feed","/feed/"].includes(url.pathname)))return url.origin+"/feed";}
         catch{}
       }
       return value;
@@ -3486,9 +3486,17 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       const acquisition=control(row,"Acquisition",value.acquisition||"provider_record",{choices:[
         ["provider_record","Keep feed record"],["fetch_link","Retrieve linked source"],["bookmark_link","Save link only"],
         ...(substack?[["subscriber","Retrieve subscriber articles (experimental)"]]:[])]});
+      let skipPreviews;
       if(substack){
-        const credentialHelp=quietText(row,"Requires a private session file on the Docsrc server (native Substack publications only). See the connector guide. Unverified access is reported as a polling error.");
-        const updateHelp=()=>credentialHelp.hidden=acquisition.value!=="subscriber";
+        skipPreviews=control(row,"Skip likely paid previews",value.skip_paid_previews??false,{type:"checkbox"});
+        help(skipPreviews,"Exclude detected public paid previews. Missing preview markers do not establish full text.");
+        const credentialHelp=quietText(row,"Requires a private session file on the Docsrc server. Native publications can share a Substack session; custom domains require their own cookie. Unverified access is reported as a polling error.");
+        const updateHelp=()=>{
+          const authenticated=acquisition.value==="subscriber";
+          credentialHelp.hidden=!authenticated;
+          skipPreviews.parentElement.hidden=authenticated;
+          skipPreviews.disabled=authenticated;
+        };
         acquisition.addEventListener("change",updateHelp);updateHelp();
       }
       const authorRows=append(row,"details","");append(authorRows,"summary","Author policies");
@@ -3515,7 +3523,8 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
         return {...value,endpoint:existing?value.endpoint:endpoint.value,
           enabled:value.enabled??true,initial_mode:existing?(value.initial_mode??null):initial.value,
           poll_interval_seconds:interval.value?Math.round(Number(interval.value)*60):null,
-          acquisition:acquisition.value,monitoring_reason:reason.value,source_identity:source(),
+          acquisition:acquisition.value,...(substack?{skip_paid_previews:skipPreviews.checked}:{}),
+          monitoring_reason:reason.value,source_identity:source(),
           admission:null,policy:policy(),author_policies:{},author_overrides:Object.fromEntries(pairs)};
       }};
       entries.push(entry);

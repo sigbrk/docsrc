@@ -21,6 +21,7 @@ from .render import plain_html
 COOKIES_ENV = "DOCSRC_SUBSTACK_COOKIES_DIR"
 MAX_POST = 1024 * 1024
 SESSION_NAMES = frozenset({"substack.sid", "connect.sid"})
+SHARED_COOKIE = "substack.com.cookie"
 PAID_AUDIENCES = frozenset({"only_paid", "founding"})
 
 
@@ -32,19 +33,27 @@ def native_host(host: str) -> bool:
     return bool(re.fullmatch(r"[a-z0-9][a-z0-9-]*\.substack\.com", host)) and host != "www.substack.com"
 
 
+def publication_host(host: str) -> bool:
+    """Native publication or exact custom DNS hostname, not a root account host."""
+    if host == "substack.com" or host.endswith(".substack.com"):
+        return native_host(host)
+    return len(host) <= 253 and bool(re.fullmatch(
+        r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?", host))
+
+
 def post_endpoint(locator: str, host: str) -> tuple[str, str]:
     url = urlsplit(clean_url(locator))
-    if (not native_host(host) or url.scheme != "https" or url.netloc != host
+    if (not publication_host(host) or url.scheme != "https" or url.netloc != host
             or not re.fullmatch(r"/p/[A-Za-z0-9_-]{1,512}/?", url.path)):
-        raise SubstackAccessError("Authenticated Substack needs a same-publication native post URL.")
+        raise SubstackAccessError("Authenticated Substack needs a same-publication HTTPS post URL.")
     path = url.path.rstrip("/")
     return f"https://{host}{path}", f"https://{host}/api/v1/posts/{path[3:]}"
 
 
 def session_cookie(host: str) -> str:
-    """Read a private per-publication cookie header; never serialize it."""
+    """Read an exact-host override or explicitly shared native-domain session."""
     try:
-        if not native_host(host):
+        if not publication_host(host):
             raise ValueError
         directory = Path(os.environ.get(COOKIES_ENV, ""))
         if not directory.is_absolute():
@@ -54,7 +63,16 @@ def session_cookie(host: str) -> str:
             info = os.fstat(parent)
             if info.st_uid != os.getuid() or info.st_mode & 0o077:
                 raise ValueError
-            fd = os.open(host + ".cookie", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            try:
+                fd = os.open(host + ".cookie", flags, dir_fd=parent)
+            except FileNotFoundError:
+                # Only an explicitly shared .substack.com session may be
+                # sent to other native publication subdomains. A missing
+                # custom-domain cookie never falls back to this file.
+                if not native_host(host):
+                    raise
+                fd = os.open(SHARED_COOKIE, flags, dir_fd=parent)
         finally:
             os.close(parent)
         with os.fdopen(fd, "rb") as stream:
@@ -84,7 +102,7 @@ def session_cookie(host: str) -> str:
 
 def fetch_post(url: str, size: int, host: str, *, authenticated: bool = True) -> bytes:
     # No credentials ever accompany ordinary web/RSS retrieval or redirects.
-    if (not native_host(host) or not re.fullmatch(
+    if (not publication_host(host) or not re.fullmatch(
             rf"https://{re.escape(host)}/api/v1/posts/[A-Za-z0-9_-]{{1,512}}", url)):
         raise SubstackAccessError("Invalid authenticated Substack endpoint.")
     cookie = session_cookie(host) if authenticated else None
