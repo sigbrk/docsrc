@@ -304,7 +304,7 @@ with sync_playwright() as pw:
     assert author_card.locator(".panel-heading button").inner_text()=="Edit"
     assert author_card.locator(":scope > .connector-facts dt").all_text_contents()==["Coverage","Next poll","Last successful page","Latest discovered post"]
     assert author_card.locator(":scope > .connector-facts dd").first.inner_text()=="4 min behind"
-    assert author_card.locator(".panel-stat-section>h4").all_text_contents()==["Collection reliability","Admission decisions"]
+    assert author_card.locator(".panel-stat-section>h4").all_text_contents()==["Collection reliability","Classification decisions"]
     window=author_card.locator(".connector-window-summary")
     assert window.locator("summary").inner_text().startswith("Last window")
     assert not window.locator(".window-details").is_visible()

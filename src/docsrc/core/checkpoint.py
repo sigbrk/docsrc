@@ -222,7 +222,7 @@ def _quiescent(library: Library, collections: list[str]) -> None:
         ("SELECT 1 FROM admission_runs WHERE state='running'", "settle running admission batches before checkpoint"),
         ("SELECT 1 FROM semantic_jobs WHERE state='running'", "settle running semantic batches before checkpoint"),
         ("SELECT 1 FROM semantic_schedules WHERE active_job_id IS NOT NULL", "settle automatic semantic publication before checkpoint"),
-        ("SELECT 1 FROM sources WHERE visibility='deleting'", "unfinished source deletion"),
+        ("SELECT 1 FROM documents WHERE visibility='deleting'", "unfinished source deletion"),
         ("SELECT 1 FROM collection_transfers", "collection transfer state cannot be cloned into a checkpoint"),
         ("SELECT 1 FROM connector_runtime WHERE lease_until IS NOT NULL", "unfinished connector lease"),
         ("SELECT 1 FROM consumer_deliveries WHERE state='leased'", "finish or release outstanding consumer leases"),
@@ -252,7 +252,7 @@ def _sqlite_copy(db: sqlite3.Connection, path: Path) -> None:
         # VACUUM can renumber implicit rowids; FTS5 rows are associated with
         # the catalog's rowid, so retain the source-ID join before vacuum.
         target.execute("""CREATE TEMP TABLE checkpoint_keywords AS
-            SELECT c.source_id,k.title,k.authors,k.tags,k.body
+            SELECT c.document_id,k.title,k.authors,k.tags,k.body
             FROM library_catalog c JOIN library_keywords k ON k.rowid=c.rowid""")
         if (target.execute("SELECT count(*) FROM checkpoint_keywords").fetchone()[0]
                 !=target.execute("SELECT count(*) FROM library_catalog").fetchone()[0]
@@ -264,12 +264,12 @@ def _sqlite_copy(db: sqlite3.Connection, path: Path) -> None:
             target.execute("DELETE FROM library_keywords")
             target.execute("""INSERT INTO library_keywords(rowid,title,authors,tags,body)
                 SELECT c.rowid,k.title,k.authors,k.tags,k.body
-                FROM library_catalog c JOIN checkpoint_keywords k ON k.source_id=c.source_id""")
+                FROM library_catalog c JOIN checkpoint_keywords k ON k.document_id=c.document_id""")
             # Semantic summaries are authoritative in semantic_classifications.
             # Rebuild their disposable FTS projection after rowid renumbering.
             target.execute("DELETE FROM semantic_summary_keywords")
-            target.execute("""INSERT INTO semantic_summary_keywords(rowid,summary,collection,source_id,version_id)
-                SELECT rowid,summary,collection,source_id,version_id FROM semantic_classifications""")
+            target.execute("""INSERT INTO semantic_summary_keywords(rowid,summary,collection,document_id,version_id)
+                SELECT rowid,summary,collection,document_id,version_id FROM semantic_classifications""")
         target.execute("DROP TABLE checkpoint_keywords")
         _check_registry(target)
     for suffix in ("-wal","-shm","-journal"):
@@ -358,18 +358,18 @@ def _registry_check(path: Path, value: dict):
                     or not isinstance(entry["targets"],list) or not entry["targets"]
                     or any(not isinstance(t,str) or not t for t in entry["targets"])):
                 raise IntegrityError("invalid checkpoint legacy link acknowledgement")
-            if not db.execute("""SELECT 1 FROM sources s JOIN artifacts a ON a.version_id=s.current_version_id
-                LEFT JOIN semantic_note_projections p ON (p.collection,p.source_id,p.version_id)=(s.collection,s.id,s.current_version_id)
+            if not db.execute("""SELECT 1 FROM documents s JOIN artifacts a ON a.version_id=s.current_version_id
+                LEFT JOIN semantic_note_projections p ON (p.collection,p.document_id,p.version_id)=(s.collection,s.id,s.current_version_id)
                 WHERE s.collection='reference' AND s.visibility='active' AND a.role='markdown'
                 AND coalesce(p.path,a.path)=? AND a.sha256=?""",(entry["path"],entry["sha256"])).fetchone():
                 raise IntegrityError("legacy acknowledgement is not bound to current registered note")
             seen.add(entry["path"])
-        missing=db.execute("""SELECT count(*) FROM sources s
-            LEFT JOIN library_catalog c ON c.source_id=s.id AND c.version_id=s.current_version_id
-            WHERE s.visibility='active' AND c.source_id IS NULL""").fetchone()[0]
+        missing=db.execute("""SELECT count(*) FROM documents s
+            LEFT JOIN library_catalog c ON c.document_id=s.id AND c.version_id=s.current_version_id
+            WHERE s.visibility='active' AND c.document_id IS NULL""").fetchone()[0]
         if missing:
             raise IntegrityError("checkpoint has missing catalog projections")
-        counts={"sources":db.execute("SELECT count(*) FROM sources").fetchone()[0],
+        counts={"sources":db.execute("SELECT count(*) FROM documents").fetchone()[0],
                 "versions":db.execute("SELECT count(*) FROM versions").fetchone()[0]}
     if _hash_file(path)!=value["registry"]:
         raise IntegrityError("checkpoint database changed during verification")
@@ -429,8 +429,8 @@ def create(library: Library, *, checkpoint_dir: Path|None=None) -> dict:
                "legacy_adopted":os.path.lexists(installation.state/"legacy-adoption-reference.json")}
         from .legacy_cleanup import acknowledgements
         active={(r["path"],r["sha256"]) for r in library.db.execute("""SELECT coalesce(p.path,a.path) AS path,a.sha256
-            FROM sources s JOIN artifacts a ON a.version_id=s.current_version_id
-            LEFT JOIN semantic_note_projections p ON (p.collection,p.source_id,p.version_id)=(s.collection,s.id,s.current_version_id)
+            FROM documents s JOIN artifacts a ON a.version_id=s.current_version_id
+            LEFT JOIN semantic_note_projections p ON (p.collection,p.document_id,p.version_id)=(s.collection,s.id,s.current_version_id)
             WHERE s.collection='reference' AND s.visibility='active' AND a.role='markdown'""")}
         acks=[{"path":path,"sha256":digest,"targets":sorted(targets)}
               for (path,digest),targets in sorted(acknowledgements(library).items())

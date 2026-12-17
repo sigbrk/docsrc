@@ -28,7 +28,7 @@ def navigation_counts(library: Library, actor: Actor, collection: str = "referen
         result={"staging":row["total"],"pending_inbox":json.loads(row["pending"])}
     else:
         result={"staging":db.execute("SELECT count(*) FROM stage_candidates WHERE collection=? AND state='inbox'",(collection,)).fetchone()[0]}
-    result["library"]=db.execute("""SELECT count(*) FROM sources WHERE collection=? AND visibility='active'
+    result["library"]=db.execute("""SELECT count(*) FROM documents WHERE collection=? AND visibility='active'
                                    AND current_version_id IS NOT NULL""",(collection,)).fetchone()[0]
     return result
 
@@ -59,10 +59,10 @@ def status(library: Library, actor: Actor, collection: str = "reference") -> dic
     transfer=db.execute("SELECT state,transfer_id FROM collection_transfers WHERE collection=?",(collection,)).fetchone()
     return {"installation_id": installation.id, "library": str(installation.library), "collection":collection,
           "transfer":dict(transfer) if transfer else None,
-          "sources": count("SELECT count(*) FROM sources WHERE collection=? AND visibility='active'"),
-          "withdrawn_sources": count("SELECT count(*) FROM sources WHERE collection=? AND visibility='withdrawn'"),
+          "sources": count("SELECT count(*) FROM documents WHERE collection=? AND visibility='active'"),
+          "withdrawn_sources": count("SELECT count(*) FROM documents WHERE collection=? AND visibility='withdrawn'"),
           "pending_deletions": deletions,
-          "versions": count("SELECT count(*) FROM versions v JOIN sources s ON s.id=v.source_id WHERE s.collection=?"),
+          "versions": count("SELECT count(*) FROM versions v JOIN documents s ON s.id=v.document_id WHERE s.collection=?"),
           "pending_saves": pending, "pending_save_cleanup": cleanup, "pending_acquisition_groups": groups,
           "uncertain_vision_attempts": uncertain_vision,
           "connectors": count("SELECT count(*) FROM connector_instances WHERE collection=?"),
@@ -84,7 +84,7 @@ def operations(library: Library, actor: Actor, collection: str = "reference") ->
     health=status(library,actor,collection)
     db=library.db
     queries={
-        "semantic_notes": """SELECT id AS operation_id,source_id,version_id,phase FROM semantic_note_intents
+        "semantic_notes": """SELECT id AS operation_id,document_id,version_id,phase FROM semantic_note_intents
             WHERE collection=? ORDER BY id LIMIT 50""",
         "deliveries": """SELECT d.subscription_id,d.event_id,e.kind,d.state,d.attempts,d.due_at,d.lease_until
             FROM consumer_deliveries d JOIN delivery_events e ON e.id=d.event_id
@@ -94,7 +94,7 @@ def operations(library: Library, actor: Actor, collection: str = "reference") ->
                      WHERE collection=? AND operation_id IS NOT NULL ORDER BY id LIMIT 50""",
         "acquisitions": """SELECT actor,id AS request_id FROM acquisition_groups
                            WHERE collection=? AND completed_at IS NULL ORDER BY id LIMIT 50""",
-        "deletions": """SELECT id AS operation_id,source_id,digest FROM deletion_operations
+        "deletions": """SELECT id AS operation_id,document_id,digest FROM deletion_operations
                         WHERE collection=? AND status='pending' ORDER BY id LIMIT 50""",
         "reviews": """SELECT r.actor,r.id AS request_id,r.candidate_id,r.action,r.status,
                       c.revision,c.state FROM review_requests r JOIN stage_candidates c ON c.id=r.candidate_id

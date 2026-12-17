@@ -79,7 +79,7 @@ class DeleteInput(Strict):
 
 
 class LibrarySelection(Strict):
-    source_id: str=Field(pattern=r"^[0-9a-f]{32}$")
+    document_id: str=Field(validation_alias="source_id",pattern=r"^[0-9a-f]{32}$")
     version_id: str=Field(pattern=r"^[0-9a-f]{32}$")
 
 
@@ -209,6 +209,7 @@ class ConnectorControlInput(Strict):
 
 
 class SearchInput(Strict):
+    monitored_source: str = Field(default="",pattern=r"^(?:[0-9a-f]{32})?$")
     query: str | None=Field(default=None,max_length=4096)
     topics: list[str]=Field(default_factory=list,max_length=32)
     author: list[str]=Field(default_factory=list,max_length=32)
@@ -227,7 +228,7 @@ class SearchInput(Strict):
 # (including downloads and destructive-operation planning) are not included.
 _METADATA_GET={"/api/v2/capture-tags","/api/v2/access","/api/v2/session","/api/v2/capabilities",
                "/api/v2/collections","/api/v2/overview","/api/v2/navigation-counts","/api/v2/operations","/api/v2/models/codex",
-               "/api/v2/settings","/api/v2/connectors","/api/v2/connectors/status","/api/v2/connectors/classifier","/api/v2/consumers",
+               "/api/v2/settings","/api/v2/sources","/api/v2/sources/profiles","/api/v2/connectors","/api/v2/connectors/status","/api/v2/connectors/classifier","/api/v2/consumers",
                "/api/v2/library","/api/v2/library/tags","/api/v2/library/suggestions","/api/v2/library/withdrawn","/api/v2/staging","/api/v2/staging/suggestions","/api/v2/staging/examples","/api/v2/staging/classifier-audit",
                "/api/v2/index/status","/api/v2/index/topics","/api/v2/index/authors","/api/v2/index/author-review",
                "/api/v2/index/proposals","/api/v2/index/dossiers","/api/v2/index/reviews"}
@@ -339,7 +340,8 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def _json(self,code: int,value: object,headers: dict | None=None) -> None:
-        self._send(code,json.dumps(value,ensure_ascii=True,separators=(",",":")).encode(),"application/json",headers)
+        from docsrc.core.commands import wire_document_fields
+        self._send(code,json.dumps(wire_document_fields(value),ensure_ascii=True,separators=(",",":")).encode(),"application/json",headers)
 
     def _body(self,limit: int=MAX_REQUEST) -> bytes:
         cached=getattr(self,"_buffered_body",None)
@@ -488,6 +490,19 @@ class Handler(BaseHTTPRequestHandler):
             return False
         route=unscoped_route(self.path)
         if route is None:
+            return False
+        if route=="/api/v2/connectors/configure":
+            # Only URL resolution can suspend a configuration command. Keep
+            # canonical-ID and ordinary policy changes on the mutation lane.
+            self._buffered_body=self._body()
+            try:
+                definition=ConnectorConfigInput.model_validate_json(self._buffered_body).definition
+                if definition.kind=="youtube":
+                    from docsrc.connectors.youtube import CHANNEL_ID,YouTubeSettings
+                    config=YouTubeSettings.model_validate(definition.settings,context={"resolve_channel_urls":True})
+                    return any(not CHANNEL_ID.fullmatch(channel.channel_id) for channel in config.channels)
+            except (ValueError,TypeError):
+                pass  # The writer returns the usual authorization/validation error.
             return False
         if route=="/api/v2/connectors/author-origin-preview":
             self._buffered_body=self._body(MAX_REQUEST)
@@ -713,6 +728,30 @@ class Handler(BaseHTTPRequestHandler):
         collection=select_collection(actor.collections)
         actor=replace(actor,collections=frozenset({collection}))
         # Owner endpoints are typed commands, not access to paths or shell.
+        if path == "/api/v2/sources" and not post and not parsed.query:
+            from docsrc.core.source_directory import list_sources
+            self._json(200, list_sources(lib.db, actor, collection))
+            return
+        if path == "/api/v2/sources/profiles" and not post:
+            from docsrc.core.source_directory import list_sources
+            directory=list_sources(lib.db,actor,collection)
+            query = parse_qs(parsed.query, keep_blank_values=True)
+            if query and (set(query) != {"platform"} or query["platform"] not in (["twitter"], ["rss"], ["youtube"])):
+                raise HttpError(400, "invalid source profile platform")
+            self._json(200,app.source_profiles.profiles(collection,directory,platform=query.get("platform",[None])[0]))
+            return
+        if path.startswith("/api/v2/sources/") and post and not parsed.query:
+            from docsrc.core import source_directory as directory
+            actions = {"edit": (directory.EditInput, directory.edit),
+                       "merge": (directory.MergeInput, directory.merge),
+                       "separate": (directory.SeparateInput, directory.separate),
+                       "rename-category": (directory.RenameCategoryInput, directory.rename_category)}
+            action = actions.get(path.removeprefix("/api/v2/sources/"))
+            if action is None:
+                raise HttpError(404, "unknown source directory route")
+            model, command = action
+            self._json(200, command(lib.db, actor, collection, self._model(model)))
+            return
         if path.startswith("/api/v2/index/"):
             from . import semantic as index
             action=path.removeprefix("/api/v2/index/")
@@ -863,10 +902,10 @@ class Handler(BaseHTTPRequestHandler):
                 display={}
                 if item["reference_state"]=="saved" and item["native_commit_verified"] and item["source_version_id"]:
                     version=item["source_version_id"].replace("-","")
-                    source=lib.db.execute("""SELECT s.id,v.metadata FROM versions v JOIN sources s ON s.id=v.source_id
+                    source=lib.db.execute("""SELECT s.id,v.metadata FROM versions v JOIN documents s ON s.id=v.document_id
                         WHERE s.collection=? AND s.visibility='active' AND v.id=?""",(collection,version)).fetchone()
                     if source is not None:
-                        display.update(source_id=source["id"],version_id=version,title=json.loads(source["metadata"])["title"])
+                        display.update(document_id=source["id"],version_id=version,title=json.loads(source["metadata"])["title"])
                 elif item["reference_state"] in ("staged","not_saved"):
                     candidate=lib.db.execute("""SELECT s.* FROM stage_candidates s JOIN stage_requests r ON
                         (r.candidate_id,r.collection)=(s.id,s.collection) JOIN capture_requests c ON
@@ -899,12 +938,14 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200,admission_classifier.status(lib,actor,collection))
             return
         if path=="/api/v2/connectors" and not post:
-            self._json(200,{"items":scheduler.list(actor),"kinds":scheduler.catalogue(),
+            from docsrc.core.source_directory import source_choices
+            self._json(200,{"items":scheduler.list(actor),"kinds":scheduler.catalogue(),"source_choices":source_choices(lib.db,collection),
                             "classifier":admission_classifier.status(lib,actor,collection),
                             "scheduler":self.app.connector_heartbeat.view()})
             return
         if path=="/api/v2/connectors/status" and not post:
-            self._json(200,{"items":scheduler.list(actor),"scheduler":self.app.connector_heartbeat.view(),
+            from docsrc.core.source_directory import source_choices
+            self._json(200,{"items":scheduler.list(actor),"source_choices":source_choices(lib.db,collection),"scheduler":self.app.connector_heartbeat.view(),
                             "classifier":admission_classifier.status(lib,actor,collection)})
             return
         if path=="/api/v2/connectors/configure" and post:
@@ -1025,15 +1066,15 @@ class Handler(BaseHTTPRequestHandler):
                     body=body_preview(data)
                     return {"nodes":markdown_nodes(body["text"],tweet=kind=="tweet"),"truncated":body["truncated"]}
             self._json(200,Catalog(lib).search(actor,Selection(tuple(m.author),tuple(m.tags),tuple(m.kind),m.since,m.until,tuple(m.topics)),collection,
-                                               query=m.query,limit=m.limit,offset=m.offset,dashboard_preview=preview,tag_origin=m.tag_origin))
+                                               query=m.query,limit=m.limit,offset=m.offset,dashboard_preview=preview,tag_origin=m.tag_origin,monitored_source=m.monitored_source))
             return
         if path=="/api/v2/library/batch-delete-plan" and post:
             m=self._model(BatchDeletePlanInput)
-            self._json(200,plan_batch_delete(lib,actor,tuple((i.source_id,i.version_id) for i in m.items),collection))
+            self._json(200,plan_batch_delete(lib,actor,tuple((i.document_id,i.version_id) for i in m.items),collection))
             return
         if path=="/api/v2/library/batch-delete" and post:
             m=self._model(BatchDeleteInput)
-            self._json(200,delete_batch(lib,actor,tuple((i.source_id,i.version_id) for i in m.items),m.digest,collection))
+            self._json(200,delete_batch(lib,actor,tuple((i.document_id,i.version_id) for i in m.items),m.digest,collection))
             return
         if path=="/api/v2/library/withdrawn" and not post:
             self._json(200,{"items":withdrawn(lib,actor,collection)})
@@ -1047,7 +1088,7 @@ class Handler(BaseHTTPRequestHandler):
             data=lib.read_markdown(actor,match[1],collection,version_id=match[2])
             tweet=False
             if match[3]!="markdown":
-                version=lib.db.execute("SELECT kind FROM versions WHERE source_id=? AND id=?",
+                version=lib.db.execute("SELECT kind FROM versions WHERE document_id=? AND id=?",
                                        (match[1],match[2])).fetchone()
                 tweet=version is not None and version["kind"]=="tweet"
             if match[3]=="body-preview":
@@ -1055,7 +1096,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise HttpError(404,"unknown preview route")
                 # Semantic review shows only the current accepted body, never
                 # the registry's metadata or an editable visible projection.
-                current=lib.db.execute("""SELECT 1 FROM sources WHERE collection=? AND id=?
+                current=lib.db.execute("""SELECT 1 FROM documents WHERE collection=? AND id=?
                     AND current_version_id=? AND visibility='active'""",
                     (collection,match[1],match[2])).fetchone()
                 if current is None:
@@ -1116,14 +1157,14 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200,result)
             return
         if path=="/api/v2/staging/classifier-audit" and not post:
-            q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=8)
-            if set(q)-{"days","limit","offset","outcome","query","author","kind","sort"} or any(len(v)!=1 for v in q.values()):
+            q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=9)
+            if set(q)-{"days","limit","offset","outcome","query","author","kind","sort","monitored_source"} or any(len(v)!=1 for v in q.values()):
                 raise ValueError("invalid classifier audit query")
             result=admission_classifier.audit(lib,actor,collection,
                 days=int(q["days"][0]) if "days" in q else None,
                 limit=int(q.get("limit",["25"])[0]),offset=int(q.get("offset",["0"])[0]),outcome=q.get("outcome",["all"])[0],
                 query=q.get("query",[""])[0],author=q.get("author",[""])[0],kind=q.get("kind",[""])[0],
-                sort=q.get("sort",["newest"])[0])
+                sort=q.get("sort",["newest"])[0],monitored_source=q.get("monitored_source",[""])[0])
             from .markdown_preview import markdown_nodes
             for item in result["items"]:
                 if item["format"]=="markdown":
@@ -1150,13 +1191,13 @@ class Handler(BaseHTTPRequestHandler):
                 days=int(q["days"][0]) if q.get("days",[""])[0] else None,outcome=q.get("outcome",["all"])[0]))
             return
         if path=="/api/v2/staging" and not post:
-            q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=8)
-            if set(q)-{"state","limit","offset","query","author","kind","selection","sort"} or any(len(v)!=1 for v in q.values()):
+            q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=9)
+            if set(q)-{"state","limit","offset","query","author","kind","selection","sort","monitored_source"} or any(len(v)!=1 for v in q.values()):
                 raise ValueError("invalid staging query")
             result=staging.list(actor,collection,state=q.get("state",["inbox"])[0],
                                 limit=int(q.get("limit",["25"])[0]),offset=int(q.get("offset",["0"])[0]),
                                 query=q.get("query",[""])[0],author=q.get("author",[""])[0],kind=q.get("kind",[""])[0],
-                                selection=q.get("selection",["0"])[0]=="1",sort=q.get("sort",["newest"])[0])
+                                selection=q.get("selection",["0"])[0]=="1",sort=q.get("sort",["newest"])[0],monitored_source=q.get("monitored_source",[""])[0])
             for item in result["items"]:
                 item["auto_acquire"]=capture_acquisition_requested(lib,collection,item["candidate_id"])
             self._json(200,result)

@@ -19,7 +19,7 @@ from docsrc.core.deletion import delete,plan_delete,withdraw
 from docsrc.core.installation import initialize,open_installation
 from docsrc.core.library import Library
 from docsrc.core.models import (
-    AdmissionPolicy,Artifact,DocumentMetadata,DocumentPacket,Provenance,SourceIdentity,fingerprint,
+    AdmissionPolicy,Artifact,DocumentMetadata,DocumentPacket,Provenance,DocumentIdentity,fingerprint,
 )
 from docsrc.core.staging import Staging
 from docsrc.server.auth import AuthenticationError
@@ -28,7 +28,7 @@ from docsrc.server.auth import AuthenticationError
 def command(collection: str, key: str, text: str, *, request: str | None=None,
             admission=AdmissionPolicy.AUTO_SAVE) -> IntakeRequest:
     now=datetime.now(timezone.utc)
-    value=DocumentPacket(SourceIdentity("fixture",key),DocumentMetadata("Fixture "+key),
+    value=DocumentPacket(DocumentIdentity("fixture",key),DocumentMetadata("Fixture "+key),
         ("# "+text+"\n").encode(),(Artifact("original","original.txt","text/plain",text.encode()),),
         "full_text",Provenance("fixture",now))
     return IntakeRequest(request or key,collection,admission,value)
@@ -64,7 +64,7 @@ class DeliveryTest(unittest.TestCase):
             two=start(lib,bio,"biology","second")["id"]
             other=start(lib,fin,"finance","finance")["id"]
             saved=lib.save(bio,command("biology","paper","first version"))
-            previous=lib.read_markdown(bio,saved.source_id,"biology")
+            previous=lib.read_markdown(bio,saved.document_id,"biology")
             duplicate=lib.save(bio,command("biology","paper","first version",request="duplicate"))
             self.assertEqual(duplicate.version_id,saved.version_id)
             Staging(lib).stage(bio,command("biology","private","not released",admission=AdmissionPolicy.STAGE))
@@ -152,7 +152,7 @@ class DeliveryTest(unittest.TestCase):
             saved=lib.save(bio,command("biology","source","private-content-marker"))
             one=delivery.pull(lib,first);two=delivery.pull(lib,other)
             receipt=ack(lib,first,one)
-            withdraw(lib,bio,saved.source_id,saved.version_id,"biology")
+            withdraw(lib,bio,saved.document_id,saved.version_id,"biology")
             with self.assertRaises(Conflict):
                 delivery.read_artifact(lib,other,two["event"]["id"],two["lease_id"],0)
             with self.assertRaises(Conflict):
@@ -166,18 +166,18 @@ class DeliveryTest(unittest.TestCase):
             self.assertNotEqual(rev["event"]["event_digest"],one["event"]["event_digest"])
             self.assertEqual(rev["artifacts"],[])
             # ACK changes invalidate a previously displayed deletion plan.
-            stale=plan_delete(lib,bio,saved.source_id,"biology")
+            stale=plan_delete(lib,bio,saved.document_id,"biology")
             ack(lib,first,rev)
             with self.assertRaises(Conflict):
-                delete(lib,bio,saved.source_id,stale["digest"],"biology")
-            plan=plan_delete(lib,bio,saved.source_id,"biology")
+                delete(lib,bio,saved.document_id,stale["digest"],"biology")
+            plan=plan_delete(lib,bio,saved.document_id,"biology")
             self.assertTrue(plan["can_delete"],plan["blockers"])
-            delete(lib,bio,saved.source_id,plan["digest"],"biology")
+            delete(lib,bio,saved.document_id,plan["digest"],"biology")
             tombstone=delivery.pull(lib,first)
             self.assertEqual(tombstone["event"]["kind"],"delete")
             self.assertEqual(tombstone["artifacts"],[])
             self.assertEqual(tombstone["event"]["accepted_event_id"],one["event"]["id"])
-            self.assertEqual(db.execute("SELECT count(*) FROM sources").fetchone()[0],0)
+            self.assertEqual(db.execute("SELECT count(*) FROM documents").fetchone()[0],0)
             self.assertNotIn("private-content-marker",str([dict(r) for r in db.execute("SELECT * FROM delivery_events")]))
             self.assertEqual(ack(lib,first,tombstone)["status"],"acked")
             token=delivery.issue_token(lib,bio,"biology",other)["token"]

@@ -19,7 +19,7 @@ from .filesystem import (
     fsync_dir, managed_path, verify, write_new, check_storage_budget,
 )
 from .installation import Installation
-from .models import AdmissionPolicy, Artifact, DocumentPacket, SourceIdentity, artifact_storage_name, fingerprint, sha256
+from .models import AdmissionPolicy, Artifact, DocumentPacket, DocumentIdentity, artifact_storage_name, fingerprint, sha256
 from .tweet_reconciliation import choose_source, combine
 from .catalog import classify_packet, make_projection, write_projection
 from .storage_layout import asset_directory, asset_name, native_asset_path, note_directory, note_stem
@@ -75,10 +75,10 @@ def packet_fingerprint(packet: DocumentPacket) -> str:
                                 [a.manifest() for a in packet.assets])
 
 
-def _note(packet: DocumentPacket, identity: SourceIdentity, source_id: str, version_id: str,
+def _note(packet: DocumentPacket, identity: DocumentIdentity, document_id: str, version_id: str,
           assets: list[dict[str, Any]]) -> bytes:
     fields = {
-        "docsrc_source_id": source_id,
+        "docsrc_source_id": document_id,
         "docsrc_version_id": version_id,
         "source_namespace": identity.namespace,
         "source_external_id": identity.external_id,
@@ -149,47 +149,47 @@ class Library:
         for row in rows:
             verify(self._path(row["path"]), row["sha256"], row["size"])
 
-    def _source(self, collection: str, identity: SourceIdentity) -> sqlite3.Row | None:
+    def _document(self, collection: str, identity: DocumentIdentity) -> sqlite3.Row | None:
         args = (collection, identity.namespace, identity.external_id)
         return self.db.execute(
-            """SELECT * FROM sources WHERE collection=? AND namespace=? AND external_id=?
+            """SELECT * FROM documents WHERE collection=? AND namespace=? AND external_id=?
                UNION ALL
-               SELECT s.* FROM aliases a JOIN sources s ON s.id=a.source_id
+               SELECT s.* FROM document_aliases a JOIN documents s ON s.id=a.document_id
                WHERE a.collection=? AND a.namespace=? AND a.external_id=?""",
             (*args, *args),
         ).fetchone()
 
-    def add_alias(self, actor: Actor, source_id: str, alias: SourceIdentity, evidence: str,
+    def add_alias(self, actor: Actor, document_id: str, alias: DocumentIdentity, evidence: str,
                   collection: str = "reference") -> None:
         actor.require(collection, save=True)
         if not actor.can_manage_identity:
             raise CoreError("identity management not authorized")
-        if not isinstance(alias, SourceIdentity) or not evidence.strip() or len(evidence.encode()) > 4096:
+        if not isinstance(alias, DocumentIdentity) or not evidence.strip() or len(evidence.encode()) > 4096:
             raise ValueError("verified identity and bounded explicit evidence required")
         self.recover()
         self.require_promotion_fence(collection)
-        source = self.db.execute("SELECT * FROM sources WHERE collection=? AND id=?",
-                                 (collection, source_id)).fetchone()
+        source = self.db.execute("SELECT * FROM documents WHERE collection=? AND id=?",
+                                 (collection, document_id)).fetchone()
         if source is None:
             raise CoreError("unknown source")
-        require_active(self.db,source_id,collection)
+        require_active(self.db,document_id,collection)
         require_identity(self.db,collection,alias)
-        existing = self._source(collection, alias)
+        existing = self._document(collection, alias)
         if existing:
-            if existing["id"] != source_id:
+            if existing["id"] != document_id:
                 raise Conflict("identity already belongs to another source; merge requires reconciliation")
             return
         with self.db:
             self.db.execute(
-                "INSERT INTO aliases VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (collection, alias.namespace, alias.external_id, source_id, actor.id,
+                "INSERT INTO document_aliases VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (collection, alias.namespace, alias.external_id, document_id, actor.id,
                  evidence, datetime.now(timezone.utc).isoformat()),
             )
 
     def _receipt(self, actor: Actor, collection: str, request_id: str) -> Receipt:
         require_request(self.db,actor.id,collection,request_id)
         row = self.db.execute(
-            """SELECT r.status, v.source_id, r.version_id, a.path, a.sha256
+            """SELECT r.status, v.document_id, r.version_id, a.path, a.sha256
                FROM requests r JOIN versions v ON v.id=r.version_id
                JOIN artifacts a ON a.version_id=v.id AND a.role='markdown'
                WHERE r.actor=? AND r.collection=? AND r.id=?""",
@@ -197,7 +197,7 @@ class Library:
         ).fetchone()
         if row is None:
             raise IntegrityError("receipt is not finalized")
-        require_active(self.db,row["source_id"],collection)
+        require_active(self.db,row["document_id"],collection)
         self._verify_version(row["version_id"])
         for entry in self.db.execute(
             "SELECT path,sha256,size FROM observation_artifacts WHERE actor=? AND collection=? AND request_id=?",
@@ -206,7 +206,7 @@ class Library:
             verify(self._path(entry["path"]), entry["sha256"], entry["size"])
         # IDs, status and digest remain stable; the exact revision may now reside
         # at its registered history path instead of the current note.
-        return Receipt(request_id, row["status"], row["source_id"], row["version_id"],
+        return Receipt(request_id, row["status"], row["document_id"], row["version_id"],
                        row["path"], row["sha256"])
 
     def _observe(self, actor: str, collection: str, request_id: str,
@@ -223,7 +223,7 @@ class Library:
         return self._receipt(actor, collection, request_id)
 
     def reuse_acquisition(self, actor: Actor, collection: str, request_id: str,
-                          binding: str, version_id: str, identity: SourceIdentity,
+                          binding: str, version_id: str, identity: DocumentIdentity,
                           *, observation_assets: tuple[Artifact,...]=()) -> Receipt:
         """Record a new request for an already verified cached acquisition."""
         actor.require(collection, save=True)
@@ -241,7 +241,7 @@ class Library:
         if not reserved or reserved["binding"] != binding:
             raise Conflict("acquisition reservation mismatch")
         owner = self.db.execute(
-            """SELECT s.collection,s.visibility,v.kind,v.source_id FROM versions v JOIN sources s ON s.id=v.source_id WHERE v.id=?""",
+            """SELECT s.collection,s.visibility,v.kind,v.document_id FROM versions v JOIN documents s ON s.id=v.document_id WHERE v.id=?""",
             (version_id,),
         ).fetchone()
         if not owner or owner["collection"] != collection or owner["visibility"] != "active":
@@ -260,7 +260,7 @@ class Library:
             fsync_dir(work.parent)
             manifest=[]
             for index,asset in enumerate(observation_assets):
-                path,reused=self._asset(collection,owner["kind"],owner["source_id"],asset)
+                path,reused=self._asset(collection,owner["kind"],owner["document_id"],asset)
                 manifest.append({"role":asset.role,"name":asset.name,"media_type":asset.media_type,
                                  "path":path,"sha256":asset.digest,"size":len(asset.data)})
                 if not reused:
@@ -290,7 +290,7 @@ class Library:
         row = self.db.execute(
             """SELECT a.path,a.sha256,a.size FROM observation_artifacts a JOIN observations o
                ON (a.actor,a.collection,a.request_id)=(o.actor,o.collection,o.request_id)
-               JOIN versions v ON v.id=o.version_id JOIN sources s ON s.id=v.source_id
+               JOIN versions v ON v.id=o.version_id JOIN documents s ON s.id=v.document_id
                WHERE a.actor=? AND a.collection=? AND a.request_id=? AND a.role=? AND a.name=?
                  AND s.visibility='active'""",
             (actor.id, collection, request_id, role, name),
@@ -303,7 +303,7 @@ class Library:
         if not legacy_owned_path(collection,path):
             raise Conflict("legacy attachment is outside the adopted collection")
         owners=self.db.execute("""SELECT a.role,a.sha256,a.size,s.collection
-            FROM artifacts a JOIN versions v ON v.id=a.version_id JOIN sources s ON s.id=v.source_id
+            FROM artifacts a JOIN versions v ON v.id=a.version_id JOIN documents s ON s.id=v.document_id
             WHERE a.path=? UNION ALL SELECT role,sha256,size,collection FROM observation_artifacts
             WHERE path=? UNION ALL SELECT 'markdown',sha256,size,collection FROM semantic_note_projections
             WHERE path=?""",(path,path,path)).fetchall()
@@ -313,11 +313,11 @@ class Library:
         verify(self._path(path),asset.digest,len(asset.data))
         return path,True
 
-    def _new_note_path(self, collection: str, kind: str, packet: DocumentPacket, source_id: str) -> str:
+    def _new_note_path(self, collection: str, kind: str, packet: DocumentPacket, document_id: str) -> str:
         directory = note_directory(collection, kind, packet)
         stem = note_stem(packet, kind)
-        for name in (stem + ".md", stem + " - " + source_id[:12] + ".md",
-                     stem + " - " + source_id + ".md"):
+        for name in (stem + ".md", stem + " - " + document_id[:12] + ".md",
+                     stem + " - " + document_id + ".md"):
             path = directory + "/" + name
             target = self._path(path, create=True)
             if not os.path.lexists(target) and not self.db.execute(
@@ -329,7 +329,7 @@ class Library:
                 return path
         raise Conflict("all candidate canonical note filenames are occupied")
 
-    def _asset(self, collection: str, kind: str, source_id: str, asset: Artifact, *,
+    def _asset(self, collection: str, kind: str, document_id: str, asset: Artifact, *,
                adoption: bool = False) -> tuple[str, bool]:
         # An in-place adoption must leave the complete legacy reference tree
         # byte-for-byte unchanged, even when evidence has to be recovered
@@ -341,15 +341,15 @@ class Library:
         # Preserve registered originals/attachments of this source, including
         # adopted or earlier native paths. For new sources, share exact bytes
         # within the same document-type directory only.
-        reused = self.db.execute("""SELECT DISTINCT a.path, v.source_id FROM artifacts a
-            JOIN versions v ON v.id=a.version_id JOIN sources s ON s.id=v.source_id
+        reused = self.db.execute("""SELECT DISTINCT a.path, v.document_id FROM artifacts a
+            JOIN versions v ON v.id=a.version_id JOIN documents s ON s.id=v.document_id
             WHERE s.collection=? AND a.role<>'markdown' AND a.sha256=? AND a.size=? AND a.media_type=?
-            AND (v.source_id=? OR a.path LIKE ?)
-            ORDER BY a.path""", (collection, digest, size, asset.media_type, source_id, directory + "/%")).fetchall()
+            AND (v.document_id=? OR a.path LIKE ?)
+            ORDER BY a.path""", (collection, digest, size, asset.media_type, document_id, directory + "/%")).fetchall()
         if not adoption:
             for row in reused:
                 candidate = row["path"]
-                if row["source_id"] == source_id or str(PurePosixPath(candidate).parent) == directory:
+                if row["document_id"] == document_id or str(PurePosixPath(candidate).parent) == directory:
                     if (legacy_owned_path(collection, candidate)
                             or native_asset_path(collection, candidate, digest)
                             or candidate == f".docsrc/assets/{collection}/{artifact_storage_name(asset)}"):
@@ -357,7 +357,7 @@ class Library:
                         break
         owners = self.db.execute(
             """SELECT a.role,a.sha256,a.size,s.collection FROM artifacts a
-               JOIN versions v ON v.id=a.version_id JOIN sources s ON s.id=v.source_id
+               JOIN versions v ON v.id=a.version_id JOIN documents s ON s.id=v.document_id
                WHERE a.path=? UNION ALL SELECT role,sha256,size,collection FROM observation_artifacts
                WHERE path=? UNION ALL SELECT 'markdown',sha256,size,collection FROM semantic_note_projections
                WHERE path=?""", (path, path, path),
@@ -433,7 +433,7 @@ class Library:
         if not self.db.execute("SELECT 1 FROM collections WHERE id=?", (request.collection,)).fetchone():
             raise CoreError("unknown collection")
         require_identity(self.db,request.collection,packet.identity,resave_of=request.resave_of)
-        source = self._source(request.collection, packet.identity)
+        source = self._document(request.collection, packet.identity)
         source, tweet_match, match_reason = choose_source(self, request.collection, packet, source)
         if adoption is not None and source is not None:
             raise Conflict("in-place adoption cannot replace a registered identity")
@@ -458,12 +458,12 @@ class Library:
                 raise Conflict("settle the running semantic job before changing tags")
         from .transient import find as transient_version, reserved_source
         admitted=transient_version(self.db,request.collection,packet) if adoption is None and request.resave_of is None else None
-        if admitted and (source is None or source["id"]==admitted["source_id"]):
+        if admitted and (source is None or source["id"]==admitted["document_id"]):
             version_id=admitted["version_id"]
         if source:
-            source_id = source["id"]
-            require_active(self.db,source_id,request.collection)
-            canonical = SourceIdentity(source["namespace"], source["external_id"])
+            document_id = source["id"]
+            require_active(self.db,document_id,request.collection)
+            canonical = DocumentIdentity(source["namespace"], source["external_id"])
             if tweet_match is not None:
                 if packet.identity.namespace == "tweet_status" and canonical.namespace == "tweet_screenshot":
                     # Either the original conservative matcher or a previously
@@ -478,8 +478,8 @@ class Library:
                 if admitted and admitted["fingerprint"]!=content_key:
                     version_id=uuid4().hex
             version = self.db.execute(
-                "SELECT id FROM versions WHERE source_id=? AND fingerprint=?",
-                (source_id, content_key),
+                "SELECT id FROM versions WHERE document_id=? AND fingerprint=?",
+                (document_id, content_key),
             ).fetchone()
             if version:
                 if promote_from or alias_to_add:
@@ -501,7 +501,7 @@ class Library:
             else:
                 current = source["current_version_id"]
                 from .semantic_notes import restore_current
-                restore_current(self,request.collection,source_id,current)
+                restore_current(self,request.collection,document_id,current)
                 self._verify_version(current)
                 old = self.db.execute(
                     "SELECT * FROM artifacts WHERE version_id=? AND role='markdown'", (current,)
@@ -516,10 +516,10 @@ class Library:
                         raise Conflict("replacement path is already occupied")
         else:
             reserved=reserved_source(self.db,request.collection,packet.identity) if request.resave_of is None else None
-            source_id = reserved[0] if reserved else uuid4().hex
+            document_id = reserved[0] if reserved else uuid4().hex
             canonical = packet.identity
             kind = classify_packet(packet, canonical.namespace)
-            markdown_path = self._new_note_path(request.collection, kind, packet, source_id) if adoption is None else adoption.markdown_path
+            markdown_path = self._new_note_path(request.collection, kind, packet, document_id) if adoption is None else adoption.markdown_path
             base = str(PurePosixPath(markdown_path).parent)
             if adoption is not None:
                 markdown_path=adoption.markdown_path
@@ -557,7 +557,7 @@ class Library:
                     path,reused=old["path"],True
                 else:
                     path,reused=(self._adopt_asset(request.collection,asset,existing) if existing is not None
-                                 else self._asset(request.collection,kind,source_id,asset,adoption=adoption is not None))
+                                 else self._asset(request.collection,kind,document_id,asset,adoption=adoption is not None))
                 entries.append({"role": asset.role, "name": asset.name, "media_type": asset.media_type,
                                 "path": path, "relative_to_note": posixpath.relpath(path, base or "."),
                                 "sha256": asset.digest, "size": len(asset.data),
@@ -566,7 +566,7 @@ class Library:
 
         if not duplicate:
             prepare(packet.assets, manifest)
-            markdown = adoption.markdown if adoption is not None else _note(packet, canonical, source_id, version_id, manifest)
+            markdown = adoption.markdown if adoption is not None else _note(packet, canonical, document_id, version_id, manifest)
             manifest.append({"role": MARKDOWN_ROLE, "name": "document.md", "media_type": "text/markdown",
                              "path": markdown_path, "sha256": sha256(markdown),
                              "size": len(markdown), **({"adopt_existing":True} if adoption is not None else {})})
@@ -585,7 +585,7 @@ class Library:
                 write_new(work / str(index), content)
         plan = {
             "actor": actor.id, "collection": request.collection, "request_id": request.request_id,
-            "source_id": source_id, "version_id": version_id, "identity": asdict(canonical),
+            "document_id": document_id, "version_id": version_id, "identity": asdict(canonical),
             "observed_identity": observed_identity, "previous": previous,
             "fingerprint": content_key, "metadata": asdict(packet.metadata), "coverage": packet.coverage, "kind": kind,
             "provenance": provenance, "accepted_at": datetime.now(timezone.utc).isoformat(),
@@ -626,7 +626,7 @@ class Library:
     def _finish(self, op: str, plan: dict[str, Any]) -> None:
         from .author_views import invalidate, refresh_enabled
         if not plan["duplicate"] and plan["previous"] is not None:
-            invalidate(self,plan["collection"],source_id=plan["source_id"])
+            invalidate(self,plan["collection"],document_id=plan["document_id"])
         work = self.installation.work / op
         checked_dir(work)
         previous = plan["previous"]
@@ -659,11 +659,11 @@ class Library:
                 raise IntegrityError("new version has no verified canonical Markdown")
             tweet = plan["tweet_match"]
             if tweet is None:
-                tweet = self.db.execute("SELECT author_key FROM tweet_match_index WHERE source_id=?",
-                                        (plan["source_id"],)).fetchone()
+                tweet = self.db.execute("SELECT author_key FROM tweet_match_index WHERE document_id=?",
+                                        (plan["document_id"],)).fetchone()
             from .author_aliases import load_rules
             rules=load_rules(self.installation.state,plan["collection"]) if plan["identity"]["namespace"]=="tweet_screenshot" else None
-            projection = make_projection(plan["source_id"], plan["version_id"], plan["kind"],
+            projection = make_projection(plan["document_id"], plan["version_id"], plan["kind"],
                                          plan["metadata"], accepted_markdown,
                                          tweet_handle=tweet["author_key"] if tweet else None,author_rules=rules)
         args = (plan["actor"], plan["collection"], plan["request_id"])
@@ -681,44 +681,44 @@ class Library:
                     self.db.execute("INSERT INTO replacement_cleanup VALUES (?, ?, ?, ?)",
                                     (op, previous["displaced"], previous["sha256"], previous["size"]))
                 else:
-                    self.db.execute("INSERT INTO sources (id,collection,namespace,external_id) VALUES (?, ?, ?, ?)",
-                                    (plan["source_id"], plan["collection"], plan["identity"]["namespace"],
+                    self.db.execute("INSERT INTO documents (id,collection,namespace,external_id) VALUES (?, ?, ?, ?)",
+                                    (plan["document_id"], plan["collection"], plan["identity"]["namespace"],
                                      plan["identity"]["external_id"]))
                 if plan["promote_from"]:
                     previous_identity = plan["promote_from"]
                     # The existing source ID/path wins. Provider-native status
                     # becomes its canonical identity, retaining the provisional alias.
-                    self.db.execute("DELETE FROM aliases WHERE collection=? AND namespace=? AND external_id=? AND source_id=?",
+                    self.db.execute("DELETE FROM document_aliases WHERE collection=? AND namespace=? AND external_id=? AND document_id=?",
                                     (plan["collection"], plan["identity"]["namespace"], plan["identity"]["external_id"],
-                                     plan["source_id"]))
+                                     plan["document_id"]))
                     changed = self.db.execute(
-                        """UPDATE sources SET namespace=?,external_id=? WHERE id=? AND collection=?
+                        """UPDATE documents SET namespace=?,external_id=? WHERE id=? AND collection=?
                            AND namespace=? AND external_id=?""",
-                        (plan["identity"]["namespace"], plan["identity"]["external_id"], plan["source_id"],
+                        (plan["identity"]["namespace"], plan["identity"]["external_id"], plan["document_id"],
                          plan["collection"], previous_identity["namespace"], previous_identity["external_id"]),
                     ).rowcount
                     if changed != 1:
                         raise IntegrityError("tweet identity promotion no longer matches its intent")
-                    self.db.execute("INSERT INTO aliases VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    self.db.execute("INSERT INTO document_aliases VALUES (?, ?, ?, ?, ?, ?, ?)",
                                     (plan["collection"], previous_identity["namespace"], previous_identity["external_id"],
-                                     plan["source_id"], "native-tweet-matcher", plan["match_reason"], plan["accepted_at"]))
+                                     plan["document_id"], "native-tweet-matcher", plan["match_reason"], plan["accepted_at"]))
                 if plan["alias_to_add"]:
                     alias = plan["alias_to_add"]
-                    self.db.execute("INSERT INTO aliases VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    self.db.execute("INSERT INTO document_aliases VALUES (?, ?, ?, ?, ?, ?, ?)",
                                     (plan["collection"], alias["namespace"], alias["external_id"],
-                                     plan["source_id"], "native-tweet-matcher", plan["match_reason"], plan["accepted_at"]))
+                                     plan["document_id"], "native-tweet-matcher", plan["match_reason"], plan["accepted_at"]))
                 if plan["tweet_match"] is not None:
                     match = plan["tweet_match"]
                     self.db.execute(
                         """INSERT INTO tweet_match_index VALUES (?, ?, ?, ?, ?, ?)
-                           ON CONFLICT(source_id) DO UPDATE SET status_id=excluded.status_id,
+                           ON CONFLICT(document_id) DO UPDATE SET status_id=excluded.status_id,
                            author_key=excluded.author_key,timestamp_minute=excluded.timestamp_minute,
                            timestamp_date=excluded.timestamp_date,text=excluded.text""",
-                        (plan["source_id"], match.get("status_id"), match.get("author_key") or "",
+                        (plan["document_id"], match.get("status_id"), match.get("author_key") or "",
                          match.get("timestamp_minute"), match.get("timestamp_date"), match.get("text") or ""),
                     )
-                self.db.execute("INSERT INTO versions(id,source_id,fingerprint,metadata,coverage,accepted_at,kind) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                                (plan["version_id"], plan["source_id"], plan["fingerprint"],
+                self.db.execute("INSERT INTO versions(id,document_id,fingerprint,metadata,coverage,accepted_at,kind) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                                (plan["version_id"], plan["document_id"], plan["fingerprint"],
                                  _json(plan["metadata"]), plan["coverage"], plan["accepted_at"], plan["kind"]))
                 for entry in plan["manifest"]:
                     self.db.execute("INSERT INTO artifacts VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -726,12 +726,12 @@ class Library:
                                      entry["path"], entry["sha256"], entry["size"]))
                 if plan.get("tag_only") and previous:
                     from .semantic_registry import advance_tag_revision
-                    changed=advance_tag_revision(self.db,plan["collection"],plan["source_id"],
+                    changed=advance_tag_revision(self.db,plan["collection"],plan["document_id"],
                                                  previous["version_id"],plan["version_id"])
                 else:
                     changed = self.db.execute(
-                        """UPDATE sources SET current_version_id=? WHERE id=? AND current_version_id IS ?""",
-                        (plan["version_id"], plan["source_id"], previous["version_id"] if previous else None),
+                        """UPDATE documents SET current_version_id=? WHERE id=? AND current_version_id IS ?""",
+                        (plan["version_id"], plan["document_id"], previous["version_id"] if previous else None),
                     ).rowcount
                 if changed != 1:
                     raise IntegrityError("source no longer matches save intent")
@@ -744,18 +744,18 @@ class Library:
                         "SELECT 1 FROM admission_delivery_blocks WHERE collection=? AND version_id=?",
                         (plan["collection"],previous["version_id"])).fetchone():
                     allowed=False
-                register_accepted(self,plan["collection"],plan["source_id"],plan["version_id"],
+                register_accepted(self,plan["collection"],plan["document_id"],plan["version_id"],
                                   previous["version_id"] if previous else None,plan["accepted_at"],delivery_enabled=allowed,
                                   assessment=accepted_assessment(self.db,plan["collection"],plan["actor"],plan["request_id"],
                                                                  plan["metadata"],plan["provenance"]["observed_at"]))
                 if plan["resave_of"] is not None:
-                    digest=identity_digest(SourceIdentity(**plan["identity"]))
+                    digest=identity_digest(DocumentIdentity(**plan["identity"]))
                     changed=self.db.execute("""DELETE FROM suppressed_identities
-                        WHERE collection=? AND digest=? AND deleted_source_id=?""",
+                        WHERE collection=? AND digest=? AND deleted_document_id=?""",
                         (plan["collection"],digest,plan["resave_of"])).rowcount
                     if changed!=1:
                         raise IntegrityError("re-save suppression fence changed")
-                    self.db.execute("""DELETE FROM suppressed_acquisitions WHERE collection=? AND deleted_source_id=?
+                    self.db.execute("""DELETE FROM suppressed_acquisitions WHERE collection=? AND deleted_document_id=?
                         AND cache_key IN (SELECT cache_key FROM acquisition_requests WHERE actor=? AND collection=? AND id=?)""",
                         (plan["collection"],plan["resave_of"],*args))
             changed = self.db.execute(
@@ -813,47 +813,47 @@ class Library:
     def list(self, actor: Actor, collection: str = "reference") -> list[dict[str, Any]]:
         actor.require(collection)
         rows = self.db.execute(
-            """SELECT s.id AS source_id, s.namespace, s.external_id, v.id AS version_id,
+            """SELECT s.id AS document_id, s.namespace, s.external_id, v.id AS version_id,
                       v.coverage,v.metadata,v.accepted_at,a.path AS markdown_path,a.sha256 AS markdown_sha256,
                       coalesce(p.path,a.path) AS visible_markdown_path
-               FROM sources s JOIN versions v ON s.current_version_id=v.id
+               FROM documents s JOIN versions v ON s.current_version_id=v.id
                JOIN artifacts a ON a.version_id=v.id AND a.role='markdown'
-               LEFT JOIN semantic_note_projections p ON (p.collection,p.source_id,p.version_id)=(s.collection,s.id,v.id)
+               LEFT JOIN semantic_note_projections p ON (p.collection,p.document_id,p.version_id)=(s.collection,s.id,v.id)
                WHERE s.collection=? AND s.visibility='active' ORDER BY v.accepted_at DESC, s.id LIMIT 1000""", (collection,)
         )
         return [{**dict(row), "metadata": json.loads(row["metadata"])} for row in rows]
 
-    def versions(self, actor: Actor, source_id: str, collection: str = "reference") -> list[dict[str, Any]]:
+    def versions(self, actor: Actor, document_id: str, collection: str = "reference") -> list[dict[str, Any]]:
         actor.require(collection)
         rows = self.db.execute(
             """SELECT v.id AS version_id,v.coverage,v.metadata,v.accepted_at,
                       (s.current_version_id=v.id) AS is_current,
                       a.path AS markdown_path,a.sha256 AS markdown_sha256,
                       coalesce(p.path,a.path) AS visible_markdown_path
-               FROM sources s JOIN versions v ON v.source_id=s.id
+               FROM documents s JOIN versions v ON v.document_id=s.id
                JOIN artifacts a ON a.version_id=v.id AND a.role='markdown'
-               LEFT JOIN semantic_note_projections p ON (p.collection,p.source_id,p.version_id)=(s.collection,s.id,v.id)
+               LEFT JOIN semantic_note_projections p ON (p.collection,p.document_id,p.version_id)=(s.collection,s.id,v.id)
                WHERE s.collection=? AND s.id=? AND s.visibility='active' ORDER BY v.accepted_at DESC,v.id""",
-            (collection, source_id),
+            (collection, document_id),
         ).fetchall()
         if not rows:
             raise CoreError("unknown source")
         return [{**dict(row), "metadata": json.loads(row["metadata"]),
                  "is_current": bool(row["is_current"])} for row in rows]
 
-    def read_artifact(self, actor: Actor, source_id: str, version_id: str | None,
+    def read_artifact(self, actor: Actor, document_id: str, version_id: str | None,
                       role: str, name: str, collection: str = "reference") -> bytes:
         actor.require(collection)
         row = self.db.execute(
-            """SELECT a.path,a.sha256,a.size FROM sources s JOIN versions v ON v.source_id=s.id
+            """SELECT a.path,a.sha256,a.size FROM documents s JOIN versions v ON v.document_id=s.id
                JOIN artifacts a ON a.version_id=v.id
                WHERE s.collection=? AND s.id=? AND s.visibility='active' AND v.id=COALESCE(?,s.current_version_id)
-                 AND a.role=? AND a.name=?""", (collection, source_id, version_id, role, name)
+                 AND a.role=? AND a.name=?""", (collection, document_id, version_id, role, name)
         ).fetchone()
         if row is None:
             raise CoreError("unknown source, version or artifact")
         return verify(self._path(row["path"]), row["sha256"], row["size"])
 
-    def read_markdown(self, actor: Actor, source_id: str, collection: str = "reference",
+    def read_markdown(self, actor: Actor, document_id: str, collection: str = "reference",
                       *, version_id: str | None = None) -> bytes:
-        return self.read_artifact(actor, source_id, version_id, MARKDOWN_ROLE, "document.md", collection)
+        return self.read_artifact(actor, document_id, version_id, MARKDOWN_ROLE, "document.md", collection)

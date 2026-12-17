@@ -106,14 +106,14 @@ class CleanupTest(unittest.TestCase):
                 self.assertEqual(original.read_bytes(),data)
                 self.assertEqual(result["acknowledged_links"],2)
                 new=result["receipts"][0]
-                self.assertEqual(new["source_id"],receipt["source_id"])
+                self.assertEqual(new["document_id"],receipt["document_id"])
                 self.assertEqual(new["markdown_path"],rel)
-                self.assertEqual(lib.read_markdown(LOCAL_OWNER,receipt["source_id"],version_id=receipt["version_id"]),note)
+                self.assertEqual(lib.read_markdown(LOCAL_OWNER,receipt["document_id"],version_id=receipt["version_id"]),note)
                 current=(vault/rel).read_text()
                 self.assertIn("\x60![literal](picture.jpg)\x60",current)
                 self.assertIn("![missing](missing.png)",current)
                 self.assertNotIn("![cover](OEBPS/images/cover.png)",current)
-                packet=read_packet(lib,new["source_id"],new["version_id"])
+                packet=read_packet(lib,new["document_id"],new["version_id"])
                 self.assertEqual({a.data for a in packet.assets if a.role=="media"},
                                  {b"\x89PNG\r\n\x1a\ncover",b"\xff\xd8\xffpicture"})
                 report=doctor(lib,LOCAL_OWNER,"reference",deep=True,all_findings=True)

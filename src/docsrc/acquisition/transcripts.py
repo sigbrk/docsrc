@@ -16,13 +16,13 @@ import wave
 
 from docsrc.core.commands import CoreError
 from docsrc.core.filesystem import MAX_ARTIFACT_BYTES, read_regular
-from docsrc.core.models import AcquisitionRequest, Artifact, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity, fingerprint
+from docsrc.core.models import AcquisitionRequest, Artifact, DocumentMetadata, DocumentPacket, Provenance, DocumentIdentity, fingerprint
 from .documents import subtitles, _timestamp
 from .media_native import (
-    CAPTION_LANGUAGE, NoCaptionTrack, canonical_video_url,
+    CAPTION_LANGUAGE, NoCaptionTrack, YouTubeAcquisitionError, canonical_video_url,
     choose_caption, download_caption, download_audio, require_completed_video, transcribe_file, video_id, youtube_metadata,
 )
-from .native_io import bounded_stdout, conversion_budget, require, sha256_file
+from .native_io import NativeProcessError, bounded_stdout, conversion_budget, require, sha256_file
 from .render import markdown_text
 
 # Extension dispatch uses the original ingestor's format sets. Force the
@@ -43,6 +43,8 @@ DEMUXERS = {
     ".caf": "caf", ".mkv": "matroska", ".webm": "matroska", ".avi": "avi",
 }
 MAX_CAPTION_BYTES = 8 * 1024 * 1024
+MAX_YOUTUBE_COOKIE_BYTES = 1024 * 1024
+YOUTUBE_COOKIES_ENV = "DOCSRC_YOUTUBE_COOKIES_FILE"
 MAX_AUDIO_SECONDS = 3600
 SAMPLE_RATE = 16000
 MAX_WAV_BYTES = (MAX_AUDIO_SECONDS + 1) * SAMPLE_RATE * 2 + 65536
@@ -88,6 +90,72 @@ def _caption_text(asset: Artifact, language: str) -> tuple[str, str | None]:
     return subtitles(asset).markdown.decode(), declared
 
 
+def _youtube_diagnostic(path: Path) -> str:
+    """Inspect bounded native diagnostics in memory; never persist raw stderr."""
+    try:
+        return "\n".join(line.lower() for line in
+            read_regular(path, 256 * 1024).decode("utf-8", "replace").splitlines()
+            if line.lstrip().startswith(("ERROR:", "WARNING:", "yt-dlp: error:")))
+    except (OSError, CoreError, ValueError):
+        return ""
+
+
+def _youtube_auth_blocked(diagnostic: str) -> bool:
+    return "sign in to confirm" in diagnostic or "not a bot" in diagnostic
+
+
+def _youtube_auth_error(authenticated: bool, completed_only: bool) -> YouTubeAcquisitionError:
+    if authenticated:
+        detail = "YouTube rejected the configured session or requires additional verification. Refresh the local YouTube cookie file and retry."
+    elif completed_only:
+        detail = "YouTube requires sign-in or bot verification. Configure a local YouTube cookie file (DOCSRC_YOUTUBE_COOKIES_FILE) to opt in, or retry later."
+    else:
+        detail = "YouTube requires sign-in or bot verification. Public retrieval is blocked; supply authorized captions or retry later."
+    return YouTubeAcquisitionError(detail, authentication_required=True)
+
+
+def _youtube_cookie_copy(scratch: Path) -> Path | None:
+    """Explicit host-local credential; never allow a remote request to name a file."""
+    configured = os.environ.get(YOUTUBE_COOKIES_ENV)
+    if not configured:
+        return None
+    try:
+        source = Path(configured)
+        if not source.is_absolute():
+            raise ValueError("absolute path required")
+        status = source.stat(follow_symlinks=False)
+        if (not stat.S_ISREG(status.st_mode) or status.st_uid != os.getuid()
+                or status.st_mode & 0o077):
+            raise ValueError("private owner-only regular file required")
+        raw = read_regular(source, MAX_YOUTUBE_COOKIE_BYTES)
+        lines = raw.decode("utf-8").splitlines()
+        if not lines or lines[0] not in ("# Netscape HTTP Cookie File", "# HTTP Cookie File"):
+            raise ValueError("Netscape cookie file required")
+        count = 0
+        for line in lines[1:]:
+            if line.startswith("#HttpOnly_"):
+                line = line.removeprefix("#HttpOnly_")
+            elif not line.strip() or line.startswith("#"):
+                continue
+            fields = line.split("\t")
+            domain = fields[0].casefold().removeprefix(".")
+            if len(fields) != 7 or not (domain == "youtube.com" or domain.endswith(".youtube.com")):
+                raise ValueError("only YouTube cookies permitted")
+            count += 1
+        if not count:
+            raise ValueError("empty cookie file")
+        # yt-dlp can rewrite its cookie jar. Never pass the operator's file
+        # directly, or carry updated cookies into the corpus or another job.
+        target = scratch / "youtube.cookies"
+        with os.fdopen(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
+            stream.write(raw)
+        return target
+    except (OSError, ValueError, CoreError):
+        raise YouTubeAcquisitionError(
+            "Invalid local YouTube cookie file. Set DOCSRC_YOUTUBE_COOKIES_FILE to an absolute path to a private (0600), owner-owned Netscape cookie file containing only YouTube cookies.",
+            authentication_required=True) from None
+
+
 def youtube(request: AcquisitionRequest) -> DocumentPacket:
     assert request.locator is not None
     sid = video_id(request.locator)
@@ -105,25 +173,79 @@ def youtube(request: AcquisitionRequest) -> DocumentPacket:
         provenance = "supplied"
         body, declared_language = _caption_text(track, actual_language)
     else:
-        require("yt-dlp", "Install current yt-dlp for public caption retrieval.")
+        try:
+            require("yt-dlp", "Install current yt-dlp for public caption retrieval.")
+        except CoreError as exc:
+            raise YouTubeAcquisitionError("yt-dlp is not available to the service. Install or update yt-dlp and retry.") from exc
         with tempfile.TemporaryDirectory(prefix="docsrc-captions-") as folder, conversion_budget(180):
             scratch = Path(folder)
+            last_diagnostic = ""
+            # Scope credentials to recurring, completed-upload acquisitions.
+            # Manual URL captures, channel lookups, X and audio stay public-only.
+            cookies = _youtube_cookie_copy(scratch) if request.youtube_completed_only else None
 
             def runner(argv: list[str], *, capture: bool = False):
+                nonlocal last_diagnostic
                 # No download of executable plugins or video/audio. The
                 # original yt-dlp implementation receives only the canonical ID.
-                data = bounded_stdout(argv, timeout=90, limit=MAX_CAPTION_BYTES,
-                                      env=dict(os.environ, YTDLP_NO_PLUGINS="1"),
-                                      cwd=scratch, watch_directory=scratch, file_budget=MAX_CAPTION_BYTES)
+                phase = "video metadata" if "--dump-single-json" in argv else "caption download"
+                diagnostic = scratch / "yt-dlp.stderr"
+                if cookies is not None:
+                    index = argv.index("--no-cookies")
+                    argv = [*argv[:index], "--cookies", str(cookies), *argv[index + 1:]]
+                try:
+                    data = bounded_stdout(argv, timeout=90, limit=MAX_CAPTION_BYTES,
+                                          env=dict(os.environ, YTDLP_NO_PLUGINS="1"),
+                                          cwd=scratch, watch_directory=scratch, file_budget=MAX_CAPTION_BYTES,
+                                          stderr_path=diagnostic)
+                    last_diagnostic = _youtube_diagnostic(diagnostic)
+                    # With ignore-no-formats-error, a blocked subtitle request
+                    # can return zero without having downloaded any captions.
+                    if phase == "caption download" and _youtube_auth_blocked(last_diagnostic) and not any(scratch.glob("*.vtt")):
+                        raise _youtube_auth_error(cookies is not None, request.youtube_completed_only)
+                except NativeProcessError as exc:
+                    stderr = _youtube_diagnostic(diagnostic)
+                    fatal = "\n".join(line for line in stderr.splitlines()
+                                      if line.lstrip().startswith(("error:", "yt-dlp: error:")))
+                    unavailable = any(message in fatal for message in (
+                        "private video", "this video has been removed", "this video is no longer available"))
+                    if unavailable:
+                        reason = "The video is private or has been removed."
+                    elif "http error 429" in stderr or "too many requests" in stderr:
+                        reason = "YouTube rate limited caption retrieval (HTTP 429). Retry later."
+                    elif _youtube_auth_blocked(stderr):
+                        raise _youtube_auth_error(cookies is not None, request.youtube_completed_only) from exc
+                    elif "no such option" in stderr or "unrecognized arguments" in stderr:
+                        reason = "The installed yt-dlp does not support the required options. Update yt-dlp."
+                    else:
+                        reason = f"yt-dlp exited with status {exc.exit_status}. Check that it is current and retry."
+                    raise YouTubeAcquisitionError(f"YouTube {phase} failed. {reason}",
+                                                  item_unavailable=unavailable) from exc
+                except TimeoutError as exc:
+                    raise YouTubeAcquisitionError(f"YouTube {phase} timed out. Retry later.") from exc
+                finally:
+                    diagnostic.unlink(missing_ok=True)
                 return subprocess.CompletedProcess(argv, 0, data.decode("utf-8") if capture else None, "")
 
             metadata = youtube_metadata(origin, runner=runner, completed_only=request.youtube_completed_only)
+            selected = choose_caption(metadata, language)
+            # yt-dlp may warn that a player request was blocked but succeed
+            # with another response. Only fail when the resulting metadata
+            # is insufficient for the requested caption acquisition.
+            confirmed = metadata.get("live_status") in ("not_live", "was_live") and metadata.get("is_live") is not True
+            if _youtube_auth_blocked(last_diagnostic) and (selected is None or request.youtube_completed_only and not confirmed):
+                raise _youtube_auth_error(cookies is not None, request.youtube_completed_only)
             if request.youtube_completed_only:
                 require_completed_video(metadata)
-            selected = choose_caption(metadata, language)
+            if cookies is not None and metadata.get("availability") != "public":
+                # The cookie opt-in is for public uploads whose anonymous
+                # retrieval was blocked, not for private or paid content.
+                raise YouTubeAcquisitionError("Authenticated YouTube retrieval requires confirmed public video availability.",
+                                              item_unavailable=metadata.get("availability") in ("private", "premium_only", "subscriber_only", "needs_auth", "unlisted"))
             if selected is not None:
                 kind, actual_language = selected
-                path = download_caption(origin, selected, scratch, runner=runner, completed_only=request.youtube_completed_only)
+                path = download_caption(origin, selected, scratch, runner=runner, completed_only=request.youtube_completed_only,
+                                        public_only=cookies is not None)
                 raw = read_regular(path, MAX_CAPTION_BYTES)
         if selected is None:
             if request.youtube_audio_fallback:
@@ -153,7 +275,7 @@ def youtube(request: AcquisitionRequest) -> DocumentPacket:
     heading = (f"**Caption track:** {kind_label} ({markdown_text(actual_language)}), {provenance}.\n\n"
                "Transcript of the available caption track; video/audio was not downloaded or analyzed.\n\n"
                f"[Original WebVTT](docsrc-asset:{track.digest}) · [View source]({origin})\n\n")
-    return DocumentPacket(SourceIdentity("youtube_video", sid),
+    return DocumentPacket(DocumentIdentity("youtube_video", sid),
                           DocumentMetadata(title, source_url=origin, authors=(channel,) if channel else (),
                                            published_at=published),
                           (heading + body).encode(), (*tracks, info), "transcript",
@@ -203,7 +325,7 @@ def _youtube_audio(request: AcquisitionRequest, metadata: dict) -> DocumentPacke
         "requested_caption_language": caption_language(request), "audio_sha256": audio.digest,
         "title": title, "channel": channel, "published_at": published,
     })
-    return replace(packet, identity=SourceIdentity("youtube_video", sid),
+    return replace(packet, identity=DocumentIdentity("youtube_video", sid),
                    metadata=DocumentMetadata(title, source_url=origin, authors=(channel,) if channel else (),
                                              published_at=published),
                    markdown=header.encode() + packet.markdown,
@@ -405,7 +527,7 @@ def transcribe(request: AcquisitionRequest, profile: str) -> DocumentPacket:
             + ("No visual analysis was performed.\n\n" if profile == "video" else "\n\n")
             + f"[Original media](docsrc-asset:{original.digest}) · [Timed transcript JSON](docsrc-asset:{transcript.digest})\n\n"
             + text + "\n")
-    return DocumentPacket(SourceIdentity("file", original.digest), DocumentMetadata(PurePath(original.name).stem),
+    return DocumentPacket(DocumentIdentity("file", original.digest), DocumentMetadata(PurePath(original.name).stem),
                           body.encode(), (original, transcript, info), "transcript",
                           Provenance("native-mlx-whisper", datetime.now(timezone.utc),
                                      f"{profile}; {model.name}; revision={model.revision}; language={language}"))

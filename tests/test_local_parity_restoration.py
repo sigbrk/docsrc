@@ -15,7 +15,7 @@ from docsrc.core.commands import CoreError, IntakeRequest, LOCAL_OWNER
 from docsrc.core.installation import initialize, open_installation
 from docsrc.core.intake import acquire
 from docsrc.core.library import Library
-from docsrc.core.models import AcquisitionRequest, AdmissionPolicy, Artifact, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity
+from docsrc.core.models import AcquisitionRequest, AdmissionPolicy, Artifact, DocumentMetadata, DocumentPacket, Provenance, DocumentIdentity
 from docsrc.core.author_views import refresh
 from docsrc.core.author_resolution import suggest_author
 from docsrc.core.deletion import withdraw, plan_delete, delete
@@ -37,7 +37,7 @@ class LocalParityRestorationTest(unittest.TestCase):
         initialize(self.state,self.notes)
 
     def save(self,lib,key,body="Body.",assets=(),*,namespace="fixture",author="Alice",identity=None,date="2024-06-01"):
-        packet=DocumentPacket(SourceIdentity(namespace,identity or key),
+        packet=DocumentPacket(DocumentIdentity(namespace,identity or key),
             DocumentMetadata("Fixture",authors=(author,) if author else (),published_at=date),
             body.encode(),assets,"full_text",Provenance("fixture",datetime.now(timezone.utc)))
         return acquire(lib,LOCAL_OWNER,IntakeRequest(key,"reference",AdmissionPolicy.AUTO_SAVE,packet))
@@ -52,11 +52,11 @@ class LocalParityRestorationTest(unittest.TestCase):
             with patch.dict(os.environ,{"DOCSRC_MAX_ARTIFACT_MIB":"0","DOCSRC_MAX_PACKET_MIB":"0"}):
                 receipt=self.save(lib,"large",assets=(asset,))
             with patch.dict(os.environ,{"DOCSRC_MAX_ARTIFACT_MIB":"1","DOCSRC_MAX_PACKET_MIB":"1"}):
-                self.assertEqual(lib.read_artifact(LOCAL_OWNER,receipt.source_id,receipt.version_id,
+                self.assertEqual(lib.read_artifact(LOCAL_OWNER,receipt.document_id,receipt.version_id,
                                                  "original","large.bin","reference"),asset.data)
-                plan=plan_delete(lib,LOCAL_OWNER,receipt.source_id)
+                plan=plan_delete(lib,LOCAL_OWNER,receipt.document_id)
                 self.assertTrue(plan["can_delete"],plan)
-                delete(lib,LOCAL_OWNER,receipt.source_id,plan["digest"])
+                delete(lib,LOCAL_OWNER,receipt.document_id,plan["digest"])
 
     def test_incremental_views_and_verified_sync_conflict_archive(self):
         from docsrc.core.author_views import inventory, archive_conflicts
@@ -108,7 +108,7 @@ class LocalParityRestorationTest(unittest.TestCase):
             old=self.notes/first.markdown_path
             old_bytes=old.read_bytes()
             second=self.save(lib,"book-revision","New book.",(original,),identity="stable")
-            self.assertEqual(first.source_id,second.source_id)
+            self.assertEqual(first.document_id,second.document_id)
             self.assertNotEqual(first.version_id,second.version_id)
             copy=old.with_name(old.stem+" 2.md")
             copy.write_bytes(old_bytes)
@@ -151,7 +151,7 @@ class LocalParityRestorationTest(unittest.TestCase):
             self.assertTrue(result["applied"])
             self.assertTrue(all(not (self.notes/path).exists() for path in expected))
             self.assertTrue(all(p.exists() for p in (linked,unique,divergent,old,view)))
-            self.assertEqual(lib.read_markdown(LOCAL_OWNER,first.source_id,version_id=first.version_id),old_bytes)
+            self.assertEqual(lib.read_markdown(LOCAL_OWNER,first.document_id,version_id=first.version_id),old_bytes)
             self.assertEqual(db.execute("SELECT count(*) FROM versions").fetchone()[0],2)
             self.assertEqual(prune(lib,LOCAL_OWNER,"reference")["summary"]["remove_files"],0)
 
@@ -168,7 +168,7 @@ class LocalParityRestorationTest(unittest.TestCase):
             self.assertIn(posixpath.relpath(self.notes/target,annual.parent),annual.read_text())
             result,_=prepare_export(lib,LOCAL_OWNER,ExportOptions(raw=True,output_path=self.root/"export.md"))
             self.assertIn(posixpath.relpath(self.notes/target,self.root),result.markdown)
-            withdraw(lib,LOCAL_OWNER,r.source_id,r.version_id)
+            withdraw(lib,LOCAL_OWNER,r.document_id,r.version_id)
             self.assertFalse(annual.exists())
 
     def test_named_roots_and_review_only_author_suggestion(self):
@@ -185,16 +185,16 @@ class LocalParityRestorationTest(unittest.TestCase):
             suggestion={"decision":"new","author":"Alice Example","confidence":0.95,
                         "evidence":"By Alice Example."}
             with patch("docsrc.core.author_resolution._request_model",return_value=suggestion) as model:
-                result=suggest_author(lib,LOCAL_OWNER,"reference",r.source_id,r.version_id)
+                result=suggest_author(lib,LOCAL_OWNER,"reference",r.document_id,r.version_id)
                 self.assertEqual(result["suggestion"]["proposed_authors"],["Alice Example"])
                 self.assertFalse(result["applied"])
                 self.assertEqual(model.call_args.args[0],"fixture/model")
             with patch("docsrc.core.author_resolution._request_model",return_value={**suggestion,"evidence":"invented"}):
-                self.assertIsNone(suggest_author(lib,LOCAL_OWNER,"reference",r.source_id,r.version_id)["suggestion"])
-            self.assertEqual(lib.db.execute("SELECT current_version_id FROM sources WHERE id=?",(r.source_id,)).fetchone()[0],r.version_id)
+                self.assertIsNone(suggest_author(lib,LOCAL_OWNER,"reference",r.document_id,r.version_id)["suggestion"])
+            self.assertEqual(lib.db.execute("SELECT current_version_id FROM documents WHERE id=?",(r.document_id,)).fetchone()[0],r.version_id)
             h=self.save(lib,"handle",author="@ExactHandle")
             with patch("docsrc.core.author_resolution._request_model",side_effect=AssertionError("must not call")):
-                self.assertIsNone(suggest_author(lib,LOCAL_OWNER,"reference",h.source_id,h.version_id)["suggestion"])
+                self.assertIsNone(suggest_author(lib,LOCAL_OWNER,"reference",h.document_id,h.version_id)["suggestion"])
 
     def test_screenshot_audit_and_staged_reprocess(self):
         image=Artifact("original","shot.png","image/png",base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l2sAAAAASUVORK5CYII="))
@@ -208,9 +208,9 @@ class LocalParityRestorationTest(unittest.TestCase):
             report=audit_screenshots(lib,LOCAL_OWNER,"reference",author="@Alice")
             self.assertEqual(report["split_count"],1)
             self.assertEqual(report["date_count"],2)
-            staged=stage_reprocess(lib,LOCAL_OWNER,"reference",r.source_id,r.version_id,"fixture/model","retry-shot")
+            staged=stage_reprocess(lib,LOCAL_OWNER,"reference",r.document_id,r.version_id,"fixture/model","retry-shot")
             self.assertEqual(staged.status,"staged")
-            self.assertEqual(lib.db.execute("SELECT current_version_id FROM sources WHERE id=?",(r.source_id,)).fetchone()[0],r.version_id)
+            self.assertEqual(lib.db.execute("SELECT current_version_id FROM documents WHERE id=?",(r.document_id,)).fetchone()[0],r.version_id)
 
     def test_retain_definite_failed_input(self):
         request=AcquisitionRequest("https://example.org/fixture")
@@ -225,7 +225,7 @@ class LocalParityRestorationTest(unittest.TestCase):
             self.assertEqual(first.retrieval,"failed")
             replay=s.retain_failed(LOCAL_OWNER,"reference","failed",request)
             self.assertEqual(first.candidate_id,replay.candidate_id)
-            self.assertEqual(lib.db.execute("SELECT count(*) FROM sources").fetchone()[0],0)
+            self.assertEqual(lib.db.execute("SELECT count(*) FROM documents").fetchone()[0],0)
 
     def test_codex_adapter_and_link_diagnostics(self):
         def fake(argv,**kwargs):

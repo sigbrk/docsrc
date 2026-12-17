@@ -15,7 +15,7 @@ from docsrc.core.catalog import Selection
 from docsrc.core.commands import Conflict, IntakeRequest, LOCAL_OWNER
 from docsrc.core.installation import initialize, open_installation
 from docsrc.core.library import Library
-from docsrc.core.models import AdmissionPolicy, Artifact, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity
+from docsrc.core.models import AdmissionPolicy, Artifact, DocumentMetadata, DocumentPacket, Provenance, DocumentIdentity
 from docsrc.core.semantic import Taxonomy, Topic
 from docsrc.core.semantic_provider import Inference
 from docsrc.core.semantic_registry import SemanticRegistry
@@ -43,7 +43,7 @@ class ConsolidationTest(unittest.TestCase):
             configure(Library(i,db),LOCAL_OWNER,"reference",0,"automatic")
 
     def save(self,library,key,body):
-        packet=DocumentPacket(SourceIdentity("file",key),DocumentMetadata(key,authors=("HF",)),
+        packet=DocumentPacket(DocumentIdentity("file",key),DocumentMetadata(key,authors=("HF",)),
             body.encode(),(Artifact("original",key+".txt","text/plain",body.encode()),),
             "full_text",Provenance("supplied-document",datetime.now(timezone.utc)))
         return library.save(LOCAL_OWNER,IntakeRequest(key,"reference",AdmissionPolicy.AUTO_SAVE,packet))
@@ -74,11 +74,11 @@ class ConsolidationTest(unittest.TestCase):
             lib=Library(i,db)
             one,two,rev,keep,remove=self.seed(lib)
             reg=SemanticRegistry(db)
-            original=lib.read_markdown(LOCAL_OWNER,two.source_id)
+            original=lib.read_markdown(LOCAL_OWNER,two.document_id)
             proposal=self.proposal(lib,keep,remove)
             self.assertEqual(proposal["state"],"succeeded")
             self.assertEqual(reg.taxonomy(LOCAL_OWNER,"reference")[0],rev)
-            self.assertEqual(reg.classification(LOCAL_OWNER,"reference",two.source_id).topic_ids,(remove.id,))
+            self.assertEqual(reg.classification(LOCAL_OWNER,"reference",two.document_id).topic_ids,(remove.id,))
             pending=consolidation.proposals(lib,LOCAL_OWNER,"reference")["items"]
             self.assertEqual(len(pending),1)
             self.assertFalse(pending[0]["stale"])
@@ -86,7 +86,7 @@ class ConsolidationTest(unittest.TestCase):
                 consolidation.apply(lib,LOCAL_OWNER,"reference",proposal["proposal_id"],"0"*64)
             applied=consolidation.apply(lib,LOCAL_OWNER,"reference",proposal["proposal_id"],proposal["digest"])
             self.assertEqual(applied["taxonomy_revision"],rev+1)
-            self.assertEqual(reg.classification(LOCAL_OWNER,"reference",two.source_id).topic_ids,(keep.id,))
+            self.assertEqual(reg.classification(LOCAL_OWNER,"reference",two.document_id).topic_ids,(keep.id,))
             _,tax=reg.taxonomy(LOCAL_OWNER,"reference")
             self.assertEqual(tax.resolve("USD stress"),(keep.id,))
             self.assertEqual(tax.resolve("#usd-funding"),(keep.id,))
@@ -96,7 +96,7 @@ class ConsolidationTest(unittest.TestCase):
             note=(self.vault/two.markdown_path).read_bytes()
             self.assertIn(b'"dollar-liquidity"',note)
             self.assertNotIn(b'"usd-funding"',note)
-            self.assertEqual(lib.read_markdown(LOCAL_OWNER,two.source_id),original)
+            self.assertEqual(lib.read_markdown(LOCAL_OWNER,two.document_id),original)
             self.assertEqual(db.execute("SELECT count(*) FROM delivery_events").fetchone()[0],2)
             self.assertEqual(db.execute("SELECT count(*) FROM semantic_jobs").fetchone()[0],2)
             self.assertEqual(consolidation.apply(lib,LOCAL_OWNER,"reference",proposal["proposal_id"],proposal["digest"])["state"],"applied")

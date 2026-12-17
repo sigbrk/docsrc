@@ -272,12 +272,12 @@ def _prompt_tokens(payload: dict) -> int:
     return sx_tokens(SYSTEM) + sx_tokens(_json(wire)) + sx_tokens(_json(schema)) + 256
 
 
-def _long_payload(db, collection: str, source_id: str, doc: dict,
+def _long_payload(db, collection: str, document_id: str, doc: dict,
                   topics: list[str | dict], budget: int) -> tuple[dict | None, sections.Section | None, str | None]:
     body = doc["text"]
     version = doc["version_id"]
     body_digest = sections.digest(body)
-    rows = sections.progress(db,collection,source_id,version)
+    rows = sections.progress(db,collection,document_id,version)
     start = rows[-1]["end_char"] if rows else 0
     if rows and (rows[0]["body_sha256"],rows[0]["total_chars"]) != (body_digest,len(body)):
         raise IntegrityError("verified source body differs from section progress")
@@ -364,11 +364,11 @@ def preflight(library, actor: Actor, collection: str, selection: Selection, *,
         for row in rows:
             checked += 1
             try:
-                check_publishable(library,actor,collection,row["source_id"],row["version_id"])
+                check_publishable(library,actor,collection,row["document_id"],row["version_id"])
             except (CoreError,OSError,ValueError) as exc:
                 failed += 1
                 if len(findings)<1000:
-                    findings.append({"source_id":row["source_id"],"version_id":row["version_id"],
+                    findings.append({"document_id":row["document_id"],"version_id":row["version_id"],
                                      "path":row["visible_markdown_path"],"reason":str(exc)[:2048]})
         offset += len(rows)
     return {"installation_id":library.installation.id,"collection":collection,
@@ -431,12 +431,12 @@ def prepare(library, actor: Actor, collection: str, selection: Selection, model:
             break
         for row in rows:
             examined += 1
-            raw = library.read_markdown(actor, row["source_id"], collection, version_id=row["version_id"])
+            raw = library.read_markdown(actor, row["document_id"], collection, version_id=row["version_id"])
             body = indexing_body(raw,row["kind"])
             doc = {"version_id": row["version_id"], "kind": row["kind"], "coverage": row["coverage"],
                    "title": row["metadata"]["title"], "date": row["date_key"], "text": body}
             tokens = sx_tokens(_json(doc))
-            has_progress = bool(sections.progress(library.db,collection,row["source_id"],row["version_id"]))
+            has_progress = bool(sections.progress(library.db,collection,row["document_id"],row["version_id"]))
             # The schema's document slots grow with the batch. Test the
             # exact wire estimate instead of failing an entire claim at the
             # final boundary. Avoid serializing a giant body with the entire
@@ -446,25 +446,25 @@ def prepare(library, actor: Actor, collection: str, selection: Selection, model:
             if not fits_alone:
                 if refresh:
                     if len(blocked)<100:
-                        blocked.append({"source_id":row["source_id"],"version_id":row["version_id"],
+                        blocked.append({"document_id":row["document_id"],"version_id":row["version_id"],
                                         "estimated_tokens":tokens,
                                         "reason":"existing_section_progress" if has_progress else "reindex_input_budget"})
                     continue
                 if long_candidate is None:
                     try:
-                        check_publishable(library,actor,collection,row["source_id"],row["version_id"],raw=raw)
+                        check_publishable(library,actor,collection,row["document_id"],row["version_id"],raw=raw)
                     except (CoreError,OSError,ValueError):
                         if len(blocked)<100:
-                            blocked.append({"source_id":row["source_id"],"version_id":row["version_id"],
+                            blocked.append({"document_id":row["document_id"],"version_id":row["version_id"],
                                             "estimated_tokens":tokens,"reason":"publication_blocked"})
                         continue
-                    candidate, part, reason = _long_payload(library.db,collection,row["source_id"],doc,topics,max_input_tokens)
+                    candidate, part, reason = _long_payload(library.db,collection,row["document_id"],doc,topics,max_input_tokens)
                     if candidate is not None:
                         long_candidate = (candidate, part)
                 else:
                     reason = None
                 if len(blocked) < 100:
-                    blocked.append({"source_id":row["source_id"],"version_id": row["version_id"], "estimated_tokens": tokens,
+                    blocked.append({"document_id":row["document_id"],"version_id": row["version_id"], "estimated_tokens": tokens,
                                     "reason": reason or "deferred_sections"})
                 continue
             payload["documents"].append(doc)
@@ -474,11 +474,11 @@ def prepare(library, actor: Actor, collection: str, selection: Selection, model:
                 stop = True
                 break
             try:
-                check_publishable(library,actor,collection,row["source_id"],row["version_id"],raw=raw)
+                check_publishable(library,actor,collection,row["document_id"],row["version_id"],raw=raw)
             except (CoreError,OSError,ValueError):
                 payload["documents"].pop()
                 if len(blocked)<100:
-                    blocked.append({"source_id":row["source_id"],"version_id":row["version_id"],
+                    blocked.append({"document_id":row["document_id"],"version_id":row["version_id"],
                                     "estimated_tokens":tokens,"reason":"publication_blocked"})
                 continue
             estimated = proposed
@@ -559,21 +559,21 @@ def publish_pending(library, actor: Actor, collection: str, *, limit: int = 128)
     library.recover()
     library.require_promotion_fence(collection)
     from .semantic_notes import publish
-    rows = library.db.execute("""SELECT c.source_id,c.version_id
-        FROM semantic_classifications c JOIN sources s ON (s.collection,s.id)=(c.collection,c.source_id)
+    rows = library.db.execute("""SELECT c.document_id,c.version_id
+        FROM semantic_classifications c JOIN documents s ON (s.collection,s.id)=(c.collection,c.document_id)
         JOIN semantic_taxonomies t ON t.collection=c.collection
-        LEFT JOIN semantic_note_projections p ON (p.collection,p.source_id)=(c.collection,c.source_id)
+        LEFT JOIN semantic_note_projections p ON (p.collection,p.document_id)=(c.collection,c.document_id)
         WHERE c.collection=? AND s.visibility='active' AND s.current_version_id=c.version_id
-        AND (p.source_id IS NULL OR p.version_id<>c.version_id OR p.job_id IS NOT c.job_id OR p.taxonomy_revision IS NOT t.revision)
-        ORDER BY c.source_id LIMIT ?""", (collection, limit)).fetchall()
+        AND (p.document_id IS NULL OR p.version_id<>c.version_id OR p.job_id IS NOT c.job_id OR p.taxonomy_revision IS NOT t.revision)
+        ORDER BY c.document_id LIMIT ?""", (collection, limit)).fetchall()
     count = 0
     failures = []
     for row in rows:
         try:
-            publish(library, actor, collection, row["source_id"], row["version_id"])
+            publish(library, actor, collection, row["document_id"], row["version_id"])
             count += 1
         except (ValueError, CoreError, OSError):
-            failures.append({"source_id": row["source_id"], "version_id": row["version_id"],
+            failures.append({"document_id": row["document_id"], "version_id": row["version_id"],
                              "error_code": "publication_failed"})
             # A partially published intent must settle before more writes.
             if library.db.execute("SELECT 1 FROM semantic_note_intents WHERE collection=?", (collection,)).fetchone():

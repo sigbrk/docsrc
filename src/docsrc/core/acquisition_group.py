@@ -18,7 +18,7 @@ from .library import Library
 from .prepared import encode_packets, decode_packet
 from .retention import require_identity, require_request, require_active
 from .tweet_reconciliation import choose_source
-from .models import DocumentPacket, SourceIdentity, fingerprint
+from .models import DocumentPacket, DocumentIdentity, fingerprint
 
 
 def _json(value: object) -> str:
@@ -76,18 +76,18 @@ def create_group(library: Library, actor: Actor, command: IntakeRequest, binding
     if packets is not None:
         for packet in packets:
             require_identity(library.db,command.collection,packet.identity)
-            source=library._source(command.collection,packet.identity)
+            source=library._document(command.collection,packet.identity)
             source,_,_=choose_source(library,command.collection,packet,source)
             if source is not None:
                 require_active(library.db,source["id"],command.collection)
     if cached is not None:
         for entry in cached:
-            identity=SourceIdentity(**entry["identity"])
+            identity=DocumentIdentity(**entry["identity"])
             require_identity(library.db,command.collection,identity)
-            owner=library.db.execute("SELECT source_id FROM versions WHERE id=?",(entry["cached_version"],)).fetchone()
+            owner=library.db.execute("SELECT document_id FROM versions WHERE id=?",(entry["cached_version"],)).fetchone()
             if owner is None:
                 raise IntegrityError("cached acquisition version is missing")
-            require_active(library.db,owner["source_id"],command.collection)
+            require_active(library.db,owner["document_id"],command.collection)
     work_id, plan = _store_packets(library, packets) if packets is not None else (None, cached)
     assert plan
     args = (actor.id, command.collection, command.request_id)
@@ -135,7 +135,7 @@ def finish_group(library: Library, actor: Actor, command: IntakeRequest) -> Mult
                 raise IntegrityError("completed acquisition group lost a child receipt")
             elif "cached_version" in entry:
                 receipt = library.reuse_acquisition(actor, command.collection, child["id"], child["binding"],
-                                                    entry["cached_version"], SourceIdentity(**entry["identity"]))
+                                                    entry["cached_version"], DocumentIdentity(**entry["identity"]))
             else:
                 if work is None:
                     raise IntegrityError("missing prepared acquisition bytes")

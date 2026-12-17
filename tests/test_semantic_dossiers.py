@@ -17,7 +17,7 @@ from docsrc.core.commands import Conflict, CoreError, IntakeRequest, LOCAL_OWNER
 from docsrc.core.deletion import delete, plan_delete, withdraw
 from docsrc.core.installation import initialize, open_installation
 from docsrc.core.library import Library
-from docsrc.core.models import AdmissionPolicy, Artifact, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity
+from docsrc.core.models import AdmissionPolicy, Artifact, DocumentMetadata, DocumentPacket, Provenance, DocumentIdentity
 from docsrc.core.semantic import Taxonomy, Topic
 from docsrc.core.semantic_provider import Inference
 from docsrc.core.semantic_registry import SemanticRegistry
@@ -44,7 +44,7 @@ class DossierTest(unittest.TestCase):
         self.other=Topic("b"*32,"trade","Trade","Trade flows")
 
     def save(self,lib,key,body,author="HF",collection="reference",request=None):
-        packet=DocumentPacket(SourceIdentity("file",key),DocumentMetadata(key,authors=(author,)),
+        packet=DocumentPacket(DocumentIdentity("file",key),DocumentMetadata(key,authors=(author,)),
             body.encode(),(Artifact("original",key+".txt","text/plain",body.encode()),),
             "full_text",Provenance("supplied-document",datetime.now(timezone.utc)))
         return lib.save(local_collection_actor(lib.db,collection),
@@ -139,15 +139,15 @@ class DossierTest(unittest.TestCase):
             self.assertEqual(state["state"],"stale")
             # The withdrawn source was not cited and its old version is no
             # longer current, but the original synthesis used its contents.
-            withdraw(lib,LOCAL_OWNER,revised.source_id,revised.version_id)
+            withdraw(lib,LOCAL_OWNER,revised.document_id,revised.version_id)
             self.assertEqual(dossiers.status(lib,LOCAL_OWNER,"reference")["total"],0)
             self.assertEqual(db.execute("SELECT count(*) FROM semantic_dossier_runs WHERE result IS NOT NULL").fetchone()[0],0)
             self.assertNotIn(b"Sensitive synthesis",page.read_bytes())
             p=self.prepare(lib)
             self.finish(lib,p,synthesis(first.version_id,"First source only."))
-            plan=plan_delete(lib,LOCAL_OWNER,first.source_id)
+            plan=plan_delete(lib,LOCAL_OWNER,first.document_id)
             self.assertTrue(plan["can_delete"],plan)
-            delete(lib,LOCAL_OWNER,first.source_id,plan["digest"])
+            delete(lib,LOCAL_OWNER,first.document_id,plan["digest"])
             self.assertFalse(page.exists())
             self.assertEqual(dossiers.status(lib,LOCAL_OWNER,"reference")["total"],0)
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
@@ -167,7 +167,7 @@ class DossierTest(unittest.TestCase):
             self.assertEqual(self.page().read_bytes(),original)
             self.assertEqual(self.prepare(lib)["state"],"cached")
             p=self.prepare(lib,model="openai:other")
-            withdraw(lib,LOCAL_OWNER,first.source_id,first.version_id)
+            withdraw(lib,LOCAL_OWNER,first.document_id,first.version_id)
             with self.assertRaises(Conflict):
                 self.finish(lib,p,synthesis(first.version_id))
             self.assertFalse(self.page().exists())
@@ -234,7 +234,7 @@ class DossierTest(unittest.TestCase):
             lib=Library(i,db)
             self.assertEqual(self.prepare(lib)["state"],"cached")
             self.assertEqual(dossiers.status(lib,LOCAL_OWNER,"reference")["items"][0]["state"],"fresh")
-            withdraw(lib,LOCAL_OWNER,first.source_id,first.version_id)
+            withdraw(lib,LOCAL_OWNER,first.document_id,first.version_id)
             self.assertEqual(dossiers.status(lib,LOCAL_OWNER,"reference")["total"],0)
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
 

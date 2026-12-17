@@ -96,9 +96,9 @@ def prepare(library, actor: Actor, collection: str, model: str, *, max_input_tok
     if library.db.execute("""SELECT 1 FROM semantic_taxonomy_proposals
         WHERE collection=? AND state='pending'""",(collection,)).fetchone():
         raise Conflict("apply or discard the existing consolidation proposal first")
-    counts={r[0]:r[1] for r in library.db.execute("""SELECT topic_id,count(DISTINCT source_id)
-        FROM (SELECT topic_id,source_id FROM semantic_topic_assignments WHERE collection=?
-        UNION ALL SELECT a.topic_id,p.source_id FROM semantic_section_topics a
+    counts={r[0]:r[1] for r in library.db.execute("""SELECT topic_id,count(DISTINCT document_id)
+        FROM (SELECT topic_id,document_id FROM semantic_topic_assignments WHERE collection=?
+        UNION ALL SELECT a.topic_id,p.document_id FROM semantic_section_topics a
         JOIN semantic_sections p ON (p.collection,p.job_id)=(a.collection,a.job_id)
         WHERE a.collection=?) GROUP BY topic_id""",(collection,collection))}
     payload={"topics":[{**asdict(t),"sources":counts.get(t.id,0)}

@@ -16,7 +16,7 @@ from docsrc.core.collections import create_collection
 from docsrc.core.commands import Actor, IntakeRequest
 from docsrc.core.installation import initialize, open_installation
 from docsrc.core.library import Library
-from docsrc.core.models import AdmissionPolicy, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity
+from docsrc.core.models import AdmissionPolicy, DocumentMetadata, DocumentPacket, Provenance, DocumentIdentity
 
 
 class CompletionTest(unittest.TestCase):
@@ -66,7 +66,7 @@ class CompletionTest(unittest.TestCase):
                     ("biology", "Alice", "science/biology"),
                     ("finance", "Bob", "markets")):
                 packet = DocumentPacket(
-                    SourceIdentity("fixture", collection),
+                    DocumentIdentity("fixture", collection),
                     DocumentMetadata("Example", authors=(author,), tags=(tag,)),
                     b"Fixture content.", (), "full_text",
                     Provenance("fixture", datetime.now(timezone.utc)))

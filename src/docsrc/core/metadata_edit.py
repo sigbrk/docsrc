@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class MetadataEdit:
-    source_id: str
+    document_id: str
     expected_version: str
     request_id: str
     title: str | None = None
@@ -42,8 +42,8 @@ def _check_tag_sections(library: Library, collection: str, edit: MetadataEdit, m
     if db.execute("SELECT 1 FROM semantic_jobs WHERE collection=? AND state='running'",(collection,)).fetchone():
         raise Conflict("settle the running semantic job before changing tags")
     ranges=db.execute("""SELECT DISTINCT body_sha256,total_chars FROM semantic_sections
-        WHERE collection=? AND source_id=? AND version_id=?""",
-        (collection,edit.source_id,edit.expected_version)).fetchall()
+        WHERE collection=? AND document_id=? AND version_id=?""",
+        (collection,edit.document_id,edit.expected_version)).fetchall()
     if not ranges:
         return
     from .semantic_pipeline import normalize_indexing_body
@@ -67,17 +67,17 @@ def preview_tag_revision(library: Library, actor: Actor, edit: MetadataEdit, col
         raise CoreError("tag management is not authorized")
     if any(v is not None for v in (edit.title,edit.authors,edit.published_at)) or edit.clear_date:
         raise ValueError("tag preview accepts only tag edits")
-    source=library.db.execute("SELECT current_version_id FROM sources WHERE collection=? AND id=? AND visibility='active'",
-                              (collection,edit.source_id)).fetchone()
+    source=library.db.execute("SELECT current_version_id FROM documents WHERE collection=? AND id=? AND visibility='active'",
+                              (collection,edit.document_id)).fetchone()
     if source is None or source[0]!=edit.expected_version:
         raise Conflict("current source version changed; preview again")
-    row,entries,_,metadata,body=read_representation(library,edit.source_id,edit.expected_version)
+    row,entries,_,metadata,body=read_representation(library,edit.document_id,edit.expected_version)
     updated=replace(metadata,tags=edit.tags)
     digest=revision_fingerprint(asdict(updated),row["coverage"],body,
         [{**{key:a[key] for key in ("role","name","media_type","sha256")},"bytes":a["size"]}
          for a in entries if a["role"]!="markdown"])
-    match=library.db.execute("SELECT id FROM versions WHERE source_id=? AND fingerprint=?",
-                              (edit.source_id,digest)).fetchone()
+    match=library.db.execute("SELECT id FROM versions WHERE document_id=? AND fingerprint=?",
+                              (edit.document_id,digest)).fetchone()
     if match and match["id"]!=edit.expected_version:
         raise Conflict("correction matches a historical version; explicit version restoration is not supported")
     _check_tag_sections(library,collection,edit,body)
@@ -90,15 +90,15 @@ def prepare_metadata_edit(library: Library, actor: Actor, edit: MetadataEdit,
     if not actor.can_manage_identity:
         raise CoreError("metadata management is not authorized")
     library.require_promotion_fence(collection)
-    source = library.db.execute("SELECT * FROM sources WHERE id=? AND collection=?",
-                                (edit.source_id,collection)).fetchone()
+    source = library.db.execute("SELECT * FROM documents WHERE id=? AND collection=?",
+                                (edit.document_id,collection)).fetchone()
     if source is None or source["visibility"]!="active":
         raise CoreError("source unavailable or withdrawn")
     prior = library.db.execute("SELECT 1 FROM requests WHERE actor=? AND collection=? AND id=?",
                                (actor.id,collection,edit.request_id)).fetchone()
     if not prior and source["current_version_id"] != edit.expected_version:
         raise Conflict("current version changed; inspect before correcting metadata")
-    packet = read_packet(library,edit.source_id,edit.expected_version)
+    packet = read_packet(library,edit.document_id,edit.expected_version)
     changes = {key:value for key,value in (("title",edit.title),("authors",edit.authors),("tags",edit.tags),
                ("published_at",edit.published_at)) if value is not None}
     if edit.clear_date:
@@ -109,8 +109,8 @@ def prepare_metadata_edit(library: Library, actor: Actor, edit: MetadataEdit,
                      provenance=Provenance("metadata-reconcile",datetime.now(timezone.utc),
                                            "explicit correction of "+edit.expected_version))
     if not prior:
-        match = library.db.execute("SELECT id FROM versions WHERE source_id=? AND fingerprint=?",
-                                   (edit.source_id,packet_fingerprint(packet))).fetchone()
+        match = library.db.execute("SELECT id FROM versions WHERE document_id=? AND fingerprint=?",
+                                   (edit.document_id,packet_fingerprint(packet))).fetchone()
         if match and match["id"] != edit.expected_version:
             raise Conflict("correction matches a historical version; explicit version restoration is not supported")
     if tag_only and not prior:
@@ -138,7 +138,7 @@ def _carry_tag_link_acknowledgements(library: Library, actor: Actor, collection:
     known=acks.get((receipt.markdown_path,old["sha256"]),set())|acks.get((old["path"],old["sha256"]),set())
     if not known:
         return
-    raw=library.read_markdown(actor,receipt.source_id,collection,version_id=receipt.version_id)
+    raw=library.read_markdown(actor,receipt.document_id,collection,version_id=receipt.version_id)
     retained=known&{target for target,_ in links(raw.decode("utf-8"))}
     key=(receipt.markdown_path,new["sha256"])
     if retained-acks.get(key,set()):
@@ -160,14 +160,14 @@ def correct_metadata(library: Library, actor: Actor, edit: MetadataEdit,
     if tag_only:
         _carry_tag_link_acknowledgements(library,actor,collection,edit,receipt)
     if tag_only and not defer_views:
-        row=library.db.execute("""SELECT v.kind,c.source_id FROM sources s JOIN versions v ON v.id=s.current_version_id
-            LEFT JOIN semantic_classifications c ON (c.collection,c.source_id,c.version_id)=(s.collection,s.id,v.id)
+        row=library.db.execute("""SELECT v.kind,c.document_id FROM documents s JOIN versions v ON v.id=s.current_version_id
+            LEFT JOIN semantic_classifications c ON (c.collection,c.document_id,c.version_id)=(s.collection,s.id,v.id)
             WHERE s.collection=? AND s.id=? AND s.current_version_id=?""",
-            (collection,receipt.source_id,receipt.version_id)).fetchone()
-        if row and (row["kind"]=="tweet" or row["source_id"] is not None):
+            (collection,receipt.document_id,receipt.version_id)).fetchone()
+        if row and (row["kind"]=="tweet" or row["document_id"] is not None):
             from .semantic_notes import publish
             try:
-                publish(library,actor,collection,receipt.source_id,receipt.version_id)
+                publish(library,actor,collection,receipt.document_id,receipt.version_id)
             except (CoreError,OSError,ValueError):
                 # Accepted metadata has committed; use ordinary publication recovery.
                 import logging

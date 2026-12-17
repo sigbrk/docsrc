@@ -4,7 +4,7 @@ from __future__ import annotations
 from .commands import Actor, Conflict, CoreError, IntakeRequest, Receipt, MultiReceipt, StageReceipt
 from .library import Library
 from .io_steps import IO, run_inline
-from .models import AcquisitionRequest, AdmissionPolicy, DocumentPacket, SourceIdentity, fingerprint
+from .models import AcquisitionRequest, AdmissionPolicy, DocumentPacket, DocumentIdentity, fingerprint
 from .retention import require_request, require_cache, require_identity, require_active
 from subprocess import TimeoutExpired
 from docsrc.acquisition.dispatch import MULTI_PROFILES, acquisition_cache_key, produce, request_fingerprint, validate_request
@@ -72,7 +72,7 @@ def acquire_steps(library: Library, actor: Actor, command: IntakeRequest, *, bef
         raise CoreError("explicit re-save requires a single known identity or finalized packet")
     if hint is not None:
         require_identity(db,command.collection,hint,resave_of=command.resave_of)
-        existing = library._source(command.collection,hint)
+        existing = library._document(command.collection,hint)
         if existing is not None:
             require_active(db,existing["id"],command.collection)
     cache_key = acquisition_cache_key(request, profile)
@@ -103,7 +103,7 @@ def acquire_steps(library: Library, actor: Actor, command: IntakeRequest, *, bef
         ).fetchone()
         if cached:
             return library.reuse_acquisition(actor, command.collection, command.request_id, binding,
-                                             cached["version_id"], SourceIdentity(cached["observed_namespace"],
+                                             cached["version_id"], DocumentIdentity(cached["observed_namespace"],
                                                                                 cached["observed_external_id"]),
                                              observation_assets=request.observation_assets)
     # A legacy-adopted native identity is already saved, even though it

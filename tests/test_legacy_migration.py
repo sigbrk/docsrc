@@ -16,7 +16,7 @@ from docsrc.core.commands import CoreError,Conflict,LOCAL_OWNER,IntakeRequest
 from docsrc.core.installation import initialize,open_installation
 from docsrc.core.library import Library
 from docsrc.core.legacy_migration import migrate
-from docsrc.core.models import Artifact,DocumentPacket,DocumentMetadata,Provenance,SourceIdentity,AdmissionPolicy
+from docsrc.core.models import Artifact,DocumentPacket,DocumentMetadata,Provenance,DocumentIdentity,AdmissionPolicy
 from docsrc.core.catalog import Catalog,Selection
 from docsrc.core.obsidian import local_embed,public_preview
 from docsrc.core.intake import acquire
@@ -135,7 +135,7 @@ class MigrationTest(unittest.TestCase):
             plan=migrate(lib,LOCAL_OWNER,"reference",**opts)
             self.assertTrue(plan["can_apply"],plan["issues"])
             receipt=migrate(lib,LOCAL_OWNER,"reference",apply=True,confirm=plan["digest"],**opts)["imported"][0]
-            sid,vid=receipt["source_id"],receipt["version_id"]
+            sid,vid=receipt["document_id"],receipt["version_id"]
             accepted=lib.read_markdown(LOCAL_OWNER,sid)
             self.assertEqual(accepted,raw)
             with patch("docsrc.acquisition.tweet.live_http",side_effect=AssertionError("no fetch")):
@@ -285,15 +285,15 @@ class MigrationTest(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM versions").fetchone()[0],2)
             by_note={r["legacy_note"]:r for r in result["imported"]}
             d=by_note[doc];t=by_note[tweet]
-            self.assertEqual(lib.read_artifact(LOCAL_OWNER,d["source_id"],d["version_id"],"legacy_note","paper.md"),note)
-            self.assertEqual(lib.read_artifact(LOCAL_OWNER,d["source_id"],d["version_id"],"original","paper.pdf"),raw)
-            text=lib.read_markdown(LOCAL_OWNER,d["source_id"]).decode()
+            self.assertEqual(lib.read_artifact(LOCAL_OWNER,d["document_id"],d["version_id"],"legacy_note","paper.md"),note)
+            self.assertEqual(lib.read_artifact(LOCAL_OWNER,d["document_id"],d["version_id"],"original","paper.pdf"),raw)
+            text=lib.read_markdown(LOCAL_OWNER,d["document_id"]).decode()
             self.assertIn("Exact old text.",text)
             self.assertNotIn("[[reference/documents/raw/paper.pdf",text)
-            self.assertEqual(db.execute("SELECT external_id FROM sources WHERE id=?",(t["source_id"],)).fetchone()[0],"123")
+            self.assertEqual(db.execute("SELECT external_id FROM documents WHERE id=?",(t["document_id"],)).fetchone()[0],"123")
             roles={a["role"] for a in lib._artifacts(t["version_id"])}
             self.assertTrue({"legacy_capture","legacy_alias","original","media","legacy_registry"}<=roles)
-            self.assertEqual(lib.read_artifact(LOCAL_OWNER,t["source_id"],t["version_id"],"legacy_note","canonical.md"),tw)
+            self.assertEqual(lib.read_artifact(LOCAL_OWNER,t["document_id"],t["version_id"],"legacy_note","canonical.md"),tw)
             self.assertEqual(len(Catalog(lib).rows(LOCAL_OWNER,Selection(tags=("history",)),"reference")),1)
         after={str(p.relative_to(self.vault)):digest(p.read_bytes()) for p in (self.vault/"reference").rglob("*") if p.is_file()}
         self.assertEqual(before,after)
@@ -345,12 +345,12 @@ class MigrationTest(unittest.TestCase):
             d=by_note[doc];t=by_note[tweet]
             self.assertEqual(d["markdown_path"],doc)
             self.assertEqual(t["markdown_path"],tweet)
-            self.assertEqual(lib.read_markdown(LOCAL_OWNER,d["source_id"]),note)
-            self.assertEqual(lib.read_markdown(LOCAL_OWNER,t["source_id"]),tw)
+            self.assertEqual(lib.read_markdown(LOCAL_OWNER,d["document_id"]),note)
+            self.assertEqual(lib.read_markdown(LOCAL_OWNER,t["document_id"]),tw)
             paths={a["role"]:a["path"] for a in lib._artifacts(d["version_id"])}
             self.assertEqual(paths["original"],"reference/documents/raw/paper.pdf")
             self.assertNotIn("legacy_note",paths)
-            self.assertIn("docsrc-asset:"+digest(raw),read_packet(lib,d["source_id"],d["version_id"]).markdown.decode())
+            self.assertIn("docsrc-asset:"+digest(raw),read_packet(lib,d["document_id"],d["version_id"]).markdown.decode())
             tpaths={a["role"]:a["path"] for a in lib._artifacts(t["version_id"])}
             self.assertEqual(tpaths["media"],"reference/tweets/assets/photo.png")
             self.assertEqual(tpaths["legacy_alias"],"reference/tweets/posts/alias.md")
@@ -359,21 +359,21 @@ class MigrationTest(unittest.TestCase):
                 dupe=acquire(lib,LOCAL_OWNER,IntakeRequest("adopted-tweet-reuse","reference",AdmissionPolicy.AUTO_SAVE,
                                                            AcquisitionRequest(URL,profile="tweet")))
                 self.assertEqual(dupe.status,"duplicate")
-                self.assertEqual(dupe.source_id,t["source_id"])
+                self.assertEqual(dupe.document_id,t["document_id"])
                 result=local_embed(lib,LOCAL_OWNER,"reference",URL,action="save",request_id="adopted-embed",
                                    expected_installation=i.id,media="all",vault=self.vault,note="Personal Folder/Note.md")
                 self.assertEqual(result["vault_path"],tweet)
                 self.assertIn("../reference/tweets/assets/photo.png",result["markdown"])
-            self.assertEqual(db.execute("SELECT count(*) FROM sources").fetchone()[0],2)
+            self.assertEqual(db.execute("SELECT count(*) FROM documents").fetchone()[0],2)
             # Explicit edits use native versioning but do not move the note.
-            edit=correct_metadata(lib,LOCAL_OWNER,MetadataEdit(d["source_id"],d["version_id"],"adopted-edit",title="Updated title"))
+            edit=correct_metadata(lib,LOCAL_OWNER,MetadataEdit(d["document_id"],d["version_id"],"adopted-edit",title="Updated title"))
             self.assertEqual(edit.markdown_path,doc)
             self.assertIn(b'Updated title',(self.vault/doc).read_bytes())
-            self.assertEqual(lib.read_markdown(LOCAL_OWNER,d["source_id"],version_id=d["version_id"]),note)
+            self.assertEqual(lib.read_markdown(LOCAL_OWNER,d["document_id"],version_id=d["version_id"]),note)
             self.assertEqual(next(a["path"] for a in lib._artifacts(edit.version_id) if a["role"]=="original"),
                              "reference/documents/raw/paper.pdf")
-            self.assertIn("Updated title",read_packet(lib,d["source_id"],edit.version_id).metadata.title)
-            self.assertTrue(plan_delete(lib,LOCAL_OWNER,d["source_id"])["can_delete"])
+            self.assertIn("Updated title",read_packet(lib,d["document_id"],edit.version_id).metadata.title)
+            self.assertTrue(plan_delete(lib,LOCAL_OWNER,d["document_id"])["can_delete"])
             pages=refresh(lib,"reference",enable=True)
             self.assertTrue(pages["enabled"])
             self.assertTrue(any("photo.png" in p.read_text() for p in (self.vault/"reference"/"views"/"authors").rglob("*.md")))
@@ -409,8 +409,8 @@ class MigrationTest(unittest.TestCase):
             self.assertTrue(next(a["path"] for a in lib._artifacts(d["version_id"]) if a["role"]=="original").startswith(".docsrc/assets/"))
             self.assertEqual(next(a["path"] for a in lib._artifacts(t["version_id"]) if a["role"]=="original"),moved.relative_to(self.vault).as_posix())
             self.assertEqual(next(a["path"] for a in lib._artifacts(t["version_id"]) if a["role"]=="legacy_capture"),new_capture.relative_to(self.vault).as_posix())
-            self.assertEqual(lib.read_markdown(LOCAL_OWNER,d["source_id"]),note)
-            self.assertEqual(lib.read_markdown(LOCAL_OWNER,t["source_id"]),tw)
+            self.assertEqual(lib.read_markdown(LOCAL_OWNER,d["document_id"]),note)
+            self.assertEqual(lib.read_markdown(LOCAL_OWNER,t["document_id"]),tw)
         self.assertTrue(compare(before,snapshot(self.vault))["ok"])
 
     def test_missing_evidence_reports_hash_and_never_masks_a_present_mismatch(self):
@@ -462,10 +462,10 @@ class MigrationTest(unittest.TestCase):
             self.assertEqual(len(result["imported"]),2)
             d=next(x for x in result["imported"] if x["legacy_note"]==doc)
             t=next(x for x in result["imported"] if x["legacy_note"]==tweet)
-            self.assertEqual(lib.read_markdown(LOCAL_OWNER,d["source_id"]),note)
-            self.assertEqual(lib.read_markdown(LOCAL_OWNER,t["source_id"]),tw)
-            packet=read_packet(lib,d["source_id"],d["version_id"])
-            self.assertEqual(packet.identity,SourceIdentity("file",digest(raw)))
+            self.assertEqual(lib.read_markdown(LOCAL_OWNER,d["document_id"]),note)
+            self.assertEqual(lib.read_markdown(LOCAL_OWNER,t["document_id"]),tw)
+            packet=read_packet(lib,d["document_id"],d["version_id"])
+            self.assertEqual(packet.identity,DocumentIdentity("file",digest(raw)))
             self.assertNotIn("original",{a.role for a in packet.assets})
             evidence=json.loads(next(a.data for a in packet.assets if a.role=="legacy_registry"))
             self.assertEqual(evidence["missing_evidence"][0]["sha256"],digest(raw))
@@ -502,10 +502,10 @@ class MigrationTest(unittest.TestCase):
             self.assertEqual(len(result["imported"]),2)
             records={x["legacy_note"]:x for x in result["imported"]}
             for rel,body in ((doc,note),(book,book_note)):
-                self.assertEqual(lib.read_markdown(LOCAL_OWNER,records[rel]["source_id"]),body)
-            d=read_packet(lib,records[doc]["source_id"],records[doc]["version_id"])
-            b=read_packet(lib,records[book]["source_id"],records[book]["version_id"])
-            self.assertEqual(d.identity,SourceIdentity("file",digest(raw)))
+                self.assertEqual(lib.read_markdown(LOCAL_OWNER,records[rel]["document_id"]),body)
+            d=read_packet(lib,records[doc]["document_id"],records[doc]["version_id"])
+            b=read_packet(lib,records[book]["document_id"],records[book]["version_id"])
+            self.assertEqual(d.identity,DocumentIdentity("file",digest(raw)))
             self.assertEqual(b.identity.namespace,"legacy_ingest")
             self.assertEqual(json.loads(next(a.data for a in b.assets if a.role=="legacy_registry"))["shared_file_identity"]["external_id"],digest(raw))
             for receipt in records.values():
@@ -614,10 +614,10 @@ class MigrationTest(unittest.TestCase):
             assets=lib._artifacts(receipt["version_id"])
             original=next(x for x in assets if x["role"]=="legacy_note")
             self.assertEqual(original["name"],digest(note)+".md")
-            self.assertEqual(lib.read_artifact(LOCAL_OWNER,receipt["source_id"],receipt["version_id"],
+            self.assertEqual(lib.read_artifact(LOCAL_OWNER,receipt["document_id"],receipt["version_id"],
                                                "legacy_note",original["name"]),note)
             evidence=next(x for x in assets if x["role"]=="legacy_registry")
-            data=json.loads(lib.read_artifact(LOCAL_OWNER,receipt["source_id"],receipt["version_id"],
+            data=json.loads(lib.read_artifact(LOCAL_OWNER,receipt["document_id"],receipt["version_id"],
                                               "legacy_registry",evidence["name"]))
             self.assertEqual(data["rows"]["tweet_catalog"][0]["note_path"],renamed[:-3])
         self.assertTrue(compare(before,snapshot(self.vault))["ok"])
@@ -665,7 +665,7 @@ class MigrationTest(unittest.TestCase):
             self.assertTrue(plan["can_apply"],plan["issues"])
             result=migrate(lib,LOCAL_OWNER,"reference",vault=self.vault,apply=True,confirm=plan["digest"])
             doc=next(x for x in result["imported"] if x["legacy_note"]=="reference/documents/paper.md")
-            self.assertEqual(lib.read_artifact(LOCAL_OWNER,doc["source_id"],doc["version_id"],"section","chapter.md"),b"# Chapter\n")
+            self.assertEqual(lib.read_artifact(LOCAL_OWNER,doc["document_id"],doc["version_id"],"section","chapter.md"),b"# Chapter\n")
 
     def test_cli_apply_automatically_audits_full_reference(self):
         self.document()
@@ -754,7 +754,7 @@ class ObsidianBridgeTest(unittest.TestCase):
             root=Path(folder);state=root/"state";vault=root/"vault";vault.mkdir()
             initialize(state,vault/"Docsrc")
             media=Artifact("media","photo.png","image/png",PNG)
-            packet=DocumentPacket(SourceIdentity("tweet_status","123"),DocumentMetadata("Tweet by Alice",source_url=URL,authors=("Alice",)),
+            packet=DocumentPacket(DocumentIdentity("tweet_status","123"),DocumentMetadata("Tweet by Alice",source_url=URL,authors=("Alice",)),
                 ("Tweet body.\n\n![[docsrc-asset:"+media.digest+"]]\n").encode(),(media,),"partial",
                 Provenance("fixture",datetime.now(timezone.utc)))
             with open_installation(state) as (i,db):

@@ -6,7 +6,7 @@ from .html_text import PageText
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
 from docsrc.core.commands import CoreError
-from docsrc.core.models import AcquisitionRequest, Artifact, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity
+from docsrc.core.models import AcquisitionRequest, Artifact, DocumentMetadata, DocumentPacket, Provenance, DocumentIdentity
 from .network import Redirect, clean_url, fetch
 from .render import markdown_text
 from .attribution import deterministic_web_author
@@ -64,7 +64,7 @@ def website(request: AcquisitionRequest) -> DocumentPacket:
     if media == "application/pdf":
         from dataclasses import replace
         packet = document(asset)
-        return replace(packet, identity=SourceIdentity("web", url),
+        return replace(packet, identity=DocumentIdentity("web", url),
                        metadata=replace(packet.metadata, source_url=url),
                        provenance=Provenance("web-pdf-text-layer", datetime.now(timezone.utc)))
     if media == "text/plain":
@@ -88,7 +88,7 @@ def website(request: AcquisitionRequest) -> DocumentPacket:
         published = parser.metadata.get("article:published_time") or parser.metadata.get("date")
     if not body or "\x00" in body:
         raise CoreError("no readable web content; nothing saved")
-    identity = SourceIdentity("web", url) if url else SourceIdentity("file", asset.digest)
+    identity = DocumentIdentity("web", url) if url else DocumentIdentity("file", asset.digest)
     title = (title or asset.name).encode()[:4096].decode("utf-8", errors="ignore")
     return DocumentPacket(
         identity, DocumentMetadata(title, source_url=url, authors=authors, published_at=published),

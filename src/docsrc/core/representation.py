@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING
 
 from .commands import CoreError, IntegrityError
 from .filesystem import verify
-from .models import Artifact, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity, sha256
+from .models import Artifact, DocumentMetadata, DocumentPacket, Provenance, DocumentIdentity, sha256
 
 if TYPE_CHECKING:
     from .library import Library
@@ -41,7 +41,7 @@ def legacy_projection(library: Library, artifacts, markdown: bytes) -> dict | No
             if (set(value)!={"format","identity","markdown_sha256","logical_markdown","legacy_path"}
                     or not isinstance(value["logical_markdown"],str) or not value["logical_markdown"].strip()):
                 raise ValueError("invalid adopted representation")
-            SourceIdentity(**value["identity"])
+            DocumentIdentity(**value["identity"])
             found.append(value)
         except (ValueError,TypeError,KeyError) as exc:
             raise IntegrityError("invalid legacy Markdown representation") from exc
@@ -67,10 +67,10 @@ def logical_body(library: Library, version_id: str, markdown: bytes, markdown_pa
     return restore_asset_links(strip_markdown_frontmatter(markdown.decode("utf-8")),paths)
 
 
-def read_representation(library: Library, source_id: str, version_id: str) -> tuple[sqlite3.Row,list[sqlite3.Row],SourceIdentity,DocumentMetadata,bytes]:
+def read_representation(library: Library, document_id: str, version_id: str) -> tuple[sqlite3.Row,list[sqlite3.Row],DocumentIdentity,DocumentMetadata,bytes]:
     """Read the verified logical note and manifests without loading its originals."""
-    row = library.db.execute("SELECT * FROM versions WHERE source_id=? AND id=?",
-                             (source_id, version_id)).fetchone()
+    row = library.db.execute("SELECT * FROM versions WHERE document_id=? AND id=?",
+                             (document_id, version_id)).fetchone()
     if row is None:
         raise CoreError("unknown source version")
     artifacts = library._artifacts(version_id)
@@ -80,7 +80,7 @@ def read_representation(library: Library, source_id: str, version_id: str) -> tu
     data = verify(library._path(note["path"]), note["sha256"], note["size"])
     legacy=legacy_projection(library,artifacts,data)
     if legacy is not None:
-        identity=SourceIdentity(**legacy["identity"])
+        identity=DocumentIdentity(**legacy["identity"])
         body=legacy["logical_markdown"]
     else:
         content=data.decode("utf-8")
@@ -90,8 +90,8 @@ def read_representation(library: Library, source_id: str, version_id: str) -> tu
         try:
             fields = {key: json.loads(value) for line in header.splitlines()[1:]
                       for key, value in [line.split(": ", 1)]}
-            identity = SourceIdentity(fields["source_namespace"], fields["source_external_id"])
-            if fields["docsrc_source_id"] != source_id or fields["docsrc_version_id"] != version_id:
+            identity = DocumentIdentity(fields["source_namespace"], fields["source_external_id"])
+            if fields["docsrc_source_id"] != document_id or fields["docsrc_version_id"] != version_id:
                 raise IntegrityError("managed version identity mismatch")
         except (KeyError, ValueError) as exc:
             raise IntegrityError("invalid managed version header") from exc
@@ -104,9 +104,9 @@ def read_representation(library: Library, source_id: str, version_id: str) -> tu
     return row,artifacts,identity,meta,body.encode()
 
 
-def read_packet(library: Library, source_id: str, version_id: str) -> DocumentPacket:
+def read_packet(library: Library, document_id: str, version_id: str) -> DocumentPacket:
     """Internal boundary; callers must authorize the collection first."""
-    row,artifacts,identity,metadata,body=read_representation(library,source_id,version_id)
+    row,artifacts,identity,metadata,body=read_representation(library,document_id,version_id)
     assets = tuple(Artifact(a["role"], a["name"], a["media_type"],
                             verify(library._path(a["path"]), a["sha256"], a["size"]))
                    for a in artifacts if a["role"] != "markdown")

@@ -13,7 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
 from docsrc.acquisition.network import clean_url
 from docsrc.core.admission_policy import PolicyOverride,SourcePolicy,legacy_override
 from docsrc.core.models import (
-    AcquisitionRequest, AdmissionPolicy, DocumentMetadata, DocumentPacket, SourceIdentity,
+    AcquisitionRequest, AdmissionPolicy, DocumentMetadata, DocumentPacket, DocumentIdentity,
 )
 
 Fetcher = Callable[[str, int, str], bytes]
@@ -22,6 +22,25 @@ Coverage = Literal["complete_window", "provider_window", "continuation"]
 
 class Config(BaseModel):
     model_config = ConfigDict(extra="forbid")
+
+
+class SourceSelection(Config):
+    """Request/view-only fence for the collection source identity."""
+    id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    revision: int = Field(ge=1)
+
+
+class SourceMetadata(Config):
+    # These fields are accepted and projected on connector settings, but
+    # persisted solely in the directory, never in committed definitions.
+    monitoring_reason: str = Field(default="", max_length=2048)
+    source_identity: SourceSelection | None = None
+
+    @model_validator(mode="after")
+    def valid_source_metadata(self):
+        if any(ord(c)<32 and c not in "\n\t\r" for c in self.monitoring_reason):
+            raise ValueError("invalid monitoring reason")
+        return self
 
 
 class PollBudget(Config):
@@ -89,7 +108,7 @@ class Discovery:
     provider_item_id: str
     revision_key: str
     observed_at: datetime
-    identity: SourceIdentity
+    identity: DocumentIdentity
     metadata: DocumentMetadata
     admission: AdmissionPolicy
     input: AcquisitionRequest | DocumentPacket

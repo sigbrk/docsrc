@@ -177,13 +177,13 @@ def _archive_candidates(library, adoption, files, archive):
         selected.append(entry)
     return sorted(selected,key=lambda x:x["path"]),sorted(kept,key=lambda x:x["path"])
 
-def _current_notes(library, source_id: str | None = None):
-    sql = """SELECT s.id AS source_id,v.id AS version_id,v.kind,a.path,a.sha256,a.size
-        FROM sources s JOIN versions v ON v.id=s.current_version_id
+def _current_notes(library, document_id: str | None = None):
+    sql = """SELECT s.id AS document_id,v.id AS version_id,v.kind,a.path,a.sha256,a.size
+        FROM documents s JOIN versions v ON v.id=s.current_version_id
         JOIN artifacts a ON a.version_id=v.id AND a.role='markdown'
         WHERE s.collection='reference' AND s.visibility='active'"""
-    return list(library.db.execute(sql+(" AND s.id=?" if source_id is not None else "")+" ORDER BY a.path",
-                                   (source_id,) if source_id is not None else ()))
+    return list(library.db.execute(sql+(" AND s.id=?" if document_id is not None else "")+" ORDER BY a.path",
+                                   (document_id,) if document_id is not None else ()))
 
 def _target(raw):
     value=unquote(raw.strip())
@@ -227,7 +227,7 @@ def _replace_links(markdown, replacements):
     return "".join(out),used
 
 def _repair_book(library,row,targets):
-    packet=read_packet(library,row["source_id"],row["version_id"])
+    packet=read_packet(library,row["document_id"],row["version_id"])
     by_digest={a.digest:a for a in packet.assets}
     evidence=next((json.loads(a.data) for a in packet.assets if a.role=="legacy_registry"),{})
     vault=library.installation.library
@@ -317,7 +317,7 @@ def _repair_book(library,row,targets):
     revised=replace(packet,markdown=text.encode(),assets=(*packet.assets,*additions,
                     Artifact("legacy_link_repair",row["version_id"]+".json","application/json",_json(record))),
                     provenance=provenance)
-    plan={"path":row["path"],"source_id":row["source_id"],"base_version":row["version_id"],
+    plan={"path":row["path"],"source_id":row["document_id"],"base_version":row["version_id"],
           "base_sha256":row["sha256"],"repairs":repairs,"new_media":len(additions),
           "fingerprint":packet_fingerprint(revised)}
     return plan,revised
@@ -420,7 +420,7 @@ def cleanup(library, actor, collection, *, archive: Path, apply=False, confirm=N
             raise Conflict("book repair changed since confirmed plan")
         receipt=library.save(actor,IntakeRequest("legacy-link-repair-"+fingerprint(repair),
                     collection,AdmissionPolicy.AUTO_SAVE,packet))
-        if receipt.source_id!=repair["source_id"] or receipt.markdown_path!=repair["path"]:
+        if receipt.document_id!=repair["source_id"] or receipt.markdown_path!=repair["path"]:
             raise IntegrityError("book repair changed source identity or path")
         library._verify_version(receipt.version_id)
         library._verify_version(repair["base_version"])

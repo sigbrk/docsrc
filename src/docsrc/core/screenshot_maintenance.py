@@ -16,8 +16,8 @@ MAX_FINDINGS = 1000
 def audit_screenshots(library, actor: Actor, collection: str, *, author: str | None = None) -> dict:
     actor.require(collection)
     rows = library.db.execute("""
-        SELECT s.id AS source_id,v.id AS version_id,a.name,a.sha256
-        FROM sources s JOIN versions v ON v.id=s.current_version_id
+        SELECT s.id AS document_id,v.id AS version_id,a.name,a.sha256
+        FROM documents s JOIN versions v ON v.id=s.current_version_id
         JOIN artifacts a ON a.version_id=v.id AND a.role='screenshot_extraction'
         WHERE s.collection=? AND s.visibility='active'
         ORDER BY s.id,a.name
@@ -28,7 +28,7 @@ def audit_screenshots(library, actor: Actor, collection: str, *, author: str | N
     count = 0
     for row in rows:
         try:
-            data = library.read_artifact(actor,row["source_id"],row["version_id"],
+            data = library.read_artifact(actor,row["document_id"],row["version_id"],
                                          "screenshot_extraction",row["name"],collection)
             evidence = json.loads(data)
             post = evidence["post"]
@@ -38,10 +38,10 @@ def audit_screenshots(library, actor: Actor, collection: str, *, author: str | N
             key = post.get("author_key") or ""
             if author and author.lstrip("@").casefold() != key.lstrip("@").casefold():
                 continue
-            entry = {"source_id":row["source_id"],"version_id":row["version_id"],
+            entry = {"document_id":row["document_id"],"version_id":row["version_id"],
                      "author":post.get("author"),"handle":post.get("handle"),
                      "timestamp":post.get("timestamp"),"timestamp_raw":post.get("timestamp_raw")}
-            groups[digest][row["source_id"]] = entry
+            groups[digest][row["document_id"]] = entry
             def walk(value, relation="focal", depth=0):
                 if not isinstance(value,dict) or depth > 4:
                     return
@@ -57,7 +57,7 @@ def audit_screenshots(library, actor: Actor, collection: str, *, author: str | N
             walk(post)
             count += 1
         except (CoreError,ValueError,KeyError,TypeError,AttributeError):
-            errors.append({"source_id":row["source_id"],"version_id":row["version_id"],"artifact":row["name"]})
+            errors.append({"document_id":row["document_id"],"version_id":row["version_id"],"artifact":row["name"]})
     splits = [{"image_sha256":digest,"sources":list(entries.values())}
               for digest,entries in sorted(groups.items()) if len(entries)>1]
     return {"observations":count,"date_findings":dates[:MAX_FINDINGS],"date_count":len(dates),
@@ -66,13 +66,13 @@ def audit_screenshots(library, actor: Actor, collection: str, *, author: str | N
             "note":"Multiple independent timeline posts can legitimately share a screenshot; review candidates, not automatic merges."}
 
 
-def stage_reprocess(library, actor: Actor, collection: str, source_id: str, version_id: str,
+def stage_reprocess(library, actor: Actor, collection: str, document_id: str, version_id: str,
                     model: str, request_id: str, image_sha256: str | None = None):
     actor.require(collection,save=True)
     if not actor.can_review or not actor.can_manage_identity:
         raise CoreError("screenshot repair requires owner permission")
-    source = library.db.execute("SELECT current_version_id,visibility FROM sources WHERE id=? AND collection=?",
-                                (source_id,collection)).fetchone()
+    source = library.db.execute("SELECT current_version_id,visibility FROM documents WHERE id=? AND collection=?",
+                                (document_id,collection)).fetchone()
     if source is None or source["visibility"]!="active":
         raise CoreError("unknown or withdrawn source")
     if source["current_version_id"]!=version_id:
@@ -83,7 +83,7 @@ def stage_reprocess(library, actor: Actor, collection: str, source_id: str, vers
     if len(images)!=1:
         raise CoreError("select one retained screenshot using --image-sha256")
     item=images[0]
-    data=library.read_artifact(actor,source_id,version_id,"original",item["name"],collection)
+    data=library.read_artifact(actor,document_id,version_id,"original",item["name"],collection)
     request=AcquisitionRequest(file=Artifact("original",item["name"],item["media_type"],data),
                                profile="tweet-screenshot",vision_model=model,reprocess=True,
                                tags=tuple(metadata.get("tags") or ()))

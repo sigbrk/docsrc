@@ -56,7 +56,7 @@ class AcquisitionIntakeTest(unittest.TestCase):
                 again = acquire(lib, LOCAL_OWNER, cmd("reprocess", replace(item, reprocess=True)))
                 processor.assert_called_once()
                 self.assertEqual(again.version_id, first.version_id)
-            self.assertEqual(lib.read_artifact(LOCAL_OWNER, first.source_id, first.version_id,
+            self.assertEqual(lib.read_artifact(LOCAL_OWNER, first.document_id, first.version_id,
                                                "original", "fixture.txt"), b"exact original")
 
     def test_web_retrieval_exact_bytes_and_replay(self) -> None:
@@ -68,9 +68,9 @@ class AcquisitionIntakeTest(unittest.TestCase):
                 first = acquire(lib, LOCAL_OWNER, cmd("web", item))
                 self.assertEqual(acquire(lib, LOCAL_OWNER, cmd("web", item)), first)
                 fetch.assert_called_once()
-                self.assertEqual(lib.read_artifact(LOCAL_OWNER, first.source_id, first.version_id,
+                self.assertEqual(lib.read_artifact(LOCAL_OWNER, first.document_id, first.version_id,
                                                    "original", "response.html"), page)
-                current = lib.read_markdown(LOCAL_OWNER, first.source_id).decode()
+                current = lib.read_markdown(LOCAL_OWNER, first.document_id).decode()
                 self.assertIn("Article text", current)
                 self.assertNotIn("evil()", current)
                 self.assertNotIn("menu", current)
@@ -165,10 +165,10 @@ class AcquisitionIntakeTest(unittest.TestCase):
         with open_installation(self.state) as (i, db):
             lib = Library(i, db)
             result = acquire(lib, LOCAL_OWNER, cmd("pdf", item))
-            self.assertIn(b"Synthetic source text", lib.read_markdown(LOCAL_OWNER, result.source_id))
-            self.assertIn(b"## Page 1", lib.read_markdown(LOCAL_OWNER, result.source_id))
+            self.assertIn(b"Synthetic source text", lib.read_markdown(LOCAL_OWNER, result.document_id))
+            self.assertIn(b"## Page 1", lib.read_markdown(LOCAL_OWNER, result.document_id))
             self.assertEqual(lib.list(LOCAL_OWNER)[0]["coverage"], "partial")
-            self.assertEqual(lib.read_artifact(LOCAL_OWNER, result.source_id, result.version_id,
+            self.assertEqual(lib.read_artifact(LOCAL_OWNER, result.document_id, result.version_id,
                                                "original", "paper.pdf"), bytes(pdf))
 
     def test_format_checks_and_missing_dependencies(self) -> None:

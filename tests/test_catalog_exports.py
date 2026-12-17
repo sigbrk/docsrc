@@ -16,13 +16,13 @@ from docsrc.core.commands import Actor, Conflict, CoreError, IntegrityError, Int
 from docsrc.core.installation import initialize, open_installation
 from docsrc.core.library import Library
 from docsrc.core.metadata_edit import MetadataEdit, correct_metadata
-from docsrc.core.models import AdmissionPolicy, Artifact, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity, sha256
+from docsrc.core.models import AdmissionPolicy, Artifact, DocumentMetadata, DocumentPacket, Provenance, DocumentIdentity, sha256
 from docsrc.export.service import ExportOptions, prepare_export, commit_checkpoint
 
 
 def packet(key: str, title: str, body: str, *, authors=(), tags=(), published=None) -> DocumentPacket:
     original=Artifact("original",key+".txt","text/plain",body.encode())
-    return DocumentPacket(SourceIdentity("file",key),DocumentMetadata(title,authors=tuple(authors),tags=tuple(tags),
+    return DocumentPacket(DocumentIdentity("file",key),DocumentMetadata(title,authors=tuple(authors),tags=tuple(tags),
                           published_at=published),body.encode(),(original,),"full_text",
                           Provenance("supplied-document",datetime.now(timezone.utc)))
 
@@ -50,12 +50,12 @@ class CatalogExportTest(unittest.TestCase):
             saved=self.save(lib,"book",book)
             with patch.object(lib,"read_markdown",side_effect=AssertionError("unexpected book read")):
                 result=Catalog(lib).search(LOCAL_OWNER,dashboard_preview=lambda *_: self.fail("book preview"))["items"][0]
-            self.assertEqual(result["source_id"],saved.source_id)
+            self.assertEqual(result["document_id"],saved.document_id)
             self.assertEqual(result["kind"],"book")
             self.assertEqual(result["metadata"]["title"],"A book")
             self.assertEqual(result["version_count"],1)
             self.assertNotIn("preview",result)
-            self.assertIn(b"Book contents",lib.read_markdown(LOCAL_OWNER,saved.source_id))
+            self.assertIn(b"Book contents",lib.read_markdown(LOCAL_OWNER,saved.document_id))
 
     def test_library_autocomplete_includes_known_paths_and_is_collection_scoped(self):
         with open_installation(self.state) as (i,db):
@@ -81,7 +81,7 @@ class CatalogExportTest(unittest.TestCase):
                 record=Artifact("tweet_record","timeline-content.json","application/json",json.dumps(focal).encode())
                 self.save(lib,str(sid),tweet(focal["url"],record=record,include_thread=False,media_mode="none"))
             pdf=replace(packet("pdf","PDF","PDF text"),assets=(Artifact("original","report.PDF","application/pdf",b"%PDF-test"),))
-            book=replace(pdf,identity=SourceIdentity("file","book-pdf"),provenance=Provenance("native-pdf-book",datetime.now(timezone.utc)))
+            book=replace(pdf,identity=DocumentIdentity("file","book-pdf"),provenance=Provenance("native-pdf-book",datetime.now(timezone.utc)))
             first=self.save(lib,"pdf",pdf);second=self.save(lib,"book",book)
             self.save(lib,"plain",packet("plain","Plain","Plain text"))
             suggestions=catalog.suggestions(LOCAL_OWNER)
@@ -91,8 +91,8 @@ class CatalogExportTest(unittest.TestCase):
             self.assertEqual(len(names),1)
             self.assertTrue(names[0].endswith("(@haremfinacer)"))
             self.assertEqual(len(catalog.search(LOCAL_OWNER,Selection(author=(names[0],)))["items"]),3)
-            self.assertEqual({r["source_id"] for r in catalog.search(LOCAL_OWNER,Selection(kind=("file:.pdf",)))["items"]},{first.source_id,second.source_id})
-            self.assertEqual([r["source_id"] for r in catalog.search(LOCAL_OWNER,Selection(kind=("book",)))["items"]],[second.source_id])
+            self.assertEqual({r["document_id"] for r in catalog.search(LOCAL_OWNER,Selection(kind=("file:.pdf",)))["items"]},{first.document_id,second.document_id})
+            self.assertEqual([r["document_id"] for r in catalog.search(LOCAL_OWNER,Selection(kind=("book",)))["items"]],[second.document_id])
             self.assertEqual(len(catalog.search(LOCAL_OWNER,Selection(kind=("file:.txt","tweet")))["items"]),4)
 
     def test_search_current_only_scope_nested_tags_and_date_precision(self):
@@ -104,13 +104,13 @@ class CatalogExportTest(unittest.TestCase):
                              tags=("history/ww2",),published="2025-03"))
             updated=self.save(lib,"update",packet("a","First updated","revised material",authors=("Alice",),
                               tags=("history/ww1","research"),published="2024"))
-            self.assertEqual(first.source_id,updated.source_id)
+            self.assertEqual(first.document_id,updated.document_id)
             self.assertNotEqual(first.version_id,updated.version_id)
             c=Catalog(lib)
             self.assertEqual(c.search(LOCAL_OWNER,query="obsolete")["items"],[])
             self.assertEqual(len(c.search(LOCAL_OWNER,query="material")["items"]),2)
             result=c.search(LOCAL_OWNER,Selection(author=("ALICE",),tags=("history","research"),since="2024-06",until="2024-07"))
-            self.assertEqual([r["source_id"] for r in result["items"]],[first.source_id])
+            self.assertEqual([r["document_id"] for r in result["items"]],[first.document_id])
             self.assertEqual(result["items"][0]["year"],"2024")
             self.assertEqual(result["items"][0]["kind"],"document")
             self.assertEqual(result["items"][0]["metadata"]["tags"],["history/ww1","research"])
@@ -130,7 +130,7 @@ class CatalogExportTest(unittest.TestCase):
             self.assertEqual(len(c.search(other,collection="private",query="privateword")["items"]),1)
             with self.assertRaises(CoreError):
                 c.search(LOCAL_OWNER,collection="private")
-            self.assertEqual(c.search(LOCAL_OWNER,query='"; DROP TABLE sources; --')["items"],[])
+            self.assertEqual(c.search(LOCAL_OWNER,query='"; DROP TABLE documents; --')["items"],[])
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
 
     def test_tag_browser_paths_and_parent_selection(self):
@@ -146,12 +146,12 @@ class CatalogExportTest(unittest.TestCase):
             self.assertEqual({row["tag"] for row in c.tags(LOCAL_OWNER)["items"]},
                 {"finance/rates/us/treasuries","finance/rates/us/bills",
                  "finance/rates/eu/bunds","finances/other"})
-            self.assertEqual({row["source_id"] for row in c.search(LOCAL_OWNER,Selection(tags=("finance",)))["items"]},
-                {one.source_id,two.source_id})
-            self.assertEqual([row["source_id"] for row in c.search(LOCAL_OWNER,Selection(tags=("finance/rates/us",)))["items"]],
-                [one.source_id])
-            self.assertEqual([row["source_id"] for row in c.search(LOCAL_OWNER,Selection(tags=("finance/rates/us/bills",)))["items"]],
-                [one.source_id])
+            self.assertEqual({row["document_id"] for row in c.search(LOCAL_OWNER,Selection(tags=("finance",)))["items"]},
+                {one.document_id,two.document_id})
+            self.assertEqual([row["document_id"] for row in c.search(LOCAL_OWNER,Selection(tags=("finance/rates/us",)))["items"]],
+                [one.document_id])
+            self.assertEqual([row["document_id"] for row in c.search(LOCAL_OWNER,Selection(tags=("finance/rates/us/bills",)))["items"]],
+                [one.document_id])
 
     def test_metadata_edit_reuses_exact_artifacts_and_fences(self):
         with open_installation(self.state) as (i,db):
@@ -159,18 +159,18 @@ class CatalogExportTest(unittest.TestCase):
             p=packet("a","Original","Original body\n",authors=("Before",),tags=("old",))
             p=replace(p,markdown=(f"Original body\n\n[Original](docsrc-asset:{p.assets[0].digest})\n").encode())
             before=self.save(lib,"save",p)
-            old_bytes=lib.read_markdown(LOCAL_OWNER,before.source_id,version_id=before.version_id)
-            edit=MetadataEdit(before.source_id,before.version_id,"edit",title="Corrected",authors=("After",),
+            old_bytes=lib.read_markdown(LOCAL_OWNER,before.document_id,version_id=before.version_id)
+            edit=MetadataEdit(before.document_id,before.version_id,"edit",title="Corrected",authors=("After",),
                               tags=("#New/Topic",),published_at="2025-02")
             with patch("docsrc.core.intake.produce",side_effect=AssertionError("metadata edit must not extract")):
                 new=correct_metadata(lib,LOCAL_OWNER,edit)
                 self.assertEqual(correct_metadata(lib,LOCAL_OWNER,edit),new)
-            self.assertEqual(new.source_id,before.source_id)
+            self.assertEqual(new.document_id,before.document_id)
             self.assertNotEqual(new.version_id,before.version_id)
-            self.assertEqual(lib.read_markdown(LOCAL_OWNER,before.source_id,version_id=before.version_id),old_bytes)
-            new_bytes=lib.read_markdown(LOCAL_OWNER,new.source_id)
+            self.assertEqual(lib.read_markdown(LOCAL_OWNER,before.document_id,version_id=before.version_id),old_bytes)
+            new_bytes=lib.read_markdown(LOCAL_OWNER,new.document_id)
             self.assertEqual(new_bytes.split(b"\n---\n\n",1)[1],old_bytes.split(b"\n---\n\n",1)[1])
-            self.assertEqual(lib.read_artifact(LOCAL_OWNER,new.source_id,new.version_id,"original","a.txt"),p.assets[0].data)
+            self.assertEqual(lib.read_artifact(LOCAL_OWNER,new.document_id,new.version_id,"original","a.txt"),p.assets[0].data)
             c=Catalog(lib)
             self.assertEqual(c.search(LOCAL_OWNER,Selection(author=("Before",)))["items"],[])
             item=c.search(LOCAL_OWNER,Selection(author=("After",),tags=("new",)))["items"][0]
@@ -182,7 +182,7 @@ class CatalogExportTest(unittest.TestCase):
                 correct_metadata(lib,LOCAL_OWNER,replace(edit,title="Different replay"))
             with self.assertRaises(CoreError):
                 correct_metadata(lib,Actor("writer",frozenset({"reference"}),can_save=True),
-                                 MetadataEdit(new.source_id,new.version_id,"denied",title="No"))
+                                 MetadataEdit(new.document_id,new.version_id,"denied",title="No"))
             self.assertEqual(db.execute("SELECT count(*) FROM versions").fetchone()[0],2)
 
     def test_rebuild_reports_edited_notes_without_adoption(self):
@@ -205,7 +205,7 @@ class CatalogExportTest(unittest.TestCase):
                 c.search(LOCAL_OWNER,query="alpha")
             result=c.rebuild(LOCAL_OWNER)
             self.assertEqual(result["indexed"],1)
-            self.assertEqual(result["issues"][0]["source_id"],first.source_id)
+            self.assertEqual(result["issues"][0]["document_id"],first.document_id)
             self.assertEqual(path.read_bytes(),b"user edit")
             self.assertEqual(c.search(LOCAL_OWNER,query="beta")["unindexed"],1)
             with self.assertRaises(IntegrityError):
@@ -221,7 +221,7 @@ class CatalogExportTest(unittest.TestCase):
                 with self.assertRaises(OSError):
                     self.save(lib,"recover",packet("a","Recover","recovery keyword"))
             self.assertEqual(db.execute("SELECT count(*) FROM save_intents").fetchone()[0],1)
-            self.assertEqual(db.execute("SELECT count(*) FROM sources").fetchone()[0],0)
+            self.assertEqual(db.execute("SELECT count(*) FROM documents").fetchone()[0],0)
         with open_installation(self.state) as (i,db):
             lib=Library(i,db)
             lib.recover()
@@ -276,7 +276,7 @@ class CatalogExportTest(unittest.TestCase):
             def tweet(key, label, handle):
                 match={"status_id":key,"author_key":handle,"timestamp_minute":None,
                        "timestamp_date":None,"text":"Synthetic tweet "+key}
-                value=DocumentPacket(SourceIdentity("tweet_status",key),
+                value=DocumentPacket(DocumentIdentity("tweet_status",key),
                     DocumentMetadata("Tweet by "+label,authors=(label,),published_at="2026-01-01",
                                      source_url="https://x.com/"+handle+"/status/"+key),
                     ("Synthetic tweet "+key).encode(),
@@ -295,12 +295,12 @@ class CatalogExportTest(unittest.TestCase):
             # Repair a previously duplicated derived catalog without changing
             # accepted versions or invoking any acquisition/classification.
             with db:
-                db.execute("INSERT INTO library_authors VALUES (?,?,?)",(first.source_id,"display name","Display Name"))
+                db.execute("INSERT INTO library_authors VALUES (?,?,?)",(first.document_id,"display name","Display Name"))
             self.assertEqual(len(catalog.authors(LOCAL_OWNER)["items"]),3)
             self.assertEqual(catalog.rebuild(LOCAL_OWNER)["issues"],[])
             self.assertEqual({r["author_key"]:r["sources"] for r in catalog.authors(LOCAL_OWNER)["items"]},{"fixture":2,"other":1})
-            self.assertEqual(lib.read_markdown(LOCAL_OWNER,first.source_id,version_id=first.version_id),
-                             lib.read_markdown(LOCAL_OWNER,first.source_id))
+            self.assertEqual(lib.read_markdown(LOCAL_OWNER,first.document_id,version_id=first.version_id),
+                             lib.read_markdown(LOCAL_OWNER,first.document_id))
 
     def test_views_repair_legacy_duplicate_author_folders_without_touching_personal_notes(self):
         from docsrc.core import author_views, topic_views
@@ -312,7 +312,7 @@ class CatalogExportTest(unittest.TestCase):
             def tweet(key,label,handle):
                 match={"status_id":key,"author_key":handle,"timestamp_minute":None,
                        "timestamp_date":None,"text":"Synthetic tweet "+key}
-                value=DocumentPacket(SourceIdentity("tweet_status",key),
+                value=DocumentPacket(DocumentIdentity("tweet_status",key),
                     DocumentMetadata("Tweet by "+label,authors=(label,),published_at="2026-01-01",
                                      source_url="https://x.com/"+handle+"/status/"+key),
                     ("Synthetic tweet "+key).encode(),
@@ -329,8 +329,8 @@ class CatalogExportTest(unittest.TestCase):
             # hashed layout from its exact registered projections.
             with db:
                 db.executemany("INSERT INTO library_authors VALUES (?,?,?)",[
-                    (first.source_id,"display name","Display Name"),
-                    (first.source_id,"display name (@fixture)","Display Name (@fixture)")])
+                    (first.document_id,"display name","Display Name"),
+                    (first.document_id,"display name (@fixture)","Display Name (@fixture)")])
             keys={r[0] for r in db.execute("SELECT DISTINCT author_key FROM library_authors")}
             import re
             legacy={key:(re.sub(r"[^a-z0-9_-]+","-",key.lower()).strip("-")[:64] or "author")
@@ -344,7 +344,7 @@ class CatalogExportTest(unittest.TestCase):
             old_dirs={old_root/name for name in legacy.values()}
             personal=old_root/legacy["display name"]/"Personal.md"
             personal.write_text("Personal Obsidian note")
-            original=lib.read_markdown(LOCAL_OWNER,first.source_id)
+            original=lib.read_markdown(LOCAL_OWNER,first.document_id)
             result=author_views.refresh(lib,"reference",enable=True)
             self.assertEqual(result["author_projections_repaired"],1)
             self.assertEqual({r["author_key"]:r["sources"] for r in Catalog(lib).authors(LOCAL_OWNER)["items"]
@@ -361,7 +361,7 @@ class CatalogExportTest(unittest.TestCase):
             self.assertEqual(personal.read_text(),"Personal Obsidian note")
             self.assertEqual({p for p in old_dirs if p.exists()},{personal.parent})
             self.assertEqual(list(personal.parent.iterdir()),[personal])
-            self.assertEqual(lib.read_markdown(LOCAL_OWNER,first.source_id),original)
+            self.assertEqual(lib.read_markdown(LOCAL_OWNER,first.document_id),original)
             topic=Topic("a"*32,"research","Research","Research notes")
             reg=SemanticRegistry(db)
             rev=reg.replace_taxonomy(LOCAL_OWNER,"reference",0,Taxonomy((topic,)))
@@ -388,7 +388,7 @@ class CatalogExportTest(unittest.TestCase):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db)
             def screenshot(key,label="Display Name",actor=LOCAL_OWNER,collection="reference"):
-                value=DocumentPacket(SourceIdentity("tweet_screenshot",sha256(key.encode())),
+                value=DocumentPacket(DocumentIdentity("tweet_screenshot",sha256(key.encode())),
                     DocumentMetadata("Tweet by "+label,authors=(label,),published_at="2026-01-01"),
                     ("Synthetic screenshot "+key).encode(),(),"partial",
                     Provenance("fixture",datetime.now(timezone.utc)))
@@ -396,7 +396,7 @@ class CatalogExportTest(unittest.TestCase):
             def tweet(key,handle,label="Display Name"):
                 match={"status_id":key,"author_key":handle,"timestamp_minute":None,
                        "timestamp_date":None,"text":"Synthetic tweet "+key}
-                value=DocumentPacket(SourceIdentity("tweet_status",key),
+                value=DocumentPacket(DocumentIdentity("tweet_status",key),
                     DocumentMetadata("Tweet by "+label,authors=(label+" (@"+handle+")",),
                                      source_url="https://x.com/"+handle+"/status/"+key,published_at="2026-01-01"),
                     ("Synthetic tweet "+key).encode(),
@@ -410,7 +410,7 @@ class CatalogExportTest(unittest.TestCase):
             job=reg.claim(LOCAL_OWNER,"reference",rev,(old.version_id,),"fixture")
             reg.complete(LOCAL_OWNER,"reference",job.id,{"documents":[
                 {"version_id":old.version_id,"topic_ids":[],"summary":"Fixture summary."}]})
-            before=lib.read_markdown(LOCAL_OWNER,old.source_id)
+            before=lib.read_markdown(LOCAL_OWNER,old.document_id)
             result=review(lib,LOCAL_OWNER,"reference")
             group=result["items"][0]
             self.assertEqual(group["display"],"Display Name")
@@ -439,10 +439,10 @@ class CatalogExportTest(unittest.TestCase):
             catalog=Catalog(lib)
             self.assertEqual(len(catalog.rows(LOCAL_OWNER,Selection(author=("diff_handle",)))),3)
             self.assertEqual(len(catalog.rows(LOCAL_OWNER,Selection(author=("other_account",)))),1)
-            self.assertEqual(lib.read_markdown(LOCAL_OWNER,old.source_id),before)
-            self.assertEqual(db.execute("SELECT current_version_id FROM sources WHERE id=?",(old.source_id,)).fetchone()[0],old.version_id)
-            self.assertEqual(db.execute("SELECT version_id FROM semantic_classifications WHERE source_id=?",(old.source_id,)).fetchone()[0],old.version_id)
-            self.assertIsNone(db.execute("SELECT author_key FROM tweet_match_index WHERE source_id=?",(old.source_id,)).fetchone())
+            self.assertEqual(lib.read_markdown(LOCAL_OWNER,old.document_id),before)
+            self.assertEqual(db.execute("SELECT current_version_id FROM documents WHERE id=?",(old.document_id,)).fetchone()[0],old.version_id)
+            self.assertEqual(db.execute("SELECT version_id FROM semantic_classifications WHERE document_id=?",(old.document_id,)).fetchone()[0],old.version_id)
+            self.assertIsNone(db.execute("SELECT author_key FROM tweet_match_index WHERE document_id=?",(old.document_id,)).fetchone())
             self.assertEqual(review(lib,LOCAL_OWNER,"reference")["items"],[])
             third=screenshot("three")
             self.assertEqual(len(catalog.rows(LOCAL_OWNER,Selection(author=("diff_handle",)))),4)
@@ -457,7 +457,7 @@ class CatalogExportTest(unittest.TestCase):
             resolve(lib,LOCAL_OWNER,"reference",alias=mapped["alias"],digest=mapped["digest"],handle=None)
             self.assertEqual(len(catalog.rows(LOCAL_OWNER,Selection(author=("diff_handle",)))),1)
             self.assertEqual(load_rules(i.state,"reference"),{})
-            self.assertEqual(db.execute("SELECT author_key FROM library_authors WHERE source_id=?",(old.source_id,)).fetchone()[0],"display name")
+            self.assertEqual(db.execute("SELECT author_key FROM library_authors WHERE document_id=?",(old.document_id,)).fetchone()[0],"display name")
             group=review(lib,LOCAL_OWNER,"reference")["items"][0]
             resolve(lib,LOCAL_OWNER,"reference",alias=group["alias"],digest=group["digest"],handle="diff_handle")
             plan=plan_transfer(lib,"reference")
@@ -474,7 +474,7 @@ class CatalogExportTest(unittest.TestCase):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db)
             def tweet(key, body, published):
-                return DocumentPacket(SourceIdentity("tweet_status",key),
+                return DocumentPacket(DocumentIdentity("tweet_status",key),
                     DocumentMetadata("Tweet by Alice",authors=("Alice",),published_at=published,
                                      source_url="https://x.com/alice/status/"+key),
                     ("# Tweet by Alice\n\n"+body).encode(),(),"partial",

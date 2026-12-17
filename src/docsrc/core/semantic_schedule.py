@@ -430,7 +430,7 @@ class Scheduler:
                 versions={vid for _,vid in selected_versions}
                 rows=catalog.rows(actor,Selection(),collection,limit=len(versions),
                                   version_ids=tuple(sorted(versions)))
-                if {(r["source_id"],r["version_id"]) for r in rows}!=set(selected_versions):
+                if {(r["document_id"],r["version_id"]) for r in rows}!=set(selected_versions):
                     raise Conflict("selected source versions changed or are unavailable; refresh Library")
                 # Explicit refresh can supersede an earlier pending result.
                 # Leave that result in place until a validated replacement

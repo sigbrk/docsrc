@@ -12,14 +12,14 @@ from docsrc.core.commands import IntakeRequest, LOCAL_OWNER
 from docsrc.core.deletion import delete, plan_delete
 from docsrc.core.installation import initialize, open_installation
 from docsrc.core.library import Library
-from docsrc.core.models import AdmissionPolicy, Artifact, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity
+from docsrc.core.models import AdmissionPolicy, Artifact, DocumentMetadata, DocumentPacket, Provenance, DocumentIdentity
 
 MEDIA = Artifact("media", "figure.png", "image/png", b"synthetic figure")
 ORIGINAL = Artifact("original", "Research paper.pdf", "application/pdf", b"fixture original PDF")
 
 
 def packet(key: str, namespace: str = "fixture", producer: str = "fixture") -> DocumentPacket:
-    return DocumentPacket(SourceIdentity(namespace, key), DocumentMetadata("Readable title"),
+    return DocumentPacket(DocumentIdentity(namespace, key), DocumentMetadata("Readable title"),
         ("First paragraph.\n\n![[docsrc-asset:" + MEDIA.digest + "]]\n").encode(),
         (ORIGINAL, MEDIA), "full_text", Provenance(producer, datetime.now(timezone.utc)))
 
@@ -49,10 +49,10 @@ class StorageLayoutTest(unittest.TestCase):
                 self.assertEqual(path(a, "original"), "reference/documents/raw/" + ORIGINAL.digest + ".pdf")
                 self.assertEqual(path(a, "original"), path(b, "original"))
                 self.assertEqual(path(a, "media"), path(b, "media"))
-                first = lib.read_markdown(LOCAL_OWNER, a.source_id)
+                first = lib.read_markdown(LOCAL_OWNER, a.document_id)
                 revised = save("rev", replace(packet("a"), metadata=DocumentMetadata("Changed title")))
                 self.assertEqual(revised.markdown_path, a.markdown_path)
-                self.assertEqual(lib.read_markdown(LOCAL_OWNER, a.source_id, version_id=a.version_id), first)
+                self.assertEqual(lib.read_markdown(LOCAL_OWNER, a.document_id, version_id=a.version_id), first)
                 self.assertEqual(path(revised, "original"), path(a, "original"))
                 self.assertIn(b"![[./assets/", first)
                 # Local book convention and independent ownership of identical bytes.
@@ -63,9 +63,9 @@ class StorageLayoutTest(unittest.TestCase):
                 other = save("a", packet("a"), "finance")
                 self.assertEqual(other.markdown_path, "finance/documents/Readable title.md")
                 self.assertEqual(path(other, "media"), "finance/documents/assets/" + MEDIA.digest + ".png")
-                plan = plan_delete(lib, LOCAL_OWNER, a.source_id)
+                plan = plan_delete(lib, LOCAL_OWNER, a.document_id)
                 self.assertTrue(plan["can_delete"], plan["blockers"])
-                delete(lib, LOCAL_OWNER, a.source_id, plan["digest"])
+                delete(lib, LOCAL_OWNER, a.document_id, plan["digest"])
                 self.assertEqual(personal.read_bytes(), b"untracked personal note")
                 self.assertEqual((vault / path(b, "original")).read_bytes(), ORIGINAL.data)
                 self.assertFalse((vault / ".docsrc/assets").exists())

@@ -22,8 +22,8 @@ def _stage(db,collection,principal,request):
 
 
 def _saved(db,collection,principal,request):
-    rows=db.execute("""SELECT DISTINCT s.id AS source_id,v.id AS version_id,s.visibility,s.current_version_id
-        FROM requests r JOIN versions v ON v.id=r.version_id JOIN sources s ON s.id=v.source_id
+    rows=db.execute("""SELECT DISTINCT s.id AS document_id,v.id AS version_id,s.visibility,s.current_version_id
+        FROM requests r JOIN versions v ON v.id=r.version_id JOIN documents s ON s.id=v.document_id
         LEFT JOIN acquisition_requests a ON (a.collection,a.actor,a.id)=(r.collection,r.actor,r.id)
         WHERE r.collection=? AND r.actor=? AND (r.id=? OR a.parent_id=? OR EXISTS (
             SELECT 1 FROM stage_requests sr JOIN stage_candidates c
@@ -38,7 +38,7 @@ def _saved(db,collection,principal,request):
         return None
     # Withdrawal affects the entire source. Do not withdraw a later or
     # independently retained historical revision as a side effect.
-    if db.execute("SELECT count(*) FROM versions WHERE source_id=?",(row["source_id"],)).fetchone()[0]!=1:
+    if db.execute("SELECT count(*) FROM versions WHERE document_id=?",(row["document_id"],)).fetchone()[0]!=1:
         return None
     return row
 
@@ -53,7 +53,7 @@ def _forwarded(db,collection,principal,request,evidence):
             WHERE i.collection=? AND i.actor=? AND i.request_id=? AND i.keep_review=1""",
             (collection,principal,request))]
     if len(versions)!=1:return None
-    row=db.execute("""SELECT t.version_id,t.source_id,t.event_id,t.state,
+    row=db.execute("""SELECT t.version_id,t.document_id,t.event_id,t.state,
         EXISTS (SELECT 1 FROM delivery_events e WHERE e.accepted_event_id=t.event_id AND e.kind IN ('withdraw','delete')) AS revoked,
         EXISTS (SELECT 1 FROM versions v WHERE v.id=t.version_id) AS archived
         FROM delivery_ext_transients t WHERE t.collection=? AND t.version_id=?""",
@@ -140,7 +140,7 @@ def correct_steps(library,actor: Actor,collection: str,principal: str,request: s
         labels={"relevance":"irrelevant"}
     if action in {"withdraw_ephemeral","feedback_ephemeral"}:labels={"archival_value":"ephemeral"}
     if action in {"withdraw_irrelevant","withdraw_ephemeral"}:
-        withdraw(library,actor,target["source_id"],target["version_id"],collection,
+        withdraw(library,actor,target["document_id"],target["version_id"],collection,
                  delivery_policy="cancel_pending" if action=="withdraw_irrelevant" else "preserve")
     elif action=="retract_irrelevant":
         if not actor.can_delete:raise CoreError("delivery cancellation requires owner authority")

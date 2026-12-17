@@ -106,7 +106,7 @@ class ScreenshotIntakeTest(unittest.TestCase):
             with patch("docsrc.acquisition.images._hosted_response",return_value=response),patch(
                     "docsrc.acquisition.images.render_screenshot_body",side_effect=render_screenshot_body_legacy):
                 receipt=acquire(lib,LOCAL_OWNER,self.image_request("old-style",png())).items[0]
-            accepted=lib.read_markdown(LOCAL_OWNER,receipt.source_id)
+            accepted=lib.read_markdown(LOCAL_OWNER,receipt.document_id)
             self.assertIn(b"> Own final post",accepted)
             expected=render_note(lib,receipt.version_id,accepted)
             self.assertIn(b"\nOwn first post\n",expected)
@@ -127,7 +127,7 @@ class ScreenshotIntakeTest(unittest.TestCase):
             self.assertEqual(again["tweet_notes_updated"],0)
             self.assertEqual(again["tweet_notes_unchanged"],1)
             self.assertEqual((self.notes/receipt.markdown_path).read_bytes(),expected)
-            self.assertEqual(lib.read_markdown(LOCAL_OWNER,receipt.source_id),accepted)
+            self.assertEqual(lib.read_markdown(LOCAL_OWNER,receipt.document_id),accepted)
             self.assertEqual(tuple(db.execute("SELECT taxonomy_revision,job_id FROM semantic_note_projections").fetchone()),(None,None))
             reg=SemanticRegistry(db)
             self.assertEqual(reg.status(LOCAL_OWNER,"reference")["published"],0)
@@ -150,8 +150,8 @@ class ScreenshotIntakeTest(unittest.TestCase):
             self.assertIn(b"\nOwn final post\n",visible)
             self.assertIn(b"\n> Other participant\n",visible)
             self.assertIn(b'"example"',visible)
-            self.assertEqual(lib.read_markdown(LOCAL_OWNER,receipt.source_id),accepted)
-            self.assertEqual(len(lib.versions(LOCAL_OWNER,receipt.source_id)),1)
+            self.assertEqual(lib.read_markdown(LOCAL_OWNER,receipt.document_id),accepted)
+            self.assertEqual(len(lib.versions(LOCAL_OWNER,receipt.document_id)),1)
             self.assertEqual(db.execute("SELECT count(*) FROM delivery_events").fetchone()[0],1)
             self.assertEqual(author_views.restore_notes(lib,"reference")["note_projections_restored"],1)
             self.assertEqual((self.notes/receipt.markdown_path).read_bytes(),accepted)
@@ -170,17 +170,17 @@ class ScreenshotIntakeTest(unittest.TestCase):
             self.assertIsInstance(saved, MultiReceipt)
             self.assertEqual(len(saved.items), 1)
             receipt = saved.items[0]
-            note = lib.read_markdown(LOCAL_OWNER, receipt.source_id)
+            note = lib.read_markdown(LOCAL_OWNER, receipt.document_id)
             self.assertIn(b"Selected bottom focal post", note)
             self.assertIn(b"Earlier conversation context", note)
             self.assertIn(b"Embedded quote", note)
             self.assertEqual(lib.list(LOCAL_OWNER)[0]["metadata"]["authors"], ["Fixture Writer (@selected)"])
-            projection = json.loads(lib.read_artifact(LOCAL_OWNER, receipt.source_id, receipt.version_id,
+            projection = json.loads(lib.read_artifact(LOCAL_OWNER, receipt.document_id, receipt.version_id,
                                                        "screenshot_projection", "primary.json"))
             self.assertIsNone(projection["quoted_tweet"]["timestamp"])
             self.assertEqual(projection["author_key"], "selected")
             response_name = "vision-" + sha256(raw) + ".json"
-            self.assertEqual(lib.read_artifact(LOCAL_OWNER, receipt.source_id, receipt.version_id,
+            self.assertEqual(lib.read_artifact(LOCAL_OWNER, receipt.document_id, receipt.version_id,
                                                "vision_response", response_name), raw)
             self.assertEqual(transport.call_count, 1)
             payload = json.loads(transport.call_args.args[0].data)
@@ -229,9 +229,9 @@ class ScreenshotIntakeTest(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM acquisition_groups WHERE completed_at IS NULL").fetchone()[0], 0)
             self.assertEqual(list(i.work.iterdir()), [])
             for receipt in result.items:
-                self.assertEqual(lib.read_artifact(LOCAL_OWNER, receipt.source_id, receipt.version_id,
+                self.assertEqual(lib.read_artifact(LOCAL_OWNER, receipt.document_id, receipt.version_id,
                                                    "original", "capture.png"), data)
-                self.assertIsNone(next(x for x in lib.list(LOCAL_OWNER) if x["source_id"] == receipt.source_id)["metadata"]["published_at"])
+                self.assertIsNone(next(x for x in lib.list(LOCAL_OWNER) if x["document_id"] == receipt.document_id)["metadata"]["published_at"])
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
 
     def test_screenshot_first_overlap_and_live_promotion(self):
@@ -244,25 +244,25 @@ class ScreenshotIntakeTest(unittest.TestCase):
             with patch("docsrc.acquisition.images._hosted_response", side_effect=[response, second_response]):
                 first = acquire(lib, LOCAL_OWNER, self.image_request("first", first_image)).items[0]
                 second = acquire(lib, LOCAL_OWNER, self.image_request("overlap", overlap)).items[0]
-            self.assertEqual(first.source_id, second.source_id)
-            self.assertIn(b"Richer conversation evidence", lib.read_markdown(LOCAL_OWNER, first.source_id))
+            self.assertEqual(first.document_id, second.document_id)
+            self.assertIn(b"Richer conversation evidence", lib.read_markdown(LOCAL_OWNER, first.document_id))
             with patch("docsrc.acquisition.tweet.live_http", side_effect=self.live_transport):
                 live = acquire(lib, LOCAL_OWNER, self.live_request("live"))
-                self.assertEqual(live.source_id, first.source_id)
+                self.assertEqual(live.document_id, first.document_id)
                 self.assertEqual(live.markdown_path, first.markdown_path)
                 refresh = acquire(lib, LOCAL_OWNER, self.live_request("refresh", reprocess=True))
                 self.assertEqual(refresh.version_id, live.version_id)
             records = lib.list(LOCAL_OWNER)
             self.assertEqual(len(records), 1)
             self.assertEqual((records[0]["namespace"], records[0]["external_id"]), ("tweet_status", "42"))
-            self.assertEqual(db.execute("SELECT count(*) FROM aliases WHERE source_id=?", (first.source_id,)).fetchone()[0], 2)
+            self.assertEqual(db.execute("SELECT count(*) FROM document_aliases WHERE document_id=?", (first.document_id,)).fetchone()[0], 2)
             self.assertEqual(db.execute("SELECT count(*) FROM artifacts WHERE version_id=? AND role='original'", (live.version_id,)).fetchone()[0], 2)
-            body = lib.read_markdown(LOCAL_OWNER, live.source_id).decode()
+            body = lib.read_markdown(LOCAL_OWNER, live.document_id).decode()
             self.assertIn("Screenshot evidence", body)
             for data in (first_image, overlap):
                 self.assertIn(sha256(data), body)
             self.assertIn(b"Richer conversation evidence",
-                          lib.read_markdown(LOCAL_OWNER, live.source_id, version_id=second.version_id))
+                          lib.read_markdown(LOCAL_OWNER, live.document_id, version_id=second.version_id))
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
 
     def test_live_first_keeps_live_text_and_rejects_ambiguous_matches(self):
@@ -271,19 +271,19 @@ class ScreenshotIntakeTest(unittest.TestCase):
             lib = Library(i, db)
             with patch("docsrc.acquisition.tweet.live_http", side_effect=self.live_transport):
                 live = acquire(lib, LOCAL_OWNER, self.live_request("live"))
-            original = lib.read_markdown(LOCAL_OWNER, live.source_id).decode().split("\n---\n\n", 1)[1]
+            original = lib.read_markdown(LOCAL_OWNER, live.document_id).decode().split("\n---\n\n", 1)[1]
             with patch("docsrc.acquisition.images._hosted_response", return_value=response):
                 shot = acquire(lib, LOCAL_OWNER, self.image_request("shot", png(27))).items[0]
-            self.assertEqual(shot.source_id, live.source_id)
-            body = lib.read_markdown(LOCAL_OWNER, live.source_id).decode().split("\n---\n\n", 1)[1]
+            self.assertEqual(shot.document_id, live.document_id)
+            body = lib.read_markdown(LOCAL_OWNER, live.document_id).decode().split("\n---\n\n", 1)[1]
             self.assertTrue(body.startswith(original.rstrip()))
             # Different verified status IDs never merge, even with identical text.
             with patch("docsrc.acquisition.tweet.live_http", side_effect=self.live_transport):
                 other = acquire(lib, LOCAL_OWNER, self.live_request("other", status="43"))
-            self.assertNotEqual(other.source_id, live.source_id)
+            self.assertNotEqual(other.document_id, live.document_id)
             with patch("docsrc.acquisition.images._hosted_response", return_value=response):
                 ambiguous = acquire(lib, LOCAL_OWNER, self.image_request("ambiguous", png(28))).items[0]
-            self.assertNotIn(ambiguous.source_id, {live.source_id, other.source_id})
+            self.assertNotIn(ambiguous.document_id, {live.document_id, other.document_id})
             self.assertEqual(len(lib.list(LOCAL_OWNER)), 3)
             self.assertEqual(lib.list(LOCAL_OWNER)[0]["namespace"], "tweet_screenshot")
 
@@ -300,15 +300,15 @@ class ScreenshotIntakeTest(unittest.TestCase):
             with patch("docsrc.acquisition.tweet.live_http", side_effect=transport):
                 live = acquire(lib, LOCAL_OWNER, self.live_request("dated-live"))
                 refreshed = acquire(lib, LOCAL_OWNER, self.live_request("refresh-live", reprocess=True))
-            self.assertEqual((live.source_id, live.markdown_path), (shot.source_id, shot.markdown_path))
-            self.assertEqual(refreshed.source_id, shot.source_id)
+            self.assertEqual((live.document_id, live.markdown_path), (shot.document_id, shot.markdown_path))
+            self.assertEqual(refreshed.document_id, shot.document_id)
             self.assertEqual(len(lib.list(LOCAL_OWNER)), 1)
-            row = db.execute("SELECT * FROM tweet_match_index WHERE source_id=?", (live.source_id,)).fetchone()
+            row = db.execute("SELECT * FROM tweet_match_index WHERE document_id=?", (live.document_id,)).fetchone()
             self.assertEqual((row["status_id"], row["timestamp_date"]), ("42", LOCAL_MINUTE[:10]))
-            self.assertEqual(lib.read_artifact(LOCAL_OWNER, live.source_id, refreshed.version_id,
+            self.assertEqual(lib.read_artifact(LOCAL_OWNER, live.document_id, refreshed.version_id,
                                                "original", "capture.png"), data)
-            self.assertIn(b"Screenshot evidence", lib.read_markdown(LOCAL_OWNER, live.source_id))
-            self.assertIn(sha256(data).encode(), lib.read_markdown(LOCAL_OWNER, live.source_id))
+            self.assertIn(b"Screenshot evidence", lib.read_markdown(LOCAL_OWNER, live.document_id))
+            self.assertIn(sha256(data).encode(), lib.read_markdown(LOCAL_OWNER, live.document_id))
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
 
     def test_live_first_undated_screenshot_and_competing_native_statuses(self):
@@ -322,20 +322,20 @@ class ScreenshotIntakeTest(unittest.TestCase):
                 live = acquire(lib, LOCAL_OWNER, self.live_request("live-a"))
             with patch("docsrc.acquisition.images._hosted_response", return_value=response):
                 shot = acquire(lib, LOCAL_OWNER, self.image_request("shot-a", png(82))).items[0]
-            self.assertEqual(live.source_id, shot.source_id)
-            self.assertEqual(lib.read_artifact(LOCAL_OWNER, live.source_id, shot.version_id,
+            self.assertEqual(live.document_id, shot.document_id)
+            self.assertEqual(lib.read_artifact(LOCAL_OWNER, live.document_id, shot.version_id,
                                                "original", "capture.png"), png(82))
             with patch("docsrc.acquisition.tweet.live_http", side_effect=transport):
                 other = acquire(lib, LOCAL_OWNER, self.live_request("live-b", status="43"))
-            self.assertNotEqual(other.source_id, live.source_id)
+            self.assertNotEqual(other.document_id, live.document_id)
             with patch("docsrc.acquisition.images._hosted_response", return_value=response):
                 ambiguous = acquire(lib, LOCAL_OWNER, self.image_request("shot-b", png(83))).items[0]
-            self.assertNotIn(ambiguous.source_id, {live.source_id, other.source_id})
+            self.assertNotIn(ambiguous.document_id, {live.document_id, other.document_id})
             # Even a single undated candidate cannot absorb a new status if
             # its text also fits other registered statuses.
             with patch("docsrc.acquisition.tweet.live_http", side_effect=transport):
                 third = acquire(lib, LOCAL_OWNER, self.live_request("live-c", status="44"))
-            self.assertNotIn(third.source_id, {live.source_id, other.source_id, ambiguous.source_id})
+            self.assertNotIn(third.document_id, {live.document_id, other.document_id, ambiguous.document_id})
             self.assertEqual(len(lib.list(LOCAL_OWNER)), 4)
 
     def test_undated_matching_requires_exact_complete_unambiguous_focal_text(self):
@@ -358,20 +358,20 @@ class ScreenshotIntakeTest(unittest.TestCase):
             with patch("docsrc.acquisition.images._hosted_response",
                        return_value=vision_response({"scene": "conversation", "tweets": [partial]})):
                 shot = acquire(lib, LOCAL_OWNER, self.image_request("partial", png(84))).items[0]
-            self.assertNotEqual(shot.source_id, live.source_id)
+            self.assertNotEqual(shot.document_id, live.document_id)
             card = post(LONG_FOCAL_TEXT, timestamp=None, timestamp_raw="3h")
             response = vision_response({"scene": "timeline", "tweets": [card, card]})
             with patch("docsrc.acquisition.images._hosted_response", return_value=response):
                 split = acquire(lib, LOCAL_OWNER, self.image_request("ambiguous-cards", png(85)))
-            self.assertEqual(len({r.source_id for r in split.items}), 2)
-            self.assertNotIn(live.source_id, {r.source_id for r in split.items})
+            self.assertEqual(len({r.document_id for r in split.items}), 2)
+            self.assertNotIn(live.document_id, {r.document_id for r in split.items})
 
     def test_distinct_timeline_posts_are_not_collapsed(self):
         response = vision_response({"scene": "timeline", "tweets": [post(), post()]})
         with open_installation(self.state) as (i, db), patch("docsrc.acquisition.images._hosted_response", return_value=response):
             lib = Library(i, db)
             result = acquire(lib, LOCAL_OWNER, self.image_request("cards", png(29)))
-            self.assertEqual(len({r.source_id for r in result.items}), 2)
+            self.assertEqual(len({r.document_id for r in result.items}), 2)
             self.assertEqual(len(lib.list(LOCAL_OWNER)), 2)
 
     def test_clipping_and_explicit_hosted_authorization(self):
@@ -389,7 +389,7 @@ class ScreenshotIntakeTest(unittest.TestCase):
             saved = acquire(lib, LOCAL_OWNER, self.image_request("clipping", data, profile="clipping")).items[0]
             self.assertEqual(lib.list(LOCAL_OWNER)[0]["coverage"], "excerpt")
             self.assertEqual(lib.list(LOCAL_OWNER)[0]["metadata"]["authors"], ["Visible Writer"])
-            self.assertIn(b"Visible excerpt", lib.read_markdown(LOCAL_OWNER, saved.source_id))
+            self.assertIn(b"Visible excerpt", lib.read_markdown(LOCAL_OWNER, saved.document_id))
             transport.assert_called_once()
 
     def test_explicit_model_chain_fallback_and_replay(self):
@@ -405,11 +405,11 @@ class ScreenshotIntakeTest(unittest.TestCase):
                 self.assertEqual([json.loads(c.args[0].data)["model"] for c in transport.call_args_list],
                                  [MODEL, "fixture/fallback"])
             receipt = saved.items[0]
-            audit = json.loads(lib.read_artifact(LOCAL_OWNER, receipt.source_id, receipt.version_id,
+            audit = json.loads(lib.read_artifact(LOCAL_OWNER, receipt.document_id, receipt.version_id,
                                                 "vision_attempts", "vision-chain.json"))
             self.assertEqual(audit["attempts"][-1]["model"], "fixture/fallback")
             self.assertEqual(audit["attempts"][-1]["outcome"], "accepted")
-            self.assertEqual(lib.read_artifact(LOCAL_OWNER, receipt.source_id, receipt.version_id,
+            self.assertEqual(lib.read_artifact(LOCAL_OWNER, receipt.document_id, receipt.version_id,
                                               "vision_response", "vision-" + sha256(response) + ".json"), response)
 
     def test_explicit_model_chain_does_not_fall_back_after_uncertain_transport(self):
@@ -444,7 +444,7 @@ class ScreenshotIntakeTest(unittest.TestCase):
             with patch("docsrc.acquisition.images._hosted_response", side_effect=AssertionError("OCR is local")):
                 command = self.image_request("ocr", data, profile="image", model=None)
                 result = acquire(lib, LOCAL_OWNER, command)
-                self.assertIn(b"Local fixture OCR", lib.read_markdown(LOCAL_OWNER, result.source_id))
+                self.assertIn(b"Local fixture OCR", lib.read_markdown(LOCAL_OWNER, result.document_id))
                 self.assertEqual(acquire(lib, LOCAL_OWNER, command), result)
                 runner.assert_called_once()
                 self.assertEqual(runner.call_args.args[0][0], "mac-ocr")
@@ -458,8 +458,8 @@ class ScreenshotIntakeTest(unittest.TestCase):
             lib = Library(i, db)
             result = acquire(lib, LOCAL_OWNER, self.image_request("blank", data, profile="image", model=None))
             self.assertEqual(lib.list(LOCAL_OWNER)[0]["coverage"], "image")
-            self.assertIn(b"No text recognized", lib.read_markdown(LOCAL_OWNER, result.source_id))
-            self.assertEqual(lib.read_artifact(LOCAL_OWNER, result.source_id, result.version_id,
+            self.assertIn(b"No text recognized", lib.read_markdown(LOCAL_OWNER, result.document_id))
+            self.assertEqual(lib.read_artifact(LOCAL_OWNER, result.document_id, result.version_id,
                                                "original", "capture.png"), data)
 
     def test_original_decoder_preserves_distinct_object_failure(self):

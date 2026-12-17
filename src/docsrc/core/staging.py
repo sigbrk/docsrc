@@ -401,7 +401,7 @@ class Staging:
         result = []
         for packet in packets:
             require_identity(self.db,collection,packet.identity)
-            source = self.library._source(collection, packet.identity)
+            source = self.library._document(collection, packet.identity)
             source, _, _ = choose_source(self.library, collection, packet, source)
             if source is not None:
                 require_active(self.db,source["id"],collection)
@@ -475,7 +475,7 @@ class Staging:
             hint = acquisition_identity(request)
             if hint is not None:
                 require_identity(self.db,command.collection,hint)
-                existing_source = self.library._source(command.collection,hint)
+                existing_source = self.library._document(command.collection,hint)
                 if existing_source is not None:
                     require_active(self.db,existing_source["id"],command.collection)
             body, blobs = encode_request(request)
@@ -596,9 +596,9 @@ class Staging:
             if row["state"] in ("discarded","discarding") and evicted(self.db,row["collection"],row["id"]):
                 result["reason_code"]="capacity_evicted"
             if row["state"] == "promoted":
-                result["outputs"] = [dict(r) for r in self.db.execute("""SELECT r.version_id,v.source_id
+                result["outputs"] = [dict(r) for r in self.db.execute("""SELECT r.version_id,v.document_id
                     FROM acquisition_requests a JOIN requests r ON (r.actor,r.collection,r.id)=(a.actor,a.collection,a.id)
-                    JOIN versions v ON v.id=r.version_id JOIN sources s ON s.id=v.source_id
+                    JOIN versions v ON v.id=r.version_id JOIN documents s ON s.id=v.document_id
                     WHERE a.actor=? AND a.collection=? AND a.parent_id=? AND s.visibility='active'
                     ORDER BY a.ordinal""", (row["promotion_actor"], row["collection"], row["promotion_id"]))]
             return result
@@ -769,7 +769,7 @@ class Staging:
                 "available_file_types":sorted(ext for ext in FILE_TYPES if "file:"+ext in available)}
 
     def _matching_rows(self, collection: str, state: str, query: str, author: str,
-                       *, selectable: bool = False, sort: str = "newest"):
+                       *, selectable: bool = False, sort: str = "newest", source_filter=None):
         """Filter private retained metadata before pagination, without reading payload bytes."""
         if state not in {"inbox","filtered","promoting","promoted","discarded","forwarded","all"}:
             raise ValueError("invalid staging view")
@@ -781,6 +781,9 @@ class Staging:
             UNION ALL SELECT 1 FROM delivery_ext_intakes i WHERE i.collection=c.collection AND i.candidate_id=c.id
         ) THEN 'forwarded' ELSE c.state END=?)"""]
         args=[collection,state,state]
+        if source_filter is not None:
+            clause,params=source_filter.candidate()
+            clauses.append(clause);args.extend(params)
         if selectable:
             clauses.append("c.state IN ('inbox','filtered') AND c.retrieval!='acquiring'")
         # Retained plan metadata is private, collection-scoped and already
@@ -854,7 +857,7 @@ class Staging:
             args[0:0]=sort_args
         return "SELECT c.* FROM "+source+" WHERE "+" AND ".join(clauses)+" ORDER BY "+order,args
 
-    def _search_rows(self, collection: str,state: str,query: str,author: str,kind: str="",*,selection: bool=False,sort: str="newest"):
+    def _search_rows(self, collection: str,state: str,query: str,author: str,kind: str="",*,selection: bool=False,sort: str="newest",source_filter=None):
         """Search retained focal tweet text/display names in addition to metadata.
 
         No index or additional copy of private content. An explicit search
@@ -863,12 +866,12 @@ class Staging:
         """
         query=query.strip()
         author=author.strip()
-        sql,args=self._matching_rows(collection,state,"","",selectable=selection,sort=sort)
+        sql,args=self._matching_rows(collection,state,"","",selectable=selection,sort=sort,source_filter=source_filter)
         if not query and not author:
             yield from (row for row in self.db.execute(sql,args) if self._matches_kind(row,kind))
             return
         def matching_ids(keyword,name):
-            stmt,params=self._matching_rows(collection,state,keyword,name,selectable=selection)
+            stmt,params=self._matching_rows(collection,state,keyword,name,selectable=selection,source_filter=source_filter)
             return {r[0] for r in self.db.execute(stmt.replace("SELECT c.*","SELECT c.id",1),params)}
         query_matches=matching_ids(query,"") if query else set()
         author_matches=matching_ids("",author) if author else set()
@@ -897,19 +900,21 @@ class Staging:
 
     def list(self, actor: Actor, collection: str = "reference", *, state: str = "inbox",
              limit: int = 50, offset: int = 0, query: str = "", author: str = "",
-             kind: str = "", selection: bool = False, sort: str = "newest") -> dict:
+             kind: str = "", selection: bool = False, sort: str = "newest", monitored_source: str = "") -> dict:
         self._review_permission(actor, collection)
         if not 1 <= limit <= 100 or offset < 0 or kind and kind not in FILTER_KINDS:
             raise ValueError("invalid staging page")
-        sql,args=self._matching_rows(collection,state,query,author,selectable=selection,sort=sort)
-        filtered=bool(query.strip() or author.strip() or kind)
+        from .source_filter import load_source_filter
+        source_filter=load_source_filter(self.db,actor,collection,monitored_source) if monitored_source else None
+        sql,args=self._matching_rows(collection,state,query,author,selectable=selection,sort=sort,source_filter=source_filter)
+        filtered=bool(query.strip() or author.strip() or kind or source_filter)
         from .admission_classifier import unclassified_candidates
         retry_ids=unclassified_candidates(self.db,collection) if state=="inbox" else set()
         if selection:
             # One read snapshot across all matching pages. Return only fields
             # needed for eligibility and fenced batch actions, not excerpts.
             items=[]
-            for row in self._search_rows(collection,state,query,author,kind,selection=True,sort=sort):
+            for row in self._search_rows(collection,state,query,author,kind,selection=True,sort=sort,source_filter=source_filter):
                 item=self._summary(row,include_delivery=False)
                 item["classified"]=any(a["proposed"] is not None for a in item.pop("classifications",[]))
                 item["unclassified"]=row["id"] in retry_ids
@@ -922,7 +927,7 @@ class Staging:
             return {"items":items,"total":len(items),"unclassified_total":sum(item["unclassified"] for item in items)}
         if filtered:
             rows=[];total=0;unclassified_total=0
-            for row in self._search_rows(collection,state,query,author,kind,sort=sort):
+            for row in self._search_rows(collection,state,query,author,kind,sort=sort,source_filter=source_filter):
                 if offset<=total<offset+limit:rows.append(row)
                 total+=1
                 unclassified_total+=row["id"] in retry_ids
@@ -1107,7 +1112,7 @@ class Staging:
         from docsrc.export.corpus import sx_key,strip_markdown_frontmatter,clean_tweet_body
         if kind=="twitter":
             # Native author identity, not a display-name match.
-            identity="c.kind='tweet' AND EXISTS (SELECT 1 FROM tweet_match_index t WHERE t.source_id=s.id AND t.author_key=?)"
+            identity="c.kind='tweet' AND EXISTS (SELECT 1 FROM tweet_match_index t WHERE t.document_id=s.id AND t.author_key=?)"
             args=[author_key.rsplit("/",1)[-1]]
         else:
             # RSS authors may point at linked articles whose own metadata has
@@ -1117,7 +1122,7 @@ class Staging:
                 LEFT JOIN acquisition_requests a ON (a.collection,a.actor,a.id)=(r.collection,r.actor,r.id)
                 JOIN admission_decisions d ON (d.collection,d.actor,d.request_id)=(r.collection,r.actor,coalesce(a.parent_id,r.id))
                 JOIN connector_instances i ON i.collection=d.collection AND d.actor='connector-'||i.generation
-                WHERE r.collection=s.collection AND original.source_id=s.id AND d.author_key=? AND json_extract(i.definition,'$.kind')='rss')
+                WHERE r.collection=s.collection AND original.document_id=s.id AND d.author_key=? AND json_extract(i.definition,'$.kind')='rss')
                 OR EXISTS (SELECT 1 FROM requests r
                 JOIN versions original ON original.id=r.version_id
                 JOIN acquisition_requests a ON (a.collection,a.actor,a.id)=(r.collection,r.actor,r.id)
@@ -1125,12 +1130,12 @@ class Staging:
                 JOIN stage_requests sr ON (sr.collection,sr.candidate_id)=(st.collection,st.id)
                 JOIN admission_decisions d ON (d.collection,d.actor,d.request_id)=(sr.collection,sr.actor,sr.id)
                 JOIN connector_instances i ON i.collection=d.collection AND d.actor='connector-'||i.generation
-                WHERE r.collection=s.collection AND original.source_id=s.id AND d.author_key=? AND json_extract(i.definition,'$.kind')='rss')
-                OR (c.kind='feed' AND EXISTS (SELECT 1 FROM library_authors u WHERE u.source_id=s.id AND u.author_key=?)))"""
+                WHERE r.collection=s.collection AND original.document_id=s.id AND d.author_key=? AND json_extract(i.definition,'$.kind')='rss')
+                OR (c.kind='feed' AND EXISTS (SELECT 1 FROM library_authors u WHERE u.document_id=s.id AND u.author_key=?)))"""
             args=[author_key,author_key,sx_key(author_key)]
-        rows=self.db.execute("""SELECT s.id AS source_id,v.id AS version_id,v.metadata,c.kind
-            FROM sources s JOIN versions v ON v.id=s.current_version_id
-            JOIN library_catalog c ON c.source_id=s.id AND c.version_id=v.id
+        rows=self.db.execute("""SELECT s.id AS document_id,v.id AS version_id,v.metadata,c.kind
+            FROM documents s JOIN versions v ON v.id=s.current_version_id
+            JOIN library_catalog c ON c.document_id=s.id AND c.version_id=v.id
             JOIN artifacts a ON a.version_id=v.id AND a.role='markdown'
             JOIN library_keywords f ON f.rowid=c.rowid
             WHERE s.collection=? AND s.visibility='active' AND a.size<=1048576 AND """+identity+"""
@@ -1139,13 +1144,13 @@ class Staging:
             (collection,*args,query.casefold(),query.casefold(),query.casefold(),offset)).fetchall()
         result=[]
         for row in rows[:24]:
-            markdown=self.library.read_markdown(actor,row["source_id"],collection,version_id=row["version_id"])
+            markdown=self.library.read_markdown(actor,row["document_id"],collection,version_id=row["version_id"])
             body=strip_markdown_frontmatter(markdown.decode("utf-8"))
             if row["kind"]=="tweet":body=clean_tweet_body(body)
             body=body.strip()
             if not body:continue
             metadata=json.loads(row["metadata"])
-            result.append({"source_id":row["source_id"],"state":"saved","title":metadata["title"],
+            result.append({"document_id":row["document_id"],"state":"saved","title":metadata["title"],
                            "published_at":metadata.get("published_at"),"excerpt":body[:2048],
                            "truncated":len(body)>2048,"classification":None,"format":"markdown"})
         return {"items":result,"next_offset":offset+24 if len(rows)>24 else None}

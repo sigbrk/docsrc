@@ -11,9 +11,9 @@ from docsrc.acquisition.render import markdown_text, plain_html
 from docsrc.core.admission_policy import PolicyOverride,legacy_override
 from docsrc.core.models import (
     AcquisitionRequest, AdmissionPolicy, Artifact, DocumentMetadata, DocumentPacket,
-    Provenance, SourceIdentity, fingerprint,
+    Provenance, DocumentIdentity, fingerprint,
 )
-from .base import Config, Discovery, PollContext, PollResult
+from .base import Config, SourceMetadata, Discovery, PollContext, PollResult
 from typing import Literal
 
 ATOM = "{http://www.w3.org/2005/Atom}"
@@ -24,7 +24,7 @@ MAX_ITEM = 512 * 1024
 PODCAST = "{https://podcastindex.org/namespace/1.0}"
 
 
-class RSSSettings(Config):
+class RSSSettings(SourceMetadata):
     endpoint: str = Field(max_length=2048)
     author_policies: dict[str, AdmissionPolicy] = Field(default_factory=dict, max_length=100)
     author_overrides: dict[str, PolicyOverride] = Field(default_factory=dict, max_length=100)
@@ -142,7 +142,7 @@ class RSSConnector:
             revisions.append(revision)
             if revision in skip:
                 continue
-            identity = SourceIdentity("feed_item", fingerprint([config.endpoint, key]))
+            identity = DocumentIdentity("feed_item", fingerprint([config.endpoint, key]))
             metadata, description, retracted = _details(node)
             artifact = Artifact("provider_record", "item.xml", "application/xml", payload)
             admission = context.admission_default

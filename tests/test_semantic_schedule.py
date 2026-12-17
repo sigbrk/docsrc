@@ -14,7 +14,7 @@ from docsrc.core.collection_transfer import _check_quiescent
 from docsrc.core.commands import Conflict, CoreError, IntakeRequest, LOCAL_OWNER
 from docsrc.core.installation import initialize, open_installation
 from docsrc.core.library import Library
-from docsrc.core.models import AdmissionPolicy, Artifact, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity
+from docsrc.core.models import AdmissionPolicy, Artifact, DocumentMetadata, DocumentPacket, Provenance, DocumentIdentity
 from docsrc.core.semantic_provider import Inference, ProviderError
 from docsrc.core.semantic_registry import SemanticRegistry
 
@@ -35,7 +35,7 @@ class SchedulerTest(unittest.TestCase):
 
     def save(self,lib,key,author="HF",body=None,request=None,tags=()):
         body=body or "Funding analysis "+key
-        packet=DocumentPacket(SourceIdentity("file",key),DocumentMetadata(key,authors=(author,),tags=tags),
+        packet=DocumentPacket(DocumentIdentity("file",key),DocumentMetadata(key,authors=(author,),tags=tags),
             body.encode(),(Artifact("original",key+".txt","text/plain",body.encode()),),
             "full_text",Provenance("supplied-document",datetime.now(timezone.utc)))
         return lib.save(LOCAL_OWNER,IntakeRequest(request or key,"reference",AdmissionPolicy.AUTO_SAVE,packet))
@@ -255,17 +255,17 @@ class SchedulerTest(unittest.TestCase):
             for n in range(3):
                 self.finish(worker)
                 if n<2:self.assertTrue(worker.tick())
-            old={r.source_id:reg.classification(LOCAL_OWNER,"reference",r.source_id) for r in (first,second,other)}
-            self.assertTrue(old[first.source_id].topic_ids)
-            before={r.source_id:lib.read_markdown(LOCAL_OWNER,r.source_id) for r in (first,second,other)}
+            old={r.document_id:reg.classification(LOCAL_OWNER,"reference",r.document_id) for r in (first,second,other)}
+            self.assertTrue(old[first.document_id].topic_ids)
+            before={r.document_id:lib.read_markdown(LOCAL_OWNER,r.document_id) for r in (first,second,other)}
             metadata=db.execute("SELECT metadata FROM versions WHERE id=?",(first.version_id,)).fetchone()[0]
             deliveries=db.execute("SELECT count(*) FROM delivery_events").fetchone()[0]
             versions=db.execute("SELECT count(*) FROM versions").fetchone()[0]
             prefs=last_manual_config(i.state,"reference")
-            selection=((first.source_id,first.version_id),(second.source_id,second.version_id))
+            selection=((first.document_id,first.version_id),(second.document_id,second.version_id))
             with self.assertRaises(Conflict):
                 worker.start_manual(LOCAL_OWNER,"reference","classify","openai:fixture",
-                    selected_versions=((first.source_id,second.version_id),),**opts)
+                    selected_versions=((first.document_id,second.version_id),),**opts)
             def failed(*args,**kwargs):
                 raise ProviderError("fixture")
             worker=self.worker(lib,failed)
@@ -273,8 +273,8 @@ class SchedulerTest(unittest.TestCase):
                                 selected_versions=selection,**opts)
             self.finish(worker)
             self.assertEqual(worker.manual_status(LOCAL_OWNER,"reference")["state"],"failed")
-            self.assertEqual(reg.classification(LOCAL_OWNER,"reference",first.source_id),old[first.source_id])
-            self.assertEqual(reg.classification(LOCAL_OWNER,"reference",second.source_id),old[second.source_id])
+            self.assertEqual(reg.classification(LOCAL_OWNER,"reference",first.document_id),old[first.document_id])
+            self.assertEqual(reg.classification(LOCAL_OWNER,"reference",second.document_id),old[second.document_id])
             calls=[]
             def replace_topics(model,system,payload,*,max_output_tokens):
                 calls.extend(d["version_id"] for d in payload["documents"])
@@ -286,13 +286,13 @@ class SchedulerTest(unittest.TestCase):
                                         selected_versions=selection,**opts)
             self.assertTrue(started["refresh"])
             self.assertEqual(started["selected"],2)
-            self.assertEqual(reg.classification(LOCAL_OWNER,"reference",first.source_id),old[first.source_id])
+            self.assertEqual(reg.classification(LOCAL_OWNER,"reference",first.document_id),old[first.document_id])
             self.finish(worker);self.assertTrue(worker.tick());self.finish(worker)
             self.assertEqual(set(calls),{first.version_id,second.version_id})
             self.assertEqual(worker.manual_status(LOCAL_OWNER,"reference")["indexed"],2)
             self.assertEqual(reg.status(LOCAL_OWNER,"reference")["pending_reindex_documents"],2)
             for receipt in (first,second):
-                self.assertEqual(reg.classification(LOCAL_OWNER,"reference",receipt.source_id),old[receipt.source_id])
+                self.assertEqual(reg.classification(LOCAL_OWNER,"reference",receipt.document_id),old[receipt.document_id])
             data=semantic_review.documents(lib,LOCAL_OWNER,"reference",reindex_only=True)
             self.assertEqual(len(data["items"]),2)
             for item in data["items"]:
@@ -302,23 +302,23 @@ class SchedulerTest(unittest.TestCase):
                 self.assertEqual(item["reindex"]["proposed_summary"],"Replacement summary.")
                 self.assertEqual(item["reindex"]["before_model"],"openai:fixture")
             semantic_review.save_documents(lib,LOCAL_OWNER,"reference",data["revision"],[
-                {**{k:item[k] for k in ("source_id","version_id","job_id")},"tags":[]} for item in data["items"]])
+                {**{k:item[k] for k in ("document_id","version_id","job_id")},"tags":[]} for item in data["items"]])
             for receipt in (first,second):
-                current=reg.classification(LOCAL_OWNER,"reference",receipt.source_id)
+                current=reg.classification(LOCAL_OWNER,"reference",receipt.document_id)
                 self.assertEqual(current.topic_ids,())
                 self.assertEqual(current.summary,"Replacement summary.")
-                job=db.execute("SELECT job_id FROM semantic_classifications WHERE source_id=?",(receipt.source_id,)).fetchone()[0]
+                job=db.execute("SELECT job_id FROM semantic_classifications WHERE document_id=?",(receipt.document_id,)).fetchone()[0]
                 history=semantic_review.reindex_history(lib,LOCAL_OWNER,"reference",job)["items"][0]
                 self.assertEqual(history["state"],"approved")
                 self.assertEqual(history["before_tags"],["funding"])
                 self.assertEqual(history["approved_tags"],[])
-            self.assertEqual(reg.classification(LOCAL_OWNER,"reference",other.source_id),old[other.source_id])
+            self.assertEqual(reg.classification(LOCAL_OWNER,"reference",other.document_id),old[other.document_id])
             self.assertEqual(db.execute("SELECT metadata FROM versions WHERE id=?",(first.version_id,)).fetchone()[0],metadata)
             self.assertEqual(db.execute("SELECT count(*) FROM delivery_events").fetchone()[0],deliveries)
             self.assertEqual(db.execute("SELECT count(*) FROM versions").fetchone()[0],versions)
             self.assertEqual(last_manual_config(i.state,"reference"),prefs)
             for receipt in (first,second,other):
-                self.assertEqual(lib.read_markdown(LOCAL_OWNER,receipt.source_id),before[receipt.source_id])
+                self.assertEqual(lib.read_markdown(LOCAL_OWNER,receipt.document_id),before[receipt.document_id])
             row=Catalog(lib).rows(LOCAL_OWNER,Selection(),version_ids=(first.version_id,))[0]
             self.assertEqual(row["metadata"]["tags"],["manual-tag"])
             self.assertEqual(row["semantic_tags"],[])
@@ -326,17 +326,17 @@ class SchedulerTest(unittest.TestCase):
             semantic_review.configure(lib,LOCAL_OWNER,"reference",reg.status(LOCAL_OWNER,"reference")["taxonomy_revision"],"review-all")
             worker=self.worker(lib)
             worker.start_manual(LOCAL_OWNER,"reference","classify","openai:fixture",
-                                selected_versions=((first.source_id,first.version_id),),**opts)
+                                selected_versions=((first.document_id,first.version_id),),**opts)
             self.finish(worker)
             items=semantic_review.documents(lib,LOCAL_OWNER,"reference")["items"]
-            self.assertEqual([item["source_id"] for item in items],[first.source_id])
+            self.assertEqual([item["document_id"] for item in items],[first.document_id])
             self.assertEqual(items[0]["approved"],[])
             self.assertEqual(items[0]["pending"],["funding"])
-            self.assertEqual(reg.classification(LOCAL_OWNER,"reference",first.source_id).summary,"Replacement summary.")
+            self.assertEqual(reg.classification(LOCAL_OWNER,"reference",first.document_id).summary,"Replacement summary.")
             data=semantic_review.documents(lib,LOCAL_OWNER,"reference",reindex_only=True)
             semantic_review.save_documents(lib,LOCAL_OWNER,"reference",data["revision"],[
-                {**{k:items[0][k] for k in ("source_id","version_id","job_id")},"tags":[],"action":"discard"}])
-            self.assertEqual(reg.classification(LOCAL_OWNER,"reference",first.source_id).summary,"Replacement summary.")
+                {**{k:items[0][k] for k in ("document_id","version_id","job_id")},"tags":[],"action":"discard"}])
+            self.assertEqual(reg.classification(LOCAL_OWNER,"reference",first.document_id).summary,"Replacement summary.")
             self.assertEqual(reg.status(LOCAL_OWNER,"reference")["pending_reindex_documents"],0)
 
     def test_reindex_unclassified_source_stays_unpublished_until_approval(self):
@@ -348,18 +348,18 @@ class SchedulerTest(unittest.TestCase):
             worker=self.worker(lib)
             worker.start_manual(LOCAL_OWNER,"reference","classify","openai:fixture",
                 max_input_tokens=40000,max_output_tokens=1024,max_batches=None,
-                selected_versions=((saved.source_id,saved.version_id),))
+                selected_versions=((saved.document_id,saved.version_id),))
             self.finish(worker)
             reg=SemanticRegistry(db)
-            self.assertIsNone(reg.classification(LOCAL_OWNER,"reference",saved.source_id))
+            self.assertIsNone(reg.classification(LOCAL_OWNER,"reference",saved.document_id))
             self.assertEqual(Catalog(lib).indexing_scope(LOCAL_OWNER,Selection(),snapshot=True)["versions"],())
             data=semantic_review.documents(lib,LOCAL_OWNER,"reference",reindex_only=True)
             item=data["items"][0]
             self.assertEqual(item["pending"],["funding"])
             self.assertIsNone(item["reindex"]["before_summary"])
             semantic_review.save_documents(lib,LOCAL_OWNER,"reference",data["revision"],[
-                {**{k:item[k] for k in ("source_id","version_id","job_id")},"tags":item["pending"]}])
-            self.assertIsNotNone(reg.classification(LOCAL_OWNER,"reference",saved.source_id))
+                {**{k:item[k] for k in ("document_id","version_id","job_id")},"tags":item["pending"]}])
+            self.assertIsNotNone(reg.classification(LOCAL_OWNER,"reference",saved.document_id))
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
 
     def test_retry_replaces_pending_review_only_after_valid_result(self):
@@ -368,14 +368,14 @@ class SchedulerTest(unittest.TestCase):
             lib=Library(i,db)
             saved=self.save(lib,"first")
             opts=dict(max_input_tokens=40000,max_output_tokens=1024,max_batches=None)
-            selection=((saved.source_id,saved.version_id),)
+            selection=((saved.document_id,saved.version_id),)
             worker=self.worker(lib)
             # Start with the ordinary review-new workflow: the small model
             # proposed a topic that the owner has not yet approved.
             worker.start_manual(LOCAL_OWNER,"reference","classify","openai:fixture",**opts)
             self.finish(worker)
             reg=SemanticRegistry(db)
-            active=reg.classification(LOCAL_OWNER,"reference",saved.source_id)
+            active=reg.classification(LOCAL_OWNER,"reference",saved.document_id)
             visible=(self.vault/saved.markdown_path).read_bytes()
             original=semantic_review.documents(lib,LOCAL_OWNER,"reference")["items"][0]
             self.assertEqual(original["pending"],["funding"])
@@ -414,14 +414,14 @@ class SchedulerTest(unittest.TestCase):
             self.assertEqual(current["pending"],[])
             self.assertEqual(current["summary"],"Better summary.")
             self.assertEqual(semantic_review.reindex_history(lib,LOCAL_OWNER,"reference",prior["job_id"])["items"][0]["state"],"discarded")
-            self.assertEqual(reg.classification(LOCAL_OWNER,"reference",saved.source_id),active)
+            self.assertEqual(reg.classification(LOCAL_OWNER,"reference",saved.document_id),active)
             self.assertEqual((self.vault/saved.markdown_path).read_bytes(),visible)
             with self.assertRaises(Conflict):
                 semantic_review.save_documents(lib,LOCAL_OWNER,"reference",data["revision"],[
-                    {**{k:prior[k] for k in ("source_id","version_id","job_id")},"tags":prior["pending"]}])
+                    {**{k:prior[k] for k in ("document_id","version_id","job_id")},"tags":prior["pending"]}])
             semantic_review.save_documents(lib,LOCAL_OWNER,"reference",data["revision"],[
-                {**{k:current[k] for k in ("source_id","version_id","job_id")},"tags":[]}])
-            self.assertEqual(reg.classification(LOCAL_OWNER,"reference",saved.source_id).summary,"Better summary.")
+                {**{k:current[k] for k in ("document_id","version_id","job_id")},"tags":[]}])
+            self.assertEqual(reg.classification(LOCAL_OWNER,"reference",saved.document_id).summary,"Better summary.")
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
 
     def test_reindex_over_input_budget_preserves_classification_without_inference(self):
@@ -433,16 +433,16 @@ class SchedulerTest(unittest.TestCase):
                                 max_input_tokens=100000,max_output_tokens=1024)
             self.finish(worker)
             reg=SemanticRegistry(db)
-            before=reg.classification(LOCAL_OWNER,"reference",saved.source_id)
+            before=reg.classification(LOCAL_OWNER,"reference",saved.document_id)
             self.assertIsNotNone(before)
             attempted=len(self.calls)
             worker=self.worker(lib)
             result=worker.start_manual(LOCAL_OWNER,"reference","classify","openai:fixture",
                 max_input_tokens=4000,max_output_tokens=1024,max_batches=None,
-                selected_versions=((saved.source_id,saved.version_id),))
+                selected_versions=((saved.document_id,saved.version_id),))
             self.assertEqual(result["state"],"blocked")
             self.assertEqual(result["oversized"][0]["reason"],"reindex_input_budget")
-            self.assertEqual(reg.classification(LOCAL_OWNER,"reference",saved.source_id),before)
+            self.assertEqual(reg.classification(LOCAL_OWNER,"reference",saved.document_id),before)
             self.assertEqual(len(self.calls),attempted)
 
     def test_manual_exact_document_limit_is_independent_of_batch_size(self):
@@ -548,7 +548,7 @@ class SchedulerTest(unittest.TestCase):
             self.assertEqual(job["id"],report["last_job_id"])
             self.assertEqual(job["provider_detail"],"codex_rate_limit")
             self.assertEqual(job["provider_exit_status"],1)
-            self.assertEqual(job["source_count"],1)
+            self.assertEqual(job["document_count"],1)
             self.assertFalse(worker.tick())
             self.assertEqual(len(attempts),1)
         with open_installation(self.state) as (i,db):

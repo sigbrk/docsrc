@@ -17,13 +17,13 @@ from docsrc.core.commands import Actor, Conflict, CoreError, IntegrityError, Int
 from docsrc.core.installation import initialize, open_installation
 from docsrc.core.intake import acquire
 from docsrc.core.library import Library
-from docsrc.core.models import AcquisitionRequest, AdmissionPolicy, Artifact, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity
+from docsrc.core.models import AcquisitionRequest, AdmissionPolicy, Artifact, DocumentMetadata, DocumentPacket, Provenance, DocumentIdentity
 from docsrc.core.staging import Staging
 from docsrc.export.service import ExportOptions, prepare_export
 
 
 def packet(key: str, body: str = "Fixture body", *, title: str = "Fixture title") -> DocumentPacket:
-    return DocumentPacket(SourceIdentity("fixture",key),DocumentMetadata(title,authors=("Fixture Author",)),
+    return DocumentPacket(DocumentIdentity("fixture",key),DocumentMetadata(title,authors=("Fixture Author",)),
                           body.encode(),(Artifact("original","source.txt","text/plain",body.encode()),),
                           "full_text",Provenance("fixture",datetime.now(timezone.utc)))
 
@@ -262,7 +262,7 @@ class StagingTest(unittest.TestCase):
             self.assertEqual(approved.status,"promoted")
             self.assertEqual(len(lib.list(LOCAL_OWNER)),1)
             self.assertEqual(list(i.staging.iterdir()),[])
-            self.assertEqual(stage.show(LOCAL_OWNER,first.candidate_id)["outputs"][0]["source_id"],lib.list(LOCAL_OWNER)[0]["source_id"])
+            self.assertEqual(stage.show(LOCAL_OWNER,first.candidate_id)["outputs"][0]["document_id"],lib.list(LOCAL_OWNER)[0]["document_id"])
             self.assertEqual(acquire(lib,submitter,command("first",value)).status,"promoted")
             self.assertEqual(stage.review(LOCAL_OWNER,action("approve",first,"promote")),approved)
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
@@ -289,7 +289,7 @@ class StagingTest(unittest.TestCase):
                     stage.review(LOCAL_OWNER,action("stale",staged,"promote"))
                 promoted=stage.review(LOCAL_OWNER,action("promote",ready,"promote"))
             self.assertEqual(promoted.status,"promoted")
-            self.assertIn(b"Frozen acquired content",lib.read_markdown(LOCAL_OWNER,lib.list(LOCAL_OWNER)[0]["source_id"]))
+            self.assertIn(b"Frozen acquired content",lib.read_markdown(LOCAL_OWNER,lib.list(LOCAL_OWNER)[0]["document_id"]))
             self.assertEqual(list(i.staging.iterdir()),[])
 
     def test_changed_accepted_source_requires_refresh_before_promotion(self):
@@ -302,13 +302,13 @@ class StagingTest(unittest.TestCase):
             self.assertNotEqual(original.version_id,concurrent.version_id)
             with self.assertRaisesRegex(Conflict,"refresh"):
                 stage.review(LOCAL_OWNER,action("stale",staged,"promote"))
-            self.assertIn(b"Changed since review",lib.read_markdown(LOCAL_OWNER,original.source_id))
+            self.assertIn(b"Changed since review",lib.read_markdown(LOCAL_OWNER,original.document_id))
             refreshed=stage.review(LOCAL_OWNER,action("refresh",staged,"refresh"))
             self.assertEqual(refreshed.revision,staged.revision+1)
-            self.assertEqual(stage.show(LOCAL_OWNER,staged.candidate_id)["baseline"],[[original.source_id,concurrent.version_id]])
+            self.assertEqual(stage.show(LOCAL_OWNER,staged.candidate_id)["baseline"],[[original.document_id,concurrent.version_id]])
             stage.review(LOCAL_OWNER,action("promote",refreshed,"promote"))
-            self.assertIn(b"Reviewed replacement",lib.read_markdown(LOCAL_OWNER,original.source_id))
-            self.assertEqual(len(lib.versions(LOCAL_OWNER,original.source_id)),3)
+            self.assertIn(b"Reviewed replacement",lib.read_markdown(LOCAL_OWNER,original.document_id))
+            self.assertEqual(len(lib.versions(LOCAL_OWNER,original.document_id)),3)
 
     def test_filter_restore_quota_discard_and_suppression(self):
         with open_installation(self.state) as (i,db):
@@ -378,7 +378,7 @@ class StagingTest(unittest.TestCase):
             with self.assertRaises(Conflict):
                 stage.review(LOCAL_OWNER,action("stale",old,"promote"))
             self.assertEqual(stage.stage(LOCAL_OWNER,command("old",packet("old","Old private content"))).status,"discarded")
-            self.assertIn(b"Accepted original",lib.read_markdown(LOCAL_OWNER,saved.source_id))
+            self.assertIn(b"Accepted original",lib.read_markdown(LOCAL_OWNER,saved.document_id))
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
         with open_installation(self.state) as (i,db):
             stage=Staging(Library(i,db))

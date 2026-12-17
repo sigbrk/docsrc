@@ -34,7 +34,7 @@ from .library import AdoptedPaths, legacy_owned_path, packet_fingerprint
 from .representation import LEGACY_FORMAT, LEGACY_ROLE
 from . import corpus_audit
 from .filesystem import fsync_dir, write_new, verify
-from .models import AcquisitionRequest, Artifact, DocumentMetadata, DocumentPacket, SourceIdentity, Provenance, AdmissionPolicy, fingerprint, sha256
+from .models import AcquisitionRequest, Artifact, DocumentMetadata, DocumentPacket, DocumentIdentity, Provenance, AdmissionPolicy, fingerprint, sha256
 from .retention import require_identity, require_active
 
 FORMAT="DocsrcLegacyMigration/v1"
@@ -725,7 +725,7 @@ class Inventory:
             focal=next((r.get("text") for r in note_rows+tweet_rows if isinstance(r.get("text"),str) and r.get("text")),"")
             if sid is not None:
                 if not STATUS.fullmatch(sid):raise ValueError("invalid legacy status ID")
-                identity=SourceIdentity("tweet_status",sid)
+                identity=DocumentIdentity("tweet_status",sid)
                 url="https://x.com/i/status/"+sid
                 minute,tdate=tweet_note_match_timestamp({"tweet_date_iso":date or "", "tweet_date":first_meta_string(meta.get("tweet_date"))})
                 if not tdate:
@@ -734,7 +734,7 @@ class Inventory:
                 if len(fps)>1:
                     raise Conflict("legacy note maps to several screenshot fingerprints")
                 oldfp=next(iter(fps),None)
-                identity=SourceIdentity("tweet_screenshot",oldfp if oldfp and DIGEST.fullmatch(oldfp) else fingerprint({"legacy_note":rel}))
+                identity=DocumentIdentity("tweet_screenshot",oldfp if oldfp and DIGEST.fullmatch(oldfp) else fingerprint({"legacy_note":rel}))
                 valid=[validated_screenshot_timestamp(r.get("timestamp_iso"),r.get("timestamp_raw")) for r in tweet_rows]
                 valid=[x for x in valid if x]
                 date=valid[0] if valid and len(set(valid))==1 else None
@@ -746,7 +746,7 @@ class Inventory:
             match={"status_id":sid,"author_key":handle,"timestamp_minute":minute,"timestamp_date":tdate,"text":focal}
             assets.append(Artifact("legacy_tweet_identity","identity.json","application/json",_json(match)))
         elif kind=="website" and url:
-            identity=SourceIdentity("web",url.split("#",1)[0])
+            identity=DocumentIdentity("web",url.split("#",1)[0])
         elif kind=="transcript":
             ledger_ids={str(r["source_id"])[8:] for r in group.get("ingest_files",[])
                         if r.get("kind")=="youtube" and str(r.get("source_id") or "").startswith("youtube:")}
@@ -756,15 +756,15 @@ class Inventory:
             if ledger_ids:
                 if len(ledger_ids)!=1 or not re.fullmatch(r"[A-Za-z0-9_-]{11}",next(iter(ledger_ids))):
                     raise Conflict("legacy YouTube identity differs across note/ledger")
-                vid=next(iter(ledger_ids));identity=SourceIdentity("youtube_video",vid)
+                vid=next(iter(ledger_ids));identity=DocumentIdentity("youtube_video",vid)
                 url="https://www.youtube.com/watch?v="+vid
         if identity is None:
-            identity=SourceIdentity("file",next(iter(raw_originals))) if len(raw_originals)==1 else SourceIdentity("legacy_ingest",fingerprint({"note":rel}))
+            identity=DocumentIdentity("file",next(iter(raw_originals))) if len(raw_originals)==1 else DocumentIdentity("legacy_ingest",fingerprint({"note":rel}))
         shared_identity=self.shared_file_representations.get(rel)
         if shared_identity is not None:
             if asdict(identity)!=shared_identity:
                 raise Conflict("shared file identity changed during reconciliation")
-            identity=SourceIdentity("legacy_ingest",fingerprint({"note":rel}))
+            identity=DocumentIdentity("legacy_ingest",fingerprint({"note":rel}))
             warnings.append("retained additional legacy representation of file "+shared_identity["external_id"])
         title=supplied.title
         if not meta.get("title"):
@@ -1084,27 +1084,27 @@ def migrate(library,actor: Actor,collection: str,*,vault: Path,db_path: Path|Non
         conflicts=[]
         if in_place:
             planned={e["request_id"] for e in entries}
-            for row in library.db.execute("""SELECT s.id,r.id AS request_id FROM sources s
+            for row in library.db.execute("""SELECT s.id,r.id AS request_id FROM documents s
                 LEFT JOIN requests r ON r.version_id=s.current_version_id AND r.actor=?
                 AND r.id LIKE 'adopt-%' WHERE s.collection=?""",(actor.id,collection)):
                 if row["request_id"] not in planned:
-                    conflicts.append({"source_id":row["id"],"reason":"existing non-adoption source or revised adopted note; use a fresh dedicated installation"})
+                    conflicts.append({"document_id":row["id"],"reason":"existing non-adoption source or revised adopted note; use a fresh dedicated installation"})
             if library.db.execute("SELECT 1 FROM connector_instances WHERE collection=? AND enabled=1",(collection,)).fetchone():
                 conflicts.append({"reason":"pause active connectors before adoption"})
             if library.db.execute("SELECT 1 FROM consumer_subscriptions WHERE collection=? AND state<>'revoked'",(collection,)).fetchone():
                 conflicts.append({"reason":"use an installation without active consumer subscriptions for adoption"})
         for e in entries:
             try:
-                identity=SourceIdentity(**e["identity"])
+                identity=DocumentIdentity(**e["identity"])
                 require_identity(library.db,collection,identity)
-                old=library._source(collection,identity)
+                old=library._document(collection,identity)
                 prior=library.db.execute("SELECT version_id FROM requests WHERE actor=? AND collection=? AND id=?",
                                          (actor.id,collection,e["request_id"])).fetchone()
                 if in_place:
                     path=e["adoption"]["markdown_path"]
-                    owner=library.db.execute("""SELECT a.role,v.source_id FROM artifacts a JOIN versions v ON v.id=a.version_id
+                    owner=library.db.execute("""SELECT a.role,v.document_id FROM artifacts a JOIN versions v ON v.id=a.version_id
                         WHERE a.path=?""",(path,)).fetchall()
-                    if any(not old or x["source_id"]!=old["id"] or x["role"]!="markdown" for x in owner):
+                    if any(not old or x["document_id"]!=old["id"] or x["role"]!="markdown" for x in owner):
                         raise Conflict("canonical path already belongs to another registered artifact")
                     for asset in e["adoption"]["assets"]:
                         if library.db.execute("SELECT 1 FROM artifacts WHERE path=? AND role='markdown'",(asset["path"],)).fetchone():
@@ -1113,8 +1113,8 @@ def migrate(library,actor: Actor,collection: str,*,vault: Path,db_path: Path|Non
                     require_active(library.db,old["id"],collection)
                     if not prior or not prior["version_id"]:
                         raise Conflict("identity already exists outside this migration; refusing overwrite")
-                    version=library.db.execute("SELECT source_id,fingerprint FROM versions WHERE id=?",(prior["version_id"],)).fetchone()
-                    if version is None or version["source_id"]!=old["id"] or version["fingerprint"]!=e["fingerprint"]:
+                    version=library.db.execute("SELECT document_id,fingerprint FROM versions WHERE id=?",(prior["version_id"],)).fetchone()
+                    if version is None or version["document_id"]!=old["id"] or version["fingerprint"]!=e["fingerprint"]:
                         raise Conflict("previous migration receipt differs from this source snapshot")
             except CoreError as exc:
                 conflicts.append({"note":e["note"],"reason":str(exc)})
@@ -1163,13 +1163,13 @@ def migrate(library,actor: Actor,collection: str,*,vault: Path,db_path: Path|Non
         if in_place:
             if any(r[0]!="ok" for r in library.db.execute("PRAGMA quick_check")) or library.db.execute("PRAGMA foreign_key_check").fetchone():
                 raise Conflict("new registry integrity verification failed")
-            indexed=library.db.execute("""SELECT count(*) FROM library_catalog c JOIN sources s ON s.id=c.source_id
+            indexed=library.db.execute("""SELECT count(*) FROM library_catalog c JOIN documents s ON s.id=c.document_id
                 WHERE s.collection=? AND s.current_version_id=c.version_id AND s.visibility='active'""",(collection,)).fetchone()[0]
-            total=library.db.execute("SELECT count(*) FROM sources WHERE collection=? AND visibility='active'",(collection,)).fetchone()[0]
+            total=library.db.execute("SELECT count(*) FROM documents WHERE collection=? AND visibility='active'",(collection,)).fetchone()[0]
             if indexed!=len(entries) or total!=len(entries) or len(report["imported"])!=len(entries):
                 raise Conflict("adopted registry/catalog count does not match the confirmed inventory")
             legacy_paths=[r[0] for r in library.db.execute("""SELECT DISTINCT a.path FROM artifacts a JOIN versions v ON v.id=a.version_id
-                JOIN sources s ON s.id=v.source_id WHERE s.collection=? AND a.path LIKE 'reference/.ingest/%'
+                JOIN documents s ON s.id=v.document_id WHERE s.collection=? AND a.path LIKE 'reference/.ingest/%'
                 UNION SELECT path FROM observation_artifacts WHERE collection=? AND path LIKE 'reference/.ingest/%'""",(collection,collection))]
             if legacy_paths:
                 raise Conflict("managed artifacts still depend on legacy .ingest paths")

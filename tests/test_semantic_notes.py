@@ -19,7 +19,7 @@ from docsrc.core.doctor import doctor
 from docsrc.core.filesystem import write_new
 from docsrc.core.installation import initialize, open_installation
 from docsrc.core.library import Library
-from docsrc.core.models import AdmissionPolicy, Artifact, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity
+from docsrc.core.models import AdmissionPolicy, Artifact, DocumentMetadata, DocumentPacket, Provenance, DocumentIdentity
 from docsrc.core.semantic import Taxonomy, Topic
 from docsrc.core.semantic_registry import SemanticRegistry
 from docsrc.export.service import ExportOptions, commit_checkpoint, prepare_export
@@ -37,7 +37,7 @@ class SemanticNotesTest(unittest.TestCase):
         self.taxonomy = Taxonomy((self.topic,))
 
     def save(self, lib, body="Funding.", request="save"):
-        packet = DocumentPacket(SourceIdentity("file", "fixture"),
+        packet = DocumentPacket(DocumentIdentity("file", "fixture"),
             DocumentMetadata("Fixture", authors=("Author",), tags=("manual",)),
             body.encode(), (Artifact("original", "original.txt", "text/plain", body.encode()),),
             "full_text", Provenance("supplied-document", datetime.now(timezone.utc)))
@@ -57,19 +57,19 @@ class SemanticNotesTest(unittest.TestCase):
             # fault injection still exercises the intended file transition.
             from docsrc.core import semantic_review
             data=semantic_review.documents(lib,LOCAL_OWNER,"reference",reindex_only=True,
-                                           query=receipt.source_id)
+                                           query=receipt.document_id)
             item=data["items"][0]
             with patch("docsrc.core.semantic_pipeline.publish_pending",
                        return_value={"published":0,"pending":1,"failures":[]}):
                 semantic_review.save_documents(lib,LOCAL_OWNER,"reference",data["revision"],[
-                    {**{k:item[k] for k in ("source_id","version_id","job_id")},"tags":item["pending"]}])
+                    {**{k:item[k] for k in ("document_id","version_id","job_id")},"tags":item["pending"]}])
         return reg
 
     def publish(self, lib, receipt):
-        return semantic_notes.publish(lib, LOCAL_OWNER, "reference", receipt.source_id, receipt.version_id)
+        return semantic_notes.publish(lib, LOCAL_OWNER, "reference", receipt.document_id, receipt.version_id)
 
     def current(self, lib, receipt):
-        return next(r for r in lib.versions(LOCAL_OWNER, receipt.source_id) if r["is_current"])
+        return next(r for r in lib.versions(LOCAL_OWNER, receipt.document_id) if r["is_current"])
 
     def test_exact_delivery_and_stable_corpus_checkpoint(self):
         with open_installation(self.state) as (i, db):
@@ -91,7 +91,7 @@ class SemanticNotesTest(unittest.TestCase):
             self.assertEqual((self.vault / row["markdown_path"]).read_bytes(), raw)
             self.assertIn(b'tags: ["manual", "liquidity"]', visible.read_bytes())
             self.assertIn(b'docsrc_semantic_summary: "Funding summary."', visible.read_bytes())
-            self.assertEqual(lib.read_markdown(LOCAL_OWNER, receipt.source_id), raw)
+            self.assertEqual(lib.read_markdown(LOCAL_OWNER, receipt.document_id), raw)
             self.assertEqual(reg.status(LOCAL_OWNER, "reference")["current_projections"], 1)
             self.assertEqual(reg.status(LOCAL_OWNER, "reference")["pending_publication"], 0)
             self.assertEqual(delivery.pull(lib, sid), leased)
@@ -100,7 +100,7 @@ class SemanticNotesTest(unittest.TestCase):
                     self.assertEqual(delivery.read_artifact(lib, sid, leased["event"]["id"],
                         leased["lease_id"], idx), raw)
             self.assertEqual(db.execute("SELECT count(*) FROM delivery_events").fetchone()[0], 1)
-            self.assertEqual(len(lib.versions(LOCAL_OWNER, receipt.source_id)), 1)
+            self.assertEqual(len(lib.versions(LOCAL_OWNER, receipt.document_id)), 1)
             after, _ = prepare_export(lib, LOCAL_OWNER, ExportOptions(new_since="fixture"))
             self.assertEqual(after.sources, 0)
             self.assertEqual(after.removed, 0)
@@ -137,13 +137,13 @@ class SemanticNotesTest(unittest.TestCase):
             changed = self.save(lib, "Revised funding.", "revision")
             self.assertEqual(changed.markdown_path, receipt.markdown_path)
             self.assertNotEqual(changed.version_id, receipt.version_id)
-            self.assertEqual(lib.read_markdown(LOCAL_OWNER, receipt.source_id, version_id=receipt.version_id), original)
+            self.assertEqual(lib.read_markdown(LOCAL_OWNER, receipt.document_id, version_id=receipt.version_id), original)
             self.assertNotIn(b'"liquidity"', visible.read_bytes())
             self.assertEqual(reg.status(LOCAL_OWNER, "reference")["published"], 0)
             revised = visible.read_bytes()
             self.classify(lib, changed)
             self.publish(lib, changed)
-            withdraw(lib, LOCAL_OWNER, changed.source_id, changed.version_id)
+            withdraw(lib, LOCAL_OWNER, changed.document_id, changed.version_id)
             self.assertEqual(visible.read_bytes(), revised)
             self.assertEqual(db.execute("SELECT count(*) FROM semantic_note_projections").fetchone()[0], 0)
             self.assertEqual(reg.status(LOCAL_OWNER, "reference")["active_sources"], 0)
@@ -156,7 +156,7 @@ class SemanticNotesTest(unittest.TestCase):
         with open_installation(self.state) as (i, db):
             lib=Library(i,db)
             receipt=self.save(lib)
-            raw=lib.read_markdown(LOCAL_OWNER,receipt.source_id)
+            raw=lib.read_markdown(LOCAL_OWNER,receipt.document_id)
             reg=self.classify(lib,receipt)
             self.publish(lib,receipt)
             previous="Funding summary."
@@ -168,7 +168,7 @@ class SemanticNotesTest(unittest.TestCase):
                         {"version_id":receipt.version_id,"topic_ids":[self.topic.id],"summary":"Proposed synthesis."}]})
                     queue=semantic_review.documents(lib,LOCAL_OWNER,collection,reindex_only=True)
                     item=queue["items"][0]
-                    edit={**{k:item[k] for k in ("source_id","version_id","job_id")},"tags":item["pending"]}
+                    edit={**{k:item[k] for k in ("document_id","version_id","job_id")},"tags":item["pending"]}
                     for bad in ("","two\nlines","é"*513,123):
                         with self.assertRaises(ValueError):
                             semantic_review.save_documents(lib,LOCAL_OWNER,collection,queue["revision"],[{**edit,"summary":bad}])
@@ -176,7 +176,9 @@ class SemanticNotesTest(unittest.TestCase):
                         semantic_review.save_documents(lib,LOCAL_OWNER,collection,queue["revision"],
                             [{**edit,"tags":[],"summary":chosen,"action":"discard"}])
                     self.assertEqual(db.execute("SELECT summary FROM semantic_classifications").fetchone()[0],previous)
-                    payload=ReviewDocumentInput(**edit,summary=chosen).model_dump(exclude_none=True)
+                    wire_edit={**edit,"source_id":edit["document_id"]}
+                    del wire_edit["document_id"]
+                    payload=ReviewDocumentInput(**wire_edit,summary=chosen).model_dump(exclude_none=True)
                     result=semantic_review.save_documents(lib,LOCAL_OWNER,collection,queue["revision"],[payload])
                     self.assertEqual(result["publication"]["failures"],[])
                     self.assertEqual(db.execute("SELECT summary FROM semantic_classifications").fetchone()[0],chosen)
@@ -185,13 +187,13 @@ class SemanticNotesTest(unittest.TestCase):
                     self.assertEqual(history["before_summary"],previous)
                     self.assertEqual(history["proposed_summary"],"Proposed synthesis.")
                     self.assertEqual(history["state"],"approved")
-                    self.assertEqual(lib.read_markdown(LOCAL_OWNER,receipt.source_id),raw)
+                    self.assertEqual(lib.read_markdown(LOCAL_OWNER,receipt.document_id),raw)
                     previous=chosen
             queue=semantic_review.documents(lib,LOCAL_OWNER,collection,pending=False)
             item=queue["items"][0]
             with self.assertRaises(ValueError):
                 semantic_review.save_documents(lib,LOCAL_OWNER,collection,queue["revision"],[
-                    {**{k:item[k] for k in ("source_id","version_id","job_id")},
+                    {**{k:item[k] for k in ("document_id","version_id","job_id")},
                      "tags":item["approved"],"summary":"Ordinary review must not replace summaries."}])
 
     def test_delete_confirmation_covers_both_owned_notes(self):
@@ -200,19 +202,19 @@ class SemanticNotesTest(unittest.TestCase):
             receipt = self.save(lib)
             self.classify(lib, receipt)
             self.publish(lib, receipt)
-            old_plan = plan_delete(lib, LOCAL_OWNER, receipt.source_id)
+            old_plan = plan_delete(lib, LOCAL_OWNER, receipt.document_id)
             self.assertTrue(old_plan["can_delete"], old_plan)
             self.classify(lib, receipt, refresh=True, summary="Changed summary.")
             self.publish(lib, receipt)
             with self.assertRaises(Conflict):
-                delete(lib, LOCAL_OWNER, receipt.source_id, old_plan["digest"])
+                delete(lib, LOCAL_OWNER, receipt.document_id, old_plan["digest"])
             row = self.current(lib, receipt)
-            plan = plan_delete(lib, LOCAL_OWNER, receipt.source_id)
+            plan = plan_delete(lib, LOCAL_OWNER, receipt.document_id)
             self.assertTrue(plan["can_delete"], plan)
             paths = {f["path"] for f in plan["files"] if f["action"] == "delete"}
             self.assertIn(row["visible_markdown_path"], paths)
             self.assertIn(row["markdown_path"], paths)
-            delete(lib, LOCAL_OWNER, receipt.source_id, plan["digest"])
+            delete(lib, LOCAL_OWNER, receipt.document_id, plan["digest"])
             self.assertFalse((self.vault / row["visible_markdown_path"]).exists())
             self.assertFalse((self.vault / row["markdown_path"]).exists())
             self.assertEqual(db.execute("SELECT count(*) FROM semantic_note_projections").fetchone()[0], 0)
@@ -236,11 +238,11 @@ class SemanticNotesTest(unittest.TestCase):
             self.assertEqual(reg.status(LOCAL_OWNER, "reference")["publication_intents"], 1)
             with self.assertRaises(Conflict):
                 reg.claim(LOCAL_OWNER, "reference", 1, (receipt.version_id,), "mock", refresh=True)
-            self.assertFalse(plan_delete(lib, LOCAL_OWNER, receipt.source_id)["can_delete"])
+            self.assertFalse(plan_delete(lib, LOCAL_OWNER, receipt.document_id)["can_delete"])
         with open_installation(self.state) as (i, db):
             lib = Library(i, db)
             lib.recover()
-            self.assertEqual(lib.read_markdown(LOCAL_OWNER, receipt.source_id), raw)
+            self.assertEqual(lib.read_markdown(LOCAL_OWNER, receipt.document_id), raw)
             self.assertIn(b'"liquidity"', visible.read_bytes())
             self.classify(lib, receipt, refresh=True, summary="Second summary.")
             with patch("docsrc.core.semantic_notes._cleanup", side_effect=OSError("fixture cleanup failure")):
@@ -251,13 +253,13 @@ class SemanticNotesTest(unittest.TestCase):
             self.assertIn(b"Second summary.", visible.read_bytes())
             self.assertEqual(db.execute("SELECT count(*) FROM semantic_note_intents").fetchone()[0], 0)
             self.assertEqual(list(visible.parent.glob(".semantic-*.md")), [])
-            self.assertEqual(lib.read_markdown(LOCAL_OWNER, receipt.source_id), raw)
+            self.assertEqual(lib.read_markdown(LOCAL_OWNER, receipt.document_id), raw)
 
     def test_unknown_visible_edit_never_overwritten(self):
         with open_installation(self.state) as (i, db):
             lib = Library(i, db)
             receipt = self.save(lib)
-            raw = lib.read_markdown(LOCAL_OWNER, receipt.source_id)
+            raw = lib.read_markdown(LOCAL_OWNER, receipt.document_id)
             self.classify(lib, receipt)
             self.publish(lib, receipt)
             visible = self.vault / receipt.markdown_path
@@ -267,16 +269,16 @@ class SemanticNotesTest(unittest.TestCase):
                 self.publish(lib, receipt)
             with self.assertRaises(IntegrityError):
                 self.save(lib, "Revised source.", "revision")
-            self.assertFalse(plan_delete(lib, LOCAL_OWNER, receipt.source_id)["can_delete"])
+            self.assertFalse(plan_delete(lib, LOCAL_OWNER, receipt.document_id)["can_delete"])
             self.assertFalse(doctor(lib, LOCAL_OWNER, "reference", deep=True)["ok"])
             self.assertEqual(visible.read_bytes(), changed)
-            self.assertEqual(lib.read_markdown(LOCAL_OWNER, receipt.source_id), raw)
+            self.assertEqual(lib.read_markdown(LOCAL_OWNER, receipt.document_id), raw)
 
     def test_checkpoint_and_collection_transfer_keep_both_representations(self):
         with open_installation(self.state) as (i, db):
             lib = Library(i, db)
             receipt = self.save(lib)
-            raw = lib.read_markdown(LOCAL_OWNER, receipt.source_id)
+            raw = lib.read_markdown(LOCAL_OWNER, receipt.document_id)
             self.classify(lib, receipt)
             self.publish(lib, receipt)
             enriched = (self.vault / receipt.markdown_path).read_bytes()
@@ -288,7 +290,7 @@ class SemanticNotesTest(unittest.TestCase):
             checkpoint.restore(copied, restored, confirm=report["digest"])
             with open_installation(restored) as (ri, rdb):
                 restored_lib = Library(ri, rdb)
-                self.assertEqual(restored_lib.read_markdown(LOCAL_OWNER, receipt.source_id), raw)
+                self.assertEqual(restored_lib.read_markdown(LOCAL_OWNER, receipt.document_id), raw)
                 self.assertEqual((ri.library / receipt.markdown_path).read_bytes(), enriched)
                 self.assertEqual(SemanticRegistry(rdb).status(LOCAL_OWNER, "reference")["current_projections"], 1)
             plan = plan_transfer(lib, "reference")
@@ -300,7 +302,7 @@ class SemanticNotesTest(unittest.TestCase):
         with open_installation(target / "state") as (i, db):
             lib = Library(i, db)
             activate_transfer(lib, "reference", approval)
-            self.assertEqual(lib.read_markdown(LOCAL_OWNER, receipt.source_id), raw)
+            self.assertEqual(lib.read_markdown(LOCAL_OWNER, receipt.document_id), raw)
             self.assertEqual((i.library / receipt.markdown_path).read_bytes(), enriched)
             self.assertEqual(SemanticRegistry(db).status(LOCAL_OWNER, "reference")["current_projections"], 1)
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])

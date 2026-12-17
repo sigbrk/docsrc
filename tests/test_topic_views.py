@@ -14,7 +14,7 @@ from docsrc.core.commands import IntegrityError, IntakeRequest, LOCAL_OWNER
 from docsrc.core.deletion import delete, plan_delete, withdraw
 from docsrc.core.installation import initialize, open_installation
 from docsrc.core.library import Library
-from docsrc.core.models import AdmissionPolicy, Artifact, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity
+from docsrc.core.models import AdmissionPolicy, Artifact, DocumentMetadata, DocumentPacket, Provenance, DocumentIdentity
 from docsrc.core.semantic import Taxonomy, Topic
 from docsrc.core.semantic_registry import SemanticRegistry
 
@@ -33,7 +33,7 @@ class TopicViewsTest(unittest.TestCase):
         self.tax=Taxonomy((self.parent,self.child,self.other))
 
     def save(self,lib,key,body,author="HF",collection="reference",request=None):
-        packet=DocumentPacket(SourceIdentity("file",key),DocumentMetadata(key,authors=(author,)),
+        packet=DocumentPacket(DocumentIdentity("file",key),DocumentMetadata(key,authors=(author,)),
             body.encode(),(Artifact("original",key+".txt","text/plain",body.encode()),),
             "full_text",Provenance("supplied-document",datetime.now(timezone.utc)))
         return lib.save(local_collection_actor(lib.db,collection),
@@ -61,7 +61,7 @@ class TopicViewsTest(unittest.TestCase):
             lib=Library(i,db)
             first=self.save(lib,"first","Original funding body.")
             second=self.save(lib,"second","Original trade body.","Other")
-            raw=lib.read_markdown(LOCAL_OWNER,first.source_id)
+            raw=lib.read_markdown(LOCAL_OWNER,first.document_id)
             author_views.refresh(lib,"reference",enable=True)
             author_index=self.vault/"reference"/"views"/"authors"/"HF"/"index.md"
             initial_mtime=author_index.stat().st_mtime_ns
@@ -76,22 +76,22 @@ class TopicViewsTest(unittest.TestCase):
             self.assertNotIn("error_code",report["topic_views"])
             self.assertEqual(author_index.stat().st_mtime_ns,initial_mtime)
             parent=self.page(self.parent).read_bytes()
-            self.assertEqual(parent.count(topic_views.source_marker(first.source_id)),1)
+            self.assertEqual(parent.count(topic_views.document_marker(first.document_id)),1)
             self.assertIn(first.version_id.encode(),parent)
             self.assertIn(b"Funding pressure",parent)
             self.assertNotIn(b"Original funding body",parent)
             self.assertNotIn(b"Private secret summary",parent)
             self.assertIn(b"**Sources:** 1",parent)
-            self.assertIn(topic_views.source_marker(first.source_id),self.page(self.child,"hf").read_bytes())
+            self.assertIn(topic_views.document_marker(first.document_id),self.page(self.child,"hf").read_bytes())
             self.assertFalse(self.page(self.child,"other").exists())
-            self.assertIn(topic_views.source_marker(second.source_id),self.page(self.other,"other").read_bytes())
+            self.assertIn(topic_views.document_marker(second.document_id),self.page(self.other,"other").read_bytes())
             root=self.vault/topic_views.collection_root("reference")/"index.md"
             self.assertIn(b"Author topics",root.read_bytes())
             self.assertIn(b"../authors/HF/topics/index.md",root.read_bytes())
             old_time=self.page(self.child).stat().st_mtime_ns
             self.assertEqual(author_views.refresh_topics(lib,"reference")["written"],0)
             self.assertEqual(self.page(self.child).stat().st_mtime_ns,old_time)
-            self.assertEqual(lib.read_markdown(LOCAL_OWNER,first.source_id),raw)
+            self.assertEqual(lib.read_markdown(LOCAL_OWNER,first.document_id),raw)
             self.assertEqual(db.execute("SELECT count(*) FROM delivery_events").fetchone()[0],3)
 
     def test_revision_withdrawal_deletion_and_edited_view_fence(self):
@@ -108,7 +108,7 @@ class TopicViewsTest(unittest.TestCase):
             unaffected_time=unaffected.stat().st_mtime_ns
             page.write_bytes(exact+b"\nmanual edit")
             with self.assertRaises(IntegrityError):
-                withdraw(lib,LOCAL_OWNER,first.source_id,first.version_id)
+                withdraw(lib,LOCAL_OWNER,first.document_id,first.version_id)
             self.assertIn(b"manual edit",page.read_bytes())
             page.write_bytes(exact)
             # Simulate a crash/failure after invalidation and source commit
@@ -125,13 +125,13 @@ class TopicViewsTest(unittest.TestCase):
             self.classify(lib,[(changed,[self.child],"Revised summary.")])
             self.assertIn(b"Revised summary",page.read_bytes())
             self.assertNotIn(first.version_id.encode(),page.read_bytes())
-            withdraw(lib,LOCAL_OWNER,changed.source_id,changed.version_id)
+            withdraw(lib,LOCAL_OWNER,changed.document_id,changed.version_id)
             self.assertFalse(page.exists())
             self.assertFalse(self.page(self.child,"hf").exists())
             self.assertEqual(unaffected.stat().st_mtime_ns,unaffected_time)
-            plan=plan_delete(lib,LOCAL_OWNER,second.source_id)
+            plan=plan_delete(lib,LOCAL_OWNER,second.document_id)
             self.assertTrue(plan["can_delete"],plan)
-            delete(lib,LOCAL_OWNER,second.source_id,plan["digest"])
+            delete(lib,LOCAL_OWNER,second.document_id,plan["digest"])
             self.assertFalse(unaffected.exists())
             self.assertFalse(self.page(self.other,"other").exists())
             self.assertTrue(author_views.inventory(lib,"reference")["complete"])
@@ -192,7 +192,7 @@ class TopicViewsTest(unittest.TestCase):
             self.assertEqual(author_views.refresh(lib,"reference")["written"],0)
             self.assertEqual(db.execute("SELECT count(*) FROM versions").fetchone()[0],2)
             self.assertTrue(checkpoint.create(lib)["restore_ready"])
-            withdraw(lib,LOCAL_OWNER,first.source_id,first.version_id)
+            withdraw(lib,LOCAL_OWNER,first.document_id,first.version_id)
             self.assertFalse(page.exists())
             self.assertTrue(self.page(self.child,"other").exists())
             self.assertEqual(personal.read_text(),"Personal Obsidian note")
@@ -216,5 +216,5 @@ class TopicViewsTest(unittest.TestCase):
             self.assertEqual((copied/path).read_bytes(),exact)
             self.assertIn(path.as_posix(),{e["path"] for e in author_views.check_inventory(lib,"reference")})
             self.assertEqual(author_views.refresh_topics(lib,"reference")["written"],0)
-            withdraw(lib,LOCAL_OWNER,first.source_id,first.version_id)
+            withdraw(lib,LOCAL_OWNER,first.document_id,first.version_id)
             self.assertFalse((copied/path).exists())

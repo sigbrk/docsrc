@@ -6,7 +6,7 @@ import json
 import sqlite3
 
 from .author_views import check_inventory, invalidate_topic_memberships, refresh, refresh_topics_enabled
-from .commands import Actor, Conflict, CoreError
+from .commands import wire_document_fields, Actor, Conflict, CoreError
 from .catalog import TAG_ORIGINS
 from .metadata import normalize_user_tag, normalize_path_tag_component
 from .metadata_edit import MetadataEdit, correct_metadata, preview_tag_revision
@@ -75,8 +75,8 @@ def edit_branches(library, actor: Actor, collection: str, paths: list[str], *,
     encoded=json.dumps(ids)
     all_tags=set(taxonomy.by_path) if tag_origin!="manual" else set()
     manual=[]
-    for row in db.execute("""SELECT s.id AS source_id,v.id AS version_id,v.metadata
-        FROM sources s JOIN versions v ON v.id=s.current_version_id
+    for row in db.execute("""SELECT s.id AS document_id,v.id AS version_id,v.metadata
+        FROM documents s JOIN versions v ON v.id=s.current_version_id
         WHERE s.collection=? AND s.visibility='active' AND ?<>'semantic' ORDER BY s.id""",(collection,tag_origin)):
         tags=json.loads(row["metadata"])["tags"]
         all_tags.update(tags)
@@ -84,7 +84,7 @@ def edit_branches(library, actor: Actor, collection: str, paths: list[str], *,
             changed=tuple(dict.fromkeys(remap(tag) for tag in tags if target is not None or not matches(tag)))
             if any(len(tag.encode())>512 for tag in changed):
                 raise ValueError("updated manual tag exceeds metadata limit")
-            manual.append({"source_id":row["source_id"],"version_id":row["version_id"],
+            manual.append({"document_id":row["document_id"],"version_id":row["version_id"],
                            "before":tags,"tags":list(changed)})
     vocabulary=[r[0] for r in db.execute("SELECT tag FROM path_tag_vocabulary WHERE collection=? ORDER BY tag",(collection,))] if tag_origin!="semantic" else []
     all_tags.update(vocabulary)
@@ -128,27 +128,27 @@ def edit_branches(library, actor: Actor, collection: str, paths: list[str], *,
         if any(t.id not in provisional and _ancestors(by_path,t.path)&(provisional|new_provisional)
                for t in moved):
             raise Conflict("approve the destination parent before moving an approved topic")
-    membership=[dict(r) for r in db.execute("""SELECT 'approved' AS plane,a.topic_id,a.source_id,c.version_id,c.job_id
+    membership=[dict(r) for r in db.execute("""SELECT 'approved' AS plane,a.topic_id,a.document_id,c.version_id,c.job_id
         FROM semantic_topic_assignments a JOIN semantic_classifications c
-            ON (c.collection,c.source_id)=(a.collection,a.source_id)
+            ON (c.collection,c.document_id)=(a.collection,a.document_id)
         WHERE a.collection=? AND a.topic_id IN (SELECT value FROM json_each(?))
-        UNION ALL SELECT 'pending',a.topic_id,a.source_id,s.current_version_id,coalesce(rp.job_id,c.job_id)
-        FROM semantic_pending_assignments a JOIN sources s ON (s.collection,s.id)=(a.collection,a.source_id)
-        LEFT JOIN semantic_classifications c ON (c.collection,c.source_id)=(a.collection,a.source_id)
-        LEFT JOIN semantic_reindex_results rp ON (rp.collection,rp.source_id)=(a.collection,a.source_id) AND rp.state='pending'
+        UNION ALL SELECT 'pending',a.topic_id,a.document_id,s.current_version_id,coalesce(rp.job_id,c.job_id)
+        FROM semantic_pending_assignments a JOIN documents s ON (s.collection,s.id)=(a.collection,a.document_id)
+        LEFT JOIN semantic_classifications c ON (c.collection,c.document_id)=(a.collection,a.document_id)
+        LEFT JOIN semantic_reindex_results rp ON (rp.collection,rp.document_id)=(a.collection,a.document_id) AND rp.state='pending'
         WHERE a.collection=? AND a.topic_id IN (SELECT value FROM json_each(?))
-        UNION ALL SELECT 'section',a.topic_id,p.source_id,p.version_id,p.job_id
+        UNION ALL SELECT 'section',a.topic_id,p.document_id,p.version_id,p.job_id
         FROM semantic_section_topics a JOIN semantic_sections p ON (p.collection,p.job_id)=(a.collection,a.job_id)
         WHERE a.collection=? AND a.topic_id IN (SELECT value FROM json_each(?))
-        ORDER BY plane,topic_id,source_id,job_id""",(collection,encoded,collection,encoded,collection,encoded))]
-    semantic_sources={r["source_id"] for r in membership if r["plane"]=="approved"}
-    affected_sources={r["source_id"] for r in membership}|{r["source_id"] for r in manual}
+        ORDER BY plane,topic_id,document_id,job_id""",(collection,encoded,collection,encoded,collection,encoded))]
+    semantic_sources={r["document_id"] for r in membership if r["plane"]=="approved"}
+    affected_sources={r["document_id"] for r in membership}|{r["document_id"] for r in manual}
     plan={"installation_id":library.installation.id,"collection":collection,"revision":revision,
           "paths":list(roots),"destination":target,"tag_origin":tag_origin,"manual":manual,"topics":ids,"memberships":membership,
           "vocabulary":old_vocab,"affected":affected}
-    digest=fingerprint(plan)
-    edits={item["source_id"]:MetadataEdit(item["source_id"],item["version_id"],
-        "tag-tree-"+fingerprint({"plan":digest,"source":item["source_id"]}),tags=tuple(item["tags"]))
+    digest=fingerprint(wire_document_fields(plan))
+    edits={item["document_id"]:MetadataEdit(item["document_id"],item["version_id"],
+        "tag-tree-"+fingerprint({"plan":digest,"source":item["document_id"]}),tags=tuple(item["tags"]))
         for item in manual}
     summary={"tag_paths":len(affected),"sources":len(affected_sources),"manual_sources":len(manual),
              "semantic_topics":len(ids),"semantic_assignments":sum(r["plane"]=="approved" for r in membership),
@@ -166,7 +166,7 @@ def edit_branches(library, actor: Actor, collection: str, paths: list[str], *,
     # Verify affected accepted notes and visible projections, not the entire
     # corpus. Manual Save subsequently verifies its complete artifact closure.
     for sid in sorted(affected_sources):
-        row=db.execute("""SELECT s.current_version_id AS version_id,a.path FROM sources s JOIN artifacts a
+        row=db.execute("""SELECT s.current_version_id AS version_id,a.path FROM documents s JOIN artifacts a
             ON a.version_id=s.current_version_id AND a.role='markdown'
             WHERE s.collection=? AND s.id=? AND s.visibility='active'""",(collection,sid)).fetchone()
         if row is None:
@@ -198,11 +198,11 @@ def edit_branches(library, actor: Actor, collection: str, paths: list[str], *,
         # Do not delete unrelated generated pages just to rebuild them later.
         # Defer only regeneration until the batch is complete.
         for item in manual:
-            receipt=correct_metadata(library,actor,edits[item["source_id"]],collection,defer_views=True)
-            current=db.execute("SELECT current_version_id FROM sources WHERE id=?",(item["source_id"],)).fetchone()
-            if current is None or current[0]!=receipt.version_id or receipt.source_id!=item["source_id"]:
+            receipt=correct_metadata(library,actor,edits[item["document_id"]],collection,defer_views=True)
+            current=db.execute("SELECT current_version_id FROM documents WHERE id=?",(item["document_id"],)).fetchone()
+            if current is None or current[0]!=receipt.version_id or receipt.document_id!=item["document_id"]:
                 raise Conflict("tag correction did not publish the expected current source")
-            completed.append(item["source_id"])
+            completed.append(item["document_id"])
         if ids:
             invalidate_topic_memberships(library,collection,None)
         with db:
@@ -229,12 +229,12 @@ def edit_branches(library, actor: Actor, collection: str, paths: list[str], *,
         error=str(exc)[:2048]
         # A post-commit cleanup error can occur after a durable Save.
         for item in manual:
-            if item["source_id"] in completed:
+            if item["document_id"] in completed:
                 continue
-            row=db.execute("""SELECT v.id,v.metadata FROM sources s JOIN versions v ON v.id=s.current_version_id
-                WHERE s.collection=? AND s.id=?""",(collection,item["source_id"])).fetchone()
+            row=db.execute("""SELECT v.id,v.metadata FROM documents s JOIN versions v ON v.id=s.current_version_id
+                WHERE s.collection=? AND s.id=?""",(collection,item["document_id"])).fetchone()
             if row and row["id"]!=item["version_id"] and json.loads(row["metadata"])["tags"]==item["tags"]:
-                completed.append(item["source_id"])
+                completed.append(item["document_id"])
     # Never continue mutations after an uncertain Save. Existing recovery
     # settles its intent; a fresh preview covers only remaining tags.
     if error is not None:
@@ -246,9 +246,9 @@ def edit_branches(library, actor: Actor, collection: str, paths: list[str], *,
     pending=0
     targets=sorted(semantic_sources|set(completed))
     for n,sid in enumerate(targets):
-        row=db.execute("""SELECT v.id AS version_id,v.kind,c.source_id AS classified
-            FROM sources s JOIN versions v ON v.id=s.current_version_id
-            LEFT JOIN semantic_classifications c ON (c.collection,c.source_id,c.version_id)=(s.collection,s.id,v.id)
+        row=db.execute("""SELECT v.id AS version_id,v.kind,c.document_id AS classified
+            FROM documents s JOIN versions v ON v.id=s.current_version_id
+            LEFT JOIN semantic_classifications c ON (c.collection,c.document_id,c.version_id)=(s.collection,s.id,v.id)
             WHERE s.collection=? AND s.id=? AND s.visibility='active'""",(collection,sid)).fetchone()
         if not row or (row["classified"] is None and row["kind"]!="tweet"):
             continue

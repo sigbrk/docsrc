@@ -12,9 +12,9 @@ from pydantic import Field
 
 from docsrc.acquisition.render import markdown_text
 from docsrc.core.models import (
-    Artifact, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity, fingerprint,
+    Artifact, DocumentMetadata, DocumentPacket, Provenance, DocumentIdentity, fingerprint,
 )
-from .base import Config, Discovery, Fetcher, PollContext, PollResult
+from .base import Config, SourceMetadata, Discovery, Fetcher, PollContext, PollResult
 
 HOST = "eutils.ncbi.nlm.nih.gov"
 EFETCH = f"https://{HOST}/entrez/eutils/efetch.fcgi"
@@ -96,7 +96,7 @@ def parse_record(pmid: str, raw: bytes, observed_at: datetime, *, expected_doi: 
         for part in article.findall("Abstract/AbstractText"):
             label = part.get("Label", "")
             abstract.append((label + ": " if label else "") + _text(part))
-    identity = SourceIdentity("pubmed", pmid)
+    identity = DocumentIdentity("pubmed", pmid)
     metadata = DocumentMetadata(title, f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/", tuple(authors), year)
     body = ["# " + markdown_text(title), "", f"PMID: {pmid}"]
     if doi:
@@ -121,7 +121,7 @@ def fetch_record(pmid: str, get: Fetcher, observed_at: datetime,
     return parse_record(pmid, raw, observed_at, expected_doi=expected_doi)
 
 
-class PubMedSettings(Config):
+class PubMedSettings(SourceMetadata):
     query: str = Field(min_length=1, max_length=1024)
 
 

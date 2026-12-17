@@ -40,7 +40,7 @@ class AdmissionPolicy(StrEnum):
 
 
 @dataclass(frozen=True)
-class SourceIdentity:
+class DocumentIdentity:
     namespace: str
     external_id: str
 
@@ -139,7 +139,7 @@ Coverage = Literal["metadata_only", "feed_item_only", "bibliographic_record",
 
 @dataclass(frozen=True)
 class DocumentPacket:
-    identity: SourceIdentity
+    identity: DocumentIdentity
     metadata: DocumentMetadata
     markdown: bytes = field(repr=False)
     assets: tuple[Artifact, ...]

@@ -129,7 +129,8 @@ async function waitUntil(check, description, timeout=30000) {
     await consumer.getByText("Delivery settings",{exact:true}).click();
     await consumer.getByLabel("Receive",{exact:true}).selectOption("relevant");
     await consumer.getByRole("button",{name:"Save future delivery settings",exact:true}).click();
-    await consumer.getByText("Relevant documents · New documents only",{exact:true}).waitFor();
+    await consumer.locator(".connector-facts dd").filter({hasText:/^Relevant documents$/}).waitFor();
+    await consumer.locator(".connector-facts dd").filter({hasText:/^New documents only$/}).waitFor();
     await consumer.getByText("Connect an external consumer",{exact:true}).click();
     await consumer.getByRole("button",{name:"Create consumer token",exact:true}).click();
     const token=consumer.getByLabel("Consumer token",{exact:true});
@@ -181,9 +182,20 @@ async function waitUntil(check, description, timeout=30000) {
     await page.getByRole("button",{name:"Add channel",exact:true}).click();
     assert.equal(await page.locator("#connector-editor").getByRole("checkbox",{name:"Enabled",exact:true}).count(),0);
     const channelIds=["UC"+"a".repeat(22),"UC"+"b".repeat(22),"UC"+"c".repeat(22)];
+    const youtubeProfiles=channelIds.map((channel,i)=>({platform:"youtube",locator:"https://www.youtube.com/channel/"+channel,
+      display_name:"@Fixture"+(i+1),profile_url:"https://www.youtube.com/@Fixture"+(i+1)}));
+    await page.route(/\/sources\/profiles(?:\?platform=youtube)?$/,route=>route.fulfill({json:{pending:false,items:youtubeProfiles}}));
     const channelInputs=page.locator("#connector-editor").getByLabel("Channel URL or ID",{exact:true});
     await channelInputs.nth(0).fill("https://www.youtube.com/channel/"+channelIds[0]+"/streams?si=x#top");
     await channelInputs.nth(1).fill(channelIds[1]);
+    const channelMode=page.locator("#connector-editor .provider-rows").getByLabel("Initial collection",{exact:true}).nth(0);
+    await channelMode.selectOption("available");
+    const backfillUploads=page.locator("#connector-editor").getByLabel("Backfill uploads",{exact:true}).nth(0);
+    assert.equal(await backfillUploads.getAttribute("max"),"15");
+    assert.equal(await backfillUploads.getAttribute("min"),"1");
+    assert.equal(await backfillUploads.inputValue(),"15");
+    await backfillUploads.fill("7");
+    await page.locator("#connector-editor").getByLabel("Monitoring reason",{exact:true}).nth(0).fill("Fixture video research");
     await page.getByRole("button",{name:"Save connector",exact:true}).click();
     const ytConnector=page.locator("#connector-list .connector-card").filter({has:page.getByRole("heading",{name:"YouTube",exact:true})});
     await ytConnector.waitFor();
@@ -191,24 +203,209 @@ async function waitUntil(check, description, timeout=30000) {
     assert.equal(ytConfig().enabled,false,"New connectors remain paused");
     assert.deepEqual(ytConfig().definition.settings.channels.map(c=>c.channel_id),channelIds.slice(0,2));
     assert.deepEqual(ytConfig().definition.settings.channels.map(c=>c.enabled),[true,true]);
-    const firstChannel=ytConnector.locator(".watched-author").filter({hasText:channelIds[0]});
+    assert.equal(ytConfig().definition.settings.channels[0].backfill_uploads,7);
+    assert.equal(ytConfig().definition.settings.channels[0].backfill_days,null);
+    const firstChannel=ytConnector.locator(".watched-author").filter({has:page.getByRole("heading",{name:"@Fixture1",exact:true})});
+    await firstChannel.waitFor();
+    assert.equal(await firstChannel.getByRole("link",{name:"https://www.youtube.com/@Fixture1",exact:true}).count(),1);
+    assert.equal(await ytConnector.evaluate(el=>{
+      const overview=el.querySelector(".connector-overview-grid"),channels=el.querySelector(".monitored-authors-heading");
+      return !!overview.querySelector(".connector-poll-status")&&!!overview.querySelector(".connector-collection-metrics")&&
+        !!(overview.compareDocumentPosition(channels)&Node.DOCUMENT_POSITION_FOLLOWING);
+    }),true,"Network and collection metrics precede monitored channels");
+    // A successful discovery plus a caption-download failure is not a
+    // transport failure. Backfill and delayed captions must count at every level.
+    const videoFixture=ytConfig(),videoAuthor=videoFixture.authors[0],videoNow=new Date().toISOString();
+    const videoError={at:videoNow,code:"youtube_auth_required",detail:"YouTube requires sign-in or bot verification. Configure a local YouTube cookie file (DOCSRC_YOUTUBE_COOKIES_FILE) to opt in, or retry later.",
+      author_url:videoAuthor.author_url,phase:"admission"};
+    const videoIntake={discovered:3,settled:0,pending:2,waiting_captions:1};
+    const videoAcceptance={...videoFixture.acceptance,discovered:3};
+    const videoProgress={phase:"retry_pending",completed:0,total:2,counts:{replayed:0},account:videoAuthor.author_url,
+      pending_items:[{title:"First pending upload",url:"https://www.youtube.com/watch?v=aaaaaaaaaaa"},
+        {title:"Second pending upload",url:"https://www.youtube.com/watch?v=bbbbbbbbbbb"}]};
+    Object.assign(videoAuthor,{intake_progress:videoIntake,acceptance:videoAcceptance,pending_captions:1,
+      pending_batch:true,progress:videoProgress,error_code:videoError.code,failure_count:1});
+    Object.assign(videoFixture,{intake_progress:videoIntake,acceptance:videoAcceptance,pending_batch:true,progress:videoProgress,
+      error_code:videoError.code,failure_count:1,last_poll_error:videoError,
+      poll_activity:{since:videoNow,buckets:Array.from({length:24},(_,i)=>({
+        start:new Date(Date.now()-(23-i)*3600000-1000).toISOString(),ok:i===23?1:0,failed:0,poll_errors:i===23?1:0,
+        latency_samples:0,latency_total_ms:0,latency_max_ms:0,
+        errors:i===23?[{...videoError,scope:"poll",author_key:channelIds[0],count:1}]:[]
+      }))}});
+    const videoStatusPath="**/collections/reference/connectors/status";
+    await page.route(videoStatusPath,async route=>{
+      const response=await route.fetch(),data=await response.json();
+      data.items=data.items.map(item=>item.id===videoFixture.id?videoFixture:item);
+      await route.fulfill({response,json:data});
+    });
+    await ytConnector.getByText("1 request OK",{exact:true}).waitFor();
+    assert.equal(await ytConnector.getByText("0 failed requests",{exact:true}).count(),1);
+    assert.equal(await ytConnector.getByText("1 poll error",{exact:true}).count(),1);
+    assert.ok((await ytConnector.locator(".connector-activity-detail").textContent()).includes("@Fixture1 — YouTube authentication required"));
+    for(const panel of [page.locator("#connector-collection-status"),
+                        ytConnector.locator(".connector-overview-grid > .connector-collection-metrics"),
+                        firstChannel.locator(":scope > .connector-collection-metrics")]){
+      assert.equal(await panel.locator('[data-metric="discovered"] strong').innerText(),"3");
+      assert.equal(await panel.locator('[data-metric="awaiting_intake"] strong').innerText(),"2");
+      assert.equal(await panel.locator('[data-metric="waiting_captions"] strong').innerText(),"1");
+      assert.ok((await panel.locator(".connector-accepted-metric").textContent()).includes("0 / 3"));
+    }
+    const pendingUploads=firstChannel.locator("details").filter({has:page.getByText("Uploads awaiting intake (2)",{exact:true})});
+    await pendingUploads.locator("summary").click();
+    await pendingUploads.getByRole("link",{name:"First pending upload",exact:true}).waitFor();
+    await page.evaluate(()=>renderConnectors(connectorItems,true));
+    assert.equal(await pendingUploads.getAttribute("open"),"");
+    // A later successful poll may leave delayed uploads in the caption
+    // queue. Historical errors must not be presented as active failures.
+    const successAt=new Date(Date.parse(videoNow)+1000).toISOString();
+    const queuedCaptions=[
+      {title:"Recently discovered upload",url:"https://www.youtube.com/watch?v=ccccccccccc",reason:"initial_delay",eligible_at:new Date(Date.parse(videoNow)+7200000).toISOString(),attempts:0},
+      {title:"Captions unavailable upload",url:"https://www.youtube.com/watch?v=ddddddddddd",reason:"captions",eligible_at:new Date(Date.parse(videoNow)+3600000).toISOString(),attempts:1},
+      {title:"Livestream replay",url:"https://www.youtube.com/watch?v=eeeeeeeeeee",reason:"replay",eligible_at:new Date(Date.parse(videoNow)+10800000).toISOString(),attempts:2}
+    ];
+    const captionIntake={discovered:3,settled:0,pending:0,waiting_captions:3};
+    const cleanProgress={phase:"idle",completed:0,total:null,counts:{}};
+    Object.assign(videoAuthor,{intake_progress:captionIntake,pending_captions:3,caption_queue:queuedCaptions,
+      pending_batch:false,progress:null,error_code:null,failure_count:0,last_success:successAt,last_attempt:successAt});
+    Object.assign(videoFixture,{status_at:successAt,intake_progress:captionIntake,pending_batch:false,progress:cleanProgress,
+      error_code:null,failure_count:0,last_success:successAt,last_attempt:successAt,counts:{replayed:0}});
+    const captionPanel=firstChannel.locator(".connector-caption-queue");
+    await captionPanel.getByText(/awaiting first retrieval/).waitFor();
+    const captionSummary=await captionPanel.locator("summary").textContent();
+    assert.ok(captionSummary.includes("30 h initial delay"));
+    assert.ok((await ytConnector.locator(".connector-overview-grid > .connector-collection-metrics").textContent()).includes("30 h initial delay"));
+    assert.ok(captionSummary.includes("1 without matching captions at last check"));
+    assert.ok(captionSummary.includes("1 awaiting a completed replay"));
+    assert.ok(captionSummary.includes("Eligible from "+await page.evaluate(value=>shortDate(value),queuedCaptions[1].eligible_at)));
+    assert.ok((await ytConnector.locator(".connector-activity-detail").textContent()).includes("Later poll succeeded"));
+    await captionPanel.locator("summary").click();
+    await captionPanel.getByRole("link",{name:"Recently discovered upload",exact:true}).waitFor();
+    assert.ok((await captionPanel.textContent()).includes("No matching captions at last check"));
+    await page.evaluate(()=>renderConnectors(connectorItems,true));
+    assert.equal(await captionPanel.getAttribute("open"),"");
+    const captionPollPath="**/collections/reference/connectors/reference-youtube/actions";
+    await page.route(captionPollPath,route=>route.fulfill({json:videoFixture}));
+    await firstChannel.getByRole("button",{name:"Poll now",exact:true}).click();
+    await page.locator("#status").filter({hasText:"without matching captions at last check"}).waitFor();
+    await page.unroute(captionPollPath);
+    await page.unroute(videoStatusPath);
+    await page.evaluate(state=>renderConnectors([state],true),ytConfig());
+    await page.getByRole("button",{name:"Sources",exact:true}).click();
+    const source=page.locator("#sources-page .source-directory-card").filter({has:page.getByRole("heading",{name:"@Fixture1",exact:true})});
+    await source.getByRole("link",{name:"https://www.youtube.com/@Fixture1",exact:true}).waitFor();
+    await source.getByRole("button",{name:"Connector settings",exact:true}).click();
+    await firstChannel.waitFor();
+    await waitUntil(()=>firstChannel.getByRole("button",{name:"Edit",exact:true}).evaluate(el=>document.activeElement===el),
+      "Source settings deep-link focuses the individual channel editor");
     await firstChannel.getByRole("button",{name:"Pause channel",exact:true}).click();
     await firstChannel.getByRole("button",{name:"Resume channel",exact:true}).waitFor();
-    await ytConnector.getByRole("button",{name:"Edit",exact:true}).click();
-    const editChannels=ytConnector.locator(".connector-inline-editor");
-    assert.equal(await editChannels.getByRole("checkbox",{name:"Enabled",exact:true}).count(),0);
-    await editChannels.getByRole("button",{name:"Add channel",exact:true}).click();
-    await editChannels.getByLabel("Channel URL or ID",{exact:true}).nth(2).fill(channelIds[2]);
-    await editChannels.getByRole("button",{name:"Save connector",exact:true}).click();
-    await editChannels.waitFor({state:"detached"});
+    const beforeShared=ytConfig().definition.settings.channels;
+    await ytConnector.getByRole("button",{name:"Connector settings",exact:true}).click();
+    const sharedEditor=ytConnector.locator(":scope > .connector-inline-editor");
+    assert.equal(await sharedEditor.getByLabel("Channel URL or ID",{exact:true}).count(),0,
+      "Connector settings must contain only shared defaults");
+    assert.equal(await sharedEditor.getByRole("button",{name:"Add channel",exact:true}).count(),0);
+    await sharedEditor.getByLabel("Caption delay (hours)",{exact:true}).fill("31");
+    await sharedEditor.getByRole("button",{name:"Save connector",exact:true}).click();
+    await sharedEditor.waitFor({state:"detached"});
+    assert.deepEqual(ytConfig().definition.settings.channels,beforeShared);
+
+    const secondChannel=ytConnector.locator(".watched-author").filter({has:page.getByRole("heading",{name:"@Fixture2",exact:true})});
+    await firstChannel.getByRole("button",{name:"Edit",exact:true}).click();
+    const editChannel=firstChannel.locator(":scope > .connector-inline-editor");
+    await editChannel.waitFor();
+    assert.equal(await editChannel.evaluate(el=>el.previousElementSibling.classList.contains("panel-heading")),true,
+      "Individual channel editor is immediately below its own card header");
+    assert.equal(await sharedEditor.count(),0,"Editing a channel must never open the connector header editor");
+    assert.equal(await editChannel.locator("fieldset").count(),1);
+    assert.equal(await editChannel.getByLabel("Channel URL or ID",{exact:true}).inputValue(),"https://www.youtube.com/@Fixture1");
+    assert.equal(await editChannel.getByLabel("Backfill uploads",{exact:true}).inputValue(),"7");
+    assert.equal(await editChannel.getByLabel("Backfill uploads",{exact:true}).isDisabled(),true);
+    assert.equal(await editChannel.getByLabel("Caption delay (hours)",{exact:true}).isVisible(),false);
+    await editChannel.getByLabel("Caption language override",{exact:true}).fill("de");
+    // The shared watch-list editor retains another live draft during a save.
+    await secondChannel.getByRole("button",{name:"Edit",exact:true}).click();
+    const secondDraft=secondChannel.locator(":scope > .connector-inline-editor");
+    await secondDraft.getByLabel("Caption language override",{exact:true}).fill("fr");
+    await editChannel.getByRole("button",{name:"Save changes",exact:true}).click();
+    await editChannel.waitFor({state:"detached"});
+    assert.equal(await secondDraft.getByLabel("Caption language override",{exact:true}).inputValue(),"fr");
+    await secondDraft.getByRole("button",{name:"Cancel",exact:true}).click();
+    assert.equal(ytConfig().definition.settings.channels[0].language,"de");
+    assert.deepEqual(ytConfig().definition.settings.channels[1],beforeShared[1]);
+
+    const topChannelAdd=ytConnector.locator('button[data-author-add="top"]');
+    const bottomChannelAdd=ytConnector.locator('button[data-author-add="bottom"]');
+    await topChannelAdd.click();
+    const addChannelEditor=ytConnector.locator(":scope > .connector-inline-editor");
+    assert.equal(await addChannelEditor.evaluate(el=>el.previousElementSibling.classList.contains("monitored-authors-heading")),true,
+      "Top channel addition belongs directly after Monitored channels, not above the network overview");
+    assert.equal(await topChannelAdd.getAttribute("aria-expanded"),"true");
+    assert.equal(await bottomChannelAdd.getAttribute("aria-expanded"),"true");
+    await bottomChannelAdd.click();
+    await addChannelEditor.waitFor({state:"detached"});
+    await bottomChannelAdd.click();
+    assert.equal(await addChannelEditor.evaluate(el=>el.previousElementSibling.dataset.authorAdd),"bottom");
+    await addChannelEditor.getByLabel("Channel URL or ID",{exact:true}).fill(channelIds[2]);
+    await addChannelEditor.getByLabel("Initial collection",{exact:true}).selectOption("available");
+    assert.equal(await addChannelEditor.getByLabel("Backfill uploads",{exact:true}).inputValue(),"15");
+    const videoSource=cli("sources","list").items.find(s=>s.name===channelIds[0]);
+    await addChannelEditor.getByLabel("Source identity",{exact:true}).selectOption(videoSource.id);
+    assert.equal(await addChannelEditor.getByLabel("Monitoring reason",{exact:true}).inputValue(),"Fixture video research");
+    await addChannelEditor.getByRole("button",{name:"Add channel",exact:true}).click();
+    await addChannelEditor.waitFor({state:"detached"});
     assert.deepEqual(ytConfig().definition.settings.channels.map(c=>c.enabled),[false,true,true],
       "Preserve paused existing channels and always enable new ones");
+    assert.equal(ytConfig().definition.settings.channels[2].source_identity.id,videoSource.id);
+    assert.equal(ytConfig().definition.settings.channels[2].monitoring_reason,"Fixture video research");
+    assert.equal(ytConfig().definition.settings.channels[2].backfill_uploads,15);
     await firstChannel.getByRole("button",{name:"Resume channel",exact:true}).click();
     await firstChannel.getByRole("button",{name:"Pause channel",exact:true}).waitFor();
+    assert.deepEqual(ytConfig().definition.settings.channels.map(c=>c.enabled),[true,true,true]);
+    const third=ytConnector.locator(".watched-author").filter({has:page.getByRole("heading",{name:"@Fixture3",exact:true})});
+    await third.getByRole("button",{name:"Remove channel",exact:true}).click();
+    const channelUndo=page.locator('#undo-actions .undo-action[aria-label="Removing @Fixture3"]').getByRole("button",{name:"Undo",exact:true});
+    await channelUndo.click();
+    assert.equal(ytConfig().definition.settings.channels.length,3);
+    await third.getByRole("button",{name:"Remove channel",exact:true}).click();
+    // The optimistic hide/re-render is not proof of a committed deletion.
+    await page.locator("#status").filter({hasText:"Channel removed; collected content retained."}).waitFor({timeout:45000});
+    await third.waitFor({state:"detached",timeout:45000});
     const yt=ytConfig();
-    assert.deepEqual(yt.definition.settings.channels.map(c=>c.enabled),[true,true,true]);
+    assert.deepEqual(yt.definition.settings.channels.map(c=>c.channel_id),channelIds.slice(0,2));
+    await page.getByRole("button",{name:"Sources",exact:true}).click();
+    await source.waitFor();
+    assert.equal(await source.locator(".source-directory-endpoint").count(),1,
+      "Removed channel should not remain on a configured identity");
+    assert.equal(await source.getByRole("link",{name:"https://www.youtube.com/@Fixture3",exact:true}).count(),0);
+    assert.equal(await page.locator('#source-directory-options option[value="https://www.youtube.com/@Fixture3"]').count(),0);
+    // Attach another platform to the identity so it remains visible when
+    // the entire YouTube connector is deleted.
+    const linkedSource=cli("sources","list").items.find(s=>s.id===videoSource.id);
+    const temporaryRssFile=path.join(root,"temporary-rss.json");
+    fs.writeFileSync(temporaryRssFile,JSON.stringify({kind:"rss",settings:{endpoint:"https://temporary.example/feed",
+      source_identity:{id:linkedSource.id,revision:linkedSource.revision},monitoring_reason:linkedSource.monitoring_reason}}));
+    cli("connectors","configure",temporaryRssFile);
+    const temporaryRss=cli("connectors","list").items.find(x=>x.definition.kind==="rss");
+    await page.getByRole("button",{name:"Connectors",exact:true}).click();
     cli("connectors","delete",yt.id,"--revision",String(yt.revision),"--confirm",yt.generation);
     await ytConnector.waitFor({state:"detached"});
+    await page.getByRole("button",{name:"Sources",exact:true}).click();
+    const remainingSource=page.locator("#sources-page .source-directory-card").filter({
+      has:page.getByRole("link",{name:"https://temporary.example/feed",exact:true})});
+    await remainingSource.waitFor();
+    assert.equal(await remainingSource.locator(".source-directory-endpoint").count(),1,
+      "Deleted connector should not remain on an identity with another active platform");
+    assert.equal(await remainingSource.getByRole("img",{name:"YouTube",exact:true}).count(),0);
+    await page.locator("#source-directory-status").selectOption("removed");
+    await source.getByRole("link",{name:"https://www.youtube.com/@Fixture1",exact:true}).waitFor();
+    assert.equal(await source.getByRole("link",{name:"https://temporary.example/feed",exact:true}).count(),0,
+      "Historical mappings remain accessible only with the corresponding status filter");
+    await page.locator("#source-directory-status").selectOption("tracked");
+    await page.getByRole("button",{name:"Connectors",exact:true}).click();
+    cli("connectors","delete",temporaryRss.id,"--revision",String(temporaryRss.revision),"--confirm",temporaryRss.generation);
+    await page.locator("#connector-list .connector-card").filter({has:page.getByRole("heading",{name:"RSS",exact:true})}).waitFor({state:"detached"});
+    await page.unroute(/\/sources\/profiles(?:\?platform=youtube)?$/);
     await page.getByRole("button",{name:"New connector",exact:true}).click();
     await page.getByLabel("Kind",{exact:true}).selectOption("rss");
     assert.equal(await page.getByLabel("Connector name",{exact:true}).count(),0);
@@ -241,7 +438,8 @@ async function waitUntil(check, description, timeout=30000) {
       assert.equal(await input.inputValue(),value);
       assert.equal(await input.getAttribute("min"),lower);
     }
-    assert.equal(await editor.getByLabel("Replies",{exact:true}).inputValue(),"selective");
+    // Archive-all sources bypass relevance classification and expose Yes/No.
+    assert.equal(await editor.getByLabel("Replies",{exact:true}).inputValue(),"normal");
     assert.equal(await editor.getByLabel("Pages per account",{exact:true}).count(),0);
     assert.equal(await editor.getByLabel("Posts per page",{exact:true}).count(),0);
     assert.equal(await editor.getByLabel("Author backfill days",{exact:true}).isVisible(),false);
@@ -261,7 +459,7 @@ async function waitUntil(check, description, timeout=30000) {
     assert.equal(await editor.getByLabel("Display name (optional)",{exact:true}).count(),0);
     await page.locator("#connector-editor").getByLabel("Author profile URL",{exact:true}).fill("https://twitter.com/fixture/media?si=x#top");
     await page.locator("#connector-editor").getByLabel("Download media",{exact:true}).selectOption("none");
-    await page.locator("#connector-editor").getByLabel("Replies",{exact:true}).selectOption("selective");
+    assert.equal(await editor.getByLabel("Replies",{exact:true}).inputValue(),"normal");
     // Verify the new author form sends only the monitoring reason. Seed an
     // explicitly authored old research-interest value to exercise consolidation.
     const configurePath="**/api/v2/collections/reference/connectors/configure";
@@ -284,9 +482,83 @@ async function waitUntil(check, description, timeout=30000) {
     assert.equal(twitter.definition.settings.accounts[0].video_max_bytes,12582912);
     assert.equal(twitter.definition.settings.accounts[0].backfill_days,1);
     assert.equal(twitter.definition.settings.accounts[0].monitoring_reason,"Fixture hardware specialist");
+    // Canonical source management uses the same real connector definitions.
+    // Cosmetic profile lookups must not contact live fixture accounts or
+    // websites; verify the endpoint row against deterministic metadata instead.
+    await page.route("**/sources/profiles",route=>route.fulfill({json:{pending:false,items:[
+      {platform:"twitter",locator:"https://x.com/fixture",display_name:"Fixture Public Name",description:"Public profile bio"},
+      {platform:"rss",locator:"https://example.org/feed",icon:"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aA3sAAAAASUVORK5CYII="}
+    ]}}));
+    await page.getByRole("button",{name:"Sources",exact:true}).click();
+    const sourcePage=page.locator("#sources-page");
+    const sourceCard=name=>sourcePage.locator(".source-directory-card").filter({
+      has:page.getByRole("heading",{name,exact:true})});
+    await sourceCard("@fixture").getByText("Fixture hardware specialist",{exact:true}).waitFor();
+    const profileRow=sourceCard("@fixture").locator(".source-directory-endpoint");
+    await profileRow.getByText("Fixture Public Name",{exact:true}).waitFor();
+    assert.equal(await profileRow.getByRole("img",{name:"X / Twitter",exact:true}).count(),1);
+    assert.equal(await profileRow.getByText("Public profile bio",{exact:true}).count(),1);
+    assert.equal(await profileRow.getByRole("link",{name:"https://x.com/fixture",exact:true}).count(),1);
+    await sourceCard("example.org").getByRole("img",{name:"Website favicon",exact:true}).waitFor();
+    assert.equal(await sourcePage.locator('#source-directory-options option[value="Fixture Public Name"]').count(),1);
+    await sourceCard("@fixture").getByRole("button",{name:"Edit",exact:true}).click();
+    const sourceEdit=sourcePage.locator(".source-directory-editor");
+    await sourceEdit.getByLabel("Name",{exact:true}).fill("Fixture analyst");
+    await sourceEdit.getByLabel("Type",{exact:true}).selectOption("person");
+    await sourceEdit.getByLabel("Aliases (one per line)",{exact:true}).fill("Alt Fixture");
+    await sourceEdit.getByLabel("Categories (one per line)",{exact:true}).fill("Macro\nCrypto");
+    await sourceEdit.getByRole("button",{name:"Save",exact:true}).click();
+    await sourceEdit.waitFor({state:"detached"});
+    assert.equal(await sourceCard("Fixture analyst").count(),2);
+    assert.equal(await sourceCard("Fixture analyst").first().locator(".status-title > .source-category-badge").count(),2);
+    assert.equal(await sourcePage.locator('#source-directory-options option[value="Alt Fixture"]').count(),1);
+    await sourcePage.locator(".source-category-name").filter({hasText:"Macro"}).dblclick();
+    const renameCategory=sourcePage.getByLabel("Rename category",{exact:true});
+    await renameCategory.fill("Global Macro");
+    await renameCategory.press("Enter");
+    await renameCategory.waitFor({state:"detached"});
+    assert.equal(await sourcePage.locator(".source-category-name").filter({hasText:"Global Macro"}).count(),1);
+    await sourcePage.getByLabel("Category",{exact:true}).selectOption("tag:global macro");
+    const selectedSource=sourceCard("Fixture analyst");
+    await selectedSource.getByRole("button",{name:"Merge",exact:true}).click();
+    const rssSource=cli("sources","list").items.find(s=>s.name==="example.org");
+    await sourceEdit.getByLabel("Source to merge",{exact:true}).selectOption(rssSource.id);
+    await sourceEdit.getByRole("button",{name:"Merge sources",exact:true}).click();
+    await sourceEdit.waitFor({state:"detached"});
+    await selectedSource.getByText("https://example.org/feed",{exact:true}).waitFor();
+    await sourcePage.getByLabel("Find a source",{exact:true}).fill("Alt Fixture");
+    assert.equal(await selectedSource.count(),1);
+    assert.equal(await sourcePage.locator("#source-directory-count").innerText(),"1 source · 2 configured endpoints");
+    const sourceId=cli("sources","list").items.find(s=>s.name==="Fixture analyst").id;
+    const librarySearch=page.waitForResponse(r=>r.url().includes("/library/search")&&r.request().postDataJSON()?.monitored_source===sourceId);
+    await selectedSource.getByRole("button",{name:"Library",exact:true}).click();
+    assert.equal((await librarySearch).status(),200);
+    await page.getByText("Source: Fixture analyst",{exact:true}).waitFor();
+    assert.ok(page.url().includes("monitored-source="+sourceId));
+    await page.getByRole("button",{name:"Clear source",exact:true}).click();
+    await page.locator("#library-source-scope").waitFor({state:"hidden"});
+    await page.getByRole("button",{name:"Sources",exact:true}).click();
+    const stagedSearch=page.waitForResponse(r=>r.url().includes("/staging?")&&new URL(r.url()).searchParams.get("monitored_source")===sourceId);
+    await selectedSource.getByRole("button",{name:"Staging",exact:true}).click();
+    assert.equal((await stagedSearch).status(),200);
+    await page.locator("#stage-source-label").filter({hasText:"Source: Fixture analyst"}).waitFor();
+    const auditSearch=page.waitForResponse(r=>r.url().includes("/staging/classifier-audit?")&&new URL(r.url()).searchParams.get("monitored_source")===sourceId);
+    await page.getByRole("button",{name:"Classifier audit",exact:true}).click();
+    assert.equal((await auditSearch).status(),200);
+    await page.getByRole("button",{name:"Clear source",exact:true}).click();
+    await page.locator("#stage-source-scope").waitFor({state:"hidden"});
+    await page.getByRole("button",{name:"Inbox",exact:true}).click();
+    await page.getByRole("button",{name:"Sources",exact:true}).click();
+    await selectedSource.waitFor();
+    await page.setViewportSize({width:390,height:844});
+    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth+1));
+    await page.setViewportSize({width:1280,height:900});
+    const withoutDirectory=definition=>({...definition,settings:{...definition.settings,accounts:definition.settings.accounts.map(({source_identity,monitoring_reason,...account})=>account)}});
+    assert.deepEqual(withoutDirectory(cli("connectors","list").items.find(x=>x.id===twitter.id).definition),withoutDirectory(twitter.definition));
+    await page.getByRole("button",{name:"Connectors",exact:true}).click();
     const twitterRow=page.locator("#connector-list>section").filter({has:page.getByRole("heading",{name:"X / Twitter",exact:true})});
     assert.ok(!(await page.locator("#connector-list").innerText()).includes("reference-twitter"));
-    const networkStatus=twitterRow.locator(".connector-overview-grid > .connector-poll-status");
+    const networkStatus=twitterRow.locator('.connector-overview-grid > [aria-label="Network and polling status"]');
     await page.locator("#connector-scheduler-status").getByText("Scheduler",{exact:true}).waitFor();
     await networkStatus.locator(".connector-facts").getByText("Never",{exact:true}).waitFor();
     assert.equal(await networkStatus.locator(".connector-last-error").count(),0);
@@ -343,7 +615,7 @@ async function waitUntil(check, description, timeout=30000) {
     for(const name of ["Author initial collection","Author backfill days"])
       assert.equal(await authorInline.getByLabel(name,{exact:true}).isDisabled(),true,name+" is locked");
     assert.equal(await authorInline.getByLabel("Replies",{exact:true}).isDisabled(),false);
-    assert.equal(await authorInline.getByLabel("Replies",{exact:true}).inputValue(),"selective");
+    assert.equal(await authorInline.getByLabel("Replies",{exact:true}).inputValue(),"normal");
     assert.equal(await authorInline.getByLabel("Monitor author",{exact:true}).count(),0);
     assert.equal(await authorInline.getByRole("button",{name:"Correct handle capitalization",exact:true}).count(),0);
     assert.equal(await authorInline.locator(".provider-rows>fieldset").evaluate(el=>getComputedStyle(el).borderWidth),"0px");
@@ -360,6 +632,7 @@ async function waitUntil(check, description, timeout=30000) {
     assert.equal(await authorInline.getByLabel("Author processing",{exact:true}).evaluate(el=>getComputedStyle(el.parentElement).alignItems),"stretch");
     assert.equal(await authorInline.locator(".classifier-criteria").count(),0);
     await authorInline.getByLabel("Archive policy",{exact:true}).selectOption("all_relevant");
+    assert.equal(await authorInline.getByLabel("Replies",{exact:true}).inputValue(),"selective");
     await authorInline.getByText("Classification examples",{exact:true}).waitFor();
     assert.equal(await authorInline.getByLabel("Inherit negative examples",{exact:true}).count(),0);
     assert.equal(await authorInline.getByLabel("Inherit research interests",{exact:true}).count(),0);
@@ -417,11 +690,17 @@ async function waitUntil(check, description, timeout=30000) {
     assert.equal(await addTop.count(),1);
     assert.equal(await addBottom.count(),1);
     await addTop.click();
-    assert.equal(await addBottom.isDisabled(),true);
-    await connectorInline.getByRole("button",{name:"Cancel",exact:true}).click();
+    // Both toggles refer to one author draft and can close it; neither
+    // opens another draft while this one is active.
+    assert.equal(await addTop.getAttribute("aria-expanded"),"true");
+    assert.equal(await addBottom.getAttribute("aria-expanded"),"true");
+    assert.equal(await addBottom.isDisabled(),false);
     await addBottom.click();
-    assert.equal(await addTop.isDisabled(),true);
-    assert.equal(await addBottom.isDisabled(),true);
+    await connectorInline.waitFor({state:"detached"});
+    await addBottom.click();
+    assert.equal(await addTop.getAttribute("aria-expanded"),"true");
+    assert.equal(await addBottom.getAttribute("aria-expanded"),"true");
+    assert.equal(await connectorInline.count(),1);
     assert.equal(await connectorInline.evaluate(el=>el.previousElementSibling.dataset.authorAdd),"bottom");
     const newAuthor=connectorInline.locator(".provider-rows>fieldset");
     assert.equal(await connectorInline.locator("fieldset").count(),1);
@@ -512,8 +791,8 @@ async function waitUntil(check, description, timeout=30000) {
       assert.equal(await alongside.getByLabel("Monitoring reason (used by classifier)",{exact:true}).inputValue(),"Unsaved author draft");
       assert.equal(await inherited.getByLabel("Archive policy",{exact:true}).inputValue(),"");
       assert.equal(await inherited.getByLabel("Archive policy",{exact:true}).locator("option").first().textContent(),"Inherit · Archive relevant material worth keeping long-term (collection default)");
-      await inheritingAuthor.getByText("Automatic · Archive relevant material worth keeping long-term · No delivery",{exact:true}).waitFor();
-      await firstAuthor.getByText("Automatic · Archive all relevant documents · Delivery allowed",{exact:true}).waitFor();
+      await inheritingAuthor.locator(".connector-author-policy").filter({hasText:/Automatic · Archive relevant material worth keeping long-term · No delivery$/}).waitFor();
+      await firstAuthor.locator(".connector-author-policy").filter({hasText:/Automatic · Archive all relevant documents · Delivery allowed$/}).waitFor();
       await inherited.getByRole("button",{name:"Cancel",exact:true}).click();
       await inherited.waitFor({state:"detached"});
       await alongside.getByRole("button",{name:"Cancel",exact:true}).click();
@@ -544,9 +823,12 @@ async function waitUntil(check, description, timeout=30000) {
     await connectorInline.getByLabel("Default download media",{exact:true}).selectOption("videos");
     await connectorInline.getByRole("button",{name:"Save connector",exact:true}).click();
     await connectorInline.locator("form").waitFor({state:"detached"});
-    await secondAuthor.getByText("Review · Archive everything · Delivery allowed",{exact:true}).waitFor();
-    await firstAuthor.getByText("Automatic · Archive all relevant documents · Delivery allowed",{exact:true}).waitFor();
+    await secondAuthor.locator(".connector-author-policy").filter({hasText:/Review · Archive everything · Delivery allowed$/}).waitFor();
+    await firstAuthor.locator(".connector-author-policy").filter({hasText:/Automatic · Archive all relevant documents · Delivery allowed$/}).waitFor();
     await secondAuthor.getByRole("button",{name:"Pause author",exact:true}).click();
+    const pausedAuthors=twitterRow.locator("details.paused-authors");
+    await pausedAuthors.locator("summary").filter({hasText:"Paused authors (1)"}).waitFor();
+    if(!await pausedAuthors.evaluate(el=>el.open))await pausedAuthors.locator("summary").click();
     await secondAuthor.getByRole("button",{name:"Resume author",exact:true}).waitFor();
     await secondAuthor.getByRole("button",{name:"Edit",exact:true}).click();
     const pausedEditor=secondAuthor.locator(".connector-inline-editor");
@@ -633,14 +915,15 @@ async function waitUntil(check, description, timeout=30000) {
       finishFirstPoll();
       await busyAuthor.getByRole("button",{name:"Poll now",exact:true}).and(page.locator(":enabled")).waitFor();
       assert.equal(pollCalls,2);
-      assert.equal(await busyAuthor.locator("details").count(),0);
-      const summary=busyAuthor.locator(".connector-window-summary");
+      const summary=busyAuthor.locator("details.connector-window-summary");
       await summary.filter({hasText:"Last backfill"}).waitFor();
-      assert.ok((await summary.textContent()).includes("2 completed pages"));
-      assert.ok((await summary.textContent()).includes("3 saved · 0 already processed"));
+      assert.equal(await summary.count(),1);
+      assert.ok((await summary.locator("summary").textContent()).includes("2 pages · 3 processed"));
+      if(!await summary.evaluate(el=>el.open))await summary.locator("summary").click();
+      assert.ok((await summary.locator(".window-details").textContent()).includes("3 saved · 0 already processed"));
       assert.ok(!(await summary.textContent()).includes("Last completed page:"));
       assert.equal(await busyAuthor.locator(".count-strip").count(),1);
-      assert.equal(await twitterRow.getByText("Collection reliability",{exact:true}).count(),1);
+      assert.equal(await twitterRow.locator(".connector-overview-grid").getByText("Collection reliability",{exact:true}).count(),1);
       assert.equal(await twitterRow.getByText("Collection watch-list totals",{exact:true}).count(),0);
       assert.equal(await busyAuthor.getByText("Recorded author intake",{exact:true}).count(),0);
       // The header must surface a background failure even if a different
@@ -661,6 +944,7 @@ async function waitUntil(check, description, timeout=30000) {
         authors:corrected.authors.map((a,index)=>({...a,enabled:true,last_attempt:stamp,
           due_at:index?new Date(Date.parse(stamp)+1800000).toISOString():new Date(Date.parse(stamp)-5400000).toISOString(),
           coverage_lag_seconds:index?60:600,
+          intake_progress:{discovered:index?0:3,settled:index?0:3,pending:0},
           acceptance:index?{accepted:0,discovered:0,unattributed:0,saved_only:0,saved_and_forwarded:0,forwarded_only:0,discarded:0,pending_review:0,set_aside:0,evicted:0}:{accepted:2,discovered:3,unattributed:0,saved_only:0,saved_and_forwarded:1,forwarded_only:1,discarded:0,pending_review:1,set_aside:0,evicted:0},
           last_completed_end:stamp,discovery:index?{}:{latest_published_at:stamp,last_new_at:stamp},
           last_success:index?stamp:null,error_code:index?null:diagnostic.code,
@@ -674,7 +958,7 @@ async function waitUntil(check, description, timeout=30000) {
         await route.fulfill({response,json:data});
       });
       await networkStatus.getByText("Polling errors",{exact:true}).waitFor();
-      const metrics=twitterRow.locator(".connector-collection-metrics");
+      const metrics=twitterRow.locator(".connector-overview-grid > .connector-collection-metrics");
       await metrics.getByText("Collection reliability",{exact:true}).waitFor();
       const overview=twitterRow.locator(".connector-overview-grid");
       assert.ok(await overview.evaluate(el=>{
@@ -687,7 +971,7 @@ async function waitUntil(check, description, timeout=30000) {
         assert.equal(await metric.locator("strong").textContent(),count);
       }
       assert.ok((await metrics.textContent()).includes("4 / 6"));
-      assert.ok((await metrics.textContent()).includes("Accepted · 67%"));
+      assert.equal(await metrics.locator(".connector-accepted-metric strong").textContent(),"4 / 6 (67%)");
       assert.ok((await metrics.locator(".connector-accepted-metric").textContent()).includes("1 saved only · 2 saved & forwarded · 1 forwarded only"));
       assert.ok((await busyAuthor.textContent()).includes("2 / 3"));
       assert.equal(await metrics.getByText("Settled",{exact:true}).count(),0);
@@ -706,15 +990,15 @@ async function waitUntil(check, description, timeout=30000) {
       assert.ok((await networkStatus.textContent()).includes("1 of 2 authors with unresolved poll errors"));
       assert.ok((await networkStatus.textContent()).includes("Coverage overdue"));
       assert.ok((await networkStatus.textContent()).includes("3 consecutive failures (@Fixture)"));
-      assert.ok((await networkStatus.textContent()).includes("Retry for @Fixture: Due · 1h 30m overdue"));
+      assert.equal(await networkStatus.locator(".connector-last-error").count(),0);
       assert.ok(!(await networkStatus.textContent()).includes("Scheduled retry"));
       assert.ok(!(await networkStatus.textContent()).includes("Transport outcomes"));
       assert.ok(!(await metrics.textContent()).includes("excluding replays"));
       const activityChart=networkStatus.locator(".connector-activity");
       await activityChart.getByText("Discovery requests · last 24h",{exact:true}).waitFor();
       const chartTotals=activityChart.locator(".connector-activity-totals");
-      assert.equal(await chartTotals.getByText("8 OK",{exact:true}).count(),1);
-      assert.equal(await chartTotals.getByText("3 failed",{exact:true}).count(),1);
+      assert.equal(await chartTotals.getByText("8 requests OK",{exact:true}).count(),1);
+      assert.equal(await chartTotals.getByText("3 failed requests",{exact:true}).count(),1);
       assert.equal(await chartTotals.getByText("2 poll errors",{exact:true}).count(),1);
       assert.equal(await activityChart.locator(".connector-activity-column").last().getAttribute("aria-pressed"),"true");
       assert.equal(await activityChart.locator(".connector-activity-column[title]").count(),0);
@@ -743,8 +1027,8 @@ async function waitUntil(check, description, timeout=30000) {
       await activityChart.locator(".connector-activity-column").last().click();
       await hourDetail.getByText(/Current slot/).waitFor();
       await hourDetail.getByText("No errors recorded in this slot.",{exact:true}).waitFor();
-      assert.ok((await networkStatus.textContent()).includes("timeline provider returned invalid JSON"));
-      assert.ok((await networkStatus.textContent()).includes("@fixture"));
+      assert.ok((await busyAuthor.locator(".connector-author-error").textContent()).includes("Provider returned an invalid or incomplete page."));
+      assert.equal(await networkStatus.locator(".connector-last-error").count(),0);
       assert.equal(await networkStatus.locator(".connector-facts").getByText(await page.evaluate(s=>shortDate(s),stamp),{exact:true}).count(),1);
       health={...health,provider_backoff_until:new Date(Date.now()+120000).toISOString()};
       await networkStatus.getByText("Provider backoff",{exact:true}).waitFor();
@@ -755,8 +1039,9 @@ async function waitUntil(check, description, timeout=30000) {
       health={...health,provider_pause_until:null,authors:health.authors.map(a=>({...a,error_code:null,
         failure_count:0,last_success:stamp,overdue_seconds:0}))};
       await networkStatus.getByText("OK",{exact:true}).waitFor();
-      assert.ok((await networkStatus.textContent()).includes("Last recorded error"));
-      assert.ok((await networkStatus.textContent()).includes("timeline provider returned invalid JSON"));
+      assert.equal(await busyAuthor.locator(".connector-author-error").count(),0);
+      await failedColumn.click();
+      assert.ok((await hourDetail.textContent()).includes("@fixture — timeline provider returned invalid JSON"));
       // Running polls leave policy and author edits enabled; duplicate
       // polling and connector deletion still respect the active lease.
       await page.unroute(pollPath);
@@ -844,7 +1129,7 @@ async function waitUntil(check, description, timeout=30000) {
       await page.unroute(progressPath);
     }
     await twitterRow.getByRole("button",{name:"Delete connector",exact:true}).click();
-    await page.locator("#undo-actions").getByRole("button",{name:"Undo",exact:true}).waitFor();
+    await page.locator('#undo-actions .undo-action[aria-label="Deleting connector"]').getByRole("button",{name:"Undo",exact:true}).waitFor();
     await page.locator("#status").filter({hasText:"Connector deleted."}).waitFor({timeout:45000});
     assert.equal(cli("connectors","list").items.some(x=>x.id==="reference-twitter"),false);
     await page.getByRole("button",{name:"Operations",exact:true}).click();
@@ -1060,7 +1345,7 @@ async function waitUntil(check, description, timeout=30000) {
     assert.equal(await page.locator("#index-total-documents").inputValue(),"20");
     assert.equal(await page.locator("#index-batches").inputValue(),"");
     await page.getByRole("button",{name:"Run limited",exact:true}).waitFor();
-    await page.getByRole("button",{name:"Run all matching sources",exact:true}).waitFor();
+    await page.getByRole("button",{name:"Run all matching documents",exact:true}).waitFor();
     let buildRequest=null,runDialog=false;
     const unexpectedRunDialog=dialog=>{runDialog=true;void dialog.dismiss();};
     const buildPattern="**/index/build";
@@ -1070,7 +1355,7 @@ async function waitUntil(check, description, timeout=30000) {
     });
     page.on("dialog",unexpectedRunDialog);
     await page.getByRole("button",{name:"Run limited",exact:true}).click();
-    await page.locator("#status").filter({hasText:"All matching sources already indexed."}).waitFor();
+    await page.locator("#status").filter({hasText:"All matching documents already indexed."}).waitFor();
     assert.equal(buildRequest.allow_hosted,true);
     assert.equal(buildRequest.model,"codex:fixture-sol@high");
     assert.equal(runDialog,false,"Starting a run must not open a browser dialog");
@@ -1092,7 +1377,7 @@ async function waitUntil(check, description, timeout=30000) {
     await page.locator("#index-total-documents").fill("13");
     await page.locator("#index-batches").fill("2");
     await page.getByRole("button",{name:"Run limited",exact:true}).click();
-    await page.locator("#status").filter({hasText:"No matching sources."}).waitFor();
+    await page.locator("#status").filter({hasText:"No matching documents."}).waitFor();
     await page.reload();
     await waitUntil(()=>page.locator("#index-model").inputValue().then(value=>value==="codex:manual-fixture"),"restored manual indexing settings");
     assert.equal(await page.locator("#index-reasoning").inputValue(),"medium");
@@ -1431,7 +1716,7 @@ async function waitUntil(check, description, timeout=30000) {
     await page.locator("#index-tags").fill("");
     await page.locator("#index-all").check();
     await page.getByRole("button",{name:"Check selection",exact:true}).click();
-    await page.locator("#index-scope-result").filter({hasText:"All matching sources already indexed"}).waitFor();
+    await page.locator("#index-scope-result").filter({hasText:"All matching documents already indexed"}).waitFor();
     await page.getByRole("button",{name:"Enable / refresh topic views",exact:true}).click();
     await page.locator("#status").filter({hasText:"Generated author and topic views refreshed."}).waitFor();
     await page.getByRole("button",{name:"Library",exact:true}).click();
@@ -1439,14 +1724,14 @@ async function waitUntil(check, description, timeout=30000) {
     assert.equal(rows.length,1);
     assert.equal(rows[0].metadata.title,"Supplied text");
     await page.getByRole("button",{name:"Delete",exact:true}).click();
-    const undo=page.locator("#undo-actions").getByRole("button",{name:"Undo",exact:true});
+    const undo=page.locator('#undo-actions .undo-action[aria-label="Deleting Supplied text"]').getByRole("button",{name:"Undo",exact:true});
     await undo.waitFor();
     assert.equal(await page.locator("#library-action-dialog").isVisible(),false);
     assert.equal(cli("library","list").length,1);
     await undo.click();
     await page.getByRole("button",{name:"Delete",exact:true}).click();
     await undo.waitFor();
-    await page.locator("#status").filter({hasText:"Managed source deleted."}).waitFor({timeout:45000});
+    await page.locator("#status").filter({hasText:"Managed document deleted."}).waitFor({timeout:45000});
     assert.equal(cli("library","list").length,0);
     // Adding a second collection exposes the selector and binds all views
     // to an explicit URL scope. No existing reference data is retargeted.
@@ -1468,7 +1753,7 @@ async function waitUntil(check, description, timeout=30000) {
     await page.route(countPattern,route=>route.fulfill({status:200,contentType:"application/json",body:JSON.stringify({library:12400,staging:0})}));
     try{
       await page.locator("#library-nav-count").filter({hasText:"12.4k"}).waitFor();
-      assert.equal(await page.locator("#library-nav-count").getAttribute("title"),"12,400 active sources");
+      assert.equal(await page.locator("#library-nav-count").getAttribute("title"),"12,400 active documents");
     }finally{await page.unroute(countPattern);}
     await page.locator("#library-nav-count").filter({hasText:/^1$/}).waitFor();
     // The capture producer intentionally escapes supplied plain text.
@@ -1516,14 +1801,14 @@ async function waitUntil(check, description, timeout=30000) {
     await leafTag.waitFor();
     assert.equal(await parentTag.locator(".library-tag-count").textContent(),"2");
     assert.equal(await leafTag.locator(".library-tag-count").textContent(),"1");
-    assert.equal(await parentTag.locator(".library-tag-count").getAttribute("title"),"2 sources including descendants");
+    assert.equal(await parentTag.locator(".library-tag-count").getAttribute("title"),"2 documents including descendants");
     assert.equal(await tagTree.getByRole("button",{name:/^Expand /}).count(),0);
     await page.locator("#library-tag-origin").selectOption("semantic");
     await tagTree.getByRole("button",{name:"Select tag batch-delete-fixture",exact:true}).waitFor({state:"detached"});
     await page.locator("#library-all-tags .library-tag-count").filter({hasText:/^0$/}).waitFor();
     await page.locator('[data-library-tab="sources"]').click();
     await page.locator("#library-source-tag-origin").selectOption("semantic");
-    await page.locator("#library-results").filter({hasText:"No matching saved sources."}).waitFor();
+    await page.locator("#library-results").filter({hasText:"No matching saved documents."}).waitFor();
     await page.locator("#library-source-tag-origin").selectOption("all");
     await page.locator("#library-results>section").filter({hasText:"Batch First fixture"}).waitFor();
     await page.locator('[data-library-tab="tags"]').click();
@@ -1571,7 +1856,7 @@ async function waitUntil(check, description, timeout=30000) {
     await page.locator("#library-filters").getByRole("button",{name:"Search",exact:true}).click();
     await page.locator("#library-results>section").filter({hasText:"Batch First fixture"}).waitFor();
     await page.locator("#library-results>section").filter({hasText:"Batch Second fixture"}).waitFor();
-    await page.getByLabel("Select loaded sources",{exact:true}).check();
+    await page.getByLabel("Select loaded documents",{exact:true}).check();
     assert.equal(await page.locator("#library-selected-count").textContent(),"2 selected");
     await page.getByRole("button",{name:"Reindex selected",exact:true}).click();
     await page.locator("#library-reindex-dialog").waitFor({state:"visible"});
@@ -1583,18 +1868,18 @@ async function waitUntil(check, description, timeout=30000) {
     await undo.waitFor();
     assert.equal(cli("--collection","biology","library","list").length,4);
     await undo.click();
-    await page.getByLabel("Select loaded sources",{exact:true}).check();
+    await page.getByLabel("Select loaded documents",{exact:true}).check();
     await page.getByRole("button",{name:"Delete selected",exact:true}).click();
     await undo.waitFor();
-    await page.locator("#status").filter({hasText:"Deleted 2 of 2 selected sources."}).waitFor({timeout:45000});
-    await page.locator("#library-results").filter({hasText:"No matching saved sources."}).waitFor();
+    await page.locator("#status").filter({hasText:"Deleted 2 of 2 selected documents."}).waitFor({timeout:45000});
+    await page.locator("#library-results").filter({hasText:"No matching saved documents."}).waitFor();
     assert.equal(cli("--collection","biology","library","list").length,2);
     assert.ok(batchFiles.every(file=>fs.existsSync(file)));
     await page.locator("#library-keyword").fill("");
     await page.locator("#collection-select").selectOption("reference");
     await page.locator('#collection-select option[value="reference"]:checked').waitFor({state:"attached"});
     await page.getByRole("button",{name:"Library",exact:true}).click();
-    await page.locator("#library-results").filter({hasText:"No matching saved sources."}).waitFor();
+    await page.locator("#library-results").filter({hasText:"No matching saved documents."}).waitFor();
     await page.locator('[data-library-tab="tags"]').click();
     await page.locator("#library-tag-status").filter({hasText:"No assigned tags yet."}).waitFor();
     assert.equal(await page.locator("#library-tag-tree").getByRole("button").count(),0);
@@ -1772,7 +2057,7 @@ async function waitUntil(check, description, timeout=30000) {
       await page.locator("#library-filters").getByRole("button",{name:"Search",exact:true}).click();
       await waitUntil(()=>libraryKinds.some(k=>k?.includes("file:.pdf")),"original file type filter");
       await page.locator('#library-tag-options option[value="economics/credit"]').waitFor({state:"attached"});
-      await page.getByRole("button",{name:"Withdrawn sources",exact:true}).click();
+      await page.getByRole("button",{name:"Withdrawn documents",exact:true}).click();
       await page.getByRole("button",{name:"Back to library",exact:true}).waitFor();
       await page.getByRole("button",{name:"Back to library",exact:true}).click();
       await inline.waitFor();

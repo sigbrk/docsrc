@@ -21,7 +21,7 @@ from .admission_policy import (
 from .collections import require_collection_writable
 from .commands import Actor,Conflict,CoreError,IntegrityError
 from .io_steps import IO
-from .models import AcquisitionRequest,DocumentPacket,SourceIdentity,fingerprint
+from .models import AcquisitionRequest,DocumentPacket,DocumentIdentity,fingerprint
 from .retention import identity_digest
 from .semantic_provider import Inference,ProviderError,infer
 
@@ -211,7 +211,7 @@ def assessment_order(sort: str, alias: str, newest: str) -> str:
 
 
 def audit(library,actor: Actor,collection: str,*,days: int|None=None,
-          limit: int=25,offset: int=0,now: datetime|None=None,outcome: str="all",query: str="",author: str="",kind: str="",availability_only: bool=False,sort: str="newest") -> dict:
+          limit: int=25,offset: int=0,now: datetime|None=None,outcome: str="all",query: str="",author: str="",kind: str="",availability_only: bool=False,sort: str="newest",monitored_source: str="") -> dict:
     actor.require(collection)
     if not actor.can_manage_identity or not actor.can_review:
         raise CoreError("classifier audit requires owner access")
@@ -231,10 +231,13 @@ def audit(library,actor: Actor,collection: str,*,days: int|None=None,
     author=author.removeprefix("@")
     if author.startswith(("https://x.com/","https://twitter.com/")):
         author=author.split("/",3)[-1].rstrip("/")
+    from .source_filter import load_source_filter
+    source=load_source_filter(library.db,actor,collection,monitored_source) if monitored_source else None
+    source_clause,source_args=source.audit() if source else ("1",[])
     sql="""WITH recent AS (
         SELECT a.*,d.author_key,d.model,d.effective,d.policy,d.proposed,d.reason FROM admission_audit a
         JOIN admission_decisions d USING (collection,actor,request_id)
-        WHERE a.collection=? AND a.acted_at>?
+        WHERE a.collection=? AND a.acted_at>? AND """+source_clause+"""
         AND (?='' OR instr(lower(a.evidence),?)>0 OR instr(lower(coalesce(d.author_key,'')),?)>0)
         AND (?='' OR CASE WHEN ? THEN lower(d.author_key) IN (?,?) OR lower(json_extract(a.evidence,'$.tweet_preview.handle'))=?
             OR instr(lower(coalesce(json_extract(a.evidence,'$.source_url'),'')),?)=1
@@ -290,7 +293,7 @@ def audit(library,actor: Actor,collection: str,*,days: int|None=None,
     LEFT JOIN stage_requests r ON a.action='forwarded_review' AND (r.collection,r.actor,r.id)=(a.collection,a.actor,a.request_id)
     LEFT JOIN stage_candidates c ON (c.collection,c.id)=(r.collection,r.candidate_id)
     WHERE """+AUDIT_OUTCOMES[outcome]
-    args=(collection,cutoff,*([query.strip().lower()]*3),author,exact_handle,author,"https://x.com/"+author,author,
+    args=(collection,cutoff,*source_args,*([query.strip().lower()]*3),author,exact_handle,author,"https://x.com/"+author,author,
           "https://x.com/"+author+"/status/","https://twitter.com/"+author+"/status/",author,author,author,
           kind,kind,kind,kind,_stamp(instant))
     if availability_only:
@@ -311,7 +314,7 @@ def audit(library,actor: Actor,collection: str,*,days: int|None=None,
         url=(evidence.get("tweet_preview") or {}).get("url") or evidence.get("source_url")
         from docsrc.acquisition.tweet_identity import live_status_id
         try:
-            digest=identity_digest(SourceIdentity("tweet_status",live_status_id(url)))
+            digest=identity_digest(DocumentIdentity("tweet_status",live_status_id(url)))
         except ValueError:
             return None
         return digest if digest in json.loads(row["identity_digests"]) else None
@@ -959,7 +962,7 @@ def assess_steps(library,collection: str,principal: str,plan: dict,entries: list
         if evidence is None:
             settle(entry,policy,reason,"insufficient_evidence")
             continue
-        identities=[SourceIdentity(**entry["identity"])]
+        identities=[DocumentIdentity(**entry["identity"])]
         if isinstance(value,AcquisitionRequest):
             from docsrc.acquisition.identity_hint import acquisition_identity
             hint=acquisition_identity(value)
@@ -1234,6 +1237,7 @@ def _staged_policy(db,collection: str,candidate: str,config: ClassifierSettings)
     from docsrc.connectors.youtube import YouTubeSettings
     from docsrc.acquisition.tweet_timeline import canonical_author
     from .admission_policy import legacy_override
+    from .source_directory import reason_for_definition
     source=db.execute("""SELECT r.actor,d.author_key,i.definition FROM stage_requests r
         LEFT JOIN admission_decisions d ON (d.collection,d.actor,d.request_id)=(r.collection,r.actor,r.id)
         LEFT JOIN connector_instances i ON i.collection=r.collection AND r.actor='connector-'||i.generation
@@ -1256,17 +1260,21 @@ def _staged_policy(db,collection: str,candidate: str,config: ClassifierSettings)
                 if canonical_author(a.author_url)==author),None)
             if account is None:return None
             policy=account.resolve_policy(policy)
-            reason=account.monitoring_reason
+            reason=reason_for_definition(db,definition.model_dump(mode="json"),author) or ""
             discovery_context=account.discovery_context.classifier_context() if account.discovery_context else None
             reply_criteria=account.reply_criteria
         elif definition.kind=="youtube":
             channel=next((a for a in YouTubeSettings.model_validate(definition.settings).channels if a.author_url==author),None)
             if channel is None:return None
             policy=channel.resolve_policy(policy)
-            reason=channel.monitoring_reason
-        elif definition.kind=="rss" and author:
-            rss=RSSSettings.model_validate(definition.settings)
-            policy=policy.resolve(rss.author_overrides.get(author) or legacy_override(rss.author_policies.get(author)))
+            reason=reason_for_definition(db,definition.model_dump(mode="json"),author) or ""
+        elif definition.kind=="rss":
+            reason=reason_for_definition(db,definition.model_dump(mode="json")) or ""
+            if author:
+                rss=RSSSettings.model_validate(definition.settings)
+                policy=policy.resolve(rss.author_overrides.get(author) or legacy_override(rss.author_policies.get(author)))
+        elif definition.kind=="pubmed":
+            reason=reason_for_definition(db,definition.model_dump(mode="json")) or ""
     # Never turn an explicitly submitted or already owner-reviewed item into
     # an automatic intake. A connector backlog uses its actual current rules.
     protected=db.execute("""SELECT 1 FROM stage_requests WHERE collection=? AND candidate_id=?
@@ -1357,7 +1365,7 @@ def classify_staged_steps(library,actor: Actor,collection: str,items: list[tuple
                     # chain. Classify only the verified retained timeline record.
                     if format=="markdown" and identity.namespace=="tweet_status":continue
                     require_identity(db,collection,identity)
-                    found=library._source(collection,identity)
+                    found=library._document(collection,identity)
                     if found:require_active(db,found["id"],collection)
                     request_id="classify-"+fingerprint([principal,candidate,version])
                     origin={"discovery_context":discovery_context} if discovery_context else {}

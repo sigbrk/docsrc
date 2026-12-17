@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 
 from docsrc.core.commands import CoreError
 from docsrc.core.filesystem import MAX_ARTIFACT_BYTES, MAX_PACKET_BYTES
-from docsrc.core.models import Artifact, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity, sha256
+from docsrc.core.models import Artifact, DocumentMetadata, DocumentPacket, Provenance, DocumentIdentity, sha256
 from .network import clean_url
 from .render import markdown_text
 from .tweet_fetch import LIVE_TWEET_SETTINGS, LiveTweetFetcher, live_check_http_url, live_http
@@ -171,7 +171,7 @@ def tweet(locator: str, *, record: Artifact | None = None, include_thread: bool 
     if len(assets) > 64:
         raise CoreError("tweet artifact count exceeds budget")
     # Neither provider establishes the completeness of the whole thread.
-    return DocumentPacket(SourceIdentity("tweet_status", status_id),
+    return DocumentPacket(DocumentIdentity("tweet_status", status_id),
                           DocumentMetadata("Tweet by " + author_label, source_url=url,
                                            authors=(author_label,), published_at=data.get("tweet_date_iso")),
                           body.encode(), tuple(assets), "partial",

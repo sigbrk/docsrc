@@ -123,7 +123,7 @@ class StructuredDocumentTest(unittest.TestCase):
                              AcquisitionRequest(file=Artifact("original", name, media, data), **options))
 
     def structure(self, library, receipt):
-        return json.loads(library.read_artifact(LOCAL_OWNER, receipt.source_id, receipt.version_id,
+        return json.loads(library.read_artifact(LOCAL_OWNER, receipt.document_id, receipt.version_id,
                                                 "structure", "structure.json"))
 
     def test_original_epub2_and_epub3_navigation(self):
@@ -146,29 +146,29 @@ class StructuredDocumentTest(unittest.TestCase):
             self.assertEqual(self.structure(lib, first)["method"], "toc-target-files")
             command = self.request("sections", "book.epub", data, EPUB_MEDIA, sections=True)
             saved = acquire(lib, LOCAL_OWNER, command)
-            self.assertEqual(first.source_id, saved.source_id)
+            self.assertEqual(first.document_id, saved.document_id)
             self.assertNotEqual(first.version_id, saved.version_id)
             self.assertEqual(len(lib.list(LOCAL_OWNER)), 1)
             self.assertEqual(lib.list(LOCAL_OWNER)[0]["metadata"]["title"], "Fixture Book")
             self.assertEqual(lib.list(LOCAL_OWNER)[0]["metadata"]["authors"], ["Fixture Author"])
-            self.assertEqual(lib.read_artifact(LOCAL_OWNER, saved.source_id, saved.version_id, "original", "book.epub"), data)
+            self.assertEqual(lib.read_artifact(LOCAL_OWNER, saved.document_id, saved.version_id, "original", "book.epub"), data)
             structure = self.structure(lib, saved)
             self.assertEqual([s["display_title"] for s in structure["sections"]], ["First Chapter", "Second Chapter"])
             self.assertEqual(len(structure["toc"]), 2)
-            current = lib.read_markdown(LOCAL_OWNER, saved.source_id).decode()
+            current = lib.read_markdown(LOCAL_OWNER, saved.document_id).decode()
             self.assertIn("Derived sections", current)
             self.assertIn("first source chapter", current)
             self.assertIn("second source chapter", current)
             self.assertNotIn("docsrc-asset:", current)
-            section = lib.read_artifact(LOCAL_OWNER, saved.source_id, saved.version_id, "section", "section-0001.md")
+            section = lib.read_artifact(LOCAL_OWNER, saved.document_id, saved.version_id, "section", "section-0001.md")
             self.assertIn(b"first source chapter", section)
             self.assertIn(sha256(PNG).encode(), section)
-            self.assertEqual(lib.read_artifact(LOCAL_OWNER, saved.source_id, saved.version_id, "media", sha256(PNG)+".png"), PNG)
+            self.assertEqual(lib.read_artifact(LOCAL_OWNER, saved.document_id, saved.version_id, "media", sha256(PNG)+".png"), PNG)
             rows = db.execute("SELECT path FROM artifacts WHERE role='section'").fetchall()
             self.assertEqual(len(rows), 2)
             self.assertTrue(all(row["path"].endswith(".md") and (i.library/row["path"]).is_file() for row in rows))
             self.assertEqual(acquire(lib, LOCAL_OWNER, command), saved)
-            self.assertNotIn(b"Derived sections", lib.read_markdown(LOCAL_OWNER, saved.source_id, version_id=first.version_id))
+            self.assertNotIn(b"Derived sections", lib.read_markdown(LOCAL_OWNER, saved.document_id, version_id=first.version_id))
 
     @unittest.skipUnless(shutil.which("pandoc"), "Pandoc unavailable")
     def test_docx_real_conversion(self):
@@ -177,8 +177,8 @@ class StructuredDocumentTest(unittest.TestCase):
             lib = Library(i, db)
             saved = acquire(lib, LOCAL_OWNER, self.request("docx", "source.docx", data, DOCX_MEDIA, sections=True))
             self.assertEqual(lib.list(LOCAL_OWNER)[0]["metadata"]["title"], "Fixture Document")
-            self.assertIn(b"First document paragraph", lib.read_markdown(LOCAL_OWNER, saved.source_id))
-            self.assertEqual(lib.read_artifact(LOCAL_OWNER, saved.source_id, saved.version_id, "original", "source.docx"), data)
+            self.assertIn(b"First document paragraph", lib.read_markdown(LOCAL_OWNER, saved.document_id))
+            self.assertEqual(lib.read_artifact(LOCAL_OWNER, saved.document_id, saved.version_id, "original", "source.docx"), data)
             structure = self.structure(lib, saved)
             self.assertEqual(structure["method"], "document-headings")
             self.assertEqual([s["title"] for s in structure["sections"]], ["Section One", "Section Two"])
@@ -193,13 +193,13 @@ class StructuredDocumentTest(unittest.TestCase):
             structure = self.structure(lib, saved)
             self.assertEqual(structure["method"], "pdf-outline")
             self.assertEqual([(x["page_start"], x["page_end"]) for x in structure["sections"]], [(1,10),(11,20),(21,30)])
-            note = lib.read_markdown(LOCAL_OWNER, saved.source_id).decode()
+            note = lib.read_markdown(LOCAL_OWNER, saved.document_id).decode()
             self.assertIn("First Division", note)
             self.assertIn("### Page 1", note)
             self.assertIn("Derived sections", note)
             self.assertIn("![[./assets/", note)
             self.assertEqual(db.execute("SELECT count(*) FROM artifacts WHERE role='media'").fetchone()[0], 1)
-            self.assertEqual(lib.read_artifact(LOCAL_OWNER, saved.source_id, saved.version_id, "original", "book.pdf"), data)
+            self.assertEqual(lib.read_artifact(LOCAL_OWNER, saved.document_id, saved.version_id, "original", "book.pdf"), data)
 
     @unittest.skipUnless(shutil.which("pandoc"), "Pandoc unavailable")
     def test_calibre_adapter_reuses_epub_pipeline(self):

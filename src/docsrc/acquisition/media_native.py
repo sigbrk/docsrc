@@ -7,11 +7,11 @@ import tempfile
 from pathlib import Path
 import re
 from typing import Callable
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from docsrc.core.commands import CoreError
 from .native_io import bounded_stdout, require, run
-from .author_urls import YOUTUBE_CHANNEL_ID, youtube_channel_locator
+from .author_urls import YOUTUBE_CHANNEL_ID, YOUTUBE_HOST, youtube_channel_locator
 from .network import clean_url
 
 
@@ -22,6 +22,8 @@ CAPTION_LANGUAGE = re.compile(r"[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*")
 
 # Only validated canonical video/channel locators reach the trusted downloader. Ignore
 # ambient configuration, cookies, proxies, plugins and remote executable components.
+# Only the completed-upload adapter may substitute an explicitly configured,
+# scratch-local YouTube cookie jar for --no-cookies.
 YTDLP = (
     "yt-dlp", "--ignore-config", "--no-playlist", "--skip-download",
     "--no-cookies", "--no-cookies-from-browser", "--no-plugin-dirs",
@@ -35,13 +37,27 @@ class NoCaptionTrack(ValueError):
     pass
 
 
+class YouTubeAcquisitionError(CoreError):
+    """Safe diagnostic for a failed native retrieval, not a library write."""
+    def __init__(self, detail: str, *, item_unavailable: bool = False, authentication_required: bool = False):
+        super().__init__(detail)
+        self.item_unavailable = item_unavailable
+        self.authentication_required = authentication_required
+
+
 class YouTubeReplayPending(CoreError):
     """The provider has not confirmed a finished broadcast."""
 
 
 def require_completed_video(metadata: dict) -> None:
-    if metadata.get("live_status") not in {"not_live", "was_live"} or metadata.get("is_live") is True:
+    status = metadata.get("live_status")
+    if status in ("is_live", "is_upcoming", "post_live"):
         raise YouTubeReplayPending("waiting for YouTube to confirm a completed video or livestream replay")
+    if status not in ("not_live", "was_live") or metadata.get("is_live") is True:
+        # Unknown or contradictory metadata is not evidence of a livestream
+        # still processing. In particular, yt-dlp may return partial metadata
+        # when YouTube blocks public access and format errors are ignored.
+        raise YouTubeAcquisitionError("YouTube did not report a confirmed completed upload; video metadata is incomplete.")
 
 
 def resolve_youtube_channel(locator: str) -> str:
@@ -49,6 +65,14 @@ def resolve_youtube_channel(locator: str) -> str:
     target = youtube_channel_locator(locator)
     if YOUTUBE_CHANNEL_ID.fullmatch(target):
         return target
+    return _youtube_channel_metadata(target)["channel_id"]
+
+
+def _youtube_channel_metadata(locator: str) -> dict:
+    target = youtube_channel_locator(locator)
+    expected = target if YOUTUBE_CHANNEL_ID.fullmatch(target) else None
+    if expected:
+        target = f"https://{YOUTUBE_HOST}/channel/{expected}"
     require("yt-dlp", "Install current yt-dlp to resolve YouTube channel URLs.")
     flags = [arg for arg in YTDLP if arg != "--no-playlist"]
     # The about tab exists even for livestream-only and empty channels.
@@ -67,11 +91,34 @@ def resolve_youtube_channel(locator: str) -> str:
                 or info.get("_type") != "playlist"):
             raise ValueError("missing verified channel metadata")
         canonical = info.get("channel_url")
-        if canonical and youtube_channel_locator(canonical) != sid:
+        if (expected and sid != expected) or (canonical and youtube_channel_locator(canonical) != sid):
             raise ValueError("channel metadata identity mismatch")
-        return sid
+        return info
     except (CoreError, OSError, ValueError, TypeError) as exc:
         raise CoreError("Could not resolve the YouTube channel URL. Retry or supply its UC channel ID.") from exc
+
+
+def youtube_channel_profile(locator: str) -> dict:
+    """Resolve verified presentation metadata without changing the native channel ID."""
+    target = youtube_channel_locator(locator)
+    if not YOUTUBE_CHANNEL_ID.fullmatch(target):
+        raise ValueError("expected a canonical YouTube channel ID")
+    info = _youtube_channel_metadata(target)
+    handles = []
+    for field in ("uploader_id", "uploader_url"):
+        value = info.get(field)
+        if not value:
+            continue
+        if field == "uploader_id":
+            if not isinstance(value, str) or not value.startswith("@"):
+                continue
+            value = f"https://{YOUTUBE_HOST}/{value}"
+        normalized = youtube_channel_locator(value)
+        if normalized.startswith(f"https://{YOUTUBE_HOST}/@"):
+            handles.append(normalized)
+    if not handles or any(unquote(h).casefold() != unquote(handles[0]).casefold() for h in handles):
+        return {}
+    return {"display_name": unquote(handles[0].rsplit("/", 1)[-1]), "profile_url": handles[0]}
 
 
 def video_id(locator: str) -> str:
@@ -120,21 +167,23 @@ def choose_caption(meta: dict, language: str = "en") -> tuple[str, str] | None:
 
 
 def youtube_metadata(url: str, *, runner: Callable = run, completed_only: bool = False) -> dict:
-    flags = ["--ignore-no-formats-error"] if completed_only else []
-    result = json.loads(runner([*YTDLP, *flags, "--dump-single-json", "--no-warnings", "--", canonical_video_url(url)], capture=True).stdout)
+    flags = ["--ignore-no-formats-error"]
+    result = json.loads(runner([*YTDLP, *flags, "--dump-single-json", "--", canonical_video_url(url)], capture=True).stdout)
     if not isinstance(result, dict) or result.get("id") != video_id(url) or result.get("_type", "video") != "video":
         raise ValueError("unexpected YouTube video identity")
     return result
 
 
 def download_caption(url: str, caption: tuple[str, str], directory: Path,
-                     *, runner: Callable = run, completed_only: bool = False) -> Path:
+                     *, runner: Callable = run, completed_only: bool = False, public_only: bool = False) -> Path:
     kind, language = caption
     if kind not in {"manual", "auto"} or not CAPTION_LANGUAGE.fullmatch(language):
         raise ValueError("invalid caption track")
     flag = "--write-subs" if kind == "manual" else "--write-auto-subs"
-    filters = ["--match-filters", "live_status = not_live", "--match-filters", "live_status = was_live"] if completed_only else []
-    runner([*YTDLP, *filters, flag,
+    public = " & availability = public" if public_only else ""
+    filters = ["--match-filters", "live_status = not_live" + public,
+               "--match-filters", "live_status = was_live" + public] if completed_only else []
+    runner([*YTDLP, "--ignore-no-formats-error", *filters, flag,
          "--sub-langs", language, "--sub-format", "vtt", "--output",
          str(directory / "%(id)s.%(ext)s"), "--", canonical_video_url(url)], capture=True)
     tracks = list(directory.glob("*.vtt"))

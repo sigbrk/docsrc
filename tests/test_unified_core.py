@@ -13,11 +13,11 @@ from unittest.mock import patch
 from docsrc.core.commands import Actor, Conflict, CoreError, IntegrityError, IntakeRequest, LOCAL_OWNER
 from docsrc.core.installation import initialize, open_installation
 from docsrc.core.library import Library
-from docsrc.core.models import AdmissionPolicy, Artifact, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity, sha256
+from docsrc.core.models import AdmissionPolicy, Artifact, DocumentMetadata, DocumentPacket, Provenance, DocumentIdentity, sha256
 
 
 def packet(body: bytes = b"# Test\n", detail: str = "") -> DocumentPacket:
-    return DocumentPacket(SourceIdentity("fixture", "one"), DocumentMetadata("Test"),
+    return DocumentPacket(DocumentIdentity("fixture", "one"), DocumentMetadata("Test"),
                           body, (Artifact("original", "test.txt", "text/plain", b"original"),),
                           "full_text", Provenance("fixture", datetime.now(timezone.utc), detail))
 
@@ -67,11 +67,11 @@ class UnifiedCoreTest(unittest.TestCase):
             self.assertEqual(duplicate.status, "duplicate")
             self.assertEqual(saved.version_id, duplicate.version_id)
             self.assertEqual(db.execute("SELECT count(*) FROM observations").fetchone()[0], 2)
-            self.assertEqual(db.execute("SELECT count(*) FROM sources").fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT count(*) FROM documents").fetchone()[0], 1)
             self.assertEqual(db.execute("SELECT count(*) FROM versions").fetchone()[0], 1)
             self.assertEqual(db.execute("PRAGMA foreign_keys").fetchone()[0], 1)
             self.assertEqual(db.execute("PRAGMA journal_mode").fetchone()[0], "wal")
-            note = library.read_markdown(LOCAL_OWNER, saved.source_id)
+            note = library.read_markdown(LOCAL_OWNER, saved.document_id)
             self.assertEqual(sha256(note), saved.markdown_sha256)
             self.assertTrue(note.endswith(b"# Test\n"))
             original = db.execute("SELECT path FROM artifacts WHERE role='original'").fetchone()[0]
@@ -85,7 +85,7 @@ class UnifiedCoreTest(unittest.TestCase):
                 library.save(LOCAL_OWNER, request("first", packet(b"different")))
             self.assertEqual(library.save(LOCAL_OWNER, request("third", packet(b"different"))).status, "saved")
         with open_installation(self.state) as (i, db):
-            self.assertEqual(Library(i, db).list(LOCAL_OWNER)[0]["source_id"], saved.source_id)
+            self.assertEqual(Library(i, db).list(LOCAL_OWNER)[0]["document_id"], saved.document_id)
 
     def test_interruption_after_intent_and_partial_publish(self) -> None:
         from docsrc.core import library as implementation
@@ -152,27 +152,27 @@ class UnifiedCoreTest(unittest.TestCase):
             outside.write_bytes(b"external file")
             note.symlink_to(outside)
             with self.assertRaises(IntegrityError):
-                library.read_markdown(LOCAL_OWNER, receipt.source_id)
+                library.read_markdown(LOCAL_OWNER, receipt.document_id)
             self.assertEqual(outside.read_bytes(), b"external file")
 
     def test_version_replacement_and_exact_history(self) -> None:
         with open_installation(self.state) as (i, db):
             library = Library(i, db)
             first = library.save(LOCAL_OWNER, request("first"))
-            first_bytes = library.read_markdown(LOCAL_OWNER, first.source_id)
+            first_bytes = library.read_markdown(LOCAL_OWNER, first.document_id)
             second = library.save(LOCAL_OWNER, request("second", packet(b"# Revised\n")))
-            self.assertEqual(first.source_id, second.source_id)
+            self.assertEqual(first.document_id, second.document_id)
             self.assertNotEqual(first.version_id, second.version_id)
             self.assertEqual(first.markdown_path, second.markdown_path)
-            self.assertTrue(library.read_markdown(LOCAL_OWNER, first.source_id).endswith(b"# Revised\n"))
-            self.assertEqual(library.read_markdown(LOCAL_OWNER, first.source_id, version_id=first.version_id), first_bytes)
+            self.assertTrue(library.read_markdown(LOCAL_OWNER, first.document_id).endswith(b"# Revised\n"))
+            self.assertEqual(library.read_markdown(LOCAL_OWNER, first.document_id, version_id=first.version_id), first_bytes)
             replay = library.save(LOCAL_OWNER, request("first"))
             self.assertEqual(replay.version_id, first.version_id)
             self.assertEqual(replay.markdown_sha256, first.markdown_sha256)
             self.assertNotEqual(replay.markdown_path, first.markdown_path)
             self.assertEqual(library.save(LOCAL_OWNER, request("old-again")).status, "duplicate")
             self.assertEqual(library.list(LOCAL_OWNER)[0]["version_id"], second.version_id)
-            versions = library.versions(LOCAL_OWNER, first.source_id)
+            versions = library.versions(LOCAL_OWNER, first.document_id)
             self.assertEqual([v["is_current"] for v in versions], [True, False])
             rows = db.execute("SELECT path FROM artifacts WHERE role='original'").fetchall()
             self.assertEqual(len(rows), 2)
@@ -189,7 +189,7 @@ class UnifiedCoreTest(unittest.TestCase):
         with open_installation(self.state) as (i, db):
             library = Library(i, db)
             first = library.save(LOCAL_OWNER, request("first"))
-            first_bytes = library.read_markdown(LOCAL_OWNER, first.source_id)
+            first_bytes = library.read_markdown(LOCAL_OWNER, first.document_id)
 
             def interrupted(path: Path, data: bytes) -> None:
                 if path.name == "Test.md":
@@ -205,8 +205,8 @@ class UnifiedCoreTest(unittest.TestCase):
             library = Library(i, db)
             library.recover()
             second = library.save(LOCAL_OWNER, request("second", packet(b"revised")))
-            self.assertEqual(library.read_markdown(LOCAL_OWNER, first.source_id, version_id=first.version_id), first_bytes)
-            self.assertTrue(library.read_markdown(LOCAL_OWNER, second.source_id).endswith(b"revised"))
+            self.assertEqual(library.read_markdown(LOCAL_OWNER, first.document_id, version_id=first.version_id), first_bytes)
+            self.assertTrue(library.read_markdown(LOCAL_OWNER, second.document_id).endswith(b"revised"))
             self.assertFalse(list(self.notes.rglob(".replace-*.md")))
             self.assertEqual(db.execute("SELECT count(*) FROM save_intents").fetchone()[0], 0)
 
@@ -227,7 +227,7 @@ class UnifiedCoreTest(unittest.TestCase):
             with self.assertRaises(IntegrityError):
                 library.recover()
             self.assertEqual(displaced.read_bytes(), b"late external edit")
-            self.assertEqual(len(library.versions(LOCAL_OWNER, first.source_id)), 2)
+            self.assertEqual(len(library.versions(LOCAL_OWNER, first.document_id)), 2)
             # Simulate explicit operator reconciliation of the displaced edit.
             preserved = self.root / "preserved-edit.md"
             preserved.write_bytes(displaced.read_bytes())
@@ -253,34 +253,34 @@ class UnifiedCoreTest(unittest.TestCase):
 
     def test_alias_scope_dedup_and_cross_source_asset_sharing(self) -> None:
         from dataclasses import replace
-        alias = SourceIdentity("fixture", "alternate")
-        other = SourceIdentity("fixture", "other")
+        alias = DocumentIdentity("fixture", "alternate")
+        other = DocumentIdentity("fixture", "other")
         with open_installation(self.state) as (i, db):
             library = Library(i, db)
             first = library.save(LOCAL_OWNER, request("first"))
             with self.assertRaises(CoreError):
-                library.add_alias(Actor("capture", frozenset({"reference"}), True), first.source_id, alias, "evidence")
-            library.add_alias(LOCAL_OWNER, first.source_id, alias, "fixture establishes equivalence")
+                library.add_alias(Actor("capture", frozenset({"reference"}), True), first.document_id, alias, "evidence")
+            library.add_alias(LOCAL_OWNER, first.document_id, alias, "fixture establishes equivalence")
             equivalent = library.save(LOCAL_OWNER, request("alias", replace(packet(), identity=alias)))
-            self.assertEqual(equivalent.source_id, first.source_id)
+            self.assertEqual(equivalent.document_id, first.document_id)
             self.assertEqual(equivalent.version_id, first.version_id)
             self.assertEqual(equivalent.status, "duplicate")
             with self.assertRaises(Conflict):
                 library.save(LOCAL_OWNER, request("first", replace(packet(), identity=alias)))
             self.assertEqual(db.execute("SELECT observed_external_id FROM observations WHERE request_id='alias'").fetchone()[0], "alternate")
-            self.assertEqual(db.execute("SELECT count(*) FROM aliases").fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT count(*) FROM document_aliases").fetchone()[0], 1)
             second = library.save(LOCAL_OWNER, request("other", replace(packet(), identity=other)))
-            self.assertNotEqual(second.source_id, first.source_id)
+            self.assertNotEqual(second.document_id, first.document_id)
             self.assertEqual(db.execute("SELECT count(DISTINCT path) FROM artifacts WHERE role='original'").fetchone()[0], 1)
-            self.assertEqual(library.read_artifact(LOCAL_OWNER, second.source_id, second.version_id, "original", "test.txt"), b"original")
+            self.assertEqual(library.read_artifact(LOCAL_OWNER, second.document_id, second.version_id, "original", "test.txt"), b"original")
             with self.assertRaises(CoreError):
-                library.read_artifact(LOCAL_OWNER, second.source_id, first.version_id, "original", "test.txt")
+                library.read_artifact(LOCAL_OWNER, second.document_id, first.version_id, "original", "test.txt")
             with self.assertRaises(Conflict):
-                library.add_alias(LOCAL_OWNER, second.source_id, alias, "conflicting claim")
+                library.add_alias(LOCAL_OWNER, second.document_id, alias, "conflicting claim")
             with self.assertRaises(Conflict):
-                library.add_alias(LOCAL_OWNER, first.source_id, other, "conflicting claim")
+                library.add_alias(LOCAL_OWNER, first.document_id, other, "conflicting claim")
             with self.assertRaises(CoreError):
-                library.versions(Actor("other", frozenset()), first.source_id)
+                library.versions(Actor("other", frozenset()), first.document_id)
             # Content deduplication cannot silently cross authorization scopes.
             with db:
                 db.execute("INSERT INTO collections VALUES ('isolated')")
@@ -296,9 +296,9 @@ class UnifiedCoreTest(unittest.TestCase):
             path = self.notes / db.execute("SELECT path FROM artifacts WHERE role='original'").fetchone()[0]
             path.write_bytes(b"edited asset")
             with self.assertRaises(IntegrityError):
-                library.save(LOCAL_OWNER, request("other", replace(packet(), identity=SourceIdentity("fixture", "other"))))
+                library.save(LOCAL_OWNER, request("other", replace(packet(), identity=DocumentIdentity("fixture", "other"))))
             self.assertEqual(path.read_bytes(), b"edited asset")
-            self.assertEqual(db.execute("SELECT count(*) FROM sources").fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT count(*) FROM documents").fetchone()[0], 1)
 
     def test_untracked_asset_is_not_adopted_even_if_bytes_match(self) -> None:
         with open_installation(self.state) as (i, db):
@@ -309,7 +309,7 @@ class UnifiedCoreTest(unittest.TestCase):
             with self.assertRaises(Conflict):
                 library.save(LOCAL_OWNER, request("first"))
             self.assertEqual(target.read_bytes(), b"original")
-            self.assertEqual(db.execute("SELECT count(*) FROM sources").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM documents").fetchone()[0], 0)
 
     def test_cli_round_trip(self) -> None:
         def cli(*args: str) -> subprocess.CompletedProcess:

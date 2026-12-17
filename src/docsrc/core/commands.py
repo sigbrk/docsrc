@@ -73,7 +73,7 @@ class IntakeRequest:
 class Receipt:
     request_id: str
     status: Literal["saved", "duplicate"]
-    source_id: str
+    document_id: str
     version_id: str
     markdown_path: str
     markdown_sha256: str
@@ -113,3 +113,33 @@ class ReviewCommand:
             raise ValueError("invalid review action")
         if type(self.allow_hosted_vision) is not bool or (self.allow_hosted_vision and self.action != "acquire"):
             raise ValueError("hosted vision approval is only for acquisition")
+
+
+def wire_document_fields(value: object) -> object:
+    """Encode internal document IDs in the established v2 JSON contracts.
+
+    The legacy field is contractual (including delivery digests), not a
+    second entity or registry representation. Provider IDs and topic-merge
+    source IDs are unrelated and must remain untouched.
+    """
+    if isinstance(value, dict):
+        if "document_id" in value and "source_id" in value:
+            raise IntegrityError("ambiguous document contract fields")
+        names={"document_id":"source_id","document_count":"source_count","current_document_count":"current_source_count"}
+        return {names.get(key,key):wire_document_fields(item)
+                for key,item in value.items()}
+    if isinstance(value, (list,tuple)):
+        return [wire_document_fields(item) for item in value]
+    return value
+
+
+def read_document_fields(value: object) -> object:
+    """Decode only known persisted document-result envelopes."""
+    if isinstance(value, dict):
+        if "document_id" in value and "source_id" in value:
+            raise IntegrityError("ambiguous stored document contract fields")
+        return {("document_id" if key=="source_id" else key):read_document_fields(item)
+                for key,item in value.items()}
+    if isinstance(value, list):
+        return [read_document_fields(item) for item in value]
+    return value

@@ -23,6 +23,7 @@ V19 = (Path(__file__).parent / "fixtures" / "registry_v19.sql").read_text()
 V20 = (Path(__file__).parent / "fixtures" / "registry_v20.sql").read_text()
 V21 = (Path(__file__).parent / "fixtures" / "registry_v21.sql").read_text()
 V22 = (Path(__file__).parent / "fixtures" / "registry_v22.sql").read_text()
+V23 = (Path(__file__).parent / "fixtures" / "registry_v23.sql").read_text()
 NOW = "2026-01-01T00:00:00+00:00"
 
 
@@ -60,7 +61,7 @@ class RegistryMigrationTest(unittest.TestCase):
         self.assertEqual(code, 0, err)
         result = json.loads(out)
         self.assertEqual(result["status"], "migrated")
-        self.assertEqual(self.version(), 23)
+        self.assertEqual(self.version(), 26)
         self.assertEqual(self.cli("doctor", "--deep")[0], 0)
         self.assertEqual(migration.migrate(self.state)["status"], "up_to_date")
         self.assertEqual(len(list(self.state.glob("registry-v13-backup-*"))), 1)
@@ -110,7 +111,7 @@ class RegistryMigrationTest(unittest.TestCase):
         db.close()
         with open_installation(self.state) as (current, upgraded):
             self.assertEqual(current.id, self.original.id)
-            self.assertEqual(migration._data_digest(upgraded, unaffected), retained)
+            self.assertEqual(migration._data_digest(upgraded, unaffected, renamed=True), retained)
             self.assertEqual(upgraded.execute("SELECT filter FROM consumer_subscriptions WHERE id='sub'").fetchone()[0], "archived")
             self.assertEqual(upgraded.execute("SELECT title FROM library_keywords WHERE library_keywords MATCH 'corpus'").fetchone()[0], "Fixture")
             self.assertEqual(upgraded.execute("SELECT count(*) FROM semantic_classifications").fetchone()[0], 0)
@@ -129,7 +130,7 @@ class RegistryMigrationTest(unittest.TestCase):
                 migration.migrate(self.state, apply=True)
         result = migration.migrate(self.state, apply=True)
         self.assertNotEqual(result["plan_digest"], plan["plan_digest"])
-        self.assertEqual(self.version(), 23)
+        self.assertEqual(self.version(), 26)
         with sqlite3.connect(self.path) as db:
             self.assertEqual(db.execute("SELECT tag FROM path_tag_vocabulary WHERE collection='reference'").fetchone()[0], "changed")
 
@@ -141,7 +142,7 @@ class RegistryMigrationTest(unittest.TestCase):
         with sqlite3.connect(self.path) as db:
             db.execute("DROP TABLE unexpected")
             db.execute("PRAGMA user_version=14")
-        with self.assertRaisesRegex(CoreError, "only v13, v15, v16, v17, v18, v19, v20, v21 and v22 are supported"):
+        with self.assertRaisesRegex(CoreError, "only v13, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24 and v25 are supported"):
             migration.migrate(self.state)
         self.assertEqual(self.version(), 14)
 
@@ -191,10 +192,10 @@ class RegistryMigrationTest(unittest.TestCase):
         plan=migration.migrate(state)
         self.assertEqual(plan["from_version"],15)
         result=migration.migrate(state,apply=True)
-        self.assertEqual(result["to_version"],23)
+        self.assertEqual(result["to_version"],26)
         self.assertIn("registry-v15-backup-",result["backup"])
         with open_installation(state) as (_,db):
-            self.assertEqual(migration._data_digest(db,tables),before)
+            self.assertEqual(migration._data_digest(db,tables,renamed=True),before)
             self.assertEqual(tuple(db.execute("SELECT taxonomy_revision,job_id FROM semantic_note_projections").fetchone()),(1,"job"))
             with db:
                 db.execute("UPDATE semantic_note_projections SET taxonomy_revision=NULL,job_id=NULL")
@@ -225,7 +226,7 @@ class RegistryMigrationTest(unittest.TestCase):
         self.assertEqual(plan["from_version"],16)
         migration.migrate(state,apply=True)
         with open_installation(state) as (_,db):
-            self.assertEqual(migration._data_digest(db,tables),before)
+            self.assertEqual(migration._data_digest(db,tables,renamed=True),before)
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
             self.assertEqual(db.execute("SELECT count(*) FROM semantic_reindex_results").fetchone()[0],0)
 
@@ -240,7 +241,7 @@ class RegistryMigrationTest(unittest.TestCase):
         self.assertEqual(plan["from_version"],17)
         migration.migrate(state,apply=True)
         with open_installation(state) as (_,db):
-            self.assertEqual(migration._data_digest(db,tables),before)
+            self.assertEqual(migration._data_digest(db,tables,renamed=True),before)
             self.assertEqual(db.execute("SELECT count(*) FROM admission_settings").fetchone()[0],0)
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
 
@@ -259,7 +260,7 @@ class RegistryMigrationTest(unittest.TestCase):
         self.assertEqual(plan["from_version"],18)
         migration.migrate(state,apply=True)
         with open_installation(state) as (_,db):
-            self.assertEqual(migration._data_digest(db,tables),before)
+            self.assertEqual(migration._data_digest(db,tables,renamed=True),before)
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
             self.assertEqual(db.execute("SELECT filter FROM consumer_subscriptions").fetchone()[0],"archived")
             self.assertEqual(db.execute("SELECT variant FROM delivery_ext_offers").fetchone()[0],"archive")
@@ -295,9 +296,9 @@ class RegistryMigrationTest(unittest.TestCase):
             tables=migration._tables(db)
             before=migration._data_digest(db,tables)
         result=migration.migrate(state,apply=True)
-        self.assertEqual((result["from_version"],result["to_version"]),(20,23))
+        self.assertEqual((result["from_version"],result["to_version"]),(20,26))
         with open_installation(state) as (_,db):
-            self.assertEqual(migration._data_digest(db,tables),before)
+            self.assertEqual(migration._data_digest(db,tables,renamed=True),before)
             self.assertEqual(db.execute("SELECT count(*) FROM stage_rejected_examples").fetchone()[0],0)
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
 
@@ -310,9 +311,9 @@ class RegistryMigrationTest(unittest.TestCase):
             tables=migration._tables(db)
             before=migration._data_digest(db,tables)
         result=migration.migrate(state,apply=True)
-        self.assertEqual((result["from_version"],result["to_version"]),(21,23))
+        self.assertEqual((result["from_version"],result["to_version"]),(21,26))
         with open_installation(state) as (_,db):
-            self.assertEqual(migration._data_digest(db,tables),before)
+            self.assertEqual(migration._data_digest(db,tables,renamed=True),before)
             self.assertEqual(db.execute("SELECT count(*) FROM admission_audit").fetchone()[0],0)
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
 
@@ -346,7 +347,7 @@ class RegistryMigrationTest(unittest.TestCase):
         with sqlite3.connect(applied["backup"]) as backup:
             self.assertEqual(migration._data_digest(backup,tables),before)
         with open_installation(state) as (_,db):
-            self.assertEqual(migration._data_digest(db,unaffected),retained)
+            self.assertEqual(migration._data_digest(db,unaffected,renamed=True),retained)
             migrated=[tuple(r) for r in db.execute("SELECT * FROM consumer_deliveries ORDER BY event_id")]
             expected=[tuple(list(r[:3])+["pending"]+list(r[4:6])+[None,None]+list(r[8:]))
                       if r[3]=="leased" else r for r in deliveries]
@@ -360,6 +361,109 @@ class RegistryMigrationTest(unittest.TestCase):
             self.assertIn("installation-wide", err)
         self.assertEqual(self.version(), 13)
 
+
+    def test_v23_document_rename_preserves_rows_ids_search_and_receipt_bytes(self):
+        from docsrc.core.commands import LOCAL_OWNER
+        from docsrc.core.delivery import _header
+        from docsrc.core.deletion import delete
+        from docsrc.core.library import Library
+        from docsrc.core.models import fingerprint
+        state,vault=self.root/"v23-state",self.root/"v23-library"
+        with patch.object(installation,"SCHEMA",V23),patch.object(installation,"SCHEMA_VERSION",23):
+            installed=initialize(state,vault)
+        path=state/"registry.sqlite3"
+        sid,vid="a"*32,"b"*32
+        deleted="c"*32
+        note=vault/"reference"/"fixture.md"
+        raw=(f'---\ndocsrc_source_id: "{sid}"\ndocsrc_version_id: "{vid}"\n---\n\n'
+             'Original corpus.\n').encode()
+        note.write_bytes(raw)
+        metadata=json.dumps({"title":"Fixture","authors":["Fixture author"],"tags":["macro"],
+                             "published_at":"2026-01-01","source_url":None})
+        header={"id":"d"*32,"collection":"reference","sequence":1,"origin_installation":installed.id,
+                "source_id":sid,"version_id":vid,"prior_version_id":None,"kind":"accepted",
+                "accepted_event_id":None,"manifest_digest":"manifest","occurred_at":NOW}
+        summary=json.dumps({"source_id":deleted,"versions":1,"deleted_files":2})
+        with sqlite3.connect(path) as db:
+            db.execute("PRAGMA foreign_keys=ON")
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("INSERT INTO sources(rowid,id,collection,namespace,external_id) VALUES (11,?,'reference','test','fixture')",(sid,))
+            db.execute("INSERT INTO versions(rowid,id,source_id,fingerprint,metadata,coverage,accepted_at,kind) VALUES (13,?,?,?,?,'full_text',?,'document')",
+                       (vid,sid,"fp",metadata,NOW))
+            db.execute("UPDATE sources SET current_version_id=? WHERE id=?",(vid,sid))
+            db.execute("INSERT INTO artifacts VALUES (?,'markdown','document.md','text/markdown','reference/fixture.md',?,?)",
+                       (vid,hashlib.sha256(raw).hexdigest(),len(raw)))
+            db.execute("INSERT INTO aliases VALUES ('reference','url','alias',?,'local-owner','verified',?)",(sid,NOW))
+            db.execute("INSERT INTO library_catalog(rowid,source_id,version_id,kind,date_key,year) VALUES (23,?,?,'document','2026-01-01','2026')",(sid,vid))
+            db.execute("INSERT INTO library_authors VALUES (?,'fixture author','Fixture author')",(sid,))
+            db.execute("INSERT INTO library_tags VALUES (?,'macro')",(sid,))
+            db.execute("INSERT INTO library_keywords(rowid,title,authors,tags,body) VALUES (23,'Fixture','Fixture author','macro','Original corpus')")
+            db.execute("INSERT INTO semantic_taxonomies VALUES ('reference',1)")
+            db.execute("INSERT INTO semantic_jobs(collection,id,taxonomy_revision,model,state,created_at,finished_at) VALUES ('reference','job',1,'fixture','succeeded',?,?)",(NOW,NOW))
+            db.execute("INSERT INTO semantic_job_items(collection,job_id,source_id,version_id,ordinal) VALUES ('reference','job',?,?,0)",(sid,vid))
+            db.execute("INSERT INTO semantic_classifications(rowid,collection,source_id,version_id,job_id,summary) VALUES (31,'reference',?,?,'job','Distinctive macro evidence')",(sid,vid))
+            db.execute("INSERT INTO semantic_topics VALUES ('reference','topic','macro','Macro','Macro research','[]')")
+            db.execute("INSERT INTO semantic_topic_assignments VALUES ('reference',?,'topic')",(sid,))
+            db.execute("INSERT INTO delivery_events (id,collection,sequence,origin_installation,source_id,version_id,prior_version_id,kind,accepted_event_id,manifest_digest,occurred_at,event_digest) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",(*header.values(),fingerprint(header)))
+            db.execute("INSERT INTO consumer_subscriptions VALUES ('sub','reference','Reader','active','current',1,?,'archived',NULL,NULL)",(NOW,))
+            db.execute("INSERT INTO consumer_deliveries VALUES ('reference','sub',?,'leased',2,?,'lease',?,NULL,NULL,NULL)",(header["id"],NOW,NOW))
+            db.execute("INSERT INTO delivery_ext_offers VALUES ('reference','sub',?,'archive',NULL,NULL,NULL)",(header["id"],))
+            db.execute("INSERT INTO suppressed_identities VALUES ('reference','tombstone',?)",(deleted,))
+            db.execute("INSERT INTO deletion_operations VALUES ('done','reference',?,'digest','completed',NULL,?,?,?)",(deleted,summary,NOW,NOW))
+        with sqlite3.connect(path) as db:
+            tables=migration._tables(db)
+            before=migration._data_digest(db,tables)
+            logical={k:v for k,v in tables.items() if not k.startswith("semantic_summary_keywords_")}
+            logical["semantic_summary_keywords"]=(4,0)
+            logical_before=migration._data_digest(db,logical)
+        plan=migration.migrate(state)
+        self.assertEqual(plan["from_version"],23)
+        self.assertEqual(plan["to_version"],26)
+        self.assertEqual(plan["leases_requeued"],0)
+        result=migration.migrate(state,apply=True)
+        with sqlite3.connect(result["backup"]) as backup:
+            self.assertEqual(migration._data_digest(backup,tables),before)
+        with open_installation(state) as (i,db):
+            self.assertEqual(migration._data_digest(db,logical,renamed=True),logical_before)
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
+            self.assertEqual(migration._objects(db),migration._schemas()[1])
+            self.assertEqual(tuple(db.execute("SELECT rowid,document_id FROM semantic_summary_keywords WHERE semantic_summary_keywords MATCH 'Distinctive'").fetchone()),(31,sid))
+            self.assertEqual(db.execute("SELECT rowid FROM library_keywords WHERE library_keywords MATCH 'corpus'").fetchone()[0],23)
+            self.assertEqual(_header(db.execute("SELECT * FROM delivery_events").fetchone()),{**header,"event_digest":fingerprint(header)})
+            self.assertEqual(db.execute("SELECT summary FROM deletion_operations").fetchone()[0],summary)
+            lib=Library(i,db)
+            self.assertEqual(lib.read_markdown(LOCAL_OWNER,sid),raw)
+            self.assertEqual(delete(lib,LOCAL_OWNER,deleted,"digest")["document_id"],deleted)
+        self.assertEqual(note.read_bytes(),raw)
+        self.assertEqual(migration.migrate(state)["status"],"up_to_date")
+
+    def test_v23_rename_failure_preserves_original_registry(self):
+        state,vault=self.root/"rollback-v23",self.root/"rollback-vault"
+        with patch.object(installation,"SCHEMA",V23),patch.object(installation,"SCHEMA_VERSION",23):
+            initialize(state,vault)
+        path=state/"registry.sqlite3"
+        with sqlite3.connect(path) as db:
+            db.execute("INSERT INTO sources(id,collection,namespace,external_id) VALUES (?,'reference','test','rollback')",("a"*32,))
+            tables=migration._tables(db)
+            before=migration._data_digest(db,tables)
+            objects=migration._objects(db)
+        real=migration._rename_document_registry
+
+        def fail(db,old,target):
+            real(db,old,target)
+            raise sqlite3.OperationalError("synthetic rename failure")
+
+        with patch.object(migration,"_rename_document_registry",side_effect=fail):
+            with self.assertRaisesRegex(CoreError,"synthetic rename failure"):
+                migration.migrate(state,apply=True)
+        with sqlite3.connect(path) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],23)
+            self.assertEqual(migration._objects(db),objects)
+            self.assertEqual(migration._data_digest(db,tables),before)
+        backups=list(state.glob("registry-v23-backup-*"))
+        self.assertEqual(len(backups),1)
+        with sqlite3.connect(backups[0]/"registry.sqlite3") as db:
+            self.assertEqual(migration._data_digest(db,tables),before)
 
     def test_v22_recovers_exact_staged_post_types_without_changing_receipts(self):
         from datetime import datetime, timedelta, timezone
@@ -395,16 +499,33 @@ class RegistryMigrationTest(unittest.TestCase):
                     db.execute("UPDATE admission_decisions SET request_id=? WHERE actor=? AND request_id=?",(new,row["actor"],old))
                     db.execute("UPDATE connector_items SET request_id=? WHERE request_id=?",(new,old))
             receipts=[tuple(r) for r in db.execute("SELECT instance_id,item_key,binding,request_id,admission,disposition,observed_at FROM connector_items ORDER BY rowid")]
-        with sqlite3.connect(":memory:") as fixture:
-            fixture.executescript(V22)
-            old_receipts=fixture.execute("SELECT sql FROM sqlite_schema WHERE name='connector_items'").fetchone()[0]
         with sqlite3.connect(state/"registry.sqlite3") as db:
-            db.execute("ALTER TABLE connector_items RENAME TO connector_items_v23")
-            db.execute(old_receipts)
-            db.execute("""INSERT INTO connector_items SELECT instance_id,item_key,binding,request_id,admission,disposition,observed_at
-                FROM connector_items_v23 ORDER BY rowid""")
-            db.execute("DROP TABLE connector_items_v23")
-            db.execute("PRAGMA user_version=22")
+            # Build an exact legacy fixture registry (not merely a forged version).
+            db.execute("PRAGMA foreign_keys=OFF")
+            legacy=sqlite3.connect(":memory:")
+            try:
+                legacy.executescript(V22)
+                legacy.execute("PRAGMA foreign_keys=OFF")
+                for name,(kind,_,sql) in migration._objects(legacy).items():
+                    if kind=="trigger":
+                        legacy.execute(f'DROP TRIGGER "{name}"')
+                for name,(kind,_,_) in migration._objects(legacy).items():
+                    if kind!="table":continue
+                    current=migration.RENAMED_TABLES.get(name,name)
+                    if name=="connector_items":
+                        rows=db.execute("SELECT rowid,instance_id,item_key,binding,request_id,admission,disposition,observed_at FROM connector_items")
+                    else:
+                        rows=db.execute(f'SELECT rowid,* FROM "{current}"')
+                    columns=1+len(legacy.execute(f'PRAGMA table_info("{name}")').fetchall())
+                    legacy.executemany(f'INSERT INTO "{name}" (rowid,'+','.join(r[1] for r in legacy.execute(f'PRAGMA table_info("{name}")'))+') VALUES ('+','.join('?'*columns)+')',
+                                       (tuple(row) for row in rows))
+                for name,(kind,_,sql) in migration._schemas()[0][22].items():
+                    if kind=="trigger":legacy.execute(sql)
+                legacy.execute("PRAGMA user_version=22")
+                legacy.commit()
+                legacy.backup(db)
+            finally:
+                legacy.close()
         report=migration.migrate(state,apply=True)
         self.assertEqual(report["x_post_types"],{"post":2,"reply":1,"unavailable":0})
         with open_installation(state) as (i,db):

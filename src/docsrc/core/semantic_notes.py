@@ -27,17 +27,17 @@ if TYPE_CHECKING:
 MAX_ENRICHMENT_GROWTH = 64 * 1024
 
 
-def _projection(db: sqlite3.Connection, collection: str, source_id: str):
-    return db.execute("SELECT * FROM semantic_note_projections WHERE collection=? AND source_id=?",
-                      (collection, source_id)).fetchone()
+def _projection(db: sqlite3.Connection, collection: str, document_id: str):
+    return db.execute("SELECT * FROM semantic_note_projections WHERE collection=? AND document_id=?",
+                      (collection, document_id)).fetchone()
 
 
-def _accepted(db: sqlite3.Connection, collection: str, source_id: str, version_id: str):
+def _accepted(db: sqlite3.Connection, collection: str, document_id: str, version_id: str):
     row = db.execute("""SELECT a.path,a.sha256,a.size FROM artifacts a
-        JOIN sources s ON s.current_version_id=a.version_id
+        JOIN documents s ON s.current_version_id=a.version_id
         WHERE s.collection=? AND s.id=? AND s.visibility='active' AND a.version_id=?
         AND a.role='markdown' AND a.name='document.md'""",
-        (collection, source_id, version_id)).fetchone()
+        (collection, document_id, version_id)).fetchone()
     if row is None:
         raise Conflict("source version is no longer current and active")
     return dict(row)
@@ -63,7 +63,7 @@ def _ensure_unowned(library: Library, path: str) -> None:
         raise IntegrityError("semantic projection destination is already occupied: " + path)
 
 
-def _context(library: Library, collection: str, source_id: str, version_id: str,
+def _context(library: Library, collection: str, document_id: str, version_id: str,
              accepted: dict, projection) -> tuple[str, str, dict]:
     """The visible and immutable paths must be adjacent, scoped and distinct."""
     visible = projection["path"] if projection else accepted["path"]
@@ -85,7 +85,7 @@ def _context(library: Library, collection: str, source_id: str, version_id: str,
     return visible, hidden, old
 
 
-def _render(library: Library, collection: str, source_id: str, version_id: str,
+def _render(library: Library, collection: str, document_id: str, version_id: str,
             accepted: bytes, *, tweet_presentation: bool=True,
             matched: list[bool] | None = None) -> tuple[bytes, int | None, str | None]:
     rendered = accepted
@@ -94,7 +94,7 @@ def _render(library: Library, collection: str, source_id: str, version_id: str,
         rendered = render_note(library, version_id, accepted, matched=matched)
     actor = local_collection_actor(library.db, collection)
     reg = SemanticRegistry(library.db)
-    result = reg.classification(actor, collection, source_id)
+    result = reg.classification(actor, collection, document_id)
     if result is None:
         kind = library.db.execute("SELECT kind FROM versions WHERE id=?", (version_id,)).fetchone()
         if kind is None or kind[0] != "tweet":
@@ -106,15 +106,15 @@ def _render(library: Library, collection: str, source_id: str, version_id: str,
         raise Conflict("current source version has no semantic classification")
     revision, taxonomy = reg.taxonomy(actor, collection)
     job = library.db.execute("""SELECT job_id FROM semantic_classifications
-        WHERE collection=? AND source_id=? AND version_id=?""",
-        (collection, source_id, version_id)).fetchone()[0]
+        WHERE collection=? AND document_id=? AND version_id=?""",
+        (collection, document_id, version_id)).fetchone()[0]
     data = render_enrichment(rendered, result, taxonomy)
     if len(data) > len(accepted) + MAX_ENRICHMENT_GROWTH:
         raise CoreError("semantic frontmatter exceeds enrichment budget")
     return data, revision, job
 
 
-def _start(library: Library, collection: str, source_id: str, version_id: str,
+def _start(library: Library, collection: str, document_id: str, version_id: str,
            accepted: dict, old: dict, hidden: str, new: dict, *,
            mode: str, revision: int | None, job_id: str | None) -> None:
     op = uuid4().hex
@@ -128,10 +128,10 @@ def _start(library: Library, collection: str, source_id: str, version_id: str,
     with library.db:
         library.db.execute("""INSERT INTO semantic_note_intents
             VALUES (?,?,?,?,?,'pending',?)""",
-            (collection, source_id, version_id, op, fingerprint(plan),
+            (collection, document_id, version_id, op, fingerprint(plan),
              json.dumps(plan, sort_keys=True, ensure_ascii=True)))
     _finish(library, library.db.execute("""SELECT * FROM semantic_note_intents
-        WHERE collection=? AND source_id=?""", (collection, source_id)).fetchone())
+        WHERE collection=? AND document_id=?""", (collection, document_id)).fetchone())
 
 
 def _cleanup(library: Library, intent, plan: dict) -> None:
@@ -154,12 +154,12 @@ def _cleanup(library: Library, intent, plan: dict) -> None:
             path.unlink()
             fsync_dir(path.parent)
     with library.db:
-        library.db.execute("DELETE FROM semantic_note_intents WHERE collection=? AND source_id=? AND id=?",
-                           (intent["collection"], intent["source_id"], intent["id"]))
+        library.db.execute("DELETE FROM semantic_note_intents WHERE collection=? AND document_id=? AND id=?",
+                           (intent["collection"], intent["document_id"], intent["id"]))
 
 
 def _finish(library: Library, intent) -> None:
-    collection, source_id, version_id = (intent[k] for k in ("collection", "source_id", "version_id"))
+    collection, document_id, version_id = (intent[k] for k in ("collection", "document_id", "version_id"))
     require_collection_writable(library.db, collection)
     plan = json.loads(intent["plan"])
     if fingerprint(plan) != intent["digest"]:
@@ -167,7 +167,7 @@ def _finish(library: Library, intent) -> None:
     if intent["phase"] == "cleanup":
         _cleanup(library, intent, plan)
         return
-    accepted = _accepted(library.db, collection, source_id, version_id)
+    accepted = _accepted(library.db, collection, document_id, version_id)
     if accepted != plan["accepted"]:
         raise IntegrityError("accepted manifest changed during semantic publication")
     hidden = library._path(plan["hidden"])
@@ -184,7 +184,7 @@ def _finish(library: Library, intent) -> None:
         # Pre-upgrade pending intents must recover with their original
         # renderer, rather than fail because the presentation changed.
         from .tweet_presentation import PRESENTATION_VERSION
-        data, revision, job = _render(library, collection, source_id, version_id, original,
+        data, revision, job = _render(library, collection, document_id, version_id, original,
             tweet_presentation=plan.get("tweet_presentation")==PRESENTATION_VERSION)
         if (revision, job) != (plan["taxonomy_revision"], plan["job_id"]):
             raise IntegrityError("semantic classification changed during publication")
@@ -215,10 +215,10 @@ def _finish(library: Library, intent) -> None:
             if changed != 1:
                 raise IntegrityError("semantic publication lost accepted artifact")
             db.execute("""INSERT INTO semantic_note_projections VALUES (?,?,?,?,?,?,?,?)
-                ON CONFLICT(collection,source_id) DO UPDATE SET version_id=excluded.version_id,
+                ON CONFLICT(collection,document_id) DO UPDATE SET version_id=excluded.version_id,
                 path=excluded.path,sha256=excluded.sha256,size=excluded.size,
                 taxonomy_revision=excluded.taxonomy_revision,job_id=excluded.job_id""",
-                (collection, source_id, version_id, plan["new"]["path"], plan["new"]["sha256"],
+                (collection, document_id, version_id, plan["new"]["path"], plan["new"]["sha256"],
                  plan["new"]["size"], plan["taxonomy_revision"], plan["job_id"]))
         else:
             changed = db.execute("""UPDATE artifacts SET path=?
@@ -227,14 +227,14 @@ def _finish(library: Library, intent) -> None:
                 (plan["new"]["path"], version_id, accepted["path"], accepted["sha256"], accepted["size"])).rowcount
             if changed != 1:
                 raise IntegrityError("semantic restoration lost accepted artifact")
-            db.execute("DELETE FROM semantic_note_projections WHERE collection=? AND source_id=?",
-                       (collection, source_id))
-        db.execute("UPDATE semantic_note_intents SET phase='cleanup' WHERE collection=? AND source_id=?",
-                   (collection, source_id))
+            db.execute("DELETE FROM semantic_note_projections WHERE collection=? AND document_id=?",
+                       (collection, document_id))
+        db.execute("UPDATE semantic_note_intents SET phase='cleanup' WHERE collection=? AND document_id=?",
+                   (collection, document_id))
     _cleanup(library, intent, plan)
 
 
-def check_publishable(library: Library, actor: Actor, collection: str, source_id: str,
+def check_publishable(library: Library, actor: Actor, collection: str, document_id: str,
                       version_id: str, *, raw: bytes | None = None) -> None:
     """Read-only verification of the local prerequisites for enrichment.
 
@@ -245,9 +245,9 @@ def check_publishable(library: Library, actor: Actor, collection: str, source_id
     actor.require(collection, save=True)
     if not actor.can_manage_identity:
         raise CoreError("semantic note publication is not authorized")
-    accepted = _accepted(library.db, collection, source_id, version_id)
-    projection = _projection(library.db, collection, source_id)
-    _, _, old = _context(library, collection, source_id, version_id, accepted, projection)
+    accepted = _accepted(library.db, collection, document_id, version_id)
+    projection = _projection(library.db, collection, document_id)
+    _, _, old = _context(library, collection, document_id, version_id, accepted, projection)
     if raw is None:
         raw = _verify(library, accepted)
     elif len(raw) != accepted["size"] or sha256(raw) != accepted["sha256"]:
@@ -255,9 +255,9 @@ def check_publishable(library: Library, actor: Actor, collection: str, source_id
     if projection:
         _verify(library, old)
     if library.db.execute("""SELECT 1 FROM semantic_classifications
-            WHERE collection=? AND source_id=? AND version_id=?""",
-            (collection, source_id, version_id)).fetchone():
-        _render(library, collection, source_id, version_id, raw)
+            WHERE collection=? AND document_id=? AND version_id=?""",
+            (collection, document_id, version_id)).fetchone():
+        _render(library, collection, document_id, version_id, raw)
         return
     # Exercise the same presentation and frontmatter code used at publication.
     from .tweet_presentation import render_note
@@ -267,16 +267,16 @@ def check_publishable(library: Library, actor: Actor, collection: str, source_id
         raise CoreError("semantic frontmatter exceeds enrichment budget")
 
 
-def publish(library: Library, actor: Actor, collection: str, source_id: str,
+def publish(library: Library, actor: Actor, collection: str, document_id: str,
             expected_version: str) -> dict:
     actor.require(collection, save=True)
     if not actor.can_manage_identity:
         raise CoreError("semantic note publication is not authorized")
     library.recover()
-    return _publish_settled(library, actor, collection, source_id, expected_version)
+    return _publish_settled(library, actor, collection, document_id, expected_version)
 
 
-def _publish_settled(library: Library, actor: Actor, collection: str, source_id: str,
+def _publish_settled(library: Library, actor: Actor, collection: str, document_id: str,
                      expected_version: str) -> dict:
     """Publish deterministic presentation and optional classification metadata.
 
@@ -286,14 +286,14 @@ def _publish_settled(library: Library, actor: Actor, collection: str, source_id:
     if not actor.can_manage_identity:
         raise CoreError("semantic note publication is not authorized")
     library.require_promotion_fence(collection)
-    accepted = _accepted(library.db, collection, source_id, expected_version)
-    projection = _projection(library.db, collection, source_id)
-    visible, hidden, old = _context(library, collection, source_id, expected_version, accepted, projection)
+    accepted = _accepted(library.db, collection, document_id, expected_version)
+    projection = _projection(library.db, collection, document_id)
+    visible, hidden, old = _context(library, collection, document_id, expected_version, accepted, projection)
     raw = _verify(library, accepted)
     _verify(library, old)
     matched: list[bool] = []
-    data, revision, job = _render(library, collection, source_id, expected_version, raw, matched=matched)
-    result = {"source_id": source_id, "version_id": expected_version, "path": visible,
+    data, revision, job = _render(library, collection, document_id, expected_version, raw, matched=matched)
+    result = {"document_id": document_id, "version_id": expected_version, "path": visible,
               "presentation_matched": bool(matched)}
     new = _manifest(visible, data)
     # No presentation change and no classification: do not create a redundant
@@ -305,28 +305,28 @@ def _publish_settled(library: Library, actor: Actor, collection: str, source_id:
         # do not touch already identical bytes or emit redundant filesystem work.
         with library.db:
             library.db.execute("""UPDATE semantic_note_projections SET taxonomy_revision=?,job_id=?
-                WHERE collection=? AND source_id=?""", (revision, job, collection, source_id))
+                WHERE collection=? AND document_id=?""", (revision, job, collection, document_id))
         return {**result, "changed": False}
-    _start(library, collection, source_id, expected_version, accepted, old, hidden, new,
+    _start(library, collection, document_id, expected_version, accepted, old, hidden, new,
            mode="publish", revision=revision, job_id=job)
     return {**result, "changed": True}
 
 
-def restore_current(library: Library, collection: str, source_id: str, expected_version: str) -> bool:
+def restore_current(library: Library, collection: str, document_id: str, expected_version: str) -> bool:
     """Internal lifecycle helper; caller already holds authorized writer scope.
 
     Restore the accepted note at its original path before a source revision or
     withdrawal. This is not a new source revision and does not affect delivery.
     """
-    projection = _projection(library.db, collection, source_id)
+    projection = _projection(library.db, collection, document_id)
     if projection is None:
         return False
     require_collection_writable(library.db, collection)
-    accepted = _accepted(library.db, collection, source_id, expected_version)
-    visible, hidden, old = _context(library, collection, source_id, expected_version, accepted, projection)
+    accepted = _accepted(library.db, collection, document_id, expected_version)
+    visible, hidden, old = _context(library, collection, document_id, expected_version, accepted, projection)
     raw = _verify(library, accepted)
     _verify(library, old)
-    _start(library, collection, source_id, expected_version, accepted, old, hidden,
+    _start(library, collection, document_id, expected_version, accepted, old, hidden,
            _manifest(visible, raw), mode="restore", revision=None, job_id=None)
     return True
 
@@ -336,14 +336,14 @@ def recover(library: Library) -> None:
         _finish(library, intent)
 
 
-def visible_path(library: Library, collection: str, source_id: str, version_id: str,
+def visible_path(library: Library, collection: str, document_id: str, version_id: str,
                  accepted_path: str) -> str:
     """Resolve the user-facing note path without confusing its digest with evidence."""
     row = library.db.execute("""SELECT p.path,p.sha256,p.size
-        FROM semantic_note_projections p JOIN sources s ON (s.collection,s.id)=(p.collection,p.source_id)
-        WHERE p.collection=? AND p.source_id=? AND p.version_id=?
+        FROM semantic_note_projections p JOIN documents s ON (s.collection,s.id)=(p.collection,p.document_id)
+        WHERE p.collection=? AND p.document_id=? AND p.version_id=?
         AND s.current_version_id=p.version_id AND s.visibility='active'""",
-        (collection, source_id, version_id)).fetchone()
+        (collection, document_id, version_id)).fetchone()
     if row is None:
         return accepted_path
     _verify(library, _entry(row))

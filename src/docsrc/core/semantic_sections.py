@@ -40,12 +40,12 @@ def digest(body: str) -> str:
     return hashlib.sha256(body.encode("utf-8")).hexdigest()
 
 
-def progress(db: sqlite3.Connection, collection: str, source_id: str, version_id: str) -> list:
+def progress(db: sqlite3.Connection, collection: str, document_id: str, version_id: str) -> list:
     rows = db.execute("""SELECT p.* FROM semantic_sections p JOIN semantic_jobs j
         ON (j.collection,j.id)=(p.collection,p.job_id)
-        WHERE p.collection=? AND p.source_id=? AND p.version_id=? AND p.mode='section'
+        WHERE p.collection=? AND p.document_id=? AND p.version_id=? AND p.mode='section'
         AND j.state='succeeded' ORDER BY p.start_char""",
-        (collection, source_id, version_id)).fetchall()
+        (collection, document_id, version_id)).fetchall()
     if len(rows) > MAX_SECTIONS:
         raise IntegrityError("semantic section count exceeds limit")
     end = 0
@@ -70,12 +70,12 @@ def require_next(rows: list, section: Section) -> None:
         raise Conflict("cannot summarize an incomplete source")
 
 
-def memberships(db: sqlite3.Connection, collection: str, source_id: str, version_id: str) -> tuple[str, ...]:
+def memberships(db: sqlite3.Connection, collection: str, document_id: str, version_id: str) -> tuple[str, ...]:
     return tuple(r[0] for r in db.execute("""SELECT DISTINCT a.topic_id FROM semantic_section_topics a
         JOIN semantic_sections p ON (p.collection,p.job_id)=(a.collection,a.job_id)
         JOIN semantic_jobs j ON (j.collection,j.id)=(p.collection,p.job_id)
-        WHERE p.collection=? AND p.source_id=? AND p.version_id=? AND p.mode='section'
-        AND j.state='succeeded' ORDER BY a.topic_id""", (collection, source_id, version_id)))
+        WHERE p.collection=? AND p.document_id=? AND p.version_id=? AND p.mode='section'
+        AND j.state='succeeded' ORDER BY a.topic_id""", (collection, document_id, version_id)))
 
 
 def natural_end(body: str, start: int, upper: int) -> int:

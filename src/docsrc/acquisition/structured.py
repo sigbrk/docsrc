@@ -18,7 +18,7 @@ import xml.etree.ElementTree as ET
 
 from docsrc.core.commands import CoreError
 from docsrc.core.filesystem import MAX_ARTIFACT_BYTES, MAX_PACKET_BYTES, read_regular, artifact_limit, exceeds, check_storage_budget
-from docsrc.core.models import Artifact, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity, artifact_storage_name, sha256
+from docsrc.core.models import Artifact, DocumentMetadata, DocumentPacket, Provenance, DocumentIdentity, artifact_storage_name, sha256
 from docsrc.core.links import resolve_asset_links
 from .book_structure import (
     annotate_ebook_navigation, derive_pdf_structure_plan, epub_package_info,
@@ -308,6 +308,6 @@ def structured_document(original: Artifact, *, book: bool = False,
     if len(all_assets) > 64:
         raise CoreError("structured document exceeds artifact count budget")
     check_storage_budget([len(a.data) for a in all_assets], extra=len(body.encode()))
-    return DocumentPacket(SourceIdentity("file", original.digest), _metadata(original.name, fields, body),
+    return DocumentPacket(DocumentIdentity("file", original.digest), _metadata(original.name, fields, body),
                           (body.strip() + "\n").encode(), all_assets, "partial",
                           Provenance(producer, now, _short("; ".join(notes), 4096)))

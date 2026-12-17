@@ -555,7 +555,7 @@ class TimelineTest(unittest.TestCase):
                 self.assertEqual(cursor["cursor"],"older")
                 self.assertEqual(len(lib.list(LOCAL_OWNER)),1)
                 self.assertEqual(len(lib.list(owner,"finance")),1)
-                self.assertNotEqual(lib.list(LOCAL_OWNER)[0]["source_id"],lib.list(owner,"finance")[0]["source_id"])
+                self.assertNotEqual(lib.list(LOCAL_OWNER)[0]["document_id"],lib.list(owner,"finance")[0]["document_id"])
         with open_installation(self.state) as (i,db):
             lib=Library(i,db);owner=local_installation_actor(db)
             scheduler=Scheduler(lib,get=get,clock=lambda:current[0])
@@ -683,17 +683,21 @@ class TimelineTest(unittest.TestCase):
             row=scheduler._row(original["id"])
             self.assertEqual(json.loads(row["counts"])["author_schedule"]["https://x.com/fixture"],old_state)
             self.assertEqual(row["due_at"],old_state["due_at"])
-            # A pure addition left queued by the previous implementation
-            # is adopted by the normal scheduler recovery, even while paused.
+            # Simulate a crash after a pure addition was durably queued,
+            # before the scheduler applied it, even while paused.
             definition=added["definition"]
             desired=ScheduleDefinition.model_validate({**definition,"settings":{**definition["settings"],"accounts":[
                 *definition["settings"]["accounts"],{"author_url":"https://x.com/third"}]}})
             from docsrc.connectors.registry import validate
             normalized,_,_=validate(desired,scheduler.registry)
             accounting=json.loads(row["counts"])
-            accounting["pending_configuration"]={"definition":normalized.model_dump(mode="json"),"revision":added["revision"]+1}
-            with db:db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",
-                (json.dumps(accounting),original["id"]))
+            from docsrc.core import source_directory
+            incoming=normalized.model_dump(mode="json")
+            accounting["pending_configuration"]={"definition":source_directory.strip_definition(incoming),"revision":added["revision"]+1}
+            with db:
+                source_directory.register_definition(db,incoming)
+                db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",
+                    (json.dumps(accounting),original["id"]))
             self.assertEqual(scheduler.run_due(LOCAL_OWNER),[])
             recovered=scheduler.list(LOCAL_OWNER)[0]
             self.assertIsNone(recovered["pending_configuration"])
@@ -1395,7 +1399,7 @@ class TimelineTest(unittest.TestCase):
                     output=staging.show(LOCAL_OWNER,candidate.candidate_id)["outputs"][0]
                     artifacts=lib._artifacts(output["version_id"])
                     self.assertEqual(sum(a["role"]=="media" for a in artifacts),int(choice=="all"))
-                    markdown=lib.read_markdown(LOCAL_OWNER,output["source_id"])
+                    markdown=lib.read_markdown(LOCAL_OWNER,output["document_id"])
                     self.assertIn(f"Synthetic post {sid}".encode(),markdown)
                     if choice=="none":self.assertIn(b"Media not archived",markdown)
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])

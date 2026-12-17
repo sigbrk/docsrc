@@ -122,6 +122,10 @@ New canonical notes use the established human-readable filenames and type direct
 
 A library root may be elsewhere, e.g. the actual local Obsidian vault. Keep credentials, private annotations, staging, session state and active SQLite files outside the document library and any synced/published trees. Back up both state and library together. An operator may copy just the Markdown/required assets one-way to another device; this is not a writable replica, another authoritative registry or a required output. Remote consumers use the API, not a mounted database or direct server-file mutation.
 
+### Domain terminology
+
+`documents` is the collection-scoped registry of captured items; `document_id` is its stable ID, `DocumentIdentity` is the provider identity of a document, and `document_aliases` records alternate document identities. A monitored source is an author, publisher or other discovery origin, not a document. Connector source policies and provider source URLs retain their meaning. The v24 registry rename changes no identities, content, paths, or delivery bindings. Registry v25 adds collection-scoped monitored source identities in `sources` and `source_endpoints`. These are not document IDs. v26 places monitoring reasons on the canonical source, shared by all its endpoints and frozen at poll reservation. HTTP/CLI JSON document-ID fields (`source_id`), Markdown frontmatter (`docsrc_source_id`) and generated-view markers (`docsrc-source:`) remain the established serialized contracts, not alternate registry names. Delivery event header digests retain their original keys. See the [offline upgrade](SEMANTIC-INDEXING.md#upgrade-an-existing-v13-v15-or-v16-installation).
+
 ### Authority and duplication
 
 - The filesystem holds authoritative document content: finalized Markdown and available original/attachment bytes. Markdown has portable identity, source metadata, provenance, dates and coverage in safe frontmatter; relative asset references remain usable after relocation. No credentials or private review reasons in portable notes.
@@ -148,7 +152,7 @@ Core types (illustrative, actual models defined during implementation):
 ~~~python
 @dataclass(frozen=True)
 class DocumentPacket:
-    identity: SourceIdentity
+    identity: DocumentIdentity
     metadata: DocumentMetadata
     markdown: bytes             # finalized UTF-8 source representation
     assets: tuple[Artifact, ...] # originals and attachments, typed bytes/streams
@@ -236,6 +240,7 @@ Starting doc serve makes the authenticated web dashboard available alongside the
 | Capture | URL/single image/text/snapshot, target collection, Save/Stage, acquisition/coverage, receipt and current status. |
 | Staging | Sort/filter by source, connector, author, date and keyword; metadata, preview, review history, selected/bulk save/filter/discard/restore, quota and retry state. |
 | Save history / Library | Automatically appended pages of the canonical source list, preserving scroll position; author/tag search autocomplete is scoped to the collection. Book cards show title/type only; long Library and Staging previews are bounded and faded with Expand and sticky Collapse. Withdrawn sources has a return action. Filters for connector, source type, author, collection, tags, date, status and keyword; date sort. Show source URL, dates, coverage, repeated observations, versions, receipt and optional consumer state. Open origin, read-only saved Markdown preview, download Markdown/originals/attachments; browser can open downloaded files with user's chosen app. No web editor. Deleted content absent from normal history/search/export. Withdraw and Delete are explicitly distinct and show plan/progress. |
+| Sources | Collection-owned directory of monitored identities, separate from Library documents and connector scheduling. Group by editable categories, search names/aliases/endpoints, filter platforms and monitoring state, merge explicitly selected identities and separate endpoints. Display committed connector reasons and links to connector settings. |
 | Connectors | Available kinds, typed per-kind configuration forms including per-item admission policies, configured instances, interval, initial cutoff/backfill, next due, last attempt/success, coverage, counts and bounded error. Create/edit/test (bounded probe where supported), run once/now, pause/resume, enable/disable. No raw secrets. |
 | Settings | Installation/library/collection paths and status, safe config editing, scope grants, consumer subscriptions, credential references, quotas/retention and backup/diagnostics. Do not permit arbitrary path or command access via HTTP. |
 | Operations / Inbox | Actual work/leases, pending delivery, ACKs, incomplete coverage, reconciliation and deletion jobs, actionable errors/notifications. |

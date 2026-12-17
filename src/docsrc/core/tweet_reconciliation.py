@@ -20,7 +20,7 @@ from docsrc.acquisition.tweet_identity import (MIN_UNDATED_TWEET_TEXT, tweet_mat
 from .commands import Conflict, IntegrityError
 from .filesystem import verify
 from .representation import read_packet
-from .models import Artifact, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity
+from .models import Artifact, DocumentMetadata, DocumentPacket, Provenance, DocumentIdentity
 
 if TYPE_CHECKING:
     from .library import Library
@@ -106,7 +106,7 @@ def choose_source(library: Library, collection: str, packet: DocumentPacket, sou
         return source, match, None
 
     lookup = """SELECT t.*,s.current_version_id FROM tweet_match_index t
-                JOIN sources s ON s.id=t.source_id
+                JOIN documents s ON s.id=t.document_id
                 WHERE s.collection=? AND t.author_key=?"""
     args = (collection, match["author_key"])
     chosen = None
@@ -141,8 +141,8 @@ def choose_source(library: Library, collection: str, packet: DocumentPacket, sou
         # Mutual uniqueness across this author's corpus, not merely one day.
         # A competing known status or dated screenshot must block the weaker
         # inference. Existing registered pairs are not retrospectively merged.
-        for row in library.db.execute(lookup + " AND t.source_id<>?",
-                                      (*args, other["source_id"])):
+        for row in library.db.execute(lookup + " AND t.document_id<>?",
+                                      (*args, other["document_id"])):
             rival = dict(row)
             if bool(other.get("status_id")) != bool(rival.get("status_id")) and (
                     _undated_cross_match(other, rival) or tweet_match_score(other, rival)):
@@ -153,14 +153,14 @@ def choose_source(library: Library, collection: str, packet: DocumentPacket, sou
         reason = "unique cross-source exact substantial focal text; screenshot has no absolute date"
 
     if chosen:
-        source = library.db.execute("SELECT * FROM sources WHERE id=? AND collection=?",
-                                    (chosen["source_id"], collection)).fetchone()
+        source = library.db.execute("SELECT * FROM documents WHERE id=? AND collection=?",
+                                    (chosen["document_id"], collection)).fetchone()
     return source, match, reason
 
 
 def _current(library: Library, source) -> tuple[DocumentPacket, dict | None]:
     packet = read_packet(library, source["id"], source["current_version_id"])
-    match = library.db.execute("SELECT * FROM tweet_match_index WHERE source_id=?", (source["id"],)).fetchone()
+    match = library.db.execute("SELECT * FROM tweet_match_index WHERE document_id=?", (source["id"],)).fetchone()
     return packet, dict(match) if match else None
 
 

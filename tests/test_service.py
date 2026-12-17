@@ -172,10 +172,10 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(status["current_projections"],1)
 
     def test_dashboard_semantic_jobs_and_research_controls(self):
-        from docsrc.core.models import Artifact,DocumentMetadata,DocumentPacket,Provenance,SourceIdentity
+        from docsrc.core.models import Artifact,DocumentMetadata,DocumentPacket,Provenance,DocumentIdentity
         with open_installation(self.state) as (i,db):
             body=b"Original funding analysis."
-            packet=DocumentPacket(SourceIdentity("file","funding"),DocumentMetadata("Fixture funding",authors=("HF",)),
+            packet=DocumentPacket(DocumentIdentity("file","funding"),DocumentMetadata("Fixture funding",authors=("HF",)),
                 body,(Artifact("original","funding.txt","text/plain",body),),"full_text",
                 Provenance("supplied-document",datetime.now(timezone.utc)))
             first=Library(i,db).save(LOCAL_OWNER,IntakeRequest("first","reference",AdmissionPolicy.AUTO_SAVE,packet))
@@ -343,7 +343,7 @@ serve(state,0,authentication="required")
         self.assertEqual(reused["cache"]["job_id"],cached["job_id"])
         self.assertNotIn("payload",reused)
         self.assertEqual(self.owner_call("GET",base+"status")["jobs"]["succeeded"],3)
-        self.owner_call("POST","/api/v2/collections/reference/library/"+first.source_id+"/withdraw",{"version_id":first.version_id})
+        self.owner_call("POST","/api/v2/collections/reference/library/"+first.document_id+"/withdraw",{"version_id":first.version_id})
         self.assertEqual(self.owner_call("GET",base+"dossiers")["total"],0)
         self.assertEqual(self.http("GET",base+"dossiers/"+cached["job_id"],headers=auth)[0],422)
 
@@ -488,7 +488,7 @@ serve(state,0,authentication="required")
         from docsrc.server.auth import AuthorizationError
         from docsrc.core.catalog import Catalog
         from docsrc.core.collections import create_collection, local_collection_actor
-        from docsrc.core.models import Artifact, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity
+        from docsrc.core.models import Artifact, DocumentMetadata, DocumentPacket, Provenance, DocumentIdentity
         from docsrc.core.semantic import Taxonomy, Topic
         from docsrc.core.semantic_registry import SemanticRegistry
         from docsrc.core.io_steps import run_inline
@@ -500,7 +500,7 @@ serve(state,0,authentication="required")
             catalog=Catalog(lib)
             catalog.configure_vocabulary(LOCAL_OWNER,("research/ai",))
             catalog.configure_vocabulary(local_collection_actor(db,"private"),("secret/tag",),collection="private")
-            packet=DocumentPacket(SourceIdentity("file","tagfixture"),DocumentMetadata("Tagged",tags=("manual/finance",)),
+            packet=DocumentPacket(DocumentIdentity("file","tagfixture"),DocumentMetadata("Tagged",tags=("manual/finance",)),
                 b"Fixture text",(Artifact("original","fixture.txt","text/plain",b"Fixture text"),),
                 "full_text",Provenance("supplied-document",datetime.now(timezone.utc)))
             lib.save(LOCAL_OWNER,IntakeRequest("tagfixture","reference",AdmissionPolicy.AUTO_SAVE,packet))
@@ -705,14 +705,14 @@ serve(state,0,authentication="required")
 
     def test_remote_research_is_collection_scoped_and_read_only(self):
         from docsrc.core.collections import create_collection,local_collection_actor
-        from docsrc.core.models import Artifact,DocumentMetadata,DocumentPacket,Provenance,SourceIdentity
+        from docsrc.core.models import Artifact,DocumentMetadata,DocumentPacket,Provenance,DocumentIdentity
         from docsrc.core.semantic import Taxonomy,Topic
         from docsrc.core.semantic_registry import SemanticRegistry
         with open_installation(self.state) as (i,db):
             lib=Library(i,db)
             create_collection(db,"private",library=i.library)
             def saved(collection,key,body):
-                packet=DocumentPacket(SourceIdentity("file",key),DocumentMetadata(key,authors=("HF",)),
+                packet=DocumentPacket(DocumentIdentity("file",key),DocumentMetadata(key,authors=("HF",)),
                     body.encode(),(Artifact("original",key+".txt","text/plain",body.encode()),),
                     "full_text",Provenance("supplied-document",datetime.now(timezone.utc)))
                 return lib.save(local_collection_actor(db,collection),IntakeRequest(key,collection,AdmissionPolicy.AUTO_SAVE,packet))
@@ -741,7 +741,7 @@ serve(state,0,authentication="required")
         self.assertNotIn(reader["token"],(client/"remote-clients.json").read_text())
         self.assertFalse((client/"registry.sqlite3").exists())
         search=json.loads(remote("--destination","research","search","dollar liquidity","--author","HF").stdout)
-        self.assertEqual([r["source_id"] for r in search["items"]],[first.source_id])
+        self.assertEqual([r["source_id"] for r in search["items"]],[first.document_id])
         local=self.cli("--collection","reference","search","dollar liquidity","--author","HF")
         self.assertEqual(local.returncode,0,local.stderr)
         self.assertEqual(search,json.loads(local.stdout))
@@ -1165,12 +1165,65 @@ serve(Path(sys.argv[1]),port=0,authentication="required")
         self.assertEqual(result["models"][0]["value"],"codex:fixture-sol")
         self.assertEqual(self.http("GET",path+"?unexpected=1",headers={"Cookie":self.cookie})[0],404)
 
+    def test_source_directory_owner_and_cli_share_revision_fenced_state(self):
+        self.start(launcher="""import sys
+from pathlib import Path
+from docsrc.server import source_profiles
+from docsrc.server.runtime import serve
+source_profiles._lookup=lambda kind, locator: {"display_name":"Fixture profile","description":"Public bio"} if kind=="twitter" else {}
+serve(Path(sys.argv[1]),port=0,authentication="required")
+""")
+        self.assertEqual(self.http("GET","/api/v2/sources",headers=self.bearer())[0],403)
+        self.login()
+        for definition in (
+            {"kind":"rss","settings":{"endpoint":"https://example.org/feed"}},
+            {"kind":"twitter","settings":{"accounts":[{"author_url":"https://x.com/fixture",
+                                                        "monitoring_reason":"Fixture rates"}]}},
+        ):
+            self.owner_call("POST","/api/v2/connectors/configure",{"definition":definition})
+        path="/api/v2/collections/reference/sources"
+        result=self.owner_call("GET",path)
+        self.assertEqual(result,json.loads(self.cli("sources","list").stdout))
+        self.assertEqual(self.http("GET",path+"/profiles",headers=self.bearer())[0],403)
+        self.assertEqual(self.http("GET","/api/v2/collections/other/sources/profiles",headers={"Cookie":self.cookie})[0],403)
+        for _ in range(100):
+            profiles=self.owner_call("GET",path+"/profiles")
+            if not profiles["pending"]:
+                break
+            time.sleep(.02)
+        self.assertEqual(profiles,{"items":[{"platform":"twitter","locator":"https://x.com/fixture",
+            "display_name":"Fixture profile","description":"Public bio"}],"pending":False})
+        self.assertEqual(self.owner_call("GET",path+"/profiles?platform=youtube"),{"items":[],"pending":False})
+        self.assertEqual(self.owner_call("GET",path+"/profiles?platform=twitter"),profiles)
+        self.assertEqual(self.http("GET",path+"/profiles?platform=invalid",headers={"Cookie":self.cookie})[0],400)
+        self.assertEqual(self.owner_call("GET",path),result)
+        x,rss=sorted(result["items"],key=lambda s:s["name"])
+        body={"id":x["id"],"revision":x["revision"],"name":"Fixture analyst","kind":"person",
+              "aliases":["Alternate name"],"categories":["Macro"],"monitoring_reason":"Shared rates"}
+        self.assertEqual(self.http("POST",path+"/edit",body,headers=self.bearer())[0],403)
+        self.owner_call("POST",path+"/edit",body)
+        self.assertEqual(self.http("POST",path+"/edit",body,
+            {"Cookie":self.cookie,"Origin":self.origin,"X-CSRF-Token":self.csrf})[0],409)
+        merged=self.cli("sources","merge",x["id"],rss["id"],"--target-revision","2","--other-revision","1")
+        self.assertEqual(merged.returncode,0,merged.stderr)
+        items=self.owner_call("GET",path)["items"]
+        self.assertEqual(len(items),1)
+        self.assertEqual(items[0]["name"],"Fixture analyst")
+        self.assertEqual(items[0]["aliases"],["Alternate name","example.org"])
+        self.assertEqual({e["platform"] for e in items[0]["endpoints"]},{"rss","twitter"})
+        self.assertEqual({e["monitoring_reason"] for e in items[0]["endpoints"]},{"Shared rates"})
+        data=self.owner_call("GET",path)
+        renamed=self.owner_call("POST",path+"/rename-category",{"key":"macro","name":"Global Macro","revision":data["category_revisions"]["macro"]})
+        self.assertEqual(renamed["items"][0]["categories"],["Global Macro"])
+        self.assertEqual(self.http("GET","/api/v2/collections/other/sources",
+            headers={"Cookie":self.cookie})[0],403)
+
     def test_author_review_endpoint_requires_owner(self):
         self.start()
         self.assertEqual(self.http("GET","/api/v2/index/author-review",headers=self.bearer())[0],403)
         self.login()
         result=self.owner_call("GET","/api/v2/index/author-review?view=all")
-        self.assertEqual(result,{"items":[],"next_offset":None,"unresolved":0,"mapped":0,"known_accounts":0})
+        self.assertEqual(result,{"items":[],"total":0,"next_offset":None,"unresolved":0,"mapped":0,"known_accounts":0})
 
     def test_capture_eviction_receipt_and_owner_configuration(self):
         self.start()
@@ -1568,6 +1621,24 @@ serve(state,0,authentication="required")
 
 
 class CaptureCoreTest(unittest.TestCase):
+    def test_connector_configuration_uses_io_lane_only_for_channel_lookup(self):
+        from docsrc.server.http import Handler
+        for path in ("/api/v2/connectors/configure",
+                     "/api/v2/collections/reference/connectors/configure"):
+            for locator,expected in (("https://www.youtube.com/@TraderXO/streams?si=x",True),
+                                     ("UC"+"a"*22,False),
+                                     ("https://www.youtube.com/channel/UC"+"a"*22,False),
+                                     ("https://example.com/not-youtube",False)):
+                with self.subTest(path=path,locator=locator):
+                    handler=object.__new__(Handler)
+                    handler.command="POST"
+                    handler.path=path
+                    body=json.dumps({"definition":{"kind":"youtube","settings":{
+                        "channels":[{"channel_id":locator}]}}}).encode()
+                    handler._body=lambda:body
+                    self.assertIs(handler._network_mutation(),expected)
+                    self.assertEqual(handler._buffered_body,body)
+
     def test_service_failure_logs_safe_reference_without_private_exception_text(self):
         from contextlib import redirect_stderr
         import io

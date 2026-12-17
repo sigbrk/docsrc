@@ -23,7 +23,7 @@ def configure(parser, filters) -> None:
     preflight.add_argument("--max-input-tokens",type=int,default=40000)
     reset=actions.add_parser("reset",help="preview or explicitly reset selected current classifications or partial sections")
     filters(reset)
-    reset.add_argument("--source-id",action="append",default=[],help="exact source ID; repeatable")
+    reset.add_argument("--source-id",dest="document_id",action="append",default=[],help="exact source ID; repeatable")
     reset.add_argument("--all",action="store_true",help="select all indexed sources in the collection")
     reset.add_argument("--limit",type=int,default=128,help="maximum sources per confirmed reset (1–1000)")
     reset.add_argument("--confirm",help="digest from the matching dry-run reset plan")
@@ -125,7 +125,7 @@ def execute(library, actor, args, selection):
         return pipeline.preflight(library,actor,collection,selection(args),max_input_tokens=args.max_input_tokens)
     from .core import semantic_review as review
     if action == "reset":
-        return review.reset_indexing(library,actor,collection,selection(args),source_ids=tuple(args.source_id),
+        return review.reset_indexing(library,actor,collection,selection(args),document_ids=tuple(args.document_id),
                                      all_sources=args.all,limit=args.limit,confirm=args.confirm)
     if action == "topics":
         return review.topics(library,actor,collection)

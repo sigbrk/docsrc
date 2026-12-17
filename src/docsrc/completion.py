@@ -117,7 +117,7 @@ def _query(args: argparse.Namespace, prefix: str, field: str) -> list[str]:
             selected = select_collection(allowed, getattr(args, "collection", None),
                                          library=Path(bound[0]), cwd=Path.cwd())
             if field == "author":
-                sql = """SELECT DISTINCT a.author_key FROM library_authors a JOIN sources s ON s.id=a.source_id
+                sql = """SELECT DISTINCT a.author_key FROM library_authors a JOIN documents s ON s.id=a.document_id
                          WHERE s.collection=? AND s.visibility='active'
                            AND substr(a.author_key,1,length(?))=? ORDER BY a.author_key LIMIT ?"""
                 # Author keys omit leading @. Support both common spellings.
@@ -128,7 +128,7 @@ def _query(args: argparse.Namespace, prefix: str, field: str) -> list[str]:
                 # The index and configured vocabulary are both useful when
                 # adding documents. SQL parameters are data, never code.
                 sql = """SELECT tag FROM (
-                         SELECT t.tag FROM library_tags t JOIN sources s ON s.id=t.source_id
+                         SELECT t.tag FROM library_tags t JOIN documents s ON s.id=t.document_id
                          WHERE s.collection=? AND s.visibility='active'
                          UNION SELECT tag FROM path_tag_vocabulary WHERE collection=?)
                          WHERE substr(tag,1,length(?))=? ORDER BY tag LIMIT ?"""

@@ -58,7 +58,7 @@ class TransientTest(unittest.TestCase):
             packet = command("finance", "call", "private marker").input
             accepted = transient.admit(lib, actor, "finance", packet, assessment(now), now=now)
             self.assertEqual(self.snapshot(), before)
-            self.assertEqual(db.execute("SELECT count(*) FROM sources").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM documents").fetchone()[0], 0)
             self.assertEqual(transient.admit(lib, actor, "finance", packet, assessment(now))["event_id"], accepted["event_id"])
             self.assertIsNone(delivery.pull(lib, archived, now=now)["event"])
             all_lease=delivery.pull(lib,all_forwarded,now=now)
@@ -94,7 +94,7 @@ class TransientTest(unittest.TestCase):
             accepted = transient.admit(lib, actor, "finance", packet, assessment(now))
             leased = delivery.pull(lib, relevant)
             saved = transient.promote(lib, actor, "finance", accepted["version_id"], uuid4().hex)
-            self.assertEqual(saved.source_id, accepted["source_id"])
+            self.assertEqual(saved.document_id, accepted["document_id"])
             self.assertEqual(saved.version_id, accepted["version_id"])
             self.assertEqual(delivery.pull(lib, relevant), leased)
             permanent = delivery.pull(lib, archived)
@@ -127,7 +127,7 @@ class TransientTest(unittest.TestCase):
             self.assertEqual(stage.list(actor,"finance",state="forwarded")["items"][0]["candidate_id"],staged.candidate_id)
             self.assertEqual(db.execute("SELECT count(*) FROM stage_rejected_examples").fetchone()[0],0)
             transient.promote(lib, actor, "finance", result["items"][0]["version_id"], uuid4().hex)
-            self.assertEqual(db.execute("SELECT count(*) FROM sources").fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT count(*) FROM documents").fetchone()[0], 1)
             self.assertEqual(delivery.pull(lib, sub), lease)
 
     def test_save_and_forward_resolves_and_offers_archived_version(self):
@@ -292,7 +292,7 @@ class TransientTest(unittest.TestCase):
             self.assertEqual(current["retrieval"],"none")
             self.assertTrue(result["resolved"])
             self.assertEqual(self.snapshot(),before)
-            self.assertEqual(db.execute("SELECT count(*) FROM sources").fetchone()[0],0)
+            self.assertEqual(db.execute("SELECT count(*) FROM documents").fetchone()[0],0)
             self.assertEqual(db.execute("SELECT count(*) FROM delivery_events").fetchone()[0],1)
             for sub in (all_sub,relevant):
                 self.assertEqual(delivery.pull(lib,sub)["event"]["id"],result["items"][0]["event_id"])
@@ -465,7 +465,7 @@ class TransientTest(unittest.TestCase):
             lib=Library(i,db);actor=local_collection_actor(db,"finance")
             delivery.control_subscription(lib,actor,"finance",sub["id"],sub["revision"],"resume")
             self.assertEqual(delivery.pull(lib,sub["id"])["event"]["id"],accepted["event_id"])
-            self.assertEqual(db.execute("SELECT count(*) FROM sources").fetchone()[0],0)
+            self.assertEqual(db.execute("SELECT count(*) FROM documents").fetchone()[0],0)
 
     def test_private_payload_transfers_without_vault_projection(self):
         with open_installation(self.state) as (i, db):
@@ -495,7 +495,7 @@ class TransientTest(unittest.TestCase):
             self.assertEqual(delivery.read_artifact(lib,sub["id"],replay["event"]["id"],replay["lease_id"],n),
                              delivery.context_bytes("portable user context"))
             self.assertTrue((i.state / "transient" / accepted["version_id"]).is_dir())
-            self.assertEqual(db.execute("SELECT count(*) FROM sources").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM documents").fetchone()[0], 0)
 
 
 class GitAdapterTest(unittest.TestCase):
