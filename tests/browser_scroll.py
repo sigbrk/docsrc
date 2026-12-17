@@ -272,7 +272,7 @@ with sync_playwright() as pw:
       const authors=connectorItems[0].authors;[authors[1].acceptance,authors[2].acceptance]=originalAcceptance;
       localStorage.removeItem(authorSignalKey());renderConnectors(connectorItems,true);
     }""")
-    assert page.locator(".connector-overview-grid > .connector-collection-metrics.connector-poll-status").count()==1
+    assert page.locator(".connector-group > .connector-collection-metrics.card").count()==1
     # Current slot displays three newest distinct errors without growing
     # to fit older entries, and retains a reachable scroll region.
     page.evaluate("""()=>{
@@ -321,7 +321,7 @@ with sync_playwright() as pw:
     assert facts.get_by_text("664,311 / 13,514",exact=True).is_visible()
     assert facts.locator("dt").count()==4
     assert facts.evaluate("(el)=>new Set([...el.children].map(child=>Math.round(child.getBoundingClientRect().top))).size===1")
-    for selector in ("#connector-collection-status",".watched-author","#connector-classifier"):
+    for selector in ("#connector-collection-status",".connector-group > .card",".watched-author","#connector-classifier"):
         assert page.locator(selector).first.evaluate("(el)=>el.scrollWidth<=el.clientWidth+1")
     page.set_viewport_size({"width":1280,"height":820})
     if os.environ.get("CAPTURE_TEST_SCREENSHOTS"):
@@ -332,7 +332,7 @@ with sync_playwright() as pw:
         classifier_panel.screenshot(path=os.path.join(os.environ["CAPTURE_TEST_SCREENSHOTS"],"classifier.png"))
     assert classifier_panel.locator(".count-strip").get_by_text("Archive",exact=True).is_visible()
     assert page.locator("#connector-scheduler-status .status-title").get_by_text("Active",exact=True).is_visible()
-    assert page.locator("#connector-list>section>.panel-heading>.status-title .state-pill").first.is_visible()
+    assert page.locator("#connector-list>section>.connector-header-card>.panel-heading>.status-title .state-pill").first.is_visible()
     assert page.locator(".watched-author>.panel-heading>.status-title .state-pill").first.is_visible()
     assert page.locator(".connector-poll-status>.status-title .state-pill").first.is_visible()
     assert page.get_by_role("heading",name="Monitored authors").is_visible()

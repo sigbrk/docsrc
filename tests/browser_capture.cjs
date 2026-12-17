@@ -17,6 +17,27 @@ async function waitUntil(check, description, timeout=30000) {
   throw Error("Timed out: "+description);
 }
 
+// All provider panels share the same card surface and full-width sibling
+// hierarchy. Only watch-list providers contain nested membership cards.
+async function assertConnectorPanels(group,watchList){
+  await group.waitFor();
+  assert.ok(await group.evaluate((el,watchList)=>{
+    const panels=[...el.children];
+    const required=["connector-header-card","connector-poll-status","connector-collection-metrics",
+      ...(watchList?["connector-members-card"]:[])];
+    const groupStyle=getComputedStyle(el);
+    if(groupStyle.borderTopWidth!=="0px"||groupStyle.backgroundColor!=="rgba(0, 0, 0, 0)")return false;
+    if(panels.length!==required.length||!panels.every((panel,i)=>{
+      const rect=panel.getBoundingClientRect(),style=getComputedStyle(panel),groupRect=el.getBoundingClientRect();
+      return panel.classList.contains(required[i])&&panel.classList.contains("card")&&
+        parseFloat(style.borderTopWidth)>0&&Math.abs(rect.left-groupRect.left)<1&&
+        Math.abs(rect.width-groupRect.width)<1&&(!i||rect.top>panels[i-1].getBoundingClientRect().bottom);
+    }))return false;
+    const members=[...el.querySelectorAll(".watched-author")];
+    return watchList?members.length>0&&members.every(member=>panels[3].contains(member)):!members.length;
+  },watchList),"Provider panels must be full-width sibling cards; memberships stay nested");
+}
+
 (async () => {
   const lan=process.argv.includes("--lan")?Object.values(os.networkInterfaces()).flat().find(x=>{
     if(!x||x.family!=="IPv4"||x.internal)return false;
@@ -197,7 +218,7 @@ async function waitUntil(check, description, timeout=30000) {
     await backfillUploads.fill("7");
     await page.locator("#connector-editor").getByLabel("Monitoring reason",{exact:true}).nth(0).fill("Fixture video research");
     await page.getByRole("button",{name:"Save connector",exact:true}).click();
-    const ytConnector=page.locator("#connector-list .connector-card").filter({has:page.getByRole("heading",{name:"YouTube",exact:true})});
+    const ytConnector=page.locator("#connector-list .connector-group").filter({has:page.getByRole("heading",{name:"YouTube",exact:true})});
     await ytConnector.waitFor();
     const ytConfig=()=>cli("connectors","list").items.find(x=>x.id==="reference-youtube");
     assert.equal(ytConfig().enabled,false,"New connectors remain paused");
@@ -215,7 +236,7 @@ async function waitUntil(check, description, timeout=30000) {
     const finderMatches=page.getByRole("listbox",{name:"Matching monitored sources"});
     assert.equal(await overviewTab.getAttribute("aria-selected"),"true");
     assert.equal(await youtubeTab.locator("svg.source-platform-icon").count(),1);
-    assert.equal(await ytConnector.locator(":scope > .panel-heading .source-platform-icon").count(),1);
+    assert.equal(await ytConnector.locator(":scope > .connector-header-card > .panel-heading .source-platform-icon").count(),1);
     await overviewTab.press("ArrowRight");
     assert.equal(await youtubeTab.getAttribute("aria-selected"),"true");
     assert.equal(await page.locator("#connector-collection-status").isHidden(),true);
@@ -232,11 +253,7 @@ async function waitUntil(check, description, timeout=30000) {
       "Source navigation must not scroll the card behind the sticky finder");
     await overviewTab.click();
     await page.locator("#connector-collection-status").waitFor();
-    assert.equal(await ytConnector.evaluate(el=>{
-      const overview=el.querySelector(".connector-overview-grid"),channels=el.querySelector(".monitored-authors-heading");
-      return !!overview.querySelector(".connector-poll-status")&&!!overview.querySelector(".connector-collection-metrics")&&
-        !!(overview.compareDocumentPosition(channels)&Node.DOCUMENT_POSITION_FOLLOWING);
-    }),true,"Network and collection metrics precede monitored channels");
+    await assertConnectorPanels(ytConnector,true);
     // A successful discovery plus a caption-download failure is not a
     // transport failure. Backfill and delayed captions must count at every level.
     const videoFixture=ytConfig(),videoAuthor=videoFixture.authors[0],videoNow=new Date().toISOString();
@@ -267,7 +284,7 @@ async function waitUntil(check, description, timeout=30000) {
     assert.equal(await ytConnector.getByText("1 poll error",{exact:true}).count(),1);
     assert.ok((await ytConnector.locator(".connector-activity-detail").textContent()).includes("@Fixture1 — YouTube authentication required"));
     for(const panel of [page.locator("#connector-collection-status"),
-                        ytConnector.locator(".connector-overview-grid > .connector-collection-metrics"),
+                        ytConnector.locator(":scope > .connector-collection-metrics"),
                         firstChannel.locator(":scope > .connector-collection-metrics")]){
       assert.equal(await panel.locator('[data-metric="discovered"] strong').innerText(),"3");
       assert.equal(await panel.locator('[data-metric="awaiting_intake"] strong').innerText(),"2");
@@ -297,7 +314,7 @@ async function waitUntil(check, description, timeout=30000) {
     await captionPanel.getByText(/awaiting first retrieval/).waitFor();
     const captionSummary=await captionPanel.locator("summary").textContent();
     assert.ok(captionSummary.includes("30 h initial delay"));
-    assert.ok((await ytConnector.locator(".connector-overview-grid > .connector-collection-metrics").textContent()).includes("30 h initial delay"));
+    assert.ok((await ytConnector.locator(":scope > .connector-collection-metrics").textContent()).includes("30 h initial delay"));
     assert.ok(captionSummary.includes("1 without matching captions at last check"));
     assert.ok(captionSummary.includes("1 awaiting a completed replay"));
     assert.ok(captionSummary.includes("Eligible from "+await page.evaluate(value=>shortDate(value),queuedCaptions[1].eligible_at)));
@@ -332,7 +349,7 @@ async function waitUntil(check, description, timeout=30000) {
     await firstChannel.waitFor();
     const beforeShared=ytConfig().definition.settings.channels;
     await ytConnector.getByRole("button",{name:"Connector settings",exact:true}).click();
-    const sharedEditor=ytConnector.locator(":scope > .connector-inline-editor");
+    const sharedEditor=ytConnector.locator(":scope > .connector-header-card > .connector-inline-editor");
     assert.equal(await sharedEditor.getByLabel("Channel URL or ID",{exact:true}).count(),0,
       "Connector settings must contain only shared defaults");
     assert.equal(await sharedEditor.getByRole("button",{name:"Add channel",exact:true}).count(),0);
@@ -368,7 +385,7 @@ async function waitUntil(check, description, timeout=30000) {
     const topChannelAdd=ytConnector.locator('button[data-author-add="top"]');
     const bottomChannelAdd=ytConnector.locator('button[data-author-add="bottom"]');
     await topChannelAdd.click();
-    const addChannelEditor=ytConnector.locator(":scope > .connector-inline-editor");
+    const addChannelEditor=ytConnector.locator(":scope > .connector-members-card > .connector-inline-editor");
     assert.equal(await addChannelEditor.evaluate(el=>el.previousElementSibling.classList.contains("monitored-authors-heading")),true,
       "Top channel addition belongs directly after Monitored channels, not above the network overview");
     assert.equal(await topChannelAdd.getAttribute("aria-expanded"),"true");
@@ -443,7 +460,7 @@ async function waitUntil(check, description, timeout=30000) {
     await page.locator("#source-directory-status").selectOption("tracked");
     await page.getByRole("button",{name:"Connectors",exact:true}).click();
     cli("connectors","delete",temporaryRss.id,"--revision",String(temporaryRss.revision),"--confirm",temporaryRss.generation);
-    await page.locator("#connector-list .connector-card").filter({has:page.getByRole("heading",{name:"RSS",exact:true})}).waitFor({state:"detached"});
+    await page.locator("#connector-list .connector-group").filter({has:page.getByRole("heading",{name:"RSS",exact:true})}).waitFor({state:"detached"});
     await page.unroute(/\/sources\/profiles(?:\?platform=youtube)?$/);
     await page.getByRole("button",{name:"New connector",exact:true}).click();
     await page.getByLabel("Kind",{exact:true}).selectOption("rss");
@@ -454,6 +471,7 @@ async function waitUntil(check, description, timeout=30000) {
     await page.getByLabel("Author processing",{exact:true}).selectOption("automatic");
     await page.getByRole("button",{name:"Save connector",exact:true}).click();
     await page.locator("#connector-list").getByRole("heading",{name:"RSS",exact:true}).waitFor();
+    await assertConnectorPanels(page.locator('#connector-list > [data-connector-kind="rss"]'),false);
     const feed=cli("connectors","list").items[0];
     assert.equal(feed.enabled,false);
     assert.equal(feed.definition.settings.author_overrides["fixture author"].admission,"automatic");
@@ -622,8 +640,9 @@ async function waitUntil(check, description, timeout=30000) {
     await overviewTab.click();
     assert.equal(await rssCard.isVisible(),true);
     assert.equal(await twitterCard.isVisible(),true);
+    await assertConnectorPanels(twitterCard,true);
     assert.ok(!(await page.locator("#connector-list").innerText()).includes("reference-twitter"));
-    const networkStatus=twitterRow.locator('.connector-overview-grid > [aria-label="Network and polling status"]');
+    const networkStatus=twitterRow.locator(':scope > [aria-label="Network and polling status"]');
     await page.locator("#connector-scheduler-status").getByText("Scheduler",{exact:true}).waitFor();
     await networkStatus.locator(".connector-facts").getByText("Never",{exact:true}).waitFor();
     assert.equal(await networkStatus.locator(".connector-last-error").count(),0);
@@ -636,7 +655,7 @@ async function waitUntil(check, description, timeout=30000) {
     await priorityCard.getByRole("button",{name:"Prioritize",exact:true}).waitFor();
     assert.equal(cli("connectors","list").items.find(x=>x.definition.kind==="twitter").definition.settings.accounts[0].priority,false);
     const afterPriority=cli("connectors","list").items.find(x=>x.id==="reference-twitter");
-    const connectorInline=twitterRow.locator(":scope > .connector-inline-editor");
+    const connectorInline=twitterRow.locator(":scope > .connector-header-card > .connector-inline-editor");
     await twitterRow.getByRole("button",{name:"Connector settings",exact:true}).click();
     assert.equal(await connectorInline.getByLabel("Connector name",{exact:true}).count(),0);
     assert.equal(await connectorInline.getByLabel("Kind",{exact:true}).isVisible(),false);
@@ -988,7 +1007,7 @@ async function waitUntil(check, description, timeout=30000) {
       assert.ok((await summary.locator(".window-details").textContent()).includes("3 saved · 0 already processed"));
       assert.ok(!(await summary.textContent()).includes("Last completed page:"));
       assert.equal(await busyAuthor.locator(".count-strip").count(),1);
-      assert.equal(await twitterRow.locator(".connector-overview-grid").getByText("Collection reliability",{exact:true}).count(),1);
+      assert.equal(await twitterRow.locator(":scope > .connector-collection-metrics").getByText("Collection reliability",{exact:true}).count(),1);
       assert.equal(await twitterRow.getByText("Collection watch-list totals",{exact:true}).count(),0);
       assert.equal(await busyAuthor.getByText("Recorded author intake",{exact:true}).count(),0);
       // The header must surface a background failure even if a different
@@ -1023,13 +1042,9 @@ async function waitUntil(check, description, timeout=30000) {
         await route.fulfill({response,json:data});
       });
       await networkStatus.getByText("Polling errors",{exact:true}).waitFor();
-      const metrics=twitterRow.locator(".connector-overview-grid > .connector-collection-metrics");
+      const metrics=twitterRow.locator(":scope > .connector-collection-metrics");
       await metrics.getByText("Collection reliability",{exact:true}).waitFor();
-      const overview=twitterRow.locator(".connector-overview-grid");
-      assert.ok(await overview.evaluate(el=>{
-        const [network,intake]=[...el.children].map(child=>child.getBoundingClientRect());
-        return Math.abs(network.left-intake.left)<1&&Math.abs(network.width-intake.width)<1&&intake.top>=network.bottom;
-      }),"Polling status and collection reliability must stack as full-width rows");
+      await assertConnectorPanels(twitterRow,true);
       assert.equal(await metrics.locator(".count-strip").count(),1);
       for(const [name,count] of [["Discovered","6"],["Saved directly","3"],["Sent to staging","1"],["Library duplicates","1"],["Awaiting intake","1"]]){
         const metric=metrics.locator(".count-strip>div").filter({has:page.getByText(name,{exact:true})});
@@ -2130,6 +2145,12 @@ async function waitUntil(check, description, timeout=30000) {
       for(const pattern of [stagingPattern,tweetDetailPattern,tweetActionPattern,parentPattern,librarySearchPattern,versionsPattern,versionPreviewPattern,suggestionsPattern,missingPattern,missingParentPattern,forwardPattern])
         await page.unroute(pattern);
     }
+    const pubmedFile=path.join(root,"pubmed-panels.json");
+    fs.writeFileSync(pubmedFile,JSON.stringify({kind:"pubmed",collection:"reference",settings:{query:"synthetic panel fixture"}}));
+    cli("connectors","configure",pubmedFile);
+    await page.getByRole("button",{name:"Connectors",exact:true}).click();
+    await page.getByRole("tab",{name:"PubMed",exact:true}).click();
+    await assertConnectorPanels(page.locator('#connector-list > [data-connector-kind="pubmed"]'),false);
     if(!trusted) {
       await page.getByRole("button",{name:"Sign out",exact:true}).click();
       await page.getByLabel("Access token").waitFor();

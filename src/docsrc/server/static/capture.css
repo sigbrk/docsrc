@@ -232,7 +232,7 @@ pre.source-preview{font:14px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",sys
 .connector-facts>div{min-width:0}
 .connector-facts dt{color:var(--muted);font-size:12px;margin:0 0 3px}
 .connector-facts dd{margin:0;font-weight:600;font-variant-numeric:tabular-nums;overflow-wrap:anywhere;line-height:1.45}
-.connector-card .watched-author>.connector-facts{margin-top:16px;grid-template-columns:repeat(auto-fit,minmax(min(100%,145px),1fr))}
+.connector-group .watched-author>.connector-facts{margin-top:16px;grid-template-columns:repeat(auto-fit,minmax(min(100%,145px),1fr))}
 .connector-scheduler-status>.connector-facts{grid-template-columns:repeat(auto-fit,minmax(min(100%,135px),1fr))}
 @container metrics (min-width:580px){
   #connector-classifier>.connector-facts{grid-template-columns:repeat(4,minmax(0,1fr))}
@@ -266,16 +266,18 @@ pre.source-preview{font:14px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",sys
 .connector-scheduler-status p{font-size:13px;margin:6px 0 0}
 .connector-scheduler-status>.connector-facts:last-child{margin-bottom:0}
 .connector-scheduler-status>.intake-strip{border-bottom:0;padding-bottom:0;margin-bottom:0}
-.connector-overview-grid{display:grid;grid-template-columns:minmax(0,1fr);gap:12px;margin:12px 0}
-.connector-poll-status{min-width:0;margin:0;padding:12px 14px;border:1px solid var(--border);border-radius:var(--control-radius);background:var(--surface-2)}
-.connector-overview-grid>.panel-stat-section{margin-top:0}
-.connector-overview-grid>.connector-collection-metrics{padding:12px 14px}
+#connector-list{display:grid;gap:24px;margin:14px 0;min-width:0}
+.connector-group{display:grid;grid-template-columns:minmax(0,1fr);gap:12px;min-width:0}
+.connector-group>.card{margin:0;padding:16px 18px;container:metrics / inline-size}
+.connector-header-card>.connector-controls{margin-bottom:0}
+.connector-members-card>.monitored-authors-heading{margin:0 0 12px}
+@media(max-width:480px){.connector-group>.card{padding:14px 12px}}
 
 .connector-poll-status[data-tone=warn]{border-color:color-mix(in srgb,var(--warn) 35%,var(--border))}
 .connector-poll-status[data-tone=danger]{border-color:color-mix(in srgb,var(--danger) 35%,var(--border))}
 .connector-poll-status>.status-title{margin-bottom:4px}
 .connector-poll-status h4,.connector-poll-status p{margin:0}
-.connector-poll-status p{margin-top:4px}
+:is(.connector-poll-status,.connector-group>.connector-collection-metrics) p{margin:4px 0 0}
 .connector-last-error{margin-top:8px;padding-top:8px;border-top:1px solid var(--border)}
 .connector-last-error strong{font-size:12px}
 .connector-last-error>p{font-size:13px;overflow-wrap:anywhere}
@@ -747,8 +749,7 @@ label.classifier-check{display:flex;flex-direction:row;align-items:center;justif
 #library-pagination-status:empty,#stage-pagination-status:empty,.search-result-count:empty{display:none}
 .search-result-count{align-self:end;padding:7px 0;white-space:nowrap;font-variant-numeric:tabular-nums}
 
-/* Flat group separation, independent of the connector's active status. */
-.monitored-authors-heading{border-top:1px solid var(--border);padding-top:14px;margin:16px 0 12px}
+/* Paused memberships stay within the monitored-sources card. */
 .paused-authors{margin:12px 0;border-top:1px solid var(--border);padding-top:6px}
 .paused-authors>summary{padding:10px 12px;border-radius:var(--control-radius);background:var(--surface-2)}
 .paused-authors[open]>summary,.paused-authors>summary:hover{background:var(--surface-3)}
@@ -780,7 +781,7 @@ select option:disabled{color:var(--muted)}
 .token-credit-estimate{font-size:11px;color:var(--muted);line-height:1.45}
 .token-credit-meter{height:4px;margin-top:4px}
 #connector-collection-status h3{font-size:16px;margin:0}
-:is(.connector-card,.watched-author,.connector-scheduler-status)>.connector-inline-editor:not(:empty){
+:is(.connector-header-card,.connector-members-card,.watched-author,.connector-scheduler-status)>.connector-inline-editor:not(:empty){
   border:0;border-top:1px solid var(--border);border-bottom:1px solid var(--border);
   border-radius:0;background:transparent;padding:14px 0;margin:12px 0
 }
