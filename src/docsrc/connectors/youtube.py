@@ -27,6 +27,8 @@ DEFAULT_CAPTION_DELAY = 30 * 3600
 MAX_PENDING_CURSOR_BYTES = 65536
 CAPTION_RETRY_WINDOW = timedelta(days=3)
 REPLAY_RETRY_WINDOW = timedelta(days=7)
+CAPTION_RETRY_BASE_SECONDS = 3600
+CAPTION_RETRY_MAX_SECONDS = 86400
 
 
 def channel_id(value: str) -> str:
@@ -122,6 +124,46 @@ def _date(text: str) -> datetime:
     return date
 
 
+def caption_eligible_at(entry: dict, published: datetime, delay_seconds: int) -> datetime:
+    """One offset from publication; subsequent attempts use only retry pacing."""
+    if "retry_at" in entry:
+        return _date(entry["retry_at"])
+    return published + timedelta(seconds=delay_seconds)
+
+
+def caption_retry_seconds(attempt: int) -> int:
+    """Bounded exponential retry pacing, independent of the poll interval."""
+    return min(CAPTION_RETRY_MAX_SECONDS, CAPTION_RETRY_BASE_SECONDS * 2 ** min(attempt - 1, 5))
+
+
+def caption_queue(cursor: dict, delay_seconds: int, channel: str) -> list[dict]:
+    """Read-only owner status from the retained, bounded provider evidence."""
+    entries = cursor.get("pending", {})
+    if not isinstance(entries, dict):
+        return []
+    items = []
+    for sid, entry in entries.items():
+        # A corrupt entry must not prevent the owner from inspecting or
+        # deleting the connector. Poll validation still rejects corruption.
+        if not VIDEO_ID.fullmatch(sid) or not isinstance(entry, dict):
+            continue
+        try:
+            reason = entry.get("retry_kind", "initial_delay")
+            if reason not in {"initial_delay", "captions", "replay"}:
+                continue
+            node = ET.fromstring(entry["xml"])
+            if (node.tag != ATOM + "entry" or _text(node, YT + "videoId") != sid
+                    or _text(node, YT + "channelId") != channel or _text(node, ATOM + "id") != f"yt:video:{sid}"):
+                continue
+            eligible = caption_eligible_at(entry, _date(_text(node, ATOM + "published")), delay_seconds)
+        except (ValueError, TypeError, KeyError, AttributeError, ET.ParseError, OverflowError):
+            continue
+        title = _bounded(_text(node, ATOM + "title"), 4096) or f"YouTube video {sid}"
+        items.append((eligible, sid, {"title":title, "url":f"https://{HOST}/watch?v={sid}",
+                      "reason":reason, "eligible_at":eligible.isoformat(), "attempts":entry.get("attempt", 0)}))
+    return [item for _, _, item in sorted(items, key=lambda row: row[:2])]
+
+
 class YouTubeConnector:
     kind = "youtube"
     label = "YouTube channels"
@@ -183,7 +225,6 @@ class YouTubeConnector:
                     or _text(node, ATOM + "id") != f"yt:video:{sid}"):
                 raise ValueError("invalid YouTube feed entry identity")
 
-        delay = timedelta(seconds=config.caption_delay_seconds)
         entries = []
         for node in nodes:
             sid = _text(node, YT + "videoId")
@@ -207,24 +248,22 @@ class YouTubeConnector:
                 recorded.append(sid)
                 continue
             if sid not in pending:
-                # Old entries encountered on an explicit initial backfill
-                # need not sit through another caption-generation delay.
-                observed = (published if state is None and context.initial_mode in {"available", "backfill"}
-                            and published <= context.started_at - delay else context.started_at)
-                pending[sid] = {"observed_at": observed.isoformat(),
+                # Observation time is custody evidence, not the origin of
+                # the caption-generation delay. The upload timestamp governs
+                # first eligibility even after downtime or a late backfill.
+                pending[sid] = {"observed_at": context.started_at.isoformat(),
                                 "xml": ET.tostring(node, encoding="unicode")}
 
         # Retain delayed evidence even if the item rolls out of the Atom
         # window before the next poll. Only admitted entries become seen.
         for sid, entry in list(pending.items()):
-            if context.started_at < _date(entry["observed_at"]) + delay or (
-                    "retry_at" in entry and context.started_at < _date(entry["retry_at"])):
-                continue
             if len(discoveries) >= context.limits.items:
                 break
             node = ET.fromstring(entry["xml"])
             validate_entry(node, sid)
             published = _date(_text(node, ATOM + "published"))
+            if context.started_at < caption_eligible_at(entry, published, config.caption_delay_seconds):
+                continue
             url = f"https://{HOST}/watch?v={sid}"
             title = _bounded(_text(node, ATOM + "title"), 4096) or f"YouTube video {sid}"
             author = _bounded(_text(node, ATOM + "author/" + ATOM + "name"))
@@ -260,7 +299,7 @@ def retry_attempt(cursor: dict | None, sid: str) -> int:
 
 def defer_acquisition(cursor: dict, previous: dict | None, sid: str, request: AcquisitionRequest,
                       observed_at: datetime, published_at: str | None, now: datetime,
-                      *, replay: bool, interval_seconds: int, caption_delay_seconds: int) -> bool:
+                      *, replay: bool, caption_delay_seconds: int) -> bool:
     """Requeue a temporary caption/replay failure without pinning the author batch."""
     if "pending" not in cursor or not request.youtube_completed_only:
         return False
@@ -276,10 +315,11 @@ def defer_acquisition(cursor: dict, previous: dict | None, sid: str, request: Ac
     evidence = next((a for a in request.observation_assets if a.name == "youtube-entry.xml"), None)
     if evidence is None:
         return False
+    attempt = prior.get("attempt", 0) + 1
     entry = {"observed_at": prior.get("observed_at", observed_at.isoformat()),
-             "xml": evidence.data.decode(), "attempt": prior.get("attempt", 0) + 1,
+             "xml": evidence.data.decode(), "attempt": attempt,
              "retry_started": started.isoformat(), "retry_kind": kind,
-             "retry_at": (now + timedelta(seconds=max(3600, interval_seconds))).isoformat()}
+             "retry_at": (now + timedelta(seconds=caption_retry_seconds(attempt))).isoformat()}
     updated = {**cursor, "seen": [v for v in cursor["seen"] if v != sid],
                "pending": {**cursor["pending"], sid: entry}}
     if len(json.dumps(updated, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode()) > MAX_PENDING_CURSOR_BYTES:

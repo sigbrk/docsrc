@@ -12,7 +12,7 @@ from docsrc.core import admission_classifier
 from docsrc.core.admission_policy import ClassifierSettings
 from docsrc.connectors.base import ScheduleDefinition
 from docsrc.connectors.scheduler import Scheduler
-from docsrc.connectors.youtube import YouTubeSettings
+from docsrc.connectors.youtube import YouTubeSettings, caption_retry_seconds
 from docsrc.core.commands import LOCAL_OWNER, Conflict, CoreError
 from docsrc.core.io_steps import IO
 from docsrc.core.installation import initialize, open_installation
@@ -137,6 +137,9 @@ class YouTubeTest(unittest.TestCase):
             first=poll(A)
             self.assertEqual(first["counts"],{"replayed":0})
             self.assertEqual(first["authors"][0]["pending_captions"],1)
+            self.assertEqual(first["authors"][0]["caption_queue"],[{
+                "title":"Fixture "+ONE,"url":"https://www.youtube.com/watch?v="+ONE,
+                "reason":"initial_delay","eligible_at":(NOW+timedelta(hours=30)).isoformat(),"attempts":0}])
             waiting={"discovered":1,"settled":0,"pending":0,"waiting_captions":1}
             self.assertEqual(first["intake_progress"],waiting)
             self.assertEqual(first["authors"][0]["intake_progress"],waiting)
@@ -152,10 +155,14 @@ class YouTubeTest(unittest.TestCase):
             self.now+=timedelta(hours=29)
             self.raw[A]=feed(A,[])
             scheduler=Scheduler(lib,get=self.get,clock=lambda:self.now)
-            self.assertEqual(poll(A)["counts"],{"replayed":0})
+            delayed=poll(A)
+            self.assertEqual(delayed["counts"],{"replayed":0})
+            self.assertEqual(delayed["authors"][0]["caption_queue"],first["authors"][0]["caption_queue"])
             self.assertEqual(len(self.native),2)
             self.now+=timedelta(hours=1)
-            self.assertEqual(poll(A)["counts"],{"replayed":0,"saved":1})
+            collected=poll(A)
+            self.assertEqual(collected["counts"],{"replayed":0,"saved":1})
+            self.assertEqual(collected["authors"][0]["caption_queue"],[])
             self.assertEqual({r["external_id"] for r in lib.list(LOCAL_OWNER)},{ONE,THREE})
 
     def test_live_status_and_missing_caption_retries_do_not_block_other_items(self):
@@ -176,6 +183,10 @@ class YouTubeTest(unittest.TestCase):
             self.assertEqual(result["counts"],{"replayed":0,"deferred":2})
             self.assertFalse(result["pending_batch"])
             self.assertEqual(result["authors"][0]["pending_captions"],2)
+            self.assertEqual(result["authors"][0]["caption_queue"],[
+                {"title":"Fixture "+sid,"url":"https://www.youtube.com/watch?v="+sid,
+                 "reason":kind,"eligible_at":(NOW+timedelta(hours=2)).isoformat(),"attempts":1}
+                for sid,kind in ((ONE,"replay"),(TWO,"captions"))])
             waiting={"discovered":2,"settled":0,"pending":0,"waiting_captions":2}
             self.assertEqual(result["intake_progress"],waiting)
             self.assertEqual(result["authors"][0]["intake_progress"],waiting)
@@ -190,8 +201,63 @@ class YouTubeTest(unittest.TestCase):
             self.assertEqual(poll(A)["counts"],{"replayed":0,"deferred":1,"saved":1})
             self.now+=timedelta(hours=1)
             self.statuses[ONE]="was_live"
+            self.assertEqual(poll(A)["counts"],{"replayed":0}) # second retry waits two hours
+            self.now+=timedelta(hours=1)
             self.assertEqual(poll(A)["counts"],{"replayed":0,"saved":1})
             self.assertEqual({r["external_id"] for r in lib.list(LOCAL_OWNER)},{ONE,TWO,THREE})
+
+    def test_caption_delay_is_from_publication_not_first_discovery(self):
+        self.raw[B]=feed(B,[(ONE,NOW-timedelta(hours=29)),(TWO,NOW-timedelta(hours=31))])
+        definition=self.definition(caption_delay_seconds=30*3600)
+        definition.settings["channels"][1].update(backfill_uploads=2)
+        with open_installation(self.state) as (installation,db), patch("docsrc.acquisition.transcripts.require"), patch(
+                "docsrc.acquisition.transcripts.bounded_stdout",side_effect=self.downloader):
+            lib=Library(installation,db)
+            scheduler=Scheduler(lib,get=self.get,clock=lambda:self.now)
+            cfg=scheduler.configure(LOCAL_OWNER,definition)
+            first=scheduler.poll(LOCAL_OWNER,cfg["id"],author_url=B)
+            self.assertEqual(first["counts"],{"replayed":0,"saved":1})
+            self.assertEqual(first["authors"][1]["caption_queue"],[{
+                "title":"Fixture "+ONE,"url":"https://www.youtube.com/watch?v="+ONE,
+                "reason":"initial_delay","eligible_at":(NOW+timedelta(hours=1)).isoformat(),"attempts":0}])
+            self.assertEqual({r["external_id"] for r in lib.list(LOCAL_OWNER)},{TWO})
+            self.now+=timedelta(hours=1)
+            done=scheduler.poll(LOCAL_OWNER,cfg["id"],author_url=B)
+            self.assertEqual(done["counts"],{"replayed":0,"saved":1})
+            self.assertEqual(done["intake_progress"],{"discovered":2,"settled":2,"pending":0})
+            self.assertEqual({r["external_id"] for r in lib.list(LOCAL_OWNER)},{ONE,TWO})
+        self.assertEqual([caption_retry_seconds(i) for i in range(1,9)],
+                         [3600,7200,14400,28800,57600,86400,86400,86400])
+
+    def test_backfill_caption_retry_does_not_wait_initial_delay_again(self):
+        self.raw[B]=feed(B,[(ONE,NOW-timedelta(days=2))])
+        self.missing={ONE}
+        definition=self.definition(caption_delay_seconds=30*3600)
+        definition.settings["channels"][1].update(backfill_uploads=1)
+        with open_installation(self.state) as (installation,db), patch("docsrc.acquisition.transcripts.require"), patch(
+                "docsrc.acquisition.transcripts.bounded_stdout",side_effect=self.downloader):
+            lib=Library(installation,db)
+            scheduler=Scheduler(lib,get=self.get,clock=lambda:self.now)
+            cfg=scheduler.configure(LOCAL_OWNER,definition)
+            first=scheduler.poll(LOCAL_OWNER,cfg["id"],author_url=B)
+            self.assertEqual(first["counts"],{"replayed":0,"deferred":1})
+            self.assertEqual(first["authors"][1]["caption_queue"],[{
+                "title":"Fixture "+ONE,"url":"https://www.youtube.com/watch?v="+ONE,
+                "reason":"captions","eligible_at":(NOW+timedelta(hours=1)).isoformat(),"attempts":1}])
+            self.assertEqual(len(self.native),1)
+            self.missing.clear()
+            self.now+=timedelta(minutes=59)
+            restarted=Scheduler(lib,get=self.get,clock=lambda:self.now)
+            early=restarted.poll(LOCAL_OWNER,cfg["id"],author_url=B)
+            self.assertEqual(early["counts"],{"replayed":0})
+            self.assertEqual(early["authors"][1]["caption_queue"],first["authors"][1]["caption_queue"])
+            self.assertEqual(len(self.native),1)
+            self.now+=timedelta(minutes=1)
+            done=restarted.poll(LOCAL_OWNER,cfg["id"],author_url=B)
+            self.assertEqual(done["counts"],{"replayed":0,"saved":1})
+            self.assertEqual(done["authors"][1]["caption_queue"],[])
+            self.assertEqual(done["intake_progress"],{"discovered":1,"settled":1,"pending":0})
+            self.assertEqual({r["external_id"] for r in lib.list(LOCAL_OWNER)},{ONE})
 
     def test_backfill_downloader_error_reports_pending_and_retries_without_duplicate_discovery(self):
         self.raw[A]=feed(A,[(ONE,NOW-timedelta(days=2)),(TWO,NOW-timedelta(days=3)),(THREE,NOW)])

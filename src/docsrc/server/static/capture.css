@@ -248,6 +248,9 @@ pre.source-preview{font:14px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",sys
 .connector-window-summary>summary::after{margin-left:auto}
 .connector-window-summary .window-details{padding:5px 9px 0}
 .connector-window-summary .window-details p,.connector-window-summary .window-details dl{margin:8px 0}
+.connector-caption-items{margin:8px 0;padding-left:20px}
+.connector-caption-items li+li{margin-top:8px}
+.connector-caption-items li>span{display:block;font-size:12px}
 @media(max-width:480px){.watched-author{padding:14px 12px}.watched-author>.panel-heading .status-title h3{font-size:18px}}
 
 .connector-error-occurrences{display:block;color:var(--muted);font-size:11px;margin:2px 0 0}

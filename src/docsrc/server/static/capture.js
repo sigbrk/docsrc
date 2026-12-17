@@ -1740,6 +1740,49 @@ function connectorDateRange(begin,end){
     b.toLocaleTimeString(undefined,{hour:"numeric",minute:"2-digit"}):shortDate(end));
 }
 const openConnectorWindows=new Set();
+function captionQueueSummary(queue,delaySeconds,now){
+  if(!queue?.length)return "";
+  const counts=queue.reduce((totals,upload)=>{
+    const key=upload.reason==="initial_delay"&&Date.parse(upload.eligible_at)<=now?"initial_ready":upload.reason;
+    totals[key]=(totals[key]||0)+1;return totals;
+  },{});
+  const delay=formatNumber(Math.round((delaySeconds??108000)/3600*100)/100)+" h";
+  const reasons=[
+    [counts.initial_delay,"awaiting first retrieval ("+delay+" initial delay)"],
+    [counts.initial_ready,"ready for first retrieval"],
+    [counts.captions,"without matching captions at last check"],
+    [counts.replay,"awaiting a completed replay"]
+  ].filter(([n])=>n>0).map(([n,label])=>formatNumber(n)+" "+label);
+  const ready=queue.filter(upload=>Date.parse(upload.eligible_at)<=now).length;
+  const earliest=Math.min(...queue.map(upload=>Date.parse(upload.eligible_at)));
+  return reasons.join(" · ")+" · "+(ready?formatNumber(ready)+" eligible now":"Eligible from "+shortDate(new Date(earliest)));
+}
+function connectorCaptionQueue(parent,source,item){
+  const queue=source.caption_queue;
+  if(!source.pending_captions)return;
+  const now=connectorNow(item),delay=item.definition.settings.caption_delay_seconds;
+  const details=append(parent,"details","");details.className="connector-window-summary connector-caption-queue";
+  details.dataset.scrollKey="connector-captions:"+parent.dataset.undoKey;
+  details.open=openConnectorWindows.has(details.dataset.scrollKey);
+  details.ontoggle=()=>{if(details.isConnected){
+    if(details.open)openConnectorWindows.add(details.dataset.scrollKey);else openConnectorWindows.delete(details.dataset.scrollKey);
+  }};
+  const heading=append(details,"summary","");
+  append(heading,"span","Caption retrieval").className="window-title";
+  const missing=source.pending_captions-(queue?.length||0);
+  const overview=[captionQueueSummary(queue,delay,now),missing>0?formatNumber(missing)+" without queue details":""].filter(Boolean).join(" · ");
+  append(heading,"span",overview).className="window-overview";
+  const content=append(details,"div","");content.className="window-details";
+  quietText(content,"Poll now respects these times. Eligible uploads are attempted on the next poll.");
+  const list=append(content,"ul","");list.className="connector-caption-items";
+  for(const upload of queue||[]){
+    const row=append(list,"li","");
+    link(row,upload.title,upload.url);
+    const reason=upload.reason==="initial_delay"?"First retrieval":upload.reason==="replay"?"Waiting for completed replay":"No matching captions at last check";
+    const eligible=Date.parse(upload.eligible_at)<=now?"Eligible now":"Eligible from "+shortDate(upload.eligible_at);
+    append(row,"span",reason+" · "+eligible).className="muted";
+  }
+}
 function connectorWindowStats(parent,source,key){
   const summary=source.window_summary;
   const pollDetails=connectorPollTimes(source,!!source.progress&&["discovering","admitting"].includes(source.progress.phase))
@@ -1758,17 +1801,17 @@ function connectorWindowStats(parent,source,key){
   function outcomes(counts){
     const entries=Object.entries(counts||{}).filter(([k,n])=>k!=="replayed"&&n>0);
     const labels={saved:"saved",staged:"staged",duplicate:"duplicates",suppressed:"suppressed",
-      filtered:"set aside",promoted:"promoted",discarded:"discarded"};
+      filtered:"set aside",promoted:"promoted",discarded:"discarded",deferred:"deferred for captions or replay"};
     const values=entries.map(([key,n])=>formatNumber(n)+" "+(labels[key]||humanLabel(key).toLowerCase()));
-    if(!values.length)values.push("0 new");
+    if(!values.length)values.push(source.channel_id?"0 completed":"0 new");
     values.push(formatNumber(counts?.replayed||0)+" already processed");
     return values.join(" · ");
   }
   if(summary){
-    const processed=Object.entries(summary.counts||{}).filter(([key])=>key!=="replayed").reduce((sum,[,n])=>sum+n,0);
+    const processed=Object.entries(summary.counts||{}).filter(([key])=>key!=="replayed"&&key!=="deferred").reduce((sum,[,n])=>sum+n,0);
     const windowScope=summary.initial_backfill&&source.backfill_uploads?"Up to "+source.backfill_uploads+" uploads":connectorDateRange(summary.begin,summary.end);
     append(heading,"span",windowScope+" · "+formatNumber(summary.pages)+
-      " page"+(summary.pages===1?"":"s")+(summary.pages?" · "+(processed?formatNumber(processed)+" processed":"0 new"):"")).className="window-overview";
+      " page"+(summary.pages===1?"":"s")+(summary.pages?" · "+(processed?formatNumber(processed)+" processed":source.channel_id?"0 completed":"0 new"):"")).className="window-overview";
   }
   const content=append(group,"div","");content.className="window-details";
   if(summary){
@@ -1789,7 +1832,7 @@ function connectorHandle(source){
     youtubeChannelName(source):"@"+source.author_url.split("/").pop():null;
 }
 const connectorErrorScroll=new Map();
-function connectorActivity(parent,activity,generation,focusedStamp=null,lastError=null,kind=null){
+function connectorActivity(parent,activity,generation,focusedStamp=null,lastError=null,kind=null,sources=[]){
   if(!activity||!Array.isArray(activity.buckets)||activity.buckets.length!==24)return;
   const buckets=activity.buckets;
   const sum=key=>buckets.reduce((total,b)=>total+(b[key]||0),0);
@@ -1878,7 +1921,9 @@ function connectorActivity(parent,activity,generation,focusedStamp=null,lastErro
           plural(pair.polls,pair.phase==="admission"?"admission error":"poll error"):""].filter(Boolean).join(" · ");
         const author=pair.author_key?(kind==="youtube"?youtubeChannelName({channel_id:pair.author_key}):"@"+pair.author_key):null;
         append(li,"strong",(author?author+" — ":"")+connectorDiagnostic(pair.code,pair.detail));
-        append(li,"span",occurrences+" · "+shortDate(pair.at)).className="connector-error-occurrences";
+        const recovered=pair.polls&&sources.some(source=>!source.error_code&&
+          authorKey(source.author_url?.split("/").pop())===authorKey(pair.author_key)&&Date.parse(source.last_success)>Date.parse(pair.at));
+        append(li,"span",occurrences+" · "+shortDate(pair.at)+(recovered?" · Later poll succeeded":"")).className="connector-error-occurrences";
       }
       if(list.children.length>3){
         list.classList.add("connector-slot-errors");
@@ -2025,7 +2070,7 @@ function connectorPollStatus(parent,item,running,focusedStamp=null){
       if(tone==="warn")line.classList.add("warning-text");
     }
   }
-  connectorActivity(section,item.poll_activity,item.generation,focusedStamp,last,item.definition.kind);
+  connectorActivity(section,item.poll_activity,item.generation,focusedStamp,last,item.definition.kind,sources);
 }
 function coverageAge(seconds){
   if(seconds==null)return "not established";
@@ -2047,7 +2092,7 @@ function connectorIntakeRow(parent,source){
   const totals=progress?{discovered:progress.discovered,...counts,
     ...(progress.pending?{awaiting_intake:progress.pending}:{}),
     ...(progress.waiting_captions?{waiting_captions:progress.waiting_captions}:{})}:counts;
-  const row=countsRow(parent,totals,{...connectorCountLabels,discovered:"Discovered",saved:"Saved directly",awaiting_intake:"Awaiting intake",waiting_captions:"Waiting for captions"});
+  const row=countsRow(parent,totals,{...connectorCountLabels,discovered:"Discovered",saved:"Saved directly",awaiting_intake:"Awaiting intake",waiting_captions:"Waiting for captions / replay"});
   row.classList.add("intake-strip");
   if(progress?.pending)row.querySelector('[data-metric="awaiting_intake"]')?.classList.add("warning-text");
   const acceptance=source.acceptance;
@@ -2090,6 +2135,10 @@ function connectorCollectionMetrics(parent,item,{flat=false}={}){
   section.classList.add("connector-collection-metrics");
   if(flat){section.classList.add("connector-poll-status");panelHeading(section,"Collection reliability","h4");}
   connectorIntakeRow(section,item);
+  if(flat&&item.definition?.kind==="youtube"){
+    const queue=item.authors.flatMap(channel=>channel.caption_queue||[]);
+    if(queue.length)quietText(section,captionQueueSummary(queue,item.definition.settings.caption_delay_seconds,connectorNow(item)));
+  }
   if(connectorClassifier?.config?.enabled)classificationCounts(flat?section:parent,item.classification);
 }
 function connectorDisplaySignature(items){
@@ -2100,7 +2149,8 @@ function connectorDisplaySignature(items){
     const {status_at,provider_next_at,...stable}=item;
     const dueState=source=>connectorDue(item,source);
     return {...stable,provider_next_at:Date.parse(provider_next_at)>connectorNow(item)?provider_next_at:null,
-      due_state:dueState(item),authors:item.authors?.map(a=>({...a,due_state:dueState(a)})),
+      due_state:dueState(item),authors:item.authors?.map(a=>({...a,due_state:dueState(a),
+        caption_ready:a.caption_queue?.map(upload=>Date.parse(upload.eligible_at)<=connectorNow(item))})),
       youtube_profiles:item.definition.kind==="youtube"?editableConnectorDefinition(item).settings.channels.map(a=>sourceProfile(youtubeEndpoint(a))):null};
   });
   return JSON.stringify([view,connectorClassifier?.revision,[...connectorBusy],[...connectorPollAuthor]],(key,value)=>
@@ -2361,9 +2411,12 @@ function renderConnectorsContent(items,force=false){
           }
         }
         if(!stillHere())return;
-        field("status").textContent=sweep?summary()+(stop?" · "+stop:""):
+        const captionUploads=action==="poll"&&result?.definition?.kind==="youtube"?
+          (sweep?result.authors:result.authors.filter(a=>a.author_url===authorUrl)).flatMap(a=>a.caption_queue||[]):[];
+        const captionStatus=captionUploads.length?captionQueueSummary(captionUploads,result.definition.settings.caption_delay_seconds,connectorNow(result)):"";
+        field("status").textContent=sweep?summary()+(stop?" · "+stop:"")+(captionStatus?" · "+captionStatus:""):
           stop|| (result?.error_code?(result.error_detail||connectorError(result.error_code)):
-          action==="poll"?"Collection page"+(result?.coverage==="continuation"?" completed; continuation queued.":" completed."):
+          action==="poll"?"Collection page"+(result?.coverage==="continuation"?" completed; continuation queued.":" completed.")+(captionStatus?" "+captionStatus+".":""):
             "Connector "+action+" completed.");
       }catch(error){
         if(stillHere())throw Error(sweep?summary()+" · Stopped: "+error.message:error.message);
@@ -2587,6 +2640,7 @@ function renderConnectorsContent(items,force=false){
               (channel.failure_count===1?"":"s")).classList.add("connector-author-error");
             connectorCollectionMetrics(section,channel);
             if(channelProgress||localChannel||pending)connectorProgress(section,channelProgress,inProgress,pending);
+            connectorCaptionQueue(section,channel,item);
             connectorWindowStats(section,channel,item.generation+":"+channel.author_url);
           }
           if(!desiredChannel)quietText(section,"Removal queued.").classList.add("warning-text");
@@ -3016,7 +3070,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       const input=control(panel,label,value==null?"":value/3600,{type:"number",min:1/12,max:168,required});input.step="any";return input;
     }
     const delay=control(panel,"Caption delay (hours)",(values.caption_delay_seconds??108000)/3600,{type:"number",min:0,max:168,required:true});delay.step="any";
-    help(delay,"Wait after first discovery to allow YouTube to generate captions. Older uploads on initial collection can be retrieved immediately.");
+    help(delay,"Time after upload publication before the first retrieval. Later attempts use independent retry backoff.");
     const min=timing("Minimum poll interval (hours)",values.min_interval_seconds??3600);
     const max=timing("Maximum poll interval (hours)",values.max_interval_seconds??86400);
     const priorityInterval=timing("Priority poll interval (hours)",values.priority_interval_seconds??3600);

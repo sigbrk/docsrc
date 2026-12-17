@@ -255,6 +255,39 @@ async function waitUntil(check, description, timeout=30000) {
     await pendingUploads.getByRole("link",{name:"First pending upload",exact:true}).waitFor();
     await page.evaluate(()=>renderConnectors(connectorItems,true));
     assert.equal(await pendingUploads.getAttribute("open"),"");
+    // A later successful poll may leave delayed uploads in the caption
+    // queue. Historical errors must not be presented as active failures.
+    const successAt=new Date(Date.parse(videoNow)+1000).toISOString();
+    const queuedCaptions=[
+      {title:"Recently discovered upload",url:"https://www.youtube.com/watch?v=ccccccccccc",reason:"initial_delay",eligible_at:new Date(Date.parse(videoNow)+7200000).toISOString(),attempts:0},
+      {title:"Captions unavailable upload",url:"https://www.youtube.com/watch?v=ddddddddddd",reason:"captions",eligible_at:new Date(Date.parse(videoNow)+3600000).toISOString(),attempts:1},
+      {title:"Livestream replay",url:"https://www.youtube.com/watch?v=eeeeeeeeeee",reason:"replay",eligible_at:new Date(Date.parse(videoNow)+10800000).toISOString(),attempts:2}
+    ];
+    const captionIntake={discovered:3,settled:0,pending:0,waiting_captions:3};
+    const cleanProgress={phase:"idle",completed:0,total:null,counts:{}};
+    Object.assign(videoAuthor,{intake_progress:captionIntake,pending_captions:3,caption_queue:queuedCaptions,
+      pending_batch:false,progress:null,error_code:null,failure_count:0,last_success:successAt,last_attempt:successAt});
+    Object.assign(videoFixture,{status_at:successAt,intake_progress:captionIntake,pending_batch:false,progress:cleanProgress,
+      error_code:null,failure_count:0,last_success:successAt,last_attempt:successAt,counts:{replayed:0}});
+    const captionPanel=firstChannel.locator(".connector-caption-queue");
+    await captionPanel.getByText(/awaiting first retrieval/).waitFor();
+    const captionSummary=await captionPanel.locator("summary").textContent();
+    assert.ok(captionSummary.includes("30 h initial delay"));
+    assert.ok((await ytConnector.locator(".connector-overview-grid > .connector-collection-metrics").textContent()).includes("30 h initial delay"));
+    assert.ok(captionSummary.includes("1 without matching captions at last check"));
+    assert.ok(captionSummary.includes("1 awaiting a completed replay"));
+    assert.ok(captionSummary.includes("Eligible from "+await page.evaluate(value=>shortDate(value),queuedCaptions[1].eligible_at)));
+    assert.ok((await ytConnector.locator(".connector-activity-detail").textContent()).includes("Later poll succeeded"));
+    await captionPanel.locator("summary").click();
+    await captionPanel.getByRole("link",{name:"Recently discovered upload",exact:true}).waitFor();
+    assert.ok((await captionPanel.textContent()).includes("No matching captions at last check"));
+    await page.evaluate(()=>renderConnectors(connectorItems,true));
+    assert.equal(await captionPanel.getAttribute("open"),"");
+    const captionPollPath="**/collections/reference/connectors/reference-youtube/actions";
+    await page.route(captionPollPath,route=>route.fulfill({json:videoFixture}));
+    await firstChannel.getByRole("button",{name:"Poll now",exact:true}).click();
+    await page.locator("#status").filter({hasText:"without matching captions at last check"}).waitFor();
+    await page.unroute(captionPollPath);
     await page.unroute(videoStatusPath);
     await page.evaluate(state=>renderConnectors([state],true),ytConfig());
     await page.getByRole("button",{name:"Sources",exact:true}).click();

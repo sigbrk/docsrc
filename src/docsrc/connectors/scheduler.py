@@ -40,7 +40,7 @@ from .base import Discovery, Fetcher, PollContext, PollLimits, PollResult, PollB
 from .registry import CONNECTORS, validate
 from . import twitter_schedule as ts
 from . import watch_schedule as ws
-from .youtube import channel_key
+from .youtube import channel_key, caption_queue
 from .twitter import TwitterSettings
 from docsrc.acquisition.tweet_timeline import canonical_author, TimelinePaginationStalled, enrich_reply_observation
 
@@ -504,6 +504,7 @@ class Scheduler:
                 waiting=0
                 if definition["kind"]=="youtube":
                     waiting_cursor=plan["cursor"] if ready and plan.get("author")==key else cursor
+                    queue=caption_queue(waiting_cursor,config.caption_delay_seconds,account.channel_id)
                     waiting=len(waiting_cursor.get("pending",{}))
                     waiting_total+=waiting
                 author_intake=_intake_progress(author_totals,author_progress,waiting)
@@ -512,7 +513,7 @@ class Scheduler:
                     "priority":account.priority,"monitoring_reason":reasons[key],"initial_mode":mode,"backfill_days":days,
                     "monitoring_started_at":state["created_at"],
                     **({"reply_mode":account.reply_mode} if definition["kind"]=="twitter" else {"channel_id":account.channel_id,"gap_detected":cursor.get("gap_detected",False),
-                        "pending_captions":waiting, "backfill_uploads":account.backfill_uploads}),
+                        "pending_captions":waiting,"caption_queue":queue,"backfill_uploads":account.backfill_uploads}),
                     **{k:state[k] for k in ("due_at","last_attempt","last_success","last_completed_end","failure_count",
                           "error_code","coverage","window_begin","window_end","rate_per_day","interval_seconds")},
                     "window_summary":state["counts"]["window"],"counts":state["counts"]["page"],
@@ -1303,7 +1304,7 @@ class Scheduler:
                             config=YouTubeSettings.model_validate(lease.definition.settings)
                             if not isinstance(exc,YouTubeAcquisitionError) and defer_acquisition(plan["cursor"],lease.cursor,entry["identity"]["external_id"],
                                     value,_parse(entry["observed_at"]),entry["metadata"].get("published_at"),self.clock(),
-                                    replay=isinstance(exc,YouTubeReplayPending),interval_seconds=lease.definition.interval_seconds,
+                                    replay=isinstance(exc,YouTubeReplayPending),
                                     caption_delay_seconds=config.caption_delay_seconds):
                                 deferred.append(entry["request_id"])
                                 counts["deferred"]+=1
