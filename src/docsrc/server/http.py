@@ -202,10 +202,18 @@ class ConnectorConfigInput(Strict):
 
 class ConnectorControlInput(Strict):
     revision: int=Field(ge=1)
-    action: str=Field(pattern=r"^(pause|resume|poll|discard_pending|delete)$")
+    action: str=Field(pattern=r"^(pause|resume|poll|discard_pending|delete|archive_start|archive_pause|archive_resume|archive_cancel)$")
     digest: str | None=Field(default=None,pattern=r"^[0-9a-f]{64}$")
     generation: str | None=Field(default=None,pattern=r"^[0-9a-f]{32}$")
     author_url: str | None=Field(default=None,max_length=2048)
+    archive_revision: int | None=Field(default=None,ge=1)
+    archive_job_id: str | None=Field(default=None,pattern=r"^[0-9a-f]{32}$")
+
+
+class ArchiveQuotaInput(Strict):
+    provider: str=Field(pattern=r"^[a-z][a-z0-9_]{0,62}$")
+    requests_per_hour: int=Field(ge=1,le=3600)
+    share_percent: int=Field(ge=0,le=100)
 
 
 class SearchInput(Strict):
@@ -943,9 +951,17 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self._json(200,admission_classifier.status(lib,actor,collection))
             return
+        if path=="/api/v2/connectors/archive-quota" and post:
+            from docsrc.connectors import archive
+            scheduler._owner(actor,collection)
+            m=self._model(ArchiveQuotaInput)
+            self._json(200,archive.set_quota(lib.db,m.provider,scheduler.clock(),m.requests_per_hour,m.share_percent))
+            return
         if path=="/api/v2/connectors" and not post:
             from docsrc.core.source_directory import source_choices
-            self._json(200,{"items":scheduler.list(actor),"kinds":scheduler.catalogue(),"source_choices":source_choices(lib.db,collection),
+            from docsrc.connectors import archive
+            self._json(200,{"archive_quotas":[archive.quota_view(lib.db,p,scheduler.clock()) for p in sorted(archive.PROVIDERS)],
+                            "items":scheduler.list(actor),"kinds":scheduler.catalogue(),"source_choices":source_choices(lib.db,collection),
                             "classifier":admission_classifier.status(lib,actor,collection),
                             "scheduler":self.app.connector_heartbeat.view()})
             return
@@ -960,7 +976,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path=="/api/v2/connectors/status" and not post:
             from docsrc.core.source_directory import source_choices
-            self._json(200,{"items":scheduler.list(actor),"source_choices":source_choices(lib.db,collection),"scheduler":self.app.connector_heartbeat.view(),
+            from docsrc.connectors import archive
+            self._json(200,{"archive_quotas":[archive.quota_view(lib.db,p,scheduler.clock()) for p in sorted(archive.PROVIDERS)],
+                            "items":scheduler.list(actor),"source_choices":source_choices(lib.db,collection),"scheduler":self.app.connector_heartbeat.view(),
                             "classifier":admission_classifier.status(lib,actor,collection)})
             return
         if path=="/api/v2/connectors/configure" and post:
@@ -974,8 +992,17 @@ class Handler(BaseHTTPRequestHandler):
         match=re.fullmatch(r"/api/v2/connectors/([A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127})/actions",path)
         if match and post:
             m=self._model(ConnectorControlInput)
+            if m.action.startswith("archive_"):
+                if m.author_url is None or m.generation is None or m.digest is not None:
+                    raise ValueError("Archive actions require a source and connector generation.")
+                result=scheduler.archives.control(actor,match[1],m.author_url,m.action,m.revision,m.generation,
+                                                  m.archive_revision,m.archive_job_id)
+                self._json(200,result)
+                return
             if m.author_url is not None and m.action!="poll":
                 raise ValueError("author selector applies only to poll")
+            if m.archive_revision is not None or m.archive_job_id is not None:
+                raise ValueError("Archive identity applies only to archive actions.")
             if m.action=="poll":
                 dispatch=self.server.dispatch
                 mutate=dispatch.mutate if dispatch is not None else lambda work:work()

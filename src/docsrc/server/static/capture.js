@@ -1331,6 +1331,7 @@ let connectorKinds=[];
 let connectorLoad=0,connectorStatusLoad=0,connectorSignature="",connectorItems=[];
 let connectorTabScope=null,activeConnectorTab="overview";
 let connectorEditPanel=null,classifierEditPanel=null,connectorScheduler=null,connectorClassifier=null,classifierSignature="";
+let connectorArchiveQuotas=[];
 let readCollectionDraft=null;
 const authorDrafts=new Map();
 let authorSaveBusy=null;
@@ -1382,6 +1383,88 @@ function renderConnectorSchedulerContent(status,stale=false){
   if(stale)quietText(panel,"Could not refresh status. Showing last confirmed information.");
   else if(current?.delayed)quietText(panel,"Check delayed by at least 60 seconds; the shared writer may be busy.");
   if(current?.error_code)quietText(panel,"Scheduler check failed. Inspect recovery status.");
+  for(const q of connectorArchiveQuotas){
+    if(!connectorItems.some(i=>i.definition.kind===q.provider))continue;
+    const label=connectorKinds.find(k=>k.kind===q.provider)?.label||humanLabel(q.provider);
+    const row=append(panel,"div","");
+    connectorFacts(row,[[label+" history",q.share_percent+"% · "+formatNumber(q.archive_attempts)+"/"+formatNumber(q.archive_limit)+" requests this hour"],
+      ["Live requests",formatNumber(q.live_attempts)+" / "+formatNumber(q.requests_per_hour)+" configured hourly capacity"]]);
+    if(q.pause_until&&Date.parse(q.pause_until)>Date.now())quietText(row,"Provider cooldown until "+shortDate(q.pause_until));
+    else if(!q.share_percent)quietText(row,"Historical requests paused by quota.");
+    else if(q.available_at&&Date.parse(q.available_at)>Date.now())quietText(row,"Next archive request after "+shortDate(q.available_at));
+    button(panelActions(row),"Edit archive quota",()=>editArchiveQuota(q,label),"quiet");
+  }
+}
+function editArchiveQuota(q,label){
+  const scope=undoScope();
+  const dialog=append(document.body,"dialog","");dialog.className="classification-example-dialog";
+  dialog.setAttribute("aria-label",label+" archive quota");
+  append(dialog,"h3",label+" archive quota");
+  quietText(dialog,"Installation-wide local request budget. Live monitoring has priority; history uses only its allocated share of remaining capacity.");
+  const form=append(dialog,"form","");form.className="form-grid";
+  const capacity=choiceSlider(form,"Hourly request capacity",[1,5,10,20,30,60,120,240,480,960,1800,3600],q.requests_per_hour,v=>formatNumber(v)+"/h");
+  const share=choiceSlider(form,"Historical share",[0,1,2,5,10,15,20,25,30,40,50,75,100],q.share_percent,v=>v+"%");
+  const summary=quietText(form,"");
+  const update=()=>{summary.textContent=Math.floor(capacity.read()*share.read()/100)+" archive requests per hour";};
+  capacity.input.addEventListener("input",update);share.input.addEventListener("input",update);update();
+  const error=quietText(form,"");error.className="warning-text";
+  const footer=panelActions(form);
+  const save=append(footer,"button","Save");save.type="submit";save.className="primary";
+  button(footer,"Cancel",()=>dialog.close());
+  form.onsubmit=async e=>{
+    e.preventDefault();
+    if(scope!==undoScope()){dialog.close();return;}
+    save.disabled=true;error.textContent="";
+    try{
+      await call("/api/v2/connectors/archive-quota",{provider:q.provider,requests_per_hour:capacity.read(),share_percent:share.read()});
+      dialog.close();await refreshConnectors();
+    }catch(e){error.textContent=e.message;save.disabled=false;}
+  };
+  dialog.addEventListener("close",()=>dialog.remove(),{once:true});dialog.showModal();
+}
+async function archiveAction(item,source,action){
+  const scope=undoScope(),job=source.archive;
+  if(connectorBusy.has(item.generation))return;
+  connectorBusy.add(item.generation);renderConnectors(connectorItems);
+  try{
+    await call("/api/v2/connectors/"+item.id+"/actions",{action,revision:item.revision,generation:item.generation,
+      author_url:source.author_url,...(job?{archive_job_id:job.job_id,archive_revision:job.revision}:{})});
+    if(scope===undoScope())await refreshConnectors();
+  }finally{connectorBusy.delete(item.generation);if(scope===undoScope())renderConnectors(connectorItems);}
+}
+function confirmArchive(item,source,desired){
+  const dialog=append(document.body,"dialog","");dialog.className="classification-example-dialog";
+  dialog.setAttribute("aria-label","Archive history");
+  append(dialog,"h3","Archive history");
+  append(dialog,"p","Save available historical articles locally, without classification or delivery.");
+  quietText(dialog,desired.acquisition==="subscriber"?"Uses the configured subscriber session for gated articles.":"Subscriber-only articles will be skipped. Enable subscriber retrieval in publication settings to include them.");
+  if(!item.enabled)quietText(dialog,"The job will wait until the connector is resumed.");
+  const footer=panelActions(dialog);
+  button(footer,"Start archive",async()=>{dialog.close();await archiveAction(item,source,"archive_start");},"primary");
+  button(footer,"Cancel",()=>dialog.close());
+  dialog.addEventListener("close",()=>dialog.remove(),{once:true});dialog.showModal();
+}
+function archiveControls(section,item,source,desired,localBusy){
+  if(!Object.prototype.hasOwnProperty.call(source,"archive"))return;
+  const job=source.archive;
+  if(job){
+    const status=job.status==="running"&&!item.enabled?"Waiting for connector resume":humanLabel(job.status);
+    connectorFacts(section,[["Historical archive",status],
+      ["Archived",formatNumber(job.counts.saved)+" saved · "+formatNumber(job.counts.existing)+" already saved · "+formatNumber(job.counts.skipped)+" skipped"],
+      ...(job.oldest_at?[["Oldest processed",shortDate(job.oldest_at)]]:[])]);
+    if(job.counts.skipped)quietText(section,"Skipped: gated posts without subscriber acquisition, or previously removed sources.");
+    if(job.last_error)quietText(section,connectorDiagnostic(job.last_error.code,job.last_error.detail)).classList.add("connector-author-error");
+  }
+  const tools=panelActions(section);
+  const action=(label,name)=>{const b=button(tools,label,()=>archiveAction(item,source,name));b.disabled=!desired||localBusy;return b;};
+  if(!job||["completed","cancelled"].includes(job.status)){
+    const start=action(job?"Archive again":"Archive history","archive_start");
+    start.title="Save available historical articles locally without classification or delivery. Subscriber posts require subscriber acquisition.";
+    start.onclick=report(()=>confirmArchive(item,source,desired));
+  }else{
+    action(job.status==="running"?"Pause archive":"Resume archive",job.status==="running"?"archive_pause":"archive_resume");
+    action("Cancel archive","archive_cancel").title="Stop this historical job; already saved articles remain.";
+  }
 }
 let connectorProfileRequest=null,connectorProfileTimer=null;
 function ensureConnectorProfiles(){
@@ -1422,6 +1505,7 @@ async function refreshConnectors(){
         return !previous||previous.revision!==next.revision||editableConnectorRevision(previous)!==editableConnectorRevision(next);
       });
     connectorItems=data.items;
+    connectorArchiveQuotas=data.archive_quotas||[];
     connectorSourceChoices=data.source_choices||[];
     preserveViewport(()=>{
     renderConnectorScheduler(data.scheduler);
@@ -1442,7 +1526,7 @@ async function connectors() {
   }
   const generation=++connectorLoad;
   ++connectorActivityRequest;connectorActivityLoading=false;connectorActivityAt=0;
-  connectorScheduler=null;connectorClassifier=null;classifierSignature="";readCollectionDraft=null;
+  connectorScheduler=null;connectorArchiveQuotas=[];connectorClassifier=null;classifierSignature="";readCollectionDraft=null;
   if(modelPickers.classifier){closeModelPicker(modelPickers.classifier);delete modelPickers.classifier;}
   field("connector-scheduler-status").hidden=true;field("connector-classifier").hidden=true;field("connector-collection-status").hidden=true;
   const create=field("connector-new");
@@ -1468,6 +1552,7 @@ async function connectors() {
   }
   if(generation!==connectorLoad)return;
   connectorKinds=data.kinds;
+  connectorItems=data.items;connectorArchiveQuotas=data.archive_quotas||[];
   connectorSourceChoices=data.source_choices||[];
   connectorSignature="";
   renderConnectorScheduler(data.scheduler);
@@ -3102,6 +3187,7 @@ function renderConnectorsContent(items,force=false){
           if(channelProgress||localChannel||pending)connectorProgress(section,channelProgress,inProgress,pending);
           if(!rss)connectorCaptionQueue(section,channel,item);
           connectorWindowStats(section,channel,item.generation+":"+channel.author_url);
+          archiveControls(section,item,channel,desiredChannel,localBusy);
         }
         if(!desiredChannel)quietText(section,"Removal queued.").classList.add("warning-text");
         else if(desiredChannel.enabled!==channel.enabled)quietText(section,desiredChannel.enabled?"Resume queued.":"Pause queued.").classList.add("warning-text");
@@ -3535,8 +3621,8 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
         description:"Maximum serialized XML item size. Default 2M unless configured on the server."});
       let skipPreviews,maxArticle;
       if(substack){
-        maxArticle=byteSlider(row,"Max subscriber article size",value.max_article_bytes,{optional:true,
-          description:"Maximum authenticated article response bytes. Default 1M unless configured on the server."});
+        maxArticle=byteSlider(row,"Max article size",value.max_article_bytes,{optional:true,
+          description:"Maximum article response bytes for subscriber retrieval and historical archival. Default 1M unless configured on the server."});
         skipPreviews=control(row,"Skip likely paid previews",value.skip_paid_previews??false,{type:"checkbox"});
         help(skipPreviews,"Exclude detected public paid previews. Missing preview markers do not establish full text.");
         const credentialHelp=collapsible(row,"Subscriber cookie setup");
@@ -3552,8 +3638,6 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
           credentialHelp.hidden=!authenticated;
           skipPreviews.parentElement.hidden=authenticated;
           skipPreviews.disabled=authenticated;
-          maxArticle.input.parentElement.hidden=!authenticated;
-          maxArticle.input.disabled=!authenticated;
         };
         acquisition.addEventListener("change",updateHelp);updateHelp();
       }

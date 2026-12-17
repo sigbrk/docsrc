@@ -66,12 +66,13 @@ SCOPE = {
     "tweet_match_index": "document_id IN (SELECT id FROM documents WHERE collection=?)",
     "deletion_files": "operation_id IN (SELECT id FROM deletion_operations WHERE collection=?)",
     **{name: "instance_id IN (SELECT id FROM connector_instances WHERE collection=?)"
-       for name in ("connector_runtime", "connector_items", "connector_batches")},
+       for name in ("connector_runtime", "connector_items", "connector_batches", "connector_archives")},
     "save_intents": "id IN (SELECT operation_id FROM requests WHERE collection=?)",
     "replacement_cleanup": "operation_id IN (SELECT operation_id FROM requests WHERE collection=?)",
 }
 EXCLUDED = {
     "installation", "service_credentials", "collection_transfers", "consumer_credentials",
+    "archive_provider_quota",
     "library_catalog", "library_authors", "library_tags", "library_keywords", "semantic_summary_keywords",
 }
 

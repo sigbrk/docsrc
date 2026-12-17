@@ -1,4 +1,4 @@
-"""Explicit offline upgrade of supported historical registries to v27 (no corpus writes)."""
+"""Explicit offline upgrade of supported historical registries to v28 (no corpus writes)."""
 from __future__ import annotations
 
 from contextlib import closing
@@ -17,8 +17,9 @@ from .filesystem import fsync_dir
 from .installation import Installation, normalized_root, require_migration_ready, writer_lock
 from .schema import SCHEMA, SCHEMA_VERSION
 
-SOURCE_VERSIONS = (13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26)
-TARGET_VERSION = 27
+SOURCE_VERSIONS = (13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27)
+TARGET_VERSION = 28
+ARCHIVE_OBJECTS = {"connector_archives", "connector_archives_due", "archive_provider_quota"}
 REINDEX_OBJECTS = ("semantic_reindex_results", "semantic_one_pending_reindex",
                    "semantic_reindex_review_removed", "semantic_reindex_job_failed")
 
@@ -63,7 +64,8 @@ def _schemas() -> tuple[dict[int, dict], dict]:
         target = _objects(fresh)
     # Reconstruct the exact previous subscription DDL solely for offline
     # upgrades. The ordinary runtime has one subscription table and contract.
-    v26 = dict(target)
+    v27 = {name:obj for name,obj in target.items() if name not in ARCHIVE_OBJECTS}
+    v26 = dict(v27)
     kind,table,sql = v26["connector_items"]
     v26["connector_items"] = kind,table,sql.replace("    source_key TEXT,\n", "")
     v25 = dict(v26)
@@ -117,7 +119,7 @@ def _schemas() -> tuple[dict[int, dict], dict]:
     sql = sql.replace("role IN ('capture','reader') AND collection IS NOT NULL",
                       "role='capture' AND collection IS NOT NULL")
     old["service_credentials"] = kind, table, sql
-    return {13: old, 15: v15, 16: v16, 17: v17, 18: v18, 19: v19, 20: v20, 21: v21, 22: v22, 23: v23, 24: v24, 25: v25, 26: v26}, target
+    return {13: old, 15: v15, 16: v16, 17: v17, 18: v18, 19: v19, 20: v20, 21: v21, 22: v22, 23: v23, 24: v24, 25: v25, 26: v26, 27: v27}, target
 
 
 def _check(db: sqlite3.Connection) -> None:
@@ -552,7 +554,7 @@ def _migrate(db: sqlite3.Connection, state: Path, path: Path, *,
     old, target = _schemas()
     version = db.execute("PRAGMA user_version").fetchone()[0]
     if version not in (*SOURCE_VERSIONS, TARGET_VERSION):
-        raise CoreError(f"unsupported registry migration: v{version} to v{TARGET_VERSION}; only v13, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25 and v26 are supported")
+        raise CoreError(f"unsupported registry migration: v{version} to v{TARGET_VERSION}; supported versions: {SOURCE_VERSIONS}")
     if _objects(db) != (target if version == TARGET_VERSION else old[version]):
         raise IntegrityError("registry schema does not match the expected version; refusing migration")
     row = db.execute("SELECT id,library,bound FROM installation WHERE singleton=1").fetchone()
@@ -605,7 +607,9 @@ def _migrate(db: sqlite3.Connection, state: Path, path: Path, *,
         report["changes"].append("create monitored source directory from configured endpoints")
     if version<26:
         report["changes"].append("consolidate existing monitoring reasons into shared source identities without changing connector settings, cursors or frozen judgments")
-    report["changes"].append("upgrade singleton RSS feeds to independent watch-list checkpoints and scope existing replay keys")
+    if version<27:
+        report["changes"].append("upgrade singleton RSS feeds to independent watch-list checkpoints and scope existing replay keys")
+    report["changes"].append("add independent historical archive checkpoints and installation-local provider quota accounting")
     outstanding=db.execute("SELECT count(*) FROM consumer_deliveries WHERE state='leased'").fetchone()[0] if version<23 else 0
     if outstanding:
         report["changes"].append("return outstanding consumer leases to the pending queue without changing subscriptions")
@@ -640,9 +644,17 @@ def _migrate(db: sqlite3.Connection, state: Path, path: Path, *,
             _rename_document_registry(db,old[23],old[24])
         if version<26:
             _upgrade_source_reasons(db,version,old[26])
-        _upgrade_rss_watches(db,target)
+        if version<27:
+            _upgrade_rss_watches(db,old[27])
+        before_archive=_data_digest(db,_tables(db))
+        preserved_tables=_tables(db)
+        for name,(_,_,sql) in target.items():
+            if name in ARCHIVE_OBJECTS:
+                db.execute(sql)
+        if _data_digest(db,preserved_tables)!=before_archive:
+            raise IntegrityError("archive migration changed existing registry records")
         if _objects(db) != target:
-            raise IntegrityError("migrated registry schema does not match a fresh v27 registry")
+            raise IntegrityError("migrated registry schema does not match a fresh v28 registry")
         _check(db)
         db.execute(f"PRAGMA user_version={TARGET_VERSION}")
         db.commit()

@@ -166,19 +166,25 @@ class SubstackConnector(RSSConnector):
         verify_body(post, preview)
         if post.audience in GATED_AUDIENCES and _terminal_preview(post.html, canonical):
             raise SubstackAccessError("Subscriber body still contains the public preview marker.")
-        tags = ("substack/subscriber-acquired",) if post.audience in GATED_AUDIENCES else ()
-        if post.audience in PAID_AUDIENCES:
-            tags = ("substack/paid", *tags)
-        markdown = ("# " + markdown_text(item.metadata.title) + "\n\n" +
-                    markdown_text(post.text) + "\n").encode()
-        # Preserve the exact RSS evidence and only the returned author body,
-        # not personalized API JSON. Length validation is not proof of full
-        # text; keep partial coverage until the live transport is verified.
-        body = Artifact("original", "substack-post.html", "text/html", post.html.encode())
-        packet = DocumentPacket(item.identity, item.metadata, markdown,
-            (*item.input.assets, body), "partial",
-            Provenance("substack-subscriber", item.observed_at,
-                       f"Verified same-post API body; audience={post.audience}; post_id={post.id}; "
-                       f"body_words={post.words}; reported_words={post.reported_words}"),
-            item.input.observation_assets)
+        packet, tags = article_packet(item.identity, item.metadata, post, item.observed_at,
+                                      item.input.assets, item.input.observation_assets)
         return replace(item, input=packet, intake_tags=tags)
+
+
+def article_packet(identity, metadata, post, observed_at, assets=(), observation_assets=(), *,
+                   producer="substack-subscriber"):
+    """Shared verified article representation for live and historical intake."""
+    tags = ("substack/subscriber-acquired",) if post.audience in GATED_AUDIENCES else ()
+    if post.audience in PAID_AUDIENCES:
+        tags = ("substack/paid", *tags)
+    markdown = ("# " + markdown_text(metadata.title) + "\n\n" +
+                markdown_text(post.text) + "\n").encode()
+    # Keep exact author HTML; word counts are corroboration, not proof of
+    # completeness. Never retain personalized response JSON.
+    body = Artifact("original", "substack-post.html", "text/html", post.html.encode())
+    packet = DocumentPacket(identity, metadata, markdown, (*assets, body), "partial",
+        Provenance(producer, observed_at,
+                   f"Verified same-post API body; audience={post.audience}; post_id={post.id}; "
+                   f"body_words={post.words}; reported_words={post.reported_words}"),
+        observation_assets)
+    return packet, tags

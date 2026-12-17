@@ -1,0 +1,294 @@
+"""Low-priority historical lane. Each durable step uses at most one request.
+
+The live scheduler owns the writer and always services due live work first.
+No raw provider response, article body or credentials are persisted in the checkpoint.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
+import json
+from urllib.error import HTTPError
+from uuid import uuid4
+
+from docsrc.core.commands import Actor, Conflict
+from docsrc.core.io_steps import IO
+from . import watch_schedule as ws
+from .substack_archive import SubstackHistory
+
+DEFAULT_REQUESTS_PER_HOUR = 120  # Local safety budget, not a provider quota claim.
+DEFAULT_SHARE_PERCENT = 10
+HISTORY_ADAPTERS = {"substack": SubstackHistory}
+PROVIDERS = frozenset(HISTORY_ADAPTERS)
+
+
+def stamp(value):
+    return value.astimezone(timezone.utc).isoformat(timespec="microseconds")
+
+
+def encoded(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+
+
+def quota(db, provider, now):
+    row = db.execute("SELECT * FROM archive_provider_quota WHERE provider=?", (provider,)).fetchone()
+    hour = int(now.timestamp() // 3600)
+    data = dict(row) if row else dict(provider=provider, requests_per_hour=DEFAULT_REQUESTS_PER_HOUR,
+        share_percent=DEFAULT_SHARE_PERCENT, window_hour=hour, archive_attempts=0, live_attempts=0,
+        next_archive_at=None, pause_until=None)
+    if data["window_hour"] != hour:
+        data.update(window_hour=hour, archive_attempts=0, live_attempts=0)
+    return data
+
+
+def store_quota(db, value):
+    db.execute("""INSERT INTO archive_provider_quota VALUES
+        (:provider,:requests_per_hour,:share_percent,:window_hour,:archive_attempts,:live_attempts,:next_archive_at,:pause_until)
+        ON CONFLICT(provider) DO UPDATE SET requests_per_hour=excluded.requests_per_hour,
+        share_percent=excluded.share_percent,window_hour=excluded.window_hour,
+        archive_attempts=excluded.archive_attempts,live_attempts=excluded.live_attempts,
+        next_archive_at=excluded.next_archive_at,pause_until=excluded.pause_until""", value)
+
+
+def quota_view(db, provider, now):
+    data = quota(db, provider, now)
+    limit = data["requests_per_hour"] * data["share_percent"] // 100
+    available = max(stamp(now), data["next_archive_at"] or stamp(now), data["pause_until"] or stamp(now))
+    if (not limit or data["archive_attempts"] >= limit
+            or data["archive_attempts"] + data["live_attempts"] >= data["requests_per_hour"]):
+        available = max(available, stamp(datetime.fromtimestamp((data["window_hour"]+1)*3600,timezone.utc)))
+    return {**data, "archive_limit": limit, "available_at": available}
+
+
+def set_quota(db, provider, now, requests_per_hour, share_percent):
+    if (provider not in PROVIDERS or type(requests_per_hour) is not int
+            or not 1 <= requests_per_hour <= 3600 or type(share_percent) is not int
+            or not 0 <= share_percent <= 100):
+        raise ValueError("Invalid archive capacity or share.")
+    if share_percent and requests_per_hour * share_percent < 100:
+        raise ValueError("Archive allocation is below one request per hour. Increase capacity or share, or set share to zero.")
+    data = quota(db, provider, now)
+    data.update(requests_per_hour=requests_per_hour, share_percent=share_percent)
+    with db:
+        store_quota(db, data)
+        # Re-evaluate waiters against new settings, without accelerating
+        # error retries or discarding completed request accounting.
+        db.execute("""UPDATE connector_archives SET due_at=? WHERE status='running'
+            AND json_extract(state,'$.waiting_for_quota')=1 AND instance_id IN
+            (SELECT id FROM connector_instances WHERE json_extract(definition,'$.kind')=?)""",
+            (stamp(now),provider))
+    return quota_view(db, provider, now)
+
+
+def live_attempt(db, provider, now):
+    if provider not in PROVIDERS:
+        return
+    data = quota(db, provider, now)
+    data["live_attempts"] += 1
+    with db:
+        store_quota(db, data)
+
+
+def cooldown(db, provider, now, error):
+    if provider not in PROVIDERS or not isinstance(error, HTTPError) or error.code != 429:
+        return
+    delay = 300  # Existing live provider cooldown fallback.
+    retry = error.headers.get("Retry-After") if error.headers else None
+    if retry and len(retry) <= 128:
+        try:
+            seconds = int(retry) if retry.isdecimal() else (parsedate_to_datetime(retry) - now).total_seconds()
+            delay = max(delay, int(seconds))
+        except (ValueError, TypeError, OverflowError):
+            pass
+    try:
+        until = stamp(now + timedelta(seconds=delay))
+    except OverflowError:
+        until = stamp(datetime.max.replace(tzinfo=timezone.utc))
+    data = quota(db, provider, now)
+    data["pause_until"] = max(until, data["pause_until"] or until)
+    with db:
+        store_quota(db, data)
+
+
+def live_gate(db, provider, now):
+    if provider not in PROVIDERS:
+        return stamp(now)
+    return max(stamp(now), quota(db, provider, now)["pause_until"] or stamp(now))
+
+
+def reserve(db, provider, now):
+    data = quota_view(db, provider, now)
+    limit = data["archive_limit"]
+    if data["available_at"] > stamp(now):
+        return False
+    data["archive_attempts"] += 1
+    data["next_archive_at"] = stamp(now + timedelta(seconds=3600 / limit))
+    with db:
+        store_quota(db, data)
+    return True
+
+
+class ArchiveManager:
+    def __init__(self, scheduler):
+        self.scheduler = scheduler
+        self.db = scheduler.db
+        self.library = scheduler.library
+        self.clock = scheduler.clock
+
+    def row(self, instance_id, source_key):
+        return self.db.execute("SELECT * FROM connector_archives WHERE instance_id=? AND source_key=?",
+                               (instance_id, source_key)).fetchone()
+
+    def view(self, instance_id, source_key):
+        row = self.row(instance_id, source_key)
+        if row is None:
+            return None
+        state = json.loads(row["state"])
+        return {"job_id": row["job_id"], "revision": row["revision"], "status": row["status"],
+                "started_at": state["anchor"], "oldest_at": state.get("oldest_at"),
+                "counts": state["counts"], "last_error": state.get("last_error"),
+                "pending": len(state["pending"]), "due_at": row["due_at"]}
+
+    def remove_missing(self, instance_id, config):
+        keys = {ws.member_key(a) for a in config.accounts}
+        for row in self.db.execute("SELECT source_key FROM connector_archives WHERE instance_id=?", (instance_id,)).fetchall():
+            if row["source_key"] not in keys:
+                self.db.execute("DELETE FROM connector_archives WHERE instance_id=? AND source_key=?",
+                                (instance_id, row["source_key"]))
+
+    def control(self, actor, instance_id, source_key, action, revision, generation, archive_revision, job_id):
+        connector = self.scheduler._row(instance_id)
+        self.scheduler._owner(actor, connector["collection"])
+        self.library.require_promotion_fence(connector["collection"])
+        if connector["config_revision"] != revision or connector["generation"] != generation:
+            raise Conflict("Connector changed; refresh before changing archival.")
+        if json.loads(connector["definition"])["kind"] not in PROVIDERS:
+            raise ValueError("Historical archival is not supported for this source.")
+        definition, config, _, _ = self.scheduler._watch_state(connector)
+        if definition.kind not in PROVIDERS or source_key not in {ws.member_key(a) for a in config.accounts}:
+            raise ValueError("Historical archival is not supported for this source.")
+        row = self.row(instance_id, source_key)
+        if ((row is None and (archive_revision is not None or job_id is not None)) or
+                (row is not None and (row["revision"] != archive_revision or row["job_id"] != job_id))):
+            raise Conflict("Archive changed; refresh before changing archival.")
+        now = stamp(self.clock())
+        with self.db:
+            if action == "archive_start":
+                if row and row["status"] in {"running", "paused"}:
+                    raise Conflict("An archive already exists; resume or cancel it first.")
+                state = {"anchor": now, "last_step_at": now, "pending": [], **HISTORY_ADAPTERS[definition.kind].initial_checkpoint(),
+                         "counts": {"saved": 0, "existing": 0, "skipped": 0}}
+                self.db.execute("INSERT OR REPLACE INTO connector_archives VALUES (?,?,?,1,'running',?,?)",
+                                (instance_id, source_key, uuid4().hex, now, encoded(state)))
+            else:
+                transitions = {"archive_pause": ("running", "paused"),
+                               "archive_resume": ("paused", "running"),
+                               "archive_cancel": (("running", "paused"), "cancelled")}
+                before, after = transitions[action]
+                if row is None or row["status"] not in ((before,) if isinstance(before, str) else before):
+                    raise Conflict("Archive is not in the required state; refresh.")
+                state = json.loads(row["state"])
+                if after == "cancelled":
+                    state["pending"] = []
+                if after == "running":
+                    state.pop("last_error", None)
+                self.db.execute("""UPDATE connector_archives SET revision=revision+1,status=?,due_at=?,state=?
+                    WHERE instance_id=? AND source_key=?""", (after, now, encoded(state), instance_id, source_key))
+        return self.scheduler._view(self.scheduler._row(instance_id))
+
+    def run_step(self, actor):
+        if not actor.can_manage_identity or not actor.can_review:
+            return None
+        # Round robin by oldest last attempted slice, across all collections.
+        now = self.clock()
+        rows = self.db.execute("""SELECT a.*,i.collection,i.generation,i.config_revision,i.definition
+            FROM connector_archives a JOIN connector_instances i ON i.id=a.instance_id
+            WHERE a.status='running' AND a.due_at<=? AND i.enabled=1
+            AND NOT EXISTS (SELECT 1 FROM collection_transfers t WHERE t.collection=i.collection)
+            AND NOT EXISTS (SELECT 1 FROM connector_batches b WHERE b.instance_id=i.id)
+            AND NOT EXISTS (SELECT 1 FROM connector_runtime r WHERE r.instance_id=i.id AND r.lease_until>?)
+            ORDER BY coalesce(json_extract(a.state,'$.last_step_at'),a.due_at),a.instance_id,a.source_key""", (stamp(now),stamp(now))).fetchall()
+        for row in rows:
+            if row["collection"] not in actor.collections:
+                continue
+            connector = self.scheduler._row(row["instance_id"])
+            definition, config, _, _ = self.scheduler._watch_state(connector)
+            if definition.kind not in PROVIDERS:
+                continue
+            publication = next((a for a in config.accounts if ws.member_key(a) == row["source_key"]), None)
+            if publication is None:
+                continue
+            state = json.loads(row["state"])
+            scope = row["collection"]
+            worker = Actor("archive-" + row["job_id"], frozenset({scope}), can_save=True, can_manage_identity=True)
+            try:
+                self.scheduler._owner(actor, scope)
+                self.library.recover()
+                self.library.require_promotion_fence(scope)
+                adapter = HISTORY_ADAPTERS[definition.kind](self.scheduler, publication, definition, worker)
+                task = adapter.prepare(state)
+                if task is not None:
+                    at=self.clock()
+                    if not reserve(self.db, definition.kind, at):
+                        state["waiting_for_quota"]=True
+                        with self.db:
+                            self.db.execute("UPDATE connector_archives SET due_at=?,state=? WHERE instance_id=? AND source_key=?",
+                                (quota_view(self.db,definition.kind,at)["available_at"],encoded(state),
+                                 row["instance_id"],row["source_key"]))
+                        continue
+                    # Only the bounded network read runs off the writer; a
+                    # subscriber request may read its host-local cookie.
+                    try:
+                        result = yield IO(task)
+                    except Exception as error:
+                        cooldown(self.db, definition.kind, self.clock(), error)
+                        raise
+                    if not self.matches(row):
+                        return None
+                    self.scheduler._owner(actor, scope)
+                    self.library.require_promotion_fence(scope)
+                    adapter.accept(state, result)
+                if not self.matches(row):
+                    return None
+                state.pop("last_error", None)
+                state.pop("waiting_for_quota", None)
+                status = "completed" if state.get("finished") else "running"
+                due = stamp(self.clock())
+            except Exception as error:
+                if not self.matches(row):
+                    return None
+                from .scheduler import _poll_error_code, _poll_error_detail
+                from docsrc.acquisition.network import NetworkFailure
+                code = _poll_error_code(error)
+                advice = ("Increase the relevant item, response-size or time budget in connector/publication settings, then resume."
+                          if code=="budget_exceeded" else
+                          "Resolve any pending save, deletion, promotion or identity conflict, then resume."
+                          if code in {"conflict","reconciliation_required","admission_blocked"} else
+                          "Archive could not safely continue. Check the publication and resume.")
+                state["last_error"] = {"code": code, "detail": _poll_error_detail(error) or advice}
+                state.pop("waiting_for_quota",None)
+                transient = isinstance(error, (NetworkFailure, OSError)) and not isinstance(error, HTTPError)
+                transient = transient or isinstance(error, HTTPError) and (error.code == 429 or 500 <= error.code <= 599)
+                status = "running" if transient else "paused"
+                due = stamp(self.clock() + timedelta(seconds=definition.interval_seconds))
+            # A control/configuration change invalidates the entire old step.
+            # Quota reservations remain charged even when results are discarded.
+            if self.matches(row):
+                state["last_step_at"]=stamp(self.clock())
+                with self.db:
+                    self.db.execute("""UPDATE connector_archives SET status=?,due_at=?,state=?
+                        WHERE instance_id=? AND source_key=? AND job_id=? AND revision=?""",
+                        (status, due, encoded(state), row["instance_id"], row["source_key"], row["job_id"], row["revision"]))
+                return self.scheduler._view(self.scheduler._row(row["instance_id"]))
+        return None
+
+    def matches(self, row):
+        current = self.row(row["instance_id"], row["source_key"])
+        if not current or current["job_id"] != row["job_id"] or current["revision"] != row["revision"] or current["status"] != "running":
+            return False
+        connector = self.scheduler._row(row["instance_id"])
+        return (connector["enabled"] and connector["generation"] == row["generation"]
+                and connector["config_revision"] == row["config_revision"]
+                and not (connector["lease_until"] and connector["lease_until"] > stamp(self.clock()))
+                and not self.db.execute("SELECT 1 FROM connector_batches WHERE instance_id=?",
+                                        (row["instance_id"],)).fetchone())

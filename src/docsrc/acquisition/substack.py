@@ -1,6 +1,6 @@
 """Opt-in, host-local subscriber acquisition from Substack's unofficial post API.
 
-No browser state, login automation, archive enumeration or credential-bearing
+No browser state, login automation or credential-bearing
 configuration. Only explicitly configured publications receive a session cookie.
 """
 from __future__ import annotations
@@ -117,6 +117,21 @@ def fetch_post(url: str, size: int, host: str, *, authenticated: bool = True,
     if (not publication_host(host) or not re.fullmatch(
             rf"https://{re.escape(host)}/api/v1/posts/[A-Za-z0-9_-]{{1,512}}", url)):
         raise SubstackAccessError("Invalid authenticated Substack endpoint.")
+    return _fetch_json(url, size, host, authenticated=authenticated, installation_state=installation_state)
+
+
+def fetch_archive(url: str, size: int, host: str, *, authenticated: bool = True,
+                  installation_state: Path | None = None) -> bytes:
+    # Credentials are scoped to the explicit publication and this exact
+    # archive listing route, never to arbitrary links or redirect targets.
+    if (not publication_host(host) or not re.fullmatch(
+            rf"https://{re.escape(host)}/api/v1/archive\?sort=new&offset=(?:0|[1-9][0-9]{0,15})&limit=(?:[1-9][0-9]?|100)", url)):
+        raise SubstackAccessError("Invalid authenticated Substack archive endpoint.")
+    return _fetch_json(url, size, host, authenticated=authenticated, installation_state=installation_state)
+
+
+def _fetch_json(url: str, size: int, host: str, *, authenticated: bool,
+                installation_state: Path | None) -> bytes:
     cookie = session_cookie(host, installation_state=installation_state) if authenticated else None
     try:
         return fetch(url, size, host, content_type="application/json",
@@ -201,11 +216,12 @@ def parse_post(raw: bytes, canonical: str) -> Post:
     return Post(data["id"], audience, words, text, html)
 
 
-def verify_body(post: Post, preview: str) -> None:
+def verify_body(post: Post, preview: str = "", *, preview_words: int | None = None) -> None:
+    count = len(preview.split()) if preview_words is None else preview_words
     if not post.text:
         raise SubstackAccessError("Substack returned no article body. Confirm you can read the post in your signed-in browser, refresh the local session cookie and retry.")
     if post.audience in GATED_AUDIENCES and (
-            post.words <= len(preview.split()) + (2 if preview else 0)
+            post.words <= count + (2 if count else 0)
             or " ".join(post.text.split()) == " ".join(preview.split())):
         raise SubstackAccessError("Substack still returned text indistinguishable from the public preview. Confirm subscriber access in your signed-in browser, refresh the local session cookie and retry.")
     if not post.corroborated:

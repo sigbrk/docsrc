@@ -25,7 +25,8 @@ from docsrc.acquisition.dispatch import MULTI_PROFILES, acquisition_cache_key, v
 from docsrc.acquisition.identity_hint import acquisition_identity
 from docsrc.acquisition.media_native import NoCaptionTrack, YouTubeReplayPending, YouTubeAcquisitionError
 from docsrc.acquisition.network import fetch, failure_detail, NetworkFailure, ProviderResponseError
-from docsrc.acquisition.substack import fetch_post as substack_fetch_post, SubstackAccessError
+from docsrc.acquisition.substack import (fetch_post as substack_fetch_post, fetch_archive as substack_fetch_archive,
+    SubstackAccessError)
 from docsrc.core import source_directory as directory
 from docsrc.core.commands import Actor, Conflict, CoreError, IntegrityError, IntakeRequest, ReviewCommand
 from docsrc.core.filesystem import MAX_PACKET_BYTES, checked_dir, fsync_dir, write_new
@@ -46,6 +47,8 @@ from .youtube import caption_queue
 from .rss import receipt_key as rss_receipt_key, publication_date as rss_publication_date
 from .twitter import TwitterSettings
 from .substack import subscriber_revision
+from . import archive
+from .substack_archive import reconcile_live
 from docsrc.acquisition.tweet_timeline import canonical_author, TimelinePaginationStalled, enrich_reply_observation
 
 MAX_CONFIG_BYTES=512*1024
@@ -441,14 +444,17 @@ def recover_batches(library: Library) -> None:
 class Scheduler:
     def __init__(self, library: Library, *, registry: Mapping[str,SourceConnector[Any]]=CONNECTORS,
                  get: Fetcher=_fetch, clock: Callable[[],datetime]=lambda: datetime.now(timezone.utc),
-                 subscriber_get: Fetcher | None=None):
+                 subscriber_get: Fetcher | None=None, subscriber_archive_get: Fetcher | None=None):
         self.library=library
         self.db=library.db
         self.registry=registry
         self.get=get
         self.subscriber_get=subscriber_get if subscriber_get is not None else (
             lambda url,size,host:substack_fetch_post(url,size,host,installation_state=library.installation.state))
+        self.subscriber_archive_get=subscriber_archive_get if subscriber_archive_get is not None else (
+            lambda url,size,host:substack_fetch_archive(url,size,host,installation_state=library.installation.state))
         self.clock=clock
+        self.archives=archive.ArchiveManager(self)
 
     def _owner(self,actor: Actor,collection: str) -> None:
         actor.require(collection,save=True)
@@ -459,7 +465,8 @@ class Scheduler:
 
     def catalogue(self) -> list[dict]:
         return [{"kind":kind,"label":adapter.label,"contract_version":adapter.contract_version,
-                 "start_modes":adapter.start_modes,"settings_schema":adapter.config_model.model_json_schema()}
+                 "start_modes":adapter.start_modes,"settings_schema":adapter.config_model.model_json_schema(),
+                 "historical_archive":kind in archive.PROVIDERS}
                 for kind,adapter in sorted(self.registry.items())]
 
     def _row(self,instance_id: str):
@@ -569,6 +576,7 @@ class Scheduler:
                     "discovery":state.get("discovery",{}),
                     "coverage_lag_seconds":_coverage_lag(state["last_completed_end"],now),
                     "progress":author_progress,
+                    **({"archive":self.archives.view(row["id"],key)} if definition["kind"] in archive.PROVIDERS else {}),
                     "pending_batch":bool(ready and selected==key),"overdue_seconds":late,
                     "coverage_target_seconds":target,"coverage_anchor":state["last_completed_end"] or state["created_at"]})
             extra={"authors":authors,"classifier_revision":policy_revision,
@@ -835,6 +843,8 @@ class Scheduler:
         with self.db:
             self.db.execute("UPDATE connector_instances SET definition=?,config_revision=? WHERE id=?",
                             (_json(definition.model_dump(mode="json")),pending["revision"],instance_id))
+            if definition.kind in archive.PROVIDERS:
+                self.archives.remove_missing(instance_id,config)
             if active:
                 # Keep this exact lease's original revision binding. Only
                 # additions proven compatible above can reach this branch;
@@ -896,6 +906,7 @@ class Scheduler:
         # Intake requests, source versions, staging and observation evidence
         # are owned by the library, not the schedule. Do not delete them.
         with self.db:
+            self.db.execute("DELETE FROM connector_archives WHERE instance_id=?",(instance_id,))
             self.db.execute("DELETE FROM connector_items WHERE instance_id=?",(instance_id,))
             self.db.execute("DELETE FROM connector_runtime WHERE instance_id=?",(instance_id,))
             self.db.execute("DELETE FROM connector_instances WHERE id=?",(instance_id,))
@@ -980,6 +991,8 @@ class Scheduler:
                 _,config,accounts,selected=self._watch_state(row)
                 pending=selected if self.db.execute("SELECT 1 FROM connector_batches WHERE instance_id=? AND state='ready'",(row["id"],)).fetchone() else None
                 is_twitter=json.loads(row["definition"])["kind"]=="twitter"
+                if archive.live_gate(self.db,json.loads(row["definition"])["kind"],instant)>now and pending is None:
+                    continue
                 if is_twitter and not twitter_slot and pending is None:
                     continue
                 key=ws.choose(config,accounts,instant,pending=pending)
@@ -1522,6 +1535,8 @@ class Scheduler:
         # and accounting commits, but never touches the SQLite connection.
         def reserve():
             self._fence(lease)
+            if lease.definition.kind in archive.PROVIDERS:
+                archive.live_attempt(self.db,lease.definition.kind,self.clock())
             if lease.definition.kind=="twitter":
                 with self.db:
                     root=_poll_counts(self._row(lease.instance_id)["counts"])
@@ -1536,6 +1551,7 @@ class Scheduler:
                 "scope":"request","author_key":(urlsplit(lease.author_key).netloc if lease.definition.kind in ws.FEED_KINDS else lease.author_key.rsplit("/",1)[-1]) if lease.author_key else None,
                 "code":_poll_error_code(error),"detail":_poll_error_detail(error),"phase":"discovery"}
             def commit():
+                archive.cooldown(self.db,lease.definition.kind,self.clock(),error)
                 with self.db:
                     self._fence(lease,deadline=False)
                     root=_poll_counts(self._row(lease.instance_id)["counts"])
@@ -1651,7 +1667,7 @@ class Scheduler:
                 if pending is not None and pending!=requested:
                     raise Conflict("settle the pending batch for the other author first")
             instant=self.clock()
-            gate=ts.provider_gate(self.db,instant) if json.loads(row["definition"])["kind"]=="twitter" else _stamp(instant)
+            gate=ts.provider_gate(self.db,instant) if json.loads(row["definition"])["kind"]=="twitter" else archive.live_gate(self.db,json.loads(row["definition"])["kind"],instant)
             if pending is None and gate>_stamp(instant):
                 return {**self._view(row),"deferred_until":gate,"deferred_reason":"provider_pacing"}
             author_key=requested or ws.choose(config,accounts,instant,manual=manual,pending=pending)
@@ -1689,6 +1705,8 @@ class Scheduler:
                     if queried:
                         self._record_timeline_outcome(lease,success=True)
                     result=yield from self._reply_observations(lease,result,get)
+                if lease.definition.kind in ws.FEED_KINDS:
+                    result=reconcile_live(self,lease,result)
                 if subscriber:
                     result=yield from self._subscriber_observations(lease,result,adapter,config.feeds[0],get)
                 elif lease.definition.kind=="substack":
@@ -1730,4 +1748,8 @@ class Scheduler:
         results=[]
         for id in self.due(limit=limit,collections=actor.collections):
             results.append((yield from self.poll_steps(actor,id,manual=False,mutate=mutate)))
+        if len(results)<limit:
+            historical=yield from self.archives.run_step(actor)
+            if historical is not None:
+                results.append(historical)
         return results

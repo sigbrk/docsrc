@@ -281,7 +281,7 @@ class SourceDirectoryTest(unittest.TestCase):
             digest = registry_migration._data_digest(db, tables)
             unaffected_digest=registry_migration._data_digest(db,{k:v for k,v in tables.items() if k not in {"connector_instances","connector_runtime","connector_items"}})
         plan = registry_migration.migrate(state)
-        self.assertEqual((plan["from_version"], plan["to_version"]), (24, 27))
+        self.assertEqual((plan["from_version"], plan["to_version"]), (24, 28))
         result = registry_migration.migrate(state, apply=True)
         with sqlite3.connect(result["backup"]) as db:
             self.assertEqual(registry_migration._data_digest(db, tables), digest)
@@ -360,7 +360,7 @@ class SourceDirectoryTest(unittest.TestCase):
                 ("twitter","https://x.com/mixedcase","merged"),("rss",RSS.settings["endpoint"],"merged"),
                 ("twitter","https://x.com/other","other")])
         result=registry_migration.migrate(state,apply=True)
-        self.assertEqual((result["from_version"],result["to_version"]),(25,27))
+        self.assertEqual((result["from_version"],result["to_version"]),(25,28))
         with open_installation(state) as (_,db):
             items=directory.list_sources(db,LOCAL_OWNER,"reference")["items"]
             merged=next(s for s in items if s["id"]=="merged")

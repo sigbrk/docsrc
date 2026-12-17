@@ -375,7 +375,7 @@ class Library:
 
     def save(self, actor: Actor, request: IntakeRequest, *, acquisition_binding: str | None = None,
              adoption: AdoptedPaths | None = None, tag_only: bool = False,
-             defer_views: bool = False) -> Receipt:
+             defer_views: bool = False, delivery_enabled: bool = True) -> Receipt:
         actor.require(request.collection, save=True)
         if request.resave_of is not None and not actor.can_delete:
             raise CoreError("explicit re-save is not authorized")
@@ -410,7 +410,8 @@ class Library:
                                "observation_assets": [a.manifest() for a in sorted(packet.observation_assets, key=lambda a: (a.role, a.name))],
                                "admission": request.admission.value, "resave_of": request.resave_of,
                                "producer": provenance["producer"], "detail": provenance["detail"],
-                               **({"adoption":adoption_binding} if adoption_binding is not None else {})})
+                               **({"adoption":adoption_binding} if adoption_binding is not None else {}),
+                               **({"delivery_enabled":False} if not delivery_enabled else {})})
         args = (actor.id, request.collection, request.request_id)
         require_request(self.db,*args)
         if self.db.execute("SELECT 1 FROM stage_requests WHERE actor=? AND collection=? AND id=?", args).fetchone() or self.db.execute(
@@ -592,7 +593,7 @@ class Library:
             "manifest": manifest, "observation_manifest": observation_manifest, "duplicate": duplicate,
             "tweet_match": tweet_match, "promote_from": promote_from,
             "alias_to_add": alias_to_add, "match_reason": match_reason, "resave_of": request.resave_of,
-            "tag_only": tag_only, "defer_views": defer_views,
+            "tag_only": tag_only, "defer_views": defer_views, "delivery_enabled": delivery_enabled,
         }
         with self.db:
             self.db.execute("INSERT INTO requests VALUES (?, ?, ?, ?, 'pending', NULL, ?)",
@@ -738,7 +739,7 @@ class Library:
                 write_projection(self.db, projection)
                 from .delivery import register_accepted
                 from .admission_classifier import delivery_allowed, accepted_assessment
-                allowed=delivery_allowed(self.db,plan["collection"],plan["actor"],plan["request_id"])
+                allowed=plan.get("delivery_enabled",True) and delivery_allowed(self.db,plan["collection"],plan["actor"],plan["request_id"])
                 # A metadata-only correction is not new source delivery consent.
                 if previous and plan["provenance"]["producer"]=="metadata-reconcile" and self.db.execute(
                         "SELECT 1 FROM admission_delivery_blocks WHERE collection=? AND version_id=?",

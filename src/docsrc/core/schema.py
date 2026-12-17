@@ -1,5 +1,5 @@
 """Initial unified registry schema; no legacy database is opened."""
-SCHEMA_VERSION = 27
+SCHEMA_VERSION = 28
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS installation (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -694,6 +694,30 @@ CREATE TABLE IF NOT EXISTS connector_batches (
     state TEXT NOT NULL CHECK (state IN ('writing','ready','cleanup')),
     plan TEXT NOT NULL,
     size INTEGER NOT NULL CHECK (size>=0)
+);
+-- Historical discovery has an independent durable checkpoint per watched
+-- endpoint. The ordinary monitoring lease/batch is never repurposed.
+CREATE TABLE IF NOT EXISTS connector_archives (
+    instance_id TEXT NOT NULL REFERENCES connector_instances(id),
+    source_key TEXT NOT NULL,
+    job_id TEXT NOT NULL UNIQUE,
+    revision INTEGER NOT NULL CHECK (revision>0),
+    status TEXT NOT NULL CHECK (status IN ('running','paused','completed','cancelled')),
+    due_at TEXT NOT NULL,
+    state TEXT NOT NULL,
+    PRIMARY KEY (instance_id,source_key)
+);
+CREATE INDEX IF NOT EXISTS connector_archives_due ON connector_archives(status,due_at);
+-- Installation-local rate accounting is not portable with a collection.
+CREATE TABLE IF NOT EXISTS archive_provider_quota (
+    provider TEXT PRIMARY KEY,
+    requests_per_hour INTEGER NOT NULL CHECK (requests_per_hour>0),
+    share_percent INTEGER NOT NULL CHECK (share_percent BETWEEN 0 AND 100),
+    window_hour INTEGER NOT NULL,
+    archive_attempts INTEGER NOT NULL CHECK (archive_attempts>=0),
+    live_attempts INTEGER NOT NULL CHECK (live_attempts>=0),
+    next_archive_at TEXT,
+    pause_until TEXT
 );
 -- Delivery headers intentionally survive source/version deletion. They contain
 -- no document content, metadata, filenames, private capture reasons or paths.

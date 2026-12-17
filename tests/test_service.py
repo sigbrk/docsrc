@@ -975,6 +975,27 @@ serve(state,0,authentication="required")
         self.assertNotIn("label",created["definition"])
         self.assertEqual(self.owner_call("GET","/api/v2/connectors")["items"][0]["last_attempt"],None)
 
+    def test_archive_control_and_quota_are_owner_only(self):
+        self.start()
+        quota={"provider":"substack","requests_per_hour":120,"share_percent":15}
+        self.assertEqual(self.http("POST","/api/v2/connectors/archive-quota",quota,headers=self.bearer())[0],403)
+        self.login()
+        value=self.owner_call("POST","/api/v2/connectors/archive-quota",quota)
+        self.assertEqual(value["archive_limit"],18)
+        item=self.owner_call("POST","/api/v2/connectors/configure",{"definition":{
+            "kind":"substack","settings":{"feeds":[{"endpoint":"https://fixture.substack.com"}]}}})
+        route="/api/v2/connectors/"+item["id"]+"/actions"
+        body={"revision":item["revision"],"generation":item["generation"],
+              "author_url":"https://fixture.substack.com/feed","action":"archive_start"}
+        started=self.owner_call("POST",route,body)
+        job=started["authors"][0]["archive"]
+        self.assertEqual(job["status"],"running")
+        self.assertFalse(started["enabled"])  # No network while connector is paused.
+        body.update(action="archive_pause",archive_revision=job["revision"],archive_job_id=job["job_id"])
+        paused=self.owner_call("POST",route,body)["authors"][0]["archive"]
+        self.assertEqual(paused["status"],"paused")
+        self.assertEqual(self.owner_call("GET","/api/v2/connectors/status")["archive_quotas"][0]["share_percent"],15)
+
     def test_connector_channel_url_resolution_runs_on_io_worker(self):
         launcher="""import sys, threading
 from pathlib import Path

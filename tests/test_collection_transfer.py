@@ -109,6 +109,12 @@ class CollectionTransferTest(unittest.TestCase):
                 name="Biology publication",kind="publication",aliases=["Journal alias"],categories=["Research"]))
             scheduler.configure(fin,ScheduleDefinition(collection="finance",kind="rss",
                 settings={"endpoint":"https://private-finance-marker.example/feed"}))
+            from docsrc.connectors import archive
+            sub=scheduler.configure(bio,ScheduleDefinition(collection="biology",kind="substack",
+                settings={"endpoint":"https://fixture.substack.com"}))
+            job=scheduler.archives.control(bio,sub["id"],"https://fixture.substack.com/feed","archive_start",
+                sub["revision"],sub["generation"],None,None)["authors"][0]["archive"]
+            archive.set_quota(db,"substack",NOW,240,20)
             bio_directory = directory.list_sources(db,bio,"biology")
             self.assertIsNone(scheduler.poll(bio, "biology-rss")["error_code"])
             cursor = db.execute("SELECT cursor FROM connector_runtime WHERE instance_id='biology-rss'").fetchone()[0]
@@ -179,6 +185,9 @@ class CollectionTransferTest(unittest.TestCase):
             bio = local_collection_actor(db, "biology")
             self.assertEqual(lib.read_markdown(bio, first.document_id, "biology", version_id=first.version_id), previous_bytes)
             self.assertEqual(db.execute("SELECT cursor FROM connector_runtime WHERE instance_id='biology-rss'").fetchone()[0], cursor)
+            restored_job=Scheduler(lib,clock=lambda:NOW).archives.view("biology-substack","https://fixture.substack.com/feed")
+            self.assertEqual(restored_job,job)
+            self.assertEqual(db.execute("SELECT count(*) FROM archive_provider_quota").fetchone()[0],0)
             self.assertEqual(db.execute("SELECT count(*) FROM connector_items").fetchone()[0], items)
             self.assertEqual(db.execute("SELECT evidence FROM admission_audit").fetchone()[0],
                              json.dumps({"excerpt":"biology-audit-marker"}))

@@ -61,7 +61,7 @@ class RegistryMigrationTest(unittest.TestCase):
         self.assertEqual(code, 0, err)
         result = json.loads(out)
         self.assertEqual(result["status"], "migrated")
-        self.assertEqual(self.version(), 27)
+        self.assertEqual(self.version(), 28)
         self.assertEqual(self.cli("doctor", "--deep")[0], 0)
         self.assertEqual(migration.migrate(self.state)["status"], "up_to_date")
         self.assertEqual(len(list(self.state.glob("registry-v13-backup-*"))), 1)
@@ -130,7 +130,7 @@ class RegistryMigrationTest(unittest.TestCase):
                 migration.migrate(self.state, apply=True)
         result = migration.migrate(self.state, apply=True)
         self.assertNotEqual(result["plan_digest"], plan["plan_digest"])
-        self.assertEqual(self.version(), 27)
+        self.assertEqual(self.version(), 28)
         with sqlite3.connect(self.path) as db:
             self.assertEqual(db.execute("SELECT tag FROM path_tag_vocabulary WHERE collection='reference'").fetchone()[0], "changed")
 
@@ -142,7 +142,7 @@ class RegistryMigrationTest(unittest.TestCase):
         with sqlite3.connect(self.path) as db:
             db.execute("DROP TABLE unexpected")
             db.execute("PRAGMA user_version=14")
-        with self.assertRaisesRegex(CoreError, "only v13, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25 and v26 are supported"):
+        with self.assertRaisesRegex(CoreError, "supported versions:"):
             migration.migrate(self.state)
         self.assertEqual(self.version(), 14)
 
@@ -192,7 +192,7 @@ class RegistryMigrationTest(unittest.TestCase):
         plan=migration.migrate(state)
         self.assertEqual(plan["from_version"],15)
         result=migration.migrate(state,apply=True)
-        self.assertEqual(result["to_version"],27)
+        self.assertEqual(result["to_version"],28)
         self.assertIn("registry-v15-backup-",result["backup"])
         with open_installation(state) as (_,db):
             self.assertEqual(migration._data_digest(db,tables,renamed=True),before)
@@ -296,7 +296,7 @@ class RegistryMigrationTest(unittest.TestCase):
             tables=migration._tables(db)
             before=migration._data_digest(db,tables)
         result=migration.migrate(state,apply=True)
-        self.assertEqual((result["from_version"],result["to_version"]),(20,27))
+        self.assertEqual((result["from_version"],result["to_version"]),(20,28))
         with open_installation(state) as (_,db):
             self.assertEqual(migration._data_digest(db,tables,renamed=True),before)
             self.assertEqual(db.execute("SELECT count(*) FROM stage_rejected_examples").fetchone()[0],0)
@@ -311,7 +311,7 @@ class RegistryMigrationTest(unittest.TestCase):
             tables=migration._tables(db)
             before=migration._data_digest(db,tables)
         result=migration.migrate(state,apply=True)
-        self.assertEqual((result["from_version"],result["to_version"]),(21,27))
+        self.assertEqual((result["from_version"],result["to_version"]),(21,28))
         with open_installation(state) as (_,db):
             self.assertEqual(migration._data_digest(db,tables,renamed=True),before)
             self.assertEqual(db.execute("SELECT count(*) FROM admission_audit").fetchone()[0],0)
@@ -418,7 +418,7 @@ class RegistryMigrationTest(unittest.TestCase):
             logical_before=migration._data_digest(db,logical)
         plan=migration.migrate(state)
         self.assertEqual(plan["from_version"],23)
-        self.assertEqual(plan["to_version"],27)
+        self.assertEqual(plan["to_version"],28)
         self.assertEqual(plan["leases_requeued"],0)
         result=migration.migrate(state,apply=True)
         with sqlite3.connect(result["backup"]) as backup:
@@ -533,6 +533,37 @@ class RegistryMigrationTest(unittest.TestCase):
             view=Scheduler(Library(i,db),clock=lambda:now).list(LOCAL_OWNER)[0]
             self.assertEqual(view["acceptance"]["by_post_type"],{
                 "post":{"accepted":0,"discovered":2},"reply":{"accepted":0,"discovered":1},"unknown":{"accepted":0,"discovered":0}})
+
+
+    def test_v27_archive_upgrade_preserves_populated_live_checkpoint(self):
+        from docsrc.connectors.base import ScheduleDefinition
+        from docsrc.connectors.scheduler import Scheduler
+        from docsrc.core.commands import LOCAL_OWNER
+        from docsrc.core.library import Library
+        from test_connectors import NOW as INSTANT, FEED
+        # First build a real populated registry. Remove exactly the new v28
+        # objects to reconstruct genuine v27 DDL, not just its user_version.
+        migration.migrate(self.state,apply=True)
+        with open_installation(self.state) as (i,db):
+            s=Scheduler(Library(i,db),get=lambda *_:FEED,clock=lambda:INSTANT)
+            item=s.configure(LOCAL_OWNER,ScheduleDefinition(kind="rss",initial_mode="available",
+                settings={"endpoint":"https://example.org/feed"}))
+            self.assertIsNone(s.poll(LOCAL_OWNER,item["id"])["error_code"])
+        with sqlite3.connect(self.path) as db:
+            with db:
+                db.execute("DROP INDEX connector_archives_due")
+                db.execute("DROP TABLE connector_archives")
+                db.execute("DROP TABLE archive_provider_quota")
+                db.execute("PRAGMA user_version=27")
+            self.assertEqual(migration._objects(db),migration._schemas()[0][27])
+            tables=migration._tables(db)
+            before=migration._data_digest(db,tables)
+        result=migration.migrate(self.state,apply=True)
+        self.assertEqual((result["from_version"],result["to_version"]),(27,28))
+        with sqlite3.connect(self.path) as db:
+            self.assertEqual(migration._data_digest(db,tables),before)
+            self.assertEqual(db.execute("SELECT count(*) FROM connector_archives").fetchone()[0],0)
+            self.assertEqual(db.execute("SELECT count(*) FROM archive_provider_quota").fetchone()[0],0)
 
 
 if __name__ == "__main__":
