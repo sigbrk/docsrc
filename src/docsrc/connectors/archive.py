@@ -14,6 +14,7 @@ from uuid import uuid4
 
 from docsrc.core.commands import Actor, Conflict
 from docsrc.core.io_steps import IO
+from docsrc.core.models import fingerprint
 from . import watch_schedule as ws, twitter_schedule as ts
 from .base import PollBudgetExceeded
 from .substack_archive import SubstackHistory
@@ -40,7 +41,7 @@ def quota(db, provider, now):
     data = dict(row) if row else dict(provider=provider, requests_per_hour=DEFAULT_REQUESTS_PER_HOUR,
         share_percent=DEFAULT_SHARE_PERCENT, window_hour=hour, archive_attempts=0, live_attempts=0,
         next_archive_at=None, pause_until=None)
-    if data["window_hour"] != hour:
+    if data["window_hour"] < hour:
         data.update(window_hour=hour, archive_attempts=0, live_attempts=0)
     return data
 
@@ -74,9 +75,23 @@ def set_quota(db, provider, now, requests_per_hour, share_percent):
             or not 1 <= requests_per_hour <= 3600 or type(share_percent) is not int
             or not 0 <= share_percent <= 100):
         raise ValueError("Invalid archive capacity or share.")
-    if share_percent and requests_per_hour * share_percent < 100:
-        raise ValueError("Archive allocation is below one request per hour. Increase capacity or share, or set share to zero.")
+    old = quota_view(db, provider, now)
+    capacity = min(requests_per_hour, old["provider_pacing_limit"])
+    limit = capacity * share_percent // 100
+    if share_percent and not limit:
+        raise ValueError("Archive allocation is below one request per hour at the current provider pacing limit. Increase capacity or share, or set share to zero.")
     data = quota(db, provider, now)
+    # Keep already charged calls and any real provider cooldown, but revise
+    # the spacing imposed by the previous allocation instead of leaving a
+    # newly increased share blocked for up to an hour.
+    if limit and limit != old["archive_limit"] and data["next_archive_at"]:
+        previous = datetime.fromisoformat(data["next_archive_at"])
+        candidate = now + timedelta(seconds=3600 / limit)
+        if old["archive_limit"]:
+            candidate = previous - timedelta(seconds=3600 / old["archive_limit"]) + timedelta(seconds=3600 / limit)
+        else:
+            candidate = min(candidate, previous)
+        data["next_archive_at"] = stamp(max(now, candidate))
     data.update(requests_per_hour=requests_per_hour, share_percent=share_percent)
     with db:
         store_quota(db, data)
@@ -150,15 +165,36 @@ class ArchiveManager:
         return self.db.execute("SELECT * FROM connector_archives WHERE instance_id=? AND source_key=?",
                                (instance_id, source_key)).fetchone()
 
+    def _has_intake(self, instance_id, job_id, post_id):
+        return self.db.execute("""SELECT 1 FROM requests WHERE collection=
+            (SELECT collection FROM connector_instances WHERE id=?) AND actor=? AND id=?""",
+            (instance_id,"archive-"+job_id,"post-"+fingerprint([post_id]))).fetchone() is not None
+
     def view(self, instance_id, source_key):
-        row = self.row(instance_id, source_key)
+        # Status polling must not load or serialize the private checkpoint's
+        # potentially large pending timeline/API bytes on every refresh.
+        row = self.db.execute("""SELECT job_id,revision,status,due_at,
+            json_extract(state,'$.anchor') AS started_at,
+            json_extract(state,'$.oldest_at') AS oldest_at,
+            json_extract(state,'$.counts') AS counts,
+            json_extract(state,'$.last_error') AS last_error,
+            json_array_length(state,'$.pending') AS pending,
+            json_extract(state,'$.pending[0].id') AS pending_id,
+            coalesce(json_extract(state,'$.waiting_for_quota'),0) AS waiting_for_quota,
+            coalesce(json_extract(state,'$.pages'),0) AS pages,
+            coalesce(json_extract(state,'$.focal_only'),0) AS focal_only,
+            coalesce(json_extract(state,'$.skipped_failed'),0) AS skipped_failed
+            FROM connector_archives WHERE instance_id=? AND source_key=?""",
+            (instance_id,source_key)).fetchone()
         if row is None:
             return None
-        state = json.loads(row["state"])
-        return {"job_id": row["job_id"], "revision": row["revision"], "status": row["status"],
-                "started_at": state["anchor"], "oldest_at": state.get("oldest_at"),
-                "counts": state["counts"], "last_error": state.get("last_error"),
-                "pending": len(state["pending"]), "due_at": row["due_at"]}
+        fields=dict(row)
+        pending_id=fields.pop("pending_id")
+        return {**fields, "counts":json.loads(row["counts"]),
+                "last_error":json.loads(row["last_error"]) if row["last_error"] else None,
+                "waiting_for_quota":bool(row["waiting_for_quota"]),
+                "can_skip":bool(row["status"]=="paused" and row["last_error"] and pending_id is not None
+                                and not self._has_intake(instance_id,row["job_id"],pending_id))}
 
     def remove_missing(self, instance_id, config):
         keys = {ws.member_key(a) for a in config.accounts}
@@ -195,15 +231,28 @@ class ArchiveManager:
             else:
                 transitions = {"archive_pause": ("running", "paused"),
                                "archive_resume": ("paused", "running"),
+                               "archive_skip": ("paused", "running"),
                                "archive_cancel": (("running", "paused"), "cancelled")}
                 before, after = transitions[action]
                 if row is None or row["status"] not in ((before,) if isinstance(before, str) else before):
                     raise Conflict("Archive is not in the required state; refresh.")
                 state = json.loads(row["state"])
+                if action=="archive_skip":
+                    if not state["pending"] or not state.get("last_error"):
+                        raise Conflict("Only a failed pending post can be skipped.")
+                    if self._has_intake(instance_id,row["job_id"],state["pending"][0]["id"]):
+                        raise Conflict("This post has a saved or pending intake. Resolve the intake or identity conflict and resume instead of skipping it.")
+                    entry=state["pending"].pop(0)
+                    state["counts"]["skipped"]+=1
+                    state["skipped_failed"]=state.get("skipped_failed",0)+1
+                    oldest=state.get("oldest_at")
+                    if oldest is None or datetime.fromisoformat(entry["date"])<datetime.fromisoformat(oldest):
+                        state["oldest_at"]=entry["date"]
                 if after == "cancelled":
                     state["pending"] = []
                 if after == "running":
                     state.pop("last_error", None)
+                    state.pop("waiting_for_quota",None)
                 self.db.execute("""UPDATE connector_archives SET revision=revision+1,status=?,due_at=?,state=?
                     WHERE instance_id=? AND source_key=?""", (after, now, encoded(state), instance_id, source_key))
         return self.scheduler._view(self.scheduler._row(instance_id))
@@ -213,16 +262,19 @@ class ArchiveManager:
             return None
         # Round robin by oldest last attempted slice, across all collections.
         now = self.clock()
-        rows = self.db.execute("""SELECT a.*,i.collection,i.generation,i.config_revision,i.definition
+        rows = self.db.execute("""SELECT a.instance_id,a.source_key,i.collection,i.generation,i.config_revision
             FROM connector_archives a JOIN connector_instances i ON i.id=a.instance_id
             WHERE a.status='running' AND a.due_at<=? AND i.enabled=1
             AND NOT EXISTS (SELECT 1 FROM collection_transfers t WHERE t.collection=i.collection)
             AND NOT EXISTS (SELECT 1 FROM connector_batches b WHERE b.instance_id=i.id)
             AND NOT EXISTS (SELECT 1 FROM connector_runtime r WHERE r.instance_id=i.id AND r.lease_until>?)
             ORDER BY coalesce(json_extract(a.state,'$.last_step_at'),a.due_at),a.instance_id,a.source_key""", (stamp(now),stamp(now))).fetchall()
-        for row in rows:
-            if row["collection"] not in actor.collections:
+        for candidate in rows:
+            if candidate["collection"] not in actor.collections:
                 continue
+            # Read one checkpoint at a time; do not materialize every
+            # author's pending evidence merely to find the next due job.
+            row={**dict(candidate),**dict(self.row(candidate["instance_id"],candidate["source_key"]))}
             connector = self.scheduler._row(row["instance_id"])
             definition, config, _, _ = self.scheduler._watch_state(connector)
             if definition.kind not in PROVIDERS:
@@ -282,7 +334,13 @@ class ArchiveManager:
                 transient = isinstance(error, (NetworkFailure, OSError)) and not isinstance(error, HTTPError)
                 transient = transient or isinstance(error, HTTPError) and (error.code == 429 or 500 <= error.code <= 599)
                 status = "running" if transient else "paused"
-                due = stamp(self.clock() + timedelta(seconds=definition.interval_seconds))
+                # Rate limiting already supplied a shared retry time.
+                # Do not turn a five-minute cooldown into a day-long wait
+                # just because live monitoring has a daily interval.
+                instant=self.clock()
+                due = (quota_view(self.db,definition.kind,instant)["available_at"]
+                       if isinstance(error,HTTPError) and error.code==429
+                       else stamp(instant+timedelta(seconds=definition.interval_seconds)))
             # A control/configuration change invalidates the entire old step.
             # Quota reservations remain charged even when results are discarded.
             if self.matches(row):

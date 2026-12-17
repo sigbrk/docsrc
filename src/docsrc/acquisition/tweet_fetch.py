@@ -49,9 +49,9 @@ def live_http(url: str, *, media: bool = False, retries: int = 2,
             current = clean_url(url)
             for _ in range(4):
                 live_check_http_url(current, media)
+                if on_attempt is not None:
+                    on_attempt(current)
                 try:
-                    if on_attempt is not None:
-                        on_attempt(current)
                     data = fetch(current, limit, urlsplit(current).hostname or '',
                                  allow_redirects=True, http_errors=True,
                                  user_agent="ingest-source/1.0 (local tweet archive)",

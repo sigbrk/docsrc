@@ -140,6 +140,11 @@ def _identity_set(library: Library, source) -> set[DocumentIdentity]:
     for row in db.execute("""SELECT o.observed_namespace,o.observed_external_id FROM observations o
         JOIN versions v ON v.id=o.version_id WHERE v.document_id=?""",(source["id"],)):
         values.add(DocumentIdentity(row[0],row[1]))
+    # A previously ingested Substack preview may have a non-URL RSS GUID.
+    # Fence its independently verified canonical archive key before purging
+    # the only evidence linking it to that URL.
+    from docsrc.connectors.substack_archive import verified_deleted_post_urls
+    values.update(verified_deleted_post_urls(library,source,values))
     return values
 
 
@@ -417,9 +422,10 @@ def delete(library: Library, actor: Actor, document_id: str, digest: str, collec
         # evidence. Remove it as part of the suppression fence, even in a
         # paused job, and invalidate any in-flight archive result.
         digests=set(plan["identity_digests"])
-        for row in db.execute("""SELECT a.* FROM connector_archives a JOIN connector_instances i
+        for row in db.execute("""SELECT a.instance_id,a.source_key FROM connector_archives a JOIN connector_instances i
                                  ON a.instance_id=i.id WHERE i.collection=?""",(collection,)).fetchall():
-            state=json.loads(row["state"])
+            state=json.loads(db.execute("SELECT state FROM connector_archives WHERE instance_id=? AND source_key=?",
+                         (row["instance_id"],row["source_key"])).fetchone()[0])
             remaining=[entry for entry in state["pending"] if entry.get("identity_digest") not in digests]
             removed=len(state["pending"])-len(remaining)
             if removed:

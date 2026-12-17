@@ -10,15 +10,17 @@ from urllib.error import HTTPError
 from urllib.parse import urlencode, urlsplit
 import xml.etree.ElementTree as ET
 
+from docsrc.acquisition.render import plain_html
 from docsrc.acquisition.substack import (
     GATED_AUDIENCES, KNOWN_AUDIENCES, SubstackAccessError, parse_post, post_endpoint, verify_body,
 )
-from docsrc.core.commands import Actor, IntakeRequest
+from docsrc.core.commands import Actor, CoreError, IntakeRequest
+from docsrc.core.filesystem import verify
 from docsrc.core.models import AdmissionPolicy, Artifact, DocumentIdentity, DocumentMetadata, fingerprint
 from docsrc.core.retention import suppressed
-from .base import HistoricalStep, PollLimits, scoped_fetch
-from .rss import _details, feed_item_identity, item_key
-from .substack import LIKELY_PAID_PREVIEW, _terminal_preview, article_packet
+from .base import HistoricalStep, PollBudgetExceeded, PollLimits, scoped_fetch
+from .rss import CONTENT, _details, _text, feed_item_identity, item_key
+from .substack import LIKELY_PAID_PREVIEW, _terminal_preview, article_packet, publication_feed
 
 
 def url_identity(canonical):
@@ -34,11 +36,55 @@ def has_article(db, source):
                            (source["current_version_id"],)).fetchone())
 
 
+def article_post_ids(db, source):
+    """IDs corroborated by observations of the current exact HTML body."""
+    rows = db.execute("""SELECT o.detail FROM observations o JOIN versions v ON v.id=o.version_id
+            JOIN artifacts a ON a.version_id=v.id AND a.role='original' AND a.name='substack-post.html'
+            JOIN artifacts current ON current.version_id=? AND current.role='original' AND current.name=a.name
+              AND current.sha256=a.sha256
+            WHERE v.document_id=? AND o.producer IN ('substack-subscriber','substack-archive')""",
+            (source["current_version_id"],source["id"])).fetchall()
+    return {int(m[1]) for row in rows if (m:=re.search(r"\bpost_id=(\d+);",row["detail"]))}
+
 def canonical_or_none(url, host):
     try:
         return post_endpoint(url, host)[0]
     except (ValueError, TypeError, AttributeError):
         return None
+
+
+def verified_deleted_post_urls(library, source, identities):
+    """Derive the stable archive URL from exact accepted RSS item evidence.
+
+    An arbitrary document URL is not sufficient: the serialized item must
+    reproduce a known feed-scoped identity for this source. This also covers
+    withdrawn previews and earlier revisions without mutating their aliases.
+    """
+    result=set()
+    if not any(identity.namespace=="feed_item" for identity in identities):
+        return result
+    for row in library.db.execute("""SELECT a.path,a.sha256,a.size FROM artifacts a
+        JOIN versions v ON a.version_id=v.id WHERE v.document_id=?
+        AND a.role='provider_record' AND a.name='item.xml'""",(source["id"],)):
+        try:
+            node=ET.fromstring(verify(library._path(row["path"]),row["sha256"],row["size"]))
+            metadata,_,_=_details(node)
+            host=urlsplit(metadata.source_url or "").hostname or ""
+            canonical=canonical_or_none(metadata.source_url,host)
+            if canonical is None:
+                continue
+            feed=publication_feed("https://"+host+"/feed")
+            if feed_item_identity(feed,item_key(node)) not in identities:
+                continue
+            alias=url_identity(canonical)
+            existing=library._document(source["collection"],alias)
+            if (existing is None or existing["id"]==source["id"]) and not suppressed(library.db,source["collection"],[alias]):
+                result.add(alias)
+        except (CoreError,OSError,ValueError,TypeError,ET.ParseError):
+            # The ordinary deletion manifest still detects corrupt/missing
+            # registered bytes. Never infer an alias from unverifiable XML.
+            continue
+    return result
 
 
 def parse_page(raw, host, limit):
@@ -103,7 +149,12 @@ class SubstackHistory:
 
     @staticmethod
     def initial_checkpoint():
-        return {"offset": 0, "overlap": None}
+        return {"offset": 0, "overlap": None, "pages": 0}
+
+    def listing_size(self,state):
+        # The first page has no overlap record; do not exceed the
+        # configured item budget merely to reserve a future overlap slot.
+        return self.page_size if state["overlap"] is not None else min(self.page_size,self.definition.budget.items)
 
     def fetch(self, url, size, *, authenticated=False, listing=False):
         limits = PollLimits(**self.definition.budget.model_dump())
@@ -155,16 +206,11 @@ class SubstackHistory:
         # A slug can be reused. A previously acquired body must establish
         # the same provider ID, not just the same publication URL. Include
         # metadata-only revisions reusing exactly the original HTML asset.
-        rows = self.db.execute("""SELECT o.detail FROM observations o JOIN versions v ON v.id=o.version_id
-            JOIN artifacts a ON a.version_id=v.id AND a.role='original' AND a.name='substack-post.html'
-            JOIN artifacts current ON current.version_id=? AND current.role='original' AND current.name=a.name
-              AND current.sha256=a.sha256
-            WHERE v.document_id=? AND o.producer IN ('substack-subscriber','substack-archive')""",
-            (source["current_version_id"],source["id"])).fetchall()
-        ids = {int(m[1]) for row in rows if (m:=re.search(r"\bpost_id=(\d+);",row["detail"]))}
+        ids = article_post_ids(self.db, source)
         if ids != {entry["id"]}:
             raise SubstackAccessError("The saved Substack article and archive listing do not establish the same post ID. "
                                       "Inspect the saved source before resuming.")
+        self.lib._verify_version(source["current_version_id"])
         self.bind(source, entry)
 
     def settle(self, state, outcome):
@@ -174,8 +220,10 @@ class SubstackHistory:
 
     def prepare(self, state):
         if not state["pending"]:
+            if state.get("pages",0)>=self.publication.archive_max_pages:
+                raise PollBudgetExceeded("Historical publication page limit reached. Increase the maximum archive pages and resume.")
             url = "https://" + self.host + "/api/v1/archive?" + urlencode(
-                {"sort": "new", "offset": state["offset"], "limit": self.page_size})
+                {"sort": "new", "offset": state["offset"], "limit": self.listing_size(state)})
             return HistoricalStep(lambda: ("page", self.fetch(url,
                 min(self.publication.max_feed_bytes, self.definition.budget.bytes),
                 authenticated=self.publication.acquisition == "subscriber", listing=True)))
@@ -220,7 +268,7 @@ class SubstackHistory:
     def accept(self, state, result):
         phase, raw = result
         if phase == "page":
-            page = parse_page(raw, self.host, self.page_size)
+            page = parse_page(raw, self.host, self.listing_size(state))
             overlap = state["overlap"]
             overlap_index = next((i for i,e in enumerate(page) if e["id"]==overlap), None)
             if overlap is not None:
@@ -231,12 +279,18 @@ class SubstackHistory:
                     raise SubstackAccessError("Publication archive changed during pagination. Cancel and start archival again; "
                                               "already saved articles will be reused.")
             new = page[overlap_index+1:] if overlap is not None else page
+            state["pages"]=state.get("pages",0)+1
             if not new:
                 if overlap_index is not None and overlap_index > 0:
+                    marker=fingerprint([e["id"] for e in page])
+                    if state.get("empty_overlap")==marker:
+                        raise SubstackAccessError("Publication archive pagination repeated the same page without new posts. Resume to retry, or cancel and start again.")
+                    state["empty_overlap"]=marker
                     state["offset"] += overlap_index
                     return
                 state["finished"] = True
                 return
+            state.pop("empty_overlap",None)
             state["pending"] = [e for e in new if datetime.fromisoformat(e["date"]) <= datetime.fromisoformat(state["anchor"])]
             state["offset"] += len(page) - 1
             state["overlap"] = page[-1]["id"]
@@ -290,11 +344,64 @@ class SubstackHistory:
         self.settle(state, "saved" if receipt.status == "saved" else "existing")
 
 
+def _preview_text(node, canonical):
+    metadata,text,_=_details(node)
+    text=" ".join(text.split())
+    html=_text(node,CONTENT+"encoded","description")
+    if _terminal_preview(html,canonical) and text.casefold().endswith("read more"):
+        text=text[:-len("read more")].rstrip()
+    return metadata.title,text
+
+
+def _changed_preview(scheduler,actor,source,item,canonical,collection):
+    # A new RSS GUID or tracking link alone is not an article change.
+    current=next((asset for asset in item.input.assets
+                  if asset.role=="provider_record" and asset.name=="item.xml"),None)
+    if current is None:
+        return False
+    latest=_preview_text(ET.fromstring(current.data),canonical)
+    if scheduler.db.execute("""SELECT 1 FROM artifacts WHERE version_id=?
+        AND role='provider_record' AND name='item.xml'""",(source["current_version_id"],)).fetchone():
+        previous=scheduler.library.read_artifact(actor,source["id"],source["current_version_id"],
+                    "provider_record","item.xml",collection)
+        return latest!=_preview_text(ET.fromstring(previous),canonical)
+    # Archive-only article: compare the available public prefix with the
+    # already verified full body, never manufacture an RSS revision from
+    # the different retrieval format.
+    full=scheduler.library.read_artifact(actor,source["id"],source["current_version_id"],
+                "original","substack-post.html",collection).decode()
+    title=json.loads(scheduler.db.execute("SELECT metadata FROM versions WHERE id=?",
+                        (source["current_version_id"],)).fetchone()[0])["title"]
+    return latest[0]!=title or bool(latest[1] and not " ".join(plain_html(full).split()).startswith(latest[1]))
+
+
+def _article_source(scheduler,lease,canonical):
+    collection=lease.definition.collection
+    source=scheduler.library._document(collection,url_identity(canonical))
+    if source is None:
+        # Save can commit before separate archive alias bookkeeping.
+        source=scheduler.library._document(collection,feed_item_identity(lease.author_key,canonical))
+        if source is not None and not has_article(scheduler.db,source):
+            source=None
+    return source
+
+
+def _noop_key(source,item):
+    return fingerprint([source["id"],source["current_version_id"],item.provider_item_id,item.revision_key])
+
+
 def reconcile_live(scheduler, lease, result):
-    """Keep an archived article from being replaced by a subsequent RSS preview."""
+    """Keep an archived article from being replaced by a subsequent RSS preview.
+
+    A changed public preview may still trigger normal verified subscriber
+    acquisition. Unchanged previews do not trigger repeated fetches or offers.
+    """
     host = urlsplit(lease.author_key).hostname
     collection = lease.definition.collection
     actor = Actor("connector-" + lease.generation, frozenset({collection}), can_save=True, can_manage_identity=True)
+    subscriber=(lease.definition.kind=="substack" and lease.definition.settings["feeds"][0]["acquisition"]=="subscriber")
+    runtime=json.loads(scheduler._row(lease.instance_id)["counts"])
+    noops=set(runtime.get("archive_rss_noops",[]))
     items = []
     for item in result.items:
         canonical = canonical_or_none(item.metadata.source_url, host)
@@ -302,17 +409,68 @@ def reconcile_live(scheduler, lease, result):
             items.append(item)
             continue
         identity = url_identity(canonical)
-        source = scheduler.library._document(collection, identity)
+        if suppressed(scheduler.db,collection,[identity,item.identity]):
+            continue
+        source = _article_source(scheduler,lease,canonical)
         if source is None:
-            # Preserve deletion fences for a later feed GUID/canonical alias.
-            if suppressed(scheduler.db, collection, [identity]):
-                continue
             items.append(item)
             continue
-        if source["visibility"] != "active" or suppressed(scheduler.db, collection, [item.identity]):
+        if source["visibility"] != "active":
             continue
-        scheduler.library.add_alias(actor, source["id"], item.identity,
-                                    "Verified same-publication archive and RSS post URL.", collection)
         if not has_article(scheduler.db, source):
+            scheduler.library.add_alias(actor, source["id"], item.identity,
+                                        "Verified same-publication archive and RSS post URL.", collection)
             items.append(item)
+        elif (subscriber and _noop_key(source,item) not in noops
+              and _changed_preview(scheduler,actor,source,item,canonical,collection)):
+            # Verify the newly retrieved native ID before binding a new GUID.
+            items.append(item)
+        else:
+            scheduler.library.add_alias(actor,source["id"],identity,
+                                        "Verified same-publication article and canonical URL.",collection)
     return replace(result, items=tuple(items))
+
+
+def reconcile_subscriber_update(scheduler,lease,result):
+    """Fence a live update against the native ID of an existing article."""
+    host=urlsplit(lease.author_key).hostname
+    collection=lease.definition.collection
+    actor=Actor("connector-"+lease.generation,frozenset({collection}),can_save=True,can_manage_identity=True)
+    items=[]
+    noops=[]
+    for item in result.items:
+        if item.change!="upsert" or getattr(getattr(item.input,"provenance",None),"producer",None)!="substack-subscriber":
+            items.append(item)
+            continue
+        canonical=canonical_or_none(item.metadata.source_url,host)
+        if canonical is None:
+            items.append(item)
+            continue
+        source=_article_source(scheduler,lease,canonical)
+        if source is None or source["visibility"]!="active" or not has_article(scheduler.db,source):
+            items.append(item)
+            continue
+        post=re.search(r"\bpost_id=(\d+);",item.input.provenance.detail)
+        if post is None or article_post_ids(scheduler.db,source)!={int(post[1])}:
+            raise SubstackAccessError("The subscriber response's native post identity differs from the previously archived article. Check the publication before retrying; the saved article was not replaced.")
+        for identity in (item.identity,url_identity(canonical),native_identity(host,int(post[1]))):
+            scheduler.library.add_alias(actor,source["id"],identity,
+                                        "Verified same-publication subscriber post ID and canonical URL.",collection)
+        current=scheduler.db.execute("""SELECT sha256 FROM artifacts WHERE version_id=?
+            AND role='original' AND name='substack-post.html'""",(source["current_version_id"],)).fetchone()
+        body=next((a for a in item.input.assets if a.role=="original" and a.name=="substack-post.html"),None)
+        if body is not None and body.digest==current["sha256"]:
+            scheduler.library._verify_version(source["current_version_id"])
+            noops.append(_noop_key(source,item))
+        else:
+            items.append(item)
+    if noops:
+        # A new source version invalidates the key automatically. Bound the
+        # cache by the ordinary configured item budget across this connector.
+        root=json.loads(scheduler._row(lease.instance_id)["counts"])
+        root["archive_rss_noops"]=list(dict.fromkeys([*root.get("archive_rss_noops",[]),*noops]))[-lease.definition.budget.items:]
+        with scheduler.db:
+            scheduler._fence(lease)
+            scheduler.db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",
+                                 (json.dumps(root,sort_keys=True,separators=(",",":")),lease.instance_id))
+    return replace(result,items=tuple(items))

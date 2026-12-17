@@ -1455,11 +1455,15 @@ function archiveControls(section,item,source,desired,localBusy){
   if(!Object.prototype.hasOwnProperty.call(source,"archive"))return;
   const job=source.archive;
   if(job){
-    const status=job.status==="running"&&!item.enabled?"Waiting for connector resume":humanLabel(job.status);
+    const status=job.status!=="running"?humanLabel(job.status):!item.enabled?"Waiting for connector resume":
+      job.waiting_for_quota?"Waiting for quota":job.last_error?"Waiting to retry":"Running";
     connectorFacts(section,[["Historical archive",status],
       ["Archived",formatNumber(job.counts.saved)+" saved · "+formatNumber(job.counts.existing)+" already saved · "+formatNumber(job.counts.skipped)+" skipped"],
-      ...(job.oldest_at?[["Oldest processed",shortDate(job.oldest_at)]]:[])]);
-    if(job.counts.skipped)quietText(section,item.definition.kind==="twitter"?"Skipped: previously removed or withdrawn posts.":"Skipped: gated posts without subscriber acquisition, or previously removed sources.");
+      ...(job.oldest_at?[["Oldest processed",shortDate(job.oldest_at)]]:[]),
+      ...(job.status==="running"&&item.enabled&&(job.waiting_for_quota||job.last_error)&&Date.parse(job.due_at)>Date.now()?[["Next check",shortDate(job.due_at)]]:[])]);
+    if(job.focal_only)quietText(section,formatNumber(job.focal_only)+" "+(job.focal_only===1?"post":"posts")+" saved from verified timeline evidence because thread retrieval was unavailable.");
+    if(job.counts.skipped>(job.skipped_failed||0))quietText(section,item.definition.kind==="twitter"?"Skipped: previously removed or withdrawn posts.":"Skipped: gated posts without subscriber acquisition, or previously removed sources.");
+    if(job.skipped_failed)quietText(section,formatNumber(job.skipped_failed)+" failed "+(job.skipped_failed===1?"post":"posts")+" skipped manually.");
     if(job.last_error)quietText(section,connectorDiagnostic(job.last_error.code,job.last_error.detail)).classList.add("connector-author-error");
   }
   const tools=panelActions(section);
@@ -1470,6 +1474,10 @@ function archiveControls(section,item,source,desired,localBusy){
     start.onclick=report(()=>confirmArchive(item,source,desired));
   }else{
     action(job.status==="running"?"Pause archive":"Resume archive",job.status==="running"?"archive_pause":"archive_resume");
+    if(job.can_skip){
+      const skip=action("Skip failed post & resume","archive_skip");
+      skip.title="Leave this failed post out of this job and continue with the next post. Starting a new job can retry it.";
+    }
     action("Cancel archive","archive_cancel").title="Stop this historical job; already saved sources remain.";
   }
 }
@@ -3627,8 +3635,10 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
         description:"Maximum XML feed response bytes, also constrained by the connector's total poll size. Default 8M unless configured on the server."});
       const maxItem=byteSlider(row,"Max feed item size",value.max_item_bytes,{optional:true,
         description:"Maximum serialized XML item size. Default 2M unless configured on the server."});
-      let skipPreviews,maxArticle;
+      let skipPreviews,maxArticle,archivePages;
       if(substack){
+        archivePages=choiceSlider(row,"Maximum archive pages",[1,10,25,50,100,250,500,900,1000,2000,5000,10000],
+          value.archive_max_pages??900,v=>formatNumber(v));
         maxArticle=byteSlider(row,"Max article size",value.max_article_bytes,{optional:true,
           description:"Maximum article response bytes for subscriber retrieval and historical archival. Default 1M unless configured on the server."});
         skipPreviews=control(row,"Skip likely paid previews",value.skip_paid_previews??false,{type:"checkbox"});
@@ -3675,7 +3685,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
           poll_interval_seconds:interval.value?Math.round(Number(interval.value)*60):null,
           acquisition:acquisition.value,max_feed_bytes:maxFeed.read()??undefined,
           max_item_bytes:maxItem.read()??undefined,
-          ...(substack?{skip_paid_previews:skipPreviews.checked,max_article_bytes:maxArticle.input.disabled?value.max_article_bytes:maxArticle.read()??undefined}:{}),
+          ...(substack?{skip_paid_previews:skipPreviews.checked,max_article_bytes:maxArticle.input.disabled?value.max_article_bytes:maxArticle.read()??undefined,archive_max_pages:archivePages.read()}:{}),
           monitoring_reason:reason.value,source_identity:source(),
           admission:null,policy:policy(),author_policies:{},author_overrides:Object.fromEntries(pairs)};
       }};

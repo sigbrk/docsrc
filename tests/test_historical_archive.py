@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 
@@ -278,3 +279,209 @@ class ArchiveTest(unittest.TestCase):
             job=self.step(s,0)
             self.assertEqual(job["counts"]["skipped"],1,job)
             self.assertEqual(db.execute("SELECT count(*) FROM documents").fetchone()[0],0)
+
+    def test_quota_change_reschedules_without_erasing_usage(self):
+        with open_installation(self.state) as (_,db):
+            archive.set_quota(db,"substack",NOW,10,10)
+            self.assertTrue(archive.reserve(db,"substack",NOW))
+            later=NOW+timedelta(minutes=10)
+            view=archive.set_quota(db,"substack",later,120,10)
+            self.assertEqual(view["archive_attempts"],1)
+            self.assertEqual(view["available_at"],archive.stamp(later))
+            self.assertTrue(archive.reserve(db,"substack",later))
+            reduced=archive.set_quota(db,"substack",later,100,5)
+            self.assertEqual(reduced["archive_attempts"],2)
+            self.assertEqual(reduced["available_at"],archive.stamp(later+timedelta(minutes=12)))
+
+    def test_429_retries_on_provider_cooldown_not_daily_poll(self):
+        with open_installation(self.state) as (i,db):
+            s=self.scheduler(Library(i,db))
+            item=self.configure(s,subscriber=False)
+            s.poll(LOCAL_OWNER,item["id"])
+            self.action(s,s.list(LOCAL_OWNER)[0],"archive_start")
+            def limited(url,*_):
+                raise HTTPError(url,429,"rate limited",{"Retry-After":"900"},None)
+            s.get=limited
+            job=self.step(s,0)
+            self.assertEqual(job["status"],"running")
+            self.assertEqual(job["due_at"],archive.stamp(self.now+timedelta(minutes=15)))
+            s.get=self.get
+            job=self.step(s,15)
+            self.assertEqual(job["pending"],2,job)
+
+    def test_preview_deleted_before_archive_is_suppressed_by_canonical_url(self):
+        from docsrc.core.deletion import delete,plan_delete
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);s=self.scheduler(lib)
+            item=self.configure(s,subscriber=False)
+            saved=s.poll(LOCAL_OWNER,item["id"])
+            self.assertEqual(saved["counts"].get("saved"),1)
+            source=db.execute("SELECT id FROM documents").fetchone()[0]
+            delete(lib,LOCAL_OWNER,source,plan_delete(lib,LOCAL_OWNER,source)["digest"])
+            definition=ScheduleDefinition.model_validate(saved["definition"])
+            definition.settings["feeds"][0]["acquisition"]="subscriber"
+            item=s.configure(LOCAL_OWNER,definition,expected_revision=saved["revision"])
+            self.archive_records=self.archive_records[:1]
+            self.action(s,item,"archive_start")
+            self.calls.clear()
+            self.step(s,0)
+            job=self.step(s,0)
+            self.assertEqual(job["counts"]["skipped"],1,job)
+            self.assertEqual(len(self.calls),1)
+            self.assertEqual(db.execute("SELECT count(*) FROM documents").fetchone()[0],0)
+            self.rss=preview_feed(f"<p>{PREVIEW}</p>",key="changed-guid")
+            self.assertIsNone(s.poll(LOCAL_OWNER,item["id"])["error_code"])
+            self.assertEqual(db.execute("SELECT count(*) FROM documents").fetchone()[0],0)
+
+    def test_repeated_listing_and_page_ceiling_are_recoverable(self):
+        with open_installation(self.state) as (i,db):
+            s=self.scheduler(Library(i,db))
+            item=self.configure(s,subscriber=False)
+            s.poll(LOCAL_OWNER,item["id"])
+            definition=ScheduleDefinition.model_validate(item["definition"])
+            definition.settings["feeds"][0]["archive_max_pages"]=1
+            item=s.configure(LOCAL_OWNER,definition,expected_revision=item["revision"])
+            self.action(s,item,"archive_start")
+            self.step(s,0);self.step(s,0);self.step(s,5)
+            job=self.step(s,5)
+            self.assertEqual(job["status"],"paused")
+            self.assertIn("maximum archive pages",job["last_error"]["detail"])
+            item=s.list(LOCAL_OWNER)[0]
+            definition.settings["feeds"][0]["archive_max_pages"]=10
+            item=s.configure(LOCAL_OWNER,definition,expected_revision=item["revision"])
+            self.action(s,item,"archive_resume")
+            # A provider ignoring offset must not be looped indefinitely.
+            s.get=lambda *_:json.dumps(self.archive_records).encode()
+            self.step(s,0)
+            job=self.step(s,5)
+            self.assertEqual(job["status"],"paused")
+            self.assertIn("repeated the same page",job["last_error"]["detail"])
+
+    def test_failed_post_can_be_skipped_without_losing_remainder(self):
+        with open_installation(self.state) as (i,db):
+            s=self.scheduler(Library(i,db))
+            item=self.configure(s,subscriber=True)
+            s.poll(LOCAL_OWNER,item["id"])
+            self.archive_records=[self.entry(43,"missing","everyone",1),self.archive_records[1]]
+            original_get=self.get
+            def get(url,*args):
+                if url.endswith("/missing"):
+                    raise HTTPError(url,404,"not found",None,None)
+                return original_get(url,*args)
+            s.get=get
+            self.action(s,s.list(LOCAL_OWNER)[0],"archive_start")
+            self.step(s,0)
+            job=self.step(s,5)
+            self.assertEqual(job["status"],"paused",job)
+            self.assertEqual(job["pending"],2)
+            self.assertTrue(job["can_skip"])
+            self.action(s,s.list(LOCAL_OWNER)[0],"archive_skip")
+            job=self.step(s,5)
+            self.assertEqual(job["counts"]["saved"],1)
+            self.assertEqual(job["counts"]["skipped"],1)
+            self.assertEqual(job["skipped_failed"],1)
+            self.assertEqual(self.step(s,5)["status"],"completed")
+
+    def test_saved_post_with_unfinished_identity_binding_cannot_be_skipped(self):
+        with open_installation(self.state) as (i,db):
+            s=self.scheduler(Library(i,db))
+            item=self.configure(s,subscriber=True)
+            s.poll(LOCAL_OWNER,item["id"])
+            self.archive_records=self.archive_records[1:]
+            self.action(s,s.list(LOCAL_OWNER)[0],"archive_start")
+            self.step(s,0)
+            with patch.object(archive.SubstackHistory,"bind",side_effect=Conflict("Identity conflict")):
+                job=self.step(s,5)
+            self.assertEqual(job["status"],"paused",job)
+            self.assertEqual(job["pending"],1)
+            self.assertFalse(job["can_skip"])
+            self.assertEqual(db.execute("SELECT count(*) FROM documents").fetchone()[0],2)
+            with self.assertRaisesRegex(Conflict,"saved or pending intake"):
+                self.action(s,s.list(LOCAL_OWNER)[0],"archive_skip")
+            self.action(s,s.list(LOCAL_OWNER)[0],"archive_resume")
+            self.assertEqual(self.step(s,0)["counts"]["saved"],1)
+
+    def test_live_changed_preview_can_update_archived_article_but_not_reused_slug(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);s=self.scheduler(lib)
+            item=self.configure(s)
+            self.assertIsNone(s.poll(LOCAL_OWNER,item["id"])["error_code"])
+            self.archive_records=self.archive_records[:1]
+            self.action(s,s.list(LOCAL_OWNER)[0],"archive_start")
+            self.step(s,0);self.step(s,0);self.step(s,5)
+            original=db.execute("SELECT id,current_version_id FROM documents").fetchone()
+            revised_preview="The revised beginning of this article."
+            revised_body=revised_preview+" The rest of this revised article provides several important new conclusions."
+            self.rss=preview_feed(f"<p>{revised_preview}</p>",key="changed")
+            self.paid_response=response(revised_body,wordcount=len(revised_body.split()))
+            updated=s.poll(LOCAL_OWNER,item["id"])
+            self.assertIsNone(updated["error_code"],updated)
+            current=db.execute("SELECT id,current_version_id FROM documents").fetchone()
+            self.assertEqual(current["id"],original["id"])
+            self.assertNotEqual(current["current_version_id"],original["current_version_id"])
+            self.assertIn(revised_body.encode(),lib.read_artifact(LOCAL_OWNER,current["id"],None,"original","substack-post.html"))
+            # A new provider ID at the same URL must never overwrite history.
+            self.rss=preview_feed("<p>Different article</p>",key="new-id")
+            self.paid_response=response(BODY,id=99)
+            bad=s.poll(LOCAL_OWNER,item["id"])
+            self.assertEqual(bad["error_code"],"substack_access_unverified",bad)
+            self.assertEqual(db.execute("SELECT current_version_id FROM documents").fetchone()[0],current["current_version_id"])
+
+    def test_archive_only_article_is_in_monitored_source_library_filter(self):
+        from docsrc.core.catalog import Catalog
+        from docsrc.core import source_directory
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);s=self.scheduler(lib)
+            item=self.configure(s,subscriber=False)
+            s.poll(LOCAL_OWNER,item["id"])
+            self.archive_records=[self.archive_records[1]]
+            item=self.action(s,s.list(LOCAL_OWNER)[0],"archive_start")
+            self.step(s,0);self.step(s,5);self.step(s,5)
+            ident=source_directory.list_sources(db,LOCAL_OWNER,"reference")["items"][0]["id"]
+            result=Catalog(lib).search(LOCAL_OWNER,monitored_source=ident)
+            self.assertEqual(result["total"],2,result)
+
+    def test_changed_preview_with_same_body_does_not_deliver_or_refetch(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);s=self.scheduler(lib)
+            item=self.configure(s)
+            s.poll(LOCAL_OWNER,item["id"])
+            self.archive_records=self.archive_records[:1]
+            self.action(s,s.list(LOCAL_OWNER)[0],"archive_start")
+            self.step(s,0);self.step(s,0);self.step(s,5)
+            active=delivery.create_subscription(lib,LOCAL_OWNER,"reference","reader","from_now")
+            original=db.execute("SELECT current_version_id FROM documents").fetchone()[0]
+            self.rss=preview_feed("<p>The beginning of the article. The remaining discussion</p>",key="changed-preview-only")
+            self.calls.clear()
+            first=s.poll(LOCAL_OWNER,item["id"])
+            self.assertIsNone(first["error_code"],first)
+            self.assertEqual(len(self.calls),2)
+            self.assertEqual(db.execute("SELECT current_version_id FROM documents").fetchone()[0],original)
+            self.assertEqual(db.execute("SELECT count(*) FROM consumer_deliveries WHERE subscription_id=?",(active["id"],)).fetchone()[0],0)
+            self.calls.clear()
+            second=s.poll(LOCAL_OWNER,item["id"])
+            self.assertIsNone(second["error_code"],second)
+            self.assertEqual(self.calls,[A])
+
+    def test_first_page_respects_item_budget(self):
+        with open_installation(self.state) as (i,db):
+            s=self.scheduler(Library(i,db))
+            item=self.configure(s,subscriber=False)
+            s.poll(LOCAL_OWNER,item["id"])
+            definition=ScheduleDefinition.model_validate(item["definition"])
+            definition.budget.items=1
+            item=s.configure(LOCAL_OWNER,definition,expected_revision=item["revision"])
+            self.action(s,item,"archive_start")
+            self.assertEqual(self.step(s,0)["pending"],1)
+            self.step(s,0)
+            self.assertEqual(self.step(s,5)["pending"],1)
+
+    def test_clock_rewind_does_not_reset_charged_quota(self):
+        with open_installation(self.state) as (_,db):
+            archive.set_quota(db,"substack",NOW,20,10)
+            self.assertTrue(archive.reserve(db,"substack",NOW))
+            before=NOW-timedelta(hours=1)
+            self.assertEqual(archive.quota_view(db,"substack",before)["archive_attempts"],1)
+            archive.live_attempt(db,"substack",before)
+            self.assertEqual(archive.quota_view(db,"substack",NOW)["archive_attempts"],1)
+            self.assertEqual(archive.quota_view(db,"substack",NOW)["live_attempts"],1)

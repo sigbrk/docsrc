@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 import json
 import re
 
@@ -41,17 +42,25 @@ class SourceFilter:
     def document(self, collection: str) -> tuple[str, list]:
         direct, direct_args = self.receipt("r", "coalesce(q.parent_id,r.id)")
         staged, staged_args = self.receipt("sr")
+        # Historical articles have no live connector receipt. Their verified,
+        # durable canonical alias is bound to the exact publication /feed
+        # endpoint, independent of which archive job originally saved them.
+        publication_prefixes=[locator[:-len("/feed")]+"/p/" for locator in self.feed_locators
+                              if urlsplit(locator).path=="/feed"]
         return f"""(EXISTS (SELECT 1 FROM tweet_match_index t
                   WHERE t.document_id=s.id AND t.author_key IN (SELECT value FROM json_each(?)))
             OR (c.kind!='tweet' AND EXISTS (SELECT 1 FROM library_authors u
                   WHERE u.document_id=s.id AND u.author_key IN (SELECT value FROM json_each(?))))
+            OR EXISTS (SELECT 1 FROM document_aliases a,json_each(?) p
+                       WHERE a.document_id=s.id AND a.collection=s.collection
+                       AND a.namespace='substack_post_url' AND instr(a.external_id,p.value)=1)
             OR s.id IN (SELECT original.document_id FROM requests r JOIN versions original ON original.id=r.version_id
                 LEFT JOIN acquisition_requests q ON (q.collection,q.actor,q.id)=(r.collection,r.actor,r.id)
                 WHERE r.collection=? AND
                 ({direct} OR EXISTS (SELECT 1 FROM stage_candidates st JOIN stage_requests sr
                   ON (sr.collection,sr.candidate_id)=(st.collection,st.id)
                   WHERE (st.collection,st.promotion_actor,st.promotion_id)=(r.collection,r.actor,q.parent_id)
-                  AND {staged}))))""", [json.dumps(self.handles),json.dumps(self.names),collection,*direct_args,*staged_args]
+                  AND {staged}))))""", [json.dumps(self.handles),json.dumps(self.names),json.dumps(publication_prefixes),collection,*direct_args,*staged_args]
 
     def candidate(self) -> tuple[str, list]:
         receipt, args = self.receipt("sr")

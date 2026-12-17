@@ -650,6 +650,7 @@ async function assertConnectorPanels(group,watchList){
     await subPublication.getByRole("button",{name:"Edit",exact:true}).click();
     const subEditor=subPublication.locator(".connector-inline-editor");
     await subEditor.getByLabel("Acquisition",{exact:true}).selectOption("subscriber");
+    assert.equal(await subEditor.getByLabel("Maximum archive pages",{exact:true}).getAttribute("aria-valuetext"),"900");
     const preciseLimit=subEditor.getByLabel("Max article size",{exact:true});
     assert.equal(await preciseLimit.getAttribute("aria-valuetext"),(3*mib+1).toLocaleString()+" bytes");
     assert.equal(await preciseLimit.locator("..").locator("output").textContent(),"3M");
@@ -2199,7 +2200,7 @@ async function assertConnectorPanels(group,watchList){
     await leafTag.waitFor();
     assert.equal(await parentTag.locator(".library-tag-count").textContent(),"2");
     assert.equal(await leafTag.locator(".library-tag-count").textContent(),"1");
-    assert.equal(await parentTag.locator(".library-tag-count").getAttribute("title"),"2 documents including descendants");
+    assert.equal(await parentTag.locator(".library-tag-count").getAttribute("title"),"2 sources including descendants");
     assert.equal(await tagTree.getByRole("button",{name:/^Expand /}).count(),0);
     await page.locator("#library-tag-origin").selectOption("semantic");
     await tagTree.getByRole("button",{name:"Select tag batch-delete-fixture",exact:true}).waitFor({state:"detached"});

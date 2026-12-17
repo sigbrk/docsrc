@@ -229,3 +229,36 @@ class TwitterHistoryTest(unittest.TestCase):
             self.step(s)
             self.assertEqual(self.step(s)["status"],"completed")
             self.assertEqual(db.execute("SELECT count(*) FROM documents").fetchone()[0],1)
+
+    def test_unavailable_thread_preserves_verified_focal_and_continues(self):
+        def terminal(url,size,host):
+            if "/statuses?" in url:
+                return self.get(url,size,host)
+            self.calls.append(urlsplit(url).path)
+            raise HTTPError(url,404,"missing",None,None)
+        with open_installation(self.root) as (i,db):
+            s=Scheduler(Library(i,db),clock=lambda:self.now,get=terminal)
+            self.action(s,self.configure(s),"archive_start")
+            self.step(s);self.step(s)
+            self.step(s,5);self.step(s)
+            self.step(s,5)
+            job=self.step(s)
+            self.assertEqual(job["counts"]["saved"],1,job)
+            self.assertEqual(job["focal_only"],1)
+            self.assertEqual(self.calls,["/2/profile/Fixture/statuses","/2/thread/42","/i/status/42"])
+            self.assertEqual(db.execute("SELECT count(*) FROM admission_delivery_blocks").fetchone()[0],1)
+
+    def test_configured_thread_setting_updates_retained_item(self):
+        with open_installation(self.root) as (i,db):
+            s=self.scheduler(Library(i,db))
+            self.action(s,self.configure(s),"archive_start")
+            self.step(s);self.step(s)
+            item=self.action(s,s.list(LOCAL_OWNER)[0],"archive_pause")
+            definition=ScheduleDefinition.model_validate(item["definition"])
+            definition.settings["accounts"][0]["include_thread"]=False
+            item=s.configure(LOCAL_OWNER,definition,expected_revision=item["revision"])
+            self.action(s,item,"archive_resume")
+            job=self.step(s)
+            self.assertEqual(job["counts"]["saved"],1,job)
+            self.assertEqual(job["focal_only"],0)
+            self.assertEqual(len(self.calls),1)

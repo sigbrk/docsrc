@@ -44,6 +44,7 @@ class SubstackPublication(RSSFeed):
     acquisition: Literal["provider_record", "fetch_link", "bookmark_link", "subscriber"] = "provider_record"
     skip_paid_previews: bool = False
     max_article_bytes: int = Field(default_factory=default_post_bytes, ge=1, le=MAX_EXACT_JSON_INTEGER)
+    archive_max_pages: int = Field(default=900,ge=1,le=10000)
 
     @field_validator("endpoint")
     @classmethod

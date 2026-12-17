@@ -48,7 +48,7 @@ from .rss import receipt_key as rss_receipt_key, publication_date as rss_publica
 from .twitter import TwitterSettings
 from .substack import subscriber_revision
 from . import archive
-from .substack_archive import reconcile_live
+from .substack_archive import reconcile_live, reconcile_subscriber_update
 from docsrc.acquisition.tweet_timeline import canonical_author, TimelinePaginationStalled, enrich_reply_observation
 
 MAX_CONFIG_BYTES=512*1024
@@ -1543,7 +1543,11 @@ class Scheduler:
         def attempt(_url):
             def commit():
                 self._fence(lease)
-                archive.live_attempt(self.db,"twitter",self.clock())
+                now=self.clock()
+                _,pause=ts.provider_timing(self.db,now)
+                if pause:
+                    raise HTTPError("https://api.fxtwitter.com",429,"rate limited",None,None)
+                archive.live_attempt(self.db,"twitter",now)
                 with self.db:
                     ts.note_request(self.db,lease.instance_id,self.clock())
             mutate(commit)
@@ -1730,9 +1734,12 @@ class Scheduler:
                         self._record_timeline_outcome(lease,success=True)
                     result=yield from self._reply_observations(lease,result,get)
                 if lease.definition.kind in ws.FEED_KINDS:
+                    self._fence(lease)
                     result=reconcile_live(self,lease,result)
                 if subscriber:
                     result=yield from self._subscriber_observations(lease,result,adapter,config.feeds[0],get)
+                    self._fence(lease)
+                    result=reconcile_subscriber_update(self,lease,result)
                 elif lease.definition.kind=="substack":
                     # Disabling subscriber acquisition must not downgrade
                     # an already acquired version of the same RSS item.
@@ -1772,7 +1779,7 @@ class Scheduler:
         results=[]
         for id in self.due(limit=limit,collections=actor.collections):
             results.append((yield from self.poll_steps(actor,id,manual=False,mutate=mutate)))
-        if len(results)<limit:
+        if len(results)<limit and not self.due(limit=1,collections=actor.collections):
             historical=yield from self.archives.run_step(actor)
             if historical is not None:
                 results.append(historical)

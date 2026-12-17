@@ -202,7 +202,7 @@ class ConnectorConfigInput(Strict):
 
 class ConnectorControlInput(Strict):
     revision: int=Field(ge=1)
-    action: str=Field(pattern=r"^(pause|resume|poll|discard_pending|delete|archive_start|archive_pause|archive_resume|archive_cancel)$")
+    action: str=Field(pattern=r"^(pause|resume|poll|discard_pending|delete|archive_start|archive_pause|archive_resume|archive_skip|archive_cancel)$")
     digest: str | None=Field(default=None,pattern=r"^[0-9a-f]{64}$")
     generation: str | None=Field(default=None,pattern=r"^[0-9a-f]{32}$")
     author_url: str | None=Field(default=None,max_length=2048)

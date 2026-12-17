@@ -8,6 +8,7 @@ request. Media/caption acquisition happens only once the API inputs are ready.
 from __future__ import annotations
 
 import base64
+from dataclasses import replace
 from datetime import datetime, timezone
 import json
 import time
@@ -124,11 +125,16 @@ class TwitterHistory:
         if self.db.execute("SELECT 1 FROM requests WHERE collection=? AND actor=? AND id=?",
                            (self.collection,self.actor.id,rid)).fetchone():
             receipt=self.lib.receipt(self.actor,self.collection,rid)
+            if receipt.status=="saved" and self.db.execute("""SELECT 1 FROM observations
+                WHERE actor=? AND collection=? AND request_id=? AND detail=?""",
+                (self.actor.id,self.collection,rid,"fxtwitter-timeline; historical thread unavailable")).fetchone():
+                state["focal_only"]=state.get("focal_only",0)+1
             self._settle(state,"saved" if receipt.status=="saved" else "existing")
             return True
         # Historical acquisition never downgrades a current accepted status
         # (including richer threads, screenshots, or prior media choices).
         if source is not None:
+            self.lib._verify_version(source["current_version_id"])
             self._settle(state,"existing")
             return True
         return False
@@ -142,6 +148,12 @@ class TwitterHistory:
         if self._existing(state):
             return None
         entry=state["pending"][0]
+        # Source settings are prospective, even for a retained page. The
+        # exact timeline evidence remains immutable, but a user can disable
+        # threads or change media preferences and resume this same job.
+        if not self.account.include_thread:
+            entry.pop("responses",None)
+            entry.pop("next_request",None)
         responses=entry.get("responses",{})
         if need:=entry.get("next_request"):
             if len(responses)>=self.definition.budget.requests:
@@ -165,7 +177,10 @@ class TwitterHistory:
             return HistoricalStep(get)
 
         def render():
-            request=decode_request_bytes(entry["request"],{k:_decode_blob(v) for k,v in entry["blobs"].items()})
+            request=replace(decode_request_bytes(entry["request"],{k:_decode_blob(v) for k,v in entry["blobs"].items()}),
+                tweet_thread=self.account.include_thread,tweet_media=self.account.media or self.config.default_media,
+                tweet_image_max_bytes=self.account.image_max_bytes,tweet_video_max_bytes=self.account.video_max_bytes,
+                tweet_caption_language=self.account.caption_language)
             # Validate all cached bytes before entering the producer's
             # best-effort provider fallback paths.
             cached={}
@@ -175,7 +190,7 @@ class TwitterHistory:
                     continue
                 data=_decode_blob(response["data"])
                 if len(data)!=response["size"] or sha256(data)!=response["sha256"]:
-                    raise PollBudgetExceeded("Historical tweet checkpoint evidence changed.")
+                    raise TwitterArchiveError("Stored historical tweet response evidence failed verification. Cancel and restart the archive to retrieve it again.")
                 cached[url]=data
             if sum(map(len,cached.values()))>self.definition.budget.bytes:
                 raise PollBudgetExceeded("Historical tweet response-size budget exhausted.")
@@ -191,10 +206,21 @@ class TwitterHistory:
                 if "error" in response:
                     raise HTTPError(url,response["error"],"provider HTTP error",None,None)
                 return cached[url]
+            focal_only=False
             try:
                 packet=produce(request,tweet_transport=transport,tweet_replay=True)
             except TweetRequestNeeded as need:
-                return ("need",{"url":need.url,"limit":need.limit})
+                if request.tweet_thread and urlsplit(need.url).hostname=="publish.twitter.com":
+                    # FxTwitter could not supply the focal/thread response.
+                    # Unlike arbitrary URL acquisition, history already has
+                    # verified timeline evidence. Prefer those exact bytes
+                    # to an unverified oEmbed excerpt or a permanently
+                    # stalled job. The shared producer labels partial coverage.
+                    packet=produce(replace(request,tweet_thread=False),tweet_transport=transport,tweet_replay=True)
+                    packet=replace(packet,provenance=replace(packet.provenance,detail="fxtwitter-timeline; historical thread unavailable"))
+                    focal_only=True
+                else:
+                    return ("need",{"url":need.url,"limit":need.limit})
             except ValueError:
                 return ("invalid",None)
             if (not isinstance(packet,DocumentPacket) or packet.identity!=self._identity(entry)
@@ -202,7 +228,7 @@ class TwitterHistory:
                     or packet.metadata.published_at is None
                     or datetime.fromisoformat(packet.metadata.published_at)!=datetime.fromisoformat(entry["date"]).replace(microsecond=0)):
                 return ("invalid",None)
-            return ("packet",packet)
+            return ("focal_packet" if focal_only else "packet",packet)
         return HistoricalStep(render,provider_request=False)
 
     def accept(self,state,result):
@@ -241,7 +267,7 @@ class TwitterHistory:
         if phase=="invalid":
             entry.pop("responses",None)
             entry.pop("next_request",None)
-            raise TwitterArchiveError("Historical tweet response could not be verified against the timeline author, status and date. Resume to retry, or restart with thread retrieval disabled to save verified focal posts.")
+            raise TwitterArchiveError("Historical tweet response could not be verified against the timeline author, status and date. Resume to retry, or disable thread retrieval in the author settings and resume to save verified focal posts.")
         if phase=="need":
             entry["next_request"]=value
             return
@@ -253,8 +279,10 @@ class TwitterHistory:
                 {"size":len(data),"sha256":sha256(data),"data":_encode_blob(data)})
             entry.pop("next_request")
             return
-        if phase!="packet":
+        if phase not in {"packet","focal_packet"}:
             raise TwitterArchiveError("Unexpected historical tweet result. Resume to retry.")
         receipt=self.lib.save(self.actor,IntakeRequest(self._request_id(entry),self.collection,
             AdmissionPolicy.AUTO_SAVE,value),delivery_enabled=False)
+        if phase=="focal_packet" and receipt.status=="saved":
+            state["focal_only"]=state.get("focal_only",0)+1
         self._settle(state,"saved" if receipt.status=="saved" else "existing")
