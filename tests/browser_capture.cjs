@@ -129,7 +129,8 @@ async function waitUntil(check, description, timeout=30000) {
     await consumer.getByText("Delivery settings",{exact:true}).click();
     await consumer.getByLabel("Receive",{exact:true}).selectOption("relevant");
     await consumer.getByRole("button",{name:"Save future delivery settings",exact:true}).click();
-    await consumer.getByText("Relevant documents · New documents only",{exact:true}).waitFor();
+    await consumer.locator(".connector-facts dd").filter({hasText:/^Relevant documents$/}).waitFor();
+    await consumer.locator(".connector-facts dd").filter({hasText:/^New documents only$/}).waitFor();
     await consumer.getByText("Connect an external consumer",{exact:true}).click();
     await consumer.getByRole("button",{name:"Create consumer token",exact:true}).click();
     const token=consumer.getByLabel("Consumer token",{exact:true});

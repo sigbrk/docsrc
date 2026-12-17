@@ -490,6 +490,19 @@ class Handler(BaseHTTPRequestHandler):
         route=unscoped_route(self.path)
         if route is None:
             return False
+        if route=="/api/v2/connectors/configure":
+            # Only URL resolution can suspend a configuration command. Keep
+            # canonical-ID and ordinary policy changes on the mutation lane.
+            self._buffered_body=self._body()
+            try:
+                definition=ConnectorConfigInput.model_validate_json(self._buffered_body).definition
+                if definition.kind=="youtube":
+                    from docsrc.connectors.youtube import CHANNEL_ID,YouTubeSettings
+                    config=YouTubeSettings.model_validate(definition.settings,context={"resolve_channel_urls":True})
+                    return any(not CHANNEL_ID.fullmatch(channel.channel_id) for channel in config.channels)
+            except (ValueError,TypeError):
+                pass  # The writer returns the usual authorization/validation error.
+            return False
         if route=="/api/v2/connectors/author-origin-preview":
             self._buffered_body=self._body(MAX_REQUEST)
             return True

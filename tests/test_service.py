@@ -1170,7 +1170,7 @@ serve(Path(sys.argv[1]),port=0,authentication="required")
         self.assertEqual(self.http("GET","/api/v2/index/author-review",headers=self.bearer())[0],403)
         self.login()
         result=self.owner_call("GET","/api/v2/index/author-review?view=all")
-        self.assertEqual(result,{"items":[],"next_offset":None,"unresolved":0,"mapped":0,"known_accounts":0})
+        self.assertEqual(result,{"items":[],"total":0,"next_offset":None,"unresolved":0,"mapped":0,"known_accounts":0})
 
     def test_capture_eviction_receipt_and_owner_configuration(self):
         self.start()
@@ -1568,6 +1568,24 @@ serve(state,0,authentication="required")
 
 
 class CaptureCoreTest(unittest.TestCase):
+    def test_connector_configuration_uses_io_lane_only_for_channel_lookup(self):
+        from docsrc.server.http import Handler
+        for path in ("/api/v2/connectors/configure",
+                     "/api/v2/collections/reference/connectors/configure"):
+            for locator,expected in (("https://www.youtube.com/@TraderXO/streams?si=x",True),
+                                     ("UC"+"a"*22,False),
+                                     ("https://www.youtube.com/channel/UC"+"a"*22,False),
+                                     ("https://example.com/not-youtube",False)):
+                with self.subTest(path=path,locator=locator):
+                    handler=object.__new__(Handler)
+                    handler.command="POST"
+                    handler.path=path
+                    body=json.dumps({"definition":{"kind":"youtube","settings":{
+                        "channels":[{"channel_id":locator}]}}}).encode()
+                    handler._body=lambda:body
+                    self.assertIs(handler._network_mutation(),expected)
+                    self.assertEqual(handler._buffered_body,body)
+
     def test_service_failure_logs_safe_reference_without_private_exception_text(self):
         from contextlib import redirect_stderr
         import io
