@@ -293,11 +293,12 @@ function clearableSearch(input,onClear=null){
   if(!input.hasAttribute("placeholder"))input.placeholder=" ";
   const wrap=document.createElement("span");wrap.className="clearable-search";
   input.before(wrap);wrap.append(input);
-  const clear=button(wrap,"×",()=>{
+  const clear=button(wrap,"",()=>{
     input.value="";input.dispatchEvent(new Event("input",{bubbles:true}));
     input.dispatchEvent(new Event("change",{bubbles:true}));input.focus();
     if(onClear)onClear();else input.form?.requestSubmit();
   },"search-clear");
+  const icon=append(clear,"span","");icon.className="search-clear-icon";icon.setAttribute("aria-hidden","true");
   const name=input.getAttribute("aria-label")||input.closest("label")?.firstChild?.textContent.trim()||"search";
   clear.setAttribute("aria-label","Clear "+name.toLowerCase());clear.title="Clear "+name.toLowerCase();
 }
@@ -2063,9 +2064,24 @@ function authorHasCoverage(author){
   // Keep the scheduler checkpoint but do not present it as post coverage.
   return !!author.last_completed_end&&(author.intake_progress?.discovered??author.acceptance?.discovered??0)>0;
 }
+function effectiveWatchPolicy(author,item){
+  const definition=author.queued_addition?editableConnectorDefinition(item):item.definition;
+  if(!author.queued_addition&&item.classifier_revision===connectorClassifier?.revision&&author.effective_policy)
+    return author.effective_policy;
+  const source=definition.settings.accounts.find(a=>a.author_url.toLowerCase()===author.author_url.toLowerCase());
+  return source?resolveSourcePolicy(connectorPolicy(definition),source.policy??legacySourcePolicy(source.admission)):null;
+}
 const authorFilters=[
   ["all","All authors","Show all monitored authors",()=>true],
   ["priority","Priority","Authors marked for priority monitoring",a=>!!a.priority],
+  ["archive-only","Archive only","Effective policy permits archival but not delivery",(a,item)=>{
+    const policy=effectiveWatchPolicy(a,item);
+    return !!policy&&policy.archive!=="none"&&!policy.delivery_enabled;
+  }],
+  ["forward-only","Forward only","Effective policy permits delivery but never archives automatically (transient)",(a,item)=>{
+    const policy=effectiveWatchPolicy(a,item);
+    return !!policy&&policy.archive==="none"&&policy.delivery_enabled;
+  }],
   ["signal","High signal",p=>"At least "+formatNumber(p.minimum)+" resolved items; ≥"+p.high+"% accepted",(a,_,p)=>authorSignal(a,p)>=p.high/100],
   ["noise","High noise",p=>"At least "+formatNumber(p.minimum)+" resolved items; ≤"+p.noise+"% accepted",(a,_,p)=>authorSignal(a,p)<=p.noise/100],
   ["behind","Behind coverage","Coverage lag exceeds twice the current poll interval or 15 minutes, whichever is greater",
@@ -2080,6 +2096,17 @@ function authorSignal(a,preferences=authorSignalSettings()){
   return resolved>=preferences.minimum?accepted/resolved:NaN;
 }
 function orderAuthors(authors,order){
+  if(order==="added-asc"||order==="added-desc"){
+    // Membership creation is independent of the last successful poll.
+    // Queued additions are newer than active memberships; ties preserve configured order.
+    return [...authors].sort((a,b)=>{
+      if(!!a.queued_addition!==!!b.queued_addition)
+        return (a.queued_addition?1:-1)*(order==="added-asc"?1:-1);
+      const x=Date.parse(a.monitoring_started_at),y=Date.parse(b.monitoring_started_at);
+      if(!Number.isFinite(x)||!Number.isFinite(y))return Number.isFinite(y)-Number.isFinite(x);
+      return order==="added-asc"?x-y:y-x;
+    });
+  }
   if(order!=="acceptance-desc"&&order!=="acceptance-asc")return authors;
   const rate=a=>a.acceptance?.discovered>0?a.acceptance.accepted/a.acceptance.discovered:null;
   return [...authors].sort((a,b)=>{
@@ -2290,11 +2317,11 @@ function renderConnectorsContent(items,force=false){
       }
       const orderLabel=append(filterBar,"label","Sort");orderLabel.className="author-order";
       const order=append(orderLabel,"select","");order.setAttribute("aria-label","Sort monitored authors");
-      for(const [value,label] of [["configured","Configured order"],["acceptance-desc","Acceptance rate ↓"],["acceptance-asc","Acceptance rate ↑"]]){
+      for(const [value,label] of [["configured","Configured order"],["added-asc","Added: oldest first"],["added-desc","Added: newest first"],["acceptance-desc","Acceptance rate ↓"],["acceptance-asc","Acceptance rate ↑"]]){
         const option=append(order,"option",label);option.value=value;
       }
       order.value=connectorAuthorOrder.get(item.generation)||"configured";
-      order.title="Order by the displayed accepted / discovered rate; authors without discoveries come last.";
+      order.title="Sort by when the author was added to this watch list, or by accepted / discovered rate. Authors without discoveries come last for rate sorting.";
       order.onchange=()=>{connectorAuthorOrder.set(item.generation,order.value);renderConnectors(connectorItems,true);};
       const group=append(row,"div","");group.className="watched-authors";
       const pausedSection=append(row,"details","");pausedSection.className="paused-authors";pausedSection.open=openPausedAuthors.has(item.generation);
@@ -2319,8 +2346,25 @@ function renderConnectorsContent(items,force=false){
           priority?(account.priority?"Normal monitoring selected.":"Priority monitoring enabled."):
           account.enabled?"Author paused.":"Author resumed.";
       };
-      for(const author of orderAuthors(item.authors,order.value)){
+      function renderQueuedAuthor(queued){
+        const a=append(queued.enabled?group:pausedGroup,"section","");a.className="watched-author";
+        a.dataset.author=queued.author_url;a.dataset.undoKey="author:"+item.generation+":"+queued.author_url;
+        const {header:authorHeader,identity:heading}=panelHeading(a,"@"+queued.author_url.split("/").pop());
+        badge(heading,"Addition queued","warn");
+        if(queued.priority)badge(heading,"Priority","neutral");
+        const edit=button(authorHeader,"Edit",()=>authorEditor(item,queued,a,authorHeader.nextSibling));edit.classList.add("author-edit-trigger");edit.dataset.scrollKey="author-edit:"+authorDraftKey(item,queued.author_url);
+        edit.dataset.authorDraftKey=authorDraftKey(item,queued.author_url);
+        const tools=panelActions(a);
+        const remove=button(tools,"Remove author",()=>queuePendingAction("Removing @"+queued.author_url.split("/").pop(),[a.dataset.undoKey],"author_remove",{generation:item.generation,revision:editableConnectorRevision(item),author_url:queued.author_url}),"danger");
+        remove.disabled=desired.settings.accounts.length<=1;
+        const draft=authorDrafts.get(authorDraftKey(item,queued.author_url));
+        if(draft)a.insertBefore(draft.panel,authorHeader.nextSibling);
+      }
+      const queuedAuthors=desired.settings.accounts.filter(x=>!item.authors.some(a=>a.author_url.toLowerCase()===x.author_url.toLowerCase()))
+        .map(a=>({...a,queued_addition:true}));
+      for(const author of orderAuthors([...item.authors,...queuedAuthors],order.value)){
         if(!selectedFilter[3](author,item,signalSettings)&&!authorDrafts.has(authorDraftKey(item,author.author_url)))continue;
+        if(author.queued_addition){renderQueuedAuthor(author);continue;}
         const a=append(author.enabled?group:pausedGroup,"section","");a.className="watched-author";
         a.dataset.author=author.author_url;a.dataset.undoKey="author:"+item.generation+":"+author.author_url;
         const {header:authorHeader,identity:heading}=panelHeading(a,"@"+author.author_url.split("/").pop());
@@ -2347,8 +2391,7 @@ function renderConnectorsContent(items,force=false){
         const source=definition.settings.accounts.find(x=>x.author_url===author.author_url);
         if(source){
           renderAuthorOrigin(a,source.discovery_context,item.generation+":"+author.author_url);
-          const policy=item.classifier_revision===connectorClassifier?.revision&&author.effective_policy?
-            author.effective_policy:resolveSourcePolicy(connectorPolicy(definition),source.policy??legacySourcePolicy(source.admission));
+          const policy=effectiveWatchPolicy(author,item);
           const replyMode=author.reply_mode||(source.include_replies===false?"disabled":source.reply_criteria||"selective");
           context.push("Replies: "+(policy.archive==="all"?(replyMode==="disabled"?"No":"Yes"):humanLabel(replyMode)),policyLine(policy));
         }
@@ -2408,21 +2451,6 @@ function renderConnectorsContent(items,force=false){
           for(const editor of draft.panel.querySelectorAll(".classifier-policy-editor,.author-provider-fields"))
             editor.dispatchEvent(new Event("policyrefresh"));
         }
-      }
-      for(const queued of desired.settings.accounts.filter(x=>!item.authors.some(a=>a.author_url.toLowerCase()===x.author_url.toLowerCase()))){
-        if(!selectedFilter[3](queued,item,signalSettings)&&!authorDrafts.has(authorDraftKey(item,queued.author_url)))continue;
-        const a=append(queued.enabled?group:pausedGroup,"section","");a.className="watched-author";
-        a.dataset.author=queued.author_url;a.dataset.undoKey="author:"+item.generation+":"+queued.author_url;
-        const {header:authorHeader,identity:heading}=panelHeading(a,"@"+queued.author_url.split("/").pop());
-        badge(heading,"Addition queued","warn");
-        if(queued.priority)badge(heading,"Priority","neutral");
-        const edit=button(authorHeader,"Edit",()=>authorEditor(item,queued,a,authorHeader.nextSibling));edit.classList.add("author-edit-trigger");edit.dataset.scrollKey="author-edit:"+authorDraftKey(item,queued.author_url);
-        edit.dataset.authorDraftKey=authorDraftKey(item,queued.author_url);
-        const tools=panelActions(a);
-        const remove=button(tools,"Remove author",()=>queuePendingAction("Removing @"+queued.author_url.split("/").pop(),[a.dataset.undoKey],"author_remove",{generation:item.generation,revision:editableConnectorRevision(item),author_url:queued.author_url}),"danger");
-        remove.disabled=desired.settings.accounts.length<=1;
-        const draft=authorDrafts.get(authorDraftKey(item,queued.author_url));
-        if(draft)a.insertBefore(draft.panel,authorHeader.nextSibling);
       }
       if(!group.children.length&&selectedFilter[0]!=="all")quietText(group,"No active authors match this filter.");
       pausedTitle.textContent="Paused authors ("+pausedGroup.children.length+")";
@@ -3035,7 +3063,6 @@ function chooseInput(){
   const input=captureInput(),image=input.kind==="image";
   field("snapshot-locator").hidden=input.kind!=="snapshot";
   field("capture-note").disabled=image||captureBusy;
-  field("confidence").disabled=image||captureBusy;
   field("kind").disabled=image||captureBusy;
   field("snapshot-url").disabled=captureBusy||input.kind!=="snapshot";
   field("input-detection").textContent={
@@ -3177,8 +3204,7 @@ field("capture").onsubmit=report(async()=>{
       body={requested_destination:field("dest").value,sensitivity:field("sensitivity").value,
         filename:input.file.name,media_type:input.file.type,content_base64:data,handling_intent:handling,profile:"image"};
     }else{
-      const item={item_id:"entry",kind:"web_capture",handling_intent:handling,
-        user_assessment:{confidence:field("confidence").value}};
+      const item={item_id:"entry",kind:"web_capture",handling_intent:handling};
       if(kind==="text")Object.assign(item,{text:value,capture_intent:"content_only",acquisition_policy:"none"});
       else if(kind==="snapshot")Object.assign(item,{locator:input.locator,capture_intent:"page",acquisition_policy:"none",
         snapshot:{scope:"article_extract",format:"text",content:value,extractor:"dashboard",extractor_version:"1",truncated:false,warnings:[]}});
@@ -4391,7 +4417,7 @@ async function loadStageCard(card){
       }
     }
     for(const note of item.capture_annotations||[]){
-      append(metadata,"p","Human confidence: "+note.confidence);
+      if(note.confidence&&note.confidence!=="unassessed")append(metadata,"p","Human confidence: "+note.confidence);
       if(note.note)append(metadata,"pre",note.note);
       if(note.rationale)append(metadata,"pre",note.rationale);
     }

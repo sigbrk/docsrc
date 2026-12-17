@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import re
 import tempfile
+from datetime import datetime, timedelta, timezone
 
 from playwright.sync_api import sync_playwright
 from docsrc.connectors.base import ScheduleDefinition
@@ -25,14 +26,26 @@ with tempfile.TemporaryDirectory() as root:
         lib=Library(installation,db)
         # Real successful empty timeline page: an empty window still has a
         # completed-through timestamp, but no discovered posts.
-        scheduler=Scheduler(lib,get=lambda *_:json.dumps({"code":200,"results":[],"cursor":{"top":None,"bottom":None}}).encode())
-        configured=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",settings={
-            "accounts":[{"author_url":f"https://x.com/Fixture{i}","enabled":i<10,"priority":i in {1,10}} for i in range(12)]}))
+        now=datetime(2026,12,15,10,tzinfo=timezone.utc)
+        scheduler=Scheduler(lib,clock=lambda:now,get=lambda *_:json.dumps({"code":200,"results":[],"cursor":{"top":None,"bottom":None}}).encode())
+        accounts=[{"author_url":f"https://x.com/Fixture{i}","enabled":i<10,"priority":i in {1,10},
+                   **({"policy":{"delivery_enabled":False}} if i in {2,10} else
+                      {"policy":{"archive":"none"}} if i in {3,11} else
+                      {"policy":{"archive":"none","delivery_enabled":False}} if i==4 else {})} for i in range(12)]
+        # Start some memberships earlier but configure the final list in its
+        # original order; creation order must not be inferred from array index.
+        definition=ScheduleDefinition(kind="twitter",settings={"accounts":[accounts[i] for i in (1,2,10)]})
+        configured=scheduler.configure(LOCAL_OWNER,definition)
+        now+=timedelta(hours=1)
+        configured=scheduler.configure(LOCAL_OWNER,definition.model_copy(update={"settings":{"accounts":accounts}}),
+                                       expected_revision=configured["revision"])
         scheduler.control(LOCAL_OWNER,"reference-twitter",configured["revision"],enabled=True)
         item=scheduler.poll(LOCAL_OWNER,"reference-twitter",author_url="https://x.com/Fixture1")
         empty=item["authors"][1]
         assert empty["last_completed_end"] and empty["last_success"]
         assert empty["intake_progress"]["discovered"]==0
+        assert empty["monitoring_started_at"] < item["authors"][0]["monitoring_started_at"]
+        assert empty["monitoring_started_at"] < empty["last_completed_end"]
         fixture={"items":[item],"kinds":scheduler.catalogue(),"classifier":status(lib,LOCAL_OWNER,"reference")}
 
 with sync_playwright() as pw:
@@ -46,12 +59,27 @@ with sync_playwright() as pw:
     html=re.sub(r'<script[^>]*src="/capture.js"[^>]*></script>',"", (STATIC/"capture.html").read_text())
     page.route("http://fixture.test/dashboard",lambda route:route.fulfill(status=200,content_type="text/html",body=html))
     page.goto("http://fixture.test/dashboard")
-    page.add_style_tag(content=(STATIC/"capture.css").read_text())
+    page.add_style_tag(content=(STATIC/"ui.css").read_text()+"\n"+(STATIC/"capture.css").read_text())
     # Suppress periodic service requests; use exact scheduler-generated
     # snapshots and real render/close/undo paths.
     page.evaluate("window.setInterval=()=>0")
     js=(STATIC/"capture.js").read_text().removesuffix("void startDashboard();\n")
     page.add_script_tag(content=js)
+    page.evaluate("""()=>{
+      const host=document.createElement('div');host.id='clear-fixture';document.body.append(host);
+      const input=document.createElement('input');input.setAttribute('aria-label','Fixture search');host.append(input);
+      input.value='query';clearableSearch(input,()=>{window.clearFixtureCalled=true;});
+    }""")
+    clear=page.get_by_role("button",name="Clear fixture search")
+    circle=clear.bounding_box()
+    cross=clear.locator(".search-clear-icon").bounding_box()
+    assert abs((circle["x"]+circle["width"]/2)-(cross["x"]+cross["width"]/2))<0.1
+    assert abs((circle["y"]+circle["height"]/2)-(cross["y"]+cross["height"]/2))<0.1
+    clear.click()
+    assert page.locator("#clear-fixture input").input_value()==""
+    assert page.evaluate("window.clearFixtureCalled")
+    assert not clear.is_visible()
+    page.locator("#clear-fixture").evaluate("el=>el.remove()")
     page.evaluate("""fixture=>{
       selectedCollection='reference';browserSession={installation:'fixture'};
       field('login-brand').hidden=true;field('dashboard').hidden=false;
@@ -191,7 +219,26 @@ with sync_playwright() as pw:
     assert page.locator(".paused-authors summary").inner_text()=="Paused authors (1)"
     assert page.locator('[data-author="https://x.com/Fixture10"]').count()==1
     assert not page.locator('[data-author="https://x.com/Fixture10"]').is_visible()
+    # Policy filters are prospective, include inherited policy, and keep
+    # paused matching accounts in their separate group.
+    filter_bar.get_by_role("button",name="Archive only",exact=True).click()
+    assert page.locator(".watched-authors > .watched-author").evaluate_all("els=>els.map(e=>e.dataset.author)")==[
+        "https://x.com/Fixture2","https://x.com/Fixture10"]
+    assert filter_bar.get_by_role("button",name="Archive only",exact=True).get_attribute("aria-pressed")=="true"
+    filter_bar.get_by_role("button",name="Forward only",exact=True).click()
+    assert page.locator(".watched-authors > .watched-author").evaluate_all("els=>els.map(e=>e.dataset.author)")==[
+        "https://x.com/Fixture3","https://x.com/Fixture11"]
     filter_bar.get_by_role("button",name="All authors",exact=True).click()
+    order=filter_bar.get_by_role("combobox",name="Sort monitored authors")
+    order.select_option("added-asc")
+    assert page.locator(".watched-authors > .watched-author").first.get_attribute("data-author")=="https://x.com/Fixture1"
+    assert page.locator(".watched-authors > .watched-author").nth(2).get_attribute("data-author")=="https://x.com/Fixture0"
+    assert page.locator(".paused-authors .watched-author").first.get_attribute("data-author")=="https://x.com/Fixture10"
+    order.select_option("added-desc")
+    assert page.locator(".watched-authors > .watched-author").first.get_attribute("data-author")=="https://x.com/Fixture0"
+    assert page.locator(".watched-authors > .watched-author").nth(8).get_attribute("data-author")=="https://x.com/Fixture1"
+    assert page.locator(".paused-authors .watched-author").first.get_attribute("data-author")=="https://x.com/Fixture11"
+    order.select_option("configured")
     page.evaluate("()=>{field('settings-page').hidden=false;field('connectors-page').hidden=true;loadAuthorSignal();}")
     assert page.locator("#author-high-signal").input_value()=="60"
     assert page.locator("#author-high-noise").input_value()=="20"
@@ -558,7 +605,7 @@ with sync_playwright() as pw:
     staging.route("http://fixture.test/dashboard",lambda route:route.fulfill(status=200,content_type="text/html",body=html))
     staging.goto("http://fixture.test/dashboard")
     def prepare_staging():
-        staging.add_style_tag(content=(STATIC/"capture.css").read_text())
+        staging.add_style_tag(content=(STATIC/"ui.css").read_text()+"\n"+(STATIC/"capture.css").read_text())
         staging.evaluate("window.setInterval=()=>0")
         staging.add_script_tag(content=js)
         staging.evaluate("""()=>{

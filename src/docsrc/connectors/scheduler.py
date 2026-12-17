@@ -485,6 +485,7 @@ class Scheduler:
                 authors.append({"author_url":account.author_url,"enabled":account.enabled,
                     "effective_policy":account.resolve_policy(connector_policy).model_dump(exclude={"classifier"}),
                     "priority":account.priority,"monitoring_reason":account.monitoring_reason,"initial_mode":mode,"backfill_days":days,
+                    "monitoring_started_at":state["created_at"],
                     **({"reply_mode":account.reply_mode} if definition["kind"]=="twitter" else {"channel_id":account.channel_id,"gap_detected":cursor.get("gap_detected",False)}),
                     **{k:state[k] for k in ("due_at","last_attempt","last_success","last_completed_end","failure_count",
                           "error_code","coverage","window_begin","window_end","rate_per_day","interval_seconds")},

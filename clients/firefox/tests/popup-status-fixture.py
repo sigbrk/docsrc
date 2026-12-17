@@ -1,5 +1,6 @@
 """Offline popup UI smoke with mocked extension messaging in Chromium, not Firefox."""
 from pathlib import Path
+import os
 import base64
 import re
 from functools import lru_cache
@@ -9,23 +10,27 @@ root = Path(__file__).resolve().parents[1] / 'dist'
 capabilities = {
     'version': 1, 'destinations': [{'id': 'fixture.reference', 'label': 'Fixture',
     'profiles': ['generic', 'content'], 'intents': ['link_only', 'content_only'],
-    'acquisition': ['none'], 'assessment': False, 'handling': ['retain'],
+    'acquisition': ['none'], 'assessment': False, 'handling': ['retain','stage'],
     'sensitivity': ['unknown', 'restricted', 'public']}], 'limits': {},
 }
 entry = {'id': '12345678-1234-4123-8123-123456789abc', 'destination': 'fixture.reference',
          'checkedAt': 1765000000000, 'stale': False,
          'outcome': {'label': 'Submitted', 'detail': 'Accepted by server; awaiting processing.'},
          'items': [{'id': 'abcdefab-1234-4123-8123-123456789abc', 'kind': 'url', 'state': 'queued'}]}
-state = {'connected': True, 'capabilities': capabilities, 'recent': [entry], 'last': entry,
+state = {'connected': True, 'viewBinding':'fixture-binding', 'activeProfile':'fixture', 'capabilities': capabilities, 'recent': [entry], 'last': entry,
          'options': {'destination': 'fixture.reference', 'publicDefault': False}}
 with sync_playwright() as pw:
-    browser = pw.chromium.launch(executable_path='/usr/bin/chromium', headless=True, args=['--no-sandbox'])
+    browser = pw.chromium.launch(executable_path=os.environ.get('CAPTURE_TEST_CHROMIUM','/usr/bin/chromium'), headless=True, args=['--no-sandbox'])
     page = browser.new_page()
     messages = []
     def send(message):
         messages.append(message['type'])
         if message['type'] == 'target':
             return {'ok': True, 'value': {'mode': 'bookmark', 'url': 'https://example.org/article', 'title': 'Fixture'}}
+        if message['type'] == 'submit':
+            draft=message['draft']
+            assert draft['note']=='Draft survives refresh' and draft['tags']==['research']
+            assert draft['confidence']=='unassessed' and draft['rationale']=='' and draft['handling']=='stage'
         if message['type'] == 'refresh':
             entry.update(outcome={'label': 'Saved', 'detail': 'Bookmark committed; no source retrieval.'})
             entry['items'][0]['state'] = 'registered'
@@ -37,7 +42,7 @@ with sync_playwright() as pw:
     html = re.sub(r'<script[^>]*src="js/popup.js"[^>]*></script>', '', html)
     page.route('**/*', lambda route: route.abort())
     page.set_content(html)
-    page.add_style_tag(content=(root/'style.css').read_text())
+    page.add_style_tag(content=(root/'ui.css').read_text()+'\n'+(root/'style.css').read_text())
     page.evaluate("""() => {
         globalThis.browser={runtime:{sendMessage:message=>fixtureMessage(message)}};
         if (!crypto.randomUUID) Object.defineProperty(crypto, 'randomUUID', {value:()=> '12345678-1234-4123-8123-123456789abc'});
@@ -59,5 +64,10 @@ with sync_playwright() as pw:
     expect(page.locator('.receipt-detail')).to_contain_text('Last known: Saved')
     expect(page.locator('#note')).to_have_value('Draft survives refresh')
     assert messages == ['state','target','refresh','refresh'], messages
+    page.locator('#tags').fill('research')
+    expect(page.locator('#stageSubmit')).to_have_text('Send to staging')
+    page.locator('#stageSubmit').click()
+    expect(page.locator('#sourcePanel')).to_be_hidden()
+    assert messages[-1]=='submit',messages
     browser.close()
 print('Offline popup fixture passed: reopening refresh, stale display, preserved draft (mock messaging, Chromium).')

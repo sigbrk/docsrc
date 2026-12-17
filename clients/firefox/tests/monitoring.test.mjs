@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {monitorProfile, monitoringPath, monitoringResult} from '../dist/js/monitoring.js';
+import {monitorProfile, profileTitle, monitoringPath, monitoringResult} from '../dist/js/monitoring.js';
 import {request} from '../dist/js/api.js';
 
 test('Only supported X author profiles are detected',()=>{
@@ -12,6 +12,12 @@ test('Only supported X author profiles are detected',()=>{
     for(const url of ['https://x.com/home','https://x.com/i/bookmarks','https://x.com/Example/status/123','https://example.com/Example','https://x.com:123/Example','https://x.com@evil.com/Example','https://x.com/%41bc','https://x.com/premium']){
         assert.equal(monitorProfile(url),undefined,url);
     }
+});
+test('Author display name and handle appear once in the shared source heading',()=>{
+    const p=monitorProfile('https://x.com/Example');
+    assert.equal(profileTitle('Example Writer (@Example) / X',p),'Example Writer · @Example');
+    assert.equal(profileTitle('@example / X',p),'@Example');
+    assert.equal(profileTitle('Example',p),'@Example');
 });
 test('Monitoring rejects arbitrary routes and missing destination binding',async()=>{
     const opts={base:'http://127.0.0.1:8765',development:true,destination:'reference',dashboardPath:'/',publicDefault:false};

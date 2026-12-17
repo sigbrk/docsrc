@@ -826,7 +826,7 @@ async function waitUntil(check, description, timeout=30000) {
     await page.locator("#kind").selectOption("auto");
     await page.locator("#content").fill("A staged browser input");
     await page.locator("#handling").selectOption("stage");
-    await page.locator("#confidence").selectOption("low");
+    assert.equal(await page.locator("#confidence").count(),0);
     const reason="<script>private_marker()</script>\nA second line";
     await page.locator("#capture-note").fill(reason);
     let releaseCapture;
