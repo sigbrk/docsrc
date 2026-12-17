@@ -335,12 +335,12 @@ function clearNavigationCounts(){
     const el=field(id);el.hidden=true;el.textContent="";el.removeAttribute("title");
   }
 }
-async function refreshNavigationCounts(){
+async function refreshNavigationCounts(force=false){
   const collection=selectedCollection;
   if(collection!==navigationCountCollection){
     navigationCountCollection=collection;navigationCountRequest++;navigationCountBusy=false;clearNavigationCounts();
   }
-  if(!collection||sessionSuspended||document.hidden||navigationCountBusy)return;
+  if(!collection||sessionSuspended||document.hidden||navigationCountBusy&&!force)return;
   const request=++navigationCountRequest;
   navigationCountBusy=true;
   try{
@@ -350,9 +350,10 @@ async function refreshNavigationCounts(){
       const n=counts[key],el=field(id);
       if(!Number.isSafeInteger(n)||n<0)continue;
       el.textContent=key==="library"?compactCount(n):formatNumber(n);
-      el.title=formatNumber(n)+(key==="staging"?" inbox candidates":" active sources");
+      el.title=formatNumber(n)+(key==="staging"?" inbox candidates (ignores search filters)":" active sources");
       el.hidden=n===0;
     }
+    return counts;
   }catch{/* Do not replace the last confirmed count with a guessed zero. */}
   finally{if(request===navigationCountRequest)navigationCountBusy=false;}
 }
@@ -444,9 +445,15 @@ function metricCard(parent,label,value,caption,tone,action) {
 function meter(parent,label,value,max,display) {
   const row=append(parent,"div","");row.className="meter";
   const heading=append(row,"div","");heading.className="meter-heading";
-  append(heading,"span",label);append(heading,"strong",display||formatNumber(value)+" / "+formatNumber(max));
-  const bar=append(row,"progress","");bar.max=Math.max(1,max||0);bar.value=Math.max(0,value||0);
-  bar.setAttribute("aria-label",label);return row;
+  append(heading,"span",label);append(heading,"strong","");
+  const bar=append(row,"progress","");bar.setAttribute("aria-label",label);
+  updateMeter(row,value,max,display);return row;
+}
+function updateMeter(row,value,max,display){
+  row.querySelector(".meter-heading strong").textContent=display||formatNumber(value)+" / "+formatNumber(max);
+  const bar=row.querySelector("progress");
+  if(max==null){bar.removeAttribute("value");bar.removeAttribute("max");}
+  else{bar.max=Math.max(1,max);bar.value=Math.max(0,value||0);}
 }
 function overviewAction(parent,label,page,tab) {
   button(parent,label,async()=>{await showPage(page);if(tab)await showIndexTab(tab);},"quiet");
@@ -590,6 +597,44 @@ field("obsidian-routing").onsubmit=report(()=>{
 field("obsidian-clear").onclick=report(()=>{
   localStorage.removeItem(obsidianKey());loadObsidianRouting();
 });
+// The subscription is an installation-scoped browser preference, not an
+// authorization to use hosted inference or a change to any collection budget.
+const gptPlans={
+  plus:{label:"Plus",credits:null,hint:"Weekly allowance is not published. Enter your own estimate."},
+  pro100:{label:"Pro 100",credits:8500,hint:"8,500 is a provisional estimate (half the supplied Pro 200 estimate), not a published allowance."},
+  pro200:{label:"Pro 200",credits:17000,hint:"17,000 is the supplied reverse-engineered estimate, not a published allowance."},
+  pro500:{label:"Pro 500",credits:null,hint:"Weekly allowance is not published. Enter your own estimate."},
+  other:{label:"Other / unknown",credits:null,hint:"Enter your weekly estimate, or leave it blank to show credits only."}
+};
+function gptSubscriptionKey(){return "docsrc-gpt-subscription:"+browserSession?.installation;}
+function gptSubscription(){
+  try{
+    const value=JSON.parse(localStorage.getItem(gptSubscriptionKey()));
+    if(value&&Object.hasOwn(gptPlans,value.plan)&&(value.credits===null||
+      Number.isSafeInteger(value.credits)&&value.credits>=1&&value.credits<=1000000000))return value;
+  }catch{}
+  return {plan:"pro100",credits:gptPlans.pro100.credits};
+}
+function loadGptSubscription(){
+  const {plan,credits}=gptSubscription();
+  field("gpt-subscription").value=plan;field("gpt-weekly-credits").value=credits??"";
+  field("gpt-subscription-hint").textContent=gptPlans[plan].hint;
+}
+field("gpt-subscription").onchange=()=>{
+  const plan=gptPlans[field("gpt-subscription").value];
+  field("gpt-weekly-credits").value=plan.credits??"";
+  field("gpt-subscription-hint").textContent=plan.hint;
+};
+field("gpt-subscription-form").onsubmit=report(()=>{
+  const plan=field("gpt-subscription").value,raw=field("gpt-weekly-credits").value,
+    credits=raw===""?null:Number(raw);
+  if(!browserSession?.installation||!Object.hasOwn(gptPlans,plan)||
+    credits!==null&&(!Number.isSafeInteger(credits)||credits<1||credits>1000000000))
+    throw Error("Enter a valid plan and estimated weekly credit allowance.");
+  localStorage.setItem(gptSubscriptionKey(),JSON.stringify({plan,credits}));
+  classifierEditPanel?.querySelector("form")?.dispatchEvent(new Event("subscriptionchange"));
+  field("status").textContent="Subscription estimate saved.";
+});
 async function settings() {
   const controls=field("staging-limits").querySelectorAll("input,select,button");
   for(const control of controls)control.disabled=true;
@@ -633,6 +678,10 @@ field("tag-form").onsubmit=report(async()=>{
   field("tag-input").value="";await settings();field("status").textContent="Tag vocabulary updated.";
 });
 function switchCollection(value) {
+  if(stageClassificationBusy()){
+    field("collection-select").value=selectedCollection||"";
+    throw Error("Pause reclassification before switching collections.");
+  }
   if(libraryBatchBusy||stageActionBusy){
     field("collection-select").value=selectedCollection||"";
     throw Error("Finish the batch operation before switching collections.");
@@ -751,7 +800,7 @@ async function showPage(page) {
   else if(page==="settings-page"){
     // Routing is browser-local. Initialize synchronously on navigation, not
     // after remote settings calls that may overwrite in-progress edits.
-    loadObsidianRouting();await settings();
+    loadObsidianRouting();loadGptSubscription();await settings();
   }
   else if(page==="operations-page")await operations();
 }
@@ -1317,7 +1366,7 @@ function classifierSection(form,title){
   const grid=append(section,"div","");grid.className="classifier-settings-grid";
   return grid;
 }
-function classifierSlider(parent,label,choices,value,display){
+function classifierSlider(parent,label,choices,value,display,exact=false){
   // A legacy or CLI-entered value may be between powers of two. Keep it as
   // a selectable notch so unrelated edits never silently change a budget.
   const numbers=[...new Set([...choices.filter(v=>v!==null),...(value==null?[]:[value])])].sort((a,b)=>a-b);
@@ -1329,7 +1378,10 @@ function classifierSlider(parent,label,choices,value,display){
   const input=append(wrap,"input","");input.type="range";input.min="0";input.max=String(values.length-1);input.step="1";
   input.setAttribute("aria-label",label);input.value=String(Math.max(0,values.indexOf(value)));
   const read=()=>values[Number(input.value)];
-  const refresh=()=>{const v=read();output.textContent=display(v);input.setAttribute("aria-valuetext",display(v));};
+  const refresh=()=>{const v=read();output.textContent=display(v);
+    const exactLabel=exact?formatNumber(v)+" tokens":display(v);
+    if(exact)output.title=exactLabel;
+    input.setAttribute("aria-valuetext",exactLabel);};
   input.addEventListener("input",refresh);refresh();
   return {input,read};
 }
@@ -1339,9 +1391,15 @@ function powersOfTwo(min,max){
   return values;
 }
 function classifierTokenLabel(value){
-  if(value>=1000000)return (value/1000000).toLocaleString(undefined,{maximumFractionDigits:6})+"M";
-  if(value>=1000)return (value/1000).toLocaleString(undefined,{maximumFractionDigits:3})+"k";
+  if(value>=1000000000)return (value/1000000000).toLocaleString(undefined,{maximumFractionDigits:1})+"B";
+  if(value>=1000000)return (value/1000000).toLocaleString(undefined,{maximumFractionDigits:1})+"M";
+  if(value>=1000)return (value/1000).toLocaleString(undefined,{maximumFractionDigits:1})+"k";
   return formatNumber(value);
+}
+function classifierTokenChoices(min,max,current){
+  // Keep the exact stored value, but not a neighboring power of two that
+  // would have the same or nearly the same compact label (1M vs 1,048,576).
+  return powersOfTwo(min,max).filter(n=>n===min||n===max||n===current||Math.abs(n-current)/current>.05);
 }
 function appendClassifierModel(parent,value){
   // Reuse the same markup, suggestion cache, keyboard navigation and
@@ -1390,32 +1448,38 @@ function classifierEditor(parent){
   for(const [key,label,min,max,display,host] of [
     ["batch_size","Items per batch",1,32,formatNumber,limits],
     ["max_item_bytes","Source text limit",512,65536,formatBytes,limits],
-    ["max_input_tokens","Input tokens per batch",2048,262144,classifierTokenLabel,limits],
-    ["max_output_tokens","Output tokens per batch",1024,16384,classifierTokenLabel,limits],
-    ["daily_requests","Requests per day",1,10000,formatNumber,daily],
-    ["daily_tokens","Reserved tokens per day",1024,100000000,classifierTokenLabel,daily]
+    ["max_input_tokens","Input tokens per batch",2048,1048576,classifierTokenLabel,limits],
+    ["max_output_tokens","Output tokens per batch",1024,65536,classifierTokenLabel,limits],
+    ["daily_requests","Requests per day",1,100000,formatNumber,daily],
+    ["daily_tokens","Reserved tokens per day",1024,1000000000,classifierTokenLabel,daily]
   ]){
-    const slider=classifierSlider(host,label,powersOfTwo(min,max),config[key],display);
+    const isToken=display===classifierTokenLabel,choices=isToken?
+      classifierTokenChoices(min,max,config[key]):powersOfTwo(min,max);
+    const slider=classifierSlider(host,label,choices,config[key],display,isToken);
     numeric[key]=slider.read;budgetSliders[key]=slider;
   }
   const estimates={},creditMeters={};
   for(const key of ["max_input_tokens","max_output_tokens","daily_tokens"]){
     const node=append(budgetSliders[key].input.parentElement,"span","");node.className="token-credit-estimate";
     node.setAttribute("aria-live","polite");estimates[key]=node;
-    const bar=append(budgetSliders[key].input.parentElement,"progress","");bar.className="token-credit-meter";bar.max=17000;bar.value=0;
-    bar.setAttribute("aria-label","Estimated share of weekly Pro credits");creditMeters[key]=bar;
+    const bar=append(budgetSliders[key].input.parentElement,"progress","");bar.className="token-credit-meter";bar.value=0;
+    bar.setAttribute("aria-label","Estimated share of weekly credits");creditMeters[key]=bar;
   }
-  const creditHint=quietText(daily,"Estimated Pro $200 quota: 17,000 credits/week. Bounds assume no input caching; actual usage varies.");
+  const creditHint=quietText(daily,"");
   creditHint.classList.add("classifier-wide");
   const refreshCredits=()=>{
     const modelId=field("classifier-model").value.trim(),model=modelId.split("@")[0].replace(/^codex:/,"");
     const rates=modelId.startsWith("codex:")?({
       "gpt-6.2-sol":[50,2.5,250],"gpt-6.1-terra":[25,1.25,125],"gpt-6-luna":[2.5,0.25,12.5]
     })[model]:null;
-    const format=credits=>credits.toLocaleString(undefined,{maximumFractionDigits:3})+" credits · "+
-      (credits/170).toLocaleString(undefined,{maximumFractionDigits:3})+"% of weekly quota";
+    const {plan,credits:quota}=gptSubscription();
+    creditHint.textContent=gptPlans[plan].label+" · "+(quota?
+      formatNumber(quota)+" estimated credits/week":"weekly allowance unknown")+
+      ". Bounds assume no input caching; actual usage varies. Change estimate in Settings.";
+    const format=credits=>credits.toLocaleString(undefined,{maximumFractionDigits:3})+" credits"+
+      (quota?" · "+(100*credits/quota).toLocaleString(undefined,{maximumFractionDigits:3})+"% of weekly allowance":"");
     if(!rates){for(const node of Object.values(estimates))node.textContent="No estimate for this model.";for(const bar of Object.values(creditMeters))bar.hidden=true;return;}
-    for(const bar of Object.values(creditMeters))bar.hidden=false;
+    for(const bar of Object.values(creditMeters)){bar.hidden=!quota;if(quota)bar.max=quota;}
     const [input,cached,output]=rates,ins=numeric.max_input_tokens(),outs=numeric.max_output_tokens(),calls=numeric.daily_requests();
     const dailyTokens=Math.min(numeric.daily_tokens(),calls*(ins+outs));
     const maxOutput=Math.min(dailyTokens,calls*outs);
@@ -1427,7 +1491,7 @@ function classifierEditor(parent){
     creditMeters.max_output_tokens.value=outs*output/1e6;
     creditMeters.daily_tokens.value=(maxInput*input+maxOutput*output)/1e6;
   };
-  form.addEventListener("input",refreshCredits);form.addEventListener("change",refreshCredits);refreshCredits();
+  form.addEventListener("input",refreshCredits);form.addEventListener("change",refreshCredits);form.addEventListener("subscriptionchange",refreshCredits);refreshCredits();
   const cap=classifierSlider(daily,"Estimated daily cost limit",[null,...powersOfTwo(1/64,10000)],config.daily_cost_usd,
     v=>v==null?"Off":"$"+v.toLocaleString(undefined,{maximumFractionDigits:6}));
   numeric.daily_cost_usd=cap.read;
@@ -2905,11 +2969,14 @@ async function openCapturedCandidate(id,state){
 }
 
 let stageOffset=0,stagePending=false,stageGeneration=0,stageListBusy=false,stageActionBusy=false;
+let stageClassification=null;
+const stageClassificationBusy=()=>!!stageClassification&&stageClassification.phase!=="paused";
+const stageBusy=()=>stageActionBusy||stageClassificationBusy();
 let stageView="inbox",stageReadBusy=false;
 let stageApplied={query:"",author:"",kind:""};
-let stageNext=null,stagePaginationFailed=false,stageLoaded=0;
+let stageNext=null,stagePaginationFailed=false,stageLoaded=0,stageTotal=null;
 function resetStagePagination(){
-  stageNext=null;stageLoaded=0;stagePaginationFailed=false;
+  stageNext=null;stageLoaded=0;stageTotal=null;stagePaginationFailed=false;
   field("stage-sentinel").hidden=true;field("stage-pagination-status").replaceChildren();
   field("stage-match-count").textContent="";
 }
@@ -2944,27 +3011,29 @@ stageObserver.observe(field("stage-sentinel"));
 function stageQuery(params={}){return new URLSearchParams({...stageApplied,...params});}
 function selectableStage(item){return ["inbox","filtered"].includes(item.state)&&!awaitingAcquisition(item)&&!undoPending("stage:"+item.candidate_id);}
 function syncStageSelection(){
+  if(stageClassification?.phase==="paused"&&stageClassification.scope!==undoScope())stageClassification=null;
   for(const [id,card] of stageCards){
     const check=card.row.querySelector(".stage-select input");
-    if(check){check.checked=selectedStage.has(id);check.disabled=stageActionBusy;}
+    if(check){check.checked=selectedStage.has(id);check.disabled=stageBusy();}
   }
   field("stage-selection").hidden=stageView==="audit";
   field("stage-classify").hidden=stageView!=="inbox";
-  for(const id of ["stage-select-all","stage-clear-selection","stage-classify","stage-refresh"])
-    field(id).disabled=stageActionBusy||stageListBusy||id==="stage-clear-selection"&&!selectedStage.size;
+  for(const id of ["stage-select-all","stage-clear-selection","stage-refresh"])
+    field(id).disabled=(id==="stage-refresh"?stageActionBusy:stageBusy())||stageListBusy||id==="stage-clear-selection"&&!selectedStage.size;
+  syncStageClassification();
   updateBulk();
   if(!stageActionBusy&&!stageListBusy)requestAnimationFrame(maybeLoadMoreStage);
 }
 function clearStageSelection(){selectedStage.clear();syncStageSelection();}
-async function allMatchingStage(){
+async function allMatchingStage(background=false){
   const scope=undoScope(),generation=stageGeneration;
   const data=await call("/api/v2/staging?"+stageQuery({state:stageView,selection:"1"}));
-  if(scope!==undoScope()||generation!==stageGeneration||activePage!=="staging-page")
+  if(scope!==undoScope()||!background&&(generation!==stageGeneration||activePage!=="staging-page"))
     throw Error("Staging filters changed; retry the selection.");
   return data.items.filter(selectableStage);
 }
 async function selectAllStage(){
-  if(stageActionBusy||stageListBusy)return;
+  if(stageBusy()||stageListBusy)return;
   stageActionBusy=true;syncStageSelection();
   try{
     const items=await allMatchingStage();
@@ -3308,9 +3377,13 @@ async function list(offset=0,refresh=false){
       items.push(...data.items);
       cursor=data.next_offset;
     }while(refresh&&cursor!==null&&items.length<target);
+    // The queue may shrink while the operator scrolls (notably during
+    // reclassification). Rebase offset pagination before appending a
+    // changed snapshot so shifted rows cannot be skipped.
+    if(appendPage&&stageTotal!==null&&data.total!==stageTotal){await list(0,true);return;}
     preserveViewport(()=>{
       const panel=field("results");
-      matchCount("stage-match-count",data.total);
+      stageTotal=data.total;matchCount("stage-match-count",data.total);
       if(audit){
         if(!appendPage)panel.replaceChildren();
         const existing=new Set([...panel.children].map(row=>row.dataset.scrollKey));
@@ -3538,7 +3611,7 @@ async function showStageActionFailure(card,item,action,label,error,feedback,mess
 }
 async function runStageAction(card,item,action,label,key,media=null,labels=null){
   if(action==="discard"){queueStageDiscard([item]);return;}
-  if(stageActionBusy)return;
+  if(stageBusy())return;
   const hosted=action==="acquire"&&!!item.input?.vision_model;
   if(hosted&&!confirm("Authorize hosted vision for this candidate (one paid call per configured model, including fallbacks)?"))return;
   stageActionBusy=true;
@@ -3763,7 +3836,7 @@ function updateBulkContent(){
     ["Discard selected","discard",true]]){
     if(!eligible)continue;
     button(box,label,async()=>{
-      if(stageActionBusy)return;
+      if(stageBusy())return;
       if(action==="discard"){queueStageDiscard(items);return;}
       stageActionBusy=true;
       field("stage-select-all").disabled=field("stage-clear-selection").disabled=field("stage-classify").disabled=true;
@@ -3796,7 +3869,7 @@ function updateBulkContent(){
           button(field("status"),"Inspect operations",()=>showPage("operations-page"),"quiet");
         }
       }finally{stageActionBusy=false;progress.remove();syncStageSelection();}
-    },action==="archive_only"?"primary":action==="discard"?"danger":action==="filter"?"":"quiet").disabled=stageActionBusy;
+    },action==="archive_only"?"primary":action==="discard"?"danger":action==="filter"?"":"quiet").disabled=stageBusy();
   }
 }
 field("filters").onsubmit=report(async()=>{
@@ -3808,29 +3881,111 @@ field("stage-refresh").onclick=report(()=>{if(!stageActionBusy){void refreshSear
 field("stage-select-all").onclick=report(selectAllStage);
 field("stage-clear-selection").onclick=clearStageSelection;
 field("stage-classify").onclick=report(classifyUnclassified);
+function stageClassificationKey(){return undoScope()+"|"+stageView+"|"+JSON.stringify(stageApplied);}
+function syncStageClassification(){
+  const action=field("stage-classify"),run=stageClassification;
+  const matching=run?.scope===undoScope()&&stageView==="inbox";
+  const phase=matching?run.phase:null;
+  action.textContent=phase==="paused"?"Resume reclassification":phase==="pausing"?"Pausing…":
+    phase?"Pause reclassification":"Classify unclassified";
+  action.disabled=phase==="pausing"||(!phase||phase==="paused")&&(stageActionBusy||stageListBusy)||
+    !matching&&stageClassificationBusy();
+  action.title=phase==="paused"?"Resume the remaining snapshot of matching Inbox items.":phase?
+    "Pause after the current batch finishes; a paid inference is not interrupted.":
+    "Retry classification of matching unclassified Inbox items with current admission policy and budgets.";
+  const host=field("stage-classification-progress");
+  if(!matching){
+    if(!host.hidden)preserveViewport(()=>{host.hidden=true;host.replaceChildren();});
+    return;
+  }
+  if(host.hidden||!host.querySelector(".meter")){
+    preserveViewport(()=>{
+      host.hidden=false;host.replaceChildren();
+      const row=meter(host,"Reclassification",0,null,"Finding matching Inbox items…");
+      row.querySelector(".meter-heading strong").setAttribute("role","status");
+      button(host,"End reclassification",()=>{
+        if(stageClassification?.phase!=="paused")return;
+        stageClassification=null;syncStageSelection();field("status").textContent="Paused reclassification ended.";
+      },"quiet").hidden=true;
+    });
+  }
+  const row=host.querySelector(".meter");
+  row.querySelector(".meter-heading span").textContent=run.key===stageClassificationKey()?
+    "Reclassification":"Reclassification · original filters";
+  const total=run.items?.length??null;
+  const text=total==null?"Finding matching Inbox items…":
+    formatNumber(run.processed)+" / "+formatNumber(total)+" processed · "+
+    formatNumber(run.classified)+" classified"+(run.skipped?" · "+formatNumber(run.skipped)+" skipped":"")+
+    (phase==="paused"?" · Paused":phase==="pausing"?" · Pausing after current batch":"");
+  updateMeter(row,run.processed,total,text);
+  const end=host.querySelector("button");
+  if(end.hidden!==(phase!=="paused"))preserveViewport(()=>{end.hidden=phase!=="paused";});
+}
 async function classifyUnclassified(){
-  if(stageActionBusy||stageListBusy||stageView!=="inbox")return;
-  stageActionBusy=true;syncStageSelection();
-  let classified=0,skipped=0;const reasons={},dispositions={};
-  try{
-    const items=(await allMatchingStage()).filter(i=>!i.classified&&!i.forwarding_approved);
-    if(!items.length){field("status").textContent="No unclassified matching Inbox items.";return;}
-    for(let i=0;i<items.length;i+=50){
-      field("status").textContent="Classifying "+Math.min(i+50,items.length)+" of "+items.length+" items…";
-      const result=await call("/api/v2/staging/classify-unclassified",{
-        items:items.slice(i,i+50).map(({candidate_id,revision})=>({candidate_id,revision}))});
-      classified+=result.classified;skipped+=result.skipped;
-      for(const [reason,count] of Object.entries(result.reasons||{}))reasons[reason]=(reasons[reason]||0)+count;
-      for(const [state,count] of Object.entries(result.dispositions||{}))dispositions[state]=(dispositions[state]||0)+count;
+  if(stageClassificationBusy()){
+    if(stageClassification.scope===undoScope()&&stageClassification.phase!=="pausing"){
+      stageClassification.phase="pausing";syncStageClassification();
     }
-    field("status").textContent=classified+" classified · "+skipped+" still unclassified."+
-      Object.entries(reasons).map(([reason,count])=>" · "+humanLabel(reason)+": "+count).join("")+
-      Object.entries(dispositions).map(([state,count])=>" · "+({promoted:"Saved",filtered:"Set aside",transient:"Forwarded",forwarded_review:"Forwarded; archival review",staged:"Review"}[state]||humanLabel(state))+": "+count).join("");
+    return;
+  }
+  if(stageActionBusy||stageListBusy||stageView!=="inbox")return;
+  let run=stageClassification;
+  if(run?.scope!==undoScope()||run.phase!=="paused"){
+    run={scope:undoScope(),key:stageClassificationKey(),phase:"running",items:null,processed:0,classified:0,skipped:0,reasons:{},dispositions:{}};
+    stageClassification=run;
+  }else run.phase="running";
+  selectedStage.clear();syncStageSelection();
+  let reconciled=false,summary=null;
+  try{
+    if(!run.items)run.items=(await allMatchingStage(true)).filter(i=>!i.classified&&!i.forwarding_approved);
+    if(!run.items.length){field("status").textContent="No unclassified matching Inbox items.";return;}
+    syncStageClassification();
+    const status=await call("/api/v2/connectors/classifier");
+    if(!status.config?.enabled)throw Error("Enable the admission classifier before classifying inbox items.");
+    // Submit a configured batch at a time so real progress and pause work
+    // without breaking model batches or aborting a paid inference.
+    const batchSize=Math.max(1,Math.min(50,status.config.batch_size));
+    if(!Number.isInteger(batchSize))throw Error("Classifier batch size unavailable.");
+    while(run.processed<run.items.length&&run.phase!=="pausing"){
+      if(run.scope!==undoScope()||sessionSuspended)throw Error("Workspace changed or disconnected; retry explicitly.");
+      const items=run.items.slice(run.processed,run.processed+batchSize);
+      const result=await call("/api/v2/staging/classify-unclassified",{
+        items:items.map(({candidate_id,revision})=>({candidate_id,revision}))});
+      if(!Number.isSafeInteger(result.classified)||!Number.isSafeInteger(result.skipped)||
+        result.classified<0||result.skipped<0||result.classified+result.skipped!==items.length)
+        throw Error("The classifier did not confirm every candidate in the batch.");
+      run.classified+=result.classified;run.skipped+=result.skipped;
+      run.processed+=items.length;
+      for(const [reason,count] of Object.entries(result.reasons||{}))run.reasons[reason]=(run.reasons[reason]||0)+count;
+      for(const [state,count] of Object.entries(result.dispositions||{}))run.dispositions[state]=(run.dispositions[state]||0)+count;
+      syncStageClassification();
+      // Invalidate stale sidebar reads and reconcile the loaded Inbox
+      // range after each committed batch, without resetting scroll/filters.
+      void refreshNavigationCounts(true);
+      reconciled=false;
+      if(activePage==="staging-page"&&stageView==="inbox")
+        try{await list(0,true);reconciled=true;}catch{/* retain the last confirmed view */}
+    }
+    if(run.processed<run.items.length){
+      run.phase="paused";
+      summary="Reclassification paused · "+run.processed+" / "+run.items.length+" processed.";
+    }else{
+      summary=run.classified+" classified · "+run.skipped+" skipped."+
+        Object.entries(run.reasons).map(([reason,count])=>" · "+humanLabel(reason)+": "+count).join("")+
+        Object.entries(run.dispositions).map(([state,count])=>" · "+({promoted:"Saved",filtered:"Set aside",transient:"Forwarded",forwarded_review:"Forwarded; archival review (Inbox)",staged:"Left in review"}[state]||humanLabel(state))+": "+count).join("");
+    }
+    field("status").textContent=summary;
   }catch(error){
-    throw Error(classified+" classified before interruption · "+error.message);
+    reconciled=false;
+    throw Error(run.classified+" classified before interruption · "+error.message);
   }finally{
-    stageActionBusy=false;selectedStage.clear();
-    if(activePage==="staging-page")try{await list();}catch{/* keep the last confirmed classifications */}
+    if(run.phase!=="paused")stageClassification=null;
+    // Navigation is allowed throughout; never replace another page's list.
+    if(!reconciled&&activePage==="staging-page"&&stageView==="inbox")
+      try{await list(0,true);}catch{/* keep the last confirmed classifications */}
+    const counts=await refreshNavigationCounts(true);
+    if(summary&&Number.isSafeInteger(counts?.staging)&&field("status").textContent===summary)
+      field("status").textContent=summary+" · Inbox remaining (unfiltered): "+formatNumber(counts.staging);
     syncStageSelection();
   }
 }
@@ -3841,7 +3996,7 @@ for(const tab of document.querySelectorAll("[data-stage-view]"))tab.onclick=repo
 field("classifier-audit-days").onchange=report(()=>{rememberNavigation();return list();});
 field("classifier-audit-outcome").onchange=report(()=>{rememberNavigation();return list();});
 setInterval(async()=>{
-  if(activePage!=="staging-page"||!stagePending||stageListBusy||stageActionBusy||document.hidden||sessionSuspended)return;
+  if(activePage!=="staging-page"||!stagePending||stageListBusy||stageBusy()||document.hidden||sessionSuspended)return;
   try{await list(stageOffset,true);}catch{/* Keep the last committed view; Refresh remains available. */}
 },1500);
 

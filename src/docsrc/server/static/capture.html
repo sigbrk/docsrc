@@ -84,6 +84,7 @@
 <button type="button" id="stage-clear-selection" class="quiet">Clear selection</button>
 <button type="button" id="stage-classify" class="quiet" title="Retry classification of matching unclassified Inbox items using current criteria and inference budgets. Applies the configured automatic admission policy; uncertain and manual-review items stay in review.">Classify unclassified</button>
 </div>
+<div id="stage-classification-progress" hidden></div>
 <div id="bulk" class="toolbar staging-bulk" hidden></div>
 <div id="results" class="rows staging-rows"></div><div id="stage-sentinel" hidden><p id="stage-pagination-status" class="muted" role="status"></p></div>
 </section>
@@ -291,7 +292,14 @@
 <label>Keep automatically filtered/uncertain posts (days; blank disables expiry) <input id="recovery-ttl" type="number" min="1" max="365"></label>
 <div class="toolbar"><button type="submit">Save retention settings</button></div></form></section>
 <section id="settings-page" class="dashboard-page" hidden><p class="eyebrow">Administration</p><h2>Settings</h2><div id="settings" class="card"></div>
-<div class="settings-grid"><section class="card"><h3>Open notes in Obsidian</h3>
+<div class="settings-grid"><section class="card"><h3>ChatGPT subscription</h3>
+<form id="gpt-subscription-form" class="form-grid">
+<label>Plan <select id="gpt-subscription"><option value="plus">Plus</option><option value="pro100">Pro 100</option><option value="pro200">Pro 200</option><option value="pro500">Pro 500</option><option value="other">Other / unknown</option></select></label>
+<label>Estimated weekly credits <input id="gpt-weekly-credits" type="number" min="1" max="1000000000" step="1" placeholder="Unknown"></label>
+<p id="gpt-subscription-hint" class="muted capture-wide"></p>
+<p class="muted capture-wide">Used for token-cost previews across collections in this browser. Estimates only; other ChatGPT and Codex usage also draws on the allowance.</p>
+<div class="toolbar capture-wide"><button type="submit">Save subscription</button></div>
+</form></section><section class="card"><h3>Open notes in Obsidian</h3>
 <p class="muted">Optional mapping for this browser and installation. In Obsidian's vault switcher, copy the exact vault ID. If the Docsrc library is inside the vault, enter its path relative to the vault root. Leave the path empty only if the library itself is the vault root.</p>
 <form id="obsidian-routing" class="form-grid">
 <label>Obsidian vault ID <input id="obsidian-vault" maxlength="16" pattern="[0-9a-fA-F]{16}" required placeholder="16-character vault ID" autocomplete="off"></label>

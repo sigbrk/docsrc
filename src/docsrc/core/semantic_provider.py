@@ -13,6 +13,7 @@ from .commands import CoreError
 
 MAX_RESPONSE = 4 * 1024 * 1024
 MAX_OUTPUT_TOKENS = 16384
+MAX_PROVIDER_OUTPUT_TOKENS = 65536
 MODEL = re.compile(r"(openai|openrouter):([A-Za-z0-9][A-Za-z0-9_.:/-]{0,199})\Z")
 
 
@@ -176,7 +177,7 @@ def infer(model: str, system: str, payload: dict, *, max_output_tokens: int = MA
           output_schema: dict | None = None, load=None) -> Inference:
     """Exactly one text-only request. Never sends attachments, tools or local paths."""
     provider, name = parse_model(model)
-    if type(max_output_tokens) is not int or not 1024 <= max_output_tokens <= MAX_OUTPUT_TOKENS:
+    if type(max_output_tokens) is not int or not 1024 <= max_output_tokens <= MAX_PROVIDER_OUTPUT_TOKENS:
         raise ValueError("invalid semantic output token limit")
     if provider == "codex":
         from docsrc.acquisition.codex_provider import run_codex, CodexExecutionError, CodexUnavailable, CodexInvalidResponse

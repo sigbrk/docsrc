@@ -265,6 +265,12 @@ class RestrictedCodexTest(unittest.TestCase):
         with patch.object(cp, "run_codex", return_value=cp.CodexResult(raw, 1, 1025)):
             with self.assertRaises(ProviderError):
                 infer("codex", "Classify", {}, max_output_tokens=1024)
+        with patch.object(cp, "run_codex", return_value=cp.CodexResult(raw, 1, 40000)) as run:
+            result=infer("codex", "Classify", {}, max_output_tokens=65536)
+            self.assertEqual(result.output_tokens,40000)
+            self.assertIn("65536",run.call_args.args[0])
+            with self.assertRaises(ValueError):
+                infer("codex", "Classify", {}, max_output_tokens=65537)
 
     def test_unsupported_provider_configuration_fails_closed(self):
         self.config.write_text('model_provider="gateway"\n[model_providers.gateway]\nname="fixture"\n'

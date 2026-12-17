@@ -5,7 +5,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .models import AdmissionPolicy, fingerprint
-from .semantic_provider import parse_model
+from .semantic_provider import MAX_PROVIDER_OUTPUT_TOKENS, parse_model
 
 Admission = Literal["automatic","review"]
 Archive = Literal["all","all_relevant","relevant_and_durable","none"]
@@ -142,10 +142,10 @@ class ClassifierSettings(Typed):
     thresholds: Thresholds=Field(default_factory=Thresholds)
     batch_size: int=Field(default=8,ge=1,le=32,strict=True)
     max_item_bytes: int=Field(default=8192,ge=512,le=65536,strict=True)
-    max_input_tokens: int=Field(default=32768,ge=2048,le=262144,strict=True)
-    max_output_tokens: int=Field(default=4096,ge=1024,le=16384,strict=True)
-    daily_requests: int=Field(default=100,ge=1,le=10000,strict=True)
-    daily_tokens: int=Field(default=1000000,ge=1024,le=100000000,strict=True)
+    max_input_tokens: int=Field(default=32768,ge=2048,le=1048576,strict=True)
+    max_output_tokens: int=Field(default=4096,ge=1024,le=MAX_PROVIDER_OUTPUT_TOKENS,strict=True)
+    daily_requests: int=Field(default=100,ge=1,le=100000,strict=True)
+    daily_tokens: int=Field(default=1000000,ge=1024,le=1000000000,strict=True)
     # Optional conservative operator-supplied price ceilings. Provider cost
     # is tracked separately; a ceiling cannot guarantee a provider invoice.
     daily_cost_usd: float|None=Field(default=None,gt=0,le=10000)

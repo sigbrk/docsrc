@@ -38,6 +38,17 @@ def result(*rows):
 
 
 class PolicyTest(unittest.TestCase):
+    def test_extended_inference_budget_bounds_and_unchanged_defaults(self):
+        defaults=ClassifierSettings()
+        self.assertEqual((defaults.daily_tokens,defaults.daily_requests),(1000000,100))
+        limits={"max_input_tokens":1048576,"max_output_tokens":65536,
+                "daily_requests":100000,"daily_tokens":1000000000}
+        model=ClassifierSettings(**limits)
+        self.assertEqual(ClassifierSettings.model_validate_json(model.model_dump_json()),model)
+        for key,value in limits.items():
+            with self.subTest(key=key),self.assertRaises(ValidationError):
+                ClassifierSettings(**{key:value+1})
+
     def test_additive_rubrics_and_independent_policy_inheritance(self):
         first=Example(excerpt="Collection sample",relevance="relevant")
         second=Example(excerpt="Connector sample",relevance="relevant")
@@ -764,7 +775,9 @@ class AdmissionIntegrationTest(unittest.TestCase):
             stage=Staging(lib)
             candidates=stage.list(LOCAL_OWNER)["items"]
             items=[(item["candidate_id"],item["revision"]) for item in candidates]
-            classifier.configure(lib,LOCAL_OWNER,"reference",1,config.model_copy(update={"daily_tokens":1000000}))
+            classifier.configure(lib,LOCAL_OWNER,"reference",1,config.model_copy(update={
+                "daily_tokens":1000000000,"daily_requests":100000,"max_input_tokens":1048576,"max_output_tokens":65536}))
+            self.assertEqual(classifier.status(lib,LOCAL_OWNER,"reference")["config"]["daily_tokens"],1000000000)
             handler=object.__new__(Handler)
             handler.command="POST";handler.path="/api/v2/collections/reference/staging/classify-unclassified"
             handler._body=lambda *args:json.dumps({"items":[{"candidate_id":c,"revision":r} for c,r in items]}).encode()
@@ -784,8 +797,12 @@ class AdmissionIntegrationTest(unittest.TestCase):
             finally:
                 dispatch.close()
             self.assertEqual([tuple(row) for row in db.execute("SELECT * FROM admission_decisions WHERE actor LIKE 'connector-%' ORDER BY request_id")],original)
-            current=stage.list(LOCAL_OWNER)["items"]
+            from docsrc.core.status import navigation_counts
+            inbox=stage.list(LOCAL_OWNER)
+            current=inbox["items"]
             self.assertEqual(len(current),2)
+            self.assertEqual(inbox["total"],2)
+            self.assertEqual(navigation_counts(lib,LOCAL_OWNER),{"staging":2,"library":1})
             self.assertTrue(all(item["classifications"][0]["proposed"] for item in current))
             self.assertEqual(len(lib.list(LOCAL_OWNER)),1)
             self.assertEqual(len(stage.list(LOCAL_OWNER,state="filtered")["items"]),1)

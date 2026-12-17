@@ -74,6 +74,31 @@ with sync_playwright() as pw:
     assert classifier_panel.get_by_role("button",name="Close settings",exact=True).get_attribute("aria-expanded")=="true"
     page.locator("#classifier-model").fill("codex:gpt-6-luna")
     assert "credits" in classifier_panel.locator(".token-credit-estimate").first.inner_text()
+    daily=classifier_panel.get_by_role("slider",name="Reserved tokens per day",exact=True)
+    assert daily.get_attribute("aria-valuetext")=="1,000,000 tokens"
+    daily.press("ArrowRight")
+    assert daily.get_attribute("aria-valuetext")=="2,097,152 tokens"
+    assert daily.locator("..").locator("output").inner_text()=="2.1M"
+    daily.press("ArrowRight")
+    assert daily.locator("..").locator("output").inner_text()=="4.2M"
+    daily.press("End")
+    assert daily.get_attribute("aria-valuetext")=="1,000,000,000 tokens"
+    assert daily.locator("..").locator("output").inner_text()=="1B"
+    assert classifier_panel.locator(".token-credit-meter").first.evaluate("el=>el.max")==8500
+    assert "Pro 100" in classifier_panel.inner_text()
+    # Settings is a collection-independent preference; changing it updates
+    # an existing unsaved classifier draft without editing operational limits.
+    page.evaluate("()=>{field('settings-page').hidden=false;field('connectors-page').hidden=true;loadGptSubscription();}")
+    assert page.locator("#gpt-subscription").input_value()=="pro100"
+    page.locator("#gpt-subscription").select_option("pro200")
+    assert page.locator("#gpt-weekly-credits").input_value()=="17000"
+    page.locator("#gpt-weekly-credits").fill("12000")
+    page.get_by_role("button",name="Save subscription",exact=True).click()
+    assert page.evaluate("gptSubscription()")=={"plan":"pro200","credits":12000}
+    page.evaluate("()=>{field('settings-page').hidden=true;field('connectors-page').hidden=false;}")
+    assert classifier_panel.locator(".token-credit-meter").first.evaluate("el=>el.max")==12000
+    assert "12,000 estimated credits/week" in classifier_panel.inner_text()
+    assert daily.get_attribute("aria-valuetext")=="1,000,000,000 tokens"
     classifier_panel.get_by_role("button",name="Close settings",exact=True).click()
     assert not classifier_panel.locator(".connector-inline-editor").count()
     connector=page.locator("#connector-list>section").first
@@ -382,10 +407,22 @@ with sync_playwright() as pw:
             state:"inbox",retrieval:"ready",created_at:"2026-12-15T10:00:00Z",
             tweet_preview:{author:"Fixture "+ch,handle:"fixture"+ch,text:"Test post "+ch},
             outputs:[]}));
+          window.fixtureItems=items;
+          window.classificationBatchSize=2;window.holdClassification=true;window.classificationRemoves=false;
           call=async(path,body)=>{
-            if(path.includes("/navigation-counts"))return {staging:items.length,library:0};
+            if(path.includes("/navigation-counts"))return {staging:fixtureItems.length,library:0};
+            if(path.endsWith("/connectors/classifier"))return {config:{enabled:true,batch_size:classificationBatchSize}};
+            if(path.endsWith("/operations"))return {operations:{},recovery_required:false};
             if(path.endsWith("/staging/classify-unclassified")){
-              classificationCalls.push(body);return {classified:3,skipped:0,reasons:{},dispositions:{promoted:1,filtered:1,transient:1}};
+              classificationCalls.push(body);
+              if(holdClassification){
+                holdClassification=false;
+                await new Promise(resolve=>window.releaseClassification=resolve);
+              }
+              if(classificationRemoves){
+                fixtureItems=fixtureItems.filter(i=>!body.items.some(q=>q.candidate_id===i.candidate_id));
+              }
+              return {classified:body.items.length,skipped:0,reasons:{},dispositions:{promoted:body.items.length}};
             }
             if(path.endsWith("/classifier-audit/correct")){
               correctionCalls.push(body);return {action:body.action,labels:{relevance:"irrelevant"}};
@@ -395,13 +432,16 @@ with sync_playwright() as pw:
             if(path.includes("/test-undo")){otherCalls.push(body);return {};}
             if(path.startsWith("/api/v2/staging?")){
               if(discardCalls.length)throw Error("Simulated list refresh failure");
-              return {items,total:items.length,capacity:{items:items.length,max_items:100,bytes:0,max_bytes:1000},next_offset:null};
+              const params=new URLSearchParams(path.split("?")[1]);
+              const offset=Number(params.get("offset")||0),limit=Number(params.get("limit")||25);
+              return {items:params.get("selection")==="1"?fixtureItems:fixtureItems.slice(offset,offset+limit),total:fixtureItems.length,
+                capacity:{items:fixtureItems.length,max_items:100,bytes:0,max_bytes:1000},next_offset:offset+limit<fixtureItems.length?offset+limit:null};
             }
             if(path.endsWith("/actions")){
               discardCalls.push(body);return {status:"discarded"};
             }
             const id=path.split("/").at(-1);
-            return items.find(x=>x.candidate_id===id);
+            return fixtureItems.find(x=>x.candidate_id===id);
           };
           restorePendingActions();return Promise.all([refreshSearchSuggestions("stage",selectedCollection),list()]);
         }""")
@@ -424,9 +464,63 @@ with sync_playwright() as pw:
     assert staging.locator("#bulk").is_hidden()
     assert staging.locator("#stage-classify").is_visible()
     staging.locator("#stage-classify").click()
-    staging.wait_for_function("classificationCalls.length===1 && !stageActionBusy")
-    assert len(staging.evaluate("classificationCalls[0].items"))==3
-    assert "Saved: 1" in staging.locator("#status").inner_text()
+    staging.wait_for_function("classificationCalls.length===1 && stageClassificationBusy()")
+    progress=staging.locator("#stage-classification-progress progress")
+    assert progress.evaluate("el=>[el.value,el.max]")==[0,3]
+    assert staging.locator("#stage-classify").inner_text()=="Pause reclassification"
+    # The actual navigation dispatcher must remain usable during paid work.
+    staging.locator('[data-panel="operations-page"]').click()
+    assert staging.locator("#operations-page").is_visible()
+    assert staging.evaluate("stageClassificationBusy()")
+    staging.locator('[data-panel="staging-page"]').click()
+    assert staging.locator("#staging-page").is_visible()
+    staging.locator("#stage-classify").click()
+    assert staging.locator("#stage-classify").inner_text()=="Pausing…"
+    staging.evaluate("releaseClassification()")
+    staging.wait_for_function("stageClassification?.phase==='paused' && !stageListBusy")
+    assert progress.evaluate("el=>[el.value,el.max]")==[2,3]
+    assert staging.evaluate("classificationCalls.length")==1
+    staging.get_by_role("button",name="Classifier audit",exact=True).click()
+    assert staging.locator("#stage-classification-progress").is_hidden()
+    staging.get_by_role("button",name="Inbox",exact=True).click()
+    assert staging.locator("#stage-classify").inner_text()=="Resume reclassification"
+    staging.locator("#stage-classify").click()
+    staging.wait_for_function("classificationCalls.length===2 && !stageClassificationBusy() && !stageListBusy")
+    assert len(staging.evaluate("classificationCalls[0].items"))==2
+    assert len(staging.evaluate("classificationCalls[1].items"))==1
+    assert staging.evaluate("new Set(classificationCalls.flatMap(b=>b.items.map(i=>i.candidate_id))).size")==3
+    staging.wait_for_function("field('status').textContent.includes('Inbox remaining (unfiltered): 3')")
+    assert "Saved: 3" in staging.locator("#status").inner_text()
+    assert staging.locator("#stage-classification-progress").is_hidden()
+    # A shrinking Inbox must still auto-page and its global badge must
+    # reconcile after each committed batch (without waiting for the timer).
+    staging.evaluate("""async()=>{
+      window.originalFixtureItems=fixtureItems;
+      fixtureItems=Array.from({length:55},(_,i)=>({...originalFixtureItems[0],candidate_id:(i+100).toString(16).padStart(32,"0")}));
+      classificationCalls=[];classificationBatchSize=8;holdClassification=true;classificationRemoves=true;
+      await list();await refreshNavigationCounts(true);
+    }""")
+    assert staging.locator("#staging-nav-count").inner_text()=="55"
+    staging.locator("#stage-classify").click()
+    staging.wait_for_function("classificationCalls.length===1 && stageClassificationBusy()")
+    # Simulate an external disposition of five earlier rows while a paid
+    # batch is in flight. Offset append must rebase the visible range.
+    staging.evaluate("fixtureItems.splice(9,5)")
+    staging.locator("#stage-sentinel").scroll_into_view_if_needed()
+    staging.wait_for_function("stageTotal===50 && stageLoaded>=25 && !stageListBusy")
+    staging.locator("#stage-sentinel").scroll_into_view_if_needed()
+    staging.wait_for_function("stageLoaded===50 && !stageListBusy")
+    assert staging.evaluate("[...stageCards.keys()].every((id,i)=>id===fixtureItems[i].candidate_id)")
+    assert staging.evaluate("stageClassificationBusy()")
+    staging.locator("#stage-classify").click()
+    staging.evaluate("releaseClassification()")
+    staging.wait_for_function("stageClassification?.phase==='paused' && !stageListBusy && stageTotal===42")
+    staging.wait_for_function("field('staging-nav-count').textContent==='42'")
+    assert staging.locator("#stage-match-count").inner_text()=="42 matching results"
+    assert staging.locator("#results .stage-card").count()==42
+    assert progress.evaluate("el=>[el.value,el.max]")==[8,55]
+    staging.get_by_role("button",name="End reclassification",exact=True).click()
+    staging.evaluate("async()=>{fixtureItems=originalFixtureItems;await list();await refreshNavigationCounts(true);}")
     first=staging.locator('[data-candidate="'+"a"*32+'"]')
     second=staging.locator('[data-candidate="'+"b"*32+'"]')
     third=staging.locator('[data-candidate="'+"c"*32+'"]')
