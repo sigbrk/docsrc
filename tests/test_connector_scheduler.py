@@ -479,6 +479,8 @@ class SchedulerTest(unittest.TestCase):
                 handler=object.__new__(Handler)
                 handler.command="POST"
                 handler.path="/api/v2/collections/reference/connectors/configure"
+                handler._body=lambda:json.dumps({"definition":definition.model_dump(mode="json"),
+                    "revision":original["revision"]}).encode()
                 network=handler._network_mutation()
                 self.assertFalse(network)
                 edit=dispatch.submit(lambda:scheduler.configure(LOCAL_OWNER,

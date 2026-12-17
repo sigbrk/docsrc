@@ -420,11 +420,17 @@ async function waitUntil(check, description, timeout=30000) {
     assert.equal(await addTop.count(),1);
     assert.equal(await addBottom.count(),1);
     await addTop.click();
-    assert.equal(await addBottom.isDisabled(),true);
-    await connectorInline.getByRole("button",{name:"Cancel",exact:true}).click();
+    // Both toggles refer to one author draft and can close it; neither
+    // opens another draft while this one is active.
+    assert.equal(await addTop.getAttribute("aria-expanded"),"true");
+    assert.equal(await addBottom.getAttribute("aria-expanded"),"true");
+    assert.equal(await addBottom.isDisabled(),false);
     await addBottom.click();
-    assert.equal(await addTop.isDisabled(),true);
-    assert.equal(await addBottom.isDisabled(),true);
+    await connectorInline.waitFor({state:"detached"});
+    await addBottom.click();
+    assert.equal(await addTop.getAttribute("aria-expanded"),"true");
+    assert.equal(await addBottom.getAttribute("aria-expanded"),"true");
+    assert.equal(await connectorInline.count(),1);
     assert.equal(await connectorInline.evaluate(el=>el.previousElementSibling.dataset.authorAdd),"bottom");
     const newAuthor=connectorInline.locator(".provider-rows>fieldset");
     assert.equal(await connectorInline.locator("fieldset").count(),1);
