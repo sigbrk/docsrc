@@ -50,7 +50,8 @@ class TwitterAuthorMonitoring:
         for i,old in enumerate(accounts):
             if canonical_author(old.author_url)==key:
                 # Respect provider lookup spelling already established by the watch list.
-                accounts[i]=account.model_copy(update={"author_url":old.author_url})
+                accounts[i]=account.model_copy(update={"author_url":old.author_url,
+                    **({"caption_language":old.caption_language} if "caption_language" not in raw else {})})
                 break
         else:
             accounts.append(account)

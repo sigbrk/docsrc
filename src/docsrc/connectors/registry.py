@@ -6,8 +6,9 @@ from .base import Config, ScheduleDefinition, SourceConnector
 from .pubmed import PubMedConnector
 from .rss import RSSConnector
 from .twitter import TwitterConnector
+from .youtube import YouTubeConnector
 
-CONNECTORS: dict[str, SourceConnector[Any]] = {"rss": RSSConnector(), "pubmed": PubMedConnector(), "twitter": TwitterConnector()}
+CONNECTORS: dict[str, SourceConnector[Any]] = {"rss": RSSConnector(), "pubmed": PubMedConnector(), "twitter": TwitterConnector(), "youtube": YouTubeConnector()}
 
 
 def validate(definition: ScheduleDefinition,

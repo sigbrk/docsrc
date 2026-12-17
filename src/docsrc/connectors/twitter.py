@@ -6,6 +6,7 @@ from typing import Literal
 
 from pydantic import Field, model_validator
 
+from docsrc.acquisition.media_native import CAPTION_LANGUAGE
 from docsrc.acquisition.tweet_timeline import HOST, MAX_PAGE_BYTES, canonical_author, provider_author_url, cursor_value, fetch_page
 from docsrc.core.follow_context import AuthorDiscoveryContext
 from docsrc.core.models import AdmissionPolicy, fingerprint
@@ -29,6 +30,7 @@ class TwitterAccount(Config):
     media: Literal["none","images","videos","all"] | None = None
     image_max_bytes: int = Field(default=8*1024**2,ge=1,le=25*1024**2)
     video_max_bytes: int = Field(default=25*1024**2,ge=1,le=25*1024**2)
+    caption_language: str | None = Field(default=None, max_length=32)
     include_thread: bool = True
     include_replies: bool = True
     reply_criteria: ReplyCriteria = "selective"
@@ -52,6 +54,8 @@ class TwitterAccount(Config):
     @model_validator(mode="after")
     def valid(self) -> TwitterAccount:
         self.author_url=provider_author_url(self.author_url)
+        if self.caption_language is not None and not CAPTION_LANGUAGE.fullmatch(self.caption_language):
+            raise ValueError("invalid X caption language")
         if (self.initial_mode=="backfill")!=(self.backfill_days is not None):
             raise ValueError("author backfill requires an explicit day count")
         if any(ord(c)<32 and c not in "\n\t\r" for c in self.monitoring_reason):
@@ -134,7 +138,7 @@ class TwitterConnector:
         page=fetch_page(account.author_url,begin=begin,end=context.end,
             count=min(config.page_size,context.limits.items),cursor=current,
             include_replies=account.include_replies,include_thread=account.include_thread,media=account.media or config.default_media,
-            image_max_bytes=account.image_max_bytes,video_max_bytes=account.video_max_bytes,
+            image_max_bytes=account.image_max_bytes,video_max_bytes=account.video_max_bytes,caption_language=account.caption_language,
             get=context.fetch,max_page_bytes=min(MAX_PAGE_BYTES,context.limits.bytes),
             max_results=min(100,context.limits.items))
         policy=account.resolve_policy(context.policy) if context.policy else None

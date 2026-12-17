@@ -66,6 +66,8 @@ def encode_request(request: AcquisitionRequest) -> tuple[dict, dict[str, bytes]]
     # Preserve the prior serialized binding for ordinary caption-only requests.
     if not request.youtube_audio_fallback:
         plan.pop("youtube_audio_fallback")
+    if request.tweet_caption_language is None:
+        plan.pop("tweet_caption_language")
     plan["file"] = artifact(request.file) if request.file else None
     plan["evidence"] = [artifact(a) for a in request.evidence]
     plan["observation_assets"] = [artifact(a) for a in request.observation_assets]

@@ -539,7 +539,7 @@ class Staging:
         return self._receipt(self._row(command.collection, candidate_id), command.request_id)
 
     def retain_failed(self, actor: Actor, collection: str, request_id: str,
-                      request: AcquisitionRequest) -> StageReceipt | None:
+                      request: AcquisitionRequest, *, retry_request_id: str | None = None) -> StageReceipt | None:
         """Reuse the private review lifecycle for definite pre-save failures."""
         actor.require(collection,save=True)
         profile=validate_request(request)
@@ -558,7 +558,7 @@ class Staging:
         # Validate the exact input against the reservation's original binding.
         if prior["binding"]!=binding:
             return None
-        retry_id="retry-"+fingerprint({"actor":actor.id,"collection":collection,"request":request_id})
+        retry_id=retry_request_id or "retry-"+fingerprint({"actor":actor.id,"collection":collection,"request":request_id})
         receipt=self.stage(actor,IntakeRequest(retry_id,collection,AdmissionPolicy.STAGE,request))
         with self.db:
             self.db.execute("""UPDATE stage_candidates SET retrieval='failed',revision=revision+1,updated_at=?

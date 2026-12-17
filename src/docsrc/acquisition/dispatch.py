@@ -124,6 +124,8 @@ def validate_request(request: AcquisitionRequest) -> str:
     elif records or (request.tweet_thread,request.tweet_media,request.tweet_image_max_bytes,request.tweet_video_max_bytes)!=(
             True,"all",MAX_ARTIFACT_BYTES,MAX_ARTIFACT_BYTES):
         raise ValueError("tweet record/media options require the tweet profile")
+    if profile != "tweet" and request.tweet_caption_language is not None:
+        raise ValueError("tweet caption retrieval requires the tweet profile")
     if profile == "publication":
         publication_locator(request.locator)
     if profile == "reddit":
@@ -195,6 +197,7 @@ def request_fingerprint(request: AcquisitionRequest, profile: str) -> str:
         "tweet_thread":request.tweet_thread,"tweet_media":request.tweet_media,"tweet_image_max_bytes":request.tweet_image_max_bytes,
         "tweet_video_max_bytes":request.tweet_video_max_bytes,
         **({"youtube_audio_fallback": True} if request.youtube_audio_fallback else {}),
+        **({"tweet_caption_language": request.tweet_caption_language} if request.tweet_caption_language is not None else {}),
     })
 
 
@@ -258,7 +261,8 @@ def produce(request: AcquisitionRequest) -> DocumentPacket | tuple[DocumentPacke
         assert request.locator is not None
         record=next((a for a in request.evidence if a.role=="tweet_record"),None)
         packet = tweet(request.locator,record=record,include_thread=request.tweet_thread,media_mode=request.tweet_media,
-                       image_max_bytes=request.tweet_image_max_bytes,video_max_bytes=request.tweet_video_max_bytes)
+                       image_max_bytes=request.tweet_image_max_bytes,video_max_bytes=request.tweet_video_max_bytes,
+                       caption_language=request.tweet_caption_language)
     elif profile == "youtube":
         packet = youtube(request)
     elif profile == "publication":

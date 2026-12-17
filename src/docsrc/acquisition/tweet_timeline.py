@@ -329,7 +329,7 @@ class TimelinePage:
 def fetch_page(author_url: str, *, begin: datetime, end: datetime,
                count: int=20, cursor: str | None=None, include_replies: bool=False, include_thread: bool=True,
                media: str="images", image_max_bytes: int=8*1024**2,
-               video_max_bytes: int=25*1024**2, get: Fetcher | None=None,
+               video_max_bytes: int=25*1024**2, caption_language: str | None=None, get: Fetcher | None=None,
                max_page_bytes: int=MAX_PAGE_BYTES, max_results: int=MAX_PAGE_SIZE) -> TimelinePage:
     provider_handle=_profile_handle(author_url)
     handle=provider_handle.lower()
@@ -450,7 +450,8 @@ def fetch_page(author_url: str, *, begin: datetime, end: datetime,
         # Stable semantic revision ignores engagement counters, policy choices
         # and page digest. Full parsed provider object remains private evidence.
         request=AcquisitionRequest(url,"tweet",evidence=(record,),observation_assets=observations,
-            tweet_thread=include_thread,tweet_media=media,tweet_image_max_bytes=image_max_bytes,tweet_video_max_bytes=video_max_bytes)
+            tweet_thread=include_thread,tweet_media=media,tweet_image_max_bytes=image_max_bytes,tweet_video_max_bytes=video_max_bytes,
+            tweet_caption_language=caption_language)
         metadata=DocumentMetadata("Tweet by @"+handle,source_url=url,authors=("@"+handle,),
                                   published_at=published.isoformat())
         entries.append(TimelineItem(SourceIdentity("tweet_status",sid),metadata,request,record.digest,published,any(LiveTweetFetcher.parent(node))))

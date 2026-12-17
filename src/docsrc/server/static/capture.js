@@ -1654,7 +1654,7 @@ function closeClassifierEditor(){
   },{closing:panel,returnTo:'[data-scroll-key="classifier-settings"]'});
 }
 function connectorProviderName(kind){
-  return ({twitter:"X / Twitter",rss:"RSS",pubmed:"PubMed"})[kind]||humanLabel(kind);
+  return ({twitter:"X / Twitter",youtube:"YouTube",rss:"RSS",pubmed:"PubMed"})[kind]||humanLabel(kind);
 }
 function updateConnectorCreate(){
   const create=field("connector-new");
@@ -2132,6 +2132,7 @@ function renderConnectorsContent(items,force=false){
     const progress=item.progress||{},localBusy=connectorBusy.has(item.generation);
     const running=["discovering","admitting"].includes(progress.phase);
     const definition=item.definition,twitter=definition.kind==="twitter"&&Array.isArray(item.authors);
+    const watchList=twitter||definition.kind==="youtube"&&Array.isArray(item.authors);
     const desired=editableConnectorDefinition(item);
     const focusedStamp=focusedChart?.generation===item.generation?focusedChart.stamp:null;
     badge(states,item.enabled?"enabled":"paused");
@@ -2145,11 +2146,11 @@ function renderConnectorsContent(items,force=false){
       "Waiting for the current poll"+blockingAuthor+" to finish.":"Waiting for the scheduler to apply changes."));
     const act=async(action,digest=null,authorUrl=null)=>{
       if(connectorBusy.has(item.generation)||connectorEditPanel)return;
-      const sweep=action==="poll"&&twitter&&!authorUrl;
+      const sweep=action==="poll"&&watchList&&!authorUrl;
       const collection=selectedCollection,load=connectorLoad,installation=browserSession?.installation;
       const stillHere=()=>selectedCollection===collection&&connectorLoad===load&&activePage==="connectors-page"&&
         !sessionSuspended&&browserSession?.installation===installation;
-      const pending=twitter&&item.pending_batch?item.authors.find(a=>a.pending_batch||progress.account===a.author_url):null;
+      const pending=watchList&&item.pending_batch?item.authors.find(a=>a.pending_batch||progress.account===a.author_url):null;
       const targets=sweep?[...(pending?[pending]:[]),...item.authors.filter(a=>a.enabled&&a!==pending).sort((a,b)=>Number(!!b.priority)-Number(!!a.priority))]:
         [{author_url:authorUrl,enabled:item.authors?.find(a=>a.author_url===authorUrl)?.enabled??true}];
       if(sweep&&item.pending_batch&&!pending)throw Error("Cannot identify the pending author. Refresh connector status first.");
@@ -2168,7 +2169,7 @@ function renderConnectorsContent(items,force=false){
         while(queue.length&&stillHere()){
           const target=queue.shift(),url=target.author_url;
           if(action==="poll"&&url&&latest!==item){
-            const currentAuthor=latest.authors?.find(a=>a.author_url.toLowerCase()===url.toLowerCase());
+            const currentAuthor=latest.authors?.find(a=>a.author_url===url||twitter&&a.author_url.toLowerCase()===url.toLowerCase());
             if(!currentAuthor||sweep&&!currentAuthor.enabled&&!currentAuthor.pending_batch)continue;
           }
           if(url)connectorPollAuthor.set(item.generation,url);
@@ -2429,7 +2430,20 @@ function renderConnectorsContent(items,force=false){
       if([...pausedGroup.children].some(a=>a.querySelector(".connector-inline-editor")))pausedSection.open=true;
       addAuthorControl("bottom");
     }else{
-      quietText(row,"Initial collection: "+(definition.initial_mode==="backfill"?
+      if(definition.kind==="youtube"){
+        for(const channel of item.authors||[]){
+          const section=append(row,"section","");section.className="watched-author";
+          const heading=panelHeading(section,channel.channel_id||channel.author_url.split("/").pop()).identity;
+          badge(heading,!item.enabled||!channel.enabled?"Paused":channel.error_code?"Poll failed":"Monitoring",channel.error_code?"danger":"neutral");
+          if(channel.gap_detected)badge(heading,"Possible missed uploads","warn");
+          quietText(section,"Every "+Math.round(channel.interval_seconds/3600*100)/100+" h · Last success: "+(channel.last_success?shortDate(channel.last_success):"Never"));
+          connectorFacts(section,[connectorDue(item,channel,running||localBusy)]);
+          if(channel.error_code)quietText(section,connectorError(channel.error_code));
+          connectorCollectionMetrics(section,channel);
+          const poll=button(panelActions(section),"Poll now",()=>act("poll",null,channel.author_url));
+          poll.disabled=running||localBusy||item.pending_batch&&!channel.pending_batch;
+        }
+      }else quietText(row,"Initial collection: "+(definition.initial_mode==="backfill"?
         "Backfill "+definition.backfill_days+" day"+(definition.backfill_days===1?"":"s"):humanLabel(definition.initial_mode)));
       if(running||localBusy||item.pending_batch)connectorProgress(row,progress,running||localBusy,item.pending_batch);
       const overview=append(row,"div","");overview.className="connector-overview-grid";
@@ -2445,7 +2459,7 @@ function renderConnectorsContent(items,force=false){
     control.title=item.enabled?"Stop recurring polling; retain frozen inputs and completed work.":
       control.disabled?"Wait for the current action to finish.":"Resume recurring polling.";
     const run=button(controls,"Run once",()=>act("poll"));
-    if(twitter)run.title="Poll all enabled authors once; settle any pending batch first";
+    if(watchList)run.title="Poll all enabled sources once; settle any pending batch first";
     run.disabled=running||localBusy||(item.authors?.every(a=>!a.enabled)&&!item.pending_batch);
     if(run.disabled)run.title=running||localBusy?"A poll or connector action is already in progress.":"No enabled authors.";
     if(!item.enabled&&item.pending_batch){
@@ -2545,13 +2559,13 @@ function connectorEditor(item,host=null,before=null) {
     mode.replaceChildren(...model.start_modes.map(v=>new Option(humanLabel(v),v)));
     mode.value=definition.initial_mode||"from_now";mode.disabled=!!item;
     updateMode();
-    const twitter=kind.value==="twitter";
+    const twitter=kind.value==="twitter",watchList=twitter||kind.value==="youtube";
     for(const input of [interval,mode,days]){
-      if(twitter){input.parentElement.hidden=true;input.disabled=true;input.required=false;}
+      if(watchList){input.parentElement.hidden=true;input.disabled=true;input.required=false;}
       else if(input===interval){input.parentElement.hidden=false;input.disabled=false;input.required=true;}
       else if(input===mode){input.parentElement.hidden=false;input.disabled=!!item;}
     }
-    if(!twitter)updateMode();
+    if(!watchList)updateMode();
     readSettings=providerSettings(settings,kind.value,item?definition.settings:{},
       {editing:!!item,definition,authorStates:item?.authors||[],effectivePacing:item?.provider_schedule,
        policyParent:()=>resolveSourcePolicy(collectionPolicyForEditor(),readPolicy()),
@@ -2560,17 +2574,18 @@ function connectorEditor(item,host=null,before=null) {
   kind.onchange=updateKind;mode.onchange=updateMode;updateKind();
   if(item)quietText(form,definition.kind==="twitter"?
     "These defaults apply to the watch list. Edit individual authors in their cards; author checkpoints are retained.":
+    definition.kind==="youtube"?"Each channel has its own checkpoint. Removing a channel removes its monitoring state.":
     "Locked fields define this connector's discovery scope. Delete the paused connector and recreate it to change them.");
   const actions=append(form,"div","");actions.className="toolbar";
   const save=append(actions,"button","Save connector");save.type="submit";save.className="primary";
   const cancel=button(actions,"Cancel",closeConnectorEditor);
   form.onsubmit=report(async()=>{
     if(save.disabled)return;
-    const twitter=kind.value==="twitter";
+    const watchList=["twitter","youtube"].includes(kind.value);
     const updated={...definition,collection:selectedCollection,kind:kind.value,
-      interval_seconds:twitter?(definition.interval_seconds||3600):Number(interval.value),
-      initial_mode:twitter?(definition.initial_mode||"from_now"):mode.value,
-      backfill_days:twitter?(definition.backfill_days??null):mode.value==="backfill"?Number(days.value):null,
+      interval_seconds:watchList?(definition.interval_seconds||3600):Number(interval.value),
+      initial_mode:watchList?(definition.initial_mode||"from_now"):mode.value,
+      backfill_days:watchList?(definition.backfill_days??null):mode.value==="backfill"?Number(days.value):null,
       admission_default:null,policy:readPolicy(),settings:readSettings()};
     // Cancelling unsaved edits must never submit the form. Once a save
     // has begun, neither button may initiate a competing action.
@@ -2783,6 +2798,44 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       return {endpoint:endpoint.value,acquisition:acquisition.value,author_overrides:Object.fromEntries(pairs)};
     };
   }
+  if(kind==="youtube"){
+    quietText(panel,"Monitor public channel upload feeds. Only the recent provider window is available; captions must already exist.");
+    const language=control(panel,"Default caption language",values.language||"en",{required:true,maxLength:32});
+    const adaptive=control(panel,"Adaptive polling",values.adaptive_polling??true,{type:"checkbox"});
+    function timing(label,value,required=true){
+      const input=control(panel,label,value==null?"":value/3600,{type:"number",min:1/12,max:168,required});input.step="any";return input;
+    }
+    const min=timing("Minimum poll interval (hours)",values.min_interval_seconds??3600);
+    const max=timing("Maximum poll interval (hours)",values.max_interval_seconds??86400);
+    const priorityInterval=timing("Priority poll interval (hours)",values.priority_interval_seconds??3600);
+    const rows=append(panel,"div","");rows.className="provider-rows";
+    const entries=[];
+    function addChannel(value={},existing=false){
+      if(entries.length>=100)throw Error("Maximum 100 channels.");
+      const row=append(rows,"fieldset","");append(row,"legend","Watched channel");
+      const id=control(row,"Channel ID or ID-based channel URL",value.channel_id,{required:true,maxLength:2048});id.disabled=existing;
+      const initial=control(row,"Initial collection",value.initial_mode||definition.initial_mode||"from_now",{choices:[["from_now","From now"],["available","Available recent uploads"]]});initial.disabled=existing;
+      const interval=control(row,"Poll override (hours)",value.poll_interval_seconds==null?"":value.poll_interval_seconds/3600,{type:"number",min:1/12,max:168});interval.step="any";interval.placeholder="Automatic";
+      const lang=control(row,"Caption language override",value.language??"",{maxLength:32});lang.placeholder="Inherit default";
+      const enabled=control(row,"Enabled",value.enabled??true,{type:"checkbox"});
+      const priority=control(row,"Priority monitoring",value.priority??false,{type:"checkbox"});
+      const reason=control(row,"Monitoring reason",value.monitoring_reason??"",{area:true,maxLength:2048});
+      const policy=classifierPolicyEditor(row,value.policy??legacySourcePolicy(value.admission),policyParent,{prefix:"Channel",inheritanceScope});
+      const entry={row,id,initial,interval,lang,enabled,priority,reason,policy};entries.push(entry);
+      button(row,"Remove channel",()=>{entries.splice(entries.indexOf(entry),1);row.remove();},"quiet danger");
+    }
+    if(values.channels?.length)for(const channel of values.channels)addChannel(channel,editing);else addChannel();
+    button(panel,"Add channel",()=>addChannel());
+    const seconds=input=>Math.round(Number(input.value)*3600);
+    return ()=>{
+      if(!entries.length)throw Error("Add at least one channel.");
+      if(seconds(min)>seconds(max))throw Error("Minimum interval must not exceed maximum.");
+      return {language:language.value,adaptive_polling:adaptive.checked,min_interval_seconds:seconds(min),max_interval_seconds:seconds(max),
+        priority_interval_seconds:seconds(priorityInterval),page_gap_seconds:values.page_gap_seconds??15,
+        channels:entries.map(e=>({channel_id:e.id.value,initial_mode:e.initial.value,poll_interval_seconds:e.interval.value?seconds(e.interval):null,
+          language:e.lang.value.trim()||null,enabled:e.enabled.checked,priority:e.priority.checked,monitoring_reason:e.reason.value,policy:e.policy()}))};
+    };
+  }
   if(kind==="twitter"){
     const focused=authorMode!==undefined;
     if(!focused)quietText(panel,"One Twitter watch list per collection. Authors are scheduled independently and discovery requests share installation-wide pacing.");
@@ -2854,6 +2907,9 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       const interval=control(row,"Author poll override (minutes)",value.poll_interval_seconds==null?"":value.poll_interval_seconds/60,
         {type:"number",min:5,max:10080});interval.step="any";interval.placeholder="Automatic";
       const media=control(row,"Download media",value.media??"",{choices:[["","Inherit default"],...mediaOptions]});
+      const captionLanguage=control(row,"Video caption language",value.caption_language??"",{maxLength:32});
+      captionLanguage.placeholder="Disabled";
+      help(captionLanguage,"Optional. Enter a language such as en to retrieve existing captions from verified focal videos, independently of media downloads.");
       // Display binary megabytes while preserving exact byte budgets in the API.
       const mib=1024*1024;
       const image=control(row,"Max image size (MiB)",(value.image_max_bytes??8*mib)/mib,{type:"number",min:1/mib,max:25,required:true});
@@ -2904,7 +2960,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       const readCriteria=()=>archiveAll||replies.value==="disabled"?preferredCriteria:replies.value;
       const policy=classifierPolicyEditor(row,value.policy??legacySourcePolicy(value.admission),policyParent,
         {prefix:"Account",inheritanceScope,exampleSource:()=>({kind:"twitter",author:url.value}),onEffectiveArchive:syncReplies});
-      const entry={row,url,media,image,video,thread,replies,readCriteria,policy,reason,readOrigin,initial,days,interval,priority,updateMedia,existing,value};entries.push(entry);
+      const entry={row,url,media,captionLanguage,image,video,thread,replies,readCriteria,policy,reason,readOrigin,initial,days,interval,priority,updateMedia,existing,value};entries.push(entry);
       if(existing){
         // FxTwitter lookup can be case-sensitive. Permit spelling-case
         // corrections inline, without a separate unlock button or identity change.
@@ -2940,7 +2996,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
         author_url:e.url.value,monitoring_reason:e.reason.value,discovery_context:e.readOrigin(),priority:e.priority.checked,enabled:e.existing?(e.value.enabled??true):true,initial_mode:e.initial.value,
         backfill_days:e.initial.value==="backfill"?Number(e.days.value):null,
         poll_interval_seconds:e.interval.value?Math.round(Number(e.interval.value)*60):null,
-        media:e.media.value||null,image_max_bytes:Math.round(Number(e.image.value)*1024*1024),video_max_bytes:Math.round(Number(e.video.value)*1024*1024),
+        media:e.media.value||null,caption_language:e.captionLanguage.value.trim()||null,image_max_bytes:Math.round(Number(e.image.value)*1024*1024),video_max_bytes:Math.round(Number(e.video.value)*1024*1024),
         include_thread:e.thread.checked,include_replies:e.replies.value!=="disabled",
         reply_criteria:e.readCriteria(),
         admission:null,policy:e.policy()}));

@@ -708,6 +708,20 @@ def _source_text(value,metadata: dict,limit: int,*,for_example: bool=False) -> d
                     coverage="retained focal tweet and available quoted text"
                 text=_tweet_text(preview)
                 break
+            if asset.role=="provider_record" and asset.name=="youtube-entry.xml":
+                from docsrc.connectors.youtube import ATOM, YT, MEDIA, _text
+                from docsrc.acquisition.media_native import video_id
+                if b"<!DOCTYPE" in asset.data or b"<!ENTITY" in asset.data:
+                    return None
+                try:
+                    node=ET.fromstring(asset.data)
+                    if node.tag!=ATOM+"entry" or _text(node,YT+"videoId")!=video_id(value.locator):
+                        return None
+                    text="\n\n".join(filter(None,[_text(node,ATOM+"title"),_text(node,MEDIA+"group/"+MEDIA+"description")]))
+                    coverage="YouTube feed title and description (not transcript)"
+                except (ET.ParseError,ValueError):
+                    return None
+                break
             if asset.role=="provider_record" and asset.name=="item.xml":
                 # Reuse feed parsing, not another HTML extraction path.
                 from docsrc.connectors.rss import _details
@@ -1191,6 +1205,7 @@ def _staged_policy(db,collection: str,candidate: str,config: ClassifierSettings)
     from docsrc.connectors.base import ScheduleDefinition
     from docsrc.connectors.twitter import TwitterSettings
     from docsrc.connectors.rss import RSSSettings
+    from docsrc.connectors.youtube import YouTubeSettings
     from docsrc.acquisition.tweet_timeline import canonical_author
     from .admission_policy import legacy_override
     source=db.execute("""SELECT r.actor,d.author_key,i.definition FROM stage_requests r
@@ -1218,6 +1233,11 @@ def _staged_policy(db,collection: str,candidate: str,config: ClassifierSettings)
             reason=account.monitoring_reason
             discovery_context=account.discovery_context.classifier_context() if account.discovery_context else None
             reply_criteria=account.reply_criteria
+        elif definition.kind=="youtube":
+            channel=next((a for a in YouTubeSettings.model_validate(definition.settings).channels if a.author_url==author),None)
+            if channel is None:return None
+            policy=channel.resolve_policy(policy)
+            reason=channel.monitoring_reason
         elif definition.kind=="rss" and author:
             rss=RSSSettings.model_validate(definition.settings)
             policy=policy.resolve(rss.author_overrides.get(author) or legacy_override(rss.author_policies.get(author)))

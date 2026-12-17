@@ -106,6 +106,7 @@ class LiveTweetFetcher:
         self.responses: list[dict] = []
         self.raw_responses: list[tuple[str, bytes]] = []
         self.media: list[dict] = []
+        self.focal: dict | None = None
         self.provider_failures: list[str] = []
 
     def request_json(self, url, retries=2):
@@ -315,6 +316,7 @@ class LiveTweetFetcher:
             raise ValueError('FxTwitter returned a different status URL')
         if not normalize_twitter_author_key(handle):
             handle = twitter_key_from_url(canonical_url)
+        self.focal = focal
         date, iso = live_date_fields(focal.get('created_at'), self.settings['includeTweetDate'])
         return dict(url=canonical_url, author_name=author.get('name') or handle or 'Unknown',
                     author_screen_name=handle, author_url='https://x.com/'+handle if handle else '',

@@ -182,6 +182,7 @@ class AcquisitionRequest:
     tweet_image_max_bytes: int = 25 * 1024 * 1024
     tweet_video_max_bytes: int = 25 * 1024 * 1024
     youtube_audio_fallback: bool = False
+    tweet_caption_language: str | None = None
 
     def __post_init__(self) -> None:
         if (self.locator is None) == (self.file is None):
@@ -216,5 +217,7 @@ class AcquisitionRequest:
                 or any(type(n) is not int or not 1 <= n <= 25*1024*1024
                        for n in (self.tweet_image_max_bytes,self.tweet_video_max_bytes))):
             raise ValueError("invalid tweet media policy or per-file byte limit")
+        if self.tweet_caption_language is not None and not re.fullmatch(r"[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*", self.tweet_caption_language):
+            raise ValueError("invalid tweet caption language")
         if not all(isinstance(flag, bool) for flag in (self.reprocess, self.preserve_layout, self.page_markers, self.sections, self.continuous_context, self.podcast_transcript,self.tweet_thread,self.youtube_audio_fallback)):
             raise ValueError("invalid acquisition option")

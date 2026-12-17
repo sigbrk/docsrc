@@ -75,7 +75,7 @@ def _archive_media(media: dict[str,Artifact], data: bytes, extension: str) -> st
 
 def tweet(locator: str, *, record: Artifact | None = None, include_thread: bool = True, media_mode: str = "all",
           image_max_bytes: int = MAX_ARTIFACT_BYTES, video_max_bytes: int = MAX_ARTIFACT_BYTES,
-          preview: bool = False) -> DocumentPacket:
+          preview: bool = False, caption_language: str | None = None) -> DocumentPacket:
     status_id = live_status_id(locator)
     transport=_bounded_transport()
     media: dict[str,Artifact]={}
@@ -138,6 +138,12 @@ def tweet(locator: str, *, record: Artifact | None = None, include_thread: bool 
         body += "\n\n> Media archive incomplete. Available attachments are retained."
     if not body.strip():
         raise CoreError("tweet has no readable content or archived media")
+    caption_assets=()
+    if caption_language is not None and not preview and fetcher.focal is not None:
+        from .tweet_captions import retrieve
+        caption_body,caption_assets=retrieve(fetcher.focal,url,caption_language)
+        if caption_body:
+            body+="\n\n## Video transcripts\n\n"+caption_body
     body += f"\n\n[View source]({url})\n"
 
     assets: list[Artifact] = []
@@ -161,6 +167,7 @@ def tweet(locator: str, *, record: Artifact | None = None, include_thread: bool 
     assets.append(Artifact("tweet_identity", "identity.json", "application/json",
                            json.dumps(match, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()))
     assets.extend(media.values())
+    assets.extend(caption_assets)
     if len(assets) > 64:
         raise CoreError("tweet artifact count exceeds budget")
     # Neither provider establishes the completeness of the whole thread.

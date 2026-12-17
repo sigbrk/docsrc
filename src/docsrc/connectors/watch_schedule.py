@@ -1,0 +1,174 @@
+"""Provider-neutral independent watch-list scheduling and adaptive intervals."""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import json
+
+from docsrc.acquisition.tweet_timeline import canonical_author
+from .base import ScheduleDefinition
+from .twitter import TwitterAccount, TwitterSettings
+from .youtube import YouTubeChannel, YouTubeSettings, channel_key
+
+WatchAccount = TwitterAccount | YouTubeChannel
+WatchSettings = TwitterSettings | YouTubeSettings
+WATCH_KINDS = frozenset({"twitter", "youtube"})
+
+
+def watch_key(url: str) -> str:
+    return channel_key(url) if "youtube.com/channel/" in url or url.startswith("UC") else canonical_author(url)
+
+
+def settings(definition: ScheduleDefinition) -> WatchSettings:
+    model = {"twitter": TwitterSettings, "youtube": YouTubeSettings}[definition.kind]
+    return model.model_validate(definition.settings)
+
+
+def selected_settings(config: WatchSettings, account: WatchAccount) -> dict:
+    field = "accounts" if isinstance(config, TwitterSettings) else "channels"
+    return config.model_copy(update={field:[account]}).model_dump(mode="json")
+
+
+RUNTIME_FIELDS=("cursor","due_at","window_begin","window_end","last_completed_end",
+                "last_attempt","last_success","failure_count","coverage","error_code")
+
+
+def stamp(value: datetime) -> str:
+    return value.astimezone(timezone.utc).isoformat(timespec="microseconds")
+
+
+def effective_initial(definition: ScheduleDefinition,account: WatchAccount) -> tuple[str,int|None]:
+    return ((account.initial_mode,account.backfill_days) if account.initial_mode is not None
+            else (definition.initial_mode,definition.backfill_days))
+
+
+def initial_floor(definition: ScheduleDefinition,account: WatchAccount,created: str) -> datetime:
+    mode,days=effective_initial(definition,account)
+    return datetime.fromisoformat(created)-timedelta(days=(days or 0) if mode=="backfill" else 1 if mode=="available" else 0)
+
+
+def interval(definition: ScheduleDefinition,config: WatchSettings,account: WatchAccount,
+             rate: float|None) -> int:
+    if account.poll_interval_seconds is not None:
+        return account.poll_interval_seconds
+    if account.priority:
+        return min(config.min_interval_seconds,config.priority_interval_seconds)
+    if not config.adaptive_polling:
+        return config.max_interval_seconds
+    # Target a shorter interval as observed activity rises. EWMA is based on
+    # newly observed statuses in completed, non-overlapping time samples.
+    lo,hi=config.min_interval_seconds,config.max_interval_seconds
+    return max(lo,min(hi,round(hi/(1+max(0,rate or 0)/20))))
+
+
+def new_state(definition: ScheduleDefinition,config: WatchSettings,account: WatchAccount,
+              created: str,due: str) -> dict:
+    return {"created_at":created,"cursor":None,"due_at":due,"window_begin":None,
+            "window_end":None,"last_completed_end":None,"last_attempt":None,"last_success":None,
+            "failure_count":0,"coverage":None,"error_code":None,"counts":{"page":{},"window":None},
+            "rate_per_day":None,"interval_seconds":interval(definition,config,account,None)}
+
+
+def initial_states(definition: ScheduleDefinition,config: WatchSettings,now: datetime) -> dict:
+    return {
+        watch_key(account.author_url):new_state(definition,config,account,stamp(now),
+            stamp(now+timedelta(seconds=0 if account.priority else index*config.min_interval_seconds/max(1,len(config.accounts)))))
+        for index,account in enumerate(config.accounts)
+    }
+
+
+def states(row,config: WatchSettings) -> tuple[dict,str|None]:
+    root=json.loads(row["counts"])
+    schedules=root["author_schedule"]
+    keys={watch_key(a.author_url) for a in config.accounts}
+    if set(schedules)!=keys or set(root["intake_by_author"])!=keys:
+        raise ValueError("author schedule does not match configured watch list")
+    selected=root["selected_author"]
+    if selected is not None and selected not in keys:
+        raise ValueError("selected author is not in the watch list")
+    return schedules,selected
+
+
+def schedule_due(config: WatchSettings,accounts: dict,now: datetime,*,pending: str|None=None) -> str:
+    if pending is not None:
+        return accounts[pending]["due_at"]
+    due=[accounts[watch_key(a.author_url)]["due_at"] for a in config.accounts if a.enabled]
+    # A paused author has no eligible due date. The scheduler also checks
+    # eligibility rather than allowing this sentinel to trigger work.
+    return min(due,default=stamp(now+timedelta(days=365)))
+
+
+def choose(config: WatchSettings,accounts: dict,now: datetime,*,manual: bool=False,
+           pending: str|None=None) -> str|None:
+    if pending is not None:
+        return pending
+    candidates=[watch_key(a.author_url) for a in config.accounts if a.enabled]
+    due=[key for key in candidates if accounts[key]["due_at"]<=stamp(now)]
+    if not due:
+        return min(candidates,key=lambda k:(accounts[k]["due_at"],k),default=None) if manual else None
+    # Prioritize fresh queries; historical continuation work must not
+    # monopolize the provider even for a prioritized author.
+    return min(due,key=lambda key:priority(config,accounts[key],now,key))
+
+
+def priority(config: WatchSettings,state: dict,now: datetime,key: str) -> tuple:
+    historical=not state["last_completed_end"] or (
+        state["window_end"] is not None and datetime.fromisoformat(state["window_end"])<
+            now-timedelta(seconds=config.max_interval_seconds))
+    account=next(a for a in config.accounts if watch_key(a.author_url)==key)
+    urgent=account.priority and (not historical or not state["window_begin"])
+    return (0 if urgent else 2 if historical else 1,state["due_at"],key)
+
+
+def update_configuration(old_definition: ScheduleDefinition,old_config: WatchSettings,
+                         definition: ScheduleDefinition,config: WatchSettings,accounts: dict,
+                         now: datetime) -> dict:
+    before={watch_key(a.author_url):a for a in old_config.accounts}
+    result={}
+    for account in config.accounts:
+        key=watch_key(account.author_url)
+        if key not in accounts:
+            # An explicitly added author is due immediately. The shared
+            # provider gate already spaces requests; a large existing list
+            # must not impose an artificial first-poll delay.
+            result[key]=new_state(definition,config,account,stamp(now),stamp(now))
+            continue
+        previous=before[key]
+        state=dict(accounts[key])
+        if effective_initial(old_definition,previous)!=effective_initial(definition,account):
+            raise ValueError("initial collection is fixed for an existing author; remove and re-add to start a new backfill")
+        if getattr(previous, "include_replies", None)!=getattr(account, "include_replies", None) and state["window_begin"]:
+            raise ValueError("finish the author's open window before changing reply discovery")
+        old_interval=interval(old_definition,old_config,previous,state.get("rate_per_day"))
+        new_interval=interval(definition,config,account,state.get("rate_per_day"))
+        # Do not reset capacity-allocated pacing on unrelated policy edits.
+        minimum=maximum=new_interval
+        if account.poll_interval_seconds is None and not account.priority:
+            minimum,maximum=config.min_interval_seconds,config.max_interval_seconds
+        if old_interval!=new_interval or previous.priority!=account.priority or not minimum<=state["interval_seconds"]<=maximum:
+            state["interval_seconds"]=new_interval
+            # Recalculate in both directions for completed healthy windows.
+            # Open pagination and retry deadlines must remain untouched.
+            if not state["window_begin"] and not state["error_code"] and state["last_completed_end"]:
+                anchor=datetime.fromisoformat(state["last_success"] or state["last_completed_end"])
+                coverage=datetime.fromisoformat(state["last_completed_end"])
+                delay=config.page_gap_seconds if coverage<anchor-timedelta(seconds=new_interval) else new_interval
+                state["due_at"]=stamp(anchor+timedelta(seconds=delay))
+            elif account.priority and not previous.priority and not state["window_begin"] and not state["error_code"]:
+                state["due_at"]=min(state["due_at"],stamp(now))
+        result[key]=state
+    return result
+
+
+def activity_start(definition: ScheduleDefinition,account: WatchAccount,state: dict) -> datetime:
+    return (datetime.fromisoformat(state["last_completed_end"]) if state["last_completed_end"]
+            else initial_floor(definition,account,state["created_at"]))
+
+
+def update_rate(previous: float|None,count: int,seconds: float) -> float:
+    observed=count*86400/max(300,seconds)
+    # React faster to increases than to decreases. An incomplete provider
+    # window can only estimate activity; interval bounds remain authoritative.
+    weight=0.65 if previous is None or observed>previous else 0.25
+    return round(observed if previous is None else previous*(1-weight)+observed*weight,3)
+
+

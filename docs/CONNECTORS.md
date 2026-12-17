@@ -199,3 +199,31 @@ The admission assessment display uses directional percentages: a positive label 
 
 ### Focal post type and author filters
 The v23 registry stores verified native X post/reply type on the connector receipt. The existing offline migration recovers it from typed receipt IDs, retained exact audit or staged focal records, and retained native responses linked to accepted/transient versions. The migration reports unavailable types; where evidence has been purged the post/reply breakdown explicitly reports coverage without inventing a type. All original intake bindings, corpus and delivery receipts remain unchanged. Exact verified overlap observations may enrich a still-untyped receipt. Author filtering uses resolved decisions only (default minimum ten; high signal ≥60% accepted, high noise ≤20% accepted, with set-aside and discard counted as non-acceptance). Configure these three thresholds in global Settings (installation-scoped browser preferences, shared across connectors and collections). Sort authors by the displayed accepted/discovered rate, highest or lowest first; authors without discoveries remain last and paused authors remain grouped separately. Behind coverage means enabled connector/author with established post coverage and a lag above twice the current poll interval or 15 minutes, whichever is greater. A successfully completed but empty poll still advances the scheduler checkpoint. The author card displays “No posts discovered” rather than a green coverage age, and No coverage yet matches authors without completed windows or discovered posts (paused authors stay in the collapsed paused group). Network window lag and overdue polling remain based on actual checkpoints. Priority filters all priority-marked authors, including separately listed paused authors.
+
+### YouTube channel monitoring
+
+Configure a `youtube` connector in the dashboard or with the existing connector JSON configuration command. The watch list accepts stable channel IDs (`UC…`) or ID-based HTTPS channel URLs, not mutable handles. It shares the independent watch-list scheduler, frozen batch, admission, and checkpoint mechanisms with X. The default adaptive interval is 1–24 hours; inactive sources trend toward the maximum. Set fixed per-channel overrides within the bounds, or disable adaptive polling for the configured maximum interval. Channels can be paused, prioritized, added and removed independently. No API key or new database table is required.
+
+Example settings (inside a connector definition with `kind: "youtube"`):
+
+```json
+{
+  "initial_mode": "from_now",
+  "admission_default": "auto_save",
+  "settings": {
+    "language": "en",
+    "min_interval_seconds": 3600,
+    "max_interval_seconds": 86400,
+    "channels": [
+      {"channel_id": "UCaaaaaaaaaaaaaaaaaaaaaa", "poll_interval_seconds": 3600},
+      {"channel_id": "UCbbbbbbbbbbbbbbbbbbbbbb", "initial_mode": "available", "language": "de"}
+    ]
+  }
+}
+```
+
+`from_now` starts at membership creation; `available` collects all uploads in the current public Atom feed. YouTube exposes only a recent window (typically 15 uploads), not full channel history. The dashboard warns when successive full windows have no overlap; shorter windows, deletions and changes between polls can still hide uploads. The frozen feed record binds each discovery to the video and channel IDs. Already observed IDs are retained in a bounded checkpoint; native YouTube source identity and existing acquisition caching also prevent duplicate archival. Classification uses the frozen feed title and description, not prospective transcript contents. Use auto-save to retrieve captions without review. The existing YouTube acquisition path selects and preserves available creator or automatic captions and normalized text. Audio fallback is never enabled. Videos without matching captions are retained as failed staging candidates for explicit retry, so a missing track does not stall later uploads. Other retrieval failures retain the existing frozen-batch retry behavior.
+
+### Optional X video captions
+
+Set a watched X account's `caption_language` (e.g. `"en"`), or leave it unset to disable caption retrieval. This is independent of its video/image download policy; choose media `"none"` for caption-only attachment retrieval. For newly acquired tweets the existing yt-dlp dependency queries only identifiable focal video attachments, validates tweet and media IDs, and preserves matching WebVTT tracks and normalized text in the tweet packet. Quoted/linked videos and GIFs are excluded. No speech-to-text fallback, cookies, video download, or new dependency is introduced by the caption feature. Missing/unverified tracks are reported in retained caption provenance and never prevent the rest of the tweet from being saved. Captions are added during acquisition, after initial discovery classification; enabling captions does not retroactively reacquire saved tweets. Availability depends on public provider metadata and the installed yt-dlp version.

@@ -112,7 +112,7 @@ def acquire_steps(library: Library, actor: Actor, command: IntakeRequest, *, bef
     # and reprocess requests continue through the native producer.
     if (existing is not None and not multiple and not request.reprocess
             and command.resave_of is None and hint.namespace=="tweet_status"
-            and not request.tags and not request.evidence and request.tweet_media=="all"
+            and not request.tags and not request.evidence and request.tweet_media=="all" and request.tweet_caption_language is None
             and request.tweet_thread and request.tweet_image_max_bytes==25*1024*1024
             and request.tweet_video_max_bytes==25*1024*1024 and request.vision_model is None
             and db.execute("SELECT 1 FROM artifacts WHERE version_id=? AND role='legacy_representation'",

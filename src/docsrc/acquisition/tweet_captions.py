@@ -1,0 +1,125 @@
+"""Optional caption-only acquisition of verified focal X video attachments."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import tempfile
+from typing import Callable
+
+from docsrc.core.commands import CoreError
+from docsrc.core.filesystem import read_regular
+from docsrc.core.models import Artifact
+from .media_native import YTDLP, CAPTION_LANGUAGE, choose_caption
+from .native_io import bounded_stdout, conversion_budget, require
+from .render import markdown_text
+from .transcripts import MAX_CAPTION_BYTES, _caption_text
+from .tweet_identity import live_status_id
+
+MAX_VIDEOS = 4
+
+
+def _media_id(value: object) -> str | None:
+    # Provider media keys may have a numeric type prefix; never derive the ID
+    # from a thumbnail or an unverified URL.
+    if isinstance(value, str):
+        value = re.sub(r"^[0-9]+_", "", value)
+        if re.fullmatch(r"[0-9]{1,25}", value):
+            return value
+    return None
+
+
+def focal_video_targets(focal: dict) -> list[tuple[int, str | None]]:
+    media = focal.get("media")
+    if not isinstance(media, dict):
+        return []
+    inventory = media.get("all")
+    if isinstance(inventory, list) and inventory:
+        return [(i, _media_id(item.get("id"))) for i, item in enumerate(inventory, 1)
+                if isinstance(item, dict) and item.get("type") == "video"][:MAX_VIDEOS]
+    videos = [item for item in media.get("videos", []) or []
+              if isinstance(item, dict) and item.get("type", "video") == "video"]
+    # Without an ordered inventory, only a single video and no other media
+    # establishes the URL index. Never guess mixed-attachment positions.
+    if len(videos) == 1 and not media.get("photos"):
+        return [(1, _media_id(videos[0].get("id")))]
+    return [(i, None) for i in range(1, min(len(videos), MAX_VIDEOS)+1)]
+
+
+def retrieve(focal: dict, locator: str, language: str,
+             *, runner: Callable = bounded_stdout) -> tuple[str, tuple[Artifact, ...]]:
+    """No video/audio download or implicit transcription. Failure is visible and local."""
+    sid = live_status_id(locator)
+    if str(focal.get("id")) != sid or not CAPTION_LANGUAGE.fullmatch(language):
+        raise ValueError("invalid focal caption request")
+    targets = focal_video_targets(focal)
+    if not targets:
+        return "", ()
+    body, assets, outcomes = [], [], []
+    total_bytes, processed = 0, set()
+    with tempfile.TemporaryDirectory(prefix="docsrc-x-captions-") as folder, conversion_budget(180):
+        scratch = Path(folder)
+        for index, expected_id in targets:
+            outcome = {"media_index": index, "media_id": expected_id, "requested_language": language}
+            if expected_id is None or expected_id in processed:
+                outcomes.append({**outcome, "status": "unverified_media_identity"})
+                continue
+            processed.add(expected_id)
+            # Explicit numeric video index, plus verified provider media ID;
+            # restrict extractors so linked/quoted external videos cannot be
+            # mistaken for focal media. No cookies, plugins or ambient config.
+            url = f"https://x.com/i/web/status/{sid}/video/{index}"
+            flags = [*YTDLP, "--use-extractors", "twitter", "--no-warnings"]
+
+            def run(args: list[str]):
+                return runner([*flags, *args, "--", url], timeout=45, limit=MAX_CAPTION_BYTES,
+                              env=dict(os.environ, YTDLP_NO_PLUGINS="1"), cwd=scratch,
+                              watch_directory=scratch, file_budget=MAX_CAPTION_BYTES)
+
+            try:
+                require("yt-dlp", "Install current yt-dlp for public X caption retrieval.")
+                info = json.loads(run(["--dump-single-json"]))
+                if (not isinstance(info, dict) or info.get("_type", "video") != "video"
+                        or str(info.get("display_id")) != sid or str(info.get("id")) != expected_id
+                        or info.get("extractor_key") != "Twitter"):
+                    raise ValueError("X caption metadata identity mismatch")
+                selected = choose_caption(info, language)
+                if selected is None:
+                    outcomes.append({**outcome, "status": "no_matching_caption"})
+                    continue
+                kind, actual = selected
+                path = scratch / f"{expected_id}.{actual}.vtt"
+                run(["--write-subs" if kind == "manual" else "--write-auto-subs",
+                     "--sub-langs", actual, "--sub-format", "vtt",
+                     "--output", str(scratch / "%(id)s.%(ext)s")])
+                if list(scratch.glob("*.vtt")) != [path] or path.is_symlink():
+                    raise ValueError("no unique matching X subtitle track downloaded")
+                raw = read_regular(path, MAX_CAPTION_BYTES - total_bytes)
+                asset = Artifact("caption", f"x-video-{expected_id}-{actual}.vtt", "text/vtt", raw)
+                prose, declared = _caption_text(asset, actual)
+                # X HLS subtitles may be platform-generated or creator
+                # uploaded; yt-dlp's subtitles field doesn't distinguish them.
+                body.append(f"### Video {index} — available captions ({markdown_text(actual)})\n\n"
+                            f"[Original WebVTT](docsrc-asset:{asset.digest})\n\n{prose}")
+                total_bytes += len(raw)
+                assets.append(asset)
+                outcomes.append({**outcome, "status": "retrieved", "language": actual,
+                                 "declared_language": declared, "sha256": asset.digest,
+                                 "caption_origin": "platform_track_creator_or_automatic_unknown"})
+            except (CoreError, OSError, ValueError):
+                # A missing or inaccessible track never poisons the tweet.
+                outcomes.append({**outcome, "status": "caption_retrieval_failed"})
+            finally:
+                # Preserve only the exact validated caption bytes in memory;
+                # prevent another attachment from inheriting stale output.
+                for child in scratch.iterdir():
+                    if child.is_file() and not child.is_symlink():
+                        child.unlink()
+        info_asset = Artifact("provenance", "x-caption-info.json", "application/json",
+                              json.dumps({"status_id": sid, "outcomes": outcomes},
+                                         sort_keys=True, separators=(",", ":")).encode())
+        assets.append(info_asset)
+    if len(body) != len(targets):
+        body.append("> Some focal video captions were unavailable or could not be verified.")
+    return "\n\n".join(body), tuple(assets)
