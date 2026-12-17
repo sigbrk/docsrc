@@ -14,6 +14,7 @@ ArchivalValue = Literal["durable","ephemeral","uncertain"]
 Sensitivity = Literal["time_sensitive","not_time_sensitive","uncertain"]
 Horizon = Literal["hours","days","weeks","unknown"]
 ReplyCriteria = Literal["selective","normal"]
+DIMENSIONS = ("relevance", "archival_value", "time_sensitivity")
 
 
 class Typed(BaseModel):
@@ -56,21 +57,28 @@ class Rubric(RubricAddition):
     negative_examples: list[Example]=Field(default_factory=list,max_length=12)
     borderline_examples: list[Example]=Field(default_factory=list,max_length=12)
 
-    def render(self) -> str:
+    def render(self,dimensions: tuple[str,...]=DIMENSIONS) -> str:
         """Deterministic operator-authored criteria; never interpolate source text."""
         lines=[]
         for label,field in (
             ("Research interests","research_interests"),("Relevance boundaries","relevance_boundaries"),
             ("Archival criteria","archival_criteria"),("Time-sensitivity criteria","time_sensitivity_criteria"),
         ):
+            if field=="archival_criteria" and "archival_value" not in dimensions or (
+                    field=="time_sensitivity_criteria" and "time_sensitivity" not in dimensions):
+                continue
             lines.extend(("# "+label,getattr(self,field) or "(not specified)",""))
         for label,field in (("Positive examples","positive_examples"),("Negative examples","negative_examples"),
                             ("Borderline examples","borderline_examples")):
             lines.append("# "+label)
             for example in getattr(self,field):
+                labels={k:v for k,v in example.model_dump().items() if k in dimensions and v is not None}
+                if not labels:
+                    continue
+                if "time_sensitivity" in labels and example.horizon is not None:
+                    labels["horizon"]=example.horizon
                 lines.append("- Excerpt: "+example.excerpt)
-                lines.append("  Expected: "+", ".join(k+"="+str(v) for k,v in example.model_dump().items()
-                    if k not in {"excerpt","explanation"} and v is not None))
+                lines.append("  Expected: "+", ".join(k+"="+str(v) for k,v in labels.items()))
                 if example.explanation:
                     lines.append("  Explanation: "+example.explanation)
             lines.append("")
@@ -101,6 +109,11 @@ class SourcePolicy(Typed):
     archive: Archive="all"
     delivery_enabled: bool=Field(default=True,strict=True)
     classifier: Rubric=Field(default_factory=Rubric)
+
+    def assessment_dimensions(self) -> tuple[str,...]:
+        return tuple(key for key in DIMENSIONS if (
+            key=="relevance" or key=="archival_value" and self.archive!="none"
+            or key=="time_sensitivity" and self.delivery_enabled))
 
     def resolve(self,override: PolicyOverride|None) -> ResolvedSourcePolicy:
         fields=override.model_dump(exclude_none=True) if override is not None else {}
@@ -191,19 +204,22 @@ class TimeJudgment(Typed):
 
 class Judgment(Typed):
     relevance: RelevanceJudgment
-    archival_value: ArchivalJudgment
-    time_sensitivity: TimeJudgment
+    archival_value: ArchivalJudgment|None=None
+    time_sensitivity: TimeJudgment|None=None
     rationale: str=Field(max_length=512)
 
+    def proposed(self) -> dict:
+        return {key:value for key,value in self.model_dump(exclude={"rationale"}).items() if value is not None}
+
     def effective(self,thresholds: Thresholds) -> dict:
-        result=self.model_dump(exclude={"rationale"})
+        result=self.proposed()
         for key,minimum in (
             ("relevance",thresholds.relevance_negative if self.relevance.label=="irrelevant" else thresholds.relevance_positive),
             ("archival_value",thresholds.archival),("time_sensitivity",thresholds.time_sensitivity),
         ):
-            if result[key]["confidence"]<minimum:
+            if key in result and result[key]["confidence"]<minimum:
                 result[key]["label"]="uncertain"
-        if result["time_sensitivity"]["label"]!="time_sensitive":
+        if "time_sensitivity" in result and result["time_sensitivity"]["label"]!="time_sensitive":
             result["time_sensitivity"]["horizon"]="unknown"
         return result
 
@@ -215,11 +231,15 @@ class SlotJudgment(Judgment):
 class BatchJudgments(Typed):
     results: list[SlotJudgment]=Field(min_length=1,max_length=32)
 
-    def ordered(self,count: int) -> list[Judgment]:
+    def ordered(self,count: int,dimensions: list[tuple[str,...]]|None=None) -> list[Judgment]:
         if len(self.results)!=count or {r.slot for r in self.results}!=set(range(count)):
             raise ValueError("inference slots do not correspond to the frozen batch")
-        return [Judgment.model_validate(r.model_dump(exclude={"slot"}))
-                for r in sorted(self.results,key=lambda r:r.slot)]
+        ordered=sorted(self.results,key=lambda r:r.slot)
+        for row,expected in zip(ordered,dimensions if dimensions is not None else [DIMENSIONS]*count,strict=True):
+            if ({key for key in DIMENSIONS if key in row.model_fields_set}!=set(expected)
+                    or any(getattr(row,key) is None for key in expected)):
+                raise ValueError("inference dimensions do not correspond to the frozen slot")
+        return [Judgment.model_validate(r.model_dump(exclude={"slot"})) for r in ordered]
 
 
 def uncertain() -> dict:
@@ -233,17 +253,20 @@ def disposition(policy: SourcePolicy,effective: dict,*,stale: bool=False) -> str
     if stale or policy.admission=="review":
         return "review"
     relevance=effective["relevance"]["label"]
-    archival=effective["archival_value"]["label"]
     if policy.archive=="all":
         return "archive"
     if relevance=="uncertain":
         return "review"
     if relevance=="irrelevant":
         return "filter"
-    if policy.archive=="all_relevant" or policy.archive=="relevant_and_durable" and archival=="durable":
+    if policy.archive=="all_relevant":
         return "archive"
-    if policy.archive=="relevant_and_durable" and archival=="uncertain":
-        return "review"
+    if policy.archive=="relevant_and_durable":
+        archival=effective["archival_value"]["label"]
+        if archival=="durable":
+            return "archive"
+        if archival=="uncertain":
+            return "review"
     return "delivery_pending" if policy.delivery_enabled else "filter"
 
 

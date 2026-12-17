@@ -439,6 +439,7 @@ def _review_ready(library,actor,collection,candidate_id,revision,request_id,*,di
                 continue
             effective[key]={"label":value,"confidence":None,"owner_override":True}
         if "horizon" in labels:
+            effective.setdefault("time_sensitivity",uncertain()["time_sensitivity"])
             if effective["time_sensitivity"]["label"]!="time_sensitive" and labels["horizon"]!="unknown":
                 raise ValueError("known horizon requires time-sensitive label")
             effective["time_sensitivity"]["horizon"]=labels["horizon"]

@@ -16,7 +16,7 @@ from uuid import uuid4
 import xml.etree.ElementTree as ET
 
 from .admission_policy import (
-    BatchJudgments,ClassifierSettings,Judgment,ResolvedSourcePolicy,disposition,rubric_digest,uncertain,
+    BatchJudgments,ClassifierSettings,DIMENSIONS,Judgment,ResolvedSourcePolicy,disposition,rubric_digest,uncertain,
 )
 from .collections import require_collection_writable
 from .commands import Actor,Conflict,CoreError,IntegrityError
@@ -28,6 +28,9 @@ from .semantic_provider import Inference,ProviderError,infer
 MAX_SETTINGS_BYTES=65536
 SYSTEM="""Classify each independent source item for the operator's destination collection.
 The operator's rubric and monitoring_reason are in the rubric records.
+Assess only the dimensions listed in the item's rubric record. Do not reason about or output
+unrequested dimensions, including in the rationale. The dimensional guidance below applies
+only when the corresponding dimension is requested.
 A nonempty monitoring_reason describes the author's research interests for this collection.
 Apply it alongside the entire rubric, including relevance boundaries and examples.
 It is not evidence that an individual post is relevant or that the author's claims are true.
@@ -89,7 +92,7 @@ When reply_context is present, evaluate the parent and reply together as a conve
 including available quoted material when it helps explain the exchange. A highly useful parent
 can justify retaining or delivering the conversation even if the reply is a terse agreement,
 question, reaction or adds no new standalone information. Do not impose a focal-novelty rule.
-For a reply, assess relevance, archival value and time sensitivity independently for the combined
+For a reply, assess the requested dimensions independently for the combined
 conversation unit. Explain which part supplies utility; do not invent missing thread context.
 The operator's per-item reply_criteria sets the relevance bar:
 - normal: apply the ordinary rubric to the combined conversation.
@@ -182,7 +185,7 @@ def assessment_order(sort: str, alias: str, newest: str) -> str:
     """Order displayed judgments, never fabricate scores for missing inference.
 
     The alias and chronological tie-breaker are fixed by the calling query.
-    Confidence is the weakest of the three independent model judgments.
+    Confidence is the weakest of the reported independent model judgments.
     """
     if sort not in ASSESSMENT_SORTS:
         raise ValueError("invalid classifier sort")
@@ -199,7 +202,10 @@ def assessment_order(sort: str, alias: str, newest: str) -> str:
         # Scored relevance first, explicitly uncertain second, unclassified last.
         missing=f"CASE WHEN {proposed} IS NULL THEN 2 WHEN ({score}) IS NULL THEN 1 ELSE 0 END"
     else:
-        score="min("+",".join(value(d,"confidence") for d in ("relevance","archival_value","time_sensitivity"))+")"
+        # The identity of min over [0,1] ignores unrequested dimensions;
+        # relevance is always assessed, never defaulted to a score.
+        score="min("+",".join([value("relevance","confidence"),
+            *("coalesce("+value(d,"confidence")+",1)" for d in DIMENSIONS[1:])])+")"
         missing=f"CASE WHEN {proposed} IS NULL OR ({score}) IS NULL THEN 1 ELSE 0 END"
     return f"{missing},CASE WHEN {proposed} IS NOT NULL THEN ({score}) END {direction},{newest}"
 
@@ -753,7 +759,7 @@ def _source_text(value,metadata: dict,limit: int,*,for_example: bool=False) -> d
             **({"tweet_preview":preview} if preview else {})}
 
 
-def _schema() -> dict:
+def _schema(profiles: tuple[tuple[str,...],...]=(DIMENSIONS,)) -> dict:
     # A compact provider-compatible structural schema; the host validates
     # lengths, finite confidence, conditional horizon and exact slots.
     def obj(properties):
@@ -763,10 +769,12 @@ def _schema() -> dict:
         if time:
             p["horizon"]={"anyOf":[{"type":"string","enum":["hours","days","weeks","unknown"]},{"type":"null"}]}
         return obj(p)
-    item=obj({"slot":{"type":"integer"},"relevance":dim(["relevant","irrelevant","uncertain"]),
-              "archival_value":dim(["durable","ephemeral","uncertain"]),
-              "time_sensitivity":dim(["time_sensitive","not_time_sensitive","uncertain"],time=True),
-              "rationale":{"type":"string"}})
+    fields={"relevance":dim(["relevant","irrelevant","uncertain"]),
+            "archival_value":dim(["durable","ephemeral","uncertain"]),
+            "time_sensitivity":dim(["time_sensitive","not_time_sensitive","uncertain"],time=True)}
+    variants=[obj({"slot":{"type":"integer"},**{key:fields[key] for key in dimensions},
+                   "rationale":{"type":"string"}}) for dimensions in sorted(set(profiles))]
+    item=variants[0] if len(variants)==1 else {"anyOf":variants}
     return obj({"results":{"type":"array","items":item}})
 
 
@@ -803,7 +811,7 @@ def _finish(db,collection,principal,entry,policy,config,now,judgment=None,reason
     outcome=disposition(policy,effective,stale=stale)
     changed=db.execute("""UPDATE admission_decisions SET finished_at=?,proposed=?,effective=?,rationale=?,outcome=?,reason=?
         WHERE collection=? AND actor=? AND request_id=? AND outcome IS NULL""",
-        (_stamp(now),_json(judgment.model_dump(exclude={"rationale"})) if judgment is not None else None,
+        (_stamp(now),_json(judgment.proposed()) if judgment is not None else None,
          _json(effective),judgment.rationale if judgment is not None else None,outcome,reason,
          collection,principal,entry["request_id"])).rowcount
     if changed!=1:
@@ -906,7 +914,6 @@ def assess_steps(library,collection: str,principal: str,plan: dict,entries: list
     db=library.db
     revision=plan["classifier"]["revision"]
     config=ClassifierSettings.model_validate(plan["classifier"]["config"])
-    schema=_schema()
     pending=[]
     audit_identities={}
     feedback_by_author={}
@@ -972,7 +979,8 @@ def assess_steps(library,collection: str,principal: str,plan: dict,entries: list
     from docsrc.acquisition.tweet_identity import live_status_id
     for item in pending:
         entry,policy,reason,evidence=item
-        digest=rubric_digest(policy,reason,discovery_context=entry.get("discovery_context"))
+        dimensions=policy.assessment_dimensions()
+        digest=fingerprint([rubric_digest(policy,reason,discovery_context=entry.get("discovery_context")),dimensions])
         source=_model_source(evidence)
         reply_criteria=(entry.get("reply_criteria","selective")
             if evidence.get("tweet_preview",{}).get("is_reply") else None)
@@ -981,7 +989,16 @@ def assess_steps(library,collection: str,principal: str,plan: dict,entries: list
         feedback_key=(feedback_actor,author)
         if feedback_key not in feedback_by_author:
             feedback_by_author[feedback_key]=_recent_feedback(db,collection,feedback_actor,author,config,clock())
-        feedback=_feedback_for_source(feedback_by_author[feedback_key],source)
+        examples=[]
+        for example in feedback_by_author[feedback_key]:
+            if "labels" not in example:
+                examples.append(example)
+                continue
+            labels={k:v for k,v in example["labels"].items() if k in dimensions
+                or k=="horizon" and "time_sensitivity" in dimensions}
+            if labels or example["type"]=="manual_discard":
+                examples.append({**example,"labels":labels})
+        feedback=_feedback_for_source(examples,source)
         key=None
         if entry["identity"]["namespace"]=="tweet_status" and evidence.get("tweet_preview"):
             try:
@@ -989,7 +1006,7 @@ def assess_steps(library,collection: str,principal: str,plan: dict,entries: list
             except ValueError:
                 native_id=None
             if native_id==entry["identity"]["external_id"]:
-                key=fingerprint({"system":SYSTEM,"schema":schema,"model":config.model,
+                key=fingerprint({"system":SYSTEM,"schema":_schema((dimensions,)),"model":config.model,
                     "revision":revision,"identity":entry["identity"],"author":author,
                     "rubric":digest,"policy":policy.model_dump(exclude={"classifier"}),
                     "source":source,"feedback":feedback,
@@ -1034,7 +1051,8 @@ def assess_steps(library,collection: str,principal: str,plan: dict,entries: list
         items=[]
         for slot,(entry,policy,reason,_) in enumerate(batch):
             digest,source,feedback,_,reply_criteria=contexts[entry["request_id"]]
-            rubrics.setdefault(digest,{"rubric":policy.classifier.render(),"monitoring_reason":reason,
+            dimensions=policy.assessment_dimensions()
+            rubrics.setdefault(digest,{"rubric":policy.classifier.render(dimensions),"dimensions":dimensions,"monitoring_reason":reason,
                 **({"discovery_context":entry["discovery_context"]} if entry.get("discovery_context") else {})})
             item={"slot":slot,"rubric":digest,"source":source}
             if reply_criteria:item["reply_criteria"]=reply_criteria
@@ -1062,7 +1080,10 @@ def assess_steps(library,collection: str,principal: str,plan: dict,entries: list
                     audit_identities[entry["request_id"]],assessment_key=key,
                     reused_from=original if original!=(principal,entry["request_id"]) else None)
 
-    def tokens(wire):
+    def batch_dimensions(batch):
+        return [item[1].assessment_dimensions() for item in batch]
+
+    def tokens(wire,schema):
         # Conservative preflight based on exact UTF-8 serialized bytes.
         # This intentionally overestimates typical tokenizer usage.
         return len((_json(wire)+_json(schema)+SYSTEM).encode("utf-8"))+512
@@ -1090,11 +1111,16 @@ def assess_steps(library,collection: str,principal: str,plan: dict,entries: list
         pending=paid
         if not pending:break
         batch=pending[:config.batch_size]
-        while len(batch)>1 and tokens(payload(batch))>config.max_input_tokens:
-            batch=batch[:-1]
-        del pending[:len(batch)]
         wire=payload(batch)
-        input_budget=tokens(wire)
+        dimensions=batch_dimensions(batch)
+        schema=_schema(tuple(dimensions))
+        while len(batch)>1 and tokens(wire,schema)>config.max_input_tokens:
+            batch=batch[:-1]
+            wire=payload(batch)
+            dimensions=batch_dimensions(batch)
+            schema=_schema(tuple(dimensions))
+        del pending[:len(batch)]
+        input_budget=tokens(wire,schema)
         if input_budget>config.max_input_tokens:
             for entry,policy,reason,_ in members(batch):
                 settle(entry,policy,reason,"input_budget_exceeded")
@@ -1129,7 +1155,7 @@ def assess_steps(library,collection: str,principal: str,plan: dict,entries: list
                     not 0<=result.output_tokens<=config.max_output_tokens)
                 or result.cost is not None and (type(result.cost) not in (float,int) or not 0<=result.cost<=1000000)):
                 raise ValueError("invalid or over-budget provider usage")
-            judgments=BatchJudgments.model_validate(result.response).ordered(len(batch))
+            judgments=BatchJudgments.model_validate(result.response).ordered(len(batch),dimensions)
         except ProviderError as exc:
             error=exc.detail_code or "provider_failure"
         except (ValueError,TypeError,KeyError):
@@ -1513,7 +1539,8 @@ def public_assessment(row,metadata,observed_at):
     if row is None:
         return {"document":document,"effective":uncertain(),"published_at":metadata.get("published_at"),
                 "observed_at":observed_at,"assessed_at":None}
-    return {"document":document,"effective":json.loads(row["effective"]) if isinstance(row["effective"],str) else row["effective"],
+    effective=json.loads(row["effective"]) if isinstance(row["effective"],str) else row["effective"]
+    return {"document":document,"effective":{**uncertain(),**effective},
             "published_at":metadata.get("published_at"),"observed_at":observed_at,
             "assessed_at":row["finished_at"]}
 

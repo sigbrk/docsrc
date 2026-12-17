@@ -95,6 +95,22 @@ class PolicyTest(unittest.TestCase):
         with self.assertRaises(ValidationError):
             RubricAddition(positive_examples=examples+[examples[0]])
 
+    def test_disabled_dimensions_are_omitted_and_slot_validation_is_exact(self):
+        dims=("relevance",)
+        row=assessment()
+        partial={k:v for k,v in row.items() if k in {"slot","relevance","rationale"}}
+        judgment=BatchJudgments.model_validate({"results":[partial]}).ordered(1,[dims])[0]
+        self.assertEqual(judgment.effective(Thresholds()),{"relevance":{"label":"relevant","confidence":.99}})
+        for invalid in (row,{**partial,"archival_value":None},
+                        {k:v for k,v in partial.items() if k!="relevance"}):
+            with self.assertRaises(ValueError):
+                BatchJudgments.model_validate({"results":[invalid]}).ordered(1,[dims])
+        with self.assertRaises(ValueError):
+            BatchJudgments.model_validate({"results":[partial]}).ordered(1,[("relevance","time_sensitivity")])
+        schema=classifier._schema((dims,))["properties"]["results"]["items"]
+        self.assertEqual(set(schema["properties"]),{"slot","relevance","rationale"})
+        self.assertEqual(set(schema["required"]),set(schema["properties"]))
+
     def test_thresholds_and_decisions(self):
         cases=[
             ("all","irrelevant","ephemeral",False,"archive"),
@@ -179,6 +195,74 @@ class AdmissionIntegrationTest(unittest.TestCase):
                              "collection-example","connector-example","author-example"):
                     self.assertEqual(prompt.count(text),1)
                 self.assertIn("collection-criteria\n\nconnector-criteria",prompt)
+
+    def test_mixed_policy_batch_omits_unused_dimensions_and_preserves_routing(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            config=ClassifierSettings(enabled=True,allow_hosted=True,
+                defaults=SourcePolicy(admission="automatic",archive="relevant_and_durable",
+                    classifier=Rubric(research_interests="Synthetic economic evidence",
+                        archival_criteria="ARCHIVAL-ONLY CRITERIA",time_sensitivity_criteria="TIMING-ONLY CRITERIA",
+                        positive_examples=[
+                            Example(excerpt="ARCHIVAL-ONLY EXAMPLE",archival_value="durable"),
+                            Example(excerpt="TIMING-ONLY EXAMPLE",time_sensitivity="time_sensitive",horizon="days"),
+                            Example(excerpt="RELEVANCE EXAMPLE",relevance="relevant",archival_value="durable",
+                                    time_sensitivity="time_sensitive",horizon="weeks")])))
+            classifier.configure(lib,LOCAL_OWNER,"reference",0,config)
+            policies=[PolicyOverride(),PolicyOverride(archive="none"),PolicyOverride(delivery_enabled=False),
+                      PolicyOverride(archive="none",delivery_enabled=False)]
+            def discover(_,ctx):
+                return PollResult(tuple(replace(discovery(ctx,str(n),text="Synthetic substantive evidence "+str(n)),
+                    resolved_policy=ctx.policy.resolve(override),author_key="fixture-author")
+                    for n,override in enumerate(policies)),{},"complete_window")
+            scheduler=self.scheduler(lib,FixtureAdapter(discover))
+            scheduler.configure(LOCAL_OWNER,self.fixture())
+            expected=[("relevance","archival_value","time_sensitivity"),("relevance","time_sensitivity"),
+                      ("relevance","archival_value"),("relevance",)]
+            feedback=[{"type":"explicit_correction","labels":{"archival_value":"durable"},"excerpt":"ARCHIVAL FEEDBACK"},
+                      {"type":"explicit_correction","labels":{"relevance":"relevant","time_sensitivity":"time_sensitive",
+                         "archival_value":"durable","horizon":"days"},"excerpt":"MIXED FEEDBACK"}]
+            observed=[]
+            def judge(_model,system,wire,**kwargs):
+                self.assertIn("Assess only the dimensions",system)
+                variants=kwargs["output_schema"]["properties"]["results"]["items"]["anyOf"]
+                self.assertEqual({frozenset(x["properties"])-{"slot","rationale"} for x in variants},
+                                 {frozenset(dims) for dims in expected})
+                self.assertEqual(len(wire["operator_rubrics"]),4)
+                rows=[]
+                for item,dims in zip(wire["items"],expected,strict=True):
+                    rubric=wire["operator_rubrics"][item["rubric"]]
+                    self.assertEqual(tuple(rubric["dimensions"]),dims)
+                    self.assertEqual("ARCHIVAL-ONLY CRITERIA" in rubric["rubric"],"archival_value" in dims)
+                    self.assertEqual("ARCHIVAL-ONLY EXAMPLE" in rubric["rubric"],"archival_value" in dims)
+                    self.assertEqual("TIMING-ONLY CRITERIA" in rubric["rubric"],"time_sensitivity" in dims)
+                    self.assertEqual("TIMING-ONLY EXAMPLE" in rubric["rubric"],"time_sensitivity" in dims)
+                    self.assertEqual("horizon=" in rubric["rubric"],"time_sensitivity" in dims)
+                    self.assertIn("RELEVANCE EXAMPLE",rubric["rubric"])
+                    selected=wire["recent_manual_feedback"][item["feedback_key"]]
+                    for example in selected:
+                        self.assertTrue(set(example["labels"])<=set(dims)|({"horizon"} if "time_sensitivity" in dims else set()))
+                    self.assertEqual(any(e["excerpt"]=="ARCHIVAL FEEDBACK" for e in selected),"archival_value" in dims)
+                    row=assessment(item["slot"])
+                    rows.append({k:v for k,v in row.items() if k in {*dims,"slot","rationale"}})
+                    observed.append(dims)
+                return result(*rows)
+            with patch.object(classifier,"infer",side_effect=judge) as infer, patch.object(classifier,"_recent_feedback",return_value=feedback):
+                poll=scheduler.poll(LOCAL_OWNER,"reference-fixture")
+                self.assertIsNone(poll["error_code"],poll)
+                infer.assert_called_once()
+                self.assertEqual(observed,expected)
+                self.assertEqual(poll["counts"],{"replayed":0,"saved":2,"transient":1,"filtered":1})
+            decisions=db.execute("SELECT policy,outcome,proposed,effective FROM admission_decisions").fetchall()
+            for row in decisions:
+                policy=SourcePolicy.model_validate(json.loads(row["policy"]))
+                dims=policy.assessment_dimensions()
+                self.assertEqual(set(json.loads(row["proposed"])),set(dims))
+                self.assertEqual(set(json.loads(row["effective"])),set(dims))
+            self.assertEqual({r["outcome"] for r in decisions},{"archive","delivery_pending","filter"})
+            audit=classifier.audit(lib,LOCAL_OWNER,"reference",sort="confidence_desc",now=self.clock())
+            self.assertEqual(len(audit["items"]),4)
+            self.assertTrue(any(set(a["effective"])=={"relevance"} for a in audit["items"]))
 
     def test_one_batch_three_independent_dispositions_and_replay(self):
         with open_installation(self.state) as (i,db):
@@ -413,7 +497,9 @@ class AdmissionIntegrationTest(unittest.TestCase):
                         self.assertEqual(source["text"],ambiguous["text"])
                         self.assertEqual(source["reply_context_status"],"unavailable")
                         label="uncertain"
-                    judgments.append(assessment(item["slot"],relevance=label,archival="uncertain" if label=="relevant" else "ephemeral"))
+                    row=assessment(item["slot"],relevance=label,archival="uncertain" if label=="relevant" else "ephemeral")
+                    row.pop("time_sensitivity")
+                    judgments.append(row)
                 return result(*judgments)
 
             with patch.object(classifier,"infer",side_effect=judge) as infer:

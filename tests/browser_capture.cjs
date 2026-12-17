@@ -177,6 +177,38 @@ async function waitUntil(check, description, timeout=30000) {
       ["pubmed","rss","twitter","youtube"]);
     await page.getByLabel("Kind",{exact:true}).selectOption("youtube");
     assert.equal(await page.getByLabel("Caption delay (hours)",{exact:true}).inputValue(),"30");
+    assert.equal(await page.locator("#connector-editor").getByRole("checkbox",{name:"Enabled",exact:true}).count(),0);
+    await page.getByRole("button",{name:"Add channel",exact:true}).click();
+    assert.equal(await page.locator("#connector-editor").getByRole("checkbox",{name:"Enabled",exact:true}).count(),0);
+    const channelIds=["UC"+"a".repeat(22),"UC"+"b".repeat(22),"UC"+"c".repeat(22)];
+    const channelInputs=page.locator("#connector-editor").getByLabel("Channel ID or ID-based channel URL",{exact:true});
+    await channelInputs.nth(0).fill(channelIds[0]);
+    await channelInputs.nth(1).fill(channelIds[1]);
+    await page.getByRole("button",{name:"Save connector",exact:true}).click();
+    const ytConnector=page.locator("#connector-list .connector-card").filter({has:page.getByRole("heading",{name:"YouTube",exact:true})});
+    await ytConnector.waitFor();
+    const ytConfig=()=>cli("connectors","list").items.find(x=>x.id==="reference-youtube");
+    assert.equal(ytConfig().enabled,false,"New connectors remain paused");
+    assert.deepEqual(ytConfig().definition.settings.channels.map(c=>c.enabled),[true,true]);
+    const firstChannel=ytConnector.locator(".watched-author").filter({hasText:channelIds[0]});
+    await firstChannel.getByRole("button",{name:"Pause channel",exact:true}).click();
+    await firstChannel.getByRole("button",{name:"Resume channel",exact:true}).waitFor();
+    await ytConnector.getByRole("button",{name:"Edit",exact:true}).click();
+    const editChannels=ytConnector.locator(".connector-inline-editor");
+    assert.equal(await editChannels.getByRole("checkbox",{name:"Enabled",exact:true}).count(),0);
+    await editChannels.getByRole("button",{name:"Add channel",exact:true}).click();
+    await editChannels.getByLabel("Channel ID or ID-based channel URL",{exact:true}).nth(2).fill(channelIds[2]);
+    await editChannels.getByRole("button",{name:"Save connector",exact:true}).click();
+    await editChannels.waitFor({state:"detached"});
+    assert.deepEqual(ytConfig().definition.settings.channels.map(c=>c.enabled),[false,true,true],
+      "Preserve paused existing channels and always enable new ones");
+    await firstChannel.getByRole("button",{name:"Resume channel",exact:true}).click();
+    await firstChannel.getByRole("button",{name:"Pause channel",exact:true}).waitFor();
+    const yt=ytConfig();
+    assert.deepEqual(yt.definition.settings.channels.map(c=>c.enabled),[true,true,true]);
+    cli("connectors","delete",yt.id,"--revision",String(yt.revision),"--confirm",yt.generation);
+    await ytConnector.waitFor({state:"detached"});
+    await page.getByRole("button",{name:"New connector",exact:true}).click();
     await page.getByLabel("Kind",{exact:true}).selectOption("rss");
     assert.equal(await page.getByLabel("Connector name",{exact:true}).count(),0);
     await page.getByLabel("Feed URL",{exact:true}).fill("https://example.org/feed");
@@ -1618,7 +1650,7 @@ async function waitUntil(check, description, timeout=30000) {
     });
     const missingId="9".repeat(32),missingPattern="**/collections/reference/staging/"+missingId;
     const missingPreview={...preview,author:"Missing Context Writer",handle:"missing",url:"https://x.com/missing/status/99",is_reply:true,has_media:false,reply_to:undefined,quote:undefined};
-    const actualAssessment={...disabledAssessment,reason:null,proposed:{},effective:{relevance:{label:"relevant",confidence:.95},archival_value:{label:"durable",confidence:.88},time_sensitivity:{label:"not_time_sensitive",confidence:.91}},rationale:"Synthetic historic assessment."};
+    const actualAssessment={...disabledAssessment,policy:{archive:"none",delivery_enabled:false},reason:null,proposed:{relevance:{label:"relevant",confidence:.95}},effective:{relevance:{label:"relevant",confidence:.95}},rationale:"Synthetic contextual assessment."};
     const missingItem={candidate_id:missingId,state:"inbox",retrieval:"unacquired",revision:1,auto_acquire:false,
       input:{locator:missingPreview.url,profile:"tweet"},tweet_preview:missingPreview,classifications:[actualAssessment]};
     let missingCalls=0;
@@ -1669,6 +1701,8 @@ async function waitUntil(check, description, timeout=30000) {
       await waitUntil(()=>missingCalls===1,"missing-parent lookup");
       assert.equal(await missing.locator(".staged-reply-context").isVisible(),false);
       assert.equal(await missing.locator(".source-title .state-pill").textContent(),"Reply");
+      assert.deepEqual(await missing.locator(".assessment-label").allTextContents(),["Relevance","Archival value","Time sensitivity"]);
+      assert.deepEqual(await missing.locator(".assessment-value").allTextContents(),["95%","Disabled","Disabled"]);
       assert.ok(await missing.locator(".stage-classification").evaluate(el=>el.previousElementSibling.classList.contains("stage-card-body")&&el.nextElementSibling.tagName==="FOOTER"));
       assert.equal(await missing.getByText("Replied-to post unavailable",{exact:true}).count(),0);
       assert.equal(await tweet.getByText("Tweet text available",{exact:true}).count(),0);

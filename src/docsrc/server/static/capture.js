@@ -2273,6 +2273,23 @@ function renderConnectorsContent(items,force=false){
     panelToggleState(edit,false,twitter?"Connector settings":"Edit","Close settings");
     const policyText=quietText(row,policyLine(connectorPolicy(definition)));policyText.classList.add("connector-author-policy");
     row.insertBefore(policyText,controls);
+    const changeAuthor=async(author,priority=false)=>{
+      if(connectorEditPanel||authorSaveBusy)throw Error("Finish saving the current edit first.");
+      const key=twitter?"accounts":"channels",subject=twitter?"Author":"Channel";
+      const matching=a=>twitter?a.author_url.toLowerCase()===author.author_url.toLowerCase():a.channel_id===author.channel_id;
+      const account=desired.settings[key].find(matching);
+      if(!account)throw Error(subject+" removal is already queued.");
+      const sources=desired.settings[key].map(a=>matching(a)?(priority?{...a,priority:!account.priority}:{...a,enabled:!account.enabled}):a);
+      const saved=await call("/api/v2/connectors/configure",{definition:{...desired,settings:{...desired.settings,[key]:sources}},
+        revision:editableConnectorRevision(item)});
+      ++connectorStatusLoad;
+      connectorItems=connectorItems.map(x=>x.id===saved.id?saved:x);
+      renderConnectors(connectorItems,true);
+      try{await refreshConnectors();}catch{/* retain committed result */}
+      field("status").textContent=saved.pending_configuration?subject+" change queued.":
+        priority?(account.priority?"Normal monitoring selected.":"Priority monitoring enabled."):
+        subject+(account.enabled?" paused.":" resumed.");
+    };
     if(twitter){
       const capacity=item.provider_schedule;
       const capacityText=quietText(row,item.authors.length+" watched author"+(item.authors.length===1?"":"s")+
@@ -2330,22 +2347,6 @@ function renderConnectorsContent(items,force=false){
       pausedSection.ontoggle=()=>{if(pausedSection.isConnected){
         if(pausedSection.open)openPausedAuthors.add(item.generation);else openPausedAuthors.delete(item.generation);
       }};
-      const changeAuthor=async(author,priority=false)=>{
-        if(connectorEditPanel||authorSaveBusy)throw Error("Finish saving the current edit first.");
-        const matching=a=>a.author_url.toLowerCase()===author.author_url.toLowerCase();
-        const account=desired.settings.accounts.find(matching);
-        if(!account)throw Error("Author removal is already queued.");
-        const accounts=desired.settings.accounts.map(a=>matching(a)?(priority?{...a,priority:!account.priority}:{...a,enabled:!account.enabled}):a);
-        const saved=await call("/api/v2/connectors/configure",{definition:{...desired,settings:{...desired.settings,accounts}},
-          revision:editableConnectorRevision(item)});
-        ++connectorStatusLoad;
-        connectorItems=connectorItems.map(x=>x.id===saved.id?saved:x);
-        renderConnectors(connectorItems,true);
-        try{await refreshConnectors();}catch{/* committed result already shown */}
-        field("status").textContent=saved.pending_configuration?"Author change queued.":
-          priority?(account.priority?"Normal monitoring selected.":"Priority monitoring enabled."):
-          account.enabled?"Author paused.":"Author resumed.";
-      };
       function renderQueuedAuthor(queued){
         const a=append(queued.enabled?group:pausedGroup,"section","");a.className="watched-author";
         a.dataset.author=queued.author_url;a.dataset.undoKey="author:"+item.generation+":"+queued.author_url;
@@ -2469,7 +2470,13 @@ function renderConnectorsContent(items,force=false){
           connectorFacts(section,[connectorDue(item,channel,running||localBusy)]);
           if(channel.error_code)quietText(section,connectorError(channel.error_code));
           connectorCollectionMetrics(section,channel);
-          const poll=button(panelActions(section),"Poll now",()=>act("poll",null,channel.author_url));
+          const tools=panelActions(section);
+          const desiredChannel=desired.settings.channels.find(a=>a.channel_id===channel.channel_id);
+          const pause=button(tools,desiredChannel?.enabled?"Pause channel":"Resume channel",()=>changeAuthor(channel));
+          pause.disabled=!desiredChannel;
+          if(desiredChannel&&desiredChannel.enabled!==channel.enabled)
+            quietText(section,desiredChannel.enabled?"Resume queued.":"Pause queued.").classList.add("warning-text");
+          const poll=button(tools,"Poll now",()=>act("poll",null,channel.author_url));
           poll.disabled=running||localBusy||item.pending_batch&&!channel.pending_batch;
         }
       }else quietText(row,"Initial collection: "+(definition.initial_mode==="backfill"?
@@ -2848,11 +2855,10 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       const initial=control(row,"Initial collection",value.initial_mode||definition.initial_mode||"from_now",{choices:[["from_now","From now"],["available","Available recent uploads"]]});initial.disabled=existing;
       const interval=control(row,"Poll override (hours)",value.poll_interval_seconds==null?"":value.poll_interval_seconds/3600,{type:"number",min:1/12,max:168});interval.step="any";interval.placeholder="Automatic";
       const lang=control(row,"Caption language override",value.language??"",{maxLength:32});lang.placeholder="Inherit default";
-      const enabled=control(row,"Enabled",value.enabled??true,{type:"checkbox"});
       const priority=control(row,"Priority monitoring",value.priority??false,{type:"checkbox"});
       const reason=control(row,"Monitoring reason",value.monitoring_reason??"",{area:true,maxLength:2048});
       const policy=classifierPolicyEditor(row,value.policy??legacySourcePolicy(value.admission),policyParent,{prefix:"Channel",inheritanceScope});
-      const entry={row,id,initial,interval,lang,enabled,priority,reason,policy};entries.push(entry);
+      const entry={row,id,initial,interval,lang,existing,value,priority,reason,policy};entries.push(entry);
       button(row,"Remove channel",()=>{entries.splice(entries.indexOf(entry),1);row.remove();},"quiet danger");
     }
     if(values.channels?.length)for(const channel of values.channels)addChannel(channel,editing);else addChannel();
@@ -2864,7 +2870,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       return {language:language.value,adaptive_polling:adaptive.checked,min_interval_seconds:seconds(min),max_interval_seconds:seconds(max),
         priority_interval_seconds:seconds(priorityInterval),caption_delay_seconds:seconds(delay),page_gap_seconds:values.page_gap_seconds??15,
         channels:entries.map(e=>({channel_id:e.id.value,initial_mode:e.initial.value,poll_interval_seconds:e.interval.value?seconds(e.interval):null,
-          language:e.lang.value.trim()||null,enabled:e.enabled.checked,priority:e.priority.checked,monitoring_reason:e.reason.value,policy:e.policy()}))};
+          language:e.lang.value.trim()||null,enabled:e.existing?(e.value.enabled??true):true,priority:e.priority.checked,monitoring_reason:e.reason.value,policy:e.policy()}))};
     };
   }
   if(kind==="twitter"){
@@ -3463,10 +3469,18 @@ function renderAdmissionAssessment(parent,value){
   const dimensions=append(panel,"div","");dimensions.className="assessment-dimensions";
   for(const [key,label,positive,negative] of [["relevance","Relevance","relevant","irrelevant"],
     ["archival_value","Archival value","durable","ephemeral"],["time_sensitivity","Time sensitivity","time_sensitive","not_time_sensitive"]]){
-    const d=value.effective[key],suffix=d.horizon&&d.horizon!=="unknown"?" · "+humanLabel(d.horizon):"";
-    const score=d.label===positive?Math.round(100*d.confidence):d.label===negative?Math.round(100*(1-d.confidence)):null;
+    const d=value.effective[key];
     const part=append(dimensions,"span","");part.className="assessment-dimension";
     append(part,"span",label).className="assessment-label";
+    if(!d){
+      append(part,"strong","Disabled").className="assessment-value";
+      part.dataset.tone="neutral";
+      part.title=key==="archival_value"?"Archival was disabled by the source policy at assessment time.":
+        "Forwarding was disabled by the source policy at assessment time.";
+      continue;
+    }
+    const suffix=d.horizon&&d.horizon!=="unknown"?" · "+humanLabel(d.horizon):"";
+    const score=d.label===positive?Math.round(100*d.confidence):d.label===negative?Math.round(100*(1-d.confidence)):null;
     append(part,"strong",score===null?"Uncertain":score+"%").className="assessment-value";
     if(suffix)append(part,"span",suffix.slice(3)).className="assessment-horizon";
     part.dataset.tone=score===null?"warn":key==="relevance"?(d.label===positive?"good":"danger"):"neutral";
