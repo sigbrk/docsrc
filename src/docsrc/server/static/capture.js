@@ -1960,15 +1960,21 @@ function closeConnectorEditor(){
 function renderConnectors(items,force=false){return preserveViewport(()=>renderConnectorsContent(items,force));}
 const openPausedAuthors=new Set();
 const connectorAuthorFilters=new Map();
+function authorHasCoverage(author){
+  // A checked-through window may legitimately be empty (e.g. From now).
+  // Keep the scheduler checkpoint but do not present it as post coverage.
+  return !!author.last_completed_end&&(author.intake_progress?.discovered??author.acceptance?.discovered??0)>0;
+}
 const authorFilters=[
   ["all","All authors","Show all monitored authors",()=>true],
+  ["priority","Priority","Authors marked for priority monitoring",a=>!!a.priority],
   ["signal","High signal","At least 10 resolved items; ≥60% accepted",a=>authorSignal(a)>=0.6],
   ["noise","High noise","At least 10 resolved items; ≤20% accepted",a=>authorSignal(a)<=0.2],
   ["behind","Behind coverage","Coverage lag exceeds twice the current poll interval or 15 minutes, whichever is greater",
-    (a,item)=>item.enabled&&a.enabled&&a.coverage_lag_seconds!=null&&a.coverage_lag_seconds>Math.max(900,2*(a.interval_seconds||0))],
+    (a,item)=>item.enabled&&a.enabled&&authorHasCoverage(a)&&a.coverage_lag_seconds!=null&&a.coverage_lag_seconds>Math.max(900,2*(a.interval_seconds||0))],
   ["failed","Poll failed","Unresolved poll error",a=>!!a.error_code],
   ["review","Awaiting review","At least one item awaiting review",a=>a.acceptance?.pending_review>0],
-  ["first","No coverage yet","Enabled author without completed coverage",(a,item)=>item.enabled&&a.enabled&&!a.last_completed_end]
+  ["first","No coverage yet","Authors without a completed window or without discovered posts",a=>!authorHasCoverage(a)]
 ];
 function authorSignal(a){
   const c=a.acceptance||{},accepted=c.accepted||0;
@@ -2228,14 +2234,16 @@ function renderConnectorsContent(items,force=false){
           context.push(policyLine(policy));
         }
         quietText(a,context.join(" · ")).classList.add("connector-author-policy");
-        const coverage=author.last_completed_end?coverageAge(author.coverage_lag_seconds):
-          "Not established"+(author.overdue_seconds?" · "+connectorMinutes(Math.ceil(author.overdue_seconds/60))+" overdue":"");
-        const coverageTone=author.overdue_seconds?"warn":author.last_completed_end&&author.coverage_lag_seconds!=null&&!paused&&!author.error_code?"good":null;
+        const established=authorHasCoverage(author);
+        const coverage=established?coverageAge(author.coverage_lag_seconds):
+          (author.last_completed_end?"No posts discovered":"Not established")+
+          (author.overdue_seconds?" · "+connectorMinutes(Math.ceil(author.overdue_seconds/60))+" overdue":"");
+        const coverageTone=author.overdue_seconds?"warn":established&&author.coverage_lag_seconds!=null&&!paused&&!author.error_code?"good":null;
         const facts=[["Coverage",coverage,coverageTone],due,
           ["Last successful page",author.last_success?shortDate(author.last_success):"Never"],
           ["Latest discovered post",author.discovery?.latest_published_at?shortDate(author.discovery.latest_published_at):"Not recorded"]];
         const factsList=connectorFacts(a,facts);
-        if(author.last_completed_end)factsList.firstElementChild.title="Completed coverage: "+shortDate(author.last_completed_end);
+        if(author.last_completed_end)factsList.firstElementChild.title=(established?"Completed coverage: ":"Completed poll window (no discovered posts): ")+shortDate(author.last_completed_end);
         if(author.error_code){
           const line=quietText(a,connectorError(author.error_code)+" · "+author.failure_count+" consecutive failure"+
             (author.failure_count===1?"":"s"));line.classList.add("connector-author-error");
@@ -2277,11 +2285,12 @@ function renderConnectorsContent(items,force=false){
         }
       }
       for(const queued of desired.settings.accounts.filter(x=>!item.authors.some(a=>a.author_url.toLowerCase()===x.author_url.toLowerCase()))){
-        if(selectedFilter[0]!=="all"&&!authorDrafts.has(authorDraftKey(item,queued.author_url)))continue;
+        if(!selectedFilter[3](queued,item)&&!authorDrafts.has(authorDraftKey(item,queued.author_url)))continue;
         const a=append(queued.enabled?group:pausedGroup,"section","");a.className="watched-author";
         a.dataset.author=queued.author_url;a.dataset.undoKey="author:"+item.generation+":"+queued.author_url;
         const {header:authorHeader,identity:heading}=panelHeading(a,"@"+queued.author_url.split("/").pop());
         badge(heading,"Addition queued","warn");
+        if(queued.priority)badge(heading,"Priority","neutral");
         const edit=button(authorHeader,"Edit",()=>authorEditor(item,queued,a,authorHeader.nextSibling));edit.classList.add("author-edit-trigger");edit.dataset.scrollKey="author-edit:"+authorDraftKey(item,queued.author_url);
         edit.dataset.authorDraftKey=authorDraftKey(item,queued.author_url);
         const tools=panelActions(a);

@@ -4,6 +4,7 @@ Run with installed Playwright and CAPTURE_TEST_CHROMIUM pointing to Chromium.
 No service, live provider, network, or private collection is used.
 """
 import os
+import json
 from pathlib import Path
 import re
 import tempfile
@@ -22,9 +23,16 @@ with tempfile.TemporaryDirectory() as root:
     initialize(state,Path(root)/"notes")
     with open_installation(state) as (installation,db):
         lib=Library(installation,db)
-        scheduler=Scheduler(lib)
-        item=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",settings={
-            "accounts":[{"author_url":f"https://x.com/Fixture{i}","enabled":i<10} for i in range(12)]}))
+        # Real successful empty timeline page: an empty window still has a
+        # completed-through timestamp, but no discovered posts.
+        scheduler=Scheduler(lib,get=lambda *_:json.dumps({"code":200,"results":[],"cursor":{"top":None,"bottom":None}}).encode())
+        configured=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",settings={
+            "accounts":[{"author_url":f"https://x.com/Fixture{i}","enabled":i<10,"priority":i in {1,10}} for i in range(12)]}))
+        scheduler.control(LOCAL_OWNER,"reference-twitter",configured["revision"],enabled=True)
+        item=scheduler.poll(LOCAL_OWNER,"reference-twitter",author_url="https://x.com/Fixture1")
+        empty=item["authors"][1]
+        assert empty["last_completed_end"] and empty["last_success"]
+        assert empty["intake_progress"]["discovered"]==0
         fixture={"items":[item],"kinds":scheduler.catalogue(),"classifier":status(lib,LOCAL_OWNER,"reference")}
 
 with sync_playwright() as pw:
@@ -131,6 +139,21 @@ with sync_playwright() as pw:
     assert page.locator(".watched-authors > .watched-author:visible").count()==1
     filter_bar.get_by_role("button",name="High signal",exact=True).click()
     assert page.get_by_text("No active authors match this filter.",exact=True).is_visible()
+    filter_bar.get_by_role("button",name="No coverage yet",exact=True).click()
+    empty_card=page.locator('[data-author="https://x.com/Fixture1"]')
+    assert empty_card.is_visible()
+    assert empty_card.locator(":scope > .connector-facts dd").first.inner_text()=="No posts discovered"
+    assert "Completed poll window" in empty_card.locator(":scope > .connector-facts > div").first.get_attribute("title")
+    assert not empty_card.locator(":scope > .connector-facts dd").first.evaluate("el=>el.classList.contains('good-text')")
+    assert page.locator('[data-author="https://x.com/Fixture2"]').is_visible() # never polled
+    assert not page.locator('[data-author="https://x.com/Fixture0"]').count() # real post coverage
+    assert page.locator(".paused-authors summary").inner_text()=="Paused authors (2)"
+    filter_bar.get_by_role("button",name="Priority",exact=True).click()
+    assert page.locator(".watched-authors > .watched-author:visible").count()==1
+    assert empty_card.is_visible()
+    assert page.locator(".paused-authors summary").inner_text()=="Paused authors (1)"
+    assert page.locator('[data-author="https://x.com/Fixture10"]').count()==1
+    assert not page.locator('[data-author="https://x.com/Fixture10"]').is_visible()
     filter_bar.get_by_role("button",name="All authors",exact=True).click()
     assert page.locator(".connector-overview-grid > .connector-collection-metrics.connector-poll-status").count()==1
     # Current slot displays three newest distinct errors without growing
