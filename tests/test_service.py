@@ -1180,7 +1180,7 @@ serve(Path(sys.argv[1]),port=0,authentication="required")
         self.assertEqual(result,json.loads(self.cli("sources","list").stdout))
         x,rss=sorted(result["items"],key=lambda s:s["name"])
         body={"id":x["id"],"revision":x["revision"],"name":"Fixture analyst","kind":"person",
-              "aliases":["Alternate name"],"categories":["Macro"]}
+              "aliases":["Alternate name"],"categories":["Macro"],"monitoring_reason":"Shared rates"}
         self.assertEqual(self.http("POST",path+"/edit",body,headers=self.bearer())[0],403)
         self.owner_call("POST",path+"/edit",body)
         self.assertEqual(self.http("POST",path+"/edit",body,
@@ -1192,6 +1192,10 @@ serve(Path(sys.argv[1]),port=0,authentication="required")
         self.assertEqual(items[0]["name"],"Fixture analyst")
         self.assertEqual(items[0]["aliases"],["Alternate name","example.org"])
         self.assertEqual({e["platform"] for e in items[0]["endpoints"]},{"rss","twitter"})
+        self.assertEqual({e["monitoring_reason"] for e in items[0]["endpoints"]},{"Shared rates"})
+        data=self.owner_call("GET",path)
+        renamed=self.owner_call("POST",path+"/rename-category",{"key":"macro","name":"Global Macro","revision":data["category_revisions"]["macro"]})
+        self.assertEqual(renamed["items"][0]["categories"],["Global Macro"])
         self.assertEqual(self.http("GET","/api/v2/collections/other/sources",
             headers={"Cookie":self.cookie})[0],403)
 

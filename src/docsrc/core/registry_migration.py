@@ -1,4 +1,4 @@
-"""Explicit offline upgrade of supported historical registries to v25 (no corpus writes)."""
+"""Explicit offline upgrade of supported historical registries to v26 (no corpus writes)."""
 from __future__ import annotations
 
 from contextlib import closing
@@ -17,8 +17,8 @@ from .filesystem import fsync_dir
 from .installation import Installation, normalized_root, require_migration_ready, writer_lock
 from .schema import SCHEMA, SCHEMA_VERSION
 
-SOURCE_VERSIONS = (13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24)
-TARGET_VERSION = 25
+SOURCE_VERSIONS = (13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25)
+TARGET_VERSION = 26
 REINDEX_OBJECTS = ("semantic_reindex_results", "semantic_one_pending_reindex",
                    "semantic_reindex_review_removed", "semantic_reindex_job_failed")
 
@@ -63,7 +63,10 @@ def _schemas() -> tuple[dict[int, dict], dict]:
         target = _objects(fresh)
     # Reconstruct the exact previous subscription DDL solely for offline
     # upgrades. The ordinary runtime has one subscription table and contract.
-    v24 = {name: obj for name, obj in target.items()
+    v25 = dict(target)
+    kind,table,sql = v25["sources"]
+    v25["sources"] = kind,table,sql.replace("    monitoring_reason TEXT NOT NULL DEFAULT '',\n", "")
+    v24 = {name: obj for name, obj in v25.items()
            if name not in {"sources", "source_endpoints", "source_endpoint_owner"}}
     v23={_v23_sql(name): (kind,_v23_sql(table),_v23_sql(sql))
          for name,(kind,table,sql) in v24.items()}
@@ -111,7 +114,7 @@ def _schemas() -> tuple[dict[int, dict], dict]:
     sql = sql.replace("role IN ('capture','reader') AND collection IS NOT NULL",
                       "role='capture' AND collection IS NOT NULL")
     old["service_credentials"] = kind, table, sql
-    return {13: old, 15: v15, 16: v16, 17: v17, 18: v18, 19: v19, 20: v20, 21: v21, 22: v22, 23: v23, 24: v24}, target
+    return {13: old, 15: v15, 16: v16, 17: v17, 18: v18, 19: v19, 20: v20, 21: v21, 22: v22, 23: v23, 24: v24, 25: v25}, target
 
 
 def _check(db: sqlite3.Connection) -> None:
@@ -363,6 +366,85 @@ def _rename_document_registry(db: sqlite3.Connection, old: dict, target: dict) -
         raise IntegrityError("migrated registry schema does not match a fresh v24 registry")
 
 
+def _upgrade_source_reasons(db: sqlite3.Connection, version: int, target: dict) -> None:
+    """Preserve every old row except the explicitly relocated reason fields."""
+    from .source_directory import combine_reasons, register_legacy_definition, strip_definition
+    preserved = {name:info for name,info in _tables(db).items()
+                 if name not in {"sources","source_endpoints","connector_instances","connector_runtime"}}
+    digest = _data_digest(db,preserved)
+    old_sources = []
+    old_endpoints = []
+    if version < 25:
+        for name in ("sources","source_endpoints","source_endpoint_owner"):
+            db.execute(target[name][2])
+    else:
+        columns = "id,collection,name,kind,aliases,categories,revision"
+        old_sources = db.execute(f"SELECT rowid,{columns} FROM sources ORDER BY rowid").fetchall()
+        old_endpoints = db.execute("SELECT rowid,* FROM source_endpoints ORDER BY rowid").fetchall()
+        db.execute("PRAGMA legacy_alter_table=ON")
+        db.execute("ALTER TABLE sources RENAME TO migration_v25_sources")
+        db.execute(target["sources"][2])
+        db.execute(f"INSERT INTO sources(rowid,{columns}) SELECT rowid,{columns} FROM migration_v25_sources")
+        db.execute("DROP TABLE migration_v25_sources")
+        db.execute("PRAGMA legacy_alter_table=OFF")
+    # Record expected complete rows after moving only reason fields. Preserve
+    # original JSON bytes whenever no relocation is necessary.
+    instance_columns = [r[1] for r in db.execute("PRAGMA table_info(connector_instances)")]
+    runtime_columns = [r[1] for r in db.execute("PRAGMA table_info(connector_runtime)")]
+    instances = [list(r) for r in db.execute("SELECT rowid,* FROM connector_instances ORDER BY rowid")]
+    runtimes = [list(r) for r in db.execute("SELECT rowid,* FROM connector_runtime ORDER BY rowid")]
+    at = lambda cols,name:cols.index(name)+1
+    reasons = {}
+    db.row_factory = sqlite3.Row
+    try:
+        for row in instances:
+            ident = row[at(instance_columns,"id")]
+            collection = row[at(instance_columns,"collection")]
+            original = json.loads(row[at(instance_columns,"definition")])
+            if original["collection"] != collection:
+                raise IntegrityError("connector definition collection mismatch")
+            register_legacy_definition(db,original,reasons)
+            cleaned = strip_definition(original)
+            if cleaned != original:
+                text = json.dumps(cleaned,ensure_ascii=True,separators=(",",":"),sort_keys=True)
+                db.execute("UPDATE connector_instances SET definition=? WHERE id=?",(text,ident))
+                row[at(instance_columns,"definition")] = text
+        for row in runtimes:
+            accounting = json.loads(row[at(runtime_columns,"counts")])
+            pending = accounting.get("pending_configuration")
+            if not pending:
+                continue
+            original = pending["definition"]
+            instance = next(i for i in instances if i[at(instance_columns,"id")]==row[at(runtime_columns,"instance_id")])
+            if original["collection"] != instance[at(instance_columns,"collection")]:
+                raise IntegrityError("pending connector definition collection mismatch")
+            register_legacy_definition(db,original,reasons)
+            cleaned = strip_definition(original)
+            if cleaned != original:
+                pending["definition"] = cleaned
+                text = json.dumps(accounting,ensure_ascii=True,separators=(",",":"),sort_keys=True)
+                db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",(text,row[at(runtime_columns,"instance_id")]))
+                row[at(runtime_columns,"counts")] = text
+        for ident,values in reasons.items():
+            try:
+                reason = combine_reasons(*values)
+            except Conflict as exc:
+                raise Conflict(f"source {ident}: {exc}; reconcile the connector reasons with the previous version before migrating") from exc
+            db.execute("UPDATE sources SET monitoring_reason=? WHERE id=?",(reason,ident))
+    finally:
+        db.row_factory = None
+    if ([tuple(r) for r in instances] != db.execute("SELECT rowid,* FROM connector_instances ORDER BY rowid").fetchall()
+            or [tuple(r) for r in runtimes] != db.execute("SELECT rowid,* FROM connector_runtime ORDER BY rowid").fetchall()
+            or _data_digest(db,preserved) != digest):
+        raise IntegrityError("source reason migration changed unrelated registry data")
+    if version >= 25:
+        if (old_sources != db.execute(f"SELECT rowid,{columns} FROM sources WHERE rowid IN ("+
+                ",".join(str(row[0]) for row in old_sources)+") ORDER BY rowid").fetchall()
+                or old_endpoints != db.execute("SELECT rowid,* FROM source_endpoints WHERE rowid IN ("+
+                ",".join(str(row[0]) for row in old_endpoints)+") ORDER BY rowid").fetchall()):
+            raise IntegrityError("source reason migration changed existing identity metadata")
+
+
 def migrate(state: Path, *, apply: bool = False) -> dict:
     state = normalized_root(state)
     try:
@@ -395,7 +477,7 @@ def _migrate(db: sqlite3.Connection, state: Path, path: Path, *,
     old, target = _schemas()
     version = db.execute("PRAGMA user_version").fetchone()[0]
     if version not in (*SOURCE_VERSIONS, TARGET_VERSION):
-        raise CoreError(f"unsupported registry migration: v{version} to v{TARGET_VERSION}; only v13, v15, v16, v17, v18, v19, v20, v21, v22, v23 and v24 are supported")
+        raise CoreError(f"unsupported registry migration: v{version} to v{TARGET_VERSION}; only v13, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24 and v25 are supported")
     if _objects(db) != (target if version == TARGET_VERSION else old[version]):
         raise IntegrityError("registry schema does not match the expected version; refusing migration")
     row = db.execute("SELECT id,library,bound FROM installation WHERE singleton=1").fetchone()
@@ -444,7 +526,9 @@ def _migrate(db: sqlite3.Connection, state: Path, path: Path, *,
         report["changes"].append("recover and persist focal X post/reply types from retained exact source evidence")
     if version < 24:
         report["changes"].append("rename internal document registry tables and columns; preserve document identities and serialized contracts")
-    report["changes"].append("create monitored source directory from committed connector definitions; preserve all existing records")
+    if version<25:
+        report["changes"].append("create monitored source directory from configured endpoints")
+    report["changes"].append("consolidate existing monitoring reasons into shared source identities without changing connector settings, cursors or frozen judgments")
     outstanding=db.execute("SELECT count(*) FROM consumer_deliveries WHERE state='leased'").fetchone()[0] if version<23 else 0
     if outstanding:
         report["changes"].append("return outstanding consumer leases to the pending queue without changing subscriptions")
@@ -477,20 +561,9 @@ def _migrate(db: sqlite3.Connection, state: Path, path: Path, *,
                 if changed!=outstanding:
                     raise IntegrityError("outstanding consumer lease count changed during migration")
             _rename_document_registry(db,old[23],old[24])
-        # Add only directory metadata. Hash the entire unchanged v24
-        # registry, including rowids, connector settings, leases and FTS.
-        preserved = _tables(db)
-        preserved_digest = _data_digest(db, preserved)
-        for name in ("sources", "source_endpoints", "source_endpoint_owner"):
-            db.execute(target[name][2])
-        from .source_directory import register_definition
-        for collection, definition in db.execute("SELECT collection,definition FROM connector_instances"):
-            definition = json.loads(definition)
-            if definition["collection"] != collection:
-                raise IntegrityError("connector definition collection mismatch")
-            register_definition(db, definition)
-        if _objects(db) != target or _data_digest(db, preserved) != preserved_digest:
-            raise IntegrityError("source directory migration changed existing registry schema or data")
+        _upgrade_source_reasons(db,version,target)
+        if _objects(db) != target:
+            raise IntegrityError("migrated registry schema does not match a fresh v26 registry")
         _check(db)
         db.execute(f"PRAGMA user_version={TARGET_VERSION}")
         db.commit()

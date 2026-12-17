@@ -1,7 +1,7 @@
 """Collection-owned identity directory for configured discovery endpoints.
 
-Connector definitions remain the authority for monitoring settings; the
-directory never rewrites a provider identity, document author or poll cursor.
+Connector definitions remain the authority for scheduling and admission policy.
+The directory owns the shared monitoring reason and endpoint identity.
 """
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .collections import require_collection_writable
 from .commands import Actor, Conflict, CoreError, IntegrityError
+from .models import fingerprint
 
 SourceKind = Literal["unknown", "person", "publication", "organization", "search"]
 MAX_LABEL = 256
@@ -57,61 +58,159 @@ class Endpoint:
     label: str
     kind: SourceKind
     enabled: bool
-    monitoring_reason: str = ""
 
 
-def endpoints(definition: dict) -> tuple[Endpoint, ...]:
-    """Project normalized, committed connector definitions; no network I/O."""
+def endpoint_records(definition: dict) -> tuple[tuple[Endpoint, dict], ...]:
+    """Project normalized connector definitions and their request-only fields."""
     kind, settings = definition["kind"], definition["settings"]
     if kind == "twitter":
         from docsrc.acquisition.tweet_timeline import canonical_author
-        return tuple(Endpoint(kind, canonical_author(a["author_url"]),
+        return tuple((Endpoint(kind, canonical_author(a["author_url"]),
                               "@" + a["author_url"].rsplit("/", 1)[-1],
-                              "unknown", a.get("enabled", True), a.get("monitoring_reason", ""))
+                              "unknown", a.get("enabled", True)), a)
                      for a in settings["accounts"])
     if kind == "youtube":
         from docsrc.connectors.youtube import channel_key
-        return tuple(Endpoint(kind, channel_key(a["channel_id"]), a["channel_id"],
-                              "unknown", a.get("enabled", True), a.get("monitoring_reason", ""))
+        return tuple((Endpoint(kind, channel_key(a["channel_id"]), a["channel_id"],
+                              "unknown", a.get("enabled", True)), a)
                      for a in settings["channels"])
     if kind == "rss":
         locator = settings["endpoint"]
         url = urlsplit(locator)
         label = url.netloc + (url.path if url.path not in ("", "/", "/feed", "/feed/") else "")
-        return (Endpoint(kind, locator, label, "publication", True),)
+        return ((Endpoint(kind, locator, label, "publication", True), settings),)
     if kind == "pubmed":
         query = settings["query"]
-        return (Endpoint(kind, query, "PubMed: " + " ".join(query.split()), "search", True),)
-    # Custom/test adapters are not a supported source-directory platform.
+        return ((Endpoint(kind, query, "PubMed: " + " ".join(query.split()), "search", True), settings),)
     return ()
 
 
+def endpoints(definition: dict) -> tuple[Endpoint, ...]:
+    return tuple(ep for ep, _ in endpoint_records(definition))
+
+
+def _reason(value: str) -> str:
+    if len(value) > 2048 or any(ord(c)<32 and c not in "\n\r\t" for c in value):
+        raise ValueError("monitoring reason must be at most 2,048 characters without control characters")
+    return value
+
+
+def combine_reasons(*reasons: str) -> str:
+    value = "\n\n".join(dict.fromkeys(reason for reason in reasons if reason))
+    if len(value) > 2048:
+        raise Conflict("combined monitoring reasons exceed 2,048 characters; shorten them explicitly before merging")
+    return _reason(value)
+
+
 def _new_source(db: sqlite3.Connection, collection: str, name: str, kind: SourceKind,
-                categories: list[str] | None = None) -> str:
+                categories: list[str] | None = None, reason: str = "") -> str:
     ident = uuid4().hex
-    # A provider locator may be longer than an editable display name.
     clean = "".join(c if unicodedata.category(c) != "Cc" else " " for c in name).strip()
     name = _label(clean[:MAX_LABEL] or kind.capitalize())
-    db.execute("INSERT INTO sources VALUES (?,?,?,?,?,?,1)",
-               (ident, collection, name, kind, "[]", _encode(categories or [])))
+    db.execute("""INSERT INTO sources(id,collection,name,kind,aliases,categories,monitoring_reason,revision)
+                  VALUES (?,?,?,?,?,?,?,1)""",
+               (ident, collection, name, kind, "[]", _encode(categories or []), _reason(reason)))
     return ident
 
 
-def register_definition(db: sqlite3.Connection, definition: dict) -> None:
-    """Called inside the same transaction that commits connector configuration.
+def endpoint_source(db: sqlite3.Connection, collection: str, platform: str, locator: str):
+    return db.execute("""SELECT s.* FROM source_endpoints e JOIN sources s
+        ON s.collection=e.collection AND s.id=e.source_id
+        WHERE e.collection=? AND e.platform=? AND e.locator=?""", (collection, platform, locator)).fetchone()
 
-    Keep removed endpoint identities for later re-addition. A GET never
-    creates rows. Pending definitions are registered only when applied.
+
+def reason_for_definition(db: sqlite3.Connection, definition: dict, locator: str | None = None) -> str | None:
+    """Take the reason from the canonical identity for a prospective poll."""
+    eps = endpoints(definition)
+    if locator is not None and definition["kind"] in {"twitter", "youtube"}:
+        eps = tuple(ep for ep in eps if ep.locator == locator)
+    if len(eps) != 1:
+        return None
+    ep = eps[0]
+    row = endpoint_source(db, definition["collection"], ep.platform, ep.locator)
+    if row is None:
+        raise IntegrityError("configured source is missing from the directory")
+    return row["monitoring_reason"]
+
+
+def project_definition(db: sqlite3.Connection, definition: dict) -> dict:
+    """Populate the established connector edit contract from canonical state."""
+    for ep, values in endpoint_records(definition):
+        row = endpoint_source(db, definition["collection"], ep.platform, ep.locator)
+        if row is not None:
+            values["monitoring_reason"] = row["monitoring_reason"]
+            values["source_identity"] = {"id": row["id"], "revision": row["revision"]}
+    return definition
+
+
+def strip_definition(definition: dict, *, selection_only: bool = False) -> dict:
+    """Do not persist the projected edit fields in schedule definitions."""
+    # Work on a copy: callers may retain a frozen model or export the view.
+    definition = json.loads(json.dumps(definition))
+    for _, values in endpoint_records(definition):
+        values.pop("source_identity", None)
+        if not selection_only:
+            values.pop("monitoring_reason", None)
+    return definition
+
+
+def register_definition(db: sqlite3.Connection, definition: dict) -> None:
+    """Reserve directory associations and canonical reason edits transactionally.
+
+    A pending watch-list addition gets an explicitly pending directory entry.
+    Existing endpoint bindings can only be regrouped through merge/separate.
+    The connector request's source revision fences any shared reason change.
     """
     collection = definition["collection"]
-    for ep in endpoints(definition):
-        if db.execute("SELECT 1 FROM source_endpoints WHERE collection=? AND platform=? AND locator=?",
-                      (collection, ep.platform, ep.locator)).fetchone():
-            continue
-        ident = _new_source(db, collection, ep.label, ep.kind)
-        db.execute("INSERT INTO source_endpoints VALUES (?,?,?,?)",
-                   (collection, ep.platform, ep.locator, ident))
+    changes: dict[str, str] = {}
+    linked: set[str] = set()
+    for ep, values in endpoint_records(definition):
+        row = endpoint_source(db, collection, ep.platform, ep.locator)
+        selection = values.get("source_identity")
+        reason = _reason(values.get("monitoring_reason", ""))
+        if row is not None and selection and selection["id"] != row["id"]:
+            raise Conflict("endpoint already belongs to another source; merge the source identities instead")
+        added = row is None
+        if row is None:
+            if selection:
+                row = db.execute("SELECT * FROM sources WHERE collection=? AND id=?",
+                                 (collection,selection["id"])).fetchone()
+                if row is None or row["revision"] != selection["revision"]:
+                    raise Conflict("selected source changed; refresh before adding the endpoint")
+                ident = row["id"]
+                linked.add(ident)
+            else:
+                ident = _new_source(db, collection, ep.label, ep.kind, reason=reason)
+            db.execute("INSERT INTO source_endpoints VALUES (?,?,?,?)",
+                       (collection,ep.platform,ep.locator,ident))
+        if row is not None and selection and (reason or not added) and reason != row["monitoring_reason"]:
+            if row["revision"] != selection["revision"]:
+                raise Conflict("shared monitoring reason changed; refresh the source before saving")
+            if row["id"] in changes and changes[row["id"]] != reason:
+                raise Conflict("linked endpoints specify different monitoring reasons; edit the shared source once")
+            changes[row["id"]] = reason
+        elif row is not None and not selection and reason and reason != row["monitoring_reason"]:
+            raise Conflict("select the existing source and its revision before changing its monitoring reason")
+    for ident in sorted(linked|changes.keys()):
+        if ident in changes:
+            db.execute("UPDATE sources SET monitoring_reason=?,revision=revision+1 WHERE collection=? AND id=?",
+                       (changes[ident],collection,ident))
+        else:
+            db.execute("UPDATE sources SET revision=revision+1 WHERE collection=? AND id=?",(collection,ident))
 
+
+def register_legacy_definition(db: sqlite3.Connection, definition: dict, reasons: dict[str,list[str]]) -> None:
+    """Offline-only migration: collect distinct legacy texts without guessing."""
+    collection = definition["collection"]
+    for ep, values in endpoint_records(definition):
+        reason = _reason(values.get("monitoring_reason", ""))
+        row = endpoint_source(db, collection, ep.platform, ep.locator)
+        if row is None:
+            ident = _new_source(db,collection,ep.label,ep.kind)
+            db.execute("INSERT INTO source_endpoints VALUES (?,?,?,?)",(collection,ep.platform,ep.locator,ident))
+        else:
+            ident = row["id"]
+        reasons.setdefault(ident,[]).append(reason)
 
 def _owner(db: sqlite3.Connection, actor: Actor, collection: str, *, write: bool = False) -> None:
     actor.require(collection, save=write)
@@ -131,26 +230,49 @@ def _entry(db: sqlite3.Connection, collection: str, ident: str, revision: int):
 def list_sources(db: sqlite3.Connection, actor: Actor, collection: str) -> dict:
     _owner(db, actor, collection)
     current = {}
-    for row in db.execute("SELECT definition,enabled,id,generation FROM connector_instances WHERE collection=?", (collection,)):
+    pending = {}
+    for row in db.execute("""SELECT i.definition,i.enabled,i.id,i.generation,r.counts
+        FROM connector_instances i JOIN connector_runtime r ON r.instance_id=i.id WHERE i.collection=?""", (collection,)):
         for ep in endpoints(json.loads(row["definition"])):
             current[ep.platform, ep.locator] = {
                 "label": ep.label, "status": "monitoring" if row["enabled"] and ep.enabled else "paused",
-                "monitoring_reason": ep.monitoring_reason, "connector_id": row["id"], "generation": row["generation"],
+                "connector_id": row["id"], "generation": row["generation"],
             }
+        queued = json.loads(row["counts"]).get("pending_configuration")
+        if queued:
+            for ep in endpoints(queued["definition"]):
+                pending[ep.platform,ep.locator] = {"label":ep.label,"status":"pending",
+                    "connector_id":row["id"],"generation":row["generation"]}
     items = {}
     for row in db.execute("SELECT * FROM sources WHERE collection=?", (collection,)):
         categories = json.loads(row["categories"])
         items[row["id"]] = {"id": row["id"], "name": row["name"], "kind": row["kind"],
                             "revision": row["revision"], "aliases": json.loads(row["aliases"]),
+                            "monitoring_reason":row["monitoring_reason"],
                             "categories": categories, "category_keys": [label_key(c) for c in categories], "endpoints": []}
     for row in db.execute("""SELECT * FROM source_endpoints WHERE collection=? ORDER BY platform,locator""", (collection,)):
         platform, locator = row["platform"], row["locator"]
-        live = current.pop((platform, locator), None)
+        live = current.pop((platform, locator), None) or pending.get((platform,locator))
         items[row["source_id"]]["endpoints"].append({"platform": platform, "locator": locator,
-            **(live or {"label": locator, "status": "removed", "monitoring_reason": "", "connector_id": None, "generation": None})})
+            "monitoring_reason":items[row["source_id"]]["monitoring_reason"],
+            **(live or {"label": locator, "status": "removed", "connector_id": None, "generation": None})})
     if current:
         raise IntegrityError("committed connector endpoint missing from the source directory")
-    return {"items": sorted(items.values(), key=lambda s: (label_key(s["name"]), s["id"]))}
+    ordered = sorted(items.values(), key=lambda s: (label_key(s["name"]), s["id"]))
+    groups: dict[str,list[tuple[str,int]]] = {}
+    for item in ordered:
+        for key in item["category_keys"]:
+            groups.setdefault(key,[]).append((item["id"],item["revision"]))
+    return {"items":ordered,"category_revisions":{key:fingerprint(sorted(members)) for key,members in groups.items()}}
+
+
+def source_choices(db: sqlite3.Connection, collection: str) -> list[dict]:
+    choices = {r["id"]:{"id":r["id"],"name":r["name"],"revision":r["revision"],
+        "monitoring_reason":r["monitoring_reason"],"aliases":json.loads(r["aliases"]),"endpoints":[]}
+        for r in db.execute("SELECT * FROM sources WHERE collection=? ORDER BY name COLLATE NOCASE,id",(collection,))}
+    for row in db.execute("SELECT source_id,locator FROM source_endpoints WHERE collection=? ORDER BY platform,locator",(collection,)):
+        choices[row["source_id"]]["endpoints"].append(row["locator"])
+    return list(choices.values())
 
 
 class Input(BaseModel):
@@ -164,6 +286,13 @@ class EditInput(Input):
     kind: SourceKind
     aliases: list[str] = Field(max_length=MAX_LABELS)
     categories: list[str] = Field(max_length=MAX_LABELS)
+    monitoring_reason: str | None = Field(default=None,max_length=2048)
+
+
+class RenameCategoryInput(Input):
+    key: str = Field(min_length=1,max_length=1024)
+    name: str = Field(min_length=1,max_length=MAX_LABEL)
+    revision: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
 class MergeInput(Input):
@@ -187,11 +316,12 @@ def edit(db: sqlite3.Connection, actor: Actor, collection: str, model: EditInput
     categories = _labels(model.categories)
     with db:
         row = _entry(db, collection, model.id, model.revision)
-        if (name, model.kind, _encode(aliases), _encode(categories)) != (
-                row["name"], row["kind"], row["aliases"], row["categories"]):
-            db.execute("""UPDATE sources SET name=?,kind=?,aliases=?,categories=?,revision=revision+1
+        reason = row["monitoring_reason"] if model.monitoring_reason is None else _reason(model.monitoring_reason)
+        if (name, model.kind, _encode(aliases), _encode(categories), reason) != (
+                row["name"], row["kind"], row["aliases"], row["categories"], row["monitoring_reason"]):
+            db.execute("""UPDATE sources SET name=?,kind=?,aliases=?,categories=?,monitoring_reason=?,revision=revision+1
                           WHERE collection=? AND id=?""",
-                       (name, model.kind, _encode(aliases), _encode(categories), collection, model.id))
+                       (name, model.kind, _encode(aliases), _encode(categories), reason, collection, model.id))
     return list_sources(db, actor, collection)
 
 
@@ -208,8 +338,9 @@ def merge(db: sqlite3.Connection, actor: Actor, collection: str, model: MergeInp
         kind = other["kind"] if target["kind"] == "unknown" else target["kind"]
         db.execute("UPDATE source_endpoints SET source_id=? WHERE collection=? AND source_id=?",
                    (model.target_id, collection, model.other_id))
-        db.execute("UPDATE sources SET kind=?,aliases=?,categories=?,revision=revision+1 WHERE collection=? AND id=?",
-                   (kind, _encode(aliases), _encode(categories), collection, model.target_id))
+        reason = combine_reasons(target["monitoring_reason"], other["monitoring_reason"])
+        db.execute("UPDATE sources SET kind=?,aliases=?,categories=?,monitoring_reason=?,revision=revision+1 WHERE collection=? AND id=?",
+                   (kind, _encode(aliases), _encode(categories), reason, collection, model.target_id))
         db.execute("DELETE FROM sources WHERE collection=? AND id=?", (collection, model.other_id))
     return list_sources(db, actor, collection)
 
@@ -230,8 +361,28 @@ def separate(db: sqlite3.Connection, actor: Actor, collection: str, model: Separ
                     label, kind = ep.label, ep.kind
         # The existing canonical identity retains its labels; the new source
         # gets its endpoint label and a copy of the categories for organization.
-        ident = _new_source(db, collection, label, kind, json.loads(row["categories"]))
+        ident = _new_source(db, collection, label, kind, json.loads(row["categories"]),row["monitoring_reason"])
         db.execute("""UPDATE source_endpoints SET source_id=? WHERE collection=? AND platform=? AND locator=?""",
                    (ident, collection, model.platform, model.locator))
         db.execute("UPDATE sources SET revision=revision+1 WHERE collection=? AND id=?", (collection, model.id))
     return list_sources(db, actor, collection)
+
+
+def rename_category(db: sqlite3.Connection, actor: Actor, collection: str, model: RenameCategoryInput) -> dict:
+    """Rename one category across all identities, including removed endpoints."""
+    _owner(db,actor,collection,write=True)
+    name = _label(model.name)
+    new_key = label_key(name)
+    with db:
+        rows = [(r,json.loads(r["categories"])) for r in db.execute("SELECT * FROM sources WHERE collection=?",(collection,))]
+        members = [(r,tags) for r,tags in rows if model.key in {label_key(t) for t in tags}]
+        if not members or fingerprint(sorted((r["id"],r["revision"]) for r,_ in members)) != model.revision:
+            raise Conflict("category membership changed; refresh before renaming")
+        if new_key != model.key and any(new_key in {label_key(t) for t in tags} for _,tags in rows):
+            raise Conflict("a category with this name already exists")
+        for row,tags in members:
+            renamed = _labels([name if label_key(t)==model.key else t for t in tags])
+            if _encode(renamed)!=row["categories"]:
+                db.execute("UPDATE sources SET categories=?,revision=revision+1 WHERE collection=? AND id=?",
+                           (_encode(renamed),collection,row["id"]))
+    return list_sources(db,actor,collection)

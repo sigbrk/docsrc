@@ -21,6 +21,7 @@ from .models import DocumentPacket
 if TYPE_CHECKING:
     from pathlib import Path
     from .library import Library
+    from .source_filter import SourceFilter
 
 KINDS = SX_KINDS
 FILE_TYPES = tuple(sorted(FILE_PROFILES))
@@ -192,11 +193,14 @@ class Catalog:
                    WHERE (p.collection,p.topic_id)=(t.collection,t.id))""",
             (collection,json.dumps(selection.tags))))
 
-    def _scope(self, selection: Selection, collection: str, *, coverage: bool = False, tag_origin: str = "all"):
+    def _scope(self, selection: Selection, collection: str, *, coverage: bool = False, tag_origin: str = "all", source_filter: SourceFilter | None = None):
         if tag_origin not in TAG_ORIGINS:
             raise ValueError("invalid tag origin")
         conditions=["s.collection=?","s.visibility='active'"]
         args: list[Any]=[collection]
+        if source_filter is not None:
+            clause, params=source_filter.document(collection)
+            conditions.append(clause); args.extend(params)
         if selection.author:
             # Preserve exact display-name and full-label selections for
             # verified tweet accounts, without making those aliases authors.
@@ -264,10 +268,10 @@ class Catalog:
         return conditions,args
 
     def semantic_coverage(self, actor: Actor, selection: Selection, collection: str = "reference",
-                          *, tag_origin: str = "all") -> dict:
+                          *, tag_origin: str = "all", source_filter: SourceFilter | None = None) -> dict:
         """Coverage before semantic topic filters, which otherwise hide unindexed sources."""
         actor.require(collection)
-        conditions,args=self._scope(selection,collection,coverage=True,tag_origin=tag_origin)
+        conditions,args=self._scope(selection,collection,coverage=True,tag_origin=tag_origin,source_filter=source_filter)
         row=self.db.execute("""SELECT count(*) AS sources,count(sc.document_id) AS indexed,
             count(sk.rowid) AS searchable_summaries,
             coalesce(sum(sc.document_id IS NULL AND EXISTS (
@@ -317,11 +321,11 @@ class Catalog:
     def _rows_sql(self, actor: Actor, selection: Selection, collection: str = "reference",
              *, query: str | None = None, limit: int = 100, offset: int = 0,
              semantic_unindexed: bool = False,
-             version_ids: tuple[str, ...] | None = None, tag_origin: str = "all"):
+             version_ids: tuple[str, ...] | None = None, tag_origin: str = "all", source_filter: SourceFilter | None = None):
         actor.require(collection)
         if not 1 <= limit <= 10001 or not 0 <= offset <= 1_000_000:
             raise ValueError("invalid library page")
-        conditions,args=self._scope(selection,collection,tag_origin=tag_origin)
+        conditions,args=self._scope(selection,collection,tag_origin=tag_origin,source_filter=source_filter)
         if semantic_unindexed:
             conditions.append("""sc.document_id IS NULL AND NOT EXISTS (SELECT 1 FROM semantic_reindex_results rp
                 WHERE rp.collection=s.collection AND rp.document_id=s.id AND rp.state='pending')""")
@@ -420,11 +424,13 @@ class Catalog:
 
     def search(self, actor: Actor, selection: Selection = Selection(), collection: str = "reference",
                *, query: str | None = None, limit: int = 50, offset: int = 0,
-               dashboard_preview: Callable[[bytes,str],dict] | None = None, tag_origin: str = "all") -> dict:
+               dashboard_preview: Callable[[bytes,str],dict] | None = None, tag_origin: str = "all", monitored_source: str = "") -> dict:
         if not 1<=limit<=100:
             raise ValueError("search limit must be 1–100")
+        from .source_filter import load_source_filter
+        source_filter=load_source_filter(self.db,actor,collection,monitored_source) if monitored_source else None
         sql,args,count_sql,count_args=self._rows_sql(actor,selection,collection,query=query,
-            limit=limit+1,offset=offset,tag_origin=tag_origin)
+            limit=limit+1,offset=offset,tag_origin=tag_origin,source_filter=source_filter)
         rows=self._page_rows(sql,args)
         total=len(rows) if not offset and len(rows)<=limit else self.db.execute(count_sql,count_args).fetchone()[0]
         for row in rows[:limit]:
@@ -440,7 +446,7 @@ class Catalog:
                 row["preview"]=dashboard_preview(verified,row["kind"])
         return {"items":rows[:limit],"next_offset":offset+limit if len(rows)>limit else None,
                 "total":total,"unindexed":self.missing_count(actor,collection),
-                "semantic_coverage":self.semantic_coverage(actor,selection,collection,tag_origin=tag_origin)}
+                "semantic_coverage":self.semantic_coverage(actor,selection,collection,tag_origin=tag_origin,source_filter=source_filter)}
 
     def rebuild(self, actor: Actor, collection: str = "reference") -> dict:
         actor.require(collection,save=True)

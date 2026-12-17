@@ -75,6 +75,7 @@
 <label>Keyword <input id="stage-keyword" maxlength="200" placeholder="Title, URL, tag or post text"></label>
 <label>Author <input id="stage-author" maxlength="200" list="stage-author-options" placeholder="Name or @handle" autocomplete="off"></label>
 <datalist id="stage-author-options"></datalist>
+<div id="stage-source-scope" class="toolbar source-scope" hidden><span id="stage-source-label" class="muted"></span><button type="button" id="stage-source-clear" class="quiet">Clear source</button></div>
 <label>Document type <select id="stage-kind"><option value="">All types</option></select></label>
 <label>Sort by <select id="stage-sort" title="Relevance uses the percentage shown on the card. Confidence uses the lowest confidence across relevance, archival value and time sensitivity. Unclassified items come last when sorting by either.">
 <option value="newest">Newest first</option>
@@ -127,6 +128,7 @@
 <label>Keyword <input id="library-keyword" maxlength="200"></label>
 <label>Author <input id="library-author" maxlength="200" list="library-author-options" autocomplete="off"></label>
 <datalist id="library-author-options"></datalist>
+<div id="library-source-scope" class="toolbar source-scope" hidden><span id="library-source-label" class="muted"></span><button type="button" id="library-source-clear" class="quiet">Clear source</button></div>
 <label>Tag <input id="library-tag" maxlength="200" list="library-tag-options" autocomplete="off"></label>
 <datalist id="library-tag-options"></datalist>
 <label>Document type <select id="library-kind"><option value="">All types</option></select></label>
@@ -278,10 +280,10 @@
 <section id="sources-page" class="dashboard-page" hidden>
 <div class="page-heading"><div><h2>Sources</h2><p class="muted">Organize monitored people, publications and other discovery origins. Connector settings and saved documents are unchanged.</p></div><button type="button" id="source-directory-refresh">Refresh</button></div>
 <div id="source-directory-filters" class="card toolbar filter-form">
-<label>Find a source <input id="source-directory-query" type="search" maxlength="256" placeholder="Name, alias, account, or category…" autocomplete="off"></label>
+<label>Find a source <input id="source-directory-query" type="search" list="source-directory-options" maxlength="256" placeholder="Name, alias, account, or category…" autocomplete="off"></label><datalist id="source-directory-options"></datalist>
 <label>Category <select id="source-directory-category"><option value="">All categories</option><option value="uncategorized">Uncategorized</option></select></label>
 <label>Platform <select id="source-directory-platform"><option value="">All platforms</option><option value="twitter">X / Twitter</option><option value="youtube">YouTube</option><option value="rss">RSS / Atom</option><option value="pubmed">PubMed</option></select></label>
-<label>Status <select id="source-directory-status"><option value="tracked">Configured</option><option value="monitoring">Monitoring enabled</option><option value="paused">Paused</option><option value="removed">No longer monitored</option><option value="all">All sources</option></select></label>
+<label>Status <select id="source-directory-status"><option value="tracked">Configured</option><option value="monitoring">Monitoring enabled</option><option value="paused">Paused</option><option value="pending">Pending configuration</option><option value="removed">No longer monitored</option><option value="all">All sources</option></select></label>
 </div>
 <p id="source-directory-count" role="status" class="muted"></p>
 <div id="source-directory-list"></div>

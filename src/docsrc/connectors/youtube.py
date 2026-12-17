@@ -14,7 +14,7 @@ from docsrc.acquisition.author_urls import YOUTUBE_CHANNEL_ID as CHANNEL_ID, YOU
 from docsrc.acquisition.native_io import conversion_budget
 from docsrc.core.admission_policy import PolicyOverride, SourcePolicy, legacy_override
 from docsrc.core.models import AcquisitionRequest, AdmissionPolicy, Artifact, DocumentMetadata, DocumentIdentity, fingerprint
-from .base import Config, Discovery, PollContext, PollResult
+from .base import Config, SourceMetadata, Discovery, PollContext, PollResult
 from .rss import ATOM, MAX_FEED, _bounded, _text, feed_nodes
 import xml.etree.ElementTree as ET
 
@@ -40,12 +40,11 @@ def channel_key(value: str) -> str:
     return f"https://{HOST}/channel/{channel_id(value)}"
 
 
-class YouTubeChannel(Config):
+class YouTubeChannel(SourceMetadata):
     channel_id: str = Field(max_length=2048)
     enabled: bool = True
     priority: bool = False
     language: str | None = Field(default=None, max_length=32)
-    monitoring_reason: str = Field(default="", max_length=2048)
     admission: AdmissionPolicy | None = None
     policy: PolicyOverride | None = None
     initial_mode: Literal["available", "from_now"] | None = None
@@ -68,8 +67,6 @@ class YouTubeChannel(Config):
             if (info.context or {}).get("resolve_channel_urls") else channel_id(self.channel_id))
         if self.language is not None and not CAPTION_LANGUAGE.fullmatch(self.language):
             raise ValueError("invalid caption language")
-        if any(ord(c) < 32 and c not in "\n\t\r" for c in self.monitoring_reason):
-            raise ValueError("invalid monitoring reason")
         return self
 
 

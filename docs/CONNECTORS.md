@@ -230,40 +230,56 @@ Example settings (inside a connector definition with `kind: "youtube"`):
 Set a watched X account's `caption_language` (e.g. `"en"`), or leave it unset to disable caption retrieval. This is independent of its video/image download policy; choose media `"none"` for caption-only attachment retrieval. For newly acquired tweets the existing yt-dlp dependency queries only identifiable focal video attachments, validates tweet and media IDs, and preserves matching WebVTT tracks and normalized text in the tweet packet. Quoted/linked videos and GIFs are excluded. No speech-to-text fallback, cookies, video download, or new dependency is introduced by the caption feature. Missing/unverified tracks are reported in retained caption provenance and never prevent the rest of the tweet from being saved. Captions are added during acquisition, after initial discovery classification; enabling captions does not retroactively reacquire saved tweets. Availability depends on public provider metadata and the installed yt-dlp version.
 
 
-## Monitored source directory (registry v25)
+## Monitored source directory (registry v26)
 
-The dedicated Sources page organizes committed watched X accounts, YouTube
-channels, RSS/Atom feeds (including newsletters), and PubMed saved searches.
-A source has a stable collection-local identity, editable display name and
-type, aliases, multiple category tags, and one or more provider endpoints.
-A source in several categories appears in each section; the total counts
-unique source identities. Uncategorized sources have their own section.
-Source tags are separate from document tags and semantic topics.
+The dedicated Sources page organizes watched X accounts, YouTube channels,
+RSS/Atom feeds (including newsletters), and PubMed saved searches. Each
+collection-owned identity has an editable name, type, aliases, categories,
+monitoring reason and one or more endpoints. Multiple category memberships
+appear in their respective sections; totals count distinct source identities.
+Search offers existing name, alias, account and category autocomplete.
+Double-click a category heading (or press F2) to rename it across all members,
+including removed or filtered sources; existing category-name collisions are
+rejected rather than silently merging categories. Source tags are separate
+from document tags and semantic topics.
 
-Existing endpoints are seeded during the explicit offline registry upgrade.
-New endpoints are registered in the transaction that commits the connector
-definition, not during a GET or while a pending edit is waiting for a poll
-checkpoint. The directory reads current monitoring reasons and enablement
-from the committed connector definition; the displayed enabled status is
-not a statement about provider health or post coverage. Removed endpoints
-are retained as directory metadata, marked no longer monitored, and recover
-their assigned source on re-addition. Source names start from the configured
-handle, channel ID, feed locator or query; no external identity lookup or
-automatic grouping by names is performed.
+Existing endpoints and their monitoring reasons are seeded during the
+explicit offline registry upgrade. A new connector endpoint can select an
+existing identity and inherits the reason. Directory assignments are reserved
+when the configuration is accepted; additions waiting for a polling checkpoint
+are explicitly pending, never displayed as actively monitored. Removed
+endpoints retain their identity and reason for future re-addition. No
+external name lookup or automatic grouping by similar names occurs.
 
-The owner may edit name/type/aliases/categories, merge two identities (the
-selected target ID and name survive, the other name becomes an alias, and
-all endpoints, aliases and categories are combined), or separate an endpoint
-into a new source with copied categories. Separation is not a complete undo
-of the old identity; the existing source keeps its labels. All operations
-are collection-scoped, revision-fenced, and use the same core from HTTP and CLI.
-No changes are made to connector definitions, reasons, policies, leases,
-cursors, document author projections, saved content or consumer state. The
-existing screenshot author-review workflow remains independent; source
-aliases are not evidence for attributing existing documents.
+The monitoring reason is canonical on the source, not on individual
+connectors. Connector edit forms project it along with a source revision;
+changes are immediate prospective source edits, even if other connector
+settings are queued. The scheduler freezes the reason at lease reservation
+and preserves all existing frozen batches and classifier judgments. Explicit
+staged classification uses the current shared reason. Feed authors can still
+have separate rubric criteria. Connector exports omit installation-specific
+source selections; full collection transfer preserves source IDs and mappings.
 
-Owner CLI (use IDs and revisions from `doc sources list`):
-- `doc sources edit ID --revision N --name NAME --kind person --alias ALIAS --category CATEGORY`
-  (repeat aliases/categories; omitted lists are cleared).
+The owner may merge two explicit identities, preserving the target name and
+ID and combining endpoints, aliases, categories and distinct monitoring
+reasons. The migration also combines distinct reasons on already merged
+identities. If the combined reason exceeds 2,048 characters, the operation
+fails without changing state; explicitly reconcile the reasons first. A
+separated endpoint gets a new identity with copied categories and reason.
+No editing or grouping operation changes connector polling policies,
+checkpoints, document author projections, saved content or consumer state.
+Source aliases are not attribution evidence. **Library** and **Staging**
+quick actions filter by the directory ID, following merged endpoints using
+verified tweet handles, retained connector intake lineage and exact known
+non-tweet author names/aliases that are unambiguous within the directory. Staging tabs (including classifier audit)
+retain the filter, and it can be cleared independently of other search
+criteria. Historical material without retained attribution or matching
+metadata is not inferred; exact non-tweet name matches are search results,
+not proof of identity. No stored document authors are rewritten.
+
+Owner CLI (use IDs and revision tokens from `doc sources list`):
+- `doc sources edit ID --revision N --name NAME --kind person --category CATEGORY --monitoring-reason REASON`
+  (repeat aliases/categories; omitted lists are cleared; omitted reason is preserved).
+- `doc sources rename-category OLD NEW --revision DIGEST` (the category revision from the listing).
 - `doc sources merge TARGET_ID OTHER_ID --target-revision N --other-revision M`.
-- `doc sources separate ID --revision N twitter https://x.com/HANDLE` (use exact endpoint locator).
+- `doc sources separate ID --revision N twitter https://x.com/HANDLE` (exact endpoint locator).

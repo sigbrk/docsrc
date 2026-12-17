@@ -24,6 +24,7 @@ from docsrc.acquisition.dispatch import MULTI_PROFILES, acquisition_cache_key, v
 from docsrc.acquisition.identity_hint import acquisition_identity
 from docsrc.acquisition.media_native import NoCaptionTrack, YouTubeReplayPending
 from docsrc.acquisition.network import fetch, failure_detail, NetworkFailure, ProviderResponseError
+from docsrc.core import source_directory as directory
 from docsrc.core.commands import Actor, Conflict, CoreError, IntegrityError, IntakeRequest, ReviewCommand
 from docsrc.core.filesystem import MAX_PACKET_BYTES, checked_dir, fsync_dir, write_new
 from docsrc.core.intake import acquire_steps
@@ -372,6 +373,7 @@ class Lease:
     cursor: Any
     definition: ScheduleDefinition
     author_key: str | None = None
+    monitoring_reason: str | None = None
 
 
 def recover_batches(library: Library) -> None:
@@ -431,8 +433,11 @@ class Scheduler:
 
     def _view(self,row) -> dict:
         batch=self.db.execute("SELECT state,plan FROM connector_batches WHERE instance_id=?",(row["id"],)).fetchone()
-        definition=json.loads(row["definition"])
+        definition=directory.project_definition(self.db,json.loads(row["definition"]))
         accounting=_poll_counts(row["counts"])
+        pending=accounting.get("pending_configuration")
+        if pending:
+            pending={**pending,"definition":directory.project_definition(self.db,pending["definition"])}
         # The durable disposition ledger is authoritative even for connectors
         # that finished a scan before window accounting was introduced.
         totals={item["disposition"]:item["n"] for item in self.db.execute(
@@ -460,6 +465,7 @@ class Scheduler:
         acceptance,author_acceptance=_acceptance(self.db,row,accounting,totals,progress if ready else None)
         extra={}
         if definition["kind"] in ws.WATCH_KINDS:
+            reasons={ep.locator:values["monitoring_reason"] for ep,values in directory.endpoint_records(definition)}
             model,config,schedules,selected=self._watch_state(row)
             policy_revision,collection_config=classifier.settings(self.db,row["collection"])
             connector_policy=model.resolve_policy(collection_config.defaults)
@@ -484,7 +490,7 @@ class Scheduler:
                 author_totals=attribution.get(key,{})
                 authors.append({"author_url":account.author_url,"enabled":account.enabled,
                     "effective_policy":account.resolve_policy(connector_policy).model_dump(exclude={"classifier"}),
-                    "priority":account.priority,"monitoring_reason":account.monitoring_reason,"initial_mode":mode,"backfill_days":days,
+                    "priority":account.priority,"monitoring_reason":reasons[key],"initial_mode":mode,"backfill_days":days,
                     "monitoring_started_at":state["created_at"],
                     **({"reply_mode":account.reply_mode} if definition["kind"]=="twitter" else {"channel_id":account.channel_id,"gap_detected":cursor.get("gap_detected",False),
                         "pending_captions":len(cursor.get("pending",{}))}),
@@ -510,7 +516,7 @@ class Scheduler:
                              provider_pause_until=pause,provider_backoff_until=ts.provider_backoff(self.db,now))
         return {"id":row["id"],"definition":definition,"revision":row["config_revision"],
                 "generation":row["generation"],"enabled":bool(row["enabled"]),"status_at":_stamp(now),
-                "pending_configuration":accounting.get("pending_configuration"),
+                "pending_configuration":pending,
                 "due_at":row["due_at"],"last_attempt":row["last_attempt"],"last_success":row["last_success"],
                 "lease_until":row["lease_until"],"failure_count":row["failure_count"],"coverage":row["coverage"],
                 "counts":accounting["page"],"window_summary":accounting["window"],"intake_totals":totals,
@@ -570,9 +576,12 @@ class Scheduler:
         if not self.db.execute("SELECT 1 FROM collections WHERE id=?",(definition.collection,)).fetchone():
             raise CoreError("unknown connector collection")
         normalized,adapter,config=validate(definition,self.registry)
-        encoded=_json(normalized.model_dump(mode="json"))
-        if len(encoded.encode())>MAX_CONFIG_BYTES:
+        incoming=normalized.model_dump(mode="json")
+        if len(_json(incoming).encode())>MAX_CONFIG_BYTES:
             raise ValueError("connector configuration exceeds budget")
+        stored=directory.strip_definition(incoming)
+        normalized=ScheduleDefinition.model_validate(stored)
+        encoded=_json(stored)
         watch=normalized.kind in ws.WATCH_KINDS
         scope=fingerprint([normalized.collection,normalized.kind,adapter.identity_scope(config),
                            None if watch else normalized.initial_mode,None if watch else normalized.backfill_days,
@@ -597,8 +606,7 @@ class Scheduler:
                                 (normalized.id,normalized.collection,uuid4().hex,encoded,scope,now))
                 self.db.execute("INSERT INTO connector_runtime(instance_id,due_at,counts) VALUES (?,?,?)",
                                 (normalized.id,due,_json(accounting)))
-                from docsrc.core.source_directory import register_definition
-                register_definition(self.db, normalized.model_dump(mode="json"))
+                directory.register_definition(self.db,incoming)
             else:
                 if prior["collection"]!=normalized.collection:
                     raise Conflict("connector collection changed")
@@ -613,7 +621,8 @@ class Scheduler:
                 if scope!=row["scope_digest"]:
                     raise Conflict("connector identity or discovery scope changed; delete the paused connector before recreating it")
                 desired=pending["definition"] if pending else json.loads(row["definition"])
-                if normalized.model_dump(mode="json")!=desired:
+                directory.register_definition(self.db,incoming)
+                if stored!=desired:
                     # Validate author transitions now, but recompute runtime
                     # state at the checkpoint using the then-current cursors.
                     self._configuration_state(row,normalized,config,_poll_counts(row["counts"]))
@@ -642,8 +651,8 @@ class Scheduler:
                                (instance_id,collection)).fetchone()
         row=self._row(instance_id) if exists else None
         pending=_poll_counts(row["counts"]).get("pending_configuration") if row else None
-        definition=ScheduleDefinition.model_validate(pending["definition"] if pending else
-                    json.loads(row["definition"])) if row else None
+        definition=ScheduleDefinition.model_validate(directory.project_definition(self.db,pending["definition"] if pending else
+                    json.loads(row["definition"]))) if row else None
         rev=pending["revision"] if pending else row["config_revision"] if row else None
         return adapter,row,definition,rev,bool(pending)
 
@@ -652,6 +661,11 @@ class Scheduler:
         adapter,row,definition,rev,queued=self._author_definition(collection,kind)
         _,settings=classifier.settings(self.db,collection)
         view=adapter.inspect(definition,handle,settings.defaults)
+        row_source=directory.endpoint_source(self.db,collection,kind,canonical_author("https://x.com/"+handle))
+        if row_source:
+            view["account"].update(monitoring_reason=row_source["monitoring_reason"],source_identity={"id":row_source["id"],"revision":row_source["revision"]})
+        if not view["monitored"]:
+            view["source_choices"]=directory.source_choices(self.db,collection)
         return {"schema":"AuthorMonitoring/v1","kind":kind,"collection":collection,
                 "generation":row["generation"] if row else None,"revision":rev,"queued":queued,
                 "connector_enabled":bool(row["enabled"]) if row else None,**view}
@@ -690,6 +704,7 @@ class Scheduler:
         active=bool(row["lease_until"] and row["lease_until"]>_stamp(self.clock()))
         batch=self.db.execute("SELECT state FROM connector_batches WHERE instance_id=?",(instance_id,)).fetchone()
         definition,_,config=validate(ScheduleDefinition.model_validate(pending["definition"]),self.registry)
+        definition=ScheduleDefinition.model_validate(directory.strip_definition(definition.model_dump(mode="json")))
         additions_only=False
         if (active or batch) and definition.kind=="twitter" and isinstance(config,TwitterSettings):
             # An append that leaves every existing author and shared setting
@@ -714,8 +729,6 @@ class Scheduler:
         with self.db:
             self.db.execute("UPDATE connector_instances SET definition=?,config_revision=? WHERE id=?",
                             (_json(definition.model_dump(mode="json")),pending["revision"],instance_id))
-            from docsrc.core.source_directory import register_definition
-            register_definition(self.db, definition.model_dump(mode="json"))
             if active:
                 # Keep this exact lease's original revision binding. Only
                 # additions proven compatible above can reach this branch;
@@ -931,6 +944,7 @@ class Scheduler:
         if watch:
             accounts[author_key].update(window_begin=_stamp(begin),window_end=_stamp(end),last_attempt=_stamp(now),
                 counts={"page":accounting["page"],"window":accounting["window"]})
+        reason=directory.reason_for_definition(self.db,definition.model_dump(mode="json"),author_key)
         with self.db:
             changed=self.db.execute("""UPDATE connector_runtime SET lease_epoch=?,lease_until=?,last_attempt=?,
                 window_begin=?,window_end=?,counts=?,cursor=?,last_completed_end=?,last_success=?,failure_count=?,coverage=?,error_code=?
@@ -943,7 +957,7 @@ class Scheduler:
             if changed!=1:
                 raise LeaseLost("connector lease changed")
         return Lease(instance_id,row["generation"],row["config_revision"],epoch,deadline,begin,end,
-                     json.loads(row["cursor"]) if row["cursor"] is not None else None,definition,author_key)
+                     json.loads(row["cursor"]) if row["cursor"] is not None else None,definition,author_key,reason)
 
     @staticmethod
     def _lease_revision_matches(row,lease: Lease) -> bool:
@@ -1050,7 +1064,7 @@ class Scheduler:
             if item.change!="upsert":
                 policy=policy.model_copy(update={"admission":"review"})
             origin={"discovery_context":item.discovery_context} if item.discovery_context else {}
-            policy_snapshot={"policy":policy.model_dump(mode="json"),"monitoring_reason":item.monitoring_reason,**origin}
+            policy_snapshot={"policy":policy.model_dump(mode="json"),"monitoring_reason":lease.monitoring_reason if lease.monitoring_reason is not None else item.monitoring_reason,**origin}
             policy_key=fingerprint(policy_snapshot)
             policies.setdefault(policy_key,policy_snapshot)
             if isinstance(item.input,DocumentPacket):

@@ -1,4 +1,5 @@
 """Monitored identity metadata is scoped, fenced and independent of documents."""
+import json
 from pathlib import Path
 import sqlite3
 import tempfile
@@ -29,6 +30,80 @@ class SourceDirectoryTest(unittest.TestCase):
         self.root = Path(tmp.name)
         self.state, self.notes = self.root / "state", self.root / "notes"
         initialize(self.state, self.notes)
+
+    def test_source_shortcuts_scope_merged_accounts_and_retained_receipts(self):
+        from dataclasses import replace
+        from datetime import datetime, timezone
+        from docsrc.core.catalog import Catalog
+        from docsrc.core.commands import IntakeRequest, ReviewCommand
+        from docsrc.core.models import AdmissionPolicy, Artifact, DocumentIdentity, DocumentMetadata, DocumentPacket, Provenance
+        from docsrc.core.staging import Staging
+        from docsrc.core.admission_classifier import audit
+        with open_installation(self.state) as (i, db):
+            lib = Library(i, db)
+            scheduler = Scheduler(lib)
+            scheduler.configure(LOCAL_OWNER, X)
+            rss = scheduler.configure(LOCAL_OWNER, RSS)
+            yt = scheduler.configure(LOCAL_OWNER, YT)
+            items = {item["name"]:item for item in directory.list_sources(db,LOCAL_OWNER,"reference")["items"]}
+            ident = items["@MixedCase"]["id"]
+            directory.edit(db,LOCAL_OWNER,"reference",directory.EditInput(id=ident,revision=1,
+                name="Macro analyst",kind="person",aliases=["Newsletter writer"],categories=[]))
+            directory.merge(db,LOCAL_OWNER,"reference",directory.MergeInput(target_id=ident,target_revision=2,
+                other_id=items["example.substack.com"]["id"],other_revision=1))
+            directory.merge(db,LOCAL_OWNER,"reference",directory.MergeInput(target_id=ident,target_revision=3,
+                other_id=items["UC"+"a"*22]["id"],other_revision=1))
+            def actor(generation):
+                return replace(LOCAL_OWNER,id="connector-"+generation)
+            def packet(key, author):
+                return DocumentPacket(DocumentIdentity("file",key),DocumentMetadata(key,authors=(author,)),
+                    key.encode(),(Artifact("original",key+".txt","text/plain",key.encode()),),
+                    "full_text",Provenance("supplied-document",datetime.now(timezone.utc)))
+            def tweet(key, handle):
+                match={"status_id":key,"author_key":handle,"timestamp_minute":None,"timestamp_date":None,"text":"Synthetic tweet "+key}
+                return DocumentPacket(DocumentIdentity("tweet_status",key),
+                    DocumentMetadata("Tweet",authors=("Macro analyst",),published_at="2026-01-01",
+                                     source_url="https://x.com/"+handle+"/status/"+key),
+                    ("Synthetic tweet "+key).encode(),
+                    (Artifact("tweet_identity","identity.json","application/json",json.dumps(match).encode()),),
+                    "partial",Provenance("native-tweet-fetch",datetime.now(timezone.utc)))
+            def save(key, value, owner=LOCAL_OWNER):
+                return lib.save(owner,IntakeRequest(key,"reference",AdmissionPolicy.AUTO_SAVE,value))
+            stage=Staging(lib)
+            def submit(key,value,owner=LOCAL_OWNER):
+                return stage.stage(owner,IntakeRequest(key,"reference",AdmissionPolicy.STAGE,value))
+            expected=[save("tweet-in",tweet("101","mixedcase")),
+                      save("alias-in",packet("alias-in","Newsletter writer")),
+                      save("rss-in",packet("rss-in","Another byline"),actor(rss["generation"])),
+                      save("poll-UC"+"a"*22+"-video",packet("video","Channel display name"),actor(yt["generation"]))]
+            save("tweet-out",tweet("102","other"))
+            save("name-out",packet("name-out","Newsletter writer jr"))
+            promoted=submit("rss-stage",packet("promoted","Guest writer"),actor(rss["generation"]))
+            stage.review(LOCAL_OWNER,ReviewCommand("approve",promoted.candidate_id,promoted.revision,"promote"))
+            catalog=Catalog(lib)
+            result=catalog.search(LOCAL_OWNER,monitored_source=ident)
+            self.assertEqual(result["total"],5)
+            self.assertEqual(result["semantic_coverage"]["sources"],5)
+            self.assertTrue({r.document_id for r in expected}<={r["document_id"] for r in result["items"]})
+            self.assertEqual(catalog.search(LOCAL_OWNER,monitored_source=ident,limit=2,offset=2)["total"],5)
+            self.assertEqual(catalog.search(LOCAL_OWNER,monitored_source=ident,query="alias")["total"],1)
+            matches=[submit("tweet-stage",tweet("103","mixedcase")),submit("alias-stage",packet("alias-stage","Newsletter writer")),
+                     submit("feed-stage",packet("feed-stage","Guest writer"),actor(rss["generation"]))]
+            submit("tweet-other",tweet("104","other"))
+            submit("other-stage",packet("other-stage","Newsletter writer jr"))
+            self.assertEqual(stage.list(LOCAL_OWNER,monitored_source=ident,limit=1)["total"],3)
+            self.assertEqual({r["candidate_id"] for r in stage.list(LOCAL_OWNER,monitored_source=ident,selection=True)["items"]},
+                             {r.candidate_id for r in matches})
+            self.assertEqual(stage.list(LOCAL_OWNER,monitored_source=ident,state="all")["total"],4)
+            self.assertEqual(stage.list(LOCAL_OWNER,monitored_source=ident,query="alias-stage")["total"],1)
+            self.assertEqual(audit(lib,LOCAL_OWNER,"reference",monitored_source=ident)["total"],0)
+            with self.assertRaises(CoreError):
+                catalog.search(Actor("reader",frozenset({"reference"})),monitored_source=ident)
+            with self.assertRaises(CoreError):
+                stage.list(LOCAL_OWNER,monitored_source=items["example.substack.com"]["id"])
+            create_collection(db,"private",library=i.library)
+            with self.assertRaises(CoreError):
+                catalog.search(local_collection_actor(db,"private"),collection="private",monitored_source=ident)
 
     def test_sync_merge_edit_delete_readd_and_separate(self):
         with open_installation(self.state) as (i, db):
@@ -97,7 +172,7 @@ class SourceDirectoryTest(unittest.TestCase):
             author = directory.list_sources(db, LOCAL_OWNER, "reference")["items"][0]
             # Case-only changes must retain the canonical account/source.
             changed = X.model_copy(update={"settings": {"accounts": [
-                {"author_url": "https://x.com/mixedcase", "monitoring_reason": "Updated"},
+                {"author_url": "https://x.com/mixedcase", "monitoring_reason": "Updated", "source_identity":{"id":author["id"],"revision":author["revision"]}},
                 {"author_url": "https://x.com/NewAccount"},
             ]}})
             scheduler.configure(LOCAL_OWNER, changed, expected_revision=x["revision"])
@@ -124,7 +199,7 @@ class SourceDirectoryTest(unittest.TestCase):
                 directory.edit(db, LOCAL_OWNER, "reference", directory.EditInput(id=author["id"], revision=1,
                     name="Not allowed", kind="person", aliases=[], categories=[]))
 
-    def test_pending_connector_configuration_only_registers_when_committed(self):
+    def test_pending_connector_configuration_is_not_monitoring(self):
         from datetime import datetime, timedelta, timezone
         with open_installation(self.state) as (i, db):
             now = datetime(2026,1,1,tzinfo=timezone.utc)
@@ -136,13 +211,15 @@ class SourceDirectoryTest(unittest.TestCase):
                 db.execute("UPDATE connector_runtime SET lease_until=? WHERE instance_id=?",
                            ((now+timedelta(minutes=5)).isoformat(),original["id"]))
             changed = X.model_copy(update={"settings":{"accounts":[
-                {"author_url":"https://x.com/MixedCase","monitoring_reason":"Changed"},
+                {"author_url":"https://x.com/MixedCase","monitoring_reason":"Changed","source_identity":original["definition"]["settings"]["accounts"][0]["source_identity"]},
                 {"author_url":"https://x.com/Added"},
             ]}})
             queued = scheduler.configure(LOCAL_OWNER,changed,expected_revision=original["revision"])
             self.assertIsNotNone(queued["pending_configuration"])
             before = directory.list_sources(db,LOCAL_OWNER,"reference")["items"]
-            self.assertEqual({s["name"] for s in before},{"@MixedCase","@Other"})
+            self.assertEqual({s["name"] for s in before},{"@MixedCase","@Other","@Added"})
+            self.assertEqual(next(s for s in before if s["name"]=="@Added")["endpoints"][0]["status"],"pending")
+            self.assertEqual(next(s for s in before if s["name"]=="@MixedCase")["monitoring_reason"],"Changed")
             now += timedelta(minutes=6)
             self.assertTrue(scheduler._apply_pending_configuration(original["id"]))
             after = directory.list_sources(db,LOCAL_OWNER,"reference")["items"]
@@ -151,13 +228,16 @@ class SourceDirectoryTest(unittest.TestCase):
 
     def test_v24_upgrade_seeds_without_mutating_existing_bytes(self):
         # Construct real v24 DDL, preserving the pre-upgrade scheduler bytes.
-        # Scheduler configuration is generated by the ordinary v25 core then
+        # Scheduler configuration is generated by the ordinary core then
         # copied to the pre-upgrade registry as exact existing fixture rows.
         with open_installation(self.state) as (i, db):
             scheduler = Scheduler(Library(i, db))
             for definition in (X, RSS, YT, PUBMED):
                 scheduler.configure(LOCAL_OWNER, definition)
-            instances = [tuple(r) for r in db.execute("SELECT * FROM connector_instances")]
+            projected={item["id"]:directory.strip_definition(item["definition"],selection_only=True) for item in scheduler.list(LOCAL_OWNER)}
+            instances = [list(r) for r in db.execute("SELECT * FROM connector_instances")]
+            for row in instances:
+                row[3]=json.dumps(projected[row[0]],sort_keys=True,separators=(",",":"))
             runtime = [tuple(r) for r in db.execute("SELECT * FROM connector_runtime")]
         state, notes = self.root / "old-state", self.root / "old-notes"
         v24 = (Path(__file__).parent / "fixtures" / "registry_v24.sql").read_text()
@@ -171,14 +251,92 @@ class SourceDirectoryTest(unittest.TestCase):
         with sqlite3.connect(path) as db:
             tables = registry_migration._tables(db)
             digest = registry_migration._data_digest(db, tables)
+            unaffected_digest=registry_migration._data_digest(db,{k:v for k,v in tables.items() if k!="connector_instances"})
         plan = registry_migration.migrate(state)
-        self.assertEqual((plan["from_version"], plan["to_version"]), (24, 25))
+        self.assertEqual((plan["from_version"], plan["to_version"]), (24, 26))
         result = registry_migration.migrate(state, apply=True)
         with sqlite3.connect(result["backup"]) as db:
             self.assertEqual(registry_migration._data_digest(db, tables), digest)
         with open_installation(state) as (_, db):
-            self.assertEqual(registry_migration._data_digest(db, tables), digest)
+            unaffected={k:v for k,v in tables.items() if k!="connector_instances"}
+            self.assertEqual(registry_migration._data_digest(db,unaffected), unaffected_digest)
+            for row in db.execute("SELECT id,definition FROM connector_instances"):
+                self.assertEqual(json.loads(row["definition"]),directory.strip_definition(projected[row["id"]]))
             items = directory.list_sources(db, LOCAL_OWNER, "reference")["items"]
             self.assertEqual(len(items), 5)
             self.assertEqual(next(s for s in items if s["name"] == "@MixedCase")["endpoints"][0]["monitoring_reason"], "Macro and rates")
         self.assertEqual(registry_migration.migrate(state)["status"], "up_to_date")
+
+
+    def test_shared_reason_selection_category_rename_and_fence(self):
+        with open_installation(self.state) as (i,db):
+            scheduler=Scheduler(Library(i,db))
+            x=scheduler.configure(LOCAL_OWNER,X)
+            owner=directory.list_sources(db,LOCAL_OWNER,"reference")["items"][0]
+            chosen={"id":owner["id"],"revision":owner["revision"]}
+            feed=RSS.model_copy(update={"settings":{**RSS.settings,"source_identity":chosen}})
+            rss=scheduler.configure(LOCAL_OWNER,feed)
+            self.assertEqual(rss["definition"]["settings"]["monitoring_reason"],"Macro and rates")
+            self.assertEqual(rss["definition"]["settings"]["source_identity"]["id"],owner["id"])
+            data=directory.list_sources(db,LOCAL_OWNER,"reference")
+            self.assertEqual(len(data["items"]),2)
+            self.assertEqual(len(data["items"][0]["endpoints"]),2)
+            self.assertEqual(data["items"][0]["revision"],owner["revision"]+1)
+            # Preserve one canonical reason for both connectors, not two copies.
+            for row in db.execute("SELECT definition FROM connector_instances"):
+                self.assertNotIn("monitoring_reason",row["definition"])
+                self.assertNotIn("source_identity",row["definition"])
+            for item in data["items"]:
+                directory.edit(db,LOCAL_OWNER,"reference",directory.EditInput(id=item["id"],revision=item["revision"],
+                    name=item["name"],kind=item["kind"],aliases=item["aliases"],categories=["Macro"],
+                    monitoring_reason="Shared updated" if item["id"]==owner["id"] else None))
+            data=directory.list_sources(db,LOCAL_OWNER,"reference")
+            stamp=data["category_revisions"]["macro"]
+            renamed=directory.rename_category(db,LOCAL_OWNER,"reference",directory.RenameCategoryInput(
+                key="macro",revision=stamp,name="Global Macro"))
+            self.assertTrue(all(s["categories"]==["Global Macro"] for s in renamed["items"]))
+            with self.assertRaises(Conflict):
+                directory.rename_category(db,LOCAL_OWNER,"reference",directory.RenameCategoryInput(key="macro",revision=stamp,name="Other"))
+            self.assertEqual(scheduler.list(LOCAL_OWNER)[0]["definition"]["settings"]["monitoring_reason"],"Shared updated")
+            stale=RSS.model_copy(update={"settings":{**RSS.settings,"source_identity":chosen,"monitoring_reason":"Stale overwrite"}})
+            with self.assertRaises(Conflict):
+                scheduler.configure(LOCAL_OWNER,stale,expected_revision=rss["revision"])
+            # Reservation freezes the current reason, even if shared metadata is edited during I/O.
+            lease=scheduler._claim(LOCAL_OWNER,rss["id"],rss["revision"])
+            item=next(s for s in renamed["items"] if s["id"]==owner["id"])
+            directory.edit(db,LOCAL_OWNER,"reference",directory.EditInput(id=item["id"],revision=item["revision"],
+                name=item["name"],kind=item["kind"],aliases=item["aliases"],categories=item["categories"],monitoring_reason="Next poll"))
+            self.assertEqual(lease.monitoring_reason,"Shared updated")
+            self.assertEqual(directory.reason_for_definition(db,lease.definition.model_dump()),"Next poll")
+
+    def test_v25_upgrade_consolidates_distinct_reasons_on_merged_sources(self):
+        v25=(Path(__file__).parent/"fixtures"/"registry_v25.sql").read_text()
+        state,notes=self.root/"old25",self.root/"notes25"
+        with patch.object(installation,"SCHEMA",v25),patch.object(installation,"SCHEMA_VERSION",25):
+            initialize(state,notes)
+        with open_installation(self.state) as (i,db):
+            scheduler=Scheduler(Library(i,db))
+            scheduler.configure(LOCAL_OWNER,X)
+            scheduler.configure(LOCAL_OWNER,RSS)
+            configs={item["id"]:directory.strip_definition(item["definition"],selection_only=True) for item in scheduler.list(LOCAL_OWNER)}
+            configs["reference-rss"]["settings"]["monitoring_reason"]="Newsletter context"
+            instances=[list(r) for r in db.execute("SELECT * FROM connector_instances")]
+            for row in instances:row[3]=json.dumps(configs[row[0]],sort_keys=True)
+            runtime=[tuple(r) for r in db.execute("SELECT * FROM connector_runtime")]
+        with sqlite3.connect(state/"registry.sqlite3") as db:
+            db.executemany("INSERT INTO connector_instances VALUES (?,?,?,?,?,?,?,?)",instances)
+            db.executemany("INSERT INTO connector_runtime VALUES ("+",".join("?"*len(runtime[0]))+")",runtime)
+            db.execute("INSERT INTO sources VALUES ('merged','reference','Analyst','person','[\"Alias\"]','[\"Rates\"]',3)")
+            db.execute("INSERT INTO sources VALUES ('other','reference','Other','person','[]','[]',1)")
+            db.executemany("INSERT INTO source_endpoints VALUES ('reference',?,?,?)",[
+                ("twitter","https://x.com/mixedcase","merged"),("rss",RSS.settings["endpoint"],"merged"),
+                ("twitter","https://x.com/other","other")])
+        result=registry_migration.migrate(state,apply=True)
+        self.assertEqual((result["from_version"],result["to_version"]),(25,26))
+        with open_installation(state) as (_,db):
+            items=directory.list_sources(db,LOCAL_OWNER,"reference")["items"]
+            merged=next(s for s in items if s["id"]=="merged")
+            self.assertEqual(set(merged["monitoring_reason"].split("\n\n")),{"Macro and rates","Newsletter context"})
+            self.assertEqual((merged["revision"],merged["aliases"],merged["categories"]),(3,["Alias"],["Rates"]))
+            self.assertEqual(len(merged["endpoints"]),2)
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])

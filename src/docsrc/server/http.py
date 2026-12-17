@@ -209,6 +209,7 @@ class ConnectorControlInput(Strict):
 
 
 class SearchInput(Strict):
+    monitored_source: str = Field(default="",pattern=r"^(?:[0-9a-f]{32})?$")
     query: str | None=Field(default=None,max_length=4096)
     topics: list[str]=Field(default_factory=list,max_length=32)
     author: list[str]=Field(default_factory=list,max_length=32)
@@ -735,7 +736,8 @@ class Handler(BaseHTTPRequestHandler):
             from docsrc.core import source_directory as directory
             actions = {"edit": (directory.EditInput, directory.edit),
                        "merge": (directory.MergeInput, directory.merge),
-                       "separate": (directory.SeparateInput, directory.separate)}
+                       "separate": (directory.SeparateInput, directory.separate),
+                       "rename-category": (directory.RenameCategoryInput, directory.rename_category)}
             action = actions.get(path.removeprefix("/api/v2/sources/"))
             if action is None:
                 raise HttpError(404, "unknown source directory route")
@@ -928,12 +930,14 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200,admission_classifier.status(lib,actor,collection))
             return
         if path=="/api/v2/connectors" and not post:
-            self._json(200,{"items":scheduler.list(actor),"kinds":scheduler.catalogue(),
+            from docsrc.core.source_directory import source_choices
+            self._json(200,{"items":scheduler.list(actor),"kinds":scheduler.catalogue(),"source_choices":source_choices(lib.db,collection),
                             "classifier":admission_classifier.status(lib,actor,collection),
                             "scheduler":self.app.connector_heartbeat.view()})
             return
         if path=="/api/v2/connectors/status" and not post:
-            self._json(200,{"items":scheduler.list(actor),"scheduler":self.app.connector_heartbeat.view(),
+            from docsrc.core.source_directory import source_choices
+            self._json(200,{"items":scheduler.list(actor),"source_choices":source_choices(lib.db,collection),"scheduler":self.app.connector_heartbeat.view(),
                             "classifier":admission_classifier.status(lib,actor,collection)})
             return
         if path=="/api/v2/connectors/configure" and post:
@@ -1054,7 +1058,7 @@ class Handler(BaseHTTPRequestHandler):
                     body=body_preview(data)
                     return {"nodes":markdown_nodes(body["text"],tweet=kind=="tweet"),"truncated":body["truncated"]}
             self._json(200,Catalog(lib).search(actor,Selection(tuple(m.author),tuple(m.tags),tuple(m.kind),m.since,m.until,tuple(m.topics)),collection,
-                                               query=m.query,limit=m.limit,offset=m.offset,dashboard_preview=preview,tag_origin=m.tag_origin))
+                                               query=m.query,limit=m.limit,offset=m.offset,dashboard_preview=preview,tag_origin=m.tag_origin,monitored_source=m.monitored_source))
             return
         if path=="/api/v2/library/batch-delete-plan" and post:
             m=self._model(BatchDeletePlanInput)
@@ -1145,14 +1149,14 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200,result)
             return
         if path=="/api/v2/staging/classifier-audit" and not post:
-            q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=8)
-            if set(q)-{"days","limit","offset","outcome","query","author","kind","sort"} or any(len(v)!=1 for v in q.values()):
+            q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=9)
+            if set(q)-{"days","limit","offset","outcome","query","author","kind","sort","monitored_source"} or any(len(v)!=1 for v in q.values()):
                 raise ValueError("invalid classifier audit query")
             result=admission_classifier.audit(lib,actor,collection,
                 days=int(q["days"][0]) if "days" in q else None,
                 limit=int(q.get("limit",["25"])[0]),offset=int(q.get("offset",["0"])[0]),outcome=q.get("outcome",["all"])[0],
                 query=q.get("query",[""])[0],author=q.get("author",[""])[0],kind=q.get("kind",[""])[0],
-                sort=q.get("sort",["newest"])[0])
+                sort=q.get("sort",["newest"])[0],monitored_source=q.get("monitored_source",[""])[0])
             from .markdown_preview import markdown_nodes
             for item in result["items"]:
                 if item["format"]=="markdown":
@@ -1179,13 +1183,13 @@ class Handler(BaseHTTPRequestHandler):
                 days=int(q["days"][0]) if q.get("days",[""])[0] else None,outcome=q.get("outcome",["all"])[0]))
             return
         if path=="/api/v2/staging" and not post:
-            q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=8)
-            if set(q)-{"state","limit","offset","query","author","kind","selection","sort"} or any(len(v)!=1 for v in q.values()):
+            q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=9)
+            if set(q)-{"state","limit","offset","query","author","kind","selection","sort","monitored_source"} or any(len(v)!=1 for v in q.values()):
                 raise ValueError("invalid staging query")
             result=staging.list(actor,collection,state=q.get("state",["inbox"])[0],
                                 limit=int(q.get("limit",["25"])[0]),offset=int(q.get("offset",["0"])[0]),
                                 query=q.get("query",[""])[0],author=q.get("author",[""])[0],kind=q.get("kind",[""])[0],
-                                selection=q.get("selection",["0"])[0]=="1",sort=q.get("sort",["newest"])[0])
+                                selection=q.get("selection",["0"])[0]=="1",sort=q.get("sort",["newest"])[0],monitored_source=q.get("monitored_source",[""])[0])
             for item in result["items"]:
                 item["auto_acquire"]=capture_acquisition_requested(lib,collection,item["candidate_id"])
             self._json(200,result)

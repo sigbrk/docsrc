@@ -24,6 +24,25 @@ class Config(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class SourceSelection(Config):
+    """Request/view-only fence for the collection source identity."""
+    id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    revision: int = Field(ge=1)
+
+
+class SourceMetadata(Config):
+    # These fields are accepted and projected on connector settings, but
+    # persisted solely in the directory, never in committed definitions.
+    monitoring_reason: str = Field(default="", max_length=2048)
+    source_identity: SourceSelection | None = None
+
+    @model_validator(mode="after")
+    def valid_source_metadata(self):
+        if any(ord(c)<32 and c not in "\n\t\r" for c in self.monitoring_reason):
+            raise ValueError("invalid monitoring reason")
+        return self
+
+
 class PollBudget(Config):
     items: int = Field(default=100, ge=1, le=100)
     requests: int = Field(default=24, ge=1, le=24)

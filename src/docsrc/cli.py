@@ -64,6 +64,11 @@ def parser() -> argparse.ArgumentParser:
     source_edit.add_argument("--kind", required=True, choices=("unknown","person","publication","organization","search"))
     source_edit.add_argument("--alias", action="append", default=[], help="repeat; omitted clears aliases")
     source_edit.add_argument("--category", action="append", default=[], help="repeat; omitted clears categories")
+    source_edit.add_argument("--monitoring-reason",help="replace the shared reason; omitted preserves it")
+    rename_category = source_actions.add_parser("rename-category",help="rename a category throughout the collection")
+    rename_category.add_argument("old_name")
+    rename_category.add_argument("new_name")
+    rename_category.add_argument("--revision",required=True,help="category revision digest from sources list")
     source_merge = source_actions.add_parser("merge", help="keep target identity; combine endpoints, aliases and categories")
     source_merge.add_argument("target_id")
     source_merge.add_argument("other_id")
@@ -853,7 +858,8 @@ def execute(library: Library, args: argparse.Namespace) -> int:
             emit({"kinds":scheduler.catalogue()})
         elif action=="export":
             from .core.admission_classifier import settings as classifier_settings
-            emit({"instances":[item["definition"] for item in scheduler.list(actor)],
+            from .core.source_directory import strip_definition
+            emit({"instances":[strip_definition(item["definition"],selection_only=True) for item in scheduler.list(actor)],
                   "classifiers":{name:classifier_settings(db,name)[1].model_dump(mode="json")
                                  for name in sorted(actor.collections)}})
         elif action in {"classifier","configure-classifier","classifier-audit","correct-classifier"}:
@@ -919,8 +925,11 @@ def execute(library: Library, args: argparse.Namespace) -> int:
             result=directory.list_sources(db,actor,args.collection)
         elif args.source_action=="edit":
             model=directory.EditInput(id=args.id,revision=args.revision,name=args.name,kind=args.kind,
-                                     aliases=args.alias,categories=args.category)
+                                     aliases=args.alias,categories=args.category,monitoring_reason=args.monitoring_reason)
             result=directory.edit(db,actor,args.collection,model)
+        elif args.source_action=="rename-category":
+            model=directory.RenameCategoryInput(key=directory.label_key(args.old_name),name=args.new_name,revision=args.revision)
+            result=directory.rename_category(db,actor,args.collection,model)
         elif args.source_action=="merge":
             model=directory.MergeInput(target_id=args.target_id,target_revision=args.target_revision,
                                        other_id=args.other_id,other_revision=args.other_revision)

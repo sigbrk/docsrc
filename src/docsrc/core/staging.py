@@ -769,7 +769,7 @@ class Staging:
                 "available_file_types":sorted(ext for ext in FILE_TYPES if "file:"+ext in available)}
 
     def _matching_rows(self, collection: str, state: str, query: str, author: str,
-                       *, selectable: bool = False, sort: str = "newest"):
+                       *, selectable: bool = False, sort: str = "newest", source_filter=None):
         """Filter private retained metadata before pagination, without reading payload bytes."""
         if state not in {"inbox","filtered","promoting","promoted","discarded","forwarded","all"}:
             raise ValueError("invalid staging view")
@@ -781,6 +781,9 @@ class Staging:
             UNION ALL SELECT 1 FROM delivery_ext_intakes i WHERE i.collection=c.collection AND i.candidate_id=c.id
         ) THEN 'forwarded' ELSE c.state END=?)"""]
         args=[collection,state,state]
+        if source_filter is not None:
+            clause,params=source_filter.candidate()
+            clauses.append(clause);args.extend(params)
         if selectable:
             clauses.append("c.state IN ('inbox','filtered') AND c.retrieval!='acquiring'")
         # Retained plan metadata is private, collection-scoped and already
@@ -854,7 +857,7 @@ class Staging:
             args[0:0]=sort_args
         return "SELECT c.* FROM "+source+" WHERE "+" AND ".join(clauses)+" ORDER BY "+order,args
 
-    def _search_rows(self, collection: str,state: str,query: str,author: str,kind: str="",*,selection: bool=False,sort: str="newest"):
+    def _search_rows(self, collection: str,state: str,query: str,author: str,kind: str="",*,selection: bool=False,sort: str="newest",source_filter=None):
         """Search retained focal tweet text/display names in addition to metadata.
 
         No index or additional copy of private content. An explicit search
@@ -863,12 +866,12 @@ class Staging:
         """
         query=query.strip()
         author=author.strip()
-        sql,args=self._matching_rows(collection,state,"","",selectable=selection,sort=sort)
+        sql,args=self._matching_rows(collection,state,"","",selectable=selection,sort=sort,source_filter=source_filter)
         if not query and not author:
             yield from (row for row in self.db.execute(sql,args) if self._matches_kind(row,kind))
             return
         def matching_ids(keyword,name):
-            stmt,params=self._matching_rows(collection,state,keyword,name,selectable=selection)
+            stmt,params=self._matching_rows(collection,state,keyword,name,selectable=selection,source_filter=source_filter)
             return {r[0] for r in self.db.execute(stmt.replace("SELECT c.*","SELECT c.id",1),params)}
         query_matches=matching_ids(query,"") if query else set()
         author_matches=matching_ids("",author) if author else set()
@@ -897,19 +900,21 @@ class Staging:
 
     def list(self, actor: Actor, collection: str = "reference", *, state: str = "inbox",
              limit: int = 50, offset: int = 0, query: str = "", author: str = "",
-             kind: str = "", selection: bool = False, sort: str = "newest") -> dict:
+             kind: str = "", selection: bool = False, sort: str = "newest", monitored_source: str = "") -> dict:
         self._review_permission(actor, collection)
         if not 1 <= limit <= 100 or offset < 0 or kind and kind not in FILTER_KINDS:
             raise ValueError("invalid staging page")
-        sql,args=self._matching_rows(collection,state,query,author,selectable=selection,sort=sort)
-        filtered=bool(query.strip() or author.strip() or kind)
+        from .source_filter import load_source_filter
+        source_filter=load_source_filter(self.db,actor,collection,monitored_source) if monitored_source else None
+        sql,args=self._matching_rows(collection,state,query,author,selectable=selection,sort=sort,source_filter=source_filter)
+        filtered=bool(query.strip() or author.strip() or kind or source_filter)
         from .admission_classifier import unclassified_candidates
         retry_ids=unclassified_candidates(self.db,collection) if state=="inbox" else set()
         if selection:
             # One read snapshot across all matching pages. Return only fields
             # needed for eligibility and fenced batch actions, not excerpts.
             items=[]
-            for row in self._search_rows(collection,state,query,author,kind,selection=True,sort=sort):
+            for row in self._search_rows(collection,state,query,author,kind,selection=True,sort=sort,source_filter=source_filter):
                 item=self._summary(row,include_delivery=False)
                 item["classified"]=any(a["proposed"] is not None for a in item.pop("classifications",[]))
                 item["unclassified"]=row["id"] in retry_ids
@@ -922,7 +927,7 @@ class Staging:
             return {"items":items,"total":len(items),"unclassified_total":sum(item["unclassified"] for item in items)}
         if filtered:
             rows=[];total=0;unclassified_total=0
-            for row in self._search_rows(collection,state,query,author,kind,sort=sort):
+            for row in self._search_rows(collection,state,query,author,kind,sort=sort,source_filter=source_filter):
                 if offset<=total<offset+limit:rows.append(row)
                 total+=1
                 unclassified_total+=row["id"] in retry_ids
