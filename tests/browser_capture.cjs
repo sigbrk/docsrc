@@ -445,6 +445,7 @@ async function assertConnectorPanels(group,watchList){
     await page.getByRole("button",{name:"Sources",exact:true}).click();
     const source=page.locator("#sources-page .source-directory-card").filter({has:page.getByRole("heading",{name:"@Fixture1",exact:true})});
     await source.getByRole("link",{name:"https://www.youtube.com/@Fixture1",exact:true}).waitFor();
+    assert.equal(await source.locator(".source-routing-badge").count(),0,"Removed endpoints have no current routing policy");
     await source.getByRole("button",{name:"Connector settings",exact:true}).click();
     await firstChannel.waitFor();
     await waitUntil(()=>firstChannel.getByRole("button",{name:"Edit",exact:true}).evaluate(el=>document.activeElement===el),
@@ -646,6 +647,20 @@ async function assertConnectorPanels(group,watchList){
     assert.equal(subConfig().definition.settings.feeds[0].max_item_bytes,4*mib);
     assert.equal(subConfig().definition.settings.feeds[0].max_article_bytes,3*mib+1);
     const subPublication=subCard.locator(".watched-author").first();
+    await subPublication.locator(".status-title > .source-routing-badge").waitFor();
+    assert.deepEqual(await page.evaluate(()=>{
+      const parent=document.createElement("div"),modes=[["all",false],["none",true],["all_relevant",true],["none",false]];
+      const labels=modes.map(([archive,delivery_enabled])=>{
+        const chip=routingBadge(parent,{archive,delivery_enabled});
+        return [chip.textContent,chip.dataset.tone];
+      });
+      const feed={endpoint:"https://mixed.example/feed",policy:{archive:"none",delivery_enabled:true},
+        author_overrides:{writer:{archive:"all"}}};
+      const item={definition:{kind:"rss",settings:{feeds:[feed]}}};
+      const chip=watchRoutingBadge(parent,feed,item);
+      return [...labels,[chip.textContent,chip.dataset.tone]];
+    }),[["Archive only","neutral"],["Forward only","neutral"],["Archive & forward","neutral"],
+      ["No archive or forwarding","neutral"],["Mixed routing","neutral"]]);
     await subPublication.getByRole("link",{name:"https://fixture.substack.com",exact:true}).waitFor();
     await subPublication.getByRole("button",{name:"Edit",exact:true}).click();
     const subEditor=subPublication.locator(".connector-inline-editor");
@@ -756,6 +771,7 @@ async function assertConnectorPanels(group,watchList){
       has:page.getByRole("heading",{name,exact:true})});
     await sourceCard("@fixture").getByText("Fixture hardware specialist",{exact:true}).waitFor();
     const profileRow=sourceCard("@fixture").locator(".source-directory-endpoint");
+    await profileRow.locator('.status-title > .source-routing-badge[data-routing="archive-forward"]').filter({hasText:"Archive & forward"}).waitFor();
     await profileRow.getByText("Fixture Public Name",{exact:true}).waitFor();
     assert.equal(await profileRow.getByRole("img",{name:"X / Twitter",exact:true}).count(),1);
     assert.equal(await profileRow.getByText("Public profile bio",{exact:true}).count(),1);
@@ -1108,8 +1124,10 @@ async function assertConnectorPanels(group,watchList){
       assert.equal(await alongside.getByLabel("Monitoring reason (used by classifier)",{exact:true}).inputValue(),"Unsaved author draft");
       assert.equal(await inherited.getByLabel("Archive policy",{exact:true}).inputValue(),"");
       assert.equal(await inherited.getByLabel("Archive policy",{exact:true}).locator("option").first().textContent(),"Inherit · Archive relevant material worth keeping long-term (collection default)");
-      await inheritingAuthor.locator(".connector-author-policy").filter({hasText:/Automatic · Archive relevant material worth keeping long-term · No delivery$/}).waitFor();
-      await firstAuthor.locator(".connector-author-policy").filter({hasText:/Automatic · Archive all relevant documents · Delivery allowed$/}).waitFor();
+      await inheritingAuthor.locator(".connector-author-policy").filter({hasText:/Automatic · Archive relevant material worth keeping long-term$/}).waitFor();
+      await inheritingAuthor.locator('.status-title > .source-routing-badge[data-routing="archive-only"]').filter({hasText:"Archive only"}).waitFor();
+      await firstAuthor.locator('.status-title > .source-routing-badge[data-routing="archive-forward"]').filter({hasText:"Archive & forward"}).waitFor();
+      await firstAuthor.locator(".connector-author-policy").filter({hasText:/Automatic · Archive all relevant documents$/}).waitFor();
       await inherited.getByRole("button",{name:"Cancel",exact:true}).click();
       await inherited.waitFor({state:"detached"});
       await alongside.getByRole("button",{name:"Cancel",exact:true}).click();
@@ -1142,8 +1160,9 @@ async function assertConnectorPanels(group,watchList){
     await connectorInline.getByLabel("Default download media",{exact:true}).selectOption("videos");
     await connectorInline.getByRole("button",{name:"Save connector",exact:true}).click();
     await connectorInline.locator("form").waitFor({state:"detached"});
-    await secondAuthor.locator(".connector-author-policy").filter({hasText:/Review · Archive everything · Delivery allowed$/}).waitFor();
-    await firstAuthor.locator(".connector-author-policy").filter({hasText:/Automatic · Archive all relevant documents · Delivery allowed$/}).waitFor();
+    await secondAuthor.locator(".connector-author-policy").filter({hasText:/Review · Archive everything$/}).waitFor();
+    await secondAuthor.locator('.status-title > .source-routing-badge[data-routing="archive-forward"]').waitFor();
+    await firstAuthor.locator(".connector-author-policy").filter({hasText:/Automatic · Archive all relevant documents$/}).waitFor();
     await secondAuthor.getByRole("button",{name:"Pause author",exact:true}).click();
     const pausedAuthors=twitterRow.locator("details.paused-authors");
     await pausedAuthors.locator("summary").filter({hasText:"Paused authors (1)"}).waitFor();
