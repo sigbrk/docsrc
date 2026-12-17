@@ -1133,7 +1133,7 @@ class AdmissionIntegrationTest(unittest.TestCase):
                 self.assertIsNone(scheduler.poll(LOCAL_OWNER,"reference-rss")["error_code"])
             staging=Staging(lib)
             binding=[{"generation":db.execute("SELECT generation FROM connector_instances").fetchone()[0],
-                      "kind":"rss","author_key":"a"}]
+                      "kind":"rss","author_key":"a","source_key":"https://example.org/feed"}]
             rejected=staging.list(LOCAL_OWNER,state="filtered")["items"][0]
             self.assertEqual(rejected["preference_sources"],binding)
             self.assertEqual(classifier.audit(lib,LOCAL_OWNER,"reference",now=self.now)["items"][0]["preference_sources"],binding)

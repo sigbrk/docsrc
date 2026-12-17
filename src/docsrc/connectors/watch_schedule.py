@@ -9,22 +9,31 @@ from .base import ScheduleDefinition
 from .twitter import TwitterAccount, TwitterSettings
 from .youtube import YouTubeChannel, YouTubeSettings, channel_key
 
-WatchAccount = TwitterAccount | YouTubeChannel
-WatchSettings = TwitterSettings | YouTubeSettings
-WATCH_KINDS = frozenset({"twitter", "youtube"})
+from .rss import RSSFeed, RSSSettings, feed_endpoint
+
+WatchAccount = TwitterAccount | YouTubeChannel | RSSFeed
+WatchSettings = TwitterSettings | YouTubeSettings | RSSSettings
+WATCH_KINDS = frozenset({"twitter", "youtube", "rss"})
 
 
-def watch_key(url: str) -> str:
-    return channel_key(url) if "youtube.com/channel/" in url or url.startswith("UC") else canonical_author(url)
+def watch_key(url: str, kind: str) -> str:
+    if kind == "rss":
+        return feed_endpoint(url)
+    return channel_key(url) if kind == "youtube" else canonical_author(url)
+
+
+def member_key(account: WatchAccount) -> str:
+    return watch_key(account.author_url, "rss" if isinstance(account, RSSFeed) else
+                     "youtube" if isinstance(account, YouTubeChannel) else "twitter")
 
 
 def settings(definition: ScheduleDefinition) -> WatchSettings:
-    model = {"twitter": TwitterSettings, "youtube": YouTubeSettings}[definition.kind]
+    model = {"twitter": TwitterSettings, "youtube": YouTubeSettings, "rss": RSSSettings}[definition.kind]
     return model.model_validate(definition.settings)
 
 
 def selected_settings(config: WatchSettings, account: WatchAccount) -> dict:
-    field = "accounts" if isinstance(config, TwitterSettings) else "channels"
+    field = "accounts" if isinstance(config, TwitterSettings) else "feeds" if isinstance(config, RSSSettings) else "channels"
     return config.model_copy(update={field:[account]}).model_dump(mode="json")
 
 
@@ -50,6 +59,8 @@ def interval(definition: ScheduleDefinition,config: WatchSettings,account: Watch
              rate: float|None) -> int:
     if account.poll_interval_seconds is not None:
         return account.poll_interval_seconds
+    if isinstance(config, RSSSettings):
+        return definition.interval_seconds
     if account.priority:
         return min(config.min_interval_seconds,config.priority_interval_seconds)
     if not config.adaptive_polling:
@@ -70,8 +81,8 @@ def new_state(definition: ScheduleDefinition,config: WatchSettings,account: Watc
 
 def initial_states(definition: ScheduleDefinition,config: WatchSettings,now: datetime) -> dict:
     return {
-        watch_key(account.author_url):new_state(definition,config,account,stamp(now),
-            stamp(now+timedelta(seconds=0 if account.priority else index*config.min_interval_seconds/max(1,len(config.accounts)))))
+        member_key(account):new_state(definition,config,account,stamp(now),
+            stamp(now+timedelta(seconds=0 if isinstance(config, RSSSettings) or account.priority else index*config.min_interval_seconds/max(1,len(config.accounts)))))
         for index,account in enumerate(config.accounts)
     }
 
@@ -79,7 +90,7 @@ def initial_states(definition: ScheduleDefinition,config: WatchSettings,now: dat
 def states(row,config: WatchSettings) -> tuple[dict,str|None]:
     root=json.loads(row["counts"])
     schedules=root["author_schedule"]
-    keys={watch_key(a.author_url) for a in config.accounts}
+    keys={member_key(a) for a in config.accounts}
     if set(schedules)!=keys or set(root["intake_by_author"])!=keys:
         raise ValueError("author schedule does not match configured watch list")
     selected=root["selected_author"]
@@ -91,7 +102,7 @@ def states(row,config: WatchSettings) -> tuple[dict,str|None]:
 def schedule_due(config: WatchSettings,accounts: dict,now: datetime,*,pending: str|None=None) -> str:
     if pending is not None:
         return accounts[pending]["due_at"]
-    due=[accounts[watch_key(a.author_url)]["due_at"] for a in config.accounts if a.enabled]
+    due=[accounts[member_key(a)]["due_at"] for a in config.accounts if a.enabled]
     # A paused author has no eligible due date. The scheduler also checks
     # eligibility rather than allowing this sentinel to trigger work.
     return min(due,default=stamp(now+timedelta(days=365)))
@@ -101,7 +112,7 @@ def choose(config: WatchSettings,accounts: dict,now: datetime,*,manual: bool=Fal
            pending: str|None=None) -> str|None:
     if pending is not None:
         return pending
-    candidates=[watch_key(a.author_url) for a in config.accounts if a.enabled]
+    candidates=[member_key(a) for a in config.accounts if a.enabled]
     due=[key for key in candidates if accounts[key]["due_at"]<=stamp(now)]
     if not due:
         return min(candidates,key=lambda k:(accounts[k]["due_at"],k),default=None) if manual else None
@@ -111,10 +122,12 @@ def choose(config: WatchSettings,accounts: dict,now: datetime,*,manual: bool=Fal
 
 
 def priority(config: WatchSettings,state: dict,now: datetime,key: str) -> tuple:
+    if isinstance(config, RSSSettings):
+        return (0, state["due_at"], key)
     historical=not state["last_completed_end"] or (
         state["window_end"] is not None and datetime.fromisoformat(state["window_end"])<
             now-timedelta(seconds=config.max_interval_seconds))
-    account=next(a for a in config.accounts if watch_key(a.author_url)==key)
+    account=next(a for a in config.accounts if member_key(a)==key)
     urgent=account.priority and (not historical or not state["window_begin"])
     return (0 if urgent else 2 if historical else 1,state["due_at"],key)
 
@@ -122,10 +135,10 @@ def priority(config: WatchSettings,state: dict,now: datetime,key: str) -> tuple:
 def update_configuration(old_definition: ScheduleDefinition,old_config: WatchSettings,
                          definition: ScheduleDefinition,config: WatchSettings,accounts: dict,
                          now: datetime) -> dict:
-    before={watch_key(a.author_url):a for a in old_config.accounts}
+    before={member_key(a):a for a in old_config.accounts}
     result={}
     for account in config.accounts:
-        key=watch_key(account.author_url)
+        key=member_key(account)
         if key not in accounts:
             # An explicitly added author is due immediately. The shared
             # provider gate already spaces requests; a large existing list
@@ -143,7 +156,7 @@ def update_configuration(old_definition: ScheduleDefinition,old_config: WatchSet
         new_interval=interval(definition,config,account,state.get("rate_per_day"))
         # Do not reset capacity-allocated pacing on unrelated policy edits.
         minimum=maximum=new_interval
-        if account.poll_interval_seconds is None and not account.priority:
+        if not isinstance(config, RSSSettings) and account.poll_interval_seconds is None and not account.priority:
             minimum,maximum=config.min_interval_seconds,config.max_interval_seconds
         if old_interval!=new_interval or previous.priority!=account.priority or not minimum<=state["interval_seconds"]<=maximum:
             state["interval_seconds"]=new_interval
@@ -152,7 +165,7 @@ def update_configuration(old_definition: ScheduleDefinition,old_config: WatchSet
             if not state["window_begin"] and not state["error_code"] and state["last_completed_end"]:
                 anchor=datetime.fromisoformat(state["last_success"] or state["last_completed_end"])
                 coverage=datetime.fromisoformat(state["last_completed_end"])
-                delay=config.page_gap_seconds if coverage<anchor-timedelta(seconds=new_interval) else new_interval
+                delay=getattr(config,"page_gap_seconds",1) if coverage<anchor-timedelta(seconds=new_interval) else new_interval
                 state["due_at"]=stamp(anchor+timedelta(seconds=delay))
             elif account.priority and not previous.priority and not state["window_begin"] and not state["error_code"]:
                 state["due_at"]=min(state["due_at"],stamp(now))

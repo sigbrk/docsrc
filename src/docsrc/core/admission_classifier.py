@@ -526,14 +526,14 @@ def _usage(db,collection: str,now: datetime) -> dict:
 # Retried candidates keep immutable attempt receipts, but operational decision
 # counters represent the latest assessment of the original intake, not attempts.
 _REPORTING_DECISIONS = """WITH retries AS (
-    SELECT d.collection,r.candidate_id,d.actor,d.author_key,d.outcome,d.reason,
+    SELECT d.collection,r.candidate_id,d.actor,d.request_id,d.author_key,d.outcome,d.reason,
         row_number() OVER (PARTITION BY r.collection,r.candidate_id
             ORDER BY (d.proposed IS NOT NULL) DESC,d.rowid DESC) AS rank
     FROM admission_decisions d JOIN stage_requests r
         ON (r.collection,r.actor,r.id)=(d.collection,d.actor,d.request_id)
     WHERE d.collection=? AND d.actor LIKE 'stage-classifier-%' AND d.outcome IS NOT NULL
 ), latest AS (SELECT * FROM retries WHERE rank=1), reporting AS (
-    SELECT d.actor,d.author_key,coalesce(l.outcome,d.outcome) AS outcome,
+    SELECT d.actor,d.request_id,d.author_key,coalesce(l.outcome,d.outcome) AS outcome,
         CASE WHEN l.candidate_id IS NOT NULL THEN l.reason ELSE d.reason END AS reason
     FROM admission_decisions d LEFT JOIN stage_requests r
         ON (r.collection,r.actor,r.id)=(d.collection,d.actor,d.request_id)
@@ -541,7 +541,7 @@ _REPORTING_DECISIONS = """WITH retries AS (
         AND d.proposed IS NULL
     WHERE d.collection=? AND d.outcome IS NOT NULL AND d.actor NOT LIKE 'stage-classifier-%'
     UNION ALL
-    SELECT l.actor,l.author_key,l.outcome,l.reason FROM latest l
+    SELECT l.actor,l.request_id,l.author_key,l.outcome,l.reason FROM latest l
     WHERE NOT EXISTS (SELECT 1 FROM stage_requests r JOIN admission_decisions d
         ON (r.collection,r.actor,r.id)=(d.collection,d.actor,d.request_id)
         WHERE (r.collection,r.candidate_id)=(l.collection,l.candidate_id)
@@ -579,8 +579,10 @@ def status(library,actor: Actor,collection: str) -> dict:
 
 def source_counts(db,collection: str,principal: str) -> tuple[dict,dict]:
     aggregate=Counter(); reasons=Counter(); authors={}
-    for row in db.execute(_REPORTING_DECISIONS+"""SELECT author_key,outcome,reason,count(*) AS n FROM reporting
-        WHERE actor=? GROUP BY author_key,outcome,reason""",(collection,collection,principal)):
+    for row in db.execute(_REPORTING_DECISIONS+"""SELECT coalesce(ci.source_key,r.author_key) AS author_key,outcome,reason,count(*) AS n FROM reporting r
+        LEFT JOIN connector_instances i ON i.collection=? AND r.actor='connector-'||i.generation
+        LEFT JOIN connector_items ci ON ci.instance_id=i.id AND ci.request_id=r.request_id
+        WHERE r.actor=? GROUP BY coalesce(ci.source_key,r.author_key),outcome,reason""",(collection,collection,collection,principal)):
         outcome,reason,n=row["outcome"],row["reason"],row["n"]
         aggregate[outcome]+=n
         if reason:
@@ -837,11 +839,21 @@ def cancel_pending(db,collection: str,principal: str,now: datetime,*,reason: str
         (_stamp(now),_json(uncertain()),reason,collection,principal))
 
 
-def _recent_feedback(db,collection: str,principal: str,author: str,config: ClassifierSettings,now: datetime) -> list[dict]:
+def _recent_feedback(db,collection: str,principal: str,author: str,config: ClassifierSettings,now: datetime,source_key: str|None=None) -> list[dict]:
     """Weak recent examples, scoped by author, with no inference or new storage."""
     if not config.use_recent_feedback or not author:
         return []
     cutoff=_stamp(now-timedelta(days=min(config.audit_retention_days,14)))
+    # A matching byline in two RSS feeds is not verified common authorship.
+    # Scope automatic feedback to the exact original connector receipt.
+    source_scope=""" AND (? IS NULL OR EXISTS (
+        SELECT 1 FROM connector_instances i JOIN connector_items ci ON ci.instance_id=i.id
+        WHERE i.collection=a.collection AND 'connector-'||i.generation=? AND ci.source_key=?
+        AND ((a.actor=? AND ci.request_id=a.request_id) OR EXISTS (
+            SELECT 1 FROM stage_requests retry JOIN stage_requests original
+            ON (retry.collection,retry.candidate_id)=(original.collection,original.candidate_id)
+            WHERE (retry.collection,retry.actor,retry.id)=(a.collection,a.actor,a.request_id)
+            AND original.actor=? AND original.id=ci.request_id))))"""
     corrections=db.execute("""SELECT a.evidence FROM admission_audit a JOIN admission_decisions d
         USING (collection,actor,request_id) WHERE a.collection=? AND d.author_key=?
         AND (a.actor=? OR (a.actor LIKE 'stage-classifier-%' AND EXISTS (
@@ -850,8 +862,8 @@ def _recent_feedback(db,collection: str,principal: str,author: str,config: Class
             WHERE (retry.collection,retry.actor,retry.id)=(a.collection,a.actor,a.request_id)
             AND original.actor=?)))
         AND a.acted_at>? AND json_extract(a.evidence,'$.correction.corrected_at')>?
-        ORDER BY json_extract(a.evidence,'$.correction.corrected_at') DESC LIMIT 32""",
-        (collection,author,principal,principal,cutoff,cutoff)).fetchall()
+        """+source_scope+""" ORDER BY json_extract(a.evidence,'$.correction.corrected_at') DESC LIMIT 32""",
+        (collection,author,principal,principal,cutoff,cutoff,source_key,principal,source_key,principal,principal)).fetchall()
     examples=[]
     for row in corrections:
         e=json.loads(row["evidence"])
@@ -880,7 +892,10 @@ def _recent_feedback(db,collection: str,principal: str,author: str,config: Class
             AND json_extract(a.evidence,'$.correction') IS NOT NULL)
         AND EXISTS (SELECT 1 FROM review_requests rr WHERE rr.collection=e.collection AND rr.candidate_id=e.candidate_id
             AND rr.action='discard' AND rr.status='done' AND rr.actor NOT LIKE 'connector-%' AND rr.actor NOT LIKE 'system-%')
-        ORDER BY e.rejected_at DESC LIMIT 12""",(collection,author,principal,author,weak_cutoff)).fetchall()
+        AND (? IS NULL OR EXISTS (SELECT 1 FROM connector_instances i JOIN connector_items ci ON ci.instance_id=i.id
+            WHERE i.collection=d.collection AND d.actor='connector-'||i.generation
+            AND ci.request_id=d.request_id AND ci.source_key=?))
+        ORDER BY e.rejected_at DESC LIMIT 12""",(collection,author,principal,author,weak_cutoff,source_key,source_key)).fetchall()
     examples.extend({"type":"discarded_uncertain_review","excerpt":row["excerpt"][:800]} for row in rows)
     return examples
 
@@ -989,9 +1004,10 @@ def assess_steps(library,collection: str,principal: str,plan: dict,entries: list
             if evidence.get("tweet_preview",{}).get("is_reply") else None)
         author=entry.get("author_key")
         feedback_actor=entry.get("feedback_actor",principal)
-        feedback_key=(feedback_actor,author)
+        source_key=entry.get("source_key")
+        feedback_key=(feedback_actor,author,source_key)
         if feedback_key not in feedback_by_author:
-            feedback_by_author[feedback_key]=_recent_feedback(db,collection,feedback_actor,author,config,clock())
+            feedback_by_author[feedback_key]=_recent_feedback(db,collection,feedback_actor,author,config,clock(),source_key)
         examples=[]
         for example in feedback_by_author[feedback_key]:
             if "labels" not in example:
@@ -1238,9 +1254,10 @@ def _staged_policy(db,collection: str,candidate: str,config: ClassifierSettings)
     from docsrc.acquisition.tweet_timeline import canonical_author
     from .admission_policy import legacy_override
     from .source_directory import reason_for_definition
-    source=db.execute("""SELECT r.actor,d.author_key,i.definition FROM stage_requests r
+    source=db.execute("""SELECT r.actor,d.author_key,i.definition,ci.source_key FROM stage_requests r
         LEFT JOIN admission_decisions d ON (d.collection,d.actor,d.request_id)=(r.collection,r.actor,r.id)
         LEFT JOIN connector_instances i ON i.collection=r.collection AND r.actor='connector-'||i.generation
+        LEFT JOIN connector_items ci ON ci.instance_id=i.id AND ci.request_id=r.id
         WHERE r.collection=? AND r.candidate_id=? AND r.actor LIKE 'connector-%'
         ORDER BY d.created_at,r.id LIMIT 1""",(collection,candidate)).fetchone()
     policy=config.defaults.resolve(None)
@@ -1269,10 +1286,13 @@ def _staged_policy(db,collection: str,candidate: str,config: ClassifierSettings)
             policy=channel.resolve_policy(policy)
             reason=reason_for_definition(db,definition.model_dump(mode="json"),author) or ""
         elif definition.kind=="rss":
-            reason=reason_for_definition(db,definition.model_dump(mode="json")) or ""
+            feed=next((f for f in RSSSettings.model_validate(definition.settings).feeds
+                       if f.endpoint==source["source_key"]),None)
+            if feed is None:return None
+            reason=reason_for_definition(db,definition.model_dump(mode="json"),feed.endpoint) or ""
+            policy=feed.resolve_policy(policy)
             if author:
-                rss=RSSSettings.model_validate(definition.settings)
-                policy=policy.resolve(rss.author_overrides.get(author) or legacy_override(rss.author_policies.get(author)))
+                policy=policy.resolve(feed.author_overrides.get(author) or legacy_override(feed.author_policies.get(author)))
         elif definition.kind=="pubmed":
             reason=reason_for_definition(db,definition.model_dump(mode="json")) or ""
     # Never turn an explicitly submitted or already owner-reviewed item into
@@ -1284,7 +1304,7 @@ def _staged_policy(db,collection: str,candidate: str,config: ClassifierSettings)
         (collection,candidate,collection,candidate)).fetchone()
     if source is None or protected:
         policy=policy.model_copy(update={"admission":"review"})
-    return policy,reason,author,source["actor"] if source else None,reply_criteria,discovery_context
+    return policy,reason,author,source["actor"] if source else None,reply_criteria,discovery_context,source["source_key"] if source else None
 
 
 def unclassified_candidates(db, collection: str, candidate: str|None=None) -> set[str]:
@@ -1355,7 +1375,7 @@ def classify_staged_steps(library,actor: Actor,collection: str,items: list[tuple
                         continue
                     resolved=_staged_policy(db,collection,candidate,config)
                     if resolved is None:continue
-                    policy,reason,author,feedback_actor,reply_criteria,discovery_context=resolved
+                    policy,reason,author,feedback_actor,reply_criteria,discovery_context,source_key=resolved
                     if policy.archive=="all":continue
                     loaded=staging._classification_input(row)
                     if loaded is None:continue
@@ -1381,6 +1401,7 @@ def classify_staged_steps(library,actor: Actor,collection: str,items: list[tuple
                         "candidate_id":candidate,"request_id":request_id,"identity":{"namespace":identity.namespace,
                         "external_id":identity.external_id},"metadata":metadata,"policy_key":key,
                         "author_key":author,"feedback_actor":feedback_actor or principal,**origin,
+                        **({"source_key":source_key} if source_key else {}),
                         **({"reply_criteria":reply_criteria} if identity.namespace=="tweet_status" else {})})
                     values[request_id]=value
                     expected[candidate]=version
@@ -1478,27 +1499,36 @@ def decision(db,collection: str,principal: str,entry: dict,plan: dict) -> dict|N
     return dict(row)
 
 
+def _preference_source(row) -> dict:
+    result=dict(row)
+    if result["kind"]!="rss":
+        result.pop("source_key")
+    return result
+
+
 def candidate_preference_sources(db,collection: str,candidate: str) -> list[dict]:
     """Return only original connector bindings, never an inferred display author."""
-    rows=db.execute("""SELECT DISTINCT i.generation,json_extract(i.definition,'$.kind') AS kind,d.author_key
+    rows=db.execute("""SELECT DISTINCT i.generation,json_extract(i.definition,'$.kind') AS kind,d.author_key,ci.source_key
         FROM stage_requests r JOIN admission_decisions d
         ON (d.collection,d.actor,d.request_id)=(r.collection,r.actor,r.id)
         JOIN connector_instances i ON i.collection=r.collection AND r.actor='connector-'||i.generation
+        LEFT JOIN connector_items ci ON ci.instance_id=i.id AND ci.request_id=r.id
         WHERE r.collection=? AND r.candidate_id=?
         ORDER BY i.generation,d.author_key""",(collection,candidate))
-    return [dict(row) for row in rows if row["kind"] in ("rss","pubmed") or
-            row["kind"]=="twitter" and row["author_key"]]
+    return [_preference_source(row) for row in rows if row["kind"]=="pubmed" or
+            row["kind"]=="rss" and row["source_key"] or row["kind"]=="twitter" and row["author_key"]]
 
 
 def audit_preference_sources(db,collection: str,actor: str,request_id: str) -> list[dict]:
     # An original intake has an exact connector generation even after its
     # payload is released. Backlog classifications need their original receipt.
-    row=db.execute("""SELECT i.generation,json_extract(i.definition,'$.kind') AS kind,d.author_key
+    row=db.execute("""SELECT i.generation,json_extract(i.definition,'$.kind') AS kind,d.author_key,ci.source_key
         FROM admission_decisions d JOIN connector_instances i
         ON i.collection=d.collection AND d.actor='connector-'||i.generation
+        LEFT JOIN connector_items ci ON ci.instance_id=i.id AND ci.request_id=d.request_id
         WHERE d.collection=? AND d.actor=? AND d.request_id=?""",(collection,actor,request_id)).fetchone()
     if row:
-        return [dict(row)] if row["kind"] in ("rss","pubmed") or row["kind"]=="twitter" and row["author_key"] else []
+        return [_preference_source(row)] if row["kind"]=="pubmed" or row["kind"]=="rss" and row["source_key"] or row["kind"]=="twitter" and row["author_key"] else []
     original=db.execute("""SELECT candidate_id FROM stage_requests
         WHERE collection=? AND actor=? AND id=?""",(collection,actor,request_id)).fetchone()
     return candidate_preference_sources(db,collection,original["candidate_id"]) if original else []

@@ -738,7 +738,7 @@ class SchedulerTest(unittest.TestCase):
             scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="rss",settings={"endpoint":"https://example.org/feed"}))
             self.assertEqual(scheduler.poll(LOCAL_OWNER,"reference-rss")["counts"],{"replayed":0})
             self.assertEqual(lib.list(LOCAL_OWNER),[])
-            raw=FEED.replace(b"First excerpt",b"Updated excerpt")
+            raw=FEED.replace(b"<guid>1</guid>",b"<guid>3</guid>")
             self.assertEqual(scheduler.poll(LOCAL_OWNER,"reference-rss")["counts"],{"replayed":0,"staged":1})
             def get(url,limit,host):
                 self.assertEqual(host,"eutils.ncbi.nlm.nih.gov")

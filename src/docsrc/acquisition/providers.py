@@ -13,7 +13,7 @@ from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 
 from docsrc.connectors.base import PollContext, PollLimits, scoped_fetch
 from docsrc.connectors.pubmed import HOST as PUBMED_HOST, bookmark_identifier, checked_pmid, fetch_record, normalized_doi, parse_record
-from docsrc.connectors.rss import MAX_FEED, PODCAST, RSSConnector, RSSSettings, feed_nodes, item_key
+from docsrc.connectors.rss import MAX_FEED, PODCAST, RSSConnector, RSSSettings, feed_nodes, item_key, feed_endpoint
 from docsrc.core.commands import CoreError
 from docsrc.core.models import AcquisitionRequest, AdmissionPolicy, Artifact, DocumentMetadata, DocumentPacket, Provenance, DocumentIdentity
 from .documents import readable_text, subtitles
@@ -159,10 +159,6 @@ def publication(request: AcquisitionRequest) -> DocumentPacket:
         raise CoreError("ambiguous DOI-to-PMID mapping; use an explicit publication record")
     raw = get(f"https://{CROSSREF_HOST}/works/" + quote(identifier, safe="/"), MAX_RECORD, CROSSREF_HOST)
     return replace(_crossref(identifier, raw, now), observation_assets=(lookup,))
-
-
-def feed_endpoint(value: str) -> str:
-    return RSSSettings(endpoint=value).endpoint
 
 
 def _feed_raw(request: AcquisitionRequest) -> bytes:

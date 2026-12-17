@@ -75,10 +75,13 @@ def endpoint_records(definition: dict) -> tuple[tuple[Endpoint, dict], ...]:
                               "unknown", a.get("enabled", True)), a)
                      for a in settings["channels"])
     if kind == "rss":
-        locator = settings["endpoint"]
-        url = urlsplit(locator)
-        label = url.netloc + (url.path if url.path not in ("", "/", "/feed", "/feed/") else "")
-        return ((Endpoint(kind, locator, label, "publication", True), settings),)
+        result = []
+        for feed in settings["feeds"]:
+            locator = feed["endpoint"]
+            url = urlsplit(locator)
+            label = url.netloc + (url.path if url.path not in ("", "/", "/feed", "/feed/") else "")
+            result.append((Endpoint(kind, locator, label, "publication", feed.get("enabled", True)), feed))
+        return tuple(result)
     if kind == "pubmed":
         query = settings["query"]
         return ((Endpoint(kind, query, "PubMed: " + " ".join(query.split()), "search", True), settings),)
@@ -122,7 +125,7 @@ def endpoint_source(db: sqlite3.Connection, collection: str, platform: str, loca
 def reason_for_definition(db: sqlite3.Connection, definition: dict, locator: str | None = None) -> str | None:
     """Take the reason from the canonical identity for a prospective poll."""
     eps = endpoints(definition)
-    if locator is not None and definition["kind"] in {"twitter", "youtube"}:
+    if locator is not None and definition["kind"] in {"twitter", "youtube", "rss"}:
         eps = tuple(ep for ep in eps if ep.locator == locator)
     if len(eps) != 1:
         return None

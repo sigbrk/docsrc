@@ -23,6 +23,22 @@ YT = ScheduleDefinition(kind="youtube", settings={"channels": [{"channel_id": "U
 PUBMED = ScheduleDefinition(kind="pubmed", settings={"query": "fixture query"})
 
 
+def _legacy_rss(definition):
+    feed=definition["settings"]["feeds"][0]
+    return {**definition,"settings":{k:v for k,v in feed.items()
+        if k in {"endpoint","acquisition","author_policies","author_overrides","monitoring_reason"}}}
+
+
+def _legacy_runtime(row):
+    values=list(row)
+    if row["instance_id"]=="reference-rss":
+        counts=json.loads(row["counts"])
+        for key in ("author_schedule","selected_author","intake_by_author"):
+            counts.pop(key,None)
+        values[list(row.keys()).index("counts")]=json.dumps(counts)
+    return tuple(values)
+
+
 class SourceDirectoryTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -67,11 +83,21 @@ class SourceDirectoryTest(unittest.TestCase):
                     ("Synthetic tweet "+key).encode(),
                     (Artifact("tweet_identity","identity.json","application/json",json.dumps(match).encode()),),
                     "partial",Provenance("native-tweet-fetch",datetime.now(timezone.utc)))
+            def rss_receipt(key,owner,disposition):
+                if owner.id=="connector-"+rss["generation"]:
+                    db.execute("INSERT INTO connector_items VALUES (?,?,?,?,?,?,?,?,?)",
+                        (rss["id"],key,"fixture",key,"stage",disposition,datetime.now(timezone.utc).isoformat(),
+                         None,RSS.settings["endpoint"]))
+                    db.commit()
             def save(key, value, owner=LOCAL_OWNER):
-                return lib.save(owner,IntakeRequest(key,"reference",AdmissionPolicy.AUTO_SAVE,value))
+                receipt=lib.save(owner,IntakeRequest(key,"reference",AdmissionPolicy.AUTO_SAVE,value))
+                rss_receipt(key,owner,"saved")
+                return receipt
             stage=Staging(lib)
             def submit(key,value,owner=LOCAL_OWNER):
-                return stage.stage(owner,IntakeRequest(key,"reference",AdmissionPolicy.STAGE,value))
+                receipt=stage.stage(owner,IntakeRequest(key,"reference",AdmissionPolicy.STAGE,value))
+                rss_receipt(key,owner,"staged")
+                return receipt
             expected=[save("tweet-in",tweet("101","mixedcase")),
                       save("alias-in",packet("alias-in","Newsletter writer")),
                       save("rss-in",packet("rss-in","Another byline"),actor(rss["generation"])),
@@ -237,8 +263,10 @@ class SourceDirectoryTest(unittest.TestCase):
             projected={item["id"]:directory.strip_definition(item["definition"],selection_only=True) for item in scheduler.list(LOCAL_OWNER)}
             instances = [list(r) for r in db.execute("SELECT * FROM connector_instances")]
             for row in instances:
-                row[3]=json.dumps(projected[row[0]],sort_keys=True,separators=(",",":"))
-            runtime = [tuple(r) for r in db.execute("SELECT * FROM connector_runtime")]
+                definition=projected[row[0]]
+                if row[0]=="reference-rss":definition=_legacy_rss(definition)
+                row[3]=json.dumps(definition,sort_keys=True,separators=(",",":"))
+            runtime = [_legacy_runtime(r) for r in db.execute("SELECT * FROM connector_runtime")]
         state, notes = self.root / "old-state", self.root / "old-notes"
         v24 = (Path(__file__).parent / "fixtures" / "registry_v24.sql").read_text()
         with patch.object(installation, "SCHEMA", v24), patch.object(installation, "SCHEMA_VERSION", 24):
@@ -251,14 +279,14 @@ class SourceDirectoryTest(unittest.TestCase):
         with sqlite3.connect(path) as db:
             tables = registry_migration._tables(db)
             digest = registry_migration._data_digest(db, tables)
-            unaffected_digest=registry_migration._data_digest(db,{k:v for k,v in tables.items() if k!="connector_instances"})
+            unaffected_digest=registry_migration._data_digest(db,{k:v for k,v in tables.items() if k not in {"connector_instances","connector_runtime","connector_items"}})
         plan = registry_migration.migrate(state)
-        self.assertEqual((plan["from_version"], plan["to_version"]), (24, 26))
+        self.assertEqual((plan["from_version"], plan["to_version"]), (24, 27))
         result = registry_migration.migrate(state, apply=True)
         with sqlite3.connect(result["backup"]) as db:
             self.assertEqual(registry_migration._data_digest(db, tables), digest)
         with open_installation(state) as (_, db):
-            unaffected={k:v for k,v in tables.items() if k!="connector_instances"}
+            unaffected={k:v for k,v in tables.items() if k not in {"connector_instances","connector_runtime","connector_items"}}
             self.assertEqual(registry_migration._data_digest(db,unaffected), unaffected_digest)
             for row in db.execute("SELECT id,definition FROM connector_instances"):
                 self.assertEqual(json.loads(row["definition"]),directory.strip_definition(projected[row["id"]]))
@@ -276,8 +304,8 @@ class SourceDirectoryTest(unittest.TestCase):
             chosen={"id":owner["id"],"revision":owner["revision"]}
             feed=RSS.model_copy(update={"settings":{**RSS.settings,"source_identity":chosen}})
             rss=scheduler.configure(LOCAL_OWNER,feed)
-            self.assertEqual(rss["definition"]["settings"]["monitoring_reason"],"Macro and rates")
-            self.assertEqual(rss["definition"]["settings"]["source_identity"]["id"],owner["id"])
+            self.assertEqual(rss["definition"]["settings"]["feeds"][0]["monitoring_reason"],"Macro and rates")
+            self.assertEqual(rss["definition"]["settings"]["feeds"][0]["source_identity"]["id"],owner["id"])
             data=directory.list_sources(db,LOCAL_OWNER,"reference")
             self.assertEqual(len(data["items"]),2)
             self.assertEqual(len(data["items"][0]["endpoints"]),2)
@@ -297,12 +325,12 @@ class SourceDirectoryTest(unittest.TestCase):
             self.assertTrue(all(s["categories"]==["Global Macro"] for s in renamed["items"]))
             with self.assertRaises(Conflict):
                 directory.rename_category(db,LOCAL_OWNER,"reference",directory.RenameCategoryInput(key="macro",revision=stamp,name="Other"))
-            self.assertEqual(scheduler.list(LOCAL_OWNER)[0]["definition"]["settings"]["monitoring_reason"],"Shared updated")
+            self.assertEqual(scheduler.list(LOCAL_OWNER)[0]["definition"]["settings"]["feeds"][0]["monitoring_reason"],"Shared updated")
             stale=RSS.model_copy(update={"settings":{**RSS.settings,"source_identity":chosen,"monitoring_reason":"Stale overwrite"}})
             with self.assertRaises(Conflict):
                 scheduler.configure(LOCAL_OWNER,stale,expected_revision=rss["revision"])
             # Reservation freezes the current reason, even if shared metadata is edited during I/O.
-            lease=scheduler._claim(LOCAL_OWNER,rss["id"],rss["revision"])
+            lease=scheduler._claim(LOCAL_OWNER,rss["id"],rss["revision"],author_key=RSS.settings["endpoint"])
             item=next(s for s in renamed["items"] if s["id"]==owner["id"])
             directory.edit(db,LOCAL_OWNER,"reference",directory.EditInput(id=item["id"],revision=item["revision"],
                 name=item["name"],kind=item["kind"],aliases=item["aliases"],categories=item["categories"],monitoring_reason="Next poll"))
@@ -319,10 +347,10 @@ class SourceDirectoryTest(unittest.TestCase):
             scheduler.configure(LOCAL_OWNER,X)
             scheduler.configure(LOCAL_OWNER,RSS)
             configs={item["id"]:directory.strip_definition(item["definition"],selection_only=True) for item in scheduler.list(LOCAL_OWNER)}
-            configs["reference-rss"]["settings"]["monitoring_reason"]="Newsletter context"
+            configs["reference-rss"]["settings"]["feeds"][0]["monitoring_reason"]="Newsletter context"
             instances=[list(r) for r in db.execute("SELECT * FROM connector_instances")]
-            for row in instances:row[3]=json.dumps(configs[row[0]],sort_keys=True)
-            runtime=[tuple(r) for r in db.execute("SELECT * FROM connector_runtime")]
+            for row in instances:row[3]=json.dumps(_legacy_rss(configs[row[0]]) if row[0]=="reference-rss" else configs[row[0]],sort_keys=True)
+            runtime=[_legacy_runtime(r) for r in db.execute("SELECT * FROM connector_runtime")]
         with sqlite3.connect(state/"registry.sqlite3") as db:
             db.executemany("INSERT INTO connector_instances VALUES (?,?,?,?,?,?,?,?)",instances)
             db.executemany("INSERT INTO connector_runtime VALUES ("+",".join("?"*len(runtime[0]))+")",runtime)
@@ -332,7 +360,7 @@ class SourceDirectoryTest(unittest.TestCase):
                 ("twitter","https://x.com/mixedcase","merged"),("rss",RSS.settings["endpoint"],"merged"),
                 ("twitter","https://x.com/other","other")])
         result=registry_migration.migrate(state,apply=True)
-        self.assertEqual((result["from_version"],result["to_version"]),(25,26))
+        self.assertEqual((result["from_version"],result["to_version"]),(25,27))
         with open_installation(state) as (_,db):
             items=directory.list_sources(db,LOCAL_OWNER,"reference")["items"]
             merged=next(s for s in items if s["id"]=="merged")

@@ -65,21 +65,22 @@ Example portable connector configuration:
 
 ~~~toml
 [[instance]]
-id = "newsletters"
 kind = "rss"
 collection = "reference"
 interval_seconds = 3600
 initial_mode = "from_now"
 admission_default = "stage"
-[instance.settings]
-endpoint = "https://example.org/feed"
-acquisition = "fetch_link"
-[instance.settings.author_policies]
+[[instance.settings.feeds]]
+endpoint = "https://newsletter.example.org/feed"
+acquisition = "provider_record"
+[[instance.settings.feeds]]
+endpoint = "https://another.example.org/feed"
+poll_interval_seconds = 1800
+[instance.settings.feeds.author_policies]
 "Trusted Author" = "auto_save"
 "Other Author" = "stage"
 
 [[instance]]
-id = "paper-watch"
 kind = "pubmed"
 collection = "reference"
 interval_seconds = 86400
@@ -92,7 +93,7 @@ query = "mitochondrial dysfunction[Title/Abstract]"
 
 Initial collection is from now (provider-aware baseline), currently available window, or explicit bounded backfill if supported. Make limitations visible. RSS often only exposes a moving window; PubMed date granularity and provider limits are not exact timestamps. Acquisition settings (metadata, bookmark, link retrieval, available full content/captions, later paid transcription) are independent from admission. Never silently escalate. Use explicit budgets.
 
-SQLite is the sole runtime configuration authority; the CLI and dashboard invoke the same create/edit/control commands. A TOML export/import is portable, explicit and idempotent; importing a duplicate instance must not overwrite live edits without confirmation. Change interval/admission/acquisition rules with a config revision fence, without resetting cursor or promoting history. An identity-changing RSS feed or PubMed query change requires explicitly deleting the paused connector and recreating it under its canonical ID with a new generation and initial cutoff. Twitter authors have independent mutable watch-list membership and initial cutoffs. Pause/resume, run now/once, disable and bounded catch-up do not delete saved items. A paused connector with no lease or pending batch may be deleted with an explicit confirmation of its generation and revision (dashboard Delete connector or `doc connectors delete ID --revision N --confirm GENERATION`). This removes its schedule, cursor and connector replay history, not saved documents, staged items, shared intake records or observation evidence. Recreating the same ID starts a new generation. Optional connectivity test is a bounded read-only probe without checkpoint or admission side effects.
+SQLite is the sole runtime configuration authority; the CLI and dashboard invoke the same create/edit/control commands. A TOML export/import is portable, explicit and idempotent; importing a duplicate instance must not overwrite live edits without confirmation. Change interval/admission/acquisition rules with a config revision fence, without resetting cursor or promoting history. An identity-changing PubMed query change requires explicitly deleting the paused connector and recreating it under its canonical ID with a new generation and initial cutoff. RSS feeds, Twitter authors and YouTube channels have independent mutable watch-list membership and initial cutoffs. Pause/resume, run now/once, disable and bounded catch-up do not delete saved items. A paused connector with no lease or pending batch may be deleted with an explicit confirmation of its generation and revision (dashboard Delete connector or `doc connectors delete ID --revision N --confirm GENERATION`). This removes its schedule, cursor and connector replay history, not saved documents, staged items, shared intake records or observation evidence. Recreating the same ID starts a new generation. Optional connectivity test is a bounded read-only probe without checkpoint or admission side effects.
 
 Collection ownership is immutable for an existing connector instance/generation. The scheduler serves all explicitly enabled collections through the same runner, enforcing collection fences and authorization. A portable collection transfer preserves connector IDs/generations, exact pending batch inputs, item dispositions, cutoff/windows and cursors (or refuses unresolved work); never reset them silently. The initial offline transfer implementation refuses any pending batch or live lease: explicitly pause and settle or discard the batch before planning a transfer. It retains the settled item/cursor/window/generation state; the imported collection remains fenced and connectors paused until source retirement and target activation. Reprovision referenced secrets at the destination; no automatic polling until the source authority is fenced and the destination is explicitly resumed. No duplicate active connector generations on both hosts.
 
@@ -113,7 +114,7 @@ These are possible adapters, not promises of unrestricted provider access. Start
 
 | Kind | Configuration / discovery | Acquisition after admission | Priority |
 |---|---|---|---|
-| RSS / Atom | Authorized HTTPS feed, optional author policies | Render item Markdown and retain exact feed bytes; link acquisition or explicit bookmark | MVP |
+| RSS / Atom | Watch list of authorized HTTPS feeds, per-feed and optional author policies | Render item Markdown and retain exact feed bytes; link acquisition or explicit bookmark | MVP |
 | PubMed | Saved query, bounded date overlap/backfill | Bibliographic record Markdown, exact XML, permitted abstract/full-text link | MVP |
 | Substack/newsletters | Authorized publication/feed or subscriber capture | Feed preview, article, supplied authorized content | Reuse RSS |
 | YouTube channel/playlist | Channel, feed, video ID | Caption retrieval, language/coverage/provenance; no empty transcript claims | First feed extension |
@@ -127,9 +128,22 @@ These are possible adapters, not promises of unrestricted provider access. Start
 A new provider may share extraction utilities with other adapters. It must not add a second scheduler, database or lifecycle. Expensive transcription, paid/private scraping, a general-purpose rule engine and LLM assessment are not dependencies of this contract or MVP.
 
 
+
+## RSS / Atom watch list
+
+One connector per collection monitors up to 100 distinct fixed public HTTPS feed URLs, including public Substack publication feeds (typically `https://PUBLICATION.substack.com/feed`). Do not use private token-bearing feeds, cookies or subscriber credentials. The generic RSS connector needs neither a dedicated Substack adapter nor the browser extension.
+
+- Configure the list in Connectors → RSS. Add, edit, pause, resume, poll or remove individual feeds using the shared watch-list controls. Connector settings hold the default interval (one hour) and admission policy; a feed can override its interval, policy, acquisition mode and initial collection. Author/byline policies resolve against the feed policy. Monitoring reasons are owned by the source directory. Removing a feed retains its historical content and receipt attribution while the connector exists.
+- From now (default) baselines the **first successful feed response** by stable GUID/Atom ID (link fallback). Existing items, including later edits to those baseline identities, do not enter the inbox. Available imports only the items currently exposed. New feed memberships get their own baseline without resetting other feeds.
+- Each bounded poll selects one due feed. A failed request or invalid XML backs off that feed independently, while other feeds remain eligible. A frozen unsettled intake batch must settle before another feed can run; this is the existing shared durability fence. Run once in the dashboard visits all enabled feeds; CLI `doc poll --once reference-rss` performs one bounded step as with the other watch connectors. No server running means no recurring polls.
+- Admission uses the existing review inbox, Save and delivery policies. No new external push-notification channel. Feed records prefer RSS `content:encoded` or Atom content over a summary but remain `feed_item_only`; link retrieval and bookmark acquisition are explicit choices. A moving feed cannot guarantee history or delivery if posts disappear between polls.
+- Replay keys are feed-scoped: identical GUIDs and item bytes in two different feeds are distinct feed records. Existing document identities and exact provider evidence are unchanged. Verified source receipt bindings include the feed URL for source filters, preference actions and per-feed statistics.
+- JSON/TOML single-feed input (`settings.endpoint` with existing author policies and acquisition) remains accepted shorthand, normalized to `settings.feeds`. Exported definitions use the watch-list shape. The explicit offline v27 registry upgrade preserves the existing singleton's schedule, generation, cursor, source metadata, request IDs, and receipt bindings, scopes its replay keys to its URL and initializes per-feed accounting. Previous baseline cursors retained revision hashes only; exact matching old revisions can establish baseline IDs, but revisions edited before the first upgraded observation cannot be recognized as old by GUID. They may be treated as new once. No automatic history retrieval or implicit migration.
+
+
 ## Twitter author connector
 
-One instance owns one collection. The dashboard explicitly displays the currently selected destination collection and provider type, without exposing the internal connector ID; switch collections before creating a connector for another destination. Only provider types not already configured in that collection are selectable when creating a connector. For Twitter, the dashboard exposes admission per account, resolving previously inherited admission to its effective value; the portable format still supports the connector default. RSS retains a fallback for unmatched authors and PubMed retains its connector-wide admission policy. Media limits are displayed in MiB in the dashboard and stored as exact bytes. Configure the existing scheduler, for example with a TOML definition:
+One instance owns one collection. The dashboard explicitly displays the currently selected destination collection and provider type, without exposing the internal connector ID; switch collections before creating a connector for another destination. Only provider types not already configured in that collection are selectable when creating a connector. For Twitter, the dashboard exposes admission per account, resolving previously inherited admission to its effective value; the portable format still supports the connector default. RSS retains a per-feed fallback for unmatched authors and PubMed retains its connector-wide admission policy. Media limits are displayed in MiB in the dashboard and stored as exact bytes. Configure the existing scheduler, for example with a TOML definition:
 
 ~~~toml
 kind = "twitter"
