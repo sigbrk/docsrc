@@ -521,8 +521,8 @@ async function waitUntil(check, description, timeout=30000) {
       assert.equal(await alongside.getByLabel("Monitoring reason (used by classifier)",{exact:true}).inputValue(),"Unsaved author draft");
       assert.equal(await inherited.getByLabel("Archive policy",{exact:true}).inputValue(),"");
       assert.equal(await inherited.getByLabel("Archive policy",{exact:true}).locator("option").first().textContent(),"Inherit · Archive relevant material worth keeping long-term (collection default)");
-      await inheritingAuthor.getByText("Automatic · Archive relevant material worth keeping long-term · No delivery",{exact:true}).waitFor();
-      await firstAuthor.getByText("Automatic · Archive all relevant documents · Delivery allowed",{exact:true}).waitFor();
+      await inheritingAuthor.locator(".connector-author-policy").filter({hasText:/Automatic · Archive relevant material worth keeping long-term · No delivery$/}).waitFor();
+      await firstAuthor.locator(".connector-author-policy").filter({hasText:/Automatic · Archive all relevant documents · Delivery allowed$/}).waitFor();
       await inherited.getByRole("button",{name:"Cancel",exact:true}).click();
       await inherited.waitFor({state:"detached"});
       await alongside.getByRole("button",{name:"Cancel",exact:true}).click();
@@ -553,8 +553,8 @@ async function waitUntil(check, description, timeout=30000) {
     await connectorInline.getByLabel("Default download media",{exact:true}).selectOption("videos");
     await connectorInline.getByRole("button",{name:"Save connector",exact:true}).click();
     await connectorInline.locator("form").waitFor({state:"detached"});
-    await secondAuthor.getByText("Review · Archive everything · Delivery allowed",{exact:true}).waitFor();
-    await firstAuthor.getByText("Automatic · Archive all relevant documents · Delivery allowed",{exact:true}).waitFor();
+    await secondAuthor.locator(".connector-author-policy").filter({hasText:/Review · Archive everything · Delivery allowed$/}).waitFor();
+    await firstAuthor.locator(".connector-author-policy").filter({hasText:/Automatic · Archive all relevant documents · Delivery allowed$/}).waitFor();
     await secondAuthor.getByRole("button",{name:"Pause author",exact:true}).click();
     await secondAuthor.getByRole("button",{name:"Resume author",exact:true}).waitFor();
     await secondAuthor.getByRole("button",{name:"Edit",exact:true}).click();
