@@ -1,0 +1,260 @@
+"""Resumable FxTwitter history, using the existing timeline and tweet producers.
+
+Only a verified page's per-status evidence and the current item's exact API
+responses are retained in the bounded private registry checkpoint. Replay is
+local; a missing API response suspends the shared producer before another
+request. Media/caption acquisition happens only once the API inputs are ready.
+"""
+from __future__ import annotations
+
+import base64
+from datetime import datetime, timezone
+import json
+import time
+from urllib.error import HTTPError
+from urllib.parse import urlsplit
+
+from docsrc.acquisition.dispatch import produce
+from docsrc.acquisition.tweet_fetch import TweetRequestNeeded, live_check_http_url, live_http
+from docsrc.acquisition.tweet_identity import twitter_key_from_url
+from docsrc.acquisition.tweet_timeline import HOST, MAX_PAGE_BYTES, fetch_page, canonical_author, cursor_value
+from docsrc.core.commands import IntakeRequest
+from docsrc.core.filesystem import artifact_limit
+from docsrc.core.models import AdmissionPolicy, DocumentIdentity, DocumentPacket, fingerprint, sha256
+from docsrc.core.prepared import encode_request, decode_request_bytes
+from docsrc.core.retention import identity_digest, suppressed
+from .base import HistoricalStep, PollBudgetExceeded, PollLimits, scoped_fetch
+from .twitter import TwitterSettings
+
+
+def _encode_blob(data: bytes) -> str:
+    return base64.b64encode(data).decode("ascii")
+
+
+def _decode_blob(value: str) -> bytes:
+    return base64.b64decode(value,validate=True)
+
+
+def _check_rate_limit(raw: bytes, url: str) -> None:
+    if urlsplit(url).hostname==HOST:
+        try:
+            value=json.loads(raw)
+        except (ValueError,UnicodeError):
+            return
+        if isinstance(value,dict) and value.get("code")==429:
+            raise HTTPError(url,429,"rate limited",None,None)
+
+
+class TwitterArchiveError(ValueError):
+    """Locally generated, safe diagnostic for an archive acquisition failure."""
+
+
+class TwitterHistory:
+    def __init__(self, scheduler, account, definition, actor):
+        self.scheduler=scheduler
+        self.lib=scheduler.library
+        self.db=scheduler.db
+        self.account=account
+        self.definition=definition
+        self.config=TwitterSettings.model_validate(definition.settings)
+        self.actor=actor
+        self.collection=definition.collection
+        self.author=canonical_author(account.author_url).rsplit("/",1)[-1]
+
+    @staticmethod
+    def initial_checkpoint():
+        return {"cursor":None,"seen":[],"pages":0,"exhausted":False}
+
+    def _get(self, url, size, host):
+        limits=PollLimits(**self.definition.budget.model_dump())
+        get=scoped_fetch(frozenset({HOST,"publish.twitter.com"}),self.scheduler.get,limits,
+                         time.monotonic()+limits.seconds)
+        raw=get(url,size,host)
+        _check_rate_limit(raw,url)
+        return raw
+
+    def _page(self, state):
+        if state["pages"]>=self.config.archive_max_pages:
+            raise PollBudgetExceeded("Historical timeline page limit reached. Increase the maximum archive pages and resume.")
+        current=cursor_value(state["cursor"])
+        def get():
+            try:
+                page=fetch_page(self.account.author_url,begin=datetime(1970,1,1,tzinfo=timezone.utc),
+                    end=datetime.fromisoformat(state["anchor"]),count=min(self.config.page_size,self.definition.budget.items),
+                    cursor=current,include_replies=True,include_thread=self.account.include_thread,
+                    media=self.account.media or self.config.default_media,image_max_bytes=self.account.image_max_bytes,
+                    video_max_bytes=self.account.video_max_bytes,caption_language=self.account.caption_language,
+                    get=self._get,max_page_bytes=min(MAX_PAGE_BYTES,self.definition.budget.bytes),
+                    max_results=self.definition.budget.items,retry_not_found=False)
+            except HTTPError as error:
+                # The live adapter retries this provider's transient timeline
+                # 404 once. History retries on a separate charged slice.
+                if error.code==404 and not state.get("retry_page"):
+                    return ("retry_page",None)
+                raise
+            return ("page",page)
+        return HistoricalStep(get)
+
+    def _identity(self, entry):
+        return DocumentIdentity("tweet_status",entry["id"])
+
+    def _request_id(self, entry):
+        return "post-"+fingerprint([entry["id"]])
+
+    def _settle(self,state,outcome):
+        entry=state["pending"].pop(0)
+        previous=state.get("oldest_at")
+        if previous is None or datetime.fromisoformat(entry["date"])<datetime.fromisoformat(previous):
+            state["oldest_at"]=entry["date"]
+        state["counts"][outcome]+=1
+
+    def _existing(self,state):
+        entry=state["pending"][0]
+        identity=self._identity(entry)
+        rid=self._request_id(entry)
+        if suppressed(self.db,self.collection,[identity]) or self.db.execute(
+                "SELECT 1 FROM revoked_requests WHERE collection=? AND actor=? AND id=?",
+                (self.collection,self.actor.id,rid)).fetchone():
+            self._settle(state,"skipped")
+            return True
+        source=self.lib._document(self.collection,identity)
+        if source is not None and source["visibility"]!="active":
+            self._settle(state,"skipped")
+            return True
+        if self.db.execute("SELECT 1 FROM requests WHERE collection=? AND actor=? AND id=?",
+                           (self.collection,self.actor.id,rid)).fetchone():
+            receipt=self.lib.receipt(self.actor,self.collection,rid)
+            self._settle(state,"saved" if receipt.status=="saved" else "existing")
+            return True
+        # Historical acquisition never downgrades a current accepted status
+        # (including richer threads, screenshots, or prior media choices).
+        if source is not None:
+            self._settle(state,"existing")
+            return True
+        return False
+
+    def prepare(self,state):
+        if not state["pending"]:
+            if state["exhausted"]:
+                state["finished"]=True
+                return None
+            return self._page(state)
+        if self._existing(state):
+            return None
+        entry=state["pending"][0]
+        responses=entry.get("responses",{})
+        if need:=entry.get("next_request"):
+            if len(responses)>=self.definition.budget.requests:
+                raise PollBudgetExceeded("Historical tweet request limit reached. Increase the connector request budget and resume.")
+            used=sum(r.get("size",0) for r in responses.values())
+            cap=min(need["limit"],self.definition.budget.bytes-used,artifact_limit() or need["limit"])
+            if cap<1:
+                raise PollBudgetExceeded("Historical tweet response-size budget exhausted.")
+            url=need["url"]
+            live_check_http_url(url)
+            host=urlsplit(url).hostname
+            def get():
+                try:
+                    return ("response",(url,self._get(url,cap,host)))
+                except HTTPError as error:
+                    # Terminal responses are replayed through the same Fx
+                    # fallback logic; transient errors keep the request pending.
+                    if error.code in (400,401,403,404,410,422):
+                        return ("unavailable",(url,error.code))
+                    raise
+            return HistoricalStep(get)
+
+        def render():
+            request=decode_request_bytes(entry["request"],{k:_decode_blob(v) for k,v in entry["blobs"].items()})
+            # Validate all cached bytes before entering the producer's
+            # best-effort provider fallback paths.
+            cached={}
+            for url,response in responses.items():
+                live_check_http_url(url)
+                if "error" in response:
+                    continue
+                data=_decode_blob(response["data"])
+                if len(data)!=response["size"] or sha256(data)!=response["sha256"]:
+                    raise PollBudgetExceeded("Historical tweet checkpoint evidence changed.")
+                cached[url]=data
+            if sum(map(len,cached.values()))>self.definition.budget.bytes:
+                raise PollBudgetExceeded("Historical tweet response-size budget exhausted.")
+            # All API lookups precede media rendering in the shared fetcher.
+            # No media/CDN or caption request spends an FxTwitter API slot.
+            def transport(url,*,media=False,retries=2,limit=None):
+                if media:
+                    return live_http(url,media=True,retries=retries,limit=limit)
+                live_check_http_url(url)
+                response=responses.get(url)
+                if response is None:
+                    raise TweetRequestNeeded(url,limit)
+                if "error" in response:
+                    raise HTTPError(url,response["error"],"provider HTTP error",None,None)
+                return cached[url]
+            try:
+                packet=produce(request,tweet_transport=transport,tweet_replay=True)
+            except TweetRequestNeeded as need:
+                return ("need",{"url":need.url,"limit":need.limit})
+            except ValueError:
+                return ("invalid",None)
+            if (not isinstance(packet,DocumentPacket) or packet.identity!=self._identity(entry)
+                    or twitter_key_from_url(packet.metadata.source_url)!=self.author
+                    or packet.metadata.published_at is None
+                    or datetime.fromisoformat(packet.metadata.published_at)!=datetime.fromisoformat(entry["date"]).replace(microsecond=0)):
+                return ("invalid",None)
+            return ("packet",packet)
+        return HistoricalStep(render,provider_request=False)
+
+    def accept(self,state,result):
+        phase,value=result
+        if phase=="retry_page":
+            state["retry_page"]=True
+            return
+        if phase=="page":
+            page=value
+            seen=[*state["seen"],fingerprint(state["cursor"])]
+            if page.next_cursor is not None and fingerprint(page.next_cursor) in seen:
+                page=page.finish_at_repeated_cursor()
+            pending=[]
+            retained=skipped=0
+            for item in page.items:
+                if suppressed(self.db,self.collection,[item.identity]):
+                    skipped+=1
+                    continue
+                plan,blobs=encode_request(item.request)
+                retained+=sum(map(len,blobs.values()))
+                if retained>self.definition.budget.bytes:
+                    raise PollBudgetExceeded("Verified timeline evidence exceeds the connector response-size budget.")
+                pending.append({"id":item.identity.external_id,"date":item.published_at.isoformat(),
+                    "identity_digest":identity_digest(item.identity),"request":plan,
+                    "blobs":{k:_encode_blob(v) for k,v in blobs.items()}})
+            state["counts"]["skipped"]+=skipped
+            state.update(pending=pending,cursor=page.next_cursor,seen=seen,pages=state["pages"]+1,
+                         exhausted=page.next_cursor is None)
+            state.pop("retry_page",None)
+            if state["exhausted"] and not pending:
+                state["finished"]=True
+            return
+        if self._existing(state):
+            return
+        entry=state["pending"][0]
+        if phase=="invalid":
+            entry.pop("responses",None)
+            entry.pop("next_request",None)
+            raise TwitterArchiveError("Historical tweet response could not be verified against the timeline author, status and date. Resume to retry, or restart with thread retrieval disabled to save verified focal posts.")
+        if phase=="need":
+            entry["next_request"]=value
+            return
+        if phase in {"response","unavailable"}:
+            url,data=value
+            if entry["next_request"]["url"]!=url:
+                raise TwitterArchiveError("Historical tweet request checkpoint changed. Cancel and restart the archive to recover.")
+            entry.setdefault("responses",{})[url]=({"error":data} if phase=="unavailable" else
+                {"size":len(data),"sha256":sha256(data),"data":_encode_blob(data)})
+            entry.pop("next_request")
+            return
+        if phase!="packet":
+            raise TwitterArchiveError("Unexpected historical tweet result. Resume to retry.")
+        receipt=self.lib.save(self.actor,IntakeRequest(self._request_id(entry),self.collection,
+            AdmissionPolicy.AUTO_SAVE,value),delivery_enabled=False)
+        self._settle(state,"saved" if receipt.status=="saved" else "existing")

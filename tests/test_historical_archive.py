@@ -202,7 +202,7 @@ class ArchiveTest(unittest.TestCase):
             self.assertNotIn("archive", item["authors"][0])
             with self.assertRaises(ValueError):
                 self.action(s, item, "archive_start")
-            self.assertEqual([r["kind"] for r in s.catalogue() if r["historical_archive"]], ["substack"])
+            self.assertEqual([r["kind"] for r in s.catalogue() if r["historical_archive"]], ["substack", "twitter"])
 
     def test_pause_during_listing_fences_result_but_charges_request(self):
         from docsrc.core.io_steps import IO

@@ -327,7 +327,8 @@ def fetch_page(author_url: str, *, begin: datetime, end: datetime,
                count: int=20, cursor: str | None=None, include_replies: bool=False, include_thread: bool=True,
                media: str="images", image_max_bytes: int=8*1024**2,
                video_max_bytes: int=25*1024**2, caption_language: str | None=None, get: Fetcher | None=None,
-               max_page_bytes: int=MAX_PAGE_BYTES, max_results: int=MAX_PAGE_SIZE) -> TimelinePage:
+               max_page_bytes: int=MAX_PAGE_BYTES, max_results: int=MAX_PAGE_SIZE,
+               retry_not_found: bool=True) -> TimelinePage:
     provider_handle=_profile_handle(author_url)
     handle=provider_handle.lower()
     if type(include_thread) is not bool or media not in {"none","images","videos","all"} or any(
@@ -357,7 +358,7 @@ def fetch_page(author_url: str, *, begin: datetime, end: datetime,
     try:
         raw=request()
     except HTTPError as exc:
-        if exc.code!=404:
+        if exc.code!=404 or not retry_not_found:
             raise
         # FxTwitter also returns 404 for missing upstream timeline
         # instructions, and invalidates its cached handle mapping in that
@@ -375,6 +376,8 @@ def fetch_page(author_url: str, *, begin: datetime, end: datetime,
         raise ProviderResponseError("invalid timeline response object")
     if response.get("code")!=200:
         code=response.get("code")
+        if code==429:
+            raise HTTPError(endpoint,429,"rate limited",None,None)
         detail=f" (API code {code})" if type(code) is int and 100<=code<=599 else ""
         raise ProviderResponseError("timeline provider did not return a successful page"+detail)
     results=response.get("results")

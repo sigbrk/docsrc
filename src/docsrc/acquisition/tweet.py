@@ -38,7 +38,7 @@ def remote_media_link(url: str, *, preview: bool = False) -> str:
     return f"[Media not archived](<{url}>)"
 
 
-def _bounded_transport(remaining_bytes: int = MAX_PACKET_BYTES - 8 * 1024 * 1024):
+def _bounded_transport(remaining_bytes: int = MAX_PACKET_BYTES - 8 * 1024 * 1024, *, request_transport=None):
     started = time.monotonic()
     remaining = remaining_bytes
     requests = 0
@@ -53,7 +53,7 @@ def _bounded_transport(remaining_bytes: int = MAX_PACKET_BYTES - 8 * 1024 * 1024
         requests += 1
         cap=min(remaining,MAX_ARTIFACT_BYTES,limit if limit is not None else MAX_ARTIFACT_BYTES)
         try:
-            data = live_http(url, media=media, retries=retries,
+            data = (request_transport or live_http)(url, media=media, retries=retries,
                              limit=cap)
         except HTTPError as exc:
             if exc.code == 429:
@@ -75,9 +75,10 @@ def _archive_media(media: dict[str,Artifact], data: bytes, extension: str) -> st
 
 def tweet(locator: str, *, record: Artifact | None = None, include_thread: bool = True, media_mode: str = "all",
           image_max_bytes: int = MAX_ARTIFACT_BYTES, video_max_bytes: int = MAX_ARTIFACT_BYTES,
-          preview: bool = False, caption_language: str | None = None) -> DocumentPacket:
+          preview: bool = False, caption_language: str | None = None,
+          request_transport=None, paced_replay: bool = False) -> DocumentPacket:
     status_id = live_status_id(locator)
-    transport=_bounded_transport()
+    transport=_bounded_transport(request_transport=request_transport)
     media: dict[str,Artifact]={}
 
     def archive(data: bytes, extension: str) -> str:
@@ -104,7 +105,7 @@ def tweet(locator: str, *, record: Artifact | None = None, include_thread: bool 
     fetcher = LiveTweetFetcher(
         settings, transport=transport, archive_media=archive, embed_local=embed_local,
         clock=now.isoformat, warn=lambda _message: None,
-        escape_text=markdown_text, remote_embed=remote_embed,
+        escape_text=markdown_text, remote_embed=remote_embed, paced_replay=paced_replay,
     )
     if record is None or include_thread:
         data = fetcher.fetch(locator)

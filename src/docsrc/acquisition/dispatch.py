@@ -244,7 +244,8 @@ def acquisition_cache_key(request: AcquisitionRequest, profile: str) -> str | No
     return None
 
 
-def produce(request: AcquisitionRequest, *, installation_state: Path | None = None) -> DocumentPacket | tuple[DocumentPacket, ...]:
+def produce(request: AcquisitionRequest, *, installation_state: Path | None = None,
+            tweet_transport=None, tweet_replay: bool = False) -> DocumentPacket | tuple[DocumentPacket, ...]:
     profile = validate_request(request)
     if profile in {"feed", "podcast"}:
         packets = feed(request, podcast=profile == "podcast")
@@ -265,7 +266,8 @@ def produce(request: AcquisitionRequest, *, installation_state: Path | None = No
         record=next((a for a in request.evidence if a.role=="tweet_record"),None)
         packet = tweet(request.locator,record=record,include_thread=request.tweet_thread,media_mode=request.tweet_media,
                        image_max_bytes=request.tweet_image_max_bytes,video_max_bytes=request.tweet_video_max_bytes,
-                       caption_language=request.tweet_caption_language)
+                       caption_language=request.tweet_caption_language,
+                       **({"request_transport":tweet_transport,"paced_replay":tweet_replay} if tweet_transport is not None else {}))
     elif profile == "youtube":
         packet = youtube(request, installation_state=installation_state)
     elif profile == "publication":

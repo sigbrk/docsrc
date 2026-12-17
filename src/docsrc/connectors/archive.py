@@ -1,7 +1,8 @@
-"""Low-priority historical lane. Each durable step uses at most one request.
+"""Low-priority historical lane. Each durable step uses at most one provider quota request.
 
 The live scheduler owns the writer and always services due live work first.
-No raw provider response, article body or credentials are persisted in the checkpoint.
+Only bounded, private per-item acquisition evidence may be checkpointed.
+Credentials are never persisted there.
 """
 from __future__ import annotations
 
@@ -13,12 +14,15 @@ from uuid import uuid4
 
 from docsrc.core.commands import Actor, Conflict
 from docsrc.core.io_steps import IO
-from . import watch_schedule as ws
+from . import watch_schedule as ws, twitter_schedule as ts
+from .base import PollBudgetExceeded
 from .substack_archive import SubstackHistory
+from .twitter_archive import TwitterHistory, TwitterArchiveError
+from docsrc.acquisition.tweet_timeline import TimelinePaginationStalled
 
 DEFAULT_REQUESTS_PER_HOUR = 120  # Local safety budget, not a provider quota claim.
 DEFAULT_SHARE_PERCENT = 10
-HISTORY_ADAPTERS = {"substack": SubstackHistory}
+HISTORY_ADAPTERS = {"substack": SubstackHistory, "twitter": TwitterHistory}
 PROVIDERS = frozenset(HISTORY_ADAPTERS)
 
 
@@ -52,12 +56,17 @@ def store_quota(db, value):
 
 def quota_view(db, provider, now):
     data = quota(db, provider, now)
-    limit = data["requests_per_hour"] * data["share_percent"] // 100
+    pacing_capacity = int(ts.provider_pacing(db).page_budget) if provider == "twitter" else 3600
+    capacity = min(data["requests_per_hour"], pacing_capacity)
+    limit = capacity * data["share_percent"] // 100
     available = max(stamp(now), data["next_archive_at"] or stamp(now), data["pause_until"] or stamp(now))
+    if provider == "twitter":
+        available = max(available, ts.provider_gate(db, now))
     if (not limit or data["archive_attempts"] >= limit
-            or data["archive_attempts"] + data["live_attempts"] >= data["requests_per_hour"]):
+            or data["archive_attempts"] + data["live_attempts"] >= capacity):
         available = max(available, stamp(datetime.fromtimestamp((data["window_hour"]+1)*3600,timezone.utc)))
-    return {**data, "archive_limit": limit, "available_at": available}
+    return {**data, "archive_limit": limit, "effective_requests_per_hour": capacity,
+            "provider_pacing_limit": pacing_capacity, "available_at": available}
 
 
 def set_quota(db, provider, now, requests_per_hour, share_percent):
@@ -116,15 +125,17 @@ def live_gate(db, provider, now):
     return max(stamp(now), quota(db, provider, now)["pause_until"] or stamp(now))
 
 
-def reserve(db, provider, now):
+def reserve(db, provider, now, instance_id=None):
     data = quota_view(db, provider, now)
     limit = data["archive_limit"]
-    if data["available_at"] > stamp(now):
+    if not limit or data["available_at"] > stamp(now):
         return False
     data["archive_attempts"] += 1
     data["next_archive_at"] = stamp(now + timedelta(seconds=3600 / limit))
     with db:
         store_quota(db, data)
+        if provider == "twitter" and instance_id is not None:
+            ts.note_request(db, instance_id, now)
     return True
 
 
@@ -165,6 +176,7 @@ class ArchiveManager:
         if json.loads(connector["definition"])["kind"] not in PROVIDERS:
             raise ValueError("Historical archival is not supported for this source.")
         definition, config, _, _ = self.scheduler._watch_state(connector)
+        source_key = ws.watch_key(source_key, definition.kind)
         if definition.kind not in PROVIDERS or source_key not in {ws.member_key(a) for a in config.accounts}:
             raise ValueError("Historical archival is not supported for this source.")
         row = self.row(instance_id, source_key)
@@ -229,17 +241,17 @@ class ArchiveManager:
                 task = adapter.prepare(state)
                 if task is not None:
                     at=self.clock()
-                    if not reserve(self.db, definition.kind, at):
+                    if task.provider_request and not reserve(self.db, definition.kind, at, row["instance_id"]):
                         state["waiting_for_quota"]=True
                         with self.db:
                             self.db.execute("UPDATE connector_archives SET due_at=?,state=? WHERE instance_id=? AND source_key=?",
                                 (quota_view(self.db,definition.kind,at)["available_at"],encoded(state),
                                  row["instance_id"],row["source_key"]))
                         continue
-                    # Only the bounded network read runs off the writer; a
-                    # subscriber request may read its host-local cookie.
+                    # Bounded provider requests or shared producer rendering
+                    # run off the writer; subscriber credentials stay local.
                     try:
-                        result = yield IO(task)
+                        result = yield IO(task.work)
                     except Exception as error:
                         cooldown(self.db, definition.kind, self.clock(), error)
                         raise
@@ -264,8 +276,8 @@ class ArchiveManager:
                           if code=="budget_exceeded" else
                           "Resolve any pending save, deletion, promotion or identity conflict, then resume."
                           if code in {"conflict","reconciliation_required","admission_blocked"} else
-                          "Archive could not safely continue. Check the publication and resume.")
-                state["last_error"] = {"code": code, "detail": _poll_error_detail(error) or advice}
+                          "Archive could not safely continue. Check the source and resume.")
+                state["last_error"] = {"code": code, "detail": _poll_error_detail(error) or (str(error) if isinstance(error, (PollBudgetExceeded, TwitterArchiveError, TimelinePaginationStalled)) else advice)}
                 state.pop("waiting_for_quota",None)
                 transient = isinstance(error, (NetworkFailure, OSError)) and not isinstance(error, HTTPError)
                 transient = transient or isinstance(error, HTTPError) and (error.code == 429 or 500 <= error.code <= 599)

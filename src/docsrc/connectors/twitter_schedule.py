@@ -101,8 +101,21 @@ def provider_timing(db,now: datetime) -> tuple[str,str|None]:
             pause=max(pause or until,until)
         if row["last_attempt"]:
             result=max(result,stamp(datetime.fromisoformat(row["last_attempt"])+timedelta(seconds=gap)))
+    shared=db.execute("SELECT pause_until FROM archive_provider_quota WHERE provider='twitter'").fetchone()
+    if shared and shared[0] and shared[0]>current:
+        pause=max(pause or shared[0],shared[0])
+        result=max(result,shared[0])
     backoff=provider_backoff(db,now)
     return max(result,backoff or current),pause
+
+
+def note_request(db, instance_id: str, now: datetime) -> None:
+    """Persist a shared provider pacing reservation in the caller's transaction."""
+    row=db.execute("SELECT counts FROM connector_runtime WHERE instance_id=?",(instance_id,)).fetchone()
+    root=json.loads(row["counts"])
+    root["provider_next_at"]=stamp(now+timedelta(seconds=provider_pacing(db).page_gap_seconds))
+    db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",
+               (json.dumps(root,sort_keys=True,separators=(",",":")),instance_id))
 
 
 def provider_gate(db,now: datetime) -> str:

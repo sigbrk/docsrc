@@ -984,7 +984,8 @@ class Scheduler:
             args.extend(sorted(collections))
         results=[]
         twitter_candidates=[]
-        twitter_slot=ts.provider_gate(self.db,instant)<=now
+        twitter_gate,twitter_pause=ts.provider_timing(self.db,instant)
+        twitter_slot=twitter_gate<=now
         for candidate in self.db.execute(sql+" ORDER BY r.due_at,i.id",args).fetchall():
             row=self._row(candidate[0])
             if json.loads(row["definition"])["kind"] in ws.WATCH_KINDS:
@@ -993,7 +994,9 @@ class Scheduler:
                 is_twitter=json.loads(row["definition"])["kind"]=="twitter"
                 if archive.live_gate(self.db,json.loads(row["definition"])["kind"],instant)>now and pending is None:
                     continue
-                if is_twitter and not twitter_slot and pending is None:
+                # Frozen X batches may need live thread requests as well.
+                # A 429 cooldown must apply even during admission retries.
+                if is_twitter and (twitter_pause or not twitter_slot and pending is None):
                     continue
                 key=ws.choose(config,accounts,instant,pending=pending)
                 if key is not None:
@@ -1316,7 +1319,7 @@ class Scheduler:
                 return True
         return False
 
-    def _admit_steps(self,lease: Lease):
+    def _admit_steps(self,lease: Lease,mutate: Callable):
         row=self.db.execute("SELECT * FROM connector_batches WHERE instance_id=? AND state='ready'",
                             (lease.instance_id,)).fetchone()
         if row is None:
@@ -1398,7 +1401,9 @@ class Scheduler:
                             if row["retrieval"]=="unacquired":
                                 try:
                                     yield from staging.review_steps(reviewer,ReviewCommand(
-                                        "transient-acquire-"+fingerprint(entry["request_id"]),candidate_id,row["revision"],"acquire"),collection)
+                                        "transient-acquire-"+fingerprint(entry["request_id"]),candidate_id,row["revision"],"acquire"),collection,
+                                        **({"tweet_transport":self._live_tweet_transport(lease,mutate)}
+                                           if lease.definition.kind=="twitter" else {}))
                                 except CoreError:
                                     pass
                             row=staging._row(collection,candidate_id)
@@ -1421,7 +1426,9 @@ class Scheduler:
                         receipt=Staging(self.library).stage(actor,command,initial_filtered=True)
                     else:
                         try:
-                            receipt=yield from acquire_steps(self.library,actor,command,before_commit=lambda:self._fence(lease))
+                            receipt=yield from acquire_steps(self.library,actor,command,before_commit=lambda:self._fence(lease),
+                                **({"tweet_transport":self._live_tweet_transport(lease,mutate)}
+                                   if lease.definition.kind=="twitter" else {}))
                         except (NoCaptionTrack, YouTubeReplayPending, YouTubeAcquisitionError) as exc:
                             if (lease.definition.kind!="youtube" or not isinstance(value,AcquisitionRequest)
                                     or isinstance(exc,YouTubeAcquisitionError) and not exc.item_unavailable):
@@ -1529,6 +1536,24 @@ class Scheduler:
             root["provider_health"]=ts.discovery_outcome(self.db,self.clock(),success)
             self.db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",(_json(root),lease.instance_id))
 
+    def _live_tweet_transport(self,lease: Lease,mutate: Callable):
+        # Count API calls made during scheduled thread acquisition as well as
+        # discovery. Media requests use a different service/budget.
+        from docsrc.acquisition.tweet import live_http
+        def attempt(_url):
+            def commit():
+                self._fence(lease)
+                archive.live_attempt(self.db,"twitter",self.clock())
+                with self.db:
+                    ts.note_request(self.db,lease.instance_id,self.clock())
+            mutate(commit)
+        def failed(_url,error):
+            mutate(lambda:archive.cooldown(self.db,"twitter",self.clock(),error))
+        def transport(url,*,media=False,retries=2,limit=None):
+            return live_http(url,media=media,retries=retries,limit=limit,
+                             **({} if media else {"on_attempt":attempt,"on_error":failed}))
+        return transport
+
     def _provider_get(self,lease: Lease,url: str,size: int,host: str,mutate: Callable,
                       *, subscriber: bool=False) -> bytes:
         # The discovery worker may request short writer-owned reservations
@@ -1539,9 +1564,7 @@ class Scheduler:
                 archive.live_attempt(self.db,lease.definition.kind,self.clock())
             if lease.definition.kind=="twitter":
                 with self.db:
-                    root=_poll_counts(self._row(lease.instance_id)["counts"])
-                    root["provider_next_at"]=_stamp(self.clock()+timedelta(seconds=ts.provider_pacing(self.db).page_gap_seconds))
-                    self.db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",(_json(root),lease.instance_id))
+                    ts.note_request(self.db,lease.instance_id,self.clock())
         mutate(reserve)
         started=time.monotonic()
 
@@ -1667,8 +1690,9 @@ class Scheduler:
                 if pending is not None and pending!=requested:
                     raise Conflict("settle the pending batch for the other author first")
             instant=self.clock()
-            gate=ts.provider_gate(self.db,instant) if json.loads(row["definition"])["kind"]=="twitter" else archive.live_gate(self.db,json.loads(row["definition"])["kind"],instant)
-            if pending is None and gate>_stamp(instant):
+            kind=json.loads(row["definition"])["kind"]
+            gate,pause=(ts.provider_timing(self.db,instant) if kind=="twitter" else (archive.live_gate(self.db,kind,instant),None))
+            if (pending is None or pause) and gate>_stamp(instant):
                 return {**self._view(row),"deferred_until":gate,"deferred_reason":"provider_pacing"}
             author_key=requested or ws.choose(config,accounts,instant,manual=manual,pending=pending)
             if author_key is None:
@@ -1720,7 +1744,7 @@ class Scheduler:
                                 fingerprint([item.provider_item_id,subscriber_revision(item.revision_key)])))).fetchone()
                         else item for item in result.items))
                 self._freeze(lease,result,classification=classification)
-            return (yield from self._admit_steps(lease))
+            return (yield from self._admit_steps(lease,mutate))
         except LeaseLost:
             raise
         except Exception as exc:

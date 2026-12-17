@@ -34,7 +34,7 @@ def live_check_http_url(url, media=False):
 
 
 def live_http(url: str, *, media: bool = False, retries: int = 2,
-              limit: int | None = None) -> bytes:
+              limit: int | None = None, on_attempt=None, on_error=None) -> bytes:
     """Original allowlist/retry policy on the shared public-origin transport."""
     live_check_http_url(url, media)
     limit = limit if limit is not None else (LIVE_MEDIA_LIMIT if media else LIVE_JSON_LIMIT)
@@ -50,6 +50,8 @@ def live_http(url: str, *, media: bool = False, retries: int = 2,
             for _ in range(4):
                 live_check_http_url(current, media)
                 try:
+                    if on_attempt is not None:
+                        on_attempt(current)
                     data = fetch(current, limit, urlsplit(current).hostname or '',
                                  allow_redirects=True, http_errors=True,
                                  user_agent="ingest-source/1.0 (local tweet archive)",
@@ -57,9 +59,20 @@ def live_http(url: str, *, media: bool = False, retries: int = 2,
                                  timeout=timeout, read_seconds=timeout*3)
                     if not isinstance(data, bytes):
                         raise ValueError('unexpected tweet response')
+                    if not media and on_error is not None and urlsplit(current).hostname == "api.fxtwitter.com":
+                        try:
+                            obj=json.loads(data)
+                        except (ValueError,UnicodeError):
+                            obj=None
+                        if isinstance(obj,dict) and obj.get("code")==429:
+                            raise urllib.error.HTTPError(current,429,"rate limited",None,None)
                     return data
                 except Redirect as redirect:
                     current = clean_url(urljoin(current, redirect.location))
+                except Exception as error:
+                    if on_error is not None:
+                        on_error(current,error)
+                    raise
             raise ValueError('tweet redirect limit exceeded')
         except urllib.error.HTTPError as exc:
             if exc.code not in (408, 500, 502, 503, 504) or attempt + 1 == retries:
@@ -85,6 +98,13 @@ def live_media_extension(b):
     raise ValueError('unsupported or invalid image/video response')
 
 
+class TweetRequestNeeded(Exception):
+    """A resumable archive transport needs one more provider response."""
+    def __init__(self, url: str, limit: int):
+        super().__init__("Tweet acquisition is waiting for a provider request.")
+        self.url, self.limit = url, limit
+
+
 class LiveTweetFetcher:
     def __init__(self, settings: dict, *, transport: Callable[..., bytes],
                  archive_media: Callable[[bytes, str], str],
@@ -92,7 +112,8 @@ class LiveTweetFetcher:
                  clock: Callable[[], str],
                  warn: Callable[[str], None],
                  escape_text: Callable[[str], str] = lambda value: value,
-                 remote_embed: Callable[[str, str], str] | None = None):
+                 remote_embed: Callable[[str, str], str] | None = None,
+                 paced_replay: bool = False):
         self.settings = settings
         self.transport = transport
         self.archive_media = archive_media
@@ -101,6 +122,7 @@ class LiveTweetFetcher:
         self.warn = warn
         self.escape_text = escape_text
         self.remote_embed = remote_embed
+        self.paced_replay = paced_replay
         self.downloads: dict[str, str] = {}
         self.failed_downloads: set[str] = set()
         self.responses: list[dict] = []
@@ -130,6 +152,8 @@ class LiveTweetFetcher:
                 if code == 429:
                     raise urllib.error.HTTPError("https://api.fxtwitter.com",429,"rate limited",None,None)
                 self.provider_failures.append(f"API code {code}" if type(code) is int and 100<=code<=599 else "invalid FxTwitter API response")
+            except TweetRequestNeeded:
+                raise
             except Exception as exc:
                 if isinstance(exc, urllib.error.HTTPError) and exc.code == 429:
                     raise  # no translation/fallback loop while rate limited
@@ -153,6 +177,8 @@ class LiveTweetFetcher:
                 item = response.get('tweet') or {}
                 if response.get('code') == 200 and live_node_id(item) == live_node_id(t) and item.get('translation'):
                     t['translation'] = item['translation']
+            except TweetRequestNeeded:
+                raise
             except Exception:
                 pass  # translation is best effort; retain original text
 
@@ -303,7 +329,8 @@ class LiveTweetFetcher:
                 if expected and actual and expected != actual:
                     break
                 seen.add(parent); thread.insert(0, node); current = node
-                time.sleep(.5)
+                if not self.paced_replay:
+                    time.sleep(.5)
         for t in thread:
             self.translate(t)
         return self._fx_result(url,sid,focal,author,thread)
@@ -383,6 +410,8 @@ class LiveTweetFetcher:
                        responses=self.responses, media=self.media, media_inventory='available')
         try:
             result = self.fx_data(url, sid)
+        except TweetRequestNeeded:
+            raise
         except Exception as exc:
             if isinstance(exc, urllib.error.HTTPError) and exc.code == 429:
                 raise ValueError('FxTwitter rate limited; retry later') from exc
@@ -391,6 +420,8 @@ class LiveTweetFetcher:
             capture.update(provider='oembed', media_inventory='unavailable')
             try:
                 result = self.oembed_data(url, sid)
+            except TweetRequestNeeded:
+                raise
             except Exception as fallback:
                 raise ValueError(f"Tweet acquisition failed before save: FxTwitter ({failures}); oEmbed ({failure_detail(fallback)})") from fallback
         if not result.get('tweet_text') and not self.media and not any(result.get('thread_texts') or []):

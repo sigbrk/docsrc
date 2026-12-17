@@ -15,8 +15,8 @@ from docsrc.acquisition.substack import (
 )
 from docsrc.core.commands import Actor, IntakeRequest
 from docsrc.core.models import AdmissionPolicy, Artifact, DocumentIdentity, DocumentMetadata, fingerprint
-from docsrc.core.retention import identity_digest
-from .base import PollLimits, scoped_fetch
+from docsrc.core.retention import suppressed
+from .base import HistoricalStep, PollLimits, scoped_fetch
 from .rss import _details, feed_item_identity, item_key
 from .substack import LIKELY_PAID_PREVIEW, _terminal_preview, article_packet
 
@@ -27,11 +27,6 @@ def url_identity(canonical):
 
 def native_identity(host, post_id):
     return DocumentIdentity("substack_post", fingerprint([host, post_id]))
-
-
-def suppressed(db, collection, identities):
-    return any(db.execute("SELECT 1 FROM suppressed_identities WHERE collection=? AND digest=?",
-                          (collection, identity_digest(identity))).fetchone() for identity in identities)
 
 
 def has_article(db, source):
@@ -181,9 +176,9 @@ class SubstackHistory:
         if not state["pending"]:
             url = "https://" + self.host + "/api/v1/archive?" + urlencode(
                 {"sort": "new", "offset": state["offset"], "limit": self.page_size})
-            return lambda: ("page", self.fetch(url,
+            return HistoricalStep(lambda: ("page", self.fetch(url,
                 min(self.publication.max_feed_bytes, self.definition.budget.bytes),
-                authenticated=self.publication.acquisition == "subscriber", listing=True))
+                authenticated=self.publication.acquisition == "subscriber", listing=True)))
         entry = state["pending"][0]
         ids = self.identities(entry)
         request_id = "post-" + fingerprint([entry["id"]])
@@ -220,7 +215,7 @@ class SubstackHistory:
                     return ("preview", None)
                 raise
             return ("body" if authenticated or not gated else "preview", raw)
-        return get
+        return HistoricalStep(get)
 
     def accept(self, state, result):
         phase, raw = result

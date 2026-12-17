@@ -10,6 +10,11 @@ def identity_digest(identity: DocumentIdentity) -> str:
     return fingerprint({"namespace":identity.namespace,"external_id":identity.external_id})
 
 
+def suppressed(db: sqlite3.Connection, collection: str, identities) -> bool:
+    return any(db.execute("SELECT 1 FROM suppressed_identities WHERE collection=? AND digest=?",
+                          (collection, identity_digest(identity))).fetchone() for identity in identities)
+
+
 def require_identity(db: sqlite3.Connection, collection: str, identity: DocumentIdentity,
                      *, resave_of: str | None = None) -> None:
     row=db.execute("SELECT deleted_document_id FROM suppressed_identities WHERE collection=? AND digest=?",

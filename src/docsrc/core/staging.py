@@ -1333,7 +1333,7 @@ class Staging:
                collection: str = "reference") -> StageReceipt:
         return run_inline(self.review_steps(actor,command,collection))
 
-    def review_steps(self, actor: Actor, command: ReviewCommand, collection: str = "reference", *, timeline_media: str|None=None, record_feedback: bool=True):
+    def review_steps(self, actor: Actor, command: ReviewCommand, collection: str = "reference", *, timeline_media: str|None=None, record_feedback: bool=True, tweet_transport=None):
         self._review_permission(actor, collection)
         require_collection_writable(self.db,collection)
         self.recover()
@@ -1437,7 +1437,8 @@ class Staging:
                         result=yield IO(lambda:tuple(complete_tweet_media(p,image_max_bytes=request.tweet_image_max_bytes,
                             video_max_bytes=request.tweet_video_max_bytes) for p in frozen))
                     else:
-                        result = yield IO(lambda: produce(request, installation_state=self.library.installation.state))
+                        result = yield IO(lambda: produce(request, installation_state=self.library.installation.state,
+                            **({"tweet_transport":tweet_transport} if profile=="tweet" and tweet_transport is not None else {})))
                 finally:
                     self.library.active_review_acquisitions.discard(row["id"])
                 require_collection_writable(self.db,collection)

@@ -72,6 +72,7 @@ class TwitterSettings(Config):
     backoff_initial_seconds: int = Field(default=DEFAULT_BACKOFF_INITIAL_SECONDS,ge=15,le=300)
     backoff_max_seconds: int = Field(default=DEFAULT_BACKOFF_MAX_SECONDS,ge=60,le=1800)
     page_size: int = Field(default=20,ge=1,le=100)
+    archive_max_pages: int = Field(default=MAX_SCAN_PAGES,ge=1,le=10000)
 
     @model_validator(mode="after")
     def valid(self) -> TwitterSettings:

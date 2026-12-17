@@ -16,7 +16,7 @@ def acquire(library: Library, actor: Actor, command: IntakeRequest) -> Receipt |
     return run_inline(acquire_steps(library,actor,command))
 
 
-def acquire_steps(library: Library, actor: Actor, command: IntakeRequest, *, before_commit=None):
+def acquire_steps(library: Library, actor: Actor, command: IntakeRequest, *, before_commit=None, tweet_transport=None):
     """Reserve on the writer, produce outside it, and revalidate before admission."""
     if command.admission in {AdmissionPolicy.STAGE, AdmissionPolicy.CLASSIFY}:
         from .staging import Staging
@@ -123,7 +123,8 @@ def acquire_steps(library: Library, actor: Actor, command: IntakeRequest, *, bef
         with db:
             db.execute("UPDATE acquisition_requests SET vision_attempted=1 WHERE actor=? AND collection=? AND id=?", args)
     try:
-        packet = yield IO(lambda: produce(request, installation_state=library.installation.state))
+        packet = yield IO(lambda: produce(request, installation_state=library.installation.state,
+            **({"tweet_transport":tweet_transport} if profile=="tweet" and tweet_transport is not None else {})))
     except (OSError, TimeoutExpired) as exc:
         # Reservation exists, but no save command has started. Retrying the
         # identical request is safe; this is an acquisition failure, not an

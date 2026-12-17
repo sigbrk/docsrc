@@ -413,6 +413,20 @@ def delete(library: Library, actor: Actor, document_id: str, digest: str, collec
             register_revocation(library,collection,document_id,record["version_id"],"delete")
         for item in plan["identity_digests"]:
             db.execute("INSERT INTO suppressed_identities VALUES (?,?,?)",(collection,item,document_id))
+        # Archived timeline checkpoints can contain private pending focal
+        # evidence. Remove it as part of the suppression fence, even in a
+        # paused job, and invalidate any in-flight archive result.
+        digests=set(plan["identity_digests"])
+        for row in db.execute("""SELECT a.* FROM connector_archives a JOIN connector_instances i
+                                 ON a.instance_id=i.id WHERE i.collection=?""",(collection,)).fetchall():
+            state=json.loads(row["state"])
+            remaining=[entry for entry in state["pending"] if entry.get("identity_digest") not in digests]
+            removed=len(state["pending"])-len(remaining)
+            if removed:
+                state["pending"]=remaining
+                state["counts"]["skipped"]+=removed
+                db.execute("""UPDATE connector_archives SET revision=revision+1,state=?
+                    WHERE instance_id=? AND source_key=?""",(_json(state),row["instance_id"],row["source_key"]))
         for key in sorted({r["cache_key"] for r in [*plan["requests"],*plan["groups"]] if r["cache_key"]}):
             db.execute("INSERT OR IGNORE INTO suppressed_acquisitions VALUES (?,?,?)",(collection,key,document_id))
         for candidate in plan["candidates"]:

@@ -1388,9 +1388,10 @@ function renderConnectorSchedulerContent(status,stale=false){
     const label=connectorKinds.find(k=>k.kind===q.provider)?.label||humanLabel(q.provider);
     const row=append(panel,"div","");
     connectorFacts(row,[[label+" history",q.share_percent+"% · "+formatNumber(q.archive_attempts)+"/"+formatNumber(q.archive_limit)+" requests this hour"],
-      ["Live requests",formatNumber(q.live_attempts)+" / "+formatNumber(q.requests_per_hour)+" configured hourly capacity"]]);
+      ["Live requests",formatNumber(q.live_attempts)+" / "+formatNumber(q.effective_requests_per_hour??q.requests_per_hour)+" hourly capacity"]]);
     if(q.pause_until&&Date.parse(q.pause_until)>Date.now())quietText(row,"Provider cooldown until "+shortDate(q.pause_until));
     else if(!q.share_percent)quietText(row,"Historical requests paused by quota.");
+    else if(!q.archive_limit)quietText(row,"Archive allocation below one request per hour. Increase the share or hourly capacity within provider pacing limits.");
     else if(q.available_at&&Date.parse(q.available_at)>Date.now())quietText(row,"Next archive request after "+shortDate(q.available_at));
     button(panelActions(row),"Edit archive quota",()=>editArchiveQuota(q,label),"quiet");
   }
@@ -1405,7 +1406,11 @@ function editArchiveQuota(q,label){
   const capacity=choiceSlider(form,"Hourly request capacity",[1,5,10,20,30,60,120,240,480,960,1800,3600],q.requests_per_hour,v=>formatNumber(v)+"/h");
   const share=choiceSlider(form,"Historical share",[0,1,2,5,10,15,20,25,30,40,50,75,100],q.share_percent,v=>v+"%");
   const summary=quietText(form,"");
-  const update=()=>{summary.textContent=Math.floor(capacity.read()*share.read()/100)+" archive requests per hour";};
+  const update=()=>{
+    const effective=Math.min(capacity.read(),q.provider_pacing_limit??3600);
+    summary.textContent=Math.floor(effective*share.read()/100)+" archive requests per hour"+
+      (effective<capacity.read()?" · Provider pacing limits capacity to "+formatNumber(effective)+"/h":"");
+  };
   capacity.input.addEventListener("input",update);share.input.addEventListener("input",update);update();
   const error=quietText(form,"");error.className="warning-text";
   const footer=panelActions(form);
@@ -1436,8 +1441,10 @@ function confirmArchive(item,source,desired){
   const dialog=append(document.body,"dialog","");dialog.className="classification-example-dialog";
   dialog.setAttribute("aria-label","Archive history");
   append(dialog,"h3","Archive history");
-  append(dialog,"p","Save available historical articles locally, without classification or delivery.");
-  quietText(dialog,desired.acquisition==="subscriber"?"Uses the configured subscriber session for gated articles.":"Subscriber-only articles will be skipped. Enable subscriber retrieval in publication settings to include them.");
+  const twitter=item.definition.kind==="twitter";
+  append(dialog,"p",twitter?"Save available historical posts and replies locally, without classification or delivery.":"Save available historical articles locally, without classification or delivery.");
+  if(twitter)quietText(dialog,"Uses the author's thread and media settings. Includes the author's own replies regardless of live reply policy.");
+  else quietText(dialog,desired.acquisition==="subscriber"?"Uses the configured subscriber session for gated articles.":"Subscriber-only articles will be skipped. Enable subscriber retrieval in publication settings to include them.");
   if(!item.enabled)quietText(dialog,"The job will wait until the connector is resumed.");
   const footer=panelActions(dialog);
   button(footer,"Start archive",async()=>{dialog.close();await archiveAction(item,source,"archive_start");},"primary");
@@ -1452,18 +1459,18 @@ function archiveControls(section,item,source,desired,localBusy){
     connectorFacts(section,[["Historical archive",status],
       ["Archived",formatNumber(job.counts.saved)+" saved · "+formatNumber(job.counts.existing)+" already saved · "+formatNumber(job.counts.skipped)+" skipped"],
       ...(job.oldest_at?[["Oldest processed",shortDate(job.oldest_at)]]:[])]);
-    if(job.counts.skipped)quietText(section,"Skipped: gated posts without subscriber acquisition, or previously removed sources.");
+    if(job.counts.skipped)quietText(section,item.definition.kind==="twitter"?"Skipped: previously removed or withdrawn posts.":"Skipped: gated posts without subscriber acquisition, or previously removed sources.");
     if(job.last_error)quietText(section,connectorDiagnostic(job.last_error.code,job.last_error.detail)).classList.add("connector-author-error");
   }
   const tools=panelActions(section);
   const action=(label,name)=>{const b=button(tools,label,()=>archiveAction(item,source,name));b.disabled=!desired||localBusy;return b;};
   if(!job||["completed","cancelled"].includes(job.status)){
     const start=action(job?"Archive again":"Archive history","archive_start");
-    start.title="Save available historical articles locally without classification or delivery. Subscriber posts require subscriber acquisition.";
+    start.title=item.definition.kind==="twitter"?"Save available historical posts and replies locally without classification or delivery.":"Save available historical articles locally without classification or delivery. Subscriber posts require subscriber acquisition.";
     start.onclick=report(()=>confirmArchive(item,source,desired));
   }else{
     action(job.status==="running"?"Pause archive":"Resume archive",job.status==="running"?"archive_pause":"archive_resume");
-    action("Cancel archive","archive_cancel").title="Stop this historical job; already saved articles remain.";
+    action("Cancel archive","archive_cancel").title="Stop this historical job; already saved sources remain.";
   }
 }
 let connectorProfileRequest=null,connectorProfileTimer=null;
@@ -3114,8 +3121,9 @@ function renderConnectorsContent(items,force=false){
         connectorCollectionMetrics(a,author);
         if(authorProgress||localAuthor||pending)connectorProgress(a,authorProgress,inProgress,pending);
         connectorWindowStats(a,author,item.generation+":"+author.author_url);
-        const tools=panelActions(a);
         const desiredAuthor=desired.settings.accounts.find(x=>x.author_url.toLowerCase()===author.author_url.toLowerCase());
+        archiveControls(a,item,author,desiredAuthor,localBusy);
+        const tools=panelActions(a);
         const prioritize=button(tools,desiredAuthor?.priority?"Remove priority":"Prioritize",()=>changeAuthor(author,true));
         const priorityLimit=twitterSetting(desired.settings,"priority_author_limit");
         const cap=desired.settings.accounts.filter(a=>a.priority).length>=priorityLimit;
@@ -3805,6 +3813,9 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
         "s between polls, "+effectivePacing.backoff_initial_seconds+"–"+effectivePacing.backoff_max_seconds+"s backoff.");
       line.style.flexBasis="100%";
     }
+    const historyPages=choiceSlider(panel,"Maximum archive pages",[1,10,25,50,100,250,500,900,1000,2000,5000,10000],
+      twitterSetting(values,"archive_max_pages"),v=>formatNumber(v));
+    numericFields.push({key:"archive_max_pages",...historyPages});
     const mediaOptions=[["none","None"],["images","Images"],["videos","Videos"],["all","All"]];
     const defaultMedia=control(panel,"Default download media",values.default_media||"images",{choices:mediaOptions});
     if(focused)for(const input of [adaptive,defaultMedia,...numericFields.map(x=>x.input)]){

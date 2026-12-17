@@ -1,0 +1,231 @@
+"""X history shares the live scheduler, but has independent durable progress."""
+from datetime import timedelta
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlsplit
+
+from docsrc.connectors import archive, twitter_schedule as ts
+from docsrc.connectors.base import ScheduleDefinition
+from docsrc.connectors.scheduler import Scheduler
+from docsrc.core import delivery
+from docsrc.core.commands import LOCAL_OWNER
+from docsrc.core.installation import initialize, open_installation
+from docsrc.core.library import Library
+from test_twitter_timeline import NOW, node, page
+
+
+class TwitterHistoryTest(unittest.TestCase):
+    def setUp(self):
+        tmp=TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root=Path(tmp.name)/"state"
+        initialize(self.root,Path(tmp.name)/"notes")
+        self.now=NOW
+        self.calls=[]
+        self.focal=node(42,replying_to="other",replying_to_status="40")
+        self.parent=node(40,author="other",date=NOW-timedelta(hours=2))
+        self.old=node(39,date=NOW-timedelta(days=90))
+        self.block=False
+
+    def get(self,url,size,host):
+        p=urlsplit(url)
+        self.assertEqual(host,p.hostname)
+        self.calls.append(p.path)
+        if p.path.endswith("/statuses"):
+            q=parse_qs(p.query)
+            self.assertEqual(q["with_replies"],["true"])
+            if "cursor" in q:
+                self.assertEqual(q["cursor"],["next+/="])
+                return page(self.old)
+            return page(self.focal,node(99,date=NOW+timedelta(seconds=1)),
+                        node(80,author="stranger"),bottom="next+/=")
+        if self.block:
+            raise HTTPError(url,429,"rate limited",{"Retry-After":"1800"},None)
+        if p.path=="/2/thread/42":
+            raise HTTPError(url,404,"not available",None,None)
+        if p.path=="/i/status/42":
+            return json.dumps({"code":200,"tweet":self.focal}).encode()
+        if p.path=="/i/status/40":
+            return json.dumps({"code":200,"tweet":self.parent}).encode()
+        if p.path=="/2/thread/39":
+            return json.dumps({"code":200,"status":self.old,"thread":[self.old]}).encode()
+        raise AssertionError(url)
+
+    def scheduler(self,lib):
+        return Scheduler(lib,clock=lambda:self.now,get=self.get)
+
+    def configure(self,s,thread=True,**settings):
+        item=s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",interval_seconds=86400,
+            initial_mode="from_now",admission_default="auto_save",
+            settings={"adaptive_polling":False,"accounts":[{"author_url":"https://x.com/Fixture",
+                     "include_replies":False,"include_thread":thread,"media":"none"}],**settings}))
+        # Pausing live author monitoring must not disable historical work.
+        definition=ScheduleDefinition.model_validate(item["definition"])
+        definition.settings["accounts"][0]["enabled"]=False
+        item=s.configure(LOCAL_OWNER,definition,expected_revision=item["revision"])
+        return s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+
+    def action(self,s,item,action):
+        job=item["authors"][0].get("archive")
+        return s.archives.control(LOCAL_OWNER,item["id"],"https://x.com/Fixture",action,item["revision"],
+            item["generation"],job["revision"] if job else None,job["job_id"] if job else None)
+
+    def step(self,s,minutes=0):
+        self.now+=timedelta(minutes=minutes)
+        s.run_due(LOCAL_OWNER)
+        return s.list(LOCAL_OWNER)[0]["authors"][0]["archive"]
+
+    def test_resumable_thread_budget_and_independent_cursor(self):
+        with open_installation(self.root) as (i,db):
+            lib=Library(i,db);s=self.scheduler(lib)
+            item=self.configure(s)
+            baseline=db.execute("SELECT cursor FROM connector_runtime").fetchone()[0]
+            subscription=delivery.create_subscription(lib,LOCAL_OWNER,"reference","reader","from_now")
+            self.action(s,item,"archive_start")
+            self.assertEqual(self.step(s)["pending"],1)
+            self.assertEqual(len(self.calls),1)
+            self.assertGreater(ts.provider_gate(db,self.now),archive.stamp(self.now))
+            self.step(s)  # local render requests thread
+            self.step(s)  # quota denies immediate thread query
+            self.assertEqual(len(self.calls),1)
+            self.step(s,5) # thread 404
+            self.assertEqual(self.calls[-1],"/2/thread/42")
+            self.step(s)  # fallback status requested
+            self.assertEqual(archive.quota_view(db,"twitter",self.now)["archive_attempts"],2)
+        # Restart before fallback. Neither listing nor the failed thread call repeats.
+        with open_installation(self.root) as (i,db):
+            lib=Library(i,db);s=self.scheduler(lib)
+            self.step(s,5)
+            self.assertEqual(self.calls[-1],"/i/status/42")
+            self.step(s)
+            self.step(s,5)
+            self.assertEqual(self.calls[-1],"/i/status/40")
+            job=self.step(s)
+            self.assertEqual(job["counts"]["saved"],1,job)
+            self.step(s,5)  # second page
+            self.step(s)
+            self.step(s,5)  # thread
+            self.step(s)
+            job=self.step(s)
+            self.assertEqual(job["status"],"completed",job)
+            self.assertEqual(job["counts"],{"saved":2,"existing":0,"skipped":0})
+            self.assertEqual(self.calls,["/2/profile/Fixture/statuses","/2/thread/42","/i/status/42",
+                        "/i/status/40","/2/profile/Fixture/statuses","/2/thread/39"])
+            self.assertEqual(archive.quota_view(db,"twitter",self.now)["archive_attempts"],6)
+            self.assertEqual(baseline,db.execute("SELECT cursor FROM connector_runtime").fetchone()[0])
+            self.assertEqual(db.execute("SELECT count(*) FROM documents").fetchone()[0],2)
+            self.assertEqual(db.execute("SELECT count(*) FROM admission_delivery_blocks").fetchone()[0],2)
+            self.assertEqual(db.execute("SELECT count(*) FROM consumer_deliveries WHERE subscription_id=?",
+                                        (subscription["id"],)).fetchone()[0],0)
+            self.assertNotIn("Synthetic post",db.execute("SELECT state FROM connector_archives").fetchone()[0])
+
+    def test_focal_only_no_extra_requests_and_rescan(self):
+        with open_installation(self.root) as (i,db):
+            s=self.scheduler(Library(i,db))
+            self.action(s,self.configure(s,thread=False),"archive_start")
+            self.step(s)
+            self.assertEqual(self.step(s)["counts"]["saved"],1)
+            self.step(s,5)
+            self.step(s)
+            job=self.step(s)
+            self.assertEqual(job["status"],"completed",job)
+            self.assertEqual(len(self.calls),2)
+            self.action(s,s.list(LOCAL_OWNER)[0],"archive_start")
+            self.step(s,5)
+            self.assertEqual(self.step(s)["counts"]["existing"],1)
+            self.step(s,5)
+            self.step(s)
+            self.assertEqual(self.step(s)["counts"]["existing"],2)
+            self.assertEqual(len(self.calls),4)
+
+    def test_rate_limit_pauses_both_lanes_and_preserves_request(self):
+        with open_installation(self.root) as (i,db):
+            s=self.scheduler(Library(i,db))
+            item=self.action(s,self.configure(s,page_gap_seconds=300),"archive_start")
+            self.assertEqual(archive.quota_view(db,"twitter",self.now)["archive_limit"],1)
+            archive.set_quota(db,"twitter",self.now,120,50)
+            self.assertEqual(archive.quota_view(db,"twitter",self.now)["archive_limit"],6)
+            self.step(s);self.step(s)
+            self.block=True
+            job=self.step(s,10)
+            self.assertEqual(job["status"],"running",job)
+            self.assertEqual(job["pending"],1)
+            self.assertEqual(archive.quota_view(db,"twitter",self.now)["archive_attempts"],2)
+            gate=ts.provider_gate(db,self.now)
+            self.assertEqual(gate,archive.stamp(self.now+timedelta(minutes=30)))
+            result=s.poll(LOCAL_OWNER,item["id"],author_url="https://x.com/fixture")
+            self.assertEqual(result["deferred_until"],gate)
+            self.assertEqual(len(self.calls),2)
+
+    def test_page_ceiling_requires_explicit_resume(self):
+        with open_installation(self.root) as (i,db):
+            s=self.scheduler(Library(i,db))
+            self.action(s,self.configure(s,thread=False,archive_max_pages=1),"archive_start")
+            self.step(s);self.step(s)
+            job=self.step(s,5)
+            self.assertEqual(job["status"],"paused",job)
+            self.assertIn("maximum archive pages",job["last_error"]["detail"])
+            self.assertEqual(len(self.calls),1)
+
+    def test_live_priority_and_thread_attempts(self):
+        with open_installation(self.root) as (i,db):
+            lib=Library(i,db)
+            timeline=page(node(123,date=NOW-timedelta(minutes=1)))
+            calls=[]
+            def discover(url,size,host):
+                calls.append("live timeline")
+                return timeline
+            s=Scheduler(lib,clock=lambda:self.now,get=discover)
+            item=s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
+                admission_default="auto_save",settings={"accounts":[{"author_url":"https://x.com/fixture",
+                "include_replies":False,"media":"none"}]}))
+            item=s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+            self.action(s,item,"archive_start")
+            def get(url,*args,**kwargs):
+                calls.append("live thread")
+                return json.dumps({"code":200,"status":node(123,date=NOW-timedelta(minutes=1)),
+                                   "thread":[node(123,date=NOW-timedelta(minutes=1))]}).encode()
+            with patch("docsrc.acquisition.tweet_fetch.fetch",side_effect=get):
+                s.run_due(LOCAL_OWNER)
+            self.assertEqual(calls,["live timeline","live thread"])
+            self.assertEqual(archive.quota_view(db,"twitter",self.now)["live_attempts"],2)
+            self.assertEqual(archive.quota_view(db,"twitter",self.now)["archive_attempts"],0)
+            self.assertEqual(s.list(LOCAL_OWNER)[0]["authors"][0]["archive"]["pending"],0)
+            s.run_due(LOCAL_OWNER)
+            self.assertEqual(len(calls),2)
+            self.now+=timedelta(seconds=15)
+            s.run_due(LOCAL_OWNER)
+            self.assertEqual(len(calls),3)
+            self.assertEqual(archive.quota_view(db,"twitter",self.now)["archive_attempts"],1)
+
+    def test_delete_pending_focal_evidence_and_fence(self):
+        from docsrc.acquisition.dispatch import produce
+        from docsrc.acquisition.tweet_timeline import fetch_page
+        from docsrc.core import deletion
+        from docsrc.core.commands import IntakeRequest
+        from docsrc.core.models import AdmissionPolicy
+        with open_installation(self.root) as (i,db):
+            lib=Library(i,db);s=self.scheduler(lib)
+            self.action(s,self.configure(s,thread=False),"archive_start")
+            self.step(s)
+            item=self.action(s,s.list(LOCAL_OWNER)[0],"archive_pause")
+            request=fetch_page("https://x.com/fixture",begin=NOW-timedelta(days=1),end=NOW,
+                               include_thread=False,include_replies=True,media="none",
+                               get=lambda *_:page(self.focal)).items[0].request
+            receipt=lib.save(LOCAL_OWNER,IntakeRequest("manual","reference",AdmissionPolicy.AUTO_SAVE,produce(request)))
+            plan=deletion.plan_delete(lib,LOCAL_OWNER,receipt.document_id)
+            self.assertTrue(plan["can_delete"],plan.get("blockers"))
+            deletion.delete(lib,LOCAL_OWNER,receipt.document_id,plan["digest"])
+            job=s.list(LOCAL_OWNER)[0]["authors"][0]["archive"]
+            self.assertEqual(job["pending"],0)
+            self.assertEqual(job["counts"]["skipped"],1)
+            self.assertGreater(job["revision"],item["authors"][0]["archive"]["revision"])
+            self.action(s,s.list(LOCAL_OWNER)[0],"archive_resume")
+            self.step(s,5)
+            self.step(s)
+            self.assertEqual(self.step(s)["status"],"completed")
+            self.assertEqual(db.execute("SELECT count(*) FROM documents").fetchone()[0],1)

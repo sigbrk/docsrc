@@ -20,6 +20,13 @@ Fetcher = Callable[[str, int, str], bytes]
 Coverage = Literal["complete_window", "provider_window", "continuation"]
 
 
+@dataclass(frozen=True)
+class HistoricalStep:
+    """One off-writer historical operation; only network lookups reserve API quota."""
+    work: Callable[[], object]
+    provider_request: bool = True
+
+
 class Config(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

@@ -81,9 +81,22 @@ def encode_request(request: AcquisitionRequest) -> tuple[dict, dict[str, bytes]]
 def decode_request(work: Path, plan: dict) -> AcquisitionRequest:
     checked_dir(work)
 
+    return _decode_request(plan,lambda entry:verify(work / entry["sha256"], entry["sha256"], entry["size"]))
+
+
+def decode_request_bytes(plan: dict, blobs: dict[str,bytes]) -> AcquisitionRequest:
+    """Read a bounded private registry checkpoint using the same exact-byte codec."""
+    def read(entry):
+        data=blobs.get(entry["sha256"])
+        if data is None or len(data)!=entry["size"] or sha256(data)!=entry["sha256"]:
+            raise CoreError("prepared request checkpoint evidence changed")
+        return data
+    return _decode_request(plan,read)
+
+
+def _decode_request(plan,read):
     def artifact(entry: dict) -> Artifact:
-        data = verify(work / entry["sha256"], entry["sha256"], entry["size"])
-        return Artifact(entry["role"], entry["name"], entry["media_type"], data)
+        return Artifact(entry["role"], entry["name"], entry["media_type"], read(entry))
 
     values = dict(plan)
     values["file"] = artifact(plan["file"]) if plan["file"] else None

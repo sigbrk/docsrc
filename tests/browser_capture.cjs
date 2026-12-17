@@ -783,7 +783,9 @@ async function assertConnectorPanels(group,watchList){
     assert.equal(await sourceCard("Fixture analyst").count(),2);
     assert.equal(await sourceCard("Fixture analyst").first().locator(".status-title > .source-category-badge").count(),2);
     assert.equal(await sourcePage.locator('#source-directory-options option[value="Alt Fixture"]').count(),1);
-    await sourcePage.locator(".source-category-name").filter({hasText:"Macro"}).dblclick();
+    // Enter inline renaming through its documented keyboard action; double
+    // clicks on a details summary can toggle the group between clicks.
+    await sourcePage.locator(".source-category-name").filter({hasText:"Macro"}).press("F2");
     const renameCategory=sourcePage.getByLabel("Rename category",{exact:true});
     await renameCategory.fill("Global Macro");
     await renameCategory.press("Enter");
@@ -880,6 +882,15 @@ async function assertConnectorPanels(group,watchList){
     assert.equal(await networkStatus.locator(".connector-last-error").count(),0);
     assert.equal(await networkStatus.locator(".connector-activity-column").last().getAttribute("aria-pressed"),"true");
     const priorityCard=twitterRow.locator(".watched-author").first();
+    await priorityCard.getByRole("button",{name:"Archive history",exact:true}).click();
+    const xArchiveDialog=page.getByRole("dialog",{name:"Archive history"});
+    await xArchiveDialog.getByText("Save available historical posts and replies locally, without classification or delivery.",{exact:true}).waitFor();
+    await xArchiveDialog.getByRole("button",{name:"Start archive",exact:true}).click();
+    await priorityCard.getByRole("button",{name:"Pause archive",exact:true}).click();
+    await priorityCard.getByRole("button",{name:"Resume archive",exact:true}).click();
+    await priorityCard.getByRole("button",{name:"Cancel archive",exact:true}).click();
+    await priorityCard.getByRole("button",{name:"Archive again",exact:true}).waitFor();
+    assert.equal(cli("connectors","list").items.find(x=>x.definition.kind==="twitter").authors[0].archive.status,"cancelled");
     await priorityCard.getByRole("button",{name:"Prioritize",exact:true}).click();
     await priorityCard.getByText("Priority",{exact:true}).waitFor();
     assert.equal(cli("connectors","list").items.find(x=>x.definition.kind==="twitter").definition.settings.accounts[0].priority,true);
@@ -892,6 +903,7 @@ async function assertConnectorPanels(group,watchList){
     await twitterRow.getByRole("button",{name:"Connector settings",exact:true}).click();
     assert.equal(await connectorInline.getByLabel("Connector name",{exact:true}).count(),0);
     assert.equal(await connectorInline.getByLabel("Kind",{exact:true}).isVisible(),false);
+    assert.equal(await connectorInline.getByLabel("Maximum archive pages",{exact:true}).getAttribute("aria-valuetext"),"900");
     await connectorInline.getByLabel("Minimum poll interval (minutes)",{exact:true}).fill("10");
     assert.equal(await connectorInline.getByLabel("Author profile URL",{exact:true}).count(),0);
     const refreshed=page.waitForResponse(r=>r.url().endsWith("/connectors/status")&&r.status()===200);
