@@ -1820,16 +1820,31 @@ async function assertConnectorPanels(group,watchList){
             root.dataset.theme=value;
             input.focus();const ordinary=style(input);
             summary.focus();const editing=style(summary);
-            return {ordinary,editing,cardColor:getComputedStyle(summary.closest(".review-summary-option")).borderTopColor};
+            const card=summary.closest(".review-summary-option"),label=card.querySelector(".summary-label"),
+              model=card.querySelector(".review-model");
+            const bodyStyle=getComputedStyle(summary),labelStyle=getComputedStyle(label),modelStyle=getComputedStyle(model);
+            const textLeft=el=>{
+              const s=getComputedStyle(el);
+              return el.getBoundingClientRect().left+parseFloat(s.paddingLeft)+parseFloat(s.borderLeftWidth);
+            };
+            return {ordinary,editing,cardColor:getComputedStyle(card).borderTopColor,
+              aligned:Math.abs(textLeft(label)-textLeft(summary))<1&&Math.abs(textLeft(model)-textLeft(summary))<1,
+              hierarchy:parseFloat(labelStyle.fontWeight)>parseFloat(bodyStyle.fontWeight)&&
+                parseFloat(modelStyle.fontSize)<parseFloat(bodyStyle.fontSize)&&
+                new Set([labelStyle.color,modelStyle.color,bodyStyle.color]).size===3,
+              spacing:summary.getBoundingClientRect().top-model.getBoundingClientRect().bottom>=6};
           });
         }finally{
           if(theme===undefined)delete root.dataset.theme;else root.dataset.theme=theme;
           summary.blur();
         }
       });
-      for(const {ordinary,editing,cardColor} of focusStyles){
+      for(const {ordinary,editing,cardColor,aligned,hierarchy,spacing} of focusStyles){
         assert.deepEqual(editing,ordinary,"Summary editing uses the shared control focus style");
         assert.deepEqual(editing,["1px","solid",cardColor,"2px","7px"],"Focus is thin, rounded and matches the selected card");
+        assert.ok(aligned,"Summary text, label and model attribution share a left edge");
+        assert.ok(hierarchy,"Title, quiet model attribution and readable summary have distinct typography");
+        assert.ok(spacing,"A subtle gap separates model attribution from the summary");
       }
       await page.setViewportSize({width:390,height:844});
       const stacked=await reviewRow.locator(".review-split").evaluate(el=>{
