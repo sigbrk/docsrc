@@ -622,6 +622,7 @@ pre.source-preview{font:14px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",sys
 /* Reindex review uses the same editable tag chips, with explicit diff signs. */
 .reindex-summaries{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;width:100%}
 .reindex-summaries>.review-ai-summary,.review-split>.review-ai-summary{min-width:0;margin:0;padding:10px 12px;border:1px solid var(--border);border-radius:var(--control-radius);overflow-wrap:anywhere;align-self:stretch}
+.review-split>.review-summary-full{grid-column:1/-1}
 .review-summary-option{position:relative;cursor:pointer}
 .review-summary-option:hover{border-color:var(--accent)}
 .review-summary-option:has(.review-summary-choice:checked){border-color:var(--accent);background:var(--accent-soft)}

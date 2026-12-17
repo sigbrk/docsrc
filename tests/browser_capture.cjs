@@ -1730,12 +1730,13 @@ async function assertConnectorPanels(group,watchList){
         before_summary:existing.summary,proposed_summary:"New fixture summary.",before_tags:existing.approved,
         proposed_tags:["finance/research","new-topic"],approved_tags:null}};
     const reviewPattern="**/index/reviews?*";
+    let currentProposal=fixtureProposal;
     let submittedReplacement=null;
     const approvalPattern="**/index/review-documents";
     await page.route(reviewPattern,async route=>{
       const response=await route.fetch();
       const data=await response.json();
-      await route.fulfill({response,json:{...data,items:[fixtureProposal],next_offset:null,
+      await route.fulfill({response,json:{...data,items:[currentProposal],next_offset:null,
         pending_review_documents:1,pending_reindex_documents:1}});
     });
     await page.route(approvalPattern,async route=>{
@@ -1743,7 +1744,23 @@ async function assertConnectorPanels(group,watchList){
       await route.fulfill({status:200,contentType:"application/json",body:JSON.stringify({publication:{published:0,pending:0}})});
     });
     try{
+      currentProposal={...fixtureProposal,approved:[],reindex:{...fixtureProposal.reindex,
+        before_model:null,before_summary:null,before_tags:[]}};
       await page.locator("#semantic-review-scope").selectOption("reindex");
+      await page.getByRole("button",{name:"Refresh review queue",exact:true}).click();
+      const fullSummary=reviewRow.locator(".review-split > .review-summary-full");
+      await fullSummary.waitFor();
+      assert.equal(await reviewRow.locator(".review-split > .review-ai-summary").count(),1);
+      assert.equal(await reviewRow.getByText("Previous summary",{exact:true}).count(),0);
+      assert.equal(await fullSummary.getByRole("textbox",{name:"Proposed summary",exact:true}).inputValue(),"New fixture summary.");
+      assert.equal(await fullSummary.getByRole("radio",{name:"Proposed summary",exact:true}).isChecked(),true);
+      assert.ok(await reviewRow.locator(".review-split").evaluate(grid=>{
+        const [summary,source,tags]=[...grid.children].map(el=>el.getBoundingClientRect());
+        const close=(a,b)=>Math.abs(a-b)<2;
+        return close(summary.left,source.left)&&close(summary.right,tags.right)&&
+          close(source.top,tags.top)&&source.top>=summary.bottom&&tags.left>source.left&&close(source.width,tags.width);
+      }),"New proposals span both summary columns while source and tags stay side by side");
+      currentProposal=fixtureProposal;
       await page.getByRole("button",{name:"Refresh review queue",exact:true}).click();
       await reviewRow.locator('[data-kind=added]').filter({hasText:"new-topic"}).waitFor();
       await reviewRow.locator('[data-kind=removed]').filter({hasText:"dollar-funding"}).waitFor();

@@ -7250,9 +7250,12 @@ function renderReindexSummaries(parent,snapshot,draft=null,sourceId=null){
   // History remains a read-only comparison. Review shares its source/tag grid.
   const grid=draft?parent:append(parent,"div","");
   if(!draft)grid.className="reindex-summaries";
+  const singleProposal=!!draft&&!snapshot.before_summary;
   for(const [key,label,model,summary] of [["before","Previous summary",snapshot.before_model,snapshot.before_summary],
       ["proposed","Proposed summary",snapshot.model,snapshot.proposed_summary]]){
+    if(singleProposal&&key==="before")continue;
     const box=append(grid,"section","");box.className="review-ai-summary";
+    if(singleProposal)box.classList.add("review-summary-full");
     append(box,"span",label).className="summary-label";
     if(model)quietText(box,reviewModelLabel(model)).classList.add("review-model");
     if(!draft||summary==null){
