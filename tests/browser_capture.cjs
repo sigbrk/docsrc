@@ -165,6 +165,8 @@ async function waitUntil(check, description, timeout=30000) {
     await page.unroute(connectorPattern);
     await page.getByRole("button",{name:"New connector",exact:true}).click();
     const cancelEditor=page.locator("#connector-editor");
+    assert.ok(await cancelEditor.evaluate(el=>el.previousElementSibling?.tagName==="P" && el.nextElementSibling?.id==="connector-collection-status"),
+      "New connector editor immediately follows the page introduction, before status/classifier panels");
     assert.equal(await cancelEditor.getByLabel("Kind",{exact:true}).inputValue(),"pubmed");
     assert.equal(await cancelEditor.getByLabel("Connector name",{exact:true}).count(),0);
     await cancelEditor.getByRole("button",{name:"Cancel",exact:true}).click();
@@ -172,7 +174,9 @@ async function waitUntil(check, description, timeout=30000) {
     assert.deepEqual(cli("connectors","list").items,[]);
     await page.getByRole("button",{name:"New connector",exact:true}).click();
     assert.deepEqual(await page.getByLabel("Kind",{exact:true}).locator("option").evaluateAll(options=>options.map(o=>o.value)),
-      ["pubmed","rss","twitter"]);
+      ["pubmed","rss","twitter","youtube"]);
+    await page.getByLabel("Kind",{exact:true}).selectOption("youtube");
+    assert.equal(await page.getByLabel("Caption delay (hours)",{exact:true}).inputValue(),"30");
     await page.getByLabel("Kind",{exact:true}).selectOption("rss");
     assert.equal(await page.getByLabel("Connector name",{exact:true}).count(),0);
     await page.getByLabel("Feed URL",{exact:true}).fill("https://example.org/feed");

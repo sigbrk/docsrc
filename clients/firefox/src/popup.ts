@@ -1,4 +1,5 @@
 import { type Draft, type Mode, type Observation, type Sensitivity, type Target, type Handling, locator } from './contracts.js';
+import { syncTagPicker } from './tag-picker.js';
 import { syncMonitoring } from './monitor-editor.js';
 import { monitorProfile, profileTitle } from './monitoring.js';
 import { contentObservation, locatorObservation } from './extraction.js';
@@ -13,7 +14,7 @@ const field = (id: string) => $<HTMLInputElement>(id);
 const select = (id: string) => $<HTMLSelectElement>(id);
 function renderReceipts(s: ViewState) {
     const entries = s.recent ?? [];
-    hide('receiptPanel', !entries.length);
+    hide('receiptPanel', !entries.length || (!!monitorProfile(target.url) && !s.pending && !receiptOnly));
     hide('newCapture', !receiptOnly || !!s.pending || !s.connected);
     const rows = $('recentReceipts');
     rows.replaceChildren();
@@ -75,6 +76,7 @@ function show(s: ViewState, showReceipt = false) {
     if(s.connectionError) notice(s.connectionError,true);
     updateConstraints();
     syncMonitoring(s,target,showReceipt);
+    syncTagPicker(s);
 }
 select('profileSelect').addEventListener('change',async()=>{
     if(busy||state.pending) return;
@@ -115,10 +117,11 @@ function updateConstraints() {
     hide('urlPanel', mode === 'content' || field('url').readOnly);
     for(const [id,handling] of [['submit','retain'],['stageSubmit','stage']] as const)
         $<HTMLButtonElement>(id).disabled=busy||!state.viewBinding||!cap?.handling.includes(handling);
-    const profile=!target.linkTarget?monitorProfile(target.url):undefined;
-    const pageTitle=target.title || (target.linkTarget ? 'Selected link' : 'Capture input');
+    const profile=monitorProfile(target.url);
+    const pageTitle=target.title || (profile ? '@'+profile.handle : target.linkTarget ? 'Selected link' : 'Capture input');
     text('pageTitle', profile?profileTitle(pageTitle,profile):pageTitle);
     text('sourceLabel', mode === 'content' && !profile ? 'Pasted text' : profile?.url || val('url'));
+    text('sourceKind', profile?'Author monitoring':(mode==='selection'||mode==='auto'&&target.selectionAvailable)?'Selected text':mode==='content'?'Pasted text':mode==='bookmark'?'Bookmark only':mode==='url'?'Retrieve this URL':mode==='paired'?'URL and supplied text':mode==='page'?'Visible page text':target.observation?.profile_hint==='tweet'?'Individual post and available context':'Current document');
 
 }
 for (const id of ['mode', 'url'])
@@ -126,6 +129,7 @@ for (const id of ['mode', 'url'])
 
 async function submitCapture(handling:Handling) {
     if (busy) return;
+    if (monitorProfile(target.url)) throw Error('Author profiles are monitoring-only.');
     if (!state.capabilities || !state.connected || !state.viewBinding) throw Error('Select a server and collection first.');
     busy = true;
     $('sourcePanel').inert = true;
@@ -180,7 +184,7 @@ action('retry', async () => { notice('Retrying immutable request…'); const s =
 action('discard', async () => { if (!confirm('Discard the unsent local copy? This does not cancel an already accepted server capture. Check the central server before recreating it.'))
     return; show(await call<ViewState>('discard', { confirmed: true })); clientKey = crypto.randomUUID(); notice('Local pending copy discarded.'); });
 async function refreshRecent() {
-    if (refreshing || !state.connected || !state.recent?.length) return;
+    if (refreshing || !state.connected || !state.recent?.length || (monitorProfile(target.url) && !state.pending && !receiptOnly)) return;
     refreshing = true;
     renderReceipts(state);
     try {

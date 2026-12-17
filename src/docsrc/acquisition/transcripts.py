@@ -20,7 +20,7 @@ from docsrc.core.models import AcquisitionRequest, Artifact, DocumentMetadata, D
 from .documents import subtitles, _timestamp
 from .media_native import (
     CAPTION_LANGUAGE, NoCaptionTrack, canonical_video_url,
-    choose_caption, download_caption, download_audio, transcribe_file, video_id, youtube_metadata,
+    choose_caption, download_caption, download_audio, require_completed_video, transcribe_file, video_id, youtube_metadata,
 )
 from .native_io import bounded_stdout, conversion_budget, require, sha256_file
 from .render import markdown_text
@@ -117,15 +117,19 @@ def youtube(request: AcquisitionRequest) -> DocumentPacket:
                                       cwd=scratch, watch_directory=scratch, file_budget=MAX_CAPTION_BYTES)
                 return subprocess.CompletedProcess(argv, 0, data.decode("utf-8") if capture else None, "")
 
-            metadata = youtube_metadata(origin, runner=runner)
+            metadata = youtube_metadata(origin, runner=runner, completed_only=request.youtube_completed_only)
+            if request.youtube_completed_only:
+                require_completed_video(metadata)
             selected = choose_caption(metadata, language)
             if selected is not None:
                 kind, actual_language = selected
-                path = download_caption(origin, selected, scratch, runner=runner)
+                path = download_caption(origin, selected, scratch, runner=runner, completed_only=request.youtube_completed_only)
                 raw = read_regular(path, MAX_CAPTION_BYTES)
         if selected is None:
             if request.youtube_audio_fallback:
                 return _youtube_audio(request, metadata)
+            if request.youtube_completed_only:
+                raise NoCaptionTrack("no matching YouTube captions are available yet")
             raise NoCaptionTrack("no matching YouTube captions; audio was not downloaded (enable --youtube-audio-fallback explicitly)")
         track = Artifact("caption", "creator.vtt" if kind == "manual" else "automatic.vtt", "text/vtt", raw)
         tracks = (track,)

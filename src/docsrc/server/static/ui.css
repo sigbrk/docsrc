@@ -53,3 +53,10 @@ label input,label select,label textarea{color:var(--text);font-size:14px;font-we
 :is(details[open]>summary,.disclosure-trigger[aria-expanded="true"])::after{transform:rotate(225deg);margin-bottom:0;margin-top:4px}
 :is(details>summary,.disclosure-trigger):hover::after{color:var(--accent)}
 button.panel-toggle[aria-expanded="true"]{border-color:var(--accent);background:var(--accent-soft);color:var(--accent)}
+
+.topic-suggestions{position:absolute;top:calc(100% + 4px);left:0;right:0;max-height:300px;overflow-y:auto;z-index:25;border:1px solid var(--border-strong);background:var(--surface);border-radius:8px;box-shadow:0 8px 20px #0003;padding:4px}
+.topic-suggestion{display:flex;align-items:baseline;gap:9px;justify-content:space-between;padding:8px 10px;cursor:pointer;border-radius:5px;font-size:13px}
+.topic-suggestion-path{min-width:0;overflow-wrap:anywhere}
+.topic-suggestion small{color:var(--muted);white-space:nowrap}
+.topic-suggestion:hover,.topic-suggestion[aria-selected=true]{background:var(--accent-soft);color:var(--accent)}
+.topic-suggestions>p{margin:4px 8px;font-size:12px}

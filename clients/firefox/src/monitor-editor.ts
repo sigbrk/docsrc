@@ -1,4 +1,4 @@
-import { type Account, type DiscoveryContext, type Example, type Monitoring, type Profile, type Rubric, monitorProfile } from './monitoring.js';
+import { type Account, type DiscoveryContext, type Example, type Monitoring, type Rubric, monitorProfile } from './monitoring.js';
 import { $, call, hide, text, type ViewState } from './ui.js';
 import type { Target } from './contracts.js';
 
@@ -108,8 +108,10 @@ function renderForm(m:Monitoring,form:HTMLFormElement,onSave:(account:Account)=>
     reason.placeholder='Why this author matters to this collection';
     const validateReason=()=>reason.setCustomValidity(reason.value.length>2048?'Shorten the monitoring reason to 2,048 characters.':'');
     reason.addEventListener('input',validateReason);validateReason();
+    const initialFields=el('div','','two');
+    if(!m.monitored){form.append(initialFields);form.append(el('p','Collect posts as they are discovered, or choose an initial backfill.','hint'));}
     const readOrigin=originEditor(form,a.discovery_context);
-    const policy=disclosure(form,'Admission policy');policy.open=true;
+    const policy=disclosure(form,'Admission policy');
     const admission=optionField(policy,'Processing',processing,p?.admission??null,labelFor(processing,m.parent_policy.admission));
     const archive=optionField(policy,'Archive policy',archives,p?.archive??null,labelFor(archives,m.parent_policy.archive));
     const delivery=optionField(policy,'Allow delivery',deliveries,p?.delivery_enabled==null?null:String(p.delivery_enabled),labelFor(deliveries,m.parent_policy.delivery_enabled));
@@ -126,11 +128,11 @@ function renderForm(m:Monitoring,form:HTMLFormElement,onSave:(account:Account)=>
     const thread=box(checks,'Include author thread',a.include_thread);
     if(priority.disabled) discovery.append(el('p','Connector priority limit reached.','hint'));
     const timing=el('div','','two');discovery.append(timing);
-    const initial=optionField(timing,'Author initial collection',history,a.initial_mode??m.initial_mode);
+    const initial=optionField(m.monitored?timing:initialFields,'Start collecting',history,a.initial_mode??m.initial_mode);
     initial.disabled=m.monitored;
     const poll=number(timing,'Author poll override (minutes)',a.poll_interval_seconds==null?null:a.poll_interval_seconds/60,m.min_interval_seconds/60,m.max_interval_seconds/60,'any');
     poll.placeholder='Automatic';
-    const days=number(timing,'Backfill days',a.backfill_days??m.backfill_days??7,1,90);days.required=true;
+    const days=number(m.monitored?timing:initialFields,'Backfill days',a.backfill_days??m.backfill_days??7,1,90);days.required=true;
     const updateDays=()=>{days.parentElement!.hidden=initial.value!=='backfill';days.disabled=m.monitored||initial.value!=='backfill';};initial.onchange=updateDays;updateDays();
     const mediaFields=el('div','','two');discovery.append(mediaFields);
     const media=optionField(mediaFields,'Download media',mediaOptions,a.media,labelFor(mediaOptions,m.default_media));
@@ -182,85 +184,61 @@ function renderForm(m:Monitoring,form:HTMLFormElement,onSave:(account:Account)=>
                 initial_mode:m.monitored?a.initial_mode:initial.value,
                 backfill_days:m.monitored?a.backfill_days:initial.value==='backfill'?Number(days.value):null,
                 policy:{admission:optional(admission.value),archive:optional(archive.value),delivery_enabled:delivery.value===''?null:delivery.value==='true',classifier}};
-            form.inert=true;locked=true;opener().disabled=true;$<HTMLButtonElement>('captureOpen').disabled=true;
+            form.inert=true;
             submit.textContent='Saving…';await onSave(account);
-        } catch(e){setStatus((e as Error).message);} finally{
-            form.inert=false;locked=false;
-            if(formEpoch===epoch){opener().disabled=false;$<HTMLButtonElement>('captureOpen').disabled=false;}
+        } catch(e){if(formEpoch===epoch)setStatus((e as Error).message);} finally{
+            if(formEpoch===epoch) form.inert=false;
             submit.textContent=m.monitored?'Save changes':'Monitor author';
         }
     };
 }
 
-let key='', latest:Monitoring|undefined, current:Profile|undefined, args:Record<string,unknown>={}, epoch=0, locked=false;
-let panel:'capture'|'monitor'='capture';
+let key='', epoch=0, args:Record<string,unknown>={};
 const form=()=> $<HTMLFormElement>('monitorForm');
-const opener=()=> $<HTMLButtonElement>('monitorOpen');
 function setStatus(message:string){text('monitorStatus',message);hide('monitorStatus',!message);}
 function showBadge(m?:Monitoring){
     const badge=$('monitorBadge');
     const status=m?.queued?'Queued':m?.monitored?(m.connector_enabled===false||!m.account.enabled?'Paused':'Monitoring'):'';
     badge.textContent=status;badge.dataset.tone=status==='Monitoring'?'good':status==='Queued'?'warn':'neutral';badge.hidden=!status;
 }
-function selectPanel(next:'capture'|'monitor'){
-    panel=next;
-    $('captureOpen').setAttribute('aria-pressed',String(next==='capture'));
-    opener().setAttribute('aria-pressed',String(next==='monitor'));
-    hide('capturePanel',next!=='capture');hide('monitorPanel',next!=='monitor');
-    if(next==='capture')hide('monitorForm',true);
-}
 function status(m:Monitoring){
     return m.queued?'Settings queued for the current poll to finish.':m.monitored&&m.connector_enabled===false?'Connector paused.':'';
 }
-async function load(mark:number,open=false){
+function edit(m:Monitoring,mark:number){
+    const boundArgs={...args};
+    hide('monitorForm',false);form().inert=false;
+    renderForm(m,form(),async account=>{
+        const result=await call<Monitoring>('saveAuthor',{...boundArgs,generation:m.generation,revision:m.revision,account});
+        if(mark!==epoch)return;
+        showBadge(result);
+        setStatus(result.queued?'Saved. Changes will apply after the current poll.':result.connector_enabled===false?'Saved. Connector remains paused.':'Author settings saved.');
+        edit(result,mark);
+    });
+}
+async function load(mark:number){
+    hide('monitorRetry',true);hide('monitorForm',true);setStatus('Checking monitoring…');
     try{
         const m=await call<Monitoring>('inspectAuthor',args);
         if(mark!==epoch)return;
-        latest=m;opener().textContent=m.monitored?'Edit monitoring':'Monitor author';opener().disabled=false;
-        showBadge(m);setStatus(status(m));
-        if(open&&panel==='monitor')edit();
-    } catch(e){if(mark===epoch){setStatus((e as Error).message);opener().textContent='Retry monitoring';opener().disabled=false;}}
-}
-function edit(){
-    if(!latest||!current)return;
-    const m=latest,mark=epoch,boundArgs={...args};
-    hide('monitorForm',false);
-    renderForm(m,form(),async account=>{
-        try {
-            const result=await call<Monitoring>('saveAuthor',{...boundArgs,generation:m.generation,revision:m.revision,account});
-            if(mark!==epoch)return;
-            latest=result;opener().textContent='Edit monitoring';showBadge(result);selectPanel('capture');
-            setStatus(result.queued?'Saved. Changes will apply after the current poll.':result.connector_enabled===false?'Saved. Connector remains paused.':'Author settings saved.');
-        } catch(e){
-            if(mark!==epoch)return;
-            // Reopen to fetch current settings; never automatically replay an
-            // unknown configuration mutation.
-            setStatus((e as Error).message);
-            throw e;
-        }
-    });
+        showBadge(m);setStatus(status(m));edit(m,mark);
+    } catch(e){if(mark===epoch){setStatus((e as Error).message);hide('monitorRetry',false);}}
 }
 export function syncMonitoring(s:ViewState,target:Target,receiptOnly:boolean){
-    const p=!target.linkTarget?monitorProfile(target.url):undefined;
-    const next=p&&s.connected&&s.viewBinding&&!s.pending&&!receiptOnly?[s.viewBinding,p.url,target.tabId].join('|'):'';
-    if(next===key){
-        if(!next)selectPanel('capture');
-        return;
+    const p=monitorProfile(target.url);
+    hide('capturePanel',!!p);hide('monitorPanel',!p);
+    const next=p?[s.viewBinding,s.connected,s.pending?.id,receiptOnly,p.url,target.tabId,!!target.linkTarget,location.hash].join('|'):'';
+    if(next===key)return;
+    key=next;epoch++;form().replaceChildren();form().inert=false;
+    hide('monitorForm',true);hide('monitorRetry',true);setStatus('');showBadge();
+    if(!p||s.pending||receiptOnly||!s.connected)return;
+    if(target.linkTarget||location.hash){
+        setStatus('Open this author’s profile and click Docsrc in the browser toolbar to monitor it.');return;
     }
-    key=next;epoch++;current=p;latest=undefined;selectPanel('capture');hide('sourcePaths',!next);
-    setStatus('');showBadge();
-    if(!next||!p)return;
+    if(!s.viewBinding){setStatus('Select a collection to monitor this author.');return;}
     if(!s.capabilities?.authorMonitoring){
-        hide('sourcePaths',true);setStatus(s.options?.authentication==='required'?'Monitoring edits require a trusted server.':'Update the Docsrc server to edit author monitoring.');
-        return;
+        setStatus(s.options?.authentication==='required'?'Author monitoring requires a trusted server.':'Update the Docsrc server to edit author monitoring.');return;
     }
     args={profileId:s.activeProfile,viewBinding:s.viewBinding,tabId:target.tabId,authorUrl:p.url};
-    opener().disabled=true;opener().textContent='Monitor author';$<HTMLButtonElement>('captureOpen').disabled=false;
-    $<HTMLButtonElement>('captureOpen').onclick=()=>{if(!locked)selectPanel('capture');};
-    opener().onclick=()=>{
-        if(locked)return;
-        if(panel==='monitor'&&!form().hidden){selectPanel('capture');return;}
-        selectPanel('monitor');hide('monitorForm',true);opener().disabled=true;setStatus('Checking monitoring…');void load(epoch,true);
-    };
+    $('monitorRetry').onclick=()=>void load(epoch);
     void load(epoch);
 }

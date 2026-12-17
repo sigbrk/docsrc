@@ -47,3 +47,13 @@ test('HTTP LAN is opt-in and limited to literal private IPv4 addresses',()=>{
   for(const host of ['0.0.0.0','8.8.8.8','172.15.0.1','172.32.0.1','192.169.0.1','169.254.1.2','100.64.0.1','example.org','server.local','[::1]'])
     assert.throws(()=>baseUrl('http://'+host+':8765',true));
 });
+
+test('Nested tag paths are captured and profile retrieval is blocked',()=>{
+    const tags=['research/ai','macro/énergie','research/ai'];
+    assert.deepEqual(build(draft({tags})).context.tags,['research/ai','macro/énergie']);
+    for(const tag of ['a//b','/a','a/','a,b','a b','a\x00b','a'.repeat(513)])
+        assert.throws(()=>build(draft({tags:[tag]})),/valid tag paths/);
+    for(const url of ['https://x.com/Example','https://x.com/Example/media?foo=1'])
+        assert.throws(()=>build(draft({observation:locatorObservation(url)})),/Author profiles are monitored/);
+    assert.equal(build(draft({observation:locatorObservation('https://x.com/Example/status/123')})).items[0].acquisition_policy,'server_if_allowed');
+});

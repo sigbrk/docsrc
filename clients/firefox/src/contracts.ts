@@ -1,3 +1,4 @@
+import { monitorProfile } from './author-profile.js';
 /* Browser-facing contract boundary. v1 is the inspected API; v2 follows Unisink CaptureRequest/v2 and CaptureStatus/v2. */
 export const LIMITS = { url: 2048, title: 512, note: 2000, selection: 65536, snapshot: 1048576, request: 2097152, text: 16384 } as const;
 export const DATA_TYPES = ['authenticationInfo', 'browsingActivity', 'websiteContent', 'personallyIdentifyingInfo', 'personalCommunications', 'financialAndPaymentInfo', 'healthInfo', 'locationInfo', 'searchTerms'];
@@ -82,6 +83,7 @@ export type Bounds = {
     metadataFields?: number;
 };
 export type Capabilities = {
+    captureTags?: boolean;
     version: 2;
     destinations: Destination[];
     limits: Bounds;
@@ -165,6 +167,11 @@ function enumValue<T extends string>(v: unknown, allowed: readonly T[]): T { if 
     fail('Unsupported value.'); return v as T; }
 function enumList<T extends string>(v: unknown, allowed: readonly T[]): T[] { if (!Array.isArray(v) || v.length > allowed.length || new Set(v).size !== v.length)
     fail('Invalid advertised capabilities.'); return v.map(x => enumValue(x, allowed)); }
+export function safeCaptureTag(v: unknown): string {
+    if(typeof v!=='string'||byteLength(v)>512||! /^[^\s,#/\x00-\x1f\x7f]+(?:\/[^\s,#/\x00-\x1f\x7f]+)*$/u.test(v))
+        fail('Enter valid tag paths, separated by commas (up to 512 UTF-8 bytes each).');
+    return v;
+}
 export function safeId(v: unknown): string { if (typeof v !== 'string' || !ID.test(v))
     fail('Invalid identifier.'); return v; }
 export function uuid(v: unknown): string { if (typeof v !== 'string' || !UUID.test(v))
@@ -325,10 +332,10 @@ export function richCapabilities(v: unknown): Capabilities {
     const installationId = installationIdentity(o.installation_id);
     const principalId = safeId(o.principal_id);
     const authentication = enumValue(o.authentication,['trusted','required'] as const);
-    return { version: 2, destinations, limits, dashboardPath, installationId, principalId, authentication, authorMonitoring: o.author_monitoring === true && authentication === 'trusted' };
+    return { version: 2, destinations, limits, dashboardPath, installationId, principalId, authentication, captureTags: o.capture_tags === true, authorMonitoring: o.author_monitoring === true && authentication === 'trusted' };
 }
 export function retrievalAvailable(target: Destination, raw?: string): boolean {
-    if (!target.acquisition.includes('server_if_allowed') || !raw) return false;
+    if (!target.acquisition.includes('server_if_allowed') || !raw || monitorProfile(raw)) return false;
     let url: URL; try { url = new URL(locator(raw)); } catch { return false; }
     return ['http:', 'https:'].includes(url.protocol) && !url.port;
 }
@@ -379,8 +386,10 @@ export function envelope(input: unknown, caps: Capabilities, captureId: string, 
     const note = str(d.note, caps.limits.note, true), rationale = str(d.rationale, caps.limits.note, true);
     if (!Array.isArray(d.tags) || d.tags.length > 20)
         fail('Use at most 20 valid tags.');
-    const tags = d.tags.map(safeId);
+    const tags = [...new Set(d.tags.map(safeCaptureTag))];
     const obs = validateObservation(d.observation, caps.limits);
+    if (monitorProfile(obs.locator) && mode !== 'bookmark' && mode !== 'paired')
+        fail('Author profiles are monitored, not captured. Open an individual post to capture it.');
     const hasSnapshot = !!obs.snapshot;
     if (!target.sensitivity.includes(sensitivity))
         fail('Sensitivity is not permitted.');

@@ -32,6 +32,15 @@ class NoCaptionTrack(ValueError):
     pass
 
 
+class YouTubeReplayPending(CoreError):
+    """The provider has not confirmed a finished broadcast."""
+
+
+def require_completed_video(metadata: dict) -> None:
+    if metadata.get("live_status") not in {"not_live", "was_live"} or metadata.get("is_live") is True:
+        raise YouTubeReplayPending("waiting for YouTube to confirm a completed video or livestream replay")
+
+
 def video_id(locator: str) -> str:
     url = urlsplit(clean_url(locator))
     if url.port not in (None, 443 if url.scheme == "https" else 80):
@@ -77,24 +86,28 @@ def choose_caption(meta: dict, language: str = "en") -> tuple[str, str] | None:
     return None
 
 
-def youtube_metadata(url: str, *, runner: Callable = run) -> dict:
-    result = json.loads(runner([*YTDLP, "--dump-single-json", "--no-warnings", "--", canonical_video_url(url)], capture=True).stdout)
+def youtube_metadata(url: str, *, runner: Callable = run, completed_only: bool = False) -> dict:
+    flags = ["--ignore-no-formats-error"] if completed_only else []
+    result = json.loads(runner([*YTDLP, *flags, "--dump-single-json", "--no-warnings", "--", canonical_video_url(url)], capture=True).stdout)
     if not isinstance(result, dict) or result.get("id") != video_id(url) or result.get("_type", "video") != "video":
         raise ValueError("unexpected YouTube video identity")
     return result
 
 
 def download_caption(url: str, caption: tuple[str, str], directory: Path,
-                     *, runner: Callable = run) -> Path:
+                     *, runner: Callable = run, completed_only: bool = False) -> Path:
     kind, language = caption
     if kind not in {"manual", "auto"} or not CAPTION_LANGUAGE.fullmatch(language):
         raise ValueError("invalid caption track")
     flag = "--write-subs" if kind == "manual" else "--write-auto-subs"
-    runner([*YTDLP, flag,
+    filters = ["--match-filters", "live_status = not_live", "--match-filters", "live_status = was_live"] if completed_only else []
+    runner([*YTDLP, *filters, flag,
          "--sub-langs", language, "--sub-format", "vtt", "--output",
          str(directory / "%(id)s.%(ext)s"), "--", canonical_video_url(url)], capture=True)
     tracks = list(directory.glob("*.vtt"))
     expected = directory / f"{video_id(url)}.{language}.vtt"
+    if completed_only and not tracks:
+        raise NoCaptionTrack("no matching YouTube captions downloaded")
     if tracks != [expected] or expected.is_symlink() or not expected.is_file():
         raise ValueError("no unique matching subtitle track downloaded")
     return expected

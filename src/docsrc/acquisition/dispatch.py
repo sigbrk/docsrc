@@ -146,9 +146,11 @@ def validate_request(request: AcquisitionRequest) -> str:
         video_id(request.locator)
         caption_language(request)
         tracks = supplied_captions(request)
+        if request.youtube_completed_only and (tracks or request.youtube_audio_fallback):
+            raise ValueError("completed-only YouTube acquisition requires native captions")
         if tracks and request.youtube_audio_fallback:
             raise ValueError("supplied caption evidence is offline; audio fallback is not applicable")
-    elif request.youtube_audio_fallback:
+    elif request.youtube_audio_fallback or request.youtube_completed_only:
         raise ValueError("YouTube audio fallback requires a YouTube URL")
     elif any(a.role == "caption" for a in request.evidence):
         raise ValueError("supplied caption evidence requires a YouTube URL")
@@ -197,6 +199,7 @@ def request_fingerprint(request: AcquisitionRequest, profile: str) -> str:
         "tweet_thread":request.tweet_thread,"tweet_media":request.tweet_media,"tweet_image_max_bytes":request.tweet_image_max_bytes,
         "tweet_video_max_bytes":request.tweet_video_max_bytes,
         **({"youtube_audio_fallback": True} if request.youtube_audio_fallback else {}),
+        **({"youtube_completed_only": True} if request.youtube_completed_only else {}),
         **({"tweet_caption_language": request.tweet_caption_language} if request.tweet_caption_language is not None else {}),
     })
 

@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 from dataclasses import asdict
-from datetime import datetime
+from datetime import datetime, timedelta
+import json
 import re
 from typing import Literal
 from urllib.parse import urlsplit
@@ -22,6 +23,10 @@ MEDIA = "{http://search.yahoo.com/mrss/}"
 CHANNEL_ID = re.compile(r"UC[A-Za-z0-9_-]{22}")
 VIDEO_ID = re.compile(r"[A-Za-z0-9_-]{11}")
 MAX_SEEN = 1000
+DEFAULT_CAPTION_DELAY = 30 * 3600
+MAX_PENDING_CURSOR_BYTES = 65536
+CAPTION_RETRY_WINDOW = timedelta(days=3)
+REPLAY_RETRY_WINDOW = timedelta(days=7)
 
 
 def channel_id(value: str) -> str:
@@ -77,6 +82,7 @@ class YouTubeChannel(Config):
 class YouTubeSettings(Config):
     channels: list[YouTubeChannel] = Field(min_length=1, max_length=100)
     language: str = Field(default="en", max_length=32)
+    caption_delay_seconds: int = Field(default=DEFAULT_CAPTION_DELAY, ge=0, le=604800)
     adaptive_polling: bool = True
     min_interval_seconds: int = Field(default=3600, ge=300, le=604800)
     max_interval_seconds: int = Field(default=86400, ge=300, le=604800)
@@ -129,12 +135,25 @@ class YouTubeConnector:
         if state is None:
             floor = None if context.initial_mode == "available" else context.begin
             seen = []
+            pending = {}
         else:
-            if not isinstance(state, dict) or set(state) != {"floor", "seen", "gap_detected", "last_ids"}:
+            if not isinstance(state, dict) or set(state) not in ({"floor", "seen", "gap_detected", "last_ids"},
+                                                                      {"floor", "seen", "gap_detected", "last_ids", "pending"}):
                 raise ValueError("invalid channel checkpoint")
             floor = _date(state["floor"]) if state["floor"] is not None else None
             seen = state["seen"]
             last = state["last_ids"]
+            pending = dict(state.get("pending", {}))
+            for sid, entry in pending.items():
+                if (not VIDEO_ID.fullmatch(sid) or not isinstance(entry, dict) or
+                        set(entry) not in ({"observed_at", "xml"},
+                                           {"observed_at", "xml", "attempt", "retry_at", "retry_started", "retry_kind"}) or not isinstance(entry["xml"], str) or
+                        _date(entry["observed_at"]) > context.started_at):
+                    raise ValueError("invalid pending YouTube entry")
+                if "attempt" in entry and (type(entry["attempt"]) is not int or entry["attempt"] < 1
+                        or entry["retry_kind"] not in {"replay", "captions"}
+                        or _date(entry["retry_started"]) > _date(entry["retry_at"])):
+                    raise ValueError("invalid pending YouTube retry")
             if (not isinstance(seen, list) or len(seen) > MAX_SEEN or
                     not isinstance(last, list) or len(last) > 100 or
                     any(not isinstance(i, str) or not VIDEO_ID.fullmatch(i) for i in seen + last)
@@ -149,34 +168,98 @@ class YouTubeConnector:
             raise ValueError("YouTube feed channel identity mismatch")
         policy = channel.resolve_policy(context.policy) if context.policy else None
         discoveries, current, recorded = [], [], []
+        def validate_entry(node, sid):
+            if (node.tag != ATOM + "entry" or not VIDEO_ID.fullmatch(sid)
+                    or _text(node, YT + "videoId") != sid
+                    or _text(node, YT + "channelId") != channel.channel_id
+                    or _text(node, ATOM + "id") != f"yt:video:{sid}"):
+                raise ValueError("invalid YouTube feed entry identity")
+
+        delay = timedelta(seconds=config.caption_delay_seconds)
         for node in nodes:
             sid = _text(node, YT + "videoId")
-            if (node.tag != ATOM + "entry" or not VIDEO_ID.fullmatch(sid)
-                    or _text(node, YT + "channelId") != channel.channel_id
-                    or _text(node, ATOM + "id") != f"yt:video:{sid}" or sid in current):
-                raise ValueError("invalid YouTube feed entry identity")
+            validate_entry(node, sid)
+            if sid in current:
+                raise ValueError("duplicate YouTube feed entry identity")
             current.append(sid)
             published = _date(_text(node, ATOM + "published"))
             if published > context.end:
                 continue
-            recorded.append(sid)
             if sid in seen or floor is not None and published < floor:
+                recorded.append(sid)
                 continue
+            if sid not in pending:
+                # Old entries encountered on an explicit initial backfill
+                # need not sit through another caption-generation delay.
+                observed = (published if state is None and context.initial_mode == "available"
+                            and published <= context.started_at - delay else context.started_at)
+                pending[sid] = {"observed_at": observed.isoformat(),
+                                "xml": ET.tostring(node, encoding="unicode")}
+
+        # Retain delayed evidence even if the item rolls out of the Atom
+        # window before the next poll. Only admitted entries become seen.
+        for sid, entry in list(pending.items()):
+            if context.started_at < _date(entry["observed_at"]) + delay or (
+                    "retry_at" in entry and context.started_at < _date(entry["retry_at"])):
+                continue
+            if len(discoveries) >= context.limits.items:
+                break
+            node = ET.fromstring(entry["xml"])
+            validate_entry(node, sid)
+            published = _date(_text(node, ATOM + "published"))
             url = f"https://{HOST}/watch?v={sid}"
             title = _bounded(_text(node, ATOM + "title"), 4096) or f"YouTube video {sid}"
             author = _bounded(_text(node, ATOM + "author/" + ATOM + "name"))
             metadata = DocumentMetadata(title, url, (author,) if author else (), published.isoformat())
             language = channel.language or config.language
-            # Ignore changing engagement statistics; retain the exact observed entry.
-            evidence = Artifact("provider_record", "youtube-entry.xml", "application/xml", ET.tostring(node, encoding="utf-8"))
-            request = AcquisitionRequest(locator=url, profile="youtube", language=language, observation_assets=(evidence,))
+            evidence = Artifact("provider_record", "youtube-entry.xml", "application/xml", entry["xml"].encode())
+            request = AcquisitionRequest(locator=url, profile="youtube", language=language,
+                                         observation_assets=(evidence,), youtube_completed_only=True)
             revision = fingerprint([asdict(metadata), language])
             discoveries.append(Discovery(sid, revision, context.started_at, SourceIdentity("youtube_video", sid),
                 metadata, channel.admission or context.admission_default, request, resolved_policy=policy,
                 monitoring_reason=channel.monitoring_reason, author_key=channel.author_url))
+            recorded.append(sid)
+            del pending[sid]
         gap = bool(state and (state["gap_detected"] or (state["last_ids"] and len(current) >= 15
                    and not set(current).intersection(state["last_ids"]))))
         next_state = {"floor": floor.isoformat() if floor else None,
                       "seen": list(dict.fromkeys(recorded + seen))[:MAX_SEEN],
-                      "last_ids": current, "gap_detected": gap}
+                      "last_ids": current, "gap_detected": gap, "pending": pending}
+        if len(json.dumps(next_state, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode()) > MAX_PENDING_CURSOR_BYTES:
+            raise ValueError("delayed YouTube entries exceed cursor budget; reduce the caption delay")
         return PollResult(tuple(discoveries), next_state, "provider_window")
+
+
+def retry_attempt(cursor: dict | None, sid: str) -> int:
+    return (cursor or {}).get("pending", {}).get(sid, {}).get("attempt", 0)
+
+
+def defer_acquisition(cursor: dict, previous: dict | None, sid: str, request: AcquisitionRequest,
+                      observed_at: datetime, published_at: str | None, now: datetime,
+                      *, replay: bool, interval_seconds: int, caption_delay_seconds: int) -> bool:
+    """Requeue a temporary caption/replay failure without pinning the author batch."""
+    if "pending" not in cursor or not request.youtube_completed_only:
+        return False
+    prior = (previous or {}).get("pending", {}).get(sid, {})
+    kind = "replay" if replay else "captions"
+    started = _date(prior["retry_started"]) if prior.get("retry_kind") == kind else now
+    if not replay and not prior.get("retry_kind") and (not published_at or
+                       _date(published_at) < now - timedelta(seconds=caption_delay_seconds) - CAPTION_RETRY_WINDOW):
+        return False
+    window = REPLAY_RETRY_WINDOW if replay else CAPTION_RETRY_WINDOW
+    if now >= started + window:
+        return False
+    evidence = next((a for a in request.observation_assets if a.name == "youtube-entry.xml"), None)
+    if evidence is None:
+        return False
+    entry = {"observed_at": prior.get("observed_at", observed_at.isoformat()),
+             "xml": evidence.data.decode(), "attempt": prior.get("attempt", 0) + 1,
+             "retry_started": started.isoformat(), "retry_kind": kind,
+             "retry_at": (now + timedelta(seconds=max(3600, interval_seconds))).isoformat()}
+    updated = {**cursor, "seen": [v for v in cursor["seen"] if v != sid],
+               "pending": {**cursor["pending"], sid: entry}}
+    if len(json.dumps(updated, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode()) > MAX_PENDING_CURSOR_BYTES:
+        return False
+    cursor.update(updated)
+    return True

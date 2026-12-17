@@ -35,11 +35,7 @@ button{overflow-wrap:anywhere}
 .state-pill[data-tone="good"]{color:var(--good);background:var(--good-soft)}
 .state-pill[data-tone="warn"]{color:var(--warn);background:var(--warn-soft)}
 #sourceLabel{margin:5px 0 12px}
-.source-paths{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;padding:12px 0;border-top:1px solid var(--border);border-bottom:1px solid var(--border);margin:12px 0}
-.source-paths button{min-height:40px;padding:8px 5px}
-.source-paths button[aria-pressed="true"]{color:var(--accent);background:var(--accent-soft);border-color:var(--accent)}
 .flat-disclosure{margin-top:12px;border-top:1px solid var(--border);padding-top:9px}
-.source-paths:not([hidden])~#capturePanel>.flat-disclosure:first-child{border-top:0;padding-top:0}
 .flat-disclosure>summary{padding:7px 10px;background:var(--surface-2);border-radius:var(--control-radius)}
 .flat-disclosure>summary:hover,.flat-disclosure[open]>summary{background:var(--surface-3)}
 .flat-disclosure[open]>summary{margin-bottom:6px}
@@ -67,4 +63,6 @@ button{overflow-wrap:anywhere}
 #monitorForm .hint{margin:4px 0}
 #dashboard{width:100%}
 #removeProfile{margin-top:8px}
-@media(max-width:340px){.two,.source-paths,.capture-actions{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:340px){.two,.capture-actions{grid-template-columns:minmax(0,1fr)}}
+#sourceKind{margin:0 0 10px;font-weight:650}
+#tagSuggestions{position:static;max-height:190px;margin-top:4px}

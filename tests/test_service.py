@@ -481,6 +481,60 @@ serve(state,0,authentication="required")
         self.assertEqual(response,[(200,(STATIC/"ui.css").read_bytes(),"text/css; charset=utf-8")])
         self.assertIn(b'link rel="stylesheet" href="/ui.css"',(STATIC/"capture.html").read_bytes())
 
+    def test_extension_tag_suggestions_are_collection_scoped(self):
+        from types import SimpleNamespace
+        from email.message import Message
+        from docsrc.server.http import Handler, snapshot_route
+        from docsrc.server.auth import AuthorizationError
+        from docsrc.core.catalog import Catalog
+        from docsrc.core.collections import create_collection, local_collection_actor
+        from docsrc.core.models import Artifact, DocumentMetadata, DocumentPacket, Provenance, SourceIdentity
+        from docsrc.core.semantic import Taxonomy, Topic
+        from docsrc.core.semantic_registry import SemanticRegistry
+        from docsrc.core.io_steps import run_inline
+        from docsrc.server.capture import Context
+        from pydantic import ValidationError
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            create_collection(db,"private",library=i.library)
+            catalog=Catalog(lib)
+            catalog.configure_vocabulary(LOCAL_OWNER,("research/ai",))
+            catalog.configure_vocabulary(local_collection_actor(db,"private"),("secret/tag",),collection="private")
+            packet=DocumentPacket(SourceIdentity("file","tagfixture"),DocumentMetadata("Tagged",tags=("manual/finance",)),
+                b"Fixture text",(Artifact("original","fixture.txt","text/plain",b"Fixture text"),),
+                "full_text",Provenance("supplied-document",datetime.now(timezone.utc)))
+            lib.save(LOCAL_OWNER,IntakeRequest("tagfixture","reference",AdmissionPolicy.AUTO_SAVE,packet))
+            SemanticRegistry(db).replace_taxonomy(LOCAL_OWNER,"reference",0,Taxonomy((Topic("a"*32,"economics","Economics","Markets"),)))
+            app=SimpleNamespace(library=lib,credentials=Credentials(db),authentication="trusted")
+            route="/api/v2/collections/reference/capture-tags"
+            self.assertTrue(snapshot_route("GET",route))
+            def request(path,headers):
+                h=object.__new__(Handler)
+                h.server=SimpleNamespace(app=app,authorities={"127.0.0.1:8765"})
+                h.command="GET";h.path=path;h.headers=Message()
+                for k,v in {"Host":"127.0.0.1:8765",**headers}.items():h.headers[k]=v
+                response=[]
+                h._json=lambda status,value:response.append((status,value))
+                run_inline(h._route())
+                return response[0]
+            trusted={"X-Docsrc-Client":"1","X-Docsrc-Installation":i.id,"X-Docsrc-Principal":"trusted-capture"}
+            code,value=request(route,trusted)
+            self.assertEqual(code,200)
+            self.assertEqual(value,{"collection":"reference","tags":["economics","manual","manual/finance","research","research/ai"],"truncated":False})
+            bearer={**self.bearer(),"X-Docsrc-Installation":i.id,"X-Docsrc-Principal":"capture-"+self.capture["credential_id"]}
+            self.assertEqual(request(route,bearer)[1]["tags"],["research","research/ai"])
+            for bad in ("/api/v2/capture-tags",route+"?q=research"):
+                with self.assertRaises(AuthorizationError):
+                    request(bad,trusted)
+            with self.assertRaises(AuthorizationError):
+                request(route,{"X-Docsrc-Client":"1"})
+            with self.assertRaises(AuthorizationError):
+                request("/api/v2/collections/private/capture-tags",bearer)
+            self.assertEqual(Context(tags=["research/ai","macro/énergie"]).tags,["research/ai","macro/énergie"])
+            for bad_tag in ("a//b","/a","a, b","a b","a"*513):
+                with self.assertRaises(ValidationError):
+                    Context(tags=[bad_tag])
+
     def test_extension_monitoring_route_without_socket(self):
         from types import SimpleNamespace
         from email.message import Message

@@ -32,7 +32,7 @@ from docsrc.core.metadata_edit import MetadataEdit,correct_metadata
 from docsrc.connectors.scheduler import Scheduler,MAX_CONFIG_BYTES
 from docsrc.connectors.base import ScheduleDefinition
 from .auth import AuthenticationError,AuthorizationError,Credentials,SESSION_SECONDS,TRUSTED_OWNER
-from .capture import MAX_REQUEST,MAX_IMAGE_REQUEST,capabilities,capture_status,submit_steps,capture_acquisition_requested
+from .capture import MAX_REQUEST,MAX_IMAGE_REQUEST,capabilities,capture_status,submit_steps,capture_acquisition_requested,capture_tag_suggestions
 from .address import allowed_peer,authority,listener_address
 
 SESSION_COOKIE="docsrc_session"
@@ -225,7 +225,7 @@ class SearchInput(Strict):
 # Explicit read-only allowlist: committed metadata, verified bounded
 # previews, and synchronized in-memory session operations. Arbitrary GETs
 # (including downloads and destructive-operation planning) are not included.
-_METADATA_GET={"/api/v2/access","/api/v2/session","/api/v2/capabilities",
+_METADATA_GET={"/api/v2/capture-tags","/api/v2/access","/api/v2/session","/api/v2/capabilities",
                "/api/v2/collections","/api/v2/overview","/api/v2/navigation-counts","/api/v2/operations","/api/v2/models/codex",
                "/api/v2/settings","/api/v2/connectors","/api/v2/connectors/status","/api/v2/connectors/classifier","/api/v2/consumers",
                "/api/v2/library","/api/v2/library/tags","/api/v2/library/suggestions","/api/v2/library/withdrawn","/api/v2/staging","/api/v2/staging/suggestions","/api/v2/staging/examples","/api/v2/staging/classifier-audit",
@@ -643,7 +643,15 @@ class Handler(BaseHTTPRequestHandler):
             from .auth import TRUSTED_CAPTURE
             self._json(200,{**capabilities(actor,capture_only=principal.role=="capture"),"installation_id":lib.installation.id,"principal_id":actor.id,
                             "authentication":app.authentication,
-                            "author_monitoring":principal.credential_id==TRUSTED_CAPTURE})
+                            "author_monitoring":principal.credential_id==TRUSTED_CAPTURE,"capture_tags":True})
+            return
+        if path=="/api/v2/capture-tags" and not post:
+            from .auth import TRUSTED_CAPTURE
+            if not scoped or parsed.query or self.headers.get_all("X-Docsrc-Installation")!=[lib.installation.id] or self.headers.get_all("X-Docsrc-Principal")!=[actor.id]:
+                raise AuthorizationError("tag suggestions require pinned collection and identity")
+            collection=select_collection(actor.collections)
+            self._json(200,capture_tag_suggestions(lib,actor,collection,
+                vocabulary_only=principal.credential_id!=TRUSTED_CAPTURE and principal.role!="owner"))
             return
         monitoring=re.fullmatch(r"/api/v2/monitoring/([a-z][a-z0-9_]{0,62})/([A-Za-z0-9_][A-Za-z0-9_.-]{0,127})",path)
         if monitoring:

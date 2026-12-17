@@ -2464,6 +2464,7 @@ function renderConnectorsContent(items,force=false){
           const heading=panelHeading(section,channel.channel_id||channel.author_url.split("/").pop()).identity;
           badge(heading,!item.enabled||!channel.enabled?"Paused":channel.error_code?"Poll failed":"Monitoring",channel.error_code?"danger":"neutral");
           if(channel.gap_detected)badge(heading,"Possible missed uploads","warn");
+          if(channel.pending_captions)badge(heading,channel.pending_captions+" waiting for captions","neutral");
           quietText(section,"Every "+Math.round(channel.interval_seconds/3600*100)/100+" h · Last success: "+(channel.last_success?shortDate(channel.last_success):"Never"));
           connectorFacts(section,[connectorDue(item,channel,running||localBusy)]);
           if(channel.error_code)quietText(section,connectorError(channel.error_code));
@@ -2827,12 +2828,14 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
     };
   }
   if(kind==="youtube"){
-    quietText(panel,"Monitor public channel upload feeds. Only the recent provider window is available; captions must already exist.");
+    quietText(panel,"Monitor public uploads and finished livestreams. Only the recent provider window is available; no audio transcription.");
     const language=control(panel,"Default caption language",values.language||"en",{required:true,maxLength:32});
     const adaptive=control(panel,"Adaptive polling",values.adaptive_polling??true,{type:"checkbox"});
     function timing(label,value,required=true){
       const input=control(panel,label,value==null?"":value/3600,{type:"number",min:1/12,max:168,required});input.step="any";return input;
     }
+    const delay=control(panel,"Caption delay (hours)",(values.caption_delay_seconds??108000)/3600,{type:"number",min:0,max:168,required:true});delay.step="any";
+    help(delay,"Wait after first discovery to allow YouTube to generate captions. Older uploads on initial collection can be retrieved immediately.");
     const min=timing("Minimum poll interval (hours)",values.min_interval_seconds??3600);
     const max=timing("Maximum poll interval (hours)",values.max_interval_seconds??86400);
     const priorityInterval=timing("Priority poll interval (hours)",values.priority_interval_seconds??3600);
@@ -2859,7 +2862,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       if(!entries.length)throw Error("Add at least one channel.");
       if(seconds(min)>seconds(max))throw Error("Minimum interval must not exceed maximum.");
       return {language:language.value,adaptive_polling:adaptive.checked,min_interval_seconds:seconds(min),max_interval_seconds:seconds(max),
-        priority_interval_seconds:seconds(priorityInterval),page_gap_seconds:values.page_gap_seconds??15,
+        priority_interval_seconds:seconds(priorityInterval),caption_delay_seconds:seconds(delay),page_gap_seconds:values.page_gap_seconds??15,
         channels:entries.map(e=>({channel_id:e.id.value,initial_mode:e.initial.value,poll_interval_seconds:e.interval.value?seconds(e.interval):null,
           language:e.lang.value.trim()||null,enabled:e.enabled.checked,priority:e.priority.checked,monitoring_reason:e.reason.value,policy:e.policy()}))};
     };

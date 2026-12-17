@@ -22,7 +22,7 @@ from uuid import uuid4
 
 from docsrc.acquisition.dispatch import MULTI_PROFILES, acquisition_cache_key, validate_request
 from docsrc.acquisition.identity_hint import acquisition_identity
-from docsrc.acquisition.media_native import NoCaptionTrack
+from docsrc.acquisition.media_native import NoCaptionTrack, YouTubeReplayPending
 from docsrc.acquisition.network import fetch, failure_detail, NetworkFailure, ProviderResponseError
 from docsrc.core.commands import Actor, Conflict, CoreError, IntegrityError, IntakeRequest, ReviewCommand
 from docsrc.core.filesystem import MAX_PACKET_BYTES, checked_dir, fsync_dir, write_new
@@ -486,7 +486,8 @@ class Scheduler:
                     "effective_policy":account.resolve_policy(connector_policy).model_dump(exclude={"classifier"}),
                     "priority":account.priority,"monitoring_reason":account.monitoring_reason,"initial_mode":mode,"backfill_days":days,
                     "monitoring_started_at":state["created_at"],
-                    **({"reply_mode":account.reply_mode} if definition["kind"]=="twitter" else {"channel_id":account.channel_id,"gap_detected":cursor.get("gap_detected",False)}),
+                    **({"reply_mode":account.reply_mode} if definition["kind"]=="twitter" else {"channel_id":account.channel_id,"gap_detected":cursor.get("gap_detected",False),
+                        "pending_captions":len(cursor.get("pending",{}))}),
                     **{k:state[k] for k in ("due_at","last_attempt","last_success","last_completed_end","failure_count",
                           "error_code","coverage","window_begin","window_end","rate_per_day","interval_seconds")},
                     "window_summary":state["counts"]["window"],"counts":state["counts"]["page"],
@@ -1033,8 +1034,13 @@ class Scheduler:
             # New author-scoped receipts retain attribution without another table.
             prefix="poll-"+(lease.author_key.rsplit("/",1)[-1]+"-" if lease.author_key else "")
             if lease.author_key and item.post_type:prefix+=item.post_type+"-"
+            attempt=0
+            if lease.definition.kind=="youtube":
+                from .youtube import retry_attempt
+                attempt=retry_attempt(lease.cursor,item.provider_item_id)
+            request_key=[lease.generation,key] if not attempt else [lease.generation,key,"caption_retry",attempt]
             entries.append({"item_key":key,"binding":binding,
-                            "request_id":prefix+fingerprint([lease.generation,key]),
+                            "request_id":prefix+fingerprint(request_key),
                             "identity":asdict(item.identity),"admission":admission.value,
                             "author_key":item.author_key or lease.author_key,"post_type":item.post_type,"metadata":asdict(item.metadata),
                             "policy_key":policy_key,"observed_at":_stamp(item.observed_at),
@@ -1124,6 +1130,7 @@ class Scheduler:
         collection=lease.definition.collection
         actor=Actor("connector-"+lease.generation,frozenset({collection}),can_save=True,can_stage=True)
         counts=Counter(replayed=plan["replayed"])
+        deferred=[]
         def load(entry):
             return decode_packet(work,entry["packet"]) if entry["kind"]=="packet" else decode_request(work,entry["request"])
         # Exclude replays and suppressed identities before any hosted egress.
@@ -1216,10 +1223,19 @@ class Scheduler:
                     else:
                         try:
                             receipt=yield from acquire_steps(self.library,actor,command,before_commit=lambda:self._fence(lease))
-                        except NoCaptionTrack:
+                        except (NoCaptionTrack, YouTubeReplayPending) as exc:
                             if lease.definition.kind!="youtube" or not isinstance(value,AcquisitionRequest):
                                 raise
                             self._fence(lease)
+                            from .youtube import defer_acquisition, YouTubeSettings
+                            config=YouTubeSettings.model_validate(lease.definition.settings)
+                            if defer_acquisition(plan["cursor"],lease.cursor,entry["identity"]["external_id"],
+                                    value,_parse(entry["observed_at"]),entry["metadata"].get("published_at"),self.clock(),
+                                    replay=isinstance(exc,YouTubeReplayPending),interval_seconds=lease.definition.interval_seconds,
+                                    caption_delay_seconds=config.caption_delay_seconds):
+                                deferred.append(entry["request_id"])
+                                counts["deferred"]+=1
+                                continue
                             retry_id=entry["request_id"][:-64]+fingerprint([entry["request_id"],"missing_caption_retry"])
                             receipt=Staging(self.library).retain_failed(actor,collection,entry["request_id"],value,retry_request_id=retry_id)
                             if receipt is None:
@@ -1254,6 +1270,9 @@ class Scheduler:
         with self.db:
             self._fence(lease)
             accounting=_poll_counts(self._row(lease.instance_id)["counts"])
+            for request_id in deferred:
+                if "classifier" in plan:
+                    classifier.settle_audit(self.db,collection,actor.id,request_id,"deferred",now)
             window=accounting["window"]
             window["pages"]+=1
             if lease.author_key is not None:
