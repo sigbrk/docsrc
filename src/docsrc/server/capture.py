@@ -13,7 +13,7 @@ import shutil
 from typing import Annotated, Literal
 from uuid import UUID, uuid5, NAMESPACE_URL
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, field_validator
 
 from docsrc.acquisition.dispatch import resolve_profile, validate_request
 from docsrc.acquisition.images import validate_image
@@ -49,9 +49,38 @@ class Assessment(Strict):
     rationale: str | None=Field(default=None,max_length=2000)
 
 
+def valid_capture_tag(value: str) -> bool:
+    return len(value.encode())<=512 and bool(re.fullmatch(r"[^\s,#/\x00-\x1f\x7f]+(?:/[^\s,#/\x00-\x1f\x7f]+)*",value))
+
+
+def capture_tag_suggestions(lib: Library, actor: Actor, collection: str, *, vocabulary_only: bool) -> dict:
+    from docsrc.core.catalog import Catalog
+    actor.require(collection)
+    if not (actor.can_save or actor.can_stage):
+        raise AuthorizationError("tag suggestions require capture permission")
+    tags=[]
+    size=0
+    for tag in Catalog(lib).tag_suggestions(actor,collection,vocabulary_only=vocabulary_only):
+        if not valid_capture_tag(tag):
+            continue
+        # Response fits the extension's bounded API reader, including JSON encoding.
+        size+=len(json.dumps(tag,ensure_ascii=True))+2
+        if size>240000 or len(tags)>=4000:
+            return {"collection":collection,"tags":tags,"truncated":True}
+        tags.append(tag)
+    return {"collection":collection,"tags":tags,"truncated":False}
+
+
 class Context(Strict):
     user_note: str | None=Field(default=None,max_length=2000)
-    tags: list[ID]=Field(default_factory=list,max_length=20)
+    tags: list[str]=Field(default_factory=list,max_length=20)
+
+    @field_validator("tags")
+    @classmethod
+    def valid_tags(cls, tags: list[str]) -> list[str]:
+        if any(not valid_capture_tag(tag) for tag in tags):
+            raise ValueError("invalid capture tag path")
+        return tags
 
 
 class Snapshot(Strict):

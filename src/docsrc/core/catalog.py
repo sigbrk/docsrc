@@ -496,11 +496,7 @@ class Catalog:
             JOIN sources s ON s.id=c.source_id AND s.current_version_id=c.version_id
             JOIN versions v ON v.id=c.version_id
             WHERE s.collection=? AND s.visibility='active') WHERE rank=1""",(collection,))},key=str.casefold)
-        tags={row["tag"] for row in self.tags(actor,collection,include_descendants=True)["items"]}
-        tags.update(self.vocabulary(actor,collection))
-        tags.update(row[0] for row in self.db.execute("SELECT path FROM semantic_topics WHERE collection=?",(collection,)))
-        # Include selectable ancestor paths of defined but unassigned tags.
-        tags.update("/".join(parts[:i]) for tag in tuple(tags) for parts in [tag.split("/")] for i in range(1,len(parts)))
+        tags=self.tag_suggestions(actor,collection)
         available_kinds=[r[0] for r in self.db.execute("""SELECT DISTINCT c.kind FROM library_catalog c
             JOIN sources s ON s.id=c.source_id AND s.current_version_id=c.version_id
             WHERE s.collection=? AND s.visibility='active'""",(collection,))]
@@ -557,6 +553,18 @@ class Catalog:
         return {"items":[dict(row) for row in rows if row["tag"] is not None],
                 "source_count":next(row["sources"] for row in rows if row["tag"] is None),
                 "unindexed":self.missing_count(actor,collection)}
+
+    def tag_suggestions(self, actor: Actor, collection: str, *, vocabulary_only: bool = False) -> list[str]:
+        """Names only; no source counts, document identities or unscoped tags."""
+        tags=set(self.vocabulary(actor,collection))
+        if not vocabulary_only:
+            tags.update(row[0] for row in self.db.execute("""SELECT DISTINCT t.tag
+                FROM library_tags t JOIN library_catalog c ON c.source_id=t.source_id
+                JOIN sources s ON s.id=c.source_id AND s.current_version_id=c.version_id
+                WHERE s.collection=? AND s.visibility='active'""",(collection,)))
+            tags.update(row[0] for row in self.db.execute("SELECT path FROM semantic_topics WHERE collection=?",(collection,)))
+        tags.update("/".join(parts[:i]) for tag in tuple(tags) for parts in [tag.split("/")] for i in range(1,len(parts)))
+        return sorted(tags,key=lambda tag:(tag.casefold(),tag))
 
     def vocabulary(self, actor: Actor, collection: str = "reference") -> tuple[str, ...]:
         actor.require(collection)

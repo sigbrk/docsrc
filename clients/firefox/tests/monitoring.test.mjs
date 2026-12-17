@@ -15,12 +15,14 @@ test('Only supported X author profiles are detected',()=>{
 });
 test('Author display name and handle appear once in the shared source heading',()=>{
     const p=monitorProfile('https://x.com/Example');
-    assert.equal(profileTitle('Example Writer (@Example) / X',p),'Example Writer · @Example');
+    assert.equal(profileTitle('(1) Example Writer (@Example) / X',p),'Example Writer · @Example');
     assert.equal(profileTitle('@example / X',p),'@Example');
     assert.equal(profileTitle('Example',p),'@Example');
 });
 test('Monitoring rejects arbitrary routes and missing destination binding',async()=>{
     const opts={base:'http://127.0.0.1:8765',development:true,destination:'reference',dashboardPath:'/',publicDefault:false};
+    await assert.rejects(request(opts,'','/api/v2/capture-tags'),/Missing verified/);
+    await assert.rejects(request(opts,'','/api/v2/capture-tags','{}'),/body limit/);
     await assert.rejects(request(opts,'','/api/v2/connectors/configure','{}'),/Disallowed/);
     await assert.rejects(request(opts,'','/api/v2/monitoring/twitter/Author'),/Missing verified/);
     await assert.rejects(request(opts,'','/api/v2/monitoring/twitter/Author/status'),/Disallowed/);

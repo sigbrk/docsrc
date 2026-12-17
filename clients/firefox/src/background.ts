@@ -1,4 +1,4 @@
-import { type Options, type Capabilities, type Receipt, type Target, type Mode, type Observation, validateOptions, validateToken, permissionPattern, dashboardUrl, uuid, obj, envelope, safeId, fail, LIMITS, byteLength } from './contracts.js';
+import { type Options, type Capabilities, type Receipt, type Target, type Mode, type Observation, validateOptions, validateToken, permissionPattern, dashboardUrl, uuid, obj, envelope, safeId, safeCaptureTag, fail, LIMITS, byteLength } from './contracts.js';
 import { discover, send, status, byRequest, ApiError, checkPermissions, request } from './api.js';
 import { inspectTab, extract, locatorObservation } from './extraction.js';
 import { monitorProfile, monitoringPath, monitoringResult } from './monitoring.js';
@@ -280,7 +280,7 @@ async function contextAction(info: MenuInfo, tab?: Tab) {
         t = await inspectTab(tab, mode);
         if (info.pageUrl && tab.url !== info.pageUrl)
             t = { mode, error: 'The selected tab navigated.' };
-        if (t.url && mode === 'selection') {
+        if (t.url && mode === 'selection' && !monitorProfile(t.url)) {
             try {
                 t.observation = await extract(t, mode, 'unknown');
             }
@@ -349,6 +349,15 @@ async function dispatch(message:unknown,sender:Sender) {
             if(mode!=='auto'&&mode!=='page'&&mode!=='selection') fail('Invalid extraction mode.');
             if(s!=='public'&&s!=='restricted'&&s!=='unknown') fail('Invalid sensitivity.');
             return extract(target as unknown as Target,mode,s,a.capabilities.limits);
+        }
+        case 'captureTags': {
+            const {server,opts,a}=await requireConnection();
+            if(m.profileId!==server.id||m.viewBinding!==a.binding) fail('Destination changed. Reopen tag suggestions.');
+            if(!a.capabilities.captureTags) fail('Update the Docsrc server to enable tag suggestions.');
+            const r=obj((await request(opts,a.token,'/api/v2/capture-tags')).data);
+            if(r.collection!==opts.destination||!Array.isArray(r.tags)||r.tags.length>4000||typeof r.truncated!=='boolean')
+                fail('Invalid or mismatched tag suggestions.');
+            return {tags:r.tags.map(safeCaptureTag),truncated:r.truncated};
         }
         case 'inspectAuthor':
         case 'saveAuthor': {

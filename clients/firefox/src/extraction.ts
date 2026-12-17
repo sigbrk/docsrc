@@ -1,3 +1,4 @@
+import { monitorProfile } from './author-profile.js';
 import { locator, recognize, utf8Cut, validateObservation, LIMITS, type Observation, type Target, type Mode, type Snapshot, type Bounds } from './contracts.js';
 /* Self-contained function: Firefox serializes it into an isolated content world.
    No imports, network access, HTML serialization, cloned DOM, or remote libraries. */
@@ -191,6 +192,8 @@ async function tabLocator(tab: Tab): Promise<string> {
 export async function inspectTab(tab: Tab, mode: Mode, frame = 0): Promise<Target> { if (tab.incognito || tab.id === undefined || frame !== 0)
     return { mode, error: 'Private windows and subframes are not supported.' }; if (!tab.url)
     return { mode, error: 'The tab does not expose a locator. Use authorized content-only input.' }; try {
+    const profile=monitorProfile(tab.url);
+    if(profile) return {tabId:tab.id,url:profile.url,title:utf8Cut(tab.title||'',LIMITS.title),mode};
     const o = locatorObservation(await tabLocator(tab), tab.title || '');
     const t: Target = { tabId: tab.id, url: o.locator, title: o.metadata.title, mode, observation: o };
     try {
@@ -215,6 +218,7 @@ export async function extract(target: Target, mode: Mode, sensitivity: string, l
     const tab = await browser.tabs.get(target.tabId);
     if (tab.incognito || !tab.url || await tabLocator(tab) !== target.url)
         throw Error('Selected tab navigated or closed. Reopen capture.');
+    if (monitorProfile(target.url)) throw Error('Open Docsrc on the author profile to monitor it, or open an individual post to capture it.');
     const base = locatorObservation(target.url, target.title);
     const selected = mode === 'selection';
     const profile = base.profile_hint;

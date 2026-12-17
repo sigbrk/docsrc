@@ -13,7 +13,7 @@ export async function request(options: Options, token: string, path: string, bod
     data: unknown;
 }> {
     const monitoring = /^\/api\/v2\/monitoring\/twitter\/[A-Za-z0-9_]{1,15}$/.test(path);
-    if (!monitoring && path !== ROUTES.capabilities && path !== ROUTES.captures && !/^\/api\/v2\/captures\/(?:by-request\/)?[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(path))
+    if (!monitoring && path !== ROUTES.capabilities && path !== ROUTES.captures && path !== '/api/v2/capture-tags' && !/^\/api\/v2\/captures\/(?:by-request\/)?[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(path))
         fail('Disallowed API route.');
     if (body !== undefined && (!monitoring && path !== ROUTES.captures || byteLength(body) > (monitoring ? 131072 : 2097152)))
         fail('Disallowed submission route or body limit.');

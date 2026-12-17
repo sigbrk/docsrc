@@ -8,7 +8,7 @@ from playwright.sync_api import sync_playwright, expect
 
 root = Path(__file__).resolve().parents[1] / 'dist'
 capabilities = {
-    'version': 1, 'destinations': [{'id': 'fixture.reference', 'label': 'Fixture',
+    'version': 2, 'captureTags': True, 'destinations': [{'id': 'fixture.reference', 'label': 'Fixture',
     'profiles': ['generic', 'content'], 'intents': ['link_only', 'content_only'],
     'acquisition': ['none'], 'assessment': False, 'handling': ['retain','stage'],
     'sensitivity': ['unknown', 'restricted', 'public']}], 'limits': {},
@@ -27,9 +27,12 @@ with sync_playwright() as pw:
         messages.append(message['type'])
         if message['type'] == 'target':
             return {'ok': True, 'value': {'mode': 'bookmark', 'url': 'https://example.org/article', 'title': 'Fixture'}}
+        if message['type'] == 'captureTags':
+            assert message['viewBinding']=='fixture-binding' and message['profileId']=='fixture'
+            return {'ok':True,'value':{'tags':['research/ai','finance','research'],'truncated':False}}
         if message['type'] == 'submit':
             draft=message['draft']
-            assert draft['note']=='Draft survives refresh' and draft['tags']==['research']
+            assert draft['note']=='Draft survives refresh' and draft['tags']==['research/ai','finance']
             assert draft['confidence']=='unassessed' and draft['rationale']=='' and draft['handling']=='stage'
         if message['type'] == 'refresh':
             entry.update(outcome={'label': 'Saved', 'detail': 'Bookmark committed; no source retrieval.'})
@@ -64,7 +67,15 @@ with sync_playwright() as pw:
     expect(page.locator('.receipt-detail')).to_contain_text('Last known: Saved')
     expect(page.locator('#note')).to_have_value('Draft survives refresh')
     assert messages == ['state','target','refresh','refresh'], messages
-    page.locator('#tags').fill('research')
+    page.locator('#tags').fill('research/a')
+    expect(page.locator('#tagSuggestions')).to_be_visible()
+    page.locator('#tags').press('ArrowDown')
+    page.locator('#tags').press('Enter')
+    expect(page.locator('#tags')).to_have_value('research/ai, ')
+    page.locator('#tags').fill('research/ai, fin')
+    page.get_by_role('option',name='finance',exact=True).click()
+    expect(page.locator('#tags')).to_have_value('research/ai, finance, ')
+    assert messages.count('captureTags')==1
     expect(page.locator('#stageSubmit')).to_have_text('Send to staging')
     page.locator('#stageSubmit').click()
     expect(page.locator('#sourcePanel')).to_be_hidden()
