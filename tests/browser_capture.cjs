@@ -553,6 +553,7 @@ async function assertConnectorPanels(group,watchList){
     await subCard.getByRole("heading",{name:"Substack",exact:true}).waitFor();
     const subTab=connectorTabs.getByRole("tab",{name:"Substack",exact:true});
     await subTab.click();
+    await assertConnectorPanels(subCard,true);
     const subConfig=()=>cli("connectors","list").items.find(x=>x.definition.kind==="substack");
     assert.equal(subConfig().enabled,false);
     assert.equal(subConfig().definition.settings.feeds[0].endpoint,"https://fixture.substack.com/feed");
@@ -575,7 +576,7 @@ async function assertConnectorPanels(group,watchList){
     await page.getByLabel("Author processing",{exact:true}).selectOption("automatic");
     await page.getByRole("button",{name:"Save connector",exact:true}).click();
     await page.locator("#connector-list").getByRole("heading",{name:"RSS",exact:true}).waitFor();
-    await assertConnectorPanels(page.locator('#connector-list > [data-connector-kind="rss"]'),false);
+    await assertConnectorPanels(page.locator('#connector-list > [data-connector-kind="rss"]'),true);
     const feed=cli("connectors","list").items[0];
     assert.equal(feed.enabled,false);
     assert.equal(feed.definition.settings.feeds[0].author_overrides["fixture author"].admission,"automatic");
