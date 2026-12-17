@@ -645,14 +645,15 @@ async function waitUntil(check, description, timeout=30000) {
       finishFirstPoll();
       await busyAuthor.getByRole("button",{name:"Poll now",exact:true}).and(page.locator(":enabled")).waitFor();
       assert.equal(pollCalls,2);
-      assert.equal(await busyAuthor.locator("details").count(),0);
-      const summary=busyAuthor.locator(".connector-window-summary");
+      const summary=busyAuthor.locator("details.connector-window-summary");
       await summary.filter({hasText:"Last backfill"}).waitFor();
-      assert.ok((await summary.textContent()).includes("2 completed pages"));
-      assert.ok((await summary.textContent()).includes("3 saved · 0 already processed"));
+      assert.equal(await summary.count(),1);
+      assert.ok((await summary.locator("summary").textContent()).includes("2 pages · 3 processed"));
+      if(!await summary.evaluate(el=>el.open))await summary.locator("summary").click();
+      assert.ok((await summary.locator(".window-details").textContent()).includes("3 saved · 0 already processed"));
       assert.ok(!(await summary.textContent()).includes("Last completed page:"));
       assert.equal(await busyAuthor.locator(".count-strip").count(),1);
-      assert.equal(await twitterRow.getByText("Collection reliability",{exact:true}).count(),1);
+      assert.equal(await twitterRow.locator(".connector-overview-grid").getByText("Collection reliability",{exact:true}).count(),1);
       assert.equal(await twitterRow.getByText("Collection watch-list totals",{exact:true}).count(),0);
       assert.equal(await busyAuthor.getByText("Recorded author intake",{exact:true}).count(),0);
       // The header must surface a background failure even if a different
@@ -686,7 +687,7 @@ async function waitUntil(check, description, timeout=30000) {
         await route.fulfill({response,json:data});
       });
       await networkStatus.getByText("Polling errors",{exact:true}).waitFor();
-      const metrics=twitterRow.locator(".connector-collection-metrics");
+      const metrics=twitterRow.locator(".connector-overview-grid > .connector-collection-metrics");
       await metrics.getByText("Collection reliability",{exact:true}).waitFor();
       const overview=twitterRow.locator(".connector-overview-grid");
       assert.ok(await overview.evaluate(el=>{
@@ -699,7 +700,7 @@ async function waitUntil(check, description, timeout=30000) {
         assert.equal(await metric.locator("strong").textContent(),count);
       }
       assert.ok((await metrics.textContent()).includes("4 / 6"));
-      assert.ok((await metrics.textContent()).includes("Accepted · 67%"));
+      assert.equal(await metrics.locator(".connector-accepted-metric strong").textContent(),"4 / 6 (67%)");
       assert.ok((await metrics.locator(".connector-accepted-metric").textContent()).includes("1 saved only · 2 saved & forwarded · 1 forwarded only"));
       assert.ok((await busyAuthor.textContent()).includes("2 / 3"));
       assert.equal(await metrics.getByText("Settled",{exact:true}).count(),0);
@@ -718,7 +719,7 @@ async function waitUntil(check, description, timeout=30000) {
       assert.ok((await networkStatus.textContent()).includes("1 of 2 authors with unresolved poll errors"));
       assert.ok((await networkStatus.textContent()).includes("Coverage overdue"));
       assert.ok((await networkStatus.textContent()).includes("3 consecutive failures (@Fixture)"));
-      assert.ok((await networkStatus.textContent()).includes("Retry for @Fixture: Due · 1h 30m overdue"));
+      assert.equal(await networkStatus.locator(".connector-last-error").count(),0);
       assert.ok(!(await networkStatus.textContent()).includes("Scheduled retry"));
       assert.ok(!(await networkStatus.textContent()).includes("Transport outcomes"));
       assert.ok(!(await metrics.textContent()).includes("excluding replays"));
@@ -755,8 +756,8 @@ async function waitUntil(check, description, timeout=30000) {
       await activityChart.locator(".connector-activity-column").last().click();
       await hourDetail.getByText(/Current slot/).waitFor();
       await hourDetail.getByText("No errors recorded in this slot.",{exact:true}).waitFor();
-      assert.ok((await networkStatus.textContent()).includes("timeline provider returned invalid JSON"));
-      assert.ok((await networkStatus.textContent()).includes("@fixture"));
+      assert.ok((await busyAuthor.locator(".connector-author-error").textContent()).includes("Provider returned an invalid or incomplete page."));
+      assert.equal(await networkStatus.locator(".connector-last-error").count(),0);
       assert.equal(await networkStatus.locator(".connector-facts").getByText(await page.evaluate(s=>shortDate(s),stamp),{exact:true}).count(),1);
       health={...health,provider_backoff_until:new Date(Date.now()+120000).toISOString()};
       await networkStatus.getByText("Provider backoff",{exact:true}).waitFor();
@@ -767,8 +768,9 @@ async function waitUntil(check, description, timeout=30000) {
       health={...health,provider_pause_until:null,authors:health.authors.map(a=>({...a,error_code:null,
         failure_count:0,last_success:stamp,overdue_seconds:0}))};
       await networkStatus.getByText("OK",{exact:true}).waitFor();
-      assert.ok((await networkStatus.textContent()).includes("Last recorded error"));
-      assert.ok((await networkStatus.textContent()).includes("timeline provider returned invalid JSON"));
+      assert.equal(await busyAuthor.locator(".connector-author-error").count(),0);
+      await failedColumn.click();
+      assert.ok((await hourDetail.textContent()).includes("@fixture — timeline provider returned invalid JSON"));
       // Running polls leave policy and author edits enabled; duplicate
       // polling and connector deletion still respect the active lease.
       await page.unroute(pollPath);
