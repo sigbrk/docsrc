@@ -242,7 +242,8 @@ async function waitUntil(check, description, timeout=30000) {
       assert.equal(await input.inputValue(),value);
       assert.equal(await input.getAttribute("min"),lower);
     }
-    assert.equal(await editor.getByLabel("Replies",{exact:true}).inputValue(),"selective");
+    // Archive-all sources bypass relevance classification and expose Yes/No.
+    assert.equal(await editor.getByLabel("Replies",{exact:true}).inputValue(),"normal");
     assert.equal(await editor.getByLabel("Pages per account",{exact:true}).count(),0);
     assert.equal(await editor.getByLabel("Posts per page",{exact:true}).count(),0);
     assert.equal(await editor.getByLabel("Author backfill days",{exact:true}).isVisible(),false);
@@ -262,7 +263,7 @@ async function waitUntil(check, description, timeout=30000) {
     assert.equal(await editor.getByLabel("Display name (optional)",{exact:true}).count(),0);
     await page.locator("#connector-editor").getByLabel("Author profile URL",{exact:true}).fill("https://twitter.com/fixture/media?si=x#top");
     await page.locator("#connector-editor").getByLabel("Download media",{exact:true}).selectOption("none");
-    await page.locator("#connector-editor").getByLabel("Replies",{exact:true}).selectOption("selective");
+    assert.equal(await editor.getByLabel("Replies",{exact:true}).inputValue(),"normal");
     // Verify the new author form sends only the monitoring reason. Seed an
     // explicitly authored old research-interest value to exercise consolidation.
     const configurePath="**/api/v2/collections/reference/connectors/configure";
@@ -344,7 +345,7 @@ async function waitUntil(check, description, timeout=30000) {
     for(const name of ["Author initial collection","Author backfill days"])
       assert.equal(await authorInline.getByLabel(name,{exact:true}).isDisabled(),true,name+" is locked");
     assert.equal(await authorInline.getByLabel("Replies",{exact:true}).isDisabled(),false);
-    assert.equal(await authorInline.getByLabel("Replies",{exact:true}).inputValue(),"selective");
+    assert.equal(await authorInline.getByLabel("Replies",{exact:true}).inputValue(),"normal");
     assert.equal(await authorInline.getByLabel("Monitor author",{exact:true}).count(),0);
     assert.equal(await authorInline.getByRole("button",{name:"Correct handle capitalization",exact:true}).count(),0);
     assert.equal(await authorInline.locator(".provider-rows>fieldset").evaluate(el=>getComputedStyle(el).borderWidth),"0px");
@@ -361,6 +362,7 @@ async function waitUntil(check, description, timeout=30000) {
     assert.equal(await authorInline.getByLabel("Author processing",{exact:true}).evaluate(el=>getComputedStyle(el.parentElement).alignItems),"stretch");
     assert.equal(await authorInline.locator(".classifier-criteria").count(),0);
     await authorInline.getByLabel("Archive policy",{exact:true}).selectOption("all_relevant");
+    assert.equal(await authorInline.getByLabel("Replies",{exact:true}).inputValue(),"selective");
     await authorInline.getByText("Classification examples",{exact:true}).waitFor();
     assert.equal(await authorInline.getByLabel("Inherit negative examples",{exact:true}).count(),0);
     assert.equal(await authorInline.getByLabel("Inherit research interests",{exact:true}).count(),0);
