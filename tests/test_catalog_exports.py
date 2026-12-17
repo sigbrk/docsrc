@@ -65,8 +65,8 @@ class CatalogExportTest(unittest.TestCase):
             with db:db.execute("INSERT INTO collections VALUES ('private')")
             private=Actor("private",frozenset({"private"}),can_save=True)
             self.save(lib,"private",packet("private","Private","Private material",authors=("Private Author",),tags=("secret/topic",)),private,"private")
-            self.assertEqual(catalog.suggestions(LOCAL_OWNER),{"authors":["Alice"],"tags":["finance","finance/credit","unused","unused/topic"],"kinds":list(KINDS),"file_types":list(FILE_TYPES)})
-            self.assertEqual(catalog.suggestions(private,"private"),{"authors":["Private Author"],"tags":["secret","secret/topic"],"kinds":list(KINDS),"file_types":list(FILE_TYPES)})
+            self.assertEqual(catalog.suggestions(LOCAL_OWNER),{"authors":["Alice"],"tags":["finance","finance/credit","unused","unused/topic"],"kinds":list(KINDS),"file_types":list(FILE_TYPES),"available_kinds":["document"],"available_file_types":[".txt"]})
+            self.assertEqual(catalog.suggestions(private,"private"),{"authors":["Private Author"],"tags":["secret","secret/topic"],"kinds":list(KINDS),"file_types":list(FILE_TYPES),"available_kinds":["document"],"available_file_types":[".txt"]})
             with self.assertRaises(CoreError):
                 catalog.suggestions(private,"reference")
 
@@ -84,7 +84,10 @@ class CatalogExportTest(unittest.TestCase):
             book=replace(pdf,identity=SourceIdentity("file","book-pdf"),provenance=Provenance("native-pdf-book",datetime.now(timezone.utc)))
             first=self.save(lib,"pdf",pdf);second=self.save(lib,"book",book)
             self.save(lib,"plain",packet("plain","Plain","Plain text"))
-            names=catalog.suggestions(LOCAL_OWNER)["authors"]
+            suggestions=catalog.suggestions(LOCAL_OWNER)
+            self.assertEqual(set(suggestions["available_kinds"]),{"tweet","document","book"})
+            self.assertEqual(set(suggestions["available_file_types"]),{".pdf",".txt"})
+            names=suggestions["authors"]
             self.assertEqual(len(names),1)
             self.assertTrue(names[0].endswith("(@haremfinacer)"))
             self.assertEqual(len(catalog.search(LOCAL_OWNER,Selection(author=(names[0],)))["items"]),3)

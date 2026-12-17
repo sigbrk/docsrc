@@ -501,7 +501,16 @@ class Catalog:
         tags.update(row[0] for row in self.db.execute("SELECT path FROM semantic_topics WHERE collection=?",(collection,)))
         # Include selectable ancestor paths of defined but unassigned tags.
         tags.update("/".join(parts[:i]) for tag in tuple(tags) for parts in [tag.split("/")] for i in range(1,len(parts)))
-        return {"authors":authors,"tags":sorted(tags,key=str.casefold),"kinds":list(KINDS),"file_types":list(FILE_TYPES)}
+        available_kinds=[r[0] for r in self.db.execute("""SELECT DISTINCT c.kind FROM library_catalog c
+            JOIN sources s ON s.id=c.source_id AND s.current_version_id=c.version_id
+            WHERE s.collection=? AND s.visibility='active'""",(collection,))]
+        available_files=[r[0] for r in self.db.execute("""SELECT DISTINCT ext.value FROM sources s
+            JOIN library_catalog c ON c.source_id=s.id AND c.version_id=s.current_version_id
+            JOIN artifacts a ON a.version_id=s.current_version_id AND a.role='original'
+            JOIN json_each(?) ext ON substr(lower(a.name),-length(ext.value))=ext.value
+            WHERE s.collection=? AND s.visibility='active'""",(json.dumps(FILE_TYPES),collection))]
+        return {"authors":authors,"tags":sorted(tags,key=str.casefold),"kinds":list(KINDS),"file_types":list(FILE_TYPES),
+                "available_kinds":available_kinds,"available_file_types":available_files}
 
     def tags(self, actor: Actor, collection: str = "reference", *, tag_origin: str = "all",
              include_descendants: bool = False) -> dict:

@@ -62,12 +62,14 @@ with sync_playwright() as pw:
     classifier_panel=page.locator("#connector-classifier")
     assert classifier_panel.locator(".status-title").get_by_text("Enabled",exact=True).is_visible()
     facts=classifier_panel.locator(".connector-facts")
-    assert facts.get_by_text("Input tokens today",exact=True).is_visible()
-    assert facts.get_by_text("1,250",exact=True).is_visible()
-    assert facts.get_by_text("250",exact=True).is_visible()
+    assert facts.get_by_text("Input / output tokens today",exact=True).is_visible()
+    assert facts.get_by_text("1,250 / 250",exact=True).is_visible()
+    assert page.locator("#connector-collection-status .count-strip").is_visible()
     assert facts.get_by_text("Last run",exact=True).is_visible()
     classifier_panel.get_by_role("button",name="Classifier settings",exact=True).click()
     assert classifier_panel.get_by_role("button",name="Close settings",exact=True).get_attribute("aria-expanded")=="true"
+    page.locator("#classifier-model").fill("codex:gpt-6-luna")
+    assert "credits" in classifier_panel.locator(".token-credit-estimate").first.inner_text()
     classifier_panel.get_by_role("button",name="Close settings",exact=True).click()
     assert not classifier_panel.locator(".connector-inline-editor").count()
     connector=page.locator("#connector-list>section").first
@@ -343,7 +345,7 @@ with sync_playwright() as pw:
               correctionCalls.push(body);return {action:body.action,labels:{relevance:"irrelevant"}};
             }
             if(path.includes("/classifier-audit?"))return {items:[auditFixture],total:1,retention_days:14,next_offset:null};
-            if(path.endsWith("/staging/suggestions"))return {authors:["@fixturea","@fixtureb","@fixturec"],kinds:["tweet","publication"],file_types:[".pdf"]};
+            if(path.startsWith("/api/v2/staging/suggestions"))return {authors:["@fixturea","@fixtureb","@fixturec"],kinds:["tweet","publication"],file_types:[".pdf"],available_kinds:["tweet"],available_file_types:[]};
             if(path.includes("/test-undo")){otherCalls.push(body);return {};}
             if(path.startsWith("/api/v2/staging?")){
               if(discardCalls.length)throw Error("Simulated list refresh failure");
@@ -361,9 +363,14 @@ with sync_playwright() as pw:
     assert staging.locator("#stage-author").get_attribute("list")=="stage-author-options"
     assert staging.locator("#stage-author-options option").count()==3
     staging.locator("#stage-author").fill("@fixturea")
+    assert staging.locator("#stage-kind option[value=publication]").evaluate("(option)=>option.disabled")
+    assert staging.locator("#stage-kind option[value='file:.pdf']").evaluate("(option)=>option.disabled")
     staging.locator("#stage-kind").select_option("tweet")
     staging.get_by_role("button",name="Search",exact=True).click()
     assert staging.locator("#stage-match-count").inner_text()=="3 matching results"
+    staging.get_by_role("button",name="Clear author",exact=True).click()
+    staging.wait_for_function("stageApplied.author===''")
+    assert staging.locator("#stage-author").input_value()==""
     staging.get_by_role("button",name="Select all matching").click()
     staging.wait_for_function("selectedStage.size===3")
     assert staging.locator("#bulk").get_by_text("3 selected",exact=True).is_visible()

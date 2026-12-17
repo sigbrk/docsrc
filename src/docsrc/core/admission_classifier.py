@@ -128,7 +128,7 @@ AUDIT_OUTCOMES={
 
 
 def audit(library,actor: Actor,collection: str,*,days: int|None=None,
-          limit: int=25,offset: int=0,now: datetime|None=None,outcome: str="all",query: str="",author: str="",kind: str="") -> dict:
+          limit: int=25,offset: int=0,now: datetime|None=None,outcome: str="all",query: str="",author: str="",kind: str="",availability_only: bool=False) -> dict:
     actor.require(collection)
     if not actor.can_manage_identity or not actor.can_review:
         raise CoreError("classifier audit requires owner access")
@@ -215,6 +215,17 @@ def audit(library,actor: Actor,collection: str,*,days: int|None=None,
     args=(collection,cutoff,*([query.strip().lower()]*3),author,exact_handle,author,"https://x.com/"+author,author,
           "https://x.com/"+author+"/status/","https://twitter.com/"+author+"/status/",author,author,author,
           kind,kind,kind,kind,_stamp(instant))
+    if availability_only:
+        types=set()
+        for row in library.db.execute("SELECT evidence,author_key FROM ("+sql+")",args):
+            evidence=json.loads(row["evidence"])
+            kind=evidence.get("document_kind")
+            if not kind and (evidence.get("tweet_preview") or (row["author_key"] or "").lower().startswith("https://x.com/")
+                             or re.match(r"https://(?:x|twitter)\.com/[^/]+/status/",(evidence.get("source_url") or "").lower())):
+                kind="tweet"
+            if kind:types.add(kind)
+            types.update("file:"+ext for ext in evidence.get("file_types",[]))
+        return {"available_types":sorted(types)}
     rows=library.db.execute(sql+" ORDER BY a.acted_at DESC,a.actor,a.request_id LIMIT ? OFFSET ?",(*args,limit+1,offset)).fetchall()
     total=len(rows) if not offset and len(rows)<=limit else library.db.execute("SELECT count(*) FROM ("+sql+")",args).fetchone()[0]
     items=[]

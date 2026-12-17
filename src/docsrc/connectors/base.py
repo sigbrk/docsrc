@@ -99,6 +99,7 @@ class Discovery:
     resolved_policy: SourcePolicy | None = None
     monitoring_reason: str = ""
     author_key: str | None = None
+    post_type: Literal["post","reply"] | None = None
 
     def __post_init__(self) -> None:
         if not (self.provider_item_id and self.revision_key

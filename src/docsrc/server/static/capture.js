@@ -284,7 +284,22 @@ function append(parent, tag, text) {
   return element;
 }
 function button(parent,label,fn,kind="") {
-  const el=append(parent,"button",label);el.type="button";el.className=kind;el.onclick=report(fn);return el;
+  const el=append(parent,"button",label);el.type="button";el.className=kind;
+  if(/^(delete|discard|purge|revoke|withdraw|reject topic|reject globally|remove (author|account|example|subscription|source|tag|mapping|policy))\b/i.test(label))el.classList.add("danger");
+  el.onclick=report(fn);return el;
+}
+function clearableSearch(input,onClear=null){
+  if(input.parentElement.classList.contains("clearable-search"))return;
+  if(!input.hasAttribute("placeholder"))input.placeholder=" ";
+  const wrap=document.createElement("span");wrap.className="clearable-search";
+  input.before(wrap);wrap.append(input);
+  const clear=button(wrap,"×",()=>{
+    input.value="";input.dispatchEvent(new Event("input",{bubbles:true}));
+    input.dispatchEvent(new Event("change",{bubbles:true}));input.focus();
+    if(onClear)onClear();else input.form?.requestSubmit();
+  },"search-clear");
+  const name=input.getAttribute("aria-label")||input.closest("label")?.firstChild?.textContent.trim()||"search";
+  clear.setAttribute("aria-label","Clear "+name.toLowerCase());clear.title="Clear "+name.toLowerCase();
 }
 function panelToggleState(control,expanded,label,closeLabel){
   control.classList.add("panel-toggle");
@@ -396,7 +411,7 @@ function countsRow(parent,counts,labels={}) {
   if(!counts||!Object.keys(counts).length)return;
   const box=append(parent,"div","");box.className="count-strip";
   for(const [key,n] of Object.entries(counts)){
-    const metric=append(box,"div","");append(metric,"strong",formatNumber(n));append(metric,"span",labels[key]||humanLabel(key));
+    const metric=append(box,"div","");append(metric,"span",labels[key]||humanLabel(key));append(metric,"strong",formatNumber(n));
   }
 }
 function metricCard(parent,label,value,caption,tone,action) {
@@ -709,7 +724,7 @@ async function showPage(page) {
   void refreshNavigationCounts();
   if(page==="overview-page")await overview();
   else if(page==="capture-page")await captures();
-  else if(page==="staging-page"){void refreshSearchSuggestions("stage",selectedCollection);await list();}
+  else if(page==="staging-page"){await list();}
   else if(page==="library-page")await library();
   else if(page==="index-page"){await indexDashboard(true);await showIndexTab(activeIndexTab);}
   else if(page==="connectors-page")await connectors();
@@ -947,7 +962,7 @@ async function connectors() {
   const generation=++connectorLoad;
   connectorScheduler=null;connectorClassifier=null;classifierSignature="";readCollectionDraft=null;
   if(modelPickers.classifier){closeModelPicker(modelPickers.classifier);delete modelPickers.classifier;}
-  field("connector-scheduler-status").hidden=true;field("connector-classifier").hidden=true;
+  field("connector-scheduler-status").hidden=true;field("connector-classifier").hidden=true;field("connector-collection-status").hidden=true;
   const create=field("connector-new");
   create.disabled=true;
   connectorKinds=[];
@@ -1057,6 +1072,7 @@ function chooseClassificationExample(source,key,choose){
   const group=append(toolbar,"div","");group.className="toolbar";
   const search=append(toolbar,"form","");search.className="toolbar";
   const input=append(search,"input","");input.type="search";input.maxLength=200;input.placeholder="Search saved posts";input.setAttribute("aria-label","Search saved posts");
+  clearableSearch(input);
   const submit=append(search,"button","Search");submit.type="submit";
   const results=append(dialog,"div","");results.className="classification-example-results";
   const status=append(dialog,"p","");status.className="muted";status.setAttribute("role","status");
@@ -1266,7 +1282,7 @@ function renderConnectorClassifierContent(value){
   const usage=connectorClassifier.usage||{},last=connectorClassifier.last_run;
   const facts=[["Model",config.model],["Last run",last?shortDate(last.started_at):"Never"],
     ["Requests today",formatNumber(usage.requests||0)+" / "+formatNumber(config.daily_requests)],
-    ["Input tokens today",formatNumber(usage.input_tokens||0)],["Output tokens today",formatNumber(usage.output_tokens||0)]];
+    ["Input / output tokens today",formatNumber(usage.input_tokens||0)+" / "+formatNumber(usage.output_tokens||0)]];
   if(config.daily_cost_usd!=null)facts.push(["Estimated reserved cost","$"+Number(usage.reserved_cost||0).toFixed(3)+" / $"+config.daily_cost_usd]);
   connectorFacts(panel,facts);
   if(last?.error_code)quietText(panel,"Last classifier failure: "+humanLabel(last.error_code)).classList.add("warning-text");
@@ -1347,6 +1363,7 @@ function classifierEditor(parent){
   appendClassifierModel(model,config.model);
   const limits=classifierSection(form,"Inference limits"),daily=classifierSection(form,"Daily budget");
   const numeric={};
+  const budgetSliders={};
   for(const [key,label,min,max,display,host] of [
     ["batch_size","Items per batch",1,32,formatNumber,limits],
     ["max_item_bytes","Source text limit",512,65536,formatBytes,limits],
@@ -1354,7 +1371,40 @@ function classifierEditor(parent){
     ["max_output_tokens","Output tokens per batch",1024,16384,classifierTokenLabel,limits],
     ["daily_requests","Requests per day",1,10000,formatNumber,daily],
     ["daily_tokens","Reserved tokens per day",1024,100000000,classifierTokenLabel,daily]
-  ])numeric[key]=classifierSlider(host,label,powersOfTwo(min,max),config[key],display).read;
+  ]){
+    const slider=classifierSlider(host,label,powersOfTwo(min,max),config[key],display);
+    numeric[key]=slider.read;budgetSliders[key]=slider;
+  }
+  const estimates={},creditMeters={};
+  for(const key of ["max_input_tokens","max_output_tokens","daily_tokens"]){
+    const node=append(budgetSliders[key].input.parentElement,"span","");node.className="token-credit-estimate";
+    node.setAttribute("aria-live","polite");estimates[key]=node;
+    const bar=append(budgetSliders[key].input.parentElement,"progress","");bar.className="token-credit-meter";bar.max=17000;bar.value=0;
+    bar.setAttribute("aria-label","Estimated share of weekly Pro credits");creditMeters[key]=bar;
+  }
+  const creditHint=quietText(daily,"Estimated Pro $200 quota: 17,000 credits/week. Bounds assume no input caching; actual usage varies.");
+  creditHint.classList.add("classifier-wide");
+  const refreshCredits=()=>{
+    const modelId=field("classifier-model").value.trim(),model=modelId.split("@")[0].replace(/^codex:/,"");
+    const rates=modelId.startsWith("codex:")?({
+      "gpt-6.2-sol":[50,2.5,250],"gpt-6.1-terra":[25,1.25,125],"gpt-6-luna":[2.5,0.25,12.5]
+    })[model]:null;
+    const format=credits=>credits.toLocaleString(undefined,{maximumFractionDigits:3})+" credits · "+
+      (credits/170).toLocaleString(undefined,{maximumFractionDigits:3})+"% of weekly quota";
+    if(!rates){for(const node of Object.values(estimates))node.textContent="No estimate for this model.";for(const bar of Object.values(creditMeters))bar.hidden=true;return;}
+    for(const bar of Object.values(creditMeters))bar.hidden=false;
+    const [input,cached,output]=rates,ins=numeric.max_input_tokens(),outs=numeric.max_output_tokens(),calls=numeric.daily_requests();
+    const dailyTokens=Math.min(numeric.daily_tokens(),calls*(ins+outs));
+    const maxOutput=Math.min(dailyTokens,calls*outs);
+    const maxInput=dailyTokens-maxOutput;
+    estimates.max_input_tokens.textContent=format(ins*input/1e6)+" per batch ("+format(ins*cached/1e6)+" if fully cached)";
+    estimates.max_output_tokens.textContent=format(outs*output/1e6)+" per batch";
+    estimates.daily_tokens.textContent="Up to "+format((maxInput*input+maxOutput*output)/1e6)+" per day";
+    creditMeters.max_input_tokens.value=ins*input/1e6;
+    creditMeters.max_output_tokens.value=outs*output/1e6;
+    creditMeters.daily_tokens.value=(maxInput*input+maxOutput*output)/1e6;
+  };
+  form.addEventListener("input",refreshCredits);form.addEventListener("change",refreshCredits);refreshCredits();
   const cap=classifierSlider(daily,"Estimated daily cost limit",[null,...powersOfTwo(1/64,10000)],config.daily_cost_usd,
     v=>v==null?"Off":"$"+v.toLocaleString(undefined,{maximumFractionDigits:6}));
   numeric.daily_cost_usd=cap.read;
@@ -1713,14 +1763,24 @@ function connectorIntakeRow(parent,source,compact=false){
     const row=parent.querySelector(".count-strip:last-of-type");
     const metric=append(row,"div","");metric.className="connector-accepted-metric";
     const {accepted,discovered,unattributed}=acceptance;
+    append(metric,"span","Accepted");
     const rate=discovered?Math.round(100*accepted/discovered)+"%":"";
     append(metric,"strong",(unattributed?"≥":"")+formatNumber(accepted)+" / "+formatNumber(discovered)+(rate?" ("+(unattributed?"≥":"")+rate+")":""));
-    append(metric,"span","Accepted");
     append(metric,"span",acceptedBreakdown(acceptance));
     const reviewCounts=[[acceptance.discarded,"discarded"],[acceptance.pending_review,"awaiting review"],
       [acceptance.set_aside,"set aside"],[acceptance.evicted,"removed automatically"]]
       .filter(([count])=>count>0).map(([count,label])=>formatNumber(count)+" "+label);
     if(reviewCounts.length)append(metric,"span",reviewCounts.join(" · "));
+    if(acceptance.by_post_type){
+      const breakdown=append(metric,"div","");breakdown.className="acceptance-by-type";
+      for(const [key,label] of [["post","Posts"],["reply","Replies"],["unknown","Unknown"]]){
+        const typed=acceptance.by_post_type[key];
+        if(!typed||key==="unknown"&&!typed.discovered)continue;
+        const rate=typed.discovered?" ("+Math.round(100*typed.accepted/typed.discovered)+"%)":"";
+        append(breakdown,"span",label+": "+formatNumber(typed.accepted)+" / "+formatNumber(typed.discovered)+rate);
+      }
+      breakdown.title="Accepted / discovered revisions by verified focal post type. Older revisions without retained type evidence are Unknown.";
+    }
     metric.title="Accepted out of all discovered item revisions, including pending intake, pending reviews, duplicates and suppressed items in the denominator. Forwarded counts delivery admission or approval, not consumer acknowledgment."+
       (unattributed?" "+formatNumber(unattributed)+" older item revisions lack complete author attribution.":"");
   }
@@ -1765,8 +1825,26 @@ function closeConnectorEditor(){
 }
 function renderConnectors(items,force=false){return preserveViewport(()=>renderConnectorsContent(items,force));}
 const openPausedAuthors=new Set();
+function renderCollectionReliability(items){
+  const panel=field("connector-collection-status");
+  const total={intake_totals:{},intake_progress:{discovered:0,settled:0,pending:0},acceptance:{
+    accepted:0,discovered:0,unattributed:0,saved_only:0,saved_and_forwarded:0,forwarded_only:0,
+    discarded:0,pending_review:0,set_aside:0,evicted:0}};
+  for(const item of items){
+    for(const [key,n] of Object.entries(item.intake_totals||{}))
+      total.intake_totals[key]=(total.intake_totals[key]||0)+n;
+    for(const key of Object.keys(total.intake_progress))total.intake_progress[key]+=item.intake_progress?.[key]||0;
+    for(const key of Object.keys(total.acceptance))total.acceptance[key]+=item.acceptance?.[key]||0;
+  }
+  const signature=JSON.stringify(total);
+  if(panel.dataset.signature===signature&&!panel.hidden)return;
+  panel.dataset.signature=signature;panel.hidden=false;panel.replaceChildren();
+  append(panel,"h3","Collection reliability");
+  connectorIntakeRow(panel,total);
+  panel.title="Discovered item revisions across all configured connectors in this collection, including paused connectors.";
+}
 function renderConnectorsContent(items,force=false){
-  connectorItems=items;
+  connectorItems=items;renderCollectionReliability(items);
   // Never destroy a live inline form during the 1.5-second status refresh.
   // The last fetched snapshot is rendered as soon as the draft closes.
   if(connectorEditPanel?.isConnected&&connectorEditPanel.querySelector("form")||authorDrafts.size&&!force)return;
@@ -3148,7 +3226,7 @@ async function list(offset=0,refresh=false){
   if(appendPage&&(stageListBusy||offset!==stageNext))return;
   const generation=++stageGeneration,collection=selectedCollection,view=stageView;
   const target=refresh?Math.max(25,stageLoaded):25;
-  if(!appendPage&&!refresh){resetStagePagination();stagePending=false;}
+  if(!appendPage&&!refresh){resetStagePagination();stagePending=false;void refreshSearchSuggestions("stage",collection);}
   stageListBusy=true;syncStagePagination();syncStageSelection();
   const current=()=>generation===stageGeneration&&collection===selectedCollection&&activePage==="staging-page"&&stageView===view;
   const params=stageQuery(audit?{}:{state:view});
@@ -3725,7 +3803,7 @@ function contentDisclosure(parent,label,path,initial=null){
       content.replaceChildren();quietText(content,error.message+" Close and reopen to retry.");
     }finally{if(generation===revision)content.removeAttribute("aria-busy");}
   },"quiet");
-  toggle.setAttribute("aria-expanded","false");
+  toggle.classList.add("disclosure-trigger");toggle.setAttribute("aria-expanded","false");
   const content=append(block,"div","");content.hidden=true;let revision=0;
   if(initial){
     content.hidden=false;toggle.textContent="Hide content";toggle.setAttribute("aria-expanded","true");
@@ -4214,28 +4292,38 @@ const libraryObserver=new IntersectionObserver(entries=>{
   if(entries.some(e=>e.isIntersecting))maybeLoadMoreLibrary();
 },{rootMargin:"0px 0px 200px 0px"});
 libraryObserver.observe(field("library-sentinel"));
+function renderTypeOptions(types,data,selected=types.value){
+  const labels={tweet:"Tweets",book:"Books",website:"Web pages",document:"Documents",clipping:"Clippings",image:"Images",
+    transcript:"Transcripts",publication:"Publications",feed:"Feed items",bookmark:"Bookmarks",other:"Other"};
+  if(!data.kinds||!data.file_types)return;
+  types.replaceChildren(new Option("All types",""));
+  const available=new Set([...(data.available_kinds||data.kinds),...(data.available_file_types||data.file_types).map(ext=>"file:"+ext)]);
+  for(const [label,options] of [["Document categories",data.kinds.map(k=>[labels[k]||humanLabel(k),k])],
+    ["Original file formats",data.file_types.map(ext=>[ext.slice(1).toUpperCase(),"file:"+ext])]]){
+    const group=append(types,"optgroup","");group.label=label;
+    for(const [name,value] of options){
+      const option=new Option(name,value);option.disabled=!available.has(value);group.append(option);
+    }
+  }
+  if(types.id==="index-kind"&&selected==="__saved__")types.append(new Option("Saved types: "+(indexInheritedScope?.kind||[]).join(", "),"__saved__"));
+  if([...types.options].some(o=>o.value===selected))types.value=selected;
+}
+let suggestionEpoch=0;
 async function refreshSearchSuggestions(prefix,collection){
-  const staging=prefix==="stage",page=staging?"staging-page":"library-page";
-  const authors=field(prefix+"-author-options");
-  if(authors.dataset.collection!==collection){
+  const staging=prefix==="stage",index=prefix==="index",page=staging?"staging-page":index?"index-page":"library-page";
+  const authors=index?null:field(prefix+"-author-options"),epoch=++suggestionEpoch;
+  if(authors&&authors.dataset.collection!==collection){
     authors.replaceChildren();authors.dataset.collection=collection;
     if(!staging)field("library-tag-options").replaceChildren();
   }
   try{
-    const data=await call(staging?"/api/v2/staging/suggestions":"/api/v2/library/suggestions");
-    if(collection!==selectedCollection||activePage!==page)return;
-    const types=field(prefix+"-kind"),selected=types.value||(staging?stageApplied.kind:"");
-    const labels={tweet:"Tweets",book:"Books",website:"Web pages",document:"Documents",clipping:"Clippings",image:"Images",
-      transcript:"Transcripts",publication:"Publications",feed:"Feed items",bookmark:"Bookmarks",other:"Other"};
-    if(data.kinds&&data.file_types){
-      types.replaceChildren(new Option("All types",""));
-      for(const [label,options] of [["Document categories",data.kinds.map(k=>[labels[k]||humanLabel(k),k])],
-        ["Original file formats",data.file_types.map(ext=>[ext.slice(1).toUpperCase(),"file:"+ext])]]){
-        const group=append(types,"optgroup","");group.label=label;
-        for(const [name,value] of options)group.append(new Option(name,value));
-      }
-      if([...types.options].some(o=>o.value===selected))types.value=selected;
-    }
+    const params=staging?new URLSearchParams({state:stageView,...(stageView==="audit"?{
+      days:field("classifier-audit-days").value,outcome:field("classifier-audit-outcome").value}:{})}):null;
+    const data=await call(staging?"/api/v2/staging/suggestions?"+params:"/api/v2/library/suggestions");
+    if(epoch!==suggestionEpoch||collection!==selectedCollection||activePage!==page)return;
+    const types=field(prefix+"-kind"),selected=types.value||(staging&&types.options.length===1?stageApplied.kind:"");
+    renderTypeOptions(types,data,selected);
+    if(index)return;
     for(const [id,values] of [[prefix+"-author-options",data.authors],...(!staging?[["library-tag-options",data.tags]]:[])]){
       const list=field(id);
       list.replaceChildren(...[...new Set(values||[])].map(v=>{const option=document.createElement("option");option.value=v;if(id.endsWith("-author-options")&&data.author_labels?.[v])option.label=data.author_labels[v];return option;}));
@@ -4651,6 +4739,10 @@ function indexTable(panel,headers,rows) {
   for(const row of rows){const tr=append(body,"tr","");for(const value of row)append(tr,"td",String(value??"—"));}
 }
 let indexInheritedScope=null,indexConfigCollection=null;
+function indexDesiredKind(){
+  const kinds=indexInheritedScope?.kind||[];
+  return kinds.length>1?"__saved__":kinds[0]||"";
+}
 function loadIndexConfig(scheduleOnly=false) {
   const schedule=indexState?.schedule;
   const manual=scheduleOnly?null:indexState?.manual_config;
@@ -4658,6 +4750,9 @@ function loadIndexConfig(scheduleOnly=false) {
   indexFormRevision=schedule?.revision||0;
   indexConfigCollection=browserSession?.installation+":"+selectedCollection;
   indexInheritedScope=s?.selector||null;
+  const typePicker=field("index-kind"),desired=indexDesiredKind();
+  if(![...typePicker.options].some(o=>o.value===desired))typePicker.append(new Option(desired==="__saved__"?"Saved types: "+s.selector.kind.join(", "):humanLabel(desired),desired));
+  typePicker.value=desired;
   setModelSelection("index",s?.model||"codex");
   field("index-authors").value=(s?.selector.author||[]).join("\n");
   field("index-tags").value=(s?.selector.tags||[]).join("\n");
@@ -4680,7 +4775,7 @@ function scopeOptions() {
   // Manual preferences are independent of schedule revision changes.
   const prior=indexInheritedScope;
   return {author:linesOf("index-authors"),tags:linesOf("index-tags"),
-    kind:prior?.kind||[],since:prior?.since||null,until:prior?.until||null,
+    kind:field("index-kind").value==="__saved__"?prior?.kind||[]:field("index-kind").value?[field("index-kind").value]:[],since:prior?.since||null,until:prior?.until||null,
     all_sources:field("index-all").checked};
 }
 function batchOptions() {
@@ -4688,14 +4783,14 @@ function batchOptions() {
 }
 function markScopeUnchecked(){
   const scope=scopeOptions(),extra=field("index-extra-scope");
-  const parts=[scope.kind.length?"Kinds: "+scope.kind.join(", "):"",scope.since?"Since "+scope.since:"",scope.until?"Until "+scope.until:""].filter(Boolean);
+  const parts=[scope.since?"Since "+scope.since:"",scope.until?"Until "+scope.until:""].filter(Boolean);
   extra.hidden=!parts.length;extra.textContent=parts.length?"Also using saved selection filters: "+parts.join(" · "):"";
   field("index-scope-result").textContent="Check matching sources before running.";
 }
 async function checkIndexScope(scope=scopeOptions()){
   const any=scope.author.length||scope.tags.length||scope.kind.length||scope.since||scope.until;
   if(scope.all_sources&&any)throw Error("Clear the source filters or uncheck all sources.");
-  if(!scope.all_sources&&!any)throw Error("Choose an author or tag, or explicitly select all sources.");
+  if(!scope.all_sources&&!any)throw Error("Choose a source filter, or explicitly select all sources.");
   const result=await call(indexEndpoint("scope"),scope);
   const el=field("index-scope-result");el.replaceChildren();
   if(result.catalog_missing)badge(el,result.catalog_missing+" catalog projections need reconciliation","warn");
@@ -4706,7 +4801,8 @@ async function checkIndexScope(scope=scopeOptions()){
     (result.awaiting_reindex_review?" · "+formatNumber(result.awaiting_reindex_review)+" awaiting reindex review":""));
   return result;
 }
-for(const id of ["index-authors","index-tags","index-all"])field(id).addEventListener("input",markScopeUnchecked);
+for(const id of ["index-authors","index-tags","index-all","index-kind"])field(id).addEventListener("input",markScopeUnchecked);
+field("index-kind").addEventListener("change",()=>{if(field("index-kind").value)field("index-all").checked=false;markScopeUnchecked();});
 field("index-author-pick").onchange=()=>{
   const pick=field("index-author-pick");
   if(!pick.value)return;
@@ -4764,7 +4860,7 @@ function runMetrics(parent,items){
   for(const [label,value,emphasis] of items){
     const metric=append(box,"div","");
     if(emphasis)metric.className="run-count-metric";
-    append(metric,"strong",value);append(metric,"span",label);
+    append(metric,"span",label);append(metric,"strong",value);
   }
 }
 let historyRequest=0;
@@ -5742,6 +5838,7 @@ async function indexDashboard(load=false) {
   if(indexSignature!==nextSignature){field("dossier-detail").replaceChildren();clearReindexHistory();}
   indexSignature=nextSignature;
   if(load&&indexConfigCollection!==browserSession?.installation+":"+selectedCollection)loadIndexConfig();
+  void refreshSearchSuggestions("index",selectedCollection);
   await Promise.all([authorCoverage(),taxonomyPanel(),dossierPanel()]);
 }
 field("index-refresh").onclick=report(async()=>{if(!await canReloadReview())return;await indexDashboard(false);if(activeIndexTab==="index-review-view")await reviewPanel();if(activeIndexTab==="index-author-view")await authorIdentityReview(0);});
@@ -5898,4 +5995,10 @@ window.addEventListener("focus",()=>{
   if(browserSession&&Date.now()-browserSession.checkedAt>15000)void checkBrowserSession(true);
 });
 window.addEventListener("online",()=>{void checkBrowserSession(true);});
+// Search clears submit the existing search form or reapply the live filter.
+for(const id of ["stage-keyword","stage-author","library-keyword","library-author","library-tag","library-since","library-until",
+  "research-query","research-author","research-topic","research-since","research-until","author-review-query","semantic-review-query"])
+  clearableSearch(field(id));
+for(const id of ["library-tag-search","index-topic-filter"])clearableSearch(field(id),()=>{});
+for(const id of ["index-authors","index-tags"])clearableSearch(field(id),markScopeUnchecked);
 void startDashboard();

@@ -50,7 +50,7 @@ button.primary:hover{background:var(--accent-hover);border-color:var(--accent-ho
 /* Secondary actions remain visibly bordered, including in the dark theme. */
 button.quiet{background:transparent;border-color:var(--border-strong);color:var(--muted)}
 button.quiet:hover{color:var(--text);background:var(--surface-3);border-color:var(--accent)}
-button.danger{color:var(--danger);border-color:var(--border)}
+button.danger{color:var(--danger);border-color:color-mix(in srgb,var(--danger) 55%,var(--border))}
 button.danger:hover,button.danger.solid{background:var(--danger-soft);border-color:var(--danger);color:var(--danger)}
 input,select,textarea{background:var(--surface-2)}
 input::placeholder,textarea::placeholder{color:var(--muted);opacity:.8}
@@ -150,11 +150,11 @@ fieldset textarea{width:min(100%,620px)}
 .detail-list dd{margin:0;overflow-wrap:anywhere;font-variant-numeric:tabular-nums;text-align:right}
 .disclosure{border:1px solid var(--border);border-radius:8px;padding:12px 14px;background:var(--surface-2);margin:16px 0;color:var(--muted);font-size:13px}
 /* Native disclosures retain keyboard and assistive-technology behavior. */
-:is(.disclosure,.paused-authors)>summary{display:flex;align-items:center;justify-content:space-between;gap:12px;list-style:none;cursor:pointer;color:var(--text);font-weight:600;min-height:26px}
-:is(.disclosure,.paused-authors)>summary::-webkit-details-marker{display:none}
-:is(.disclosure,.paused-authors)>summary::after{content:"";width:8px;height:8px;border-right:2px solid currentColor;border-bottom:2px solid currentColor;transform:rotate(45deg);margin:0 4px 4px 0;flex:none;color:var(--muted)}
-:is(.disclosure,.paused-authors)[open]>summary::after{transform:rotate(225deg);margin-bottom:0;margin-top:4px}
-:is(.disclosure,.paused-authors)>summary:hover::after{color:var(--accent)}
+:is(details>summary,.disclosure-trigger){display:flex;align-items:center;justify-content:space-between;gap:12px;list-style:none;cursor:pointer;color:var(--text);font-weight:600;min-height:26px}
+:is(details>summary,.disclosure-trigger)::-webkit-details-marker{display:none}
+:is(details>summary,.disclosure-trigger)::after{content:"";width:8px;height:8px;border-right:2px solid currentColor;border-bottom:2px solid currentColor;transform:rotate(45deg);margin:0 4px 4px 0;flex:none;color:var(--muted)}
+:is(details[open]>summary,.disclosure-trigger[aria-expanded="true"])::after{transform:rotate(225deg);margin-bottom:0;margin-top:4px}
+:is(details>summary,.disclosure-trigger):hover::after{color:var(--accent)}
 button.panel-toggle[aria-expanded="true"]{border-color:var(--accent);background:var(--accent-soft);color:var(--accent)}
 .disclosure .detail-list{margin-bottom:0}
 .state-pill{display:inline-flex;align-items:center;padding:3px 8px;border-radius:5px;font-size:11px;font-weight:650;letter-spacing:.005em;background:var(--surface-3);color:var(--muted);border:1px solid transparent;margin-right:5px;max-width:100%;overflow-wrap:anywhere}
@@ -775,3 +775,24 @@ label.classifier-check{display:flex;flex-direction:row;align-items:center;justif
 
 .admission-count-label{margin:10px 0 0}
 .admission-count-label+.count-strip{margin-top:5px}
+
+/* Shared disclosures, search fields and queue/usage statistics. */
+details>summary,.disclosure-trigger{border-radius:var(--control-radius);padding:7px 9px;background:var(--surface-3)}
+details>summary:hover,.disclosure-trigger:hover{background:var(--surface);color:var(--accent)}
+.disclosure-trigger{width:100%;text-align:left}
+.collection-menu>summary{white-space:nowrap}
+.clearable-search{position:relative;display:block;min-width:0;width:100%;flex:1}
+.clearable-search>input,.clearable-search>textarea{width:100%;padding-right:38px}
+.clearable-search>input::-webkit-search-cancel-button{display:none}
+.clearable-search>input[list]::-webkit-calendar-picker-indicator{margin-right:16px}
+button.search-clear{position:absolute;right:7px;top:50%;transform:translateY(-50%);width:23px;height:23px;min-height:0;padding:0;display:grid;place-items:center;border:0;border-radius:50%;background:var(--surface-3);color:var(--muted);font-size:19px;line-height:1}
+button.search-clear:hover{background:var(--accent-soft);color:var(--text)}
+.clearable-search>:is(input,textarea):placeholder-shown+button.search-clear{display:none}
+.clearable-search>textarea+button.search-clear{top:8px;transform:none}
+select option:disabled{color:var(--muted)}
+.count-strip>div>span:first-child{margin-bottom:3px}
+.count-strip .acceptance-by-type{margin-top:5px;display:grid;gap:2px}
+.count-strip .acceptance-by-type span{font-variant-numeric:tabular-nums}
+.token-credit-estimate{font-size:11px;color:var(--muted);line-height:1.45}
+.token-credit-meter{height:4px;margin-top:4px}
+#connector-collection-status h3{font-size:15px;margin:0 0 7px}

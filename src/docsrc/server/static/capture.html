@@ -177,6 +177,7 @@
 <label>Authors <textarea id="index-authors" rows="2" maxlength="4096" placeholder="Exact author keys, one per line"></textarea></label>
 <label>Choose an existing author <select id="index-author-pick"><option value="">Choose from registered authors…</option></select></label>
 <label>Tags <textarea id="index-tags" rows="2" maxlength="4096" placeholder="One tag per line"></textarea></label>
+<label>Document type <select id="index-kind"><option value="">All types</option></select></label>
 <label class="scope-all"><input id="index-all" type="checkbox"> All accepted sources in this collection</label>
 <p id="index-extra-scope" class="muted" hidden></p>
 <div class="toolbar"><button id="index-check-scope" type="button">Check selection</button><span id="index-scope-result" role="status" class="muted">Check matching sources before running.</span></div>
@@ -268,6 +269,7 @@
 </section>
 <section id="connectors-page" class="dashboard-page" hidden><div class="page-heading"><div><p class="eyebrow">Automation</p><h2>Source connectors</h2><p class="muted">Configure recurring source discovery and ingestion.</p></div><button id="connector-new" class="primary" type="button" disabled>New connector</button></div>
 <p>One connector per provider type in this collection. New connectors are paused; run once explicitly or resume recurring collection.</p>
+<div id="connector-collection-status" class="connector-scheduler-status" hidden></div>
 <div id="connector-scheduler-status" class="connector-scheduler-status" hidden></div>
 <div id="connector-classifier" class="connector-scheduler-status" hidden></div>
 <div id="connector-editor" class="detail"></div><div id="connector-list" class="rows"></div>

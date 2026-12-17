@@ -290,6 +290,7 @@ class TimelineItem:
     request: AcquisitionRequest
     revision: str
     published_at: datetime
+    is_reply: bool = False
 
 
 class TimelinePaginationStalled(ProviderResponseError):
@@ -447,7 +448,7 @@ def fetch_page(author_url: str, *, begin: datetime, end: datetime,
             tweet_thread=include_thread,tweet_media=media,tweet_image_max_bytes=image_max_bytes,tweet_video_max_bytes=video_max_bytes)
         metadata=DocumentMetadata("Tweet by @"+handle,source_url=url,authors=("@"+handle,),
                                   published_at=published.isoformat())
-        entries.append(TimelineItem(SourceIdentity("tweet_status",sid),metadata,request,record.digest,published))
+        entries.append(TimelineItem(SourceIdentity("tweet_status",sid),metadata,request,record.digest,published,any(LiveTweetFetcher.parent(node))))
         entry_nodes.append(node)
     # If the provider already returned the exact immediate parent, retain
     # just that observation. Context outside the window is not a discovery,

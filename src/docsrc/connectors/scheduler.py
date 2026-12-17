@@ -216,10 +216,18 @@ def _acceptance(db,row,accounting: dict,totals: dict,progress: dict|None) -> tup
                         AND rr.action='discard' AND rr.status='done' AND rr.actor=x.eviction_actor)
                     THEN 'evicted' ELSE 'discarded' END
                 ELSE 'unaccepted' END AS review_outcome,
-            CASE WHEN length(ci.request_id)>70 AND substr(ci.request_id,1,5)='poll-'
-                AND substr(ci.request_id,-65,1)='-'
+            CASE WHEN substr(ci.request_id,1,5)='poll-' AND length(ci.request_id)>76 AND substr(ci.request_id,-71,7)='-reply-'
+                THEN 'https://x.com/'||substr(ci.request_id,6,length(ci.request_id)-76)
+                WHEN substr(ci.request_id,1,5)='poll-' AND length(ci.request_id)>75 AND substr(ci.request_id,-70,6)='-post-'
+                THEN 'https://x.com/'||substr(ci.request_id,6,length(ci.request_id)-75)
+                WHEN length(ci.request_id)>70 AND substr(ci.request_id,1,5)='poll-' AND substr(ci.request_id,-65,1)='-'
                 THEN 'https://x.com/'||substr(ci.request_id,6,length(ci.request_id)-70)
                 ELSE co.author_key END AS author_key,
+            CASE WHEN substr(ci.request_id,-71,7)='-reply-' THEN 'reply'
+                WHEN substr(ci.request_id,-70,6)='-post-' THEN 'post'
+                WHEN json_type(a.evidence,'$.tweet_preview.is_reply')='true' THEN 'reply'
+                WHEN json_type(a.evidence,'$.tweet_preview.is_reply')='false' THEN 'post'
+                ELSE 'unknown' END AS post_type,
             (ci.disposition IN ('saved','promoted') OR c.state='promoted' OR c.id IN (SELECT candidate_id FROM promoted)) AS saved,
             (ci.disposition='transient' OR EXISTS (
                 SELECT 1 FROM delivery_ext_intakes di WHERE (di.collection,di.actor,di.request_id)=
@@ -232,31 +240,51 @@ def _acceptance(db,row,accounting: dict,totals: dict,progress: dict|None) -> tup
         LEFT JOIN stage_requests sr ON (sr.collection,sr.actor,sr.id)=(x.collection,x.actor,ci.request_id)
         LEFT JOIN stage_candidates c ON (c.collection,c.id)=(sr.collection,sr.candidate_id)
         LEFT JOIN cohort co ON co.candidate_id=c.id
-        WHERE ci.disposition<>'duplicate' AND ci.disposition<>'suppressed'
+        LEFT JOIN admission_audit a ON (a.collection,a.actor,a.request_id)=(x.collection,x.actor,ci.request_id)
     ), routed AS (
-        SELECT *, CASE WHEN saved AND forwarded THEN 'saved_and_forwarded'
+        SELECT *, CASE WHEN disposition IN ('duplicate','suppressed') THEN 'not_admitted'
+            WHEN saved AND forwarded THEN 'saved_and_forwarded'
             WHEN saved THEN 'saved_only' WHEN forwarded THEN 'forwarded_only' ELSE review_outcome END AS outcome
         FROM items
     )
-    SELECT s.author_key,s.outcome,count(*) AS total,
+    SELECT s.author_key,s.outcome,s.post_type,count(*) AS total,
         sum(CASE WHEN s.observed_at>=m.value THEN 1 ELSE 0 END) AS current_count,
         sum(CASE WHEN s.observed_at>=m.value AND s.disposition IN ('saved','promoted') THEN 1 ELSE 0 END) AS current_direct_saved,
         sum(CASE WHEN s.observed_at>=m.value AND s.disposition='transient' THEN 1 ELSE 0 END) AS current_direct_forwarded
     FROM routed s LEFT JOIN json_each(?) m ON m.key=s.author_key
-    GROUP BY s.author_key,s.outcome""",(row["collection"],"connector-"+row["generation"],row["id"],EVICTION_ACTOR,
+    GROUP BY s.author_key,s.outcome,s.post_type""",(row["collection"],"connector-"+row["generation"],row["id"],EVICTION_ACTOR,
                                      _json(cohort),_json(memberships))).fetchall()
     all_counts=Counter()
     recorded={}
+    typed=Counter()
+    typed_authors={}
     for group in groups:
         outcome=group["outcome"]
         all_counts[outcome]+=group["total"]
+        kind=group["post_type"]
+        typed[kind,"discovered"]+=group["total"]
+        own=typed_authors.setdefault(group["author_key"],Counter())
+        own[kind,"discovered"]+=group["current_count"]
+        if outcome in _ACCEPTANCE_KEYS:
+            typed[kind,"accepted"]+=group["total"]
+            own[kind,"accepted"]+=group["current_count"]
         current=recorded.setdefault(group["author_key"],Counter())
         current[outcome]+=group["current_count"]
         current["direct_saved"]+=group["current_direct_saved"]
         current["direct_forwarded"]+=group["current_direct_forwarded"]
     aggregate={**_outcome_counts(all_counts),"discovered":_intake_progress(totals,progress)["discovered"],"unattributed":0}
+    # Outstanding frozen entries are discovered but not accepted yet.
+    if progress:
+        for kind,number in progress.get("pending_types",{}).items():
+            typed[kind,"discovered"]+=number
+            typed_authors.setdefault(progress.get("author_key"),Counter())[kind,"discovered"]+=number
+    twitter=json.loads(row["definition"])["kind"]=="twitter"
+    if twitter:
+        aggregate["by_post_type"]=_post_type_counts(typed,aggregate["discovered"],aggregate["accepted"])
     authors={}
-    for key,counts in accounting.get("intake_by_author",{}).items():
+    attribution=accounting.get("intake_by_author",{})
+    for key in memberships.keys()|attribution.keys():
+        counts=attribution.get(key,{})
         current=recorded.get(key,Counter())
         # Older direct items may lack an item-level author key. Their original
         # intake totals still identify the minimum accepted counts. Their
@@ -268,7 +296,17 @@ def _acceptance(db,row,accounting: dict,totals: dict,progress: dict|None) -> tup
         current["saved_only"]+=missing_saved
         current["forwarded_only"]+=missing_forwarded
         authors[key]={**_outcome_counts(current),"unattributed":max(0,expected-known)}
+        if twitter:
+            discovered=_intake_progress(counts,progress if progress and progress.get("author_key")==key else None)["discovered"]
+            authors[key]["by_post_type"]=_post_type_counts(typed_authors.get(key,Counter()),discovered,authors[key]["accepted"])
     return aggregate,authors
+
+
+def _post_type_counts(counts,discovered: int,accepted: int) -> dict:
+    result={kind:{key:counts[kind,key] for key in ("discovered","accepted")} for kind in ("post","reply")}
+    result["unknown"]={key:max(0,total-sum(v[key] for v in result.values()))
+                       for key,total in (("discovered",discovered),("accepted",accepted))}
+    return result
 
 
 def _fetch(url: str,size: int,host: str) -> bytes:
@@ -412,10 +450,14 @@ class Scheduler:
             keys=[entry["item_key"] for entry in plan["items"]]
             counts=Counter(replayed=plan["replayed"])
             if keys:
-                for item in self.db.execute("SELECT disposition,count(*) AS n FROM connector_items WHERE instance_id=? AND item_key IN ("+
-                        ",".join("?" for _ in keys)+") GROUP BY disposition",(row["id"],*keys)):
-                    counts[item["disposition"]]+=item["n"]
-            progress.update(completed=sum(counts.values()),total=len(keys)+plan["replayed"],counts=dict(counts))
+                settled=set()
+                for item in self.db.execute("SELECT item_key,disposition FROM connector_items WHERE instance_id=? AND item_key IN ("+
+                        ",".join("?" for _ in keys)+")",(row["id"],*keys)):
+                    counts[item["disposition"]]+=1
+                    settled.add(item["item_key"])
+                progress["pending_types"]=dict(Counter(entry.get("post_type") or "unknown"
+                    for entry in plan["items"] if entry["item_key"] not in settled))
+            progress.update(completed=sum(counts.values()),total=len(keys)+plan["replayed"],counts=dict(counts),author_key=plan.get("author"))
         classification,author_classification=classifier.source_counts(self.db,row["collection"],"connector-"+row["generation"])
         acceptance,author_acceptance=_acceptance(self.db,row,accounting,totals,progress if ready else None)
         extra={}
@@ -450,7 +492,8 @@ class Scheduler:
                     "window_summary":state["counts"]["window"],"counts":state["counts"]["page"],
                     "intake_totals":author_totals,"page":cursor.get("pages",0)+1,
                     "intake_progress":_intake_progress(author_totals,author_progress),
-                    "acceptance":{**author_acceptance.get(key,{**_outcome_counts(Counter()),"unattributed":0}),
+                    "acceptance":{**author_acceptance.get(key,{**_outcome_counts(Counter()),"unattributed":0,
+                        "by_post_type":_post_type_counts(Counter(),0,0)}),
                         "discovered":_intake_progress(author_totals,author_progress)["discovered"]},
                     "classification":author_classification.get(key,{"outcomes":{},"reasons":{}}),
                     "discovery":state.get("discovery",{}),
@@ -943,10 +986,11 @@ class Scheduler:
             # Keep the same item key and frozen request IDs on retries.
             # New author-scoped receipts retain attribution without another table.
             prefix="poll-"+(lease.author_key.rsplit("/",1)[-1]+"-" if lease.author_key else "")
+            if lease.author_key and item.post_type:prefix+=item.post_type+"-"
             entries.append({"item_key":key,"binding":binding,
                             "request_id":prefix+fingerprint([lease.generation,key]),
                             "identity":asdict(item.identity),"admission":admission.value,
-                            "author_key":item.author_key or lease.author_key,"metadata":asdict(item.metadata),
+                            "author_key":item.author_key or lease.author_key,"post_type":item.post_type,"metadata":asdict(item.metadata),
                             "policy_key":policy_key,"observed_at":_stamp(item.observed_at),**payload})
         size=sum(map(len,blobs.values()))
         plan={"items":entries,"cursor":result.next_cursor,"coverage":result.coverage,"replayed":replayed,

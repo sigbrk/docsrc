@@ -557,6 +557,8 @@ class TimelineTest(unittest.TestCase):
             self.assertEqual(stage.list(owner,kind="publication")["total"],0)
             self.assertIn("@fixture",stage.suggestions(owner)["authors"])
             self.assertNotIn("@quoted",stage.suggestions(owner)["authors"])
+            self.assertEqual(stage.suggestions(owner,state="inbox")["available_kinds"],["tweet"])
+            self.assertEqual(stage.suggestions(owner,state="filtered")["available_kinds"],[])
             self.assertEqual(stage.list(owner,query="quoted separate")["items"],[])
             self.assertEqual(stage.list(owner,author="@quoted")["items"],[])
             selected=stage.list(owner,query="distinctive focal",author="@fixture",selection=True)["items"]
@@ -950,7 +952,8 @@ class TimelineTest(unittest.TestCase):
             self.assertNotIn("review_yield",good)
             self.assertEqual(good["intake_progress"],{"discovered":1,"settled":1,"pending":0})
             self.assertEqual(good["acceptance"],{"accepted":0,"discovered":1,"unattributed":0,"saved_only":0,"saved_and_forwarded":0,"forwarded_only":0,
-                "discarded":0,"pending_review":1,"set_aside":0,"evicted":0})
+                "discarded":0,"pending_review":1,"set_aside":0,"evicted":0,
+                "by_post_type":{"post":{"accepted":0,"discovered":1},"reply":{"accepted":0,"discovered":0},"unknown":{"accepted":0,"discovered":0}}})
             self.assertEqual(healthy["acceptance"]["discovered"],1)
             self.assertIsNotNone(good["discovery"]["latest_published_at"])
             self.assertIsNotNone(good["discovery"]["last_new_at"])
@@ -962,7 +965,8 @@ class TimelineTest(unittest.TestCase):
             routed=scheduler.list(owner)[0]
             self.assertEqual(routed["acceptance"],{"accepted":1,"discovered":1,"unattributed":0,
                 "saved_only":0,"saved_and_forwarded":0,"forwarded_only":1,
-                "discarded":0,"pending_review":0,"set_aside":0,"evicted":0})
+                "discarded":0,"pending_review":0,"set_aside":0,"evicted":0,
+                "by_post_type":{"post":{"accepted":1,"discovered":1},"reply":{"accepted":0,"discovered":0},"unknown":{"accepted":0,"discovered":0}}})
             self.assertEqual(routed["authors"][1]["acceptance"],routed["acceptance"])
             self.assertEqual(routed["authors"][0]["acceptance"]["accepted"],0)
             second=ScheduleDefinition(collection="finance",kind="twitter",initial_mode="available",
@@ -1141,6 +1145,7 @@ class TimelineTest(unittest.TestCase):
             self.assertEqual(calls.count("/2/thread/43"),1)
             items=Staging(lib).list(LOCAL_OWNER)["items"]
             self.assertEqual(len(items),2)
+            self.assertEqual(scheduler.list(LOCAL_OWNER)[0]["acceptance"]["by_post_type"]["reply"]["discovered"],2)
             previews={item["tweet_preview"]["url"].rsplit("/",1)[-1]:item for item in items}
             self.assertEqual(previews["42"]["tweet_preview"]["reply_to"]["post"]["text"],parent["text"])
             self.assertEqual(previews["43"]["classifications"][0]["reason"],"insufficient_evidence")

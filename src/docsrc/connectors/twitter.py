@@ -135,7 +135,8 @@ class TwitterConnector:
             item.identity.external_id,item.revision,context.started_at,item.identity,item.metadata,
             account.admission or context.admission_default,item.request,
             revision_evidence=item.revision,resolved_policy=policy,
-            monitoring_reason=account.monitoring_reason,author_key=canonical_author(account.author_url)) for item in page.items)
+            monitoring_reason=account.monitoring_reason,author_key=canonical_author(account.author_url),
+            post_type="reply" if item.is_reply else "post") for item in page.items)
         # Every page settles in the common durable scheduler before cursor
         # advance. Coverage is provider_window, never complete history.
         pages+=1

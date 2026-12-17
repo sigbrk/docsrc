@@ -230,6 +230,7 @@ class AdmissionIntegrationTest(unittest.TestCase):
                     can_review=True,can_manage_identity=True),"other",now=self.now)["items"],[])
                 self.now+=timedelta(days=2)
                 self.assertEqual(audit(days=1)["items"],[])
+                self.assertEqual(audit(days=1,availability_only=True)["available_types"],[])
                 self.assertEqual(len(audit()["items"]),4)
                 # Transient payloads and audit snippets have independent lifetimes.
                 transient.maintain(lib,"reference",now=self.now)
@@ -261,6 +262,7 @@ class AdmissionIntegrationTest(unittest.TestCase):
                 self.assertEqual(source["reply_context"],parent["text"])
                 self.assertEqual(source["quoted_post"],focal["quote"]["text"])
                 self.assertNotIn("tweet_preview",source)
+            self.assertEqual(classifier.audit(lib,LOCAL_OWNER,"reference",now=self.now,availability_only=True)["available_types"],["tweet"])
             audit=classifier.audit(lib,LOCAL_OWNER,"reference",now=self.now)["items"][0]
             candidate=Staging(lib).list(LOCAL_OWNER,state="filtered")["items"][0]
             preview=Staging(lib).show(LOCAL_OWNER,candidate["candidate_id"])["tweet_preview"]

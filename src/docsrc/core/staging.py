@@ -663,40 +663,35 @@ class Staging:
                 (row["input_payload"],row["prepared_payload"],row["collection"],row["id"])):
             yield json.loads(payload["plan"])
 
-    def _matches_kind(self,row,kind: str) -> bool:
-        if not kind:return True
+    def _candidate_types(self,row) -> set[str]:
         plans=list(self._retained_plans(row))
         packets=[p for plan in plans if plan["kind"]=="packets" for p in plan["packets"]]
         requests=[plan["request"] for plan in plans if plan["kind"]=="request"]
-        if kind.startswith("file:"):
-            suffix=kind[5:]
-            if any((r.get("file") or {}).get("name","").lower().endswith(suffix) for r in requests):return True
-            if any(a["role"]=="original" and a["name"].lower().endswith(suffix)
-                   for p in packets for a in p["assets"]):return True
-            return bool(self.db.execute("""SELECT 1 FROM acquisition_requests a
+        kinds={self._packet_kind(p) for p in packets} if packets else {self._request_kind(r) for r in requests}
+        names=[(r.get("file") or {}).get("name","") for r in requests]
+        names.extend(a["name"] for p in packets for a in p["assets"] if a["role"]=="original")
+        # The exact saved lineage remains available after private plans are released.
+        if row["promotion_id"]:
+            for v in self.db.execute("""SELECT DISTINCT v.kind,f.name FROM acquisition_requests a
                 JOIN requests r ON (r.collection,r.actor,r.id)=(a.collection,a.actor,a.id)
-                JOIN artifacts f ON f.version_id=r.version_id AND f.role='original'
-                WHERE a.collection=? AND a.actor=? AND a.parent_id=? AND substr(lower(f.name),-length(?))=?""",
-                (row["collection"],row["promotion_actor"],row["promotion_id"],suffix,suffix)).fetchone())
-        if packets:return any(self._packet_kind(p)==kind for p in packets)
-        categories={self._request_kind(r) for r in requests}
-        if categories:return kind in categories
-        # Terminal rows may no longer have plans. Use retained exact saved
-        # lineage or independently retained X/rejection attribution only.
-        if self.db.execute("""SELECT 1 FROM acquisition_requests a
-            JOIN requests r ON (r.collection,r.actor,r.id)=(a.collection,a.actor,a.id)
-            JOIN versions v ON v.id=r.version_id
-            WHERE a.collection=? AND a.actor=? AND a.parent_id=? AND v.kind=?""",
-            (row["collection"],row["promotion_actor"],row["promotion_id"],kind)).fetchone():return True
-        if kind=="tweet":
-            return bool(self.db.execute("""SELECT 1 FROM stage_requests r
-                JOIN admission_decisions d ON (d.collection,d.actor,d.request_id)=(r.collection,r.actor,r.id)
-                WHERE r.collection=? AND r.candidate_id=? AND lower(d.author_key) LIKE 'https://x.com/%'
-                UNION SELECT 1 FROM stage_rejected_examples e WHERE e.collection=? AND e.candidate_id=? AND e.kind='twitter'""",
-                (row["collection"],row["id"],row["collection"],row["id"])).fetchone())
-        return False
+                JOIN versions v ON v.id=r.version_id LEFT JOIN artifacts f ON f.version_id=v.id AND f.role='original'
+                WHERE a.collection=? AND a.actor=? AND a.parent_id=?""",
+                (row["collection"],row["promotion_actor"],row["promotion_id"])):
+                if not plans:kinds.add(v["kind"])
+                if v["name"]:names.append(v["name"])
+        if not kinds and self.db.execute("""SELECT 1 FROM stage_requests r
+            JOIN admission_decisions d ON (d.collection,d.actor,d.request_id)=(r.collection,r.actor,r.id)
+            WHERE r.collection=? AND r.candidate_id=? AND lower(d.author_key) LIKE 'https://x.com/%'
+            UNION SELECT 1 FROM stage_rejected_examples e WHERE e.collection=? AND e.candidate_id=? AND e.kind='twitter'""",
+            (row["collection"],row["id"],row["collection"],row["id"])).fetchone():
+            kinds.add("tweet")
+        return kinds|{"file:"+ext for ext in FILE_TYPES if any(name.lower().endswith(ext) for name in names)}
 
-    def suggestions(self,actor: Actor,collection: str="reference") -> dict:
+    def _matches_kind(self,row,kind: str) -> bool:
+        return not kind or kind in self._candidate_types(row)
+
+    def suggestions(self,actor: Actor,collection: str="reference",*,state: str="all",
+                    days: int|None=None,outcome: str="all") -> dict:
         self._review_permission(actor,collection)
         authors={};labels={}
         def add(value,label=None):
@@ -745,7 +740,17 @@ class Staging:
             if handle:add(handle,(evidence.get("tweet_preview") or {}).get("author") or ", ".join(evidence.get("authors",[])))
             else:
                 for author in evidence.get("authors",[]):add(author)
-        return {"authors":sorted(authors.values(),key=str.casefold),"author_labels":labels,"kinds":list(KINDS),"file_types":list(FILE_TYPES)}
+        available=set()
+        if state=="audit":
+            from .admission_classifier import audit
+            available.update(audit(self.library,actor,collection,days=days,outcome=outcome,availability_only=True)["available_types"])
+        else:
+            sql,args=self._matching_rows(collection,state,"","")
+            for row in self.db.execute(sql,args):
+                available.update(self._candidate_types(row))
+        return {"authors":sorted(authors.values(),key=str.casefold),"author_labels":labels,"kinds":list(KINDS),"file_types":list(FILE_TYPES),
+                "available_kinds":sorted(available.intersection(KINDS)),
+                "available_file_types":sorted(ext for ext in FILE_TYPES if "file:"+ext in available)}
 
     def _matching_rows(self, collection: str, state: str, query: str, author: str,
                        *, selectable: bool = False):

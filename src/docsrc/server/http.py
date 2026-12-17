@@ -1114,8 +1114,11 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200,result)
             return
         if path=="/api/v2/staging/suggestions" and not post:
-            if parsed.query:raise ValueError("invalid staging suggestions query")
-            self._json(200,staging.suggestions(actor,collection))
+            q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=3)
+            if set(q)-{"state","days","outcome"} or any(len(v)!=1 for v in q.values()):
+                raise ValueError("invalid staging suggestions query")
+            self._json(200,staging.suggestions(actor,collection,state=q.get("state",["all"])[0],
+                days=int(q["days"][0]) if q.get("days",[""])[0] else None,outcome=q.get("outcome",["all"])[0]))
             return
         if path=="/api/v2/staging" and not post:
             q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=7)
