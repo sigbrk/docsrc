@@ -265,8 +265,10 @@ class Staging:
     def _usage(self, collection: str) -> dict:
         limits = self.db.execute("SELECT max_items,max_bytes FROM staging_limits WHERE collection=?",
                                  (collection,)).fetchone()
-        count = self.db.execute("""SELECT count(*) FROM stage_candidates
-            WHERE collection=? AND state NOT IN ('promoted','discarded')""", (collection,)).fetchone()[0]
+        states=dict(self.db.execute("""SELECT state,count(*) FROM stage_candidates
+            WHERE collection=? AND state NOT IN ('promoted','discarded') GROUP BY state""", (collection,)))
+        candidates=sum(states.values())
+        count=candidates
         size = self.db.execute("SELECT coalesce(sum(byte_size),0) FROM stage_payloads WHERE collection=?",
                                (collection,)).fetchone()[0]
         total = self.db.execute("SELECT coalesce(sum(byte_size),0) FROM stage_payloads").fetchone()[0]
@@ -279,6 +281,8 @@ class Staging:
         evictions=self.db.execute("""SELECT count(*) FROM review_requests
             WHERE collection=? AND actor=? AND action='discard'""",(collection,EVICTION_ACTOR)).fetchone()[0]
         return {"items": count, "bytes": size, "max_items": limits[0] if limits else DEFAULT_ITEMS,
+                "inbox_items": states.get("inbox",0), "set_aside_items": states.get("filtered",0),
+                "other_candidate_items": candidates-states.get("inbox",0)-states.get("filtered",0),
                 "overflow_policy":overflow_policy(self.library.installation.state,collection),
                 "evicted_count":evictions,"transient_items":transient_count,"transient_bytes":transient_bytes,
                 "max_bytes": limits[1] if limits else DEFAULT_BYTES,
@@ -762,7 +766,7 @@ class Staging:
                 "available_file_types":sorted(ext for ext in FILE_TYPES if "file:"+ext in available)}
 
     def _matching_rows(self, collection: str, state: str, query: str, author: str,
-                       *, selectable: bool = False):
+                       *, selectable: bool = False, sort: str = "newest"):
         """Filter private retained metadata before pagination, without reading payload bytes."""
         if state not in {"inbox","filtered","promoting","promoted","discarded","forwarded","all"}:
             raise ValueError("invalid staging view")
@@ -820,9 +824,34 @@ class Staging:
             matches.append("""EXISTS (SELECT 1 FROM stage_payloads p,json_each(p.plan,'$.packets') j
                 WHERE p.id=c.prepared_payload AND ("""+packet_clause+"))")
             clauses.append("("+" OR ".join(matches)+")")
-        return "SELECT c.* FROM stage_candidates c WHERE "+" AND ".join(clauses)+" ORDER BY c.updated_at DESC,c.id",args
+        from .admission_classifier import assessment_order,CANDIDATE_ASSESSMENT_ORDER
+        order=assessment_order(sort,"assessment","c.updated_at DESC,c.id")
+        source="stage_candidates c"
+        if sort!="newest":
+            # Rank the retained decision metadata once, rather than scan all
+            # linked assessments per candidate or read staged payloads to sort.
+            scope=""
+            sort_args=[collection]
+            if state in ("inbox","filtered") or selectable:
+                # The ordinary review views need not rank terminal history.
+                scope=""" AND EXISTS (SELECT 1 FROM stage_candidates sc
+                    WHERE (sc.collection,sc.id)=(r.collection,r.candidate_id) AND """
+                if state in ("inbox","filtered"):
+                    scope+="sc.state=?)"
+                    sort_args.append(state)
+                else:
+                    scope+="sc.state IN ('inbox','filtered'))"
+            source+=""" LEFT JOIN (
+                SELECT r.candidate_id,CASE WHEN d.proposed IS NOT NULL THEN 1 END AS proposed,d.effective,
+                    row_number() OVER (PARTITION BY r.candidate_id ORDER BY """+CANDIDATE_ASSESSMENT_ORDER+""") AS rank
+                FROM stage_requests r JOIN admission_decisions d
+                  ON (d.collection,d.actor,d.request_id)=(r.collection,r.actor,r.id)
+                WHERE r.collection=? AND d.outcome IS NOT NULL"""+scope+"""
+            ) assessment ON assessment.candidate_id=c.id AND assessment.rank=1"""
+            args[0:0]=sort_args
+        return "SELECT c.* FROM "+source+" WHERE "+" AND ".join(clauses)+" ORDER BY "+order,args
 
-    def _search_rows(self, collection: str,state: str,query: str,author: str,kind: str="",*,selection: bool=False):
+    def _search_rows(self, collection: str,state: str,query: str,author: str,kind: str="",*,selection: bool=False,sort: str="newest"):
         """Search retained focal tweet text/display names in addition to metadata.
 
         No index or additional copy of private content. An explicit search
@@ -831,7 +860,7 @@ class Staging:
         """
         query=query.strip()
         author=author.strip()
-        sql,args=self._matching_rows(collection,state,"","",selectable=selection)
+        sql,args=self._matching_rows(collection,state,"","",selectable=selection,sort=sort)
         if not query and not author:
             yield from (row for row in self.db.execute(sql,args) if self._matches_kind(row,kind))
             return
@@ -865,11 +894,11 @@ class Staging:
 
     def list(self, actor: Actor, collection: str = "reference", *, state: str = "inbox",
              limit: int = 50, offset: int = 0, query: str = "", author: str = "",
-             kind: str = "", selection: bool = False) -> dict:
+             kind: str = "", selection: bool = False, sort: str = "newest") -> dict:
         self._review_permission(actor, collection)
         if not 1 <= limit <= 100 or offset < 0 or kind and kind not in FILTER_KINDS:
             raise ValueError("invalid staging page")
-        sql,args=self._matching_rows(collection,state,query,author,selectable=selection)
+        sql,args=self._matching_rows(collection,state,query,author,selectable=selection,sort=sort)
         filtered=bool(query.strip() or author.strip() or kind)
         from .admission_classifier import unclassified_candidates
         retry_ids=unclassified_candidates(self.db,collection) if state=="inbox" else set()
@@ -877,7 +906,7 @@ class Staging:
             # One read snapshot across all matching pages. Return only fields
             # needed for eligibility and fenced batch actions, not excerpts.
             items=[]
-            for row in self._search_rows(collection,state,query,author,kind,selection=True):
+            for row in self._search_rows(collection,state,query,author,kind,selection=True,sort=sort):
                 item=self._summary(row,include_delivery=False)
                 item["classified"]=any(a["proposed"] is not None for a in item.pop("classifications",[]))
                 item["unclassified"]=row["id"] in retry_ids
@@ -890,14 +919,15 @@ class Staging:
             return {"items":items,"total":len(items),"unclassified_total":sum(item["unclassified"] for item in items)}
         if filtered:
             rows=[];total=0;unclassified_total=0
-            for row in self._search_rows(collection,state,query,author,kind):
+            for row in self._search_rows(collection,state,query,author,kind,sort=sort):
                 if offset<=total<offset+limit:rows.append(row)
                 total+=1
                 unclassified_total+=row["id"] in retry_ids
         else:
             unclassified_total=len(retry_ids)
             rows=self.db.execute(sql+" LIMIT ? OFFSET ?",(*args,limit,offset)).fetchall()
-            total=self.db.execute("SELECT count(*) FROM ("+sql.partition(" ORDER BY ")[0]+")",args).fetchone()[0]
+            count_sql,count_args=(sql,args) if sort=="newest" else self._matching_rows(collection,state,query,author)
+            total=self.db.execute("SELECT count(*) FROM ("+count_sql.rsplit(" ORDER BY ",1)[0]+")",count_args).fetchone()[0]
         return {"items": [self._summary(row) for row in rows],"total":total,
                 "unclassified_total":unclassified_total,
                 "next_offset": offset+limit if offset+limit<total else None, "capacity":self._usage(collection)}

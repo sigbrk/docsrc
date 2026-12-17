@@ -200,11 +200,70 @@ class AdmissionIntegrationTest(unittest.TestCase):
             self.assertEqual(len(Staging(lib).list(LOCAL_OWNER,state="filtered")["items"]),1)
             self.assertEqual(len(Staging(lib).list(LOCAL_OWNER)["items"]),0)
             self.assertEqual(db.execute("SELECT count(*) FROM delivery_ext_transients WHERE state='owned'").fetchone()[0],1)
+            # Audit records do not occupy private custody capacity. The
+            # filtered candidate and delivery copy do, despite an empty Inbox.
+            capacity=Staging(lib).capacity(LOCAL_OWNER)
+            self.assertEqual({k:capacity[k] for k in ("items","inbox_items","set_aside_items","transient_items","other_candidate_items")},
+                {"items":2,"inbox_items":0,"set_aside_items":1,"transient_items":1,"other_candidate_items":0})
+            self.assertEqual(db.execute("SELECT count(*) FROM admission_audit WHERE acted_at IS NOT NULL").fetchone()[0],3)
             decisions=db.execute("SELECT outcome,input_digest,rubric_digest FROM admission_decisions").fetchall()
             self.assertEqual({d["outcome"] for d in decisions},{"archive","filter","delivery_pending"})
             self.assertTrue(all(len(d["input_digest"])==64 and len(d["rubric_digest"])==64 for d in decisions))
             self.assertEqual(db.execute("SELECT count(*) FROM admission_runs").fetchone()[0],1)
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
+
+    def test_sort_staging_and_audit_by_displayed_assessment(self):
+        from test_staging import packet
+        self.now=datetime.now(timezone.utc)
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);self.configured(lib)
+            keys=("highest","lower","irrelevant","uncertain")
+            scheduler=self.scheduler(lib,self.adapter(keys))
+            scheduler.configure(LOCAL_OWNER,self.fixture(policy=PolicyOverride(admission="review")))
+            weak_archive=assessment(0)
+            weak_archive["archival_value"]={"label":"durable","confidence":.3}
+            with patch.object(classifier,"infer",return_value=result(weak_archive,
+                assessment(1,confidence=.85),assessment(2,relevance="irrelevant",confidence=.97),
+                assessment(3,confidence=.2))):
+                self.assertIsNone(scheduler.poll(LOCAL_OWNER,"reference-fixture")["error_code"])
+            stage=Staging(lib)
+            manual=stage.stage(LOCAL_OWNER,IntakeRequest("manual","reference",AdmissionPolicy.STAGE,
+                packet("unclassified",title="Fixture unclassified")))
+            orders={
+                "relevance_desc":["highest","lower","irrelevant","uncertain"],
+                "relevance_asc":["irrelevant","lower","highest","uncertain"],
+                "confidence_asc":["uncertain","highest","lower","irrelevant"],
+                "confidence_desc":["irrelevant","lower","highest","uncertain"],
+            }
+            def titles(items):return [x["outputs"][0]["metadata"]["title"].removeprefix("Fixture ") for x in items]
+            for sort,expected in orders.items():
+                with self.subTest(sort=sort):
+                    rows=[]
+                    for offset in (0,2,4):
+                        page=stage.list(LOCAL_OWNER,limit=2,offset=offset,sort=sort,query="Fixture ")
+                        self.assertEqual(page["total"],5)
+                        self.assertEqual(page["unclassified_total"],1)
+                        rows+=page["items"]
+                    self.assertEqual(titles(rows),expected+["unclassified"])
+                    self.assertEqual(titles(stage.list(LOCAL_OWNER,sort=sort)["items"]),expected+["unclassified"])
+                    self.assertEqual(titles(stage.list(LOCAL_OWNER,sort=sort,author="fixture-author")["items"]),expected)
+                    self.assertEqual([x["candidate_id"] for x in stage.list(LOCAL_OWNER,sort=sort,selection=True)["items"]],
+                        [x["candidate_id"] for x in rows])
+            with self.assertRaises(ValueError):stage.list(LOCAL_OWNER,sort="unknown")
+            # Owner dispositions create audit records, preserving the
+            # model's original assessment rather than sorting by feedback.
+            for row in stage.list(LOCAL_OWNER)["items"]:
+                if row["candidate_id"]!=manual.candidate_id:
+                    stage.review(LOCAL_OWNER,ReviewCommand("review-"+row["candidate_id"],row["candidate_id"],row["revision"],"discard"))
+            self.assertEqual(stage.capacity(LOCAL_OWNER)["items"],1)
+            for sort,expected in orders.items():
+                with self.subTest(audit_sort=sort):
+                    page=classifier.audit(lib,LOCAL_OWNER,"reference",sort=sort,limit=2,author="fixture-author",outcome="rejected")
+                    more=classifier.audit(lib,LOCAL_OWNER,"reference",sort=sort,limit=2,offset=page["next_offset"],author="fixture-author",outcome="rejected")
+                    self.assertEqual(page["total"],4)
+                    self.assertEqual(more["total"],4)
+                    self.assertEqual([x["title"].removeprefix("Fixture ") for x in page["items"]+more["items"]],expected)
+            with self.assertRaises(ValueError):classifier.audit(lib,LOCAL_OWNER,"reference",sort="unknown")
 
     def test_automatic_audit_actions_expiry_and_replay(self):
         with open_installation(self.state) as (i,db):
@@ -652,7 +711,7 @@ class AdmissionIntegrationTest(unittest.TestCase):
                 h=object.__new__(Handler)
                 h.server=SimpleNamespace(app=app,authorities={"127.0.0.1:8765"})
                 h.command="POST" if body is not None else "GET"
-                h.path="/api/v2/collections/reference/staging/classifier-audit"+("/correct" if body is not None else "?days=1")
+                h.path="/api/v2/collections/reference/staging/classifier-audit"+("/correct" if body is not None else "?days=1&limit=25&offset=0&query=&author=&kind=&outcome=all&sort=relevance_desc")
                 if body is not None:h._buffered_body=json.dumps(body).encode()
                 h.headers=Message()
                 for key,value in {"Host":"127.0.0.1:8765",**headers}.items():

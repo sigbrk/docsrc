@@ -458,6 +458,11 @@ function updateMeter(row,value,max,display){
 function overviewAction(parent,label,page,tab) {
   button(parent,label,async()=>{await showPage(page);if(tab)await showIndexTab(tab);},"quiet");
 }
+function retainedCapacityBreakdown(capacity){
+  return [[capacity.inbox_items,"Inbox"],[capacity.set_aside_items,"set aside"],
+    [capacity.transient_items,"delivery copies"],[capacity.other_candidate_items,"in progress"]]
+    .filter(([count])=>count>0).map(([count,label])=>formatNumber(count)+" "+label).join(" · ");
+}
 async function overview() {
   const [data,index]=await Promise.all([call("/api/v2/overview"),call("/api/v2/index/status")]);
   if(activePage!=="overview-page")return;
@@ -472,7 +477,7 @@ async function overview() {
   if(needsAttention)overviewAction(health,"Inspect operations","operations-page");
   const metrics=append(panel,"div","");metrics.className="metric-grid";
   metricCard(metrics,"Saved sources",formatNumber(data.sources),formatNumber(data.versions)+" accepted versions","good",["Browse library",()=>showPage("library-page")]);
-  metricCard(metrics,"Staging queue",formatNumber(data.staging.items),"Awaiting disposition",data.staging.items?"warn":"neutral",["Review staging",()=>showPage("staging-page")]);
+  metricCard(metrics,"Staging Inbox",formatNumber(data.staging.inbox_items),"Awaiting review",data.staging.inbox_items?"warn":"neutral",["Review staging",()=>showPage("staging-page")]);
   metricCard(metrics,"Semantically indexed",formatNumber(index.indexed),"Of "+formatNumber(index.active_sources)+" active sources","accent",["Manage indexing",()=>showPage("index-page")]);
   metricCard(metrics,"Pending tag reviews",formatNumber(index.pending_review_documents),formatNumber(index.provisional_topics)+" provisional topics",index.pending_review_documents||index.provisional_topics?"warn":"neutral",["Review topics",async()=>{await showPage("index-page");await showIndexTab("index-review-view");}]);
   const grid=append(panel,"div","");grid.className="overview-grid";
@@ -488,7 +493,9 @@ async function overview() {
   const capacityTitle=append(capacity,"div","");capacityTitle.className="status-title";
   append(capacityTitle,"h3","Private staging");
   if(data.staging.backpressure)badge(capacityTitle,"Capacity limit reached","warn");
-  meter(capacity,"Candidates",data.staging.items,data.staging.max_items);
+  meter(capacity,"Retained items",data.staging.items,data.staging.max_items);
+  const breakdown=retainedCapacityBreakdown(data.staging);
+  if(breakdown)quietText(capacity,breakdown);
   meter(capacity,"Collection storage",data.staging.bytes,data.staging.max_bytes,formatBytes(data.staging.bytes)+" / "+formatBytes(data.staging.max_bytes));
   quietText(capacity,formatBytes(data.staging.free_bytes)+" free disk space · "+formatBytes(data.staging.installation_bytes)+" installation staging usage");
   overviewAction(capacity,"Staging limits","settings-page");
@@ -768,6 +775,9 @@ async function connected(session) {
       }
       stageApplied={query:(route.get("stage-query")||"").slice(0,200),author:(route.get("stage-author")||"").slice(0,200),kind:(route.get("stage-kind")||"").slice(0,32)};
       field("stage-keyword").value=stageApplied.query;field("stage-author").value=stageApplied.author;
+      const sort=route.get("stage-sort"),sortField=field("stage-sort");
+      stageSort=[...sortField.options].some(o=>o.value===sort)?sort:"newest";
+      sortField.value=stageSort;
       if(route.has("stage"))setStageView(route.get("stage"));
     }
     restorePendingActions();await showPage(activePage);
@@ -789,6 +799,7 @@ function rememberNavigation() {
     if(stageApplied.query)route.set("stage-query",stageApplied.query);
     if(stageApplied.author)route.set("stage-author",stageApplied.author);
     if(stageApplied.kind)route.set("stage-kind",stageApplied.kind);
+    if(stageSort!=="newest")route.set("stage-sort",stageSort);
     if(stageView==="audit"){
       route.set("audit-days",field("classifier-audit-days").value);
       route.set("audit-outcome",field("classifier-audit-outcome").value);
@@ -3076,7 +3087,7 @@ let stageClassification=null;
 const stageClassificationBusy=()=>!!stageClassification&&stageClassification.phase!=="paused";
 const stageBusy=()=>stageActionBusy||stageClassificationBusy();
 let stageView="inbox",stageReadBusy=false;
-let stageApplied={query:"",author:"",kind:""};
+let stageApplied={query:"",author:"",kind:""},stageSort="newest";
 let stageNext=null,stagePaginationFailed=false,stageLoaded=0,stageTotal=null,stageUnclassified=null;
 function resetStagePagination(){
   stageNext=null;stageLoaded=0;stageTotal=null;stageUnclassified=null;stagePaginationFailed=false;
@@ -3111,7 +3122,7 @@ const stageObserver=new IntersectionObserver(entries=>{
   if(entries.some(e=>e.isIntersecting))maybeLoadMoreStage();
 },{rootMargin:"0px 0px 200px 0px"});
 stageObserver.observe(field("stage-sentinel"));
-function stageQuery(params={}){return new URLSearchParams({...stageApplied,...params});}
+function stageQuery(params={}){return new URLSearchParams({...stageApplied,sort:stageSort,...params});}
 function selectableStage(item){return ["inbox","filtered"].includes(item.state)&&!awaitingAcquisition(item)&&!undoPending("stage:"+item.candidate_id);}
 function syncStageSelection(){
   if(stageClassification?.phase==="paused"&&stageClassification.scope!==undoScope())stageClassification=null;
@@ -3122,6 +3133,7 @@ function syncStageSelection(){
   field("stage-selection").hidden=stageView==="audit";
   for(const id of ["stage-select-all","stage-clear-selection","stage-refresh"])
     field(id).disabled=(id==="stage-refresh"?stageActionBusy:stageBusy())||stageListBusy||id==="stage-clear-selection"&&!selectedStage.size;
+  field("stage-sort").disabled=stageActionBusy;
   syncStageClassification();
   updateBulk();
   if(!stageActionBusy&&!stageListBusy)requestAnimationFrame(maybeLoadMoreStage);
@@ -3500,7 +3512,9 @@ async function list(offset=0,refresh=false){
     // reclassification). Rebase offset pagination before appending a
     // changed snapshot so shifted rows cannot be skipped.
     const auditKey=item=>"audit:"+item.actor+":"+item.request_id;
-    if(appendPage&&stageTotal!==null&&data.total!==stageTotal){await list(0,true);return;}
+    if(appendPage&&stageTotal!==null&&(data.total!==stageTotal||
+      !audit&&stageSort!=="newest"&&view==="inbox"&&data.unclassified_total!==stageUnclassified||
+      !audit&&items.some(item=>stageCards.has(item.candidate_id)))){await list(0,true);return;}
     if(audit&&appendPage){
       const visible=new Set([...field("results").children].map(row=>row.dataset.scrollKey));
       // Even an unchanged total can hide shifted offsets (new and expired
@@ -3524,8 +3538,9 @@ async function list(offset=0,refresh=false){
         if(!panel.children.length)emptyState(panel,"No classifier actions match these filters.");
         field("staging-capacity").textContent="Retained for "+data.retention_days+" days";
       }else{
-        field("staging-capacity").textContent=formatNumber(data.capacity.items)+" / "+formatNumber(data.capacity.max_items)+" candidates · "+
-          formatBytes(data.capacity.bytes)+" / "+formatBytes(data.capacity.max_bytes)+
+        const breakdown=retainedCapacityBreakdown(data.capacity);
+        field("staging-capacity").textContent=formatNumber(data.capacity.items)+" / "+formatNumber(data.capacity.max_items)+" retained items"+
+          (breakdown?" ("+breakdown+")":"")+" · "+formatBytes(data.capacity.bytes)+" / "+formatBytes(data.capacity.max_bytes)+
           (data.capacity.overflow_policy==="oldest-first"?" · Oldest-first eviction":" · Reject overflow")+
           (data.capacity.evicted_count?" · "+formatNumber(data.capacity.evicted_count)+" evicted":"")+
           (data.capacity.backpressure?" · Capacity limit reached":"");
@@ -3987,6 +4002,10 @@ field("filters").onsubmit=report(async()=>{
   if(stageActionBusy)return;
   stageApplied={query:field("stage-keyword").value.trim(),author:field("stage-author").value.trim(),kind:field("stage-kind").value};
   clearStageSelection();rememberNavigation();await list();
+});
+field("stage-sort").onchange=report(async()=>{
+  if(stageActionBusy){field("stage-sort").value=stageSort;return;}
+  stageSort=field("stage-sort").value;rememberNavigation();await list();
 });
 field("stage-refresh").onclick=report(()=>{if(!stageActionBusy){void refreshSearchSuggestions("stage",selectedCollection);return list(stageOffset,true);}});
 field("stage-select-all").onclick=report(selectAllStage);

@@ -357,6 +357,9 @@ with sync_playwright() as pw:
     page.wait_for_function("auditRequests.at(-1).includes('outcome=saved_and_delivered')")
     page.locator("#classifier-audit-outcome").select_option("all")
     page.wait_for_function("auditRequests.at(-1).includes('outcome=all')")
+    page.locator("#stage-sort").select_option("confidence_asc")
+    page.wait_for_function("auditRequests.at(-1).includes('sort=confidence_asc') && !stageListBusy")
+    assert "stage-sort=confidence_asc" in page.evaluate("location.hash")
     anchor=page.locator("#results .stage-card").nth(2)
     anchor.evaluate("el=>window.scrollTo(0,window.scrollY+el.getBoundingClientRect().top-112)")
     y=anchor.evaluate("el=>el.getBoundingClientRect().top")
@@ -471,8 +474,10 @@ with sync_playwright() as pw:
         if(path.startsWith("/api/v2/staging?")){
           const p=new URLSearchParams(path.split("?")[1]),offset=Number(p.get("offset")||0),limit=Number(p.get("limit")||25);
           stagePageRequests.push(path);
-          return {items:entries.slice(offset,offset+limit),total:entries.length,
-            capacity:{items:31,max_items:100,bytes:0,max_bytes:1000},next_offset:offset+limit<entries.length?offset+limit:null};
+          const ordered=p.get("sort")==="relevance_desc"?[...entries].reverse():entries;
+          return {items:ordered.slice(offset,offset+limit),total:entries.length,unclassified_total:0,
+            capacity:{items:51,max_items:100,bytes:0,max_bytes:1000,inbox_items:31,set_aside_items:13,transient_items:7,other_candidate_items:0},
+            next_offset:offset+limit<entries.length?offset+limit:null};
         }
         return entries.find(x=>x.candidate_id===path.split("/").at(-1));
       };
@@ -481,6 +486,11 @@ with sync_playwright() as pw:
     }""")
     assert page.locator("#results .stage-card").count()==25
     assert page.locator("#stage-match-count").inner_text()=="31 matching results"
+    assert "51 / 100 retained items (31 Inbox · 13 set aside · 7 delivery copies)" in page.locator("#staging-capacity").inner_text()
+    assert "sort=confidence_asc" in page.evaluate("stagePageRequests.at(-1)")
+    page.locator("#stage-sort").select_option("relevance_desc")
+    page.wait_for_function("stagePageRequests.at(-1).includes('sort=relevance_desc') && !stageListBusy")
+    assert page.locator("#results .stage-card").first.get_attribute("data-candidate")==format(30,"032x")
     keep=page.locator("#results .stage-card").first
     keep.locator("input[type=checkbox]").check()
     page.evaluate("window.firstStageNode=document.querySelector('#results .stage-card')")
@@ -490,6 +500,8 @@ with sync_playwright() as pw:
     assert keep.locator("input[type=checkbox]").is_checked()
     assert page.locator("#stage-sentinel").is_hidden()
     assert "kind=tweet" in page.evaluate("stagePageRequests.at(-1)")
+    assert "sort=relevance_desc" in page.evaluate("stagePageRequests.at(-1)")
+    assert page.locator("#results .stage-card").last.get_attribute("data-candidate")==format(0,"032x")
     # Use a real origin so the browser's sessionStorage survives a real reload.
     staging=browser.new_page(viewport={"width":1280,"height":820})
     staging.clock.install()

@@ -130,13 +130,44 @@ AUDIT_OUTCOMES={
 }
 
 
+ASSESSMENT_SORTS = {"newest", "relevance_desc", "relevance_asc", "confidence_asc", "confidence_desc"}
+CANDIDATE_ASSESSMENT_ORDER = "d.created_at DESC,d.request_id,d.actor"
+
+
+def assessment_order(sort: str, alias: str, newest: str) -> str:
+    """Order displayed judgments, never fabricate scores for missing inference.
+
+    The alias and chronological tie-breaker are fixed by the calling query.
+    Confidence is the weakest of the three independent model judgments.
+    """
+    if sort not in ASSESSMENT_SORTS:
+        raise ValueError("invalid classifier sort")
+    if sort=="newest":
+        return newest
+    direction="DESC" if sort.endswith("_desc") else "ASC"
+    proposed=f"{alias}.proposed"
+    def value(dimension: str, key: str) -> str:
+        return f"json_extract({alias}.effective,'$.{dimension}.{key}')"
+    if sort.startswith("relevance_"):
+        label=value("relevance","label")
+        confidence=value("relevance","confidence")
+        score=f"CASE {label} WHEN 'relevant' THEN {confidence} WHEN 'irrelevant' THEN 1-{confidence} END"
+        # Scored relevance first, explicitly uncertain second, unclassified last.
+        missing=f"CASE WHEN {proposed} IS NULL THEN 2 WHEN ({score}) IS NULL THEN 1 ELSE 0 END"
+    else:
+        score="min("+",".join(value(d,"confidence") for d in ("relevance","archival_value","time_sensitivity"))+")"
+        missing=f"CASE WHEN {proposed} IS NULL OR ({score}) IS NULL THEN 1 ELSE 0 END"
+    return f"{missing},CASE WHEN {proposed} IS NOT NULL THEN ({score}) END {direction},{newest}"
+
+
 def audit(library,actor: Actor,collection: str,*,days: int|None=None,
-          limit: int=25,offset: int=0,now: datetime|None=None,outcome: str="all",query: str="",author: str="",kind: str="",availability_only: bool=False) -> dict:
+          limit: int=25,offset: int=0,now: datetime|None=None,outcome: str="all",query: str="",author: str="",kind: str="",availability_only: bool=False,sort: str="newest") -> dict:
     actor.require(collection)
     if not actor.can_manage_identity or not actor.can_review:
         raise CoreError("classifier audit requires owner access")
     from .catalog import FILTER_KINDS
     from .delivery import OFFER_DISPOSITION_SQL,OFFER_COUNTS_SQL
+    order=assessment_order(sort,"a","a.acted_at DESC,a.actor,a.request_id")
     if (kind and kind not in FILTER_KINDS) or (days is not None and not 1<=days<=365) or not 1<=limit<=100 or offset<0 or outcome not in AUDIT_OUTCOMES or len(query)>200 or len(author)>200:
         raise ValueError("invalid classifier audit window, outcome or pagination")
     retained=settings(library.db,collection)[1].audit_retention_days
@@ -223,7 +254,7 @@ def audit(library,actor: Actor,collection: str,*,days: int|None=None,
             if kind:types.add(kind)
             types.update("file:"+ext for ext in evidence.get("file_types",[]))
         return {"available_types":sorted(types)}
-    rows=library.db.execute(sql+" ORDER BY a.acted_at DESC,a.actor,a.request_id LIMIT ? OFFSET ?",(*args,limit+1,offset)).fetchall()
+    rows=library.db.execute(sql+" ORDER BY "+order+" LIMIT ? OFFSET ?",(*args,limit+1,offset)).fetchall()
     total=len(rows) if not offset and len(rows)<=limit else library.db.execute("SELECT count(*) FROM ("+sql+")",args).fetchone()[0]
     def post_digest(row):
         evidence=json.loads(row["evidence"])
@@ -1325,7 +1356,7 @@ def candidate_assessments(db,collection: str,candidate: str) -> list[dict]:
     rows=db.execute("""SELECT d.* FROM admission_decisions d JOIN stage_requests r
         ON (d.actor,d.collection,d.request_id)=(r.actor,r.collection,r.id)
         WHERE r.collection=? AND r.candidate_id=? AND d.outcome IS NOT NULL
-        ORDER BY d.created_at DESC,d.request_id LIMIT 10""",(collection,candidate))
+        ORDER BY """+CANDIDATE_ASSESSMENT_ORDER+" LIMIT 10",(collection,candidate))
     return [{**{k:row[k] for k in ("author_key","model","config_revision","input_digest","rubric_digest",
                  "finished_at","rationale","outcome","reason")},
              "policy":json.loads(row["policy"]),"proposed":json.loads(row["proposed"]) if row["proposed"] else None,

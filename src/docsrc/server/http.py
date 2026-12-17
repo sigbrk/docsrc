@@ -1088,13 +1088,14 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200,result)
             return
         if path=="/api/v2/staging/classifier-audit" and not post:
-            q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=7)
-            if set(q)-{"days","limit","offset","outcome","query","author","kind"} or any(len(v)!=1 for v in q.values()):
+            q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=8)
+            if set(q)-{"days","limit","offset","outcome","query","author","kind","sort"} or any(len(v)!=1 for v in q.values()):
                 raise ValueError("invalid classifier audit query")
             result=admission_classifier.audit(lib,actor,collection,
                 days=int(q["days"][0]) if "days" in q else None,
                 limit=int(q.get("limit",["25"])[0]),offset=int(q.get("offset",["0"])[0]),outcome=q.get("outcome",["all"])[0],
-                query=q.get("query",[""])[0],author=q.get("author",[""])[0],kind=q.get("kind",[""])[0])
+                query=q.get("query",[""])[0],author=q.get("author",[""])[0],kind=q.get("kind",[""])[0],
+                sort=q.get("sort",["newest"])[0])
             from .markdown_preview import markdown_nodes
             for item in result["items"]:
                 if item["format"]=="markdown":
@@ -1121,13 +1122,13 @@ class Handler(BaseHTTPRequestHandler):
                 days=int(q["days"][0]) if q.get("days",[""])[0] else None,outcome=q.get("outcome",["all"])[0]))
             return
         if path=="/api/v2/staging" and not post:
-            q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=7)
-            if set(q)-{"state","limit","offset","query","author","kind","selection"} or any(len(v)!=1 for v in q.values()):
+            q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=8)
+            if set(q)-{"state","limit","offset","query","author","kind","selection","sort"} or any(len(v)!=1 for v in q.values()):
                 raise ValueError("invalid staging query")
             result=staging.list(actor,collection,state=q.get("state",["inbox"])[0],
                                 limit=int(q.get("limit",["25"])[0]),offset=int(q.get("offset",["0"])[0]),
                                 query=q.get("query",[""])[0],author=q.get("author",[""])[0],kind=q.get("kind",[""])[0],
-                                selection=q.get("selection",["0"])[0]=="1")
+                                selection=q.get("selection",["0"])[0]=="1",sort=q.get("sort",["newest"])[0])
             for item in result["items"]:
                 item["auto_acquire"]=capture_acquisition_requested(lib,collection,item["candidate_id"])
             self._json(200,result)

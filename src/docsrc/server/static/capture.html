@@ -76,6 +76,13 @@
 <label>Author <input id="stage-author" maxlength="200" list="stage-author-options" placeholder="Name or @handle" autocomplete="off"></label>
 <datalist id="stage-author-options"></datalist>
 <label>Document type <select id="stage-kind"><option value="">All types</option></select></label>
+<label>Sort by <select id="stage-sort" title="Relevance uses the percentage shown on the card. Confidence uses the lowest confidence across relevance, archival value and time sensitivity. Unclassified items come last when sorting by either.">
+<option value="newest">Newest first</option>
+<option value="relevance_desc">Relevance ↓</option>
+<option value="relevance_asc">Relevance ↑</option>
+<option value="confidence_asc">Confidence ↑ (lowest first)</option>
+<option value="confidence_desc">Confidence ↓ (highest first)</option>
+</select></label>
 <button class="primary" type="submit">Search</button>
 <span id="stage-match-count" class="muted search-result-count" role="status"></span>
 </div></form><p id="stage-view-description" class="muted">Review incoming sources. Items you set aside are kept privately in the Set aside tab.</p>
@@ -323,7 +330,7 @@
 </select></label><button type="submit">Save review mode</button>
 </form><p class="muted">Applies to future indexing batches.</p></section>
 <section class="card"><h3>Private staging limits</h3><form id="staging-limits" class="form-grid">
-<label>Maximum items <input id="max-items" type="number" min="1" max="10000" required disabled></label>
+<label title="Includes Inbox, Set aside, in-progress candidates and retained delivery copies (not classifier audit entries).">Maximum retained items <input id="max-items" type="number" min="1" max="10000" required disabled></label>
 <label>Maximum bytes <input id="max-bytes" type="number" min="1" max="2147483648" required disabled></label>
 <label>When staging is full <select id="staging-overflow" disabled><option value="oldest-first">Evict oldest inbox candidates (default)</option><option value="reject">Reject new candidates</option></select></label>
 <p class="muted capture-wide">Eviction permanently discards eligible old inbox content when new content needs room. Set-aside items and unfinished operations are protected. Accepted library sources are never affected.</p>
