@@ -297,9 +297,11 @@
 </div>
 </div>
 <div id="connector-editor" class="detail"></div>
-<div id="connector-collection-status" class="connector-scheduler-status" hidden></div>
-<div id="connector-scheduler-status" class="connector-scheduler-status" hidden></div>
-<div id="connector-classifier" class="connector-scheduler-status" hidden></div>
+<div id="connector-overview" role="tabpanel" aria-labelledby="connector-tab-overview" hidden>
+<div id="connector-collection-status" data-scroll-key="connector-collection-status" class="connector-scheduler-status" hidden></div>
+<div id="connector-scheduler-status" data-scroll-key="connector-scheduler-status" class="connector-scheduler-status" hidden></div>
+<div id="connector-classifier" data-scroll-key="connector-classifier" class="connector-scheduler-status" hidden></div>
+</div>
 <div id="connector-list" role="tabpanel"></div>
 </section>
 <section id="consumers-page" class="dashboard-page" hidden><p class="eyebrow">Automation</p><h2>Consumers</h2>

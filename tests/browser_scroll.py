@@ -139,6 +139,11 @@ with sync_playwright() as pw:
     classifier_panel.get_by_role("button",name="Close settings",exact=True).click()
     assert not classifier_panel.locator(".connector-inline-editor").count()
     connector=page.locator("#connector-list>section").first
+    assert not connector.is_visible()
+    twitter_tab=page.get_by_role("tab",name="X / Twitter",exact=True)
+    overview_tab=page.get_by_role("tab",name="Overview",exact=True)
+    twitter_tab.click()
+    assert not classifier_panel.is_visible()
     connector.get_by_role("button",name="Connector settings",exact=True).click()
     assert connector.get_by_role("button",name="Close settings",exact=True).is_enabled()
     connector.get_by_role("button",name="Close settings",exact=True).click()
@@ -318,20 +323,27 @@ with sync_playwright() as pw:
     # At the smaller desktop viewport both the combined usage metric and the collection
     # strip remain visible, and the monitoring and action layout stays within its card.
     page.set_viewport_size({"width":980,"height":780})
+    overview_tab.click()
     assert facts.get_by_text("664,311 / 13,514",exact=True).is_visible()
     assert facts.locator("dt").count()==4
     assert facts.evaluate("(el)=>new Set([...el.children].map(child=>Math.round(child.getBoundingClientRect().top))).size===1")
-    for selector in ("#connector-collection-status",".connector-group > .card",".watched-author","#connector-classifier"):
+    for selector in ("#connector-collection-status","#connector-classifier"):
         assert page.locator(selector).first.evaluate("(el)=>el.scrollWidth<=el.clientWidth+1")
+    assert classifier_panel.locator(".count-strip").get_by_text("Archive",exact=True).is_visible()
+    assert page.locator("#connector-scheduler-status .status-title").get_by_text("Active",exact=True).is_visible()
     page.set_viewport_size({"width":1280,"height":820})
     if os.environ.get("CAPTURE_TEST_SCREENSHOTS"):
         page.emulate_media(color_scheme="dark")
-        author_card.evaluate("el=>window.scrollTo(0,window.scrollY+el.getBoundingClientRect().top-78)")
-        author_card.screenshot(path=os.path.join(os.environ["CAPTURE_TEST_SCREENSHOTS"],"author-card.png"))
         page.locator("#connector-collection-status").screenshot(path=os.path.join(os.environ["CAPTURE_TEST_SCREENSHOTS"],"collection-strip.png"))
         classifier_panel.screenshot(path=os.path.join(os.environ["CAPTURE_TEST_SCREENSHOTS"],"classifier.png"))
-    assert classifier_panel.locator(".count-strip").get_by_text("Archive",exact=True).is_visible()
-    assert page.locator("#connector-scheduler-status .status-title").get_by_text("Active",exact=True).is_visible()
+    twitter_tab.click()
+    page.set_viewport_size({"width":980,"height":780})
+    for selector in (".connector-group > .card",".watched-author"):
+        assert page.locator(selector).first.evaluate("(el)=>el.scrollWidth<=el.clientWidth+1")
+    page.set_viewport_size({"width":1280,"height":820})
+    if os.environ.get("CAPTURE_TEST_SCREENSHOTS"):
+        author_card.evaluate("el=>window.scrollTo(0,window.scrollY+el.getBoundingClientRect().top-78)")
+        author_card.screenshot(path=os.path.join(os.environ["CAPTURE_TEST_SCREENSHOTS"],"author-card.png"))
     assert page.locator("#connector-list>section>.connector-header-card>.panel-heading>.status-title .state-pill").first.is_visible()
     assert page.locator(".watched-author>.panel-heading>.status-title .state-pill").first.is_visible()
     assert page.locator(".connector-poll-status>.status-title .state-pill").first.is_visible()

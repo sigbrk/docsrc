@@ -187,7 +187,7 @@ async function assertConnectorPanels(group,watchList){
     await page.unroute(connectorPattern);
     await page.getByRole("button",{name:"New connector",exact:true}).click();
     const cancelEditor=page.locator("#connector-editor");
-    assert.ok(await cancelEditor.evaluate(el=>el.previousElementSibling?.id==="connector-navigation" && el.nextElementSibling?.id==="connector-collection-status"),
+    assert.ok(await cancelEditor.evaluate(el=>el.previousElementSibling?.id==="connector-navigation" && el.nextElementSibling?.id==="connector-overview"),
       "New connector editor immediately follows the connector navigation, before status/classifier panels");
     assert.equal(await cancelEditor.getByLabel("Kind",{exact:true}).inputValue(),"pubmed");
     assert.equal(await cancelEditor.getByLabel("Connector name",{exact:true}).count(),0);
@@ -218,7 +218,7 @@ async function assertConnectorPanels(group,watchList){
     await backfillUploads.fill("7");
     await page.locator("#connector-editor").getByLabel("Monitoring reason",{exact:true}).nth(0).fill("Fixture video research");
     await page.getByRole("button",{name:"Save connector",exact:true}).click();
-    const ytConnector=page.locator("#connector-list .connector-group").filter({has:page.getByRole("heading",{name:"YouTube",exact:true})});
+    const ytConnector=page.locator('#connector-list > [data-connector-kind="youtube"]');
     await ytConnector.waitFor();
     const ytConfig=()=>cli("connectors","list").items.find(x=>x.id==="reference-youtube");
     assert.equal(ytConfig().enabled,false,"New connectors remain paused");
@@ -237,9 +237,13 @@ async function assertConnectorPanels(group,watchList){
     const finderBelowTabs=()=>sourceFinder.evaluate(el=>
       el.getBoundingClientRect().top>=document.querySelector("#connector-tabs").getBoundingClientRect().bottom);
     assert.ok(await finderBelowTabs(),"Source finder occupies its own row below the provider tabs");
-    assert.equal(await overviewTab.getAttribute("aria-selected"),"true");
+    assert.equal(await youtubeTab.getAttribute("aria-selected"),"true","Creating a connector opens its provider tab");
     assert.equal(await youtubeTab.locator("svg.source-platform-icon").count(),1);
     assert.equal(await ytConnector.locator(":scope > .connector-header-card > .panel-heading .source-platform-icon").count(),1);
+    await overviewTab.click();
+    assert.equal(await overviewTab.getAttribute("aria-controls"),"connector-overview");
+    assert.equal(await ytConnector.isHidden(),true);
+    assert.equal(await page.locator("#connector-overview").isVisible(),true);
     await overviewTab.press("ArrowRight");
     assert.equal(await youtubeTab.getAttribute("aria-selected"),"true");
     assert.equal(await page.locator("#connector-collection-status").isHidden(),true);
@@ -256,6 +260,9 @@ async function assertConnectorPanels(group,watchList){
       "Source navigation must not scroll the card behind the sticky finder");
     await overviewTab.click();
     await page.locator("#connector-collection-status").waitFor();
+    assert.equal(await ytConnector.isHidden(),true);
+    assert.equal(await ytConnector.count(),1,"Overview hides, rather than destroys, configured connectors");
+    await youtubeTab.click();
     await assertConnectorPanels(ytConnector,true);
     // A successful discovery plus a caption-download failure is not a
     // transport failure. Backfill and delayed captions must count at every level.
@@ -286,9 +293,11 @@ async function assertConnectorPanels(group,watchList){
     assert.equal(await ytConnector.getByText("0 failed requests",{exact:true}).count(),1);
     assert.equal(await ytConnector.getByText("1 poll error",{exact:true}).count(),1);
     assert.ok((await ytConnector.locator(".connector-activity-detail").textContent()).includes("@Fixture1 — YouTube authentication required"));
-    for(const panel of [page.locator("#connector-collection-status"),
-                        ytConnector.locator(":scope > .connector-collection-metrics"),
-                        firstChannel.locator(":scope > .connector-collection-metrics")]){
+    for(const [tab,panel] of [[overviewTab,page.locator("#connector-collection-status")],
+                              [youtubeTab,ytConnector.locator(":scope > .connector-collection-metrics")],
+                              [youtubeTab,firstChannel.locator(":scope > .connector-collection-metrics")]]){
+      await tab.click();
+      await panel.waitFor();
       assert.equal(await panel.locator('[data-metric="discovered"] strong').innerText(),"3");
       assert.equal(await panel.locator('[data-metric="awaiting_intake"] strong').innerText(),"2");
       assert.equal(await panel.locator('[data-metric="waiting_captions"] strong').innerText(),"1");
@@ -449,6 +458,8 @@ async function assertConnectorPanels(group,watchList){
     cli("connectors","delete",yt.id,"--revision",String(yt.revision),"--confirm",yt.generation);
     await page.locator('#connector-list > [data-connector-kind="youtube"]').waitFor({state:"detached"});
     assert.equal(await overviewTab.getAttribute("aria-selected"),"true","Deleted connector tab falls back to Overview");
+    assert.equal(await page.locator("#connector-list").isHidden(),true);
+    assert.equal(await page.locator("#connector-overview").isVisible(),true);
     await page.getByRole("button",{name:"Sources",exact:true}).click();
     const remainingSource=page.locator("#sources-page .source-directory-card").filter({
       has:page.getByRole("link",{name:"https://temporary.example/feed",exact:true})});
@@ -463,7 +474,7 @@ async function assertConnectorPanels(group,watchList){
     await page.locator("#source-directory-status").selectOption("tracked");
     await page.getByRole("button",{name:"Connectors",exact:true}).click();
     cli("connectors","delete",temporaryRss.id,"--revision",String(temporaryRss.revision),"--confirm",temporaryRss.generation);
-    await page.locator("#connector-list .connector-group").filter({has:page.getByRole("heading",{name:"RSS",exact:true})}).waitFor({state:"detached"});
+    await page.locator('#connector-list > [data-connector-kind="rss"]').waitFor({state:"detached"});
     await page.unroute(/\/sources\/profiles(?:\?platform=youtube)?$/);
     await page.getByRole("button",{name:"New connector",exact:true}).click();
     await page.getByLabel("Kind",{exact:true}).selectOption("rss");
@@ -616,7 +627,7 @@ async function assertConnectorPanels(group,watchList){
     const withoutDirectory=definition=>({...definition,settings:{...definition.settings,accounts:definition.settings.accounts.map(({source_identity,monitoring_reason,...account})=>account)}});
     assert.deepEqual(withoutDirectory(cli("connectors","list").items.find(x=>x.id===twitter.id).definition),withoutDirectory(twitter.definition));
     await page.getByRole("button",{name:"Connectors",exact:true}).click();
-    const twitterRow=page.locator("#connector-list>section").filter({has:page.getByRole("heading",{name:"X / Twitter",exact:true})});
+    const twitterRow=page.locator('#connector-list > [data-connector-kind="twitter"]');
     const twitterTab=connectorTabs.getByRole("tab",{name:"X / Twitter",exact:true});
     const rssTab=connectorTabs.getByRole("tab",{name:"RSS",exact:true});
     const twitterCard=page.locator('#connector-list > [data-connector-kind="twitter"]');
@@ -642,12 +653,19 @@ async function assertConnectorPanels(group,watchList){
     assert.ok(await finderBelowTabs(),"Wrapped provider tabs remain above the finder");
     await page.setViewportSize({width:1280,height:900});
     await overviewTab.click();
-    assert.equal(await rssCard.isVisible(),true);
-    assert.equal(await twitterCard.isVisible(),true);
+    assert.equal(await rssCard.isHidden(),true);
+    assert.equal(await twitterCard.isHidden(),true);
+    await page.locator("#connector-collection-status").waitFor();
+    await page.locator("#connector-classifier").waitFor();
+    await page.locator("#connector-scheduler-status").getByText("Scheduler",{exact:true}).waitFor();
+    // Finder remains available from the collection-only overview.
+    await sourceFinder.fill("Alt Fixture");
+    await finderMatches.getByRole("option").filter({hasText:"X / Twitter"}).click();
+    assert.equal(await page.locator("#connector-overview").isHidden(),true);
+    assert.equal(await rssCard.isHidden(),true);
     await assertConnectorPanels(twitterCard,true);
     assert.ok(!(await page.locator("#connector-list").innerText()).includes("reference-twitter"));
     const networkStatus=twitterRow.locator(':scope > [aria-label="Network and polling status"]');
-    await page.locator("#connector-scheduler-status").getByText("Scheduler",{exact:true}).waitFor();
     await networkStatus.locator(".connector-facts").getByText("Never",{exact:true}).waitFor();
     assert.equal(await networkStatus.locator(".connector-last-error").count(),0);
     assert.equal(await networkStatus.locator(".connector-activity-column").last().getAttribute("aria-pressed"),"true");
@@ -808,6 +826,7 @@ async function assertConnectorPanels(group,watchList){
     assert.equal(cli("connectors","list").items.find(x=>x.id==="reference-twitter").definition.settings.accounts[1].enabled,true);
     // The classifier uses the same model picker and preserves exact
     // persisted budget values across unrelated edits.
+    await overviewTab.click();
     const classifierPanel=page.locator("#connector-classifier");
     await classifierPanel.getByRole("button",{name:"Classifier settings",exact:true}).and(page.locator(":enabled")).waitFor();
     await classifierPanel.getByRole("button",{name:"Classifier settings",exact:true}).click();
@@ -842,6 +861,9 @@ async function assertConnectorPanels(group,watchList){
       await classifierForm.getByLabel("Research interests",{exact:true}).fill("Synthetic test research");
       // New authors preview the unsaved parent, while their inherited
       // values stay null. Closing either draft must not persist the other.
+      await twitterTab.click();
+      assert.equal(await classifierForm.isHidden(),true);
+      assert.equal(await classifierForm.count(),1);
       await addBottom.click();
       const pendingAuthor=authorAddInline;
       assert.equal(await pendingAuthor.getByLabel("Author processing",{exact:true}).inputValue(),"");
@@ -859,7 +881,9 @@ async function assertConnectorPanels(group,watchList){
       assert.equal(await alongside.getByLabel("Inherit research interests",{exact:true}).count(),0);
       await alongside.getByRole("button",{name:"Save changes",exact:true}).click();
       await alongside.waitFor({state:"detached"});
+      await overviewTab.click();
       assert.equal(await classifierForm.getByLabel("Research interests",{exact:true}).inputValue(),"Synthetic test research");
+      await twitterTab.click();
       await firstAuthor.getByRole("button",{name:"Edit",exact:true}).click();
       await alongside.getByLabel("Monitoring reason (used by classifier)",{exact:true}).fill("Unsaved author draft");
       const inheritingAuthor=twitterRow.locator(".watched-author").filter({hasText:"@second"});
@@ -867,6 +891,9 @@ async function assertConnectorPanels(group,watchList){
       const inherited= inheritingAuthor.locator(".connector-inline-editor");
       assert.equal(await inherited.getByLabel("Archive policy",{exact:true}).inputValue(),"");
       assert.equal(await inherited.getByLabel("Archive policy",{exact:true}).locator("option").first().textContent(),"Inherit · Archive relevant material worth keeping long-term (unsaved collection default)");
+      await overviewTab.click();
+      assert.equal(await alongside.isHidden(),true);
+      assert.equal(await alongside.count(),1,"Switching to Overview retains the provider draft");
       await classifierForm.getByLabel("Processing",{exact:true}).selectOption("review");
       assert.equal(await inherited.getByLabel("Author processing",{exact:true}).locator("option").first().textContent(),
         "Inherit · Manual approval (collection default)");
@@ -877,6 +904,7 @@ async function assertConnectorPanels(group,watchList){
       await classifierForm.getByLabel("Enable admission classifier",{exact:true}).check();
       await classifierForm.getByRole("button",{name:"Save classifier settings",exact:true}).click();
       await classifierForm.waitFor({state:"detached"});
+      await twitterTab.click();
       assert.equal(await alongside.getByLabel("Monitoring reason (used by classifier)",{exact:true}).inputValue(),"Unsaved author draft");
       assert.equal(await inherited.getByLabel("Archive policy",{exact:true}).inputValue(),"");
       assert.equal(await inherited.getByLabel("Archive policy",{exact:true}).locator("option").first().textContent(),"Inherit · Archive relevant material worth keeping long-term (collection default)");
@@ -898,10 +926,12 @@ async function assertConnectorPanels(group,watchList){
       assert.equal(config.config.batch_size,16);
       assert.equal(config.config.daily_requests,100);
       assert.equal(config.config.daily_tokens,1000000);
+      await overviewTab.click();
       await classifierPanel.getByRole("button",{name:"Classifier settings",exact:true}).click();
       await classifierForm.getByLabel("Enable admission classifier",{exact:true}).uncheck();
       await classifierForm.getByRole("button",{name:"Save classifier settings",exact:true}).click();
       await classifierForm.waitFor({state:"detached"});
+      await twitterTab.click();
     }finally{await page.unroute(modelPath);}
     const secondAuthor=twitterRow.locator(".watched-author").filter({hasText:"@second"});
     await twitterRow.getByRole("button",{name:"Connector settings",exact:true}).click();

@@ -824,7 +824,6 @@ select option:disabled{color:var(--muted)}
 .connector-finder input{width:100%}
 .connector-finder .model-option{display:flex;align-items:center;gap:9px}
 .connector-finder .model-option>div{min-width:0}
-#connectors-page[data-connector-tab]:not([data-connector-tab="overview"])>:is(#connector-collection-status,#connector-scheduler-status,#connector-classifier){display:none}
 #connector-list>section,.watched-author{scroll-margin-top:calc(var(--connector-sticky-top,var(--top-height)) + var(--connector-nav-height,0px) + 12px)}
 @media(max-width:780px){#connector-navigation{top:0}.connector-finder{max-width:none}}
 

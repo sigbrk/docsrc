@@ -1180,7 +1180,7 @@ async function connectors() {
   connectorKinds=[];
   const panel=field("connector-list");panel.replaceChildren();
   field("connector-navigation").hidden=true;closeConnectorFinder();
-  field("connectors-page").dataset.connectorTab="overview";
+  field("connector-overview").hidden=true;panel.hidden=false;
   field("connector-editor").replaceChildren();connectorEditPanel=null;classifierEditPanel=null;
   quietText(panel,"Loading connector catalogue…");
   let data;
@@ -1722,21 +1722,24 @@ function configuredConnectorTabs(){
   return ["overview",...kinds,...[...configured].sort()];
 }
 function applyConnectorTab(){
-  field("connectors-page").dataset.connectorTab=activeConnectorTab;
+  const overview=field("connector-overview"),list=field("connector-list");
+  overview.hidden=activeConnectorTab!=="overview";list.hidden=activeConnectorTab==="overview";
   for(const control of field("connector-tabs").querySelectorAll("[data-connector-tab]")){
     const selected=control.dataset.connectorTab===activeConnectorTab;
     control.setAttribute("aria-selected",String(selected));control.tabIndex=selected?0:-1;
   }
-  field("connector-list").setAttribute("aria-labelledby","connector-tab-"+activeConnectorTab);
-  for(const card of field("connector-list").querySelectorAll(":scope > .connector-group"))
-    card.hidden=activeConnectorTab!=="overview"&&card.dataset.connectorKind!==activeConnectorTab;
+  if(!list.hidden)list.setAttribute("aria-labelledby","connector-tab-"+activeConnectorTab);
+  for(const card of list.querySelectorAll(":scope > .connector-group"))
+    card.hidden=card.dataset.connectorKind!==activeConnectorTab;
 }
 function selectConnectorTab(kind,{scroll=true}={}){
   if(!configuredConnectorTabs().includes(kind))throw Error("This connector is no longer configured.");
   if(kind===activeConnectorTab)return;
   if(kind!=="overview"){
     const editor=connectorEditPanel?.isConnected?connectorEditPanel.closest(".connector-group"):null;
-    if(classifierEditPanel?.isConnected||editor&&editor.dataset.connectorKind!==kind||
+    // Overview and its classifier draft are independent of provider forms.
+    // Keep both drafts live; avoid hiding an open editor on another provider.
+    if(editor&&editor.dataset.connectorKind!==kind||
         [...authorDrafts.values()].some(draft=>draft.panel.closest(".connector-group")?.dataset.connectorKind!==kind))
       throw Error("Save or cancel the open settings before switching connectors.");
   }
@@ -1763,7 +1766,7 @@ function renderConnectorNavigation(){
     for(const kind of kinds){
       const control=button(tabs,kind==="overview"?"Overview":connectorProviderName(kind),()=>selectConnectorTab(kind));
       control.id="connector-tab-"+kind;control.dataset.connectorTab=kind;
-      control.setAttribute("role","tab");control.setAttribute("aria-controls","connector-list");
+      control.setAttribute("role","tab");control.setAttribute("aria-controls",kind==="overview"?"connector-overview":"connector-list");
       if(kind!=="overview")control.prepend(connectorProviderIcon(kind));
     }
     if(focused)tabs.querySelector('[data-connector-tab="'+activeConnectorTab+'"]')?.focus({preventScroll:true});
@@ -2417,7 +2420,7 @@ function renderConnectorsContent(items,force=false){
   for(const item of items) {
     const row=append(panel,"section","");row.dataset.undoKey="connector:"+item.generation;row.dataset.generation=item.generation;
     row.classList.add("connector-group");row.dataset.connectorKind=item.definition.kind;
-    row.hidden=activeConnectorTab!=="overview"&&activeConnectorTab!==item.definition.kind;
+    row.hidden=activeConnectorTab!==item.definition.kind;
     const header=connectorPanel(row,item,"header-card");
     const {header:connectorHeader,identity:states}=panelHeading(header,connectorProviderName(item.definition.kind));
     states.prepend(connectorProviderIcon(item.definition.kind));
@@ -2920,7 +2923,7 @@ function connectorEditor(item,host=null,before=null) {
       ++connectorStatusLoad;
       connectorItems=[...connectorItems.filter(x=>x.id!==saved.id),saved];
       closeConnectorEditor();
-      if(!item&&activeConnectorTab!=="overview")selectConnectorTab(saved.definition.kind);
+      if(!item)selectConnectorTab(saved.definition.kind);
       try{await refreshConnectors();}catch{/* committed result already shown */}
       field("status").textContent=saved.pending_configuration?"Connector configuration queued.":"Connector configuration saved.";
     }finally{
