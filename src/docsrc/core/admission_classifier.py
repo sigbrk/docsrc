@@ -15,8 +15,10 @@ from typing import Callable
 from uuid import uuid4
 import xml.etree.ElementTree as ET
 
+from pydantic import ValidationError
+
 from .admission_policy import (
-    BatchJudgments,ClassifierSettings,DIMENSIONS,Judgment,ResolvedSourcePolicy,disposition,rubric_digest,uncertain,
+    BatchJudgments,ClassifierSettings,DIMENSIONS,InvalidJudgmentBatch,Judgment,ResolvedSourcePolicy,disposition,rubric_digest,uncertain,
 )
 from .collections import require_collection_writable
 from .commands import Actor,Conflict,CoreError,IntegrityError
@@ -109,9 +111,12 @@ useful curated report may qualify if the rubric welcomes such reports; a substan
 does not justify archiving a low-value focal comment. Durable means the assessed unit is worth
 returning to, not merely that its topic persists. Base the rationale on actual evidence and its
 fit to the rubric, distinguishing focal text from context.
-Report self-assessed confidence in [0,1] for each label and a short rationale.
-Return exactly one result for every input slot, no other fields. Use null or unknown horizon
-if unavailable. Never output policy, routing, deletion or tool instructions."""
+Report self-assessed confidence as a number in [0,1] for each label. Keep each rationale
+brief (one or two sentences, at most 512 characters).
+Return exactly one result for every input slot with its exact integer slot number and only the
+dimensions requested for that slot. Include the horizon field whenever time_sensitivity is
+requested. Use null or "unknown" when the label is not time_sensitive or when the horizon
+is unavailable. Never output policy, routing, deletion or tool instructions."""
 
 
 def _json(value) -> str:
@@ -765,22 +770,49 @@ def _source_text(value,metadata: dict,limit: int,*,for_example: bool=False) -> d
 
 
 def _schema(profiles: tuple[tuple[str,...],...]=(DIMENSIONS,)) -> dict:
-    # A compact provider-compatible structural schema; the host validates
-    # lengths, finite confidence, conditional horizon and exact slots.
+    # Keep the compact, provider-compatible structural vocabulary. Tie each
+    # variant to the actual slots; an unqualified anyOf allowed the dimensions
+    # for one source policy to be returned for another. Host validation still
+    # enforces exact cardinality, finite confidence and rationale length.
     def obj(properties):
         return {"type":"object","additionalProperties":False,"properties":properties,"required":list(properties)}
-    def dim(labels,*,time=False):
+    def dim(labels,*,horizons=None):
         p={"label":{"type":"string","enum":labels},"confidence":{"type":"number"}}
-        if time:
-            p["horizon"]={"anyOf":[{"type":"string","enum":["hours","days","weeks","unknown"]},{"type":"null"}]}
+        if horizons is not None:
+            p["horizon"]={"anyOf":[{"type":"string","enum":horizons},{"type":"null"}]}
         return obj(p)
     fields={"relevance":dim(["relevant","irrelevant","uncertain"]),
             "archival_value":dim(["durable","ephemeral","uncertain"]),
-            "time_sensitivity":dim(["time_sensitive","not_time_sensitive","uncertain"],time=True)}
-    variants=[obj({"slot":{"type":"integer"},**{key:fields[key] for key in dimensions},
-                   "rationale":{"type":"string"}}) for dimensions in sorted(set(profiles))]
+            "time_sensitivity":{"anyOf":[
+                dim(["time_sensitive"],horizons=["hours","days","weeks","unknown"]),
+                dim(["not_time_sensitive","uncertain"],horizons=["unknown"])]}}
+    slots={}
+    for slot,dimensions in enumerate(profiles):
+        slots.setdefault(dimensions,[]).append(slot)
+    variants=[obj({"slot":{"type":"integer","enum":slots[dimensions]},
+                   **{key:fields[key] for key in dimensions},"rationale":{"type":"string"}})
+              for dimensions in sorted(slots)]
     item=variants[0] if len(variants)==1 else {"anyOf":variants}
     return obj({"results":{"type":"array","items":item}})
+
+
+def _invalid_judgment_fields(error: ValidationError) -> str:
+    """Classify validation failures using fixed codes, never raw exception text."""
+    codes=set()
+    for issue in error.errors(include_input=False,include_context=False,include_url=False):
+        loc=issue["loc"]
+        kind=issue["type"]
+        if (loc==("results",) and kind in {"too_short","too_long"}) or (loc and loc[-1]=="slot"):
+            codes.add("invalid_classifier_slots")
+        elif loc and loc[-1]=="confidence":
+            codes.add("invalid_classifier_confidence")
+        elif loc and (loc[-1]=="horizon" or loc[-1]=="time_sensitivity" and kind=="value_error"):
+            codes.add("invalid_classifier_horizon")
+        elif loc and loc[-1]=="rationale" and kind=="string_too_long":
+            codes.add("classifier_rationale_too_long")
+        else:
+            codes.add("invalid_classifier_fields")
+    return next(iter(codes)) if len(codes)==1 else "invalid_classifier_fields"
 
 
 def _policy(plan: dict,entry: dict) -> tuple[ResolvedSourcePolicy,str]:
@@ -1169,14 +1201,22 @@ def assess_steps(library,collection: str,principal: str,plan: dict,entries: list
             if not isinstance(result,Inference):
                 raise ValueError("invalid inference result")
             if (result.input_tokens is not None and (type(result.input_tokens) is not int or
-                    not 0<=result.input_tokens<=config.max_input_tokens)
+                    not 0<=result.input_tokens<=10**9)
                 or result.output_tokens is not None and (type(result.output_tokens) is not int or
-                    not 0<=result.output_tokens<=config.max_output_tokens)
+                    not 0<=result.output_tokens<=10**9)
                 or result.cost is not None and (type(result.cost) not in (float,int) or not 0<=result.cost<=1000000)):
-                raise ValueError("invalid or over-budget provider usage")
+                raise InvalidJudgmentBatch("provider_invalid_usage")
+            if result.input_tokens is not None and result.input_tokens>config.max_input_tokens:
+                raise InvalidJudgmentBatch("provider_input_budget")
+            if result.output_tokens is not None and result.output_tokens>config.max_output_tokens:
+                raise InvalidJudgmentBatch("provider_output_budget")
             judgments=BatchJudgments.model_validate(result.response).ordered(len(batch),dimensions)
         except ProviderError as exc:
             error=exc.detail_code or "provider_failure"
+        except InvalidJudgmentBatch as exc:
+            error=exc.code
+        except ValidationError as exc:
+            error=_invalid_judgment_fields(exc)
         except (ValueError,TypeError,KeyError):
             error="invalid_classifier_result"
         except Exception:

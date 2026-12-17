@@ -110,6 +110,23 @@ class PolicyTest(unittest.TestCase):
         schema=classifier._schema((dims,))["properties"]["results"]["items"]
         self.assertEqual(set(schema["properties"]),{"slot","relevance","rationale"})
         self.assertEqual(set(schema["required"]),set(schema["properties"]))
+        self.assertEqual(schema["properties"]["slot"],{"type":"integer","enum":[0]})
+
+    def test_response_schema_binds_dimensions_and_horizons_to_exact_slots(self):
+        mixed=(("relevance",),("relevance","time_sensitivity"),("relevance",))
+        variants=classifier._schema(mixed)["properties"]["results"]["items"]["anyOf"]
+        by_slots={tuple(v["properties"]["slot"]["enum"]):v["properties"] for v in variants}
+        self.assertEqual(set(by_slots),{(0,2),(1,)})
+        self.assertEqual(set(by_slots[(0,2)]),{"slot","rationale","relevance"})
+        time=by_slots[(1,)]["time_sensitivity"]["anyOf"]
+        self.assertEqual(time[0]["properties"]["label"]["enum"],["time_sensitive"])
+        self.assertEqual(time[0]["properties"]["horizon"]["anyOf"][0]["enum"],["hours","days","weeks","unknown"])
+        self.assertEqual(time[1]["properties"]["label"]["enum"],["not_time_sensitive","uncertain"])
+        self.assertEqual(time[1]["properties"]["horizon"]["anyOf"],[{"type":"string","enum":["unknown"]},{"type":"null"}])
+        single=classifier._schema((mixed[0],mixed[0]))["properties"]["results"]["items"]
+        self.assertEqual(single["properties"]["slot"]["enum"],[0,1])
+        self.assertIn("512 characters",classifier.SYSTEM)
+
 
     def test_thresholds_and_decisions(self):
         cases=[
@@ -228,6 +245,11 @@ class AdmissionIntegrationTest(unittest.TestCase):
                 variants=kwargs["output_schema"]["properties"]["results"]["items"]["anyOf"]
                 self.assertEqual({frozenset(x["properties"])-{"slot","rationale"} for x in variants},
                                  {frozenset(dims) for dims in expected})
+                for variant in variants:
+                    props=variant["properties"]
+                    slots=props["slot"]["enum"]
+                    for slot in slots:
+                        self.assertEqual(set(props)-{"slot","rationale"},set(expected[slot]))
                 self.assertEqual(len(wire["operator_rubrics"]),4)
                 rows=[]
                 for item,dims in zip(wire["items"],expected,strict=True):
@@ -1287,9 +1309,54 @@ class AdmissionIntegrationTest(unittest.TestCase):
                 self.assertEqual(poll["counts"],{"replayed":0,"staged":2})
                 infer.assert_called_once()
             reasons={r[0] for r in db.execute("SELECT reason FROM admission_decisions")}
-            self.assertEqual(reasons,{"invalid_classifier_result","daily_budget_exhausted"})
+            self.assertEqual(reasons,{"invalid_classifier_slots","daily_budget_exhausted"})
             self.assertEqual(db.execute("SELECT count(*) FROM admission_audit").fetchone()[0],0)
             self.assertEqual(len(lib.list(LOCAL_OWNER)),0)
+
+    def test_classifier_validation_errors_are_specific_without_retaining_response(self):
+        row=assessment()
+        private_marker="PRIVATE-INVALID-RESPONSE-MARKER"
+        cases=[
+            ("invalid_classifier_slots",result(assessment(1))),
+            ("invalid_classifier_dimensions",result({k:v for k,v in row.items() if k!="archival_value"})),
+            ("invalid_classifier_horizon",result({**row,"time_sensitivity":{"label":"not_time_sensitive","confidence":.99,"horizon":"days"}})),
+            ("invalid_classifier_confidence",result(assessment(confidence=1.1))),
+            ("classifier_rationale_too_long",result({**row,"rationale":private_marker*100})),
+            ("invalid_classifier_fields",result({**row,"extra":private_marker})),
+            ("provider_invalid_usage",Inference({"results":[row]},-1,100,None)),
+            ("provider_input_budget",Inference({"results":[row]},32769,100,None)),
+            ("provider_output_budget",Inference({"results":[row]},100,4097,None)),
+        ]
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            self.configured(lib,batch_size=1)
+            scheduler=self.scheduler(lib,self.adapter(tuple(str(n) for n in range(len(cases)))))
+            scheduler.configure(LOCAL_OWNER,self.fixture())
+            with patch.object(classifier,"infer",side_effect=[response for _,response in cases]) as infer:
+                poll=scheduler.poll(LOCAL_OWNER,"reference-fixture")
+                self.assertIsNone(poll["error_code"],poll)
+                self.assertEqual(poll["counts"],{"replayed":0,"staged":len(cases)})
+                self.assertEqual(infer.call_count,len(cases))
+            rows=db.execute("SELECT reason,proposed,rationale FROM admission_decisions").fetchall()
+            self.assertEqual({r["reason"] for r in rows},{code for code,_ in cases})
+            self.assertTrue(all(r["proposed"] is None and r["rationale"] is None for r in rows))
+            runs=db.execute("SELECT state,error_code,input_tokens,output_tokens FROM admission_runs").fetchall()
+            self.assertEqual({r["error_code"] for r in runs},{code for code,_ in cases})
+            self.assertTrue(all(r["state"]=="failed" for r in runs))
+            self.assertEqual(next(r["input_tokens"] for r in runs if r["error_code"]=="provider_input_budget"),32769)
+            self.assertEqual(db.execute("SELECT count(*) FROM admission_audit").fetchone()[0],0)
+            self.assertEqual(len(lib.list(LOCAL_OWNER)),0)
+            self.assertEqual(len(classifier.unclassified_candidates(db,"reference")),len(cases))
+            # An explicit retry settles a retained candidate with the corrected
+            # response; the original failed judgment/usage remains immutable.
+            from docsrc.core.io_steps import run_inline
+            item=Staging(lib).list(LOCAL_OWNER)["items"][0]
+            old_decisions=[tuple(r) for r in db.execute("SELECT * FROM admission_decisions ORDER BY request_id")]
+            retry=run_inline(classifier.classify_staged_steps(lib,LOCAL_OWNER,"reference",
+                [(item["candidate_id"],item["revision"])],provider=lambda *_a,**_k:result(assessment())))
+            self.assertEqual(retry["classified"],1)
+            self.assertEqual(len(classifier.unclassified_candidates(db,"reference")),len(cases)-1)
+            self.assertEqual([tuple(r) for r in db.execute("SELECT * FROM admission_decisions WHERE actor LIKE 'connector-%' ORDER BY request_id")],old_decisions)
 
     def test_explicit_staging_retry_uses_budgets_and_http_io_lane(self):
         import time
