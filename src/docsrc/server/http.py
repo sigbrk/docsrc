@@ -101,6 +101,10 @@ class EmptyInput(Strict):
     pass
 
 
+class NavigationCountsInput(Strict):
+    pending_discards: list[str]=Field(max_length=10000)
+
+
 class LimitsInput(Strict):
     max_items: int=Field(ge=1,le=10000)
     max_bytes: int=Field(ge=1,le=2*1024**3)
@@ -243,7 +247,7 @@ def snapshot_route(method,path):
             or bool(re.fullmatch(r"/api/v2/staging/"+HEX+r"(?:/preview)?",route))
             or bool(re.fullmatch(r"/api/v2/index/(?:reindex-history|dossiers)/"+HEX,route)))
     return method=="POST" and route in {"/api/v2/library/search","/api/v2/research/search",
-        "/api/v2/index/scope","/api/v2/session","/api/v2/session/logout"}
+        "/api/v2/index/scope","/api/v2/session","/api/v2/session/logout","/api/v2/navigation-counts"}
 
 
 class HttpServer(ThreadingMixIn, HTTPServer):
@@ -911,8 +915,9 @@ class Handler(BaseHTTPRequestHandler):
                 result=scheduler.control(actor,match[1],m.revision,enabled=m.action=="resume")
             self._json(200,result)
             return
-        if path=="/api/v2/navigation-counts" and not post:
-            self._json(200,navigation_counts(lib,actor,collection))
+        if path=="/api/v2/navigation-counts":
+            pending=self._model(NavigationCountsInput).pending_discards if post else None
+            self._json(200,navigation_counts(lib,actor,collection,pending_discards=pending))
             return
         if path=="/api/v2/overview" and not post:
             health=status(lib,actor,collection)

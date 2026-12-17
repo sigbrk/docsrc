@@ -91,4 +91,6 @@ Staging and classifier audit cards expose the same top-right source preferences 
 
 When effective archival policy is Archive everything, display X replies as Yes/No, retaining the saved classification preference for a later selective policy. In staging and classifier audit, distinguish model uncertainty from confidence-threshold conversion in judgment tooltips without changing the compact visible scores.
 
+Optimistically remove queued Inbox discards from the sidebar badge immediately, restore the projection on Undo, and reconcile exact pending candidate membership with unfiltered server counts. Set-aside discards do not decrement the badge; committed or independently resolved items must not be counted twice, even when list refresh fails.
+
 Keep queue sort options consistent across Staging and Classifier audit. Apply sorts to the full matching set before pagination, with deterministic tie-breakers; use displayed directional relevance or clearly defined judgment confidence, never fabricate a neutral/zero score for ambiguous or unclassified items. Distinguish Inbox counts from retained private staging capacity and identify the custody categories included in the latter.

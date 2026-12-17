@@ -569,7 +569,11 @@ with sync_playwright() as pw:
           window.fixtureItems=items;
           window.classificationBatchSize=2;window.holdClassification=true;window.classificationRemoves=false;
           call=async(path,body)=>{
-            if(path.includes("/navigation-counts"))return {staging:fixtureItems.length,library:0};
+            if(path.includes("/navigation-counts")){
+              if(window.failNavCounts)throw Error("Simulated count refresh failure");
+              const inbox=fixtureItems.filter(i=>i.state==="inbox").map(i=>i.candidate_id);
+              return {staging:inbox.length,library:0,...(body?{pending_inbox:inbox.filter(id=>body.pending_discards.includes(id))}:{})};
+            }
             if(path.endsWith("/connectors/classifier"))return {config:{enabled:true,batch_size:classificationBatchSize}};
             if(path.endsWith("/operations"))return {operations:{},recovery_required:false};
             if(path.endsWith("/staging/classify-unclassified")){
@@ -604,7 +608,9 @@ with sync_playwright() as pw:
                 contextCalls.push(body);
                 return {status:"delivery_approved",matched_subscriptions:1};
               }
-              discardCalls.push(body);return {status:"discarded"};
+              discardCalls.push(body);
+              const id=path.split("/").at(-2);fixtureItems=fixtureItems.filter(i=>i.candidate_id!==id);
+              return {status:"discarded"};
             }
             const id=path.split("/").at(-1);
             return fixtureItems.find(x=>x.candidate_id===id);
@@ -732,29 +738,71 @@ with sync_playwright() as pw:
     first=staging.locator('[data-candidate="'+"a"*32+'"]')
     second=staging.locator('[data-candidate="'+"b"*32+'"]')
     third=staging.locator('[data-candidate="'+"c"*32+'"]')
+    badge=staging.locator("#staging-nav-count")
+    assert badge.inner_text()=="3"
+    # Mixed bulk discard projects only the candidate actually in Inbox.
+    staging.evaluate("""async()=>{
+      const aside={...fixtureItems[0],candidate_id:"d".repeat(32),state:"filtered"};
+      fixtureItems.push(aside);await refreshNavigationCounts(true);
+      queueStageDiscard([fixtureItems[0],aside]);
+    }""")
+    assert badge.inner_text()=="2"
+    staging.evaluate("refreshNavigationCounts(true)")
+    assert badge.inner_text()=="2"
+    staging.locator("#undo-actions button").last.click()
+    assert badge.inner_text()=="3"
+    staging.evaluate("fixtureItems=fixtureItems.filter(i=>i.state!=='filtered')")
+    # If the classifier independently moves a pending item out of Inbox,
+    # a refresh subtracts it only once and Undo does not resurrect its count.
+    staging.evaluate("""async()=>{
+      const extra={...fixtureItems[0],candidate_id:"e".repeat(32)};
+      fixtureItems.push(extra);await refreshNavigationCounts(true);
+      queueStageDiscard([extra]);
+    }""")
+    assert badge.inner_text()=="3"
+    staging.evaluate("""async()=>{
+      fixtureItems=fixtureItems.filter(i=>i.candidate_id!=="e".repeat(32));
+      await refreshNavigationCounts(true);
+    }""")
+    assert badge.inner_text()=="3"
+    staging.locator("#undo-actions button").last.click()
+    assert badge.inner_text()=="3"
     first.get_by_role("button",name="Discard",exact=True).click()
     assert first.is_hidden()
+    assert badge.inner_text()=="2"
+    staging.evaluate("refreshNavigationCounts(true)")
+    assert badge.inner_text()=="2"
     queued=staging.evaluate("readPendingActions()[0]")
     assert queued["data"]["requests"][0]["candidate_id"]=="a"*32
     staging.reload()
     prepare_staging()
     assert first.is_hidden()
     assert staging.evaluate("readPendingActions()[0]")==queued
+    staging.wait_for_function("field('staging-nav-count').textContent==='2'")
     # Another operation must not silently swallow the Discard click.
     staging.evaluate("stageActionBusy=true")
     second.get_by_role("button",name="Discard",exact=True).click()
     assert second.is_hidden()
+    assert badge.inner_text()=="1"
     staging.evaluate("stageActionBusy=false")
     # Verify the notifications sit above the main action row, not across it.
     rect=staging.locator("#notification-dock").bounding_box()
     assert rect and rect["y"]<160 and rect["x"]>850,rect
     third.get_by_role("button",name="Discard",exact=True).click()
     assert third.is_hidden()
+    assert badge.is_hidden()
     staging.locator("#undo-actions button").last.click()
     assert third.is_visible()
+    assert badge.inner_text()=="1"
+    # Even if both the list and count refresh fail, confirmed discards
+    # become part of the baseline instead of briefly reappearing.
+    staging.evaluate("window.failNavCounts=true")
     staging.clock.fast_forward(31000)
     staging.wait_for_function("discardCalls.length===2 && readPendingActions().length===0")
     assert first.count()==0 and second.count()==0 and third.is_visible()
+    assert badge.inner_text()=="1"
+    staging.evaluate("async()=>{window.failNavCounts=false;await refreshNavigationCounts(true);}")
+    assert badge.inner_text()=="1"
     assert staging.evaluate("discardCalls[0].request_id")==queued["data"]["requests"][0]["request_id"]
     # The audit correction and a generic request share the same durable queue.
     staging.get_by_role("button",name="Classifier audit",exact=True).click()

@@ -330,30 +330,83 @@ function compactCount(n){
   return String(value)+units[index];
 }
 let navigationCountRequest=0,navigationCountBusy=false,navigationCountCollection=null;
+let navigationStagingConfirmed=null,navigationReconcileQueued=false;
+const navigationPendingDiscards=new Map();
+function invalidateNavigationCount(){
+  navigationCountRequest++;navigationCountBusy=false;
+}
+function reconcileNavigationSoon(){
+  if(navigationReconcileQueued)return;
+  navigationReconcileQueued=true;
+  queueMicrotask(()=>{navigationReconcileQueued=false;void refreshNavigationCounts(true);});
+}
 function clearNavigationCounts(){
+  navigationStagingConfirmed=null;
   for(const id of ["staging-nav-count","library-nav-count"]){
     const el=field(id);el.hidden=true;el.textContent="";el.removeAttribute("title");
   }
 }
+function pendingNavigationDiscards(){
+  return [...navigationPendingDiscards.values()].filter(entry=>entry.scope===undoScope()&&!entry.committed);
+}
+function renderNavigationStaging(){
+  if(navigationStagingConfirmed===null||navigationCountCollection!==selectedCollection)return null;
+  const pending=pendingNavigationDiscards().filter(entry=>entry.inbox).length;
+  const n=Math.max(0,navigationStagingConfirmed-pending),el=field("staging-nav-count");
+  el.textContent=formatNumber(n);el.hidden=n===0;
+  el.title=formatNumber(n)+" inbox candidates (ignores search filters"+(pending?"; excludes "+formatNumber(pending)+" pending discards":"")+")";
+  return n;
+}
+function projectStageDiscards(job){
+  for(const {candidate_id,state} of job.data?.requests||job.requests){
+    if(state==="filtered")continue; // Set aside is not part of the badge.
+    const key=job.scope+"|"+candidate_id;
+    if(!navigationPendingDiscards.has(key))navigationPendingDiscards.set(key,
+      {job:job.id,scope:job.scope,id:candidate_id,inbox:state==="inbox",committed:false});
+  }
+  invalidateNavigationCount();renderNavigationStaging();
+  if(navigationStagingConfirmed===null)reconcileNavigationSoon();
+}
+function confirmStageDiscard(job,candidate){
+  const entry=navigationPendingDiscards.get(job.scope+"|"+candidate);
+  if(!entry||entry.committed||entry.scope!==undoScope())return;
+  // Move a confirmed decrement from the projection to the base count,
+  // unless a more recent snapshot already observed the item leaving Inbox.
+  if(entry.inbox&&navigationCountCollection===selectedCollection&&navigationStagingConfirmed!==null)
+    navigationStagingConfirmed=Math.max(0,navigationStagingConfirmed-1);
+  entry.committed=true;entry.inbox=false;
+  invalidateNavigationCount();renderNavigationStaging();
+}
+function finishStageDiscardProjection(job){
+  for(const [key,entry] of navigationPendingDiscards)if(entry.job===job.id)navigationPendingDiscards.delete(key);
+  invalidateNavigationCount();renderNavigationStaging();
+  reconcileNavigationSoon();
+}
 async function refreshNavigationCounts(force=false){
   const collection=selectedCollection;
   if(collection!==navigationCountCollection){
-    navigationCountCollection=collection;navigationCountRequest++;navigationCountBusy=false;clearNavigationCounts();
+    navigationCountCollection=collection;invalidateNavigationCount();clearNavigationCounts();
   }
   if(!collection||sessionSuspended||document.hidden||navigationCountBusy&&!force)return;
   const request=++navigationCountRequest;
+  const pending=pendingNavigationDiscards();
   navigationCountBusy=true;
   try{
-    const counts=await call("/api/v2/navigation-counts");
+    const counts=await call("/api/v2/navigation-counts",pending.length?{pending_discards:pending.map(entry=>entry.id)}:undefined);
     if(request!==navigationCountRequest||collection!==selectedCollection||sessionSuspended)return;
-    for(const [key,id] of [["staging","staging-nav-count"],["library","library-nav-count"]]){
-      const n=counts[key],el=field(id);
-      if(!Number.isSafeInteger(n)||n<0)continue;
-      el.textContent=key==="library"?compactCount(n):formatNumber(n);
-      el.title=formatNumber(n)+(key==="staging"?" inbox candidates (ignores search filters)":" active sources");
-      el.hidden=n===0;
+    if(Number.isSafeInteger(counts.staging)&&counts.staging>=0&&(!pending.length||Array.isArray(counts.pending_inbox))){
+      navigationStagingConfirmed=counts.staging;
+      if(pending.length){
+        const matched=new Set(counts.pending_inbox);
+        for(const entry of pending)entry.inbox=matched.has(entry.id);
+      }
     }
-    return counts;
+    if(Number.isSafeInteger(counts.library)&&counts.library>=0){
+      const el=field("library-nav-count");el.textContent=compactCount(counts.library);
+      el.title=formatNumber(counts.library)+" active sources";el.hidden=counts.library===0;
+    }
+    const displayed=renderNavigationStaging();
+    return displayed===null?counts:{...counts,staging:displayed};
   }catch{/* Do not replace the last confirmed count with a guessed zero. */}
   finally{if(request===navigationCountRequest)navigationCountBusy=false;}
 }
@@ -3920,13 +3973,13 @@ function queuePendingAction(label,keys,kind,data,{undo=false}={}){
 function queueRequest(label,keys,path,body,page,success,{undo=false}={}){
   queuePendingAction(label,keys,"request",{path:scopedPath(path),body,page,success},{undo});
 }
-async function refreshActionPage(page){
+async function refreshActionPage(page,{navigation=true}={}){
   if(page==="staging-page"&&activePage===page)await list(stageOffset,true);
   if(page==="library-page"&&activePage===page)await library(0,true);
   if(page==="settings-page"&&activePage===page)await settings();
   if(page==="consumers-page"&&activePage===page)await consumers();
   if(page==="connectors-page"&&activePage===page)await refreshConnectors();
-  if(["staging-page","library-page"].includes(page))void refreshNavigationCounts();
+  if(navigation&&["staging-page","library-page"].includes(page))void refreshNavigationCounts();
 }
 async function applyAuditCorrection(body){
   const correction=await call(scopedPath("/api/v2/staging/classifier-audit/correct"),body);
@@ -3978,14 +4031,17 @@ async function executePendingAction(job){
 }
 function schedulePendingAction(job){
   const {id,deadline,keys,label,kind}=job;
-  const options={id,deadline,persisted:true,onFinish:()=>forgetPendingAction(id)};
+  const options={id,deadline,persisted:true,onFinish:()=>{
+    forgetPendingAction(id);if(kind==="discard")finishStageDiscardProjection(job);
+  }};
   const page=({discard:"staging-page",author_remove:"connectors-page",batch_delete:"library-page"})[kind]||job.data?.page;
-  const refresh=()=>refreshActionPage(page);
+  const refresh=()=>refreshActionPage(page,{navigation:kind!=="discard"});
   if(job.undo){
     if(deadline<=Date.now()){forgetPendingAction(id);return;}
     offerUndo(label,async()=>{await executePendingAction(job);await refresh();},options);
   }else deferDestructive(label,keys,()=>executePendingAction(job),refresh,options);
   if(kind==="discard"){
+    projectStageDiscards(job);
     for(const {candidate_id:id} of job.data?.requests||job.requests){
       selectedStage.delete(id);const check=stageCards.get(id)?.row.querySelector(".stage-select input");if(check)check.checked=false;
     }
@@ -4012,13 +4068,14 @@ async function executeStageDiscard(job){
       try{
         const receipt=await call(path,{request_id,revision,action:"discard",allow_hosted_vision:false});
         if(!["discarded","forwarded"].includes(receipt.status))throw Error("Discard not confirmed.");
-        completed++;removeDiscardedCard(candidate_id);
+        completed++;confirmStageDiscard(job,candidate_id);removeDiscardedCard(candidate_id);
       }catch(error){
         // A lost HTTP response may follow a successful commit. Reconcile
         // against the exact candidate, rather than resurrecting a stale row.
         try{
           const current=await call(scopedPath("/api/v2/staging/"+candidate_id));
-          if(["discarded","forwarded"].includes(current.state)){completed++;removeDiscardedCard(candidate_id);continue;}
+          if(["discarded","forwarded"].includes(current.state)){completed++;confirmStageDiscard(job,candidate_id);removeDiscardedCard(candidate_id);continue;}
+          if(current.state&&current.state!=="inbox")confirmStageDiscard(job,candidate_id);
         }catch{}
         if(!firstError)firstError=error.message;
       }
@@ -4029,7 +4086,7 @@ async function executeStageDiscard(job){
 }
 function queueStageDiscard(items){
   queuePendingAction(discardLabel(items.length),items.map(i=>"stage:"+i.candidate_id),"discard",
-    {requests:items.map(({candidate_id,revision})=>({candidate_id,revision,request_id:requestId()}))});
+    {requests:items.map(({candidate_id,revision,state})=>({candidate_id,revision,state,request_id:requestId()}))});
 }
 function reviewStatusText(item,action){
   if(item.state==="forwarded"||action==="deliver"&&item.forwarding_approved)

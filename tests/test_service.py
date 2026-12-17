@@ -1262,6 +1262,10 @@ serve(Path(sys.argv[1]),port=0,authentication="required")
         self.assertEqual(detail["tweet_preview"]["media_mode"],"none")
         self.assertFalse(detail["tweet_preview"]["include_thread"])
         self.assertEqual(self.owner_call("GET","/api/v2/navigation-counts"),{"staging":1,"library":0})
+        pending={"pending_discards":[receipt.candidate_id,"f"*32,receipt.candidate_id]}
+        self.assertEqual(self.owner_call("POST","/api/v2/navigation-counts",pending),
+                         {"staging":1,"library":0,"pending_inbox":[receipt.candidate_id]})
+        self.assertNotEqual(self.http("POST","/api/v2/navigation-counts",pending,headers=self.bearer())[0],200)
         self.assertNotEqual(self.http("GET","/api/v2/navigation-counts",headers=self.bearer())[0],200)
         self.assertEqual(self.http("GET","/api/v2/navigation-counts")[0],401)
         self.assertEqual(self.owner_call("GET","/api/v2/library")["items"],[])
@@ -1273,6 +1277,8 @@ serve(Path(sys.argv[1]),port=0,authentication="required")
         self.assertEqual(self.owner_call("POST",endpoint,action),saved)
         self.assertEqual(self.owner_call("GET","/api/v2/staging")["items"],[])
         self.assertEqual(self.owner_call("GET","/api/v2/navigation-counts"),{"staging":0,"library":1})
+        self.assertEqual(self.owner_call("POST","/api/v2/navigation-counts",pending),
+                         {"staging":0,"library":1,"pending_inbox":[]})
         row=self.owner_call("GET","/api/v2/library")["items"][0]
         self.assertEqual(saved["outputs"],[{k:row[k] for k in ("source_id","version_id")}])
         inline=self.owner_call("POST","/api/v2/library/search",{"dashboard_previews":True})["items"][0]

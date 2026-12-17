@@ -1,21 +1,36 @@
 """Read-only installation health for local and service adapters."""
 from __future__ import annotations
 
+import json
+import re
+
 from .commands import Actor
 from .library import Library
 from .staging import Staging
 
 
-def navigation_counts(library: Library, actor: Actor, collection: str = "reference") -> dict[str,int]:
-    """Small, collection-scoped snapshot for the dashboard sidebar."""
+def navigation_counts(library: Library, actor: Actor, collection: str = "reference",
+                      *, pending_discards: list[str] | None = None) -> dict[str,int | list[str]]:
+    """Actual sidebar counts plus exact pending Inbox membership when requested."""
     actor.require(collection,save=True)
     if not actor.can_review or not actor.can_manage_identity:
         raise ValueError("navigation counts require owner access")
-    return {
-        "staging":library.db.execute("SELECT count(*) FROM stage_candidates WHERE collection=? AND state='inbox'",(collection,)).fetchone()[0],
-        "library":library.db.execute("""SELECT count(*) FROM sources WHERE collection=? AND visibility='active'
-                                   AND current_version_id IS NOT NULL""",(collection,)).fetchone()[0],
-    }
+    db=library.db
+    if pending_discards is not None:
+        if len(pending_discards)>10000 or any(not isinstance(i,str) or not re.fullmatch("[0-9a-f]{32}",i) for i in pending_discards):
+            raise ValueError("invalid pending discards")
+        # Count actual Inbox and matching IDs in the same read. An item
+        # which left Inbox independently must not be subtracted a second time.
+        row=db.execute("""SELECT count(*) AS total,
+            json_group_array(c.id) FILTER (WHERE p.value IS NOT NULL) AS pending
+            FROM stage_candidates c LEFT JOIN (SELECT DISTINCT value FROM json_each(?)) p ON p.value=c.id
+            WHERE c.collection=? AND c.state='inbox'""",(json.dumps(pending_discards),collection)).fetchone()
+        result={"staging":row["total"],"pending_inbox":json.loads(row["pending"])}
+    else:
+        result={"staging":db.execute("SELECT count(*) FROM stage_candidates WHERE collection=? AND state='inbox'",(collection,)).fetchone()[0]}
+    result["library"]=db.execute("""SELECT count(*) FROM sources WHERE collection=? AND visibility='active'
+                                   AND current_version_id IS NOT NULL""",(collection,)).fetchone()[0]
+    return result
 
 
 def status(library: Library, actor: Actor, collection: str = "reference") -> dict:

@@ -1228,6 +1228,28 @@ class AdmissionIntegrationTest(unittest.TestCase):
             self.assertEqual(inbox["unclassified_total"],0)
             self.assertEqual(stage.list(LOCAL_OWNER,selection=True)["unclassified_total"],0)
             self.assertEqual(navigation_counts(lib,LOCAL_OWNER),{"staging":2,"library":1})
+            pending=[current[0]["candidate_id"],current[0]["candidate_id"],
+                     stage.list(LOCAL_OWNER,state="filtered")["items"][0]["candidate_id"],
+                     stage.list(LOCAL_OWNER,state="forwarded")["items"][0]["candidate_id"],"f"*32]
+            self.assertEqual(navigation_counts(lib,LOCAL_OWNER,pending_discards=pending),
+                             {"staging":2,"library":1,"pending_inbox":[current[0]["candidate_id"]]})
+            # Exercise the real read-only HTTP dispatcher without binding a socket.
+            from email.message import Message
+            from types import SimpleNamespace
+            from docsrc.server.http import snapshot_route
+            handler.path="/api/v2/collections/reference/navigation-counts"
+            handler.headers=Message()
+            handler.headers["Host"]="127.0.0.1:8080"
+            handler.server=SimpleNamespace(authorities={"127.0.0.1:8080"},app=SimpleNamespace(library=lib))
+            handler._auth=lambda:SimpleNamespace(actor=LOCAL_OWNER,role="owner")
+            handler._body=lambda *args:json.dumps({"pending_discards":pending}).encode()
+            replies=[]
+            handler._json=lambda code,data:replies.append((code,data))
+            self.assertTrue(snapshot_route(handler.command,handler.path))
+            run_inline(handler._route())
+            self.assertEqual(replies,[(200,{"staging":2,"library":1,"pending_inbox":[current[0]["candidate_id"]]})])
+            with self.assertRaises(ValueError):
+                navigation_counts(lib,LOCAL_OWNER,pending_discards=["invalid"])
             self.assertTrue(all(item["classifications"][0]["proposed"] for item in current))
             self.assertEqual(len(lib.list(LOCAL_OWNER)),1)
             self.assertEqual(len(stage.list(LOCAL_OWNER,state="filtered")["items"]),1)
