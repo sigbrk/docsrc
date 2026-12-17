@@ -77,7 +77,7 @@ def parser() -> argparse.ArgumentParser:
     source_separate = source_actions.add_parser("separate", help="move an endpoint into a new source")
     source_separate.add_argument("id")
     source_separate.add_argument("--revision", required=True, type=int)
-    source_separate.add_argument("platform", choices=("twitter","youtube","rss","pubmed"))
+    source_separate.add_argument("platform", choices=("twitter","youtube","rss","substack","pubmed"))
     source_separate.add_argument("locator")
     from . import semantic_cli
     semantic_cli.configure(commands.add_parser("index", help="semantic indexing and native Obsidian tags"), filters)
@@ -310,7 +310,7 @@ def parser() -> argparse.ArgumentParser:
     preview.add_argument("candidate_id")
     examples=review_actions.add_parser("examples",help="choose verified saved or retained staging excerpts for classification")
     examples.add_argument("--kind",choices=("twitter","rss"),required=True)
-    examples.add_argument("--author",required=True,help="X profile URL or exact RSS author name")
+    examples.add_argument("--author",required=True,help="X profile URL or exact feed author name")
     examples.add_argument("--state",choices=("all","inbox","filtered","saved","rejected"),default="all")
     examples.add_argument("--offset",type=int,default=0)
     examples.add_argument("--query",default="",help="Search saved examples")

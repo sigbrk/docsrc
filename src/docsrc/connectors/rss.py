@@ -21,6 +21,7 @@ from .base import Config, SourceMetadata, Discovery, PollContext, PollResult
 ATOM = "{http://www.w3.org/2005/Atom}"
 DC = "{http://purl.org/dc/elements/1.1/}"
 TOMBSTONE = "{http://purl.org/atompub/tombstones/1.0}deleted-entry"
+FEED_KINDS = frozenset({"rss", "substack"})
 MAX_FEED = 1024 * 1024
 MAX_ITEM = 512 * 1024
 CONTENT = "{http://purl.org/rss/1.0/modules/content/}"
@@ -104,6 +105,11 @@ class RSSSettings(Config):
     @property
     def accounts(self) -> list[RSSFeed]:
         return self.feeds
+
+
+def feed_item_identity(endpoint: str, provider_item_id: str) -> DocumentIdentity:
+    """Shared identity for the same verified publication feed and item ID."""
+    return DocumentIdentity("feed_item", fingerprint([endpoint, provider_item_id]))
 
 
 def receipt_key(endpoint: str, item_key: str) -> str:
@@ -228,7 +234,7 @@ class RSSConnector:
                 old_baseline.discard(revision)
             if key_hash in baseline:
                 continue
-            identity = DocumentIdentity("feed_item", fingerprint([config.endpoint, key]))
+            identity = feed_item_identity(config.endpoint, key)
             metadata, description, retracted = _details(node)
             artifact = Artifact("provider_record", "item.xml", "application/xml", payload)
             admission = config.admission or context.admission_default

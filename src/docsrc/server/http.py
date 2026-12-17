@@ -736,7 +736,7 @@ class Handler(BaseHTTPRequestHandler):
             from docsrc.core.source_directory import list_sources
             directory=list_sources(lib.db,actor,collection)
             query = parse_qs(parsed.query, keep_blank_values=True)
-            if query and (set(query) != {"platform"} or query["platform"] not in (["twitter"], ["rss"], ["youtube"])):
+            if query and (set(query) != {"platform"} or query["platform"] not in (["twitter"], ["rss"], ["youtube"], ["substack"])):
                 raise HttpError(400, "invalid source profile platform")
             self._json(200,app.source_profiles.profiles(collection,directory,platform=query.get("platform",[None])[0]))
             return

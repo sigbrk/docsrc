@@ -5,10 +5,11 @@ from typing import Any
 from .base import Config, ScheduleDefinition, SourceConnector
 from .pubmed import PubMedConnector
 from .rss import RSSConnector
+from .substack import SubstackConnector
 from .twitter import TwitterConnector
 from .youtube import YouTubeConnector
 
-CONNECTORS: dict[str, SourceConnector[Any]] = {"rss": RSSConnector(), "pubmed": PubMedConnector(), "twitter": TwitterConnector(), "youtube": YouTubeConnector()}
+CONNECTORS: dict[str, SourceConnector[Any]] = {"rss": RSSConnector(), "substack": SubstackConnector(), "pubmed": PubMedConnector(), "twitter": TwitterConnector(), "youtube": YouTubeConnector()}
 
 
 def validate(definition: ScheduleDefinition,

@@ -1020,12 +1020,13 @@ class Staging:
     def _example_authors(self,row):
         # Scope rejected excerpts by the connector's exact author identity.
         # No fuzzy metadata-name matching or inference on discard.
-        return self.db.execute("""SELECT DISTINCT json_extract(i.definition,'$.kind') AS kind,d.author_key
+        return self.db.execute("""SELECT DISTINCT CASE json_extract(i.definition,'$.kind') WHEN 'substack' THEN 'rss'
+                ELSE json_extract(i.definition,'$.kind') END AS kind,d.author_key
             FROM stage_requests r JOIN admission_decisions d ON
                 (d.collection,d.actor,d.request_id)=(r.collection,r.actor,r.id)
             JOIN connector_instances i ON i.collection=r.collection AND d.actor='connector-'||i.generation
             WHERE r.collection=? AND r.candidate_id=? AND d.author_key IS NOT NULL
-                AND json_extract(i.definition,'$.kind') IN ('twitter','rss')""",(row["collection"],row["id"])).fetchall()
+                AND json_extract(i.definition,'$.kind') IN ('twitter','rss','substack')""",(row["collection"],row["id"])).fetchall()
 
     def _rejection_excerpt(self,row):
         authors=self._example_authors(row)
@@ -1065,7 +1066,8 @@ class Staging:
             JOIN stage_requests r ON (r.collection,r.candidate_id)=(c.collection,c.id)
             JOIN admission_decisions d ON (d.collection,d.actor,d.request_id)=(r.collection,r.actor,r.id)
             JOIN connector_instances i ON i.collection=c.collection AND d.actor='connector-'||i.generation
-            WHERE c.collection=? AND json_extract(i.definition,'$.kind')=? AND d.author_key=?
+            WHERE c.collection=? AND (CASE json_extract(i.definition,'$.kind') WHEN 'substack' THEN 'rss'
+                ELSE json_extract(i.definition,'$.kind') END)=? AND d.author_key=?
             AND c.state IN ('inbox','filtered') AND (?='all' OR c.state=?) AND c.retrieval IN ('unacquired','ready','failed')
             ORDER BY c.updated_at DESC,c.id LIMIT 25 OFFSET ?""",(collection,kind,author_key,state,state,offset)).fetchall()
         result=[]
@@ -1089,7 +1091,8 @@ class Staging:
              JOIN stage_requests r ON (r.collection,r.candidate_id)=(c.collection,c.id)
              JOIN admission_decisions d ON (d.collection,d.actor,d.request_id)=(r.collection,r.actor,r.id)
              JOIN connector_instances i ON i.collection=c.collection AND d.actor='connector-'||i.generation
-             WHERE c.collection=? AND json_extract(i.definition,'$.kind')=? AND d.author_key=?
+             WHERE c.collection=? AND (CASE json_extract(i.definition,'$.kind') WHEN 'substack' THEN 'rss'
+                ELSE json_extract(i.definition,'$.kind') END)=? AND d.author_key=?
              AND c.state='filtered' AND c.retrieval IN ('unacquired','ready','failed') AND d.outcome='filter'
              AND c.updated_at>? ORDER BY rejected DESC,candidate_id LIMIT 25 OFFSET ?""",
              (collection,kind,author_key,cutoff,collection,kind,author_key,cutoff,offset)).fetchall()
@@ -1122,7 +1125,7 @@ class Staging:
                 LEFT JOIN acquisition_requests a ON (a.collection,a.actor,a.id)=(r.collection,r.actor,r.id)
                 JOIN admission_decisions d ON (d.collection,d.actor,d.request_id)=(r.collection,r.actor,coalesce(a.parent_id,r.id))
                 JOIN connector_instances i ON i.collection=d.collection AND d.actor='connector-'||i.generation
-                WHERE r.collection=s.collection AND original.document_id=s.id AND d.author_key=? AND json_extract(i.definition,'$.kind')='rss')
+                WHERE r.collection=s.collection AND original.document_id=s.id AND d.author_key=? AND json_extract(i.definition,'$.kind') IN ('rss','substack'))
                 OR EXISTS (SELECT 1 FROM requests r
                 JOIN versions original ON original.id=r.version_id
                 JOIN acquisition_requests a ON (a.collection,a.actor,a.id)=(r.collection,r.actor,r.id)
@@ -1130,7 +1133,7 @@ class Staging:
                 JOIN stage_requests sr ON (sr.collection,sr.candidate_id)=(st.collection,st.id)
                 JOIN admission_decisions d ON (d.collection,d.actor,d.request_id)=(sr.collection,sr.actor,sr.id)
                 JOIN connector_instances i ON i.collection=d.collection AND d.actor='connector-'||i.generation
-                WHERE r.collection=s.collection AND original.document_id=s.id AND d.author_key=? AND json_extract(i.definition,'$.kind')='rss')
+                WHERE r.collection=s.collection AND original.document_id=s.id AND d.author_key=? AND json_extract(i.definition,'$.kind') IN ('rss','substack'))
                 OR (c.kind='feed' AND EXISTS (SELECT 1 FROM library_authors u WHERE u.document_id=s.id AND u.author_key=?)))"""
             args=[author_key,author_key,sx_key(author_key)]
         rows=self.db.execute("""SELECT s.id AS document_id,v.id AS version_id,v.metadata,c.kind

@@ -9,14 +9,17 @@ from .base import ScheduleDefinition
 from .twitter import TwitterAccount, TwitterSettings
 from .youtube import YouTubeChannel, YouTubeSettings, channel_key
 
-from .rss import RSSFeed, RSSSettings, feed_endpoint
+from .rss import FEED_KINDS, RSSFeed, RSSSettings, feed_endpoint
+from .substack import SubstackSettings, publication_feed
 
 WatchAccount = TwitterAccount | YouTubeChannel | RSSFeed
 WatchSettings = TwitterSettings | YouTubeSettings | RSSSettings
-WATCH_KINDS = frozenset({"twitter", "youtube", "rss"})
+WATCH_KINDS = frozenset({"twitter", "youtube"}) | FEED_KINDS
 
 
 def watch_key(url: str, kind: str) -> str:
+    if kind == "substack":
+        return publication_feed(url)
     if kind == "rss":
         return feed_endpoint(url)
     return channel_key(url) if kind == "youtube" else canonical_author(url)
@@ -28,7 +31,7 @@ def member_key(account: WatchAccount) -> str:
 
 
 def settings(definition: ScheduleDefinition) -> WatchSettings:
-    model = {"twitter": TwitterSettings, "youtube": YouTubeSettings, "rss": RSSSettings}[definition.kind]
+    model = {"twitter": TwitterSettings, "youtube": YouTubeSettings, "rss": RSSSettings, "substack": SubstackSettings}[definition.kind]
     return model.model_validate(definition.settings)
 
 

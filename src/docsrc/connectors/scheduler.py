@@ -1138,7 +1138,7 @@ class Scheduler:
             activity_start=ws.activity_start(lease.definition,account,state)
         for item in result.items:
             key=fingerprint([item.provider_item_id,item.revision_key])
-            if lease.definition.kind=="rss":
+            if lease.definition.kind in ws.FEED_KINDS:
                 if lease.author_key is None:
                     raise IntegrityError("RSS poll has no selected feed")
                 key=rss_receipt_key(lease.author_key,key)
@@ -1160,7 +1160,7 @@ class Scheduler:
                 replayed+=1
                 continue
             if activity_start is not None and item.metadata.published_at:
-                date=(rss_publication_date(item.metadata.published_at) if lease.definition.kind=="rss"
+                date=(rss_publication_date(item.metadata.published_at) if lease.definition.kind in ws.FEED_KINDS
                       else datetime.fromisoformat(item.metadata.published_at))
                 if date is not None and date.utcoffset() is not None and activity_start<=date<lease.end:
                     activity+=1
@@ -1186,7 +1186,7 @@ class Scheduler:
             blobs.update(parts)
             # Keep the same item key and frozen request IDs on retries.
             # New author-scoped receipts retain attribution without another table.
-            prefix="poll-"+(lease.author_key.rsplit("/",1)[-1]+"-" if lease.author_key and lease.definition.kind!="rss" else "")
+            prefix="poll-"+(lease.author_key.rsplit("/",1)[-1]+"-" if lease.author_key and lease.definition.kind not in ws.FEED_KINDS else "")
             if lease.author_key and item.post_type:prefix+=item.post_type+"-"
             attempt=0
             if lease.definition.kind=="youtube":
@@ -1196,8 +1196,8 @@ class Scheduler:
             entries.append({"item_key":key,"binding":binding,
                             "request_id":prefix+fingerprint(request_key),
                             "identity":asdict(item.identity),"admission":admission.value,
-                            "author_key":item.author_key if lease.definition.kind=="rss" else item.author_key or lease.author_key,"post_type":item.post_type,
-                            **({"source_key":lease.author_key} if lease.definition.kind=="rss" else {}),"metadata":asdict(item.metadata),
+                            "author_key":item.author_key if lease.definition.kind in ws.FEED_KINDS else item.author_key or lease.author_key,"post_type":item.post_type,
+                            **({"source_key":lease.author_key} if lease.definition.kind in ws.FEED_KINDS else {}),"metadata":asdict(item.metadata),
                             "policy_key":policy_key,"observed_at":_stamp(item.observed_at),
                             **({"reply_criteria":account.reply_criteria} if lease.definition.kind=="twitter" and item.post_type=="reply" else {}),
                             **origin,**payload})
@@ -1501,7 +1501,7 @@ class Scheduler:
         def record(error: Exception|None=None) -> None:
             elapsed_ms=max(0,round((time.monotonic()-started)*1000))
             diagnostic=None if error is None else {
-                "scope":"request","author_key":(urlsplit(lease.author_key).netloc if lease.definition.kind=="rss" else lease.author_key.rsplit("/",1)[-1]) if lease.author_key else None,
+                "scope":"request","author_key":(urlsplit(lease.author_key).netloc if lease.definition.kind in ws.FEED_KINDS else lease.author_key.rsplit("/",1)[-1]) if lease.author_key else None,
                 "code":_poll_error_code(error),"detail":_poll_error_detail(error),"phase":"discovery"}
             def commit():
                 with self.db:
@@ -1578,7 +1578,7 @@ class Scheduler:
                 detail=(detail or "Provider page unavailable.")[:440]+" Pagination restarted; incomplete window retained."
                 accounting["last_poll_error"]["detail"]=detail
             _record_activity(accounting,now,poll_errors=1,error={
-                "scope":"poll","author_key":(urlsplit(lease.author_key).netloc if lease.definition.kind=="rss" else lease.author_key.rsplit("/",1)[-1]) if lease.author_key else None,
+                "scope":"poll","author_key":(urlsplit(lease.author_key).netloc if lease.definition.kind in ws.FEED_KINDS else lease.author_key.rsplit("/",1)[-1]) if lease.author_key else None,
                 "code":code,"detail":detail,"phase":"admission" if admitting else "discovery"})
             self.db.execute("""UPDATE connector_runtime SET failure_count=?,error_code=?,due_at=?,lease_until=NULL,counts=?
                             WHERE instance_id=?""",(failures,code,retry_at,_json(accounting),lease.instance_id))

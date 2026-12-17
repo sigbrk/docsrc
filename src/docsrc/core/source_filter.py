@@ -92,7 +92,7 @@ def load_source_filter(db, actor, collection: str, ident: str) -> SourceFilter:
         "SELECT platform,locator FROM source_endpoints WHERE collection=? AND source_id=?", (collection,ident))}
     handles = sorted(locator.rsplit("/",1)[-1] for platform,locator in linked if platform=="twitter")
     watches = sorted(locator for platform,locator in linked if platform in {"twitter","youtube"})
-    feeds = sorted(locator for platform,locator in linked if platform=="rss")
+    feeds = sorted(locator for platform,locator in linked if platform in {"rss", "substack"})
     names = {sx_key(value) for value in [row["name"],*json.loads(row["aliases"])] if sx_key(value)}
     # A known duplicate directory name is ambiguous unless endpoints supply
     # stronger provenance. Do not broaden the filter on that name alone.

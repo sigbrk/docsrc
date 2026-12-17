@@ -116,7 +116,7 @@ These are possible adapters, not promises of unrestricted provider access. Start
 |---|---|---|---|
 | RSS / Atom | Watch list of authorized HTTPS feeds, per-feed and optional author policies | Render item Markdown and retain exact feed bytes; link acquisition or explicit bookmark | MVP |
 | PubMed | Saved query, bounded date overlap/backfill | Bibliographic record Markdown, exact XML, permitted abstract/full-text link | MVP |
-| Substack/newsletters | Authorized publication/feed or subscriber capture | Feed preview, article, supplied authorized content | Reuse RSS |
+| Substack | Public publication watch list; authorized subscriber capture planned | Feed preview, explicit link retrieval or bookmark | Public RSS adapter |
 | YouTube channel/playlist | Channel, feed, video ID | Caption retrieval, language/coverage/provenance; no empty transcript claims | First feed extension |
 | Podcast | RSS/video feed, episode/enclosure ID | Published transcript or captions; optional bounded audio/transcription under explicit policy | Feed first; audio later |
 | X/Twitter | Public author profile URLs, per-account policies, paginated FxTwitter timeline | Available author thread or focal-only, permitted media and native identity | Implemented author connector; live commissioning pending |
@@ -131,7 +131,7 @@ A new provider may share extraction utilities with other adapters. It must not a
 
 ## RSS / Atom watch list
 
-One connector per collection monitors up to 100 distinct fixed public HTTPS feed URLs, including public Substack publication feeds (typically `https://PUBLICATION.substack.com/feed`). Do not use private token-bearing feeds, cookies or subscriber credentials. The generic RSS connector needs neither a dedicated Substack adapter nor the browser extension.
+One connector per collection monitors up to 100 distinct fixed public HTTPS feed URLs, including public Substack publication feeds (typically `https://PUBLICATION.substack.com/feed`). Do not use private token-bearing feeds, cookies or subscriber credentials. Use the dedicated Substack connector below for publications you intend to monitor through Substack-specific settings. Generic RSS still supports public Substack feeds.
 
 - Configure the list in Connectors → RSS. Add, edit, pause, resume, poll or remove individual feeds using the shared watch-list controls. Connector settings hold the default interval (one hour) and admission policy; a feed can override its interval, policy, acquisition mode and initial collection. Author/byline policies resolve against the feed policy. Monitoring reasons are owned by the source directory. Removing a feed retains its historical content and receipt attribution while the connector exists.
 - From now (default) baselines the **first successful feed response** by stable GUID/Atom ID (link fallback). Existing items, including later edits to those baseline identities, do not enter the inbox. Available imports only the items currently exposed. New feed memberships get their own baseline without resetting other feeds.
@@ -140,6 +140,14 @@ One connector per collection monitors up to 100 distinct fixed public HTTPS feed
 - Replay keys are feed-scoped: identical GUIDs and item bytes in two different feeds are distinct feed records. Existing document identities and exact provider evidence are unchanged. Verified source receipt bindings include the feed URL for source filters, preference actions and per-feed statistics.
 - JSON/TOML single-feed input (`settings.endpoint` with existing author policies and acquisition) remains accepted shorthand, normalized to `settings.feeds`. Exported definitions use the watch-list shape. The explicit offline v27 registry upgrade preserves the existing singleton's schedule, generation, cursor, source metadata, request IDs, and receipt bindings, scopes its replay keys to its URL and initializes per-feed accounting. Previous baseline cursors retained revision hashes only; exact matching old revisions can establish baseline IDs, but revisions edited before the first upgraded observation cannot be recognized as old by GUID. They may be treated as new once. No automatic history retrieval or implicit migration.
 
+
+## Substack publication watch list
+
+Connectors → Substack is a separate provider kind (e.g. `reference-substack`) using the same watch-list scheduler, RSS parser, policy, staging and delivery pipeline. Add an HTTPS publication homepage such as `https://PUBLICATION.substack.com`, or its `/feed` URL. For a custom-domain publication, enter its explicit public `/feed` URL. Both forms persist a normalized feed endpoint; each publication has independent polling, baseline, pause and admission settings. Default From now monitors subsequent posts rather than backfilling.
+
+No subscriber credentials, private feeds, archive enumeration or authenticated article extraction are implemented. Feed records remain previews, not verified complete articles; retrieval of a linked article uses the existing public acquisition path. Public monitoring works with the backend alone. RSS and Substack records for the same feed URL and GUID share document identity; do not configure the same publication under both connectors. Existing RSS memberships are not automatically moved. Explicitly curated feed author examples are shared by exact byline across RSS and Substack; automatic feedback stays scoped to each original connector and feed.
+
+The future authenticated implementation can add authorized acquisition to this connector without replacing the public watch list or resetting checkpoints. It must establish verified post-ID/GUID or canonical URL aliases before reconciling RSS records with extension captures; no cross-acquisition identity inference or paid-content coverage is promised by public monitoring.
 
 ## Twitter author connector
 

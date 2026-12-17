@@ -1250,6 +1250,7 @@ def _staged_policy(db,collection: str,candidate: str,config: ClassifierSettings)
     from docsrc.connectors.base import ScheduleDefinition
     from docsrc.connectors.twitter import TwitterSettings
     from docsrc.connectors.rss import RSSSettings
+    from docsrc.connectors.substack import SubstackSettings
     from docsrc.connectors.youtube import YouTubeSettings
     from docsrc.acquisition.tweet_timeline import canonical_author
     from .admission_policy import legacy_override
@@ -1285,8 +1286,8 @@ def _staged_policy(db,collection: str,candidate: str,config: ClassifierSettings)
             if channel is None:return None
             policy=channel.resolve_policy(policy)
             reason=reason_for_definition(db,definition.model_dump(mode="json"),author) or ""
-        elif definition.kind=="rss":
-            feed=next((f for f in RSSSettings.model_validate(definition.settings).feeds
+        elif definition.kind in {"rss", "substack"}:
+            feed=next((f for f in (SubstackSettings if definition.kind=="substack" else RSSSettings).model_validate(definition.settings).feeds
                        if f.endpoint==source["source_key"]),None)
             if feed is None:return None
             reason=reason_for_definition(db,definition.model_dump(mode="json"),feed.endpoint) or ""
@@ -1501,7 +1502,7 @@ def decision(db,collection: str,principal: str,entry: dict,plan: dict) -> dict|N
 
 def _preference_source(row) -> dict:
     result=dict(row)
-    if result["kind"]!="rss":
+    if result["kind"] not in {"rss", "substack"}:
         result.pop("source_key")
     return result
 
@@ -1516,7 +1517,7 @@ def candidate_preference_sources(db,collection: str,candidate: str) -> list[dict
         WHERE r.collection=? AND r.candidate_id=?
         ORDER BY i.generation,d.author_key""",(collection,candidate))
     return [_preference_source(row) for row in rows if row["kind"]=="pubmed" or
-            row["kind"]=="rss" and row["source_key"] or row["kind"]=="twitter" and row["author_key"]]
+            row["kind"] in {"rss", "substack"} and row["source_key"] or row["kind"]=="twitter" and row["author_key"]]
 
 
 def audit_preference_sources(db,collection: str,actor: str,request_id: str) -> list[dict]:
@@ -1528,7 +1529,7 @@ def audit_preference_sources(db,collection: str,actor: str,request_id: str) -> l
         LEFT JOIN connector_items ci ON ci.instance_id=i.id AND ci.request_id=d.request_id
         WHERE d.collection=? AND d.actor=? AND d.request_id=?""",(collection,actor,request_id)).fetchone()
     if row:
-        return [_preference_source(row)] if row["kind"]=="pubmed" or row["kind"]=="rss" and row["source_key"] or row["kind"]=="twitter" and row["author_key"] else []
+        return [_preference_source(row)] if row["kind"]=="pubmed" or row["kind"] in {"rss", "substack"} and row["source_key"] or row["kind"]=="twitter" and row["author_key"] else []
     original=db.execute("""SELECT candidate_id FROM stage_requests
         WHERE collection=? AND actor=? AND id=?""",(collection,actor,request_id)).fetchone()
     return candidate_preference_sources(db,collection,original["candidate_id"]) if original else []
