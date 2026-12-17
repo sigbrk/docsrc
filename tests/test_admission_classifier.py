@@ -355,6 +355,110 @@ class AdmissionIntegrationTest(unittest.TestCase):
             self.assertEqual(old["quote"]["text"],focal["quote"]["text"])
             self.assertNotIn("handle",old["quote"])
 
+    def test_low_information_social_text_classifies_without_guessing_missing_parent(self):
+        from urllib.parse import urlsplit
+        from test_twitter_timeline import NOW,node,page
+        self.now=NOW
+        missing=node(43,text="Observe",replying_to="unknown")
+        useful=node(42,text="Observe",replying_to_status="40",replying_to="parent")
+        parent=node(40,author="parent",text="The model projects a 50 basis point rate change.")
+        ambiguous=node(44,text="This estimate is 50 basis points higher.",replying_to="unknown")
+        short=node(45,text="lol")
+        bare=node(46,text="https://example.org/research")
+        calls=[]
+        def get(url,*_):
+            path=urlsplit(url).path
+            calls.append(path)
+            if path.endswith("/statuses"):
+                return page(missing,useful,parent,ambiguous,short,bare)
+            # No exact parent is available for these replies. Do not infer
+            # one from an adjacent status or a non-matching thread record.
+            focal=missing if path.endswith("/43") else ambiguous if path.endswith("/44") else None
+            if focal is None:raise AssertionError(path)
+            return json.dumps({"code":200,"tweet":focal,"status":focal,"thread":[parent]}).encode()
+
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);self.configured(lib,delivery_enabled=False)
+            scheduler=Scheduler(lib,get=get,clock=self.clock)
+            scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
+                settings={"accounts":[{"author_url":"https://x.com/fixture","media":"none"}]}))
+            def judge(_model,system,wire,*args,**kwargs):
+                self.assertIn("Do not use uncertain as a softer rejection",system)
+                self.assertIn('"Observe", "Exactly" or "Interesting"',system)
+                self.assertIn("A highly useful parent",system)
+                items=wire["items"]
+                self.assertEqual(len(items),4)  # bare URL still lacks usable evidence
+                judgments=[]
+                for item in items:
+                    source=item["source"]
+                    if source["text"]=="Observe" and source["reply_context_status"]=="verified":
+                        self.assertEqual(source["reply_context"],parent["text"])
+                        label="relevant"
+                    elif source["text"]=="Observe":
+                        self.assertEqual(source["reply_context_status"],"unavailable")
+                        self.assertNotIn("reply_context",source)
+                        label="irrelevant"
+                    elif source["text"]=="lol":
+                        self.assertNotIn("reply_context_status",source)
+                        label="irrelevant"
+                    else:
+                        self.assertEqual(source["text"],ambiguous["text"])
+                        self.assertEqual(source["reply_context_status"],"unavailable")
+                        label="uncertain"
+                    judgments.append(assessment(item["slot"],relevance=label,archival="uncertain" if label=="relevant" else "ephemeral"))
+                return result(*judgments)
+
+            with patch.object(classifier,"infer",side_effect=judge) as infer:
+                poll=scheduler.poll(LOCAL_OWNER,"reference-twitter")
+                self.assertIsNone(poll["error_code"],poll)
+                infer.assert_called_once()
+            stage=Staging(lib)
+            rejected={x["tweet_preview"]["url"].split("/")[-1]:x for x in stage.list(LOCAL_OWNER,state="filtered")["items"]}
+            self.assertEqual(set(rejected),{"43","45"})
+            self.assertTrue(all(x["classifications"][0]["effective"]["relevance"]["label"]=="irrelevant" for x in rejected.values()))
+            inbox={x["tweet_preview"]["url"].split("/")[-1]:x for x in stage.list(LOCAL_OWNER)["items"]}
+            self.assertEqual(set(inbox),{"42","44","46"})
+            self.assertEqual(inbox["42"]["classifications"][0]["effective"]["relevance"]["label"],"relevant")
+            self.assertEqual(inbox["44"]["classifications"][0]["effective"]["relevance"]["label"],"uncertain")
+            self.assertEqual(inbox["46"]["classifications"][0]["reason"],"insufficient_evidence")
+            self.assertEqual(len(lib.list(LOCAL_OWNER)),0)
+            self.assertIn("/2/thread/43",calls)
+
+    def test_unclassified_short_reply_retry_applies_the_same_relevance_rules(self):
+        from urllib.parse import urlsplit
+        from docsrc.core.io_steps import run_inline
+        from test_twitter_timeline import NOW,node,page
+        self.now=NOW
+        focal=node(42,text="Observe",replying_to="unknown")
+        def get(url,*_):
+            if urlsplit(url).path.endswith("/statuses"):return page(focal)
+            return json.dumps({"code":200,"tweet":focal,"status":focal,"thread":[]}).encode()
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            config=self.configured(lib,daily_tokens=1024)
+            scheduler=Scheduler(lib,get=get,clock=self.clock)
+            scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
+                settings={"accounts":[{"author_url":"https://x.com/fixture","media":"none"}]}))
+            with patch.object(classifier,"infer") as infer:
+                poll=scheduler.poll(LOCAL_OWNER,"reference-twitter")
+                self.assertIsNone(poll["error_code"],poll)
+                infer.assert_not_called()
+            stage=Staging(lib)
+            original=stage.list(LOCAL_OWNER)["items"][0]
+            self.assertEqual(original["classifications"][0]["reason"],"daily_budget_exhausted")
+            classifier.configure(lib,LOCAL_OWNER,"reference",1,config.model_copy(update={"daily_tokens":100000000}))
+            with patch.object(classifier,"infer",return_value=result(assessment(relevance="irrelevant",archival="ephemeral"))) as infer:
+                retried=run_inline(classifier.classify_staged_steps(lib,LOCAL_OWNER,"reference",
+                    [(original["candidate_id"],original["revision"])]))
+                self.assertEqual(retried["classified"],1)
+                self.assertEqual(retried["dispositions"],{"filtered":1})
+                source=infer.call_args.args[2]["items"][0]["source"]
+                self.assertEqual(source["text"],"Observe")
+                self.assertEqual(source["reply_context_status"],"unavailable")
+                self.assertNotIn("reply_context",source)
+            self.assertEqual(stage.list(LOCAL_OWNER)["total"],0)
+            self.assertEqual(stage.list(LOCAL_OWNER,state="filtered")["total"],1)
+
     def test_reply_modes_classify_combined_context_by_author_and_skip_disabled_replies(self):
         from urllib.parse import urlsplit,parse_qs
         from test_twitter_timeline import NOW,node,page
@@ -946,7 +1050,10 @@ class AdmissionIntegrationTest(unittest.TestCase):
             scheduler=Scheduler(lib,get=lambda *_:page(focal,short,short2),clock=self.clock)
             scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
                 settings={"accounts":[{"author_url":"https://x.com/fixture","media":"none"}]}))
-            with patch.object(classifier,"infer",return_value=result(assessment(0,relevance="irrelevant"))):
+            def judge(_model,_system,wire,*args,**kwargs):
+                return result(*(assessment(item["slot"],relevance="irrelevant" if item["source"]["text"]==focal["text"] else "uncertain")
+                                for item in wire["items"]))
+            with patch.object(classifier,"infer",side_effect=judge):
                 poll=scheduler.poll(LOCAL_OWNER,"reference-twitter")
                 self.assertIsNone(poll["error_code"],poll)
             stage=Staging(lib)

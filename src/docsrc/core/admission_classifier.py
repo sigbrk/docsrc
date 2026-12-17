@@ -36,7 +36,21 @@ a substantive contribution to the stated interests or intentionally surfaces mat
 For replies, assess the verified conversation unit according to the reply rules below.
 Apply the relevance boundaries even when the author is generally monitored for this topic.
 Exclude incidental commentary, banter, minor technical minutiae and enthusiasm when they do
-not contribute to the operator's stated goals.
+not contribute to the operator's stated goals. Assess the information actually offered, not the
+possibility that an unspecified reference might turn out to be useful.
+Use irrelevant for clearly non-substantive or off-rubric material, including generic reactions,
+acknowledgments, unsupported hype and topical comments that supply no usable observation,
+analysis, question, evidence or source. Do not use uncertain as a softer rejection.
+If the rationale says the observed text provides no substantive information relevant to the
+rubric, the ordinary label is irrelevant. An uncertain rationale must identify a specific
+unresolved signal, not just the absence of useful information.
+Reserve uncertain for a concrete potentially valuable signal whose relevance genuinely cannot be
+resolved from the available evidence, or genuinely incomplete material that could change the
+judgment. A lack of substantive information in otherwise observed text is evidence of low utility,
+not a reason for uncertainty. Confidence concerns the assigned utility label, not certainty about
+facts, author intention or unseen context. For an unmistakably low-utility reaction, confidence
+near 1 in irrelevant can be justified even without knowing its intent or parent. Do not inflate
+confidence for borderline cases.
 Recent human feedback is optional, supplementary evidence about similar posts from the same
 author. An item's feedback_key selects its examples in recent_manual_feedback. A manual discard
 is a negative utility example, not proof of irrelevance (it may be redundant or stale).
@@ -53,10 +67,21 @@ means not worth permanent reference under the rubric. Time sensitivity is indepe
 time_sensitive means useful information loses substantial value with time, not a call to act.
 Horizon estimates useful duration from publication, not the predicted event date:
 hours (within a day), days (about a week), weeks (several weeks), or unknown.
-If evidence is insufficient for a dimension use uncertain; do not assume missing context.
+For a genuinely unresolved dimension use uncertain; do not assume missing context.
+An empty reaction with no usable information ordinarily has ephemeral archival value and is not
+time-sensitive; lack of a useful horizon does not itself make relevance uncertain.
 For social posts, text is the focal author's own statement; reply_context is the exact
 immediate parent and quoted_post is separately attributed quoted material. Never attribute
 context statements to the focal author.
+The reply_context_status field describes whether an exact immediate parent is verified or
+unavailable. When unavailable, judge the verified focal text and any distinct quoted text on
+their own. For example, "Observe", "Exactly" or "Interesting" with no substantive context or
+other signal are irrelevant, not uncertain simply because the parent might have been useful.
+If the focal text contains concrete research information, assess it even when the parent is
+missing; reserve uncertainty for actual ambiguity that could change the result. Never invent
+a parent or infer value from its possible content. If unexamined_media is indicated, its contents
+are unknown; consider whether there is concrete evidence of a potentially material missing
+contribution, not a blanket reason to use uncertain.
 When reply_context is present, evaluate the parent and reply together as a conversation unit,
 including available quoted material when it helps explain the exchange. A highly useful parent
 can justify retaining or delivering the conversation even if the reply is a terse agreement,
@@ -574,8 +599,12 @@ def _model_source(evidence: dict) -> dict:
     if preview:
         parent,quote=_tweet_context(preview)
         source["text"]=preview["text"]
+        if preview.get("is_reply"):
+            source["reply_context_status"]="verified" if parent is not None else "unavailable"
         if parent:source["reply_context"]=parent["text"]
         if quote:source["quoted_post"]=quote["text"]
+        if any(post.get("has_media") for post in (preview,parent,quote) if post):
+            source["unexamined_media"]=True
     return source
 
 
@@ -665,8 +694,6 @@ def _source_text(value,metadata: dict,limit: int,*,for_example: bool=False) -> d
                 if any(p.get("truncated") for p in (preview,parent,quote) if p):
                     return None
                 if preview["is_reply"]:
-                    if not for_example and parent is None:
-                        return None
                     coverage="retained focal reply and exact immediate parent" if parent else "retained focal reply"
                 else:
                     coverage="retained focal tweet and available quoted text"
@@ -684,14 +711,17 @@ def _source_text(value,metadata: dict,limit: int,*,for_example: bool=False) -> d
                 break
     if not isinstance(text,str):
         return None
-    # URLs alone, empty material and oversize excerpts are not enough
-    # evidence for an automatic rejection. Do not silently truncate.
+    # Verified short social text is evidence, even if it is only "Observe"
+    # or a brief reaction. Let the model judge utility with explicitly
+    # bounded context. Truly empty/link-only or oversize evidence is still
+    # unavailable for classification; never silently truncate.
     evidence_text=text
     if preview:
         parent,quote=_tweet_context(preview)
         evidence_text=" ".join(p["text"] for p in (preview,parent,quote) if p)
     meaningful=re.sub(r"https?://\S+","",evidence_text).strip()
-    if (not text.strip() if for_example else len(meaningful)<12) or len(text.encode("utf-8"))>limit:
+    sufficient=bool(text.strip()) if for_example else bool(meaningful) if preview else len(meaningful)>=12
+    if not sufficient or len(text.encode("utf-8"))>limit:
         return None
     return {"title":str(metadata.get("title",""))[:2048],
             "authors":[str(a)[:256] for a in metadata.get("authors",[])[:16]] or

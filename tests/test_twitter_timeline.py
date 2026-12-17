@@ -1228,9 +1228,9 @@ class TimelineTest(unittest.TestCase):
         focal=node(42,text="Yes, I agree.",replying_to="other")
         resolved={**focal,"replying_to_status":"40"}
         parent=node(40,author="other",text="The economic model assumes a fixed discount rate.")
-        # This item never exposes an exact parent ID: it must go to review
-        # without an LLM request or guessed ancestor.
-        missing=node(43,replying_to="missing")
+        # This item never exposes an exact parent ID. Classify the observed
+        # focal text without attaching a guessed ancestor.
+        missing=node(43,text="Observe",replying_to="missing")
         calls=[]
         def get(url,*_):
             path=urlsplit(url).path;calls.append(path)
@@ -1252,7 +1252,10 @@ class TimelineTest(unittest.TestCase):
                 settings={"accounts":[{"author_url":"https://x.com/fixture","media":"none",
                     "monitoring_reason":"Economic modelling",
                     "policy":{"classifier":{"relevance_boundaries":"Ignore empty replies"}}}]}))
-            with patch.object(classifier,"infer",return_value=result(assessment())) as infer:
+            def judge(_model,_system,wire,*args,**kwargs):
+                return result(*(assessment(item["slot"],relevance="irrelevant" if item["source"]["text"]=="Observe" else "relevant")
+                                for item in wire["items"]))
+            with patch.object(classifier,"infer",side_effect=judge) as infer:
                 polled=scheduler.poll(LOCAL_OWNER,"reference-twitter")
                 self.assertIsNone(polled["error_code"],polled)
                 infer.assert_called_once()
@@ -1262,12 +1265,17 @@ class TimelineTest(unittest.TestCase):
                 self.assertNotIn("Economic modelling",operator["rubric"])
                 self.assertIn("Ignore unrelated personal updates\n\nIgnore empty replies",operator["rubric"])
                 evidence=wire["items"]
-                self.assertEqual(len(evidence),1)
-                self.assertIn("Yes, I agree.",evidence[0]["source"]["text"])
-                self.assertEqual(evidence[0]["reply_criteria"],"selective")
-                self.assertEqual(parent["text"],evidence[0]["source"]["reply_context"])
-                self.assertNotIn(parent["text"],evidence[0]["source"]["text"])
-                self.assertNotIn("tweet_preview",evidence[0]["source"])
+                self.assertEqual(len(evidence),2)
+                verified=next(item for item in evidence if item["source"]["text"]=="Yes, I agree.")
+                self.assertEqual(verified["reply_criteria"],"selective")
+                self.assertEqual(verified["source"]["reply_context_status"],"verified")
+                self.assertEqual(parent["text"],verified["source"]["reply_context"])
+                self.assertNotIn(parent["text"],verified["source"]["text"])
+                self.assertNotIn("tweet_preview",verified["source"])
+                unavailable=next(item for item in evidence if item["source"]["text"]=="Observe")
+                self.assertEqual(unavailable["source"]["reply_context_status"],"unavailable")
+                self.assertNotIn("reply_context",unavailable["source"])
+                self.assertNotIn("quoted_post",unavailable["source"])
                 now[0]+=timedelta(seconds=15)
                 scheduler.poll(LOCAL_OWNER,"reference-twitter")
                 infer.assert_called_once()
@@ -1280,7 +1288,10 @@ class TimelineTest(unittest.TestCase):
             self.assertEqual(scheduler.list(LOCAL_OWNER)[0]["acceptance"]["by_post_type"]["reply"]["discovered"],2)
             previews={item["tweet_preview"]["url"].rsplit("/",1)[-1]:item for item in items}
             self.assertEqual(previews["42"]["tweet_preview"]["reply_to"]["post"]["text"],parent["text"])
-            self.assertEqual(previews["43"]["classifications"][0]["reason"],"insufficient_evidence")
+            verdict=previews["43"]["classifications"][0]
+            self.assertEqual(verdict["effective"]["relevance"]["label"],"irrelevant")
+            self.assertEqual(verdict["outcome"],"review")  # explicit manual-review policy
+            self.assertNotIn("post",previews["43"]["tweet_preview"].get("reply_to") or {})
             self.assertEqual(len(lib.list(LOCAL_OWNER)),0)
 
     def test_existing_handle_only_reply_resolves_exact_parent_before_approval(self):
