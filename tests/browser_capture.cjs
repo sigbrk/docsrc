@@ -293,11 +293,24 @@ async function waitUntil(check, description, timeout=30000) {
     assert.equal(twitter.definition.settings.accounts[0].backfill_days,1);
     assert.equal(twitter.definition.settings.accounts[0].monitoring_reason,"Fixture hardware specialist");
     // Canonical source management uses the same real connector definitions.
+    // Cosmetic profile lookups must not contact live fixture accounts or
+    // websites; verify the endpoint row against deterministic metadata instead.
+    await page.route("**/sources/profiles",route=>route.fulfill({json:{pending:false,items:[
+      {platform:"twitter",locator:"https://x.com/fixture",display_name:"Fixture Public Name",description:"Public profile bio"},
+      {platform:"rss",locator:"https://example.org/feed",icon:"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aA3sAAAAASUVORK5CYII="}
+    ]}}));
     await page.getByRole("button",{name:"Sources",exact:true}).click();
     const sourcePage=page.locator("#sources-page");
     const sourceCard=name=>sourcePage.locator(".source-directory-card").filter({
       has:page.getByRole("heading",{name,exact:true})});
     await sourceCard("@fixture").getByText("Fixture hardware specialist",{exact:true}).waitFor();
+    const profileRow=sourceCard("@fixture").locator(".source-directory-endpoint");
+    await profileRow.getByText("Fixture Public Name",{exact:true}).waitFor();
+    assert.equal(await profileRow.getByRole("img",{name:"X / Twitter",exact:true}).count(),1);
+    assert.equal(await profileRow.getByText("Public profile bio",{exact:true}).count(),1);
+    assert.equal(await profileRow.getByRole("link",{name:"https://x.com/fixture",exact:true}).count(),1);
+    await sourceCard("example.org").getByRole("img",{name:"Website favicon",exact:true}).waitFor();
+    assert.equal(await sourcePage.locator('#source-directory-options option[value="Fixture Public Name"]').count(),1);
     await sourceCard("@fixture").getByRole("button",{name:"Edit",exact:true}).click();
     const sourceEdit=sourcePage.locator(".source-directory-editor");
     await sourceEdit.getByLabel("Name",{exact:true}).fill("Fixture analyst");

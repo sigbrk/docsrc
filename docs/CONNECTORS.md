@@ -238,6 +238,17 @@ collection-owned identity has an editable name, type, aliases, categories,
 monitoring reason and one or more endpoints. Multiple category memberships
 appear in their respective sections; totals count distinct source identities.
 Search offers existing name, alias, account and category autocomplete.
+The endpoint row uses its platform icon and verified X profile display name
+and optional public description, queried through FxTwitter v2. Profile data
+is separate from the owner-assigned source name, aliases and monitoring
+reason. Other known platforms use their platform marks with the configured
+endpoint label until profile lookup is implemented. For arbitrary RSS
+websites, Docsrc tries a same-site HTTPS favicon (raster only), falling
+back to the RSS icon. Opening Sources schedules these best-effort lookups
+in a bounded presentation-only service cache (24-hour success, 15-minute
+failure retry); they never delay or alter connector polling. Names and icons
+fall back to the existing labels when unavailable. No registry migration
+or browser-side third-party requests are needed.
 Double-click a category heading (or press F2) to rename it across all members,
 including removed or filtered sources; existing category-name collisions are
 rejected rather than silently merging categories. Source tags are separate

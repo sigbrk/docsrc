@@ -6969,6 +6969,48 @@ void startDashboard();
 // from committed definitions, and never edited by these directory commands.
 let sourceDirectoryItems=[],sourceCategoryRevisions={},sourceDirectoryEditor=null,sourceDirectoryRename=null,sourceDirectoryBusy=false,sourceDirectoryEpoch=0;
 const sourcePlatforms={twitter:"X / Twitter",youtube:"YouTube",rss:"RSS / Atom",pubmed:"PubMed"};
+let sourceDirectoryProfiles=new Map(),sourceProfileTimer=null;
+const sourceProfileKey=endpoint=>JSON.stringify([endpoint.platform,endpoint.locator]);
+const sourceProfile=endpoint=>sourceDirectoryProfiles.get(sourceProfileKey(endpoint))||{};
+function sourceEndpointBrand(endpoint){
+  if(endpoint.platform==="rss"){
+    const host=new URL(endpoint.locator).hostname;
+    if(host==="substack.com"||host.endsWith(".substack.com"))return "substack";
+  }
+  return endpoint.platform;
+}
+function sourceEndpointIcon(endpoint,metadata){
+  const brand=sourceEndpointBrand(endpoint),platform=brand==="substack"?"Substack":sourcePlatforms[brand]||brand;
+  const svg=()=>{
+    const el=document.createElementNS("http://www.w3.org/2000/svg","svg");
+    el.setAttribute("viewBox","0 0 24 24");el.setAttribute("role","img");el.setAttribute("aria-label",platform);
+    el.classList.add("source-platform-icon");
+    const path=document.createElementNS(el.namespaceURI,"path");
+    const marks={
+      twitter:["M18.901 1.153h3.68l-8.04 9.19L24 22.846h-7.406l-5.8-7.584-6.64 7.584H.47l8.6-9.835L0 1.154h7.594l5.243 6.932ZM17.61 20.644h2.039L6.488 3.24H4.3Z","currentColor"],
+      youtube:["M23.5 6.2a3 3 0 0 0-2.1-2.1C19.5 3.6 12 3.6 12 3.6S4.5 3.6 2.6 4.1A3 3 0 0 0 .5 6.2C0 8.1 0 12 0 12s0 3.9.5 5.8a3 3 0 0 0 2.1 2.1c1.9.5 9.4.5 9.4.5s7.5 0 9.4-.5a3 3 0 0 0 2.1-2.1c.5-1.9.5-5.8.5-5.8s0-3.9-.5-5.8ZM9.6 15.6V8.4L15.8 12Z","#ff0033"],
+      substack:["M1.46 0h21.08v2.84H1.46zM1.46 5.41h21.08v2.83H1.46zM1.46 10.81h21.08V24L12 18.11 1.46 24z","#ff6719"],
+      rss:["M3 2v3c8.84 0 16 7.16 16 16h3C22 10.51 13.49 2 3 2Zm0 6v3c5.52 0 10 4.48 10 10h3C16 13.82 10.18 8 3 8Zm2.5 8a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5Z","currentColor"],
+      pubmed:["M10 2a8 8 0 1 0 4.9 14.32L21 22l2-2-6.1-5.68A8 8 0 0 0 10 2Zm0 3a5 5 0 1 1 0 10 5 5 0 0 1 0-10Z","currentColor"]
+    };
+    const mark=marks[brand]||marks.rss;
+    path.setAttribute("d",mark[0]);path.setAttribute("fill",mark[1]);path.setAttribute("fill-rule","evenodd");el.append(path);
+    return el;
+  };
+  if(brand==="rss"&&/^data:image\/(?:png|jpeg|gif|webp|x-icon);base64,[A-Za-z0-9+/=]+$/.test(metadata.icon||"")){
+    const img=document.createElement("img");img.className="source-platform-icon";img.alt="Website favicon";
+    img.onerror=()=>img.replaceWith(svg());img.src=metadata.icon;
+    return img;
+  }
+  return svg();
+}
+function sourceEndpointName(endpoint){
+  const metadata=sourceProfile(endpoint);
+  if(metadata.display_name)return metadata.display_name;
+  if(endpoint.platform==="twitter")return endpoint.label.startsWith("@")?endpoint.label:"@"+endpoint.locator.split("/").pop();
+  return endpoint.platform==="pubmed"?"PubMed":endpoint.label||sourcePlatforms[endpoint.platform]||endpoint.platform;
+}
+
 const sourceKinds={unknown:"Unspecified",person:"Person",publication:"Publication",organization:"Organization",search:"Saved search"};
 const sourceEndpointStatus={monitoring:"Monitoring enabled",paused:"Paused",pending:"Pending configuration",removed:"No longer monitored"};
 const sourceLabelKey=value=>value.normalize("NFKC").trim().toLowerCase();
@@ -6986,18 +7028,40 @@ function updateSourceCategoryFilter(){
     ...sourceCategoryOptions().map(([key,name])=>new Option(name,"tag:"+key)));
   if([...select.options].some(option=>option.value===value))select.value=value;
   const options=new Map();
-  for(const item of sourceDirectoryItems)for(const label of [item.name,...item.aliases,...item.categories,...item.endpoints.flatMap(ep=>[ep.label,ep.locator])]){
+  for(const item of sourceDirectoryItems)for(const label of [item.name,...item.aliases,...item.categories,...item.endpoints.flatMap(ep=>[sourceEndpointName(ep),ep.label,ep.locator])]){
     if(label&&label.length<=256&&!options.has(sourceLabelKey(label)))options.set(sourceLabelKey(label),label);
   }
   field("source-directory-options").replaceChildren(...[...options.values()].sort((a,b)=>a.localeCompare(b)).map(label=>new Option(label,label)));
 }
+// Profile lookups never delay the initial directory render or destroy an
+// open inline editor. Long-running requests are fenced by the directory epoch.
+async function refreshSourceProfiles(epoch,collection){
+  const current=()=>epoch===sourceDirectoryEpoch&&collection===selectedCollection&&activePage==="sources-page"&&!sessionSuspended;
+  const schedule=()=>{if(current())sourceProfileTimer=setTimeout(()=>void refreshSourceProfiles(epoch,collection),2000);};
+  if(!current())return;
+  if(sourceDirectoryEditor||sourceDirectoryRename||sourceDirectoryBusy){schedule();return;}
+  try{
+    const data=await call("/api/v2/sources/profiles");
+    if(!current())return;
+    if(sourceDirectoryEditor||sourceDirectoryRename||sourceDirectoryBusy){schedule();return;}
+    const profiles=new Map((data.items||[]).map(profile=>[sourceProfileKey(profile),profile]));
+    const signature=values=>JSON.stringify([...values.entries()].sort(([a],[b])=>a.localeCompare(b)));
+    if(signature(profiles)!==signature(sourceDirectoryProfiles)){
+      sourceDirectoryProfiles=profiles;
+      preserveViewport(()=>{updateSourceCategoryFilter();renderSourceDirectory();});
+    }
+    if(data.pending)schedule();
+  }catch{/* Cosmetic provider data must not block source management. */}
+}
 async function loadSourceDirectory(){
   if(sourceDirectoryEditor||sourceDirectoryRename||sourceDirectoryBusy)return;
+  clearTimeout(sourceProfileTimer);
   const epoch=++sourceDirectoryEpoch,collection=selectedCollection;
   const data=await call("/api/v2/sources");
   if(epoch!==sourceDirectoryEpoch||collection!==selectedCollection||activePage!=="sources-page"||sourceDirectoryEditor||sourceDirectoryRename)return;
   sourceDirectoryItems=data.items;sourceCategoryRevisions=data.category_revisions;
   preserveViewport(()=>{updateSourceCategoryFilter();renderSourceDirectory();});
+  void refreshSourceProfiles(epoch,collection);
 }
 function filterSourceDirectory(){
   if(sourceDirectoryEditor||sourceDirectoryRename||sourceDirectoryBusy)return;
@@ -7065,11 +7129,14 @@ function sourceCard(parent,item,groupKey){
     const row=append(accounts,"div","");row.className="source-directory-endpoint";
     const account=append(row,"div","");account.className="source-directory-endpoint-info";
     const top=append(account,"div","");top.className="status-title";
-    append(top,"strong",sourcePlatforms[endpoint.platform]||endpoint.platform);
+    const profile=sourceProfile(endpoint);
+    top.append(sourceEndpointIcon(endpoint,profile));
+    append(top,"strong",sourceEndpointName(endpoint));
     badge(top,sourceEndpointStatus[endpoint.status],endpoint.status==="monitoring"?"good":endpoint.status==="paused"?"warn":"neutral");
     if(endpoint.platform!=="pubmed"&&endpoint.locator.startsWith("https://"))
       link(account,endpoint.locator,endpoint.locator);
     else append(account,"p",endpoint.locator);
+    if(profile.description)append(account,"p",profile.description).className="muted source-profile-description";
     const actions=append(row,"div","");actions.className="toolbar source-endpoint-actions";
     if(endpoint.generation){
       button(actions,"Connector settings",()=>visitSourcePreferences({
@@ -7098,7 +7165,7 @@ function renderSourceDirectory({keepOpen=true}={}){
     if(category==="uncategorized"&&item.categories.length)return false;
     if(category.startsWith("tag:")&&!item.category_keys.some(key=>"tag:"+key===category))return false;
     return !query||sourceLabelKey([item.name,item.monitoring_reason,...item.aliases,...item.categories,
-      ...item.endpoints.flatMap(ep=>[sourcePlatforms[ep.platform],ep.label,ep.locator])].join("\n")).includes(query);
+      ...item.endpoints.flatMap(ep=>[sourcePlatforms[ep.platform],sourceEndpointName(ep),sourceProfile(ep).description,ep.label,ep.locator])].join("\n")).includes(query);
   });
   for(const item of items){
     const keys=item.categories.length?item.category_keys.map(key=>"tag:"+key):["uncategorized"];

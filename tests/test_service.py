@@ -1166,7 +1166,13 @@ serve(Path(sys.argv[1]),port=0,authentication="required")
         self.assertEqual(self.http("GET",path+"?unexpected=1",headers={"Cookie":self.cookie})[0],404)
 
     def test_source_directory_owner_and_cli_share_revision_fenced_state(self):
-        self.start()
+        self.start(launcher="""import sys
+from pathlib import Path
+from docsrc.server import source_profiles
+from docsrc.server.runtime import serve
+source_profiles._lookup=lambda kind, locator: {"display_name":"Fixture profile","description":"Public bio"} if kind=="twitter" else {}
+serve(Path(sys.argv[1]),port=0,authentication="required")
+""")
         self.assertEqual(self.http("GET","/api/v2/sources",headers=self.bearer())[0],403)
         self.login()
         for definition in (
@@ -1178,6 +1184,16 @@ serve(Path(sys.argv[1]),port=0,authentication="required")
         path="/api/v2/collections/reference/sources"
         result=self.owner_call("GET",path)
         self.assertEqual(result,json.loads(self.cli("sources","list").stdout))
+        self.assertEqual(self.http("GET",path+"/profiles",headers=self.bearer())[0],403)
+        self.assertEqual(self.http("GET","/api/v2/collections/other/sources/profiles",headers={"Cookie":self.cookie})[0],403)
+        for _ in range(100):
+            profiles=self.owner_call("GET",path+"/profiles")
+            if not profiles["pending"]:
+                break
+            time.sleep(.02)
+        self.assertEqual(profiles,{"items":[{"platform":"twitter","locator":"https://x.com/fixture",
+            "display_name":"Fixture profile","description":"Public bio"}],"pending":False})
+        self.assertEqual(self.owner_call("GET",path),result)
         x,rss=sorted(result["items"],key=lambda s:s["name"])
         body={"id":x["id"],"revision":x["revision"],"name":"Fixture analyst","kind":"person",
               "aliases":["Alternate name"],"categories":["Macro"],"monitoring_reason":"Shared rates"}
