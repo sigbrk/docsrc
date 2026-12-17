@@ -548,12 +548,16 @@ async function assertConnectorPanels(group,watchList){
     await page.getByRole("button",{name:"New connector",exact:true}).click();
     await page.getByLabel("Kind",{exact:true}).selectOption("substack");
     await page.getByLabel("Publication URL",{exact:true}).fill("https://fixture.substack.com");
+    await page.getByLabel("Max poll size (MiB)",{exact:true}).fill("24");
+    await page.getByLabel("Max feed size (MiB)",{exact:true}).fill("12.5");
+    await page.getByLabel("Max feed item size (MiB)",{exact:true}).fill("3");
     const subAcquisition=page.getByLabel("Acquisition",{exact:true});
     const skipPreviews=page.getByLabel("Skip likely paid previews",{exact:true});
     await skipPreviews.check();
     await subAcquisition.selectOption("subscriber");
     await page.getByText("Requires a private session file on the Docsrc server",{exact:false}).waitFor();
     await skipPreviews.waitFor({state:"hidden"});
+    await page.getByLabel("Max subscriber article size (MiB)",{exact:true}).waitFor();
     await subAcquisition.selectOption("provider_record");
     await skipPreviews.waitFor({state:"visible"});
     assert.equal(await skipPreviews.isChecked(),true);
@@ -567,6 +571,9 @@ async function assertConnectorPanels(group,watchList){
     assert.equal(subConfig().enabled,false);
     assert.equal(subConfig().definition.settings.feeds[0].endpoint,"https://fixture.substack.com/feed");
     assert.equal(subConfig().definition.settings.feeds[0].skip_paid_previews,true);
+    assert.equal(subConfig().definition.budget.bytes,24*1024*1024);
+    assert.equal(subConfig().definition.settings.feeds[0].max_feed_bytes,12.5*1024*1024);
+    assert.equal(subConfig().definition.settings.feeds[0].max_item_bytes,3*1024*1024);
     const subPublication=subCard.locator(".watched-author").first();
     await subPublication.getByRole("link",{name:"https://fixture.substack.com",exact:true}).waitFor();
     await subPublication.getByRole("button",{name:"Pause publication",exact:true}).click();

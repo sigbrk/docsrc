@@ -69,6 +69,20 @@ class SubscriberTest(unittest.TestCase):
             with self.assertRaises(SubstackAccessError):
                 session_cookie(HOST)
 
+    def test_subscriber_response_budget_is_configurable(self):
+        from docsrc.acquisition.substack import default_post_bytes
+        with patch.dict(os.environ,{"DOCSRC_SUBSTACK_MAX_POST_MIB":"4"}):
+            self.assertEqual(default_post_bytes(),4*1024*1024)
+            self.assertEqual(SubstackSettings(endpoint=HOME).feeds[0].max_article_bytes,4*1024*1024)
+            self.assertEqual(SubstackSettings(endpoint=HOME,max_article_bytes=7).feeds[0].max_article_bytes,7)
+            with patch("docsrc.acquisition.substack.fetch_post",side_effect=[response(PREVIEW),response()]) as get:
+                self.assertTrue(probe(POST)["paid_body_distinguished"])
+                self.assertTrue(all(call.args[1]==4*1024*1024 for call in get.call_args_list))
+        with patch("docsrc.acquisition.substack.session_cookie",return_value="substack.sid=local"), \
+                patch("docsrc.acquisition.substack.fetch",return_value=b"{}") as get:
+            fetch_post(API,5*1024*1024,HOST)
+            self.assertEqual(get.call_args.args[1],5*1024*1024)
+
     def test_identity_and_length_verification(self):
         self.assertEqual(post_endpoint(POST+"?utm_source=rss",HOST),(POST,API))
         for url in (HOME+"/about", "https://other.substack.com/p/example", HOME+"/p/../secret"):

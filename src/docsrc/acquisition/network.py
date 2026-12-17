@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from http.client import HTTPConnection, HTTPSConnection, HTTPException
 import ipaddress
+import os
 from ipaddress import ip_address
 import re
 import socket
@@ -17,6 +18,24 @@ PRIVATE_URL_PARAMETERS = frozenset({
     "accesskey", "apikey", "auth", "authorization", "code", "credential", "key", "password",
     "passwd", "secret", "session", "sessionid", "sig", "signature", "token",
 })
+
+
+# The dashboard transports byte budgets as JSON numbers. This is a numerical
+# representation boundary, not a resource-policy ceiling.
+MAX_EXACT_JSON_INTEGER = (1 << 53) - 1
+
+
+def configured_mib(variable: str, default_bytes: int) -> int:
+    """Positive bounded host-local network budget, in whole MiB."""
+    raw = os.environ.get(variable)
+    if raw is None:
+        return default_bytes
+    if not raw.isascii() or not raw.isdecimal() or len(raw) > 10:
+        raise ValueError(f"{variable} requires a positive MiB integer")
+    value = int(raw) * 1024**2
+    if not 0 < value <= MAX_EXACT_JSON_INTEGER:
+        raise ValueError(f"{variable} requires a positive representable MiB integer")
+    return value
 
 
 def clean_url(value: str) -> str:
@@ -212,7 +231,7 @@ def fetch(url: str, limit: int, allowed_host: str, *, content_type: str | tuple[
             if declared is not None and (
                 not declared.isdecimal() or int(declared) > limit
             ):
-                raise ProviderResponseError(f"{allowed_host}: invalid or excessive provider response length")
+                raise ProviderResponseError(f"{allowed_host}: invalid or excessive provider response length (limit {limit} bytes)")
             result = bytearray()
             until = time.monotonic() + read_seconds
             while len(result) <= limit:
@@ -232,7 +251,7 @@ def fetch(url: str, limit: int, allowed_host: str, *, content_type: str | tuple[
                         raise ProviderResponseError(f"{allowed_host}: incomplete provider response")
                     return (media, bytes(result)) if typed else bytes(result)
                 result.extend(part)
-            raise ProviderResponseError(f"{allowed_host}: provider response exceeds byte limit")
+            raise ProviderResponseError(f"{allowed_host}: provider response exceeds byte limit ({limit} bytes)")
         except HTTPError:
             raise
         except (OSError, HTTPException) as exc:

@@ -9,7 +9,7 @@ import xml.etree.ElementTree as ET
 
 from pydantic import Field, model_validator
 
-from docsrc.acquisition.network import clean_url
+from docsrc.acquisition.network import clean_url, configured_mib, MAX_EXACT_JSON_INTEGER, ProviderResponseError
 from docsrc.acquisition.render import markdown_text, plain_html
 from docsrc.core.admission_policy import PolicyOverride, SourcePolicy, legacy_override
 from docsrc.core.models import (
@@ -24,10 +24,18 @@ TOMBSTONE = "{http://purl.org/atompub/tombstones/1.0}deleted-entry"
 FEED_KINDS = frozenset({"rss", "substack"})
 # Full-text feeds may include several dozen lengthy articles; retain
 # bounded parsing while allowing materially larger legitimate responses.
-MAX_FEED = 8 * 1024 * 1024
-MAX_ITEM = 2 * 1024 * 1024
+DEFAULT_FEED_BYTES = 8 * 1024 * 1024
+DEFAULT_ITEM_BYTES = 2 * 1024 * 1024
 CONTENT = "{http://purl.org/rss/1.0/modules/content/}"
 PODCAST = "{https://podcastindex.org/namespace/1.0}"
+
+
+def default_feed_bytes() -> int:
+    return configured_mib("DOCSRC_RSS_MAX_FEED_MIB", DEFAULT_FEED_BYTES)
+
+
+def default_item_bytes() -> int:
+    return configured_mib("DOCSRC_RSS_MAX_ITEM_MIB", DEFAULT_ITEM_BYTES)
 
 
 def feed_endpoint(value: str) -> str:
@@ -43,6 +51,8 @@ class RSSFeed(SourceMetadata):
     author_policies: dict[str, AdmissionPolicy] = Field(default_factory=dict, max_length=100)
     author_overrides: dict[str, PolicyOverride] = Field(default_factory=dict, max_length=100)
     acquisition: Literal["provider_record", "fetch_link", "bookmark_link"] = "provider_record"
+    max_feed_bytes: int = Field(default_factory=default_feed_bytes, ge=1, le=MAX_EXACT_JSON_INTEGER)
+    max_item_bytes: int = Field(default_factory=default_item_bytes, ge=1, le=MAX_EXACT_JSON_INTEGER)
 
     enabled: bool = True
     admission: AdmissionPolicy | None = None
@@ -147,9 +157,10 @@ def item_key(node: ET.Element) -> str:
     return key
 
 
-def feed_nodes(raw: bytes, limit: int = 100) -> list[ET.Element]:
-    if not raw or len(raw) > MAX_FEED:
-        raise ValueError("feed exceeds byte budget")
+def feed_nodes(raw: bytes, limit: int = 100, *, max_bytes: int | None = None) -> list[ET.Element]:
+    size = default_feed_bytes() if max_bytes is None else max_bytes
+    if not raw or len(raw) > size:
+        raise ProviderResponseError(f"feed is empty or exceeds configured feed byte budget ({size} bytes)")
     text = raw.decode("utf-8-sig")
     if "<!DOCTYPE" in text or "<!ENTITY" in text:
         raise ValueError("unsupported feed declaration")
@@ -210,8 +221,9 @@ class RSSConnector:
         if len(config.feeds) != 1:
             raise ValueError("each RSS poll requires one selected feed")
         config = config.feeds[0]
-        raw = context.fetch(config.endpoint, min(MAX_FEED, context.limits.bytes), urlsplit(config.endpoint).hostname or "")
-        nodes = feed_nodes(raw, context.limits.items)
+        feed_limit = min(config.max_feed_bytes, context.limits.bytes)
+        raw = context.fetch(config.endpoint, feed_limit, urlsplit(config.endpoint).hostname or "")
+        nodes = feed_nodes(raw, context.limits.items, max_bytes=feed_limit)
         feed_evidence = Artifact("provider_response", "feed.xml", "application/xml", raw)
         discoveries = []
         cursor=context.cursor
@@ -231,8 +243,8 @@ class RSSConnector:
         for node in nodes:
             key = item_key(node)
             payload = ET.tostring(node, encoding="utf-8")
-            if len(payload) > MAX_ITEM:
-                raise ValueError("feed item exceeds budget")
+            if len(payload) > config.max_item_bytes:
+                raise ProviderResponseError(f"feed item exceeds configured max_item_bytes ({config.max_item_bytes} bytes)")
             revision = fingerprint([key, payload.hex()])
             key_hash = fingerprint(key)
             if initial or revision in old_baseline:

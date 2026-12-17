@@ -181,7 +181,7 @@ class SubstackTest(unittest.TestCase):
                 self.assertEqual(Catalog(lib).search(LOCAL_OWNER)["total"],2)
 
     def test_large_rss_feed_with_full_articles(self):
-        from docsrc.connectors.rss import MAX_FEED
+        from docsrc.connectors.rss import DEFAULT_FEED_BYTES
         from dataclasses import replace
         body="<p>"+("Lorem ipsum text. " * 45000)+"</p>"
         root=ET.fromstring(preview_feed(body))
@@ -195,11 +195,27 @@ class SubstackTest(unittest.TestCase):
             return raw
         result=SubstackConnector().poll(SubstackSettings(endpoint=HOME),context(get))
         self.assertEqual(len(result.items),2)
-        self.assertEqual(calls,[MAX_FEED])
+        self.assertEqual(calls,[DEFAULT_FEED_BYTES])
         ctx=context(get)
         ctx=replace(ctx,limits=replace(ctx.limits,bytes=3*1024*1024))
         SubstackConnector().poll(SubstackSettings(endpoint=HOME),ctx)
         self.assertEqual(calls[-1],3*1024*1024)
+        settings=SubstackSettings(endpoint=HOME,max_feed_bytes=20*1024*1024,max_item_bytes=4*1024*1024)
+        ctx=replace(ctx,limits=replace(ctx.limits,bytes=24*1024*1024))
+        SubstackConnector().poll(settings,ctx)
+        self.assertEqual(calls[-1],20*1024*1024)
+        with self.assertRaisesRegex(ValueError,"max_item_bytes"):
+            SubstackConnector().poll(SubstackSettings(endpoint=HOME,max_item_bytes=1024),context(get))
+        with self.assertRaisesRegex(ValueError,"feed byte budget"):
+            SubstackConnector().poll(SubstackSettings(endpoint=HOME,max_feed_bytes=1024),context(lambda *_:raw))
+        # Host defaults apply to new or unset settings, not explicit overrides.
+        with patch.dict("os.environ",{"DOCSRC_RSS_MAX_FEED_MIB":"24","DOCSRC_RSS_MAX_ITEM_MIB":"3"}):
+            publication=SubstackSettings(endpoint=HOME).feeds[0]
+            self.assertEqual(publication.max_feed_bytes,24*1024*1024)
+            self.assertEqual(publication.max_item_bytes,3*1024*1024)
+            self.assertEqual(SubstackSettings(endpoint=HOME,max_feed_bytes=1234).feeds[0].max_feed_bytes,1234)
+        budget=ScheduleDefinition(kind="substack",settings={"endpoint":HOME},budget={"bytes":24*1024*1024})
+        self.assertEqual(budget.budget.bytes,24*1024*1024)
 
     def test_shared_feed_identity_and_coverage(self):
         raw = FEED.replace(b"https://example.org/1", (HOME+"/p/example").encode())

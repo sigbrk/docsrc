@@ -13,9 +13,9 @@ import xml.etree.ElementTree as ET
 from pydantic import Field, field_validator
 
 from docsrc.acquisition.html_text import PageText
-from docsrc.acquisition.network import clean_url
+from docsrc.acquisition.network import clean_url, MAX_EXACT_JSON_INTEGER
 from docsrc.acquisition.render import plain_html, markdown_text
-from docsrc.acquisition.substack import (MAX_POST, PAID_AUDIENCES, SubstackAccessError,
+from docsrc.acquisition.substack import (default_post_bytes, PAID_AUDIENCES, SubstackAccessError,
     publication_host, post_endpoint, parse_post, verify_body)
 from docsrc.core.models import Artifact, DocumentMetadata, DocumentPacket, Provenance, fingerprint
 from .base import Discovery, Fetcher, PollContext, PollResult
@@ -43,6 +43,7 @@ def publication_feed(value: str) -> str:
 class SubstackPublication(RSSFeed):
     acquisition: Literal["provider_record", "fetch_link", "bookmark_link", "subscriber"] = "provider_record"
     skip_paid_previews: bool = False
+    max_article_bytes: int = Field(default_factory=default_post_bytes, ge=1, le=MAX_EXACT_JSON_INTEGER)
 
     @field_validator("endpoint")
     @classmethod
@@ -161,7 +162,7 @@ class SubstackConnector(RSSConnector):
         canonical, endpoint = post_endpoint(item.metadata.source_url, host)
         node = ET.fromstring(item.input.assets[0].data)
         preview = plain_html(_text(node, CONTENT + "encoded", "description"))
-        post = parse_post(get(endpoint, MAX_POST, host), canonical)
+        post = parse_post(get(endpoint, publication.max_article_bytes, host), canonical)
         verify_body(post, preview)
         if post.audience in PAID_AUDIENCES and _terminal_preview(post.html, canonical):
             raise SubstackAccessError("Subscriber body still contains the public preview marker.")

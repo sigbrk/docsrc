@@ -15,11 +15,11 @@ import stat
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 
-from .network import clean_url, fetch, ProviderResponseError
+from .network import clean_url, fetch, ProviderResponseError, configured_mib
 from .render import plain_html
 
 COOKIES_ENV = "DOCSRC_SUBSTACK_COOKIES_DIR"
-MAX_POST = 1024 * 1024
+DEFAULT_POST_BYTES = 1024 * 1024
 SESSION_NAMES = frozenset({"substack.sid", "connect.sid"})
 SHARED_COOKIE = "substack.com.cookie"
 PAID_AUDIENCES = frozenset({"only_paid", "founding"})
@@ -27,6 +27,10 @@ PAID_AUDIENCES = frozenset({"only_paid", "founding"})
 
 class SubstackAccessError(ProviderResponseError):
     """Only fixed, non-sensitive explanations may be emitted."""
+
+
+def default_post_bytes() -> int:
+    return configured_mib("DOCSRC_SUBSTACK_MAX_POST_MIB", DEFAULT_POST_BYTES)
 
 
 def native_host(host: str) -> bool:
@@ -106,7 +110,7 @@ def fetch_post(url: str, size: int, host: str, *, authenticated: bool = True) ->
             rf"https://{re.escape(host)}/api/v1/posts/[A-Za-z0-9_-]{{1,512}}", url)):
         raise SubstackAccessError("Invalid authenticated Substack endpoint.")
     cookie = session_cookie(host) if authenticated else None
-    return fetch(url, min(size, MAX_POST), host, content_type="application/json",
+    return fetch(url, size, host, content_type="application/json",
                  accept="application/json", http_errors=True, cookie_header=cookie)
 
 
@@ -165,13 +169,14 @@ def probe(locator: str, *, ending: str | None = None) -> dict:
     host = urlsplit(clean_url(locator)).hostname or ""
     canonical, endpoint = post_endpoint(locator, host)
     public_status = 200
+    post_limit = default_post_bytes()
     try:
-        public = parse_post(fetch_post(endpoint, MAX_POST, host, authenticated=False), canonical)
+        public = parse_post(fetch_post(endpoint, post_limit, host, authenticated=False), canonical)
     except HTTPError as error:
         if error.code not in {401, 403}:
             raise
         public_status, public = error.code, None
-    subscriber = parse_post(fetch_post(endpoint, MAX_POST, host), canonical)
+    subscriber = parse_post(fetch_post(endpoint, post_limit, host), canonical)
     if public is not None and (public.id != subscriber.id or public.audience != subscriber.audience):
         raise SubstackAccessError("Public and subscriber responses disagree on post identity.")
     verified = False

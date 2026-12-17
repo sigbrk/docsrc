@@ -3137,6 +3137,14 @@ setInterval(async()=>{
   finally{connectorRefreshBusy=false;}
 },1500);
 field("connector-new").onclick=report(()=>connectorEditor(null));
+// A positive byte budget is persisted exactly, even when edited in MiB.
+const connectorMiB=1024*1024;
+function readConnectorMiB(input,optional=false){
+  if(optional&&input.value==="")return undefined;
+  const bytes=Math.round(Number(input.value)*connectorMiB);
+  if(!Number.isSafeInteger(bytes)||bytes<1)throw Error("Enter a positive, representable size in MiB.");
+  return bytes;
+}
 function connectorEditor(item,host=null,before=null) {
   if(!connectorKinds.length||item&&!connectorKinds.some(model=>model.kind===item.definition.kind))
     throw Error("Connector provider catalogue is unavailable. Reopen Connectors and retry.");
@@ -3173,6 +3181,10 @@ function connectorEditor(item,host=null,before=null) {
   destination.disabled=true;
   destination.title="To choose another destination, switch collections before creating a connector.";
   const interval=labeled("Interval (seconds)","input",definition.interval_seconds||3600);interval.type="number";interval.min="300";interval.max="604800";interval.required=true;
+  const pollBytes=labeled("Max poll size (MiB)","input",(definition.budget?.bytes??16*connectorMiB)/connectorMiB);
+  pollBytes.type="number";pollBytes.required=true;pollBytes.step="any";
+  pollBytes.min=String(1/connectorMiB);
+  help(pollBytes,"Maximum total provider response bytes across all requests in one poll. Independent of per-response and storage limits.");
   const mode=labeled("Initial collection","select");
   const days=labeled("Backfill days","input",definition.backfill_days||7);days.type="number";days.min="1";days.max="90";
   form.className="form-grid";
@@ -3234,7 +3246,7 @@ function connectorEditor(item,host=null,before=null) {
       interval_seconds:watchList&&!isFeedKind(kind.value)?(definition.interval_seconds||3600):Number(interval.value),
       initial_mode:watchList?(definition.initial_mode||"from_now"):mode.value,
       backfill_days:watchList?(definition.backfill_days??null):mode.value==="backfill"?Number(days.value):null,
-      admission_default:null,policy:readPolicy(),settings:readSettings()};
+      admission_default:null,policy:readPolicy(),budget:{...definition.budget,bytes:readConnectorMiB(pollBytes)},settings:readSettings()};
     // Cancelling unsaved edits must never submit the form. Once a save
     // has begun, neither button may initiate a competing action.
     save.disabled=cancel.disabled=launch.disabled=true;form.setAttribute("aria-busy","true");
@@ -3486,8 +3498,20 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       const acquisition=control(row,"Acquisition",value.acquisition||"provider_record",{choices:[
         ["provider_record","Keep feed record"],["fetch_link","Retrieve linked source"],["bookmark_link","Save link only"],
         ...(substack?[["subscriber","Retrieve subscriber articles (experimental)"]]:[])]});
-      let skipPreviews;
+      function sizeLimit(label,bytes,description){
+        const input=control(row,label,bytes==null?"":bytes/connectorMiB,{type:"number",min:1/connectorMiB});
+        input.step="any";input.placeholder="Server default";
+        help(input,description);
+        return input;
+      }
+      const maxFeed=sizeLimit("Max feed size (MiB)",value.max_feed_bytes,
+        "Maximum XML feed response bytes, also constrained by the connector's total poll size. Default 8 MiB unless configured on the server.");
+      const maxItem=sizeLimit("Max feed item size (MiB)",value.max_item_bytes,
+        "Maximum serialized XML item size. Default 2 MiB unless configured on the server.");
+      let skipPreviews,maxArticle;
       if(substack){
+        maxArticle=sizeLimit("Max subscriber article size (MiB)",value.max_article_bytes,
+          "Maximum authenticated article response bytes. Default 1 MiB unless configured on the server.");
         skipPreviews=control(row,"Skip likely paid previews",value.skip_paid_previews??false,{type:"checkbox"});
         help(skipPreviews,"Exclude detected public paid previews. Missing preview markers do not establish full text.");
         const credentialHelp=quietText(row,"Requires a private session file on the Docsrc server. Native publications can share a Substack session; custom domains require their own cookie. Unverified access is reported as a polling error.");
@@ -3496,6 +3520,8 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
           credentialHelp.hidden=!authenticated;
           skipPreviews.parentElement.hidden=authenticated;
           skipPreviews.disabled=authenticated;
+          maxArticle.parentElement.hidden=!authenticated;
+          maxArticle.disabled=!authenticated;
         };
         acquisition.addEventListener("change",updateHelp);updateHelp();
       }
@@ -3523,7 +3549,9 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
         return {...value,endpoint:existing?value.endpoint:endpoint.value,
           enabled:value.enabled??true,initial_mode:existing?(value.initial_mode??null):initial.value,
           poll_interval_seconds:interval.value?Math.round(Number(interval.value)*60):null,
-          acquisition:acquisition.value,...(substack?{skip_paid_previews:skipPreviews.checked}:{}),
+          acquisition:acquisition.value,max_feed_bytes:readConnectorMiB(maxFeed,true),
+          max_item_bytes:readConnectorMiB(maxItem,true),
+          ...(substack?{skip_paid_previews:skipPreviews.checked,max_article_bytes:maxArticle.disabled?value.max_article_bytes:readConnectorMiB(maxArticle,true)}:{}),
           monitoring_reason:reason.value,source_identity:source(),
           admission:null,policy:policy(),author_policies:{},author_overrides:Object.fromEntries(pairs)};
       }};
