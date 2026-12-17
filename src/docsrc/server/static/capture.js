@@ -1789,22 +1789,22 @@ function classifierSection(form,title){
   const grid=append(section,"div","");grid.className="classifier-settings-grid";
   return grid;
 }
-function classifierSlider(parent,label,choices,value,display,exact=false){
+function choiceSlider(parent,label,choices,value,display,exactLabel=null){
   // A legacy or CLI-entered value may be between powers of two. Keep it as
   // a selectable notch so unrelated edits never silently change a budget.
   const numbers=[...new Set([...choices.filter(v=>v!==null),...(value==null?[]:[value])])].sort((a,b)=>a-b);
   const values=choices.includes(null)?[null,...numbers]:numbers;
-  const wrap=append(parent,"label","");wrap.className="classifier-slider";
-  const head=append(wrap,"span","");head.className="classifier-slider-heading";
+  const wrap=append(parent,"label","");wrap.className="choice-slider";
+  const head=append(wrap,"span","");head.className="choice-slider-heading";
   append(head,"span",label);
   const output=append(head,"output","");
   const input=append(wrap,"input","");input.type="range";input.min="0";input.max=String(values.length-1);input.step="1";
   input.setAttribute("aria-label",label);input.value=String(Math.max(0,values.indexOf(value)));
   const read=()=>values[Number(input.value)];
   const refresh=()=>{const v=read();output.textContent=display(v);
-    const exactLabel=exact?formatNumber(v)+" tokens":display(v);
-    if(exact)output.title=exactLabel;
-    input.setAttribute("aria-valuetext",exactLabel);};
+    const detail=exactLabel?exactLabel(v):display(v);
+    if(exactLabel)output.title=detail;
+    input.setAttribute("aria-valuetext",detail);};
   input.addEventListener("input",refresh);refresh();
   return {input,read};
 }
@@ -1812,6 +1812,24 @@ function powersOfTwo(min,max){
   const values=[min,max];
   for(let n=2**Math.ceil(Math.log2(min));n<=max;n*=2)values.push(n);
   return values;
+}
+// Settings use the same compact byte notation, with binary units and exact
+// byte values in the tooltip, accessibility text and serialized definition.
+function compactByteLabel(value){
+  const units=["B","K","M","G","T","P"];
+  let i=0;
+  while(value>=1024&&i<units.length-1){value/=1024;i++;}
+  return value.toLocaleString(undefined,{maximumFractionDigits:i?1:0})+units[i];
+}
+function exactByteLabel(value){return value==null?"Server default":formatNumber(value)+" bytes";}
+function byteSlider(parent,label,value,{min=1,max=Number.MAX_SAFE_INTEGER,optional=false,description=""}={}){
+  const current=value??null;
+  const choices=powersOfTwo(min,max).filter(n=>n===min||n===max||current==null
+    ||n===current||compactByteLabel(n)!==compactByteLabel(current));
+  const slider=choiceSlider(parent,label,optional?[null,...choices]:choices,current,
+    v=>v==null?"Server default":compactByteLabel(v),exactByteLabel);
+  if(description)help(slider.input,description);
+  return slider;
 }
 function classifierTokenLabel(value){
   if(value>=1000000000)return (value/1000000000).toLocaleString(undefined,{maximumFractionDigits:1})+"B";
@@ -1870,7 +1888,7 @@ function classifierEditor(parent){
   const budgetSliders={};
   for(const [key,label,min,max,display,host] of [
     ["batch_size","Items per batch",1,32,formatNumber,limits],
-    ["max_item_bytes","Source text limit",512,65536,formatBytes,limits],
+    ["max_item_bytes","Source text limit",512,65536,compactByteLabel,limits],
     ["max_input_tokens","Input tokens per batch",2048,1048576,classifierTokenLabel,limits],
     ["max_output_tokens","Output tokens per batch",1024,65536,classifierTokenLabel,limits],
     ["daily_requests","Requests per day",1,100000,formatNumber,daily],
@@ -1878,7 +1896,8 @@ function classifierEditor(parent){
   ]){
     const isToken=display===classifierTokenLabel,choices=isToken?
       classifierTokenChoices(min,max,config[key]):powersOfTwo(min,max);
-    const slider=classifierSlider(host,label,choices,config[key],display,isToken);
+    const slider=display===compactByteLabel?byteSlider(host,label,config[key],{min,max}):
+      choiceSlider(host,label,choices,config[key],display,isToken?v=>formatNumber(v)+" tokens":null);
     numeric[key]=slider.read;budgetSliders[key]=slider;
   }
   const estimates={},creditMeters={};
@@ -1915,7 +1934,7 @@ function classifierEditor(parent){
     creditMeters.daily_tokens.value=(maxInput*input+maxOutput*output)/1e6;
   };
   form.addEventListener("input",refreshCredits);form.addEventListener("change",refreshCredits);form.addEventListener("subscriptionchange",refreshCredits);refreshCredits();
-  const cap=classifierSlider(daily,"Estimated daily cost limit",[null,...powersOfTwo(1/64,10000)],config.daily_cost_usd,
+  const cap=choiceSlider(daily,"Estimated daily cost limit",[null,...powersOfTwo(1/64,10000)],config.daily_cost_usd,
     v=>v==null?"Off":"$"+v.toLocaleString(undefined,{maximumFractionDigits:6}));
   numeric.daily_cost_usd=cap.read;
   const priceFields=append(daily,"div","");priceFields.className="classifier-price-fields classifier-wide";
@@ -1932,7 +1951,7 @@ function classifierEditor(parent){
   const thresholds={};
   for(const [key,label] of [["relevance_positive","Relevant"],["relevance_negative","Irrelevant"],
     ["archival","Archival value"],["time_sensitivity","Time sensitivity"]]){
-    thresholds[key]=classifierSlider(thresholdGrid,label,Array.from({length:101},(_,i)=>i/100),
+    thresholds[key]=choiceSlider(thresholdGrid,label,Array.from({length:101},(_,i)=>i/100),
       config.thresholds[key],v=>(v*100).toLocaleString(undefined,{maximumFractionDigits:4})+"%").read;
   }
   const retentionGrid=classifierSection(form,"Audit and feedback");
@@ -3145,14 +3164,7 @@ setInterval(async()=>{
   finally{connectorRefreshBusy=false;}
 },1500);
 field("connector-new").onclick=report(()=>connectorEditor(null));
-// A positive byte budget is persisted exactly, even when edited in MiB.
 const connectorMiB=1024*1024;
-function readConnectorMiB(input,optional=false){
-  if(optional&&input.value==="")return undefined;
-  const bytes=Math.round(Number(input.value)*connectorMiB);
-  if(!Number.isSafeInteger(bytes)||bytes<1)throw Error("Enter a positive, representable size in MiB.");
-  return bytes;
-}
 function connectorEditor(item,host=null,before=null) {
   if(!connectorKinds.length||item&&!connectorKinds.some(model=>model.kind===item.definition.kind))
     throw Error("Connector provider catalogue is unavailable. Reopen Connectors and retry.");
@@ -3202,10 +3214,8 @@ function connectorEditor(item,host=null,before=null) {
   destination.disabled=true;
   destination.title="To choose another destination, switch collections before creating a connector.";
   const interval=labeled("Interval (seconds)","input",definition.interval_seconds||3600);interval.type="number";interval.min="300";interval.max="604800";interval.required=true;
-  const pollBytes=labeled("Max poll size (MiB)","input",(definition.budget?.bytes??16*connectorMiB)/connectorMiB);
-  pollBytes.type="number";pollBytes.required=true;pollBytes.step="any";
-  pollBytes.min=String(1/connectorMiB);
-  help(pollBytes,"Maximum total provider response bytes across all requests in one poll. Independent of per-response and storage limits.");
+  const pollBytes=byteSlider(form,"Max poll size",definition.budget?.bytes??16*connectorMiB,{
+    description:"Maximum total provider response bytes across all requests in one poll. Independent of per-response and storage limits."});
   const mode=labeled("Initial collection","select");
   const days=labeled("Backfill days","input",definition.backfill_days||7);days.type="number";days.min="1";days.max="90";
   form.className="form-grid";
@@ -3267,7 +3277,7 @@ function connectorEditor(item,host=null,before=null) {
       interval_seconds:watchList&&!isFeedKind(kind.value)?(definition.interval_seconds||3600):Number(interval.value),
       initial_mode:watchList?(definition.initial_mode||"from_now"):mode.value,
       backfill_days:watchList?(definition.backfill_days??null):mode.value==="backfill"?Number(days.value):null,
-      admission_default:null,policy:readPolicy(),budget:{...definition.budget,bytes:readConnectorMiB(pollBytes)},settings:readSettings()};
+      admission_default:null,policy:readPolicy(),budget:{...definition.budget,bytes:pollBytes.read()},settings:readSettings()};
     // Cancelling unsaved edits must never submit the form. Once a save
     // has begun, neither button may initiate a competing action.
     save.disabled=cancel.disabled=launch.disabled=true;form.setAttribute("aria-busy","true");
@@ -3519,20 +3529,14 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       const acquisition=control(row,"Acquisition",value.acquisition||"provider_record",{choices:[
         ["provider_record","Keep feed record"],["fetch_link","Retrieve linked source"],["bookmark_link","Save link only"],
         ...(substack?[["subscriber","Retrieve subscriber articles (experimental)"]]:[])]});
-      function sizeLimit(label,bytes,description){
-        const input=control(row,label,bytes==null?"":bytes/connectorMiB,{type:"number",min:1/connectorMiB});
-        input.step="any";input.placeholder="Server default";
-        help(input,description);
-        return input;
-      }
-      const maxFeed=sizeLimit("Max feed size (MiB)",value.max_feed_bytes,
-        "Maximum XML feed response bytes, also constrained by the connector's total poll size. Default 8 MiB unless configured on the server.");
-      const maxItem=sizeLimit("Max feed item size (MiB)",value.max_item_bytes,
-        "Maximum serialized XML item size. Default 2 MiB unless configured on the server.");
+      const maxFeed=byteSlider(row,"Max feed size",value.max_feed_bytes,{optional:true,
+        description:"Maximum XML feed response bytes, also constrained by the connector's total poll size. Default 8M unless configured on the server."});
+      const maxItem=byteSlider(row,"Max feed item size",value.max_item_bytes,{optional:true,
+        description:"Maximum serialized XML item size. Default 2M unless configured on the server."});
       let skipPreviews,maxArticle;
       if(substack){
-        maxArticle=sizeLimit("Max subscriber article size (MiB)",value.max_article_bytes,
-          "Maximum authenticated article response bytes. Default 1 MiB unless configured on the server.");
+        maxArticle=byteSlider(row,"Max subscriber article size",value.max_article_bytes,{optional:true,
+          description:"Maximum authenticated article response bytes. Default 1M unless configured on the server."});
         skipPreviews=control(row,"Skip likely paid previews",value.skip_paid_previews??false,{type:"checkbox"});
         help(skipPreviews,"Exclude detected public paid previews. Missing preview markers do not establish full text.");
         const credentialHelp=quietText(row,"Requires a private session file on the Docsrc server. Native publications can share a Substack session; custom domains require their own cookie. Unverified access is reported as a polling error.");
@@ -3541,8 +3545,8 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
           credentialHelp.hidden=!authenticated;
           skipPreviews.parentElement.hidden=authenticated;
           skipPreviews.disabled=authenticated;
-          maxArticle.parentElement.hidden=!authenticated;
-          maxArticle.disabled=!authenticated;
+          maxArticle.input.parentElement.hidden=!authenticated;
+          maxArticle.input.disabled=!authenticated;
         };
         acquisition.addEventListener("change",updateHelp);updateHelp();
       }
@@ -3570,9 +3574,9 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
         return {...value,endpoint:existing?value.endpoint:endpoint.value,
           enabled:value.enabled??true,initial_mode:existing?(value.initial_mode??null):initial.value,
           poll_interval_seconds:interval.value?Math.round(Number(interval.value)*60):null,
-          acquisition:acquisition.value,max_feed_bytes:readConnectorMiB(maxFeed,true),
-          max_item_bytes:readConnectorMiB(maxItem,true),
-          ...(substack?{skip_paid_previews:skipPreviews.checked,max_article_bytes:maxArticle.disabled?value.max_article_bytes:readConnectorMiB(maxArticle,true)}:{}),
+          acquisition:acquisition.value,max_feed_bytes:maxFeed.read()??undefined,
+          max_item_bytes:maxItem.read()??undefined,
+          ...(substack?{skip_paid_previews:skipPreviews.checked,max_article_bytes:maxArticle.input.disabled?value.max_article_bytes:maxArticle.read()??undefined}:{}),
           monitoring_reason:reason.value,source_identity:source(),
           admission:null,policy:policy(),author_policies:{},author_overrides:Object.fromEntries(pairs)};
       }};
@@ -3749,23 +3753,18 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       const captionLanguage=control(row,"Video caption language",value.caption_language??"",{maxLength:32});
       captionLanguage.placeholder="Disabled";
       help(captionLanguage,"Optional. Enter a language such as en to retrieve existing captions from verified focal videos, independently of media downloads.");
-      // Display binary megabytes while preserving exact byte budgets in the API.
-      const mib=1024*1024;
-      const image=control(row,"Max image size (MiB)",(value.image_max_bytes??8*mib)/mib,{type:"number",min:1/mib,max:25,required:true});
-      const video=control(row,"Max video size (MiB)",(value.video_max_bytes??25*mib)/mib,{type:"number",min:1/mib,max:25,required:true});
-      image.step=video.step="any";
-      image.title=video.title="Per file. 1 MiB = 1,048,576 bytes.";
+      const mediaLimit={max:25*connectorMiB,description:"Maximum bytes per file."};
+      const image=byteSlider(row,"Max image size",value.image_max_bytes??8*connectorMiB,mediaLimit);
+      const video=byteSlider(row,"Max video size",value.video_max_bytes??25*connectorMiB,mediaLimit);
       function updateMedia(){
         const parentMedia=focused?(settingsParent().default_media||"images"):defaultMedia.value;
         media.options[0].textContent="Inherit · "+mediaOptions.find(([key])=>key===parentMedia)[1];
         const effective=media.value||parentMedia;
-        for(const [input,visible,original] of [[image,["images","all"].includes(effective),value.image_max_bytes??8*mib],
-          [video,["videos","all"].includes(effective),value.video_max_bytes??25*mib]]){
-          // A hidden, disabled limit must still serialize a valid exact-byte
-          // budget; do not send blank or invalid values for unused media.
-          if(!visible&&(!input.value||!input.validity.valid))input.value=String(original/mib);
-          input.disabled=!visible;
-          input.parentElement.hidden=!visible;
+        for(const [slider,visible] of [[image,["images","all"].includes(effective)],
+          [video,["videos","all"].includes(effective)]]){
+          // Hidden limits retain the exact selected byte budget.
+          slider.input.disabled=!visible;
+          slider.input.parentElement.hidden=!visible;
         }
       }
       media.onchange=updateMedia;updateMedia();
@@ -3835,7 +3834,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
         author_url:e.url.value,monitoring_reason:e.reason.value,source_identity:e.source(),discovery_context:e.readOrigin(),priority:e.priority.checked,enabled:e.existing?(e.value.enabled??true):true,initial_mode:e.initial.value,
         backfill_days:e.initial.value==="backfill"?Number(e.days.value):null,
         poll_interval_seconds:e.interval.value?Math.round(Number(e.interval.value)*60):null,
-        media:e.media.value||null,caption_language:e.captionLanguage.value.trim()||null,image_max_bytes:Math.round(Number(e.image.value)*1024*1024),video_max_bytes:Math.round(Number(e.video.value)*1024*1024),
+        media:e.media.value||null,caption_language:e.captionLanguage.value.trim()||null,image_max_bytes:e.image.read(),video_max_bytes:e.video.read(),
         include_thread:e.thread.checked,include_replies:e.replies.value!=="disabled",
         reply_criteria:e.readCriteria(),
         admission:null,policy:e.policy()}));
