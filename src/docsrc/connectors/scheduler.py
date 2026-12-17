@@ -25,6 +25,7 @@ from docsrc.acquisition.dispatch import MULTI_PROFILES, acquisition_cache_key, v
 from docsrc.acquisition.identity_hint import acquisition_identity
 from docsrc.acquisition.media_native import NoCaptionTrack, YouTubeReplayPending, YouTubeAcquisitionError
 from docsrc.acquisition.network import fetch, failure_detail, NetworkFailure, ProviderResponseError
+from docsrc.acquisition.substack import fetch_post as substack_fetch_post, SubstackAccessError
 from docsrc.core import source_directory as directory
 from docsrc.core.commands import Actor, Conflict, CoreError, IntegrityError, IntakeRequest, ReviewCommand
 from docsrc.core.filesystem import MAX_PACKET_BYTES, checked_dir, fsync_dir, write_new
@@ -44,6 +45,7 @@ from . import watch_schedule as ws
 from .youtube import caption_queue
 from .rss import receipt_key as rss_receipt_key, publication_date as rss_publication_date
 from .twitter import TwitterSettings
+from .substack import subscriber_revision
 from docsrc.acquisition.tweet_timeline import canonical_author, TimelinePaginationStalled, enrich_reply_observation
 
 MAX_CONFIG_BYTES=512*1024
@@ -377,6 +379,8 @@ def _poll_error_code(exc: Exception) -> str:
         code="reconciliation_required"
     elif isinstance(exc,YouTubeAcquisitionError):
         code="youtube_auth_required" if exc.authentication_required else "youtube_retrieval_failed"
+    elif isinstance(exc,SubstackAccessError):
+        code="substack_access_unverified"
     elif isinstance(exc,TimelinePaginationStalled):
         code="timeline_pagination_stalled"
     elif isinstance(exc,ValueError):
@@ -387,7 +391,7 @@ def _poll_error_code(exc: Exception) -> str:
 
 
 def _poll_error_detail(exc: Exception) -> str|None:
-    if isinstance(exc,YouTubeAcquisitionError):
+    if isinstance(exc,(YouTubeAcquisitionError,SubstackAccessError)):
         return str(exc)  # Fixed locally generated diagnostics, never raw downloader output.
     return failure_detail(exc)[:512] if isinstance(exc,(HTTPError,NetworkFailure,ProviderResponseError,OSError)) else None
 
@@ -436,11 +440,13 @@ def recover_batches(library: Library) -> None:
 
 class Scheduler:
     def __init__(self, library: Library, *, registry: Mapping[str,SourceConnector[Any]]=CONNECTORS,
-                 get: Fetcher=_fetch, clock: Callable[[],datetime]=lambda: datetime.now(timezone.utc)):
+                 get: Fetcher=_fetch, clock: Callable[[],datetime]=lambda: datetime.now(timezone.utc),
+                 subscriber_get: Fetcher=substack_fetch_post):
         self.library=library
         self.db=library.db
         self.registry=registry
         self.get=get
+        self.subscriber_get=subscriber_get
         self.clock=clock
 
     def _owner(self,actor: Actor,collection: str) -> None:
@@ -1115,6 +1121,22 @@ class Scheduler:
             return replace(result,items=tuple(items))
         return (yield IO(enrich))
 
+    def _subscriber_observations(self,lease: Lease,result: PollResult,adapter,publication,get: Fetcher):
+        # A fresh subscriber revision may upgrade a known public preview.
+        # Replay uses only the original RSS evidence, never another paid-body request.
+        fresh=[index for index,item in enumerate(result.items) if item.change=="upsert"
+            and not self.db.execute("SELECT 1 FROM connector_items WHERE instance_id=? AND item_key=?",
+                (lease.instance_id,rss_receipt_key(lease.author_key,
+                    fingerprint([item.provider_item_id,item.revision_key])))).fetchone()]
+        if not fresh:
+            return result
+        def enrich():
+            items=list(result.items)
+            for index in fresh:
+                items[index]=adapter.acquire_subscriber(items[index],publication,get)
+            return replace(result,items=tuple(items))
+        return (yield IO(enrich))
+
     def _freeze(self,lease: Lease,result: PollResult,*,classification: tuple[int,ClassifierSettings]|None=None) -> dict:
         self._fence(lease)
         if (result.coverage not in {"complete_window","provider_window","continuation"}
@@ -1493,7 +1515,8 @@ class Scheduler:
             root["provider_health"]=ts.discovery_outcome(self.db,self.clock(),success)
             self.db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",(_json(root),lease.instance_id))
 
-    def _provider_get(self,lease: Lease,url: str,size: int,host: str,mutate: Callable) -> bytes:
+    def _provider_get(self,lease: Lease,url: str,size: int,host: str,mutate: Callable,
+                      *, subscriber: bool=False) -> bytes:
         # The discovery worker may request short writer-owned reservations
         # and accounting commits, but never touches the SQLite connection.
         def reserve():
@@ -1531,7 +1554,7 @@ class Scheduler:
             mutate(commit)
 
         try:
-            result=self.get(url,size,host)
+            result=(self.subscriber_get if subscriber else self.get)(url,size,host)
         except Exception as error:
             record(error)
             raise
@@ -1553,7 +1576,7 @@ class Scheduler:
                     delay=min(604800 if lease.author_key else 3600,max(delay,int(seconds)))
                 except (ValueError,TypeError,OverflowError):
                     pass
-        if code in {"credential_required","youtube_auth_required"}:
+        if code in {"credential_required","youtube_auth_required","substack_access_unverified"}:
             delay=max(delay,1800)
         # Retain only the latest bounded, locally generated diagnostic in
         # existing connector accounting. Success clears the active error,
@@ -1644,10 +1667,12 @@ class Scheduler:
                 _,adapter,config=validate(lease.definition,self.registry)
                 limits=PollLimits(**lease.definition.budget.model_dump())
                 queried=False
+                subscriber = lease.definition.kind=="substack" and config.feeds[0].acquisition=="subscriber"
                 def transport(url,size,host):
                     nonlocal queried
                     queried=True
-                    return self._provider_get(lease,url,size,host,mutate)
+                    return self._provider_get(lease,url,size,host,mutate,
+                        subscriber=subscriber and urlsplit(url).path.startswith("/api/v1/posts/"))
                 get=scoped_fetch(adapter.hosts(config),transport,limits,time.monotonic()+limits.seconds)
                 classification=classifier.settings(self.db,lease.definition.collection)
                 policy=lease.definition.resolve_policy(classification[1].defaults)
@@ -1663,6 +1688,18 @@ class Scheduler:
                     if queried:
                         self._record_timeline_outcome(lease,success=True)
                     result=yield from self._reply_observations(lease,result,get)
+                if subscriber:
+                    result=yield from self._subscriber_observations(lease,result,adapter,config.feeds[0],get)
+                elif lease.definition.kind=="substack":
+                    # Disabling subscriber acquisition must not downgrade
+                    # an already acquired version of the same RSS item.
+                    result=replace(result,items=tuple(
+                        replace(item,revision_key=subscriber_revision(item.revision_key))
+                        if item.change=="upsert" and self.db.execute(
+                            "SELECT 1 FROM connector_items WHERE instance_id=? AND item_key=?",
+                            (lease.instance_id,rss_receipt_key(lease.author_key,
+                                fingerprint([item.provider_item_id,subscriber_revision(item.revision_key)])))).fetchone()
+                        else item for item in result.items))
                 self._freeze(lease,result,classification=classification)
             return (yield from self._admit_steps(lease))
         except LeaseLost:

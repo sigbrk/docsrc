@@ -1361,6 +1361,7 @@ function connectorError(code){
     admission_blocked:"A discovered item could not be admitted; the current batch is retained.",
     youtube_retrieval_failed:"Transcript retrieval failed; the current batch is retained.",
     youtube_auth_required:"YouTube authentication required; the current batch is retained.",
+    substack_access_unverified:"Substack subscriber access or article coverage could not be verified.",
     conflict:"Connector state or provider revision conflicts.",
     reconciliation_required:"Reconciliation required before retry.",
     operator_discarded_pending:"Pending inputs explicitly discarded."})[code]||humanLabel(code);
@@ -2192,7 +2193,7 @@ function connectorWindowStats(parent,source,key){
 function connectorDiagnostic(code,detail){
   const message=connectorError(code);
   if(!detail||message.toLowerCase().includes(detail.toLowerCase()))return message;
-  if(code?.startsWith("network_")||code==="invalid_or_incomplete_provider_result")return detail;
+  if(code?.startsWith("network_")||code==="invalid_or_incomplete_provider_result"||code==="substack_access_unverified")return detail;
   return message+" "+detail;
 }
 function connectorHandle(source){
@@ -3468,7 +3469,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
     if(sharedOnly)return ()=>values;
     const focused=authorMode!==undefined;
     const substack=kind==="substack",noun=substack?"publication":"feed";
-    if(!focused)quietText(panel,substack?"Monitor public Substack publication feeds. From now skips posts visible at the first successful poll. Subscriber-only content is not retrieved.":"Monitor public RSS or Atom feeds. From now skips the items visible at the first successful poll.");
+    if(!focused)quietText(panel,substack?"Monitor public Substack publication feeds. From now skips posts visible at the first successful poll. Subscriber acquisition is optional and requires a local session file.":"Monitor public RSS or Atom feeds. From now skips the items visible at the first successful poll.");
     const entries=[],rows=append(panel,"div","");rows.className="provider-rows";
     function addFeed(value={},existing=false){
       if(entries.length>=100)throw Error("Maximum 100 feeds.");
@@ -3483,7 +3484,13 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       const source=connectorSourceControl(row,value,reason,existing,endpoint,kind,control);
       const policy=classifierPolicyEditor(row,value.policy??legacySourcePolicy(value.admission),policyParent,{prefix:"Feed",inheritanceScope});
       const acquisition=control(row,"Acquisition",value.acquisition||"provider_record",{choices:[
-        ["provider_record","Keep feed record"],["fetch_link","Retrieve linked source"],["bookmark_link","Save link only"]]});
+        ["provider_record","Keep feed record"],["fetch_link","Retrieve linked source"],["bookmark_link","Save link only"],
+        ...(substack?[["subscriber","Retrieve subscriber articles (experimental)"]]:[])]});
+      if(substack){
+        const credentialHelp=quietText(row,"Requires a private session file on the Docsrc server (native Substack publications only). See the connector guide. Unverified access is reported as a polling error.");
+        const updateHelp=()=>credentialHelp.hidden=acquisition.value!=="subscriber";
+        acquisition.addEventListener("change",updateHelp);updateHelp();
+      }
       const authorRows=append(row,"details","");append(authorRows,"summary","Author policies");
       quietText(authorRows,"Unmatched authors inherit this feed’s policy. Feed author examples are collection-wide by byline, including Substack.");
       const authors=[];
@@ -4613,6 +4620,8 @@ function stageCard(item){
   if(item.input?.tags?.includes("substack/likely-paid-preview")||
      item.outputs?.some(output=>output.metadata?.tags?.includes("substack/likely-paid-preview")))
     badge(titleRow,"Likely paid preview","warn").title="Substack public RSS ended with a link to read the rest. Access is not verified.";
+  else if(item.outputs?.some(output=>output.metadata?.tags?.includes("substack/subscriber-acquired")))
+    badge(titleRow,"Subscriber article","neutral").title="Substack returned a subscriber body; full text coverage is not yet verified.";
   deliveryBadges(titleRow,item.delivery,item.forwarding_approved||item.state==="forwarded");
   if(item.archival_review_requested||item.forwarding_approved)archivalReviewBadge(titleRow,item.archival_review_resolved);
   const count=item.output_count>1?item.output_count+" documents":null;

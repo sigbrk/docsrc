@@ -1,0 +1,182 @@
+"""Host-local credentials, subscriber coverage and bounded connector custody."""
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import json
+import os
+import unittest
+from unittest.mock import patch
+from urllib.error import HTTPError
+
+from docsrc.acquisition.substack import (
+    COOKIES_ENV, SubstackAccessError, fetch_post, parse_post, post_endpoint, probe, session_cookie, verify_body)
+from docsrc.connectors.base import ScheduleDefinition
+from docsrc.connectors.rss import RSSSettings
+from docsrc.connectors.scheduler import Scheduler
+from docsrc.connectors.substack import SubstackSettings
+from docsrc.core.catalog import Catalog
+from docsrc.core.commands import LOCAL_OWNER
+from docsrc.core.installation import initialize, open_installation
+from docsrc.core.library import Library
+from test_substack import HOME, A, POST, preview_feed
+from test_connectors import NOW
+
+HOST = "study.substack.com"
+API = HOME + "/api/v1/posts/example"
+PREVIEW = "The beginning of the article."
+BODY = PREVIEW + " The remaining discussion ends with an important conclusion."
+RAW = preview_feed(f'<p>{PREVIEW}</p><a href="{POST}">Read more</a>')
+
+
+def response(body=BODY, **changes):
+    return json.dumps({"id": 42, "slug": "example", "canonical_url": POST,
+        "audience": "only_paid", "wordcount": len(BODY.split()),
+        "body_html": f"<p>{body}</p>" if body else None,
+        "personalized": "must-not-persist", **changes}).encode()
+
+
+class SubscriberTest(unittest.TestCase):
+    def test_private_credentials_and_transport(self):
+        with TemporaryDirectory() as tmp, patch.dict(os.environ, {COOKIES_ENV: tmp}):
+            directory = Path(tmp)
+            cookie = directory / (HOST + ".cookie")
+            with self.assertRaises(SubstackAccessError):
+                session_cookie(HOST)
+            cookie.write_text("substack.sid=example%20session")
+            cookie.chmod(0o644)
+            with self.assertRaises(SubstackAccessError):
+                session_cookie(HOST)
+            cookie.chmod(0o600)
+            self.assertEqual(session_cookie(HOST), "substack.sid=example%20session")
+            with patch("docsrc.acquisition.substack.fetch", return_value=b"{}") as fetch:
+                fetch_post(API, 1234, HOST)
+                self.assertEqual(fetch.call_args.kwargs["cookie_header"], "substack.sid=example%20session")
+                fetch_post(API, 1234, HOST, authenticated=False)
+                self.assertIsNone(fetch.call_args.kwargs["cookie_header"])
+                for url, host in [(POST, HOST), (API+"?a=1", HOST),
+                                  (API.replace(HOST,"other.substack.com"),HOST),
+                                  ("https://example.org/api/v1/posts/example","example.org")]:
+                    with self.assertRaises(SubstackAccessError):
+                        fetch_post(url,1234,host)
+                self.assertEqual(fetch.call_count,2)
+            for value in ("substack.sid=x\nInjected: y", "other=x", "substack.sid=x; substack.sid=y",
+                          "substack.sid=x; unrelated=y", "substack.sid="):
+                cookie.write_text(value)
+                with self.assertRaises(SubstackAccessError):
+                    session_cookie(HOST)
+            cookie.unlink()
+            (directory/"other").write_text("substack.sid=x")
+            cookie.symlink_to(directory/"other")
+            with self.assertRaises(SubstackAccessError):
+                session_cookie(HOST)
+
+    def test_identity_and_length_verification(self):
+        self.assertEqual(post_endpoint(POST+"?utm_source=rss",HOST),(POST,API))
+        for url in (HOME+"/about", "https://other.substack.com/p/example", HOME+"/p/../secret"):
+            with self.assertRaises(SubstackAccessError):
+                post_endpoint(url,HOST)
+        post=parse_post(response(),POST)
+        verify_body(post,PREVIEW)
+        for changes in ({"canonical_url": HOME+"/p/other"},{"id":True},{"audience":"unknown"},
+                        {"wordcount": None},{"slug":"different"}):
+            with self.assertRaises(SubstackAccessError):
+                parse_post(response(**changes),POST)
+        for body in ("", PREVIEW):
+            with self.assertRaises(SubstackAccessError):
+                verify_body(parse_post(response(body),POST),PREVIEW)
+        with self.assertRaises(SubstackAccessError):
+            verify_body(post,BODY)
+        with patch("docsrc.acquisition.substack.fetch_post",side_effect=[response(PREVIEW),response()]):
+            report=probe(POST,ending="an important conclusion.")
+        self.assertTrue(report["paid_body_distinguished"])
+        self.assertTrue(report["ending_matches"])
+        self.assertNotIn("must-not-persist", json.dumps(report))
+        denied=HTTPError(API,401,"denied",None,None)
+        with patch("docsrc.acquisition.substack.fetch_post",side_effect=[denied,response()]):
+            report=probe(POST)
+        self.assertTrue(report["paid_body_distinguished"])
+        self.assertEqual(report["public_status"],401)
+
+    def test_only_substack_native_supports_subscriber(self):
+        self.assertEqual(SubstackSettings(endpoint=HOME,acquisition="subscriber").feeds[0].acquisition,"subscriber")
+        for model, url in [(RSSSettings,A),(SubstackSettings,"https://custom.example/feed")]:
+            with self.assertRaises(ValueError):
+                model(endpoint=url,acquisition="subscriber")
+
+    def test_preview_upgrades_same_document_and_replays_without_session(self):
+        with TemporaryDirectory() as tmp:
+            state,notes=Path(tmp)/"state",Path(tmp)/"notes"
+            initialize(state,notes)
+            calls=[]
+            def provider(url,*_):
+                self.assertEqual(url,A)
+                return RAW
+            def subscriber(url,*_):
+                calls.append(url)
+                self.assertEqual(url,API)
+                return response()
+            with open_installation(state) as (i,db):
+                lib=Library(i,db)
+                scheduler=Scheduler(lib,clock=lambda:NOW,get=provider,subscriber_get=subscriber)
+                definition=ScheduleDefinition(kind="substack",initial_mode="available",
+                    settings={"endpoint":HOME,"admission":"auto_save"})
+                config=scheduler.configure(LOCAL_OWNER,definition)
+                first=scheduler.poll(LOCAL_OWNER,config["id"])
+                self.assertIsNone(first["error_code"],first)
+                before=Catalog(lib).search(LOCAL_OWNER)
+                self.assertEqual(before["total"],1)
+                self.assertEqual(before["items"][0]["metadata"]["tags"],["substack/likely-paid-preview"])
+                self.assertFalse(calls)
+                new=definition.model_copy(update={"settings":{"endpoint":HOME,"admission":"auto_save","acquisition":"subscriber"}})
+                scheduler.configure(LOCAL_OWNER,new,expected_revision=config["revision"])
+                upgraded=scheduler.poll(LOCAL_OWNER,config["id"])
+                self.assertIsNone(upgraded["error_code"],upgraded)
+                after=Catalog(lib).search(LOCAL_OWNER)
+                self.assertEqual(after["total"],1)
+                self.assertEqual(after["items"][0]["metadata"]["tags"],["substack/paid","substack/subscriber-acquired"])
+                self.assertEqual(db.execute("SELECT count(*) FROM versions").fetchone()[0],2)
+                self.assertEqual(db.execute("SELECT count(*) FROM documents").fetchone()[0],1)
+                self.assertEqual(calls,[API])
+                self.assertNotIn(b"must-not-persist", b"".join(p.read_bytes() for p in notes.rglob("*") if p.is_file()))
+                replay=scheduler.poll(LOCAL_OWNER,config["id"])
+                self.assertIsNone(replay["error_code"],replay)
+                self.assertEqual(replay["counts"],{"replayed":1})
+                self.assertEqual(calls,[API])
+                current=scheduler.configure(LOCAL_OWNER,new,expected_revision=upgraded["revision"])
+                scheduler.configure(LOCAL_OWNER,definition,expected_revision=current["revision"])
+                result=scheduler.poll(LOCAL_OWNER,config["id"])
+                self.assertIsNone(result["error_code"],result)
+                self.assertEqual(db.execute("SELECT count(*) FROM versions").fetchone()[0],2)
+
+    def test_denial_does_not_checkpoint_or_save_preview_as_subscriber(self):
+        with TemporaryDirectory() as tmp:
+            state,notes=Path(tmp)/"state",Path(tmp)/"notes"
+            initialize(state,notes)
+            with open_installation(state) as (i,db):
+                lib=Library(i,db)
+                scheduler=Scheduler(lib,clock=lambda:NOW,get=lambda *_:RAW,subscriber_get=lambda *_:response(PREVIEW))
+                config=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="substack",initial_mode="available",
+                    settings={"endpoint":HOME,"acquisition":"subscriber","admission":"auto_save"}))
+                result=scheduler.poll(LOCAL_OWNER,config["id"])
+                self.assertEqual(result["error_code"],"substack_access_unverified",result)
+                self.assertEqual(db.execute("SELECT count(*) FROM connector_items").fetchone()[0],0)
+                self.assertEqual(Catalog(lib).search(LOCAL_OWNER)["total"],0)
+                scheduler.subscriber_get=lambda *_:response()
+                ok=scheduler.poll(LOCAL_OWNER,config["id"])
+                self.assertIsNone(ok["error_code"],ok)
+                self.assertEqual(Catalog(lib).search(LOCAL_OWNER)["total"],1)
+
+    def test_from_now_does_not_access_existing_posts(self):
+        with TemporaryDirectory() as tmp:
+            state,notes=Path(tmp)/"state",Path(tmp)/"notes"
+            initialize(state,notes)
+            with open_installation(state) as (i,db):
+                scheduler=Scheduler(Library(i,db),clock=lambda:NOW,get=lambda *_:RAW,
+                    subscriber_get=lambda *_:self.fail("baseline must not retrieve articles"))
+                config=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="substack",
+                    settings={"endpoint":HOME,"acquisition":"subscriber"}))
+                for _ in range(2):
+                    result=scheduler.poll(LOCAL_OWNER,config["id"])
+                    self.assertIsNone(result["error_code"],result)
+
+if __name__ == "__main__":
+    unittest.main()

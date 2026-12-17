@@ -145,11 +145,35 @@ One connector per collection monitors up to 100 distinct fixed public HTTPS feed
 
 Connectors → Substack is a separate provider kind (e.g. `reference-substack`) using the same watch-list scheduler, RSS parser, policy, staging and delivery pipeline. Add an HTTPS publication homepage such as `https://PUBLICATION.substack.com`, or its `/feed` URL. For a custom-domain publication, enter its explicit public `/feed` URL. Both forms persist a normalized feed endpoint; each publication has independent polling, baseline, pause and admission settings. Default From now monitors subsequent posts rather than backfilling.
 
-No subscriber credentials, private feeds, archive enumeration or authenticated article extraction are implemented. Feed records remain previews, not verified complete articles; retrieval of a linked article uses the existing public acquisition path. Public monitoring works with the backend alone. RSS and Substack records for the same feed URL and GUID share document identity; do not configure the same publication under both connectors. Existing RSS memberships are not automatically moved. Explicitly curated feed author examples are shared by exact byline across RSS and Substack; automatic feedback stays scoped to each original connector and feed.
+Public monitoring works with the backend alone. Feed records remain previews, not verified complete articles; ordinary retrieval of a linked article uses the existing public acquisition path. Subscriber retrieval is a separate explicit choice; it is never applied to public RSS or arbitrary web acquisition. RSS and Substack records for the same feed URL and GUID share document identity; do not configure the same publication under both connectors. Existing RSS memberships are not automatically moved. Explicitly curated feed author examples are shared by exact byline across RSS and Substack; automatic feedback stays scoped to each original connector and feed.
 
 Substack does not document an RSS paid/free field. For newly discovered revisions, a final visible “Read more” hyperlink in `content:encoded` returning to the same article is a best-effort paid-preview signal. Docsrc adds `substack/likely-paid-preview` to the staged or saved metadata (including link-acquisition requests) and labels it in the inbox. This is not proof of subscription status, and no marker means unknown, not free. It does not change admission, acquisition, identity, replay or coverage. Existing receipts are not relabeled; exact XML evidence remains available for future verified access decisions.
 
-The future authenticated implementation can add authorized acquisition to this connector without replacing the public watch list or resetting checkpoints. It must establish verified post-ID/GUID or canonical URL aliases before reconciling RSS records with extension captures; no cross-acquisition identity inference or paid-content coverage is promised by public monitoring.
+### Experimental subscriber acquisition
+
+For a paid publication you already subscribe to, choose **Retrieve subscriber articles (experimental)** in its acquisition settings (or set `acquisition = "subscriber"`). This currently supports native `PUBLICATION.substack.com` origins only. The backend discovers posts through anonymous RSS, then retrieves the same post through Substack's undocumented `/api/v1/posts/SLUG` endpoint using your existing session. It does not automate login, follow authenticated redirects, fetch arbitrary URLs, or enumerate archives. No registry migration is required.
+
+Credentials are host-local and never part of connector settings, requests, exports or the registry:
+
+1. In a signed-in browser, open the native publication and a paid article you can read. In the browser's Storage/Application cookie inspector, find the session cookie for that publication (currently accepted names: `substack.sid` or `connect.sid`). Do not export all your browser cookies or share the value.
+2. On the Docsrc host, as the service user, create a directory with mode 0700. Set `DOCSRC_SUBSTACK_COOKIES_DIR` to its absolute path in the service environment. Create a mode 0600 regular file named `PUBLICATION.substack.com.cookie` in that directory. Using a local text editor, enter only the session cookie as `substack.sid=VALUE` (or `connect.sid=VALUE`); if both are needed, separate them with a semicolon and space. Use the actual cookie name and original value. Do not place credentials on a command line.
+3. Before enabling acquisition, run the local probe below. It makes one anonymous and one authenticated request to the same paid article. It saves nothing and outputs only counts, access checks and status. The optional ending check compares a sentence entered locally from the signed-in article.
+
+~~~sh
+mkdir -m 700 -p "$HOME/.config/docsrc/substack-cookies"
+chmod 700 "$HOME/.config/docsrc/substack-cookies"
+export DOCSRC_SUBSTACK_COOKIES_DIR="$HOME/.config/docsrc/substack-cookies"
+# Create the empty private file first, then edit it locally.
+(umask 077; touch "$DOCSRC_SUBSTACK_COOKIES_DIR/PUBLICATION.substack.com.cookie")
+chmod 600 "$DOCSRC_SUBSTACK_COOKIES_DIR/PUBLICATION.substack.com.cookie"
+python -m docsrc.acquisition.substack --check-ending https://PUBLICATION.substack.com/p/ARTICLE
+~~~
+
+The probe should report `paid_body_distinguished: true`, `subscriber_length_corroborated: true`, and `ending_matches: true`. The session header never leaves the selected native HTTPS origin. Rotate the local file if access expires; restart the service if its environment changes. Delete the file and disable subscriber acquisition to revoke Docsrc's use of it.
+
+The subscriber path uses the existing request/byte/time budget and normal frozen receipts, source policies, review, Save and delivery. Only unseen subscriber revisions are retrieved. Switching an existing feed to subscriber mode upgrades eligible still-visible RSS revisions with the same document identity (and does not reset From now baselines). Verified gated bodies receive `substack/paid` and `substack/subscriber-acquired`; unknown audiences, mismatched identities, apparent previews and inconsistent body lengths fail the poll without settling the incomplete batch. Other publications remain independently eligible. Use the review policy for private material, and check your classifier and delivery settings before enabling: existing configured downstream destinations and remote classification still apply.
+
+API word counts are only corroborating evidence. Until a live paid session is tested, subscriber packets deliberately retain `partial` coverage rather than claiming complete retrieval. Markdown uses the existing visible-text renderer; the returned article HTML and original RSS evidence are retained, not the personalized API JSON. Embedded assets are not downloaded. Older posts outside the feed, individually selected historical imports and reconciliation with extension captures remain future work; the provider's native post ID is recorded in provenance but RSS GUID identity remains authoritative.
 
 ## Twitter author connector
 

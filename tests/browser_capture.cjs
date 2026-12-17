@@ -548,6 +548,10 @@ async function assertConnectorPanels(group,watchList){
     await page.getByRole("button",{name:"New connector",exact:true}).click();
     await page.getByLabel("Kind",{exact:true}).selectOption("substack");
     await page.getByLabel("Publication URL",{exact:true}).fill("https://fixture.substack.com");
+    const subAcquisition=page.getByLabel("Acquisition",{exact:true});
+    await subAcquisition.selectOption("subscriber");
+    await page.getByText("Requires a private session file on the Docsrc server",{exact:false}).waitFor();
+    await subAcquisition.selectOption("provider_record");
     await page.getByRole("button",{name:"Save connector",exact:true}).click();
     const subCard=page.locator('#connector-list > [data-connector-kind="substack"]');
     await subCard.getByRole("heading",{name:"Substack",exact:true}).waitFor();
