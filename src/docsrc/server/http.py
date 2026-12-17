@@ -228,9 +228,9 @@ class SearchInput(Strict):
 # (including downloads and destructive-operation planning) are not included.
 _METADATA_GET={"/api/v2/capture-tags","/api/v2/access","/api/v2/session","/api/v2/capabilities",
                "/api/v2/collections","/api/v2/overview","/api/v2/navigation-counts","/api/v2/operations","/api/v2/models/codex",
-               "/api/v2/settings","/api/v2/sources","/api/v2/sources/profiles","/api/v2/connectors","/api/v2/connectors/status","/api/v2/connectors/classifier","/api/v2/consumers",
+               "/api/v2/settings","/api/v2/sources","/api/v2/sources/profiles","/api/v2/connectors","/api/v2/connectors/status","/api/v2/connectors/activity","/api/v2/connectors/classifier","/api/v2/consumers",
                "/api/v2/library","/api/v2/library/tags","/api/v2/library/suggestions","/api/v2/library/withdrawn","/api/v2/staging","/api/v2/staging/suggestions","/api/v2/staging/examples","/api/v2/staging/classifier-audit",
-               "/api/v2/index/status","/api/v2/index/topics","/api/v2/index/authors","/api/v2/index/author-review",
+               "/api/v2/index/status","/api/v2/index/activity","/api/v2/index/topics","/api/v2/index/authors","/api/v2/index/author-review",
                "/api/v2/index/proposals","/api/v2/index/dossiers","/api/v2/index/reviews"}
 
 def unscoped_route(path):
@@ -755,11 +755,17 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/api/v2/index/"):
             from . import semantic as index
             action=path.removeprefix("/api/v2/index/")
-            if parsed.query and (post or action not in {"authors","dossiers","reviews","author-review"}):
+            if parsed.query and (post or action not in {"authors","dossiers","reviews","author-review","activity"}):
                 raise HttpError(404,"unknown indexing route")
             if not post:
                 if action=="status":
                     value=index.status(lib,actor,collection,app.semantic_scheduler)
+                elif action=="activity":
+                    from docsrc.core.overview import indexing_activity
+                    q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=1)
+                    if set(q)-{"days"} or any(len(v)!=1 for v in q.values()):
+                        raise ValueError("invalid indexing activity period")
+                    value=indexing_activity(lib,actor,collection,days=int(q.get("days",["1"])[0]))
                 elif action=="topics":
                     value=index.topics(lib,actor,collection)
                 elif action in {"authors","dossiers"}:
@@ -943,6 +949,15 @@ class Handler(BaseHTTPRequestHandler):
                             "classifier":admission_classifier.status(lib,actor,collection),
                             "scheduler":self.app.connector_heartbeat.view()})
             return
+        if path=="/api/v2/connectors/activity" and not post:
+            from docsrc.core.overview import connector_activity
+            q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=1)
+            if set(q)-{"days"} or any(len(v)!=1 for v in q.values()):
+                raise ValueError("invalid activity period")
+            value=q.get("days",["1"])[0]
+            days=value if value=="lifetime" else int(value)
+            self._json(200,connector_activity(lib,actor,collection,days=days))
+            return
         if path=="/api/v2/connectors/status" and not post:
             from docsrc.core.source_directory import source_choices
             self._json(200,{"items":scheduler.list(actor),"source_choices":source_choices(lib.db,collection),"scheduler":self.app.connector_heartbeat.view(),
@@ -983,8 +998,21 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200,navigation_counts(lib,actor,collection,pending_discards=pending))
             return
         if path=="/api/v2/overview" and not post:
+            from docsrc.core.overview import activity
+            from docsrc.core.semantic_registry import SemanticRegistry
+            q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=1)
+            if set(q)-{"days"} or any(len(v)!=1 for v in q.values()):
+                raise ValueError("invalid overview period")
+            days=int(q.get("days",["1"])[0])
             health=status(lib,actor,collection)
-            self._json(200,{**health,"scheduler":"enabled" if health["enabled_connectors"] else "idle","delivery":"configured" if health["consumer_subscriptions"] else "not_configured"})
+            index=SemanticRegistry(lib.db).status(actor,collection)
+            index.update(catalog_missing=Catalog(lib).missing_count(actor,collection),
+                         manual_run=app.semantic_scheduler.manual_status(actor,collection) if app.semantic_scheduler else None)
+            self._json(200,{**health,"scheduler":"enabled" if health["enabled_connectors"] else "idle",
+                            "delivery":"configured" if health["consumer_subscriptions"] else "not_configured",
+                            "scheduler_status":app.connector_heartbeat.view(),
+                            "activity":activity(lib,actor,collection,days=days),
+                            "index":index})
             return
         if path=="/api/v2/operations" and not post:
             self._json(200,operations(lib,actor,collection))

@@ -72,6 +72,16 @@ class SemanticRegistryTest(unittest.TestCase):
                                       self.result(first, [self.liquidity.id, self.root.id])]}
             self.assertEqual(reg.complete(LOCAL_OWNER, "reference", job.id, response), 2)
             self.assertEqual(reg.status(LOCAL_OWNER, "reference")["indexed"], 2)
+            from datetime import datetime, timedelta, timezone
+            from docsrc.core.overview import activity, indexing_activity
+            now=datetime.now(timezone.utc)
+            pulse=activity(lib,LOCAL_OWNER,"reference",now=now)
+            dedicated=indexing_activity(lib,LOCAL_OWNER,"reference",now=now)
+            self.assertEqual(dedicated["buckets"],[{k:b[k] for k in ("start","indexed")} for b in pulse["buckets"]])
+            self.assertEqual(dedicated["last_indexed_batch"],pulse["last_indexed_batch"])
+            self.assertEqual(sum(b["indexed"] for b in indexing_activity(lib,LOCAL_OWNER,"reference",now=now+timedelta(days=2))["buckets"]),0)
+            self.assertEqual(sum(b["indexed"] for b in pulse["buckets"]),2)
+            self.assertIsNotNone(pulse["last_indexed_batch"])
             self.assertEqual(len(reg.members(LOCAL_OWNER, "reference", self.root.id)), 1)
             self.assertEqual(reg.members(LOCAL_OWNER, "reference", self.root.id, descendants=False), [])
             self.assertEqual(reg.classification(LOCAL_OWNER, "reference", first.document_id).topic_ids,

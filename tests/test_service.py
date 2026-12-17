@@ -1053,6 +1053,15 @@ serve(Path(sys.argv[1]),0,authentication="required")
         self.assertEqual(self.owner_call("GET","/api/v2/collections/finance/library")["items"],[])
         self.assertEqual(self.owner_call("GET","/api/v2/collections/biology/overview")["sources"],1)
         self.assertEqual(self.owner_call("GET","/api/v2/collections/finance/overview")["sources"],0)
+        for days,n in [(1,24),(7,7),(30,30)]:
+            pulse=self.owner_call("GET",f"/api/v2/collections/biology/overview?days={days}")
+            self.assertEqual(len(pulse["activity"]["buckets"]),n)
+            self.assertEqual(pulse["index"]["active_sources"],1)
+            self.assertEqual(pulse["activity"]["days"],days)
+            self.assertEqual(pulse["activity"]["connectors"],[])
+            self.assertIn("last_check",pulse["scheduler_status"])
+        for query in ("days=2","days=1&days=7","other=1","days=bad"):
+            self.assertEqual(self.http("GET","/api/v2/collections/biology/overview?"+query,headers={"Cookie":self.cookie})[0],422)
         # The local socket uses the requesting CLI's actual working directory.
         note=self.notes/data["items"][0]["markdown_path"]
         result=self.cli("library","list",cwd=note.parent)

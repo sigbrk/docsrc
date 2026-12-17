@@ -194,13 +194,11 @@ def _candidate_delivery() -> str:
     ))"""
 
 
-def _acceptance(db,row,accounting: dict,totals: dict,progress: dict|None) -> tuple[dict,dict]:
-    """Count each discovered item revision once, independent of review sample size."""
-    # Old request IDs did not encode the author. Keep their existing
-    # attribution evidence, but new items need no separate review cohort.
+def _routed_intake(row,accounting: dict,window: tuple[int,int]|None=None) -> tuple[str,tuple]:
+    """Canonical disposition projection, optionally limited to observed revisions in a time window."""
     cohort=accounting.get("review_cohort",{}).get("candidates",[])
-    memberships={key:state["created_at"] for key,state in accounting.get("author_schedule",{}).items()}
-    groups=db.execute(f"""WITH scope AS (
+    within="WHERE unixepoch(ci.observed_at)>=? AND unixepoch(ci.observed_at)<?" if window else ""
+    sql=f"""WITH scope AS (
         SELECT ? AS collection,? AS actor,? AS instance_id,? AS eviction_actor
     ), cohort AS (
         SELECT json_extract(value,'$[0]') AS candidate_id,json_extract(value,'$[1]') AS author_key
@@ -212,7 +210,7 @@ def _acceptance(db,row,accounting: dict,totals: dict,progress: dict|None) -> tup
         SELECT candidate_id FROM delivery_ext_intakes WHERE collection=(SELECT collection FROM scope)
             AND candidate_id IS NOT NULL
     ), items AS (
-        SELECT ci.observed_at,ci.disposition,
+        SELECT x.collection,x.actor,ci.request_id,c.id AS candidate_id,ci.observed_at,ci.disposition,
             CASE WHEN c.state='filtered' THEN 'set_aside'
                 WHEN c.state IN ('inbox','promoting','promoted_cleanup','discarding') THEN 'pending_review'
                 WHEN c.state='discarded' OR ci.disposition='discarded' THEN
@@ -241,19 +239,52 @@ def _acceptance(db,row,accounting: dict,totals: dict,progress: dict|None) -> tup
         LEFT JOIN stage_requests sr ON (sr.collection,sr.actor,sr.id)=(x.collection,x.actor,ci.request_id)
         LEFT JOIN stage_candidates c ON (c.collection,c.id)=(sr.collection,sr.candidate_id)
         LEFT JOIN cohort co ON co.candidate_id=c.id
+        {within}
     ), routed AS (
         SELECT *, CASE WHEN disposition IN ('duplicate','suppressed') THEN 'not_admitted'
             WHEN saved AND forwarded THEN 'saved_and_forwarded'
             WHEN saved THEN 'saved_only' WHEN forwarded THEN 'forwarded_only' ELSE review_outcome END AS outcome
         FROM items
-    )
-    SELECT s.author_key,s.outcome,s.post_type,count(*) AS total,
+    ) """
+    return sql,(row["collection"],"connector-"+row["generation"],row["id"],EVICTION_ACTOR,_json(cohort),*(window or ()))
+
+
+def _intake_activity(db,row,accounting: dict,start: int,end: int,step: int) -> list[dict]:
+    """Current outcomes of settled discoveries, not a log of disposition transitions.
+
+    Count a retained model assessment once per item, including an assessed staging retry.
+    Never infer a classification from an automatic archive or an unattempted/failed call.
+    Outstanding frozen items and deferred captions are reported separately as live work.
+    """
+    sql,args=_routed_intake(row,accounting,(start,end))
+    buckets=[Counter() for _ in range((end-start)//step)]
+    for result in db.execute(sql+"""SELECT (unixepoch(s.observed_at)-?)/? AS bucket,s.outcome,count(*) AS n,
+        sum(EXISTS (SELECT 1 FROM admission_decisions d WHERE (d.collection,d.actor,d.request_id)=
+                (s.collection,s.actor,s.request_id) AND d.proposed IS NOT NULL AND d.outcome IS NOT NULL)
+            OR EXISTS (SELECT 1 FROM stage_requests r JOIN admission_decisions d
+                ON (d.collection,d.actor,d.request_id)=(r.collection,r.actor,r.id)
+                WHERE r.collection=s.collection AND r.candidate_id=s.candidate_id
+                AND d.actor LIKE 'stage-classifier-%' AND d.proposed IS NOT NULL AND d.outcome IS NOT NULL)) AS classified
+        FROM routed s GROUP BY bucket,s.outcome""",(*args,start,step)):
+        bucket=buckets[result["bucket"]]
+        bucket[result["outcome"]]+=result["n"]
+        bucket["classified"]+=result["classified"]
+    return [{**_outcome_counts(b),"classified":b["classified"],"not_admitted":b["not_admitted"],
+             "unaccepted":b["unaccepted"],"discovered":sum(n for k,n in b.items() if k!="classified")}
+            for b in buckets]
+
+
+def _acceptance(db,row,accounting: dict,totals: dict,progress: dict|None) -> tuple[dict,dict]:
+    """Count each discovered item revision once, independent of review sample size."""
+    # Legacy review cohort evidence is only used for missing author attribution.
+    memberships={key:state["created_at"] for key,state in accounting.get("author_schedule",{}).items()}
+    sql,args=_routed_intake(row,accounting)
+    groups=db.execute(sql+"""    SELECT s.author_key,s.outcome,s.post_type,count(*) AS total,
         sum(CASE WHEN s.observed_at>=m.value THEN 1 ELSE 0 END) AS current_count,
         sum(CASE WHEN s.observed_at>=m.value AND s.disposition IN ('saved','promoted') THEN 1 ELSE 0 END) AS current_direct_saved,
         sum(CASE WHEN s.observed_at>=m.value AND s.disposition='transient' THEN 1 ELSE 0 END) AS current_direct_forwarded
     FROM routed s LEFT JOIN json_each(?) m ON m.key=s.author_key
-    GROUP BY s.author_key,s.outcome,s.post_type""",(row["collection"],"connector-"+row["generation"],row["id"],EVICTION_ACTOR,
-                                     _json(cohort),_json(memberships))).fetchall()
+    GROUP BY s.author_key,s.outcome,s.post_type""",(*args,_json(memberships))).fetchall()
     all_counts=Counter()
     recorded={}
     typed=Counter()
@@ -557,6 +588,47 @@ class Scheduler:
         return [self._view(self._row(r["id"])) for r in self.db.execute(
             "SELECT id,collection FROM connector_instances ORDER BY id").fetchall()
                 if r["collection"] in actor.collections and actor.can_manage_identity and actor.can_review]
+
+    def overview(self,actor: Actor,collection: str,*,start: int|None,end: int,step: int) -> list[dict]:
+        """Collection-scoped compact health and period activity (or lifetime reliability)."""
+        actor.require(collection,save=True)
+        if not actor.can_manage_identity or not actor.can_review:
+            raise CoreError("connector status requires owner access")
+        summaries=[]
+        for record in self.db.execute("SELECT id FROM connector_instances WHERE collection=? ORDER BY id",(collection,)):
+            row=self._row(record["id"])
+            item=self._view(row)
+            now=_parse(item["status_at"])
+            sources=item.get("authors")
+            watched=sources if sources is not None else [item]
+            active=[source for source in watched if item["enabled"] and source.get("enabled",True)]
+            def overdue(source: dict) -> int:
+                if "overdue_seconds" in source:
+                    return source["overdue_seconds"]
+                return max(0,int((now-_parse(source["due_at"])).total_seconds())) if source.get("due_at") else 0
+            late=[source for source in active if overdue(source)>0]
+            errors=[source for source in active if source.get("error_code")]
+            batch_error=item["error_code"] if item["enabled"] and item["pending_batch"] else None
+            latest=lambda key:max((source[key] for source in watched if source.get(key)),default=None)
+            summaries.append({
+                "kind":item["definition"]["kind"],"enabled":item["enabled"],
+                "monitored":len(watched),"active":len(active),"last_success":latest("last_success"),
+                "last_attempt":latest("last_attempt"),
+                "due_at":min((s["due_at"] for s in active if s.get("due_at")),default=None),
+                "failed_sources":len(errors),"failure_count":max((s.get("failure_count",0) for s in errors),default=0),
+                "error_code":batch_error or next((s["error_code"] for s in errors),None),
+                "overdue_sources":len(late),"worst_overdue_seconds":max(map(overdue,late),default=0),
+                "persistent_overdue_sources":sum(overdue(s)>=max(900,s.get("coverage_target_seconds") or 0) for s in late),
+                "pending_batch":item["pending_batch"],"phase":item["progress"]["phase"],
+                "provider_pause_until":item.get("provider_pause_until"),
+                "provider_backoff_until":item.get("provider_backoff_until"),
+                "awaiting_intake":item["intake_progress"]["pending"],
+                "waiting_captions":item["intake_progress"].get("waiting_captions",0),
+                **({"activity":_intake_activity(self.db,row,_poll_counts(row["counts"]),start,end,step)}
+                   if start is not None else {"lifetime":{key:item[key] for key in
+                       ("intake_totals","intake_progress","acceptance")}}),
+            })
+        return summaries
 
     def configure(self,actor: Actor,definition: ScheduleDefinition,*,expected_revision: int | None=None) -> dict:
         return run_inline(self.configure_steps(actor,definition,expected_revision=expected_revision))

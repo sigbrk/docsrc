@@ -96,6 +96,16 @@ class DeliveryTest(unittest.TestCase):
                                      "0"*64,first["event"]["manifest_digest"])
             receipt=ack(lib,one,first)
             self.assertEqual(ack(lib,one,first,id=receipt["ack_id"]),receipt)
+            from docsrc.core.overview import activity
+            pulse=activity(lib,bio,"biology")
+            self.assertEqual(sum(b["acknowledged"] for b in pulse["buckets"]),1)
+            consumers={c["name"]:c for c in pulse["consumers"]}
+            self.assertEqual(set(consumers),{"etiograph","second"})
+            self.assertEqual(consumers["etiograph"]["acknowledged"],1)
+            self.assertIsNotNone(consumers["etiograph"]["last_ack_at"])
+            self.assertEqual(consumers["second"]["counts"]["leased"],1)
+            self.assertEqual(consumers["second"]["acknowledged"],0)
+            self.assertEqual(sum(b["acknowledged"] for b in activity(lib,fin,"finance")["buckets"]),0)
             self.assertEqual(delivery.pull(lib,two),second)
             replacement=delivery.pull(lib,one)["event"]
             self.assertEqual(replacement["version_id"],new.version_id)

@@ -282,6 +282,11 @@ class AdmissionIntegrationTest(unittest.TestCase):
                 self.assertEqual(len(infer.call_args.args[2]["items"]),3)
                 self.assertEqual(scheduler.poll(LOCAL_OWNER,"reference-fixture")["counts"],{"replayed":3})
                 infer.assert_called_once()
+            from docsrc.core.overview import activity
+            pulse=activity(lib,LOCAL_OWNER,"reference",now=fixtures.NOW)
+            self.assertEqual(sum(b["classified"] for b in pulse["buckets"]),3)
+            self.assertEqual(sum(b["discovered"] for b in pulse["buckets"]),3)
+            self.assertEqual(sum(b["accepted"] for b in pulse["buckets"]),2)
             self.assertEqual(len(lib.list(LOCAL_OWNER)),1)
             self.assertEqual(len(Staging(lib).list(LOCAL_OWNER,state="filtered")["items"]),1)
             self.assertEqual(len(Staging(lib).list(LOCAL_OWNER)["items"]),0)

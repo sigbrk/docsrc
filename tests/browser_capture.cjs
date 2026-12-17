@@ -83,10 +83,30 @@ async function assertConnectorPanels(group,watchList){
       await page.getByRole("button",{name:"Connect",exact:true}).click();
     }
     if(lan){await page.locator("#lan-warning").waitFor({state:"visible"});assert.equal(await page.evaluate(()=>isSecureContext),false);}
-    await page.locator("#overview .metric-card").first().waitFor();
-    assert.equal(await page.locator("#overview .metric-card").count(),4);
+    await page.locator("#overview .overview-health").waitFor();
     assert.equal(await page.locator("#overview pre").count(),0);
-    assert.equal(await page.locator("#overview .health-banner").count(),1);
+    assert.equal(await page.locator("#overview .overview-intake-strip [data-metric]").count(),6);
+    assert.equal(await page.locator("#overview .overview-chart").count(),3);
+    assert.match(await page.locator("#overview .overview-health").innerText(),/No operational alerts/);
+    const intake=page.locator("#overview .overview-chart").first();
+    assert.equal(await intake.locator(".overview-chart-column").count(),24);
+    // Changing the period updates all activity series, not current backlog.
+    for(const [label,slots] of [["7d",7],["30d",30],["24h",24]]){
+      await page.locator("#overview").getByRole("button",{name:label,exact:true}).click();
+      await waitUntil(()=>intake.locator(".overview-chart-column").count().then(n=>n===slots),"overview period "+label);
+      assert.equal(await page.locator("#overview").getByRole("button",{name:label,exact:true}).getAttribute("aria-pressed"),"true");
+      assert.equal(await page.locator("#overview .overview-chart-column").count(),slots*3);
+    }
+    const selected=intake.locator('.overview-chart-column[aria-pressed="true"]');
+    await selected.focus();
+    await page.keyboard.press("ArrowLeft");
+    assert.equal(await selected.getAttribute("data-bucket"),"22");
+    const recovery=page.locator('[data-scroll-key="overview-recovery"]');
+    await recovery.locator("summary").click();
+    await page.evaluate(()=>overview());
+    assert.equal(await recovery.getAttribute("open"),"");
+    assert.equal(await intake.locator('.overview-chart-column[aria-pressed="true"]').getAttribute("data-bucket"),"22");
+    await recovery.locator("summary").click();
     await page.getByLabel("Appearance",{exact:true}).selectOption("dark");
     assert.equal(await page.locator("html").getAttribute("data-theme"),"dark");
     await page.setViewportSize({width:390,height:844});
@@ -244,6 +264,39 @@ async function assertConnectorPanels(group,watchList){
     assert.equal(await overviewTab.getAttribute("aria-controls"),"connector-overview");
     assert.equal(await ytConnector.isHidden(),true);
     assert.equal(await page.locator("#connector-overview").isVisible(),true);
+    const collectionActivity=page.locator("#connector-collection-status");
+    const connectorChart=collectionActivity.locator(".overview-chart");
+    await connectorChart.waitFor();
+    assert.equal(await connectorChart.locator(".overview-chart-column").count(),24);
+    assert.equal(await collectionActivity.locator(".overview-intake-strip [data-metric]").count(),6);
+    const providerHealth=collectionActivity.locator(".overview-connector-table");
+    await providerHealth.getByRole("button",{name:"YouTube",exact:true}).waitFor();
+    for(const [period,slots] of [["7d",7],["30d",30],["Lifetime",0],["24h",24]]){
+      await collectionActivity.getByRole("button",{name:period,exact:true}).click();
+      await waitUntil(()=>collectionActivity.getByRole("button",{name:period,exact:true}).getAttribute("aria-pressed").then(v=>v==="true"),"connector activity period "+period);
+      assert.equal(await collectionActivity.locator(".overview-chart-column").count(),slots);
+    }
+    // Shared chart interaction, selection and focus survive the connector
+    // status refresh, and stale activity is not presented as current.
+    const selectedConnectorSlot=connectorChart.locator('.overview-chart-column[aria-pressed="true"]');
+    await selectedConnectorSlot.focus();
+    await page.keyboard.press("ArrowLeft");
+    await page.evaluate(()=>refreshConnectorActivity(true));
+    assert.equal(await selectedConnectorSlot.getAttribute("data-bucket"),"22");
+    assert.ok(await selectedConnectorSlot.evaluate(el=>document.activeElement===el));
+    const connectorActivityPath="**/collections/reference/connectors/activity?days=1";
+    await page.route(connectorActivityPath,route=>route.fulfill({status:503,json:{detail:"fixture failure"}}));
+    try{
+      await page.evaluate(()=>refreshConnectorActivity(true));
+      assert.equal(await collectionActivity.getAttribute("data-stale"),"true");
+      assert.equal(await connectorChart.locator(".overview-chart-column").count(),24);
+    }finally{await page.unroute(connectorActivityPath);}
+    await page.evaluate(()=>refreshConnectorActivity(true));
+    assert.equal(await collectionActivity.getAttribute("data-stale"),null);
+    await providerHealth.getByRole("button",{name:"YouTube",exact:true}).click();
+    assert.equal(await youtubeTab.getAttribute("aria-selected"),"true");
+    assert.equal(await ytConnector.isVisible(),true);
+    await overviewTab.click();
     await overviewTab.press("ArrowRight");
     assert.equal(await youtubeTab.getAttribute("aria-selected"),"true");
     assert.equal(await page.locator("#connector-collection-status").isHidden(),true);
@@ -293,16 +346,32 @@ async function assertConnectorPanels(group,watchList){
     assert.equal(await ytConnector.getByText("0 failed requests",{exact:true}).count(),1);
     assert.equal(await ytConnector.getByText("1 poll error",{exact:true}).count(),1);
     assert.ok((await ytConnector.locator(".connector-activity-detail").textContent()).includes("@Fixture1 — YouTube authentication required"));
+    // The lifetime option reuses the canonical full intake ledger, including
+    // outstanding discoveries that are intentionally excluded from the time chart.
+    const videoActivityPath="**/collections/reference/connectors/activity?days=lifetime";
+    await page.route(videoActivityPath,async route=>{
+      const response=await route.fetch(),data=await response.json();
+      data.lifetime={intake_totals:videoFixture.intake_totals,intake_progress:videoIntake,acceptance:videoAcceptance};
+      data.connectors=data.connectors.map(item=>item.kind==="youtube"?{
+        ...item,awaiting_intake:2,waiting_captions:1,totals:{discovered:3,accepted:0,unattributed:0}
+      }:item);
+      await route.fulfill({response,json:data});
+    });
     for(const [tab,panel] of [[overviewTab,page.locator("#connector-collection-status")],
                               [youtubeTab,ytConnector.locator(":scope > .connector-collection-metrics")],
                               [youtubeTab,firstChannel.locator(":scope > .connector-collection-metrics")]]){
       await tab.click();
       await panel.waitFor();
+      if(tab===overviewTab){
+        await panel.getByRole("button",{name:"Lifetime",exact:true}).click();
+        await waitUntil(()=>panel.getByRole("button",{name:"Lifetime",exact:true}).getAttribute("aria-pressed").then(v=>v==="true"),"lifetime intake");
+      }
       assert.equal(await panel.locator('[data-metric="discovered"] strong').innerText(),"3");
       assert.equal(await panel.locator('[data-metric="awaiting_intake"] strong').innerText(),"2");
       assert.equal(await panel.locator('[data-metric="waiting_captions"] strong').innerText(),"1");
       assert.ok((await panel.locator(".connector-accepted-metric").textContent()).includes("0 / 3"));
     }
+    await page.unroute(videoActivityPath);
     const pendingUploads=firstChannel.locator("details").filter({has:page.getByText("Uploads awaiting intake (2)",{exact:true})});
     await pendingUploads.locator("summary").click();
     await pendingUploads.getByRole("link",{name:"First pending upload",exact:true}).waitFor();
@@ -656,6 +725,16 @@ async function assertConnectorPanels(group,watchList){
     assert.equal(await rssCard.isHidden(),true);
     assert.equal(await twitterCard.isHidden(),true);
     await page.locator("#connector-collection-status").waitFor();
+    await providerHealth.getByRole("button",{name:"RSS",exact:true}).waitFor();
+    await providerHealth.getByRole("button",{name:"RSS",exact:true}).click();
+    assert.equal(await rssTab.getAttribute("aria-selected"),"true");
+    await overviewTab.click();
+    await providerHealth.getByRole("button",{name:"X / Twitter",exact:true}).waitFor();
+    await providerHealth.getByRole("button",{name:"X / Twitter",exact:true}).click();
+    assert.equal(await twitterTab.getAttribute("aria-selected"),"true");
+    await overviewTab.click();
+    await collectionActivity.getByRole("button",{name:"24h",exact:true}).click();
+    await connectorChart.waitFor();
     await page.locator("#connector-classifier").waitFor();
     await page.locator("#connector-scheduler-status").getByText("Scheduler",{exact:true}).waitFor();
     // Finder remains available from the collection-only overview.
@@ -1391,6 +1470,17 @@ async function assertConnectorPanels(group,watchList){
     // Owner dashboard research uses the same verified source corpus.
     await page.getByRole("button",{name:"Indexing & research",exact:true}).click();
     await page.locator("#index-progress").filter({hasText:"0 / 1"}).waitFor();
+    assert.equal(await page.locator("#index-progress .index-coverage-strip > div").count(),6);
+    const indexingActivity=page.locator("#index-activity");
+    await indexingActivity.locator(".overview-chart-column").first().waitFor();
+    assert.equal(await indexingActivity.locator(".overview-chart-column").count(),24);
+    await indexingActivity.getByRole("button",{name:"7d",exact:true}).click();
+    await waitUntil(async()=>await indexingActivity.locator(".overview-chart-column").count()===7,"7-day indexing activity");
+    await indexingActivity.getByRole("button",{name:"30d",exact:true}).click();
+    await waitUntil(async()=>await indexingActivity.locator(".overview-chart-column").count()===30,"30-day indexing activity");
+    await indexingActivity.getByRole("button",{name:"24h",exact:true}).click();
+    await waitUntil(async()=>await indexingActivity.locator(".overview-chart-column").count()===24,"24-hour indexing activity");
+    assert.equal(await page.getByRole("tab",{name:"Indexing",exact:true}).getAttribute("aria-selected"),"true");
     await page.getByRole("button",{name:"Review author identities",exact:true}).click();
     await page.getByRole("button",{name:"Scan authors",exact:true}).click();
     await page.locator("#author-review-summary").filter({hasText:"0 unresolved name groups"}).waitFor();
@@ -1519,6 +1609,10 @@ async function assertConnectorPanels(group,watchList){
     await page.locator("#research-query").fill("staged browser input");
     await page.getByRole("button",{name:"Search corpus",exact:true}).click();
     await page.locator("#research-results").filter({hasText:"Supplied text"}).waitFor();
+    await page.locator("#research-coverage").filter({hasText:"Scoped documents indexed"}).waitFor();
+    await page.locator("#research-results .research-result-card").filter({hasText:"Supplied text"}).waitFor();
+    assert.equal(await page.locator("#research-author").getAttribute("list"),"research-author-options");
+    assert.equal(await page.getByRole("tab",{name:"Research",exact:true}).getAttribute("aria-selected"),"true");
     const corpusDownload=page.waitForEvent("download");
     await page.getByRole("button",{name:"Download research Markdown",exact:true}).click();
     const corpus=await corpusDownload;
@@ -1636,12 +1730,13 @@ async function assertConnectorPanels(group,watchList){
         before_summary:existing.summary,proposed_summary:"New fixture summary.",before_tags:existing.approved,
         proposed_tags:["finance/research","new-topic"],approved_tags:null}};
     const reviewPattern="**/index/reviews?*";
+    let currentProposal=fixtureProposal;
     let submittedReplacement=null;
     const approvalPattern="**/index/review-documents";
     await page.route(reviewPattern,async route=>{
       const response=await route.fetch();
       const data=await response.json();
-      await route.fulfill({response,json:{...data,items:[fixtureProposal],next_offset:null,
+      await route.fulfill({response,json:{...data,items:[currentProposal],next_offset:null,
         pending_review_documents:1,pending_reindex_documents:1}});
     });
     await page.route(approvalPattern,async route=>{
@@ -1649,7 +1744,23 @@ async function assertConnectorPanels(group,watchList){
       await route.fulfill({status:200,contentType:"application/json",body:JSON.stringify({publication:{published:0,pending:0}})});
     });
     try{
+      currentProposal={...fixtureProposal,approved:[],reindex:{...fixtureProposal.reindex,
+        before_model:null,before_summary:null,before_tags:[]}};
       await page.locator("#semantic-review-scope").selectOption("reindex");
+      await page.getByRole("button",{name:"Refresh review queue",exact:true}).click();
+      const fullSummary=reviewRow.locator(".review-split > .review-summary-full");
+      await fullSummary.waitFor();
+      assert.equal(await reviewRow.locator(".review-split > .review-ai-summary").count(),1);
+      assert.equal(await reviewRow.getByText("Previous summary",{exact:true}).count(),0);
+      assert.equal(await fullSummary.getByRole("textbox",{name:"Proposed summary",exact:true}).inputValue(),"New fixture summary.");
+      assert.equal(await fullSummary.getByRole("radio",{name:"Proposed summary",exact:true}).isChecked(),true);
+      assert.ok(await reviewRow.locator(".review-split").evaluate(grid=>{
+        const [summary,source,tags]=[...grid.children].map(el=>el.getBoundingClientRect());
+        const close=(a,b)=>Math.abs(a-b)<2;
+        return close(summary.left,source.left)&&close(summary.right,tags.right)&&
+          close(source.top,tags.top)&&source.top>=summary.bottom&&tags.left>source.left&&close(source.width,tags.width);
+      }),"New proposals span both summary columns while source and tags stay side by side");
+      currentProposal=fixtureProposal;
       await page.getByRole("button",{name:"Refresh review queue",exact:true}).click();
       await reviewRow.locator('[data-kind=added]').filter({hasText:"new-topic"}).waitFor();
       await reviewRow.locator('[data-kind=removed]').filter({hasText:"dollar-funding"}).waitFor();
@@ -1709,16 +1820,31 @@ async function assertConnectorPanels(group,watchList){
             root.dataset.theme=value;
             input.focus();const ordinary=style(input);
             summary.focus();const editing=style(summary);
-            return {ordinary,editing,cardColor:getComputedStyle(summary.closest(".review-summary-option")).borderTopColor};
+            const card=summary.closest(".review-summary-option"),label=card.querySelector(".summary-label"),
+              model=card.querySelector(".review-model");
+            const bodyStyle=getComputedStyle(summary),labelStyle=getComputedStyle(label),modelStyle=getComputedStyle(model);
+            const textLeft=el=>{
+              const s=getComputedStyle(el);
+              return el.getBoundingClientRect().left+parseFloat(s.paddingLeft)+parseFloat(s.borderLeftWidth);
+            };
+            return {ordinary,editing,cardColor:getComputedStyle(card).borderTopColor,
+              aligned:Math.abs(textLeft(label)-textLeft(summary))<1&&Math.abs(textLeft(model)-textLeft(summary))<1,
+              hierarchy:parseFloat(labelStyle.fontWeight)>parseFloat(bodyStyle.fontWeight)&&
+                parseFloat(modelStyle.fontSize)<parseFloat(bodyStyle.fontSize)&&
+                new Set([labelStyle.color,modelStyle.color,bodyStyle.color]).size===3,
+              spacing:summary.getBoundingClientRect().top-model.getBoundingClientRect().bottom>=6};
           });
         }finally{
           if(theme===undefined)delete root.dataset.theme;else root.dataset.theme=theme;
           summary.blur();
         }
       });
-      for(const {ordinary,editing,cardColor} of focusStyles){
+      for(const {ordinary,editing,cardColor,aligned,hierarchy,spacing} of focusStyles){
         assert.deepEqual(editing,ordinary,"Summary editing uses the shared control focus style");
         assert.deepEqual(editing,["1px","solid",cardColor,"2px","7px"],"Focus is thin, rounded and matches the selected card");
+        assert.ok(aligned,"Summary text, label and model attribution share a left edge");
+        assert.ok(hierarchy,"Title, quiet model attribution and readable summary have distinct typography");
+        assert.ok(spacing,"A subtle gap separates model attribution from the summary");
       }
       await page.setViewportSize({width:390,height:844});
       const stacked=await reviewRow.locator(".review-split").evaluate(el=>{

@@ -17,6 +17,7 @@ from docsrc.core.commands import LOCAL_OWNER
 from docsrc.core.installation import initialize, open_installation
 from docsrc.core.library import Library
 from docsrc.core.admission_classifier import status
+from docsrc.core.overview import connector_activity
 
 STATIC=Path(__file__).resolve().parents[1]/"src/docsrc/server/static"
 with tempfile.TemporaryDirectory() as root:
@@ -47,6 +48,8 @@ with tempfile.TemporaryDirectory() as root:
         assert empty["monitoring_started_at"] < item["authors"][0]["monitoring_started_at"]
         assert empty["monitoring_started_at"] < empty["last_completed_end"]
         fixture={"items":[item],"kinds":scheduler.catalogue(),"classifier":status(lib,LOCAL_OWNER,"reference")}
+        activities={str(days):connector_activity(lib,LOCAL_OWNER,"reference",days=days,now=now)
+                    for days in (1,7,30,"lifetime")}
 
 with sync_playwright() as pw:
     browser=pw.chromium.launch(executable_path=os.environ.get("CAPTURE_TEST_CHROMIUM","/usr/bin/chromium"),
@@ -56,6 +59,8 @@ with sync_playwright() as pw:
     page.on("pageerror",lambda e:errors.append(str(e)))
     page.clock.install()
     page.route("**/*",lambda route:route.abort())
+    page.route("**/api/v2/collections/reference/connectors/activity?days=*",
+               lambda route:route.fulfill(json=activities[route.request.url.rsplit("=",1)[-1]]))
     html=re.sub(r'<script[^>]*src="/capture.js"[^>]*></script>',"", (STATIC/"capture.html").read_text())
     page.route("http://fixture.test/dashboard",lambda route:route.fulfill(status=200,content_type="text/html",body=html))
     page.goto("http://fixture.test/dashboard")
@@ -103,7 +108,8 @@ with sync_playwright() as pw:
     assert "700,000 / 1,000,000" in facts.inner_text()
     assert facts.locator("dt").count()==4
     assert facts.locator("dt").all_text_contents()==["Model","Last run","Requests today","Input / output tokens today"]
-    collection_strip=page.locator("#connector-collection-status .count-strip")
+    collection_strip=page.locator("#connector-collection-status .overview-intake-strip")
+    collection_strip.wait_for()
     assert collection_strip.is_visible()
     assert page.locator("#connector-collection-status").bounding_box()["y"] < page.locator("#connector-scheduler-status").bounding_box()["y"]
     assert facts.get_by_text("Last run",exact=True).is_visible()
