@@ -816,7 +816,17 @@ select option:disabled{color:var(--muted)}
 .source-preference-note{margin-top:3px}
 @media(max-width:600px){.stage-card-header.has-source-preferences{grid-template-columns:22px minmax(0,1fr) auto}.stage-card-header.has-source-preferences.no-selection{grid-template-columns:minmax(0,1fr) auto}}
 
-#connector-list>section,.watched-author{scroll-margin-top:calc(var(--top-height) + 16px)}
+#connector-navigation{position:sticky;top:var(--connector-sticky-top,var(--top-height));z-index:8;display:flex;align-items:center;flex-wrap:wrap;gap:9px;padding:8px 0;background:var(--bg);margin:4px 0 12px;min-width:0}
+#connector-tabs{flex:0 1 auto}
+#connector-tabs button{display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
+#connector-tabs button[aria-selected=true]{background:var(--surface);color:var(--text);border-color:var(--border-strong);box-shadow:var(--shadow)}
+.connector-finder{position:relative;flex:1 1 200px;min-width:0;max-width:420px}
+.connector-finder input{width:100%}
+.connector-finder .model-option{display:flex;align-items:center;gap:9px}
+.connector-finder .model-option>div{min-width:0}
+#connectors-page[data-connector-tab]:not([data-connector-tab="overview"])>:is(#connector-collection-status,#connector-scheduler-status,#connector-classifier){display:none}
+#connector-list>section,.watched-author{scroll-margin-top:calc(var(--connector-sticky-top,var(--top-height)) + var(--connector-nav-height,0px) + 12px)}
+@media(max-width:780px){#connector-navigation{top:0}.connector-finder{max-width:none}}
 
 .classifier-budget-detail{display:block;margin-top:4px;color:var(--muted);font-size:12px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 

@@ -208,6 +208,30 @@ async function waitUntil(check, description, timeout=30000) {
     const firstChannel=ytConnector.locator(".watched-author").filter({has:page.getByRole("heading",{name:"@Fixture1",exact:true})});
     await firstChannel.waitFor();
     assert.equal(await firstChannel.getByRole("link",{name:"https://www.youtube.com/@Fixture1",exact:true}).count(),1);
+    const connectorTabs=page.getByRole("tablist",{name:"Connector providers"});
+    const overviewTab=connectorTabs.getByRole("tab",{name:"Overview",exact:true});
+    const youtubeTab=connectorTabs.getByRole("tab",{name:"YouTube",exact:true});
+    const sourceFinder=page.getByRole("combobox",{name:"Find monitored source",exact:true});
+    const finderMatches=page.getByRole("listbox",{name:"Matching monitored sources"});
+    assert.equal(await overviewTab.getAttribute("aria-selected"),"true");
+    assert.equal(await youtubeTab.locator("svg.source-platform-icon").count(),1);
+    assert.equal(await ytConnector.locator(":scope > .panel-heading .source-platform-icon").count(),1);
+    await overviewTab.press("ArrowRight");
+    assert.equal(await youtubeTab.getAttribute("aria-selected"),"true");
+    assert.equal(await page.locator("#connector-collection-status").isHidden(),true);
+    assert.equal(await ytConnector.isVisible(),true);
+    await sourceFinder.fill("Fixture2");
+    await finderMatches.getByRole("option",{name:/@Fixture2/}).waitFor();
+    await sourceFinder.press("ArrowDown");
+    await sourceFinder.press("Enter");
+    const foundChannel=ytConnector.locator(".watched-author").filter({has:page.getByRole("heading",{name:"@Fixture2",exact:true})});
+    await waitUntil(()=>foundChannel.getByRole("button",{name:"Edit",exact:true}).evaluate(el=>document.activeElement===el),"finder focuses matched channel");
+    assert.equal(await sourceFinder.inputValue(),"");
+    assert.equal(await finderMatches.isHidden(),true);
+    assert.ok(await foundChannel.evaluate(el=>el.getBoundingClientRect().top>=document.querySelector("#connector-navigation").getBoundingClientRect().bottom-2),
+      "Source navigation must not scroll the card behind the sticky finder");
+    await overviewTab.click();
+    await page.locator("#connector-collection-status").waitFor();
     assert.equal(await ytConnector.evaluate(el=>{
       const overview=el.querySelector(".connector-overview-grid"),channels=el.querySelector(".monitored-authors-heading");
       return !!overview.querySelector(".connector-poll-status")&&!!overview.querySelector(".connector-collection-metrics")&&
@@ -299,6 +323,13 @@ async function waitUntil(check, description, timeout=30000) {
       "Source settings deep-link focuses the individual channel editor");
     await firstChannel.getByRole("button",{name:"Pause channel",exact:true}).click();
     await firstChannel.getByRole("button",{name:"Resume channel",exact:true}).waitFor();
+    assert.equal(await youtubeTab.getAttribute("aria-selected"),"true","Source settings selects its connector tab");
+    const pausedChannels=ytConnector.locator("details.paused-authors");
+    await pausedChannels.locator("summary").click();
+    await sourceFinder.fill(channelIds[0]);
+    await finderMatches.getByRole("option",{name:/@Fixture1/}).click();
+    assert.equal(await pausedChannels.getAttribute("open"),"","Finder opens the paused-channel group");
+    await firstChannel.waitFor();
     const beforeShared=ytConfig().definition.settings.channels;
     await ytConnector.getByRole("button",{name:"Connector settings",exact:true}).click();
     const sharedEditor=ytConnector.locator(":scope > .connector-inline-editor");
@@ -373,6 +404,11 @@ async function waitUntil(check, description, timeout=30000) {
     await third.waitFor({state:"detached",timeout:45000});
     const yt=ytConfig();
     assert.deepEqual(yt.definition.settings.channels.map(c=>c.channel_id),channelIds.slice(0,2));
+    await sourceFinder.fill("Fixture3");
+    await finderMatches.getByText("No matching monitored sources.",{exact:true}).waitFor();
+    await page.getByRole("button",{name:"Clear find monitored source",exact:true}).click();
+    assert.equal(await sourceFinder.inputValue(),"");
+    assert.equal(await finderMatches.isHidden(),true);
     await page.getByRole("button",{name:"Sources",exact:true}).click();
     await source.waitFor();
     assert.equal(await source.locator(".source-directory-endpoint").count(),1,
@@ -388,8 +424,11 @@ async function waitUntil(check, description, timeout=30000) {
     cli("connectors","configure",temporaryRssFile);
     const temporaryRss=cli("connectors","list").items.find(x=>x.definition.kind==="rss");
     await page.getByRole("button",{name:"Connectors",exact:true}).click();
+    await youtubeTab.waitFor();
+    assert.equal(await youtubeTab.getAttribute("aria-selected"),"true","Connector tab is remembered after navigation");
     cli("connectors","delete",yt.id,"--revision",String(yt.revision),"--confirm",yt.generation);
-    await ytConnector.waitFor({state:"detached"});
+    await page.locator('#connector-list > [data-connector-kind="youtube"]').waitFor({state:"detached"});
+    assert.equal(await overviewTab.getAttribute("aria-selected"),"true","Deleted connector tab falls back to Overview");
     await page.getByRole("button",{name:"Sources",exact:true}).click();
     const remainingSource=page.locator("#sources-page .source-directory-card").filter({
       has:page.getByRole("link",{name:"https://temporary.example/feed",exact:true})});
@@ -557,6 +596,32 @@ async function waitUntil(check, description, timeout=30000) {
     assert.deepEqual(withoutDirectory(cli("connectors","list").items.find(x=>x.id===twitter.id).definition),withoutDirectory(twitter.definition));
     await page.getByRole("button",{name:"Connectors",exact:true}).click();
     const twitterRow=page.locator("#connector-list>section").filter({has:page.getByRole("heading",{name:"X / Twitter",exact:true})});
+    const twitterTab=connectorTabs.getByRole("tab",{name:"X / Twitter",exact:true});
+    const rssTab=connectorTabs.getByRole("tab",{name:"RSS",exact:true});
+    const twitterCard=page.locator('#connector-list > [data-connector-kind="twitter"]');
+    const rssCard=page.locator('#connector-list > [data-connector-kind="rss"]');
+    await twitterTab.waitFor();
+    assert.equal(await twitterTab.locator("svg.source-platform-icon").count(),1);
+    await rssTab.click();
+    assert.equal(await rssCard.isVisible(),true);
+    assert.equal(await twitterCard.isHidden(),true);
+    assert.equal(await twitterCard.count(),1,"Tabs retain the existing hidden card, rather than destroying it");
+    // Both endpoints share this canonical alias. Selecting an explicit
+    // completion jumps to that provider instead of silently choosing one.
+    await sourceFinder.fill("Alt Fixture");
+    await finderMatches.getByRole("option").filter({hasText:"X / Twitter"}).waitFor();
+    assert.equal(await finderMatches.getByRole("option").count(),2);
+    await finderMatches.getByRole("option").filter({hasText:"X / Twitter"}).click();
+    assert.equal(await twitterTab.getAttribute("aria-selected"),"true");
+    assert.equal(await twitterCard.isVisible(),true);
+    assert.equal(await rssCard.isHidden(),true);
+    assert.equal(await sourceFinder.inputValue(),"");
+    await page.setViewportSize({width:390,height:844});
+    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth+1));
+    await page.setViewportSize({width:1280,height:900});
+    await overviewTab.click();
+    assert.equal(await rssCard.isVisible(),true);
+    assert.equal(await twitterCard.isVisible(),true);
     assert.ok(!(await page.locator("#connector-list").innerText()).includes("reference-twitter"));
     const networkStatus=twitterRow.locator('.connector-overview-grid > [aria-label="Network and polling status"]');
     await page.locator("#connector-scheduler-status").getByText("Scheduler",{exact:true}).waitFor();

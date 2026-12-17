@@ -161,7 +161,13 @@ function viewportKey(el){
 }
 function visibleViewportTop(){
   const bar=document.querySelector(".topbar");
-  return Math.max(0,bar?.getBoundingClientRect().bottom||0)+8;
+  let top=Math.max(0,bar?.getBoundingClientRect().bottom||0);
+  if(activePage==="connectors-page"){
+    const navigation=field("connector-navigation");
+    const rect=navigation.getBoundingClientRect();
+    if(!navigation.hidden&&rect.height>0&&rect.top<=top+1)top=Math.max(top,rect.bottom);
+  }
+  return top+8;
 }
 function preserveViewport(change,{closing=null,returnTo=null}={}){
   if(viewportMutationDepth)return change();
@@ -1056,6 +1062,7 @@ field("delivery-retention").onsubmit=report(async()=>{
 });
 let connectorKinds=[];
 let connectorLoad=0,connectorStatusLoad=0,connectorSignature="",connectorItems=[];
+let connectorTabScope=null,activeConnectorTab="overview";
 let connectorEditPanel=null,classifierEditPanel=null,connectorScheduler=null,connectorClassifier=null,classifierSignature="";
 let readCollectionDraft=null;
 const authorDrafts=new Map();
@@ -1172,6 +1179,8 @@ async function connectors() {
   create.disabled=true;
   connectorKinds=[];
   const panel=field("connector-list");panel.replaceChildren();
+  field("connector-navigation").hidden=true;closeConnectorFinder();
+  field("connectors-page").dataset.connectorTab="overview";
   field("connector-editor").replaceChildren();connectorEditPanel=null;classifierEditPanel=null;
   quietText(panel,"Loading connector catalogue…");
   let data;
@@ -1705,6 +1714,87 @@ function closeClassifierEditor(){
 function connectorProviderName(kind){
   return ({twitter:"X / Twitter",youtube:"YouTube",rss:"RSS",pubmed:"PubMed"})[kind]||humanLabel(kind);
 }
+// Tabs are a presentation-only projection over the same live connector cards.
+function connectorTabKey(){return "docsrc-connector-tab:"+undoScope();}
+function configuredConnectorTabs(){
+  const configured=new Set(connectorItems.map(item=>item.definition.kind));
+  const kinds=["twitter","youtube","rss","pubmed"].filter(kind=>configured.delete(kind));
+  return ["overview",...kinds,...[...configured].sort()];
+}
+function applyConnectorTab(){
+  field("connectors-page").dataset.connectorTab=activeConnectorTab;
+  for(const control of field("connector-tabs").querySelectorAll("[data-connector-tab]")){
+    const selected=control.dataset.connectorTab===activeConnectorTab;
+    control.setAttribute("aria-selected",String(selected));control.tabIndex=selected?0:-1;
+  }
+  field("connector-list").setAttribute("aria-labelledby","connector-tab-"+activeConnectorTab);
+  for(const card of field("connector-list").querySelectorAll(":scope > .connector-card"))
+    card.hidden=activeConnectorTab!=="overview"&&card.dataset.connectorKind!==activeConnectorTab;
+}
+function selectConnectorTab(kind,{scroll=true}={}){
+  if(!configuredConnectorTabs().includes(kind))throw Error("This connector is no longer configured.");
+  if(kind===activeConnectorTab)return;
+  if(kind!=="overview"){
+    const editor=connectorEditPanel?.isConnected?connectorEditPanel.closest(".connector-card"):null;
+    if(classifierEditPanel?.isConnected||editor&&editor.dataset.connectorKind!==kind||
+        [...authorDrafts.values()].some(draft=>draft.panel.closest(".connector-card")?.dataset.connectorKind!==kind))
+      throw Error("Save or cancel the open settings before switching connectors.");
+  }
+  activeConnectorTab=kind;
+  try{localStorage.setItem(connectorTabKey(),kind);}catch{/* Private browsing may disable storage. */}
+  applyConnectorTab();
+  closeConnectorFinder();
+  if(scroll)window.scrollTo({top:0,behavior:"auto"});
+}
+function renderConnectorNavigation(){
+  const scope=undoScope(),kinds=configuredConnectorTabs(),tabs=field("connector-tabs");
+  if(connectorTabScope!==scope){
+    connectorTabScope=scope;activeConnectorTab="overview";
+    try{activeConnectorTab=localStorage.getItem(connectorTabKey())||"overview";}catch{}
+  }
+  if(!kinds.includes(activeConnectorTab)){
+    activeConnectorTab="overview";
+    try{localStorage.setItem(connectorTabKey(),activeConnectorTab);}catch{}
+  }
+  const signature=JSON.stringify(kinds);
+  if(tabs.dataset.signature!==signature){
+    const focused=tabs.contains(document.activeElement);
+    tabs.dataset.signature=signature;tabs.replaceChildren();
+    for(const kind of kinds){
+      const control=button(tabs,kind==="overview"?"Overview":connectorProviderName(kind),()=>selectConnectorTab(kind));
+      control.id="connector-tab-"+kind;control.dataset.connectorTab=kind;
+      control.setAttribute("role","tab");control.setAttribute("aria-controls","connector-list");
+      if(kind!=="overview")control.prepend(connectorProviderIcon(kind));
+    }
+    if(focused)tabs.querySelector('[data-connector-tab="'+activeConnectorTab+'"]')?.focus({preventScroll:true});
+  }
+  field("connector-navigation").hidden=false;
+  field("connector-source-finder").disabled=!connectorItems.length;
+  applyConnectorTab();
+  if(!field("connector-source-options").hidden)renderConnectorFinder();
+}
+field("connector-tabs").onkeydown=event=>{
+  if(!["ArrowLeft","ArrowRight","Home","End"].includes(event.key))return;
+  const kinds=configuredConnectorTabs(),index=kinds.indexOf(activeConnectorTab);
+  const next=event.key==="Home"?0:event.key==="End"?kinds.length-1:
+    (index+(event.key==="ArrowRight"?1:-1)+kinds.length)%kinds.length;
+  event.preventDefault();
+  void report(()=>{
+    selectConnectorTab(kinds[next]);
+    field("connector-tab-"+kinds[next]).focus({preventScroll:true});
+  })(event);
+};
+// Keep jump targets and viewport anchoring below the actual sticky navigation,
+// including a wrapped tab row on narrow screens.
+const connectorNavigationResize=new ResizeObserver(()=>{
+  const page=field("connectors-page"),nav=field("connector-navigation"),bar=document.querySelector(".topbar");
+  const top=getComputedStyle(bar).position==="sticky"?bar.offsetHeight:0;
+  page.style.setProperty("--connector-sticky-top",top+"px");
+  page.style.setProperty("--connector-nav-height",nav.offsetHeight+"px");
+});
+connectorNavigationResize.observe(field("connector-navigation"));
+connectorNavigationResize.observe(document.querySelector(".topbar"));
+
 function updateConnectorCreate(){
   const create=field("connector-new");
   const available=connectorKinds.some(kind=>!connectorItems.some(item=>item.definition.kind===kind.kind));
@@ -2294,7 +2384,7 @@ function renderCollectionReliability(items){
   panel.title="Discovered item revisions across all configured connectors in this collection, including paused connectors.";
 }
 function renderConnectorsContent(items,force=false){
-  connectorItems=items;renderCollectionReliability(items);
+  connectorItems=items;renderCollectionReliability(items);renderConnectorNavigation();
   // Never destroy a live inline form during the 1.5-second status refresh.
   // The last fetched snapshot is rendered as soon as the draft closes.
   if(connectorEditPanel?.isConnected&&connectorEditPanel.querySelector("form")||authorDrafts.size&&!force)return;
@@ -2314,8 +2404,10 @@ function renderConnectorsContent(items,force=false){
   panel.replaceChildren();
   for(const item of items) {
     const row=append(panel,"section","");row.dataset.undoKey="connector:"+item.generation;row.dataset.generation=item.generation;
-    row.classList.add("connector-card");
+    row.classList.add("connector-card");row.dataset.connectorKind=item.definition.kind;
+    row.hidden=activeConnectorTab!=="overview"&&activeConnectorTab!==item.definition.kind;
     const {header:connectorHeader,identity:states}=panelHeading(row,connectorProviderName(item.definition.kind));
+    states.prepend(connectorProviderIcon(item.definition.kind));
     const progress=item.progress||{},localBusy=connectorBusy.has(item.generation);
     const running=["discovering","admitting"].includes(progress.phase);
     const definition=item.definition,twitter=definition.kind==="twitter"&&Array.isArray(item.authors);
@@ -2819,6 +2911,7 @@ function connectorEditor(item,host=null,before=null) {
       ++connectorStatusLoad;
       connectorItems=[...connectorItems.filter(x=>x.id!==saved.id),saved];
       closeConnectorEditor();
+      if(!item&&activeConnectorTab!=="overview")selectConnectorTab(saved.definition.kind);
       try{await refreshConnectors();}catch{/* committed result already shown */}
       field("status").textContent=saved.pending_configuration?"Connector configuration queued.":"Connector configuration saved.";
     }finally{
@@ -3970,16 +4063,23 @@ function sourceRate(value){
 }
 async function visitSourcePreferences(target){
   closeSourceMenu();
-  if(target.kind==="twitter")connectorAuthorFilters.set(target.generation,"all");
+  if(activePage!=="connectors-page")await showPage("connectors-page");
+  focusConnectorSource(target);
+}
+function focusConnectorSource(target){
+  const item=connectorItems.find(i=>i.generation===target.generation&&i.definition.kind===target.kind);
+  if(!item)throw Error("The monitored source is no longer configured.");
+  selectConnectorTab(target.kind,{scroll:false});
   const watchMember=["twitter","youtube"].includes(target.kind)&&target.author_key;
-  if(watchMember)openPausedAuthors.add(target.generation);
-  await showPage("connectors-page");
+  if(watchMember&&target.kind==="twitter"&&connectorAuthorFilters.get(target.generation)&&connectorAuthorFilters.get(target.generation)!=="all"){
+    connectorAuthorFilters.set(target.generation,"all");renderConnectors(connectorItems,true);
+  }
   const connector=[...field("connector-list").querySelectorAll("[data-generation]")].find(r=>r.dataset.generation===target.generation);
   const row=watchMember?[...connector?.querySelectorAll("[data-author]")||[]].find(r=>
     target.kind==="youtube"?r.dataset.author===target.author_key:r.dataset.author.toLowerCase()===target.author_key.toLowerCase()):connector;
-  if(!row)throw Error("The monitored source is no longer configured.");
+  if(!row||row.hasAttribute("data-undo-pending"))throw Error("The monitored source is no longer available; check its configuration or undo the pending removal.");
   const paused=row.closest("details.paused-authors");
-  if(paused)paused.open=true;
+  if(paused){paused.open=true;openPausedAuthors.add(target.generation);}
   const edit=row.querySelector(".author-edit-trigger,.panel-toggle");
   row.scrollIntoView({block:"start",behavior:"auto"});
   if(target.kind==="rss"&&target.author_key&&edit){
@@ -7218,30 +7318,36 @@ function sourceEndpointBrand(endpoint){
   }
   return endpoint.platform;
 }
-function sourceEndpointIcon(endpoint,metadata){
-  const brand=sourceEndpointBrand(endpoint),platform=brand==="substack"?"Substack":sourcePlatforms[brand]||brand;
-  const svg=()=>{
-    const el=document.createElementNS("http://www.w3.org/2000/svg","svg");
-    el.setAttribute("viewBox","0 0 24 24");el.setAttribute("role","img");el.setAttribute("aria-label",platform);
-    el.classList.add("source-platform-icon");
-    const path=document.createElementNS(el.namespaceURI,"path");
-    const marks={
-      twitter:["M18.901 1.153h3.68l-8.04 9.19L24 22.846h-7.406l-5.8-7.584-6.64 7.584H.47l8.6-9.835L0 1.154h7.594l5.243 6.932ZM17.61 20.644h2.039L6.488 3.24H4.3Z","currentColor"],
-      youtube:["M23.5 6.2a3 3 0 0 0-2.1-2.1C19.5 3.6 12 3.6 12 3.6S4.5 3.6 2.6 4.1A3 3 0 0 0 .5 6.2C0 8.1 0 12 0 12s0 3.9.5 5.8a3 3 0 0 0 2.1 2.1c1.9.5 9.4.5 9.4.5s7.5 0 9.4-.5a3 3 0 0 0 2.1-2.1c.5-1.9.5-5.8.5-5.8s0-3.9-.5-5.8ZM9.6 15.6V8.4L15.8 12Z","#ff0033"],
-      substack:["M1.46 0h21.08v2.84H1.46zM1.46 5.41h21.08v2.83H1.46zM1.46 10.81h21.08V24L12 18.11 1.46 24z","#ff6719"],
-      rss:["M3 2v3c8.84 0 16 7.16 16 16h3C22 10.51 13.49 2 3 2Zm0 6v3c5.52 0 10 4.48 10 10h3C16 13.82 10.18 8 3 8Zm2.5 8a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5Z","currentColor"],
-      pubmed:["M10 2a8 8 0 1 0 4.9 14.32L21 22l2-2-6.1-5.68A8 8 0 0 0 10 2Zm0 3a5 5 0 1 1 0 10 5 5 0 0 1 0-10Z","currentColor"]
-    };
-    const mark=marks[brand]||marks.rss;
-    path.setAttribute("d",mark[0]);path.setAttribute("fill",mark[1]);path.setAttribute("fill-rule","evenodd");el.append(path);
-    return el;
+function sourcePlatformIcon(brand){
+  const platform=brand==="substack"?"Substack":sourcePlatforms[brand]||brand;
+  const el=document.createElementNS("http://www.w3.org/2000/svg","svg");
+  el.setAttribute("viewBox","0 0 24 24");el.setAttribute("role","img");el.setAttribute("aria-label",platform);
+  el.classList.add("source-platform-icon");
+  const path=document.createElementNS(el.namespaceURI,"path");
+  const marks={
+    twitter:["M18.901 1.153h3.68l-8.04 9.19L24 22.846h-7.406l-5.8-7.584-6.64 7.584H.47l8.6-9.835L0 1.154h7.594l5.243 6.932ZM17.61 20.644h2.039L6.488 3.24H4.3Z","currentColor"],
+    youtube:["M23.5 6.2a3 3 0 0 0-2.1-2.1C19.5 3.6 12 3.6 12 3.6S4.5 3.6 2.6 4.1A3 3 0 0 0 .5 6.2C0 8.1 0 12 0 12s0 3.9.5 5.8a3 3 0 0 0 2.1 2.1c1.9.5 9.4.5 9.4.5s7.5 0 9.4-.5a3 3 0 0 0 2.1-2.1c.5-1.9.5-5.8.5-5.8s0-3.9-.5-5.8ZM9.6 15.6V8.4L15.8 12Z","#ff0033"],
+    substack:["M1.46 0h21.08v2.84H1.46zM1.46 5.41h21.08v2.83H1.46zM1.46 10.81h21.08V24L12 18.11 1.46 24z","#ff6719"],
+    rss:["M3 2v3c8.84 0 16 7.16 16 16h3C22 10.51 13.49 2 3 2Zm0 6v3c5.52 0 10 4.48 10 10h3C16 13.82 10.18 8 3 8Zm2.5 8a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5Z","currentColor"],
+    pubmed:["M10 2a8 8 0 1 0 4.9 14.32L21 22l2-2-6.1-5.68A8 8 0 0 0 10 2Zm0 3a5 5 0 1 1 0 10 5 5 0 0 1 0-10Z","currentColor"]
   };
+  const mark=marks[brand]||marks.rss;
+  path.setAttribute("d",mark[0]);path.setAttribute("fill",mark[1]);path.setAttribute("fill-rule","evenodd");el.append(path);
+  return el;
+}
+function connectorProviderIcon(kind){
+  const icon=sourcePlatformIcon(kind);icon.setAttribute("aria-hidden","true");
+  icon.removeAttribute("role");icon.removeAttribute("aria-label");
+  return icon;
+}
+function sourceEndpointIcon(endpoint,metadata){
+  const brand=sourceEndpointBrand(endpoint);
   if(brand==="rss"&&/^data:image\/(?:png|jpeg|gif|webp|x-icon);base64,[A-Za-z0-9+/=]+$/.test(metadata.icon||"")){
     const img=document.createElement("img");img.className="source-platform-icon";img.alt="Website favicon";
-    img.onerror=()=>img.replaceWith(svg());img.src=metadata.icon;
+    img.onerror=()=>img.replaceWith(sourcePlatformIcon(brand));img.src=metadata.icon;
     return img;
   }
-  return svg();
+  return sourcePlatformIcon(brand);
 }
 function sourceEndpointName(endpoint){
   const metadata=sourceProfile(endpoint);
@@ -7251,6 +7357,125 @@ function sourceEndpointName(endpoint){
   return endpoint.platform==="pubmed"?"PubMed":endpoint.label||sourcePlatforms[endpoint.platform]||endpoint.platform;
 }
 
+// Ranked, collection-scoped finder. Each completion identifies one endpoint,
+// not an ambiguous publisher name shared across multiple platforms.
+let connectorFinderOptions=[],connectorFinderActive=-1,connectorFinderSignature="";
+function connectorFinderEntries(){
+  const entries=[],seen=new Set(),byId=new Map(connectorSourceChoices.map(s=>[s.id,s]));
+  const byLocator=new Map();
+  for(const source of connectorSourceChoices)for(const locator of source.endpoints){
+    const key=locator.startsWith("https://x.com/")?locator.toLowerCase():locator;
+    if(byLocator.has(key)&&byLocator.get(key)!==source)byLocator.set(key,null);
+    else byLocator.set(key,source);
+  }
+  for(const item of connectorItems){
+    const kind=item.definition.kind,provider=connectorProviderName(kind);
+    if(undoPending("connector:"+item.generation))continue;
+    for(const definition of [item.definition,editableConnectorDefinition(item)]){
+      const settings=definition.settings,watch=["twitter","youtube"].includes(kind);
+      const members=watch?settings[watchMemberField(kind)]:[settings];
+      for(const member of members){
+        const locator=kind==="twitter"?member.author_url:kind==="youtube"?youtubeEndpoint(member).locator:
+          kind==="rss"?member.endpoint:member.query;
+        if(!locator)continue;
+        const key=kind==="twitter"?locator.toLowerCase():locator;
+        const identity=item.generation+":"+key;
+        if(seen.has(identity)||watch&&undoPending("author:"+item.generation+":"+locator))continue;
+        seen.add(identity);
+        const source=byId.get(member.source_identity?.id)||byLocator.get(key);
+        const endpoint={platform:kind,locator:kind==="twitter"?key:locator,label:kind==="twitter"?"@"+locator.split("/").pop():locator};
+        const name=kind==="pubmed"?(source?.name||locator):kind==="rss"?(source?.name||sourceEndpointName(endpoint)):sourceEndpointName(endpoint);
+        const profileUrl=sourceEndpointUrl(endpoint);
+        const secondary=[provider,...(source?.name&&source.name!==name?[source.name]:[]),profileUrl].filter((x,i,a)=>x&&x!==name&&a.indexOf(x)===i).join(" · ");
+        entries.push({key:identity,name,secondary,kind,generation:item.generation,author_key:watch?locator:null,
+          terms:[name,provider,locator,profileUrl,endpoint.label,source?.name,...(source?.aliases||[])].filter(Boolean)});
+      }
+    }
+  }
+  return entries;
+}
+function rankedConnectorSources(query){
+  const normalize=value=>sourceLabelKey(value).replace(/^@/,"");
+  const q=normalize(query);
+  if(!q)return [];
+  return connectorFinderEntries().map(entry=>{
+    const rank=Math.min(...entry.terms.map(term=>{
+      const value=normalize(term);
+      return value===q?0:value.startsWith(q)?1:value.includes(q)?2:Infinity;
+    }));
+    return {entry,rank};
+  }).filter(x=>Number.isFinite(x.rank)).sort((a,b)=>a.rank-b.rank||
+    a.entry.name.localeCompare(b.entry.name)||a.entry.secondary.localeCompare(b.entry.secondary)).map(x=>x.entry);
+}
+function closeConnectorFinder(){
+  field("connector-source-options").hidden=true;
+  const input=field("connector-source-finder");
+  input.setAttribute("aria-expanded","false");input.removeAttribute("aria-activedescendant");
+  connectorFinderActive=-1;connectorFinderSignature="";
+}
+function highlightConnectorSource(index){
+  connectorFinderActive=index;
+  const list=field("connector-source-options"),input=field("connector-source-finder");
+  const options=list.querySelectorAll('[role="option"]');
+  options.forEach((option,i)=>option.setAttribute("aria-selected",String(i===index)));
+  const active=options[index];
+  if(active){
+    input.setAttribute("aria-activedescendant",active.id);
+    // Scroll the options list, never the page underneath the sticky finder.
+    const top=active.offsetTop,bottom=top+active.offsetHeight;
+    if(top<list.scrollTop)list.scrollTop=top;
+    else if(bottom>list.scrollTop+list.clientHeight)list.scrollTop=bottom-list.clientHeight;
+  }else input.removeAttribute("aria-activedescendant");
+}
+function chooseConnectorSource(entry){
+  const current=connectorFinderEntries().find(item=>item.key===entry.key);
+  if(!current){renderConnectorFinder();throw Error("The monitored source is no longer configured.");}
+  focusConnectorSource(current);
+  field("connector-source-finder").value="";closeConnectorFinder();
+}
+function renderConnectorFinder(){
+  const input=field("connector-source-finder"),list=field("connector-source-options");
+  if(!input.value.trim()||input.disabled){closeConnectorFinder();return;}
+  const matches=rankedConnectorSources(input.value);
+  const next=matches.slice(0,16),signature=JSON.stringify([next,matches.length]);
+  if(signature===connectorFinderSignature&&!list.hidden)return;
+  const previous=connectorFinderOptions[connectorFinderActive]?.key;
+  connectorFinderOptions=next;connectorFinderSignature=signature;
+  list.replaceChildren();
+  next.forEach((entry,i)=>{
+    const option=append(list,"div","");option.className="model-option";option.id=list.id+"-"+i;
+    option.setAttribute("role","option");option.setAttribute("aria-selected","false");
+    option.append(connectorProviderIcon(entry.kind));
+    const labels=append(option,"div","");
+    append(labels,"strong",entry.name);append(labels,"span",entry.secondary).className="muted";
+    option.addEventListener("mousedown",event=>event.preventDefault());
+    option.onclick=report(()=>chooseConnectorSource(entry));
+  });
+  if(!next.length)quietText(list,"No matching monitored sources.");
+  else if(matches.length>next.length)quietText(list,formatNumber(matches.length)+" matches · type to narrow");
+  list.hidden=false;input.setAttribute("aria-expanded","true");
+  highlightConnectorSource(next.findIndex(entry=>entry.key===previous));
+}
+const connectorFinder=field("connector-source-finder");
+connectorFinder.addEventListener("focus",renderConnectorFinder);
+connectorFinder.addEventListener("input",renderConnectorFinder);
+connectorFinder.addEventListener("blur",closeConnectorFinder);
+clearableSearch(connectorFinder,()=>{});
+connectorFinder.onkeydown=event=>{
+  if(event.key==="Escape"){event.preventDefault();closeConnectorFinder();return;}
+  if(event.key==="ArrowDown"||event.key==="ArrowUp"){
+    event.preventDefault();if(field("connector-source-options").hidden)renderConnectorFinder();
+    const n=connectorFinderOptions.length;
+    if(n&&!field("connector-source-options").hidden)highlightConnectorSource(connectorFinderActive<0?(event.key==="ArrowDown"?0:n-1):
+      (connectorFinderActive+(event.key==="ArrowDown"?1:-1)+n)%n);
+  }else if(event.key==="Enter"){
+    event.preventDefault();void report(()=>{
+      const match=connectorFinderOptions[connectorFinderActive]|| (connectorFinderOptions.length===1?connectorFinderOptions[0]:null);
+      if(match&&!field("connector-source-options").hidden)chooseConnectorSource(match);
+      else renderConnectorFinder();
+    })(event);
+  }
+};
 const sourceKinds={unknown:"Unspecified",person:"Person",publication:"Publication",organization:"Organization",search:"Saved search"};
 const sourceEndpointStatus={monitoring:"Monitoring enabled",paused:"Paused",pending:"Pending configuration",removed:"No longer monitored"};
 const sourceLabelKey=value=>value.normalize("NFKC").trim().toLowerCase();
