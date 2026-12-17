@@ -6,21 +6,20 @@ from datetime import datetime, timedelta
 import json
 import re
 from typing import Literal
-from urllib.parse import urlsplit
 
-from pydantic import Field, model_validator
+from pydantic import Field, ValidationInfo, model_validator
 
-from docsrc.acquisition.media_native import CAPTION_LANGUAGE
+from docsrc.acquisition.media_native import CAPTION_LANGUAGE, resolve_youtube_channel
+from docsrc.acquisition.author_urls import YOUTUBE_CHANNEL_ID as CHANNEL_ID, YOUTUBE_HOST as HOST, youtube_channel_locator
+from docsrc.acquisition.native_io import conversion_budget
 from docsrc.core.admission_policy import PolicyOverride, SourcePolicy, legacy_override
 from docsrc.core.models import AcquisitionRequest, AdmissionPolicy, Artifact, DocumentMetadata, SourceIdentity, fingerprint
 from .base import Config, Discovery, PollContext, PollResult
 from .rss import ATOM, MAX_FEED, _bounded, _text, feed_nodes
 import xml.etree.ElementTree as ET
 
-HOST = "www.youtube.com"
 YT = "{http://www.youtube.com/xml/schemas/2015}"
 MEDIA = "{http://search.yahoo.com/mrss/}"
-CHANNEL_ID = re.compile(r"UC[A-Za-z0-9_-]{22}")
 VIDEO_ID = re.compile(r"[A-Za-z0-9_-]{11}")
 MAX_SEEN = 1000
 DEFAULT_CAPTION_DELAY = 30 * 3600
@@ -30,17 +29,11 @@ REPLAY_RETRY_WINDOW = timedelta(days=7)
 
 
 def channel_id(value: str) -> str:
-    """Only immutable channel IDs (or exact ID-based channel URLs)."""
-    value = value.strip()
-    if CHANNEL_ID.fullmatch(value):
-        return value
-    url = urlsplit(value)
-    if (url.scheme == "https" and url.netloc in ("youtube.com", HOST)
-            and not url.query and not url.fragment and url.path.startswith("/channel/")):
-        candidate = url.path.removeprefix("/channel/").removesuffix("/")
-        if CHANNEL_ID.fullmatch(candidate):
-            return candidate
-    raise ValueError("expected a UC channel ID or https://www.youtube.com/channel/UC... URL")
+    """Stored and scheduled channel identities must be resolved, not handles."""
+    locator = youtube_channel_locator(value)
+    if CHANNEL_ID.fullmatch(locator):
+        return locator
+    raise ValueError("YouTube channel URLs must be resolved before storage")
 
 
 def channel_key(value: str) -> str:
@@ -70,8 +63,9 @@ class YouTubeChannel(Config):
         return parent.resolve(self.policy if self.policy is not None else legacy_override(self.admission))
 
     @model_validator(mode="after")
-    def valid(self) -> YouTubeChannel:
-        self.channel_id = channel_id(self.channel_id)
+    def valid(self, info: ValidationInfo) -> YouTubeChannel:
+        self.channel_id = (youtube_channel_locator(self.channel_id)
+            if (info.context or {}).get("resolve_channel_urls") else channel_id(self.channel_id))
         if self.language is not None and not CAPTION_LANGUAGE.fullmatch(self.language):
             raise ValueError("invalid caption language")
         if any(ord(c) < 32 and c not in "\n\t\r" for c in self.monitoring_reason):
@@ -105,6 +99,19 @@ class YouTubeSettings(Config):
                self.min_interval_seconds <= a.poll_interval_seconds <= self.max_interval_seconds for a in self.channels):
             raise ValueError("channel polling override must be within connector interval bounds")
         return self
+
+
+def resolve_channels(config: YouTubeSettings) -> dict:
+    """Pure I/O for a complete configuration; return canonical settings or fail atomically."""
+    with conversion_budget(90):
+        channels = [
+            channel.model_copy(update={"channel_id":resolve_youtube_channel(channel.channel_id)})
+            if not CHANNEL_ID.fullmatch(channel.channel_id) else channel
+            for channel in config.channels
+        ]
+    # Revalidate after URL aliases have been resolved, including duplicate IDs.
+    settings = {**config.model_dump(mode="json"),"channels":[a.model_dump(mode="json") for a in channels]}
+    return YouTubeSettings.model_validate(settings).model_dump(mode="json")
 
 
 def _date(text: str) -> datetime:

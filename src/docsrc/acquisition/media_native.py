@@ -2,13 +2,16 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 from pathlib import Path
 import re
 from typing import Callable
 from urllib.parse import parse_qs, urlsplit
 
 from docsrc.core.commands import CoreError
-from .native_io import run
+from .native_io import bounded_stdout, require, run
+from .author_urls import YOUTUBE_CHANNEL_ID, youtube_channel_locator
 from .network import clean_url
 
 
@@ -17,7 +20,7 @@ VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".webm", ".m4v", ".avi"}
 AUDIO_COMMAND_EXTS = AUDIO_EXTS | VIDEO_EXTS
 CAPTION_LANGUAGE = re.compile(r"[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*")
 
-# Only the explicit video ID is passed to the trusted downloader. Ignore
+# Only validated canonical video/channel locators reach the trusted downloader. Ignore
 # ambient configuration, cookies, proxies, plugins and remote executable components.
 YTDLP = (
     "yt-dlp", "--ignore-config", "--no-playlist", "--skip-download",
@@ -39,6 +42,36 @@ class YouTubeReplayPending(CoreError):
 def require_completed_video(metadata: dict) -> None:
     if metadata.get("live_status") not in {"not_live", "was_live"} or metadata.get("is_live") is True:
         raise YouTubeReplayPending("waiting for YouTube to confirm a completed video or livestream replay")
+
+
+def resolve_youtube_channel(locator: str) -> str:
+    """Resolve only public channel-level metadata; never enumerate or download videos."""
+    target = youtube_channel_locator(locator)
+    if YOUTUBE_CHANNEL_ID.fullmatch(target):
+        return target
+    require("yt-dlp", "Install current yt-dlp to resolve YouTube channel URLs.")
+    flags = [arg for arg in YTDLP if arg != "--no-playlist"]
+    # The about tab exists even for livestream-only and empty channels.
+    # Playlist index zero requests metadata without processing video entries.
+    try:
+        with tempfile.TemporaryDirectory(prefix="docsrc-channel-") as folder:
+            scratch = Path(folder)
+            raw = bounded_stdout([*flags, "--use-extractors", "youtube:tab",
+                "--flat-playlist", "--playlist-items", "0", "--dump-single-json",
+                "--no-warnings", "--", target + "/about"],
+                timeout=30, limit=1024*1024, env=dict(os.environ, YTDLP_NO_PLUGINS="1"),
+                cwd=scratch, watch_directory=scratch, file_budget=1024*1024)
+        info = json.loads(raw)
+        sid = info.get("channel_id") if isinstance(info, dict) else None
+        if (not isinstance(sid, str) or not YOUTUBE_CHANNEL_ID.fullmatch(sid)
+                or info.get("_type") != "playlist"):
+            raise ValueError("missing verified channel metadata")
+        canonical = info.get("channel_url")
+        if canonical and youtube_channel_locator(canonical) != sid:
+            raise ValueError("channel metadata identity mismatch")
+        return sid
+    except (CoreError, OSError, ValueError, TypeError) as exc:
+        raise CoreError("Could not resolve the YouTube channel URL. Retry or supply its UC channel ID.") from exc
 
 
 def video_id(locator: str) -> str:

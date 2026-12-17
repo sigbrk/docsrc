@@ -955,7 +955,7 @@ serve(state,0,authentication="required")
         self.assertEqual(self.http("GET","/api/v2/connectors",headers=self.bearer())[0],403)
         self.login()
         catalogue=self.owner_call("GET","/api/v2/connectors")
-        self.assertEqual({k["kind"] for k in catalogue["kinds"]},{"rss","pubmed","twitter"})
+        self.assertEqual({k["kind"] for k in catalogue["kinds"]},{"rss","pubmed","twitter","youtube"})
         heartbeat=self.owner_call("GET","/api/v2/connectors/status")["scheduler"]
         self.assertEqual(set(heartbeat),{"last_check","last_completed_check","checking","delayed","error_code"})
         self.assertFalse(heartbeat["delayed"])
@@ -974,6 +974,27 @@ serve(state,0,authentication="required")
         self.assertNotIn("id",created["definition"])
         self.assertNotIn("label",created["definition"])
         self.assertEqual(self.owner_call("GET","/api/v2/connectors")["items"][0]["last_attempt"],None)
+
+    def test_connector_channel_url_resolution_runs_on_io_worker(self):
+        launcher="""import sys, threading
+from pathlib import Path
+from docsrc.connectors import youtube
+from docsrc.server.runtime import serve
+def resolve(locator):
+    assert threading.current_thread().name.startswith("docsrc-io")
+    assert locator=="https://www.youtube.com/@TraderXO"
+    return "UC"+"a"*22
+youtube.resolve_youtube_channel=resolve
+serve(Path(sys.argv[1]),0,authentication="required")
+"""
+        self.start(launcher=launcher)
+        self.login()
+        definition={"kind":"youtube","settings":{"channels":[
+            {"channel_id":"https://www.youtube.com/@TraderXO/streams?si=x#top"}]}}
+        saved=self.owner_call("POST","/api/v2/connectors/configure",{"definition":definition})
+        self.assertFalse(saved["enabled"])
+        self.assertEqual(saved["definition"]["settings"]["channels"][0]["channel_id"],"UC"+"a"*22)
+        self.assertEqual(self.owner_call("GET","/api/v2/connectors")["items"][0]["definition"],saved["definition"])
 
     def test_owner_settings_metadata_and_recovery_controls(self):
         self.start()

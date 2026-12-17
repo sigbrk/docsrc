@@ -531,7 +531,38 @@ class Scheduler:
                 if r["collection"] in actor.collections and actor.can_manage_identity and actor.can_review]
 
     def configure(self,actor: Actor,definition: ScheduleDefinition,*,expected_revision: int | None=None) -> dict:
+        return run_inline(self.configure_steps(actor,definition,expected_revision=expected_revision))
+
+    def configure_steps(self,actor: Actor,definition: ScheduleDefinition,*,expected_revision: int | None=None):
         self._owner(actor,definition.collection)
+        if definition.kind=="youtube":
+            from .youtube import CHANNEL_ID, YouTubeSettings, resolve_channels
+            config=YouTubeSettings.model_validate(definition.settings,context={"resolve_channel_urls":True})
+            if any(not CHANNEL_ID.fullmatch(channel.channel_id) for channel in config.channels):
+                # Avoid network work for an unauthorized/stale configuration, and
+                # bind the asynchronous lookup to the original connector generation.
+                adapter=self.registry.get(definition.kind)
+                if adapter is None or definition.initial_mode not in adapter.start_modes:
+                    raise ValueError("unsupported connector or initial window")
+                if not self.db.execute("SELECT 1 FROM collections WHERE id=?",(definition.collection,)).fetchone():
+                    raise CoreError("unknown connector collection")
+                if len(_json(definition.model_dump(mode="json")).encode())>MAX_CONFIG_BYTES:
+                    raise ValueError("connector configuration exceeds budget")
+                prior=self.db.execute("SELECT generation FROM connector_instances WHERE id=?",(definition.id,)).fetchone()
+                generation=prior["generation"] if prior else None
+                if prior:
+                    row=self._row(definition.id)
+                    pending=_poll_counts(row["counts"]).get("pending_configuration")
+                    if expected_revision!=(pending["revision"] if pending else row["config_revision"]):
+                        raise Conflict("connector revision changed; inspect before editing")
+                elif expected_revision is not None:
+                    raise Conflict("connector does not exist")
+                settings=yield IO(lambda:resolve_channels(config))
+                self._owner(actor,definition.collection)
+                current=self.db.execute("SELECT generation FROM connector_instances WHERE id=?",(definition.id,)).fetchone()
+                if (current["generation"] if current else None)!=generation:
+                    raise Conflict("connector changed during channel lookup; inspect before editing")
+                definition=definition.model_copy(update={"settings":settings})
         return self._configure(definition,expected_revision=expected_revision)
 
     def _configure(self,definition: ScheduleDefinition,*,expected_revision: int | None=None) -> dict:

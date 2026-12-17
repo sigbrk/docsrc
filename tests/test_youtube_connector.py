@@ -6,10 +6,12 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from docsrc.acquisition.author_urls import youtube_channel_locator
 from docsrc.connectors.base import ScheduleDefinition
 from docsrc.connectors.scheduler import Scheduler
 from docsrc.connectors.youtube import YouTubeSettings
-from docsrc.core.commands import LOCAL_OWNER
+from docsrc.core.commands import LOCAL_OWNER, Conflict, CoreError
+from docsrc.core.io_steps import IO
 from docsrc.core.installation import initialize, open_installation
 from docsrc.core.library import Library
 from docsrc.core.models import AdmissionPolicy
@@ -174,6 +176,85 @@ class YouTubeTest(unittest.TestCase):
             self.statuses[ONE]="was_live"
             self.assertEqual(poll(A)["counts"],{"replayed":0,"saved":1})
             self.assertEqual({r["external_id"] for r in lib.list(LOCAL_OWNER)},{ONE,TWO,THREE})
+
+    def test_channel_url_normalization(self):
+        for value, expected in (
+                (A, A),
+                ("https://youtube.com/channel/"+A+"/streams?options=x#top", A),
+                (" https://www.youtube.com/@TraderXO/streams?si=x#top ", "https://www.youtube.com/@TraderXO"),
+                ("youtube.com/@TraderXO/videos?options=https://example.org", "https://www.youtube.com/@TraderXO"),
+                ("https://m.youtube.com/c/Fixture/videos/", "https://www.youtube.com/c/Fixture"),
+                ("http://youtube.com/user/Fixture/about", "https://www.youtube.com/user/Fixture")):
+            with self.subTest(value=value):
+                self.assertEqual(youtube_channel_locator(value),expected)
+        for value in ("https://youtube.com.evil/@fixture","https://youtube.com/watch?v=fixture",
+                      "https://youtu.be/fixture","https://youtube.com/playlist?list=fixture",
+                      "https://youtube.com/@fixture/status/a","https://youtube.com/@fixture%2fstreams",
+                      "https://youtube.com/@fixture/../streams","https://user@youtube.com/@fixture"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                youtube_channel_locator(value)
+
+    def test_configure_resolves_handle_once_and_persists_canonical_id(self):
+        metadata={"_type":"playlist","id":A,"channel_id":A,
+                  "channel_url":"https://www.youtube.com/channel/"+A,"entries":[]}
+        definition=self.definition()
+        definition.settings["channels"][0]["channel_id"]="https://youtube.com/@TraderXO/streams?si=x#top"
+        definition.settings["channels"][1]["channel_id"]="https://youtube.com/channel/"+B+"/videos?si=y"
+        with open_installation(self.state) as (installation,db), patch(
+                "docsrc.acquisition.media_native.require"), patch(
+                "docsrc.acquisition.media_native.bounded_stdout",return_value=json.dumps(metadata).encode()) as probe:
+            scheduler=Scheduler(Library(installation,db),get=self.get,clock=lambda:self.now)
+            saved=scheduler.configure(LOCAL_OWNER,definition)
+            self.assertFalse(saved["enabled"])
+            self.assertEqual([x["channel_id"] for x in saved["definition"]["settings"]["channels"]],[A,B])
+            self.assertEqual(probe.call_count,1)
+            argv=probe.call_args.args[0]
+            self.assertEqual(argv[-1],"https://www.youtube.com/@TraderXO/about")
+            for flag in ("--ignore-config","--skip-download","--no-cookies","--flat-playlist"):
+                self.assertIn(flag,argv)
+            self.assertEqual(argv[argv.index("--playlist-items")+1],"0")
+            reread=scheduler.configure(LOCAL_OWNER,ScheduleDefinition.model_validate(saved["definition"]),
+                                       expected_revision=saved["revision"])
+            self.assertEqual(reread["revision"],saved["revision"])
+            self.assertEqual(probe.call_count,1)
+
+    def test_failed_or_duplicate_resolution_is_atomic(self):
+        definition=self.definition()
+        definition.settings["channels"][0]["channel_id"]="https://youtube.com/@fixture"
+        definition.settings["channels"][1]["channel_id"]="https://youtube.com/c/other"
+        with open_installation(self.state) as (installation,db):
+            scheduler=Scheduler(Library(installation,db),get=self.get,clock=lambda:self.now)
+            with patch("docsrc.connectors.youtube.resolve_youtube_channel",return_value=A):
+                with self.assertRaisesRegex(ValueError,"duplicate watched channel"):
+                    scheduler.configure(LOCAL_OWNER,definition)
+            self.assertEqual(scheduler.list(LOCAL_OWNER),[])
+            for metadata in ({"_type":"video","channel_id":A},
+                             {"_type":"playlist","channel_id":"invalid"},
+                             {"_type":"playlist","channel_id":A,"channel_url":"https://youtube.com/channel/"+B}):
+                with patch("docsrc.acquisition.media_native.require"), patch(
+                        "docsrc.acquisition.media_native.bounded_stdout",return_value=json.dumps(metadata).encode()):
+                    with self.assertRaisesRegex(CoreError,"Could not resolve"):
+                        scheduler.configure(LOCAL_OWNER,definition)
+                self.assertEqual(scheduler.list(LOCAL_OWNER),[])
+
+    def test_configuration_lookup_cannot_overwrite_concurrent_edit(self):
+        with open_installation(self.state) as (installation,db):
+            scheduler=Scheduler(Library(installation,db),get=self.get,clock=lambda:self.now)
+            definition=self.definition()
+            saved=scheduler.configure(LOCAL_OWNER,definition)
+            proposed=self.definition()
+            proposed.settings["channels"][1]["channel_id"]="https://youtube.com/@fixture"
+            steps=scheduler.configure_steps(LOCAL_OWNER,proposed,expected_revision=saved["revision"])
+            pending=next(steps)
+            self.assertIsInstance(pending,IO)
+            with patch("docsrc.connectors.youtube.resolve_youtube_channel",return_value=B):
+                resolved=pending.work()
+            definition.settings["caption_delay_seconds"]=3600
+            updated=scheduler.configure(LOCAL_OWNER,definition,expected_revision=saved["revision"])
+            with self.assertRaises(Conflict):
+                steps.send(resolved)
+            self.assertEqual(scheduler.list(LOCAL_OWNER)[0]["revision"],updated["revision"])
+            self.assertEqual(scheduler.list(LOCAL_OWNER)[0]["definition"]["settings"]["caption_delay_seconds"],3600)
 
     def test_bad_channel_and_feed_identity(self):
         for value in ("@example", "https://youtube.com.evil/channel/"+A):

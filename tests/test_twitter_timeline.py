@@ -13,7 +13,7 @@ from unittest.mock import patch
 from urllib.parse import parse_qs,urlsplit
 
 from docsrc.acquisition.dispatch import produce, url_profile
-from docsrc.acquisition.tweet_timeline import author_handle,fetch_page
+from docsrc.acquisition.tweet_timeline import author_handle,fetch_page,provider_author_url
 from docsrc.cli import parser,execute
 from docsrc.connectors.base import ScheduleDefinition
 from docsrc.connectors.scheduler import Scheduler
@@ -87,7 +87,7 @@ class TimelineTest(unittest.TestCase):
             calls.append((url,size,host))
             return page(node(11,date=BEGIN),node(12,date=NOW),node(13,author="someone_else"),
                         node(14,date=BEGIN-timedelta(seconds=1)),node(15),bottom="opaque+/=?")
-        result=fetch_page("https://twitter.com/Fixture/",begin=BEGIN,end=NOW,count=5,
+        result=fetch_page("https://twitter.com/Fixture/media?token=x#top",begin=BEGIN,end=NOW,count=5,
                           cursor="start+/=",include_replies=True,media="none",get=get)
         self.assertEqual([item.identity.external_id for item in result.items],["11","15"])
         self.assertEqual(result.next_cursor,"opaque+/=?")
@@ -101,8 +101,12 @@ class TimelineTest(unittest.TestCase):
                          {"count":["5"],"cursor":["start+/="],"with_replies":["true"]})
         self.assertTrue(result.items[0].request.tweet_thread)
         self.assertEqual(result.items[0].request.tweet_media,"none")
+        self.assertEqual(author_handle("https://x.com/Fixture/likes?token=x#top"),"fixture")
+        self.assertEqual(provider_author_url("twitter.com/Fixture/with_replies?options=https://example.org"),
+                         "https://x.com/Fixture")
         for bad in ("https://x.com/fixture/status/12","https://x.com/home","https://example.org/fixture",
-                    "https://x.com/fixture?token=x","https://x.com/@fixture"):
+                    "https://x.com/fixture/unsupported","https://x.com/@fixture",
+                    "https://x.com.evil/fixture","https://x.com/fixture%2Fmedia"):
             with self.assertRaises(ValueError):
                 author_handle(bad)
         for payload in (page(node(11),bottom="same"),page(node(11),{**node(11),"created_at":NOW.isoformat()}),

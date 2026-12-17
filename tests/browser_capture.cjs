@@ -181,14 +181,15 @@ async function waitUntil(check, description, timeout=30000) {
     await page.getByRole("button",{name:"Add channel",exact:true}).click();
     assert.equal(await page.locator("#connector-editor").getByRole("checkbox",{name:"Enabled",exact:true}).count(),0);
     const channelIds=["UC"+"a".repeat(22),"UC"+"b".repeat(22),"UC"+"c".repeat(22)];
-    const channelInputs=page.locator("#connector-editor").getByLabel("Channel ID or ID-based channel URL",{exact:true});
-    await channelInputs.nth(0).fill(channelIds[0]);
+    const channelInputs=page.locator("#connector-editor").getByLabel("Channel URL or ID",{exact:true});
+    await channelInputs.nth(0).fill("https://www.youtube.com/channel/"+channelIds[0]+"/streams?si=x#top");
     await channelInputs.nth(1).fill(channelIds[1]);
     await page.getByRole("button",{name:"Save connector",exact:true}).click();
     const ytConnector=page.locator("#connector-list .connector-card").filter({has:page.getByRole("heading",{name:"YouTube",exact:true})});
     await ytConnector.waitFor();
     const ytConfig=()=>cli("connectors","list").items.find(x=>x.id==="reference-youtube");
     assert.equal(ytConfig().enabled,false,"New connectors remain paused");
+    assert.deepEqual(ytConfig().definition.settings.channels.map(c=>c.channel_id),channelIds.slice(0,2));
     assert.deepEqual(ytConfig().definition.settings.channels.map(c=>c.enabled),[true,true]);
     const firstChannel=ytConnector.locator(".watched-author").filter({hasText:channelIds[0]});
     await firstChannel.getByRole("button",{name:"Pause channel",exact:true}).click();
@@ -197,7 +198,7 @@ async function waitUntil(check, description, timeout=30000) {
     const editChannels=ytConnector.locator(".connector-inline-editor");
     assert.equal(await editChannels.getByRole("checkbox",{name:"Enabled",exact:true}).count(),0);
     await editChannels.getByRole("button",{name:"Add channel",exact:true}).click();
-    await editChannels.getByLabel("Channel ID or ID-based channel URL",{exact:true}).nth(2).fill(channelIds[2]);
+    await editChannels.getByLabel("Channel URL or ID",{exact:true}).nth(2).fill(channelIds[2]);
     await editChannels.getByRole("button",{name:"Save connector",exact:true}).click();
     await editChannels.waitFor({state:"detached"});
     assert.deepEqual(ytConfig().definition.settings.channels.map(c=>c.enabled),[false,true,true],
@@ -258,7 +259,7 @@ async function waitUntil(check, description, timeout=30000) {
     assert.equal(await editor.getByLabel("Connector name",{exact:true}).count(),0);
     assert.equal(await editor.getByLabel("ID",{exact:true}).count(),0);
     assert.equal(await editor.getByLabel("Display name (optional)",{exact:true}).count(),0);
-    await page.locator("#connector-editor").getByLabel("Author profile URL",{exact:true}).fill("https://x.com/fixture");
+    await page.locator("#connector-editor").getByLabel("Author profile URL",{exact:true}).fill("https://twitter.com/fixture/media?si=x#top");
     await page.locator("#connector-editor").getByLabel("Download media",{exact:true}).selectOption("none");
     await page.locator("#connector-editor").getByLabel("Replies",{exact:true}).selectOption("selective");
     // Verify the new author form sends only the monitoring reason. Seed an

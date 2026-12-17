@@ -2851,7 +2851,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
     function addChannel(value={},existing=false){
       if(entries.length>=100)throw Error("Maximum 100 channels.");
       const row=append(rows,"fieldset","");append(row,"legend","Watched channel");
-      const id=control(row,"Channel ID or ID-based channel URL",value.channel_id,{required:true,maxLength:2048});id.disabled=existing;
+      const id=control(row,"Channel URL or ID",value.channel_id,{required:true,maxLength:2048});id.disabled=existing;id.placeholder="https://www.youtube.com/@channel";
       const initial=control(row,"Initial collection",value.initial_mode||definition.initial_mode||"from_now",{choices:[["from_now","From now"],["available","Available recent uploads"]]});initial.disabled=existing;
       const interval=control(row,"Poll override (hours)",value.poll_interval_seconds==null?"":value.poll_interval_seconds/3600,{type:"number",min:1/12,max:168});interval.step="any";interval.placeholder="Automatic";
       const lang=control(row,"Caption language override",value.language??"",{maxLength:32});lang.placeholder="Inherit default";

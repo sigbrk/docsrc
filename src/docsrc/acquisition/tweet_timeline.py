@@ -13,10 +13,11 @@ import re
 import time
 from typing import Callable
 from urllib.error import HTTPError
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import urlencode
 
 from docsrc.core.models import AcquisitionRequest, Artifact, DocumentMetadata, SourceIdentity, fingerprint, sha256
 from .tweet_fetch import live_http,LiveTweetFetcher
+from .author_urls import TWITTER_HOSTS, TWITTER_TABS, profile_route
 from .network import ProviderResponseError
 from .tweet_identity import live_status_id, live_node_id, live_date_fields, normalize_twitter_author_key
 
@@ -31,14 +32,10 @@ Fetcher = Callable[[str,int,str],bytes]
 
 
 def _profile_handle(url: str) -> str:
-    if not isinstance(url,str) or not url.isascii() or re.search(r"[\s\\%]",url):
-        raise ValueError("expected an X/Twitter author profile URL")
-    parsed=urlsplit(url)
-    if (parsed.scheme not in {"http","https"} or parsed.netloc.lower() not in
-            {"x.com","twitter.com","www.x.com","www.twitter.com","mobile.twitter.com"}
-            or parsed.query or parsed.fragment):
-        raise ValueError("expected a plain X/Twitter author profile URL")
-    handle=parsed.path.strip("/")
+    try:
+        handle, = profile_route(url, hosts=TWITTER_HOSTS, tabs=TWITTER_TABS)
+    except (ValueError, UnicodeError) as exc:
+        raise ValueError("expected an X/Twitter author profile URL") from exc
     if not HANDLE.fullmatch(handle) or handle.lower() in RESERVED:
         raise ValueError("expected an author profile, not a post or special page")
     return handle

@@ -912,7 +912,8 @@ class Handler(BaseHTTPRequestHandler):
             if "collection" in m.definition.model_fields_set and m.definition.collection!=collection:
                 raise AuthorizationError("connector destination conflicts with scope")
             definition=m.definition.model_copy(update={"collection":collection})
-            self._json(200,scheduler.configure(actor,definition,expected_revision=m.revision))
+            result=yield from scheduler.configure_steps(actor,definition,expected_revision=m.revision)
+            self._json(200,result)
             return
         match=re.fullmatch(r"/api/v2/connectors/([A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127})/actions",path)
         if match and post:
