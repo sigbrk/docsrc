@@ -204,7 +204,7 @@ async function waitUntil(check, description, timeout=30000) {
       assert.equal(await input.inputValue(),value);
       assert.equal(await input.getAttribute("min"),lower);
     }
-    assert.equal(await editor.getByLabel("Include replies",{exact:true}).isChecked(),true);
+    assert.equal(await editor.getByLabel("Replies",{exact:true}).inputValue(),"selective");
     assert.equal(await editor.getByLabel("Pages per account",{exact:true}).count(),0);
     assert.equal(await editor.getByLabel("Posts per page",{exact:true}).count(),0);
     assert.equal(await editor.getByLabel("Author backfill days",{exact:true}).isVisible(),false);
@@ -224,7 +224,7 @@ async function waitUntil(check, description, timeout=30000) {
     assert.equal(await editor.getByLabel("Display name (optional)",{exact:true}).count(),0);
     await page.locator("#connector-editor").getByLabel("Author profile URL",{exact:true}).fill("https://x.com/fixture");
     await page.locator("#connector-editor").getByLabel("Download media",{exact:true}).selectOption("none");
-    await page.locator("#connector-editor").getByLabel("Include replies",{exact:true}).check();
+    await page.locator("#connector-editor").getByLabel("Replies",{exact:true}).selectOption("selective");
     // Verify the new author form sends only the monitoring reason. Seed an
     // explicitly authored old research-interest value to exercise consolidation.
     const configurePath="**/api/v2/collections/reference/connectors/configure";
@@ -241,6 +241,7 @@ async function waitUntil(check, description, timeout=30000) {
     const twitter=cli("connectors","list").items.find(x=>x.definition.kind==="twitter");
     assert.equal(twitter.definition.settings.accounts[0].media,"none");
     assert.equal(twitter.definition.settings.accounts[0].include_replies,true);
+    assert.equal(twitter.definition.settings.accounts[0].reply_criteria,"selective");
     assert.equal(twitter.definition.settings.accounts[0].policy.admission,"automatic");
     assert.equal(twitter.definition.settings.accounts[0].image_max_bytes,2621440);
     assert.equal(twitter.definition.settings.accounts[0].video_max_bytes,12582912);
@@ -304,7 +305,8 @@ async function waitUntil(check, description, timeout=30000) {
     assert.equal(await authorInline.locator(".author-provider-fields").evaluate(el=>getComputedStyle(el).borderTopWidth),"0px");
     for(const name of ["Author initial collection","Author backfill days"])
       assert.equal(await authorInline.getByLabel(name,{exact:true}).isDisabled(),true,name+" is locked");
-    assert.equal(await authorInline.getByLabel("Include replies",{exact:true}).isDisabled(),false);
+    assert.equal(await authorInline.getByLabel("Replies",{exact:true}).isDisabled(),false);
+    assert.equal(await authorInline.getByLabel("Replies",{exact:true}).inputValue(),"selective");
     assert.equal(await authorInline.getByLabel("Monitor author",{exact:true}).count(),0);
     assert.equal(await authorInline.getByRole("button",{name:"Correct handle capitalization",exact:true}).count(),0);
     assert.equal(await authorInline.locator(".provider-rows>fieldset").evaluate(el=>getComputedStyle(el).borderWidth),"0px");
@@ -365,10 +367,13 @@ async function waitUntil(check, description, timeout=30000) {
     await authorInline.getByLabel("Download media",{exact:true}).selectOption("all");
     assert.equal(await authorInline.getByLabel("Max image size (MiB)",{exact:true}).inputValue(),"2.5");
     await authorInline.getByLabel("Monitoring reason (used by classifier)",{exact:true}).fill("AI hardware and accelerators\n\nPrior distinct research context");
+    await authorInline.getByLabel("Replies",{exact:true}).selectOption("normal");
     await authorInline.getByRole("button",{name:"Save changes",exact:true}).click();
     await twitterRow.locator(".monitoring-reason").filter({hasText:"AI hardware and accelerators"}).waitFor();
     const consolidated=cli("connectors","list").items.find(x=>x.id==="reference-twitter").definition.settings.accounts[0];
     assert.equal(consolidated.monitoring_reason,"AI hardware and accelerators\n\nPrior distinct research context");
+    assert.equal(consolidated.include_replies,true);
+    assert.equal(consolidated.reply_criteria,"normal");
     assert.equal(consolidated.policy.classifier.research_interests??null,null);
     const addTop=twitterRow.locator('button[data-author-add="top"]');
     const addBottom=twitterRow.locator('button[data-author-add="bottom"]');

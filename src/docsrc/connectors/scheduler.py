@@ -482,6 +482,7 @@ class Scheduler:
                 authors.append({"author_url":account.author_url,"enabled":account.enabled,
                     "effective_policy":account.resolve_policy(connector_policy).model_dump(exclude={"classifier"}),
                     "priority":account.priority,"monitoring_reason":account.monitoring_reason,"initial_mode":mode,"backfill_days":days,
+                    "reply_mode":account.reply_mode,
                     **{k:state[k] for k in ("due_at","last_attempt","last_success","last_completed_end","failure_count",
                           "error_code","coverage","window_begin","window_end","rate_per_day","interval_seconds")},
                     "window_summary":state["counts"]["window"],"counts":state["counts"]["page"],
@@ -1024,7 +1025,9 @@ class Scheduler:
                             "request_id":prefix+fingerprint([lease.generation,key]),
                             "identity":asdict(item.identity),"admission":admission.value,
                             "author_key":item.author_key or lease.author_key,"post_type":item.post_type,"metadata":asdict(item.metadata),
-                            "policy_key":policy_key,"observed_at":_stamp(item.observed_at),**payload})
+                            "policy_key":policy_key,"observed_at":_stamp(item.observed_at),
+                            **({"reply_criteria":account.reply_criteria} if lease.author_key is not None and item.post_type=="reply" else {}),
+                            **payload})
         size=sum(map(len,blobs.values()))
         plan={"items":entries,"cursor":result.next_cursor,"coverage":result.coverage,"replayed":replayed,
               "classifier":{"revision":revision,"config":classification_config.model_dump(mode="json")},

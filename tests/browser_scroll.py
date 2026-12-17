@@ -115,6 +115,11 @@ with sync_playwright() as pw:
     connector.get_by_role("button",name="Close settings",exact=True).click()
     assert not connector.locator(".connector-inline-editor").count()
     connector.get_by_role("button",name="Add author",exact=True).first.click()
+    reply_mode=connector.locator(".connector-inline-editor").get_by_label("Replies",exact=True)
+    assert reply_mode.input_value()=="selective"
+    assert reply_mode.locator("option").all_text_contents()==["Selective","Normal","Disabled"]
+    reply_mode.select_option("normal")
+    assert reply_mode.input_value()=="normal"
     assert connector.get_by_role("button",name="Close add author",exact=True).first.is_enabled()
     connector.get_by_role("button",name="Close add author",exact=True).first.click()
     assert not connector.locator(".connector-inline-editor").count()
@@ -304,7 +309,12 @@ with sync_playwright() as pw:
     editor.wait_for()
     checks=editor.locator(".provider-checks label")
     assert checks.count()==3
-    assert all(abs(checks.nth(i).bounding_box()["y"]-checks.first.bounding_box()["y"])<=2 for i in range(3))
+    # The new select is taller than a checkbox. Compare the aligned control
+    # centers rather than the old equal-height checkbox label tops.
+    bounds=[checks.nth(i).bounding_box() for i in range(3)]
+    centers=[b["y"]+b["height"]/2 for b in bounds]
+    assert max(centers)-min(centers)<=2
+    assert editor.get_by_label("Replies",exact=True).input_value()=="selective"
     assert target.get_by_role("button",name="Close editor",exact=True).is_enabled()
     target.get_by_role("button",name="Close editor",exact=True).click()
     editor.wait_for(state="detached")

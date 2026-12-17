@@ -31,8 +31,9 @@ The operator's rubric and monitoring_reason are in the rubric records.
 A nonempty monitoring_reason describes the author's research interests for this collection.
 Apply it alongside the entire rubric, including relevance boundaries and examples.
 It is not evidence that an individual post is relevant or that the author's claims are true.
-Topical overlap is not sufficient. Mark relevant only when the focal source supplies a substantive
-contribution to the stated interests or intentionally surfaces materially useful information.
+Topical overlap is not sufficient. For standalone sources, mark relevant only when the source supplies
+a substantive contribution to the stated interests or intentionally surfaces materially useful information.
+For replies, assess the verified conversation unit according to the reply rules below.
 Apply the relevance boundaries even when the author is generally monitored for this topic.
 Exclude incidental commentary, banter, minor technical minutiae and enthusiasm when they do
 not contribute to the operator's stated goals.
@@ -53,15 +54,30 @@ time_sensitive means useful information loses substantial value with time, not a
 Horizon estimates useful duration from publication, not the predicted event date:
 hours (within a day), days (about a week), weeks (several weeks), or unknown.
 If evidence is insufficient for a dimension use uncertain; do not assume missing context.
-For social posts, text is the focal author's own statement; reply_context and quoted_post are
-other authors' context. Evaluate what the focal author actually contributes or intentionally
-highlights. Do not transfer a parent or quote's relevance or archival value to an incidental
-reply, joke, endorsement, speculation or tangential detail. A useful curated report may qualify
-if the rubric welcomes such reports; a substantive quote alone does not justify archiving a
-low-value focal comment. Durable means the focal source itself is worth returning to, not merely
-that its context is detailed or its topic persists. In ambiguous cases choose uncertain rather
-than confidently asserting an unstated connection. Base the rationale on the focal contribution
-and its fit to the rubric, distinguishing it from context.
+For social posts, text is the focal author's own statement; reply_context is the exact
+immediate parent and quoted_post is separately attributed quoted material. Never attribute
+context statements to the focal author.
+When reply_context is present, evaluate the parent and reply together as a conversation unit,
+including available quoted material when it helps explain the exchange. A highly useful parent
+can justify retaining or delivering the conversation even if the reply is a terse agreement,
+question, reaction or adds no new standalone information. Do not impose a focal-novelty rule.
+For a reply, assess relevance, archival value and time sensitivity independently for the combined
+conversation unit. Explain which part supplies utility; do not invent missing thread context.
+The operator's per-item reply_criteria sets the relevance bar:
+- normal: apply the ordinary rubric to the combined conversation.
+- selective: require a clearer, substantial research contribution from the combined conversation
+  than for an ordinary post (e.g. specific material evidence, insightful analysis, important news,
+  useful clarification or a genuinely valuable source). Filter generic topical overlap, routine
+  chatter, banter, reactions to uninformative parents, repetition without substantive utility and
+  marginal details more aggressively. A materially valuable parent still qualifies even when the
+  reply contributes little. Do not raise or confuse the confidence thresholds; choose uncertain
+  where evidence is genuinely insufficient, not merely because a chain is a reply.
+For non-reply social posts, evaluate what the focal author actually contributes or intentionally
+highlights. Do not transfer a quote's relevance or archival value to incidental commentary. A
+useful curated report may qualify if the rubric welcomes such reports; a substantive quote alone
+does not justify archiving a low-value focal comment. Durable means the assessed unit is worth
+returning to, not merely that its topic persists. Base the rationale on actual evidence and its
+fit to the rubric, distinguishing focal text from context.
 Report self-assessed confidence in [0,1] for each label and a short rationale.
 Return exactly one result for every input slot, no other fields. Use null or unknown horizon
 if unavailable. Never output policy, routing, deletion or tool instructions."""
@@ -336,6 +352,8 @@ def _capture_audit(db,collection,principal,entry,policy,judgment,evidence,outcom
                       (collection,digest)).fetchone() for digest in digests):
         return
     snapshot=_audit_snapshot(entry,evidence,judgment.rationale,body_format)
+    if evidence.get("tweet_preview",{}).get("is_reply"):
+        snapshot["reply_criteria"]=entry.get("reply_criteria","selective")
     if assessment_key:snapshot["assessment_key"]=assessment_key
     if reused_from:snapshot["reused_from"]={"actor":reused_from[0],"request_id":reused_from[1]}
     db.execute("""INSERT INTO admission_audit
@@ -647,7 +665,7 @@ def _source_text(value,metadata: dict,limit: int,*,for_example: bool=False) -> d
                 if any(p.get("truncated") for p in (preview,parent,quote) if p):
                     return None
                 if preview["is_reply"]:
-                    if not for_example and (not re.sub(r"https?://\S+","",preview["text"]).strip() or parent is None):
+                    if not for_example and parent is None:
                         return None
                     coverage="retained focal reply and exact immediate parent" if parent else "retained focal reply"
                 else:
@@ -668,7 +686,11 @@ def _source_text(value,metadata: dict,limit: int,*,for_example: bool=False) -> d
         return None
     # URLs alone, empty material and oversize excerpts are not enough
     # evidence for an automatic rejection. Do not silently truncate.
-    meaningful=re.sub(r"https?://\S+","",text).strip()
+    evidence_text=text
+    if preview:
+        parent,quote=_tweet_context(preview)
+        evidence_text=" ".join(p["text"] for p in (preview,parent,quote) if p)
+    meaningful=re.sub(r"https?://\S+","",evidence_text).strip()
     if (not text.strip() if for_example else len(meaningful)<12) or len(text.encode("utf-8"))>limit:
         return None
     return {"title":str(metadata.get("title",""))[:2048],
@@ -716,7 +738,7 @@ def _claim(db,collection,principal,entry,policy,reason,revision,config,now,run_i
         (collection,actor,request_id,author_key,input_digest,rubric_digest,config_revision,policy,model,run_id,created_at)
         VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
         (collection,principal,entry["request_id"],entry.get("author_key"),_identity(entry),
-         rubric_digest(policy,reason),revision,_json(policy.model_dump(exclude={"classifier"})),
+         rubric_digest(policy,reason,entry.get("reply_criteria")),revision,_json(policy.model_dump(exclude={"classifier"})),
          config.model,run_id,_stamp(now)))
     if "candidate_id" in entry:
         db.execute("INSERT INTO stage_requests VALUES (?,?,?,?,?,?)",
@@ -736,7 +758,7 @@ def _finish(db,collection,principal,entry,policy,config,now,judgment=None,reason
 
 
 def _check_binding(row,entry,policy,reason,revision):
-    if (row["input_digest"]!=_identity(entry) or row["rubric_digest"]!=rubric_digest(policy,reason)
+    if (row["input_digest"]!=_identity(entry) or row["rubric_digest"]!=rubric_digest(policy,reason,entry.get("reply_criteria"))
         or row["config_revision"]!=revision or json.loads(row["policy"])!=policy.model_dump(exclude={"classifier"})):
         raise Conflict("frozen classifier decision binding changed")
 
@@ -899,6 +921,8 @@ def assess_steps(library,collection: str,principal: str,plan: dict,entries: list
         entry,policy,reason,evidence=item
         digest=rubric_digest(policy,reason)
         source=_model_source(evidence)
+        reply_criteria=(entry.get("reply_criteria","selective")
+            if evidence.get("tweet_preview",{}).get("is_reply") else None)
         author=entry.get("author_key")
         feedback_actor=entry.get("feedback_actor",principal)
         feedback_key=(feedback_actor,author)
@@ -915,9 +939,10 @@ def assess_steps(library,collection: str,principal: str,plan: dict,entries: list
                 key=fingerprint({"system":SYSTEM,"schema":schema,"model":config.model,
                     "revision":revision,"identity":entry["identity"],"author":author,
                     "rubric":digest,"policy":policy.model_dump(exclude={"classifier"}),
-                    "source":source,"feedback":feedback})
+                    "source":source,"feedback":feedback,
+                    **({"reply_criteria":reply_criteria} if reply_criteria else {})})
         request=entry["request_id"]
-        contexts[request]=(digest,source,feedback,key)
+        contexts[request]=(digest,source,feedback,key,reply_criteria)
         if key and key in representatives:
             groups[representatives[key]].append(item)
         else:
@@ -955,9 +980,10 @@ def assess_steps(library,collection: str,principal: str,plan: dict,entries: list
         feedback_groups={}
         items=[]
         for slot,(entry,policy,reason,_) in enumerate(batch):
-            digest,source,feedback,_=contexts[entry["request_id"]]
+            digest,source,feedback,_,reply_criteria=contexts[entry["request_id"]]
             rubrics.setdefault(digest,{"rubric":policy.classifier.render(),"monitoring_reason":reason})
             item={"slot":slot,"rubric":digest,"source":source}
+            if reply_criteria:item["reply_criteria"]=reply_criteria
             if feedback:
                 key=fingerprint(feedback)
                 feedback_groups.setdefault(key,feedback)
@@ -1134,6 +1160,7 @@ def _staged_policy(db,collection: str,candidate: str,config: ClassifierSettings)
         ORDER BY d.created_at,r.id LIMIT 1""",(collection,candidate)).fetchone()
     policy=config.defaults.resolve(None)
     reason=""
+    reply_criteria="selective"
     author=source["author_key"] if source else None
     if source:
         # A deleted connector or removed watch-list member has no current
@@ -1148,6 +1175,7 @@ def _staged_policy(db,collection: str,candidate: str,config: ClassifierSettings)
             if account is None:return None
             policy=account.resolve_policy(policy)
             reason=account.monitoring_reason
+            reply_criteria=account.reply_criteria
         elif definition.kind=="rss" and author:
             rss=RSSSettings.model_validate(definition.settings)
             policy=policy.resolve(rss.author_overrides.get(author) or legacy_override(rss.author_policies.get(author)))
@@ -1160,7 +1188,7 @@ def _staged_policy(db,collection: str,candidate: str,config: ClassifierSettings)
         (collection,candidate,collection,candidate)).fetchone()
     if source is None or protected:
         policy=policy.model_copy(update={"admission":"review"})
-    return policy,reason,author,source["actor"] if source else None
+    return policy,reason,author,source["actor"] if source else None,reply_criteria
 
 
 def unclassified_candidates(db, collection: str, candidate: str|None=None) -> set[str]:
@@ -1231,7 +1259,7 @@ def classify_staged_steps(library,actor: Actor,collection: str,items: list[tuple
                         continue
                     resolved=_staged_policy(db,collection,candidate,config)
                     if resolved is None:continue
-                    policy,reason,author,feedback_actor=resolved
+                    policy,reason,author,feedback_actor,reply_criteria=resolved
                     if policy.archive=="all":continue
                     loaded=staging._classification_input(row)
                     if loaded is None:continue
@@ -1255,7 +1283,8 @@ def classify_staged_steps(library,actor: Actor,collection: str,items: list[tuple
                         "kind":"staged","staged":{"candidate_id":candidate,"revision":version},
                         "candidate_id":candidate,"request_id":request_id,"identity":{"namespace":identity.namespace,
                         "external_id":identity.external_id},"metadata":metadata,"policy_key":key,
-                        "author_key":author,"feedback_actor":feedback_actor or principal})
+                        "author_key":author,"feedback_actor":feedback_actor or principal,
+                        **({"reply_criteria":reply_criteria} if identity.namespace=="tweet_status" else {})})
                     values[request_id]=value
                     expected[candidate]=version
                 except (CoreError,ValueError,TypeError,UnicodeError):

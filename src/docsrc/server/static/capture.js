@@ -2284,7 +2284,7 @@ function renderConnectorsContent(items,force=false){
         if(source){
           const policy=item.classifier_revision===connectorClassifier?.revision&&author.effective_policy?
             author.effective_policy:resolveSourcePolicy(connectorPolicy(definition),source.policy??legacySourcePolicy(source.admission));
-          context.push(policyLine(policy));
+          context.push("Replies: "+humanLabel(author.reply_mode||(source.include_replies===false?"disabled":source.reply_criteria||"selective")),policyLine(policy));
         }
         quietText(a,context.join(" · ")).classList.add("connector-author-policy");
         const established=authorHasCoverage(author);
@@ -2735,7 +2735,9 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       const priority=control(checks,"Priority monitoring",value.priority??false,{type:"checkbox"});
       help(priority,"Poll this author first when due. Uses the configured priority interval or shorter ordinary minimum unless a manual interval is set. The connector sets the priority author limit.");
       const thread=control(checks,"Include author thread",value.include_thread??true,{type:"checkbox"});
-      const replies=control(checks,"Include replies",value.include_replies??true,{type:"checkbox"});
+      const replies=control(checks,"Replies",value.include_replies===false?"disabled":value.reply_criteria||"selective",
+        {choices:[["selective","Selective"],["normal","Normal"],["disabled","Disabled"]]});
+      help(replies,"Selective (default): stricter relevance criteria for the verified parent and reply together. Normal: ordinary criteria for the conversation. Disabled: do not collect replies. Archive everything still bypasses inference.");
       const policy=classifierPolicyEditor(row,value.policy??legacySourcePolicy(value.admission),policyParent,{prefix:"Account",inheritanceScope,exampleSource:()=>({kind:"twitter",author:url.value})});
       const entry={row,url,media,image,video,thread,replies,policy,reason,initial,days,interval,priority,updateMedia,existing,value};entries.push(entry);
       if(existing){
@@ -2745,7 +2747,14 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
           "Only capitalization can change. Remove and add a different author.");
         url.addEventListener("input",validateHandle);
         url.title="Only handle capitalization can change for an existing author.";
-        replies.disabled=!!authorStates.find(a=>a.author_url===value.author_url)?.window_begin;
+        if(authorStates.find(a=>a.author_url===value.author_url)?.window_begin){
+          // Changing the rubric does not change which replies are collected.
+          // Only a discovery toggle is locked until the open window finishes.
+          const disabled=value.include_replies===false;
+          for(const option of replies.options)option.disabled=(option.value==="disabled")!==disabled;
+          if(disabled)replies.disabled=true;
+          replies.title+=" Finish the current polling window before enabling or disabling reply discovery.";
+        }
       }
       if(!focused)button(row,"Remove account",()=>{
         const index=entries.indexOf(entry);entries.splice(index,1);row.remove();
@@ -2775,7 +2784,9 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
         backfill_days:e.initial.value==="backfill"?Number(e.days.value):null,
         poll_interval_seconds:e.interval.value?Math.round(Number(e.interval.value)*60):null,
         media:e.media.value||null,image_max_bytes:Math.round(Number(e.image.value)*1024*1024),video_max_bytes:Math.round(Number(e.video.value)*1024*1024),
-        include_thread:e.thread.checked,include_replies:e.replies.checked,admission:null,policy:e.policy()}));
+        include_thread:e.thread.checked,include_replies:e.replies.value!=="disabled",
+        reply_criteria:e.replies.value==="disabled"?e.value.reply_criteria||"selective":e.replies.value,
+        admission:null,policy:e.policy()}));
       if(focused)return {...values,accounts:authorMode===null?[...values.accounts,...accounts]:
         values.accounts.map(a=>a.author_url===authorMode?accounts[0]:a)};
       if(accounts.filter(a=>a.priority).length>readLimit())throw Error("Remove priority from authors before saving a lower limit.");

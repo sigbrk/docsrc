@@ -13,6 +13,7 @@ Relevance = Literal["relevant","irrelevant","uncertain"]
 ArchivalValue = Literal["durable","ephemeral","uncertain"]
 Sensitivity = Literal["time_sensitive","not_time_sensitive","uncertain"]
 Horizon = Literal["hours","days","weeks","unknown"]
+ReplyCriteria = Literal["selective","normal"]
 
 
 class Typed(BaseModel):
@@ -246,6 +247,7 @@ def disposition(policy: SourcePolicy,effective: dict,*,stale: bool=False) -> str
     return "delivery_pending" if policy.delivery_enabled else "filter"
 
 
-def rubric_digest(policy: SourcePolicy,reason: str) -> str:
+def rubric_digest(policy: SourcePolicy,reason: str,reply_criteria: ReplyCriteria|None=None) -> str:
     return fingerprint({"schema_version":1,"rubric":policy.classifier.model_dump(mode="json"),
-                        "monitoring_reason":reason})
+                        "monitoring_reason":reason,
+                        **({"reply_criteria":reply_criteria} if reply_criteria is not None else {})})

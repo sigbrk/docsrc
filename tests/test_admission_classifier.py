@@ -327,13 +327,16 @@ class AdmissionIntegrationTest(unittest.TestCase):
                 settings={"accounts":[{"author_url":"https://x.com/fixture","media":"none"}]}))
             with patch.object(classifier,"infer",return_value=result(assessment(relevance="irrelevant"))) as infer:
                 self.assertIsNone(scheduler.poll(LOCAL_OWNER,"reference-twitter")["error_code"])
-                source=infer.call_args.args[2]["items"][0]["source"]
+                item=infer.call_args.args[2]["items"][0]
+                self.assertEqual(item["reply_criteria"],"selective")
+                source=item["source"]
                 self.assertEqual(source["text"],focal["text"])
                 self.assertEqual(source["reply_context"],parent["text"])
                 self.assertEqual(source["quoted_post"],focal["quote"]["text"])
                 self.assertNotIn("tweet_preview",source)
             self.assertEqual(classifier.audit(lib,LOCAL_OWNER,"reference",now=self.now,availability_only=True)["available_types"],["tweet"])
             audit=classifier.audit(lib,LOCAL_OWNER,"reference",now=self.now)["items"][0]
+            self.assertEqual(audit["reply_criteria"],"selective")
             candidate=Staging(lib).list(LOCAL_OWNER,state="filtered")["items"][0]
             preview=Staging(lib).show(LOCAL_OWNER,candidate["candidate_id"])["tweet_preview"]
             for part in ("text","quote","reply_to","handle","is_reply"):
@@ -351,6 +354,110 @@ class AdmissionIntegrationTest(unittest.TestCase):
             self.assertEqual(old["reply_to"]["post"]["text"],parent["text"])
             self.assertEqual(old["quote"]["text"],focal["quote"]["text"])
             self.assertNotIn("handle",old["quote"])
+
+    def test_reply_modes_classify_combined_context_by_author_and_skip_disabled_replies(self):
+        from urllib.parse import urlsplit,parse_qs
+        from test_twitter_timeline import NOW,node,page
+        from docsrc.connectors.twitter import TwitterAccount
+        self.now=NOW
+        handles=("selective","normal","disabled")
+        calls=[]
+        def get(url,*_):
+            parsed=urlsplit(url)
+            handle=parsed.path.split("/")[-2]
+            calls.append((handle,parse_qs(parsed.query)))
+            base=100+10*handles.index(handle)
+            # Even if the provider ignores the discovery option, a disabled
+            # author must not contribute a focal reply to the intake.
+            return page(node(base,author=handle,text="Standalone research statement."),
+                node(base+1,author=handle,text="Yes.",replying_to_status=str(base+2),replying_to="parent"),
+                node(base+2,author="parent",text="Valuable concrete research evidence in the parent."))
+        with self.assertRaises(ValidationError):
+            TwitterAccount(author_url="https://x.com/fixture",reply_criteria="invalid")
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);self.configured(lib)
+            scheduler=Scheduler(lib,get=get,clock=self.clock)
+            definition=ScheduleDefinition(kind="twitter",initial_mode="available",policy=PolicyOverride(admission="review"),
+                settings={"accounts":[{"author_url":"https://x.com/selective","media":"none"},
+                    {"author_url":"https://x.com/normal","media":"none","reply_criteria":"normal"},
+                    {"author_url":"https://x.com/disabled","media":"none","include_replies":False}]})
+            configured=scheduler.configure(LOCAL_OWNER,definition)
+            self.assertEqual([a["reply_mode"] for a in configured["authors"]],list(handles))
+            for handle in handles:
+                count=1 if handle=="disabled" else 2
+                with patch.object(classifier,"infer",return_value=result(*(assessment(j) for j in range(count)))) as infer:
+                    poll=scheduler.poll(LOCAL_OWNER,configured["id"],author_url="https://x.com/"+handle)
+                    self.assertIsNone(poll["error_code"],poll)
+                    self.assertEqual(poll["counts"]["staged"],count)
+                    items=infer.call_args.args[2]["items"]
+                    self.assertEqual(len(items),count)
+                    standalone=next(x for x in items if x["source"]["text"].startswith("Standalone"))
+                    self.assertNotIn("reply_criteria",standalone)
+                    if handle!="disabled":
+                        reply=next(x for x in items if x["source"]["text"]=="Yes.")
+                        self.assertEqual(reply["reply_criteria"],handle)
+                        self.assertEqual(reply["source"]["reply_context"],"Valuable concrete research evidence in the parent.")
+                self.now+=timedelta(seconds=15)
+            self.assertEqual(len(Staging(lib).list(LOCAL_OWNER)["items"]),5)
+            self.assertEqual([("with_replies" in q) for _,q in calls],[True,True,False])
+
+    def test_frozen_reply_keeps_its_original_criteria_when_author_is_edited(self):
+        from test_twitter_timeline import NOW,node,page
+        self.now=NOW
+        focal=node(42,text="Agreed.",replying_to_status="40",replying_to="parent")
+        parent=node(40,author="parent",text="Material research evidence in the parent.")
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);self.configured(lib)
+            scheduler=Scheduler(lib,get=lambda *_:page(focal,parent),clock=self.clock)
+            status=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
+                settings={"accounts":[{"author_url":"https://x.com/fixture","media":"none"}]}))
+            with patch.object(scheduler,"_admit_steps",side_effect=CoreError("synthetic interruption before inference")):
+                stalled=scheduler.poll(LOCAL_OWNER,status["id"])
+            self.assertTrue(stalled["pending_batch"],stalled)
+            original=json.loads(db.execute("SELECT plan FROM connector_batches").fetchone()[0])
+            self.assertEqual(original["items"][0]["reply_criteria"],"selective")
+            definition=stalled["definition"]
+            definition["settings"]["accounts"][0]["reply_criteria"]="normal"
+            queued=scheduler.configure(LOCAL_OWNER,ScheduleDefinition.model_validate(definition),expected_revision=stalled["revision"])
+            self.assertIsNotNone(queued["pending_configuration"])
+            self.assertEqual(json.loads(db.execute("SELECT plan FROM connector_batches").fetchone()[0]),original)
+            with patch.object(classifier,"infer",return_value=result(assessment(relevance="irrelevant"))) as infer:
+                settled=scheduler.poll(LOCAL_OWNER,status["id"])
+                self.assertIsNone(settled["error_code"],settled)
+                self.assertEqual(infer.call_args.args[2]["items"][0]["reply_criteria"],"selective")
+            self.assertEqual(scheduler.list(LOCAL_OWNER)[0]["authors"][0]["reply_mode"],"normal")
+
+    def test_retry_reply_uses_current_author_criteria_not_old_discovery_mode(self):
+        from docsrc.core.io_steps import run_inline
+        from test_twitter_timeline import NOW,node,page
+        self.now=NOW
+        focal=node(42,text="Agreed.",replying_to_status="40",replying_to="parent")
+        parent=node(40,author="parent",text="Materially useful context from the immediate parent.")
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);config=self.configured(lib,daily_tokens=1024)
+            scheduler=Scheduler(lib,get=lambda *_:page(focal,parent),clock=self.clock)
+            status=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
+                settings={"accounts":[{"author_url":"https://x.com/fixture","media":"none"}]}))
+            with patch.object(classifier,"infer") as infer:
+                self.assertEqual(scheduler.poll(LOCAL_OWNER,status["id"])["counts"]["staged"],1)
+                infer.assert_not_called()
+            stage=Staging(lib);candidate=stage.list(LOCAL_OWNER)["items"][0]
+            self.assertEqual(candidate["classifications"][0]["reason"],"daily_budget_exhausted")
+            definition=status["definition"]
+            definition["settings"]["accounts"][0]["reply_criteria"]="normal"
+            scheduler.configure(LOCAL_OWNER,ScheduleDefinition.model_validate(definition),expected_revision=status["revision"])
+            classifier.configure(lib,LOCAL_OWNER,"reference",1,config.model_copy(update={"daily_tokens":100000000}))
+            with patch.object(classifier,"infer",return_value=result(assessment(relevance="irrelevant"))) as infer:
+                retried=run_inline(classifier.classify_staged_steps(lib,LOCAL_OWNER,"reference",
+                    [(candidate["candidate_id"],candidate["revision"])]))
+                self.assertEqual(retried["classified"],1)
+                self.assertEqual(retried["dispositions"],{"filtered":1})
+                item=infer.call_args.args[2]["items"][0]
+                self.assertEqual(item["reply_criteria"],"normal")
+                self.assertEqual(item["source"]["text"],"Agreed.")
+                self.assertEqual(item["source"]["reply_context"],parent["text"])
+            audit=classifier.audit(lib,LOCAL_OWNER,"reference")["items"][0]
+            self.assertEqual(audit["reply_criteria"],"normal")
 
     def test_equivalent_tweet_revisions_share_model_input_without_merging_evidence(self):
         from test_twitter_timeline import NOW,node,page

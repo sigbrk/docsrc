@@ -1199,6 +1199,28 @@ class TimelineTest(unittest.TestCase):
                     result=run_inline(stage.reply_context_steps(LOCAL_OWNER,candidate.candidate_id,candidate.revision))
                     self.assertIsNone(result["post"])
 
+    def test_reply_criteria_can_change_with_open_window_but_discovery_cannot(self):
+        current=[NOW]
+        with open_installation(self.state) as (i,db):
+            scheduler=Scheduler(Library(i,db),get=lambda *_:page(node(42),bottom="older"),clock=lambda:current[0])
+            status=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
+                settings={"accounts":[{"author_url":"https://x.com/fixture","media":"none"}]}))
+            first=scheduler.poll(LOCAL_OWNER,status["id"])
+            self.assertEqual(first["coverage"],"continuation")
+            author=first["authors"][0]
+            self.assertTrue(author["window_begin"])
+            definition=first["definition"]
+            definition["settings"]["accounts"][0]["reply_criteria"]="normal"
+            edited=scheduler.configure(LOCAL_OWNER,ScheduleDefinition.model_validate(definition),expected_revision=first["revision"])
+            changed=edited["authors"][0]
+            self.assertEqual(changed["reply_mode"],"normal")
+            for key in ("window_begin","window_end","page","last_completed_end"):
+                self.assertEqual(changed[key],author[key])
+            definition=edited["definition"]
+            definition["settings"]["accounts"][0]["include_replies"]=False
+            with self.assertRaisesRegex(ValueError,"open window"):
+                scheduler.configure(LOCAL_OWNER,ScheduleDefinition.model_validate(definition),expected_revision=edited["revision"])
+
     def test_new_reply_enriches_focal_only_reference_before_inference_and_staging(self):
         from docsrc.core import admission_classifier as classifier
         from docsrc.core.admission_policy import ClassifierSettings,SourcePolicy,Rubric
@@ -1242,6 +1264,7 @@ class TimelineTest(unittest.TestCase):
                 evidence=wire["items"]
                 self.assertEqual(len(evidence),1)
                 self.assertIn("Yes, I agree.",evidence[0]["source"]["text"])
+                self.assertEqual(evidence[0]["reply_criteria"],"selective")
                 self.assertEqual(parent["text"],evidence[0]["source"]["reply_context"])
                 self.assertNotIn(parent["text"],evidence[0]["source"]["text"])
                 self.assertNotIn("tweet_preview",evidence[0]["source"])
