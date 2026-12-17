@@ -216,7 +216,7 @@ async function waitUntil(check, description, timeout=30000) {
     // A successful discovery plus a caption-download failure is not a
     // transport failure. Backfill and delayed captions must count at every level.
     const videoFixture=ytConfig(),videoAuthor=videoFixture.authors[0],videoNow=new Date().toISOString();
-    const videoError={at:videoNow,code:"youtube_retrieval_failed",detail:"YouTube caption download failed. YouTube rate limited caption retrieval (HTTP 429). Retry later.",
+    const videoError={at:videoNow,code:"youtube_auth_required",detail:"YouTube requires sign-in or bot verification. Configure a local YouTube cookie file (DOCSRC_YOUTUBE_COOKIES_FILE) to opt in, or retry later.",
       author_url:videoAuthor.author_url,phase:"admission"};
     const videoIntake={discovered:3,settled:0,pending:2,waiting_captions:1};
     const videoAcceptance={...videoFixture.acceptance,discovered:3};
@@ -241,7 +241,7 @@ async function waitUntil(check, description, timeout=30000) {
     await ytConnector.getByText("1 request OK",{exact:true}).waitFor();
     assert.equal(await ytConnector.getByText("0 failed requests",{exact:true}).count(),1);
     assert.equal(await ytConnector.getByText("1 poll error",{exact:true}).count(),1);
-    assert.ok((await ytConnector.locator(".connector-activity-detail").textContent()).includes("@Fixture1 — Transcript retrieval failed"));
+    assert.ok((await ytConnector.locator(".connector-activity-detail").textContent()).includes("@Fixture1 — YouTube authentication required"));
     for(const panel of [page.locator("#connector-collection-status"),
                         ytConnector.locator(".connector-overview-grid > .connector-collection-metrics"),
                         firstChannel.locator(":scope > .connector-collection-metrics")]){

@@ -342,7 +342,7 @@ def _poll_error_code(exc: Exception) -> str:
     elif isinstance(exc,IntegrityError):
         code="reconciliation_required"
     elif isinstance(exc,YouTubeAcquisitionError):
-        code="youtube_retrieval_failed"
+        code="youtube_auth_required" if exc.authentication_required else "youtube_retrieval_failed"
     elif isinstance(exc,TimelinePaginationStalled):
         code="timeline_pagination_stalled"
     elif isinstance(exc,ValueError):
@@ -1462,7 +1462,7 @@ class Scheduler:
                     delay=min(604800 if lease.author_key else 3600,max(delay,int(seconds)))
                 except (ValueError,TypeError,OverflowError):
                     pass
-        if code=="credential_required":
+        if code in {"credential_required","youtube_auth_required"}:
             delay=max(delay,1800)
         # Retain only the latest bounded, locally generated diagnostic in
         # existing connector accounting. Success clears the active error,

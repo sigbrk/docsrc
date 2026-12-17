@@ -22,6 +22,8 @@ CAPTION_LANGUAGE = re.compile(r"[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*")
 
 # Only validated canonical video/channel locators reach the trusted downloader. Ignore
 # ambient configuration, cookies, proxies, plugins and remote executable components.
+# Only the completed-upload adapter may substitute an explicitly configured,
+# scratch-local YouTube cookie jar for --no-cookies.
 YTDLP = (
     "yt-dlp", "--ignore-config", "--no-playlist", "--skip-download",
     "--no-cookies", "--no-cookies-from-browser", "--no-plugin-dirs",
@@ -37,9 +39,10 @@ class NoCaptionTrack(ValueError):
 
 class YouTubeAcquisitionError(CoreError):
     """Safe diagnostic for a failed native retrieval, not a library write."""
-    def __init__(self, detail: str, *, item_unavailable: bool = False):
+    def __init__(self, detail: str, *, item_unavailable: bool = False, authentication_required: bool = False):
         super().__init__(detail)
         self.item_unavailable = item_unavailable
+        self.authentication_required = authentication_required
 
 
 class YouTubeReplayPending(CoreError):
@@ -47,8 +50,14 @@ class YouTubeReplayPending(CoreError):
 
 
 def require_completed_video(metadata: dict) -> None:
-    if metadata.get("live_status") not in {"not_live", "was_live"} or metadata.get("is_live") is True:
+    status = metadata.get("live_status")
+    if status in ("is_live", "is_upcoming", "post_live"):
         raise YouTubeReplayPending("waiting for YouTube to confirm a completed video or livestream replay")
+    if status not in ("not_live", "was_live") or metadata.get("is_live") is True:
+        # Unknown or contradictory metadata is not evidence of a livestream
+        # still processing. In particular, yt-dlp may return partial metadata
+        # when YouTube blocks public access and format errors are ignored.
+        raise YouTubeAcquisitionError("YouTube did not report a confirmed completed upload; video metadata is incomplete.")
 
 
 def resolve_youtube_channel(locator: str) -> str:
@@ -159,19 +168,21 @@ def choose_caption(meta: dict, language: str = "en") -> tuple[str, str] | None:
 
 def youtube_metadata(url: str, *, runner: Callable = run, completed_only: bool = False) -> dict:
     flags = ["--ignore-no-formats-error"]
-    result = json.loads(runner([*YTDLP, *flags, "--dump-single-json", "--no-warnings", "--", canonical_video_url(url)], capture=True).stdout)
+    result = json.loads(runner([*YTDLP, *flags, "--dump-single-json", "--", canonical_video_url(url)], capture=True).stdout)
     if not isinstance(result, dict) or result.get("id") != video_id(url) or result.get("_type", "video") != "video":
         raise ValueError("unexpected YouTube video identity")
     return result
 
 
 def download_caption(url: str, caption: tuple[str, str], directory: Path,
-                     *, runner: Callable = run, completed_only: bool = False) -> Path:
+                     *, runner: Callable = run, completed_only: bool = False, public_only: bool = False) -> Path:
     kind, language = caption
     if kind not in {"manual", "auto"} or not CAPTION_LANGUAGE.fullmatch(language):
         raise ValueError("invalid caption track")
     flag = "--write-subs" if kind == "manual" else "--write-auto-subs"
-    filters = ["--match-filters", "live_status = not_live", "--match-filters", "live_status = was_live"] if completed_only else []
+    public = " & availability = public" if public_only else ""
+    filters = ["--match-filters", "live_status = not_live" + public,
+               "--match-filters", "live_status = was_live" + public] if completed_only else []
     runner([*YTDLP, "--ignore-no-formats-error", *filters, flag,
          "--sub-langs", language, "--sub-format", "vtt", "--output",
          str(directory / "%(id)s.%(ext)s"), "--", canonical_video_url(url)], capture=True)

@@ -127,7 +127,13 @@ def _date(text: str) -> datetime:
 def caption_eligible_at(entry: dict, published: datetime, delay_seconds: int) -> datetime:
     """One offset from publication; subsequent attempts use only retry pacing."""
     if "retry_at" in entry:
-        return _date(entry["retry_at"])
+        stored = _date(entry["retry_at"])
+        # Older builds scheduled retries using the channel's (often 24 h)
+        # interval. The first deferred attempt has an exact recorded time,
+        # so repair its eligibility without guessing later attempt times.
+        if entry.get("attempt") == 1:
+            return min(stored, _date(entry["retry_started"]) + timedelta(seconds=caption_retry_seconds(1)))
+        return stored
     return published + timedelta(seconds=delay_seconds)
 
 

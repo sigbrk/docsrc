@@ -52,7 +52,7 @@ class TranscriptIntakeTest(unittest.TestCase):
         (model / "config.json").write_text('{"model_type":"whisper"}')
         (model / "model.safetensors").write_bytes(b"synthetic model weights, never loaded")
         self.model = model
-        self.env = patch.dict(os.environ, {"DOCSRC_WHISPER_MODEL": str(model), "DOCSRC_WHISPER_MODEL_ID": "fixture-whisper"})
+        self.env = patch.dict(os.environ, {"DOCSRC_WHISPER_MODEL": str(model), "DOCSRC_WHISPER_MODEL_ID": "fixture-whisper", "DOCSRC_YOUTUBE_COOKIES_FILE":""})
         self.env.start()
         self.addCleanup(self.env.stop)
 
@@ -86,6 +86,8 @@ class TranscriptIntakeTest(unittest.TestCase):
             self.assertIn("--no-playlist", argv)
             self.assertIn("--ignore-config", argv)
             self.assertIn("--no-cookies-from-browser", argv)
+            self.assertIn("--no-cookies", argv)
+            self.assertNotIn("--cookies", argv)
             self.assertEqual(argv[-1], URL)
             self.assertNotIn("-x", argv)
             self.assertNotIn("--write-auto-subs", argv)
@@ -126,6 +128,57 @@ class TranscriptIntakeTest(unittest.TestCase):
             self.assertIn("00:00:01.000", note)
             self.assertIn(sha256(VTT)+".vtt", note)
             self.assertNotIn("docsrc-asset:", note)
+
+    def test_cookie_file_is_opt_in_private_bounded_and_youtube_only(self):
+        request = AcquisitionRequest(locator=URL, youtube_completed_only=True)
+        file = self.root / "cookies.txt"
+        valid = b"# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tfixture-secret\n"
+        file.write_bytes(valid)
+        file.chmod(0o600)
+        with patch.dict(os.environ, {"DOCSRC_YOUTUBE_COOKIES_FILE": str(file)}), patch(
+                "docsrc.acquisition.transcripts.require"), patch(
+                "docsrc.acquisition.transcripts.bounded_stdout") as native:
+            for bad in (b"invalid", valid.replace(b".youtube.com",b".example.com"),
+                        valid.replace(b".youtube.com",b"youtube.com.example.com"),
+                        b"# Netscape HTTP Cookie File\n", valid + b"x" * (1024*1024)):
+                file.write_bytes(bad)
+                with self.assertRaisesRegex(media_native.YouTubeAcquisitionError, "Invalid local YouTube cookie file") as cm:
+                    transcripts.youtube(request)
+                self.assertTrue(cm.exception.authentication_required)
+                self.assertNotIn(str(file),str(cm.exception))
+                self.assertNotIn("fixture-secret",str(cm.exception))
+            file.write_bytes(valid)
+            file.chmod(0o644)
+            with self.assertRaisesRegex(media_native.YouTubeAcquisitionError,"Invalid local YouTube cookie file"):
+                transcripts.youtube(request)
+            file.chmod(0o600)
+            symlink=self.root/"linked-cookie"
+            symlink.symlink_to(file)
+            with patch.dict(os.environ, {"DOCSRC_YOUTUBE_COOKIES_FILE":str(symlink)}):
+                with self.assertRaisesRegex(media_native.YouTubeAcquisitionError,"Invalid local YouTube cookie file"):
+                    transcripts.youtube(request)
+            native.assert_not_called()
+            # Manual captures never consume this connector credential.
+            def public(argv,**kwargs):
+                self.assertIn("--no-cookies",argv)
+                self.assertNotIn("--cookies",argv)
+                return json.dumps({"id":VIDEO,"subtitles":{}}).encode()
+            native.side_effect=public
+            with self.assertRaises(media_native.NoCaptionTrack):
+                transcripts.youtube(AcquisitionRequest(locator=URL))
+
+    def test_authenticated_caption_request_rejects_nonpublic_upload(self):
+        file=self.root/"cookies.txt"
+        file.write_text("# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tfixture-secret\n")
+        file.chmod(0o600)
+        with patch.dict(os.environ, {"DOCSRC_YOUTUBE_COOKIES_FILE":str(file)}), patch(
+                "docsrc.acquisition.transcripts.require"), patch(
+                "docsrc.acquisition.transcripts.bounded_stdout",return_value=json.dumps({
+                    "id":VIDEO,"live_status":"was_live","availability":"private","subtitles":{"en":[]}}).encode()) as native:
+            with self.assertRaisesRegex(media_native.YouTubeAcquisitionError,"confirmed public") as cm:
+                transcripts.youtube(AcquisitionRequest(locator=URL,youtube_completed_only=True))
+            self.assertTrue(cm.exception.item_unavailable)
+            self.assertEqual(native.call_count,1)
 
     def test_automatic_caption_and_no_audio_fallback(self):
         calls = []

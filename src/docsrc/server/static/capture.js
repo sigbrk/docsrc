@@ -1085,6 +1085,7 @@ function connectorError(code){
     budget_exceeded:"Safety budget reached; the current cursor has not advanced.",
     admission_blocked:"A discovered item could not be admitted; the current batch is retained.",
     youtube_retrieval_failed:"Transcript retrieval failed; the current batch is retained.",
+    youtube_auth_required:"YouTube authentication required; the current batch is retained.",
     conflict:"Connector state or provider revision conflicts.",
     reconciliation_required:"Reconciliation required before retry.",
     operator_discarded_pending:"Pending inputs explicitly discarded."})[code]||humanLabel(code);
@@ -1780,7 +1781,7 @@ function connectorCaptionQueue(parent,source,item){
     link(row,upload.title,upload.url);
     const reason=upload.reason==="initial_delay"?"First retrieval":upload.reason==="replay"?"Waiting for completed replay":"No matching captions at last check";
     const eligible=Date.parse(upload.eligible_at)<=now?"Eligible now":"Eligible from "+shortDate(upload.eligible_at);
-    append(row,"span",reason+" · "+eligible).className="muted";
+    append(row,"span",reason+(upload.attempts?" · "+formatNumber(upload.attempts)+" prior check"+(upload.attempts===1?"":"s"):"")+" · "+eligible).className="muted";
   }
 }
 function connectorWindowStats(parent,source,key){
