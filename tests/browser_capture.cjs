@@ -216,7 +216,7 @@ async function assertConnectorPanels(group,watchList){
     assert.deepEqual(cli("connectors","list").items,[]);
     await page.getByRole("button",{name:"New connector",exact:true}).click();
     assert.deepEqual(await page.getByLabel("Kind",{exact:true}).locator("option").evaluateAll(options=>options.map(o=>o.value)),
-      ["pubmed","rss","twitter","youtube"]);
+      ["pubmed","rss","substack","twitter","youtube"]);
     await page.getByLabel("Kind",{exact:true}).selectOption("youtube");
     assert.equal(await page.getByLabel("Caption delay (hours)",{exact:true}).inputValue(),"30");
     assert.equal(await page.locator("#connector-editor").getByRole("checkbox",{name:"Enabled",exact:true}).count(),0);
@@ -296,6 +296,19 @@ async function assertConnectorPanels(group,watchList){
     await providerHealth.getByRole("button",{name:"YouTube",exact:true}).click();
     assert.equal(await youtubeTab.getAttribute("aria-selected"),"true");
     assert.equal(await ytConnector.isVisible(),true);
+    await page.getByRole("button",{name:"New connector",exact:true}).click();
+    const creationDraft=page.locator("#connector-editor");
+    await creationDraft.getByLabel("Kind",{exact:true}).selectOption("substack");
+    await creationDraft.getByLabel("Publication URL",{exact:true}).fill("https://draft.substack.com");
+    await overviewTab.click();
+    assert.equal(await creationDraft.isHidden(),true);
+    assert.equal(await page.locator("#connector-list").isHidden(),true);
+    await page.evaluate(()=>refreshConnectors());
+    assert.equal(await creationDraft.isHidden(),true);
+    await page.getByRole("button",{name:"Resume new connector",exact:true}).click();
+    assert.equal(await youtubeTab.getAttribute("aria-selected"),"true");
+    assert.equal(await creationDraft.getByLabel("Publication URL",{exact:true}).inputValue(),"https://draft.substack.com");
+    await creationDraft.getByRole("button",{name:"Cancel",exact:true}).click();
     await overviewTab.click();
     await overviewTab.press("ArrowRight");
     assert.equal(await youtubeTab.getAttribute("aria-selected"),"true");
@@ -567,6 +580,17 @@ async function assertConnectorPanels(group,watchList){
     const subTab=connectorTabs.getByRole("tab",{name:"Substack",exact:true});
     await subTab.click();
     await assertConnectorPanels(subCard,true);
+    await subCard.getByRole("button",{name:"Add publication",exact:true}).first().click();
+    const publicationDraft=subCard.locator(".connector-inline-editor");
+    await publicationDraft.getByLabel("Publication URL",{exact:true}).fill("https://unfinished.substack.com");
+    await overviewTab.click();
+    assert.equal(await subCard.isHidden(),true);
+    assert.equal(await publicationDraft.isHidden(),true);
+    await page.evaluate(()=>renderConnectors(connectorItems,true));
+    assert.equal(await publicationDraft.isHidden(),true);
+    await subTab.click();
+    assert.equal(await publicationDraft.getByLabel("Publication URL",{exact:true}).inputValue(),"https://unfinished.substack.com");
+    await publicationDraft.getByRole("button",{name:"Cancel",exact:true}).click();
     const subConfig=()=>cli("connectors","list").items.find(x=>x.definition.kind==="substack");
     assert.equal(subConfig().enabled,false);
     assert.equal(subConfig().definition.settings.feeds[0].endpoint,"https://fixture.substack.com/feed");

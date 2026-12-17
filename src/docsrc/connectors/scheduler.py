@@ -441,12 +441,13 @@ def recover_batches(library: Library) -> None:
 class Scheduler:
     def __init__(self, library: Library, *, registry: Mapping[str,SourceConnector[Any]]=CONNECTORS,
                  get: Fetcher=_fetch, clock: Callable[[],datetime]=lambda: datetime.now(timezone.utc),
-                 subscriber_get: Fetcher=substack_fetch_post):
+                 subscriber_get: Fetcher | None=None):
         self.library=library
         self.db=library.db
         self.registry=registry
         self.get=get
-        self.subscriber_get=subscriber_get
+        self.subscriber_get=subscriber_get if subscriber_get is not None else (
+            lambda url,size,host:substack_fetch_post(url,size,host,installation_state=library.installation.state))
         self.clock=clock
 
     def _owner(self,actor: Actor,collection: str) -> None:

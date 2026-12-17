@@ -69,6 +69,43 @@ class SubscriberTest(unittest.TestCase):
             with self.assertRaises(SubstackAccessError):
                 session_cookie(HOST)
 
+    def test_selected_installation_cookie_default_and_override(self):
+        with TemporaryDirectory() as tmp, patch.dict(os.environ,{"DOCSRC_INSTALLATION":str(Path(tmp)/"wrong-state")}):
+            os.environ.pop(COOKIES_ENV,None)
+            state,notes=Path(tmp)/"selected-state",Path(tmp)/"notes"
+            initialize(state,notes)
+            root=state/"cookies"
+            root.mkdir(mode=0o700)
+            directory=root/"substack.com"
+            directory.mkdir(mode=0o700)
+            shared=directory/"substack.com.cookie"
+            shared.write_text("substack.sid=installation-session")
+            shared.chmod(0o600)
+            self.assertEqual(session_cookie(HOST,installation_state=state),"substack.sid=installation-session")
+            custom="newsletter.example.org"
+            with self.assertRaises(SubstackAccessError):
+                session_cookie(custom,installation_state=state)
+            with patch("docsrc.acquisition.substack.fetch",return_value=response()) as transport, open_installation(state) as (i,db):
+                lib=Library(i,db)
+                scheduler=Scheduler(lib,clock=lambda:NOW,get=lambda *_:RAW)
+                config=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="substack",initial_mode="available",
+                    settings={"endpoint":HOME,"acquisition":"subscriber","admission":"auto_save"}))
+                result=scheduler.poll(LOCAL_OWNER,config["id"])
+                self.assertIsNone(result["error_code"],result)
+                self.assertEqual(transport.call_args.kwargs["cookie_header"],"substack.sid=installation-session")
+                self.assertNotIn("installation-session",json.dumps(result))
+            # An unsafe default directory or explicit missing override fails closed.
+            root.chmod(0o755)
+            with self.assertRaises(SubstackAccessError):
+                session_cookie(HOST,installation_state=state)
+            root.chmod(0o700)
+            with patch.dict(os.environ,{COOKIES_ENV:str(state/"missing")}):
+                with self.assertRaises(SubstackAccessError):
+                    session_cookie(HOST,installation_state=state)
+            with patch.dict(os.environ,{COOKIES_ENV:""}):
+                with self.assertRaises(SubstackAccessError):
+                    session_cookie(HOST,installation_state=state)
+
     def test_subscriber_response_budget_is_configurable(self):
         from docsrc.acquisition.substack import default_post_bytes
         with patch.dict(os.environ,{"DOCSRC_SUBSTACK_MAX_POST_MIB":"4"}):

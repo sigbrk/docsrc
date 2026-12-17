@@ -123,7 +123,7 @@ def acquire_steps(library: Library, actor: Actor, command: IntakeRequest, *, bef
         with db:
             db.execute("UPDATE acquisition_requests SET vision_attempted=1 WHERE actor=? AND collection=? AND id=?", args)
     try:
-        packet = yield IO(lambda: produce(request))
+        packet = yield IO(lambda: produce(request, installation_state=library.installation.state))
     except (OSError, TimeoutExpired) as exc:
         # Reservation exists, but no save command has started. Retrying the
         # identical request is safe; this is an acquisition failure, not an

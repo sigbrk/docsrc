@@ -158,18 +158,20 @@ For a paid publication you already subscribe to, choose **Retrieve subscriber ar
 Credentials are host-local and never part of connector settings, requests, exports or the registry:
 
 1. In a signed-in browser, open a paid article you can read. In the browser's Storage/Application cookie inspector, find the session cookie (accepted names: `substack.sid` or `connect.sid`) and check its Domain field. A session scoped to `.substack.com` can be shared by native publications. A host-only or custom-domain cookie must remain scoped to that exact host. Do not export all your browser cookies or share the value.
-2. On the Docsrc host, as the service user, create a directory with mode 0700. Set `DOCSRC_SUBSTACK_COOKIES_DIR` to its absolute path in the service environment. The example below follows the YouTube cookie convention, but the location is not hardcoded: a private subdirectory of the Docsrc installation state (for example, `<STATE>/substack-cookies`) is equally valid. Ensure secrets are excluded from synced libraries, collection transfers and unprotected backups. Create a mode 0600 regular file named `substack.com.cookie` in that directory for the shared `.substack.com` session. A file named `PUBLICATION.substack.com.cookie` overrides it for that native publication; a custom domain requires its exact hostname, e.g. `newsletter.example.org.cookie`. An invalid override is an error, not a reason to fall back to the shared cookie. Using a local text editor, enter only the session cookie as `substack.sid=VALUE` (or `connect.sid=VALUE`); if both are needed, separate them with a semicolon and space. Use the actual cookie name and original value. Do not place credentials on a command line.
+2. As the service user, place the session in the selected Docsrc installation state under `cookies/substack.com/` (both directories mode 0700, file mode 0600). No environment variable is required. A shared `.substack.com` session goes in `substack.com.cookie`; `PUBLICATION.substack.com.cookie` overrides it for a native publication; a custom domain requires its exact hostname, e.g. `newsletter.example.org.cookie`. An invalid override is an error, not a reason to fall back. Use a local text editor to enter only the actual session cookie as `substack.sid=VALUE` or `connect.sid=VALUE` (separate both with a semicolon and space if needed). Never enter credentials on the command line. The optional absolute directory override `DOCSRC_SUBSTACK_COOKIES_DIR` takes precedence over this location; an explicitly empty override disables lookup.
 3. Before enabling acquisition, run the local probe below. It makes one anonymous and one authenticated request to the same paid article. It saves nothing and outputs only counts, access checks and status. The optional ending check compares a sentence entered locally from the signed-in article.
 
 ~~~sh
-mkdir -m 700 -p "$HOME/.config/docsrc/substack-cookies"
-chmod 700 "$HOME/.config/docsrc/substack-cookies"
-export DOCSRC_SUBSTACK_COOKIES_DIR="$HOME/.config/docsrc/substack-cookies"
-# Create the empty private file first, then edit it locally.
-(umask 077; touch "$DOCSRC_SUBSTACK_COOKIES_DIR/substack.com.cookie")
-chmod 600 "$DOCSRC_SUBSTACK_COOKIES_DIR/substack.com.cookie"
+# Linux default state; adapt to your actual installation (e.g. --installation).
+cd "${XDG_STATE_HOME:-$HOME/.local/state}/docsrc"
+(umask 077; mkdir -p cookies/substack.com; touch cookies/substack.com/substack.com.cookie)
+chmod 700 cookies cookies/substack.com
+chmod 600 cookies/substack.com/substack.com.cookie
+# Edit the cookie file locally before probing.
 python -m docsrc.acquisition.substack --check-ending https://PUBLICATION.substack.com/p/ARTICLE
 ~~~
+
+For a nondefault installation, pass `--installation /absolute/state/path` to the probe. The default state on macOS is `~/Library/Application Support/Docsrc`. Existing cookies at other locations are not moved automatically. Docsrc checkpoints and collection transfers exclude these credentials; protect them separately in any filesystem backup.
 
 The probe should report `paid_body_distinguished: true`, `subscriber_length_corroborated: true`, and `ending_matches: true`. Each session header is sent only to the selected exact HTTPS origin and never follows redirects. The shared file is eligible solely for explicitly opted-in native Substack publications. Rotate the local file if access expires; restart the service if its environment changes. Delete the file and disable subscriber acquisition to revoke Docsrc's use of it.
 
@@ -277,14 +279,17 @@ Example settings (inside a connector definition with `kind: "youtube"`):
 
 #### Optional authenticated YouTube caption retrieval
 
-Public-only requests are the default. If YouTube blocks public access, the installation owner may opt in to using an authorized YouTube session for monitored public uploads. Export a YouTube-only Netscape-format cookie file using the [yt-dlp YouTube cookie guidance](https://github.com/yt-dlp/yt-dlp/wiki/Extractors#exporting-youtube-cookies). Do not export cookies for unrelated sites. Keep the file outside the library/repository, owned by the service user, with mode 0600 and no symlink. For example, stop the existing service, then start it with:
+Without a cookie file, requests are public-only. If YouTube blocks public access, the installation owner may opt in to using an authorized YouTube session for monitored public uploads. Export a YouTube-only Netscape-format cookie file using the [yt-dlp YouTube cookie guidance](https://github.com/yt-dlp/yt-dlp/wiki/Extractors#exporting-youtube-cookies). Do not export cookies for unrelated sites. Save it as `cookies/youtube.com/youtube.com.cookie` inside the selected installation state, owned by the service user, with mode 0600 and no symlink (both directories mode 0700). For example, with the Linux default installation:
 
 ```sh
-chmod 600 "$HOME/.config/docsrc/youtube.cookies.txt"
-DOCSRC_YOUTUBE_COOKIES_FILE="$HOME/.config/docsrc/youtube.cookies.txt" doc serve
+cd "${XDG_STATE_HOME:-$HOME/.local/state}/docsrc"
+(umask 077; mkdir -p cookies/youtube.com; touch cookies/youtube.com/youtube.com.cookie)
+chmod 700 cookies cookies/youtube.com
+chmod 600 cookies/youtube.com/youtube.com.cookie
+# Save the YouTube-only Netscape-format credentials to this file locally.
 ```
 
-If using a service manager, set that environment variable in the actual service configuration instead; preserve any existing launch arguments. The configured file is read on each completed-upload acquisition (bounded to 1 MiB). Only YouTube-domain cookies may be supplied. yt-dlp receives a temporary private copy, not the original. No cookie contents or path are persisted in the registry, documents, connector exports, or dashboard. No ambient browser cookies, configuration, executable plugins or remote components are enabled. Both metadata and caption download must establish public availability; no private, members-only or paid content is requested as an archive. Manual URL acquisition, X, channel metadata, and audio retrieval remain unauthenticated. Refresh the file locally if the session expires or is rejected; YouTube can still deny authenticated requests. Unset the environment variable and restart to return to public-only mode. Poll the existing channel again after configuring authentication; do not discard its retained batch or re-add the channel.
+Alternatively, the optional `DOCSRC_YOUTUBE_COOKIES_FILE` service environment variable overrides the default with an absolute file path; an explicitly empty value disables cookie lookup. Existing files are not moved automatically. The configured file is read on each completed-upload acquisition (bounded to 1 MiB). Only YouTube-domain cookies may be supplied. yt-dlp receives a temporary private copy, not the original. No cookie contents or path are persisted in the registry, documents, connector exports, or dashboard. No ambient browser cookies, configuration, executable plugins or remote components are enabled. Both metadata and caption download must establish public availability; no private, members-only or paid content is requested as an archive. Manual URL acquisition, X, channel metadata, and audio retrieval remain unauthenticated. Refresh the file locally if the session expires or is rejected; YouTube can still deny authenticated requests. Remove the default cookie file to return to public-only mode, or explicitly set the override to an empty value and restart. A configured nonempty override must point to a valid file. Poll the existing channel again after configuring authentication; do not discard its retained batch or re-add the channel.
 
 ### Optional X video captions
 

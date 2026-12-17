@@ -1437,7 +1437,7 @@ class Staging:
                         result=yield IO(lambda:tuple(complete_tweet_media(p,image_max_bytes=request.tweet_image_max_bytes,
                             video_max_bytes=request.tweet_video_max_bytes) for p in frozen))
                     else:
-                        result = yield IO(lambda: produce(request))
+                        result = yield IO(lambda: produce(request, installation_state=self.library.installation.state))
                 finally:
                     self.library.active_review_acquisitions.discard(row["id"])
                 require_collection_writable(self.db,collection)

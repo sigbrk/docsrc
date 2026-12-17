@@ -167,6 +167,35 @@ class TranscriptIntakeTest(unittest.TestCase):
             with self.assertRaises(media_native.NoCaptionTrack):
                 transcripts.youtube(AcquisitionRequest(locator=URL))
 
+    def test_default_youtube_cookie_file_and_disabled_lookup(self):
+        state=self.root/"other-selected-state"
+        path=state/"cookies"/"youtube.com"
+        state.mkdir(mode=0o700)
+        path.parent.mkdir(mode=0o700)
+        path.mkdir(mode=0o700)
+        scratch=self.root/"cookie-scratch"
+        scratch.mkdir(mode=0o700)
+        with patch.dict(os.environ,{"DOCSRC_INSTALLATION":str(self.root/"wrong")}):
+            os.environ.pop("DOCSRC_YOUTUBE_COOKIES_FILE",None)
+            self.assertIsNone(transcripts._youtube_cookie_copy(scratch,installation_state=state))
+            cookie=path/"youtube.com.cookie"
+            data=b"# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tfixture-secret\n"
+            cookie.write_bytes(data)
+            cookie.chmod(0o600)
+            result=transcripts._youtube_cookie_copy(scratch,installation_state=state)
+            self.assertEqual(result.read_bytes(),data)
+            self.assertNotEqual(result,cookie)
+            result.unlink()
+            with patch.dict(os.environ,{"DOCSRC_YOUTUBE_COOKIES_FILE":""}):
+                self.assertIsNone(transcripts._youtube_cookie_copy(scratch,installation_state=state))
+            cookie.chmod(0o644)
+            with self.assertRaises(media_native.YouTubeAcquisitionError):
+                transcripts._youtube_cookie_copy(scratch,installation_state=state)
+            cookie.chmod(0o600)
+            with patch.dict(os.environ,{"DOCSRC_YOUTUBE_COOKIES_FILE":str(state/"missing.cookie")}):
+                with self.assertRaises(media_native.YouTubeAcquisitionError):
+                    transcripts._youtube_cookie_copy(scratch,installation_state=state)
+
     def test_authenticated_caption_request_rejects_nonpublic_upload(self):
         file=self.root/"cookies.txt"
         file.write_text("# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tfixture-secret\n")

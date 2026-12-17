@@ -11,12 +11,12 @@ import json
 import os
 from pathlib import Path
 import re
-import stat
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 
 from .network import clean_url, fetch, ProviderResponseError, configured_mib
 from .render import plain_html
+from .cookies import cookie_directory, read_private_cookie
 
 COOKIES_ENV = "DOCSRC_SUBSTACK_COOKIES_DIR"
 DEFAULT_POST_BYTES = 1024 * 1024
@@ -54,39 +54,25 @@ def post_endpoint(locator: str, host: str) -> tuple[str, str]:
     return f"https://{host}{path}", f"https://{host}/api/v1/posts/{path[3:]}"
 
 
-def session_cookie(host: str) -> str:
+def session_cookie(host: str, *, installation_state: Path | None = None) -> str:
     """Read an exact-host override or explicitly shared native-domain session."""
     try:
         if not publication_host(host):
             raise ValueError
-        directory = Path(os.environ.get(COOKIES_ENV, ""))
-        if not directory.is_absolute():
+        configured = os.environ.get(COOKIES_ENV)
+        # An explicitly empty override disables credential lookup.
+        if configured == "":
             raise ValueError
-        parent = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        try:
-            info = os.fstat(parent)
-            if info.st_uid != os.getuid() or info.st_mode & 0o077:
-                raise ValueError
-            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with cookie_directory("substack.com", state=installation_state,
+                              override=Path(configured) if configured is not None else None) as parent:
             try:
-                fd = os.open(host + ".cookie", flags, dir_fd=parent)
+                raw = read_private_cookie(host + ".cookie", 8192, directory=parent)
             except FileNotFoundError:
                 # Only an explicitly shared .substack.com session may be
-                # sent to other native publication subdomains. A missing
-                # custom-domain cookie never falls back to this file.
+                # sent to other native publication subdomains.
                 if not native_host(host):
                     raise
-                fd = os.open(SHARED_COOKIE, flags, dir_fd=parent)
-        finally:
-            os.close(parent)
-        with os.fdopen(fd, "rb") as stream:
-            info = os.fstat(stream.fileno())
-            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-                    or info.st_mode & 0o077 or not 0 < info.st_size <= 8192):
-                raise ValueError
-            raw = stream.read(8193)
-        if len(raw) != info.st_size:
-            raise ValueError
+                raw = read_private_cookie(SHARED_COOKIE, 8192, directory=parent)
         values = {}
         for pair in raw.decode("ascii").strip("\n").split(";"):
             name, sep, value = pair.strip(" ").partition("=")
@@ -100,16 +86,17 @@ def session_cookie(host: str) -> str:
         return "; ".join(f"{name}={value}" for name,value in values.items())
     except (OSError, ValueError):
         raise SubstackAccessError(
-            "Configure a private local Substack session file (DOCSRC_SUBSTACK_COOKIES_DIR); see the connector guide."
+            "Configure a private local Substack session under the installation cookies/substack.com directory or DOCSRC_SUBSTACK_COOKIES_DIR; see the connector guide."
         ) from None
 
 
-def fetch_post(url: str, size: int, host: str, *, authenticated: bool = True) -> bytes:
+def fetch_post(url: str, size: int, host: str, *, authenticated: bool = True,
+               installation_state: Path | None = None) -> bytes:
     # No credentials ever accompany ordinary web/RSS retrieval or redirects.
     if (not publication_host(host) or not re.fullmatch(
             rf"https://{re.escape(host)}/api/v1/posts/[A-Za-z0-9_-]{{1,512}}", url)):
         raise SubstackAccessError("Invalid authenticated Substack endpoint.")
-    cookie = session_cookie(host) if authenticated else None
+    cookie = session_cookie(host, installation_state=installation_state) if authenticated else None
     return fetch(url, size, host, content_type="application/json",
                  accept="application/json", http_errors=True, cookie_header=cookie)
 
@@ -164,7 +151,7 @@ def verify_body(post: Post, preview: str) -> None:
         raise SubstackAccessError("Subscriber body could not be distinguished from the public preview; refresh the session or check access.")
 
 
-def probe(locator: str, *, ending: str | None = None) -> dict:
+def probe(locator: str, *, ending: str | None = None, installation_state: Path | None = None) -> dict:
     """Two bounded same-post requests; no registry, files or article output."""
     host = urlsplit(clean_url(locator)).hostname or ""
     canonical, endpoint = post_endpoint(locator, host)
@@ -176,7 +163,7 @@ def probe(locator: str, *, ending: str | None = None) -> dict:
         if error.code not in {401, 403}:
             raise
         public_status, public = error.code, None
-    subscriber = parse_post(fetch_post(endpoint, post_limit, host), canonical)
+    subscriber = parse_post(fetch_post(endpoint, post_limit, host, installation_state=installation_state), canonical)
     if public is not None and (public.id != subscriber.id or public.audience != subscriber.audience):
         raise SubstackAccessError("Public and subscriber responses disagree on post identity.")
     verified = False
@@ -199,12 +186,13 @@ def probe(locator: str, *, ending: str | None = None) -> dict:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Probe one paid Substack article without saving its content.")
     parser.add_argument("post_url")
+    parser.add_argument("--installation", type=Path, help="Docsrc private state directory (defaults to the normal installation)")
     parser.add_argument("--check-ending", action="store_true",
                         help="Compare an ending copied locally from your signed-in browser; print only a boolean.")
     args = parser.parse_args()
     try:
         ending = input("Paste the final sentence of the paid article: ") if args.check_ending else None
-        report = probe(args.post_url, ending=ending)
+        report = probe(args.post_url, ending=ending, installation_state=args.installation)
         print(json.dumps(report, indent=2))
         return 0 if report["paid_body_distinguished"] and report.get("ending_matches", True) else 1
     except HTTPError as error:

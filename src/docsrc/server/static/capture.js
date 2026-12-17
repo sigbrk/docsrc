@@ -1451,7 +1451,8 @@ async function connectors() {
   const panel=field("connector-list");panel.replaceChildren();
   field("connector-navigation").hidden=true;closeConnectorFinder();
   field("connector-overview").hidden=true;panel.hidden=false;
-  field("connector-editor").replaceChildren();connectorEditPanel=null;classifierEditPanel=null;
+  field("connector-editor").replaceChildren();field("connector-editor").hidden=false;
+  delete field("connector-editor").dataset.connectorDraftTab;connectorEditPanel=null;classifierEditPanel=null;
   quietText(panel,"Loading connector catalogue…");
   let data;
   try{
@@ -1994,6 +1995,9 @@ function configuredConnectorTabs(){
 function applyConnectorTab({refreshActivity=false}={}){
   const overview=field("connector-overview"),list=field("connector-list");
   overview.hidden=activeConnectorTab!=="overview";list.hidden=activeConnectorTab==="overview";
+  const creation=field("connector-editor");
+  if(connectorEditPanel===creation)
+    creation.hidden=creation.dataset.connectorDraftTab!==activeConnectorTab;
   for(const control of field("connector-tabs").querySelectorAll("[data-connector-tab]")){
     const selected=control.dataset.connectorTab===activeConnectorTab;
     control.setAttribute("aria-selected",String(selected));control.tabIndex=selected?0:-1;
@@ -2018,6 +2022,7 @@ function selectConnectorTab(kind,{scroll=true}={}){
   try{localStorage.setItem(connectorTabKey(),kind);}catch{/* Private browsing may disable storage. */}
   applyConnectorTab({refreshActivity:true});
   closeConnectorFinder();
+  updateConnectorCreate();
   if(scroll)window.scrollTo({top:0,behavior:"auto"});
 }
 function renderConnectorNavigation(){
@@ -2077,7 +2082,8 @@ function updateConnectorCreate(){
   const create=field("connector-new");
   const available=connectorKinds.some(kind=>!connectorItems.some(item=>item.definition.kind===kind.kind));
   const expanded=connectorEditPanel===field("connector-editor");
-  panelToggleState(create,expanded,"New connector","Close new connector");
+  panelToggleState(create,expanded&&!connectorEditPanel.hidden,
+    expanded&&connectorEditPanel.hidden?"Resume new connector":"New connector","Close new connector");
   create.disabled=expanded?!!connectorEditPanel.querySelector('[aria-busy="true"]'):!available||!!connectorEditPanel||authorDrafts.size>0;
   create.title=available||expanded?"":"All supported connector types are already configured for this collection.";
 }
@@ -2550,7 +2556,9 @@ function beginConnectorEditor(panel,launch,openLabel,closeLabel){
 function closeConnectorEditor(){
   const panel=connectorEditPanel,returnTo=panel?.dataset.returnTo||"#connector-new";
   return preserveViewport(()=>{
-    connectorEditPanel=null;panel?.replaceChildren();connectorSignature="";classifierSignature="";
+    connectorEditPanel=null;panel?.replaceChildren();
+    if(panel===field("connector-editor")){delete panel.dataset.connectorDraftTab;panel.hidden=false;}
+    connectorSignature="";classifierSignature="";
     renderConnectorClassifier(connectorClassifier);
     renderConnectors(connectorItems);
     updateConnectorCreate();syncUndoRows();
@@ -3151,6 +3159,16 @@ function connectorEditor(item,host=null,before=null) {
   const returnTo=item?'[data-scroll-key='+JSON.stringify("connector-settings:"+item.generation)+']':"#connector-new";
   if(connectorEditPanel?.isConnected){
     if(connectorEditPanel.dataset.returnTo!==returnTo)throw Error("Close the open connector settings first.");
+    if(connectorEditPanel===field("connector-editor")&&connectorEditPanel.hidden){
+      // Resume the original tab, not an editor overlay on Overview.
+      const origin=connectorEditPanel.dataset.connectorDraftTab;
+      if(configuredConnectorTabs().includes(origin))selectConnectorTab(origin);
+      else{
+        connectorEditPanel.dataset.connectorDraftTab=activeConnectorTab;
+        applyConnectorTab();updateConnectorCreate();
+      }
+      return;
+    }
     if(!connectorEditPanel.querySelector('[aria-busy="true"]'))return closeConnectorEditor();
     return;
   }
@@ -3159,6 +3177,9 @@ function connectorEditor(item,host=null,before=null) {
   const panel=host?append(host,"div",""):field("connector-editor");
   if(host){panel.className="connector-inline-editor";if(before)host.insertBefore(panel,before);}
   panel.dataset.returnTo=returnTo;
+  if(panel===field("connector-editor")){
+    panel.dataset.connectorDraftTab=activeConnectorTab;panel.hidden=false;
+  }
   beginConnectorEditor(panel,launch,openLabel,item?"Close settings":"Close new connector");
   append(panel,"h3",item?connectorProviderName(item.definition.kind)+" settings":"Create paused connector");
   const form=append(panel,"form","");
