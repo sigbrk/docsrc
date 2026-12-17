@@ -227,7 +227,7 @@ class SearchInput(Strict):
 # (including downloads and destructive-operation planning) are not included.
 _METADATA_GET={"/api/v2/capture-tags","/api/v2/access","/api/v2/session","/api/v2/capabilities",
                "/api/v2/collections","/api/v2/overview","/api/v2/navigation-counts","/api/v2/operations","/api/v2/models/codex",
-               "/api/v2/settings","/api/v2/connectors","/api/v2/connectors/status","/api/v2/connectors/classifier","/api/v2/consumers",
+               "/api/v2/settings","/api/v2/sources","/api/v2/connectors","/api/v2/connectors/status","/api/v2/connectors/classifier","/api/v2/consumers",
                "/api/v2/library","/api/v2/library/tags","/api/v2/library/suggestions","/api/v2/library/withdrawn","/api/v2/staging","/api/v2/staging/suggestions","/api/v2/staging/examples","/api/v2/staging/classifier-audit",
                "/api/v2/index/status","/api/v2/index/topics","/api/v2/index/authors","/api/v2/index/author-review",
                "/api/v2/index/proposals","/api/v2/index/dossiers","/api/v2/index/reviews"}
@@ -727,6 +727,21 @@ class Handler(BaseHTTPRequestHandler):
         collection=select_collection(actor.collections)
         actor=replace(actor,collections=frozenset({collection}))
         # Owner endpoints are typed commands, not access to paths or shell.
+        if path == "/api/v2/sources" and not post and not parsed.query:
+            from docsrc.core.source_directory import list_sources
+            self._json(200, list_sources(lib.db, actor, collection))
+            return
+        if path.startswith("/api/v2/sources/") and post and not parsed.query:
+            from docsrc.core import source_directory as directory
+            actions = {"edit": (directory.EditInput, directory.edit),
+                       "merge": (directory.MergeInput, directory.merge),
+                       "separate": (directory.SeparateInput, directory.separate)}
+            action = actions.get(path.removeprefix("/api/v2/sources/"))
+            if action is None:
+                raise HttpError(404, "unknown source directory route")
+            model, command = action
+            self._json(200, command(lib.db, actor, collection, self._model(model)))
+            return
         if path.startswith("/api/v2/index/"):
             from . import semantic as index
             action=path.removeprefix("/api/v2/index/")

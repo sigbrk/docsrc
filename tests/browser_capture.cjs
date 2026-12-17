@@ -286,6 +286,37 @@ async function waitUntil(check, description, timeout=30000) {
     assert.equal(twitter.definition.settings.accounts[0].video_max_bytes,12582912);
     assert.equal(twitter.definition.settings.accounts[0].backfill_days,1);
     assert.equal(twitter.definition.settings.accounts[0].monitoring_reason,"Fixture hardware specialist");
+    // Canonical source management uses the same real connector definitions.
+    await page.getByRole("button",{name:"Sources",exact:true}).click();
+    const sourcePage=page.locator("#sources-page");
+    const sourceCard=name=>sourcePage.locator(".source-directory-card").filter({
+      has:page.getByRole("heading",{name,exact:true})});
+    await sourceCard("@fixture").getByText("Fixture hardware specialist",{exact:true}).waitFor();
+    await sourceCard("@fixture").getByRole("button",{name:"Edit",exact:true}).click();
+    const sourceEdit=sourcePage.locator(".source-directory-editor");
+    await sourceEdit.getByLabel("Name",{exact:true}).fill("Fixture analyst");
+    await sourceEdit.getByLabel("Type",{exact:true}).selectOption("person");
+    await sourceEdit.getByLabel("Aliases (one per line)",{exact:true}).fill("Alt Fixture");
+    await sourceEdit.getByLabel("Categories (one per line)",{exact:true}).fill("Macro\nCrypto");
+    await sourceEdit.getByRole("button",{name:"Save",exact:true}).click();
+    await sourceEdit.waitFor({state:"detached"});
+    assert.equal(await sourceCard("Fixture analyst").count(),2);
+    await sourcePage.getByLabel("Category",{exact:true}).selectOption("tag:macro");
+    const selectedSource=sourceCard("Fixture analyst");
+    await selectedSource.getByRole("button",{name:"Merge",exact:true}).click();
+    const rssSource=cli("sources","list").items.find(s=>s.name==="example.org");
+    await sourceEdit.getByLabel("Source to merge",{exact:true}).selectOption(rssSource.id);
+    await sourceEdit.getByRole("button",{name:"Merge sources",exact:true}).click();
+    await sourceEdit.waitFor({state:"detached"});
+    await selectedSource.getByText("https://example.org/feed",{exact:true}).waitFor();
+    await sourcePage.getByLabel("Find a source",{exact:true}).fill("Alt Fixture");
+    assert.equal(await selectedSource.count(),1);
+    assert.equal(await sourcePage.locator("#source-directory-count").innerText(),"1 source · 2 configured endpoints");
+    await page.setViewportSize({width:390,height:844});
+    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth+1));
+    await page.setViewportSize({width:1280,height:900});
+    assert.deepEqual(cli("connectors","list").items.find(x=>x.id===twitter.id).definition,twitter.definition);
+    await page.getByRole("button",{name:"Connectors",exact:true}).click();
     const twitterRow=page.locator("#connector-list>section").filter({has:page.getByRole("heading",{name:"X / Twitter",exact:true})});
     assert.ok(!(await page.locator("#connector-list").innerText()).includes("reference-twitter"));
     const networkStatus=twitterRow.locator('.connector-overview-grid > [aria-label="Network and polling status"]');

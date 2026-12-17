@@ -38,14 +38,14 @@ installation-wide, not collection-scoped. It refuses unexpected schemas,
 integrity errors, active writers, and incomplete operations/transfers. It revalidates the actual state under the same lock before applying. It creates a full WAL-inclusive private registry backup under the
 state directory before a single transaction upgrades the schema. v13 gains
 semantic objects and reader credentials; v15 gains nullable semantic
-provenance on note projections; v16 gains durable review-first reindex results. All supported versions (v13, v15, v16, v17, v18, v19, v20, v21, v22, v23) upgrade directly to v24. v23 added verified focal post types and v24 renames document registry tables and columns; see [Admission](ADMISSION.md). The backup includes credentials and
+provenance on note projections; v16 gains durable review-first reindex results. All supported versions (v13, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24) upgrade directly to v25. v23 added verified focal post types and v24 renamed document registry tables and columns, and v25 adds the monitored source directory; see [Admission](ADMISSION.md). The backup includes credentials and
 must remain private. All existing registry rows and corpus bytes are
-preserved; no inference, publication, recovery or corpus reindexing occurs. The v24 migration copies only affected SQLite relations, verifies row values and rowids, and reconstructs the semantic-summary FTS index from its exact existing logical rows (no corpus read). It verifies the final schema, foreign keys and integrity before commit. Pure v23 → v24 upgrades leave delivery leases unchanged.
+preserved; no inference, publication, recovery or corpus reindexing occurs. The v24 migration copies only affected SQLite relations, verifies row values and rowids, and reconstructs the semantic-summary FTS index from its exact existing logical rows (no corpus read). It verifies the final schema, foreign keys and integrity before commit. Upgrades from v23 or v24 leave delivery leases unchanged. The v25 step adds only directory tables, seeds from committed connector settings without I/O, and verifies the full pre-existing registry digest.
 The new schema version is committed only after validation. A failure rolls
-back registry changes and retains any completed backup. Already-v24
+back registry changes and retains any completed backup. Already-v25
 installations report up_to_date. Other versions are unsupported.
 
-Do not run the old binary against v24 or edit user_version. For rollback,
+Do not run the old binary against v25 or edit user_version. For rollback,
 stop all writers and restore the coordinated pre-upgrade state and vault
 backup with the original binary; a registry-only rollback after new writes may
 invalidate corpus bindings. Do not use migrate-legacy or same-schema
@@ -215,7 +215,7 @@ configuration are also available locally:
     doc index reviews
     doc index reviews --all
 
-Schema v15 adds durable review state. The explicit offline v13/v15/v16/v17/v18/v19/v20/v21/v22/v23 → v24 registry
+Schema v15 adds durable review state. The explicit offline v13/v15/v16/v17/v18/v19/v20/v21/v22/v23/v24 → v25 registry
 migration is supported; there is no automatic migration, v14 conversion or
 implicit reclassification.
 

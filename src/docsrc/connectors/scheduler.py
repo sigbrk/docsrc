@@ -597,6 +597,8 @@ class Scheduler:
                                 (normalized.id,normalized.collection,uuid4().hex,encoded,scope,now))
                 self.db.execute("INSERT INTO connector_runtime(instance_id,due_at,counts) VALUES (?,?,?)",
                                 (normalized.id,due,_json(accounting)))
+                from docsrc.core.source_directory import register_definition
+                register_definition(self.db, normalized.model_dump(mode="json"))
             else:
                 if prior["collection"]!=normalized.collection:
                     raise Conflict("connector collection changed")
@@ -712,6 +714,8 @@ class Scheduler:
         with self.db:
             self.db.execute("UPDATE connector_instances SET definition=?,config_revision=? WHERE id=?",
                             (_json(definition.model_dump(mode="json")),pending["revision"],instance_id))
+            from docsrc.core.source_directory import register_definition
+            register_definition(self.db, definition.model_dump(mode="json"))
             if active:
                 # Keep this exact lease's original revision binding. Only
                 # additions proven compatible above can reach this branch;

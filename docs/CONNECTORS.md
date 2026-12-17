@@ -228,3 +228,42 @@ Example settings (inside a connector definition with `kind: "youtube"`):
 ### Optional X video captions
 
 Set a watched X account's `caption_language` (e.g. `"en"`), or leave it unset to disable caption retrieval. This is independent of its video/image download policy; choose media `"none"` for caption-only attachment retrieval. For newly acquired tweets the existing yt-dlp dependency queries only identifiable focal video attachments, validates tweet and media IDs, and preserves matching WebVTT tracks and normalized text in the tweet packet. Quoted/linked videos and GIFs are excluded. No speech-to-text fallback, cookies, video download, or new dependency is introduced by the caption feature. Missing/unverified tracks are reported in retained caption provenance and never prevent the rest of the tweet from being saved. Captions are added during acquisition, after initial discovery classification; enabling captions does not retroactively reacquire saved tweets. Availability depends on public provider metadata and the installed yt-dlp version.
+
+
+## Monitored source directory (registry v25)
+
+The dedicated Sources page organizes committed watched X accounts, YouTube
+channels, RSS/Atom feeds (including newsletters), and PubMed saved searches.
+A source has a stable collection-local identity, editable display name and
+type, aliases, multiple category tags, and one or more provider endpoints.
+A source in several categories appears in each section; the total counts
+unique source identities. Uncategorized sources have their own section.
+Source tags are separate from document tags and semantic topics.
+
+Existing endpoints are seeded during the explicit offline registry upgrade.
+New endpoints are registered in the transaction that commits the connector
+definition, not during a GET or while a pending edit is waiting for a poll
+checkpoint. The directory reads current monitoring reasons and enablement
+from the committed connector definition; the displayed enabled status is
+not a statement about provider health or post coverage. Removed endpoints
+are retained as directory metadata, marked no longer monitored, and recover
+their assigned source on re-addition. Source names start from the configured
+handle, channel ID, feed locator or query; no external identity lookup or
+automatic grouping by names is performed.
+
+The owner may edit name/type/aliases/categories, merge two identities (the
+selected target ID and name survive, the other name becomes an alias, and
+all endpoints, aliases and categories are combined), or separate an endpoint
+into a new source with copied categories. Separation is not a complete undo
+of the old identity; the existing source keeps its labels. All operations
+are collection-scoped, revision-fenced, and use the same core from HTTP and CLI.
+No changes are made to connector definitions, reasons, policies, leases,
+cursors, document author projections, saved content or consumer state. The
+existing screenshot author-review workflow remains independent; source
+aliases are not evidence for attributing existing documents.
+
+Owner CLI (use IDs and revisions from `doc sources list`):
+- `doc sources edit ID --revision N --name NAME --kind person --alias ALIAS --category CATEGORY`
+  (repeat aliases/categories; omitted lists are cleared).
+- `doc sources merge TARGET_ID OTHER_ID --target-revision N --other-revision M`.
+- `doc sources separate ID --revision N twitter https://x.com/HANDLE` (use exact endpoint locator).

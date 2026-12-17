@@ -45,7 +45,7 @@ DIRECT = (
     "staging_limits", "stage_payloads", "stage_candidates", "stage_requests",
     "review_requests", "stage_rejected_examples", "lifecycle_events", "suppressed_identities",
     "suppressed_acquisitions", "revoked_requests", "deletion_operations",
-    "capture_requests", "connector_instances", "delivery_events",
+    "capture_requests", "connector_instances", "sources", "source_endpoints", "delivery_events",
     "consumer_subscriptions", "consumer_deliveries",
     "semantic_taxonomies", "semantic_topics", "semantic_jobs", "semantic_job_items",
     "semantic_taxonomy_proposals", "semantic_schedules", "semantic_dossier_runs",

@@ -775,6 +775,8 @@ function switchCollection(value) {
     field("collection-select").value=selectedCollection||"";
     throw Error("Resolve the pending capture before switching collections.");
   }
+  if(sourceDirectoryBusy){field("collection-select").value=selectedCollection||"";throw Error("Finish saving the source before switching collections.");}
+  if(sourceDirectoryEditor&&!confirm("Discard unsaved source directory edits and switch collections?")){field("collection-select").value=selectedCollection||"";return;}
   if((connectorEditPanel?.isConnected&&connectorEditPanel.querySelector("form")||classifierEditPanel?.isConnected||authorDrafts.size)&&
       !confirm("Discard unsaved connector edits and switch collections?")){
     field("collection-select").value=selectedCollection||"";return;
@@ -885,6 +887,7 @@ async function showPage(page) {
   else if(page==="staging-page"){await list();}
   else if(page==="library-page")await library();
   else if(page==="index-page"){await indexDashboard(true);await showIndexTab(activeIndexTab);}
+  else if(page==="sources-page")await loadSourceDirectory();
   else if(page==="connectors-page")await connectors();
   else if(page==="consumers-page")await consumers();
   else if(page==="settings-page"){
@@ -6915,3 +6918,224 @@ for(const id of ["stage-keyword","stage-author","library-keyword","library-autho
 for(const id of ["library-tag-search","index-topic-filter"])clearableSearch(field(id),()=>{});
 for(const id of ["index-authors","index-tags"])clearableSearch(field(id),markScopeUnchecked);
 void startDashboard();
+
+// Source identities belong to the collection; connector settings are shown
+// from committed definitions, and never edited by these directory commands.
+let sourceDirectoryItems=[],sourceDirectoryEditor=null,sourceDirectoryBusy=false,sourceDirectoryEpoch=0;
+const sourcePlatforms={twitter:"X / Twitter",youtube:"YouTube",rss:"RSS / Atom",pubmed:"PubMed"};
+const sourceKinds={unknown:"Unspecified",person:"Person",publication:"Publication",organization:"Organization",search:"Saved search"};
+const sourceEndpointStatus={monitoring:"Monitoring enabled",paused:"Paused",removed:"No longer monitored"};
+const sourceLabelKey=value=>value.normalize("NFKC").trim().toLowerCase();
+function sourceCategoryOptions(){
+  const unique=new Map();
+  for(const item of sourceDirectoryItems)for(const [i,category] of item.categories.entries()){
+    const key=item.category_keys[i];
+    if(!unique.has(key))unique.set(key,category);
+  }
+  return [...unique].sort((a,b)=>a[1].localeCompare(b[1]));
+}
+function updateSourceCategoryFilter(){
+  const select=field("source-directory-category"),value=select.value;
+  select.replaceChildren(new Option("All categories",""),new Option("Uncategorized","uncategorized"),
+    ...sourceCategoryOptions().map(([key,name])=>new Option(name,"tag:"+key)));
+  if([...select.options].some(option=>option.value===value))select.value=value;
+}
+async function loadSourceDirectory(){
+  if(sourceDirectoryEditor||sourceDirectoryBusy)return;
+  const epoch=++sourceDirectoryEpoch,collection=selectedCollection;
+  const data=await call("/api/v2/sources");
+  if(epoch!==sourceDirectoryEpoch||collection!==selectedCollection||activePage!=="sources-page"||sourceDirectoryEditor)return;
+  sourceDirectoryItems=data.items;
+  preserveViewport(()=>{updateSourceCategoryFilter();renderSourceDirectory();});
+}
+function filterSourceDirectory(){
+  if(sourceDirectoryEditor||sourceDirectoryBusy)return;
+  preserveViewport(()=>renderSourceDirectory({keepOpen:false}));
+}
+function sourceCard(parent,item,groupKey){
+  const card=append(parent,"section","");card.className="source-directory-card";
+  card.dataset.scrollKey="directory:"+item.id+":"+groupKey;
+  const heading=append(card,"div","");heading.className="panel-heading";
+  const title=append(heading,"div","");title.className="status-title";
+  append(title,"h3",item.name);
+  if(item.kind!=="unknown")badge(title,sourceKinds[item.kind],"neutral");
+  const controls=append(heading,"div","");controls.className="toolbar source-directory-actions";
+  const edit=button(controls,"Edit",()=>openSourceDirectoryEditor(card,item,"edit",edit));
+  edit.setAttribute("aria-expanded","false");edit.dataset.scrollKey=card.dataset.scrollKey+":edit";
+  if(sourceDirectoryItems.length>1){
+    const merge=button(controls,"Merge",()=>openSourceDirectoryEditor(card,item,"merge",merge),"quiet");
+    merge.setAttribute("aria-expanded","false");merge.dataset.scrollKey=card.dataset.scrollKey+":merge";
+  }
+  if(item.aliases.length){
+    const aliases=append(card,"p","Aliases: "+item.aliases.join(" · "));aliases.className="muted source-directory-aliases";
+  }
+  if(item.categories.length){
+    const tags=append(card,"div","");tags.className="status-title source-directory-tags";
+    for(const label of item.categories)badge(tags,label,"neutral");
+  }
+  const accounts=append(card,"div","");accounts.className="source-directory-endpoints";
+  for(const endpoint of item.endpoints){
+    const row=append(accounts,"div","");row.className="source-directory-endpoint";
+    const account=append(row,"div","");account.className="source-directory-endpoint-info";
+    const top=append(account,"div","");top.className="status-title";
+    append(top,"strong",sourcePlatforms[endpoint.platform]||endpoint.platform);
+    badge(top,sourceEndpointStatus[endpoint.status],endpoint.status==="monitoring"?"good":endpoint.status==="paused"?"warn":"neutral");
+    if(endpoint.platform!=="pubmed"&&endpoint.locator.startsWith("https://"))
+      link(account,endpoint.locator,endpoint.locator);
+    else append(account,"p",endpoint.locator);
+    if(endpoint.monitoring_reason){
+      const reason=append(account,"p",endpoint.monitoring_reason);reason.className="source-directory-reason muted";
+    }
+    const actions=append(row,"div","");actions.className="toolbar source-endpoint-actions";
+    if(endpoint.generation){
+      button(actions,"Connector settings",()=>visitSourcePreferences({
+        kind:endpoint.platform,generation:endpoint.generation,author_key:endpoint.platform==="twitter"?endpoint.locator:null
+      }),"quiet");
+    }
+    if(item.endpoints.length>1){
+      const separate=button(actions,"Separate",()=>openSourceDirectoryEditor(card,item,"separate",separate,endpoint),"quiet");
+      separate.setAttribute("aria-expanded","false");separate.dataset.scrollKey=card.dataset.scrollKey+":separate:"+endpoint.platform+":"+endpoint.locator;
+    }
+  }
+}
+function renderSourceDirectory({keepOpen=true}={}){
+  const list=field("source-directory-list"),query=sourceLabelKey(field("source-directory-query").value),
+    category=field("source-directory-category").value,platform=field("source-directory-platform").value,
+    status=field("source-directory-status").value;
+  const groups=new Map(),categoryNames=new Map(sourceCategoryOptions()),
+    oldOpen=new Map([...list.querySelectorAll(".source-directory-group")].map(group=>[group.dataset.scrollKey,group.open]));
+  const items=sourceDirectoryItems.filter(item=>{
+    const matchesEndpoint=item.endpoints.some(ep=>(!platform||ep.platform===platform)&&
+      (status==="all"||(status==="tracked"?ep.status!=="removed":ep.status===status)));
+    if(!matchesEndpoint)return false;
+    if(category==="uncategorized"&&item.categories.length)return false;
+    if(category.startsWith("tag:")&&!item.category_keys.some(key=>"tag:"+key===category))return false;
+    return !query||sourceLabelKey([item.name,...item.aliases,...item.categories,
+      ...item.endpoints.flatMap(ep=>[sourcePlatforms[ep.platform],ep.label,ep.locator,ep.monitoring_reason])].join("\n")).includes(query);
+  });
+  for(const item of items){
+    const keys=item.categories.length?item.category_keys.map(key=>"tag:"+key):["uncategorized"];
+    for(const key of new Set(keys)){
+      if(category&&key!==category)continue;
+      if(!groups.has(key))groups.set(key,[]);
+      groups.get(key).push(item);
+    }
+  }
+  list.replaceChildren();
+  field("source-directory-count").textContent=items.length+" "+(items.length===1?"source":"sources")+" · "+
+    items.reduce((count,item)=>count+item.endpoints.filter(ep=>ep.status!=="removed").length,0)+" configured endpoints";
+  if(!items.length){
+    append(list,"p",sourceDirectoryItems.length?"No sources match these filters.":"No monitored sources yet. Configure a connector to add sources.").className="muted";
+    if(!sourceDirectoryItems.length)button(list,"Configure connectors",()=>showPage("connectors-page"),"quiet");
+    return;
+  }
+  const label=key=>key==="uncategorized"?"Uncategorized":categoryNames.get(key.slice(4));
+  for(const [key,members] of [...groups].sort((a,b)=>
+    a[0]==="uncategorized"?1:b[0]==="uncategorized"?-1:label(a[0]).localeCompare(label(b[0])))){
+    const group=append(list,"details","");group.className="source-directory-group";
+    group.dataset.scrollKey="source-category:"+key;
+    group.open=!keepOpen||oldOpen.get(group.dataset.scrollKey)!==false;
+    const summary=append(group,"summary","");
+    append(summary,"span",label(key));append(summary,"span",String(members.length)).className="muted";
+    const rows=append(group,"div","");rows.className="rows source-directory-rows";
+    for(const item of members)sourceCard(rows,item,key);
+  }
+}
+function setSourceDirectoryEditing(editing,trigger){
+  for(const control of field("sources-page").querySelectorAll("button,input,select")){
+    if(!control.closest(".source-directory-editor")&&control!==trigger)control.disabled=editing;
+  }
+}
+function sourceEditorField(form,label,control){
+  const wrapper=append(form,"label",label);wrapper.append(control);return control;
+}
+function closeSourceDirectoryEditor(){
+  const editor=sourceDirectoryEditor;
+  if(!editor||sourceDirectoryBusy)return;
+  sourceDirectoryEditor=null;
+  preserveViewport(()=>{
+    panelToggleState(editor.trigger,false,editor.label,"Close editor");
+    editor.panel.remove();setSourceDirectoryEditing(false);
+  },{closing:editor.panel,returnTo:viewportKey(editor.trigger)});
+}
+async function saveSourceDirectory(action,body){
+  if(sourceDirectoryBusy||!sourceDirectoryEditor)return;
+  const editor=sourceDirectoryEditor,collection=selectedCollection;
+  sourceDirectoryBusy=true;
+  const controls=[...editor.panel.querySelectorAll("input,select,textarea,button"),editor.trigger];
+  const before=controls.map(control=>control.disabled);
+  controls.forEach(control=>control.disabled=true);
+  try{
+    const result=await call("/api/v2/sources/"+action,body);
+    if(collection!==selectedCollection||sourceDirectoryEditor!==editor)return;
+    sourceDirectoryItems=result.items;sourceDirectoryEditor=null;
+    preserveViewport(()=>{
+      setSourceDirectoryEditing(false);updateSourceCategoryFilter();renderSourceDirectory();
+    },{closing:editor.panel,returnTo:viewportKey(editor.trigger)});
+    field("status").textContent=action==="edit"?"Source details saved.":action==="merge"?"Sources merged.":"Endpoint separated.";
+  }finally{
+    sourceDirectoryBusy=false;
+    if(sourceDirectoryEditor===editor)controls.forEach((control,i)=>control.disabled=before[i]);
+  }
+}
+function openSourceDirectoryEditor(card,item,mode,trigger,endpoint=null){
+  if(sourceDirectoryBusy)return;
+  if(sourceDirectoryEditor?.trigger===trigger){closeSourceDirectoryEditor();return;}
+  if(sourceDirectoryEditor)return;
+  const panel=append(card,"div","");panel.className="source-directory-editor connector-inline-editor";
+  const label=trigger.textContent;
+  sourceDirectoryEditor={panel,trigger,label};setSourceDirectoryEditing(true,trigger);
+  panelToggleState(trigger,true,label,"Close editor");
+  const form=append(panel,"form","");form.className="form-grid";
+  const title=append(form,"h4",mode==="edit"?"Source details":mode==="merge"?"Merge another source into "+item.name:"Separate endpoint");title.className="form-wide";
+  const actions=()=>{const row=append(form,"div","");row.className="toolbar";return row;};
+  let submit;
+  if(mode==="edit"){
+    const name=document.createElement("input");name.required=true;name.maxLength=256;name.value=item.name;
+    sourceEditorField(form,"Name",name);
+    const kind=document.createElement("select");
+    kind.replaceChildren(...Object.entries(sourceKinds).map(([value,name])=>new Option(name,value)));kind.value=item.kind;
+    sourceEditorField(form,"Type",kind);
+    const aliases=document.createElement("textarea");aliases.rows=4;aliases.value=item.aliases.join("\n");
+    sourceEditorField(form,"Aliases (one per line)",aliases);
+    const categories=document.createElement("textarea");categories.rows=4;categories.value=item.categories.join("\n");
+    sourceEditorField(form,"Categories (one per line)",categories);
+    const existing=document.createElement("select");
+    existing.replaceChildren(new Option("Choose an existing category…",""),...sourceCategoryOptions().map(([,name])=>new Option(name,name)));
+    sourceEditorField(form,"Add existing category",existing);
+    existing.onchange=()=>{if(existing.value&&!categories.value.split(/\r?\n/).some(c=>sourceLabelKey(c)===sourceLabelKey(existing.value)))
+      categories.value=[categories.value.trim(),existing.value].filter(Boolean).join("\n");existing.value="";};
+    const lines=value=>value.split(/\r?\n/).map(v=>v.trim()).filter(Boolean);
+    submit=()=>saveSourceDirectory("edit",{id:item.id,revision:item.revision,name:name.value,kind:kind.value,
+      aliases:lines(aliases.value),categories:lines(categories.value)});
+  }else if(mode==="merge"){
+    const select=document.createElement("select");select.required=true;
+    select.replaceChildren(new Option("Choose a source…",""),...sourceDirectoryItems.filter(s=>s.id!==item.id)
+      .map(s=>new Option(s.name+" — "+s.endpoints.map(ep=>ep.label).join(", "),s.id)));
+    sourceEditorField(form,"Source to merge",select).parentElement.classList.add("form-wide");
+    const preview=append(form,"p","The selected source's endpoints, name, aliases and categories will be combined with this source. Its separate directory entry will be removed. No connector or document changes.");preview.className="muted form-wide";
+    select.onchange=()=>{
+      const other=sourceDirectoryItems.find(s=>s.id===select.value);
+      preview.textContent=other?"Keep "+item.name+"; combine with "+other.name+" ("+other.endpoints.length+" endpoints). Categories: "+[...new Set([...item.categories,...other.categories])].join(", ")+". Connector settings and documents are unchanged.":
+        "Choose a source to combine.";
+    };
+    submit=()=>{
+      const other=sourceDirectoryItems.find(s=>s.id===select.value);
+      if(!other)throw Error("Choose a source to merge.");
+      return saveSourceDirectory("merge",{target_id:item.id,target_revision:item.revision,other_id:other.id,other_revision:other.revision});
+    };
+  }else{
+    const description=append(form,"p","Move "+endpoint.locator+" into a new source with the same categories. The current source keeps its name and aliases; you can edit the new source. Monitoring settings are unchanged.");description.className="muted form-wide";
+    submit=()=>saveSourceDirectory("separate",{id:item.id,revision:item.revision,platform:endpoint.platform,locator:endpoint.locator});
+  }
+  const row=actions(),save=append(row,"button",mode==="edit"?"Save":mode==="merge"?"Merge sources":"Separate endpoint");
+  save.className="primary";save.type="submit";
+  button(row,"Cancel",closeSourceDirectoryEditor,"quiet");
+  form.onsubmit=report(submit);
+  form.querySelector("input,select")?.focus({preventScroll:true});
+}
+field("source-directory-refresh").onclick=report(loadSourceDirectory);
+field("source-directory-query").oninput=filterSourceDirectory;
+clearableSearch(field("source-directory-query"),filterSourceDirectory);
+for(const id of ["source-directory-category","source-directory-platform","source-directory-status"])
+  field(id).onchange=filterSourceDirectory;

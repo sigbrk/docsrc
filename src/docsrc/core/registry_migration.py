@@ -1,4 +1,4 @@
-"""Explicit offline upgrade of supported historical registries to v24 (no corpus writes)."""
+"""Explicit offline upgrade of supported historical registries to v25 (no corpus writes)."""
 from __future__ import annotations
 
 from contextlib import closing
@@ -17,8 +17,8 @@ from .filesystem import fsync_dir
 from .installation import Installation, normalized_root, require_migration_ready, writer_lock
 from .schema import SCHEMA, SCHEMA_VERSION
 
-SOURCE_VERSIONS = (13, 15, 16, 17, 18, 19, 20, 21, 22, 23)
-TARGET_VERSION = 24
+SOURCE_VERSIONS = (13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24)
+TARGET_VERSION = 25
 REINDEX_OBJECTS = ("semantic_reindex_results", "semantic_one_pending_reindex",
                    "semantic_reindex_review_removed", "semantic_reindex_job_failed")
 
@@ -63,8 +63,10 @@ def _schemas() -> tuple[dict[int, dict], dict]:
         target = _objects(fresh)
     # Reconstruct the exact previous subscription DDL solely for offline
     # upgrades. The ordinary runtime has one subscription table and contract.
+    v24 = {name: obj for name, obj in target.items()
+           if name not in {"sources", "source_endpoints", "source_endpoint_owner"}}
     v23={_v23_sql(name): (kind,_v23_sql(table),_v23_sql(sql))
-         for name,(kind,table,sql) in target.items()}
+         for name,(kind,table,sql) in v24.items()}
     v22=dict(v23)
     kind,table,sql=v22["connector_items"]
     v22["connector_items"]=kind,table,sql.replace("    post_type TEXT CHECK (post_type IN ('post','reply')),\n","")
@@ -109,7 +111,7 @@ def _schemas() -> tuple[dict[int, dict], dict]:
     sql = sql.replace("role IN ('capture','reader') AND collection IS NOT NULL",
                       "role='capture' AND collection IS NOT NULL")
     old["service_credentials"] = kind, table, sql
-    return {13: old, 15: v15, 16: v16, 17: v17, 18: v18, 19: v19, 20: v20, 21: v21, 22: v22, 23: v23}, target
+    return {13: old, 15: v15, 16: v16, 17: v17, 18: v18, 19: v19, 20: v20, 21: v21, 22: v22, 23: v23, 24: v24}, target
 
 
 def _check(db: sqlite3.Connection) -> None:
@@ -393,7 +395,7 @@ def _migrate(db: sqlite3.Connection, state: Path, path: Path, *,
     old, target = _schemas()
     version = db.execute("PRAGMA user_version").fetchone()[0]
     if version not in (*SOURCE_VERSIONS, TARGET_VERSION):
-        raise CoreError(f"unsupported registry migration: v{version} to v{TARGET_VERSION}; only v13, v15, v16, v17, v18, v19, v20, v21, v22 and v23 are supported")
+        raise CoreError(f"unsupported registry migration: v{version} to v{TARGET_VERSION}; only v13, v15, v16, v17, v18, v19, v20, v21, v22, v23 and v24 are supported")
     if _objects(db) != (target if version == TARGET_VERSION else old[version]):
         raise IntegrityError("registry schema does not match the expected version; refusing migration")
     row = db.execute("SELECT id,library,bound FROM installation WHERE singleton=1").fetchone()
@@ -440,7 +442,9 @@ def _migrate(db: sqlite3.Connection, state: Path, path: Path, *,
     if version<22:report["changes"].append("add expiring private classifier audit snapshots; preserve durable decisions")
     if version<23:
         report["changes"].append("recover and persist focal X post/reply types from retained exact source evidence")
-    report["changes"].append("rename internal document registry tables and columns; preserve document identities and serialized contracts")
+    if version < 24:
+        report["changes"].append("rename internal document registry tables and columns; preserve document identities and serialized contracts")
+    report["changes"].append("create monitored source directory from committed connector definitions; preserve all existing records")
     outstanding=db.execute("SELECT count(*) FROM consumer_deliveries WHERE state='leased'").fetchone()[0] if version<23 else 0
     if outstanding:
         report["changes"].append("return outstanding consumer leases to the pending queue without changing subscriptions")
@@ -453,25 +457,40 @@ def _migrate(db: sqlite3.Connection, state: Path, path: Path, *,
         return {**report, "status": "planned"}
     backup = _backup(state, path, tables, data_digest, version)
     try:
-        if version<23:
-            _apply_schema(db, old[23])
-            db.executemany("UPDATE connector_items SET post_type=? WHERE rowid=?",post_types)
-        if _objects(db) != old[23]:
-            raise IntegrityError("migrated registry schema does not match a fresh v23 registry")
-        if receipt_digest()!=receipts_before:
-            raise IntegrityError("migration changed existing connector receipt bindings")
-        if _data_digest(db, unaffected) != retained_digest or _delivery_projection(db,23)!=delivery_before:
-            raise IntegrityError("migration changed existing registry records")
-        # The offline writer lock fences every service that could issue or
-        # acknowledge a lease. Verify the schema upgrade preserved all records
-        # first, then release only unacknowledged leases in the same transaction.
-        # Keep attempts, deadlines, event identities, ACKs and subscriptions.
-        if outstanding:
-            changed=db.execute("""UPDATE consumer_deliveries SET state='pending',
-                lease_id=NULL,lease_until=NULL WHERE state='leased'""").rowcount
-            if changed!=outstanding:
-                raise IntegrityError("outstanding consumer lease count changed during migration")
-        _rename_document_registry(db,old[23],target)
+        if version < 24:
+            if version<23:
+                _apply_schema(db, old[23])
+                db.executemany("UPDATE connector_items SET post_type=? WHERE rowid=?",post_types)
+            if _objects(db) != old[23]:
+                raise IntegrityError("migrated registry schema does not match a fresh v23 registry")
+            if receipt_digest()!=receipts_before:
+                raise IntegrityError("migration changed existing connector receipt bindings")
+            if _data_digest(db, unaffected) != retained_digest or _delivery_projection(db,23)!=delivery_before:
+                raise IntegrityError("migration changed existing registry records")
+            # The offline writer lock fences every service that could issue or
+            # acknowledge a lease. Verify the schema upgrade preserved all records
+            # first, then release only unacknowledged leases in the same transaction.
+            # Keep attempts, deadlines, event identities, ACKs and subscriptions.
+            if outstanding:
+                changed=db.execute("""UPDATE consumer_deliveries SET state='pending',
+                    lease_id=NULL,lease_until=NULL WHERE state='leased'""").rowcount
+                if changed!=outstanding:
+                    raise IntegrityError("outstanding consumer lease count changed during migration")
+            _rename_document_registry(db,old[23],old[24])
+        # Add only directory metadata. Hash the entire unchanged v24
+        # registry, including rowids, connector settings, leases and FTS.
+        preserved = _tables(db)
+        preserved_digest = _data_digest(db, preserved)
+        for name in ("sources", "source_endpoints", "source_endpoint_owner"):
+            db.execute(target[name][2])
+        from .source_directory import register_definition
+        for collection, definition in db.execute("SELECT collection,definition FROM connector_instances"):
+            definition = json.loads(definition)
+            if definition["collection"] != collection:
+                raise IntegrityError("connector definition collection mismatch")
+            register_definition(db, definition)
+        if _objects(db) != target or _data_digest(db, preserved) != preserved_digest:
+            raise IntegrityError("source directory migration changed existing registry schema or data")
         _check(db)
         db.execute(f"PRAGMA user_version={TARGET_VERSION}")
         db.commit()

@@ -22,7 +22,7 @@ DESCRIPTOR = "service.json"
 SOCKET = "service.sock"
 MAX_COMMAND = 128*1024
 MAX_REPLY = 192*1024**2
-LOCAL_COMMANDS = {"index","tweet-embed","config","consumers","collections","add","stage","library","review","get","search","status","doctor","withdraw","delete","auth","operations","connectors","poll"}
+LOCAL_COMMANDS = {"sources","index","tweet-embed","config","consumers","collections","add","stage","library","review","get","search","status","doctor","withdraw","delete","auth","operations","connectors","poll"}
 
 
 def _read_exact(sock: socket.socket, n: int) -> bytes:

@@ -98,6 +98,13 @@ class CollectionTransferTest(unittest.TestCase):
             scheduler = Scheduler(lib, get=lambda *_: FEED, clock=lambda: NOW)
             config = scheduler.configure(bio, ScheduleDefinition(collection="biology",
                 kind="rss", settings={"endpoint": "https://example.org/feed"}, initial_mode="available"))
+            from docsrc.core import source_directory as directory
+            entry = directory.list_sources(db,bio,"biology")["items"][0]
+            directory.edit(db,bio,"biology",directory.EditInput(id=entry["id"],revision=entry["revision"],
+                name="Biology publication",kind="publication",aliases=["Journal alias"],categories=["Research"]))
+            scheduler.configure(fin,ScheduleDefinition(collection="finance",kind="rss",
+                settings={"endpoint":"https://private-finance-marker.example/feed"}))
+            bio_directory = directory.list_sources(db,bio,"biology")
             self.assertIsNone(scheduler.poll(bio, "biology-rss")["error_code"])
             cursor = db.execute("SELECT cursor FROM connector_runtime WHERE instance_id='biology-rss'").fetchone()[0]
             items = db.execute("SELECT count(*) FROM connector_items").fetchone()[0]
@@ -144,6 +151,7 @@ class CollectionTransferTest(unittest.TestCase):
         db_bytes = (self.bundle / "registry.sqlite3").read_bytes()
         self.assertNotIn(b"finance-private-marker", db_bytes)
         self.assertNotIn(b"finance-audit-marker", db_bytes)
+        self.assertNotIn(b"private-finance-marker", db_bytes)
         self.assertNotIn(old["token"].encode(), db_bytes)
         self.assertFalse((self.bundle / "library" / other.markdown_path).exists())
         self.assertFalse((self.bundle / "library" / "biology" / "untracked.txt").exists())
@@ -167,6 +175,7 @@ class CollectionTransferTest(unittest.TestCase):
             self.assertEqual(db.execute("SELECT evidence FROM admission_audit").fetchone()[0],
                              json.dumps({"excerpt":"biology-audit-marker"}))
             self.assertEqual(db.execute("SELECT generation FROM connector_instances WHERE id='biology-rss'").fetchone()[0], config["generation"])
+            self.assertEqual(directory.list_sources(db,bio,"biology"),bio_directory)
             self.assertEqual(db.execute("SELECT count(*) FROM service_credentials").fetchone()[0], 0)
             self.assertEqual(Catalog(lib).vocabulary(bio, "biology"), ("biology/papers",))
             self.assertEqual(Staging(lib).show(bio, empty.candidate_id, "biology")["retrieval"], "unacquired")
