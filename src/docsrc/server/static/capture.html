@@ -164,26 +164,40 @@
 </form>
 </dialog>
 <section id="index-page" class="dashboard-page" hidden>
-<div class="page-heading"><div><p class="eyebrow">Research</p><h2>Indexing &amp; research</h2><p class="muted">Manage semantic classification, topic review and research exports.</p></div><button id="index-refresh" type="button" class="quiet">Refresh indexing</button></div>
-<div id="index-run-status" class="card manual-run-status" hidden></div>
+<div class="page-heading"><div><h2>Indexing &amp; research</h2><p id="index-updated" class="muted" role="status">Loading status…</p></div><button id="index-refresh" type="button" class="quiet">Refresh indexing</button></div>
+<div id="index-run-status" data-scroll-key="index-run-status" class="card manual-run-status" hidden></div>
 <section id="index-confirmation" class="inline-confirmation" aria-live="polite" hidden></section>
-<div class="index-nav" aria-label="Indexing sections">
-<button type="button" data-index-tab="index-build-view" aria-pressed="true">Indexing</button>
-<button type="button" data-index-tab="index-review-view" aria-pressed="false">Semantic review<span id="review-nav-count" class="nav-count" aria-hidden="true" hidden></span></button>
-<button type="button" data-index-tab="index-search-view" aria-pressed="false">Research</button>
-<button type="button" data-index-tab="index-author-view" aria-pressed="false">Authors</button>
-<button type="button" data-index-tab="index-taxonomy-view" aria-pressed="false">Taxonomy</button>
-<button type="button" data-index-tab="index-dossiers-view" aria-pressed="false">Dossiers</button>
-<button type="button" data-index-tab="index-history-view" aria-pressed="false">Job history</button>
+<div id="index-navigation" class="index-nav stage-tabs" role="tablist" aria-label="Indexing sections">
+<button type="button" id="index-tab-build" data-index-tab="index-build-view" role="tab" aria-controls="index-build-view" aria-selected="true" tabindex="0">Indexing</button>
+<button type="button" id="index-tab-review" data-index-tab="index-review-view" role="tab" aria-controls="index-review-view" aria-selected="false" tabindex="-1">Semantic review<span id="review-nav-count" class="nav-count" aria-hidden="true" hidden></span></button>
+<button type="button" id="index-tab-search" data-index-tab="index-search-view" role="tab" aria-controls="index-search-view" aria-selected="false" tabindex="-1">Research</button>
+<button type="button" id="index-tab-author" data-index-tab="index-author-view" role="tab" aria-controls="index-author-view" aria-selected="false" tabindex="-1">Authors</button>
+<button type="button" id="index-tab-taxonomy" data-index-tab="index-taxonomy-view" role="tab" aria-controls="index-taxonomy-view" aria-selected="false" tabindex="-1">Taxonomy</button>
+<button type="button" id="index-tab-dossiers" data-index-tab="index-dossiers-view" role="tab" aria-controls="index-dossiers-view" aria-selected="false" tabindex="-1">Dossiers</button>
+<button type="button" id="index-tab-history" data-index-tab="index-history-view" role="tab" aria-controls="index-history-view" aria-selected="false" tabindex="-1">Job history</button>
 </div>
-<section id="index-build-view" data-index-view>
-<div id="index-progress" class="index-metrics"></div>
-<section id="index-throughput" class="card" hidden></section>
-<div class="toolbar"><button id="index-publish" type="button">Retry note publication</button><button id="index-views" type="button">Enable / refresh topic views</button></div>
-<div class="research-grid build-grid">
-<section class="card"><h3>Run indexing</h3><p class="muted">Choose documents, then index a limited number of them or finish the current selection.</p>
+<section id="index-build-view" data-index-view role="tabpanel" aria-labelledby="index-tab-build">
+<section class="card index-panel" data-scroll-key="index-coverage">
+<div id="index-progress"></div>
+<section id="index-publication" class="index-flat-section">
+<div id="index-publication-status"></div>
+<div class="toolbar panel-actions"><button id="index-publish" type="button">Retry note publication</button><button id="index-views" type="button">Enable / refresh topic views</button></div>
+</section>
+</section>
+<section id="index-activity" class="card index-panel" data-scroll-key="index-activity"><h3>Indexing activity</h3><p class="muted">Loading activity…</p></section>
+<section id="index-schedule-card" class="card index-panel" data-scroll-key="index-schedule">
+<div class="panel-heading"><div id="index-schedule-heading" class="status-title"><h3>Recurring indexing</h3></div><div id="index-schedule-actions" class="toolbar"></div></div>
+<div id="index-schedule"></div>
+<form id="index-schedule-config" class="index-field-section index-form-fields">
+<label>Interval (seconds) <input id="index-interval" type="number" min="10" max="86400" value="60" required></label>
+<label>Daily scheduled batches <input id="index-daily" type="number" min="1" max="100" value="10" required></label>
+<p class="muted">Uses the document selection and model settings in Run indexing below. Saving does not authorize inference.</p>
+<div class="toolbar"><button type="submit">Save paused schedule</button><button id="index-load-config" type="button" class="quiet">Load recurring schedule settings</button></div>
+</form></section>
+<section id="index-run-card" class="card index-panel" data-scroll-key="index-run-config"><div class="panel-heading"><div class="status-title"><h3>Run indexing</h3></div></div>
+<p id="index-run-availability" class="muted" hidden></p>
 <form id="index-config">
-<fieldset class="index-scope-fields"><legend>Document selection</legend>
+<fieldset class="index-field-section index-scope-fields"><legend>Document selection</legend>
 <label>Authors <textarea id="index-authors" rows="2" maxlength="4096" placeholder="Exact author keys, one per line"></textarea></label>
 <label>Choose an existing author <select id="index-author-pick"><option value="">Choose from registered authors…</option></select></label>
 <label>Tags <textarea id="index-tags" rows="2" maxlength="4096" placeholder="One tag per line"></textarea></label>
@@ -192,42 +206,45 @@
 <p id="index-extra-scope" class="muted" hidden></p>
 <div class="toolbar"><button id="index-check-scope" type="button">Check selection</button><span id="index-scope-result" role="status" class="muted">Check matching documents before running.</span></div>
 </fieldset>
+<fieldset class="index-field-section index-model-fields"><legend>Model &amp; batch limits</legend>
 <div class="model-picker" id="index-model-picker"><label for="index-model">Indexing model</label><div class="model-picker-input"><input id="index-model" required maxlength="256" autocomplete="off" spellcheck="false" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="index-model-options" placeholder="codex or openai:MODEL" aria-describedby="index-model-catalog-status"><button id="index-model-browse" type="button" aria-label="Browse Codex models" aria-controls="index-model-options" aria-expanded="false">▾</button></div><div id="index-model-options" class="model-options" role="listbox" aria-label="Codex model suggestions" hidden></div></div>
 <label id="index-reasoning-field" class="model-reasoning" hidden>Reasoning effort <select id="index-reasoning" aria-describedby="index-reasoning-hint"><option value="">Default</option></select><span id="index-reasoning-hint" class="muted"></span></label>
 <div class="model-catalog-help"><button id="index-model-refresh" type="button" class="quiet">Refresh model suggestions</button><p id="index-model-catalog-status" class="muted" role="status">Select or type an exact model ID.</p></div>
 <label>Input token limit <input id="index-input" type="number" min="4000" max="100000" value="40000" required></label>
 <label>Output token limit <input id="index-output" type="number" min="1024" max="16384" value="16384" required></label>
 <label>Documents per batch <input id="index-documents" type="number" min="1" max="128" value="64" required></label>
+</fieldset>
+<fieldset class="index-field-section index-limit-fields"><legend>Run limits</legend>
 <label>Total documents (limited run) <input id="index-total-documents" type="number" min="1" max="2147483647" value="20" placeholder="No document limit"></label>
 <label>Maximum model calls (optional) <input id="index-batches" type="number" min="1" max="100" placeholder="No call limit"></label>
+</fieldset>
 <p class="muted hosted-action-note">Starting a run authorizes sending the selected documents and taxonomy to the configured model; provider charges may apply.</p>
 <div class="toolbar"><button id="index-build" type="button" class="primary">Run limited</button><button id="index-build-all" type="button">Run all matching documents</button></div>
-<p class="muted index-run-help">Documents per batch controls each request. Run limited uses your total document limit. Run all ignores that limit and selects every currently unindexed matching version. Both respect the optional call limit; long documents can require several requests.</p>
+<p class="muted index-run-help">Run limited uses your total document limit; Run all selects every currently unindexed matching version. Both respect the optional call limit.</p>
 </form>
-<p class="muted">Use provider credentials in the server process environment. Manual runs stop at the chosen limit or when the selection is exhausted, and are independent of the daily recurring limit.</p>
 </section>
-<section class="card"><div id="index-schedule-heading" class="status-title"><h3>Recurring indexing</h3></div><p class="muted">Optional. Save the document selection and model settings from the run form as a recurring schedule. Saving does not start inference.</p>
-<form id="index-schedule-config" class="form-grid">
-<label>Interval (seconds) <input id="index-interval" type="number" min="10" max="86400" value="60" required></label>
-<label>Daily scheduled batches <input id="index-daily" type="number" min="1" max="100" value="10" required></label>
-<div class="toolbar"><button type="submit">Save paused schedule</button><button id="index-load-config" type="button" class="quiet">Load recurring schedule settings</button></div>
-</form><div id="index-schedule" class="rows"></div></section>
-</div>
-<section class="card"><div class="section-heading"><div><h3>Recent indexing activity</h3><p class="muted">Batch elapsed time, completed document counts and reported token usage. Historical counts refer to retained job items.</p></div><button id="index-open-history" type="button" class="quiet">Job history</button></div><div id="index-recent" class="table-scroll"></div></section>
-<section class="card"><div class="section-heading"><h3>Author coverage</h3><button id="open-author-review" type="button" class="quiet">Review author identities</button></div><div id="index-author-coverage" class="table-scroll"></div><button id="index-authors-next" type="button" hidden>Next authors</button></section>
+<section id="index-throughput" class="card index-panel" data-scroll-key="index-throughput" hidden></section>
+<section class="card index-panel" data-scroll-key="index-recent"><div class="panel-heading"><div class="status-title"><h3>Recent indexing activity</h3></div><button id="index-open-history" type="button" class="quiet">Job history</button></div><div id="index-recent" class="table-scroll"></div></section>
+<section class="card index-panel" data-scroll-key="index-author-coverage"><div class="panel-heading"><div class="status-title"><h3>Author coverage</h3></div><button id="open-author-review" type="button" class="quiet">Review author identities</button></div><div id="index-author-coverage" class="table-scroll"></div><button id="index-authors-next" type="button" hidden>Next authors</button></section>
 </section>
-<section id="index-search-view" data-index-view hidden><section class="card"><h3>Research corpus</h3>
+<section id="index-search-view" data-index-view role="tabpanel" aria-labelledby="index-tab-search" hidden>
+<section class="card index-panel" data-scroll-key="research-filters"><div class="panel-heading"><div class="status-title"><h3>Research corpus</h3></div></div>
 <form id="research-form">
-<label>Research query <input id="research-query" maxlength="4096" placeholder="Enter a research query…"></label>
-<label>Research author <input id="research-author" maxlength="512"></label>
-<label>Topic ID, path or alias <input id="research-topic" maxlength="512"></label>
+<label class="index-wide">Research query <input id="research-query" type="search" maxlength="4096" placeholder="Enter a research query…"></label>
+<label>Research author <input id="research-author" list="research-author-options" maxlength="512" autocomplete="off" placeholder="All authors"></label><datalist id="research-author-options"></datalist>
+<label>Topic ID, path or alias <input id="research-topic" list="research-topic-options" maxlength="512" autocomplete="off" placeholder="All topics"></label><datalist id="research-topic-options"></datalist>
 <label>Since <input id="research-since" maxlength="10" placeholder="YYYY-MM-DD"></label>
 <label>Until <input id="research-until" maxlength="10" placeholder="YYYY-MM-DD"></label>
+<div class="toolbar"><button type="submit" class="primary">Search corpus</button></div>
+<section class="index-field-section research-export-fields">
+<h4>Export matching corpus</h4>
 <label>Token budget <input id="research-tokens" type="number" min="100" max="1000000" value="40000" required></label>
-<div class="toolbar"><button type="submit" class="primary">Search corpus</button><button id="research-export" type="button">Download research Markdown</button></div>
-</form></section><p id="research-coverage" role="status"></p><div id="research-results" class="rows"></div><button id="research-next" type="button" hidden>Next research results</button>
+<button id="research-export" type="button">Download research Markdown</button>
 </section>
-<section id="index-review-view" data-index-view hidden>
+</form></section>
+<section id="research-coverage" class="card index-panel" data-scroll-key="research-coverage" hidden></section><div id="research-results" class="rows"></div><button id="research-next" type="button" hidden>Next research results</button>
+</section>
+<section id="index-review-view" data-index-view role="tabpanel" aria-labelledby="index-tab-review" hidden>
 <div class="review-queue-header">
 <div class="section-heading"><div><h3>Document review</h3><p id="semantic-review-status" class="muted"></p></div></div>
 <form id="semantic-review-filter" class="toolbar">
@@ -240,7 +257,7 @@
 <div id="semantic-review-documents" class="rows review-list"></div>
 <div class="toolbar"><button id="semantic-review-prev" type="button" hidden>Previous documents</button><button id="semantic-review-next" type="button" hidden>Next documents</button></div>
 </section>
-<section id="index-author-view" data-index-view hidden>
+<section id="index-author-view" data-index-view role="tabpanel" aria-labelledby="index-tab-author" hidden>
 <section class="card"><h3>Author identity review</h3>
 <p class="muted">Scan this collection for Twitter screenshot authors recorded only by display name. Match them to existing evidenced handles. Suggestions never change authors until approved. No model calls or document text are needed.</p>
 <form id="author-review-filter" class="toolbar">
@@ -252,7 +269,7 @@
 <div id="author-review-results" class="rows"></div>
 <div class="toolbar"><button id="author-review-prev" type="button" hidden>Previous authors</button><button id="author-review-next" type="button" hidden>Next authors</button></div>
 </section>
-<section id="index-taxonomy-view" data-index-view hidden>
+<section id="index-taxonomy-view" data-index-view role="tabpanel" aria-labelledby="index-tab-taxonomy" hidden>
 <div class="card taxonomy-card">
 <div class="section-heading"><div><h3>Taxonomy</h3><p id="taxonomy-count" class="muted"></p></div><div class="toolbar"><button id="taxonomy-add" type="button" class="primary">Add topics</button><button id="index-consolidate" type="button" class="quiet">Suggest merges</button></div></div>
 <div class="toolbar taxonomy-filters"><input id="index-topic-filter" aria-label="Filter topics" placeholder="Search paths, labels or aliases…" maxlength="200"><select id="taxonomy-filter" aria-label="Topic status"><option value="all">All topics</option><option value="provisional">Proposed</option><option value="approved">Approved</option></select></div>
@@ -260,8 +277,8 @@
 <p class="muted hosted-action-note">Suggest merges sends the taxonomy, not the document text, to the configured model.</p>
 <div id="index-topics" class="table-scroll topic-list"></div></div><div id="index-proposals" class="rows"></div>
 </section>
-<section id="index-dossiers-view" data-index-view hidden><h3>Thematic dossiers</h3>
-<form id="dossier-form" class="card form-grid">
+<section id="index-dossiers-view" data-index-view role="tabpanel" aria-labelledby="index-tab-dossiers" hidden>
+<form id="dossier-form" class="card form-grid index-panel"><div class="panel-heading index-wide"><div class="status-title"><h3>Thematic dossiers</h3></div></div>
 <label>Dossier topic <input id="dossier-topic" maxlength="512" required></label>
 <label>Dossier author <input id="dossier-author" maxlength="512" placeholder="All authors"></label>
 <div class="model-picker" id="dossier-model-picker"><label for="dossier-model">Synthesis model</label><div class="model-picker-input"><input id="dossier-model" required maxlength="256" autocomplete="off" spellcheck="false" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="dossier-model-options" placeholder="codex or openai:MODEL" aria-describedby="dossier-model-catalog-status"><button id="dossier-model-browse" type="button" aria-label="Browse Codex models" aria-controls="dossier-model-options" aria-expanded="false">▾</button></div><div id="dossier-model-options" class="model-options" role="listbox" aria-label="Codex model suggestions" hidden></div></div>
@@ -275,7 +292,7 @@
 <p class="muted">Matching cached syntheses cost no inference. New or changed evidence requires explicit regeneration. Originals, not earlier summaries, are used.</p>
 <div id="index-dossiers" class="rows"></div><button id="index-dossiers-next" type="button" hidden>Next dossiers</button><div id="dossier-detail" class="detail"></div>
 </section>
-<section id="index-history-view" data-index-view hidden class="card"><h3>Recent semantic jobs</h3><div id="index-history" class="table-scroll"></div><section id="reindex-history-detail" hidden></section></section>
+<section id="index-history-view" data-index-view role="tabpanel" aria-labelledby="index-tab-history" hidden class="card"><h3>Recent semantic jobs</h3><div id="index-history" class="table-scroll"></div><section id="reindex-history-detail" hidden></section></section>
 </section>
 <section id="sources-page" class="dashboard-page" hidden>
 <div class="page-heading"><div><h2>Sources</h2><p class="muted">Organize monitored people, publications and other discovery origins. Connector settings and saved documents are unchanged.</p></div><button type="button" id="source-directory-refresh">Refresh</button></div>

@@ -61,7 +61,18 @@ class OverviewTest(unittest.TestCase):
                 if days=="lifetime":
                     self.assertEqual(pulse["lifetime"]["intake_progress"]["discovered"],0)
                     self.assertEqual(pulse["lifetime"]["acceptance"]["accepted"],0)
-            for path in ("/api/v2/overview","/api/v2/connectors/activity"):
+            for days,slots in ((1,24),(7,7),(30,30)):
+                handler.path=f"/api/v2/collections/reference/index/activity?days={days}"
+                self.assertTrue(snapshot_route("GET",handler.path))
+                run_inline(handler._route())
+                code,pulse=result.pop()
+                self.assertEqual(code,200)
+                self.assertEqual(pulse["days"],days)
+                self.assertEqual(len(pulse["buckets"]),slots)
+                self.assertEqual(sum(b["indexed"] for b in pulse["buckets"]),0)
+                self.assertIsNone(pulse["last_indexed_batch"])
+                self.assertNotIn("connectors",pulse)
+            for path in ("/api/v2/overview","/api/v2/connectors/activity","/api/v2/index/activity"):
                 for query in ("days=2","days=1&days=7","other=1","days=bad"):
                     handler.path=path+"?"+query
                     with self.assertRaises(ValueError):

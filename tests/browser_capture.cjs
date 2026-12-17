@@ -1470,6 +1470,17 @@ async function assertConnectorPanels(group,watchList){
     // Owner dashboard research uses the same verified source corpus.
     await page.getByRole("button",{name:"Indexing & research",exact:true}).click();
     await page.locator("#index-progress").filter({hasText:"0 / 1"}).waitFor();
+    assert.equal(await page.locator("#index-progress .index-coverage-strip > div").count(),6);
+    const indexingActivity=page.locator("#index-activity");
+    await indexingActivity.locator(".overview-chart-column").first().waitFor();
+    assert.equal(await indexingActivity.locator(".overview-chart-column").count(),24);
+    await indexingActivity.getByRole("button",{name:"7d",exact:true}).click();
+    await waitUntil(async()=>await indexingActivity.locator(".overview-chart-column").count()===7,"7-day indexing activity");
+    await indexingActivity.getByRole("button",{name:"30d",exact:true}).click();
+    await waitUntil(async()=>await indexingActivity.locator(".overview-chart-column").count()===30,"30-day indexing activity");
+    await indexingActivity.getByRole("button",{name:"24h",exact:true}).click();
+    await waitUntil(async()=>await indexingActivity.locator(".overview-chart-column").count()===24,"24-hour indexing activity");
+    assert.equal(await page.getByRole("tab",{name:"Indexing",exact:true}).getAttribute("aria-selected"),"true");
     await page.getByRole("button",{name:"Review author identities",exact:true}).click();
     await page.getByRole("button",{name:"Scan authors",exact:true}).click();
     await page.locator("#author-review-summary").filter({hasText:"0 unresolved name groups"}).waitFor();
@@ -1598,6 +1609,10 @@ async function assertConnectorPanels(group,watchList){
     await page.locator("#research-query").fill("staged browser input");
     await page.getByRole("button",{name:"Search corpus",exact:true}).click();
     await page.locator("#research-results").filter({hasText:"Supplied text"}).waitFor();
+    await page.locator("#research-coverage").filter({hasText:"Scoped documents indexed"}).waitFor();
+    await page.locator("#research-results .research-result-card").filter({hasText:"Supplied text"}).waitFor();
+    assert.equal(await page.locator("#research-author").getAttribute("list"),"research-author-options");
+    assert.equal(await page.getByRole("tab",{name:"Research",exact:true}).getAttribute("aria-selected"),"true");
     const corpusDownload=page.waitForEvent("download");
     await page.getByRole("button",{name:"Download research Markdown",exact:true}).click();
     const corpus=await corpusDownload;

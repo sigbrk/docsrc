@@ -68,6 +68,41 @@ def connector_activity(library: Library,actor: Actor,collection: str,*,days: int
     return _intake(library,actor,collection,days,now or datetime.now(timezone.utc))
 
 
+def indexing_activity(library: Library,actor: Actor,collection: str,*,days: int=1,
+                      now: datetime|None=None) -> dict:
+    """Bounded retained whole-document indexing activity shared by both pages."""
+    actor.require(collection,save=True)
+    if not actor.can_manage_identity or not actor.can_review:
+        raise ValueError("indexing activity requires owner access")
+    if type(days) is not int or days not in {1,7,30}:
+        raise ValueError("indexing activity period must be 1, 7 or 30 days")
+    instant=now or datetime.now(timezone.utc)
+    end=int(instant.timestamp())+1
+    start=end-days*86400
+    step=3600 if days==1 else 86400
+    size=(end-start)//step
+    db=library.db
+    # Successful whole-document classification batches, excluding section-only
+    # work and reindex proposals (which do not replace active indexing).
+    indexed=[0]*size
+    for row in db.execute("""SELECT (unixepoch(j.finished_at)-?)/? AS bucket,count(*) AS n
+        FROM semantic_jobs j JOIN semantic_job_items i ON (i.collection,i.job_id)=(j.collection,j.id)
+        WHERE j.collection=? AND j.kind='classify' AND j.state='succeeded'
+        AND unixepoch(j.finished_at)>=? AND unixepoch(j.finished_at)<?
+        AND NOT EXISTS (SELECT 1 FROM semantic_sections p WHERE (p.collection,p.job_id)=(j.collection,j.id)
+            AND p.mode='section')
+        AND NOT EXISTS (SELECT 1 FROM semantic_reindex_results p
+            WHERE (p.collection,p.job_id,p.document_id)=(i.collection,i.job_id,i.document_id))
+        GROUP BY bucket""",(start,step,collection,start,end)):
+        indexed[row["bucket"]]=row["n"]
+    last_indexed_batch=db.execute("""SELECT max(finished_at) FROM semantic_jobs
+        WHERE collection=? AND kind='classify' AND state='succeeded'""",(collection,)).fetchone()[0]
+
+    return {"as_of":instant.isoformat(),"days":days,"bucket_seconds":step,
+            "buckets":[{"start":datetime.fromtimestamp(start+i*step,timezone.utc).isoformat(),"indexed":n}
+                       for i,n in enumerate(indexed)],"last_indexed_batch":last_indexed_batch}
+
+
 def activity(library: Library,actor: Actor,collection: str,*,days: int=1,
              now: datetime|None=None) -> dict:
     """Bounded rolling activity and current subsystem status, without writes."""
@@ -111,22 +146,9 @@ def activity(library: Library,actor: Actor,collection: str,*,days: int=1,
                           "last_ack_at":detail.get("last_ack_at"),
                           "oldest_due_at":detail.get("oldest_due_at")})
 
-    # Successful whole-document classification batches, excluding section-only
-    # work and reindex proposals (which do not replace active indexing).
-    indexed=[0]*size
-    for row in db.execute("""SELECT (unixepoch(j.finished_at)-?)/? AS bucket,count(*) AS n
-        FROM semantic_jobs j JOIN semantic_job_items i ON (i.collection,i.job_id)=(j.collection,j.id)
-        WHERE j.collection=? AND j.kind='classify' AND j.state='succeeded'
-        AND unixepoch(j.finished_at)>=? AND unixepoch(j.finished_at)<?
-        AND NOT EXISTS (SELECT 1 FROM semantic_sections p WHERE (p.collection,p.job_id)=(j.collection,j.id)
-            AND p.mode='section')
-        AND NOT EXISTS (SELECT 1 FROM semantic_reindex_results p
-            WHERE (p.collection,p.job_id,p.document_id)=(i.collection,i.job_id,i.document_id))
-        GROUP BY bucket""",(start,step,collection,start,end)):
-        indexed[row["bucket"]]=row["n"]
-    last_indexed_batch=db.execute("""SELECT max(finished_at) FROM semantic_jobs
-        WHERE collection=? AND kind='classify' AND state='succeeded'""",(collection,)).fetchone()[0]
-
+    indexing=indexing_activity(library,actor,collection,days=days,now=instant)
+    indexed=[bucket["indexed"] for bucket in indexing["buckets"]]
+    last_indexed_batch=indexing["last_indexed_batch"]
     for bucket,ack_count,index_count in zip(pulse["buckets"],acked,indexed,strict=True):
         bucket.update(acknowledged=ack_count,indexed=index_count)
     classifier=admission_classifier.status(library,actor,collection)
