@@ -364,10 +364,12 @@ async function waitUntil(check, description, timeout=30000) {
     assert.deepEqual(ytConfig().definition.settings.channels.map(c=>c.enabled),[true,true,true]);
     const third=ytConnector.locator(".watched-author").filter({has:page.getByRole("heading",{name:"@Fixture3",exact:true})});
     await third.getByRole("button",{name:"Remove channel",exact:true}).click();
-    const channelUndo=page.locator("#undo-actions").getByRole("button",{name:"Undo",exact:true});
+    const channelUndo=page.locator('#undo-actions .undo-action[aria-label="Removing @Fixture3"]').getByRole("button",{name:"Undo",exact:true});
     await channelUndo.click();
     assert.equal(ytConfig().definition.settings.channels.length,3);
     await third.getByRole("button",{name:"Remove channel",exact:true}).click();
+    // The optimistic hide/re-render is not proof of a committed deletion.
+    await page.locator("#status").filter({hasText:"Channel removed; collected content retained."}).waitFor({timeout:45000});
     await third.waitFor({state:"detached",timeout:45000});
     const yt=ytConfig();
     assert.deepEqual(yt.definition.settings.channels.map(c=>c.channel_id),channelIds.slice(0,2));
@@ -1127,7 +1129,7 @@ async function waitUntil(check, description, timeout=30000) {
       await page.unroute(progressPath);
     }
     await twitterRow.getByRole("button",{name:"Delete connector",exact:true}).click();
-    await page.locator("#undo-actions").getByRole("button",{name:"Undo",exact:true}).waitFor();
+    await page.locator('#undo-actions .undo-action[aria-label="Deleting connector"]').getByRole("button",{name:"Undo",exact:true}).waitFor();
     await page.locator("#status").filter({hasText:"Connector deleted."}).waitFor({timeout:45000});
     assert.equal(cli("connectors","list").items.some(x=>x.id==="reference-twitter"),false);
     await page.getByRole("button",{name:"Operations",exact:true}).click();
@@ -1722,7 +1724,7 @@ async function waitUntil(check, description, timeout=30000) {
     assert.equal(rows.length,1);
     assert.equal(rows[0].metadata.title,"Supplied text");
     await page.getByRole("button",{name:"Delete",exact:true}).click();
-    const undo=page.locator("#undo-actions").getByRole("button",{name:"Undo",exact:true});
+    const undo=page.locator('#undo-actions .undo-action[aria-label="Deleting Supplied text"]').getByRole("button",{name:"Undo",exact:true});
     await undo.waitFor();
     assert.equal(await page.locator("#library-action-dialog").isVisible(),false);
     assert.equal(cli("library","list").length,1);
