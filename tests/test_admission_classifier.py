@@ -779,6 +779,9 @@ class AdmissionIntegrationTest(unittest.TestCase):
             items=audit()
             self.assertEqual(len(items),2)
             self.assertTrue(all(not item["archival_review_resolved"] for item in items))
+            for item in items:
+                self.assertEqual(item["proposed"]["archival_value"],{"label":"durable","confidence":.2})
+                self.assertEqual(item["effective"]["archival_value"],{"label":"uncertain","confidence":.2})
             for index,item in enumerate(items):
                 row=db.execute("""SELECT c.id,c.revision FROM stage_requests r
                     JOIN stage_candidates c ON (c.collection,c.id)=(r.collection,r.candidate_id)

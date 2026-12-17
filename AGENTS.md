@@ -87,4 +87,6 @@ Keep scheduler Last completed in the same stat position whether a check is activ
 
 Distinguish a completed empty polling window from established author post coverage: keep the real checkpoint and polling health, but show No posts discovered rather than a green coverage age, and include the author in the No coverage yet filter. Priority filtering preserves the separate paused-author group.
 
+When effective archival policy is Archive everything, display X replies as Yes/No, retaining the saved classification preference for a later selective policy. In staging and classifier audit, distinguish model uncertainty from confidence-threshold conversion in judgment tooltips without changing the compact visible scores.
+
 Keep queue sort options consistent across Staging and Classifier audit. Apply sorts to the full matching set before pagination, with deterministic tie-breakers; use displayed directional relevance or clearly defined judgment confidence, never fabricate a neutral/zero score for ambiguous or unclassified items. Distinguish Inbox counts from retained private staging capacity and identify the custody categories included in the latter.

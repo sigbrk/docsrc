@@ -115,11 +115,31 @@ with sync_playwright() as pw:
     connector.get_by_role("button",name="Close settings",exact=True).click()
     assert not connector.locator(".connector-inline-editor").count()
     connector.get_by_role("button",name="Add author",exact=True).first.click()
-    reply_mode=connector.locator(".connector-inline-editor").get_by_label("Replies",exact=True)
+    add_author=connector.locator(".connector-inline-editor")
+    reply_mode=add_author.get_by_label("Replies",exact=True)
+    archive=add_author.get_by_label("Archive policy",exact=True)
+    assert reply_mode.input_value()=="normal"
+    assert reply_mode.locator("option").all_text_contents()==["Yes","No"]
+    # Inherited drafts and explicit policy changes both update the choices
+    # without overwriting the author's preferred classifier mode.
+    page.evaluate("()=>{readCollectionDraft=()=>({archive:'relevant_and_durable'});refreshInheritedEditors();}")
     assert reply_mode.input_value()=="selective"
     assert reply_mode.locator("option").all_text_contents()==["Selective","Normal","Disabled"]
     reply_mode.select_option("normal")
+    page.evaluate("()=>{readCollectionDraft=null;refreshInheritedEditors();}")
+    assert reply_mode.locator("option").all_text_contents()==["Yes","No"]
+    archive.select_option("relevant_and_durable")
     assert reply_mode.input_value()=="normal"
+    reply_mode.select_option("selective")
+    archive.select_option("all")
+    assert reply_mode.input_value()=="normal"
+    reply_mode.select_option("disabled")
+    archive.select_option("relevant_and_durable")
+    assert reply_mode.input_value()=="disabled"
+    archive.select_option("all")
+    reply_mode.select_option("normal")
+    archive.select_option("relevant_and_durable")
+    assert reply_mode.input_value()=="selective"
     assert connector.get_by_role("button",name="Close add author",exact=True).first.is_enabled()
     connector.get_by_role("button",name="Close add author",exact=True).first.click()
     assert not connector.locator(".connector-inline-editor").count()
@@ -314,7 +334,9 @@ with sync_playwright() as pw:
     bounds=[checks.nth(i).bounding_box() for i in range(3)]
     centers=[b["y"]+b["height"]/2 for b in bounds]
     assert max(centers)-min(centers)<=2
-    assert editor.get_by_label("Replies",exact=True).input_value()=="selective"
+    assert editor.get_by_label("Replies",exact=True).input_value()=="normal"
+    assert editor.get_by_label("Replies",exact=True).locator("option").all_text_contents()==["Yes","No"]
+    assert "Replies: Yes" in target.locator(".connector-author-policy").inner_text()
     assert target.get_by_role("button",name="Close editor",exact=True).is_enabled()
     target.get_by_role("button",name="Close editor",exact=True).click()
     editor.wait_for(state="detached")
@@ -343,10 +365,11 @@ with sync_playwright() as pw:
           acted_at:"2026-12-15T10:00:00Z",source_url:"https://example.com/post",
           excerpt:"Fixture useful research.",preview_nodes:[["p",["Fixture ",["strong",["useful research"]],"."]]],
           rationale:"Synthetic decision rationale",truncated:false,
-          delivery_allowed:true,delivery:offset?{delivered:1,pending:0,expired:0,cancelled:0}:null,effective:{
-            relevance:{label:"relevant",confidence:.99},archival_value:{label:"durable",confidence:.9},
-            time_sensitivity:{label:"not_time_sensitive",confidence:.91}
-          }
+          delivery_allowed:true,delivery:offset?{delivered:1,pending:0,expired:0,cancelled:0}:null,
+          proposed:{relevance:{label:"relevant",confidence:.99},archival_value:{label:i===0?"durable":"uncertain",confidence:.72},
+            time_sensitivity:{label:"not_time_sensitive",confidence:.91}},
+          effective:{relevance:{label:"relevant",confidence:.99},archival_value:{label:"uncertain",confidence:.72},
+            time_sensitivity:{label:"not_time_sensitive",confidence:.91}}
         }));
         return {items,total:5,retention_days:14,days:q.get("days")||14,next_offset:offset?null:25};
       };
@@ -359,6 +382,8 @@ with sync_playwright() as pw:
     assert page.locator("#results .stage-classification").first.inner_text().find("Synthetic decision rationale")>=0
     assert page.locator("#results .assessment-value").first.inner_text()=="99%"
     assert page.locator("#results .assessment-dimension").first.get_attribute("title").startswith("Relevant · 99% confidence")
+    assert "Model proposed Durable; its confidence was below the threshold" in page.locator("#results .stage-card").nth(0).locator(".assessment-dimension").nth(1).get_attribute("title")
+    assert "The model itself returned uncertain" in page.locator("#results .stage-card").nth(1).locator(".assessment-dimension").nth(1).get_attribute("title")
     assert page.locator("#staging-capacity").inner_text()=="Retained for 14 days"
     assert page.locator("#bulk").is_hidden()
     page.locator("#classifier-audit-days").select_option("1")
@@ -418,6 +443,8 @@ with sync_playwright() as pw:
           published_at:"2026-12-15T09:00:00Z",url:"https://x.com/fixture/status/42",is_reply:true,
           reply_to:{post:{author:"Parent",handle:"parent",text:"Immediate parent",url:"https://x.com/parent/status/40"}},
           quote:{author:"Quoted",handle:"quoted",text:"Quoted text",url:"https://x.com/quoted/status/41"}},
+        proposed:{relevance:{label:"relevant",confidence:.99},archival_value:{label:"durable",confidence:.99},
+          time_sensitivity:{label:"not_time_sensitive",confidence:.99}},
         effective:{relevance:{label:"relevant",confidence:.99},archival_value:{label:"durable",confidence:.99},
           time_sensitivity:{label:"not_time_sensitive",confidence:.99}},rationale:"Fixture rationale"};
       window.auditFixture=item;window.correctionRequests=[];
@@ -529,7 +556,9 @@ with sync_playwright() as pw:
           window.discardCalls=[];window.contextCalls=[];window.correctionCalls=[];window.otherCalls=[];window.classificationCalls=[];
           window.auditFixture={actor:"fixture",request_id:"audit-test",action:"saved",title:"Audit correction",
             excerpt:"Fixture",delivery_allowed:true,delivery:{delivered:1,pending:0,expired:0,cancelled:0},
-            acted_at:"2026-12-15T10:00:00Z",effective:{relevance:{label:"relevant",confidence:.99},
+            acted_at:"2026-12-15T10:00:00Z",proposed:{relevance:{label:"relevant",confidence:.99},
+            archival_value:{label:"durable",confidence:.99},time_sensitivity:{label:"not_time_sensitive",confidence:.99}},
+            effective:{relevance:{label:"relevant",confidence:.99},
             archival_value:{label:"durable",confidence:.99},time_sensitivity:{label:"not_time_sensitive",confidence:.99}},
             correction_options:[{action:"withdraw_irrelevant",binding:"e".repeat(64),pending:0},
               {action:"withdraw_ephemeral",binding:"f".repeat(64)}]};

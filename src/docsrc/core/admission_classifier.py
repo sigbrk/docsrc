@@ -331,6 +331,7 @@ def audit(library,actor: Actor,collection: str,*,days: int|None=None,
         if item["action"]=="forwarded_review":
             item["archival_review_resolved"]=row["review_state"] in ("promoted","discarded")
         items.append({**item,"effective":json.loads(row["effective"]),
+                      "proposed":json.loads(row["proposed"]) if row["proposed"] else None,
                       "classified":row["proposed"] is not None,"reason":row["reason"],
                       "delivery_allowed":(item.get("correction",{}).get("action") in {"forward","save_and_forward","dont_archive"}
                           if item.get("manual_review") else json.loads(row["policy"])["delivery_enabled"])})

@@ -1228,7 +1228,7 @@ function chooseClassificationExample(source,key,choose){
   dialog.showModal();void load();
 }
 function classifierPolicyEditor(parent,value,parentPolicy,{baseline=false,prefix="",exampleSource=null,
-  inheritanceScope=collectionInheritance}={}){
+  inheritanceScope=collectionInheritance,onEffectiveArchive=null}={}){
   value=value||{};
   const panel=append(parent,"div","");panel.className="classifier-policy-editor";
   append(panel,"h4",baseline?"Collection defaults":prefix==="Account"?"Author policy":prefix==="Author"?"Feed author policy":"Connector defaults");
@@ -1259,6 +1259,7 @@ function classifierPolicyEditor(parent,value,parentPolicy,{baseline=false,prefix
   const effectiveArchive=()=>archive.value||parentPolicy().archive;
   function syncCriteriaVisibility(){
     const archiveAll=effectiveArchive()==="all";
+    onEffectiveArchive?.(effectiveArchive());
     if(!archiveAll)sharedEditing=false;
     criteria.hidden=archiveAll&&!sharedEditing;
     if(criteria.hidden)criteria.remove();
@@ -2284,7 +2285,8 @@ function renderConnectorsContent(items,force=false){
         if(source){
           const policy=item.classifier_revision===connectorClassifier?.revision&&author.effective_policy?
             author.effective_policy:resolveSourcePolicy(connectorPolicy(definition),source.policy??legacySourcePolicy(source.admission));
-          context.push("Replies: "+humanLabel(author.reply_mode||(source.include_replies===false?"disabled":source.reply_criteria||"selective")),policyLine(policy));
+          const replyMode=author.reply_mode||(source.include_replies===false?"disabled":source.reply_criteria||"selective");
+          context.push("Replies: "+(policy.archive==="all"?(replyMode==="disabled"?"No":"Yes"):humanLabel(replyMode)),policyLine(policy));
         }
         quietText(a,context.join(" · ")).classList.add("connector-author-policy");
         const established=authorHasCoverage(author);
@@ -2735,11 +2737,33 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       const priority=control(checks,"Priority monitoring",value.priority??false,{type:"checkbox"});
       help(priority,"Poll this author first when due. Uses the configured priority interval or shorter ordinary minimum unless a manual interval is set. The connector sets the priority author limit.");
       const thread=control(checks,"Include author thread",value.include_thread??true,{type:"checkbox"});
-      const replies=control(checks,"Replies",value.include_replies===false?"disabled":value.reply_criteria||"selective",
-        {choices:[["selective","Selective"],["normal","Normal"],["disabled","Disabled"]]});
-      help(replies,"Selective (default): stricter relevance criteria for the verified parent and reply together. Normal: ordinary criteria for the conversation. Disabled: do not collect replies. Archive everything still bypasses inference.");
-      const policy=classifierPolicyEditor(row,value.policy??legacySourcePolicy(value.admission),policyParent,{prefix:"Account",inheritanceScope,exampleSource:()=>({kind:"twitter",author:url.value})});
-      const entry={row,url,media,image,video,thread,replies,policy,reason,initial,days,interval,priority,updateMedia,existing,value};entries.push(entry);
+      const replyChoices=[["selective","Selective"],["normal","Normal"],["disabled","Disabled"]];
+      let preferredCriteria=value.reply_criteria||"selective",archiveAll=null;
+      const replies=control(checks,"Replies",value.include_replies===false?"disabled":preferredCriteria,{choices:replyChoices});
+      const discoveryLocked=existing&&!!authorStates.find(a=>a.author_url===value.author_url)?.window_begin;
+      function syncReplies(effectiveArchive){
+        const all=effectiveArchive==="all";
+        if(archiveAll===all)return;
+        const enabled=replies.value!=="disabled";
+        if(archiveAll!==true&&enabled)preferredCriteria=replies.value;
+        archiveAll=all;
+        replies.replaceChildren(...(all?[["normal","Yes"],["disabled","No"]]:replyChoices).map(([v,l])=>new Option(l,v)));
+        replies.value=enabled?(all?"normal":preferredCriteria):"disabled";
+        // Only discovery changes are locked during a polling window.
+        if(discoveryLocked){
+          const disabled=value.include_replies===false;
+          for(const option of replies.options)option.disabled=(option.value==="disabled")!==disabled;
+          replies.disabled=disabled;
+        }
+        help(replies,(all?"Collect replies written by this author. Archive everything bypasses classification.":
+          "Selective (default): stricter relevance criteria for the verified parent and reply together. Normal: ordinary criteria for the conversation. Disabled: do not collect replies.")+
+          (discoveryLocked?" Finish the current polling window before enabling or disabling reply discovery.":""));
+      }
+      replies.addEventListener("change",()=>{if(!archiveAll&&replies.value!=="disabled")preferredCriteria=replies.value;});
+      const readCriteria=()=>archiveAll||replies.value==="disabled"?preferredCriteria:replies.value;
+      const policy=classifierPolicyEditor(row,value.policy??legacySourcePolicy(value.admission),policyParent,
+        {prefix:"Account",inheritanceScope,exampleSource:()=>({kind:"twitter",author:url.value}),onEffectiveArchive:syncReplies});
+      const entry={row,url,media,image,video,thread,replies,readCriteria,policy,reason,initial,days,interval,priority,updateMedia,existing,value};entries.push(entry);
       if(existing){
         // FxTwitter lookup can be case-sensitive. Permit spelling-case
         // corrections inline, without a separate unlock button or identity change.
@@ -2747,14 +2771,6 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
           "Only capitalization can change. Remove and add a different author.");
         url.addEventListener("input",validateHandle);
         url.title="Only handle capitalization can change for an existing author.";
-        if(authorStates.find(a=>a.author_url===value.author_url)?.window_begin){
-          // Changing the rubric does not change which replies are collected.
-          // Only a discovery toggle is locked until the open window finishes.
-          const disabled=value.include_replies===false;
-          for(const option of replies.options)option.disabled=(option.value==="disabled")!==disabled;
-          if(disabled)replies.disabled=true;
-          replies.title+=" Finish the current polling window before enabling or disabling reply discovery.";
-        }
       }
       if(!focused)button(row,"Remove account",()=>{
         const index=entries.indexOf(entry);entries.splice(index,1);row.remove();
@@ -2785,7 +2801,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
         poll_interval_seconds:e.interval.value?Math.round(Number(e.interval.value)*60):null,
         media:e.media.value||null,image_max_bytes:Math.round(Number(e.image.value)*1024*1024),video_max_bytes:Math.round(Number(e.video.value)*1024*1024),
         include_thread:e.thread.checked,include_replies:e.replies.value!=="disabled",
-        reply_criteria:e.replies.value==="disabled"?e.value.reply_criteria||"selective":e.replies.value,
+        reply_criteria:e.readCriteria(),
         admission:null,policy:e.policy()}));
       if(focused)return {...values,accounts:authorMode===null?[...values.accounts,...accounts]:
         values.accounts.map(a=>a.author_url===authorMode?accounts[0]:a)};
@@ -3228,8 +3244,11 @@ function renderAdmissionAssessment(parent,value){
     append(part,"strong",score===null?"Uncertain":score+"%").className="assessment-value";
     if(suffix)append(part,"span",suffix.slice(3)).className="assessment-horizon";
     part.dataset.tone=score===null?"warn":key==="relevance"?(d.label===positive?"good":"danger"):"neutral";
+    const raw=value.proposed[key];
     part.title=humanLabel(d.label)+" · "+Math.round(100*d.confidence)+"% confidence"+suffix+
-      (score===null?"":" · Directional display, not a calibrated probability.");
+      (score!==null?" · Directional display, not a calibrated probability.":
+        raw?.label==="uncertain"?" · The model itself returned uncertain.":
+        raw?.label?" · Model proposed "+humanLabel(raw.label)+"; its confidence was below the threshold at assessment time.":"");
   }
   if(value.rationale)quietText(panel,value.rationale);
 }
@@ -3438,7 +3457,7 @@ function auditCard(item){
       }catch{}
     }
   }
-  renderAdmissionAssessment(row,{proposed:item.classified!==false,effective:item.effective,rationale:item.rationale,reason:item.reason});
+  renderAdmissionAssessment(row,{proposed:item.proposed,effective:item.effective,rationale:item.rationale,reason:item.reason});
   const correctionCopy={
     save:{label:"Save",done:"Saved to library",
       help:"Save permanently without initiating a new delivery."},
