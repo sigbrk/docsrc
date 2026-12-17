@@ -50,6 +50,9 @@ with tempfile.TemporaryDirectory() as root:
         fixture={"items":[item],"kinds":scheduler.catalogue(),"classifier":status(lib,LOCAL_OWNER,"reference")}
         activities={str(days):connector_activity(lib,LOCAL_OWNER,"reference",days=days,now=now)
                     for days in (1,7,30,"lifetime")}
+        rss=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="rss",settings={"feeds":[
+            {"endpoint":"https://first.example.org/feed"},{"endpoint":"https://second.example.org/feed","enabled":False}
+        ]}))
 
 with sync_playwright() as pw:
     browser=pw.chromium.launch(executable_path=os.environ.get("CAPTURE_TEST_CHROMIUM","/usr/bin/chromium"),
@@ -987,8 +990,8 @@ with sync_playwright() as pw:
     # choosing the intended source. Feed-wide actions never expose X toggles.
     staging.evaluate("""()=>{
       sourceStatus.items.push({generation:"rss-fixture",revision:1,id:"reference-rss",
-        definition:{kind:"rss",settings:{endpoint:"https://example.com/feed",author_overrides:{},author_policies:{}}}});
-      const rss={generation:"rss-fixture",kind:"rss",author_key:null};
+        definition:{kind:"rss",settings:{feeds:[{endpoint:"https://example.com/feed",author_overrides:{},author_policies:{}}]}}});
+      const rss={generation:"rss-fixture",kind:"rss",author_key:null,source_key:"https://example.com/feed"};
       field("results").replaceChildren(auditCard({...auditFixture,preference_sources:[sourceTarget,rss]}));
     }""")
     trigger.click()
@@ -1018,5 +1021,38 @@ with sync_playwright() as pw:
     target.wait_for()
     assert target.get_by_role("button",name="Edit",exact=True).is_visible()
     assert target.evaluate("el=>el.contains(document.activeElement)")
+    # RSS uses the same provider tab, paused group and inline editors.
+    page=browser.new_page(viewport={"width":1280,"height":820})
+    page.on("pageerror",lambda e:errors.append(str(e)))
+    page.route("**/*",lambda route:route.abort())
+    page.route("http://fixture.test/dashboard",lambda route:route.fulfill(status=200,content_type="text/html",body=html))
+    page.goto("http://fixture.test/dashboard")
+    page.add_style_tag(content=(STATIC/"ui.css").read_text()+"\n"+(STATIC/"capture.css").read_text())
+    page.evaluate("window.setInterval=()=>0")
+    page.add_script_tag(content=js)
+    page.evaluate("""([rss,fixture])=>{
+      selectedCollection='reference';browserSession={installation:'fixture'};
+      field('login-brand').hidden=true;field('dashboard').hidden=false;
+      activePage='connectors-page';
+      for(const p of document.querySelectorAll('.dashboard-page'))p.hidden=p.id!==activePage;
+      connectorKinds=fixture.kinds;connectorClassifier=fixture.classifier;
+      activeConnectorTab="rss";renderConnectors([rss],true);
+    }""",[rss,fixture])
+    first=page.locator('[data-author="https://first.example.org/feed"]')
+    second=page.locator('[data-author="https://second.example.org/feed"]')
+    assert first.get_by_role("link",name="https://first.example.org/feed").is_visible()
+    assert not second.is_visible()
+    page.get_by_text("Paused feeds (1)",exact=True).click()
+    assert second.get_by_role("button",name="Resume feed").is_visible()
+    first.get_by_role("button",name="Edit",exact=True).click()
+    assert first.get_by_label("Feed URL",exact=True).input_value()=="https://first.example.org/feed"
+    assert first.get_by_label("Feed URL",exact=True).is_disabled()
+    assert first.get_by_label("Acquisition",exact=True).is_visible()
+    first.get_by_role("button",name="Cancel",exact=True).click()
+    page.get_by_role("button",name="Add feed",exact=True).first.click()
+    assert page.get_by_label("Feed URL",exact=True).is_editable()
+    assert page.get_by_label("Initial collection",exact=True).input_value()=="from_now"
+    page.get_by_role("button",name="Cancel",exact=True).click()
+    assert not errors,errors
     browser.close()
 print("Browser viewport regression passed.")

@@ -1,0 +1,194 @@
+"""Public RSS monitoring: independent scheduling, durable identity and upgrade."""
+from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
+import sqlite3
+import tempfile
+import unittest
+from unittest.mock import patch
+from urllib.error import HTTPError
+
+from docsrc.connectors.base import ScheduleDefinition
+from docsrc.connectors.rss import RSSSettings, RSSConnector, receipt_key
+from docsrc.connectors.scheduler import Scheduler
+from docsrc.core import installation, registry_migration, source_directory
+from docsrc.core.catalog import Catalog
+from docsrc.core.commands import Conflict, LOCAL_OWNER
+from docsrc.core.installation import initialize, open_installation
+from docsrc.core.library import Library
+from docsrc.core.models import fingerprint
+from docsrc.core.staging import Staging
+from test_connectors import context, FEED
+
+A = "https://a.example.org/feed"
+B = "https://b.example.org/feed"
+C = "https://a.example.org/another-feed"
+NOW = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+
+class RSSWatchlistTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.state = Path(tmp.name) / "state"
+        self.notes = Path(tmp.name) / "notes"
+        self.now = NOW
+        self.responses = {A: FEED, B: FEED, C: FEED}
+        self.calls = []
+
+    def get(self, url, size, host):
+        self.calls.append(url)
+        value = self.responses[url]
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    def scheduler(self, library):
+        return Scheduler(library, clock=lambda:self.now, get=self.get)
+
+    def definition(self, *feeds, **options):
+        return ScheduleDefinition(kind="rss", settings={"feeds":list(feeds)}, **options)
+
+    def test_independent_baselines_intervals_and_failures_across_restart(self):
+        initialize(self.state,self.notes)
+        definition=self.definition({"endpoint":A,"poll_interval_seconds":300},{"endpoint":B,"poll_interval_seconds":1800})
+        with open_installation(self.state) as (i,db):
+            scheduler=self.scheduler(Library(i,db))
+            cfg=scheduler.configure(LOCAL_OWNER,definition)
+            scheduler.control(LOCAL_OWNER,cfg["id"],cfg["revision"],enabled=True)
+            self.assertEqual(scheduler.due(),[cfg["id"]])
+            first=scheduler.poll(LOCAL_OWNER,cfg["id"],manual=False)
+            self.assertEqual(self.calls,[A])
+            self.assertEqual(first["authors"][0]["counts"],{"replayed":0})
+            self.assertIsNone(first["authors"][1]["last_success"])
+            self.assertEqual(scheduler.due(),[cfg["id"]])
+            scheduler.poll(LOCAL_OWNER,cfg["id"],manual=False)
+            self.assertEqual(self.calls,[A,B])
+            self.assertEqual(scheduler.due(),[])
+        self.now+=timedelta(minutes=5)
+        self.responses[A]=FEED.replace(b"First excerpt",b"Edited old post").replace(b"<guid>2</guid>",b"<guid>3</guid>")
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);scheduler=self.scheduler(lib)
+            result=scheduler.poll(LOCAL_OWNER,cfg["id"],manual=False)
+            self.assertEqual(result["counts"],{"replayed":0,"staged":1})
+            self.assertEqual(result["authors"][1]["last_success"],first["authors"][0]["last_success"])
+            self.now+=timedelta(minutes=25)
+            self.responses[A]=HTTPError(A,503,"unavailable",None,None)
+            failed=scheduler.poll(LOCAL_OWNER,cfg["id"],manual=False)
+            self.assertEqual(failed["authors"][0]["error_code"],"http_503")
+            self.assertIsNone(failed["authors"][1]["error_code"])
+            self.responses[B]=FEED.replace(b"<guid>2</guid>",b"<guid>3</guid>")
+            ok=scheduler.poll(LOCAL_OWNER,cfg["id"],manual=False)
+            self.assertIsNone(ok["error_code"])
+            self.assertEqual(ok["authors"][0]["failure_count"],1)
+            self.assertEqual(ok["authors"][1]["counts"],{"replayed":0,"staged":1})
+            self.assertEqual(len(Staging(lib).list(LOCAL_OWNER)["items"]),2)
+            self.assertEqual(db.execute("SELECT count(DISTINCT item_key) FROM connector_items").fetchone()[0],2)
+
+    def test_membership_and_exact_source_receipts(self):
+        initialize(self.state,self.notes)
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);scheduler=self.scheduler(lib)
+            # Both feeds publish the same GUID and identical bytes. Neither may
+            # suppress, conflict with or inherit admission policy from the other.
+            definition=self.definition({"endpoint":A,"monitoring_reason":"Alpha"},
+                {"endpoint":B,"monitoring_reason":"Beta","admission":"auto_save"},initial_mode="available")
+            cfg=scheduler.configure(LOCAL_OWNER,definition)
+            alpha=scheduler.poll(LOCAL_OWNER,cfg["id"],author_url=A)
+            self.assertEqual(alpha["counts"],{"replayed":0,"staged":2})
+            beta=scheduler.poll(LOCAL_OWNER,cfg["id"],author_url=B)
+            self.assertIsNone(beta["error_code"],beta)
+            self.assertEqual(beta["counts"],{"replayed":0,"saved":2})
+            self.assertEqual(beta["authors"][1]["acceptance"]["accepted"],2)
+            self.assertEqual(beta["authors"][0]["acceptance"]["accepted"],0)
+            sources={ep["locator"]:s["id"] for s in source_directory.list_sources(db,LOCAL_OWNER,"reference")["items"]
+                     for ep in s["endpoints"]}
+            self.assertEqual(Catalog(lib).search(LOCAL_OWNER,monitored_source=sources[B])["total"],2)
+            self.assertEqual(Catalog(lib).search(LOCAL_OWNER,monitored_source=sources[A])["total"],0)
+            staged=Staging(lib).list(LOCAL_OWNER,monitored_source=sources[A])
+            self.assertEqual(staged["total"],2)
+            self.assertEqual(staged["items"][0]["preference_sources"][0]["source_key"],A)
+            self.assertEqual(Staging(lib).list(LOCAL_OWNER,monitored_source=sources[B])["total"],0)
+            self.now+=timedelta(minutes=1)
+            changed=self.definition({"endpoint":A,"enabled":False},{"endpoint":C},initial_mode="available")
+            updated=scheduler.configure(LOCAL_OWNER,changed,expected_revision=cfg["revision"])
+            self.assertEqual(updated["authors"][0]["last_success"],alpha["authors"][0]["last_success"])
+            self.assertFalse(updated["authors"][0]["enabled"])
+            self.assertIsNone(updated["authors"][1]["last_success"])
+            self.assertEqual(Catalog(lib).search(LOCAL_OWNER,monitored_source=sources[B])["total"],2)
+            scheduler.control(LOCAL_OWNER,cfg["id"],updated["revision"],enabled=True)
+            scheduler.poll(LOCAL_OWNER,cfg["id"],manual=False)
+            self.assertEqual(self.calls,[A,B,C])
+            self.assertEqual(db.execute("SELECT count(*) FROM connector_items").fetchone()[0],6)
+
+    def test_pending_batch_fences_other_feed_and_queued_edit(self):
+        initialize(self.state,self.notes)
+        definition=self.definition({"endpoint":A},{"endpoint":B},initial_mode="available")
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);scheduler=self.scheduler(lib)
+            cfg=scheduler.configure(LOCAL_OWNER,definition)
+            Staging(lib).configure_limits(LOCAL_OWNER,"reference",max_items=1,max_bytes=1024*1024,overflow="reject")
+            result=scheduler.poll(LOCAL_OWNER,cfg["id"],author_url=A)
+            self.assertTrue(result["pending_batch"])
+            with self.assertRaises(Conflict):
+                scheduler.poll(LOCAL_OWNER,cfg["id"],author_url=B)
+            queued=scheduler.configure(LOCAL_OWNER,self.definition({"endpoint":A},{"endpoint":B},{"endpoint":C},initial_mode="available"),
+                                       expected_revision=result["revision"])
+            self.assertTrue(queued["pending_configuration"])
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);scheduler=self.scheduler(lib)
+            Staging(lib).configure_limits(LOCAL_OWNER,"reference",max_items=10,max_bytes=1024*1024,overflow="reject")
+            settled=scheduler.poll(LOCAL_OWNER,cfg["id"])
+            self.assertFalse(settled["pending_batch"])
+            self.assertEqual(settled["revision"],queued["pending_configuration"]["revision"])
+            self.assertEqual(self.calls,[A])
+            self.assertEqual(len(settled["authors"]),3)
+            self.assertTrue(all(a["last_success"] is None for a in settled["authors"][1:]))
+
+    def test_v26_receipt_and_cursor_upgrade(self):
+        old=(Path(__file__).parent/"fixtures"/"registry_v26.sql").read_text()
+        with patch.object(installation,"SCHEMA",old),patch.object(installation,"SCHEMA_VERSION",26):
+            initialize(self.state,self.notes)
+        initial=ScheduleDefinition(kind="rss",settings={"endpoint":A},initial_mode="available")
+        items=RSSConnector().poll(RSSSettings(endpoint=A),context(lambda *_: FEED)).items
+        stamp=NOW.isoformat(timespec="microseconds")
+        generation="f"*32
+        old_key=fingerprint([items[0].provider_item_id,items[0].revision_key])
+        binding=Scheduler._binding(None,items[0])
+        with sqlite3.connect(self.state/"registry.sqlite3") as db:
+            db.execute("INSERT INTO connector_instances VALUES (?,?,?,?,?,1,0,?)",
+                (initial.id,"reference",generation,initial.model_dump_json(),
+                 fingerprint(["reference","rss",A,"available",None,1]),stamp))
+            db.execute("INSERT INTO connector_runtime(instance_id,cursor,due_at,last_success,last_completed_end,last_attempt,coverage,counts) VALUES (?,?,?,?,?,?,?,?)",
+                (initial.id,"null",stamp,stamp,stamp,stamp,"provider_window",json.dumps({"page":{"staged":1},"window":None})))
+            db.execute("INSERT INTO connector_items VALUES (?,?,?,?,?,?,?,?)",
+                (initial.id,old_key,binding,"poll-original","stage","staged",stamp,None))
+            source_id="a"*32
+            db.execute("INSERT INTO sources VALUES (?,?,?,?,?,?,?,?)",(source_id,"reference","Feed","publication","[]","[]","Existing reason",1))
+            db.execute("INSERT INTO source_endpoints VALUES (?,?,?,?)",("reference","rss",A,source_id))
+        self.assertEqual(registry_migration.migrate(self.state)["status"],"planned")
+        self.assertEqual(registry_migration.migrate(self.state,apply=True)["status"],"migrated")
+        with open_installation(self.state) as (i,db):
+            scheduler=self.scheduler(Library(i,db))
+            saved=scheduler.list(LOCAL_OWNER)[0]
+            self.assertEqual(saved["generation"],generation)
+            self.assertEqual(saved["authors"][0]["monitoring_reason"],"Existing reason")
+            self.assertEqual(saved["authors"][0]["last_success"],stamp)
+            receipt=db.execute("SELECT item_key,binding,request_id,source_key FROM connector_items").fetchone()
+            self.assertEqual(tuple(receipt),(receipt_key(A,old_key),binding,"poll-original",A))
+            result=scheduler.poll(LOCAL_OWNER,initial.id)
+            self.assertEqual(result["counts"],{"replayed":1,"staged":1})
+
+    def test_content_encoded_and_validation(self):
+        raw=b'<rss xmlns:content="http://purl.org/rss/1.0/modules/content/"><channel><item><guid>1</guid><title>Post</title><description>Preview</description><content:encoded><![CDATA[<p>Full feed text.</p>]]></content:encoded><pubDate>Thu, 01 Jan 2026 00:00:00 GMT</pubDate></item></channel></rss>'
+        result=RSSConnector().poll(RSSSettings(endpoint=A),context(lambda *_:raw))
+        self.assertIn(b"Full feed text",result.items[0].input.markdown)
+        self.assertEqual(result.items[0].input.coverage,"feed_item_only")
+        for feeds in ([{"endpoint":A},{"endpoint":A}], [{"endpoint":"https://example.org/feed?token=secret"}],
+                      [{"endpoint":"https://127.0.0.1/feed"}],[]):
+            with self.assertRaises(ValueError):
+                RSSSettings(feeds=feeds)
+
+
+if __name__=="__main__":
+    unittest.main()

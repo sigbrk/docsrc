@@ -13,7 +13,7 @@ from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 
 from docsrc.connectors.base import PollContext, PollLimits, scoped_fetch
 from docsrc.connectors.pubmed import HOST as PUBMED_HOST, bookmark_identifier, checked_pmid, fetch_record, normalized_doi, parse_record
-from docsrc.connectors.rss import MAX_FEED, PODCAST, RSSConnector, RSSSettings, feed_nodes, item_key
+from docsrc.connectors.rss import PODCAST, RSSConnector, RSSSettings, feed_nodes, item_key, feed_endpoint
 from docsrc.core.commands import CoreError
 from docsrc.core.models import AcquisitionRequest, AdmissionPolicy, Artifact, DocumentMetadata, DocumentPacket, Provenance, DocumentIdentity
 from .documents import readable_text, subtitles
@@ -161,11 +161,7 @@ def publication(request: AcquisitionRequest) -> DocumentPacket:
     return replace(_crossref(identifier, raw, now), observation_assets=(lookup,))
 
 
-def feed_endpoint(value: str) -> str:
-    return RSSSettings(endpoint=value).endpoint
-
-
-def _feed_raw(request: AcquisitionRequest) -> bytes:
+def _feed_raw(request: AcquisitionRequest, max_bytes: int) -> bytes:
     assert request.locator is not None
     endpoint = feed_endpoint(request.locator)
     supplied = [a for a in request.evidence if a.role == "feed_response"]
@@ -173,16 +169,17 @@ def _feed_raw(request: AcquisitionRequest) -> bytes:
         if len(supplied) != 1 or supplied[0].media_type not in {"application/xml", "text/xml", "application/rss+xml", "application/atom+xml"}:
             raise ValueError("provide one supplied feed response")
         return supplied[0].data
-    return fetch(endpoint, MAX_FEED, urlsplit(endpoint).hostname or "")
+    return fetch(endpoint, max_bytes, urlsplit(endpoint).hostname or "")
 
 
 def feed(request: AcquisitionRequest, *, podcast: bool = False) -> tuple[DocumentPacket, ...]:
     assert request.locator is not None
     config = RSSSettings(endpoint=request.locator)
     now = datetime.now(timezone.utc)
-    raw = _feed_raw(request)
+    feed_limit = config.feeds[0].max_feed_bytes
+    raw = _feed_raw(request, feed_limit)
     context = PollContext("manual", None, now, now+timedelta(seconds=60), now, now,
-                          "available", AdmissionPolicy.AUTO_SAVE, PollLimits(), lambda *_: raw)
+                          "available", AdmissionPolicy.AUTO_SAVE, PollLimits(bytes=feed_limit), lambda *_: raw)
     result = RSSConnector().poll(config, context)
     # Provider tombstones are not permission to replace or delete a saved item.
     items = [d for d in result.items if d.change == "upsert" and isinstance(d.input, DocumentPacket)]
@@ -197,7 +194,7 @@ def feed(request: AcquisitionRequest, *, podcast: bool = False) -> tuple[Documen
         raise CoreError("no unique podcast episode in the available feed window")
     discovery = chosen[0]
     packet = discovery.input
-    node = next(n for n in feed_nodes(raw) if item_key(n) == discovery.provider_item_id)
+    node = next(n for n in feed_nodes(raw, max_bytes=feed_limit) if item_key(n) == discovery.provider_item_id)
     links = []
     for link in node.findall(PODCAST + "transcript"):
         url = link.get("url") or ""

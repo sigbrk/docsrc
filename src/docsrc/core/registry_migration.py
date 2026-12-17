@@ -1,4 +1,4 @@
-"""Explicit offline upgrade of supported historical registries to v26 (no corpus writes)."""
+"""Explicit offline upgrade of supported historical registries to v27 (no corpus writes)."""
 from __future__ import annotations
 
 from contextlib import closing
@@ -17,8 +17,8 @@ from .filesystem import fsync_dir
 from .installation import Installation, normalized_root, require_migration_ready, writer_lock
 from .schema import SCHEMA, SCHEMA_VERSION
 
-SOURCE_VERSIONS = (13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25)
-TARGET_VERSION = 26
+SOURCE_VERSIONS = (13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26)
+TARGET_VERSION = 27
 REINDEX_OBJECTS = ("semantic_reindex_results", "semantic_one_pending_reindex",
                    "semantic_reindex_review_removed", "semantic_reindex_job_failed")
 
@@ -63,7 +63,10 @@ def _schemas() -> tuple[dict[int, dict], dict]:
         target = _objects(fresh)
     # Reconstruct the exact previous subscription DDL solely for offline
     # upgrades. The ordinary runtime has one subscription table and contract.
-    v25 = dict(target)
+    v26 = dict(target)
+    kind,table,sql = v26["connector_items"]
+    v26["connector_items"] = kind,table,sql.replace("    source_key TEXT,\n", "")
+    v25 = dict(v26)
     kind,table,sql = v25["sources"]
     v25["sources"] = kind,table,sql.replace("    monitoring_reason TEXT NOT NULL DEFAULT '',\n", "")
     v24 = {name: obj for name, obj in v25.items()
@@ -114,7 +117,7 @@ def _schemas() -> tuple[dict[int, dict], dict]:
     sql = sql.replace("role IN ('capture','reader') AND collection IS NOT NULL",
                       "role='capture' AND collection IS NOT NULL")
     old["service_credentials"] = kind, table, sql
-    return {13: old, 15: v15, 16: v16, 17: v17, 18: v18, 19: v19, 20: v20, 21: v21, 22: v22, 23: v23, 24: v24, 25: v25}, target
+    return {13: old, 15: v15, 16: v16, 17: v17, 18: v18, 19: v19, 20: v20, 21: v21, 22: v22, 23: v23, 24: v24, 25: v25, 26: v26}, target
 
 
 def _check(db: sqlite3.Connection) -> None:
@@ -369,6 +372,13 @@ def _rename_document_registry(db: sqlite3.Connection, old: dict, target: dict) -
 def _upgrade_source_reasons(db: sqlite3.Connection, version: int, target: dict) -> None:
     """Preserve every old row except the explicitly relocated reason fields."""
     from .source_directory import combine_reasons, register_legacy_definition, strip_definition
+    def relocate(original):
+        rss=original["kind"]=="rss" and "endpoint" in original["settings"]
+        projected={**original,"settings":{"feeds":[original["settings"]]}} if rss else original
+        register_legacy_definition(db,projected,reasons)
+        cleaned=strip_definition(projected)
+        if rss:cleaned["settings"]=cleaned["settings"]["feeds"][0]
+        return cleaned
     preserved = {name:info for name,info in _tables(db).items()
                  if name not in {"sources","source_endpoints","connector_instances","connector_runtime"}}
     digest = _data_digest(db,preserved)
@@ -403,8 +413,7 @@ def _upgrade_source_reasons(db: sqlite3.Connection, version: int, target: dict) 
             original = json.loads(row[at(instance_columns,"definition")])
             if original["collection"] != collection:
                 raise IntegrityError("connector definition collection mismatch")
-            register_legacy_definition(db,original,reasons)
-            cleaned = strip_definition(original)
+            cleaned = relocate(original)
             if cleaned != original:
                 text = json.dumps(cleaned,ensure_ascii=True,separators=(",",":"),sort_keys=True)
                 db.execute("UPDATE connector_instances SET definition=? WHERE id=?",(text,ident))
@@ -418,8 +427,7 @@ def _upgrade_source_reasons(db: sqlite3.Connection, version: int, target: dict) 
             instance = next(i for i in instances if i[at(instance_columns,"id")]==row[at(runtime_columns,"instance_id")])
             if original["collection"] != instance[at(instance_columns,"collection")]:
                 raise IntegrityError("pending connector definition collection mismatch")
-            register_legacy_definition(db,original,reasons)
-            cleaned = strip_definition(original)
+            cleaned = relocate(original)
             if cleaned != original:
                 pending["definition"] = cleaned
                 text = json.dumps(accounting,ensure_ascii=True,separators=(",",":"),sort_keys=True)
@@ -444,6 +452,73 @@ def _upgrade_source_reasons(db: sqlite3.Connection, version: int, target: dict) 
                 ",".join(str(row[0]) for row in old_endpoints)+") ORDER BY rowid").fetchall()):
             raise IntegrityError("source reason migration changed existing identity metadata")
 
+
+
+def _upgrade_rss_watches(db: sqlite3.Connection, target: dict) -> None:
+    """Convert established singleton feeds without losing their checkpoint or receipts."""
+    from collections import Counter
+    from docsrc.connectors.base import ScheduleDefinition
+    from docsrc.connectors.registry import validate
+    from docsrc.connectors.rss import receipt_key
+    from docsrc.connectors import watch_schedule as ws
+    from docsrc.core.models import fingerprint
+    from docsrc.core.source_directory import strip_definition
+
+    tables = _tables(db)
+    preserved = {name:info for name,info in tables.items()
+                 if name not in {"connector_instances","connector_runtime","connector_items"}}
+    digest = _data_digest(db,preserved)
+    db.execute("ALTER TABLE connector_items RENAME TO connector_items_v26")
+    db.execute(target["connector_items"][2])
+    cols="rowid,instance_id,item_key,binding,request_id,admission,disposition,observed_at,post_type"
+    db.execute(f"INSERT INTO connector_items({cols}) SELECT {cols} FROM connector_items_v26")
+    encode=lambda v:json.dumps(v,ensure_ascii=True,separators=(",",":"),sort_keys=True)
+    db.row_factory=sqlite3.Row
+    try:
+        for row in db.execute("""SELECT i.*,r.cursor,r.due_at,r.window_begin,r.window_end,
+            r.last_completed_end,r.last_attempt,r.last_success,r.failure_count,r.coverage,r.error_code,r.counts
+            FROM connector_instances i JOIN connector_runtime r ON r.instance_id=i.id
+            WHERE json_extract(i.definition,'$.kind')='rss'""").fetchall():
+            definition,adapter,config=validate(ScheduleDefinition.model_validate_json(row["definition"]))
+            if len(config.feeds)!=1:
+                raise IntegrityError("expected a singleton RSS definition")
+            feed=config.feeds[0]
+            endpoint=feed.endpoint
+            state=ws.new_state(definition,config,feed,row["created_at"],row["due_at"])
+            state.update({k:row[k] for k in ws.RUNTIME_FIELDS})
+            root=json.loads(row["counts"])
+            root.setdefault("page",{})
+            root.setdefault("window",None)
+            state["counts"]={k:root[k] for k in ("page","window")}
+            totals=Counter()
+            for item in db.execute("SELECT rowid,item_key,disposition FROM connector_items WHERE instance_id=?",
+                                   (row["id"],)).fetchall():
+                totals[item["disposition"]]+=1
+                db.execute("UPDATE connector_items SET item_key=?,source_key=? WHERE rowid=?",
+                           (receipt_key(endpoint,item["item_key"]),endpoint,item["rowid"]))
+            root.update(author_schedule={endpoint:state},selected_author=endpoint if row["last_attempt"] else None,
+                        intake_by_author={endpoint:dict(totals)})
+            if pending:=root.get("pending_configuration"):
+                desired,_,desired_config=validate(ScheduleDefinition.model_validate(pending["definition"]))
+                if len(desired_config.feeds)!=1 or desired_config.feeds[0].endpoint!=endpoint:
+                    raise IntegrityError("pending RSS definition has changed discovery scope")
+                pending["definition"]=strip_definition(desired.model_dump(mode="json"))
+            scope=fingerprint([definition.collection,"rss",adapter.identity_scope(config),None,None,adapter.contract_version])
+            db.execute("UPDATE connector_instances SET definition=?,scope_digest=? WHERE id=?",
+                       (encode(strip_definition(definition.model_dump(mode="json"))),scope,row["id"]))
+            db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",(encode(root),row["id"]))
+        # Every original receipt, including its request ID and binding, has
+        # the same rowid and disposition; only RSS replay keys are namespaced.
+        stable="instance_id,binding,request_id,admission,disposition,observed_at,post_type"
+        before=db.execute(f"SELECT rowid,{stable} FROM connector_items_v26 ORDER BY rowid").fetchall()
+        after=db.execute(f"SELECT rowid,{stable} FROM connector_items ORDER BY rowid").fetchall()
+        if before!=after:
+            raise IntegrityError("RSS upgrade changed receipt bindings")
+    finally:
+        db.row_factory=None
+    db.execute("DROP TABLE connector_items_v26")
+    if _data_digest(db,preserved)!=digest:
+        raise IntegrityError("RSS upgrade changed unrelated registry data")
 
 def migrate(state: Path, *, apply: bool = False) -> dict:
     state = normalized_root(state)
@@ -477,7 +552,7 @@ def _migrate(db: sqlite3.Connection, state: Path, path: Path, *,
     old, target = _schemas()
     version = db.execute("PRAGMA user_version").fetchone()[0]
     if version not in (*SOURCE_VERSIONS, TARGET_VERSION):
-        raise CoreError(f"unsupported registry migration: v{version} to v{TARGET_VERSION}; only v13, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24 and v25 are supported")
+        raise CoreError(f"unsupported registry migration: v{version} to v{TARGET_VERSION}; only v13, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25 and v26 are supported")
     if _objects(db) != (target if version == TARGET_VERSION else old[version]):
         raise IntegrityError("registry schema does not match the expected version; refusing migration")
     row = db.execute("SELECT id,library,bound FROM installation WHERE singleton=1").fetchone()
@@ -528,7 +603,9 @@ def _migrate(db: sqlite3.Connection, state: Path, path: Path, *,
         report["changes"].append("rename internal document registry tables and columns; preserve document identities and serialized contracts")
     if version<25:
         report["changes"].append("create monitored source directory from configured endpoints")
-    report["changes"].append("consolidate existing monitoring reasons into shared source identities without changing connector settings, cursors or frozen judgments")
+    if version<26:
+        report["changes"].append("consolidate existing monitoring reasons into shared source identities without changing connector settings, cursors or frozen judgments")
+    report["changes"].append("upgrade singleton RSS feeds to independent watch-list checkpoints and scope existing replay keys")
     outstanding=db.execute("SELECT count(*) FROM consumer_deliveries WHERE state='leased'").fetchone()[0] if version<23 else 0
     if outstanding:
         report["changes"].append("return outstanding consumer leases to the pending queue without changing subscriptions")
@@ -561,9 +638,11 @@ def _migrate(db: sqlite3.Connection, state: Path, path: Path, *,
                 if changed!=outstanding:
                     raise IntegrityError("outstanding consumer lease count changed during migration")
             _rename_document_registry(db,old[23],old[24])
-        _upgrade_source_reasons(db,version,target)
+        if version<26:
+            _upgrade_source_reasons(db,version,old[26])
+        _upgrade_rss_watches(db,target)
         if _objects(db) != target:
-            raise IntegrityError("migrated registry schema does not match a fresh v26 registry")
+            raise IntegrityError("migrated registry schema does not match a fresh v27 registry")
         _check(db)
         db.execute(f"PRAGMA user_version={TARGET_VERSION}")
         db.commit()

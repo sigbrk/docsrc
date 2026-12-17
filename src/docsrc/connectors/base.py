@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
 
-from docsrc.acquisition.network import clean_url
+from docsrc.acquisition.network import clean_url, MAX_EXACT_JSON_INTEGER
 from docsrc.core.admission_policy import PolicyOverride,SourcePolicy,legacy_override
 from docsrc.core.models import (
     AcquisitionRequest, AdmissionPolicy, DocumentMetadata, DocumentPacket, DocumentIdentity,
@@ -46,7 +46,7 @@ class SourceMetadata(Config):
 class PollBudget(Config):
     items: int = Field(default=100, ge=1, le=100)
     requests: int = Field(default=24, ge=1, le=24)
-    bytes: int = Field(default=16*1024*1024, ge=1, le=16*1024*1024)
+    bytes: int = Field(default=16*1024*1024, ge=1, le=MAX_EXACT_JSON_INTEGER)
     seconds: int = Field(default=600, ge=5, le=600)
 
 
@@ -121,6 +121,9 @@ class Discovery:
     author_key: str | None = None
     post_type: Literal["post","reply"] | None = None
     discovery_context: dict | None = None
+    # Derived intake labels are not immutable provider metadata. Apply only
+    # to new frozen admissions, never to the provider revision binding.
+    intake_tags: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not (self.provider_item_id and self.revision_key

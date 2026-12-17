@@ -106,6 +106,7 @@ installation/
     registry.sqlite3       # one authoritative registry, WAL while running
     config.toml            # nonsecret bootstrap / local endpoint settings
     instance.lock
+    cookies/               # optional private per-site credentials, not backed up by Docsrc
     staging/               # private bounded candidate inputs/previews
     work/                  # temporary acquisition and recoverable operations
   library/
@@ -121,6 +122,8 @@ installation/
 New canonical notes use the established human-readable filenames and type directories, not identity namespaces or source UUID folders. Tweets live in `<collection>/tweets/posts/` and use the author plus the beginning of the focal tweet; local conversions retain the original input-stem plus short digest filenames, YouTube uses title plus video ID, and other notes use readable titles and established transcript subdirectories. New raw artifacts and renderable assets live under the corresponding type's `raw/` and `assets/` directories. Content-addressed deduplication and exact registry ownership are independent of those paths. Keep existing registered paths stable and archive exact prior Markdown adjacent to its note to preserve relative references. In-place legacy adoption retains its additional evidence closure outside the reference tree to preserve the audited original corpus.
 
 A library root may be elsewhere, e.g. the actual local Obsidian vault. Keep credentials, private annotations, staging, session state and active SQLite files outside the document library and any synced/published trees. Back up both state and library together. An operator may copy just the Markdown/required assets one-way to another device; this is not a writable replica, another authoritative registry or a required output. Remote consumers use the API, not a mounted database or direct server-file mutation.
+
+Provider cookies default to `state/cookies/<site>/<host>.cookie`, with optional host-local path overrides. Keep the directories owner-only and the files private, never in the library, serialized requests, registry, Docsrc sanitized checkpoints or collection transfers. Protect these separately when backing up the state directory.
 
 ### Domain terminology
 

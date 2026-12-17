@@ -55,6 +55,11 @@ class CheckpointTest(unittest.TestCase):
         raw=self.vault/"reference/raw/ignored-original.bin"
         raw.parent.mkdir()
         raw.write_bytes(b"unregistered but retained raw evidence")
+        cookie=self.state/"cookies"/"substack.com"/"substack.com.cookie"
+        cookie.parent.parent.mkdir(mode=0o700)
+        cookie.parent.mkdir(mode=0o700)
+        cookie.write_text("substack.sid=checkpoint-cookie-regression")
+        cookie.chmod(0o600)
         secret="secret-token-digest-for-regression"
         with open_installation(self.state) as (i,db):
             lib=Library(i,db)
@@ -93,6 +98,8 @@ class CheckpointTest(unittest.TestCase):
         value=json.loads((self.folder/"manifest.json").read_text())
         self.assertIn("reference/raw/ignored-original.bin",value["corpus"])
         self.assertNotIn("Personal Notes.md",value["corpus"])
+        self.assertFalse(any(f["path"].startswith("cookies/") for f in value["private_files"]))
+        self.assertNotIn(b"checkpoint-cookie-regression",(self.folder/"registry.sqlite3").read_bytes())
         self.assertNotIn(".docsrc/checkpoints/registry.sqlite3",value["corpus"])
         # Git-like restore into a different worktree and a fresh private state.
         copied=self.root/"restored-vault"
@@ -105,6 +112,7 @@ class CheckpointTest(unittest.TestCase):
         self.assertFalse(restored.exists())
         done=checkpoint.restore(copied,restored,confirm=second["digest"])
         self.assertTrue(done["restored"])
+        self.assertFalse((restored/"cookies").exists())
         with open_installation(restored) as (i,db):
             self.assertEqual(i.id,self.install.id)
             self.assertEqual(i.library,copied)

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from http.client import HTTPConnection, HTTPSConnection, HTTPException
 import ipaddress
+import os
 from ipaddress import ip_address
 import re
 import socket
@@ -17,6 +18,24 @@ PRIVATE_URL_PARAMETERS = frozenset({
     "accesskey", "apikey", "auth", "authorization", "code", "credential", "key", "password",
     "passwd", "secret", "session", "sessionid", "sig", "signature", "token",
 })
+
+
+# The dashboard transports byte budgets as JSON numbers. This is a numerical
+# representation boundary, not a resource-policy ceiling.
+MAX_EXACT_JSON_INTEGER = (1 << 53) - 1
+
+
+def configured_mib(variable: str, default_bytes: int) -> int:
+    """Positive bounded host-local network budget, in whole MiB."""
+    raw = os.environ.get(variable)
+    if raw is None:
+        return default_bytes
+    if not raw.isascii() or not raw.isdecimal() or len(raw) > 10:
+        raise ValueError(f"{variable} requires a positive MiB integer")
+    value = int(raw) * 1024**2
+    if not 0 < value <= MAX_EXACT_JSON_INTEGER:
+        raise ValueError(f"{variable} requires a positive representable MiB integer")
+    return value
 
 
 def clean_url(value: str) -> str:
@@ -159,7 +178,8 @@ def connect_public(host: str, *, port: int, timeout: float, tls: bool) -> socket
 def fetch(url: str, limit: int, allowed_host: str, *, content_type: str | tuple[str, ...] | None = None,
           allow_redirects: bool = False, http_errors: bool = False,
           user_agent: str = "Docsrc/0.1", accept: str = "*/*",
-          timeout: float = 8, read_seconds: float = 15) -> bytes | tuple[str, bytes]:
+          timeout: float = 8, read_seconds: float = 15,
+          cookie_header: str | None = None) -> bytes | tuple[str, bytes]:
     if limit <= 0 or not 0 < timeout <= 60 or not 0 < read_seconds <= 180:
         raise ValueError("invalid response budget")
     target = urlsplit(url)
@@ -173,6 +193,9 @@ def fetch(url: str, limit: int, allowed_host: str, *, content_type: str | tuple[
         or target.fragment
     ):
         raise ValueError("connector origin not allowed")
+    if cookie_header is not None and (target.scheme != "https" or allow_redirects
+            or isinstance(content_type, tuple) or not re.fullmatch(r"[ -~]{1,8192}", cookie_header)):
+        raise ValueError("invalid credentialed request")
     with connect_public(allowed_host, port=80 if plain_http else 443, timeout=timeout, tls=not plain_http) as secured:
         conn = (HTTPConnection if plain_http else HTTPSConnection)(allowed_host, timeout=timeout)
         conn.sock = secured
@@ -185,6 +208,7 @@ def fetch(url: str, limit: int, allowed_host: str, *, content_type: str | tuple[
                     "User-Agent": user_agent,
                     "Accept": accept,
                     "Connection": "close",
+                    **({"Cookie": cookie_header} if cookie_header is not None else {}),
                 },
             )
             res = conn.getresponse()
@@ -207,7 +231,7 @@ def fetch(url: str, limit: int, allowed_host: str, *, content_type: str | tuple[
             if declared is not None and (
                 not declared.isdecimal() or int(declared) > limit
             ):
-                raise ProviderResponseError(f"{allowed_host}: invalid or excessive provider response length")
+                raise ProviderResponseError(f"{allowed_host}: invalid or excessive provider response length (limit {limit} bytes)")
             result = bytearray()
             until = time.monotonic() + read_seconds
             while len(result) <= limit:
@@ -227,7 +251,7 @@ def fetch(url: str, limit: int, allowed_host: str, *, content_type: str | tuple[
                         raise ProviderResponseError(f"{allowed_host}: incomplete provider response")
                     return (media, bytes(result)) if typed else bytes(result)
                 result.extend(part)
-            raise ProviderResponseError(f"{allowed_host}: provider response exceeds byte limit")
+            raise ProviderResponseError(f"{allowed_host}: provider response exceeds byte limit ({limit} bytes)")
         except HTTPError:
             raise
         except (OSError, HTTPException) as exc:

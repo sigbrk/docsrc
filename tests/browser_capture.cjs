@@ -17,6 +17,22 @@ async function waitUntil(check, description, timeout=30000) {
   throw Error("Timed out: "+description);
 }
 
+// Select a byte notch by its exact accessible value, not a rounded label
+// or positional index that changes when an existing custom value is present.
+async function setByteSlider(input,bytes,display){
+  await input.waitFor();
+  assert.equal(await input.getAttribute("type"),"range");
+  assert.equal(await input.evaluate((el,bytes)=>{
+    const expected=bytes.toLocaleString()+" bytes";
+    for(let i=Number(el.min);i<=Number(el.max);i++){
+      el.value=String(i);
+      el.dispatchEvent(new Event("input",{bubbles:true}));
+      if(el.getAttribute("aria-valuetext")===expected)return true;
+    }
+    return false;
+  },bytes),true,"Expected exact byte notch "+bytes);
+  assert.equal(await input.locator("..").locator("output").textContent(),display);
+}
 // All provider panels share the same card surface and full-width sibling
 // hierarchy. Only watch-list providers contain nested membership cards.
 async function assertConnectorPanels(group,watchList){
@@ -119,6 +135,7 @@ async function assertConnectorPanels(group,watchList){
     await page.evaluate(()=>{browserSession.expiresAt=Date.now()-1;});
     await page.getByRole("button",{name:"Settings",exact:true}).click();
     await page.locator("#settings h3").filter({hasText:"Installation"}).waitFor();
+    assert.equal(await page.locator("#settings dt").filter({hasText:"State directory"}).count(),1);
     assert.equal(await page.evaluate(()=>csrf),csrfBefore);
     assert.equal(await page.locator("#connect").isVisible(),false);
     assert.equal(await page.locator("#reconnect-card").isVisible(),false);
@@ -216,7 +233,7 @@ async function assertConnectorPanels(group,watchList){
     assert.deepEqual(cli("connectors","list").items,[]);
     await page.getByRole("button",{name:"New connector",exact:true}).click();
     assert.deepEqual(await page.getByLabel("Kind",{exact:true}).locator("option").evaluateAll(options=>options.map(o=>o.value)),
-      ["pubmed","rss","twitter","youtube"]);
+      ["pubmed","rss","substack","twitter","youtube"]);
     await page.getByLabel("Kind",{exact:true}).selectOption("youtube");
     assert.equal(await page.getByLabel("Caption delay (hours)",{exact:true}).inputValue(),"30");
     assert.equal(await page.locator("#connector-editor").getByRole("checkbox",{name:"Enabled",exact:true}).count(),0);
@@ -296,6 +313,19 @@ async function assertConnectorPanels(group,watchList){
     await providerHealth.getByRole("button",{name:"YouTube",exact:true}).click();
     assert.equal(await youtubeTab.getAttribute("aria-selected"),"true");
     assert.equal(await ytConnector.isVisible(),true);
+    await page.getByRole("button",{name:"New connector",exact:true}).click();
+    const creationDraft=page.locator("#connector-editor");
+    await creationDraft.getByLabel("Kind",{exact:true}).selectOption("substack");
+    await creationDraft.getByLabel("Publication URL",{exact:true}).fill("https://draft.substack.com");
+    await overviewTab.click();
+    assert.equal(await creationDraft.isHidden(),true);
+    assert.equal(await page.locator("#connector-list").isHidden(),true);
+    await page.evaluate(()=>refreshConnectors());
+    assert.equal(await creationDraft.isHidden(),true);
+    await page.getByRole("button",{name:"Resume new connector",exact:true}).click();
+    assert.equal(await youtubeTab.getAttribute("aria-selected"),"true");
+    assert.equal(await creationDraft.getByLabel("Publication URL",{exact:true}).inputValue(),"https://draft.substack.com");
+    await creationDraft.getByRole("button",{name:"Cancel",exact:true}).click();
     await overviewTab.click();
     await overviewTab.press("ArrowRight");
     assert.equal(await youtubeTab.getAttribute("aria-selected"),"true");
@@ -546,18 +576,109 @@ async function assertConnectorPanels(group,watchList){
     await page.locator('#connector-list > [data-connector-kind="rss"]').waitFor({state:"detached"});
     await page.unroute(/\/sources\/profiles(?:\?platform=youtube)?$/);
     await page.getByRole("button",{name:"New connector",exact:true}).click();
+    await page.getByLabel("Kind",{exact:true}).selectOption("substack");
+    await page.getByLabel("Publication URL",{exact:true}).fill("https://fixture.substack.com");
+    const mib=1024*1024;
+    await setByteSlider(page.getByLabel("Max poll size",{exact:true}),32*mib,"32M");
+    const maxFeedSlider=page.getByLabel("Max feed size",{exact:true});
+    assert.equal(await maxFeedSlider.getAttribute("aria-valuetext"),"Server default");
+    await setByteSlider(maxFeedSlider,16*mib,"16M");
+    const maxItemSlider=page.getByLabel("Max feed item size",{exact:true});
+    await setByteSlider(maxItemSlider,512*1024,"512K");
+    await setByteSlider(maxItemSlider,4*mib,"4M");
+    const subAcquisition=page.getByLabel("Acquisition",{exact:true});
+    const skipPreviews=page.getByLabel("Skip likely paid previews",{exact:true});
+    await skipPreviews.check();
+    await subAcquisition.selectOption("subscriber");
+    const cookieSetup=page.getByText("Subscriber cookie setup",{exact:true});
+    await cookieSetup.waitFor();
+    const setup=cookieSetup.locator("..");
+    assert.equal(await setup.getAttribute("open"),null);
+    await cookieSetup.click();
+    assert.match(await setup.innerText(),/substack\.sid=VALUE/);
+    assert.match(await setup.innerText(),/Settings → Installation/);
+    assert.match(await setup.innerText(),/chmod 700/);
+    assert.match(await setup.innerText(),/chmod 600/);
+    assert.match(await setup.innerText(),/no restart needed/);
+    await cookieSetup.click();
+    await skipPreviews.waitFor({state:"hidden"});
+    const subscriberLimit=page.getByLabel("Max subscriber article size",{exact:true});
+    assert.equal(await subscriberLimit.getAttribute("aria-valuetext"),"Server default");
+    await setByteSlider(subscriberLimit,2*mib,"2M");
+    await subAcquisition.selectOption("provider_record");
+    await skipPreviews.waitFor({state:"visible"});
+    assert.equal(await cookieSetup.isHidden(),true);
+    assert.equal(await skipPreviews.isChecked(),true);
+    // Simulate a precise limit previously set via the CLI, including the
+    // one-extra-byte case that used to render as 3.00000095367432 MiB.
+    const subConfigurePath="**/api/v2/collections/reference/connectors/configure";
+    await page.route(subConfigurePath,route=>{
+      const data=route.request().postDataJSON();
+      data.definition.settings.feeds[0].max_article_bytes=3*mib+1;
+      return route.continue({postData:JSON.stringify(data)});
+    });
+    try{
+      await page.getByRole("button",{name:"Save connector",exact:true}).click();
+      await page.locator('#connector-list > [data-connector-kind="substack"]').waitFor();
+    }finally{await page.unroute(subConfigurePath);}
+    const subCard=page.locator('#connector-list > [data-connector-kind="substack"]');
+    await subCard.getByRole("heading",{name:"Substack",exact:true}).waitFor();
+    const subTab=connectorTabs.getByRole("tab",{name:"Substack",exact:true});
+    await subTab.click();
+    await assertConnectorPanels(subCard,true);
+    await subCard.getByRole("button",{name:"Add publication",exact:true}).first().click();
+    const publicationDraft=subCard.locator(".connector-inline-editor");
+    await publicationDraft.getByLabel("Publication URL",{exact:true}).fill("https://unfinished.substack.com");
+    await overviewTab.click();
+    assert.equal(await subCard.isHidden(),true);
+    assert.equal(await publicationDraft.isHidden(),true);
+    await page.evaluate(()=>renderConnectors(connectorItems,true));
+    assert.equal(await publicationDraft.isHidden(),true);
+    await subTab.click();
+    assert.equal(await publicationDraft.getByLabel("Publication URL",{exact:true}).inputValue(),"https://unfinished.substack.com");
+    await publicationDraft.getByRole("button",{name:"Cancel",exact:true}).click();
+    const subConfig=()=>cli("connectors","list").items.find(x=>x.definition.kind==="substack");
+    assert.equal(subConfig().enabled,false);
+    assert.equal(subConfig().definition.settings.feeds[0].endpoint,"https://fixture.substack.com/feed");
+    assert.equal(subConfig().definition.settings.feeds[0].skip_paid_previews,true);
+    assert.equal(subConfig().definition.budget.bytes,32*mib);
+    assert.equal(subConfig().definition.settings.feeds[0].max_feed_bytes,16*mib);
+    assert.equal(subConfig().definition.settings.feeds[0].max_item_bytes,4*mib);
+    assert.equal(subConfig().definition.settings.feeds[0].max_article_bytes,3*mib+1);
+    const subPublication=subCard.locator(".watched-author").first();
+    await subPublication.getByRole("link",{name:"https://fixture.substack.com",exact:true}).waitFor();
+    await subPublication.getByRole("button",{name:"Edit",exact:true}).click();
+    const subEditor=subPublication.locator(".connector-inline-editor");
+    await subEditor.getByLabel("Acquisition",{exact:true}).selectOption("subscriber");
+    const preciseLimit=subEditor.getByLabel("Max subscriber article size",{exact:true});
+    assert.equal(await preciseLimit.getAttribute("aria-valuetext"),(3*mib+1).toLocaleString()+" bytes");
+    assert.equal(await preciseLimit.locator("..").locator("output").textContent(),"3M");
+    await subEditor.getByRole("button",{name:"Save changes",exact:true}).click();
+    await subEditor.waitFor({state:"detached"});
+    assert.equal(subConfig().definition.settings.feeds[0].max_article_bytes,3*mib+1);
+    assert.equal(subConfig().definition.settings.feeds[0].acquisition,"subscriber");
+    await subPublication.getByRole("button",{name:"Pause publication",exact:true}).click();
+    await subPublication.getByRole("button",{name:"Resume publication",exact:true}).waitFor();
+    assert.equal(subConfig().definition.settings.feeds[0].enabled,false);
+    await subPublication.getByRole("button",{name:"Resume publication",exact:true}).click();
+    await subPublication.getByRole("button",{name:"Pause publication",exact:true}).waitFor();
+    const sub=subConfig();
+    cli("connectors","delete",sub.id,"--revision",String(sub.revision),"--confirm",sub.generation);
+    await subCard.waitFor({state:"detached"});
+    await page.getByRole("button",{name:"New connector",exact:true}).click();
     await page.getByLabel("Kind",{exact:true}).selectOption("rss");
     assert.equal(await page.getByLabel("Connector name",{exact:true}).count(),0);
     await page.getByLabel("Feed URL",{exact:true}).fill("https://example.org/feed");
+    await page.locator("#connector-editor").getByText("Author policies",{exact:true}).click();
     await page.getByRole("button",{name:"Add author policy",exact:true}).click();
     await page.locator("#connector-editor").getByLabel("Author",{exact:true}).fill("Fixture author");
     await page.getByLabel("Author processing",{exact:true}).selectOption("automatic");
     await page.getByRole("button",{name:"Save connector",exact:true}).click();
     await page.locator("#connector-list").getByRole("heading",{name:"RSS",exact:true}).waitFor();
-    await assertConnectorPanels(page.locator('#connector-list > [data-connector-kind="rss"]'),false);
+    await assertConnectorPanels(page.locator('#connector-list > [data-connector-kind="rss"]'),true);
     const feed=cli("connectors","list").items[0];
     assert.equal(feed.enabled,false);
-    assert.equal(feed.definition.settings.author_overrides["fixture author"].admission,"automatic");
+    assert.equal(feed.definition.settings.feeds[0].author_overrides["fixture author"].admission,"automatic");
     assert.equal(await page.locator("#connector-list pre").count(),0);
     await page.getByRole("button",{name:"New connector",exact:true}).click();
     await page.locator("#connector-editor").getByLabel("Kind",{exact:true}).selectOption("pubmed");
@@ -591,9 +712,9 @@ async function assertConnectorPanels(group,watchList){
     await editor.getByLabel("Monitoring reason (used by classifier)",{exact:true}).fill("Fixture hardware specialist");
     await editor.getByLabel("Author processing",{exact:true}).selectOption("automatic");
     await editor.getByLabel("Download media",{exact:true}).selectOption("all");
-    assert.equal(await editor.getByLabel("Max image size (MiB)",{exact:true}).inputValue(),"8");
-    await editor.getByLabel("Max image size (MiB)",{exact:true}).fill("2.5");
-    await editor.getByLabel("Max video size (MiB)",{exact:true}).fill("12");
+    assert.equal(await editor.getByLabel("Max image size",{exact:true}).locator("..").locator("output").textContent(),"8M");
+    await setByteSlider(editor.getByLabel("Max image size",{exact:true}),2*mib,"2M");
+    await setByteSlider(editor.getByLabel("Max video size",{exact:true}),16*mib,"16M");
     assert.equal(await editor.getByLabel("Connector name",{exact:true}).count(),0);
     assert.equal(await editor.getByLabel("ID",{exact:true}).count(),0);
     assert.equal(await editor.getByLabel("Display name (optional)",{exact:true}).count(),0);
@@ -618,8 +739,8 @@ async function assertConnectorPanels(group,watchList){
     assert.equal(twitter.definition.settings.accounts[0].include_replies,true);
     assert.equal(twitter.definition.settings.accounts[0].reply_criteria,"selective");
     assert.equal(twitter.definition.settings.accounts[0].policy.admission,"automatic");
-    assert.equal(twitter.definition.settings.accounts[0].image_max_bytes,2621440);
-    assert.equal(twitter.definition.settings.accounts[0].video_max_bytes,12582912);
+    assert.equal(twitter.definition.settings.accounts[0].image_max_bytes,2*mib);
+    assert.equal(twitter.definition.settings.accounts[0].video_max_bytes,16*mib);
     assert.equal(twitter.definition.settings.accounts[0].backfill_days,1);
     assert.equal(twitter.definition.settings.accounts[0].monitoring_reason,"Fixture hardware specialist");
     // Canonical source management uses the same real connector definitions.
@@ -861,7 +982,7 @@ async function assertConnectorPanels(group,watchList){
     assert.equal(await authorInline.locator(".classifier-criteria").count(),0);
     await authorInline.getByLabel("Archive policy",{exact:true}).selectOption("all_relevant");
     await authorInline.getByLabel("Download media",{exact:true}).selectOption("all");
-    assert.equal(await authorInline.getByLabel("Max image size (MiB)",{exact:true}).inputValue(),"2.5");
+    assert.equal(await authorInline.getByLabel("Max image size",{exact:true}).locator("..").locator("output").textContent(),"2M");
     await authorInline.getByLabel("Monitoring reason (used by classifier)",{exact:true}).fill("AI hardware and accelerators\n\nPrior distinct research context");
     await authorInline.getByLabel("Replies",{exact:true}).selectOption("normal");
     await authorInline.getByRole("button",{name:"Save changes",exact:true}).click();

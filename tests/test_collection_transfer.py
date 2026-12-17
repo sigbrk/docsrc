@@ -63,6 +63,11 @@ class CollectionTransferTest(unittest.TestCase):
             create_collection(db, "finance", library=i.library)
 
     def test_complete_scoped_handoff_preserves_state_and_isolation(self) -> None:
+        cookie = self.state / "cookies" / "substack.com" / "substack.com.cookie"
+        cookie.parent.parent.mkdir(mode=0o700)
+        cookie.parent.mkdir(mode=0o700)
+        cookie.write_text("substack.sid=transfer-cookie-regression")
+        cookie.chmod(0o600)
         capture_id = str(uuid4())
         raw = json.dumps({
             "schema_version": 2, "capture_id": capture_id, "source_channel": "fixture",
@@ -150,6 +155,8 @@ class CollectionTransferTest(unittest.TestCase):
         # credential hashes; the bundle only carries manifest-owned files.
         db_bytes = (self.bundle / "registry.sqlite3").read_bytes()
         self.assertNotIn(b"finance-private-marker", db_bytes)
+        self.assertNotIn(b"transfer-cookie-regression", db_bytes)
+        self.assertFalse(any(p.name == "cookies" for p in self.bundle.rglob("*")))
         self.assertNotIn(b"finance-audit-marker", db_bytes)
         self.assertNotIn(b"private-finance-marker", db_bytes)
         self.assertNotIn(old["token"].encode(), db_bytes)
@@ -166,6 +173,7 @@ class CollectionTransferTest(unittest.TestCase):
         second = import_transfer(self.bundle, self.root / "second-target")
         self.assertEqual(restored["status"], "incoming")
         target_state = Path(restored["state"])
+        self.assertFalse((target_state / "cookies").exists())
         with open_installation(target_state) as (i, db):
             lib = Library(i, db)
             bio = local_collection_actor(db, "biology")

@@ -279,7 +279,7 @@ class StagingTest(unittest.TestCase):
                 with self.assertRaises(Conflict):
                     stage.review(LOCAL_OWNER,action("early",staged,"promote"))
                 ready=stage.review(LOCAL_OWNER,action("acquire",staged,"acquire"))
-                producer.assert_called_once_with(locator)
+                producer.assert_called_once_with(locator, installation_state=i.state)
                 self.assertEqual((ready.status,ready.retrieval,ready.revision),("staged","ready",2))
                 self.assertEqual(lib.list(LOCAL_OWNER),[])
                 self.assertEqual(stage.review(LOCAL_OWNER,action("acquire",staged,"acquire")),ready)

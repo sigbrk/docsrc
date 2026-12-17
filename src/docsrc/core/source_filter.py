@@ -15,6 +15,7 @@ class SourceFilter:
     handles: tuple[str, ...]
     names: tuple[str, ...]
     watch_locators: tuple[str, ...]
+    feed_locators: tuple[str, ...]
     receipt_prefixes: tuple[str, ...]
     connector_actors: tuple[str, ...]
 
@@ -26,8 +27,11 @@ class SourceFilter:
              EXISTS (SELECT 1 FROM json_each(?) k WHERE instr({request},k.value)=1)
              OR EXISTS (SELECT 1 FROM admission_decisions d
                 WHERE (d.collection,d.actor,d.request_id)=({alias}.collection,{alias}.actor,{request})
-                AND d.author_key IN (SELECT value FROM json_each(?))))))"""
-        return clause, [json.dumps(x) for x in (self.connector_actors,self.receipt_prefixes,self.watch_locators)]
+                AND d.author_key IN (SELECT value FROM json_each(?)))
+             OR EXISTS (SELECT 1 FROM connector_instances i JOIN connector_items ci ON ci.instance_id=i.id
+                WHERE i.collection={alias}.collection AND {alias}.actor='connector-'||i.generation
+                AND ci.request_id={request} AND ci.source_key IN (SELECT value FROM json_each(?))))))"""
+        return clause, [json.dumps(x) for x in (self.connector_actors,self.receipt_prefixes,self.watch_locators,self.feed_locators)]
 
     def urls(self, expression: str) -> tuple[str, list]:
         prefixes = [f"https://{host}/{handle}/status/" for handle in self.handles
@@ -88,17 +92,18 @@ def load_source_filter(db, actor, collection: str, ident: str) -> SourceFilter:
         "SELECT platform,locator FROM source_endpoints WHERE collection=? AND source_id=?", (collection,ident))}
     handles = sorted(locator.rsplit("/",1)[-1] for platform,locator in linked if platform=="twitter")
     watches = sorted(locator for platform,locator in linked if platform in {"twitter","youtube"})
+    feeds = sorted(locator for platform,locator in linked if platform in {"rss", "substack"})
     names = {sx_key(value) for value in [row["name"],*json.loads(row["aliases"])] if sx_key(value)}
     # A known duplicate directory name is ambiguous unless endpoints supply
     # stronger provenance. Do not broaden the filter on that name alone.
     for other in db.execute("SELECT name,aliases FROM sources WHERE collection=? AND id!=?",(collection,ident)):
         names.difference_update(sx_key(value) for value in [other["name"],*json.loads(other["aliases"])])
-    # RSS and PubMed are single-endpoint connectors with an immutable discovery
+    # PubMed is a single-endpoint connector with an immutable discovery
     # scope per generation. Watch connectors have multiple independently keyed accounts.
     actors = []
     for r in db.execute("SELECT generation,definition FROM connector_instances WHERE collection=?", (collection,)):
         definition=json.loads(r["definition"])
-        if definition["kind"] in {"rss","pubmed"} and any((e.platform,e.locator) in linked for e in endpoints(definition)):
+        if definition["kind"] == "pubmed" and any((e.platform,e.locator) in linked for e in endpoints(definition)):
             actors.append("connector-"+r["generation"])
-    return SourceFilter(tuple(handles),tuple(sorted(names)),tuple(watches),
-                        tuple("poll-"+url.rsplit("/",1)[-1]+"-" for url in watches),tuple(actors))
+    return SourceFilter(tuple(handles),tuple(sorted(names)),tuple(watches),tuple(feeds),
+                        tuple("poll-"+locator.rsplit("/",1)[-1]+"-" for platform,locator in linked if platform in {"twitter","youtube"}),tuple(actors))

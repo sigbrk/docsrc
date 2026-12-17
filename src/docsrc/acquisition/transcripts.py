@@ -17,6 +17,7 @@ import wave
 from docsrc.core.commands import CoreError
 from docsrc.core.filesystem import MAX_ARTIFACT_BYTES, read_regular
 from docsrc.core.models import AcquisitionRequest, Artifact, DocumentMetadata, DocumentPacket, Provenance, DocumentIdentity, fingerprint
+from .cookies import CookieAccessError, CookieMissingError, cookie_directory, read_private_cookie
 from .documents import subtitles, _timestamp
 from .media_native import (
     CAPTION_LANGUAGE, NoCaptionTrack, YouTubeAcquisitionError, canonical_video_url,
@@ -108,29 +109,30 @@ def _youtube_auth_error(authenticated: bool, completed_only: bool) -> YouTubeAcq
     if authenticated:
         detail = "YouTube rejected the configured session or requires additional verification. Refresh the local YouTube cookie file and retry."
     elif completed_only:
-        detail = "YouTube requires sign-in or bot verification. Configure a local YouTube cookie file (DOCSRC_YOUTUBE_COOKIES_FILE) to opt in, or retry later."
+        detail = "YouTube requires sign-in or bot verification. Save a YouTube-only Netscape-format cookie file at cookies/youtube.com/youtube.com.cookie in the Docsrc server state directory (directories 0700, file 0600, service user owner), or retry later. DOCSRC_YOUTUBE_COOKIES_FILE optionally overrides this path."
     else:
         detail = "YouTube requires sign-in or bot verification. Public retrieval is blocked; supply authorized captions or retry later."
     return YouTubeAcquisitionError(detail, authentication_required=True)
 
 
-def _youtube_cookie_copy(scratch: Path) -> Path | None:
-    """Explicit host-local credential; never allow a remote request to name a file."""
+def _youtube_cookie_copy(scratch: Path, *, installation_state: Path | None = None) -> Path | None:
+    """A private default file opts in, or an explicit host-only override."""
     configured = os.environ.get(YOUTUBE_COOKIES_ENV)
-    if not configured:
+    if configured == "":
         return None
     try:
-        source = Path(configured)
-        if not source.is_absolute():
-            raise ValueError("absolute path required")
-        status = source.stat(follow_symlinks=False)
-        if (not stat.S_ISREG(status.st_mode) or status.st_uid != os.getuid()
-                or status.st_mode & 0o077):
-            raise ValueError("private owner-only regular file required")
-        raw = read_regular(source, MAX_YOUTUBE_COOKIE_BYTES)
+        if configured is not None:
+            raw = read_private_cookie(Path(configured), MAX_YOUTUBE_COOKIE_BYTES)
+        else:
+            try:
+                with cookie_directory("youtube.com", state=installation_state) as directory:
+                    raw = read_private_cookie("youtube.com.cookie", MAX_YOUTUBE_COOKIE_BYTES, directory=directory)
+            except FileNotFoundError:
+                # Without an opted-in default file, continue public-only.
+                return None
         lines = raw.decode("utf-8").splitlines()
         if not lines or lines[0] not in ("# Netscape HTTP Cookie File", "# HTTP Cookie File"):
-            raise ValueError("Netscape cookie file required")
+            raise CookieAccessError("Expected a Netscape-format cookie file (first line: # Netscape HTTP Cookie File).")
         count = 0
         for line in lines[1:]:
             if line.startswith("#HttpOnly_"):
@@ -140,23 +142,31 @@ def _youtube_cookie_copy(scratch: Path) -> Path | None:
             fields = line.split("\t")
             domain = fields[0].casefold().removeprefix(".")
             if len(fields) != 7 or not (domain == "youtube.com" or domain.endswith(".youtube.com")):
-                raise ValueError("only YouTube cookies permitted")
+                raise CookieAccessError("The file contains a malformed row or non-YouTube cookie. Export only YouTube cookies in Netscape format.")
             count += 1
         if not count:
-            raise ValueError("empty cookie file")
+            raise CookieAccessError("The file contains no YouTube cookies.")
         # yt-dlp can rewrite its cookie jar. Never pass the operator's file
         # directly, or carry updated cookies into the corpus or another job.
         target = scratch / "youtube.cookies"
         with os.fdopen(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as stream:
             stream.write(raw)
         return target
+    except (CookieAccessError,CookieMissingError) as exc:
+        location = ("the DOCSRC_YOUTUBE_COOKIES_FILE override" if configured is not None
+                    else "cookies/youtube.com/youtube.com.cookie in the selected Docsrc state directory")
+        raise YouTubeAcquisitionError(
+            f"Invalid local YouTube cookie file. {exc} Check {location}, then retry.",
+            authentication_required=True) from None
     except (OSError, ValueError, CoreError):
         raise YouTubeAcquisitionError(
-            "Invalid local YouTube cookie file. Set DOCSRC_YOUTUBE_COOKIES_FILE to an absolute path to a private (0600), owner-owned Netscape cookie file containing only YouTube cookies.",
+            "Invalid local YouTube cookie file. Save a readable, private (0600), owner-owned YouTube-only "
+            "Netscape-format file at cookies/youtube.com/youtube.com.cookie in the selected Docsrc state "
+            "directory or at the absolute DOCSRC_YOUTUBE_COOKIES_FILE override, then retry.",
             authentication_required=True) from None
 
 
-def youtube(request: AcquisitionRequest) -> DocumentPacket:
+def youtube(request: AcquisitionRequest, *, installation_state: Path | None = None) -> DocumentPacket:
     assert request.locator is not None
     sid = video_id(request.locator)
     origin = canonical_video_url(request.locator)
@@ -182,7 +192,7 @@ def youtube(request: AcquisitionRequest) -> DocumentPacket:
             last_diagnostic = ""
             # Scope credentials to recurring, completed-upload acquisitions.
             # Manual URL captures, channel lookups, X and audio stay public-only.
-            cookies = _youtube_cookie_copy(scratch) if request.youtube_completed_only else None
+            cookies = _youtube_cookie_copy(scratch, installation_state=installation_state) if request.youtube_completed_only else None
 
             def runner(argv: list[str], *, capture: bool = False):
                 nonlocal last_diagnostic

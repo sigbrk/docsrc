@@ -65,21 +65,22 @@ Example portable connector configuration:
 
 ~~~toml
 [[instance]]
-id = "newsletters"
 kind = "rss"
 collection = "reference"
 interval_seconds = 3600
 initial_mode = "from_now"
 admission_default = "stage"
-[instance.settings]
-endpoint = "https://example.org/feed"
-acquisition = "fetch_link"
-[instance.settings.author_policies]
+[[instance.settings.feeds]]
+endpoint = "https://newsletter.example.org/feed"
+acquisition = "provider_record"
+[[instance.settings.feeds]]
+endpoint = "https://another.example.org/feed"
+poll_interval_seconds = 1800
+[instance.settings.feeds.author_policies]
 "Trusted Author" = "auto_save"
 "Other Author" = "stage"
 
 [[instance]]
-id = "paper-watch"
 kind = "pubmed"
 collection = "reference"
 interval_seconds = 86400
@@ -92,7 +93,7 @@ query = "mitochondrial dysfunction[Title/Abstract]"
 
 Initial collection is from now (provider-aware baseline), currently available window, or explicit bounded backfill if supported. Make limitations visible. RSS often only exposes a moving window; PubMed date granularity and provider limits are not exact timestamps. Acquisition settings (metadata, bookmark, link retrieval, available full content/captions, later paid transcription) are independent from admission. Never silently escalate. Use explicit budgets.
 
-SQLite is the sole runtime configuration authority; the CLI and dashboard invoke the same create/edit/control commands. A TOML export/import is portable, explicit and idempotent; importing a duplicate instance must not overwrite live edits without confirmation. Change interval/admission/acquisition rules with a config revision fence, without resetting cursor or promoting history. An identity-changing RSS feed or PubMed query change requires explicitly deleting the paused connector and recreating it under its canonical ID with a new generation and initial cutoff. Twitter authors have independent mutable watch-list membership and initial cutoffs. Pause/resume, run now/once, disable and bounded catch-up do not delete saved items. A paused connector with no lease or pending batch may be deleted with an explicit confirmation of its generation and revision (dashboard Delete connector or `doc connectors delete ID --revision N --confirm GENERATION`). This removes its schedule, cursor and connector replay history, not saved documents, staged items, shared intake records or observation evidence. Recreating the same ID starts a new generation. Optional connectivity test is a bounded read-only probe without checkpoint or admission side effects.
+SQLite is the sole runtime configuration authority; the CLI and dashboard invoke the same create/edit/control commands. A TOML export/import is portable, explicit and idempotent; importing a duplicate instance must not overwrite live edits without confirmation. Change interval/admission/acquisition rules with a config revision fence, without resetting cursor or promoting history. An identity-changing PubMed query change requires explicitly deleting the paused connector and recreating it under its canonical ID with a new generation and initial cutoff. RSS feeds, Twitter authors and YouTube channels have independent mutable watch-list membership and initial cutoffs. Pause/resume, run now/once, disable and bounded catch-up do not delete saved items. A paused connector with no lease or pending batch may be deleted with an explicit confirmation of its generation and revision (dashboard Delete connector or `doc connectors delete ID --revision N --confirm GENERATION`). This removes its schedule, cursor and connector replay history, not saved documents, staged items, shared intake records or observation evidence. Recreating the same ID starts a new generation. Optional connectivity test is a bounded read-only probe without checkpoint or admission side effects.
 
 Collection ownership is immutable for an existing connector instance/generation. The scheduler serves all explicitly enabled collections through the same runner, enforcing collection fences and authorization. A portable collection transfer preserves connector IDs/generations, exact pending batch inputs, item dispositions, cutoff/windows and cursors (or refuses unresolved work); never reset them silently. The initial offline transfer implementation refuses any pending batch or live lease: explicitly pause and settle or discard the batch before planning a transfer. It retains the settled item/cursor/window/generation state; the imported collection remains fenced and connectors paused until source retirement and target activation. Reprovision referenced secrets at the destination; no automatic polling until the source authority is fenced and the destination is explicitly resumed. No duplicate active connector generations on both hosts.
 
@@ -113,9 +114,9 @@ These are possible adapters, not promises of unrestricted provider access. Start
 
 | Kind | Configuration / discovery | Acquisition after admission | Priority |
 |---|---|---|---|
-| RSS / Atom | Authorized HTTPS feed, optional author policies | Render item Markdown and retain exact feed bytes; link acquisition or explicit bookmark | MVP |
+| RSS / Atom | Watch list of authorized HTTPS feeds, per-feed and optional author policies | Render item Markdown and retain exact feed bytes; link acquisition or explicit bookmark | MVP |
 | PubMed | Saved query, bounded date overlap/backfill | Bibliographic record Markdown, exact XML, permitted abstract/full-text link | MVP |
-| Substack/newsletters | Authorized publication/feed or subscriber capture | Feed preview, article, supplied authorized content | Reuse RSS |
+| Substack | Public publication watch list; authorized subscriber capture planned | Feed preview, explicit link retrieval or bookmark | Public RSS adapter |
 | YouTube channel/playlist | Channel, feed, video ID | Caption retrieval, language/coverage/provenance; no empty transcript claims | First feed extension |
 | Podcast | RSS/video feed, episode/enclosure ID | Published transcript or captions; optional bounded audio/transcription under explicit policy | Feed first; audio later |
 | X/Twitter | Public author profile URLs, per-account policies, paginated FxTwitter timeline | Available author thread or focal-only, permitted media and native identity | Implemented author connector; live commissioning pending |
@@ -127,9 +128,60 @@ These are possible adapters, not promises of unrestricted provider access. Start
 A new provider may share extraction utilities with other adapters. It must not add a second scheduler, database or lifecycle. Expensive transcription, paid/private scraping, a general-purpose rule engine and LLM assessment are not dependencies of this contract or MVP.
 
 
+
+## RSS / Atom watch list
+
+One connector per collection monitors up to 100 distinct fixed public HTTPS feed URLs, including public Substack publication feeds (typically `https://PUBLICATION.substack.com/feed`). Do not use private token-bearing feeds, cookies or subscriber credentials. Use the dedicated Substack connector below for publications you intend to monitor through Substack-specific settings. Generic RSS still supports public Substack feeds.
+
+- Configure the list in Connectors → RSS. Add, edit, pause, resume, poll or remove individual feeds using the shared watch-list controls. Connector settings hold the default interval (one hour) and admission policy; a feed can override its interval, policy, acquisition mode and initial collection. Author/byline policies resolve against the feed policy. Monitoring reasons are owned by the source directory. Removing a feed retains its historical content and receipt attribution while the connector exists.
+- From now (default) baselines the **first successful feed response** by stable GUID/Atom ID (link fallback). Existing items, including later edits to those baseline identities, do not enter the inbox. Available imports only the items currently exposed. New feed memberships get their own baseline without resetting other feeds.
+- Each bounded poll selects one due feed. A failed request or invalid XML backs off that feed independently, while other feeds remain eligible. A frozen unsettled intake batch must settle before another feed can run; this is the existing shared durability fence. Run once in the dashboard visits all enabled feeds; CLI `doc poll --once reference-rss` performs one bounded step as with the other watch connectors. No server running means no recurring polls.
+- Admission uses the existing review inbox, Save and delivery policies. No new external push-notification channel. Configure **Max feed size** (default 8 MiB) and **Max feed item size** (default 2 MiB) per watched feed, and **Max poll size** (default 16 MiB across all requests) in Connector settings. The effective feed response limit is the smaller of its response and total poll budgets. Typed settings preserve bytes exactly as `max_feed_bytes`, `max_item_bytes`, and connector-level `budget.bytes`. The separate managed artifact, packet and frozen-batch storage limits still apply. Feed records prefer RSS `content:encoded` or Atom content over a summary but remain `feed_item_only`; link retrieval and bookmark acquisition are explicit choices. A moving feed cannot guarantee history or delivery if posts disappear between polls.
+- Replay keys are feed-scoped: identical GUIDs and item bytes in two different feeds are distinct feed records. Existing document identities and exact provider evidence are unchanged. Verified source receipt bindings include the feed URL for source filters, preference actions and per-feed statistics.
+- JSON/TOML single-feed input (`settings.endpoint` with existing author policies and acquisition) remains accepted shorthand, normalized to `settings.feeds`. Exported definitions use the watch-list shape. The explicit offline v27 registry upgrade preserves the existing singleton's schedule, generation, cursor, source metadata, request IDs, and receipt bindings, scopes its replay keys to its URL and initializes per-feed accounting. Previous baseline cursors retained revision hashes only; exact matching old revisions can establish baseline IDs, but revisions edited before the first upgraded observation cannot be recognized as old by GUID. They may be treated as new once. No automatic history retrieval or implicit migration.
+
+
+Installation owners can set the defaults for unset/new feed limits and manual RSS/Atom acquisition with positive whole-MiB `DOCSRC_RSS_MAX_FEED_MIB` and `DOCSRC_RSS_MAX_ITEM_MIB` environment variables. The former also controls YouTube feed XML retrieval within its polling budget. Existing explicitly saved per-feed values take precedence. A larger per-feed limit requires a large enough connector poll budget.
+
+## Substack publication watch list
+
+Connectors → Substack is a separate provider kind (e.g. `reference-substack`) using the same watch-list scheduler, RSS parser, policy, staging and delivery pipeline. Add an HTTPS publication homepage such as `https://PUBLICATION.substack.com`, or its `/feed` URL. Custom-domain publications also accept their canonical HTTPS homepage or `/feed` URL (use the final host shown in the browser; redirects are not followed). Both forms persist a normalized feed endpoint; each publication has independent polling, baseline, pause and admission settings. Default From now monitors subsequent posts rather than backfilling.
+
+Public monitoring works with the backend alone. Feed records remain previews, not verified complete articles; ordinary retrieval of a linked article uses the existing public acquisition path. Subscriber retrieval is a separate explicit choice; it is never applied to public RSS or arbitrary web acquisition. RSS and Substack records for the same feed URL and GUID share document identity; do not configure the same publication under both connectors. Existing RSS memberships are not automatically moved. Explicitly curated feed author examples are shared by exact byline across RSS and Substack; automatic feedback stays scoped to each original connector and feed.
+
+Substack does not document an RSS paid/free field. For newly discovered revisions, a final visible “Read more” hyperlink in `content:encoded` returning to the same article is a best-effort paid-preview signal. Docsrc adds `substack/likely-paid-preview` to the staged or saved metadata (including link-acquisition requests) and labels it in the inbox. This is not proof of subscription status, and no marker means unknown, not free. By default it does not change admission, acquisition, identity, replay or coverage. Enable **Skip likely paid previews** (`skip_paid_previews = true`) on a publication to omit positively detected previews from public admission and notifications. This is not a guarantee of complete free articles. It is ignored in subscriber mode so authorized paid articles can be acquired. Skipped previews are not permanent receipts or baseline IDs; turning off the filter can admit still-visible posts, and previously saved documents are unaffected. Exact feed evidence may still contain the skipped items alongside eligible items.
+
+### Experimental subscriber acquisition
+
+For a publication you already subscribe to (free or paid), choose **Retrieve subscriber articles (experimental)** in its acquisition settings (or set `acquisition = "subscriber"`). Native `PUBLICATION.substack.com` and exact custom publication origins are accepted. Custom-domain acquisition is experimental and requires its own valid same-origin session; a native-domain session is never sent there. The backend discovers posts through anonymous RSS, then retrieves the same post through Substack's undocumented `/api/v1/posts/SLUG` endpoint using your existing session. It does not automate login, follow authenticated redirects, fetch arbitrary URLs, or enumerate archives. Set **Max subscriber article size** per publication (`max_article_bytes`, default 1 MiB) as needed; the host-local `DOCSRC_SUBSTACK_MAX_POST_MIB` sets the default for new/unset settings and the standalone probe. The total poll byte budget also applies. No registry migration is required.
+
+Credentials are host-local and never part of connector settings, requests, exports or the registry. The publication editor provides a **Subscriber cookie setup** disclosure when subscriber retrieval is selected. Settings → Installation shows the actual selected state directory; polling errors distinguish missing, insecure, malformed and rejected session files:
+
+1. In a signed-in browser, open a subscriber-only article you can read. In the browser's Storage/Application cookie inspector, find the session cookie (accepted names: `substack.sid` or `connect.sid`) and check its Domain field. A session scoped to `.substack.com` can be shared by native publications. A host-only or custom-domain cookie must remain scoped to that exact host. Do not export all your browser cookies or share the value.
+2. As the service user, place the session in the selected Docsrc installation state under `cookies/substack.com/` (both directories mode 0700, file mode 0600). No environment variable is required. A shared `.substack.com` session goes in `substack.com.cookie`; `PUBLICATION.substack.com.cookie` overrides it for a native publication; a custom domain requires its exact hostname, e.g. `newsletter.example.org.cookie`. An invalid override is an error, not a reason to fall back. Use a local text editor to enter only the actual session cookie as `substack.sid=VALUE` or `connect.sid=VALUE` (separate both with a semicolon and space if needed). Never enter credentials on the command line. The optional absolute directory override `DOCSRC_SUBSTACK_COOKIES_DIR` takes precedence over this location; an explicitly empty override disables lookup.
+3. Before enabling acquisition, run the local probe below. It makes one anonymous and one authenticated request to the same subscriber-only article. It saves nothing and outputs only counts, access checks and status. The optional ending check compares a sentence entered locally from the signed-in article.
+
+~~~sh
+# Linux default state; adapt to your actual installation (e.g. --installation).
+cd "${XDG_STATE_HOME:-$HOME/.local/state}/docsrc"
+(umask 077; mkdir -p cookies/substack.com; touch cookies/substack.com/substack.com.cookie)
+chmod 700 cookies cookies/substack.com
+chmod 600 cookies/substack.com/substack.com.cookie
+# Edit the cookie file locally before probing.
+python -m docsrc.acquisition.substack --check-ending https://PUBLICATION.substack.com/p/ARTICLE
+~~~
+
+For a nondefault installation, pass `--installation /absolute/state/path` to the probe. The default state on macOS is `~/Library/Application Support/Docsrc`. Existing cookies at other locations are not moved automatically. Docsrc checkpoints and collection transfers exclude these credentials; protect them separately in any filesystem backup.
+
+The probe should report `subscriber_body_distinguished: true`, `subscriber_length_corroborated: true`, and `ending_matches: true`. Each session header is sent only to the selected exact HTTPS origin and never follows redirects. The shared file is eligible solely for explicitly opted-in native Substack publications. Rotate the local file if access expires; restart the service if its environment changes. Delete the file and disable subscriber acquisition to revoke Docsrc's use of it.
+
+The subscriber path uses the existing request/byte/time budget and normal frozen receipts, source policies, review, Save and delivery. Only unseen subscriber revisions are retrieved. Switching an existing feed to subscriber mode upgrades eligible still-visible RSS revisions with the same document identity (and does not reset From now baselines). Verified gated bodies receive `substack/subscriber-acquired`; paid and founding-subscriber articles additionally receive `substack/paid`. Free-subscriber gates (`only_subscribers` or `only_free`) are not labeled paid; all gated bodies undergo the same preview checks. Unknown audiences, mismatched identities, apparent previews and inconsistent body lengths fail the poll without settling the incomplete batch. Other publications remain independently eligible. Use the review policy for private material, and check your classifier and delivery settings before enabling: existing configured downstream destinations and remote classification still apply.
+
+API word counts are only corroborating evidence. Until a live paid session is tested, subscriber packets deliberately retain `partial` coverage rather than claiming complete retrieval. Markdown uses the existing visible-text renderer; the returned article HTML and original RSS evidence are retained, not the personalized API JSON. Embedded assets are not downloaded. Older posts outside the feed, individually selected historical imports and reconciliation with extension captures remain future work; the provider's native post ID is recorded in provenance but RSS GUID identity remains authoritative.
+
 ## Twitter author connector
 
-One instance owns one collection. The dashboard explicitly displays the currently selected destination collection and provider type, without exposing the internal connector ID; switch collections before creating a connector for another destination. Only provider types not already configured in that collection are selectable when creating a connector. For Twitter, the dashboard exposes admission per account, resolving previously inherited admission to its effective value; the portable format still supports the connector default. RSS retains a fallback for unmatched authors and PubMed retains its connector-wide admission policy. Media limits are displayed in MiB in the dashboard and stored as exact bytes. Configure the existing scheduler, for example with a TOML definition:
+One instance owns one collection. The dashboard explicitly displays the currently selected destination collection and provider type, without exposing the internal connector ID; switch collections before creating a connector for another destination. Only provider types not already configured in that collection are selectable when creating a connector. For Twitter, the dashboard exposes admission per account, resolving previously inherited admission to its effective value; the portable format still supports the connector default. RSS retains a per-feed fallback for unmatched authors and PubMed retains its connector-wide admission policy. Media and feed limits use the shared size sliders, with compact binary labels (e.g. 512K, 8M) and exact byte values in the tooltip, accessible value and stored definitions. Nonstandard saved values remain selectable; unset feed limits use the configured server default. Configure the existing scheduler, for example with a TOML definition:
 
 ~~~toml
 kind = "twitter"
@@ -227,14 +279,17 @@ Example settings (inside a connector definition with `kind: "youtube"`):
 
 #### Optional authenticated YouTube caption retrieval
 
-Public-only requests are the default. If YouTube blocks public access, the installation owner may opt in to using an authorized YouTube session for monitored public uploads. Export a YouTube-only Netscape-format cookie file using the [yt-dlp YouTube cookie guidance](https://github.com/yt-dlp/yt-dlp/wiki/Extractors#exporting-youtube-cookies). Do not export cookies for unrelated sites. Keep the file outside the library/repository, owned by the service user, with mode 0600 and no symlink. For example, stop the existing service, then start it with:
+Without a cookie file, requests are public-only. If YouTube blocks public access, the installation owner may opt in to using an authorized YouTube session for monitored public uploads. Export a YouTube-only Netscape-format cookie file using the [yt-dlp YouTube cookie guidance](https://github.com/yt-dlp/yt-dlp/wiki/Extractors#exporting-youtube-cookies). Do not export cookies for unrelated sites. Save it as `cookies/youtube.com/youtube.com.cookie` inside the selected installation state, owned by the service user, with mode 0600 and no symlink (both directories mode 0700). For example, with the Linux default installation:
 
 ```sh
-chmod 600 "$HOME/.config/docsrc/youtube.cookies.txt"
-DOCSRC_YOUTUBE_COOKIES_FILE="$HOME/.config/docsrc/youtube.cookies.txt" doc serve
+cd "${XDG_STATE_HOME:-$HOME/.local/state}/docsrc"
+(umask 077; mkdir -p cookies/youtube.com; touch cookies/youtube.com/youtube.com.cookie)
+chmod 700 cookies cookies/youtube.com
+chmod 600 cookies/youtube.com/youtube.com.cookie
+# Save the YouTube-only Netscape-format credentials to this file locally.
 ```
 
-If using a service manager, set that environment variable in the actual service configuration instead; preserve any existing launch arguments. The configured file is read on each completed-upload acquisition (bounded to 1 MiB). Only YouTube-domain cookies may be supplied. yt-dlp receives a temporary private copy, not the original. No cookie contents or path are persisted in the registry, documents, connector exports, or dashboard. No ambient browser cookies, configuration, executable plugins or remote components are enabled. Both metadata and caption download must establish public availability; no private, members-only or paid content is requested as an archive. Manual URL acquisition, X, channel metadata, and audio retrieval remain unauthenticated. Refresh the file locally if the session expires or is rejected; YouTube can still deny authenticated requests. Unset the environment variable and restart to return to public-only mode. Poll the existing channel again after configuring authentication; do not discard its retained batch or re-add the channel.
+Alternatively, the optional `DOCSRC_YOUTUBE_COOKIES_FILE` service environment variable overrides the default with an absolute file path; an explicitly empty value disables cookie lookup. Existing files are not moved automatically. The configured file is read on each completed-upload acquisition (bounded to 1 MiB). Only YouTube-domain cookies may be supplied. yt-dlp receives a temporary private copy, not the original. No cookie contents or path are persisted in the registry, documents, connector exports, or dashboard. No ambient browser cookies, configuration, executable plugins or remote components are enabled. Both metadata and caption download must establish public availability; no private, members-only or paid content is requested as an archive. Manual URL acquisition, X, channel metadata, and audio retrieval remain unauthenticated. Refresh the file locally if the session expires or is rejected; YouTube can still deny authenticated requests. Remove the default cookie file to return to public-only mode, or explicitly set the override to an empty value and restart. A configured nonempty override must point to a valid file. Poll the existing channel again after configuring authentication; do not discard its retained batch or re-add the channel.
 
 ### Optional X video captions
 

@@ -15,7 +15,7 @@ from docsrc.acquisition.native_io import conversion_budget
 from docsrc.core.admission_policy import PolicyOverride, SourcePolicy, legacy_override
 from docsrc.core.models import AcquisitionRequest, AdmissionPolicy, Artifact, DocumentMetadata, DocumentIdentity, fingerprint
 from .base import Config, SourceMetadata, Discovery, PollContext, PollResult
-from .rss import ATOM, MAX_FEED, _bounded, _text, feed_nodes
+from .rss import ATOM, default_feed_bytes, _bounded, _text, feed_nodes
 import xml.etree.ElementTree as ET
 
 YT = "{http://www.youtube.com/xml/schemas/2015}"
@@ -215,9 +215,10 @@ class YouTubeConnector:
                     any(not isinstance(i, str) or not VIDEO_ID.fullmatch(i) for i in seen + last)
                     or type(state["gap_detected"]) is not bool):
                 raise ValueError("invalid channel checkpoint")
+        feed_limit = min(default_feed_bytes(), context.limits.bytes)
         raw = context.fetch(f"https://{HOST}/feeds/videos.xml?channel_id={channel.channel_id}",
-                            min(MAX_FEED, context.limits.bytes), HOST)
-        nodes = feed_nodes(raw, context.limits.items)
+                            feed_limit, HOST)
+        nodes = feed_nodes(raw, context.limits.items, max_bytes=feed_limit)
         root = ET.fromstring(raw)
         # YouTube's feed-level ID can omit UC; entry IDs retain it.
         if root.tag != ATOM + "feed" or _text(root, YT + "channelId") not in (channel.channel_id, channel.channel_id[2:]):

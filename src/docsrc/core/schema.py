@@ -1,5 +1,5 @@
 """Initial unified registry schema; no legacy database is opened."""
-SCHEMA_VERSION = 26
+SCHEMA_VERSION = 27
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS installation (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -684,6 +684,7 @@ CREATE TABLE IF NOT EXISTS connector_items (
     disposition TEXT NOT NULL CHECK (disposition IN ('saved','duplicate','staged','filtered','promoted','discarded','suppressed','transient')),
     observed_at TEXT NOT NULL,
     post_type TEXT CHECK (post_type IN ('post','reply')),
+    source_key TEXT,
     PRIMARY KEY(instance_id,item_key),
     UNIQUE(instance_id,request_id)
 );

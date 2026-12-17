@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from pathlib import PurePath
+from pathlib import Path, PurePath
 from urllib.parse import urlsplit
 
 from docsrc.core.commands import CoreError
@@ -244,7 +244,7 @@ def acquisition_cache_key(request: AcquisitionRequest, profile: str) -> str | No
     return None
 
 
-def produce(request: AcquisitionRequest) -> DocumentPacket | tuple[DocumentPacket, ...]:
+def produce(request: AcquisitionRequest, *, installation_state: Path | None = None) -> DocumentPacket | tuple[DocumentPacket, ...]:
     profile = validate_request(request)
     if profile in {"feed", "podcast"}:
         packets = feed(request, podcast=profile == "podcast")
@@ -267,7 +267,7 @@ def produce(request: AcquisitionRequest) -> DocumentPacket | tuple[DocumentPacke
                        image_max_bytes=request.tweet_image_max_bytes,video_max_bytes=request.tweet_video_max_bytes,
                        caption_language=request.tweet_caption_language)
     elif profile == "youtube":
-        packet = youtube(request)
+        packet = youtube(request, installation_state=installation_state)
     elif profile == "publication":
         packet = publication(request)
     elif profile == "reddit":

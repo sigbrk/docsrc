@@ -955,7 +955,7 @@ serve(state,0,authentication="required")
         self.assertEqual(self.http("GET","/api/v2/connectors",headers=self.bearer())[0],403)
         self.login()
         catalogue=self.owner_call("GET","/api/v2/connectors")
-        self.assertEqual({k["kind"] for k in catalogue["kinds"]},{"rss","pubmed","twitter","youtube"})
+        self.assertEqual({k["kind"] for k in catalogue["kinds"]},{"rss","pubmed","twitter","youtube","substack"})
         heartbeat=self.owner_call("GET","/api/v2/connectors/status")["scheduler"]
         self.assertEqual(set(heartbeat),{"last_check","last_completed_check","checking","delayed","error_code"})
         self.assertFalse(heartbeat["delayed"])
@@ -1002,6 +1002,7 @@ serve(Path(sys.argv[1]),0,authentication="required")
             self.assertEqual(self.http("GET",path,headers=self.bearer())[0],403)
         self.login()
         settings=self.owner_call("GET","/api/v2/settings")
+        self.assertEqual(settings["state_directory"],str(self.state.resolve()))
         self.assertNotIn("token_digest",json.dumps(settings))
         self.assertNotIn(self.capture["token"],json.dumps(settings))
         self.assertFalse(settings["lan_http"])
@@ -1630,6 +1631,36 @@ serve(state,0,authentication="required")
 
 
 class CaptureCoreTest(unittest.TestCase):
+    def test_settings_state_directory_is_owner_only(self):
+        from email.message import Message
+        from types import SimpleNamespace
+        from docsrc.core.io_steps import run_inline
+        from docsrc.server.auth import AuthorizationError
+        from docsrc.server.http import Handler, snapshot_route
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            state=root/"custom-state"
+            initialize(state,root/"notes")
+            with open_installation(state) as (i,db):
+                handler=object.__new__(Handler)
+                handler.command="GET"
+                handler.path="/api/v2/collections/reference/settings"
+                handler.headers=Message()
+                handler.headers["Host"]="localhost:12345"
+                handler.server=SimpleNamespace(authorities={"localhost:12345"},bind="127.0.0.1",
+                    app=SimpleNamespace(library=Library(i,db),authentication="required",credentials=Credentials(db)))
+                handler._auth=lambda:SimpleNamespace(actor=LOCAL_OWNER,role="owner")
+                results=[]
+                handler._json=lambda code,value:results.append((code,value))
+                self.assertTrue(snapshot_route(handler.command,handler.path))
+                run_inline(handler._route())
+                self.assertEqual(results[0][0],200)
+                self.assertEqual(results[0][1]["state_directory"],str(state.resolve()))
+                handler._auth=lambda:SimpleNamespace(actor=LOCAL_OWNER,role="capture")
+                with self.assertRaises(AuthorizationError):
+                    run_inline(handler._route())
+                self.assertEqual(len(results),1)
+
     def test_connector_configuration_uses_io_lane_only_for_channel_lookup(self):
         from docsrc.server.http import Handler
         for path in ("/api/v2/connectors/configure",

@@ -74,11 +74,14 @@ def endpoint_records(definition: dict) -> tuple[tuple[Endpoint, dict], ...]:
         return tuple((Endpoint(kind, channel_key(a["channel_id"]), a["channel_id"],
                               "unknown", a.get("enabled", True)), a)
                      for a in settings["channels"])
-    if kind == "rss":
-        locator = settings["endpoint"]
-        url = urlsplit(locator)
-        label = url.netloc + (url.path if url.path not in ("", "/", "/feed", "/feed/") else "")
-        return ((Endpoint(kind, locator, label, "publication", True), settings),)
+    if kind in {"rss", "substack"}:
+        result = []
+        for feed in settings["feeds"]:
+            locator = feed["endpoint"]
+            url = urlsplit(locator)
+            label = url.netloc + (url.path if url.path not in ("", "/", "/feed", "/feed/") else "")
+            result.append((Endpoint(kind, locator, label, "publication", feed.get("enabled", True)), feed))
+        return tuple(result)
     if kind == "pubmed":
         query = settings["query"]
         return ((Endpoint(kind, query, "PubMed: " + " ".join(query.split()), "search", True), settings),)
@@ -122,7 +125,7 @@ def endpoint_source(db: sqlite3.Connection, collection: str, platform: str, loca
 def reason_for_definition(db: sqlite3.Connection, definition: dict, locator: str | None = None) -> str | None:
     """Take the reason from the canonical identity for a prospective poll."""
     eps = endpoints(definition)
-    if locator is not None and definition["kind"] in {"twitter", "youtube"}:
+    if locator is not None and definition["kind"] in {"twitter", "youtube", "rss", "substack"}:
         eps = tuple(ep for ep in eps if ep.locator == locator)
     if len(eps) != 1:
         return None
@@ -305,7 +308,7 @@ class MergeInput(Input):
 class SeparateInput(Input):
     id: str = Field(pattern=r"^[0-9a-f]{32}$")
     revision: int = Field(ge=1)
-    platform: Literal["twitter", "youtube", "rss", "pubmed"]
+    platform: Literal["twitter", "youtube", "rss", "substack", "pubmed"]
     locator: str = Field(min_length=1, max_length=2048)
 
 

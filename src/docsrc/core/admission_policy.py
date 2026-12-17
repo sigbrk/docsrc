@@ -228,17 +228,24 @@ class SlotJudgment(Judgment):
     slot: int=Field(ge=0,le=31,strict=True)
 
 
+class InvalidJudgmentBatch(ValueError):
+    """Safe reason code; never include model/source data in diagnostics."""
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code=code
+
+
 class BatchJudgments(Typed):
     results: list[SlotJudgment]=Field(min_length=1,max_length=32)
 
     def ordered(self,count: int,dimensions: list[tuple[str,...]]|None=None) -> list[Judgment]:
         if len(self.results)!=count or {r.slot for r in self.results}!=set(range(count)):
-            raise ValueError("inference slots do not correspond to the frozen batch")
+            raise InvalidJudgmentBatch("invalid_classifier_slots")
         ordered=sorted(self.results,key=lambda r:r.slot)
         for row,expected in zip(ordered,dimensions if dimensions is not None else [DIMENSIONS]*count,strict=True):
             if ({key for key in DIMENSIONS if key in row.model_fields_set}!=set(expected)
                     or any(getattr(row,key) is None for key in expected)):
-                raise ValueError("inference dimensions do not correspond to the frozen slot")
+                raise InvalidJudgmentBatch("invalid_classifier_dimensions")
         return [Judgment.model_validate(r.model_dump(exclude={"slot"})) for r in ordered]
 
 

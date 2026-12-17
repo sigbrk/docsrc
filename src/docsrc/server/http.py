@@ -736,7 +736,7 @@ class Handler(BaseHTTPRequestHandler):
             from docsrc.core.source_directory import list_sources
             directory=list_sources(lib.db,actor,collection)
             query = parse_qs(parsed.query, keep_blank_values=True)
-            if query and (set(query) != {"platform"} or query["platform"] not in (["twitter"], ["rss"], ["youtube"])):
+            if query and (set(query) != {"platform"} or query["platform"] not in (["twitter"], ["rss"], ["youtube"], ["substack"])):
                 raise HttpError(400, "invalid source profile platform")
             self._json(200,app.source_profiles.profiles(collection,directory,platform=query.get("platform",[None])[0]))
             return
@@ -1023,6 +1023,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path=="/api/v2/settings" and not post:
             self._json(200,{"installation_id":lib.installation.id,"library":str(lib.installation.library),
+                            "state_directory":str(lib.installation.state),
                             "origin":self.request_origin,"lan_http":self.server.bind!="127.0.0.1","authentication":app.authentication,
                             "staging":Staging(lib).capacity(actor,collection),"tag_vocabulary":Catalog(lib).vocabulary(actor,collection),
                             "credentials":app.credentials.list()})

@@ -67,8 +67,11 @@ class ConnectorTest(unittest.TestCase):
         self.assertEqual(result.items, ())
         self.assertEqual(connector.poll(cfg, context(lambda *a: FEED,
             mode="from_now", cursor=result.next_cursor)).items, ())
-        new = connector.poll(cfg, context(lambda *a: FEED.replace(b"First excerpt", b"New"),
+        edited = connector.poll(cfg, context(lambda *a: FEED.replace(b"First excerpt", b"New"),
             mode="from_now", cursor=result.next_cursor))
+        self.assertEqual(edited.items, ())
+        new = connector.poll(cfg, context(lambda *a: FEED.replace(b"<guid>1</guid>", b"<guid>3</guid>"),
+            mode="from_now", cursor=edited.next_cursor))
         self.assertEqual(len(new.items), 1)
         self.assertIsInstance(new.items[0].input, AcquisitionRequest)
         self.assertEqual(new.items[0].input.locator, "https://example.org/1")
@@ -111,6 +114,6 @@ class ConnectorTest(unittest.TestCase):
         for field in ("id","label"):
             with self.assertRaises(ValueError):
                 ScheduleDefinition.model_validate({"kind":"rss",field:"custom"})
-        self.assertEqual(model.endpoint, "https://example.org/feed")
+        self.assertEqual(model.feeds[0].endpoint, "https://example.org/feed")
         with self.assertRaises(ValueError):
             Artifact("original", "../escape", "text/plain", b"x")

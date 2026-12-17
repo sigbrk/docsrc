@@ -674,7 +674,7 @@ pre.source-preview{font:14px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",sys
   .review-tags-pane .review-tag-groups{border-top:0;padding-top:0}
 }
 
-/* Admission policy/rubric controls share the connector form layout. */
+/* Shared setting sliders and admission policy/rubric controls. */
 .classifier-settings-form{display:grid;gap:14px;min-width:0}
 .classifier-settings-section{min-width:0;padding:12px 0 0;border-top:1px solid var(--border)}
 .classifier-settings-section h4,.classifier-policy-editor h4,.classifier-policy-editor h5{margin:0 0 8px}
@@ -683,10 +683,10 @@ pre.source-preview{font:14px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",sys
 .classifier-field,.classifier-settings-grid>label.model-reasoning,.classifier-policy-fields label,.classifier-example label{min-width:0;display:flex;flex-direction:column;align-items:stretch;gap:5px;margin:0;text-align:left}
 .classifier-field :is(input,select,textarea),.classifier-settings-grid select{width:100%;min-width:0}
 label.classifier-check{display:flex;flex-direction:row;align-items:center;justify-content:flex-start;gap:7px;margin:0}
-.classifier-slider{display:flex;flex-direction:column;align-items:stretch;gap:4px;min-width:0;margin:0}
-.classifier-slider-heading{display:flex;justify-content:space-between;gap:8px;align-items:baseline}
-.classifier-slider output{color:var(--text);font-variant-numeric:tabular-nums;white-space:nowrap;font-weight:600}
-.classifier-slider input[type=range]{width:100%;accent-color:var(--accent);border:0;background:transparent;padding:0;cursor:pointer;min-height:20px}
+.choice-slider{display:flex;flex-direction:column;align-items:stretch;gap:4px;min-width:0;margin:0}
+.choice-slider-heading{display:flex;justify-content:space-between;gap:8px;align-items:baseline}
+.choice-slider output{color:var(--text);font-variant-numeric:tabular-nums;white-space:nowrap;font-weight:600}
+.choice-slider input[type=range]{width:100%;accent-color:var(--accent);border:0;background:transparent;padding:0;cursor:pointer;min-height:20px}
 .classifier-policy-editor{grid-column:1/-1;min-width:0;width:100%;display:grid;gap:10px;border-top:1px solid var(--border);padding-top:12px}
 .classifier-policy-editor>p{margin:0}
 .classifier-policy-editor textarea{width:100%;box-sizing:border-box;resize:vertical}

@@ -291,10 +291,12 @@ class YouTubeTest(unittest.TestCase):
 
     def test_partial_metadata_auth_block_retains_batch_and_cookie_retry_saves(self):
         self.raw[B]=feed(B,[(ONE,NOW-timedelta(days=8)),(TWO,NOW-timedelta(days=9))])
-        cookie_file=self.state.parent/"fixture.cookies"
+        cookie_root=self.state/"cookies"
+        cookie_root.mkdir(mode=0o700)
+        cookie_site=cookie_root/"youtube.com"
+        cookie_site.mkdir(mode=0o700)
+        cookie_file=cookie_site/"youtube.com.cookie"
         cookie_data=b"# Netscape HTTP Cookie File\n#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tfixture-secret\n"
-        cookie_file.write_bytes(cookie_data)
-        cookie_file.chmod(0o600)
         scratch_paths=[]
         def downloader(argv,**kwargs):
             self.assertNotIn("--no-warnings",argv)
@@ -335,7 +337,10 @@ class YouTubeTest(unittest.TestCase):
             self.assertFalse(lib.list(LOCAL_OWNER))
             self.assertFalse(Staging(lib).list(LOCAL_OWNER)["items"])
             self.now+=timedelta(minutes=1)
-            with patch.dict(os.environ,{"DOCSRC_YOUTUBE_COOKIES_FILE":str(cookie_file)}):
+            cookie_file.write_bytes(cookie_data)
+            cookie_file.chmod(0o600)
+            with patch.dict(os.environ,{"DOCSRC_INSTALLATION":str(self.state.parent/"wrong-state")}):
+                os.environ.pop("DOCSRC_YOUTUBE_COOKIES_FILE",None)
                 done=scheduler.poll(LOCAL_OWNER,cfg["id"],author_url=B)
             self.assertIsNone(done["error_code"],done.get("last_poll_error"))
             self.assertEqual(done["intake_progress"],{"discovered":2,"settled":2,"pending":0})
