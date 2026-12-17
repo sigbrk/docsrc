@@ -49,6 +49,142 @@ class StagingTest(unittest.TestCase):
         return subprocess.run([sys.executable,"-m","docsrc","--installation",str(self.state),*args],
                               capture_output=True,check=False)
 
+    def _staging_http(self, lib, dispatch, path="/api/v2/collections/reference/staging"):
+        # Exercise the real authenticated HTTP route and writer dispatcher
+        # without needing network/Unix sockets in the test environment.
+        from email.message import Message
+        from types import SimpleNamespace
+        from docsrc.server.auth import Credentials, Sessions
+        from docsrc.server.http import Handler, SESSION_COOKIE
+        from docsrc.server.runtime import Application
+
+        class FixtureHandler(Handler):
+            def _send(self, code, data, media, headers=None):
+                if getattr(self,"_defer_response",False):
+                    return super()._send(code,data,media,headers)
+                self.response=(code,json.loads(data))
+
+        credentials=Credentials(lib.db)
+        sessions=Sessions(credentials,trusted=True)
+        token,_=sessions.start(credentials.trusted_owner())
+        handler=object.__new__(FixtureHandler)
+        handler.command="GET"
+        handler.path=path
+        handler.headers=Message()
+        handler.headers["Host"]="127.0.0.1:8765"
+        handler.headers["Cookie"]=f"{SESSION_COOKIE}={token}"
+        app=Application(lib,credentials,sessions,"fixture-service","fixture-nonce","trusted")
+        handler.server=SimpleNamespace(app=app,dispatch=dispatch,authorities={"127.0.0.1:8765"})
+        return handler
+
+    def test_http_staging_snapshot_retries_after_payload_release(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        import time
+        from docsrc.server.runtime import WriterDispatch
+
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            stage=Staging(lib)
+            kept=stage.stage(LOCAL_OWNER,command("keep",packet("keep")))
+            removed=stage.stage(LOCAL_OWNER,command("release",AcquisitionRequest("https://example.org/staged")))
+            payload=stage._row("reference",removed.candidate_id)["input_payload"]
+            dispatch=WriterDispatch(db)
+            selected=Event()
+            released=Event()
+            observed=[]
+            original=Staging._payload
+
+            def overlap(reader,row,column):
+                if reader.db is not db and row["id"]==removed.candidate_id:
+                    selected.set()  # The WAL snapshot contains the old row.
+                    if not released.wait(5):
+                        raise AssertionError("fixture writer did not release payload")
+                    try:
+                        return original(reader,row,column)
+                    except IntegrityError as exc:
+                        observed.append(str(exc))
+                        raise
+                return original(reader,row,column)
+
+            handler=self._staging_http(lib,dispatch)
+            with ThreadPoolExecutor(max_workers=1) as worker, patch.object(Staging,"_payload",overlap):
+                pending=worker.submit(handler._handle)
+                try:
+                    self.assertTrue(selected.wait(5),"reader did not select the staged payload")
+                    stage.review(LOCAL_OWNER,action("discard-overlap",removed,"discard"))
+                    self.assertFalse((i.staging/payload).exists())
+                    released.set()
+                    deadline=time.monotonic()+5
+                    while not pending.done() and time.monotonic()<deadline:
+                        if not dispatch.run_one():
+                            time.sleep(.005)
+                    self.assertTrue(pending.done(),"snapshot retry did not complete")
+                    pending.result()
+                    self.assertEqual(observed,["managed directory is missing"])
+                    self.assertTrue(hasattr(handler,"_writer_wait"))
+                    status,value=handler.response
+                    self.assertEqual(status,200,value)
+                    self.assertEqual(value["total"],1)
+                    self.assertEqual(value["items"][0]["candidate_id"],kept.candidate_id)
+                    self.assertEqual(value["capacity"]["inbox_items"],1)
+                finally:
+                    released.set()
+                    dispatch.close()
+
+    def test_http_staging_snapshot_missing_owned_payload_fails_closed(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from contextlib import redirect_stderr
+        import io
+        import shutil
+        from docsrc.server.runtime import WriterDispatch
+
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            stage=Staging(lib)
+            item=stage.stage(LOCAL_OWNER,command("missing",AcquisitionRequest("https://example.org/missing")))
+            handler_payload=stage._row("reference",item.candidate_id)["input_payload"]
+            dispatch=WriterDispatch(db)
+            try:
+                def read_without_dispatch(handler):
+                    with ThreadPoolExecutor(max_workers=1) as worker:
+                        future=worker.submit(handler._handle)
+                        try:
+                            future.result(timeout=5)
+                        except BaseException:
+                            dispatch.close()  # Do not hang if a regression queues the read.
+                            raise
+
+                # Normal reads still do not queue behind the writer, even
+                # while a transaction modifying the candidate is open.
+                handler=self._staging_http(lib,dispatch)
+                db.execute("BEGIN IMMEDIATE")
+                db.execute("UPDATE stage_candidates SET revision=revision+1 WHERE id=?",(item.candidate_id,))
+                try:
+                    read_without_dispatch(handler)
+                finally:
+                    db.rollback()
+                self.assertEqual(handler.response[0],200)
+                self.assertEqual(handler.response[1]["items"][0]["revision"],item.revision)
+                self.assertFalse(hasattr(handler,"_writer_wait"))
+
+                # Genuine corruption (no committed change since the reader's
+                # snapshot) must not be hidden or converted to an empty queue.
+                shutil.rmtree(i.staging/handler_payload)
+                broken=self._staging_http(lib,dispatch)
+                stderr=io.StringIO()
+                with redirect_stderr(stderr):
+                    read_without_dispatch(broken)
+                self.assertEqual(broken.response[0],503)
+                self.assertIn("IntegrityError",stderr.getvalue())
+                self.assertNotIn(str(i.staging),stderr.getvalue())
+                self.assertFalse(hasattr(broken,"_writer_wait"))
+                self.assertEqual(stage._row("reference",item.candidate_id)["state"],"inbox")
+                self.assertEqual(db.execute("SELECT status FROM stage_payloads WHERE id=?",
+                                            (handler_payload,)).fetchone()[0],"owned")
+            finally:
+                dispatch.close()
+
     def test_staging_search_and_all_matching_selection(self):
         from docsrc.core.collections import create_collection
         with open_installation(self.state) as (i,db):

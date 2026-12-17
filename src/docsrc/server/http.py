@@ -1213,26 +1213,49 @@ class Handler(BaseHTTPRequestHandler):
               file=sys.stderr,flush=True)
         self._json(code,{"detail":f"{detail} (error {reference}). See Operations or the service log."})
 
+    def _read_snapshot(self) -> bool:
+        """Serve a committed read, or request a single serialized staging retry."""
+        from docsrc.core.installation import require_migration_ready
+        writer=self.server.app
+        route=unscoped_route(self.path)
+        # WAL pins registry rows, not private payload directories. The staging
+        # writer may release a candidate and unlink its old payload while an
+        # earlier reader is still using the committed manifest.
+        staging_read=self.command=="GET" and route is not None and (
+            route=="/api/v2/staging" or route.startswith("/api/v2/staging/"))
+        with open_read_snapshot(writer.library.installation.state) as (installation,db):
+            if installation.id!=writer.library.installation.id:
+                raise Conflict("installation changed")
+            require_migration_ready(installation)
+            version=db.execute("PRAGMA data_version").fetchone()[0] if staging_read else None
+            self._snapshot_app=replace(writer,library=Library(installation,db),
+                                       credentials=Credentials(db))
+            try:
+                run_inline(self._route())
+            except IntegrityError:
+                if version is None:
+                    raise
+                # data_version is pinned for the lifetime of this WAL read
+                # transaction. End it before checking for an intervening
+                # commit. No concurrent commit means genuine integrity failure.
+                db.rollback()
+                if db.execute("PRAGMA data_version").fetchone()[0]==version:
+                    raise
+                # Close the stale snapshot before dispatching another fully
+                # authorized read on the existing writer. Never repeat a
+                # mutation, suppress an integrity check, or skip a candidate.
+                return False
+            finally:
+                del self._snapshot_app
+        return True
+
     def _handle(self) -> None:
         self._request_started=time.perf_counter()
         try:
             dispatch=self.server.dispatch
             if dispatch is None:
                 run_inline(self._route())
-            elif snapshot_route(self.command,self.path):
-                from docsrc.core.installation import require_migration_ready
-                writer=self.server.app
-                with open_read_snapshot(writer.library.installation.state) as (installation,db):
-                    if installation.id!=writer.library.installation.id:
-                        raise Conflict("installation changed")
-                    require_migration_ready(installation)
-                    self._snapshot_app=replace(writer,library=Library(installation,db),
-                                               credentials=Credentials(db))
-                    try:
-                        run_inline(self._route())
-                    finally:
-                        del self._snapshot_app
-            else:
+            elif not (snapshot_route(self.command,self.path) and self._read_snapshot()):
                 network=self._network_mutation()
                 queued=time.perf_counter()
                 def begin():
