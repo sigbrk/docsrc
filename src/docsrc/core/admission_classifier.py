@@ -228,10 +228,29 @@ def audit(library,actor: Actor,collection: str,*,days: int|None=None,
         return {"available_types":sorted(types)}
     rows=library.db.execute(sql+" ORDER BY a.acted_at DESC,a.actor,a.request_id LIMIT ? OFFSET ?",(*args,limit+1,offset)).fetchall()
     total=len(rows) if not offset and len(rows)<=limit else library.db.execute("SELECT count(*) FROM ("+sql+")",args).fetchone()[0]
+    def post_digest(row):
+        evidence=json.loads(row["evidence"])
+        url=(evidence.get("tweet_preview") or {}).get("url") or evidence.get("source_url")
+        from docsrc.acquisition.tweet_identity import live_status_id
+        try:
+            digest=identity_digest(SourceIdentity("tweet_status",live_status_id(url)))
+        except ValueError:
+            return None
+        return digest if digest in json.loads(row["identity_digests"]) else None
+
+    post_keys=[post_digest(row) for row in rows[:limit]]
+    counts={}
+    if any(post_keys):
+        counts=dict(library.db.execute("""SELECT j.value,count(*)
+            FROM admission_audit a,json_each(a.identity_digests) j
+            WHERE a.collection=? AND a.acted_at>? AND j.value IN (SELECT value FROM json_each(?))
+            GROUP BY j.value""",(collection,cutoff,_json(sorted({key for key in post_keys if key})))))
     items=[]
-    for row in rows[:limit]:
+    for row,post_key in zip(rows[:limit],post_keys):
         item={k:row[k] for k in ("actor","request_id","author_key","model","action","acted_at")}
         item.update(json.loads(row["evidence"]))
+        item.pop("assessment_key",None)
+        if counts.get(post_key,0)>1:item["same_post_decisions"]=counts[post_key]
         if item.get("tweet_preview"):
             item["excerpt"]=_tweet_text(item["tweet_preview"])[:AUDIT_EXCERPT_CHARS]
         else:
@@ -248,7 +267,8 @@ def audit(library,actor: Actor,collection: str,*,days: int|None=None,
             "next_offset":offset+limit if len(rows)>limit else None}
 
 
-def _capture_audit(db,collection,principal,entry,policy,judgment,evidence,outcome,now,identity_info):
+def _capture_audit(db,collection,principal,entry,policy,judgment,evidence,outcome,now,identity_info,
+                   *,assessment_key=None,reused_from=None):
     # Store only judgments eligible for an automatic action, not manual review,
     # bypassed classifiers, failed inference or uncertain-only decisions.
     if judgment is None or policy.admission!="automatic" or evidence is None:
@@ -268,6 +288,10 @@ def _capture_audit(db,collection,principal,entry,policy,judgment,evidence,outcom
               "excerpt":text[:AUDIT_EXCERPT_CHARS],"truncated":len(text)>AUDIT_EXCERPT_CHARS,
               "format":body_format,
               "rationale":judgment.rationale}
+    if assessment_key:
+        snapshot["assessment_key"]=assessment_key
+    if reused_from:
+        snapshot["reused_from"]={"actor":reused_from[0],"request_id":reused_from[1]}
     # Retain the document category and original formats in the existing
     # short-lived audit metadata, never in a separate index or payload copy.
     from .catalog import classify_metadata
@@ -706,20 +730,76 @@ def assess_steps(library,collection: str,principal: str,plan: dict,entries: list
             "markdown" if isinstance(value,DocumentPacket) else "text")
         pending.append((entry,policy,reason,evidence))
 
+    # A revision is an exact custody input, not necessarily a new model input.
+    # Only verified native identities may share a judgment. The full model
+    # source, rubric, feedback and configuration must match, not display text.
+    contexts={}
+    groups={}
+    representatives={}
+    distinct=[]
+    from docsrc.acquisition.tweet_identity import live_status_id
+    for item in pending:
+        entry,policy,reason,evidence=item
+        digest=rubric_digest(policy,reason)
+        source=_model_source(evidence)
+        author=entry.get("author_key")
+        feedback_actor=entry.get("feedback_actor",principal)
+        feedback_key=(feedback_actor,author)
+        if feedback_key not in feedback_by_author:
+            feedback_by_author[feedback_key]=_recent_feedback(db,collection,feedback_actor,author,config,clock())
+        feedback=_feedback_for_source(feedback_by_author[feedback_key],source)
+        key=None
+        if entry["identity"]["namespace"]=="tweet_status" and evidence.get("tweet_preview"):
+            try:
+                native_id=live_status_id(evidence["tweet_preview"].get("url"))
+            except ValueError:
+                native_id=None
+            if native_id==entry["identity"]["external_id"]:
+                key=fingerprint({"system":SYSTEM,"schema":schema,"model":config.model,
+                    "revision":revision,"identity":entry["identity"],"author":author,
+                    "rubric":digest,"policy":policy.model_dump(exclude={"classifier"}),
+                    "source":source,"feedback":feedback})
+        request=entry["request_id"]
+        contexts[request]=(digest,source,feedback,key)
+        if key and key in representatives:
+            groups[representatives[key]].append(item)
+        else:
+            if key:representatives[key]=request
+            groups[request]=[item]
+            distinct.append(item)
+    pending=distinct
+
+    # Reuse a proven, still-retained successful automatic assessment across
+    # batches (including explicit backlog chunks), without new token usage.
+    # Historical excerpts cannot prove identical model input. A corrected
+    # assessment is never a reusable model verdict.
+    retained={}
+    corrected=set()
+    if representatives:
+        for row in db.execute("""SELECT a.actor,a.request_id,a.evidence,d.proposed,d.rationale,d.run_id
+            FROM admission_audit a JOIN admission_decisions d USING (collection,actor,request_id)
+            JOIN admission_runs r ON (r.collection,r.id)=(d.collection,d.run_id)
+            WHERE a.collection=? AND a.acted_at>? AND d.reason IS NULL
+            AND d.proposed IS NOT NULL AND r.state='succeeded'
+            AND json_extract(a.evidence,'$.assessment_key') IN (SELECT value FROM json_each(?))
+            ORDER BY a.acted_at DESC,a.actor,a.request_id""",
+            (collection,_stamp(clock()-timedelta(days=min(config.audit_retention_days,14))),_json(list(representatives)))):
+            snapshot=json.loads(row["evidence"])
+            key=snapshot["assessment_key"]
+            if snapshot.get("correction"):
+                corrected.add(key)
+            elif not snapshot.get("reused_from") and key not in retained:
+                retained[key]=(Judgment.model_validate({**json.loads(row["proposed"]),"rationale":row["rationale"]}),
+                               row["run_id"],(row["actor"],row["request_id"]))
+    for key in corrected:retained.pop(key,None)
+
     def payload(batch):
         rubrics={}
         feedback_groups={}
         items=[]
-        for slot,(entry,policy,reason,evidence) in enumerate(batch):
-            digest=rubric_digest(policy,reason)
+        for slot,(entry,policy,reason,_) in enumerate(batch):
+            digest,source,feedback,_=contexts[entry["request_id"]]
             rubrics.setdefault(digest,{"rubric":policy.classifier.render(),"monitoring_reason":reason})
-            source=_model_source(evidence)
-            author=entry.get("author_key")
-            feedback_actor=entry.get("feedback_actor",principal)
-            feedback_key=(feedback_actor,author)
-            if feedback_key not in feedback_by_author:
-                feedback_by_author[feedback_key]=_recent_feedback(db,collection,feedback_actor,author,config,clock())
-            feedback=_feedback_for_source(feedback_by_author[feedback_key],source)
             item={"slot":slot,"rubric":digest,"source":source}
             if feedback:
                 key=fingerprint(feedback)
@@ -728,6 +808,22 @@ def assess_steps(library,collection: str,principal: str,plan: dict,entries: list
             items.append(item)
         return {"operator_rubrics":rubrics,"items":items,
                 **({"recent_manual_feedback":feedback_groups} if feedback_groups else {})}
+
+    def members(batch):
+        for entry,_,_,_ in batch:
+            yield from groups[entry["request_id"]]
+
+    def finish_group(item,judgment,now,*,error=None,stale=False,reused_from=None):
+        representative=item[0]["request_id"]
+        key=contexts[representative][3]
+        original=reused_from or (principal,representative)
+        for entry,policy,reason,evidence in groups[representative]:
+            _finish(db,collection,principal,entry,policy,config,now,judgment,error,stale=stale)
+            if judgment is not None:
+                outcome=disposition(policy,judgment.effective(config.thresholds),stale=stale)
+                _capture_audit(db,collection,principal,entry,policy,judgment,evidence,outcome,now,
+                    audit_identities[entry["request_id"]],assessment_key=key,
+                    reused_from=original if original!=(principal,entry["request_id"]) else None)
 
     def tokens(wire):
         # Conservative preflight based on exact UTF-8 serialized bytes.
@@ -738,9 +834,24 @@ def assess_steps(library,collection: str,principal: str,plan: dict,entries: list
         fence()
         current,_=settings(db,collection)
         if current!=revision:
-            for entry,policy,reason,_ in pending:
+            for entry,policy,reason,_ in members(pending):
                 settle(entry,policy,reason,"classifier_configuration_changed",stale=True)
             break
+        paid=[]
+        for item in pending:
+            key=contexts[item[0]["request_id"]][3]
+            reuse=retained.get(key)
+            if reuse is None:
+                paid.append(item)
+                continue
+            judgment,run,original=reuse
+            now=clock()
+            with db:
+                for entry,policy,reason,_ in members([item]):
+                    _claim(db,collection,principal,entry,policy,reason,revision,config,now,run)
+                finish_group(item,judgment,now,reused_from=original)
+        pending=paid
+        if not pending:break
         batch=pending[:config.batch_size]
         while len(batch)>1 and tokens(payload(batch))>config.max_input_tokens:
             batch=batch[:-1]
@@ -748,8 +859,8 @@ def assess_steps(library,collection: str,principal: str,plan: dict,entries: list
         wire=payload(batch)
         input_budget=tokens(wire)
         if input_budget>config.max_input_tokens:
-            entry,policy,reason,_=batch[0]
-            settle(entry,policy,reason,"input_budget_exceeded")
+            for entry,policy,reason,_ in members(batch):
+                settle(entry,policy,reason,"input_budget_exceeded")
             continue
         reserved=input_budget+config.max_output_tokens
         cost=(input_budget*(config.input_usd_per_million or 0)+
@@ -757,7 +868,7 @@ def assess_steps(library,collection: str,principal: str,plan: dict,entries: list
         usage=_usage(db,collection,clock())
         if (usage["requests"]>=config.daily_requests or usage["reserved_tokens"]+reserved>config.daily_tokens
             or config.daily_cost_usd is not None and max(usage["reserved_cost"],usage["reported_cost"])+cost>config.daily_cost_usd):
-            for entry,policy,reason,_ in batch:
+            for entry,policy,reason,_ in members(batch):
                 settle(entry,policy,reason,"daily_budget_exhausted")
             continue
         run=uuid4().hex
@@ -767,7 +878,7 @@ def assess_steps(library,collection: str,principal: str,plan: dict,entries: list
                 (collection,id,actor,config_revision,model,started_at,state,reserved_tokens,reserved_cost)
                 VALUES (?,?,?,?,?,?,'running',?,?)""",
                 (collection,run,principal,revision,config.model,_stamp(now),reserved,cost))
-            for entry,policy,reason,_ in batch:
+            for entry,policy,reason,_ in members(batch):
                 _claim(db,collection,principal,entry,policy,reason,revision,config,now,run)
         result=None; judgments=None; error=None
         try:
@@ -807,13 +918,9 @@ def assess_steps(library,collection: str,principal: str,plan: dict,entries: list
                  result.output_tokens if isinstance(result,Inference) and type(result.output_tokens) is int and 0<=result.output_tokens<=10**9 else None,
                  result.cost if isinstance(result,Inference) and type(result.cost) in (int,float) and 0<=result.cost<=10**6 else None,
                  error,collection,run))
-            for i,(entry,policy,reason,evidence) in enumerate(batch):
+            for i,item in enumerate(batch):
                 judgment=judgments[i] if judgments is not None else None
-                _finish(db,collection,principal,entry,policy,config,now,judgment,error,stale=stale)
-                if judgment is not None:
-                    outcome=disposition(policy,judgment.effective(config.thresholds),stale=stale)
-                    _capture_audit(db,collection,principal,entry,policy,judgment,evidence,outcome,now,
-                                   audit_identities[entry["request_id"]])
+                finish_group(item,judgment,now,error=error,stale=stale)
 
 
 def automatic_delivery(assessment: dict|None) -> bool:

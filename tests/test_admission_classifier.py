@@ -293,6 +293,72 @@ class AdmissionIntegrationTest(unittest.TestCase):
             self.assertEqual(old["quote"]["text"],focal["quote"]["text"])
             self.assertNotIn("handle",old["quote"])
 
+    def test_equivalent_tweet_revisions_share_model_input_without_merging_evidence(self):
+        from test_twitter_timeline import NOW,node,page
+        self.now=NOW
+        first=node(42,text="Same meaningful focal statement.",quote=node(41,text="Quoted economic information."))
+        alternate={**first,"lang":"und"}
+        edited={**first,"text":"Edited meaningful focal statement."}
+        different=node(43,text=first["text"],quote=first["quote"])
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);self.configured(lib)
+            scheduler=Scheduler(lib,get=lambda *_:page(first,alternate,edited,different),clock=self.clock)
+            scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
+                settings={"accounts":[{"author_url":"https://x.com/fixture","media":"none"}]}))
+            with patch.object(classifier,"infer",return_value=result(*(assessment(j,relevance="irrelevant") for j in range(3)))) as infer:
+                poll=scheduler.poll(LOCAL_OWNER,"reference-twitter")
+                self.assertIsNone(poll["error_code"],poll)
+                self.assertEqual(poll["counts"]["filtered"],4)
+                infer.assert_called_once()
+                self.assertEqual(len(infer.call_args.args[2]["items"]),3)
+            audit=classifier.audit(lib,LOCAL_OWNER,"reference",now=self.now,limit=4)
+            self.assertEqual(audit["total"],4)
+            same=[item for item in audit["items"] if item["tweet_preview"]["url"].endswith("/42")]
+            self.assertEqual(len(same),3)
+            self.assertTrue(all(item["same_post_decisions"]==3 for item in same))
+            self.assertEqual(len([item for item in same if item.get("reused_from")]),1)
+            self.assertNotIn("same_post_decisions",next(item for item in audit["items"]
+                if item["tweet_preview"]["url"].endswith("/43")))
+            self.assertEqual(classifier.audit(lib,LOCAL_OWNER,"reference",now=self.now,limit=1)["items"][0].get("same_post_decisions"),
+                audit["items"][0].get("same_post_decisions"))
+            self.assertEqual(len(Staging(lib).list(LOCAL_OWNER,state="filtered")["items"]),4)
+            self.assertEqual(db.execute("SELECT count(DISTINCT input_digest) FROM admission_decisions").fetchone()[0],4)
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
+
+    def test_equivalent_backlog_revisions_reuse_retained_assessment_across_requests(self):
+        from test_twitter_timeline import NOW,node,page
+        from docsrc.core.io_steps import run_inline
+        self.now=NOW
+        first=node(42,text="Same meaningful focal statement.")
+        alternate={**first,"lang":"und"}
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);config=self.configured(lib,daily_tokens=1024)
+            scheduler=Scheduler(lib,get=lambda *_:page(first,alternate),clock=self.clock)
+            scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
+                settings={"accounts":[{"author_url":"https://x.com/fixture","media":"none"}]}))
+            with patch.object(classifier,"infer") as infer:
+                self.assertEqual(scheduler.poll(LOCAL_OWNER,"reference-twitter")["counts"]["staged"],2)
+                infer.assert_not_called()
+            classifier.configure(lib,LOCAL_OWNER,"reference",1,config.model_copy(update={"daily_tokens":1000000}))
+            stage=Staging(lib)
+            candidates=stage.list(LOCAL_OWNER)["items"]
+            with patch.object(classifier,"infer",return_value=result(assessment(relevance="irrelevant"))) as infer:
+                for item in candidates:
+                    output=run_inline(classifier.classify_staged_steps(lib,LOCAL_OWNER,"reference",
+                        [(item["candidate_id"],item["revision"])]))
+                    self.assertEqual(output["classified"],1)
+                    self.assertEqual(output["dispositions"],{"filtered":1})
+                infer.assert_called_once()
+            audit=classifier.audit(lib,LOCAL_OWNER,"reference")["items"]
+            self.assertEqual(len(audit),2)
+            self.assertTrue(all(item["same_post_decisions"]==2 for item in audit))
+            reused=next(item for item in audit if item.get("reused_from"))
+            original=next(item for item in audit if not item.get("reused_from"))
+            self.assertEqual(reused["reused_from"],{"actor":original["actor"],"request_id":original["request_id"]})
+            self.assertEqual(db.execute("SELECT count(*) FROM admission_runs").fetchone()[0],1)
+            self.assertEqual(len(stage.list(LOCAL_OWNER,state="filtered")["items"]),2)
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
+
     def test_archival_correction_preserves_existing_delivery(self):
         from docsrc.core.admission_corrections import correct_steps
         from docsrc.core.io_steps import run_inline

@@ -287,6 +287,26 @@ with sync_playwright() as pw:
     assert not delivery.get_by_text("Review pending",exact=True).count()
     delivery.evaluate("row=>row.replaceWith(auditCard({...row.auditItem,archival_review_resolved:true}))")
     assert page.locator("#results").get_by_text("Archival review requested (resolved)",exact=True).get_attribute("data-tone")=="neutral"
+    # A repeated exact audit receipt must not render twice, while two
+    # judgments for a verified native identity remain independently visible.
+    page.evaluate("""async()=>{
+      const prior=call;
+      call=async path=>{
+        const response=await prior(path);
+        if(new URLSearchParams(path.split("?")[1]).get("offset")==="0"){
+          response.items[0].same_post_decisions=2;
+          response.items[1].same_post_decisions=2;
+          response.items[1].reused_from={actor:response.items[0].actor,request_id:response.items[0].request_id};
+          response.items.push(response.items[0]);
+        }
+        return response;
+      };
+      await list(0,true);
+      call=prior;
+    }""")
+    assert page.locator("#results .stage-card").count()==5
+    assert page.locator("#results").get_by_text("2 decisions for this post",exact=False).count()==2
+    assert page.locator("#results").get_by_text("Assessment reused",exact=False).count()==1
     page.evaluate("""()=>{
       const item={actor:"fixture",request_id:"struct",authors:["Focal"],title:"Tweet by @fixture",
         action:"saved",acted_at:"2026-12-15T10:00:00Z",delivery_allowed:true,excerpt:"",

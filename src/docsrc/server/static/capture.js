@@ -3276,7 +3276,10 @@ function auditCard(item){
     badge(titleRow,"Archival review requested"+(resolved?" (resolved)":""),resolved?"neutral":"warn").title=
       "Only permanent archival was sent to review; delivery is independent.";
   }
-  quietText(main,"Processed "+shortDate(item.acted_at));
+  const detail=["Processed "+shortDate(item.acted_at)];
+  if(item.same_post_decisions>1)detail.push(item.same_post_decisions+" decisions for this post");
+  if(item.reused_from)detail.push("Assessment reused");
+  quietText(main,detail.join(" · "));
   const body=append(row,"div","");body.className="stage-card-body";
   if(tweet){
     showTweetPreview(body,tweet,{detail:true});
@@ -3380,14 +3383,26 @@ async function list(offset=0,refresh=false){
     // The queue may shrink while the operator scrolls (notably during
     // reclassification). Rebase offset pagination before appending a
     // changed snapshot so shifted rows cannot be skipped.
+    const auditKey=item=>"audit:"+item.actor+":"+item.request_id;
     if(appendPage&&stageTotal!==null&&data.total!==stageTotal){await list(0,true);return;}
+    if(audit&&appendPage){
+      const visible=new Set([...field("results").children].map(row=>row.dataset.scrollKey));
+      // Even an unchanged total can hide shifted offsets (new and expired
+      // actions). Rebase if the next page overlaps the already loaded range.
+      if(items.some(item=>visible.has(auditKey(item)))){await list(0,true);return;}
+    }
     preserveViewport(()=>{
       const panel=field("results");
       stageTotal=data.total;matchCount("stage-match-count",data.total);
       if(audit){
         if(!appendPage)panel.replaceChildren();
         const existing=new Set([...panel.children].map(row=>row.dataset.scrollKey));
-        panel.append(...items.filter(item=>!existing.has("audit:"+item.actor+":"+item.request_id)).map(auditCard));
+        for(const item of items){
+          const key=auditKey(item);
+          if(existing.has(key))continue;
+          existing.add(key);
+          panel.append(auditCard(item));
+        }
         if(!panel.children.length)emptyState(panel,"No classifier actions match these filters.");
         field("staging-capacity").textContent="Retained for "+data.retention_days+" days";
       }else{
