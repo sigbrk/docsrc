@@ -134,7 +134,8 @@ def update_configuration(old_definition: ScheduleDefinition,old_config: WatchSet
             continue
         previous=before[key]
         state=dict(accounts[key])
-        if effective_initial(old_definition,previous)!=effective_initial(definition,account):
+        if (effective_initial(old_definition,previous)!=effective_initial(definition,account) or
+                getattr(previous,"backfill_uploads",None)!=getattr(account,"backfill_uploads",None)):
             raise ValueError("initial collection is fixed for an existing author; remove and re-add to start a new backfill")
         if getattr(previous, "include_replies", None)!=getattr(account, "include_replies", None) and state["window_begin"]:
             raise ValueError("finish the author's open window before changing reply discovery")

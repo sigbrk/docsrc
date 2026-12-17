@@ -1165,6 +1165,59 @@ serve(Path(sys.argv[1]),port=0,authentication="required")
         self.assertEqual(result["models"][0]["value"],"codex:fixture-sol")
         self.assertEqual(self.http("GET",path+"?unexpected=1",headers={"Cookie":self.cookie})[0],404)
 
+    def test_source_directory_owner_and_cli_share_revision_fenced_state(self):
+        self.start(launcher="""import sys
+from pathlib import Path
+from docsrc.server import source_profiles
+from docsrc.server.runtime import serve
+source_profiles._lookup=lambda kind, locator: {"display_name":"Fixture profile","description":"Public bio"} if kind=="twitter" else {}
+serve(Path(sys.argv[1]),port=0,authentication="required")
+""")
+        self.assertEqual(self.http("GET","/api/v2/sources",headers=self.bearer())[0],403)
+        self.login()
+        for definition in (
+            {"kind":"rss","settings":{"endpoint":"https://example.org/feed"}},
+            {"kind":"twitter","settings":{"accounts":[{"author_url":"https://x.com/fixture",
+                                                        "monitoring_reason":"Fixture rates"}]}},
+        ):
+            self.owner_call("POST","/api/v2/connectors/configure",{"definition":definition})
+        path="/api/v2/collections/reference/sources"
+        result=self.owner_call("GET",path)
+        self.assertEqual(result,json.loads(self.cli("sources","list").stdout))
+        self.assertEqual(self.http("GET",path+"/profiles",headers=self.bearer())[0],403)
+        self.assertEqual(self.http("GET","/api/v2/collections/other/sources/profiles",headers={"Cookie":self.cookie})[0],403)
+        for _ in range(100):
+            profiles=self.owner_call("GET",path+"/profiles")
+            if not profiles["pending"]:
+                break
+            time.sleep(.02)
+        self.assertEqual(profiles,{"items":[{"platform":"twitter","locator":"https://x.com/fixture",
+            "display_name":"Fixture profile","description":"Public bio"}],"pending":False})
+        self.assertEqual(self.owner_call("GET",path+"/profiles?platform=youtube"),{"items":[],"pending":False})
+        self.assertEqual(self.owner_call("GET",path+"/profiles?platform=twitter"),profiles)
+        self.assertEqual(self.http("GET",path+"/profiles?platform=invalid",headers={"Cookie":self.cookie})[0],400)
+        self.assertEqual(self.owner_call("GET",path),result)
+        x,rss=sorted(result["items"],key=lambda s:s["name"])
+        body={"id":x["id"],"revision":x["revision"],"name":"Fixture analyst","kind":"person",
+              "aliases":["Alternate name"],"categories":["Macro"],"monitoring_reason":"Shared rates"}
+        self.assertEqual(self.http("POST",path+"/edit",body,headers=self.bearer())[0],403)
+        self.owner_call("POST",path+"/edit",body)
+        self.assertEqual(self.http("POST",path+"/edit",body,
+            {"Cookie":self.cookie,"Origin":self.origin,"X-CSRF-Token":self.csrf})[0],409)
+        merged=self.cli("sources","merge",x["id"],rss["id"],"--target-revision","2","--other-revision","1")
+        self.assertEqual(merged.returncode,0,merged.stderr)
+        items=self.owner_call("GET",path)["items"]
+        self.assertEqual(len(items),1)
+        self.assertEqual(items[0]["name"],"Fixture analyst")
+        self.assertEqual(items[0]["aliases"],["Alternate name","example.org"])
+        self.assertEqual({e["platform"] for e in items[0]["endpoints"]},{"rss","twitter"})
+        self.assertEqual({e["monitoring_reason"] for e in items[0]["endpoints"]},{"Shared rates"})
+        data=self.owner_call("GET",path)
+        renamed=self.owner_call("POST",path+"/rename-category",{"key":"macro","name":"Global Macro","revision":data["category_revisions"]["macro"]})
+        self.assertEqual(renamed["items"][0]["categories"],["Global Macro"])
+        self.assertEqual(self.http("GET","/api/v2/collections/other/sources",
+            headers={"Cookie":self.cookie})[0],403)
+
     def test_author_review_endpoint_requires_owner(self):
         self.start()
         self.assertEqual(self.http("GET","/api/v2/index/author-review",headers=self.bearer())[0],403)

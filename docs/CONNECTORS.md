@@ -217,14 +217,94 @@ Example settings (inside a connector definition with `kind: "youtube"`):
     "max_interval_seconds": 86400,
     "channels": [
       {"channel_id": "UCaaaaaaaaaaaaaaaaaaaaaa", "poll_interval_seconds": 3600},
-      {"channel_id": "UCbbbbbbbbbbbbbbbbbbbbbb", "initial_mode": "available", "language": "de"}
+      {"channel_id": "UCbbbbbbbbbbbbbbbbbbbbbb", "initial_mode": "available", "backfill_uploads": 15, "language": "de"}
     ]
   }
 }
 ```
 
-`from_now` starts at membership creation; `available` collects all uploads in the current public Atom feed. YouTube exposes only a recent window (typically 15 uploads), not full channel history. The dashboard warns when successive full windows have no overlap; shorter windows, deletions and changes between polls can still hide uploads. New discoveries wait 30 hours by default (configurable from 0 to 168 hours with the caption-delay setting); older uploads during an explicit initial available-window collection can be acquired immediately. Delayed feed entries are retained in the bounded channel checkpoint even when they leave the feed window. The frozen feed record binds each discovery to the video and channel IDs. Already observed IDs are retained in a bounded checkpoint; native YouTube source identity and existing acquisition caching also prevent duplicate archival. Classification uses the frozen feed title and description, not prospective transcript contents. Use auto-save to retrieve captions without review. The existing YouTube acquisition path selects and preserves available creator or automatic captions and normalized text. Only regular uploads and completed livestream replays are eligible: native metadata must confirm a finished video before any caption retrieval. Audio fallback is never enabled. In automatic archival, recent videos missing captions are deferred for up to three additional days and not-yet-finished broadcasts for up to seven days, without blocking other uploads or channels. Unresolved items become failed staging candidates for explicit retry. Other retrieval failures retain the existing frozen-batch retry behavior.
+`from_now` starts at membership creation. For a new channel, choose Backfill and an upload count (1–15), represented by `initial_mode: "available"` with `backfill_uploads`. Select the newest available uploads by verified publication time on the initial poll, regardless of age; then monitor new uploads. YouTube's Atom feed typically exposes only 15 uploads, not full history. Previously saved day-based backfills and available-window memberships without a count retain their original behavior and checkpoints. Initial collection is fixed for an existing membership; remove and re-add to begin a new initial backfill. Connector settings contains shared defaults, and each channel is added or edited inline below the connector network and collection sections. The dashboard warns when successive full windows have no overlap; shorter windows, deletions and changes between polls can still hide uploads. An upload becomes eligible for first retrieval 30 hours after its verified publication timestamp by default (configurable from 0 to 168 hours); older uploads are immediately eligible even if discovered late. Subsequent caption/replay retries use independent exponential delays of 1, 2, 4, 8, 16 and then 24 hours, without repeating the initial offset. Existing first-retry entries written by older builds become eligible no later than one hour after their recorded first attempt; later attempts retain their stored time. Automatic retrieval still occurs on an eligible channel poll. The dashboard shows the retained upload titles, waiting reasons, and earliest eligible retrieval times. Delayed feed entries are retained in the bounded channel checkpoint even when they leave the feed window. The frozen feed record binds each discovery to the video and channel IDs. Already observed IDs are retained in a bounded checkpoint; native YouTube source identity and existing acquisition caching also prevent duplicate archival. Classification uses the frozen feed title and description, not prospective transcript contents. Use auto-save to retrieve captions without review. The existing YouTube acquisition path selects and preserves available creator or automatic captions and normalized text. Only regular uploads and completed livestream replays are eligible: native metadata must confirm a finished video before any caption retrieval. Audio fallback is never enabled. In automatic archival, recent videos missing captions are deferred for up to three additional days and not-yet-finished broadcasts for up to seven days, without blocking other uploads or channels. Unresolved items become failed staging candidates for explicit retry. Other retrieval failures retain the existing frozen-batch retry behavior. A missing/unknown live status is incomplete metadata, not evidence of a replay still processing. yt-dlp may return partial metadata with a successful exit and a sign-in/bot-verification warning; distinguish that as an authentication-required poll error, retain the frozen batch, and never present it as a caption/replay wait.
+
+#### Optional authenticated YouTube caption retrieval
+
+Public-only requests are the default. If YouTube blocks public access, the installation owner may opt in to using an authorized YouTube session for monitored public uploads. Export a YouTube-only Netscape-format cookie file using the [yt-dlp YouTube cookie guidance](https://github.com/yt-dlp/yt-dlp/wiki/Extractors#exporting-youtube-cookies). Do not export cookies for unrelated sites. Keep the file outside the library/repository, owned by the service user, with mode 0600 and no symlink. For example, stop the existing service, then start it with:
+
+```sh
+chmod 600 "$HOME/.config/docsrc/youtube.cookies.txt"
+DOCSRC_YOUTUBE_COOKIES_FILE="$HOME/.config/docsrc/youtube.cookies.txt" doc serve
+```
+
+If using a service manager, set that environment variable in the actual service configuration instead; preserve any existing launch arguments. The configured file is read on each completed-upload acquisition (bounded to 1 MiB). Only YouTube-domain cookies may be supplied. yt-dlp receives a temporary private copy, not the original. No cookie contents or path are persisted in the registry, documents, connector exports, or dashboard. No ambient browser cookies, configuration, executable plugins or remote components are enabled. Both metadata and caption download must establish public availability; no private, members-only or paid content is requested as an archive. Manual URL acquisition, X, channel metadata, and audio retrieval remain unauthenticated. Refresh the file locally if the session expires or is rejected; YouTube can still deny authenticated requests. Unset the environment variable and restart to return to public-only mode. Poll the existing channel again after configuring authentication; do not discard its retained batch or re-add the channel.
 
 ### Optional X video captions
 
 Set a watched X account's `caption_language` (e.g. `"en"`), or leave it unset to disable caption retrieval. This is independent of its video/image download policy; choose media `"none"` for caption-only attachment retrieval. For newly acquired tweets the existing yt-dlp dependency queries only identifiable focal video attachments, validates tweet and media IDs, and preserves matching WebVTT tracks and normalized text in the tweet packet. Quoted/linked videos and GIFs are excluded. No speech-to-text fallback, cookies, video download, or new dependency is introduced by the caption feature. Missing/unverified tracks are reported in retained caption provenance and never prevent the rest of the tweet from being saved. Captions are added during acquisition, after initial discovery classification; enabling captions does not retroactively reacquire saved tweets. Availability depends on public provider metadata and the installed yt-dlp version.
+
+
+## Monitored source directory (registry v26)
+
+The dedicated Sources page organizes watched X accounts, YouTube channels,
+RSS/Atom feeds (including newsletters), and PubMed saved searches. Each
+collection-owned identity has an editable name, type, aliases, categories,
+monitoring reason and one or more endpoints. Multiple category memberships
+appear in their respective sections; totals count distinct source identities.
+Search offers existing name, alias, account and category autocomplete. The default Configured status hides removed connector endpoints even on sources with other active platforms. Historical mappings remain available under No longer monitored or All sources and preserve document attribution and re-addition.
+The endpoint row uses its platform icon and verified X profile display name
+and optional public description, queried through FxTwitter v2. Profile data
+is separate from the owner-assigned source name, aliases and monitoring
+reason. YouTube handles and profile URLs are resolved from verified public
+channel metadata via the same bounded yt-dlp metadata lookup, on Sources and
+Connectors. Stable UC identifiers remain stored; if lookup fails the configured
+identifier is shown. Other known platforms use their platform marks with the configured
+endpoint label. For arbitrary RSS
+websites, Docsrc tries a same-site HTTPS favicon (raster only), falling
+back to the RSS icon. Opening Sources schedules these best-effort lookups
+in a bounded presentation-only service cache (24-hour success, 15-minute
+failure retry); they never delay or alter connector polling. Names and icons
+fall back to the existing labels when unavailable. No registry migration
+or browser-side third-party requests are needed.
+Double-click a category heading (or press F2) to rename it across all members,
+including removed or filtered sources; existing category-name collisions are
+rejected rather than silently merging categories. Source tags are separate
+from document tags and semantic topics.
+
+Existing endpoints and their monitoring reasons are seeded during the
+explicit offline registry upgrade. A new connector endpoint can select an
+existing identity and inherits the reason. Directory assignments are reserved
+when the configuration is accepted; additions waiting for a polling checkpoint
+are explicitly pending, never displayed as actively monitored. Removed
+endpoints retain their identity and reason for future re-addition. No
+external name lookup or automatic grouping by similar names occurs.
+
+The monitoring reason is canonical on the source, not on individual
+connectors. Connector edit forms project it along with a source revision;
+changes are immediate prospective source edits, even if other connector
+settings are queued. The scheduler freezes the reason at lease reservation
+and preserves all existing frozen batches and classifier judgments. Explicit
+staged classification uses the current shared reason. Feed authors can still
+have separate rubric criteria. Connector exports omit installation-specific
+source selections; full collection transfer preserves source IDs and mappings.
+
+The owner may merge two explicit identities, preserving the target name and
+ID and combining endpoints, aliases, categories and distinct monitoring
+reasons. The migration also combines distinct reasons on already merged
+identities. If the combined reason exceeds 2,048 characters, the operation
+fails without changing state; explicitly reconcile the reasons first. A
+separated endpoint gets a new identity with copied categories and reason.
+No editing or grouping operation changes connector polling policies,
+checkpoints, document author projections, saved content or consumer state.
+Source aliases are not attribution evidence. **Library** and **Staging**
+quick actions filter by the directory ID, following merged endpoints using
+verified tweet handles, retained connector intake lineage and exact known
+non-tweet author names/aliases that are unambiguous within the directory. Staging tabs (including classifier audit)
+retain the filter, and it can be cleared independently of other search
+criteria. Historical material without retained attribution or matching
+metadata is not inferred; exact non-tweet name matches are search results,
+not proof of identity. No stored document authors are rewritten.
+
+Owner CLI (use IDs and revision tokens from `doc sources list`):
+- `doc sources edit ID --revision N --name NAME --kind person --category CATEGORY --monitoring-reason REASON`
+  (repeat aliases/categories; omitted lists are cleared; omitted reason is preserved).
+- `doc sources rename-category OLD NEW --revision DIGEST` (the category revision from the listing).
+- `doc sources merge TARGET_ID OTHER_ID --target-revision N --other-revision M`.
+- `doc sources separate ID --revision N twitter https://x.com/HANDLE` (exact endpoint locator).

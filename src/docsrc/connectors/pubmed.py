@@ -14,7 +14,7 @@ from docsrc.acquisition.render import markdown_text
 from docsrc.core.models import (
     Artifact, DocumentMetadata, DocumentPacket, Provenance, DocumentIdentity, fingerprint,
 )
-from .base import Config, Discovery, Fetcher, PollContext, PollResult
+from .base import Config, SourceMetadata, Discovery, Fetcher, PollContext, PollResult
 
 HOST = "eutils.ncbi.nlm.nih.gov"
 EFETCH = f"https://{HOST}/entrez/eutils/efetch.fcgi"
@@ -121,7 +121,7 @@ def fetch_record(pmid: str, get: Fetcher, observed_at: datetime,
     return parse_record(pmid, raw, observed_at, expected_doi=expected_doi)
 
 
-class PubMedSettings(Config):
+class PubMedSettings(SourceMetadata):
     query: str = Field(min_length=1, max_length=1024)
 
 

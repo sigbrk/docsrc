@@ -54,6 +54,31 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--destination", help="named remote capture or research destination; never falls back to the local registry").completer = completion.destinations
     p.add_argument("--collection", help="domain collection; otherwise infer from the library working directory or sole collection").completer = completion.collections
     commands = p.add_subparsers(dest="command", required=True)
+    sources = commands.add_parser("sources", help="organize monitored source identities")
+    source_actions = sources.add_subparsers(dest="source_action", required=True)
+    source_actions.add_parser("list", help="list source identities and monitored endpoints")
+    source_edit = source_actions.add_parser("edit", help="replace a source's name, kind, aliases and categories")
+    source_edit.add_argument("id")
+    source_edit.add_argument("--revision", required=True, type=int)
+    source_edit.add_argument("--name", required=True)
+    source_edit.add_argument("--kind", required=True, choices=("unknown","person","publication","organization","search"))
+    source_edit.add_argument("--alias", action="append", default=[], help="repeat; omitted clears aliases")
+    source_edit.add_argument("--category", action="append", default=[], help="repeat; omitted clears categories")
+    source_edit.add_argument("--monitoring-reason",help="replace the shared reason; omitted preserves it")
+    rename_category = source_actions.add_parser("rename-category",help="rename a category throughout the collection")
+    rename_category.add_argument("old_name")
+    rename_category.add_argument("new_name")
+    rename_category.add_argument("--revision",required=True,help="category revision digest from sources list")
+    source_merge = source_actions.add_parser("merge", help="keep target identity; combine endpoints, aliases and categories")
+    source_merge.add_argument("target_id")
+    source_merge.add_argument("other_id")
+    source_merge.add_argument("--target-revision", required=True, type=int)
+    source_merge.add_argument("--other-revision", required=True, type=int)
+    source_separate = source_actions.add_parser("separate", help="move an endpoint into a new source")
+    source_separate.add_argument("id")
+    source_separate.add_argument("--revision", required=True, type=int)
+    source_separate.add_argument("platform", choices=("twitter","youtube","rss","pubmed"))
+    source_separate.add_argument("locator")
     from . import semantic_cli
     semantic_cli.configure(commands.add_parser("index", help="semantic indexing and native Obsidian tags"), filters)
     model = commands.add_parser("model", help="prepare the default local Whisper model")
@@ -703,6 +728,7 @@ def metadata_read_command(args: argparse.Namespace) -> bool:
     return (
         args.command=="collections" and args.collection_action=="list"
         or args.command=="status"
+        or args.command=="sources" and args.source_action=="list"
         or args.command=="operations" and not args.recover
         or args.command=="auth" and args.auth_action=="list"
         or args.command=="config" and args.config_action=="show"
@@ -731,6 +757,9 @@ def execute_metadata_read(library: Library, args: argparse.Namespace) -> int:
     if args.command=="index":
         from .semantic_cli import execute as execute_index
         emit(execute_index(library,actor,args,selection))
+    elif args.command=="sources":
+        from .core.source_directory import list_sources
+        emit(list_sources(library.db,actor,args.collection))
     elif args.command=="review":
         emit(Staging(library).capacity(actor,args.collection))
     elif args.command=="search":
@@ -829,7 +858,8 @@ def execute(library: Library, args: argparse.Namespace) -> int:
             emit({"kinds":scheduler.catalogue()})
         elif action=="export":
             from .core.admission_classifier import settings as classifier_settings
-            emit({"instances":[item["definition"] for item in scheduler.list(actor)],
+            from .core.source_directory import strip_definition
+            emit({"instances":[strip_definition(item["definition"],selection_only=True) for item in scheduler.list(actor)],
                   "classifiers":{name:classifier_settings(db,name)[1].model_dump(mode="json")
                                  for name in sorted(actor.collections)}})
         elif action in {"classifier","configure-classifier","classifier-audit","correct-classifier"}:
@@ -889,6 +919,26 @@ def execute(library: Library, args: argparse.Namespace) -> int:
         return 0
     args.collection = select_collection(owner.collections,args.collection,library=installation.library,cwd=Path.cwd())
     actor = local_collection_actor(db,args.collection)
+    if args.command=="sources":
+        from .core import source_directory as directory
+        if args.source_action=="list":
+            result=directory.list_sources(db,actor,args.collection)
+        elif args.source_action=="edit":
+            model=directory.EditInput(id=args.id,revision=args.revision,name=args.name,kind=args.kind,
+                                     aliases=args.alias,categories=args.category,monitoring_reason=args.monitoring_reason)
+            result=directory.edit(db,actor,args.collection,model)
+        elif args.source_action=="rename-category":
+            model=directory.RenameCategoryInput(key=directory.label_key(args.old_name),name=args.new_name,revision=args.revision)
+            result=directory.rename_category(db,actor,args.collection,model)
+        elif args.source_action=="merge":
+            model=directory.MergeInput(target_id=args.target_id,target_revision=args.target_revision,
+                                       other_id=args.other_id,other_revision=args.other_revision)
+            result=directory.merge(db,actor,args.collection,model)
+        else:
+            model=directory.SeparateInput(id=args.id,revision=args.revision,platform=args.platform,locator=args.locator)
+            result=directory.separate(db,actor,args.collection,model)
+        emit(result)
+        return 0
     if args.command=="index":
         from .semantic_cli import execute as execute_index
         result=execute_index(library,actor,args,selection)

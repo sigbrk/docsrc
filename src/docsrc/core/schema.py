@@ -1,5 +1,5 @@
 """Initial unified registry schema; no legacy database is opened."""
-SCHEMA_VERSION = 24
+SCHEMA_VERSION = 26
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS installation (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -626,6 +626,27 @@ CREATE TABLE IF NOT EXISTS capture_requests (
     PRIMARY KEY (actor,collection,capture_id),
     UNIQUE (actor,collection,core_id)
 );
+-- Directory metadata is independent of document identity and scheduling.
+CREATE TABLE IF NOT EXISTS sources (
+    id TEXT PRIMARY KEY,
+    collection TEXT NOT NULL REFERENCES collections(id),
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('unknown','person','publication','organization','search')),
+    aliases TEXT NOT NULL,
+    categories TEXT NOT NULL,
+    monitoring_reason TEXT NOT NULL DEFAULT '',
+    revision INTEGER NOT NULL CHECK (revision > 0),
+    UNIQUE (collection,id)
+);
+CREATE TABLE IF NOT EXISTS source_endpoints (
+    collection TEXT NOT NULL,
+    platform TEXT NOT NULL,
+    locator TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    PRIMARY KEY (collection,platform,locator),
+    FOREIGN KEY (collection,source_id) REFERENCES sources(collection,id)
+);
+CREATE INDEX IF NOT EXISTS source_endpoint_owner ON source_endpoints(collection,source_id);
 CREATE TABLE IF NOT EXISTS connector_instances (
     id TEXT PRIMARY KEY,
     collection TEXT NOT NULL REFERENCES collections(id),

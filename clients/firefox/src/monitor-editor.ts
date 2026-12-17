@@ -106,6 +106,16 @@ function renderForm(m:Monitoring,form:HTMLFormElement,onSave:(account:Account)=>
     const combined=[...new Set([a.monitoring_reason,r.research_interests].map(s=>s?.trim()).filter(Boolean))].join('\n\n');
     const reason=textarea(form,'Monitoring reason (used by classifier)',combined,2048);
     reason.placeholder='Why this author matters to this collection';
+    reason.title='Shared by all platforms linked to this source.';
+    let sourceIdentity=a.source_identity??null;
+    if(!m.monitored&&m.source_choices?.length){
+        const choices:Choice[]=[['','New source'],...m.source_choices.map(s=>[s.id,s.name+(s.endpoints.length?' — '+s.endpoints[0]:'')] as Choice)];
+        const source=optionField(form,'Source identity',choices,sourceIdentity?.id??'');
+        form.insertBefore(source.parentElement!,reason.parentElement!);
+        source.onchange=()=>{const selected=m.source_choices!.find(s=>s.id===source.value);
+            sourceIdentity=selected?{id:selected.id,revision:selected.revision}:null;
+            reason.value=selected?.monitoring_reason??'';reason.dispatchEvent(new Event('input'));};
+    }
     const validateReason=()=>reason.setCustomValidity(reason.value.length>2048?'Shorten the monitoring reason to 2,048 characters.':'');
     reason.addEventListener('input',validateReason);validateReason();
     const initialFields=el('div','','two');
@@ -177,7 +187,7 @@ function renderForm(m:Monitoring,form:HTMLFormElement,onSave:(account:Account)=>
                 for(const [key,input] of rubrics) classifier[key]=optional(input.value);
                 for(const [key,read] of examples) classifier[key]=read();
             }
-            const account:Account={...a,admission:null,enabled:enabled.checked,priority:priority.checked,monitoring_reason:reason.value,
+            const account:Account={...a,admission:null,enabled:enabled.checked,priority:priority.checked,monitoring_reason:reason.value,source_identity:sourceIdentity,
                 discovery_context:readOrigin(),media:optional(media.value),include_replies:replies.value!=='disabled',reply_criteria:preferred,include_thread:thread.checked,
                 poll_interval_seconds:poll.value?Math.round(Number(poll.value)*60):null,
                 image_max_bytes:Math.round(Number(image.value)*1048576),video_max_bytes:Math.round(Number(video.value)*1048576),

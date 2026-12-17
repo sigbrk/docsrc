@@ -11,7 +11,7 @@ from docsrc.acquisition.tweet_timeline import HOST, MAX_PAGE_BYTES, canonical_au
 from docsrc.core.follow_context import AuthorDiscoveryContext
 from docsrc.core.models import AdmissionPolicy, fingerprint
 from docsrc.core.admission_policy import PolicyOverride,ReplyCriteria,ResolvedSourcePolicy,SourcePolicy,legacy_override
-from .base import Config, Discovery, PollContext, PollResult, PollBudgetExceeded
+from .base import Config, SourceMetadata, Discovery, PollContext, PollResult, PollBudgetExceeded
 
 # Each page is a separate bounded, durable scheduler poll. This ceiling
 # bounds opaque cursor history; exceeding it is an explicit failure, not
@@ -25,7 +25,7 @@ DEFAULT_BACKOFF_INITIAL_SECONDS = 30
 DEFAULT_BACKOFF_MAX_SECONDS = 300
 
 
-class TwitterAccount(Config):
+class TwitterAccount(SourceMetadata):
     author_url: str = Field(max_length=2048)
     media: Literal["none","images","videos","all"] | None = None
     image_max_bytes: int = Field(default=8*1024**2,ge=1,le=25*1024**2)
@@ -38,7 +38,6 @@ class TwitterAccount(Config):
     policy: PolicyOverride | None = None
     enabled: bool = True
     priority: bool = False
-    monitoring_reason: str = Field(default="",max_length=2048)
     discovery_context: AuthorDiscoveryContext | None = None
     initial_mode: Literal["available","from_now","backfill"] | None = None
     backfill_days: int | None = Field(default=None,ge=1,le=90)
@@ -58,8 +57,6 @@ class TwitterAccount(Config):
             raise ValueError("invalid X caption language")
         if (self.initial_mode=="backfill")!=(self.backfill_days is not None):
             raise ValueError("author backfill requires an explicit day count")
-        if any(ord(c)<32 and c not in "\n\t\r" for c in self.monitoring_reason):
-            raise ValueError("invalid monitoring reason")
         return self
 
 

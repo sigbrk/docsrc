@@ -182,9 +182,20 @@ async function waitUntil(check, description, timeout=30000) {
     await page.getByRole("button",{name:"Add channel",exact:true}).click();
     assert.equal(await page.locator("#connector-editor").getByRole("checkbox",{name:"Enabled",exact:true}).count(),0);
     const channelIds=["UC"+"a".repeat(22),"UC"+"b".repeat(22),"UC"+"c".repeat(22)];
+    const youtubeProfiles=channelIds.map((channel,i)=>({platform:"youtube",locator:"https://www.youtube.com/channel/"+channel,
+      display_name:"@Fixture"+(i+1),profile_url:"https://www.youtube.com/@Fixture"+(i+1)}));
+    await page.route(/\/sources\/profiles(?:\?platform=youtube)?$/,route=>route.fulfill({json:{pending:false,items:youtubeProfiles}}));
     const channelInputs=page.locator("#connector-editor").getByLabel("Channel URL or ID",{exact:true});
     await channelInputs.nth(0).fill("https://www.youtube.com/channel/"+channelIds[0]+"/streams?si=x#top");
     await channelInputs.nth(1).fill(channelIds[1]);
+    const channelMode=page.locator("#connector-editor .provider-rows").getByLabel("Initial collection",{exact:true}).nth(0);
+    await channelMode.selectOption("available");
+    const backfillUploads=page.locator("#connector-editor").getByLabel("Backfill uploads",{exact:true}).nth(0);
+    assert.equal(await backfillUploads.getAttribute("max"),"15");
+    assert.equal(await backfillUploads.getAttribute("min"),"1");
+    assert.equal(await backfillUploads.inputValue(),"15");
+    await backfillUploads.fill("7");
+    await page.locator("#connector-editor").getByLabel("Monitoring reason",{exact:true}).nth(0).fill("Fixture video research");
     await page.getByRole("button",{name:"Save connector",exact:true}).click();
     const ytConnector=page.locator("#connector-list .connector-card").filter({has:page.getByRole("heading",{name:"YouTube",exact:true})});
     await ytConnector.waitFor();
@@ -192,24 +203,209 @@ async function waitUntil(check, description, timeout=30000) {
     assert.equal(ytConfig().enabled,false,"New connectors remain paused");
     assert.deepEqual(ytConfig().definition.settings.channels.map(c=>c.channel_id),channelIds.slice(0,2));
     assert.deepEqual(ytConfig().definition.settings.channels.map(c=>c.enabled),[true,true]);
-    const firstChannel=ytConnector.locator(".watched-author").filter({hasText:channelIds[0]});
+    assert.equal(ytConfig().definition.settings.channels[0].backfill_uploads,7);
+    assert.equal(ytConfig().definition.settings.channels[0].backfill_days,null);
+    const firstChannel=ytConnector.locator(".watched-author").filter({has:page.getByRole("heading",{name:"@Fixture1",exact:true})});
+    await firstChannel.waitFor();
+    assert.equal(await firstChannel.getByRole("link",{name:"https://www.youtube.com/@Fixture1",exact:true}).count(),1);
+    assert.equal(await ytConnector.evaluate(el=>{
+      const overview=el.querySelector(".connector-overview-grid"),channels=el.querySelector(".monitored-authors-heading");
+      return !!overview.querySelector(".connector-poll-status")&&!!overview.querySelector(".connector-collection-metrics")&&
+        !!(overview.compareDocumentPosition(channels)&Node.DOCUMENT_POSITION_FOLLOWING);
+    }),true,"Network and collection metrics precede monitored channels");
+    // A successful discovery plus a caption-download failure is not a
+    // transport failure. Backfill and delayed captions must count at every level.
+    const videoFixture=ytConfig(),videoAuthor=videoFixture.authors[0],videoNow=new Date().toISOString();
+    const videoError={at:videoNow,code:"youtube_auth_required",detail:"YouTube requires sign-in or bot verification. Configure a local YouTube cookie file (DOCSRC_YOUTUBE_COOKIES_FILE) to opt in, or retry later.",
+      author_url:videoAuthor.author_url,phase:"admission"};
+    const videoIntake={discovered:3,settled:0,pending:2,waiting_captions:1};
+    const videoAcceptance={...videoFixture.acceptance,discovered:3};
+    const videoProgress={phase:"retry_pending",completed:0,total:2,counts:{replayed:0},account:videoAuthor.author_url,
+      pending_items:[{title:"First pending upload",url:"https://www.youtube.com/watch?v=aaaaaaaaaaa"},
+        {title:"Second pending upload",url:"https://www.youtube.com/watch?v=bbbbbbbbbbb"}]};
+    Object.assign(videoAuthor,{intake_progress:videoIntake,acceptance:videoAcceptance,pending_captions:1,
+      pending_batch:true,progress:videoProgress,error_code:videoError.code,failure_count:1});
+    Object.assign(videoFixture,{intake_progress:videoIntake,acceptance:videoAcceptance,pending_batch:true,progress:videoProgress,
+      error_code:videoError.code,failure_count:1,last_poll_error:videoError,
+      poll_activity:{since:videoNow,buckets:Array.from({length:24},(_,i)=>({
+        start:new Date(Date.now()-(23-i)*3600000-1000).toISOString(),ok:i===23?1:0,failed:0,poll_errors:i===23?1:0,
+        latency_samples:0,latency_total_ms:0,latency_max_ms:0,
+        errors:i===23?[{...videoError,scope:"poll",author_key:channelIds[0],count:1}]:[]
+      }))}});
+    const videoStatusPath="**/collections/reference/connectors/status";
+    await page.route(videoStatusPath,async route=>{
+      const response=await route.fetch(),data=await response.json();
+      data.items=data.items.map(item=>item.id===videoFixture.id?videoFixture:item);
+      await route.fulfill({response,json:data});
+    });
+    await ytConnector.getByText("1 request OK",{exact:true}).waitFor();
+    assert.equal(await ytConnector.getByText("0 failed requests",{exact:true}).count(),1);
+    assert.equal(await ytConnector.getByText("1 poll error",{exact:true}).count(),1);
+    assert.ok((await ytConnector.locator(".connector-activity-detail").textContent()).includes("@Fixture1 — YouTube authentication required"));
+    for(const panel of [page.locator("#connector-collection-status"),
+                        ytConnector.locator(".connector-overview-grid > .connector-collection-metrics"),
+                        firstChannel.locator(":scope > .connector-collection-metrics")]){
+      assert.equal(await panel.locator('[data-metric="discovered"] strong').innerText(),"3");
+      assert.equal(await panel.locator('[data-metric="awaiting_intake"] strong').innerText(),"2");
+      assert.equal(await panel.locator('[data-metric="waiting_captions"] strong').innerText(),"1");
+      assert.ok((await panel.locator(".connector-accepted-metric").textContent()).includes("0 / 3"));
+    }
+    const pendingUploads=firstChannel.locator("details").filter({has:page.getByText("Uploads awaiting intake (2)",{exact:true})});
+    await pendingUploads.locator("summary").click();
+    await pendingUploads.getByRole("link",{name:"First pending upload",exact:true}).waitFor();
+    await page.evaluate(()=>renderConnectors(connectorItems,true));
+    assert.equal(await pendingUploads.getAttribute("open"),"");
+    // A later successful poll may leave delayed uploads in the caption
+    // queue. Historical errors must not be presented as active failures.
+    const successAt=new Date(Date.parse(videoNow)+1000).toISOString();
+    const queuedCaptions=[
+      {title:"Recently discovered upload",url:"https://www.youtube.com/watch?v=ccccccccccc",reason:"initial_delay",eligible_at:new Date(Date.parse(videoNow)+7200000).toISOString(),attempts:0},
+      {title:"Captions unavailable upload",url:"https://www.youtube.com/watch?v=ddddddddddd",reason:"captions",eligible_at:new Date(Date.parse(videoNow)+3600000).toISOString(),attempts:1},
+      {title:"Livestream replay",url:"https://www.youtube.com/watch?v=eeeeeeeeeee",reason:"replay",eligible_at:new Date(Date.parse(videoNow)+10800000).toISOString(),attempts:2}
+    ];
+    const captionIntake={discovered:3,settled:0,pending:0,waiting_captions:3};
+    const cleanProgress={phase:"idle",completed:0,total:null,counts:{}};
+    Object.assign(videoAuthor,{intake_progress:captionIntake,pending_captions:3,caption_queue:queuedCaptions,
+      pending_batch:false,progress:null,error_code:null,failure_count:0,last_success:successAt,last_attempt:successAt});
+    Object.assign(videoFixture,{status_at:successAt,intake_progress:captionIntake,pending_batch:false,progress:cleanProgress,
+      error_code:null,failure_count:0,last_success:successAt,last_attempt:successAt,counts:{replayed:0}});
+    const captionPanel=firstChannel.locator(".connector-caption-queue");
+    await captionPanel.getByText(/awaiting first retrieval/).waitFor();
+    const captionSummary=await captionPanel.locator("summary").textContent();
+    assert.ok(captionSummary.includes("30 h initial delay"));
+    assert.ok((await ytConnector.locator(".connector-overview-grid > .connector-collection-metrics").textContent()).includes("30 h initial delay"));
+    assert.ok(captionSummary.includes("1 without matching captions at last check"));
+    assert.ok(captionSummary.includes("1 awaiting a completed replay"));
+    assert.ok(captionSummary.includes("Eligible from "+await page.evaluate(value=>shortDate(value),queuedCaptions[1].eligible_at)));
+    assert.ok((await ytConnector.locator(".connector-activity-detail").textContent()).includes("Later poll succeeded"));
+    await captionPanel.locator("summary").click();
+    await captionPanel.getByRole("link",{name:"Recently discovered upload",exact:true}).waitFor();
+    assert.ok((await captionPanel.textContent()).includes("No matching captions at last check"));
+    await page.evaluate(()=>renderConnectors(connectorItems,true));
+    assert.equal(await captionPanel.getAttribute("open"),"");
+    const captionPollPath="**/collections/reference/connectors/reference-youtube/actions";
+    await page.route(captionPollPath,route=>route.fulfill({json:videoFixture}));
+    await firstChannel.getByRole("button",{name:"Poll now",exact:true}).click();
+    await page.locator("#status").filter({hasText:"without matching captions at last check"}).waitFor();
+    await page.unroute(captionPollPath);
+    await page.unroute(videoStatusPath);
+    await page.evaluate(state=>renderConnectors([state],true),ytConfig());
+    await page.getByRole("button",{name:"Sources",exact:true}).click();
+    const source=page.locator("#sources-page .source-directory-card").filter({has:page.getByRole("heading",{name:"@Fixture1",exact:true})});
+    await source.getByRole("link",{name:"https://www.youtube.com/@Fixture1",exact:true}).waitFor();
+    await source.getByRole("button",{name:"Connector settings",exact:true}).click();
+    await firstChannel.waitFor();
+    await waitUntil(()=>firstChannel.getByRole("button",{name:"Edit",exact:true}).evaluate(el=>document.activeElement===el),
+      "Source settings deep-link focuses the individual channel editor");
     await firstChannel.getByRole("button",{name:"Pause channel",exact:true}).click();
     await firstChannel.getByRole("button",{name:"Resume channel",exact:true}).waitFor();
-    await ytConnector.getByRole("button",{name:"Edit",exact:true}).click();
-    const editChannels=ytConnector.locator(".connector-inline-editor");
-    assert.equal(await editChannels.getByRole("checkbox",{name:"Enabled",exact:true}).count(),0);
-    await editChannels.getByRole("button",{name:"Add channel",exact:true}).click();
-    await editChannels.getByLabel("Channel URL or ID",{exact:true}).nth(2).fill(channelIds[2]);
-    await editChannels.getByRole("button",{name:"Save connector",exact:true}).click();
-    await editChannels.waitFor({state:"detached"});
+    const beforeShared=ytConfig().definition.settings.channels;
+    await ytConnector.getByRole("button",{name:"Connector settings",exact:true}).click();
+    const sharedEditor=ytConnector.locator(":scope > .connector-inline-editor");
+    assert.equal(await sharedEditor.getByLabel("Channel URL or ID",{exact:true}).count(),0,
+      "Connector settings must contain only shared defaults");
+    assert.equal(await sharedEditor.getByRole("button",{name:"Add channel",exact:true}).count(),0);
+    await sharedEditor.getByLabel("Caption delay (hours)",{exact:true}).fill("31");
+    await sharedEditor.getByRole("button",{name:"Save connector",exact:true}).click();
+    await sharedEditor.waitFor({state:"detached"});
+    assert.deepEqual(ytConfig().definition.settings.channels,beforeShared);
+
+    const secondChannel=ytConnector.locator(".watched-author").filter({has:page.getByRole("heading",{name:"@Fixture2",exact:true})});
+    await firstChannel.getByRole("button",{name:"Edit",exact:true}).click();
+    const editChannel=firstChannel.locator(":scope > .connector-inline-editor");
+    await editChannel.waitFor();
+    assert.equal(await editChannel.evaluate(el=>el.previousElementSibling.classList.contains("panel-heading")),true,
+      "Individual channel editor is immediately below its own card header");
+    assert.equal(await sharedEditor.count(),0,"Editing a channel must never open the connector header editor");
+    assert.equal(await editChannel.locator("fieldset").count(),1);
+    assert.equal(await editChannel.getByLabel("Channel URL or ID",{exact:true}).inputValue(),"https://www.youtube.com/@Fixture1");
+    assert.equal(await editChannel.getByLabel("Backfill uploads",{exact:true}).inputValue(),"7");
+    assert.equal(await editChannel.getByLabel("Backfill uploads",{exact:true}).isDisabled(),true);
+    assert.equal(await editChannel.getByLabel("Caption delay (hours)",{exact:true}).isVisible(),false);
+    await editChannel.getByLabel("Caption language override",{exact:true}).fill("de");
+    // The shared watch-list editor retains another live draft during a save.
+    await secondChannel.getByRole("button",{name:"Edit",exact:true}).click();
+    const secondDraft=secondChannel.locator(":scope > .connector-inline-editor");
+    await secondDraft.getByLabel("Caption language override",{exact:true}).fill("fr");
+    await editChannel.getByRole("button",{name:"Save changes",exact:true}).click();
+    await editChannel.waitFor({state:"detached"});
+    assert.equal(await secondDraft.getByLabel("Caption language override",{exact:true}).inputValue(),"fr");
+    await secondDraft.getByRole("button",{name:"Cancel",exact:true}).click();
+    assert.equal(ytConfig().definition.settings.channels[0].language,"de");
+    assert.deepEqual(ytConfig().definition.settings.channels[1],beforeShared[1]);
+
+    const topChannelAdd=ytConnector.locator('button[data-author-add="top"]');
+    const bottomChannelAdd=ytConnector.locator('button[data-author-add="bottom"]');
+    await topChannelAdd.click();
+    const addChannelEditor=ytConnector.locator(":scope > .connector-inline-editor");
+    assert.equal(await addChannelEditor.evaluate(el=>el.previousElementSibling.classList.contains("monitored-authors-heading")),true,
+      "Top channel addition belongs directly after Monitored channels, not above the network overview");
+    assert.equal(await topChannelAdd.getAttribute("aria-expanded"),"true");
+    assert.equal(await bottomChannelAdd.getAttribute("aria-expanded"),"true");
+    await bottomChannelAdd.click();
+    await addChannelEditor.waitFor({state:"detached"});
+    await bottomChannelAdd.click();
+    assert.equal(await addChannelEditor.evaluate(el=>el.previousElementSibling.dataset.authorAdd),"bottom");
+    await addChannelEditor.getByLabel("Channel URL or ID",{exact:true}).fill(channelIds[2]);
+    await addChannelEditor.getByLabel("Initial collection",{exact:true}).selectOption("available");
+    assert.equal(await addChannelEditor.getByLabel("Backfill uploads",{exact:true}).inputValue(),"15");
+    const videoSource=cli("sources","list").items.find(s=>s.name===channelIds[0]);
+    await addChannelEditor.getByLabel("Source identity",{exact:true}).selectOption(videoSource.id);
+    assert.equal(await addChannelEditor.getByLabel("Monitoring reason",{exact:true}).inputValue(),"Fixture video research");
+    await addChannelEditor.getByRole("button",{name:"Add channel",exact:true}).click();
+    await addChannelEditor.waitFor({state:"detached"});
     assert.deepEqual(ytConfig().definition.settings.channels.map(c=>c.enabled),[false,true,true],
       "Preserve paused existing channels and always enable new ones");
+    assert.equal(ytConfig().definition.settings.channels[2].source_identity.id,videoSource.id);
+    assert.equal(ytConfig().definition.settings.channels[2].monitoring_reason,"Fixture video research");
+    assert.equal(ytConfig().definition.settings.channels[2].backfill_uploads,15);
     await firstChannel.getByRole("button",{name:"Resume channel",exact:true}).click();
     await firstChannel.getByRole("button",{name:"Pause channel",exact:true}).waitFor();
+    assert.deepEqual(ytConfig().definition.settings.channels.map(c=>c.enabled),[true,true,true]);
+    const third=ytConnector.locator(".watched-author").filter({has:page.getByRole("heading",{name:"@Fixture3",exact:true})});
+    await third.getByRole("button",{name:"Remove channel",exact:true}).click();
+    const channelUndo=page.locator('#undo-actions .undo-action[aria-label="Removing @Fixture3"]').getByRole("button",{name:"Undo",exact:true});
+    await channelUndo.click();
+    assert.equal(ytConfig().definition.settings.channels.length,3);
+    await third.getByRole("button",{name:"Remove channel",exact:true}).click();
+    // The optimistic hide/re-render is not proof of a committed deletion.
+    await page.locator("#status").filter({hasText:"Channel removed; collected content retained."}).waitFor({timeout:45000});
+    await third.waitFor({state:"detached",timeout:45000});
     const yt=ytConfig();
-    assert.deepEqual(yt.definition.settings.channels.map(c=>c.enabled),[true,true,true]);
+    assert.deepEqual(yt.definition.settings.channels.map(c=>c.channel_id),channelIds.slice(0,2));
+    await page.getByRole("button",{name:"Sources",exact:true}).click();
+    await source.waitFor();
+    assert.equal(await source.locator(".source-directory-endpoint").count(),1,
+      "Removed channel should not remain on a configured identity");
+    assert.equal(await source.getByRole("link",{name:"https://www.youtube.com/@Fixture3",exact:true}).count(),0);
+    assert.equal(await page.locator('#source-directory-options option[value="https://www.youtube.com/@Fixture3"]').count(),0);
+    // Attach another platform to the identity so it remains visible when
+    // the entire YouTube connector is deleted.
+    const linkedSource=cli("sources","list").items.find(s=>s.id===videoSource.id);
+    const temporaryRssFile=path.join(root,"temporary-rss.json");
+    fs.writeFileSync(temporaryRssFile,JSON.stringify({kind:"rss",settings:{endpoint:"https://temporary.example/feed",
+      source_identity:{id:linkedSource.id,revision:linkedSource.revision},monitoring_reason:linkedSource.monitoring_reason}}));
+    cli("connectors","configure",temporaryRssFile);
+    const temporaryRss=cli("connectors","list").items.find(x=>x.definition.kind==="rss");
+    await page.getByRole("button",{name:"Connectors",exact:true}).click();
     cli("connectors","delete",yt.id,"--revision",String(yt.revision),"--confirm",yt.generation);
     await ytConnector.waitFor({state:"detached"});
+    await page.getByRole("button",{name:"Sources",exact:true}).click();
+    const remainingSource=page.locator("#sources-page .source-directory-card").filter({
+      has:page.getByRole("link",{name:"https://temporary.example/feed",exact:true})});
+    await remainingSource.waitFor();
+    assert.equal(await remainingSource.locator(".source-directory-endpoint").count(),1,
+      "Deleted connector should not remain on an identity with another active platform");
+    assert.equal(await remainingSource.getByRole("img",{name:"YouTube",exact:true}).count(),0);
+    await page.locator("#source-directory-status").selectOption("removed");
+    await source.getByRole("link",{name:"https://www.youtube.com/@Fixture1",exact:true}).waitFor();
+    assert.equal(await source.getByRole("link",{name:"https://temporary.example/feed",exact:true}).count(),0,
+      "Historical mappings remain accessible only with the corresponding status filter");
+    await page.locator("#source-directory-status").selectOption("tracked");
+    await page.getByRole("button",{name:"Connectors",exact:true}).click();
+    cli("connectors","delete",temporaryRss.id,"--revision",String(temporaryRss.revision),"--confirm",temporaryRss.generation);
+    await page.locator("#connector-list .connector-card").filter({has:page.getByRole("heading",{name:"RSS",exact:true})}).waitFor({state:"detached"});
+    await page.unroute(/\/sources\/profiles(?:\?platform=youtube)?$/);
     await page.getByRole("button",{name:"New connector",exact:true}).click();
     await page.getByLabel("Kind",{exact:true}).selectOption("rss");
     assert.equal(await page.getByLabel("Connector name",{exact:true}).count(),0);
@@ -286,6 +482,80 @@ async function waitUntil(check, description, timeout=30000) {
     assert.equal(twitter.definition.settings.accounts[0].video_max_bytes,12582912);
     assert.equal(twitter.definition.settings.accounts[0].backfill_days,1);
     assert.equal(twitter.definition.settings.accounts[0].monitoring_reason,"Fixture hardware specialist");
+    // Canonical source management uses the same real connector definitions.
+    // Cosmetic profile lookups must not contact live fixture accounts or
+    // websites; verify the endpoint row against deterministic metadata instead.
+    await page.route("**/sources/profiles",route=>route.fulfill({json:{pending:false,items:[
+      {platform:"twitter",locator:"https://x.com/fixture",display_name:"Fixture Public Name",description:"Public profile bio"},
+      {platform:"rss",locator:"https://example.org/feed",icon:"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aA3sAAAAASUVORK5CYII="}
+    ]}}));
+    await page.getByRole("button",{name:"Sources",exact:true}).click();
+    const sourcePage=page.locator("#sources-page");
+    const sourceCard=name=>sourcePage.locator(".source-directory-card").filter({
+      has:page.getByRole("heading",{name,exact:true})});
+    await sourceCard("@fixture").getByText("Fixture hardware specialist",{exact:true}).waitFor();
+    const profileRow=sourceCard("@fixture").locator(".source-directory-endpoint");
+    await profileRow.getByText("Fixture Public Name",{exact:true}).waitFor();
+    assert.equal(await profileRow.getByRole("img",{name:"X / Twitter",exact:true}).count(),1);
+    assert.equal(await profileRow.getByText("Public profile bio",{exact:true}).count(),1);
+    assert.equal(await profileRow.getByRole("link",{name:"https://x.com/fixture",exact:true}).count(),1);
+    await sourceCard("example.org").getByRole("img",{name:"Website favicon",exact:true}).waitFor();
+    assert.equal(await sourcePage.locator('#source-directory-options option[value="Fixture Public Name"]').count(),1);
+    await sourceCard("@fixture").getByRole("button",{name:"Edit",exact:true}).click();
+    const sourceEdit=sourcePage.locator(".source-directory-editor");
+    await sourceEdit.getByLabel("Name",{exact:true}).fill("Fixture analyst");
+    await sourceEdit.getByLabel("Type",{exact:true}).selectOption("person");
+    await sourceEdit.getByLabel("Aliases (one per line)",{exact:true}).fill("Alt Fixture");
+    await sourceEdit.getByLabel("Categories (one per line)",{exact:true}).fill("Macro\nCrypto");
+    await sourceEdit.getByRole("button",{name:"Save",exact:true}).click();
+    await sourceEdit.waitFor({state:"detached"});
+    assert.equal(await sourceCard("Fixture analyst").count(),2);
+    assert.equal(await sourceCard("Fixture analyst").first().locator(".status-title > .source-category-badge").count(),2);
+    assert.equal(await sourcePage.locator('#source-directory-options option[value="Alt Fixture"]').count(),1);
+    await sourcePage.locator(".source-category-name").filter({hasText:"Macro"}).dblclick();
+    const renameCategory=sourcePage.getByLabel("Rename category",{exact:true});
+    await renameCategory.fill("Global Macro");
+    await renameCategory.press("Enter");
+    await renameCategory.waitFor({state:"detached"});
+    assert.equal(await sourcePage.locator(".source-category-name").filter({hasText:"Global Macro"}).count(),1);
+    await sourcePage.getByLabel("Category",{exact:true}).selectOption("tag:global macro");
+    const selectedSource=sourceCard("Fixture analyst");
+    await selectedSource.getByRole("button",{name:"Merge",exact:true}).click();
+    const rssSource=cli("sources","list").items.find(s=>s.name==="example.org");
+    await sourceEdit.getByLabel("Source to merge",{exact:true}).selectOption(rssSource.id);
+    await sourceEdit.getByRole("button",{name:"Merge sources",exact:true}).click();
+    await sourceEdit.waitFor({state:"detached"});
+    await selectedSource.getByText("https://example.org/feed",{exact:true}).waitFor();
+    await sourcePage.getByLabel("Find a source",{exact:true}).fill("Alt Fixture");
+    assert.equal(await selectedSource.count(),1);
+    assert.equal(await sourcePage.locator("#source-directory-count").innerText(),"1 source · 2 configured endpoints");
+    const sourceId=cli("sources","list").items.find(s=>s.name==="Fixture analyst").id;
+    const librarySearch=page.waitForResponse(r=>r.url().includes("/library/search")&&r.request().postDataJSON()?.monitored_source===sourceId);
+    await selectedSource.getByRole("button",{name:"Library",exact:true}).click();
+    assert.equal((await librarySearch).status(),200);
+    await page.getByText("Source: Fixture analyst",{exact:true}).waitFor();
+    assert.ok(page.url().includes("monitored-source="+sourceId));
+    await page.getByRole("button",{name:"Clear source",exact:true}).click();
+    await page.locator("#library-source-scope").waitFor({state:"hidden"});
+    await page.getByRole("button",{name:"Sources",exact:true}).click();
+    const stagedSearch=page.waitForResponse(r=>r.url().includes("/staging?")&&new URL(r.url()).searchParams.get("monitored_source")===sourceId);
+    await selectedSource.getByRole("button",{name:"Staging",exact:true}).click();
+    assert.equal((await stagedSearch).status(),200);
+    await page.locator("#stage-source-label").filter({hasText:"Source: Fixture analyst"}).waitFor();
+    const auditSearch=page.waitForResponse(r=>r.url().includes("/staging/classifier-audit?")&&new URL(r.url()).searchParams.get("monitored_source")===sourceId);
+    await page.getByRole("button",{name:"Classifier audit",exact:true}).click();
+    assert.equal((await auditSearch).status(),200);
+    await page.getByRole("button",{name:"Clear source",exact:true}).click();
+    await page.locator("#stage-source-scope").waitFor({state:"hidden"});
+    await page.getByRole("button",{name:"Inbox",exact:true}).click();
+    await page.getByRole("button",{name:"Sources",exact:true}).click();
+    await selectedSource.waitFor();
+    await page.setViewportSize({width:390,height:844});
+    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth+1));
+    await page.setViewportSize({width:1280,height:900});
+    const withoutDirectory=definition=>({...definition,settings:{...definition.settings,accounts:definition.settings.accounts.map(({source_identity,monitoring_reason,...account})=>account)}});
+    assert.deepEqual(withoutDirectory(cli("connectors","list").items.find(x=>x.id===twitter.id).definition),withoutDirectory(twitter.definition));
+    await page.getByRole("button",{name:"Connectors",exact:true}).click();
     const twitterRow=page.locator("#connector-list>section").filter({has:page.getByRole("heading",{name:"X / Twitter",exact:true})});
     assert.ok(!(await page.locator("#connector-list").innerText()).includes("reference-twitter"));
     const networkStatus=twitterRow.locator('.connector-overview-grid > [aria-label="Network and polling status"]');
@@ -727,8 +997,8 @@ async function waitUntil(check, description, timeout=30000) {
       const activityChart=networkStatus.locator(".connector-activity");
       await activityChart.getByText("Discovery requests · last 24h",{exact:true}).waitFor();
       const chartTotals=activityChart.locator(".connector-activity-totals");
-      assert.equal(await chartTotals.getByText("8 OK",{exact:true}).count(),1);
-      assert.equal(await chartTotals.getByText("3 failed",{exact:true}).count(),1);
+      assert.equal(await chartTotals.getByText("8 requests OK",{exact:true}).count(),1);
+      assert.equal(await chartTotals.getByText("3 failed requests",{exact:true}).count(),1);
       assert.equal(await chartTotals.getByText("2 poll errors",{exact:true}).count(),1);
       assert.equal(await activityChart.locator(".connector-activity-column").last().getAttribute("aria-pressed"),"true");
       assert.equal(await activityChart.locator(".connector-activity-column[title]").count(),0);
@@ -859,7 +1129,7 @@ async function waitUntil(check, description, timeout=30000) {
       await page.unroute(progressPath);
     }
     await twitterRow.getByRole("button",{name:"Delete connector",exact:true}).click();
-    await page.locator("#undo-actions").getByRole("button",{name:"Undo",exact:true}).waitFor();
+    await page.locator('#undo-actions .undo-action[aria-label="Deleting connector"]').getByRole("button",{name:"Undo",exact:true}).waitFor();
     await page.locator("#status").filter({hasText:"Connector deleted."}).waitFor({timeout:45000});
     assert.equal(cli("connectors","list").items.some(x=>x.id==="reference-twitter"),false);
     await page.getByRole("button",{name:"Operations",exact:true}).click();
@@ -1454,7 +1724,7 @@ async function waitUntil(check, description, timeout=30000) {
     assert.equal(rows.length,1);
     assert.equal(rows[0].metadata.title,"Supplied text");
     await page.getByRole("button",{name:"Delete",exact:true}).click();
-    const undo=page.locator("#undo-actions").getByRole("button",{name:"Undo",exact:true});
+    const undo=page.locator('#undo-actions .undo-action[aria-label="Deleting Supplied text"]').getByRole("button",{name:"Undo",exact:true});
     await undo.waitFor();
     assert.equal(await page.locator("#library-action-dialog").isVisible(),false);
     assert.equal(cli("library","list").length,1);

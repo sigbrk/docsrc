@@ -14,7 +14,7 @@ from docsrc.acquisition.author_urls import YOUTUBE_CHANNEL_ID as CHANNEL_ID, YOU
 from docsrc.acquisition.native_io import conversion_budget
 from docsrc.core.admission_policy import PolicyOverride, SourcePolicy, legacy_override
 from docsrc.core.models import AcquisitionRequest, AdmissionPolicy, Artifact, DocumentMetadata, DocumentIdentity, fingerprint
-from .base import Config, Discovery, PollContext, PollResult
+from .base import Config, SourceMetadata, Discovery, PollContext, PollResult
 from .rss import ATOM, MAX_FEED, _bounded, _text, feed_nodes
 import xml.etree.ElementTree as ET
 
@@ -22,10 +22,13 @@ YT = "{http://www.youtube.com/xml/schemas/2015}"
 MEDIA = "{http://search.yahoo.com/mrss/}"
 VIDEO_ID = re.compile(r"[A-Za-z0-9_-]{11}")
 MAX_SEEN = 1000
+MAX_BACKFILL_UPLOADS = 15
 DEFAULT_CAPTION_DELAY = 30 * 3600
 MAX_PENDING_CURSOR_BYTES = 65536
 CAPTION_RETRY_WINDOW = timedelta(days=3)
 REPLAY_RETRY_WINDOW = timedelta(days=7)
+CAPTION_RETRY_BASE_SECONDS = 3600
+CAPTION_RETRY_MAX_SECONDS = 86400
 
 
 def channel_id(value: str) -> str:
@@ -40,24 +43,22 @@ def channel_key(value: str) -> str:
     return f"https://{HOST}/channel/{channel_id(value)}"
 
 
-class YouTubeChannel(Config):
+class YouTubeChannel(SourceMetadata):
     channel_id: str = Field(max_length=2048)
     enabled: bool = True
     priority: bool = False
     language: str | None = Field(default=None, max_length=32)
-    monitoring_reason: str = Field(default="", max_length=2048)
     admission: AdmissionPolicy | None = None
     policy: PolicyOverride | None = None
-    initial_mode: Literal["available", "from_now"] | None = None
+    initial_mode: Literal["available", "from_now", "backfill"] | None = None
+    # Day-based backfill remains readable for previously saved definitions.
+    backfill_days: int | None = Field(default=None, ge=1, le=90)
+    backfill_uploads: int | None = Field(default=None, ge=1, le=MAX_BACKFILL_UPLOADS, strict=True)
     poll_interval_seconds: int | None = Field(default=None, ge=300, le=604800)
 
     @property
     def author_url(self) -> str:
         return channel_key(self.channel_id)
-
-    @property
-    def backfill_days(self) -> None:
-        return None
 
     def resolve_policy(self, parent: SourcePolicy):
         return parent.resolve(self.policy if self.policy is not None else legacy_override(self.admission))
@@ -66,10 +67,12 @@ class YouTubeChannel(Config):
     def valid(self, info: ValidationInfo) -> YouTubeChannel:
         self.channel_id = (youtube_channel_locator(self.channel_id)
             if (info.context or {}).get("resolve_channel_urls") else channel_id(self.channel_id))
+        if (self.initial_mode == "backfill") != (self.backfill_days is not None):
+            raise ValueError("backfill requires a day count")
+        if self.backfill_uploads is not None and self.initial_mode != "available":
+            raise ValueError("upload-count backfill requires available initial collection")
         if self.language is not None and not CAPTION_LANGUAGE.fullmatch(self.language):
             raise ValueError("invalid caption language")
-        if any(ord(c) < 32 and c not in "\n\t\r" for c in self.monitoring_reason):
-            raise ValueError("invalid monitoring reason")
         return self
 
 
@@ -121,12 +124,58 @@ def _date(text: str) -> datetime:
     return date
 
 
+def caption_eligible_at(entry: dict, published: datetime, delay_seconds: int) -> datetime:
+    """One offset from publication; subsequent attempts use only retry pacing."""
+    if "retry_at" in entry:
+        stored = _date(entry["retry_at"])
+        # Older builds scheduled retries using the channel's (often 24 h)
+        # interval. The first deferred attempt has an exact recorded time,
+        # so repair its eligibility without guessing later attempt times.
+        if entry.get("attempt") == 1:
+            return min(stored, _date(entry["retry_started"]) + timedelta(seconds=caption_retry_seconds(1)))
+        return stored
+    return published + timedelta(seconds=delay_seconds)
+
+
+def caption_retry_seconds(attempt: int) -> int:
+    """Bounded exponential retry pacing, independent of the poll interval."""
+    return min(CAPTION_RETRY_MAX_SECONDS, CAPTION_RETRY_BASE_SECONDS * 2 ** min(attempt - 1, 5))
+
+
+def caption_queue(cursor: dict, delay_seconds: int, channel: str) -> list[dict]:
+    """Read-only owner status from the retained, bounded provider evidence."""
+    entries = cursor.get("pending", {})
+    if not isinstance(entries, dict):
+        return []
+    items = []
+    for sid, entry in entries.items():
+        # A corrupt entry must not prevent the owner from inspecting or
+        # deleting the connector. Poll validation still rejects corruption.
+        if not VIDEO_ID.fullmatch(sid) or not isinstance(entry, dict):
+            continue
+        try:
+            reason = entry.get("retry_kind", "initial_delay")
+            if reason not in {"initial_delay", "captions", "replay"}:
+                continue
+            node = ET.fromstring(entry["xml"])
+            if (node.tag != ATOM + "entry" or _text(node, YT + "videoId") != sid
+                    or _text(node, YT + "channelId") != channel or _text(node, ATOM + "id") != f"yt:video:{sid}"):
+                continue
+            eligible = caption_eligible_at(entry, _date(_text(node, ATOM + "published")), delay_seconds)
+        except (ValueError, TypeError, KeyError, AttributeError, ET.ParseError, OverflowError):
+            continue
+        title = _bounded(_text(node, ATOM + "title"), 4096) or f"YouTube video {sid}"
+        items.append((eligible, sid, {"title":title, "url":f"https://{HOST}/watch?v={sid}",
+                      "reason":reason, "eligible_at":eligible.isoformat(), "attempts":entry.get("attempt", 0)}))
+    return [item for _, _, item in sorted(items, key=lambda row: row[:2])]
+
+
 class YouTubeConnector:
     kind = "youtube"
     label = "YouTube channels"
     config_model = YouTubeSettings
     contract_version = 1
-    start_modes = ("from_now", "available")
+    start_modes = ("from_now", "backfill", "available")
 
     def hosts(self, config: YouTubeSettings) -> frozenset[str]:
         return frozenset({HOST})
@@ -182,7 +231,7 @@ class YouTubeConnector:
                     or _text(node, ATOM + "id") != f"yt:video:{sid}"):
                 raise ValueError("invalid YouTube feed entry identity")
 
-        delay = timedelta(seconds=config.caption_delay_seconds)
+        entries = []
         for node in nodes:
             sid = _text(node, YT + "videoId")
             validate_entry(node, sid)
@@ -190,30 +239,37 @@ class YouTubeConnector:
                 raise ValueError("duplicate YouTube feed entry identity")
             current.append(sid)
             published = _date(_text(node, ATOM + "published"))
+            entries.append((sid, node, published))
+        # Limit only the first poll. Sort verified publication timestamps
+        # rather than assuming the feed is in upload order.
+        count = channel.backfill_uploads if state is None else None
+        selected = ({sid for sid, _, _ in sorted(
+            (entry for entry in entries if entry[2] <= context.end),
+            key=lambda entry: entry[2], reverse=True)[:count]}
+            if count is not None else None)
+        for sid, node, published in entries:
             if published > context.end:
                 continue
-            if sid in seen or floor is not None and published < floor:
+            if sid in seen or (selected is not None and sid not in selected) or (floor is not None and published < floor):
                 recorded.append(sid)
                 continue
             if sid not in pending:
-                # Old entries encountered on an explicit initial backfill
-                # need not sit through another caption-generation delay.
-                observed = (published if state is None and context.initial_mode == "available"
-                            and published <= context.started_at - delay else context.started_at)
-                pending[sid] = {"observed_at": observed.isoformat(),
+                # Observation time is custody evidence, not the origin of
+                # the caption-generation delay. The upload timestamp governs
+                # first eligibility even after downtime or a late backfill.
+                pending[sid] = {"observed_at": context.started_at.isoformat(),
                                 "xml": ET.tostring(node, encoding="unicode")}
 
         # Retain delayed evidence even if the item rolls out of the Atom
         # window before the next poll. Only admitted entries become seen.
         for sid, entry in list(pending.items()):
-            if context.started_at < _date(entry["observed_at"]) + delay or (
-                    "retry_at" in entry and context.started_at < _date(entry["retry_at"])):
-                continue
             if len(discoveries) >= context.limits.items:
                 break
             node = ET.fromstring(entry["xml"])
             validate_entry(node, sid)
             published = _date(_text(node, ATOM + "published"))
+            if context.started_at < caption_eligible_at(entry, published, config.caption_delay_seconds):
+                continue
             url = f"https://{HOST}/watch?v={sid}"
             title = _bounded(_text(node, ATOM + "title"), 4096) or f"YouTube video {sid}"
             author = _bounded(_text(node, ATOM + "author/" + ATOM + "name"))
@@ -230,6 +286,11 @@ class YouTubeConnector:
             del pending[sid]
         gap = bool(state and (state["gap_detected"] or (state["last_ids"] and len(current) >= 15
                    and not set(current).intersection(state["last_ids"]))))
+        # Do not expand a count-limited initial backfill when older uploads
+        # reappear in subsequent feed windows. Already selected delayed
+        # entries remain in pending and are processed independently.
+        if selected is not None:
+            floor = context.end
         next_state = {"floor": floor.isoformat() if floor else None,
                       "seen": list(dict.fromkeys(recorded + seen))[:MAX_SEEN],
                       "last_ids": current, "gap_detected": gap, "pending": pending}
@@ -244,7 +305,7 @@ def retry_attempt(cursor: dict | None, sid: str) -> int:
 
 def defer_acquisition(cursor: dict, previous: dict | None, sid: str, request: AcquisitionRequest,
                       observed_at: datetime, published_at: str | None, now: datetime,
-                      *, replay: bool, interval_seconds: int, caption_delay_seconds: int) -> bool:
+                      *, replay: bool, caption_delay_seconds: int) -> bool:
     """Requeue a temporary caption/replay failure without pinning the author batch."""
     if "pending" not in cursor or not request.youtube_completed_only:
         return False
@@ -260,10 +321,11 @@ def defer_acquisition(cursor: dict, previous: dict | None, sid: str, request: Ac
     evidence = next((a for a in request.observation_assets if a.name == "youtube-entry.xml"), None)
     if evidence is None:
         return False
+    attempt = prior.get("attempt", 0) + 1
     entry = {"observed_at": prior.get("observed_at", observed_at.isoformat()),
-             "xml": evidence.data.decode(), "attempt": prior.get("attempt", 0) + 1,
+             "xml": evidence.data.decode(), "attempt": attempt,
              "retry_started": started.isoformat(), "retry_kind": kind,
-             "retry_at": (now + timedelta(seconds=max(3600, interval_seconds))).isoformat()}
+             "retry_at": (now + timedelta(seconds=caption_retry_seconds(attempt))).isoformat()}
     updated = {**cursor, "seen": [v for v in cursor["seen"] if v != sid],
                "pending": {**cursor["pending"], sid: entry}}
     if len(json.dumps(updated, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode()) > MAX_PENDING_CURSOR_BYTES:

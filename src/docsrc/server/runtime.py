@@ -32,6 +32,7 @@ from .local import DESCRIPTOR,SOCKET,LocalServer,private_file
 from .http import HttpServer
 from .capture import acquire_pending_capture_steps
 from .address import listener_address
+from .source_profiles import SourceProfileCache
 
 
 class WriterDispatch:
@@ -186,6 +187,7 @@ class Application:
     authentication: str
     semantic_scheduler: object | None = None
     connector_heartbeat: SchedulerHeartbeat=field(default_factory=SchedulerHeartbeat)
+    source_profiles: SourceProfileCache=field(default_factory=SourceProfileCache)
 
 
 def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: str | None=None,
@@ -327,6 +329,7 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
                 listener.join()
             if http is not None:
                 http.server_close()
+            app.source_profiles.close()
             if local is not None:
                 local.server_close()
                 private_file(socket_path,socket_file=True)
