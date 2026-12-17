@@ -669,6 +669,7 @@ async function assertConnectorPanels(group,watchList){
     await page.getByLabel("Kind",{exact:true}).selectOption("rss");
     assert.equal(await page.getByLabel("Connector name",{exact:true}).count(),0);
     await page.getByLabel("Feed URL",{exact:true}).fill("https://example.org/feed");
+    await page.locator("#connector-editor").getByText("Author policies",{exact:true}).click();
     await page.getByRole("button",{name:"Add author policy",exact:true}).click();
     await page.locator("#connector-editor").getByLabel("Author",{exact:true}).fill("Fixture author");
     await page.getByLabel("Author processing",{exact:true}).selectOption("automatic");

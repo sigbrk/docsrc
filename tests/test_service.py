@@ -955,7 +955,7 @@ serve(state,0,authentication="required")
         self.assertEqual(self.http("GET","/api/v2/connectors",headers=self.bearer())[0],403)
         self.login()
         catalogue=self.owner_call("GET","/api/v2/connectors")
-        self.assertEqual({k["kind"] for k in catalogue["kinds"]},{"rss","pubmed","twitter","youtube"})
+        self.assertEqual({k["kind"] for k in catalogue["kinds"]},{"rss","pubmed","twitter","youtube","substack"})
         heartbeat=self.owner_call("GET","/api/v2/connectors/status")["scheduler"]
         self.assertEqual(set(heartbeat),{"last_check","last_completed_check","checking","delayed","error_code"})
         self.assertFalse(heartbeat["delayed"])
