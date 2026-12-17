@@ -3,15 +3,18 @@ from datetime import timedelta
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
+import xml.etree.ElementTree as ET
 
 from docsrc.connectors.base import ScheduleDefinition
 from docsrc.connectors.registry import validate
-from docsrc.connectors.rss import RSSConnector, RSSSettings
+from docsrc.connectors.rss import RSSConnector, RSSSettings, CONTENT
 from docsrc.connectors.scheduler import Scheduler
-from docsrc.connectors.substack import SubstackConnector, SubstackSettings
+from docsrc.connectors.substack import (SubstackConnector, SubstackSettings,
+    LIKELY_PAID_PREVIEW, likely_paid_preview)
 from docsrc.core import source_directory
 from docsrc.core.commands import LOCAL_OWNER
-from docsrc.core.catalog import Catalog
+from docsrc.core.catalog import Catalog, Selection
 from docsrc.core.installation import initialize, open_installation
 from docsrc.core.library import Library
 from docsrc.core.staging import Staging
@@ -22,7 +25,105 @@ A = HOME + "/feed"
 B = "https://other.example/feed"
 
 
+POST = HOME + "/p/example"
+
+
+def preview_feed(html: str, *, key: str = "1", description: str = "") -> bytes:
+    root = ET.Element("rss")
+    item = ET.SubElement(ET.SubElement(root, "channel"), "item")
+    for field, text in [("guid", key), ("link", POST), ("title", "Example post"),
+                        ("description", description), (CONTENT + "encoded", html)]:
+        ET.SubElement(item, field).text = text
+    return ET.tostring(root, encoding="utf-8")
+
+
 class SubstackTest(unittest.TestCase):
+    def test_paid_preview_heuristic_positive_only(self):
+        cta = f'<p><a href="{POST}">Read more</a></p>'
+        samples = [
+            ("<p>Excerpt</p>" + cta, True),
+            (f'<p>Long preview</p><p><a href="{POST}?utm_source=rss"><b>Read</b> more</a></p>', True),
+            ('<a href="/p/example/">Read more</a>\n', True),
+            ("<p>Short but complete.</p>", False),
+            ("<p>Read more</p>", False),
+            (cta + "<p>Continues after the link.</p>", False),
+            (cta + '<img src="https://example.org/image.png">', False),
+            (f'<a href="{HOME}/p/another">Read more</a>', False),
+            ('<a href="https://different.example/p/example">Read more</a>', False),
+            ('<a href="#">Read more</a>', False),
+            (f'<a href="{POST}">Subscribe</a>', False),
+            (f'<script>{cta}</script>', False),
+            (f'<div hidden>{cta}</div>', False),
+        ]
+        for body, expected in samples:
+            with self.subTest(body=body):
+                raw = preview_feed(body)
+                node = ET.fromstring(raw).find("channel/item")
+                self.assertEqual(likely_paid_preview(node, POST), expected)
+                sub = SubstackConnector().poll(SubstackSettings(endpoint=HOME), context(lambda *_:raw))
+                rss = RSSConnector().poll(RSSSettings(endpoint=A), context(lambda *_:raw))
+                self.assertEqual(sub.items[0].intake_tags, (LIKELY_PAID_PREVIEW,) if expected else ())
+                self.assertEqual(rss.items[0].intake_tags, ())
+                self.assertEqual(sub.items[0].identity,rss.items[0].identity)
+                self.assertEqual(sub.items[0].revision_key,rss.items[0].revision_key)
+        # A description/teaser alone is not a reliable body marker.
+        raw = preview_feed("", description=cta)
+        self.assertFalse(likely_paid_preview(ET.fromstring(raw).find("channel/item"),POST))
+
+    def test_preview_labels_are_durable_and_replay_safe(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state,notes=Path(tmp)/"state",Path(tmp)/"notes"
+            initialize(state,notes)
+            body=f'<p>Excerpt</p><p><a href="{POST}">Read more</a></p>'
+            raw=preview_feed(body)
+            with open_installation(state) as (i,db):
+                lib=Library(i,db)
+                scheduler=Scheduler(lib,clock=lambda:NOW,get=lambda *_:raw)
+                config=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="substack",
+                    initial_mode="available", settings={"feeds":[{"endpoint":HOME}]}))
+                # An item discovered before classification was introduced
+                # does not conflict with the same immutable revision now.
+                with patch.object(SubstackConnector,"intake_tags",return_value=()):
+                    first=scheduler.poll(LOCAL_OWNER,config["id"])
+                    self.assertEqual(first["counts"],{"replayed":0,"staged":1})
+                replay=scheduler.poll(LOCAL_OWNER,config["id"])
+                self.assertIsNone(replay["error_code"],replay)
+                self.assertEqual(replay["counts"],{"replayed":1})
+                raw=preview_feed(body,key="2")
+                result=scheduler.poll(LOCAL_OWNER,config["id"])
+                self.assertEqual(result["counts"],{"replayed":0,"staged":1})
+                outputs=[item["outputs"][0]["metadata"]["tags"]
+                         for item in Staging(lib).list(LOCAL_OWNER)["items"]]
+                self.assertCountEqual(outputs,[[],[LIKELY_PAID_PREVIEW]])
+
+    def test_preview_labels_on_link_acquisition_and_save(self):
+        body=f'<p>Excerpt</p><p><a href="{POST}">Read more</a></p>'
+        raw=preview_feed(body)
+        for acquisition in ("provider_record","fetch_link","bookmark_link"):
+            with self.subTest(acquisition=acquisition), tempfile.TemporaryDirectory() as tmp:
+                state,notes=Path(tmp)/"state",Path(tmp)/"notes"
+                initialize(state,notes)
+                with open_installation(state) as (i,db):
+                    lib=Library(i,db)
+                    scheduler=Scheduler(lib,clock=lambda:NOW,get=lambda *_:raw)
+                    # Do not retrieve pages: check the frozen staged link
+                    # request and an auto-saved feed record.
+                    settings={"endpoint":HOME,"acquisition":acquisition}
+                    if acquisition=="provider_record":
+                        settings["admission"]="auto_save"
+                    config=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="substack",
+                        initial_mode="available",settings=settings))
+                    result=scheduler.poll(LOCAL_OWNER,config["id"])
+                    self.assertIsNone(result["error_code"],result)
+                    if acquisition=="provider_record":
+                        result=Catalog(lib).search(LOCAL_OWNER,Selection(tags=(LIKELY_PAID_PREVIEW,)))
+                        self.assertEqual(result["total"],1)
+                        self.assertEqual(result["items"][0]["metadata"]["tags"],[LIKELY_PAID_PREVIEW])
+                    else:
+                        item=Staging(lib).list(LOCAL_OWNER)["items"][0]
+                        self.assertEqual(item["input"]["tags"],[LIKELY_PAID_PREVIEW])
+
+
     def test_publication_normalization_and_duplicates(self):
         result, adapter, config = validate(ScheduleDefinition(kind="substack",
             settings={"feeds":[{"endpoint":HOME},{"endpoint":B}]}))

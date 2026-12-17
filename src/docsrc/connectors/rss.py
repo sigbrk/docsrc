@@ -200,6 +200,10 @@ class RSSConnector:
     def hosts(self, config: RSSSettings) -> frozenset[str]:
         return frozenset(urlsplit(feed.endpoint).hostname or "" for feed in config.feeds)
 
+    def intake_tags(self, node: ET.Element, metadata: DocumentMetadata) -> tuple[str, ...]:
+        """Provider-specific annotations, separate from verified feed metadata."""
+        return ()
+
     def poll(self, config: RSSSettings, context: PollContext) -> PollResult:
         if len(config.feeds) != 1:
             raise ValueError("each RSS poll requires one selected feed")
@@ -274,7 +278,8 @@ class RSSConnector:
                     (feed_evidence,))
             discoveries.append(Discovery(key, revision, context.started_at, identity, metadata,
                 admission, item, "retracted" if retracted else "upsert", artifact.digest,
-                resolved_policy=policy,author_key=author_key))
+                resolved_policy=policy,author_key=author_key,
+                intake_tags=self.intake_tags(node, metadata) if not retracted else ()))
         cursor = {"baseline_ids": sorted(baseline)}
         if old_baseline:
             cursor["baseline"] = sorted(old_baseline)

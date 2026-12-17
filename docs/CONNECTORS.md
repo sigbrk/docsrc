@@ -147,6 +147,8 @@ Connectors → Substack is a separate provider kind (e.g. `reference-substack`) 
 
 No subscriber credentials, private feeds, archive enumeration or authenticated article extraction are implemented. Feed records remain previews, not verified complete articles; retrieval of a linked article uses the existing public acquisition path. Public monitoring works with the backend alone. RSS and Substack records for the same feed URL and GUID share document identity; do not configure the same publication under both connectors. Existing RSS memberships are not automatically moved. Explicitly curated feed author examples are shared by exact byline across RSS and Substack; automatic feedback stays scoped to each original connector and feed.
 
+Substack does not document an RSS paid/free field. For newly discovered revisions, a final visible “Read more” hyperlink in `content:encoded` returning to the same article is a best-effort paid-preview signal. Docsrc adds `substack/likely-paid-preview` to the staged or saved metadata (including link-acquisition requests) and labels it in the inbox. This is not proof of subscription status, and no marker means unknown, not free. It does not change admission, acquisition, identity, replay or coverage. Existing receipts are not relabeled; exact XML evidence remains available for future verified access decisions.
+
 The future authenticated implementation can add authorized acquisition to this connector without replacing the public watch list or resetting checkpoints. It must establish verified post-ID/GUID or canonical URL aliases before reconciling RSS records with extension captures; no cross-acquisition identity inference or paid-content coverage is promised by public monitoring.
 
 ## Twitter author connector

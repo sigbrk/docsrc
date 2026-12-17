@@ -121,6 +121,9 @@ class Discovery:
     author_key: str | None = None
     post_type: Literal["post","reply"] | None = None
     discovery_context: dict | None = None
+    # Derived intake labels are not immutable provider metadata. Apply only
+    # to new frozen admissions, never to the provider revision binding.
+    intake_tags: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not (self.provider_item_id and self.revision_key

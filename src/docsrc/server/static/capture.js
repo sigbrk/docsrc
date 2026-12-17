@@ -4610,6 +4610,9 @@ function stageCard(item){
     item.outputs?.[0]?.metadata?.title||item.input?.locator||item.input?.file?.name||"Staged source";
   const titleRow=sourceTitle(main,title,tweet&&(tweet.reply_to||tweet.is_reply)?["Reply"]:[]);
   stageStatus(titleRow,item,main);
+  if(item.input?.tags?.includes("substack/likely-paid-preview")||
+     item.outputs?.some(output=>output.metadata?.tags?.includes("substack/likely-paid-preview")))
+    badge(titleRow,"Likely paid preview","warn").title="Substack public RSS ended with a link to read the rest. Access is not verified.";
   deliveryBadges(titleRow,item.delivery,item.forwarding_approved||item.state==="forwarded");
   if(item.archival_review_requested||item.forwarding_approved)archivalReviewBadge(titleRow,item.archival_review_resolved);
   const count=item.output_count>1?item.output_count+" documents":null;

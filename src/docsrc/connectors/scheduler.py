@@ -1172,16 +1172,24 @@ class Scheduler:
             policy_snapshot={"policy":policy.model_dump(mode="json"),"monitoring_reason":lease.monitoring_reason if lease.monitoring_reason is not None else item.monitoring_reason,**origin}
             policy_key=fingerprint(policy_snapshot)
             policies.setdefault(policy_key,policy_snapshot)
-            if isinstance(item.input,DocumentPacket):
-                plan,parts=encode_packets((item.input,))
+            # Provider-derived labels are prospective intake metadata, not a
+            # change to previously observed immutable provider revisions.
+            value=item.input
+            if item.intake_tags:
+                if isinstance(value,DocumentPacket):
+                    value=replace(value,metadata=replace(value.metadata,tags=(*value.metadata.tags,*item.intake_tags)))
+                else:
+                    value=replace(value,tags=(*value.tags,*item.intake_tags))
+            if isinstance(value,DocumentPacket):
+                plan,parts=encode_packets((value,))
                 payload={"kind":"packet","packet":plan[0]}
             else:
-                profile=validate_request(item.input)
+                profile=validate_request(value)
                 # Automatic recurring retrieval is a bounded URL acquisition,
                 # never local files, paid vision or nested multi-output feeds.
-                if item.input.file is not None or item.input.vision_model is not None or profile in MULTI_PROFILES:
+                if value.file is not None or value.vision_model is not None or profile in MULTI_PROFILES:
                     raise ValueError("unsupported recurring locator acquisition profile")
-                plan,parts=encode_request(item.input)
+                plan,parts=encode_request(value)
                 payload={"kind":"request","request":plan}
             blobs.update(parts)
             # Keep the same item key and frozen request IDs on retries.
