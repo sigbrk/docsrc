@@ -556,6 +556,9 @@ async function waitUntil(check, description, timeout=30000) {
     await secondAuthor.locator(".connector-author-policy").filter({hasText:/Review · Archive everything · Delivery allowed$/}).waitFor();
     await firstAuthor.locator(".connector-author-policy").filter({hasText:/Automatic · Archive all relevant documents · Delivery allowed$/}).waitFor();
     await secondAuthor.getByRole("button",{name:"Pause author",exact:true}).click();
+    const pausedAuthors=twitterRow.locator("details.paused-authors");
+    await pausedAuthors.locator("summary").filter({hasText:"Paused authors (1)"}).waitFor();
+    if(!await pausedAuthors.evaluate(el=>el.open))await pausedAuthors.locator("summary").click();
     await secondAuthor.getByRole("button",{name:"Resume author",exact:true}).waitFor();
     await secondAuthor.getByRole("button",{name:"Edit",exact:true}).click();
     const pausedEditor=secondAuthor.locator(".connector-inline-editor");
