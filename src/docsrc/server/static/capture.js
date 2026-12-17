@@ -31,14 +31,14 @@ function sessionDetails(session) {
   field("trusted-warning").hidden=session.authentication!=="trusted"||["127.0.0.1","localhost"].includes(location.hostname);
 }
 function requireSignIn(message="Your session is no longer valid. Sign in again to continue.") {
-  closeLibraryAction();sessionSuspended=true;cancelPendingUndo();
+  closeLibraryAction();closeSourceMenu();sessionSuspended=true;cancelPendingUndo();
   field("dashboard").hidden=true;field("login-brand").hidden=false;
   field("reconnect-card").hidden=true;field("connect").hidden=false;
   field("notice").classList.remove("error");
   field("status").textContent=message;
 }
 function requireReconnect(message,reload=false) {
-  closeLibraryAction();sessionSuspended=true;cancelPendingUndo();
+  closeLibraryAction();closeSourceMenu();sessionSuspended=true;cancelPendingUndo();
   field("dashboard").hidden=true;field("login-brand").hidden=false;field("connect").hidden=true;
   field("reconnect-card").hidden=false;field("reconnect-message").textContent=message;
   field("reconnect").textContent=reload?"Reload workspace":"Retry connection";
@@ -810,6 +810,7 @@ function rememberNavigation() {
 async function showPage(page) {
   if(!selectedCollection)return;
   if(libraryBatchBusy||stageActionBusy)throw Error("Finish the batch operation before navigating.");
+  closeSourceMenu();
   if(activePage==="staging-page"&&page!=="staging-page"){
     ++stageGeneration;stageListBusy=false;resetStagePagination();
   }
@@ -3221,7 +3222,7 @@ function stageStatus(panel,item,progressParent){
     const progress=append(progressParent,"progress","");progress.className="stage-progress";progress.setAttribute("aria-label",label);
   }
 }
-function stageKey(item){return JSON.stringify([item.candidate_id,item.state,item.retrieval,item.revision,item.auto_acquire,!!item.tweet_preview,!!item.forwarding_approved,item.delivery??null,!!item.archival_review_requested,!!item.archival_review_resolved,item.classifications??[]]);}
+function stageKey(item){return JSON.stringify([item.candidate_id,item.state,item.retrieval,item.revision,item.auto_acquire,!!item.tweet_preview,!!item.forwarding_approved,item.delivery??null,!!item.archival_review_requested,!!item.archival_review_resolved,item.classifications??[],item.preference_sources??[]]);}
 function showAdmissionAssessment(parent,item){
   const value=item.classifications?.[0];
   if(!value||["classifier_disabled","archive_all_bypasses_classifier"].includes(value.reason))return;
@@ -3371,6 +3372,237 @@ function archivalReviewBadge(parent,resolved=false){
   badge(parent,"Archival review requested"+(resolved?" (resolved)":""),resolved?"neutral":"warn").title=
     "Only permanent archival was sent to review; delivery is independent.";
 }
+// Preference mutations are independent of review, classifier feedback and
+// the candidate revision. Resolve only the receipt's connector generation.
+let activeSourceMenu=null,sourcePreferenceBusy=false;
+function sourcePreferenceState(status,target){
+  const item=status.items.find(i=>i.generation===target.generation&&i.definition.kind===target.kind);
+  if(!item)return null;
+  const definition=editableConnectorDefinition(item),settings=definition.settings;
+  const defaults=status.classifier?.config?.defaults;
+  if(!defaults)throw Error("Collection policy is unavailable.");
+  const parent=connectorPolicy(definition,defaults);
+  let source=null,stats=null,override,label,scope;
+  if(target.kind==="twitter"){
+    source=settings.accounts.find(a=>a.author_url.toLowerCase()===target.author_key?.toLowerCase());
+    if(!source)return null;
+    stats=item.authors?.find(a=>a.author_url.toLowerCase()===source.author_url.toLowerCase());
+    override=source.policy??legacySourcePolicy(source.admission);
+    label="@"+source.author_url.split("/").pop();scope="X author";
+  }else if(target.kind==="rss"){
+    if(target.author_key){
+      // RSS has an author-policy key only for a single verified feed author.
+      if(new TextEncoder().encode(target.author_key).length>256||/[\x00-\x1f]/.test(target.author_key))return null;
+      override=settings.author_overrides?.[target.author_key]??legacySourcePolicy(settings.author_policies?.[target.author_key]);
+      label=target.author_key;scope="RSS feed author";
+    }else{
+      override=connectorOverrides(definition);label=settings.endpoint;scope="Entire RSS feed";
+      stats=item;
+    }
+  }else if(target.kind==="pubmed"){
+    override=connectorOverrides(definition);label=settings.query;scope="Entire PubMed connector";stats=item;
+  }else return null;
+  const wholeConnector=target.kind==="pubmed"||target.kind==="rss"&&!target.author_key;
+  const policy=wholeConnector?parent:resolveSourcePolicy(parent,override);
+  const isPolicy=field=>["archive","delivery_enabled"].includes(field);
+  function raw(field){
+    if(isPolicy(field))return override[field]??null;
+    if(field==="reply_criteria")return source.reply_criteria||"selective";
+    return source[field]!==false;
+  }
+  const effective=field=>isPolicy(field)?policy[field]:raw(field);
+  function updated(field,value){
+    if(isPolicy(field)){
+      const next={...override,[field]:value};
+      if(wholeConnector)return {...definition,policy:hasConnectorOverrides(next)?next:null};
+      if(target.kind==="rss"){
+        const overrides={...settings.author_overrides};
+        if(!hasConnectorOverrides(next))delete overrides[target.author_key];else overrides[target.author_key]=next;
+        return {...definition,settings:{...settings,author_overrides:overrides}};
+      }
+      return {...definition,settings:{...settings,accounts:settings.accounts.map(a=>a===source?
+        {...a,policy:hasConnectorOverrides(next)?next:null}:a)}};
+    }
+    if(!source||!["enabled","include_replies","reply_criteria"].includes(field))throw Error("Unsupported source preference.");
+    return {...definition,settings:{...settings,accounts:settings.accounts.map(a=>a===source?{...a,[field]:value}:a)}};
+  }
+  return {item,target,definition,source,stats,policy,label,scope,raw,effective,updated};
+}
+function closeSourceMenu({focus=false}={}){
+  const open=activeSourceMenu;if(!open)return;
+  activeSourceMenu=null;open.observer?.disconnect();open.trigger.setAttribute("aria-expanded","false");
+  if(open.menu.matches(":popover-open"))open.menu.hidePopover();
+  open.menu.remove();
+  if(focus&&open.trigger.isConnected)open.trigger.focus({preventScroll:true});
+}
+function positionSourceMenu(open){
+  if(activeSourceMenu!==open)return;
+  if(!open.trigger.isConnected||activePage!=="staging-page"){closeSourceMenu();return;}
+  const rect=open.trigger.getBoundingClientRect(),menu=open.menu,gap=8;
+  const below=window.innerHeight-rect.bottom-gap*2,above=rect.top-gap*2;
+  const down=below>=Math.min(menu.scrollHeight+2,640)||below>=above;
+  menu.style.maxHeight=Math.max(80,Math.min(640,down?below:above))+"px";
+  menu.style.left=Math.max(gap,Math.min(rect.right-menu.offsetWidth,window.innerWidth-menu.offsetWidth-gap))+"px";
+  menu.style.top=(down?Math.max(gap,rect.bottom+gap):Math.max(gap,rect.top-gap-menu.offsetHeight))+"px";
+}
+window.addEventListener("resize",()=>closeSourceMenu());
+document.addEventListener("scroll",event=>{
+  if(activeSourceMenu&&!(event.target instanceof Node&&activeSourceMenu.menu.contains(event.target)))closeSourceMenu();
+},true);
+function sourceRate(value){
+  const lowerBound=value.unattributed?"≥":"";
+  return lowerBound+formatNumber(value.accepted)+" / "+formatNumber(value.discovered)+
+    (value.discovered?" ("+lowerBound+Math.round(100*value.accepted/value.discovered)+"%)":"");
+}
+async function visitSourcePreferences(target){
+  closeSourceMenu();
+  if(target.kind==="twitter"){
+    connectorAuthorFilters.set(target.generation,"all");
+    openPausedAuthors.add(target.generation);
+  }
+  await showPage("connectors-page");
+  const connector=[...field("connector-list").querySelectorAll("[data-generation]")].find(r=>r.dataset.generation===target.generation);
+  const row=target.kind==="twitter"?[...connector?.querySelectorAll("[data-author]")||[]].find(r=>r.dataset.author.toLowerCase()===target.author_key.toLowerCase()):connector;
+  if(!row)throw Error("The monitored source is no longer configured.");
+  const paused=row.closest("details.paused-authors");
+  if(paused)paused.open=true;
+  const edit=row.querySelector(".author-edit-trigger,.panel-toggle");
+  row.scrollIntoView({block:"start",behavior:"auto"});
+  if(target.kind==="rss"&&target.author_key&&edit){
+    if(edit.getAttribute("aria-expanded")!=="true")edit.click();
+    const author=[...row.querySelectorAll('.provider-row input[aria-label="Author"]')].find(
+      input=>input.value.toLowerCase()===target.author_key.toLowerCase());
+    if(author){author.scrollIntoView({block:"center"});author.focus({preventScroll:true});return;}
+  }
+  edit?.focus({preventScroll:true});
+}
+async function mutateSourcePreference(target,field,expected,value,{effective,archive,replies,scope=undoScope()}={}){
+  if(sourcePreferenceBusy||authorSaveBusy)throw Error("Another source preference is being saved. Try again.");
+  sourcePreferenceBusy=true;
+  try{
+    const status=await call("/api/v2/connectors/status");
+    if(scope!==undoScope()||sessionSuspended)throw Error("Collection changed.");
+    const current=sourcePreferenceState(status,target);
+    if(!current)throw Error("The monitored source is no longer configured.");
+    if(current.raw(field)!==expected||(effective!==undefined&&current.effective(field)!==effective)||
+      (archive!==undefined&&current.policy.archive!==archive)||(replies!==undefined&&current.raw("include_replies")!==replies))
+      throw Error("Source preferences changed. Reopen the menu and check current settings.");
+    if(field==="include_replies"&&current.stats?.window_begin)
+      throw Error("Finish the author's open polling window before changing reply discovery.");
+    const saved=await call("/api/v2/connectors/configure",{
+      definition:current.updated(field,value),revision:editableConnectorRevision(current.item)});
+    if(scope!==undoScope()||sessionSuspended)return null;
+    ++connectorStatusLoad;
+    connectorItems=connectorItems.map(i=>i.generation===saved.generation?saved:i);
+    if(activePage==="connectors-page")try{await refreshConnectors();}catch{/* saved result is authoritative */}
+    return {saved,label:current.label};
+  }finally{sourcePreferenceBusy=false;}
+}
+async function changeSourcePreference(state,key,value,label){
+  const scope=undoScope(),old=state.raw(key);
+  closeSourceMenu({focus:true});
+  const guards={scope,effective:state.effective(key)};
+  if(key==="reply_criteria"){guards.archive=state.policy.archive;guards.replies=state.raw("include_replies");}
+  const result=await mutateSourcePreference(state.target,key,old,value,guards);
+  if(!result)return;
+  const text=result.saved.pending_configuration?"Source preference queued":"Source preference updated";
+  field("status").textContent=text+" · "+result.label+" · "+label;
+  // The inverse is fenced to this one field. Other source edits and
+  // collection/connector inheritance remain intact, even across reload.
+  queuePendingAction(text+" · "+result.label+" · "+label,[],"source_preference_undo",
+    {target:state.target,field:key,expected:value,value:old,page:"connectors-page"},{undo:true});
+}
+function renderSourceMenu(open,states,selected=states.length===1?0:null){
+  if(activeSourceMenu!==open||!open.trigger.isConnected){if(activeSourceMenu===open)closeSourceMenu();return;}
+  const menu=open.menu;menu.replaceChildren();
+  if(!states.length){quietText(menu,"This source is no longer configured.");positionSourceMenu(open);return;}
+  if(states.length>1){
+    // A shared candidate can have multiple original receipts. Never pick an
+    // author implicitly; let the operator choose the exact source first.
+    const label=append(menu,"label","Monitored source");
+    const select=append(label,"select","");select.setAttribute("aria-label","Monitored source");
+    const placeholder=new Option("Choose monitored source","");placeholder.disabled=true;select.append(placeholder);
+    states.forEach((state,index)=>select.append(new Option(state.label+" · "+state.scope,String(index))));
+    select.value=selected===null?"":String(selected);select.onchange=()=>renderSourceMenu(open,states,Number(select.value));
+    if(selected===null){positionSourceMenu(open);return;}
+  }
+  const state=states[selected];
+  const heading=append(menu,"div","");heading.className="source-preference-heading";
+  append(heading,"strong",state.label);quietText(heading,state.scope+" · "+(state.policy.admission==="review"?"Manual approval":"Automatic"));
+  if(state.item.pending_configuration)quietText(heading,"Configuration queued").classList.add("warning-text");
+  if(state.stats?.acceptance){
+    const stats=append(menu,"dl","");stats.className="source-preference-stats";
+    for(const [label,value] of [["Accepted",state.stats.acceptance],["Posts",state.stats.acceptance.by_post_type?.post],
+      ["Replies",state.stats.acceptance.by_post_type?.reply]])if(value){
+      append(stats,"dt",label);append(stats,"dd",sourceRate(value));
+    }
+    stats.title="Accepted / discovered; includes items awaiting review in the denominator.";
+  }
+  const group=(label,current)=>{
+    const area=append(menu,"div","");area.className="source-preference-group";
+    append(area,"strong",label);if(current)quietText(area,current);return area;
+  };
+  const action=(area,label,field,value,disabled=false,title="")=>{
+    const b=button(area,label,()=>changeSourcePreference(state,field,value,label),"quiet");
+    b.disabled=disabled||sourcePreferenceBusy;if(title)b.title=title;return b;
+  };
+  const archive=group("Archival",archiveChoices.find(([key])=>key===state.policy.archive)?.[1]);
+  if(state.policy.archive!=="relevant_and_durable")
+    action(archive,archiveChoices.find(([key])=>key==="relevant_and_durable")[1],"archive","relevant_and_durable");
+  if(state.policy.archive!=="none")action(archive,archiveChoices.find(([key])=>key==="none")[1],"archive","none");
+  if(state.source){
+    const enabled=state.raw("include_replies"),mode=state.raw("reply_criteria"),all=state.policy.archive==="all";
+    const replies=group("Replies",enabled?(all?"Yes":humanLabel(mode)):(all?"No":"Disabled"));
+    const locked=!!state.stats?.window_begin;
+    action(replies,enabled?"Disable replies":"Enable replies","include_replies",!enabled,locked,
+      locked?"Finish the author's open polling window before changing reply discovery.":"");
+    if(locked)quietText(replies,"Reply collection is locked until the current polling window finishes.");
+    if(enabled&&!all)action(replies,mode==="normal"?"Use selective replies":"Use normal replies","reply_criteria",mode==="normal"?"selective":"normal");
+  }
+  const delivery=group("Delivery",state.policy.delivery_enabled?"Delivery allowed":"No delivery");
+  action(delivery,state.policy.delivery_enabled?"Disable automatic delivery":"Enable automatic delivery","delivery_enabled",!state.policy.delivery_enabled);
+  if(state.source){
+    const monitoring=group("Monitoring",state.source.enabled===false?"Paused":"Enabled");
+    action(monitoring,state.source.enabled===false?"Resume author":"Pause author","enabled",state.source.enabled===false);
+  }
+  const settings=append(menu,"div","");settings.className="source-preference-group";
+  button(settings,state.source?"Author statistics & settings":state.target.kind==="pubmed"?"Connector statistics & settings":
+    state.target.author_key?"Feed author settings":"Feed statistics & settings",()=>visitSourcePreferences(state.target),"quiet");
+  quietText(settings,"Changes future processing. Existing decisions are unchanged.").classList.add("source-preference-note");
+  positionSourceMenu(open);
+}
+async function openSourceMenu(trigger,targets){
+  if(activeSourceMenu?.trigger===trigger){closeSourceMenu({focus:true});return;}
+  closeSourceMenu();
+  const menu=append(document.body,"div","");menu.className="source-preference-popover";
+  menu.setAttribute("popover","auto");menu.setAttribute("role","group");menu.setAttribute("aria-label","Source preferences");
+  menu.tabIndex=-1;
+  const open={trigger,menu};activeSourceMenu=open;trigger.setAttribute("aria-expanded","true");
+  open.observer=new MutationObserver(()=>{if(activeSourceMenu===open&&!trigger.isConnected)closeSourceMenu();});
+  open.observer.observe(field("results"),{childList:true,subtree:true});
+  menu.addEventListener("toggle",event=>{if(event.newState==="closed"&&activeSourceMenu===open)closeSourceMenu();});
+  quietText(menu,"Loading source preferences…");menu.showPopover();positionSourceMenu(open);
+  try{
+    const status=await call("/api/v2/connectors/status");
+    if(activeSourceMenu!==open)return;
+    const states=targets.map(target=>sourcePreferenceState(status,target)).filter(Boolean);
+    renderSourceMenu(open,states);
+    if(activeSourceMenu===open)menu.focus({preventScroll:true});
+  }catch(error){
+    if(activeSourceMenu!==open)return;
+    menu.replaceChildren();quietText(menu,error.message);
+    button(menu,"Retry",()=>{closeSourceMenu();return openSourceMenu(trigger,targets);});
+    positionSourceMenu(open);
+  }
+}
+function addSourcePreferences(head,item){
+  if(!item.preference_sources?.length)return;
+  head.classList.add("has-source-preferences");
+  const trigger=button(head,"⋯",()=>openSourceMenu(trigger,item.preference_sources),"source-preference-trigger");
+  trigger.setAttribute("aria-label","Source preferences");trigger.setAttribute("aria-expanded","false");
+  trigger.title="Source preferences";
+}
+
 function stageCard(item){
   const row=document.createElement("section");row.className="stage-card";row.dataset.candidate=item.candidate_id;
   const head=append(row,"div","");head.className="stage-card-header";
@@ -3390,6 +3622,7 @@ function stageCard(item){
   if(item.archival_review_requested||item.forwarding_approved)archivalReviewBadge(titleRow,item.archival_review_resolved);
   const count=item.output_count>1?item.output_count+" documents":null;
   if(count)quietText(main,count);
+  addSourcePreferences(head,item);
   const body=append(row,"div","");body.className="stage-card-body";
   if(tweet)showTweetPreview(body,tweet);
   showAdmissionAssessment(row,item);
@@ -3437,6 +3670,7 @@ function auditCard(item){
   if(item.same_post_decisions>1)detail.push(item.same_post_decisions+" decisions for this post");
   if(item.reused_from)detail.push("Assessment reused");
   quietText(main,detail.join(" · "));
+  addSourcePreferences(head,item);
   const body=append(row,"div","");body.className="stage-card-body";
   if(tweet){
     showTweetPreview(body,tweet,{detail:true});
@@ -3714,6 +3948,11 @@ async function executePendingAction(job){
   const data=job.data;
   if(job.kind==="discard")return executeStageDiscard(job);
   if(job.kind==="audit")return applyAuditCorrection(data);
+  if(job.kind==="source_preference_undo"){
+    const result=await mutateSourcePreference(data.target,data.field,data.expected,data.value,{scope:job.scope});
+    if(result)field("status").textContent=(result.saved.pending_configuration?"Preference restoration queued":"Source preference restored")+" · "+result.label;
+    return;
+  }
   if(job.kind==="tag_edit")return applyTagEdit(data.input,data.plan,data.route,job.scope);
   if(job.kind==="author_remove"){
     const current=(await call("/api/v2/connectors/status")).items.find(i=>i.generation===data.generation);

@@ -330,6 +330,8 @@ def audit(library,actor: Actor,collection: str,*,days: int|None=None,
         item["delivery"]={k:row[k] for k in ("delivered","pending","expired","cancelled")} if row["delivered"] is not None else None
         if item["action"]=="forwarded_review":
             item["archival_review_resolved"]=row["review_state"] in ("promoted","discarded")
+        sources=audit_preference_sources(library.db,collection,row["actor"],row["request_id"])
+        if sources:item["preference_sources"]=sources
         items.append({**item,"effective":json.loads(row["effective"]),
                       "proposed":json.loads(row["proposed"]) if row["proposed"] else None,
                       "classified":row["proposed"] is not None,"reason":row["reason"],
@@ -1410,6 +1412,32 @@ def decision(db,collection: str,principal: str,entry: dict,plan: dict) -> dict|N
         raise IntegrityError("missing settled admission decision")
     _check_binding(row,entry,policy,reason,plan["classifier"]["revision"])
     return dict(row)
+
+
+def candidate_preference_sources(db,collection: str,candidate: str) -> list[dict]:
+    """Return only original connector bindings, never an inferred display author."""
+    rows=db.execute("""SELECT DISTINCT i.generation,json_extract(i.definition,'$.kind') AS kind,d.author_key
+        FROM stage_requests r JOIN admission_decisions d
+        ON (d.collection,d.actor,d.request_id)=(r.collection,r.actor,r.id)
+        JOIN connector_instances i ON i.collection=r.collection AND r.actor='connector-'||i.generation
+        WHERE r.collection=? AND r.candidate_id=?
+        ORDER BY i.generation,d.author_key""",(collection,candidate))
+    return [dict(row) for row in rows if row["kind"] in ("rss","pubmed") or
+            row["kind"]=="twitter" and row["author_key"]]
+
+
+def audit_preference_sources(db,collection: str,actor: str,request_id: str) -> list[dict]:
+    # An original intake has an exact connector generation even after its
+    # payload is released. Backlog classifications need their original receipt.
+    row=db.execute("""SELECT i.generation,json_extract(i.definition,'$.kind') AS kind,d.author_key
+        FROM admission_decisions d JOIN connector_instances i
+        ON i.collection=d.collection AND d.actor='connector-'||i.generation
+        WHERE d.collection=? AND d.actor=? AND d.request_id=?""",(collection,actor,request_id)).fetchone()
+    if row:
+        return [dict(row)] if row["kind"] in ("rss","pubmed") or row["kind"]=="twitter" and row["author_key"] else []
+    original=db.execute("""SELECT candidate_id FROM stage_requests
+        WHERE collection=? AND actor=? AND id=?""",(collection,actor,request_id)).fetchone()
+    return candidate_preference_sources(db,collection,original["candidate_id"]) if original else []
 
 
 def candidate_assessments(db,collection: str,candidate: str) -> list[dict]:

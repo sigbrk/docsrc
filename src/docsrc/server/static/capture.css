@@ -851,3 +851,24 @@ select option:disabled{color:var(--muted)}
 .author-filter-bar .author-order{display:flex;align-items:center;gap:6px;margin:0 0 0 auto;white-space:nowrap}
 .author-order select{min-width:0;max-width:100%}
 #stage-classify .nav-count{margin-left:6px;font-variant-numeric:tabular-nums}
+/* The source action menu belongs to the card header, not its review footer.
+   Top-layer popover escapes the clipped card and stays within the viewport. */
+.stage-card-header.has-source-preferences{grid-template-columns:26px minmax(0,1fr) auto}
+.stage-card-header.has-source-preferences.no-selection{grid-template-columns:minmax(0,1fr) auto}
+.source-preference-trigger{font-size:20px;line-height:1;padding:4px 9px;min-height:32px;min-width:34px}
+.source-preference-trigger[aria-expanded="true"]{border-color:var(--accent);color:var(--accent)}
+.source-preference-popover{position:fixed;inset:auto;margin:0;width:330px;max-width:calc(100vw - 16px);box-sizing:border-box;overflow:auto;overscroll-behavior:contain;padding:12px;background:var(--surface);color:var(--text);border:1px solid var(--border-strong);border-radius:8px;box-shadow:0 8px 30px #0005}
+.source-preference-popover:focus{outline:none}
+.source-preference-heading{display:flex;flex-direction:column;gap:3px;overflow-wrap:anywhere}
+.source-preference-popover p{margin:3px 0;font-size:12px;line-height:1.4}
+.source-preference-popover select{width:100%;margin-bottom:8px}
+.source-preference-stats{display:grid;grid-template-columns:1fr auto;gap:4px 12px;font-size:12px;margin:10px 0}
+.source-preference-stats dt{color:var(--muted)}
+.source-preference-stats dd{margin:0;font-weight:600;text-align:right;font-variant-numeric:tabular-nums}
+.source-preference-group{display:flex;flex-direction:column;gap:5px;border-top:1px solid var(--border);padding-top:9px;margin-top:9px}
+.source-preference-group>strong{font-size:12px;color:var(--muted)}
+.source-preference-group>button{text-align:left;white-space:normal;min-width:0;margin:0}
+.source-preference-note{margin-top:3px}
+@media(max-width:600px){.stage-card-header.has-source-preferences{grid-template-columns:22px minmax(0,1fr) auto}.stage-card-header.has-source-preferences.no-selection{grid-template-columns:minmax(0,1fr) auto}}
+
+#connector-list>section,.watched-author{scroll-margin-top:calc(var(--top-height) + 16px)}

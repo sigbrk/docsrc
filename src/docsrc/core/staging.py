@@ -569,10 +569,13 @@ class Staging:
     def _summary(self, row, *, preview: bool = False, include_delivery: bool = True) -> dict:
         result = {"candidate_id": row["id"], "state": self._public_state(row), "retrieval": row["retrieval"],
                   "revision": row["revision"], "created_at": row["created_at"], "updated_at": row["updated_at"]}
-        from .admission_classifier import candidate_assessments
+        from .admission_classifier import candidate_assessments, candidate_preference_sources
         assessments=candidate_assessments(self.db,row["collection"],row["id"])
         if assessments:
             result["classifications"]=assessments
+        sources=candidate_preference_sources(self.db,row["collection"],row["id"])
+        if sources:
+            result["preference_sources"]=sources
         if row["state"] in ("inbox","filtered"):
             approved=self.db.execute("""SELECT 1 FROM delivery_ext_reviews
                 WHERE collection=? AND candidate_id=? AND disposition='delivery' AND completed_at IS NOT NULL

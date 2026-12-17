@@ -87,6 +87,8 @@ Keep scheduler Last completed in the same stat position whether a check is activ
 
 Distinguish a completed empty polling window from established author post coverage: keep the real checkpoint and polling health, but show No posts discovered rather than a green coverage age, and include the author in the No coverage yet filter. Priority filtering preserves the separate paused-author group.
 
+Staging and classifier audit cards expose the same top-right source preferences menu only for original, verified connector receipt bindings. Resolve live effective policy and pending configuration; identify the exact source when receipts overlap. Quick changes are prospective, field-scoped, revision-fenced and immediately undoable without altering review, delivery receipts or archived content. Use connector-specific controls and clearly identify any feed-wide scope. Respect open polling windows and link directly to the monitored source's statistics and settings.
+
 When effective archival policy is Archive everything, display X replies as Yes/No, retaining the saved classification preference for a later selective policy. In staging and classifier audit, distinguish model uncertainty from confidence-threshold conversion in judgment tooltips without changing the compact visible scores.
 
 Keep queue sort options consistent across Staging and Classifier audit. Apply sorts to the full matching set before pagination, with deterministic tie-breakers; use displayed directional relevance or clearly defined judgment confidence, never fabricate a neutral/zero score for ambiguous or unclassified items. Distinguish Inbox counts from retained private staging capacity and identify the custody categories included in the latter.

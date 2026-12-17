@@ -338,7 +338,13 @@ class AdmissionIntegrationTest(unittest.TestCase):
             audit=classifier.audit(lib,LOCAL_OWNER,"reference",now=self.now)["items"][0]
             self.assertEqual(audit["reply_criteria"],"selective")
             candidate=Staging(lib).list(LOCAL_OWNER,state="filtered")["items"][0]
-            preview=Staging(lib).show(LOCAL_OWNER,candidate["candidate_id"])["tweet_preview"]
+            detail=Staging(lib).show(LOCAL_OWNER,candidate["candidate_id"])
+            preview=detail["tweet_preview"]
+            generation=db.execute("SELECT generation FROM connector_instances").fetchone()[0]
+            binding=[{"generation":generation,"kind":"twitter","author_key":"https://x.com/fixture"}]
+            self.assertEqual(candidate["preference_sources"],binding)
+            self.assertEqual(detail["preference_sources"],binding)
+            self.assertEqual(audit["preference_sources"],binding)
             for part in ("text","quote","reply_to","handle","is_reply"):
                 self.assertEqual(audit["tweet_preview"][part],preview[part])
             stored=json.loads(db.execute("SELECT evidence FROM admission_audit").fetchone()[0])
@@ -446,6 +452,8 @@ class AdmissionIntegrationTest(unittest.TestCase):
             stage=Staging(lib)
             original=stage.list(LOCAL_OWNER)["items"][0]
             self.assertEqual(original["classifications"][0]["reason"],"daily_budget_exhausted")
+            binding=original["preference_sources"]
+            self.assertEqual(binding[0]["author_key"],"https://x.com/fixture")
             classifier.configure(lib,LOCAL_OWNER,"reference",1,config.model_copy(update={"daily_tokens":100000000}))
             with patch.object(classifier,"infer",return_value=result(assessment(relevance="irrelevant",archival="ephemeral"))) as infer:
                 retried=run_inline(classifier.classify_staged_steps(lib,LOCAL_OWNER,"reference",
@@ -458,6 +466,10 @@ class AdmissionIntegrationTest(unittest.TestCase):
                 self.assertNotIn("reply_context",source)
             self.assertEqual(stage.list(LOCAL_OWNER)["total"],0)
             self.assertEqual(stage.list(LOCAL_OWNER,state="filtered")["total"],1)
+            self.assertEqual(stage.list(LOCAL_OWNER,state="filtered")["items"][0]["preference_sources"],binding)
+            audited=classifier.audit(lib,LOCAL_OWNER,"reference",now=self.now)["items"]
+            self.assertTrue(audited)
+            self.assertTrue(all(item["preference_sources"]==binding for item in audited))
 
     def test_reply_modes_classify_combined_context_by_author_and_skip_disabled_replies(self):
         from urllib.parse import urlsplit,parse_qs
@@ -1024,6 +1036,11 @@ class AdmissionIntegrationTest(unittest.TestCase):
             with patch.object(classifier,"infer",return_value=result(assessment(0,relevance="irrelevant"))):
                 self.assertIsNone(scheduler.poll(LOCAL_OWNER,"reference-rss")["error_code"])
             staging=Staging(lib)
+            binding=[{"generation":db.execute("SELECT generation FROM connector_instances").fetchone()[0],
+                      "kind":"rss","author_key":"a"}]
+            rejected=staging.list(LOCAL_OWNER,state="filtered")["items"][0]
+            self.assertEqual(rejected["preference_sources"],binding)
+            self.assertEqual(classifier.audit(lib,LOCAL_OWNER,"reference",now=self.now)["items"][0]["preference_sources"],binding)
             rss=staging.author_examples(LOCAL_OWNER,"reference",kind="rss",author=" A ")
             self.assertEqual([e["excerpt"] for e in rss],["First excerpt"])
             self.assertEqual(staging.author_examples(LOCAL_OWNER,"reference",kind="rss",author="B"),[])
@@ -1222,6 +1239,7 @@ class AdmissionIntegrationTest(unittest.TestCase):
             self.assertEqual(classifier.audit(lib,LOCAL_OWNER,"reference",limit=1,offset=7)["total"],4)
             audit=classifier.audit(lib,LOCAL_OWNER,"reference")["items"]
             self.assertEqual({item["action"] for item in audit},{"saved","filtered","forwarded","forwarded_review"})
+            self.assertTrue(all("preference_sources" not in item for item in audit)) # No unsupported fixture adapter actions.
             self.assertEqual(classifier.audit(lib,LOCAL_OWNER,"reference",kind="tweet")["total"],0)
             saved=next(item for item in audit if item["action"]=="saved")
             self.assertTrue(any(opt["action"]=="withdraw_ephemeral" for opt in saved["correction_options"]))

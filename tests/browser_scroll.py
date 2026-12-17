@@ -779,5 +779,118 @@ with sync_playwright() as pw:
     staging.wait_for_function("correctionCalls.length===1 && readPendingActions().length===0")
     assert staging.evaluate("correctionCalls[0].binding")=="f"*64
     assert staging.get_by_text("Corrected · Not worth archiving · Removed from library; delivery unchanged",exact=True).is_visible()
+    # The shared card overflow uses receipt bindings, not tweet attribution.
+    # Its only mutation is a fenced prospective connector configuration.
+    staging.evaluate("""fixture=>{
+      window.sourceStatus={items:fixture.items,classifier:fixture.classifier,kinds:fixture.kinds,scheduler:{}};
+      const x=sourceStatus.items[0],author=x.authors[0];
+      const target={generation:x.generation,kind:"twitter",author_key:author.author_url.toLowerCase()};
+      author.acceptance={accepted:4,discovered:15,by_post_type:{post:{accepted:3,discovered:5},reply:{accepted:1,discovered:10}}};
+      window.sourceTarget=target;window.sourceWrites=[];
+      const originalCall=call;
+      call=async(path,body)=>{
+        if(path.endsWith("/connectors/status")||path.endsWith("/api/v2/connectors"))return structuredClone(sourceStatus);
+        if(path.endsWith("/connectors/configure")){
+          const i=sourceStatus.items.find(i=>i.definition.kind===body.definition.kind);
+          if(body.revision!==editableConnectorRevision(i))throw Error("Connector revision changed");
+          sourceWrites.push(structuredClone(body));
+          if(i.pending_configuration)i.pending_configuration={definition:structuredClone(body.definition),revision:body.revision+1};
+          else {i.definition=structuredClone(body.definition);i.revision++;}
+          return structuredClone(i);
+        }
+        return originalCall(path,body);
+      };
+      window.preferenceCard={candidate_id:"f".repeat(32),revision:1,state:"inbox",retrieval:"ready",
+        tweet_preview:{author:"An unrelated displayed author",handle:"wrong",text:"Original post"},
+        preference_sources:[target]};
+      field("results").replaceChildren(stageCard(preferenceCard).row);
+      window.scrollTo(0,0);
+    }""",fixture)
+    trigger=staging.get_by_role("button",name="Source preferences",exact=True)
+    menu=staging.locator(".source-preference-popover")
+    trigger.click()
+    menu.get_by_text("@Fixture0",exact=True).wait_for()
+    assert menu.get_by_text("1 / 10 (10%)",exact=True).is_visible()
+    assert menu.get_by_role("button",name="Use selective replies",exact=True).count()==0
+    assert menu.get_by_role("button",name="Use normal replies",exact=True).count()==0
+    assert menu.get_by_role("button",name="Disable replies",exact=True).is_enabled()
+    rect=menu.bounding_box()
+    assert rect and rect["x"]>=0 and rect["y"]>=0 and rect["x"]+rect["width"]<=1280 and rect["y"]+rect["height"]<=820,rect
+    menu.get_by_role("button",name="Archive relevant material worth keeping long-term",exact=True).click()
+    staging.wait_for_function("sourceWrites.length===1 && readPendingActions().length===1")
+    assert staging.evaluate("sourceWrites[0].definition.settings.accounts[0].policy.archive")=="relevant_and_durable"
+    assert staging.evaluate("sourceWrites[0].definition.settings.accounts[1]")==fixture["items"][0]["definition"]["settings"]["accounts"][1]
+    assert trigger.is_visible()
+    trigger.click()
+    menu.get_by_role("button",name="Use normal replies",exact=True).wait_for()
+    menu.get_by_role("button",name="Pause author",exact=True).click()
+    staging.wait_for_function("sourceWrites.length===2 && readPendingActions().length===2")
+    assert staging.evaluate("sourceWrites[1].definition.settings.accounts[0].enabled")==False
+    # Undo one field preserves the later pause and unrelated author changes.
+    staging.evaluate("sourceStatus.items[0].definition.settings.accounts[1].monitoring_reason='Other author edited';sourceStatus.items[0].revision++")
+    staging.locator("#undo-actions .undo-action").filter(has_text="Archive relevant material worth keeping long-term").get_by_role("button",name="Undo").click()
+    staging.wait_for_function("sourceWrites.length===3")
+    assert staging.evaluate("sourceWrites[2].definition.settings.accounts[0].policy")==None
+    assert staging.evaluate("sourceWrites[2].definition.settings.accounts[0].enabled")==False
+    assert staging.evaluate("sourceWrites[2].definition.settings.accounts[1].monitoring_reason")=="Other author edited"
+    # Pending configuration is the mutable revision, not the runtime's
+    # frozen policy; polling-window locks still protect discovery.
+    staging.evaluate("""()=>{
+      const i=sourceStatus.items[0];
+      i.authors[0].window_begin="2026-12-15T10:00:00Z";
+      i.pending_configuration={revision:i.revision+1,definition:structuredClone(i.definition)};
+      i.pending_configuration.definition.settings.accounts[0].policy={archive:"none"};
+    }""")
+    trigger.click()
+    menu.get_by_text("Configuration queued",exact=True).wait_for()
+    assert menu.get_by_role("button",name="Disable replies",exact=True).is_disabled()
+    assert menu.get_by_role("button",name="Use normal replies",exact=True).is_enabled()
+    assert menu.get_by_role("button",name="Resume author",exact=True).is_enabled()
+    menu.get_by_role("button",name="Disable automatic delivery",exact=True).click()
+    staging.wait_for_function("sourceWrites.length===4")
+    assert staging.evaluate("sourceWrites[3].definition.settings.accounts[0].policy.archive")=="none"
+    assert staging.evaluate("sourceWrites[3].definition.settings.accounts[0].policy.delivery_enabled")==False
+    # A menu opened before a concurrent edit does not apply stale toggles.
+    trigger.click()
+    menu.get_by_role("button",name="Enable automatic delivery",exact=True).wait_for()
+    staging.evaluate("sourceStatus.items[0].pending_configuration.definition.settings.accounts[0].policy.delivery_enabled=true;sourceStatus.items[0].pending_configuration.revision++")
+    menu.get_by_role("button",name="Enable automatic delivery",exact=True).click()
+    staging.wait_for_function("field('status').textContent.includes('Source preferences changed')")
+    assert staging.evaluate("sourceWrites.length")==4
+    # The audit card shares the same menu; a multi-source candidate requires
+    # choosing the intended source. Feed-wide actions never expose X toggles.
+    staging.evaluate("""()=>{
+      sourceStatus.items.push({generation:"rss-fixture",revision:1,id:"reference-rss",
+        definition:{kind:"rss",settings:{endpoint:"https://example.com/feed",author_overrides:{},author_policies:{}}}});
+      const rss={generation:"rss-fixture",kind:"rss",author_key:null};
+      field("results").replaceChildren(auditCard({...auditFixture,preference_sources:[sourceTarget,rss]}));
+    }""")
+    trigger.click()
+    chooser=menu.get_by_label("Monitored source",exact=True)
+    assert chooser.input_value()==""
+    assert menu.get_by_role("button",name="Pause author",exact=True).count()==0
+    chooser.select_option("1")
+    assert menu.get_by_text("Entire RSS feed · Manual approval",exact=True).is_visible()
+    assert menu.get_by_role("button",name="Disable replies",exact=True).count()==0
+    assert menu.get_by_role("button",name="Pause author",exact=True).count()==0
+    assert menu.get_by_role("button",name="Feed statistics & settings",exact=True).is_visible()
+    staging.keyboard.press("Escape")
+    menu.wait_for(state="detached")
+    assert trigger.get_attribute("aria-expanded")=="false"
+    # Manually captured content must not infer a watched author from its text.
+    staging.evaluate("field('results').replaceChildren(stageCard({...preferenceCard,tweet_preview:{author:'Fixture0',handle:'Fixture0',text:'Manual'},preference_sources:[]}).row)")
+    assert trigger.count()==0
+    # Jump straight to the source in the connector panel, even when paused.
+    staging.evaluate("""()=>{
+      sourceStatus.items=sourceStatus.items.filter(i=>i.definition.kind==="twitter");
+      sourceStatus.items[0].authors[0].enabled=false;
+      field("results").replaceChildren(stageCard(preferenceCard).row);
+    }""")
+    trigger.click()
+    menu.get_by_role("button",name="Author statistics & settings",exact=True).click()
+    target=staging.locator('[data-author="https://x.com/Fixture0"]')
+    target.wait_for()
+    assert target.get_by_role("button",name="Edit",exact=True).is_visible()
+    assert target.evaluate("el=>el.contains(document.activeElement)")
     browser.close()
 print("Browser viewport regression passed.")
