@@ -7,6 +7,9 @@ import unittest
 from unittest.mock import patch
 
 from docsrc.acquisition.author_urls import youtube_channel_locator
+from docsrc.acquisition.native_io import NativeProcessError
+from docsrc.core import admission_classifier
+from docsrc.core.admission_policy import ClassifierSettings
 from docsrc.connectors.base import ScheduleDefinition
 from docsrc.connectors.scheduler import Scheduler
 from docsrc.connectors.youtube import YouTubeSettings
@@ -134,9 +137,18 @@ class YouTubeTest(unittest.TestCase):
             first=poll(A)
             self.assertEqual(first["counts"],{"replayed":0})
             self.assertEqual(first["authors"][0]["pending_captions"],1)
+            waiting={"discovered":1,"settled":0,"pending":0,"waiting_captions":1}
+            self.assertEqual(first["intake_progress"],waiting)
+            self.assertEqual(first["authors"][0]["intake_progress"],waiting)
+            self.assertEqual(first["acceptance"]["discovered"],1)
+            self.assertEqual(first["authors"][0]["acceptance"]["discovered"],1)
             self.assertFalse(self.native)
             # Initial historical uploads remain immediately eligible.
-            self.assertEqual(poll(B)["counts"],{"replayed":0,"saved":1})
+            second=poll(B)
+            self.assertEqual(second["counts"],{"replayed":0,"saved":1})
+            self.assertEqual(second["intake_progress"],{"discovered":2,"settled":1,"pending":0,"waiting_captions":1})
+            self.assertEqual(second["authors"][0]["intake_progress"],waiting)
+            self.assertEqual(second["authors"][1]["intake_progress"],{"discovered":1,"settled":1,"pending":0})
             self.now+=timedelta(hours=29)
             self.raw[A]=feed(A,[])
             scheduler=Scheduler(lib,get=self.get,clock=lambda:self.now)
@@ -164,6 +176,10 @@ class YouTubeTest(unittest.TestCase):
             self.assertEqual(result["counts"],{"replayed":0,"deferred":2})
             self.assertFalse(result["pending_batch"])
             self.assertEqual(result["authors"][0]["pending_captions"],2)
+            waiting={"discovered":2,"settled":0,"pending":0,"waiting_captions":2}
+            self.assertEqual(result["intake_progress"],waiting)
+            self.assertEqual(result["authors"][0]["intake_progress"],waiting)
+            self.assertEqual(result["acceptance"]["discovered"],2)
             self.assertEqual(len(self.native),2)
             self.assertTrue(all("--dump-single-json" in args for _,args in self.native))
             self.assertEqual(poll(B)["counts"],{"replayed":0,"saved":1})
@@ -176,6 +192,98 @@ class YouTubeTest(unittest.TestCase):
             self.statuses[ONE]="was_live"
             self.assertEqual(poll(A)["counts"],{"replayed":0,"saved":1})
             self.assertEqual({r["external_id"] for r in lib.list(LOCAL_OWNER)},{ONE,TWO,THREE})
+
+    def test_backfill_downloader_error_reports_pending_and_retries_without_duplicate_discovery(self):
+        self.raw[A]=feed(A,[(ONE,NOW-timedelta(days=2)),(TWO,NOW-timedelta(days=3)),(THREE,NOW)])
+        definition=self.definition(caption_delay_seconds=3600)
+        definition.settings["channels"][0].update(initial_mode="available",backfill_uploads=3)
+        blocked=True
+        def downloader(argv,**kwargs):
+            if blocked and argv[-1].endswith(TWO) and "--write-subs" in argv:
+                kwargs["stderr_path"].write_text("ERROR: HTTP Error 429: Too Many Requests (private-token)")
+                raise NativeProcessError("yt-dlp",1)
+            return self.downloader(argv,**kwargs)
+        with open_installation(self.state) as (installation,db), patch("docsrc.acquisition.transcripts.require"), patch(
+                "docsrc.acquisition.transcripts.bounded_stdout",side_effect=downloader):
+            lib=Library(installation,db)
+            admission_classifier.configure(lib,LOCAL_OWNER,"reference",0,ClassifierSettings(enabled=True,allow_hosted=True))
+            scheduler=Scheduler(lib,get=self.get,clock=lambda:self.now)
+            cfg=scheduler.configure(LOCAL_OWNER,definition)
+            failed=scheduler.poll(LOCAL_OWNER,cfg["id"],author_url=A)
+            self.assertTrue(failed["pending_batch"])
+            self.assertEqual(failed["error_code"],"youtube_retrieval_failed")
+            self.assertIn("caption download failed",failed["last_poll_error"]["detail"])
+            self.assertIn("HTTP 429",failed["last_poll_error"]["detail"])
+            self.assertNotIn("private-token",json.dumps(failed))
+            self.assertEqual(failed["intake_progress"],{"discovered":3,"settled":1,"pending":1,"waiting_captions":1})
+            self.assertEqual(failed["authors"][0]["intake_progress"],failed["intake_progress"])
+            self.assertEqual(failed["acceptance"]["discovered"],3)
+            self.assertEqual(failed["acceptance"]["accepted"],1)
+            self.assertEqual(failed["classification"]["outcomes"]["archive"],2)
+            self.assertEqual(failed["progress"]["pending_items"],[{"title":"Fixture "+TWO,
+                "url":"https://www.youtube.com/watch?v="+TWO}])
+            self.assertEqual({k:sum(b[k] for b in failed["poll_activity"]["buckets"]) for k in ("ok","failed","poll_errors")},
+                             {"ok":1,"failed":0,"poll_errors":1})
+            self.assertEqual([r["external_id"] for r in lib.list(LOCAL_OWNER)],[ONE])
+            blocked=False
+            scheduler=Scheduler(lib,get=self.get,clock=lambda:self.now)
+            self.now+=timedelta(minutes=1)
+            recovered=scheduler.poll(LOCAL_OWNER,cfg["id"],author_url=A)
+            self.assertEqual(self.calls,[A]) # retry the exact retained batch, not another feed request
+            self.assertIsNone(recovered["error_code"],recovered.get("last_poll_error"))
+            self.assertEqual(recovered["intake_progress"],{"discovered":3,"settled":2,"pending":0,"waiting_captions":1})
+            self.assertEqual({r["external_id"] for r in lib.list(LOCAL_OWNER)},{ONE,TWO})
+            self.now+=timedelta(hours=1)
+            done=scheduler.poll(LOCAL_OWNER,cfg["id"],author_url=A)
+            self.assertEqual(done["intake_progress"],{"discovered":3,"settled":3,"pending":0})
+            self.assertEqual(done["authors"][0]["acceptance"]["accepted"],3)
+            self.assertEqual({(r["external_id"],r["coverage"]) for r in lib.list(LOCAL_OWNER)},
+                             {(v,"transcript") for v in (ONE,TWO,THREE)})
+
+    def test_archive_decisions_do_not_mean_saved_when_downloader_is_missing(self):
+        self.raw[B]=feed(B,[(ONE,NOW-timedelta(days=8)),(TWO,NOW-timedelta(days=8))])
+        with open_installation(self.state) as (installation,db), patch("docsrc.acquisition.transcripts.require",
+                side_effect=CoreError("missing")) as require, patch(
+                "docsrc.acquisition.transcripts.bounded_stdout",side_effect=self.downloader):
+            lib=Library(installation,db)
+            admission_classifier.configure(lib,LOCAL_OWNER,"reference",0,ClassifierSettings(enabled=True,allow_hosted=True))
+            scheduler=Scheduler(lib,get=self.get,clock=lambda:self.now)
+            cfg=scheduler.configure(LOCAL_OWNER,self.definition())
+            failed=scheduler.poll(LOCAL_OWNER,cfg["id"],author_url=B)
+            self.assertEqual(failed["classification"]["outcomes"]["archive"],2)
+            self.assertEqual(failed["intake_progress"],{"discovered":2,"settled":0,"pending":2})
+            self.assertEqual(failed["authors"][1]["intake_progress"],failed["intake_progress"])
+            self.assertEqual(failed["acceptance"]["accepted"],0)
+            self.assertTrue(failed["pending_batch"])
+            self.assertIn("yt-dlp is not available",failed["last_poll_error"]["detail"])
+            self.assertFalse(lib.list(LOCAL_OWNER))
+            self.assertFalse(Staging(lib).list(LOCAL_OWNER)["items"])
+            require.side_effect=None
+            self.now+=timedelta(minutes=1)
+            done=scheduler.poll(LOCAL_OWNER,cfg["id"],author_url=B)
+            self.assertEqual(done["intake_progress"],{"discovered":2,"settled":2,"pending":0})
+            self.assertEqual(done["acceptance"]["accepted"],2)
+            self.assertEqual(self.calls,[B])
+            self.assertEqual({r["external_id"] for r in lib.list(LOCAL_OWNER)},{ONE,TWO})
+
+    def test_removed_video_is_staged_and_does_not_block_other_transcripts(self):
+        self.raw[B]=feed(B,[(ONE,NOW-timedelta(days=8)),(TWO,NOW-timedelta(days=8))])
+        def downloader(argv,**kwargs):
+            if argv[-1].endswith(ONE):
+                kwargs["stderr_path"].write_text("ERROR: This video has been removed by the uploader.")
+                raise NativeProcessError("yt-dlp",1)
+            return self.downloader(argv,**kwargs)
+        with open_installation(self.state) as (installation,db), patch("docsrc.acquisition.transcripts.require"), patch(
+                "docsrc.acquisition.transcripts.bounded_stdout",side_effect=downloader):
+            lib=Library(installation,db)
+            scheduler=Scheduler(lib,get=self.get,clock=lambda:self.now)
+            cfg=scheduler.configure(LOCAL_OWNER,self.definition())
+            result=scheduler.poll(LOCAL_OWNER,cfg["id"],author_url=B)
+            self.assertIsNone(result["error_code"],result.get("last_poll_error"))
+            self.assertEqual(result["intake_progress"],{"discovered":2,"settled":2,"pending":0})
+            self.assertEqual(result["counts"],{"replayed":0,"staged":1,"saved":1})
+            self.assertEqual(Staging(lib).list(LOCAL_OWNER)["items"][0]["retrieval"],"failed")
+            self.assertEqual({r["external_id"] for r in lib.list(LOCAL_OWNER)},{TWO})
 
     def test_channel_url_normalization(self):
         for value, expected in (
@@ -336,6 +444,8 @@ class YouTubeTest(unittest.TestCase):
             first=scheduler.poll(LOCAL_OWNER,cfg["id"],author_url=A)
             self.assertIsNone(first["error_code"],first.get("last_poll_error"))
             self.assertEqual(first["authors"][0]["pending_captions"],15)
+            self.assertEqual(first["intake_progress"]["discovered"],15)
+            self.assertEqual(first["authors"][0]["acceptance"]["discovered"],15)
             self.assertEqual(self.native,[])
             self.now+=timedelta(hours=1)
             self.raw[A]=feed(A,[entries[-1]]) # Selected uploads roll out of the feed.
@@ -343,6 +453,8 @@ class YouTubeTest(unittest.TestCase):
             second=restarted.poll(LOCAL_OWNER,cfg["id"],author_url=A)
             self.assertIsNone(second["error_code"],second.get("last_poll_error"))
             self.assertEqual({r["external_id"] for r in lib.list(LOCAL_OWNER)},{sid for sid,_ in entries[:15]})
+            self.assertEqual(second["intake_progress"],{"discovered":15,"settled":15,"pending":0})
+            self.assertEqual(second["authors"][0]["acceptance"]["accepted"],15)
 
     def test_existing_channel_state_without_backfill_field_remains_readable(self):
         self.raw[A]=feed(A,[(ONE,NOW)])

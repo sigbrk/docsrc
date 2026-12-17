@@ -19,10 +19,10 @@ from docsrc.core.filesystem import MAX_ARTIFACT_BYTES, read_regular
 from docsrc.core.models import AcquisitionRequest, Artifact, DocumentMetadata, DocumentPacket, Provenance, DocumentIdentity, fingerprint
 from .documents import subtitles, _timestamp
 from .media_native import (
-    CAPTION_LANGUAGE, NoCaptionTrack, canonical_video_url,
+    CAPTION_LANGUAGE, NoCaptionTrack, YouTubeAcquisitionError, canonical_video_url,
     choose_caption, download_caption, download_audio, require_completed_video, transcribe_file, video_id, youtube_metadata,
 )
-from .native_io import bounded_stdout, conversion_budget, require, sha256_file
+from .native_io import NativeProcessError, bounded_stdout, conversion_budget, require, sha256_file
 from .render import markdown_text
 
 # Extension dispatch uses the original ingestor's format sets. Force the
@@ -105,16 +105,50 @@ def youtube(request: AcquisitionRequest) -> DocumentPacket:
         provenance = "supplied"
         body, declared_language = _caption_text(track, actual_language)
     else:
-        require("yt-dlp", "Install current yt-dlp for public caption retrieval.")
+        try:
+            require("yt-dlp", "Install current yt-dlp for public caption retrieval.")
+        except CoreError as exc:
+            raise YouTubeAcquisitionError("yt-dlp is not available to the service. Install or update yt-dlp and retry.") from exc
         with tempfile.TemporaryDirectory(prefix="docsrc-captions-") as folder, conversion_budget(180):
             scratch = Path(folder)
 
             def runner(argv: list[str], *, capture: bool = False):
                 # No download of executable plugins or video/audio. The
                 # original yt-dlp implementation receives only the canonical ID.
-                data = bounded_stdout(argv, timeout=90, limit=MAX_CAPTION_BYTES,
-                                      env=dict(os.environ, YTDLP_NO_PLUGINS="1"),
-                                      cwd=scratch, watch_directory=scratch, file_budget=MAX_CAPTION_BYTES)
+                phase = "video metadata" if "--dump-single-json" in argv else "caption download"
+                diagnostic = scratch / "yt-dlp.stderr"
+                try:
+                    data = bounded_stdout(argv, timeout=90, limit=MAX_CAPTION_BYTES,
+                                          env=dict(os.environ, YTDLP_NO_PLUGINS="1"),
+                                          cwd=scratch, watch_directory=scratch, file_budget=MAX_CAPTION_BYTES,
+                                          stderr_path=diagnostic)
+                except NativeProcessError as exc:
+                    # Match well-known downloader errors without retaining arbitrary
+                    # stderr, which can contain signed URLs or private local paths.
+                    try:
+                        stderr = "\n".join(line.lower() for line in
+                            read_regular(diagnostic, 256 * 1024).decode("utf-8", "replace").splitlines()
+                            if line.lstrip().startswith(("ERROR:", "yt-dlp: error:")))
+                    except (OSError, CoreError, ValueError):
+                        stderr = ""
+                    unavailable = any(message in stderr for message in (
+                        "private video", "this video has been removed", "this video is no longer available"))
+                    if unavailable:
+                        reason = "The video is private or has been removed."
+                    elif "http error 429" in stderr or "too many requests" in stderr:
+                        reason = "YouTube rate limited caption retrieval (HTTP 429). Retry later."
+                    elif "sign in to confirm" in stderr or "not a bot" in stderr:
+                        reason = "YouTube requires sign-in or bot verification. Automatic public retrieval is blocked."
+                    elif "no such option" in stderr or "unrecognized arguments" in stderr:
+                        reason = "The installed yt-dlp does not support the required options. Update yt-dlp."
+                    else:
+                        reason = f"yt-dlp exited with status {exc.exit_status}. Check that it is current and retry."
+                    raise YouTubeAcquisitionError(f"YouTube {phase} failed. {reason}",
+                                                  item_unavailable=unavailable) from exc
+                except TimeoutError as exc:
+                    raise YouTubeAcquisitionError(f"YouTube {phase} timed out. Retry later.") from exc
+                finally:
+                    diagnostic.unlink(missing_ok=True)
                 return subprocess.CompletedProcess(argv, 0, data.decode("utf-8") if capture else None, "")
 
             metadata = youtube_metadata(origin, runner=runner, completed_only=request.youtube_completed_only)

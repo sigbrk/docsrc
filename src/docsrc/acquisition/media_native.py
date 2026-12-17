@@ -35,6 +35,13 @@ class NoCaptionTrack(ValueError):
     pass
 
 
+class YouTubeAcquisitionError(CoreError):
+    """Safe diagnostic for a failed native retrieval, not a library write."""
+    def __init__(self, detail: str, *, item_unavailable: bool = False):
+        super().__init__(detail)
+        self.item_unavailable = item_unavailable
+
+
 class YouTubeReplayPending(CoreError):
     """The provider has not confirmed a finished broadcast."""
 
@@ -151,7 +158,7 @@ def choose_caption(meta: dict, language: str = "en") -> tuple[str, str] | None:
 
 
 def youtube_metadata(url: str, *, runner: Callable = run, completed_only: bool = False) -> dict:
-    flags = ["--ignore-no-formats-error"] if completed_only else []
+    flags = ["--ignore-no-formats-error"]
     result = json.loads(runner([*YTDLP, *flags, "--dump-single-json", "--no-warnings", "--", canonical_video_url(url)], capture=True).stdout)
     if not isinstance(result, dict) or result.get("id") != video_id(url) or result.get("_type", "video") != "video":
         raise ValueError("unexpected YouTube video identity")
@@ -165,7 +172,7 @@ def download_caption(url: str, caption: tuple[str, str], directory: Path,
         raise ValueError("invalid caption track")
     flag = "--write-subs" if kind == "manual" else "--write-auto-subs"
     filters = ["--match-filters", "live_status = not_live", "--match-filters", "live_status = was_live"] if completed_only else []
-    runner([*YTDLP, *filters, flag,
+    runner([*YTDLP, "--ignore-no-formats-error", *filters, flag,
          "--sub-langs", language, "--sub-format", "vtt", "--output",
          str(directory / "%(id)s.%(ext)s"), "--", canonical_video_url(url)], capture=True)
     tracks = list(directory.glob("*.vtt"))

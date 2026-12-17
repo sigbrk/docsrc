@@ -22,7 +22,7 @@ from uuid import uuid4
 
 from docsrc.acquisition.dispatch import MULTI_PROFILES, acquisition_cache_key, validate_request
 from docsrc.acquisition.identity_hint import acquisition_identity
-from docsrc.acquisition.media_native import NoCaptionTrack, YouTubeReplayPending
+from docsrc.acquisition.media_native import NoCaptionTrack, YouTubeReplayPending, YouTubeAcquisitionError
 from docsrc.acquisition.network import fetch, failure_detail, NetworkFailure, ProviderResponseError
 from docsrc.core import source_directory as directory
 from docsrc.core.commands import Actor, Conflict, CoreError, IntegrityError, IntakeRequest, ReviewCommand
@@ -146,11 +146,12 @@ def _coverage_lag(completed: str|None,now: datetime) -> int|None:
     return max(0,int((now-_parse(completed)).total_seconds())) if completed else None
 
 
-def _intake_progress(totals: dict,progress: dict|None) -> dict:
+def _intake_progress(totals: dict,progress: dict|None,waiting_captions: int=0) -> dict:
     # Count durable item revisions, not unknown upstream posts or replays.
     settled=sum(totals.values())
     pending=max(0,progress["total"]-progress["completed"]) if progress and progress.get("total") is not None else 0
-    return {"discovered":settled+pending,"settled":settled,"pending":pending}
+    return {"discovered":settled+pending+waiting_captions,"settled":settled,"pending":pending,
+            **({"waiting_captions":waiting_captions} if waiting_captions else {})}
 
 
 # These are disjoint intake outcomes. Forwarded means durable admission or
@@ -340,6 +341,8 @@ def _poll_error_code(exc: Exception) -> str:
         code="conflict"
     elif isinstance(exc,IntegrityError):
         code="reconciliation_required"
+    elif isinstance(exc,YouTubeAcquisitionError):
+        code="youtube_retrieval_failed"
     elif isinstance(exc,TimelinePaginationStalled):
         code="timeline_pagination_stalled"
     elif isinstance(exc,ValueError):
@@ -350,6 +353,8 @@ def _poll_error_code(exc: Exception) -> str:
 
 
 def _poll_error_detail(exc: Exception) -> str|None:
+    if isinstance(exc,YouTubeAcquisitionError):
+        return str(exc)  # Fixed locally generated diagnostics, never raw downloader output.
     return failure_detail(exc)[:512] if isinstance(exc,(HTTPError,NetworkFailure,ProviderResponseError,OSError)) else None
 
 
@@ -460,10 +465,15 @@ class Scheduler:
                     settled.add(item["item_key"])
                 progress["pending_types"]=dict(Counter(entry.get("post_type") or "unknown"
                     for entry in plan["items"] if entry["item_key"] not in settled))
+                if definition["kind"]=="youtube":
+                    progress["pending_items"]=[{"title":entry["metadata"]["title"],
+                        "url":"https://www.youtube.com/watch?v="+entry["identity"]["external_id"]}
+                        for entry in plan["items"] if entry["item_key"] not in settled]
             progress.update(completed=sum(counts.values()),total=len(keys)+plan["replayed"],counts=dict(counts),author_key=plan.get("author"))
         classification,author_classification=classifier.source_counts(self.db,row["collection"],"connector-"+row["generation"])
         acceptance,author_acceptance=_acceptance(self.db,row,accounting,totals,progress if ready else None)
         extra={}
+        waiting_total=0
         if definition["kind"] in ws.WATCH_KINDS:
             reasons={ep.locator:values["monitoring_reason"] for ep,values in directory.endpoint_records(definition)}
             model,config,schedules,selected=self._watch_state(row)
@@ -488,20 +498,29 @@ class Scheduler:
                 late=max(0,int((now-anchor).total_seconds())-target) if account.enabled and row["enabled"] else 0
                 author_progress=dict(progress) if selected==key and (active or ready) else None
                 author_totals=attribution.get(key,{})
+                # Ready items have already left the prospective caption queue;
+                # use that cursor, not the old committed queue, to avoid counting
+                # the same upload twice on retry or during partial admission.
+                waiting=0
+                if definition["kind"]=="youtube":
+                    waiting_cursor=plan["cursor"] if ready and plan.get("author")==key else cursor
+                    waiting=len(waiting_cursor.get("pending",{}))
+                    waiting_total+=waiting
+                author_intake=_intake_progress(author_totals,author_progress,waiting)
                 authors.append({"author_url":account.author_url,"enabled":account.enabled,
                     "effective_policy":account.resolve_policy(connector_policy).model_dump(exclude={"classifier"}),
                     "priority":account.priority,"monitoring_reason":reasons[key],"initial_mode":mode,"backfill_days":days,
                     "monitoring_started_at":state["created_at"],
                     **({"reply_mode":account.reply_mode} if definition["kind"]=="twitter" else {"channel_id":account.channel_id,"gap_detected":cursor.get("gap_detected",False),
-                        "pending_captions":len(cursor.get("pending",{})), "backfill_uploads":account.backfill_uploads}),
+                        "pending_captions":waiting, "backfill_uploads":account.backfill_uploads}),
                     **{k:state[k] for k in ("due_at","last_attempt","last_success","last_completed_end","failure_count",
                           "error_code","coverage","window_begin","window_end","rate_per_day","interval_seconds")},
                     "window_summary":state["counts"]["window"],"counts":state["counts"]["page"],
                     "intake_totals":author_totals,"page":cursor.get("pages",0)+1,
-                    "intake_progress":_intake_progress(author_totals,author_progress),
+                    "intake_progress":author_intake,
                     "acceptance":{**author_acceptance.get(key,{**_outcome_counts(Counter()),"unattributed":0,
                         "by_post_type":_post_type_counts(Counter(),0,0)}),
-                        "discovered":_intake_progress(author_totals,author_progress)["discovered"]},
+                        "discovered":author_intake["discovered"]},
                     "classification":author_classification.get(key,{"outcomes":{},"reasons":{}}),
                     "discovery":state.get("discovery",{}),
                     "coverage_lag_seconds":_coverage_lag(state["last_completed_end"],now),
@@ -514,13 +533,15 @@ class Scheduler:
                 gate,pause=ts.provider_timing(self.db,now)
                 extra.update(provider_schedule=ts.provider_capacity(self.db,now), provider_next_at=gate,
                              provider_pause_until=pause,provider_backoff_until=ts.provider_backoff(self.db,now))
+        intake_progress=_intake_progress(totals,progress if ready else None,waiting_total)
+        acceptance["discovered"]=intake_progress["discovered"]
         return {"id":row["id"],"definition":definition,"revision":row["config_revision"],
                 "generation":row["generation"],"enabled":bool(row["enabled"]),"status_at":_stamp(now),
                 "pending_configuration":pending,
                 "due_at":row["due_at"],"last_attempt":row["last_attempt"],"last_success":row["last_success"],
                 "lease_until":row["lease_until"],"failure_count":row["failure_count"],"coverage":row["coverage"],
                 "counts":accounting["page"],"window_summary":accounting["window"],"intake_totals":totals,
-                "intake_progress":_intake_progress(totals,progress if ready else None),
+                "intake_progress":intake_progress,
                 "acceptance":acceptance,
                 "classification":classification,"discovery":accounting.get("discovery",{}),
                 "last_completed_end":row["last_completed_end"],
@@ -1273,13 +1294,14 @@ class Scheduler:
                     else:
                         try:
                             receipt=yield from acquire_steps(self.library,actor,command,before_commit=lambda:self._fence(lease))
-                        except (NoCaptionTrack, YouTubeReplayPending) as exc:
-                            if lease.definition.kind!="youtube" or not isinstance(value,AcquisitionRequest):
+                        except (NoCaptionTrack, YouTubeReplayPending, YouTubeAcquisitionError) as exc:
+                            if (lease.definition.kind!="youtube" or not isinstance(value,AcquisitionRequest)
+                                    or isinstance(exc,YouTubeAcquisitionError) and not exc.item_unavailable):
                                 raise
                             self._fence(lease)
                             from .youtube import defer_acquisition, YouTubeSettings
                             config=YouTubeSettings.model_validate(lease.definition.settings)
-                            if defer_acquisition(plan["cursor"],lease.cursor,entry["identity"]["external_id"],
+                            if not isinstance(exc,YouTubeAcquisitionError) and defer_acquisition(plan["cursor"],lease.cursor,entry["identity"]["external_id"],
                                     value,_parse(entry["observed_at"]),entry["metadata"].get("published_at"),self.clock(),
                                     replay=isinstance(exc,YouTubeReplayPending),interval_seconds=lease.definition.interval_seconds,
                                     caption_delay_seconds=config.caption_delay_seconds):

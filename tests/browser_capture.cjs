@@ -213,6 +213,50 @@ async function waitUntil(check, description, timeout=30000) {
       return !!overview.querySelector(".connector-poll-status")&&!!overview.querySelector(".connector-collection-metrics")&&
         !!(overview.compareDocumentPosition(channels)&Node.DOCUMENT_POSITION_FOLLOWING);
     }),true,"Network and collection metrics precede monitored channels");
+    // A successful discovery plus a caption-download failure is not a
+    // transport failure. Backfill and delayed captions must count at every level.
+    const videoFixture=ytConfig(),videoAuthor=videoFixture.authors[0],videoNow=new Date().toISOString();
+    const videoError={at:videoNow,code:"youtube_retrieval_failed",detail:"YouTube caption download failed. YouTube rate limited caption retrieval (HTTP 429). Retry later.",
+      author_url:videoAuthor.author_url,phase:"admission"};
+    const videoIntake={discovered:3,settled:0,pending:2,waiting_captions:1};
+    const videoAcceptance={...videoFixture.acceptance,discovered:3};
+    const videoProgress={phase:"retry_pending",completed:0,total:2,counts:{replayed:0},account:videoAuthor.author_url,
+      pending_items:[{title:"First pending upload",url:"https://www.youtube.com/watch?v=aaaaaaaaaaa"},
+        {title:"Second pending upload",url:"https://www.youtube.com/watch?v=bbbbbbbbbbb"}]};
+    Object.assign(videoAuthor,{intake_progress:videoIntake,acceptance:videoAcceptance,pending_captions:1,
+      pending_batch:true,progress:videoProgress,error_code:videoError.code,failure_count:1});
+    Object.assign(videoFixture,{intake_progress:videoIntake,acceptance:videoAcceptance,pending_batch:true,progress:videoProgress,
+      error_code:videoError.code,failure_count:1,last_poll_error:videoError,
+      poll_activity:{since:videoNow,buckets:Array.from({length:24},(_,i)=>({
+        start:new Date(Date.now()-(23-i)*3600000-1000).toISOString(),ok:i===23?1:0,failed:0,poll_errors:i===23?1:0,
+        latency_samples:0,latency_total_ms:0,latency_max_ms:0,
+        errors:i===23?[{...videoError,scope:"poll",author_key:channelIds[0],count:1}]:[]
+      }))}});
+    const videoStatusPath="**/collections/reference/connectors/status";
+    await page.route(videoStatusPath,async route=>{
+      const response=await route.fetch(),data=await response.json();
+      data.items=data.items.map(item=>item.id===videoFixture.id?videoFixture:item);
+      await route.fulfill({response,json:data});
+    });
+    await ytConnector.getByText("1 request OK",{exact:true}).waitFor();
+    assert.equal(await ytConnector.getByText("0 failed requests",{exact:true}).count(),1);
+    assert.equal(await ytConnector.getByText("1 poll error",{exact:true}).count(),1);
+    assert.ok((await ytConnector.locator(".connector-activity-detail").textContent()).includes("@Fixture1 — Transcript retrieval failed"));
+    for(const panel of [page.locator("#connector-collection-status"),
+                        ytConnector.locator(".connector-overview-grid > .connector-collection-metrics"),
+                        firstChannel.locator(":scope > .connector-collection-metrics")]){
+      assert.equal(await panel.locator('[data-metric="discovered"] strong').innerText(),"3");
+      assert.equal(await panel.locator('[data-metric="awaiting_intake"] strong').innerText(),"2");
+      assert.equal(await panel.locator('[data-metric="waiting_captions"] strong').innerText(),"1");
+      assert.ok((await panel.locator(".connector-accepted-metric").textContent()).includes("0 / 3"));
+    }
+    const pendingUploads=firstChannel.locator("details").filter({has:page.getByText("Uploads awaiting intake (2)",{exact:true})});
+    await pendingUploads.locator("summary").click();
+    await pendingUploads.getByRole("link",{name:"First pending upload",exact:true}).waitFor();
+    await page.evaluate(()=>renderConnectors(connectorItems,true));
+    assert.equal(await pendingUploads.getAttribute("open"),"");
+    await page.unroute(videoStatusPath);
+    await page.evaluate(state=>renderConnectors([state],true),ytConfig());
     await page.getByRole("button",{name:"Sources",exact:true}).click();
     const source=page.locator("#sources-page .source-directory-card").filter({has:page.getByRole("heading",{name:"@Fixture1",exact:true})});
     await source.getByRole("link",{name:"https://www.youtube.com/@Fixture1",exact:true}).waitFor();
@@ -918,8 +962,8 @@ async function waitUntil(check, description, timeout=30000) {
       const activityChart=networkStatus.locator(".connector-activity");
       await activityChart.getByText("Discovery requests · last 24h",{exact:true}).waitFor();
       const chartTotals=activityChart.locator(".connector-activity-totals");
-      assert.equal(await chartTotals.getByText("8 OK",{exact:true}).count(),1);
-      assert.equal(await chartTotals.getByText("3 failed",{exact:true}).count(),1);
+      assert.equal(await chartTotals.getByText("8 requests OK",{exact:true}).count(),1);
+      assert.equal(await chartTotals.getByText("3 failed requests",{exact:true}).count(),1);
       assert.equal(await chartTotals.getByText("2 poll errors",{exact:true}).count(),1);
       assert.equal(await activityChart.locator(".connector-activity-column").last().getAttribute("aria-pressed"),"true");
       assert.equal(await activityChart.locator(".connector-activity-column[title]").count(),0);

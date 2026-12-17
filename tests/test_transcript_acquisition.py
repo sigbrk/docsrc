@@ -82,6 +82,7 @@ class TranscriptIntakeTest(unittest.TestCase):
             calls.append(argv)
             self.assertEqual(argv[0], "yt-dlp")
             self.assertIn("--skip-download", argv)
+            self.assertIn("--ignore-no-formats-error", argv)
             self.assertIn("--no-playlist", argv)
             self.assertIn("--ignore-config", argv)
             self.assertIn("--no-cookies-from-browser", argv)
