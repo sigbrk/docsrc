@@ -259,7 +259,8 @@ class YouTubeTest(unittest.TestCase):
     def test_bounded_backfill_and_removal_preserve_other_checkpoint_and_content(self):
         from docsrc.core.source_directory import list_sources
         self.raw[A]=feed(A,[(ONE,NOW-timedelta(days=3)),(TWO,NOW-timedelta(days=8))])
-        self.raw[B]=feed(B,[(THREE,NOW-timedelta(days=10))])
+        # The provider maximum is the entire feed, not a 90-day time limit.
+        self.raw[B]=feed(B,[(THREE,NOW-timedelta(days=400))])
         definition=self.definition()
         definition.settings["caption_delay_seconds"]=30*3600
         definition.settings["channels"][0].update(initial_mode="backfill",backfill_days=7)

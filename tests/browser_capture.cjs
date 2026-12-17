@@ -188,7 +188,9 @@ async function waitUntil(check, description, timeout=30000) {
     const channelInputs=page.locator("#connector-editor").getByLabel("Channel URL or ID",{exact:true});
     await channelInputs.nth(0).fill("https://www.youtube.com/channel/"+channelIds[0]+"/streams?si=x#top");
     await channelInputs.nth(1).fill(channelIds[1]);
-    await page.locator("#connector-editor .provider-rows").getByLabel("Initial collection",{exact:true}).nth(0).selectOption("backfill");
+    const channelMode=page.locator("#connector-editor .provider-rows").getByLabel("Initial collection",{exact:true}).nth(0);
+    assert.equal(await channelMode.locator('option[value="available"]').textContent(),"Backfill all available uploads (maximum)");
+    await channelMode.selectOption("backfill");
     await page.locator("#connector-editor").getByLabel("Channel backfill days",{exact:true}).nth(0).fill("7");
     await page.locator("#connector-editor").getByLabel("Monitoring reason",{exact:true}).nth(0).fill("Fixture video research");
     await page.getByRole("button",{name:"Save connector",exact:true}).click();

@@ -2554,7 +2554,7 @@ function renderConnectorsContent(items,force=false){
           link(section,url,url);
           if(channel.monitoring_reason)append(section,"p",channel.monitoring_reason).className="monitoring-reason";
           if(!channel.queued_addition){
-            quietText(section,[(channel.initial_mode==="backfill"?"Backfill "+channel.backfill_days+" days":humanLabel(channel.initial_mode)),
+            quietText(section,[(channel.initial_mode==="backfill"?"Backfill "+channel.backfill_days+" days":channel.initial_mode==="available"?"Backfill all available uploads":humanLabel(channel.initial_mode)),
               "Every "+Math.round(channel.interval_seconds/3600*100)/100+" h",policyLine(effectiveWatchPolicy(channel,item))].join(" · ")).classList.add("connector-author-policy");
             connectorFacts(section,[connectorDue(item,channel,inProgress),["Last successful page",channel.last_success?shortDate(channel.last_success):"Never"]]);
             if(channel.error_code)quietText(section,connectorError(channel.error_code)+" · "+channel.failure_count+" consecutive failure"+
@@ -2993,10 +2993,11 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       const id=control(row,"Channel URL or ID",existing?sourceEndpointUrl(youtubeEndpoint(value)):value.channel_id,{required:true,maxLength:2048});
       id.disabled=existing;id.placeholder="https://www.youtube.com/@channel";if(existing)id.dataset.channelId=value.channel_id;
       const initial=control(row,"Initial collection",value.initial_mode||definition.initial_mode||"from_now",
-        {choices:[["from_now","From now"],["backfill","Backfill"],["available","Available recent uploads"]]});initial.disabled=existing;
+        {choices:[["from_now","From now"],["backfill","Backfill by days"],["available","Backfill all available uploads (maximum)"]]});initial.disabled=existing;
       const days=control(row,"Channel backfill days",value.backfill_days??(existing?definition.backfill_days:null)??7,
         {type:"number",min:1,max:90,required:true});
-      help(days,"Only uploads still in YouTube’s recent feed (typically 15) are available for backfill.");
+      help(initial,"YouTube exposes a rolling feed of typically 15 uploads, with no fixed time lookback. The maximum uses the entire feed regardless of upload age.");
+      help(days,"Filter the available feed by date (1–90 days). Choose Backfill all available uploads for the full feed, even when entries are older than 90 days.");
       function updateInitial(){days.parentElement.hidden=initial.value!=="backfill";days.disabled=existing||initial.value!=="backfill";days.required=initial.value==="backfill";}
       initial.onchange=updateInitial;updateInitial();
       const interval=control(row,"Poll override (hours)",value.poll_interval_seconds==null?"":value.poll_interval_seconds/3600,{type:"number",min:1/12,max:168});interval.step="any";interval.placeholder="Automatic";
