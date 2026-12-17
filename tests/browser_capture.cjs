@@ -187,8 +187,8 @@ async function assertConnectorPanels(group,watchList){
     await page.unroute(connectorPattern);
     await page.getByRole("button",{name:"New connector",exact:true}).click();
     const cancelEditor=page.locator("#connector-editor");
-    assert.ok(await cancelEditor.evaluate(el=>el.previousElementSibling?.tagName==="P" && el.nextElementSibling?.id==="connector-collection-status"),
-      "New connector editor immediately follows the page introduction, before status/classifier panels");
+    assert.ok(await cancelEditor.evaluate(el=>el.previousElementSibling?.id==="connector-navigation" && el.nextElementSibling?.id==="connector-collection-status"),
+      "New connector editor immediately follows the connector navigation, before status/classifier panels");
     assert.equal(await cancelEditor.getByLabel("Kind",{exact:true}).inputValue(),"pubmed");
     assert.equal(await cancelEditor.getByLabel("Connector name",{exact:true}).count(),0);
     await cancelEditor.getByRole("button",{name:"Cancel",exact:true}).click();
@@ -234,6 +234,9 @@ async function assertConnectorPanels(group,watchList){
     const youtubeTab=connectorTabs.getByRole("tab",{name:"YouTube",exact:true});
     const sourceFinder=page.getByRole("combobox",{name:"Find monitored source",exact:true});
     const finderMatches=page.getByRole("listbox",{name:"Matching monitored sources"});
+    const finderBelowTabs=()=>sourceFinder.evaluate(el=>
+      el.getBoundingClientRect().top>=document.querySelector("#connector-tabs").getBoundingClientRect().bottom);
+    assert.ok(await finderBelowTabs(),"Source finder occupies its own row below the provider tabs");
     assert.equal(await overviewTab.getAttribute("aria-selected"),"true");
     assert.equal(await youtubeTab.locator("svg.source-platform-icon").count(),1);
     assert.equal(await ytConnector.locator(":scope > .connector-header-card > .panel-heading .source-platform-icon").count(),1);
@@ -636,6 +639,7 @@ async function assertConnectorPanels(group,watchList){
     assert.equal(await sourceFinder.inputValue(),"");
     await page.setViewportSize({width:390,height:844});
     assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth+1));
+    assert.ok(await finderBelowTabs(),"Wrapped provider tabs remain above the finder");
     await page.setViewportSize({width:1280,height:900});
     await overviewTab.click();
     assert.equal(await rssCard.isVisible(),true);
@@ -656,6 +660,7 @@ async function assertConnectorPanels(group,watchList){
     assert.equal(cli("connectors","list").items.find(x=>x.definition.kind==="twitter").definition.settings.accounts[0].priority,false);
     const afterPriority=cli("connectors","list").items.find(x=>x.id==="reference-twitter");
     const connectorInline=twitterRow.locator(":scope > .connector-header-card > .connector-inline-editor");
+    const authorAddInline=twitterRow.locator(":scope > .connector-members-card > .connector-inline-editor");
     await twitterRow.getByRole("button",{name:"Connector settings",exact:true}).click();
     assert.equal(await connectorInline.getByLabel("Connector name",{exact:true}).count(),0);
     assert.equal(await connectorInline.getByLabel("Kind",{exact:true}).isVisible(),false);
@@ -780,23 +785,23 @@ async function assertConnectorPanels(group,watchList){
     assert.equal(await addBottom.getAttribute("aria-expanded"),"true");
     assert.equal(await addBottom.isDisabled(),false);
     await addBottom.click();
-    await connectorInline.waitFor({state:"detached"});
+    await authorAddInline.waitFor({state:"detached"});
     await addBottom.click();
     assert.equal(await addTop.getAttribute("aria-expanded"),"true");
     assert.equal(await addBottom.getAttribute("aria-expanded"),"true");
-    assert.equal(await connectorInline.count(),1);
-    assert.equal(await connectorInline.evaluate(el=>el.previousElementSibling.dataset.authorAdd),"bottom");
-    const newAuthor=connectorInline.locator(".provider-rows>fieldset");
-    assert.equal(await connectorInline.locator("fieldset").count(),1);
-    assert.equal(await connectorInline.getByText("Provider settings",{exact:true}).count(),0);
-    assert.equal(await connectorInline.locator(".author-provider-fields").evaluate(el=>getComputedStyle(el).borderTopWidth),"0px");
+    assert.equal(await authorAddInline.count(),1);
+    assert.equal(await authorAddInline.evaluate(el=>el.previousElementSibling.dataset.authorAdd),"bottom");
+    const newAuthor=authorAddInline.locator(".provider-rows>fieldset");
+    assert.equal(await authorAddInline.locator("fieldset").count(),1);
+    assert.equal(await authorAddInline.getByText("Provider settings",{exact:true}).count(),0);
+    assert.equal(await authorAddInline.locator(".author-provider-fields").evaluate(el=>getComputedStyle(el).borderTopWidth),"0px");
     await newAuthor.getByLabel("Author profile URL",{exact:true}).fill("https://x.com/second");
     await newAuthor.getByLabel("Author initial collection",{exact:true}).selectOption("backfill");
     await newAuthor.getByLabel("Author backfill days",{exact:true}).fill("3");
     await newAuthor.getByLabel("Monitoring reason (used by classifier)",{exact:true}).fill("AI model testing");
     assert.equal(await newAuthor.getByLabel("Monitor author",{exact:true}).count(),0);
-    await connectorInline.getByRole("button",{name:"Add author",exact:true}).click();
-    await connectorInline.locator("form").waitFor({state:"detached"});
+    await authorAddInline.getByRole("button",{name:"Add author",exact:true}).click();
+    await authorAddInline.locator("form").waitFor({state:"detached"});
     await twitterRow.waitFor();
     assert.equal(await addTop.isEnabled(),true);
     assert.equal(await addBottom.isEnabled(),true);
@@ -838,7 +843,7 @@ async function assertConnectorPanels(group,watchList){
       // New authors preview the unsaved parent, while their inherited
       // values stay null. Closing either draft must not persist the other.
       await addBottom.click();
-      const pendingAuthor=connectorInline;
+      const pendingAuthor=authorAddInline;
       assert.equal(await pendingAuthor.getByLabel("Author processing",{exact:true}).inputValue(),"");
       assert.equal(await pendingAuthor.getByLabel("Author processing",{exact:true}).locator("option").first().textContent(),
         "Inherit · Automatic — apply policies (unsaved collection default)");
@@ -994,8 +999,8 @@ async function assertConnectorPanels(group,watchList){
       assert.equal(await busyAuthor.getByRole("button",{name:"Edit",exact:true}).isEnabled(),true);
       assert.equal(await twitterRow.locator('button[data-author-add="bottom"]').isEnabled(),true);
       await twitterRow.locator('button[data-author-add="bottom"]').click();
-      await connectorInline.getByLabel("Author profile URL",{exact:true}).fill("https://x.com/duringpoll");
-      await connectorInline.getByRole("button",{name:"Cancel",exact:true}).click();
+      await authorAddInline.getByLabel("Author profile URL",{exact:true}).fill("https://x.com/duringpoll");
+      await authorAddInline.getByRole("button",{name:"Cancel",exact:true}).click();
       finishFirstPoll();
       await busyAuthor.getByRole("button",{name:"Poll now",exact:true}).and(page.locator(":enabled")).waitFor();
       assert.equal(pollCalls,2);
@@ -1035,13 +1040,20 @@ async function assertConnectorPanels(group,watchList){
           overdue_seconds:index?0:36420,failure_count:index?0:3}))};
       // Replace the status fixture alone; no manual poll should be needed.
       await page.unroute(progressPath);
-      let health=healthFixture;
+      let health={...healthFixture,authors:healthFixture.authors.map(a=>({...a,failure_count:a.error_code?1:0}))};
       await page.route(progressPath,async route=>{
         const response=await route.fetch(),data=await response.json();
         data.items=data.items.map(item=>item.id==="reference-twitter"?health:item);
         await route.fulfill({response,json:data});
       });
       await networkStatus.getByText("Polling errors",{exact:true}).waitFor();
+      const hasErrorBorder=()=>networkStatus.evaluate(el=>
+        getComputedStyle(el).borderTopColor!==getComputedStyle(el.previousElementSibling).borderTopColor);
+      assert.equal(await networkStatus.getAttribute("data-persistent-error"),"false");
+      assert.equal(await hasErrorBorder(),false,"An isolated failure changes the badge, not the card border");
+      health=healthFixture;
+      await networkStatus.and(page.locator('[data-persistent-error="true"]')).waitFor();
+      assert.equal(await hasErrorBorder(),true,"Three consecutive unresolved failures accent the card");
       const metrics=twitterRow.locator(":scope > .connector-collection-metrics");
       await metrics.getByText("Collection reliability",{exact:true}).waitFor();
       await assertConnectorPanels(twitterRow,true);
@@ -1110,15 +1122,22 @@ async function assertConnectorPanels(group,watchList){
       assert.ok((await busyAuthor.locator(".connector-author-error").textContent()).includes("Provider returned an invalid or incomplete page."));
       assert.equal(await networkStatus.locator(".connector-last-error").count(),0);
       assert.equal(await networkStatus.locator(".connector-facts").getByText(await page.evaluate(s=>shortDate(s),stamp),{exact:true}).count(),1);
-      health={...health,provider_backoff_until:new Date(Date.now()+120000).toISOString()};
+      health={...health,provider_backoff_until:new Date(Date.now()+120000).toISOString(),
+        authors:health.authors.map(a=>({...a,enabled:a.error_code?false:a.enabled}))};
       await networkStatus.getByText("Provider backoff",{exact:true}).waitFor();
       assert.ok((await networkStatus.textContent()).includes("Retrying after"));
-      health={...health,provider_backoff_until:null,provider_pause_until:new Date(Date.now()+600000).toISOString()};
+      assert.equal(await networkStatus.getAttribute("data-persistent-error"),"false",
+        "A paused failing author does not accent the connector");
+      assert.equal(await hasErrorBorder(),false);
+      health={...health,provider_backoff_until:null,provider_pause_until:new Date(Date.now()+600000).toISOString(),
+        authors:health.authors.map(a=>({...a,enabled:true,failure_count:a.error_code?1:0}))};
       await networkStatus.getByText("Provider rate limited",{exact:true}).waitFor();
       assert.ok((await networkStatus.textContent()).includes("Provider cooldown until"));
+      assert.equal(await hasErrorBorder(),false,"A transient provider cooldown only changes the badge");
       health={...health,provider_pause_until:null,authors:health.authors.map(a=>({...a,error_code:null,
         failure_count:0,last_success:stamp,overdue_seconds:0}))};
       await networkStatus.getByText("OK",{exact:true}).waitFor();
+      assert.equal(await hasErrorBorder(),false,"Successful recovery clears the card accent despite recorded errors");
       assert.equal(await busyAuthor.locator(".connector-author-error").count(),0);
       await failedColumn.click();
       assert.ok((await hourDetail.textContent()).includes("@fixture — timeline provider returned invalid JSON"));
@@ -1144,8 +1163,8 @@ async function assertConnectorPanels(group,watchList){
       });
       try{
         await twitterRow.locator('button[data-author-add="bottom"]').click();
-        await connectorInline.getByLabel("Author profile URL",{exact:true}).fill("https://x.com/duringpoll");
-        await connectorInline.getByRole("button",{name:"Add author",exact:true}).click();
+        await authorAddInline.getByLabel("Author profile URL",{exact:true}).fill("https://x.com/duringpoll");
+        await authorAddInline.getByRole("button",{name:"Add author",exact:true}).click();
         const added=twitterRow.locator(".watched-author").filter({hasText:"@duringpoll"});
         await added.getByText("Awaiting first poll",{exact:true}).waitFor();
         await added.getByText("Waiting for current poll",{exact:true}).waitFor();

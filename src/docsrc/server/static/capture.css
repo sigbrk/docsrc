@@ -273,8 +273,7 @@ pre.source-preview{font:14px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",sys
 .connector-members-card>.monitored-authors-heading{margin:0 0 12px}
 @media(max-width:480px){.connector-group>.card{padding:14px 12px}}
 
-.connector-poll-status[data-tone=warn]{border-color:color-mix(in srgb,var(--warn) 35%,var(--border))}
-.connector-poll-status[data-tone=danger]{border-color:color-mix(in srgb,var(--danger) 35%,var(--border))}
+.connector-poll-status[data-persistent-error=true]{border-color:color-mix(in srgb,var(--danger) 35%,var(--border))}
 .connector-poll-status>.status-title{margin-bottom:4px}
 .connector-poll-status h4,.connector-poll-status p{margin:0}
 :is(.connector-poll-status,.connector-group>.connector-collection-metrics) p{margin:4px 0 0}
@@ -817,11 +816,11 @@ select option:disabled{color:var(--muted)}
 .source-preference-note{margin-top:3px}
 @media(max-width:600px){.stage-card-header.has-source-preferences{grid-template-columns:22px minmax(0,1fr) auto}.stage-card-header.has-source-preferences.no-selection{grid-template-columns:minmax(0,1fr) auto}}
 
-#connector-navigation{position:sticky;top:var(--connector-sticky-top,var(--top-height));z-index:8;display:flex;align-items:center;flex-wrap:wrap;gap:9px;padding:8px 0;background:var(--bg);margin:4px 0 12px;min-width:0}
-#connector-tabs{flex:0 1 auto}
+#connector-navigation{position:sticky;top:var(--connector-sticky-top,var(--top-height));z-index:8;display:grid;grid-template-columns:minmax(0,1fr);gap:9px;padding:8px 0;background:var(--bg);margin:4px 0 12px;min-width:0}
+#connector-tabs{justify-self:start;max-width:100%;min-width:0}
 #connector-tabs button{display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
 #connector-tabs button[aria-selected=true]{background:var(--surface);color:var(--text);border-color:var(--border-strong);box-shadow:var(--shadow)}
-.connector-finder{position:relative;flex:1 1 200px;min-width:0;max-width:420px}
+.connector-finder{position:relative;width:100%;min-width:0;max-width:420px}
 .connector-finder input{width:100%}
 .connector-finder .model-option{display:flex;align-items:center;gap:9px}
 .connector-finder .model-option>div{min-width:0}

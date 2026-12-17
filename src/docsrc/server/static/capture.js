@@ -2123,7 +2123,10 @@ function connectorPollStatus(parent,item,running,focusedStamp=null){
     overdue.length?["Polling overdue","warn"]:running?["Polling","warn"]:
     !active.length?["Paused","neutral"]:awaiting.length?["Awaiting first success","neutral"]:
     ["OK","good"];
-  section.dataset.tone=tone;badge(heading,state,tone);
+  // Routine polling, overdue coverage and an isolated error are visible in
+  // the badge; reserve the card border for repeated unresolved active failures.
+  section.dataset.persistentError=String(active.some(source=>source.error_code&&source.failure_count>=3));
+  badge(heading,state,tone);
   const facts=connectorPollTimes({last_success:latest("last_success"),last_attempt:latest("last_attempt")},running);
   if(!authors)facts.push(connectorDue(item,item,running));
   const lags=active.filter(s=>s.coverage_lag_seconds!=null);
