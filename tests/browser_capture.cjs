@@ -761,10 +761,14 @@ async function assertConnectorPanels(group,watchList){
     // Canonical source management uses the same real connector definitions.
     // Cosmetic profile lookups must not contact live fixture accounts or
     // websites; verify the endpoint row against deterministic metadata instead.
-    await page.route("**/sources/profiles",route=>route.fulfill({json:{pending:false,items:[
-      {platform:"twitter",locator:"https://x.com/fixture",display_name:"Fixture Public Name",description:"Public profile bio"},
-      {platform:"rss",locator:"https://example.org/feed",icon:"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aA3sAAAAASUVORK5CYII="}
-    ]}}));
+    let profileRequests=0;
+    await page.route("**/sources/profiles",route=>{
+      profileRequests++;
+      return route.fulfill({json:{pending:false,items:[
+        {platform:"twitter",locator:"https://x.com/fixture",display_name:"Fixture Public Name",description:"Public profile bio"},
+        {platform:"rss",locator:"https://example.org/feed",icon:"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aA3sAAAAASUVORK5CYII="}
+      ]}});
+    });
     await page.getByRole("button",{name:"Sources",exact:true}).click();
     const sourcePage=page.locator("#sources-page");
     const sourceCard=name=>sourcePage.locator(".source-directory-card").filter({
@@ -778,6 +782,41 @@ async function assertConnectorPanels(group,watchList){
     assert.equal(await profileRow.getByRole("link",{name:"https://x.com/fixture",exact:true}).count(),1);
     await sourceCard("example.org").getByRole("img",{name:"Website favicon",exact:true}).waitFor();
     assert.equal(await sourcePage.locator('#source-directory-options option[value="Fixture Public Name"]').count(),1);
+    const confirmedProfileRequests=profileRequests;
+    assert.ok(confirmedProfileRequests>=1);
+    await page.locator("#dashboard-nav").getByRole("button",{name:"Capture",exact:true}).click();
+    await page.locator("#dashboard-nav").getByRole("button",{name:"Sources",exact:true}).click();
+    await profileRow.getByText("Fixture Public Name",{exact:true}).waitFor();
+    await profileRow.getByText("Public profile bio",{exact:true}).waitFor();
+    // Let a mistakenly started background profile request reach the route.
+    await page.waitForTimeout(150);
+    assert.equal(profileRequests,confirmedProfileRequests,"Reopening Sources reuses cached profile metadata");
+    const manualProfileRefresh=page.waitForResponse("**/sources/profiles");
+    await page.locator("#source-directory-refresh").click();
+    await manualProfileRefresh;
+    assert.equal(profileRequests,confirmedProfileRequests+1,"Explicit Refresh checks the server cache");
+    await profileRow.getByText("Fixture Public Name",{exact:true}).waitFor();
+    assert.deepEqual(await page.evaluate(()=>{
+      const cache=new Map(),otherCache=new Map(),now=1000000;
+      const ep={platform:"twitter",locator:"https://x.com/cache-test",status:"monitoring"},
+        other={platform:"twitter",locator:"https://x.com/new-cache-test",status:"monitoring"};
+      const key=sourceProfileKey(ep),keys=sourceProfileKeys([ep]),both=sourceProfileKeys([ep,other]);
+      const profile={...ep,display_name:"Cached profile"};
+      cacheSourceProfiles(cache,keys,{items:[profile],pending:true},now);
+      const pending=sourceProfilesFresh(cache,keys,now);
+      cacheSourceProfiles(cache,keys,{items:[profile],pending:false},now);
+      const fresh=sourceProfilesFresh(cache,keys,now+1);
+      const newEndpoint=sourceProfilesFresh(cache,both,now+1);
+      const differentScope=sourceProfilesFresh(otherCache,keys,now+1);
+      const expired=sourceProfilesFresh(cache,keys,now+SOURCE_PROFILE_SUCCESS_MS);
+      cacheSourceProfiles(cache,both,{items:[],pending:false},now+SOURCE_PROFILE_SUCCESS_MS);
+      const retained=cache.get(key).profile.display_name;
+      const negativeFresh=sourceProfilesFresh(cache,both,now+SOURCE_PROFILE_SUCCESS_MS+1);
+      const negativeExpired=sourceProfilesFresh(cache,both,now+SOURCE_PROFILE_SUCCESS_MS+SOURCE_PROFILE_FAILURE_MS);
+      const removed=sourceProfileKeys([{...ep,status:"removed"}]).size;
+      return {pending,fresh,newEndpoint,differentScope,expired,retained,negativeFresh,negativeExpired,removed};
+    }),{pending:false,fresh:true,newEndpoint:false,differentScope:false,expired:false,
+      retained:"Cached profile",negativeFresh:true,negativeExpired:false,removed:0});
     await sourceCard("@fixture").getByRole("button",{name:"Edit",exact:true}).click();
     const sourceEdit=sourcePage.locator(".source-directory-editor");
     await sourceEdit.getByLabel("Name",{exact:true}).fill("Fixture analyst");

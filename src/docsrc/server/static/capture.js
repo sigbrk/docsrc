@@ -1388,8 +1388,10 @@ function ensureConnectorProfiles(){
   const item=connectorItems.find(i=>i.definition.kind==="youtube");
   const channels=item?editableConnectorDefinition(item).settings.channels:[];
   if(!channels.length){connectorProfileRequest=null;clearTimeout(connectorProfileTimer);return;}
-  const scope=undoScope(),load=connectorLoad;
-  const signature=JSON.stringify([scope,load,channels.map(a=>a.channel_id).sort()]);
+  const scope=undoScope(),load=connectorLoad,cache=sourceProfileCache(scope);
+  const keys=sourceProfileKeys(channels.map(youtubeEndpoint));
+  if(sourceProfilesFresh(cache,keys)){connectorProfileRequest=null;clearTimeout(connectorProfileTimer);return;}
+  const signature=JSON.stringify([scope,load,[...keys].sort()]);
   if(connectorProfileRequest?.signature===signature&&Date.now()<connectorProfileRequest.expires)return;
   clearTimeout(connectorProfileTimer);
   const request={signature,expires:Date.now()+15*60*1000};
@@ -1401,10 +1403,7 @@ function ensureConnectorProfiles(){
     try{
       const data=await call("/api/v2/sources/profiles?platform=youtube");
       if(!current())return;
-      if(sourceProfilesScope!==scope){sourceDirectoryProfiles=new Map();sourceProfilesScope=scope;}
-      for(const [key,profile] of sourceDirectoryProfiles)if(profile.platform==="youtube")sourceDirectoryProfiles.delete(key);
-      for(const profile of data.items||[])sourceDirectoryProfiles.set(sourceProfileKey(profile),profile);
-      renderConnectors(connectorItems);
+      if(cacheSourceProfiles(cache,keys,data))renderConnectors(connectorItems);
       if(data.pending)connectorProfileTimer=setTimeout(()=>void refresh(),2000);
     }catch{/* Profile metadata never blocks connector management. */}
   }
@@ -7937,9 +7936,49 @@ void startDashboard();
 // from committed definitions, and never edited by these directory commands.
 let sourceDirectoryItems=[],sourceCategoryRevisions={},sourceDirectoryEditor=null,sourceDirectoryRename=null,sourceDirectoryBusy=false,sourceDirectoryEpoch=0;
 const sourcePlatforms={twitter:"X / Twitter",youtube:"YouTube",rss:"RSS / Atom",substack:"Substack",pubmed:"PubMed"};
-let sourceDirectoryProfiles=new Map(),sourceProfileTimer=null,sourceProfilesScope=null;
+let sourceProfileTimer=null;
+const sourceProfileCaches=new Map();
+const SOURCE_PROFILE_SUCCESS_MS=24*60*60*1000,SOURCE_PROFILE_FAILURE_MS=15*60*1000;
+const SOURCE_PROFILE_SCOPE_LIMIT=4,SOURCE_PROFILE_CACHE_LIMIT=1024;
 const sourceProfileKey=endpoint=>JSON.stringify([endpoint.platform,endpoint.locator]);
-const sourceProfile=endpoint=>sourceProfilesScope===undoScope()?sourceDirectoryProfiles.get(sourceProfileKey(endpoint))||{}:{};
+const sourceProfile=endpoint=>sourceProfileCaches.get(undoScope())?.get(sourceProfileKey(endpoint))?.profile||{};
+function sourceProfileCache(scope){
+  const cache=sourceProfileCaches.get(scope)||new Map();
+  sourceProfileCaches.delete(scope);sourceProfileCaches.set(scope,cache);
+  while(sourceProfileCaches.size>SOURCE_PROFILE_SCOPE_LIMIT)
+    sourceProfileCaches.delete(sourceProfileCaches.keys().next().value);
+  return cache;
+}
+function sourceProfileKeys(endpoints){
+  return new Set(endpoints.filter(ep=>ep.status!=="removed"&&(
+    ["twitter","youtube"].includes(ep.platform)||ep.platform==="rss"&&sourceEndpointBrand(ep)==="rss"
+  )).map(sourceProfileKey));
+}
+function sourceProfilesFresh(cache,keys,now=Date.now()){
+  return [...keys].every(key=>(cache.get(key)?.expiresAt||0)>now);
+}
+function cacheSourceProfiles(cache,keys,data,now=Date.now()){
+  // Keep the last usable profile across a partial response, transient
+  // provider failure, or service restart. Only a settled response marks
+  // the requested keys fresh (including negative results).
+  const received=new Map((data.items||[]).map(profile=>[sourceProfileKey(profile),profile]));
+  let changed=false;
+  for(const [key,profile] of received){
+    const previous=cache.get(key);
+    if(JSON.stringify(previous?.profile)!==JSON.stringify(profile))changed=true;
+    cache.delete(key);cache.set(key,{profile,expiresAt:previous?.expiresAt||0});
+  }
+  if(!data.pending){
+    for(const key of keys){
+      const profile=cache.get(key)?.profile;
+      cache.delete(key);cache.set(key,{profile,expiresAt:now+(received.has(key)?SOURCE_PROFILE_SUCCESS_MS:SOURCE_PROFILE_FAILURE_MS)});
+    }
+  }
+  while(cache.size>SOURCE_PROFILE_CACHE_LIMIT){
+    cache.delete(cache.keys().next().value);changed=true;
+  }
+  return changed;
+}
 function youtubeEndpoint(channel){
   const id=channel.channel_id||channel.author_url?.split("/").pop();
   return {platform:"youtube",locator:"https://www.youtube.com/channel/"+id,label:id};
@@ -8159,33 +8198,34 @@ function updateSourceCategoryFilter(){
 }
 // Profile lookups never delay the initial directory render or destroy an
 // open inline editor. Long-running requests are fenced by the directory epoch.
-async function refreshSourceProfiles(epoch,collection){
-  const current=()=>epoch===sourceDirectoryEpoch&&collection===selectedCollection&&activePage==="sources-page"&&!sessionSuspended;
-  const schedule=()=>{if(current())sourceProfileTimer=setTimeout(()=>void refreshSourceProfiles(epoch,collection),2000);};
+async function refreshSourceProfiles(epoch,collection,{force=false,renderPending=false}={}){
+  const scope=undoScope();
+  const current=()=>scope===undoScope()&&epoch===sourceDirectoryEpoch&&collection===selectedCollection&&activePage==="sources-page"&&!sessionSuspended;
+  const schedule=options=>{if(current())sourceProfileTimer=setTimeout(()=>void refreshSourceProfiles(epoch,collection,options),2000);};
+  const editing=()=>sourceDirectoryEditor||sourceDirectoryRename||sourceDirectoryBusy;
+  const render=()=>preserveViewport(()=>{updateSourceCategoryFilter();renderSourceDirectory();});
   if(!current())return;
-  if(sourceDirectoryEditor||sourceDirectoryRename||sourceDirectoryBusy){schedule();return;}
+  if(editing()){schedule({force,renderPending});return;}
+  if(renderPending)render();
+  const cache=sourceProfileCache(scope),keys=sourceProfileKeys(sourceDirectoryItems.flatMap(item=>item.endpoints));
+  if(!keys.size||(!force&&sourceProfilesFresh(cache,keys)))return;
   try{
     const data=await call("/api/v2/sources/profiles");
     if(!current())return;
-    if(sourceDirectoryEditor||sourceDirectoryRename||sourceDirectoryBusy){schedule();return;}
-    const profiles=new Map((data.items||[]).map(profile=>[sourceProfileKey(profile),profile]));
-    const signature=values=>JSON.stringify([...values.entries()].sort(([a],[b])=>a.localeCompare(b)));
-    if(sourceProfilesScope!==undoScope()||signature(profiles)!==signature(sourceDirectoryProfiles)){
-      sourceDirectoryProfiles=profiles;sourceProfilesScope=undoScope();
-      preserveViewport(()=>{updateSourceCategoryFilter();renderSourceDirectory();});
-    }
-    if(data.pending)schedule();
+    const changed=cacheSourceProfiles(cache,keys,data),defer=changed&&editing();
+    if(changed&&!defer)render();
+    if(data.pending||defer)schedule({force:!!data.pending,renderPending:!!defer});
   }catch{/* Cosmetic provider data must not block source management. */}
 }
-async function loadSourceDirectory(){
+async function loadSourceDirectory(forceProfiles=false){
   if(sourceDirectoryEditor||sourceDirectoryRename||sourceDirectoryBusy)return;
   clearTimeout(sourceProfileTimer);
-  const epoch=++sourceDirectoryEpoch,collection=selectedCollection;
+  const epoch=++sourceDirectoryEpoch,collection=selectedCollection,scope=undoScope();
   const data=await call("/api/v2/sources");
-  if(epoch!==sourceDirectoryEpoch||collection!==selectedCollection||activePage!=="sources-page"||sourceDirectoryEditor||sourceDirectoryRename)return;
+  if(scope!==undoScope()||epoch!==sourceDirectoryEpoch||collection!==selectedCollection||activePage!=="sources-page"||sourceDirectoryEditor||sourceDirectoryRename)return;
   sourceDirectoryItems=data.items;sourceCategoryRevisions=data.category_revisions;
   preserveViewport(()=>{updateSourceCategoryFilter();renderSourceDirectory();});
-  void refreshSourceProfiles(epoch,collection);
+  void refreshSourceProfiles(epoch,collection,{force:forceProfiles});
 }
 function filterSourceDirectory(){
   if(sourceDirectoryEditor||sourceDirectoryRename||sourceDirectoryBusy)return;
@@ -8466,7 +8506,7 @@ function openSourceDirectoryEditor(card,item,mode,trigger,endpoint=null){
   form.onsubmit=report(submit);
   form.querySelector("input,select")?.focus({preventScroll:true});
 }
-field("source-directory-refresh").onclick=report(loadSourceDirectory);
+field("source-directory-refresh").onclick=report(()=>loadSourceDirectory(true));
 field("source-directory-query").oninput=filterSourceDirectory;
 clearableSearch(field("source-directory-query"),filterSourceDirectory);
 for(const id of ["source-directory-category","source-directory-platform","source-directory-status"])
