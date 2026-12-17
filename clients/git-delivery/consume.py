@@ -143,7 +143,15 @@ class Client:
                 data=self.get("/events/"+event["id"]+"/artifacts/"+str(index),lease=lease["lease_id"],limit=size)
                 if len(data)!=size or digest(data)!=item["sha256"]:
                     raise RuntimeError("artifact byte verification failed")
-                path="document.md" if (item["role"],item["name"])==("markdown","document.md") else "assets/"+item["sha256"]
+                role_name=(item["role"],item["name"])
+                if role_name==("markdown","document.md"):
+                    path="document.md"
+                elif role_name==("user_context","user-context.md"):
+                    if item["media_type"]!="text/markdown":
+                        raise RuntimeError("invalid user context media type")
+                    path="user-context.md"
+                else:
+                    path="assets/"+item["sha256"]
                 if path in files and files[path]!=data:
                     raise RuntimeError("conflicting artifact path")
                 files[path]=data

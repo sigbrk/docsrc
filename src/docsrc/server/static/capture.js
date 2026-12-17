@@ -3587,9 +3587,50 @@ async function list(offset=0,refresh=false){
     }
   }
 }
-async function reviewAction(item,action,approval=false,actionId=requestId(),media=null,labels=null){
+const stageContextDrafts=new Map();
+function contextDraftKey(item,collection=selectedCollection){
+  return JSON.stringify([collection,item.candidate_id]);
+}
+function stageUserContext(item){const text=stageContextDrafts.get(contextDraftKey(item))?.text||"";return text.trim()?text:"";}
+function forwardingAction(action,item){
+  return !item.forwarding_approved&&["deliver","save_and_forward"].includes(action);
+}
+function contextAllowsAction(action,items){
+  if(items.some(item=>stageUserContext(item)&&!forwardingAction(action,item))){
+    field("status").textContent="Clear the user context first, or use Forward / Save & forward.";
+    return false;
+  }
+  return true;
+}
+function stageContextEditor(panel,item,eligible=true){
+  const key=contextDraftKey(item);
+  const draft=stageContextDrafts.get(key)||{open:false,text:""};
+  const section=append(panel,"section","");section.className="stage-user-context";
+  const editor=append(section,"div","");editor.className="stage-user-context-editor";
+  const toggle=button(section,draft.open?"Hide user context":"Add user context",()=>{
+    draft.open=!draft.open;sync();
+    if(draft.open)input.focus();
+  },"quiet");
+  section.insertBefore(toggle,editor);
+  const label=append(editor,"label","User context");
+  const input=append(label,"textarea","");input.rows=4;input.maxLength=16000;
+  input.placeholder="Notes, research, or links for downstream consumers…";
+  input.value=draft.text;
+  quietText(editor,eligible?"Attached to Forward or Save & forward only. Not saved in the library.":
+    "This item is no longer eligible for a new forwarding approval. Copy or clear your draft before closing the review.");
+  const sync=()=>{
+    editor.hidden=!draft.open;
+    toggle.textContent=draft.open?"Hide user context":draft.text.trim()?"Edit user context":"Add user context";
+    toggle.setAttribute("aria-expanded",String(draft.open));
+    if(draft.open||draft.text)stageContextDrafts.set(key,draft);
+    else stageContextDrafts.delete(key);
+  };
+  input.oninput=()=>{draft.text=input.value;sync();};
+  sync();
+}
+async function reviewAction(item,action,approval=false,actionId=requestId(),media=null,labels=null,userContext=null){
   return call("/api/v2/staging/"+item.candidate_id+"/actions",
-    {request_id:actionId,revision:item.revision,action,allow_hosted_vision:approval,...(media?{media}:{}),...(labels?{labels}:{})});
+    {request_id:actionId,revision:item.revision,action,allow_hosted_vision:approval,...(media?{media}:{}),...(labels?{labels}:{}),...(userContext?{user_context:userContext}:{})});
 }
 // One tab-scoped queue for exact, fenced operations. Reload retains the
 // original deadline; another tab must not independently replay an action.
@@ -3770,12 +3811,14 @@ async function showStageActionFailure(card,item,action,label,error,feedback,mess
   button(actions,"Inspect operations",()=>showPage("operations-page"),"quiet");
 }
 async function runStageAction(card,item,action,label,key,media=null,labels=null){
+  if(!contextAllowsAction(action,[item]))return;
+  const draftKey=contextDraftKey(item),userContext=forwardingAction(action,item)?stageUserContext(item):null;
   if(action==="discard"){queueStageDiscard([item]);return;}
   if(stageBusy())return;
   const hosted=action==="acquire"&&!!item.input?.vision_model;
   if(hosted&&!confirm("Authorize hosted vision for this candidate (one paid call per configured model, including fallbacks)?"))return;
   stageActionBusy=true;
-  const controls=[...card.row.querySelectorAll("button,input,select")];
+  const controls=[...card.row.querySelectorAll("button,input,select,textarea")];
   for(const c of controls)c.disabled=true;
   card.row.querySelector(".stage-action-feedback")?.remove();
   const feedback=append(card.row,"div","");feedback.className="stage-action-feedback";feedback.setAttribute("role","status");
@@ -3783,7 +3826,7 @@ async function runStageAction(card,item,action,label,key,media=null,labels=null)
   const message=quietText(feedback,action==="promote"?"Saving to library…":action==="acquire"?"Acquiring content…":label+" in progress…");
   let failed=false;
   try{
-    const receipt=await reviewAction(item,action,hosted,key,media,labels);
+    const receipt=await reviewAction(item,action,hosted,key,media,labels,userContext);
     if(["save_tweet","promote","archive_only"].includes(action)){
       if(receipt.status!=="promoted")throw Error("Save not confirmed; inspect current candidate state.");
       savedNotice("Saved to library.",receipt.outputs);
@@ -3800,6 +3843,7 @@ async function runStageAction(card,item,action,label,key,media=null,labels=null)
           action:action==="filter"?"restore":"filter",allow_hosted_vision:false},"staging-page",
         action==="filter"?"Restored to Inbox.":"Moved to Set aside.",{undo:true});
     }else field("status").textContent=label+" completed.";
+    stageContextDrafts.delete(draftKey);
     if(activePage==="staging-page")await list(stageOffset,true);
     feedback.remove();
   }catch(error){
@@ -3909,6 +3953,8 @@ async function loadStageCard(card){
     }
     const actions=card.footer;
     const ready=canForwardStage(item);
+    const contextEligible=ready&&!item.forwarding_approved&&(item.output_count===1||item.outputs?.length===1||canSaveTweet(item));
+    if(contextEligible||stageUserContext(item))stageContextEditor(panel,item,contextEligible);
     if(ready){
       const primary=append(actions,"div","");primary.className="stage-action-group";
       const save=button(primary,"Save",()=>runStageAction(card,item,"archive_only","Save",requestId(),canSaveTweet(item)?"none":null,null),"primary");
@@ -3972,8 +4018,11 @@ function updateBulkContent(){
     ["Discard selected","discard",true]]){
     if(!eligible)continue;
     button(box,label,async()=>{
-      if(stageBusy())return;
+      if(stageBusy()||!contextAllowsAction(action,items))return;
       if(action==="discard"){queueStageDiscard(items);return;}
+      const contextNotes=new Map(items.map(item=>[contextDraftKey(item),forwardingAction(action,item)?stageUserContext(item):null]));
+      const contextControls=[...field("results").querySelectorAll(".stage-user-context button,.stage-user-context textarea")];
+      for(const control of contextControls)control.disabled=true;
       stageActionBusy=true;
       field("stage-select-all").disabled=field("stage-clear-selection").disabled=field("stage-classify").disabled=true;
       for(const c of box.querySelectorAll("button"))c.disabled=true;
@@ -3983,7 +4032,9 @@ function updateBulkContent(){
       try{
         for(const item of items){
           try{
-            const receipt=await reviewAction(item,action,false,requestId(),media||(action==="archive_only"&&canSaveTweet(item)?"none":null));
+            const key=contextDraftKey(item);
+            const receipt=await reviewAction(item,action,false,requestId(),media||(action==="archive_only"&&canSaveTweet(item)?"none":null),null,
+              contextNotes.get(key));
             if(action==="archive_only"){
               if(receipt.status!=="promoted")throw Error("Save not confirmed");
               saved.push(...(receipt.outputs||[]));
@@ -3991,6 +4042,7 @@ function updateBulkContent(){
             else if(action==="save_and_forward"){
               forwardingMessage(receipt);saved.push(...(receipt.outputs||[]));
             }
+            stageContextDrafts.delete(key);
             completed++;
           }catch(error){errors++;if(!firstError)firstError=error.message;}
           progress.value=completed+errors;
@@ -4005,7 +4057,7 @@ function updateBulkContent(){
           append(field("status"),"span"," · "+firstError+" ");
           button(field("status"),"Inspect operations",()=>showPage("operations-page"),"quiet");
         }
-      }finally{stageActionBusy=false;progress.remove();syncStageSelection();}
+      }finally{stageActionBusy=false;progress.remove();for(const control of contextControls)control.disabled=false;syncStageSelection();}
     },action==="archive_only"?"primary":action==="discard"?"danger":action==="filter"?"":"quiet").disabled=stageBusy();
   }
 }

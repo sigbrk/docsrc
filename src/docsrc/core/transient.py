@@ -117,6 +117,9 @@ def recover(library,collection):
             else:
                 library.db.execute("""UPDATE delivery_ext_transients SET state='purged',plan=NULL,byte_size=0
                     WHERE version_id=? AND state='cleanup'""",(row["version_id"],))
+                if not library.db.execute("SELECT 1 FROM delivery_ext_archived WHERE event_id=?",(row["event_id"],)).fetchone():
+                    from .delivery import purge_context
+                    purge_context(library.db,collection,row["event_id"])
 
 
 def admit(library, actor: Actor, collection: str, packet: DocumentPacket, assessment: dict,
@@ -187,7 +190,7 @@ def admit(library, actor: Actor, collection: str, packet: DocumentPacket, assess
         # Include the admitted document attribution, not private classifier context.
         assessment={**assessment,"document":{"title":packet.metadata.title,"authors":list(packet.metadata.authors),
                     "source_url":packet.metadata.source_url,"coverage":packet.coverage}}
-        delivery.store_assessment(db,collection,event["id"],assessment)
+        delivery.store_assessment(db,collection,event["id"],assessment,manifest=manifest(row),variant="transient")
         db.execute("UPDATE delivery_ext_transients SET state='owned',event_id=? WHERE version_id=?",(event["id"],version))
         delivery.offer_matching(db,collection,event["id"],stamp,archived=False)
     return {"source_id":source_id,"version_id":version,"event_id":event["id"],"status":"admitted"}
@@ -285,13 +288,13 @@ def maintain(library,collection,*,now=None):
             staging.review(actor,ReviewCommand("expiry-"+row["id"],row["id"],row["revision"],"discard"),collection)
 
 
-def review(library,actor,collection,candidate_id,revision,request_id,*,disposition="delivery",labels=None,media=None):
+def review(library,actor,collection,candidate_id,revision,request_id,*,disposition="delivery",labels=None,media=None,user_context=None):
     from .io_steps import run_inline
     return run_inline(review_steps(library,actor,collection,candidate_id,revision,request_id,
-                                   disposition=disposition,labels=labels,media=media))
+                                   disposition=disposition,labels=labels,media=media,user_context=user_context))
 
 
-def review_steps(library,actor,collection,candidate_id,revision,request_id,*,disposition="delivery",labels=None,media=None,record_feedback=True):
+def review_steps(library,actor,collection,candidate_id,revision,request_id,*,disposition="delivery",labels=None,media=None,record_feedback=True,user_context=None):
     """Resolve review with explicit archive and delivery choices.
 
     Reuse the durable acquisition receipt for verified timeline posts.
@@ -310,6 +313,10 @@ def review_steps(library,actor,collection,candidate_id,revision,request_id,*,dis
         raise ValueError("invalid independent review disposition")
     if media not in (None,"none","all") or media is not None and disposition=="delivery":
         raise ValueError("invalid review media choice")
+    from .delivery import normalize_context
+    user_context=normalize_context(user_context)
+    if user_context and disposition=="archive_only":
+        raise ValueError("User context requires Forward or Save & forward")
     labels=labels or {}
     allowed={"relevance":{"relevant","irrelevant","uncertain"},
              "archival_value":{"durable","ephemeral","uncertain"},
@@ -343,7 +350,7 @@ def review_steps(library,actor,collection,candidate_id,revision,request_id,*,dis
                 yield from stage.review_steps(actor,acquire,collection,timeline_media=media)
                 revision+=1
     return _review_ready(library,actor,collection,candidate_id,revision,request_id,
-                         disposition=disposition,labels=labels,media=media,record_feedback=record_feedback)
+                         disposition=disposition,labels=labels,media=media,record_feedback=record_feedback,user_context=user_context)
 
 
 def _forward_result(db,collection,candidate_id,revision,items):
@@ -355,7 +362,7 @@ def _forward_result(db,collection,candidate_id,revision,items):
             "items":items,"matched_subscriptions":subscriptions}
 
 
-def _review_ready(library,actor,collection,candidate_id,revision,request_id,*,disposition,labels,media=None,record_feedback=True):
+def _review_ready(library,actor,collection,candidate_id,revision,request_id,*,disposition,labels,media=None,record_feedback=True,user_context=None):
     """Explicit independent owner disposition of a frozen representation."""
     from dataclasses import asdict
     from .commands import ReviewCommand
@@ -364,7 +371,8 @@ def _review_ready(library,actor,collection,candidate_id,revision,request_id,*,di
     from .admission_policy import uncertain
     db=library.db
     require_collection_writable(db,collection)
-    binding=fingerprint([candidate_id,revision,disposition,labels] + ([media] if media is not None else []))
+    binding=fingerprint([candidate_id,revision,disposition,labels] + ([media] if media is not None else [])
+                        + ([{"user_context":user_context}] if user_context else []))
     automatic_approval=db.execute("""SELECT 1 FROM delivery_ext_intakes WHERE collection=? AND candidate_id=?
         LIMIT 1""",(collection,candidate_id)).fetchone() is not None
     old=db.execute("""SELECT * FROM delivery_ext_reviews WHERE collection=? AND actor=? AND request_id=?""",
@@ -375,12 +383,33 @@ def _review_ready(library,actor,collection,candidate_id,revision,request_id,*,di
         if old["completed_at"]:
             return json.loads(old["result"])
         effective=json.loads(old["assessment"])
+        effective.pop("_user_context",None)
     else:
         staging=Staging(library)
         row=staging._row(collection,candidate_id)
         is_archived=row["state"]=="promoted" and disposition=="delivery"
         if row["revision"]!=revision or not (is_archived or row["state"]=="inbox" and row["retrieval"]=="ready"):
             raise Conflict("acquire and review the current frozen candidate first")
+        if user_context:
+            if is_archived or automatic_approval or db.execute("""SELECT 1 FROM delivery_ext_reviews
+                    WHERE collection=? AND candidate_id=? AND disposition='delivery' AND completed_at IS NOT NULL""",
+                    (collection,candidate_id)).fetchone():
+                raise Conflict("User context requires a new forwarding approval")
+            packets=staging._packets(row)
+            if len(packets)!=1:
+                raise Conflict("User context requires a single document")
+            packet=packets[0]
+            from .tweet_reconciliation import choose_source, combine
+            source=library._source(collection,packet.identity)
+            prior=find(db,collection,packet)
+            if disposition=="save_and_forward":
+                source,match,_=choose_source(library,collection,packet,source)
+                if source is not None and match is not None:
+                    packet,_=combine(library,source,packet,match)
+            if prior or source and db.execute(
+                    "SELECT 1 FROM versions WHERE source_id=? AND fingerprint=?",
+                    (source["id"],packet_fingerprint(packet))).fetchone():
+                raise Conflict("Cannot attach user context to an already admitted version")
         if not is_archived and disposition=="delivery" and labels and (automatic_approval or db.execute("""
                 SELECT 1 FROM delivery_ext_reviews WHERE collection=? AND candidate_id=?
                 AND disposition='delivery' AND completed_at IS NOT NULL""",(collection,candidate_id)).fetchone()):
@@ -419,7 +448,7 @@ def _review_ready(library,actor,collection,candidate_id,revision,request_id,*,di
             db.execute("""INSERT INTO delivery_ext_reviews
                 (collection,candidate_id,actor,request_id,binding,assessment,disposition,result)
                 VALUES (?,?,?,?,?,?,?,?)""",(collection,candidate_id,actor.id,request_id,binding,
-                json.dumps(effective,sort_keys=True),
+                json.dumps({**effective,**({"_user_context":user_context} if user_context and disposition=="save_and_forward" else {})},sort_keys=True),
                 "archive_only" if disposition=="save_and_forward" else disposition,
                 json.dumps({"save_and_forward":True}) if disposition=="save_and_forward" else None))
     staging=Staging(library)
@@ -442,6 +471,10 @@ def _review_ready(library,actor,collection,candidate_id,revision,request_id,*,di
                                      (collection,output["version_id"])).fetchone()
                     if event is None:
                         raise Conflict("saved version has no delivery event")
+                    if user_context:
+                        context=delivery.context_for(db,collection,event[0])
+                        if not context or context.get("text")!=user_context:
+                            raise Conflict("Saved version cannot receive the requested user context")
                     db.execute("DELETE FROM admission_delivery_blocks WHERE collection=? AND version_id=?",
                                (collection,output["version_id"]))
                     delivery.offer_matching(db,collection,event[0],stamp,archived=True)
@@ -470,7 +503,7 @@ def _review_ready(library,actor,collection,candidate_id,revision,request_id,*,di
                     if labels and db.execute("SELECT 1 FROM consumer_deliveries WHERE event_id=?",(event["id"],)).fetchone():
                         raise Conflict("cannot change a previously offered classification")
                     if labels:
-                        public=delivery.assessment_for(db,collection,event["id"])
+                        public=delivery._assessment_record(db,collection,event["id"])
                         public.update(effective=effective,owner_review=True,assessed_at=stamp)
                         db.execute("""INSERT INTO delivery_ext_assessments VALUES (?,?,?)
                             ON CONFLICT(event_id) DO UPDATE SET assessment=excluded.assessment""",
@@ -524,7 +557,15 @@ def _review_ready(library,actor,collection,candidate_id,revision,request_id,*,di
                 assessment={"effective":effective,"published_at":packet.metadata.published_at,
                             "observed_at":packet.provenance.observed_at.isoformat(),"assessed_at":_stamp(_now()),
                             "owner_review":True}
-                results.append(admit(library,actor,collection,packet,assessment,candidate_id=candidate_id))
+                if user_context:
+                    assessment["_user_context"]=user_context
+                admitted=admit(library,actor,collection,packet,assessment,candidate_id=candidate_id)
+                if user_context:
+                    from .delivery import context_for
+                    context=context_for(db,collection,admitted.get("event_id"))
+                    if not context or context.get("text")!=user_context:
+                        raise Conflict("Admitted version cannot receive the requested user context")
+                results.append(admitted)
         result=_forward_result(db,collection,candidate_id,revision+1,results)
         result["resolved"]=True
         if previous or automatic_approval:result["already_approved"]=True
@@ -541,9 +582,9 @@ def _review_ready(library,actor,collection,candidate_id,revision,request_id,*,di
             staging._release(row,"discarding")
         if record_feedback and disposition=="save_and_forward":
             record_manual_feedback(library,actor,row,"save_and_forward",versions=[item["version_id"] for item in result["items"]])
-        db.execute("""UPDATE delivery_ext_reviews SET completed_at=?,result=?
+        db.execute("""UPDATE delivery_ext_reviews SET completed_at=?,result=?,assessment=?
             WHERE collection=? AND actor=? AND request_id=?""",
-            (_stamp(_now()),json.dumps(result,sort_keys=True),collection,actor.id,request_id))
+            (_stamp(_now()),json.dumps(result,sort_keys=True),json.dumps(effective,sort_keys=True),collection,actor.id,request_id))
     if disposition=="delivery":
         staging._cleanup()
     return result

@@ -310,6 +310,8 @@ def parser() -> argparse.ArgumentParser:
         operation.add_argument("--revision",type=int,required=True)
         operation.add_argument("--request-id")
         operation.add_argument("--labels",type=Path,help="optional JSON object of manual label overrides")
+        if action!="archive-only":
+            operation.add_argument("--user-context",type=Path,help="optional Markdown file to attach to delivery only")
         if action!="deliver":
             operation.add_argument("--media",choices=("none","all"),help="explicit native-tweet attachment choice")
     inspect = commands.add_parser("inspect", help="inspect local document structure without saving")
@@ -644,10 +646,14 @@ def review_command(library: Library, args: argparse.Namespace, actor: Actor) -> 
     elif action in ("deliver","archive-only","save-and-forward"):
         from .core import transient
         labels=json.loads(args.labels.read_text()) if args.labels else None
+        context=getattr(args,"user_context",None)
+        if context:
+            with context.open(encoding="utf-8") as stream:
+                context=stream.read(16001)
         emit(transient.review(library,actor,args.collection,args.candidate_id,args.revision,
                               args.request_id or uuid4().hex,
                               disposition={"deliver":"delivery","archive-only":"archive_only","save-and-forward":"save_and_forward"}[action],
-                              labels=labels,media=getattr(args,"media",None)))
+                              labels=labels,media=getattr(args,"media",None),user_context=context))
     elif action == "limits":
         emit(staging.configure_limits(actor,args.collection,max_items=args.max_items,max_bytes=args.max_bytes,overflow=args.overflow_policy))
     else:

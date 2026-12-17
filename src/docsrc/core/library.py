@@ -67,8 +67,8 @@ def packet_fingerprint(packet: DocumentPacket) -> str:
     if len(packet.markdown) > MAX_ARTIFACT_BYTES or len(all_assets) > (4096 if legacy else 64):
         raise CoreError("packet exceeds size or artifact count limit")
     check_storage_budget([len(a.data) for a in all_assets], extra=len(packet.markdown))
-    if any(a.role == MARKDOWN_ROLE for a in all_assets):
-        raise ValueError("the markdown artifact role is reserved")
+    if any(a.role in (MARKDOWN_ROLE,"user_context") for a in all_assets):
+        raise ValueError("markdown and delivery user context artifact roles are reserved")
     if len(packet.provenance.producer) > 128 or len(packet.provenance.detail.encode()) > 4096:
         raise ValueError("provenance exceeds limit")
     return revision_fingerprint(asdict(packet.metadata),packet.coverage,packet.markdown,

@@ -1444,7 +1444,10 @@ def accepted_assessment(db,collection,actor,request_id,metadata,observed_at):
         WHERE a.collection=? AND a.actor=? AND a.id=?
         ORDER BY r.rowid DESC LIMIT 1""",(collection,actor,request_id)).fetchone()
     if manual:
-        return {"document":{k:metadata.get(k) for k in ("title","authors","source_url")},
-                "effective":json.loads(manual["assessment"]),"published_at":metadata.get("published_at"),
+        effective=json.loads(manual["assessment"])
+        context=effective.pop("_user_context",None)
+        return {**({"_user_context":context} if context else {}),
+                "document":{k:metadata.get(k) for k in ("title","authors","source_url")},
+                "effective":effective,"published_at":metadata.get("published_at"),
                 "observed_at":observed_at,"assessed_at":manual["completed_at"],"owner_review":True}
     return public_assessment(row,metadata,observed_at)

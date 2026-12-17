@@ -526,7 +526,7 @@ with sync_playwright() as pw:
           selectedCollection='reference';browserSession={installation:'fixture'};
           field('login-brand').hidden=true;field('dashboard').hidden=false;activePage='staging-page';
           for(const p of document.querySelectorAll('.dashboard-page'))p.hidden=p.id!==activePage;
-          window.discardCalls=[];window.correctionCalls=[];window.otherCalls=[];window.classificationCalls=[];
+          window.discardCalls=[];window.contextCalls=[];window.correctionCalls=[];window.otherCalls=[];window.classificationCalls=[];
           window.auditFixture={actor:"fixture",request_id:"audit-test",action:"saved",title:"Audit correction",
             excerpt:"Fixture",delivery_allowed:true,delivery:{delivered:1,pending:0,expired:0,cancelled:0},
             acted_at:"2026-12-15T10:00:00Z",effective:{relevance:{label:"relevant",confidence:.99},
@@ -571,6 +571,10 @@ with sync_playwright() as pw:
                 unclassified_total:all.filter(i=>i.unclassified).length,capacity:{items:fixtureItems.length,max_items:100,bytes:0,max_bytes:1000},next_offset:offset+limit<fixtureItems.length?offset+limit:null};
             }
             if(path.endsWith("/actions")){
+              if(body.user_context){
+                contextCalls.push(body);
+                return {status:"delivery_approved",matched_subscriptions:1};
+              }
               discardCalls.push(body);return {status:"discarded"};
             }
             const id=path.split("/").at(-1);
@@ -580,6 +584,18 @@ with sync_playwright() as pw:
         }""")
     prepare_staging()
     staging.locator("#results .stage-card").first.get_by_role("button",name="Forward",exact=True).wait_for()
+    review=staging.locator("#results .stage-card").first
+    review.get_by_role("button",name="Add user context",exact=True).click()
+    review.get_by_role("textbox",name="User context").fill("Test downstream notes")
+    review.get_by_role("button",name="Hide user context",exact=True).click()
+    review.get_by_role("button",name="Edit user context",exact=True).click()
+    assert review.get_by_role("textbox",name="User context").input_value()=="Test downstream notes"
+    review.get_by_role("button",name="Save",exact=True).click()
+    assert staging.evaluate("discardCalls.length===0 && contextCalls.length===0")
+    review.get_by_role("button",name="Forward",exact=True).click()
+    staging.wait_for_function("contextCalls.length===1 && !stageActionBusy")
+    assert staging.evaluate("contextCalls[0].user_context")=="Test downstream notes"
+    assert staging.evaluate("contextCalls[0].action")=="deliver"
     staging.evaluate("""async()=>{
       fixtureItems[0]={...fixtureItems[0],forwarding_approved:true,revision:2,archival_review_requested:true,
         delivery:{delivered:0,pending:1,expired:0,cancelled:0}};
@@ -597,6 +613,7 @@ with sync_playwright() as pw:
     first_review.get_by_text("Delivered",exact=True).wait_for()
     assert not first_review.get_by_role("button",name="Forward",exact=True).count()
     assert not first_review.get_by_role("button",name="Save & forward",exact=True).count()
+    assert not first_review.get_by_role("button",name="Add user context",exact=True).count()
     first_review.locator(".stage-select input").check()
     assert staging.locator("#bulk").get_by_role("button",name="Don't save selected",exact=True).is_visible()
     staging.get_by_role("button",name="Clear selection").click()

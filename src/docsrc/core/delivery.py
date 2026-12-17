@@ -1,8 +1,8 @@
 """Durable pull delivery over the installation's single writer/registry.
 
 Events contain immutable, path-independent headers only. The accepted
-manifest is reconstructed from verified version artifacts, never from
-capture annotations or observation-only evidence. No consumer runs during
+manifest is reconstructed from verified version artifacts and explicitly
+approved delivery context, never from capture annotations or observation-only evidence. No consumer runs during
 Save; the caller's existing transaction enqueues independent rows.
 """
 from __future__ import annotations
@@ -31,6 +31,9 @@ LEASE_SECONDS = 120
 MAX_SUBSCRIPTIONS = 64
 HEX = re.compile(r"[0-9a-f]{32}")
 DIGEST = re.compile(r"[0-9a-f]{64}")
+MAX_USER_CONTEXT = 16000
+CONTEXT_ROLE = "user_context"
+CONTEXT_NAME = "user-context.md"
 NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")
 HEADER_FIELDS = ("id","collection","sequence","origin_installation","source_id",
@@ -75,15 +78,85 @@ def _event(library: Library, collection: str, source: str, version: str, prior_v
     return {**header, "event_digest":digest}
 
 
-def store_assessment(db,collection,event,assessment):
+def normalize_context(value):
+    if value is None:
+        return None
+    if not isinstance(value,str) or len(value)>MAX_USER_CONTEXT or "\x00" in value:
+        raise ValueError("User context must be at most 16,000 characters of Markdown")
+    try:
+        value.encode("utf-8")
+    except UnicodeError:
+        raise ValueError("User context must be valid Unicode") from None
+    return value if value.strip() else None
+
+
+def context_bytes(text):
+    return ("# User context\n\n"+text+"\n").encode("utf-8")
+
+
+def _assessment_record(db,collection,event):
+    row=db.execute("SELECT assessment FROM delivery_ext_assessments WHERE collection=? AND event_id=?",
+                   (collection,event)).fetchone()
+    return json.loads(row[0]) if row else {}
+
+
+def _write_assessment(db,collection,event,assessment):
+    db.execute("""INSERT INTO delivery_ext_assessments VALUES (?,?,?)
+        ON CONFLICT(event_id) DO UPDATE SET assessment=excluded.assessment""",
+        (collection,event,json.dumps(assessment,sort_keys=True,separators=(",",":"))))
+
+
+def _with_context(manifest,entry):
+    if any(a["role"]==CONTEXT_ROLE for a in manifest):
+        raise IntegrityError("reserved delivery context role")
+    return sorted([*manifest,entry],key=lambda a:(a["role"],a["name"]))
+
+
+def store_assessment(db,collection,event,assessment,*,manifest=None,variant=None):
+    # Only owner review can supply this internal key. Keep the note out of
+    # public assessment/status headers; it is a registered, leased artifact.
+    assessment=dict(assessment)
+    text=normalize_context(assessment.pop("_user_context",None))
+    if text:
+        if manifest is None or variant not in ("archive","transient"):
+            raise IntegrityError("user context requires a registered delivery representation")
+        data=context_bytes(text)
+        entry={"role":CONTEXT_ROLE,"name":CONTEXT_NAME,"media_type":"text/markdown",
+               "sha256":hashlib.sha256(data).hexdigest(),"size":len(data)}
+        assessment["_delivery_context"]={"text":text,"entry":entry,
+            "digests":{variant:fingerprint(_with_context(manifest,entry))}}
     db.execute("INSERT INTO delivery_ext_assessments VALUES (?,?,?)",
                (collection,event,json.dumps(assessment,sort_keys=True,separators=(",",":"))))
 
 
 def assessment_for(db,collection,event):
-    row=db.execute("SELECT assessment FROM delivery_ext_assessments WHERE collection=? AND event_id=?",
-                   (collection,event)).fetchone()
-    return json.loads(row[0]) if row else {}
+    record=_assessment_record(db,collection,event)
+    record.pop("_delivery_context",None)
+    return record
+
+
+def context_for(db,collection,event):
+    return _assessment_record(db,collection,event).get("_delivery_context")
+
+
+def purge_context(db,collection,event):
+    # Retain the registered entry and representation digests for ACKs,
+    # but not the owner's actual private note.
+    record=_assessment_record(db,collection,event)
+    context=record.get("_delivery_context")
+    if context and "text" in context:
+        del context["text"]
+        _write_assessment(db,collection,event,record)
+
+
+def _context_data(context):
+    if not context or "text" not in context:
+        raise IntegrityError("registered user context unavailable")
+    data=context_bytes(context["text"])
+    entry=context["entry"]
+    if len(data)!=entry["size"] or hashlib.sha256(data).hexdigest()!=entry["sha256"]:
+        raise IntegrityError("registered user context changed")
+    return data
 
 
 def _deadline(config,assessment,due):
@@ -138,7 +211,8 @@ def register_accepted(library: Library, collection: str, source: str, version: s
     db=library.db
     if not db.in_transaction:
         raise IntegrityError("delivery event requires publication transaction")
-    digest=fingerprint(_manifest(db,version))
+    manifest=_manifest(db,version)
+    digest=fingerprint(manifest)
     existing=db.execute("SELECT * FROM delivery_events WHERE collection=? AND version_id=? AND kind='accepted'",
                         (collection,version)).fetchone()
     if existing:
@@ -150,10 +224,16 @@ def register_accepted(library: Library, collection: str, source: str, version: s
         # retain their immutable manifest and profile-specific header.
         db.execute("INSERT INTO delivery_ext_archived VALUES (?,?,?)",(collection,existing["id"],digest))
         event=_header(existing)
+        record=_assessment_record(db,collection,event["id"])
+        context=record.get("_delivery_context")
+        if context and "text" in context:
+            _context_data(context)
+            context["digests"]["archive"]=fingerprint(_with_context(manifest,context["entry"]))
+            _write_assessment(db,collection,event["id"],record)
     else:
         event=_event(library,collection,source,version,prior_version,"accepted",digest,None,accepted_at)
         if assessment:
-            store_assessment(db,collection,event["id"],assessment)
+            store_assessment(db,collection,event["id"],assessment,manifest=manifest,variant="archive")
     if not delivery_enabled:
         db.execute("INSERT OR IGNORE INTO admission_delivery_blocks VALUES (?,?)",(collection,version))
         return
@@ -197,6 +277,7 @@ def register_revocation(library: Library, collection: str, source: str, version:
     now = _stamp(_now())
     event = _event(library,collection,source,version,original["prior_version_id"],
                    kind,original["manifest_digest"],original["id"],now)
+    purge_context(db,collection,original["id"])
     # An ACK is immutable history; unacknowledged content becomes unavailable
     # immediately. Even a consumer that merely received a lease may have copied
     # content, so all subscriptions that were offered the version get a notice.
@@ -417,6 +498,9 @@ def _offer_header(db,row):
         promoted=db.execute("SELECT manifest_digest FROM delivery_ext_archived WHERE event_id=?",(original,)).fetchone()
         if promoted:
             header["manifest_digest"]=promoted[0]
+    context=context_for(db,row["collection"],original)
+    if context and row["variant"] in context["digests"]:
+        header["manifest_digest"]=context["digests"][row["variant"]]
     if row["kind"]=="accepted":
         header["assessment"]=assessment_for(db,row["collection"],row["id"])
     header.pop("event_digest")
@@ -446,6 +530,10 @@ def _verified_manifest(library,row):
             raise Conflict("version withdrawn or deleted")
         manifest=_manifest(db,row["version_id"])
         library._verify_version(row["version_id"])
+    context=context_for(db,row["collection"],row["id"])
+    if context and row["variant"] in context["digests"]:
+        _context_data(context)
+        manifest=_with_context(manifest,context["entry"])
     if fingerprint(manifest)!=_offer_header(db,row)["manifest_digest"]:
         raise IntegrityError("accepted delivery manifest changed")
     return manifest
@@ -542,6 +630,9 @@ def read_artifact(library: Library, subscription: str, event: str, lease: str, i
     if type(index) is not int or not 0<=index<len(manifest):
         raise CoreError("unknown delivery artifact")
     entry=manifest[index]
+    context=context_for(library.db,row["collection"],row["id"])
+    if context and entry==context["entry"]:
+        return _context_data(context)
     if row["variant"]=="transient":
         from . import transient
         record=library.db.execute("SELECT * FROM delivery_ext_transients WHERE version_id=? AND collection=?",

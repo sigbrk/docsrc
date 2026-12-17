@@ -62,6 +62,7 @@ class ReviewInput(Strict):
     action: str=Field(max_length=16)
     allow_hosted_vision: bool=False
     labels: dict[str,str]|None=None
+    user_context: str|None=Field(default=None,max_length=16000)
     media: str|None=Field(default=None,pattern=r"^(none|all)$")
 
 
@@ -1175,6 +1176,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if post and match[2]=="actions":
                 m=self._model(ReviewInput)
+                if m.user_context is not None and m.action not in ("deliver","save_and_forward"):
+                    raise ValueError("User context requires Forward or Save & forward")
                 if m.media is not None and m.action not in ("save_tweet","archive_only","save_and_forward"):
                     raise ValueError("media option requires timeline save")
                 if m.action in ("deliver","archive_only","save_tweet","save_and_forward"):
@@ -1183,7 +1186,7 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError("independent review does not authorize hosted vision")
                     result=yield from transient.review_steps(lib,actor,collection,match[1],m.revision,m.request_id,
                         disposition={"deliver":"delivery","save_and_forward":"save_and_forward"}.get(m.action,"archive_only"),
-                        labels=m.labels,media=m.media)
+                        labels=m.labels,media=m.media,user_context=m.user_context)
                     self._json(200,result)
                     return
                 if m.labels is not None:

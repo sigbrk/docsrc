@@ -152,6 +152,101 @@ class TransientTest(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM delivery_ext_transients").fetchone()[0],0)
             self.assertEqual(db.execute("SELECT count(*) FROM delivery_events").fetchone()[0],1)
 
+    def test_user_context_forwarding_manifest_and_purge(self):
+        text="Research: **independent context** · https://example.invalid/"
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db); actor=local_collection_actor(db,"finance")
+            sub=subscribe(lib,actor,"all","all_admitted")["id"]
+            archived=subscribe(lib,actor,"archive","archived")["id"]
+            stage=Staging(lib)
+            command_obj=command("finance","context","context marker",admission=AdmissionPolicy.STAGE)
+            item=stage.stage(actor,command_obj)
+            before=self.snapshot()
+            for bad in ("x"*16001,"bad\x00"):
+                with self.assertRaises(ValueError):
+                    transient.review(lib,actor,"finance",item.candidate_id,item.revision,"bad",user_context=bad)
+            with self.assertRaises(ValueError):
+                transient.review(lib,actor,"finance",item.candidate_id,item.revision,"save",disposition="archive_only",user_context=text)
+            result=transient.review(lib,actor,"finance",item.candidate_id,item.revision,"context",user_context=text)
+            self.assertEqual(self.snapshot(),before)
+            self.assertEqual(result,transient.review(lib,actor,"finance",item.candidate_id,item.revision,"context",user_context=text))
+            with self.assertRaises(Conflict):
+                transient.review(lib,actor,"finance",item.candidate_id,item.revision,"context",user_context="changed")
+            lease=delivery.pull(lib,sub)
+            event=lease["event"]
+            self.assertEqual(event["manifest_digest"],delivery.fingerprint(lease["artifacts"]))
+            self.assertNotIn(text,json.dumps(event))
+            entry=next(x for x in lease["artifacts"] if x["role"]==delivery.CONTEXT_ROLE)
+            data=delivery.read_artifact(lib,sub,event["id"],lease["lease_id"],lease["artifacts"].index(entry))
+            self.assertEqual(data,delivery.context_bytes(text))
+            self.assertEqual(delivery.pull(lib,sub),lease)
+            version=result["items"][0]["version_id"]
+            saved=transient.promote(lib,actor,"finance",version,"promote-context")
+            self.assertEqual(saved.version_id,version)
+            self.assertEqual(lease,delivery.pull(lib,sub))
+            self.assertFalse(any(text.encode() in value for value in self.snapshot().values()))
+            archive_lease=delivery.pull(lib,archived)
+            self.assertIn(entry,archive_lease["artifacts"])
+            ack_id=uuid4().hex
+            receipt=ack(lib,sub,lease,id=ack_id)
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                delivery.register_revocation(lib,"finance",event["source_id"],version,"withdraw")
+            self.assertNotIn(text,json.dumps(delivery.context_for(db,"finance",event["id"])))
+            self.assertEqual(receipt,ack(lib,sub,lease,id=ack_id))
+            self.assertEqual(delivery.pull(lib,archived)["event"]["kind"],"withdraw")
+
+    def test_user_context_save_and_forward_is_not_archived(self):
+        text="Owner-only research annotation"
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db); actor=local_collection_actor(db,"finance")
+            sub=subscribe(lib,actor,"all","all_admitted")["id"]
+            stage=Staging(lib)
+            cmd=command("finance","both-context","source only",admission=AdmissionPolicy.STAGE)
+            item=stage.stage(actor,cmd)
+            result=transient.review(lib,actor,"finance",item.candidate_id,item.revision,"both-context",
+                                    disposition="save_and_forward",user_context=text)
+            self.assertEqual(result["status"],"saved_and_forwarded")
+            self.assertEqual(result,transient.review(lib,actor,"finance",item.candidate_id,item.revision,"both-context",
+                                                    disposition="save_and_forward",user_context=text))
+            lease=delivery.pull(lib,sub)
+            self.assertEqual(lease["representation"],"archive")
+            self.assertTrue(any(a["role"]==delivery.CONTEXT_ROLE for a in lease["artifacts"]))
+            self.assertFalse(any(text.encode() in value for value in self.snapshot().values()))
+            self.assertNotIn(text,db.execute("SELECT assessment FROM delivery_ext_reviews").fetchone()[0])
+            self.assertNotIn(text,json.dumps(lease["event"]))
+            # The ephemeral note is not in the immutable archived artifact registry.
+            self.assertFalse(db.execute("SELECT 1 FROM artifacts WHERE role=?",(delivery.CONTEXT_ROLE,)).fetchone())
+            for n,a in enumerate(lease["artifacts"]):
+                if a["role"]==delivery.CONTEXT_ROLE:
+                    self.assertEqual(delivery.read_artifact(lib,sub,lease["event"]["id"],lease["lease_id"],n),delivery.context_bytes(text))
+            # A second review cannot change notes on the already admitted version.
+            duplicate=stage.stage(actor,command("finance","both-context","source only",request="duplicate",admission=AdmissionPolicy.STAGE))
+            with self.assertRaises(Conflict):
+                transient.review(lib,actor,"finance",duplicate.candidate_id,duplicate.revision,"duplicate-forward",user_context="new notes")
+
+    def test_user_context_expiry_retains_only_receipt_metadata(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db); actor=local_collection_actor(db,"finance")
+            sub=subscribe(lib,actor,"all","all_admitted")["id"]
+            item=Staging(lib).stage(actor,command("finance","exp-context","text",admission=AdmissionPolicy.STAGE))
+            transient.review(lib,actor,"finance",item.candidate_id,item.revision,"expire",user_context="temporary research")
+            lease=delivery.pull(lib,sub)
+            receipt=ack(lib,sub,lease,id="a"*32)
+            transient.configure(lib,actor,"finance",0,0,None)
+            transient.maintain(lib,"finance")
+            record=delivery.context_for(db,"finance",lease["event"]["id"])
+            self.assertNotIn("text",record)
+            self.assertEqual(receipt,ack(lib,sub,lease,id="a"*32))
+            # An exact later capture can still be archived; the expired
+            # annotation must not resurrect or prevent a new archive offer.
+            archived=subscribe(lib,actor,"archive","archived")["id"]
+            saved=lib.save(actor,command("finance","exp-context","text",request="later-save"))
+            later=delivery.pull(lib,archived)
+            self.assertEqual(later["event"]["version_id"],saved.version_id)
+            self.assertFalse(any(a["role"]==delivery.CONTEXT_ROLE for a in later["artifacts"]))
+            self.assertEqual(receipt,ack(lib,sub,lease,id="a"*32))
+
     def test_save_archive_only_blocks_all_subscriptions(self):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db); actor=local_collection_actor(db,"finance")
@@ -265,12 +360,14 @@ class TransientTest(unittest.TestCase):
                 handler=object.__new__(Handler)
                 handler.command="POST"
                 handler.path="/api/v2/collections/finance/staging/"+candidate.candidate_id+"/actions"
-                body={"action":"deliver","request_id":"retry-forward","revision":recovered["revision"]}
+                body={"action":"deliver","request_id":"retry-forward","revision":recovered["revision"],"user_context":"Timeline research note"}
                 handler._body=lambda *args:json.dumps(body).encode()
                 network=handler._network_mutation()
                 self.assertTrue(network)
+                from docsrc.server.http import ReviewInput
+                parsed=ReviewInput.model_validate(body)
                 future=dispatch.submit(lambda:transient.review_steps(lib,actor,"finance",
-                    candidate.candidate_id,recovered["revision"],"retry-forward"),network=network)
+                    candidate.candidate_id,parsed.revision,parsed.request_id,user_context=parsed.user_context),network=network)
                 deadline=time.monotonic()+5
                 while not future.done() and time.monotonic()<deadline:
                     if not dispatch.run_one():time.sleep(.01)
@@ -278,7 +375,9 @@ class TransientTest(unittest.TestCase):
                 result=future.result()
                 self.assertEqual(result["status"],"delivery_approved")
                 self.assertEqual(result["matched_subscriptions"],1)
-                self.assertEqual(delivery.pull(lib,sub)["event"]["id"],result["items"][0]["event_id"])
+                lease=delivery.pull(lib,sub)
+                self.assertEqual(lease["event"]["id"],result["items"][0]["event_id"])
+                self.assertTrue(any(a["role"]==delivery.CONTEXT_ROLE for a in lease["artifacts"]))
                 self.assertEqual(self.snapshot(),before)
                 self.assertEqual(db.execute("SELECT count(*) FROM delivery_events").fetchone()[0],1)
             finally:
@@ -373,8 +472,9 @@ class TransientTest(unittest.TestCase):
             lib = Library(i, db); actor = local_collection_actor(db, "finance")
             sub = subscribe(lib, actor, "all", "all_admitted")
             now = datetime.now(timezone.utc)
-            packet = command("finance", "portable", "portable private marker").input
-            accepted = transient.admit(lib, actor, "finance", packet, assessment(now))
+            staged=Staging(lib).stage(actor,command("finance","portable","portable private marker",admission=AdmissionPolicy.STAGE))
+            accepted=transient.review(lib,actor,"finance",staged.candidate_id,staged.revision,"portable-review",
+                                     user_context="portable user context")["items"][0]
             lease = delivery.pull(lib, sub["id"])
             delivery.control_subscription(lib, actor, "finance", sub["id"], sub["revision"], "pause")
             plan = plan_transfer(lib, "finance")
@@ -390,6 +490,10 @@ class TransientTest(unittest.TestCase):
             delivery.control_subscription(lib, actor, "finance", sub["id"], sub["revision"] + 1, "resume")
             replay = delivery.pull(lib, sub["id"])
             self.assertEqual(replay["event"], lease["event"])
+            self.assertEqual(replay["artifacts"],lease["artifacts"])
+            n=next(n for n,a in enumerate(replay["artifacts"]) if a["role"]==delivery.CONTEXT_ROLE)
+            self.assertEqual(delivery.read_artifact(lib,sub["id"],replay["event"]["id"],replay["lease_id"],n),
+                             delivery.context_bytes("portable user context"))
             self.assertTrue((i.state / "transient" / accepted["version_id"]).is_dir())
             self.assertEqual(db.execute("SELECT count(*) FROM sources").fetchone()[0], 0)
 
@@ -491,6 +595,25 @@ class GitAdapterTest(unittest.TestCase):
         with self.assertRaises(adapter.RetryableError):
             client.pull()
 
+    def test_verified_user_context_artifact(self):
+        from unittest.mock import Mock
+        adapter=self.adapter()
+        client=adapter.Client("http://127.0.0.1:8765","a"*32,"finance","b"*32,None)
+        document=b"# exact source"
+        note=b"# User context\n\nOwner research"
+        manifest=[{"role":"markdown","name":"document.md","media_type":"text/markdown","size":len(document),"sha256":adapter.digest(document)},
+                  {"role":"user_context","name":"user-context.md","media_type":"text/markdown","size":len(note),"sha256":adapter.digest(note)}]
+        event={"id":"c"*32,"origin_installation":"a"*32,"collection":"finance","kind":"accepted","manifest_digest":adapter.digest(adapter.canonical(manifest))}
+        event["event_digest"]=adapter.digest(adapter.canonical(event))
+        lease={"event":event,"artifacts":manifest,"lease_id":"d"*32}
+        client.get=Mock(side_effect=[document,note])
+        files=client.artifacts(lease)
+        self.assertEqual(files["document.md"],document)
+        self.assertEqual(files["user-context.md"],note)
+        client.get=Mock(side_effect=[document,b"corrupted"])
+        with self.assertRaisesRegex(RuntimeError,"byte verification"):
+            client.artifacts(lease)
+
     def test_idempotent_remote_commit_and_revocation(self):
         adapter=self.adapter()
         with tempfile.TemporaryDirectory() as tmp:
@@ -506,10 +629,11 @@ class GitAdapterTest(unittest.TestCase):
             git("-C", clone, "push", "origin", "HEAD:refs/heads/main")
             repo = adapter.Repository(clone, str(remote), "main")
             event = {"id": uuid4().hex, "kind": "accepted"}
-            files = {"document.md": b"private marker", "event.json": b"{}"}
+            files = {"document.md": b"private marker", "user-context.md": b"# User context\n\nNote", "event.json": b"{}"}
             first = repo.publish(event, files)
             self.assertEqual(repo.publish(event, files), first)
             self.assertEqual(git("-C", remote, "show", f"main:events/{event['id']}/document.md"), files["document.md"])
+            self.assertEqual(git("-C",remote,"show",f"main:events/{event['id']}/user-context.md"),files["user-context.md"])
             revoke = {"id": uuid4().hex, "kind": "withdraw", "accepted_event_id": event["id"]}
             old = repo.publish(revoke, {"event.json": b"revoked"})
             self.assertEqual(repo.publish(revoke, {"event.json": b"revoked"}), old)

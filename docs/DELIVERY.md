@@ -114,8 +114,7 @@ or silently assert complete research lineage.
 
 For an accepted event, artifacts are sorted by (role,name), contain the exact
 admitted version's exact Markdown (canonical for archive, prepared packet for
-transient) and registered version artifacts only, and exclude physical paths, private staging, review reasons, observation-only
-artifacts and credentials. SHA-256 of canonical JSON of the entire artifacts
+transient), registered version artifacts, and, only when explicitly attached by an owner during a new forwarding approval, a registered delivery-only Markdown companion. All other review notes, physical paths, private staging, review reasons, observation-only artifacts and credentials are excluded. SHA-256 of canonical JSON of the entire artifacts
 array is manifest_digest. Canonical JSON is UTF-8, Unicode unescaped, object
 keys sorted, separators comma and colon without spaces, as Python
 json.dumps(sort_keys=True,separators=(",",":"),ensure_ascii=False).
@@ -131,6 +130,21 @@ bytes and active visibility; the consumer verifies count, digest, size and
 event digest independently. Store exact verified artifacts and the immutable
 header under consumer-owned private custody before ACK. Never treat an ACK
 as scientific review, public release, clinical intake, or analysis success.
+
+An optional **User context** note (up to 16,000 characters) is attached by
+Forward or Save & forward on a single-document Inbox review. It becomes
+a `user_context` artifact named `user-context.md`, with its own size and
+SHA-256 in the delivery manifest. It never modifies canonical document.md,
+the archival artifact registry, or classifier input/feedback. Already
+admitted versions cannot be retroactively annotated. The note is accessible
+only under an authorized content lease, survives exact replay and collection
+transfer, and is purged on delivery revocation or transient custody expiry
+unless the version was archived. Non-content digests survive for ACK replay.
+The Git consumer stores the companion next to document.md in the same event
+directory; downstream readers should consume it as owner-authored
+context, not original source text. Update the Git adapter before forwarding
+notes (older adapters store additional artifacts by content hash). Git
+revocations remove the event directory from the current tree, not Git history.
 
 POST /events/EVENT_ID/ack with JSON:
 
