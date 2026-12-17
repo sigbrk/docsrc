@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Docsrc</title><link rel="stylesheet" href="/capture.css">
+<title>Docsrc</title><link rel="stylesheet" href="/ui.css"><link rel="stylesheet" href="/capture.css">
 <main id="app">
 <div class="login-brand" id="login-brand"><span class="brand-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3h9l4 4v14H6z M14 3v5h5 M9 12h7 M9 16h7"/></svg></span><div><h1>Docsrc</h1><span class="muted">Personal research workspace</span></div></div>
 <p id="lan-warning" class="connection-warning" hidden>Private LAN HTTP is unencrypted. Only connect on a trusted network; do not expose this service to the internet.</p>
@@ -53,7 +53,6 @@
 <label id="snapshot-locator" hidden>Original page URL <input id="snapshot-url" type="url" maxlength="2048"></label>
 <p id="capture-mode-help" class="muted capture-wide">Automatic retrieves a single HTTP(S) URL and stores other input as text. Keep as text disables retrieval. Pasted page text records content supplied by you with its source URL.</p>
 <label>Sensitivity <select id="sensitivity"><option>unknown</option><option>public</option><option>restricted</option></select></label>
-<label>Confidence <select id="confidence"><option>unassessed</option><option>low</option><option>medium</option><option>high</option></select></label>
 <label class="capture-wide">Private note <textarea id="capture-note" rows="2" maxlength="2000"></textarea></label>
 </div></details>
 <button id="capture-submit" class="primary" type="submit">Save to library</button>

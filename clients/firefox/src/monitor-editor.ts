@@ -1,4 +1,4 @@
-import { type Account, type Example, type Monitoring, type Profile, type Rubric, monitorProfile } from './monitoring.js';
+import { type Account, type DiscoveryContext, type Example, type Monitoring, type Profile, type Rubric, monitorProfile } from './monitoring.js';
 import { $, call, hide, text, type ViewState } from './ui.js';
 import type { Target } from './contracts.js';
 
@@ -20,7 +20,7 @@ function el<K extends keyof HTMLElementTagNameMap>(tag:K,value='',className=''):
 function button(value:string,fn:()=>void,cls='') { const b=el('button',value,cls); b.type='button'; b.onclick=fn; return b; }
 function field<T extends HTMLElement>(parent:HTMLElement,name:string,input:T,title?:string):T {
     const label=el('label',name); const id='monitor-'+crypto.randomUUID(); input.id=id; label.htmlFor=id;
-    if(title){label.title=title;input.title=title;} parent.append(label,input); return input;
+    if(title){label.title=title;input.title=title;} const wrapper=el('div');wrapper.append(label,input);parent.append(wrapper);return input;
 }
 function optionField(parent:HTMLElement,name:string,choices:Choice[],value:string|null,inherit?:string) {
     const input=el('select'); const options=inherit===undefined?choices:[['','Inherit · '+inherit] as Choice,...choices];
@@ -49,7 +49,7 @@ function exampleEditor(parent:HTMLElement,group:typeof groups[number],existing:E
         if(editors.length>=12) return;
         const node=el('div','','example'), tools=el('div','','receipt-heading');
         const heading=el('span','Example','example-label');
-        const remove=button('Remove',()=>{editors.splice(editors.findIndex(e=>e.node===node),1);node.remove();addButton.disabled=false;});
+        const remove=button('Remove',()=>{editors.splice(editors.findIndex(e=>e.node===node),1);node.remove();addButton.disabled=false;},'danger');
         tools.append(heading,remove);node.append(tools);rows.append(node);
         const excerpt=textarea(node,'Post excerpt',example.excerpt,2048,3);excerpt.required=true;
         const rel=optionField(node,'Relevance',[['','Not specified'],...relevance],example.relevance);
@@ -71,109 +71,196 @@ function exampleEditor(parent:HTMLElement,group:typeof groups[number],existing:E
     return ()=>editors.map(e=>e.read());
 }
 
-function renderForm(m:Monitoring,form:HTMLFormElement,onSave:(account:Account)=>Promise<void>,onCancel:()=>void) {
+function disclosure(parent:HTMLElement,title:string){
+    const details=el('details','','flat-disclosure');details.append(el('summary',title));parent.append(details);return details;
+}
+function originEditor(parent:HTMLElement,value:DiscoveryContext|null|undefined){
+    const details=disclosure(parent,'Followed because');
+    const note=textarea(details,'Discovery note',value?.note??'',800,2);
+    note.placeholder='What made you follow this author?';
+    const url=el('input');url.type='url';url.maxLength=2048;url.value=value?.url??'';field(details,'Origin link',url);
+    let post=value?.post??null;
+    const preview=el('div','','preview');details.append(preview);
+    const excerpt=textarea(details,'Pasted excerpt',value?.excerpt??'',1200,3);
+    excerpt.placeholder='Paste the relevant text';
+    const hint=el('p','Fetch a linked origin post in the central dashboard. Existing verified excerpts are retained.','hint');details.append(hint);
+    const include=box(details,'Include excerpt in classifier context',value?.include_excerpt??true);
+    const refresh=()=>{
+        preview.hidden=!post;
+        preview.textContent=post? [post.author+' · @'+post.handle,post.text,new Date(post.published_at).toLocaleString(),post.truncated?'Excerpt limited':''].filter(Boolean).join('\n\n'):'';
+        excerpt.parentElement!.hidden=!!post;excerpt.disabled=!!post;
+        include.parentElement!.hidden=!post&&!excerpt.value.trim();
+    };
+    details.addEventListener('invalid',()=>{details.open=true;},true);
+    url.addEventListener('input',()=>{post=null;refresh();});
+    excerpt.addEventListener('input',refresh);refresh();
+    return ()=>{
+        const result:DiscoveryContext={note:note.value.trim(),url:url.value.trim(),excerpt:post?'':excerpt.value.trim(),post,include_excerpt:include.checked};
+        return result.note||result.url||result.excerpt||result.post?result:null;
+    };
+}
+function renderForm(m:Monitoring,form:HTMLFormElement,onSave:(account:Account)=>Promise<void>) {
     form.replaceChildren();
+    const formEpoch=epoch;
     const a=m.account,p=a.policy,r=p?.classifier??{};
-    const reason=textarea(form,'Monitoring reason (used by classifier)',a.monitoring_reason,2048);
-    const admission=optionField(form,'Processing',processing,p?.admission??null,labelFor(processing,m.parent_policy.admission));
-    const archive=optionField(form,'Archive policy',archives,p?.archive??null,labelFor(archives,m.parent_policy.archive));
-    const delivery=optionField(form,'Allow delivery',deliveries,p?.delivery_enabled==null?null:String(p.delivery_enabled),labelFor(deliveries,m.parent_policy.delivery_enabled));
-    const classifiers=el('fieldset');classifiers.className='monitor-criteria';form.append(classifiers);classifiers.append(el('h3','Classification criteria'),el('p','Optional additions to collection and connector criteria.','hint'));
+    const combined=[...new Set([a.monitoring_reason,r.research_interests].map(s=>s?.trim()).filter(Boolean))].join('\n\n');
+    const reason=textarea(form,'Monitoring reason (used by classifier)',combined,2048);
+    reason.placeholder='Why this author matters to this collection';
+    const validateReason=()=>reason.setCustomValidity(reason.value.length>2048?'Shorten the monitoring reason to 2,048 characters.':'');
+    reason.addEventListener('input',validateReason);validateReason();
+    const readOrigin=originEditor(form,a.discovery_context);
+    const policy=disclosure(form,'Admission policy');policy.open=true;
+    const admission=optionField(policy,'Processing',processing,p?.admission??null,labelFor(processing,m.parent_policy.admission));
+    const archive=optionField(policy,'Archive policy',archives,p?.archive??null,labelFor(archives,m.parent_policy.archive));
+    const delivery=optionField(policy,'Allow delivery',deliveries,p?.delivery_enabled==null?null:String(p.delivery_enabled),labelFor(deliveries,m.parent_policy.delivery_enabled));
+    const criteriaPanel=disclosure(form,'Classification criteria');
+    const classifiers=el('fieldset');classifiers.className='monitor-criteria';criteriaPanel.append(classifiers);classifiers.append(el('p','Optional additions to collection and connector criteria.','hint'));
     const rubrics=criteria.map(([key,label])=>[key,textarea(classifiers,label,r[key]??'',4096)] as const);
     const examples=groups.map(group=>[group[0],exampleEditor(classifiers,group,r[group[0]]??[])] as const);
-    const updateCriteria=()=>{classifiers.hidden=(archive.value||m.parent_policy.archive)==='all';classifiers.disabled=classifiers.hidden;};
-    archive.onchange=updateCriteria;updateCriteria();
-    const discovery=el('details');discovery.append(el('summary','Polling and media'));form.append(discovery);
-    const enabled=box(discovery,'Monitor this author',a.enabled);
-    const priority=box(discovery,'Priority polling',a.priority,'More frequent polling for time-sensitive sources.');
+    classifiers.addEventListener('invalid',()=>{criteriaPanel.open=true;},true);
+    const discovery=disclosure(form,'Polling and media');
+    const checks=el('div','','checks');discovery.append(checks);
+    const enabled=box(checks,'Monitor this author',a.enabled);
+    const priority=box(checks,'Priority monitoring',a.priority,'More frequent polling for time-sensitive sources.');
     priority.disabled=!a.priority&&m.priority_count>=m.priority_author_limit;
+    const thread=box(checks,'Include author thread',a.include_thread);
     if(priority.disabled) discovery.append(el('p','Connector priority limit reached.','hint'));
-    const poll=number(discovery,'Polling interval override (seconds)',a.poll_interval_seconds,m.min_interval_seconds,m.max_interval_seconds);
-    poll.placeholder='Inherit from connector';
-    const replies=box(discovery,'Include replies',a.include_replies,'Reply-discovery changes require a completed polling window.');
-    const thread=box(discovery,'Include conversation context',a.include_thread);
-    const media=optionField(discovery,'Download media',mediaOptions,a.media,labelFor(mediaOptions,m.default_media));
-    const image=number(discovery,'Maximum image size (MiB)',a.image_max_bytes/1048576,1/1048576,25,'any');
-    const video=number(discovery,'Maximum video size (MiB)',a.video_max_bytes/1048576,1/1048576,25,'any');
-    image.required=true;video.required=true;
-    const initial=optionField(discovery,'Collect posts',history,a.initial_mode??m.initial_mode);
+    const timing=el('div','','two');discovery.append(timing);
+    const initial=optionField(timing,'Author initial collection',history,a.initial_mode??m.initial_mode);
     initial.disabled=m.monitored;
-    const dayGroup=el('div');discovery.append(dayGroup);
-    const days=number(dayGroup,'Backfill days',a.backfill_days??m.backfill_days??7,1,90);days.required=true;days.disabled=m.monitored;
-    const updateDays=()=>{dayGroup.hidden=initial.value!=='backfill';};initial.onchange=updateDays;updateDays();
-    const actions=el('div','','buttons monitor-actions');const submit=el('button',m.monitored?'Save changes':'Monitor author','primary');submit.type='submit';
-    const cancel=button('Cancel',onCancel);actions.append(submit,cancel);form.append(actions);
-    discovery.addEventListener('invalid',e=>{discovery.open=true;},true);
+    const poll=number(timing,'Author poll override (minutes)',a.poll_interval_seconds==null?null:a.poll_interval_seconds/60,m.min_interval_seconds/60,m.max_interval_seconds/60,'any');
+    poll.placeholder='Automatic';
+    const days=number(timing,'Backfill days',a.backfill_days??m.backfill_days??7,1,90);days.required=true;
+    const updateDays=()=>{days.parentElement!.hidden=initial.value!=='backfill';days.disabled=m.monitored||initial.value!=='backfill';};initial.onchange=updateDays;updateDays();
+    const mediaFields=el('div','','two');discovery.append(mediaFields);
+    const media=optionField(mediaFields,'Download media',mediaOptions,a.media,labelFor(mediaOptions,m.default_media));
+    const replies=optionField(mediaFields,'Replies',[['selective','Selective'],['normal','Normal'],['disabled','Disabled']],a.include_replies?(a.reply_criteria??'selective'):'disabled');
+    let preferred=a.reply_criteria??'selective',archiveAll:boolean|undefined;
+    const updateCriteria=()=>{
+        const all=(archive.value||m.parent_policy.archive)==='all';
+        criteriaPanel.hidden=all;classifiers.disabled=all;
+        if(archiveAll===all)return;
+        const on=replies.value!=='disabled';
+        if(archiveAll===false&&on)preferred=replies.value==='normal'?'normal':'selective';
+        archiveAll=all;
+        const choices=all?[['normal','Yes'],['disabled','No']]:[['selective','Selective'],['normal','Normal'],['disabled','Disabled']];
+        replies.replaceChildren(...choices.map(([v,l])=>new Option(l,v)));
+        replies.value=on?(all?'normal':preferred):'disabled';
+    };
+    replies.addEventListener('change',()=>{if(!archiveAll&&replies.value!=='disabled')preferred=replies.value==='normal'?'normal':'selective';});
+    archive.onchange=updateCriteria;updateCriteria();
+    const limits=el('div','','two');discovery.append(limits);
+    const image=number(limits,'Max image size (MiB)',a.image_max_bytes/1048576,1/1048576,25,'any');
+    const video=number(limits,'Max video size (MiB)',a.video_max_bytes/1048576,1/1048576,25,'any');
+    image.required=true;video.required=true;
+    const updateMedia=()=>{
+        const mode=media.value||m.default_media;
+        for(const [field,show,original] of [[image,['images','all'].includes(mode),a.image_max_bytes],[video,['videos','all'].includes(mode),a.video_max_bytes]] as const){
+            if(!show&&!field.validity.valid)field.value=String(original/1048576);
+            field.disabled=!show;field.parentElement!.hidden=!show;
+        }
+        limits.hidden=image.disabled&&video.disabled;
+    };
+    media.onchange=updateMedia;updateMedia();
+    const actions=el('div','','monitor-actions');const submit=el('button',m.monitored?'Save changes':'Monitor author','primary submit-action');submit.type='submit';
+    actions.append(submit);form.append(actions);
+    for(const details of [discovery,policy])details.addEventListener('invalid',()=>{details.open=true;},true);
     form.onsubmit=async e=>{
         e.preventDefault();
         try {
             const classifier:Rubric={...r};
+            delete classifier.research_interests;
             // Hiding criteria does not discard existing author additions.
-            if(!classifiers.hidden){
+            if(!classifiers.disabled){
                 for(const [key,input] of rubrics) classifier[key]=optional(input.value);
                 for(const [key,read] of examples) classifier[key]=read();
             }
             const account:Account={...a,admission:null,enabled:enabled.checked,priority:priority.checked,monitoring_reason:reason.value,
-                media:optional(media.value),include_replies:replies.checked,include_thread:thread.checked,
-                poll_interval_seconds:poll.value?Number(poll.value):null,
+                discovery_context:readOrigin(),media:optional(media.value),include_replies:replies.value!=='disabled',reply_criteria:preferred,include_thread:thread.checked,
+                poll_interval_seconds:poll.value?Math.round(Number(poll.value)*60):null,
                 image_max_bytes:Math.round(Number(image.value)*1048576),video_max_bytes:Math.round(Number(video.value)*1048576),
                 initial_mode:m.monitored?a.initial_mode:initial.value,
                 backfill_days:m.monitored?a.backfill_days:initial.value==='backfill'?Number(days.value):null,
                 policy:{admission:optional(admission.value),archive:optional(archive.value),delivery_enabled:delivery.value===''?null:delivery.value==='true',classifier}};
-            form.inert=true;submit.textContent='Saving…';await onSave(account);
-        } catch(e){text('monitorStatus',(e as Error).message);} finally{form.inert=false;submit.textContent=m.monitored?'Save changes':'Monitor author';}
+            form.inert=true;locked=true;opener().disabled=true;$<HTMLButtonElement>('captureOpen').disabled=true;
+            submit.textContent='Saving…';await onSave(account);
+        } catch(e){setStatus((e as Error).message);} finally{
+            form.inert=false;locked=false;
+            if(formEpoch===epoch){opener().disabled=false;$<HTMLButtonElement>('captureOpen').disabled=false;}
+            submit.textContent=m.monitored?'Save changes':'Monitor author';
+        }
     };
 }
 
-let key='', latest:Monitoring|undefined, current:Profile|undefined, args:Record<string,unknown>={}, epoch=0;
+let key='', latest:Monitoring|undefined, current:Profile|undefined, args:Record<string,unknown>={}, epoch=0, locked=false;
+let panel:'capture'|'monitor'='capture';
 const form=()=> $<HTMLFormElement>('monitorForm');
 const opener=()=> $<HTMLButtonElement>('monitorOpen');
+function setStatus(message:string){text('monitorStatus',message);hide('monitorStatus',!message);}
+function showBadge(m?:Monitoring){
+    const badge=$('monitorBadge');
+    const status=m?.queued?'Queued':m?.monitored?(m.connector_enabled===false||!m.account.enabled?'Paused':'Monitoring'):'';
+    badge.textContent=status;badge.dataset.tone=status==='Monitoring'?'good':status==='Queued'?'warn':'neutral';badge.hidden=!status;
+}
+function selectPanel(next:'capture'|'monitor'){
+    panel=next;
+    $('captureOpen').setAttribute('aria-pressed',String(next==='capture'));
+    opener().setAttribute('aria-pressed',String(next==='monitor'));
+    hide('capturePanel',next!=='capture');hide('monitorPanel',next!=='monitor');
+    if(next==='capture')hide('monitorForm',true);
+}
 function status(m:Monitoring){
-    return m.queued?'Settings queued for the current poll to finish.':m.monitored?
-        m.connector_enabled===false?'Connector paused.':m.account.enabled?'Monitoring':'Author paused.':'';
+    return m.queued?'Settings queued for the current poll to finish.':m.monitored&&m.connector_enabled===false?'Connector paused.':'';
 }
 async function load(mark:number,open=false){
     try{
         const m=await call<Monitoring>('inspectAuthor',args);
         if(mark!==epoch)return;
         latest=m;opener().textContent=m.monitored?'Edit monitoring':'Monitor author';opener().disabled=false;
-        text('monitorStatus',status(m));if(open) edit();
-    } catch(e){if(mark===epoch){text('monitorStatus',(e as Error).message);opener().textContent='Retry';opener().disabled=false;}}
+        showBadge(m);setStatus(status(m));
+        if(open&&panel==='monitor')edit();
+    } catch(e){if(mark===epoch){setStatus((e as Error).message);opener().textContent='Retry monitoring';opener().disabled=false;}}
 }
 function edit(){
     if(!latest||!current)return;
     const m=latest,mark=epoch,boundArgs={...args};
-    const receiptsHidden=$('receiptPanel').hidden;
-    hide('monitorForm',false);hide('monitorOpen',true);hide('capturePanel',true);hide('receiptPanel',true);
-    const close=()=>{hide('monitorForm',true);hide('monitorOpen',false);hide('capturePanel',false);hide('receiptPanel',receiptsHidden);};
+    hide('monitorForm',false);
     renderForm(m,form(),async account=>{
         try {
             const result=await call<Monitoring>('saveAuthor',{...boundArgs,generation:m.generation,revision:m.revision,account});
             if(mark!==epoch)return;
-            latest=result;opener().textContent='Edit monitoring';close();
-            text('monitorStatus',result.queued?'Saved. Changes will apply after the current poll.':result.connector_enabled===false?'Saved. Connector remains paused.':'Author settings saved.');
+            latest=result;opener().textContent='Edit monitoring';showBadge(result);selectPanel('capture');
+            setStatus(result.queued?'Saved. Changes will apply after the current poll.':result.connector_enabled===false?'Saved. Connector remains paused.':'Author settings saved.');
         } catch(e){
             if(mark!==epoch)return;
-            // Preserve the draft; Cancel then Edit re-reads server state.
-            // No automatic replay after an unknown outcome.
-            text('monitorStatus',(e as Error).message);
+            // Reopen to fetch current settings; never automatically replay an
+            // unknown configuration mutation.
+            setStatus((e as Error).message);
             throw e;
         }
-    },close);
+    });
 }
 export function syncMonitoring(s:ViewState,target:Target,receiptOnly:boolean){
     const p=!target.linkTarget?monitorProfile(target.url):undefined;
     const next=p&&s.connected&&s.viewBinding&&!s.pending&&!receiptOnly?[s.viewBinding,p.url,target.tabId].join('|'):'';
-    if(next===key)return;
-    key=next;epoch++;current=p;latest=undefined;hide('monitorForm',true);hide('monitorPanel',!next);hide('monitorOpen',false);
+    if(next===key){
+        if(!next)selectPanel('capture');
+        return;
+    }
+    key=next;epoch++;current=p;latest=undefined;selectPanel('capture');hide('sourcePaths',!next);
+    setStatus('');showBadge();
     if(!next||!p)return;
-    text('monitorTitle','@'+p.handle);
     if(!s.capabilities?.authorMonitoring){
-        hide('monitorOpen',true);text('monitorStatus',s.options?.authentication==='required'?'Monitoring edits require a trusted server.':'Update the Docsrc server to edit author monitoring.');
+        hide('sourcePaths',true);setStatus(s.options?.authentication==='required'?'Monitoring edits require a trusted server.':'Update the Docsrc server to edit author monitoring.');
         return;
     }
     args={profileId:s.activeProfile,viewBinding:s.viewBinding,tabId:target.tabId,authorUrl:p.url};
-    opener().disabled=true;text('monitorStatus','Checking monitoring…');
-    opener().onclick=()=>{opener().disabled=true;void load(epoch,true);};
+    opener().disabled=true;opener().textContent='Monitor author';$<HTMLButtonElement>('captureOpen').disabled=false;
+    $<HTMLButtonElement>('captureOpen').onclick=()=>{if(!locked)selectPanel('capture');};
+    opener().onclick=()=>{
+        if(locked)return;
+        if(panel==='monitor'&&!form().hidden){selectPanel('capture');return;}
+        selectPanel('monitor');hide('monitorForm',true);opener().disabled=true;setStatus('Checking monitoring…');void load(epoch,true);
+    };
     void load(epoch);
 }

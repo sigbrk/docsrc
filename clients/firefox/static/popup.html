@@ -1,21 +1,38 @@
-<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Docsrc Capture</title><link rel="stylesheet" href="style.css"></head><body class="popup"><main><header><img src="icon.svg" alt="" width="34" height="34"><div class="stretch"><h1>Docsrc Capture</h1><p id="connection">Connecting…</p></div><button id="settings">Settings</button></header><div id="profilePicker" hidden><label for="profileSelect">Server</label><select id="profileSelect"></select></div><div id="collectionPicker" hidden><label for="destination">Collection</label><select id="destination"></select></div><p id="activeDestination" class="hint value" hidden></p><div id="notice" role="status" aria-live="polite"></div><section id="pendingPanel" hidden><h2>Unconfirmed submission</h2><p class="value" id="pendingText"></p><p class="hint">The server may already have accepted this capture. Retry keeps the original ID, bytes, credential and destination.</p><div class="buttons"><button id="retry" class="primary">Retry same request</button><button id="discard" class="danger">Discard local copy</button></div></section><section id="monitorPanel" hidden>
-<div class="receipt-heading"><h2 id="monitorTitle"></h2><button id="monitorOpen" type="button">Monitor author</button></div>
-<p id="monitorStatus" class="hint" role="status"></p>
-<form id="monitorForm" hidden></form>
-</section><section id="capturePanel" hidden>
-<h2 id="pageTitle">Current page</h2>
-<p id="sourceLabel" class="hint value"></p>
-<button id="submit" class="primary">Capture</button>
-<details id="annotations"><summary>Add a note or rating</summary>
-<label for="note">Why I’m saving this</label><textarea id="note" rows="2"></textarea>
-<label for="tags">Tags</label><input id="tags" placeholder="research, to-review">
-<label for="confidence">Confidence</label><select id="confidence"><option value="unassessed">Unassessed</option><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option></select>
-<label for="rationale">Rating rationale</label><textarea id="rationale" rows="2" maxlength="2000"></textarea></details>
-<details id="captureOptions"><summary>Capture options</summary>
-<label for="mode">Save</label><select id="mode"><option value="auto">Current page</option><option value="selection">Selected text</option><option value="url">Retrieve a URL</option><option value="page">Page text</option><option value="bookmark">Bookmark only</option><option value="content">Pasted text</option><option value="paired">URL and pasted text</option></select>
-<div id="urlPanel"><label for="url">URL</label><input id="url" type="url" spellcheck="false"></div>
-<div id="contentPanel" hidden><label for="content">Text to save</label><textarea id="content" rows="4"></textarea></div>
- 
-<label for="sensitivity">Sensitivity</label><select id="sensitivity"><option value="public">Public</option><option value="restricted">Restricted</option><option value="unknown">Unknown</option></select>
-<label for="handling">Handling</label><select id="handling"><option value="retain">Save to library</option><option value="stage">Stage privately</option></select></details></section>
-<section id="receiptPanel" hidden><div class="receipt-heading"><h2>Recent captures</h2><button id="refresh" type="button">Refresh</button></div><ul id="recentReceipts" class="receipt-list" aria-label="Recent capture outcomes"></ul><p id="receiptFeedback" class="hint" role="status" aria-live="polite"></p><details><summary>Latest receipt details</summary><p class="value" id="receiptText"></p></details><button id="newCapture" hidden>New capture</button></section><section id="offlinePanel" hidden><p>Connect a server in Settings. Localhost and trusted LAN servers need no token; authenticated servers use scoped capture tokens.</p><button id="openSettings">Open settings</button></section><footer><button id="dashboard" hidden>Open central dashboard</button></footer></main><script type="module" src="js/popup.js"></script></body></html>
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Docsrc Capture</title><link rel="stylesheet" href="ui.css"><link rel="stylesheet" href="style.css"></head>
+<body class="popup"><main>
+<header><img src="icon.svg" alt="" width="34" height="34"><div class="stretch"><h1>Docsrc Capture</h1><p id="connection">Connecting…</p></div><button id="settings">Settings</button></header>
+<div class="destination-fields">
+  <div id="profilePicker" hidden><label for="profileSelect">Server</label><select id="profileSelect"></select></div>
+  <div id="collectionPicker" hidden><label for="destination">Collection</label><select id="destination"></select></div>
+</div>
+<p id="activeDestination" class="hint value" hidden></p>
+<div id="notice" role="status" aria-live="polite"></div>
+<section id="pendingPanel" hidden><h2>Unconfirmed submission</h2><p class="value" id="pendingText"></p><p class="hint">The server may already have accepted this capture. Retry keeps the original ID, bytes, credential and destination.</p><div class="buttons"><button id="retry" class="primary">Retry same request</button><button id="discard" class="danger">Discard local copy</button></div></section>
+<section id="sourcePanel" hidden>
+  <div class="status-title"><h2 id="pageTitle">Current page</h2><span id="monitorBadge" class="state-pill" hidden></span></div>
+  <p id="sourceLabel" class="hint value"></p>
+  <div id="sourcePaths" class="source-paths" role="group" aria-label="Source action" hidden>
+    <button id="captureOpen" aria-controls="capturePanel" aria-pressed="true" type="button">Capture</button>
+    <button id="monitorOpen" aria-controls="monitorPanel" aria-pressed="false" type="button">Monitor author</button>
+  </div>
+  <p id="monitorStatus" class="hint" role="status" hidden></p>
+  <div id="capturePanel" hidden>
+    <details id="annotations" class="flat-disclosure"><summary>Add note or tags</summary>
+      <label for="note">Private note</label><textarea id="note" rows="2" maxlength="2000"></textarea>
+      <label for="tags">Tags</label><input id="tags" placeholder="Comma-separated tags">
+    </details>
+    <details id="captureOptions" class="flat-disclosure"><summary>Capture options</summary>
+      <label for="mode">Input mode</label><select id="mode"><option value="auto">Current page</option><option value="selection">Selected text</option><option value="url">Retrieve a URL</option><option value="page">Page text</option><option value="bookmark">Bookmark only</option><option value="content">Pasted text</option><option value="paired">URL and pasted text</option></select>
+      <div id="urlPanel"><label for="url">URL</label><input id="url" type="url" spellcheck="false"></div>
+      <div id="contentPanel" hidden><label for="content">Text to save</label><textarea id="content" rows="4"></textarea></div>
+      <label for="sensitivity">Sensitivity</label><select id="sensitivity"><option value="public">Public</option><option value="restricted">Restricted</option><option value="unknown">Unknown</option></select>
+    </details>
+    <div class="capture-actions"><button id="submit" class="primary" type="button">Save to library</button><button id="stageSubmit" type="button">Send to staging</button></div>
+  </div>
+  <div id="monitorPanel" hidden><form id="monitorForm" hidden></form></div>
+</section>
+<section id="receiptPanel" hidden><div class="receipt-heading"><h2>Recent captures</h2><button id="refresh" type="button">Refresh</button></div><ul id="recentReceipts" class="receipt-list" aria-label="Recent capture outcomes"></ul><p id="receiptFeedback" class="hint" role="status" aria-live="polite"></p><details class="flat-disclosure"><summary>Latest receipt details</summary><p class="value" id="receiptText"></p></details><button id="newCapture" hidden>New capture</button></section>
+<section id="offlinePanel" hidden><p>Connect a server in Settings. Localhost and trusted LAN servers need no token; authenticated servers use scoped capture tokens.</p><button id="openSettings">Open settings</button></section>
+<footer><button id="dashboard" hidden>Open central dashboard</button></footer>
+</main><script type="module" src="js/popup.js"></script></body></html>

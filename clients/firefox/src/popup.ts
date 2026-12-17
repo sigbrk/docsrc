@@ -1,5 +1,6 @@
-import { type Draft, type Mode, type Observation, type Sensitivity, type Target, type Confidence, type Handling, locator } from './contracts.js';
+import { type Draft, type Mode, type Observation, type Sensitivity, type Target, type Handling, locator } from './contracts.js';
 import { syncMonitoring } from './monitor-editor.js';
+import { monitorProfile, profileTitle } from './monitoring.js';
 import { contentObservation, locatorObservation } from './extraction.js';
 import { $, val, notice, action, call, setOptions, text, hide, type ViewState } from './ui.js';
 let state: ViewState;
@@ -43,7 +44,7 @@ function renderReceipts(s: ViewState) {
     }
     if (s.last) {
         const i = s.last.items[0]!;
-        text('receiptText', `ID: ${s.last.id}\nDestination: ${s.last.destination}\nLast known server state: ${i.state}${i.reason ? ' (' + i.reason + ')' : ''}${i.version_id ? '\nVersion: ' + i.version_id : ''}${i.reference_state ? '\nReference: ' + i.reference_state : ''}${i.disposition ? '\nDisposition: ' + i.disposition : ''}${i.retention ? '\nRetention: ' + i.retention : ''}${i.accepted_scope ? '\nAccepted scope: ' + i.accepted_scope : ''}${i.coverage ? '\nCoverage: ' + i.coverage : ''}${i.retrieval_state ? '\nRetrieval: ' + i.retrieval_state : ''}${i.handling_intent ? '\nHandling: ' + i.handling_intent : ''}${i.confidence ? '\nHuman confidence: ' + i.confidence : ''}${i.delivery_state ? '\nDelivery: ' + i.delivery_state : ''}`);
+        text('receiptText', `ID: ${s.last.id}\nDestination: ${s.last.destination}\nLast known server state: ${i.state}${i.reason ? ' (' + i.reason + ')' : ''}${i.version_id ? '\nVersion: ' + i.version_id : ''}${i.reference_state ? '\nReference: ' + i.reference_state : ''}${i.disposition ? '\nDisposition: ' + i.disposition : ''}${i.retention ? '\nRetention: ' + i.retention : ''}${i.accepted_scope ? '\nAccepted scope: ' + i.accepted_scope : ''}${i.coverage ? '\nCoverage: ' + i.coverage : ''}${i.retrieval_state ? '\nRetrieval: ' + i.retrieval_state : ''}${i.handling_intent ? '\nHandling: ' + i.handling_intent : ''}${i.confidence && i.confidence !== 'unassessed' ? '\nHuman confidence: ' + i.confidence : ''}${i.delivery_state ? '\nDelivery: ' + i.delivery_state : ''}`);
     } else text('receiptText', '');
     text('receiptFeedback', refreshing ? 'Checking server status…' : entries.some(e => e.stale) ? 'Some statuses could not be refreshed. Last confirmed states are shown.' : '');
     $<HTMLButtonElement>('refresh').disabled = refreshing || !s.connected;
@@ -60,7 +61,7 @@ function show(s: ViewState, showReceipt = false) {
     hide('activeDestination',!s.options?.base);
     hide('offlinePanel', s.connected);
     hide('pendingPanel', !s.pending);
-    hide('capturePanel', !s.connected || !!s.pending || showReceipt);
+    hide('sourcePanel', !s.connected || !!s.pending || showReceipt);
     hide('dashboard', !s.dashboard);
     if (s.pending) {
         text('pendingText', `Capture ${s.pending.id}\nDestination: ${s.pending.destination}${s.pending.base?' · '+s.pending.base:''}\nAttempt ${s.pending.attempts}/5\n${s.pending.message}${s.pending.nextAt > Date.now() ? '\nRetry after ' + new Date(s.pending.nextAt).toLocaleTimeString() : ''}`);
@@ -71,7 +72,6 @@ function show(s: ViewState, showReceipt = false) {
     setOptions('destination',[...(dest?[]:[{label:'Choose collection',value:''}]),...available.map(d=>({label:d.label,value:d.id}))],dest);
     hide('collectionPicker',!s.connected||available.length===1&&!!dest);
     select('destination').disabled=!!s.pending||busy;
-    $<HTMLButtonElement>('submit').disabled=!s.viewBinding||busy;
     if(s.connectionError) notice(s.connectionError,true);
     updateConstraints();
     syncMonitoring(s,target,showReceipt);
@@ -82,13 +82,14 @@ select('profileSelect').addEventListener('change',async()=>{
     select('profileSelect').disabled=true;
     select('destination').disabled=true;
     $<HTMLButtonElement>('submit').disabled=true;
+    $<HTMLButtonElement>('stageSubmit').disabled=true;
     try {
         const s=await call<ViewState>('switchProfile',{id:val('profileSelect')});
         clientKey=crypto.randomUUID();
         show(s,false);
         notice(s.connected?'Server selected.':s.connectionError??'Reconnect this server in Settings.');
     } catch(e) { show(state,receiptOnly); notice((e as Error).message,true); }
-    finally {busy=false;select('profileSelect').disabled=!!state.pending;select('destination').disabled=!!state.pending;$<HTMLButtonElement>('submit').disabled=!state.viewBinding;}
+    finally {busy=false;select('profileSelect').disabled=!!state.pending;select('destination').disabled=!!state.pending;updateConstraints();}
 });
 select('destination').addEventListener('change',async()=>{
     if(busy||state.pending||!val('destination')) return;
@@ -97,37 +98,42 @@ select('destination').addEventListener('change',async()=>{
     select('profileSelect').disabled=true;
     select('destination').disabled=true;
     $<HTMLButtonElement>('submit').disabled=true;
+    $<HTMLButtonElement>('stageSubmit').disabled=true;
     try {
         const s=await call<ViewState>('remember',{profileId:state.activeProfile,destination:val('destination')});
         clientKey=crypto.randomUUID();
         show(s,false);
         notice('Collection selected.');
     } catch(e) {show(previous,receiptOnly);notice((e as Error).message,true);}
-    finally {busy=false;select('profileSelect').disabled=!!state.pending;select('destination').disabled=!!state.pending;$<HTMLButtonElement>('submit').disabled=!state.viewBinding;}
+    finally {busy=false;select('profileSelect').disabled=!!state.pending;select('destination').disabled=!!state.pending;updateConstraints();}
 });
 function updateConstraints() {
     const mode = val('mode') as Mode;
     const cap = state.capabilities?.destinations.find(d => d.id === val('destination'));
     hide('contentPanel', mode !== 'content' && mode !== 'paired');
-    hide('urlPanel', mode === 'content');
     field('url').readOnly = ['auto', 'page', 'selection'].includes(mode) || !!target.linkTarget;
-    select('confidence').disabled = !cap?.assessment;
-    field('rationale').disabled = !cap?.assessment;
-    select('handling').querySelector<HTMLOptionElement>('option[value="stage"]')!.disabled = !cap?.handling.includes('stage');
-    text('sourceLabel', mode === 'content' ? 'Pasted text' : val('url'));
+    hide('urlPanel', mode === 'content' || field('url').readOnly);
+    for(const [id,handling] of [['submit','retain'],['stageSubmit','stage']] as const)
+        $<HTMLButtonElement>(id).disabled=busy||!state.viewBinding||!cap?.handling.includes(handling);
+    const profile=!target.linkTarget?monitorProfile(target.url):undefined;
+    const pageTitle=target.title || (target.linkTarget ? 'Selected link' : 'Capture input');
+    text('pageTitle', profile?profileTitle(pageTitle,profile):pageTitle);
+    text('sourceLabel', mode === 'content' && !profile ? 'Pasted text' : profile?.url || val('url'));
+
 }
 for (const id of ['mode', 'url'])
     $(id).addEventListener('input', updateConstraints);
 
-action('submit', async () => {
+async function submitCapture(handling:Handling) {
     if (busy) return;
     if (!state.capabilities || !state.connected || !state.viewBinding) throw Error('Select a server and collection first.');
     busy = true;
-    $('capturePanel').inert = true;
+    $('sourcePanel').inert = true;
     select('profileSelect').disabled=true;
     select('destination').disabled=true;
     const binding=state.viewBinding,profileId=state.activeProfile,destination=val('destination');
-    text('submit', 'Capturing…');
+    const chosen=handling==='stage'?'stageSubmit':'submit';
+    text(chosen, 'Capturing…');
     notice('Capturing…');
     try {
         let mode = val('mode') as Mode;
@@ -151,20 +157,23 @@ action('submit', async () => {
         const draft: Draft = {
             destination, mode, sensitivity, acquisition: fetch ? 'server_if_allowed' : 'none',
             note: val('note'), tags: val('tags').split(/[\s,]+/).filter(Boolean),
-            confidence: val('confidence') as Confidence, rationale: val('rationale'), handling: val('handling') as Handling,
+            confidence: 'unassessed', rationale: '', handling,
             observation: obs, confirmed: true,
         };
         const result = await call<ViewState>('submit', { draft: { ...draft, clientKey },profileId,viewBinding:binding });
         show(result, true);
         notice(result.pending ? result.pending.message : 'Capture submitted.');
     } finally {
-        $('capturePanel').inert = false;
-        text('submit', 'Capture');
+        $('sourcePanel').inert = false;
         busy = false;
+        text(chosen,handling==='stage'?'Send to staging':'Save to library');
+        updateConstraints();
         select('profileSelect').disabled=!!state.pending;
         select('destination').disabled=!!state.pending;
     }
-});
+}
+action('submit',()=>submitCapture('retain'));
+action('stageSubmit',()=>submitCapture('stage'));
 for (const id of ['settings', 'openSettings'])
     action(id, () => browser.runtime.openOptionsPage());
 action('retry', async () => { notice('Retrying immutable request…'); const s = await call<ViewState>('retry'); show(s, true); notice(s.pending ? 'Receipt not confirmed.' : 'Durable receipt received.'); });
@@ -194,8 +203,8 @@ async function refreshRecent() {
     }
 }
 action('refresh', refreshRecent);
-action('newCapture', () => { clientKey = crypto.randomUUID(); for (const id of ['content', 'note', 'tags', 'rationale'])
-    field(id).value = ''; select('confidence').value = 'unassessed'; select('handling').value = 'retain'; show(state, false); notice('New capture.'); });
+action('newCapture', () => { clientKey = crypto.randomUUID(); for (const id of ['content', 'note', 'tags'])
+    field(id).value = ''; show(state, false); notice('New capture.'); });
 action('dashboard', async () => { if (!state.dashboard)
     throw Error('Dashboard not configured.'); await browser.tabs.create({ url: state.dashboard }); });
 async function init() {
@@ -207,7 +216,7 @@ async function init() {
     catch (e) {
         target = { mode: 'auto', error: (e as Error).message };
     }
-    field('url').value = target.observation?.locator || '';
+    field('url').value = target.observation?.locator || target.url || '';
     text('pageTitle', target.title || (target.linkTarget ? 'Selected link' : 'Capture input'));
     select('mode').value = target.mode;
     select('sensitivity').value = target.observation?.privateSignals ? 'restricted' : 'public';

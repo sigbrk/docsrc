@@ -246,7 +246,7 @@ def snapshot_route(method,path):
     if route is None:
         return False
     if method=="GET":
-        return (route in {"/","/capture.css","/capture.js","/api/v2/research/capabilities"} or route in _METADATA_GET
+        return (route in {"/","/ui.css","/capture.css","/capture.js","/api/v2/research/capabilities"} or route in _METADATA_GET
             or bool(re.fullmatch(r"/api/v2/library/"+HEX+r"/versions(?:/"+HEX+r"/(?:preview|body-preview))?",route))
             or bool(re.fullmatch(r"/api/v2/staging/"+HEX+r"(?:/preview)?",route))
             or bool(re.fullmatch(r"/api/v2/index/(?:reindex-history|dossiers)/"+HEX,route)))
@@ -548,11 +548,11 @@ class Handler(BaseHTTPRequestHandler):
         post=self.command=="POST"
         app=self.app
         lib=app.library
-        if not post and path in {"/","/capture.css","/capture.js"}:
+        if not post and path in {"/","/ui.css","/capture.css","/capture.js"}:
             if parsed.query:
                 raise HttpError(404,"unknown resource")
             name="capture.html" if path=="/" else path[1:]
-            media={"capture.html":"text/html; charset=utf-8","capture.css":"text/css; charset=utf-8",
+            media={"capture.html":"text/html; charset=utf-8","capture.css":"text/css; charset=utf-8","ui.css":"text/css; charset=utf-8",
                    "capture.js":"text/javascript; charset=utf-8"}[name]
             self._send(200,(STATIC/name).read_bytes(),media)
             return

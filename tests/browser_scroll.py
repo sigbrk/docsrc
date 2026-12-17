@@ -46,7 +46,7 @@ with sync_playwright() as pw:
     html=re.sub(r'<script[^>]*src="/capture.js"[^>]*></script>',"", (STATIC/"capture.html").read_text())
     page.route("http://fixture.test/dashboard",lambda route:route.fulfill(status=200,content_type="text/html",body=html))
     page.goto("http://fixture.test/dashboard")
-    page.add_style_tag(content=(STATIC/"capture.css").read_text())
+    page.add_style_tag(content=(STATIC/"ui.css").read_text()+"\n"+(STATIC/"capture.css").read_text())
     # Suppress periodic service requests; use exact scheduler-generated
     # snapshots and real render/close/undo paths.
     page.evaluate("window.setInterval=()=>0")
@@ -558,7 +558,7 @@ with sync_playwright() as pw:
     staging.route("http://fixture.test/dashboard",lambda route:route.fulfill(status=200,content_type="text/html",body=html))
     staging.goto("http://fixture.test/dashboard")
     def prepare_staging():
-        staging.add_style_tag(content=(STATIC/"capture.css").read_text())
+        staging.add_style_tag(content=(STATIC/"ui.css").read_text()+"\n"+(STATIC/"capture.css").read_text())
         staging.evaluate("window.setInterval=()=>0")
         staging.add_script_tag(content=js)
         staging.evaluate("""()=>{

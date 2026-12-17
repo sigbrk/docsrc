@@ -463,6 +463,24 @@ serve(state,0,authentication="required")
         self.assertEqual(self.http("GET",base1+"/capabilities",headers=native|{"Origin":"https://evil.example"})[0],403)
         self.assertEqual(self.http("GET",base1+"/capabilities",headers=native|{"Authorization":"Bearer invalid"})[0],401)
 
+    def test_shared_dashboard_ui_stylesheet_served_without_socket(self):
+        from types import SimpleNamespace
+        from email.message import Message
+        from docsrc.server.http import Handler,STATIC,snapshot_route
+        from docsrc.core.io_steps import run_inline
+        handler=object.__new__(Handler)
+        handler.server=SimpleNamespace(app=SimpleNamespace(library=None),authorities={"127.0.0.1:8765"})
+        handler.command="GET"
+        handler.path="/ui.css"
+        handler.headers=Message()
+        handler.headers["Host"]="127.0.0.1:8765"
+        response=[]
+        handler._send=lambda status,body,media:response.append((status,body,media))
+        self.assertTrue(snapshot_route(handler.command,handler.path))
+        run_inline(handler._route())
+        self.assertEqual(response,[(200,(STATIC/"ui.css").read_bytes(),"text/css; charset=utf-8")])
+        self.assertIn(b'link rel="stylesheet" href="/ui.css"',(STATIC/"capture.html").read_bytes())
+
     def test_extension_monitoring_route_without_socket(self):
         from types import SimpleNamespace
         from email.message import Message

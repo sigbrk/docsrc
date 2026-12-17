@@ -13,6 +13,7 @@ rmSync('dist',{recursive:true,force:true});mkdirSync('dist');
 const result=spawnSync(compiler[0],[...compiler.slice(1),'-p','tsconfig.json'],{stdio:'inherit'});
 if(result.status!==0) process.exit(result.status||1);
 cpSync('static','dist',{recursive:true});
+cpSync('../../src/docsrc/server/static/ui.css','dist/ui.css');
 for (const name of ['PRIVACY.md','THIRD_PARTY_NOTICES.md']) cpSync(name,'dist/'+name);
 
 // An XPI is a ZIP of dist's contents, not of the containing directory.

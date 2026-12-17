@@ -18,13 +18,23 @@ export function monitorProfile(raw?:string):Profile|undefined {
         for (const detect of platforms) { const profile=detect(u); if(profile) return profile; }
     } catch { /* not a supported profile */ }
 }
+// Browser titles commonly repeat the handle and platform name. The shared
+// source heading should show the page's display name and canonical handle once.
+export function profileTitle(title:string,p:Profile):string {
+    const handle=new RegExp('\\(?@'+p.handle+'\\)?(?![A-Za-z0-9_])','gi');
+    const display=title.replace(/\s*(?:\/|[-–—·])\s*(?:X|Twitter)\s*$/i,'')
+        .replace(handle,'').replace(/\s+/g,' ').trim().replace(/\s*[-–—·]\s*$/,'').trim();
+    return display&&display.toLowerCase()!==p.handle.toLowerCase()?display+' · @'+p.handle:'@'+p.handle;
+}
 export function monitoringPath(p:Profile):string {
     return '/api/v2/monitoring/'+p.kind+'/'+p.handle;
 }
 export type Example = {excerpt:string; relevance:string|null; archival_value:string|null; time_sensitivity:string|null; horizon:string|null; explanation:string};
 export type Rubric = {research_interests?:string|null; relevance_boundaries?:string|null; archival_criteria?:string|null; time_sensitivity_criteria?:string|null; positive_examples?:Example[]|null; negative_examples?:Example[]|null; borderline_examples?:Example[]|null};
 export type Policy = {admission:string|null; archive:string|null; delivery_enabled:boolean|null; classifier:Rubric|null};
-export type Account = {author_url:string; enabled:boolean; priority:boolean; monitoring_reason:string; media:string|null; image_max_bytes:number; video_max_bytes:number; include_thread:boolean; include_replies:boolean; admission:string|null; policy:Policy|null; initial_mode:string|null; backfill_days:number|null; poll_interval_seconds:number|null};
+export type FollowedPost = {url:string;author:string;handle:string;published_at:string;captured_at:string;text:string;truncated:boolean};
+export type DiscoveryContext = {url:string;note:string;excerpt:string;post:FollowedPost|null;include_excerpt:boolean};
+export type Account = {author_url:string; enabled:boolean; priority:boolean; monitoring_reason:string; media:string|null; image_max_bytes:number; video_max_bytes:number; include_thread:boolean; include_replies:boolean; reply_criteria?:'selective'|'normal'; discovery_context?:DiscoveryContext|null; admission:string|null; policy:Policy|null; initial_mode:string|null; backfill_days:number|null; poll_interval_seconds:number|null};
 export type Monitoring = {schema:'AuthorMonitoring/v1'; kind:'twitter'; collection:string; generation:string|null; revision:number|null; queued:boolean; monitored:boolean; connector_enabled:boolean|null; account:Account; parent_policy:Omit<Policy,'classifier'>; default_media:string; min_interval_seconds:number; max_interval_seconds:number; priority_count:number; priority_author_limit:number; initial_mode:string; backfill_days:number|null};
 export function monitoringResult(value:unknown,p:Profile,collection:string):Monitoring {
     const r=obj(value), a=obj(r.account), parent=obj(r.parent_policy);

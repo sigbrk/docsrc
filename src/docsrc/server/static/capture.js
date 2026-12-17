@@ -2979,7 +2979,6 @@ function chooseInput(){
   const input=captureInput(),image=input.kind==="image";
   field("snapshot-locator").hidden=input.kind!=="snapshot";
   field("capture-note").disabled=image||captureBusy;
-  field("confidence").disabled=image||captureBusy;
   field("kind").disabled=image||captureBusy;
   field("snapshot-url").disabled=captureBusy||input.kind!=="snapshot";
   field("input-detection").textContent={
@@ -3121,8 +3120,7 @@ field("capture").onsubmit=report(async()=>{
       body={requested_destination:field("dest").value,sensitivity:field("sensitivity").value,
         filename:input.file.name,media_type:input.file.type,content_base64:data,handling_intent:handling,profile:"image"};
     }else{
-      const item={item_id:"entry",kind:"web_capture",handling_intent:handling,
-        user_assessment:{confidence:field("confidence").value}};
+      const item={item_id:"entry",kind:"web_capture",handling_intent:handling};
       if(kind==="text")Object.assign(item,{text:value,capture_intent:"content_only",acquisition_policy:"none"});
       else if(kind==="snapshot")Object.assign(item,{locator:input.locator,capture_intent:"page",acquisition_policy:"none",
         snapshot:{scope:"article_extract",format:"text",content:value,extractor:"dashboard",extractor_version:"1",truncated:false,warnings:[]}});
@@ -4335,7 +4333,7 @@ async function loadStageCard(card){
       }
     }
     for(const note of item.capture_annotations||[]){
-      append(metadata,"p","Human confidence: "+note.confidence);
+      if(note.confidence&&note.confidence!=="unassessed")append(metadata,"p","Human confidence: "+note.confidence);
       if(note.note)append(metadata,"pre",note.note);
       if(note.rationale)append(metadata,"pre",note.rationale);
     }
