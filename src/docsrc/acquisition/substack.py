@@ -23,6 +23,7 @@ DEFAULT_POST_BYTES = 1024 * 1024
 SESSION_NAMES = frozenset({"substack.sid", "connect.sid"})
 SHARED_COOKIE = "substack.com.cookie"
 PAID_AUDIENCES = frozenset({"only_paid", "founding"})
+KNOWN_AUDIENCES = PAID_AUDIENCES | {"everyone", "only_free"}
 
 
 class SubstackAccessError(ProviderResponseError):
@@ -146,36 +147,66 @@ class Post:
 
 
 def parse_post(raw: bytes, canonical: str) -> Post:
+    # The RSS post slug is already validated by post_endpoint. Include it in
+    # diagnostics, never a URL or field value from the personalized response.
+    slug = urlsplit(canonical).path.rsplit("/", 1)[-1]
+
+    def invalid(reason: str) -> SubstackAccessError:
+        return SubstackAccessError(f"Substack post validation failed: {reason} (Post: {slug})")
+
     try:
         data = json.loads(raw)
-        if not isinstance(data, dict):
-            raise ValueError
-        if (type(data.get("id")) is not int or data["id"] <= 0
-                or data.get("canonical_url") != canonical
-                or data.get("slug") != canonical.rsplit("/", 1)[1]
-                or data.get("audience") not in {"everyone", *PAID_AUDIENCES}
-                or type(data.get("wordcount")) is not int or data["wordcount"] <= 0):
-            raise ValueError
-        # Never persist the personalized response object (e.g. account
-        # profile, subscription status, tokens); extract just the body.
-        html = data.get("body_html") or ""
-        if not isinstance(html, str):
-            raise ValueError
+    except (ValueError, RecursionError):
+        raise invalid("the API did not return valid JSON. Retry or open the post in your browser.") from None
+    if not isinstance(data, dict):
+        raise invalid("the API returned an unexpected JSON structure, not a post object. Retry or open the post in your browser.")
+    if type(data.get("id")) is not int or data["id"] <= 0:
+        raise invalid("missing or invalid post ID (id). The article identity cannot be verified.")
+    if data.get("slug") != slug:
+        raise invalid("the returned post slug is missing or differs from the RSS post. Check that the publication URL is correct.")
+    returned_url = data.get("canonical_url")
+    if not isinstance(returned_url, str) or not returned_url:
+        raise invalid("the API did not provide a canonical_url. The article identity cannot be verified.")
+    try:
+        # Normalize only equivalent URLs: never accept a different host or
+        # slug, even when the API suggests another publication origin.
+        returned_canonical, _ = post_endpoint(returned_url, urlsplit(canonical).netloc)
+    except ValueError:
+        raise invalid("the API canonical_url does not identify a valid post on this publication. Check the publication's final HTTPS URL in your browser.") from None
+    if returned_canonical != canonical:
+        raise invalid("the API canonical_url points to a different post than the RSS entry.")
+    audience = data.get("audience")
+    if not isinstance(audience, str) or audience not in KNOWN_AUDIENCES:
+        raise invalid("missing or unsupported audience field. Subscriber access cannot be verified.")
+    words = data.get("wordcount")
+    if type(words) is not int or words <= 0:
+        raise invalid("missing or invalid wordcount. The API did not supply a positive article word count to verify retrieval.")
+    # Never persist the personalized response object (e.g. account
+    # profile, subscription status, tokens); extract just the body.
+    html = data.get("body_html")
+    if html is None:
+        html = ""
+    if not isinstance(html, str):
+        raise invalid("body_html is not article HTML. Retry or open the post in your browser.")
+    try:
         text = plain_html(html)
-        return Post(data["id"], data["audience"], data["wordcount"], text, html)
     except (ValueError, TypeError, AttributeError, RecursionError):
-        raise SubstackAccessError("Substack post response has an unsupported structure or mismatched identity.") from None
+        raise invalid("body_html could not be decoded as article HTML. Retry or open the post in your browser.") from None
+    return Post(data["id"], audience, words, text, html)
 
 
 def verify_body(post: Post, preview: str) -> None:
     if not post.text:
         raise SubstackAccessError("Substack returned no article body. Confirm you can read the paid post in your signed-in browser, refresh the local session cookie and retry.")
-    if not post.corroborated:
-        raise SubstackAccessError("Substack returned a body whose length does not match the reported article length. Full retrieval cannot be verified; check paid access in your browser and refresh the local session cookie before retrying.")
     if post.audience in PAID_AUDIENCES and (
             post.words <= len(preview.split()) + (2 if preview else 0)
             or " ".join(post.text.split()) == " ".join(preview.split())):
         raise SubstackAccessError("Substack still returned text indistinguishable from the public preview. Confirm paid access in your signed-in browser, refresh the local session cookie and retry.")
+    if not post.corroborated:
+        raise SubstackAccessError(
+            f"Substack returned {post.words:,} visible words but reported {post.reported_words:,}. "
+            "Full retrieval cannot be verified. Check the article in your signed-in browser; if the full text is visible, "
+            "use the Docsrc web extension to save it rather than accepting an unverified preview.")
 
 
 def probe(locator: str, *, ending: str | None = None, installation_state: Path | None = None) -> dict:

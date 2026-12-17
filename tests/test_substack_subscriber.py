@@ -202,6 +202,12 @@ class SubscriberTest(unittest.TestCase):
                 post_endpoint(url,HOST)
         post=parse_post(response(),POST)
         verify_body(post,PREVIEW)
+        # Equivalent references can differ in the provider response without
+        # changing article identity. A different origin never qualifies.
+        for url in (POST+"/", POST+"?utm_source=rss", POST+"/#comments",
+                    POST.replace(HOST,HOST.upper()+":443")):
+            self.assertEqual(parse_post(response(canonical_url=url),POST),post)
+        self.assertEqual(parse_post(response(audience="only_free"),POST).audience,"only_free")
         for changes in ({"canonical_url": HOME+"/p/other"},{"id":True},{"audience":"unknown"},
                         {"wordcount": None},{"slug":"different"}):
             with self.assertRaises(SubstackAccessError):
@@ -209,6 +215,10 @@ class SubscriberTest(unittest.TestCase):
         for body in ("", PREVIEW):
             with self.assertRaises(SubstackAccessError):
                 verify_body(parse_post(response(body),POST),PREVIEW)
+        with self.assertRaisesRegex(SubstackAccessError,"indistinguishable from the public preview"):
+            verify_body(parse_post(response(PREVIEW),POST),PREVIEW)
+        with self.assertRaisesRegex(SubstackAccessError,r"returned \d+ visible words but reported 100"):
+            verify_body(parse_post(response(wordcount=100),POST),PREVIEW)
         with self.assertRaises(SubstackAccessError):
             verify_body(post,BODY)
         with patch("docsrc.acquisition.substack.fetch_post",side_effect=[response(PREVIEW),response()]):
@@ -221,6 +231,28 @@ class SubscriberTest(unittest.TestCase):
             report=probe(POST)
         self.assertTrue(report["paid_body_distinguished"])
         self.assertEqual(report["public_status"],401)
+
+    def test_post_validation_diagnostics_are_specific_and_safe(self):
+        private="private-response-value"
+        cases=(
+            (b"not valid JSON "+private.encode(),"valid JSON"),
+            (json.dumps([private]).encode(),"JSON structure"),
+            (response(id=private),"post ID"),
+            (response(slug=private),"post slug"),
+            (response(canonical_url=None),"canonical_url"),
+            (response(canonical_url=f"https://other.substack.com/p/{private}"),"canonical_url"),
+            (response(canonical_url=f"{HOME}/p/{private}"),"different post"),
+            (response(canonical_url=POST+f"?token={private}"),"canonical_url"),
+            (response(audience=[private]),"audience field"),
+            (response(wordcount=None),"wordcount"),
+            (response(body_html={"secret":private}),"body_html"),
+            (response(body_html=False),"body_html"),
+        )
+        for raw, reason in cases:
+            with self.subTest(reason=reason), self.assertRaisesRegex(SubstackAccessError,reason) as error:
+                parse_post(raw,POST)
+            self.assertIn("Post: example",str(error.exception))
+            self.assertNotIn(private,str(error.exception))
 
     def test_only_substack_connector_supports_subscriber(self):
         for url in (HOME,"https://custom.example","https://custom.example/feed"):
@@ -335,9 +367,17 @@ class SubscriberTest(unittest.TestCase):
             initialize(state,notes)
             with open_installation(state) as (i,db):
                 lib=Library(i,db)
-                scheduler=Scheduler(lib,clock=lambda:NOW,get=lambda *_:RAW,subscriber_get=lambda *_:response(PREVIEW))
+                scheduler=Scheduler(lib,clock=lambda:NOW,get=lambda *_:RAW,
+                    subscriber_get=lambda *_:response(wordcount=None))
                 config=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="substack",initial_mode="available",
                     settings={"endpoint":HOME,"acquisition":"subscriber","admission":"auto_save"}))
+                result=scheduler.poll(LOCAL_OWNER,config["id"])
+                self.assertEqual(result["error_code"],"substack_access_unverified",result)
+                self.assertIn("wordcount",result["error_detail"])
+                self.assertIn("Post: example",result["error_detail"])
+                self.assertNotIn("must-not-persist",json.dumps(result))
+                self.assertEqual(db.execute("SELECT count(*) FROM connector_items").fetchone()[0],0)
+                scheduler.subscriber_get=lambda *_:response(PREVIEW)
                 result=scheduler.poll(LOCAL_OWNER,config["id"])
                 self.assertEqual(result["error_code"],"substack_access_unverified",result)
                 self.assertEqual(db.execute("SELECT count(*) FROM connector_items").fetchone()[0],0)
