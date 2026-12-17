@@ -151,14 +151,10 @@ jobs:
           npm ci
           npm run lint
           npm test
-      - name: Package unsigned Firefox development build
-        run: |
-          cd clients/firefox/dist
-          zip -q -r "$RUNNER_TEMP/docsrc-firefox.zip" .
       - uses: actions/upload-artifact@v4
         with:
           name: docsrc-firefox-unsigned
-          path: ${{ runner.temp }}/docsrc-firefox.zip
+          path: clients/firefox/artifacts/docsrc-firefox.xpi
   obsidian:
     runs-on: ubuntu-24.04
     steps:

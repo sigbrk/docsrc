@@ -16,4 +16,17 @@ On an X author profile (including replies and media tabs), open Docsrc and choos
 
 ## Distribution and verification
 
-From this directory run `npm ci`, `npm run lint`, `npm test` and `npm run build`. For development testing, load `dist/manifest.json` as a temporary extension through Firefox's about:debugging. Use Firefox 140+; permanent installation requires a Mozilla-signed package (not yet commissioned). Tests cover current protocol, independent server/collection choices, per-server defaults, credential scopes, simulated restart-safe outbox, and exact receipt verification. The real Firefox installation and permissions/consent UI remain a separate gate. See [privacy](PRIVACY.md), [design](../../docs/DESIGN.md) and [implementation](../../docs/IMPLEMENTATION.md).
+Requires Node.js 22 and the `zip` and `unzip` commands (available on macOS and Linux). From this directory:
+
+```sh
+npm ci
+npm run build
+```
+
+The build produces **`artifacts/docsrc-firefox.xpi`**, an unsigned package, and the unpacked `dist/` directory. The same XPI is available from a successful GitHub Actions run under the `docsrc-firefox-unsigned` artifact (extract the outer Actions download ZIP first).
+
+- **Persistent local installation:** use Firefox 140+ Developer Edition, Nightly or a compatible ESR with unsigned extension installation allowed (`xpinstall.signatures.required=false`). Open `about:addons` → gear menu → **Install Add-on From File…**, and select the XPI. Reinstall the same package path after future builds to update the extension; the extension ID remains unchanged. Install only packages you trust.
+- **Temporary development testing:** open `about:debugging#/runtime/this-firefox` → **Load Temporary Add-on…** and select `dist/manifest.json`. This installation disappears on browser restart.
+- Ordinary Firefox release/beta installation requires a Mozilla-signed package (not yet commissioned).
+
+Run `npm run lint` and `npm test` to verify the build. Tests cover current protocol, independent server/collection choices, per-server defaults, credential scopes, simulated restart-safe outbox, exact receipt verification and the XPI's contents. The real Firefox installation and permissions/consent UI remain a separate gate. See [privacy](PRIVACY.md), [design](../../docs/DESIGN.md) and [implementation](../../docs/IMPLEMENTATION.md).

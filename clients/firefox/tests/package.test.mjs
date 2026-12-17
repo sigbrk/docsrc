@@ -1,0 +1,27 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {execFileSync} from 'node:child_process';
+import {readFileSync,readdirSync} from 'node:fs';
+import {join} from 'node:path';
+
+function files(root,dir=''){
+  return readdirSync(join(root,dir),{withFileTypes:true}).flatMap(entry=>{
+    const path=join(dir,entry.name);
+    return entry.isDirectory()?files(root,path):[path];
+  }).sort();
+}
+
+test('XPI contains all and only built extension files at the archive root',()=>{
+  const xpi='artifacts/docsrc-firefox.xpi';
+  execFileSync('unzip',['-tq',xpi]);
+  const names=execFileSync('unzip',['-Z1',xpi],{encoding:'utf8'}).trim().split('\n')
+    .filter(name=>!name.endsWith('/')).sort();
+  assert.deepEqual(names,files('dist'));
+  for(const name of names)
+    assert.deepEqual(execFileSync('unzip',['-p',xpi,name]),readFileSync(join('dist',name)),name);
+  const manifest=JSON.parse(execFileSync('unzip',['-p',xpi,'manifest.json'],{encoding:'utf8'}));
+  assert.equal(manifest.browser_specific_settings.gecko.id,'capture@docsrc.local');
+  for(const path of [manifest.background.page,manifest.action.default_popup,manifest.options_ui.page,
+    ...Object.values(manifest.icons),'js/background.js','js/popup.js','js/options.js'])
+    assert.ok(names.includes(path),path);
+});

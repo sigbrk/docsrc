@@ -1,5 +1,11 @@
-import {rmSync, mkdirSync, cpSync, existsSync} from 'node:fs';
+import {rmSync, mkdirSync, cpSync, existsSync, renameSync} from 'node:fs';
 import {spawnSync} from 'node:child_process';
+import {resolve} from 'node:path';
+const artifact = resolve('artifacts/docsrc-firefox.xpi');
+const pending = resolve('artifacts/docsrc-firefox-build.xpi');
+mkdirSync('artifacts',{recursive:true});
+// Never leave a previous build looking like the output of a failed rebuild.
+for (const file of [artifact,pending]) rmSync(file,{force:true});
 const compiler = existsSync('node_modules/typescript/bin/tsc') ? [process.execPath, 'node_modules/typescript/bin/tsc'] : ['tsc'];
 const version = spawnSync(compiler[0], [...compiler.slice(1),'--version'], {encoding:'utf8'});
 if (version.stdout?.trim() !== 'Version 5.8.3') throw Error('TypeScript 5.8.3 required; install the pinned compiler per README.');
@@ -8,3 +14,12 @@ const result=spawnSync(compiler[0],[...compiler.slice(1),'-p','tsconfig.json'],{
 if(result.status!==0) process.exit(result.status||1);
 cpSync('static','dist',{recursive:true});
 for (const name of ['PRIVACY.md','THIRD_PARTY_NOTICES.md']) cpSync(name,'dist/'+name);
+
+// An XPI is a ZIP of dist's contents, not of the containing directory.
+const archive=spawnSync('zip',['-q','-X','-r',pending,'.'],{cwd:'dist',stdio:'inherit'});
+if(archive.error || archive.status!==0){
+  rmSync(pending,{force:true});
+  throw Error('Firefox packaging failed; install the zip command and retry.',{cause:archive.error});
+}
+renameSync(pending,artifact);
+console.log('Unsigned Firefox package: artifacts/docsrc-firefox.xpi');
