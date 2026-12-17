@@ -70,7 +70,7 @@
 <button type="button" data-stage-view="filtered" aria-pressed="false">Set aside</button>
 <button type="button" data-stage-view="all" aria-pressed="false">All</button>
 <button type="button" data-stage-view="audit" aria-pressed="false">Classifier audit</button>
-</div><label id="classifier-audit-window" hidden>Period <select id="classifier-audit-days"><option value="1">Last 24 hours</option><option value="7">Last 7 days</option><option value="14">Last 14 days</option><option value="30">Last 30 days</option><option value="">All retained</option></select></label><label id="classifier-audit-outcome-field" hidden>Outcome <select id="classifier-audit-outcome"><option value="all">All outcomes</option><option value="saved_only">Saved only</option><option value="delivered_only">Delivered only</option><option value="saved_and_delivered">Saved &amp; delivered</option><option value="pending">Delivery pending</option><option value="rejected">Rejected</option><option value="archival_review">Archival review requested</option><option value="undelivered">Expired / cancelled delivery</option><option value="no_offers">No delivery offers</option><option value="corrected">Corrected</option></select></label><button type="button" id="stage-refresh" class="quiet">Refresh</button><span id="staging-capacity" class="muted"></span>
+</div><label id="classifier-audit-window" hidden>Period <select id="classifier-audit-days"><option value="1">Last 24 hours</option><option value="7">Last 7 days</option><option value="14">Last 14 days</option><option value="30">Last 30 days</option><option value="">All retained</option></select></label><label id="classifier-audit-outcome-field" hidden>Outcome <select id="classifier-audit-outcome"><option value="all">All outcomes</option><option value="saved_only">Saved only</option><option value="delivered_only">Delivered only</option><option value="saved_and_delivered">Saved &amp; delivered</option><option value="pending">Delivery pending</option><option value="rejected">Set aside / discarded</option><option value="archival_review">Archival review requested</option><option value="undelivered">Expired / cancelled delivery</option><option value="no_offers">No delivery offers</option><option value="corrected">Corrected</option></select></label><button type="button" id="stage-refresh" class="quiet">Refresh</button><span id="staging-capacity" class="muted"></span>
 <div class="staging-search toolbar filter-form">
 <label>Keyword <input id="stage-keyword" maxlength="200" placeholder="Title, URL, tag or post text"></label>
 <label>Author <input id="stage-author" maxlength="200" list="stage-author-options" placeholder="Name or @handle" autocomplete="off"></label>
@@ -82,7 +82,7 @@
 <div id="stage-selection" class="toolbar" role="group" aria-label="Staging batch selection">
 <button type="button" id="stage-select-all">Select all matching</button>
 <button type="button" id="stage-clear-selection" class="quiet">Clear selection</button>
-<button type="button" id="stage-classify" class="quiet" title="Retry classification of matching unclassified Inbox items using current criteria and inference budgets. Applies the configured automatic admission policy; uncertain and manual-review items stay in review.">Classify unclassified</button>
+<button type="button" id="stage-classify" class="quiet" hidden disabled title="Retry classification of matching unclassified Inbox items using current criteria and inference budgets. Applies the configured automatic admission policy; uncertain and manual-review items stay in review.">Classify unclassified</button>
 </div>
 <div id="stage-classification-progress" hidden></div>
 <div id="bulk" class="toolbar staging-bulk" hidden></div>
@@ -299,6 +299,13 @@
 <p id="gpt-subscription-hint" class="muted capture-wide"></p>
 <p class="muted capture-wide">Used for token-cost previews across collections in this browser. Estimates only; other ChatGPT and Codex usage also draws on the allowance.</p>
 <div class="toolbar capture-wide"><button type="submit">Save subscription</button></div>
+</form></section><section class="card"><h3>Author signal thresholds</h3>
+<form id="author-signal-form" class="form-grid">
+<label>High signal (%) <input id="author-high-signal" type="number" min="1" max="100" step="1" required></label>
+<label>High noise (%) <input id="author-high-noise" type="number" min="0" max="99" step="1" required></label>
+<label>Minimum resolved items <input id="author-min-resolved" type="number" min="1" max="1000000" step="1" required></label>
+<p class="muted capture-wide">Applies to author filters across connectors and collections in this browser. Only accepted, discarded and set-aside items count as resolved.</p>
+<div class="toolbar capture-wide"><button type="submit">Save thresholds</button></div>
 </form></section><section class="card"><h3>Open notes in Obsidian</h3>
 <p class="muted">Optional mapping for this browser and installation. In Obsidian's vault switcher, copy the exact vault ID. If the Docsrc library is inside the vault, enter its path relative to the vault root. Leave the path empty only if the library itself is the vault root.</p>
 <form id="obsidian-routing" class="form-grid">

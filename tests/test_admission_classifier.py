@@ -527,7 +527,7 @@ class AdmissionIntegrationTest(unittest.TestCase):
         self.now=datetime.now(timezone.utc)
         with open_installation(self.state) as (i,db):
             lib=Library(i,db);self.configured(lib)
-            delivery.create_subscription(lib,LOCAL_OWNER,"reference","consumer","from_now")
+            subscriber=delivery.create_subscription(lib,LOCAL_OWNER,"reference","consumer","from_now")["id"]
             scheduler=self.scheduler(lib,self.adapter(("review",)))
             scheduler.configure(LOCAL_OWNER,self.fixture())
             partial=assessment()
@@ -537,6 +537,19 @@ class AdmissionIntegrationTest(unittest.TestCase):
             stage=Staging(lib)
             candidate=stage.list(LOCAL_OWNER)["items"][0]
             self.assertTrue(candidate["forwarding_approved"])
+            self.assertTrue(candidate["archival_review_requested"])
+            pending={"delivered":0,"pending":1,"expired":0,"cancelled":0}
+            self.assertEqual(candidate["delivery"],pending)
+            self.assertEqual(classifier.audit(lib,LOCAL_OWNER,"reference")["items"][0]["delivery"],pending)
+            self.assertEqual(stage.list(LOCAL_OWNER)["unclassified_total"],0)
+            offer=delivery.pull(lib,subscriber);event=offer["event"]
+            from uuid import uuid4
+            delivery.acknowledge(lib,subscriber,event["id"],offer["lease_id"],uuid4().hex,
+                                 event["event_digest"],event["manifest_digest"])
+            delivered={"delivered":1,"pending":0,"expired":0,"cancelled":0}
+            self.assertEqual(stage.list(LOCAL_OWNER)["items"][0]["delivery"],delivered)
+            self.assertEqual(stage.show(LOCAL_OWNER,candidate["candidate_id"])["delivery"],delivered)
+            self.assertEqual(classifier.audit(lib,LOCAL_OWNER,"reference")["items"][0]["delivery"],delivered)
             offers=[tuple(r) for r in db.execute("SELECT * FROM consumer_deliveries")]
             events=[tuple(r) for r in db.execute("SELECT * FROM delivery_events")]
             with self.assertRaisesRegex(Conflict,"previously forwarded"):
@@ -548,7 +561,10 @@ class AdmissionIntegrationTest(unittest.TestCase):
                 self.assertTrue(receipt["resolved"])
                 self.assertEqual(receipt,transient.review(lib,LOCAL_OWNER,"reference",candidate["candidate_id"],
                     candidate["revision"],"close-archive-review"))
-            self.assertEqual(stage.show(LOCAL_OWNER,candidate["candidate_id"])["state"],"forwarded")
+            closed=stage.show(LOCAL_OWNER,candidate["candidate_id"])
+            self.assertEqual(closed["state"],"forwarded")
+            self.assertEqual(closed["delivery"],delivered)
+            self.assertTrue(closed["archival_review_resolved"])
             self.assertEqual(stage.list(LOCAL_OWNER)["items"],[])
             self.assertEqual(lib.list(LOCAL_OWNER),[])
             self.assertEqual([tuple(r) for r in db.execute("SELECT * FROM consumer_deliveries")],offers)
@@ -883,6 +899,11 @@ class AdmissionIntegrationTest(unittest.TestCase):
             original=[tuple(row) for row in db.execute("SELECT * FROM admission_decisions ORDER BY request_id")]
             stage=Staging(lib)
             candidates=stage.list(LOCAL_OWNER)["items"]
+            self.assertEqual(stage.list(LOCAL_OWNER,limit=1)["unclassified_total"],5)
+            selection=stage.list(LOCAL_OWNER,selection=True)
+            self.assertEqual(selection["unclassified_total"],5)
+            self.assertTrue(all(item["unclassified"] for item in selection["items"]))
+            self.assertEqual(stage.list(LOCAL_OWNER,query="no matching fixture")["unclassified_total"],0)
             items=[(item["candidate_id"],item["revision"]) for item in candidates]
             classifier.configure(lib,LOCAL_OWNER,"reference",1,config.model_copy(update={
                 "daily_tokens":1000000000,"daily_requests":100000,"max_input_tokens":1048576,"max_output_tokens":65536}))
@@ -911,6 +932,8 @@ class AdmissionIntegrationTest(unittest.TestCase):
             current=inbox["items"]
             self.assertEqual(len(current),2)
             self.assertEqual(inbox["total"],2)
+            self.assertEqual(inbox["unclassified_total"],0)
+            self.assertEqual(stage.list(LOCAL_OWNER,selection=True)["unclassified_total"],0)
             self.assertEqual(navigation_counts(lib,LOCAL_OWNER),{"staging":2,"library":1})
             self.assertTrue(all(item["classifications"][0]["proposed"] for item in current))
             self.assertEqual(len(lib.list(LOCAL_OWNER)),1)

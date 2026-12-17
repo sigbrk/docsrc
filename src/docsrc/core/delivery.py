@@ -601,6 +601,58 @@ def retry(library: Library, subscription: str, event: str, lease: str,
             WHERE subscription_id=? AND event_id=?""",(due,subscription,event))
     return {"event_id":event,"status":"pending","due_at":due}
 
+# Both admission audit and staging use the same disposition precedence.
+# The aliases d/o refer to consumer_deliveries/delivery_ext_offers.
+OFFER_DISPOSITION_SQL = """CASE WHEN d.state='acked' THEN 'delivered'
+    WHEN o.expired_at IS NOT NULL OR (d.state IN ('pending','leased') AND o.deadline<=?) THEN 'expired'
+    WHEN d.state IN ('pending','leased') THEN 'pending'
+    WHEN d.state='revoked' THEN 'cancelled' END"""
+OFFER_COUNTS_SQL = ", ".join(f"count(CASE WHEN disposition='{key}' THEN 1 END) AS {key}"
+                            for key in ("delivered","pending","expired","cancelled"))
+
+
+def candidate_delivery_counts(db: sqlite3.Connection, collection: str, candidate_id: str,
+                              *, now: datetime|None=None) -> dict|None:
+    """Actual consumer receipt states of exact delivery/promotion bindings.
+
+    Durable transient custody, review results, and promotion receipts survive
+    audit expiry. Audit bindings also cover deduplicated transient intakes.
+    No guessed source/title matches and no payload reads.
+    """
+    row=db.execute("""WITH candidate AS (
+        SELECT * FROM stage_candidates WHERE collection=? AND id=?
+    ), bound AS (
+        SELECT t.version_id FROM candidate c JOIN delivery_ext_transients t
+        ON (t.collection,t.candidate_id)=(c.collection,c.id)
+        UNION
+        SELECT json_extract(j.value,'$.version_id') FROM candidate c JOIN delivery_ext_reviews r
+        ON (r.collection,r.candidate_id)=(c.collection,c.id),json_each(r.result,'$.items') j
+        WHERE r.completed_at IS NOT NULL
+        UNION
+        SELECT j.value FROM candidate c JOIN delivery_ext_intakes i
+        ON (i.collection,i.candidate_id)=(c.collection,c.id)
+        JOIN admission_audit a ON (a.collection,a.actor,a.request_id)=(i.collection,i.actor,i.request_id),json_each(a.evidence,'$.delivery_versions') j
+        UNION
+        SELECT j.value FROM candidate c JOIN stage_requests r
+        ON (r.collection,r.candidate_id)=(c.collection,c.id)
+        JOIN admission_audit a ON (a.collection,a.actor,a.request_id)=(r.collection,r.actor,r.id),
+        json_each(a.evidence,'$.delivery_versions') j
+        UNION
+        SELECT r.version_id FROM candidate c JOIN acquisition_requests q
+        ON (q.collection,q.actor,q.parent_id)=(c.collection,c.promotion_actor,c.promotion_id)
+        JOIN requests r ON (r.collection,r.actor,r.id)=(q.collection,q.actor,q.id)
+        WHERE r.version_id IS NOT NULL
+    ), states AS (
+        SELECT """+OFFER_DISPOSITION_SQL+""" AS disposition FROM bound b
+        LEFT JOIN delivery_events e ON e.collection=? AND e.version_id=b.version_id AND e.kind='accepted'
+        LEFT JOIN consumer_deliveries d ON (d.collection,d.event_id)=(e.collection,e.id)
+        LEFT JOIN delivery_ext_offers o ON (o.subscription_id,o.event_id)=(d.subscription_id,d.event_id)
+        WHERE b.version_id IS NOT NULL
+    ) SELECT count(*) AS bound,"""+OFFER_COUNTS_SQL+""" FROM states""",
+        (collection,candidate_id,(now or _now()).astimezone(timezone.utc).isoformat(timespec="microseconds"),collection)).fetchone()
+    return {k:row[k] for k in ("delivered","pending","expired","cancelled")} if row["bound"] else None
+
+
 def version_delivery_state(db: sqlite3.Connection, collection: str, versions: tuple[str,...]) -> str:
     """Aggregate only delivery states for the exact accepted revisions."""
     states=set()

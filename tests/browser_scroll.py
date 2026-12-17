@@ -155,6 +155,39 @@ with sync_playwright() as pw:
     assert page.locator('[data-author="https://x.com/Fixture10"]').count()==1
     assert not page.locator('[data-author="https://x.com/Fixture10"]').is_visible()
     filter_bar.get_by_role("button",name="All authors",exact=True).click()
+    page.evaluate("()=>{field('settings-page').hidden=false;field('connectors-page').hidden=true;loadAuthorSignal();}")
+    assert page.locator("#author-high-signal").input_value()=="60"
+    assert page.locator("#author-high-noise").input_value()=="20"
+    assert page.locator("#author-min-resolved").input_value()=="10"
+    page.locator("#author-high-signal").fill("70")
+    page.locator("#author-high-noise").fill("15")
+    page.locator("#author-min-resolved").fill("5")
+    page.get_by_role("button",name="Save thresholds",exact=True).click()
+    assert page.evaluate("authorSignalSettings()")=={"high":70,"noise":15,"minimum":5}
+    page.evaluate("()=>{field('settings-page').hidden=true;field('connectors-page').hidden=false;renderConnectors(connectorItems,true);}")
+    assert "≥70% accepted" in filter_bar.get_by_role("button",name="High signal",exact=True).get_attribute("title")
+    filter_bar.get_by_role("button",name="High signal",exact=True).click()
+    assert page.locator(".watched-authors > .watched-author:visible").count()==1
+    assert page.locator('[data-author="https://x.com/Fixture0"]').is_visible()
+    filter_bar.get_by_role("button",name="All authors",exact=True).click()
+    page.evaluate("""()=>{
+      const authors=connectorItems[0].authors;
+      window.originalAcceptance=[authors[1].acceptance,authors[2].acceptance];
+      authors[1].acceptance={...authors[1].acceptance,accepted:9,discovered:10};
+      authors[2].acceptance={...authors[2].acceptance,accepted:0,discovered:3};
+      renderConnectors(connectorItems,true);
+    }""")
+    order=filter_bar.get_by_role("combobox",name="Sort monitored authors")
+    order.select_option("acceptance-desc")
+    assert page.locator(".watched-authors > .watched-author").first.get_attribute("data-author")=="https://x.com/Fixture1"
+    order.select_option("acceptance-asc")
+    assert page.locator(".watched-authors > .watched-author").first.get_attribute("data-author")=="https://x.com/Fixture2"
+    assert page.locator(".watched-authors > .watched-author").nth(2).get_attribute("data-author")=="https://x.com/Fixture1"
+    order.select_option("configured")
+    page.evaluate("""()=>{
+      const authors=connectorItems[0].authors;[authors[1].acceptance,authors[2].acceptance]=originalAcceptance;
+      localStorage.removeItem(authorSignalKey());renderConnectors(connectorItems,true);
+    }""")
     assert page.locator(".connector-overview-grid > .connector-collection-metrics.connector-poll-status").count()==1
     # Current slot displays three newest distinct errors without growing
     # to fit older entries, and retains a reachable scroll region.
@@ -311,7 +344,7 @@ with sync_playwright() as pw:
     page.get_by_role("button",name="Classifier audit",exact=True).click()
     page.locator("#results .stage-card").nth(3).wait_for()
     assert page.locator("#results .stage-card").count()==4
-    assert page.locator("#results").get_by_text("Rejected",exact=True).first.get_attribute("data-tone")=="danger"
+    assert page.locator("#results").get_by_text("Set aside",exact=True).first.get_attribute("data-tone")=="neutral"
     assert page.locator("#results .rendered-markdown strong").first.inner_text()=="useful research"
     assert page.locator("#results .stage-classification").first.inner_text().find("Synthetic decision rationale")>=0
     assert page.locator("#results .assessment-value").first.inner_text()=="99%"
@@ -419,7 +452,7 @@ with sync_playwright() as pw:
     for action in ("save","archive_transient"):
         page.evaluate("""action=>field("results").replaceChildren(auditCard({...auditFixture,action:"forwarded",
           correction_options:[{action,binding:"c".repeat(64)}]}))""",action)
-        assert page.get_by_role("button",name="Save to library",exact=True).is_visible()
+        assert page.get_by_role("button",name="Save",exact=True).is_visible()
         assert page.get_by_role("button",name="Save only",exact=True).count()==0
     # A saved post that has no offers must not imply an existing delivery is retracted.
     page.evaluate("""()=>field("results").replaceChildren(auditCard({...auditFixture,
@@ -496,6 +529,8 @@ with sync_playwright() as pw:
               }
               if(classificationRemoves){
                 fixtureItems=fixtureItems.filter(i=>!body.items.some(q=>q.candidate_id===i.candidate_id));
+              }else{
+                fixtureItems=fixtureItems.map(i=>body.items.some(q=>q.candidate_id===i.candidate_id)?{...i,classified:true}:i);
               }
               return {classified:body.items.length,skipped:0,reasons:{},dispositions:{promoted:body.items.length}};
             }
@@ -509,8 +544,9 @@ with sync_playwright() as pw:
               if(discardCalls.length)throw Error("Simulated list refresh failure");
               const params=new URLSearchParams(path.split("?")[1]);
               const offset=Number(params.get("offset")||0),limit=Number(params.get("limit")||25);
-              return {items:params.get("selection")==="1"?fixtureItems:fixtureItems.slice(offset,offset+limit),total:fixtureItems.length,
-                capacity:{items:fixtureItems.length,max_items:100,bytes:0,max_bytes:1000},next_offset:offset+limit<fixtureItems.length?offset+limit:null};
+              const all=fixtureItems.map(i=>({...i,unclassified:i.state==="inbox"&&!i.classified&&!i.forwarding_approved}));
+              return {items:params.get("selection")==="1"?all:all.slice(offset,offset+limit),total:all.length,
+                unclassified_total:all.filter(i=>i.unclassified).length,capacity:{items:fixtureItems.length,max_items:100,bytes:0,max_bytes:1000},next_offset:offset+limit<fixtureItems.length?offset+limit:null};
             }
             if(path.endsWith("/actions")){
               discardCalls.push(body);return {status:"discarded"};
@@ -523,19 +559,27 @@ with sync_playwright() as pw:
     prepare_staging()
     staging.locator("#results .stage-card").first.get_by_role("button",name="Forward",exact=True).wait_for()
     staging.evaluate("""async()=>{
-      fixtureItems[0]={...fixtureItems[0],forwarding_approved:true,revision:2};
+      fixtureItems[0]={...fixtureItems[0],forwarding_approved:true,revision:2,archival_review_requested:true,
+        delivery:{delivered:0,pending:1,expired:0,cancelled:0}};
       await list(0,true);
     }""")
     first_review=staging.locator("#results .stage-card").first
-    first_review.get_by_role("button",name="Don't archive",exact=True).wait_for()
-    assert first_review.get_by_text("Forwarding approved",exact=True).is_visible()
+    first_review.get_by_role("button",name="Don't save",exact=True).wait_for()
+    assert first_review.get_by_text("Delivery pending",exact=True).is_visible()
+    assert first_review.get_by_text("Archival review requested",exact=True).is_visible()
+    assert staging.locator("#stage-classify .nav-count").inner_text()=="2"
+    staging.evaluate("""async()=>{
+      fixtureItems[0]={...fixtureItems[0],delivery:{delivered:1,pending:0,expired:0,cancelled:0}};
+      await list(0,true);
+    }""")
+    first_review.get_by_text("Delivered",exact=True).wait_for()
     assert not first_review.get_by_role("button",name="Forward",exact=True).count()
     assert not first_review.get_by_role("button",name="Save & forward",exact=True).count()
     first_review.locator(".stage-select input").check()
-    assert staging.locator("#bulk").get_by_role("button",name="Don't archive selected",exact=True).is_visible()
+    assert staging.locator("#bulk").get_by_role("button",name="Don't save selected",exact=True).is_visible()
     staging.get_by_role("button",name="Clear selection").click()
     staging.evaluate("""async()=>{
-      fixtureItems[0]={...fixtureItems[0],forwarding_approved:false,revision:3};
+      fixtureItems[0]={...fixtureItems[0],forwarding_approved:false,revision:3,archival_review_requested:false,delivery:null};
       await list(0,true);
     }""")
     staging.locator("#results .stage-card").first.get_by_role("button",name="Forward",exact=True).wait_for()
@@ -556,6 +600,7 @@ with sync_playwright() as pw:
     staging.get_by_role("button",name="Clear selection").click()
     assert staging.locator("#bulk").is_hidden()
     assert staging.locator("#stage-classify").is_visible()
+    assert staging.locator("#stage-classify .nav-count").inner_text()=="3"
     staging.locator("#stage-classify").click()
     staging.wait_for_function("classificationCalls.length===1 && stageClassificationBusy()")
     progress=staging.locator("#stage-classification-progress progress")
@@ -585,15 +630,17 @@ with sync_playwright() as pw:
     staging.wait_for_function("field('status').textContent.includes('Inbox remaining (unfiltered): 3')")
     assert "Saved: 3" in staging.locator("#status").inner_text()
     assert staging.locator("#stage-classification-progress").is_hidden()
+    assert staging.locator("#stage-classify").is_hidden()
     # A shrinking Inbox must still auto-page and its global badge must
     # reconcile after each committed batch (without waiting for the timer).
     staging.evaluate("""async()=>{
       window.originalFixtureItems=fixtureItems;
-      fixtureItems=Array.from({length:55},(_,i)=>({...originalFixtureItems[0],candidate_id:(i+100).toString(16).padStart(32,"0")}));
+      fixtureItems=Array.from({length:55},(_,i)=>({...originalFixtureItems[0],classified:false,candidate_id:(i+100).toString(16).padStart(32,"0")}));
       classificationCalls=[];classificationBatchSize=8;holdClassification=true;classificationRemoves=true;
       await list();await refreshNavigationCounts(true);
     }""")
     assert staging.locator("#staging-nav-count").inner_text()=="55"
+    assert staging.locator("#stage-classify .nav-count").inner_text()=="55"
     staging.locator("#stage-classify").click()
     staging.wait_for_function("classificationCalls.length===1 && stageClassificationBusy()")
     # Simulate an external disposition of five earlier rows while a paid

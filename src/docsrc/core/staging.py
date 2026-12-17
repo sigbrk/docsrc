@@ -562,7 +562,7 @@ class Staging:
                 (_now(),receipt.candidate_id,collection))
         return self._receipt(self._row(collection,receipt.candidate_id),retry_id)
 
-    def _summary(self, row, *, preview: bool = False) -> dict:
+    def _summary(self, row, *, preview: bool = False, include_delivery: bool = True) -> dict:
         result = {"candidate_id": row["id"], "state": self._public_state(row), "retrieval": row["retrieval"],
                   "revision": row["revision"], "created_at": row["created_at"], "updated_at": row["updated_at"]}
         from .admission_classifier import candidate_assessments
@@ -576,6 +576,15 @@ class Staging:
                 LIMIT 1""",(row["collection"],row["id"],row["collection"],row["id"])).fetchone()
             if approved:
                 result["forwarding_approved"]=True
+        if include_delivery and (result.get("forwarding_approved") or result["state"] in ("forwarded","promoted")):
+            from .delivery import candidate_delivery_counts
+            result["delivery"]=candidate_delivery_counts(self.db,row["collection"],row["id"])
+            if result.get("forwarding_approved"):
+                result["archival_review_requested"]=True
+            elif self.db.execute("""SELECT 1 FROM delivery_ext_intakes
+                WHERE collection=? AND candidate_id=? AND keep_review=1""",(row["collection"],row["id"])).fetchone():
+                result["archival_review_requested"]=True
+                result["archival_review_resolved"]=True
         if row["state"] in ("discarded", "discarding", "promoted", "promoted_cleanup"):
             if row["state"] in ("discarded","discarding") and evicted(self.db,row["collection"],row["id"]):
                 result["reason_code"]="capacity_evicted"
@@ -862,29 +871,35 @@ class Staging:
             raise ValueError("invalid staging page")
         sql,args=self._matching_rows(collection,state,query,author,selectable=selection)
         filtered=bool(query.strip() or author.strip() or kind)
+        from .admission_classifier import unclassified_candidates
+        retry_ids=unclassified_candidates(self.db,collection) if state=="inbox" else set()
         if selection:
             # One read snapshot across all matching pages. Return only fields
             # needed for eligibility and fenced batch actions, not excerpts.
             items=[]
             for row in self._search_rows(collection,state,query,author,kind,selection=True):
-                item=self._summary(row)
+                item=self._summary(row,include_delivery=False)
                 item["classified"]=any(a["proposed"] is not None for a in item.pop("classifications",[]))
+                item["unclassified"]=row["id"] in retry_ids
                 if item.get("tweet_preview"):
                     item["tweet_preview"]={"has_media":item["tweet_preview"].get("has_media",False)}
                 for output in item.get("outputs",[]):
                     output.pop("metadata",None)
                 items.append({k:item[k] for k in ("candidate_id","revision","state","retrieval",
-                    "classified","forwarding_approved","tweet_preview","output_count","outputs","input") if k in item})
-            return {"items":items,"total":len(items)}
+                    "classified","unclassified","forwarding_approved","tweet_preview","output_count","outputs","input") if k in item})
+            return {"items":items,"total":len(items),"unclassified_total":sum(item["unclassified"] for item in items)}
         if filtered:
-            rows=[];total=0
+            rows=[];total=0;unclassified_total=0
             for row in self._search_rows(collection,state,query,author,kind):
                 if offset<=total<offset+limit:rows.append(row)
                 total+=1
+                unclassified_total+=row["id"] in retry_ids
         else:
+            unclassified_total=len(retry_ids)
             rows=self.db.execute(sql+" LIMIT ? OFFSET ?",(*args,limit,offset)).fetchall()
             total=self.db.execute("SELECT count(*) FROM ("+sql.partition(" ORDER BY ")[0]+")",args).fetchone()[0]
         return {"items": [self._summary(row) for row in rows],"total":total,
+                "unclassified_total":unclassified_total,
                 "next_offset": offset+limit if offset+limit<total else None, "capacity":self._usage(collection)}
 
     def author_examples(self, actor: Actor, collection: str, *, kind: str, author: str) -> list[dict]:

@@ -635,6 +635,30 @@ field("gpt-subscription-form").onsubmit=report(()=>{
   classifierEditPanel?.querySelector("form")?.dispatchEvent(new Event("subscriptionchange"));
   field("status").textContent="Subscription estimate saved.";
 });
+const defaultAuthorSignal={high:60,noise:20,minimum:10};
+function authorSignalKey(){return "docsrc-author-signal:"+browserSession?.installation;}
+function validAuthorSignal(value){
+  return value&&Number.isInteger(value.high)&&Number.isInteger(value.noise)&&
+    value.noise>=0&&value.high<=100&&value.high>value.noise&&
+    Number.isSafeInteger(value.minimum)&&value.minimum>=1&&value.minimum<=1000000;
+}
+function authorSignalSettings(){
+  try{const value=JSON.parse(localStorage.getItem(authorSignalKey()));if(validAuthorSignal(value))return value;}catch{}
+  return {...defaultAuthorSignal};
+}
+function loadAuthorSignal(){
+  const value=authorSignalSettings();
+  field("author-high-signal").value=value.high;field("author-high-noise").value=value.noise;
+  field("author-min-resolved").value=value.minimum;
+}
+field("author-signal-form").onsubmit=report(()=>{
+  const value={high:field("author-high-signal").valueAsNumber,noise:field("author-high-noise").valueAsNumber,
+    minimum:field("author-min-resolved").valueAsNumber};
+  if(!browserSession?.installation||!validAuthorSignal(value))throw Error("Enter valid thresholds: High signal must exceed High noise, with at least one resolved item.");
+  localStorage.setItem(authorSignalKey(),JSON.stringify(value));
+  connectorSignature="";
+  field("status").textContent="Author signal thresholds saved.";
+});
 async function settings() {
   const controls=field("staging-limits").querySelectorAll("input,select,button");
   for(const control of controls)control.disabled=true;
@@ -800,7 +824,7 @@ async function showPage(page) {
   else if(page==="settings-page"){
     // Routing is browser-local. Initialize synchronously on navigation, not
     // after remote settings calls that may overwrite in-progress edits.
-    loadObsidianRouting();loadGptSubscription();await settings();
+    loadObsidianRouting();loadGptSubscription();loadAuthorSignal();await settings();
   }
   else if(page==="operations-page")await operations();
 }
@@ -1959,7 +1983,7 @@ function closeConnectorEditor(){
 }
 function renderConnectors(items,force=false){return preserveViewport(()=>renderConnectorsContent(items,force));}
 const openPausedAuthors=new Set();
-const connectorAuthorFilters=new Map();
+const connectorAuthorFilters=new Map(),connectorAuthorOrder=new Map();
 function authorHasCoverage(author){
   // A checked-through window may legitimately be empty (e.g. From now).
   // Keep the scheduler checkpoint but do not present it as post coverage.
@@ -1968,18 +1992,27 @@ function authorHasCoverage(author){
 const authorFilters=[
   ["all","All authors","Show all monitored authors",()=>true],
   ["priority","Priority","Authors marked for priority monitoring",a=>!!a.priority],
-  ["signal","High signal","At least 10 resolved items; ≥60% accepted",a=>authorSignal(a)>=0.6],
-  ["noise","High noise","At least 10 resolved items; ≤20% accepted",a=>authorSignal(a)<=0.2],
+  ["signal","High signal",p=>"At least "+formatNumber(p.minimum)+" resolved items; ≥"+p.high+"% accepted",(a,_,p)=>authorSignal(a,p)>=p.high/100],
+  ["noise","High noise",p=>"At least "+formatNumber(p.minimum)+" resolved items; ≤"+p.noise+"% accepted",(a,_,p)=>authorSignal(a,p)<=p.noise/100],
   ["behind","Behind coverage","Coverage lag exceeds twice the current poll interval or 15 minutes, whichever is greater",
     (a,item)=>item.enabled&&a.enabled&&authorHasCoverage(a)&&a.coverage_lag_seconds!=null&&a.coverage_lag_seconds>Math.max(900,2*(a.interval_seconds||0))],
   ["failed","Poll failed","Unresolved poll error",a=>!!a.error_code],
   ["review","Awaiting review","At least one item awaiting review",a=>a.acceptance?.pending_review>0],
   ["first","No coverage yet","Authors without a completed window or without discovered posts",a=>!authorHasCoverage(a)]
 ];
-function authorSignal(a){
+function authorSignal(a,preferences=authorSignalSettings()){
   const c=a.acceptance||{},accepted=c.accepted||0;
   const resolved=accepted+(c.discarded||0)+(c.set_aside||0);
-  return resolved>=10?accepted/resolved:NaN;
+  return resolved>=preferences.minimum?accepted/resolved:NaN;
+}
+function orderAuthors(authors,order){
+  if(order!=="acceptance-desc"&&order!=="acceptance-asc")return authors;
+  const rate=a=>a.acceptance?.discovered>0?a.acceptance.accepted/a.acceptance.discovered:null;
+  return [...authors].sort((a,b)=>{
+    const x=rate(a),y=rate(b);
+    if(x===null||y===null)return x===y?0:x===null?1:-1;
+    return order==="acceptance-desc"?y-x:x-y;
+  });
 }
 function renderCollectionReliability(items){
   const panel=field("connector-collection-status");
@@ -2172,13 +2205,22 @@ function renderConnectorsContent(items,force=false){
       const filterBar=append(row,"div","");filterBar.className="author-filter-bar";
       filterBar.setAttribute("role","group");filterBar.setAttribute("aria-label","Filter monitored authors");
       const selectedFilter=authorFilters.find(f=>f[0]===connectorAuthorFilters.get(item.generation))||authorFilters[0];
-      for(const [key,label,help,match] of authorFilters){
+      const signalSettings=authorSignalSettings();
+      for(const [key,label,help] of authorFilters){
         const control=button(filterBar,label,()=>{
           connectorAuthorFilters.set(item.generation,key);renderConnectors(connectorItems,true);
         },"quiet");
-        control.title=help;
+        control.title=typeof help==="function"?help(signalSettings):help;
         control.setAttribute("aria-pressed",String(selectedFilter[0]===key));
       }
+      const orderLabel=append(filterBar,"label","Sort");orderLabel.className="author-order";
+      const order=append(orderLabel,"select","");order.setAttribute("aria-label","Sort monitored authors");
+      for(const [value,label] of [["configured","Configured order"],["acceptance-desc","Acceptance rate ↓"],["acceptance-asc","Acceptance rate ↑"]]){
+        const option=append(order,"option",label);option.value=value;
+      }
+      order.value=connectorAuthorOrder.get(item.generation)||"configured";
+      order.title="Order by the displayed accepted / discovered rate; authors without discoveries come last.";
+      order.onchange=()=>{connectorAuthorOrder.set(item.generation,order.value);renderConnectors(connectorItems,true);};
       const group=append(row,"div","");group.className="watched-authors";
       const pausedSection=append(row,"details","");pausedSection.className="paused-authors";pausedSection.open=openPausedAuthors.has(item.generation);
       const pausedTitle=append(pausedSection,"summary","Paused authors");
@@ -2202,8 +2244,8 @@ function renderConnectorsContent(items,force=false){
           priority?(account.priority?"Normal monitoring selected.":"Priority monitoring enabled."):
           account.enabled?"Author paused.":"Author resumed.";
       };
-      for(const author of item.authors){
-        if(!selectedFilter[3](author,item)&&!authorDrafts.has(authorDraftKey(item,author.author_url)))continue;
+      for(const author of orderAuthors(item.authors,order.value)){
+        if(!selectedFilter[3](author,item,signalSettings)&&!authorDrafts.has(authorDraftKey(item,author.author_url)))continue;
         const a=append(author.enabled?group:pausedGroup,"section","");a.className="watched-author";
         a.dataset.author=author.author_url;a.dataset.undoKey="author:"+item.generation+":"+author.author_url;
         const {header:authorHeader,identity:heading}=panelHeading(a,"@"+author.author_url.split("/").pop());
@@ -2285,7 +2327,7 @@ function renderConnectorsContent(items,force=false){
         }
       }
       for(const queued of desired.settings.accounts.filter(x=>!item.authors.some(a=>a.author_url.toLowerCase()===x.author_url.toLowerCase()))){
-        if(!selectedFilter[3](queued,item)&&!authorDrafts.has(authorDraftKey(item,queued.author_url)))continue;
+        if(!selectedFilter[3](queued,item,signalSettings)&&!authorDrafts.has(authorDraftKey(item,queued.author_url)))continue;
         const a=append(queued.enabled?group:pausedGroup,"section","");a.className="watched-author";
         a.dataset.author=queued.author_url;a.dataset.undoKey="author:"+item.generation+":"+queued.author_url;
         const {header:authorHeader,identity:heading}=panelHeading(a,"@"+queued.author_url.split("/").pop());
@@ -2791,7 +2833,7 @@ function setCaptureBusy(busy){
 }
 function receiptPresentation(receipt){
   const item=receipt.items[0],d=receipt.dashboard||{};
-  if(d.stage_state==="forwarded")return {title:"Forwarded",detail:"Forwarding approved; review is complete.",tone:"good",busy:false};
+  if(d.stage_state==="forwarded")return {title:"Delivery approved",detail:"Review is complete. Check Staging or Consumers for delivery receipts.",tone:"info",busy:false};
   if(item.reference_state==="saved"&&item.native_commit_verified)return {
     title:item.already_saved?"Already in library":"Saved to library",
     detail:[d.title,item.coverage?"Coverage: "+humanLabel(item.coverage):null].filter(Boolean).join(" · "),
@@ -3035,9 +3077,9 @@ const stageClassificationBusy=()=>!!stageClassification&&stageClassification.pha
 const stageBusy=()=>stageActionBusy||stageClassificationBusy();
 let stageView="inbox",stageReadBusy=false;
 let stageApplied={query:"",author:"",kind:""};
-let stageNext=null,stagePaginationFailed=false,stageLoaded=0,stageTotal=null;
+let stageNext=null,stagePaginationFailed=false,stageLoaded=0,stageTotal=null,stageUnclassified=null;
 function resetStagePagination(){
-  stageNext=null;stageLoaded=0;stageTotal=null;stagePaginationFailed=false;
+  stageNext=null;stageLoaded=0;stageTotal=null;stageUnclassified=null;stagePaginationFailed=false;
   field("stage-sentinel").hidden=true;field("stage-pagination-status").replaceChildren();
   field("stage-match-count").textContent="";
 }
@@ -3078,7 +3120,6 @@ function syncStageSelection(){
     if(check){check.checked=selectedStage.has(id);check.disabled=stageBusy();}
   }
   field("stage-selection").hidden=stageView==="audit";
-  field("stage-classify").hidden=stageView!=="inbox";
   for(const id of ["stage-select-all","stage-clear-selection","stage-refresh"])
     field(id).disabled=(id==="stage-refresh"?stageActionBusy:stageBusy())||stageListBusy||id==="stage-clear-selection"&&!selectedStage.size;
   syncStageClassification();
@@ -3117,7 +3158,7 @@ function setStageView(view){
   }[view];
   field("classifier-audit-window").hidden=view!=="audit";
   field("classifier-audit-outcome-field").hidden=view!=="audit";
-  field("stage-selection").hidden=view==="audit";field("stage-classify").hidden=view!=="inbox";
+  field("stage-selection").hidden=view==="audit";
   if(activePage==="staging-page")rememberNavigation();
   if(changed){
     stageGeneration++;stagePending=false;stageOffset=0;
@@ -3130,8 +3171,8 @@ function awaitingAcquisition(item){
 }
 function stageStatus(panel,item,progressParent){
   const stateLabel=item.reason_code==="capacity_evicted"?"Evicted (capacity)":
-    ({inbox:"",filtered:"Set aside",promoting:"Approving",promoted_cleanup:"Approving",promoted:"Saved",forwarded:"Forwarded",discarded:"Discarded",discarding:"Discarding"}[item.state]||"");
-  if(stateLabel)badge(panel,stateLabel,["promoted","forwarded"].includes(item.state)?"good":item.state==="filtered"?"neutral":"warn");
+    ({inbox:"",filtered:"Set aside",promoting:"Approving",promoted_cleanup:"Approving",promoted:"Saved",discarded:"Discarded",discarding:"Discarding"}[item.state]||"");
+  if(stateLabel)badge(panel,stateLabel,item.state==="promoted"?"good":item.state==="filtered"?"neutral":item.state==="discarded"?"danger":"warn");
   const label=item.retrieval==="unacquired"?(awaitingAcquisition(item)?"Retrieval queued":item.tweet_preview?null:"Not acquired"):
     item.retrieval==="ready"?null:item.retrieval==="acquiring"?"Acquiring":
     item.retrieval==="failed"?"Acquisition failed":item.retrieval==="uncertain"?"Acquisition uncertain":null;
@@ -3141,7 +3182,7 @@ function stageStatus(panel,item,progressParent){
     const progress=append(progressParent,"progress","");progress.className="stage-progress";progress.setAttribute("aria-label",label);
   }
 }
-function stageKey(item){return JSON.stringify([item.candidate_id,item.state,item.retrieval,item.revision,item.auto_acquire,!!item.tweet_preview,!!item.forwarding_approved,item.classifications??[]]);}
+function stageKey(item){return JSON.stringify([item.candidate_id,item.state,item.retrieval,item.revision,item.auto_acquire,!!item.tweet_preview,!!item.forwarding_approved,item.delivery??null,!!item.archival_review_requested,!!item.archival_review_resolved,item.classifications??[]]);}
 function showAdmissionAssessment(parent,item){
   const value=item.classifications?.[0];
   if(!value||["classifier_disabled","archive_all_bypasses_classifier"].includes(value.reason))return;
@@ -3261,11 +3302,32 @@ function canForwardStage(item){
 function forwardingMessage(receipt){
   if(!["delivery_approved","saved_and_forwarded"].includes(receipt.status))throw Error("Forwarding approval not confirmed; inspect the current candidate.");
   const count=receipt.matched_subscriptions;
-  return count===undefined?"Forwarding approved.":count===0?"No matching subscriptions.":
+  return count===undefined?"Delivery status unavailable.":count===0?"Not delivered · No matching subscriptions.":
     "Queued for "+count+" matching "+(count===1?"subscription.":"subscriptions.");
 }
 function tweetHasMedia(item){
   return !!item.tweet_preview?.has_media||!!item.outputs?.some(o=>o.has_media||o.artifacts?.some(a=>a.role==="media"));
+}
+// Shared badges report the same receipt facts in Staging and Classifier audit.
+function deliveryStatuses(delivery,expected=false){
+  if(!delivery)return expected?[["Delivery status unavailable","neutral"]]:[];
+  const {delivered:acked,pending,expired,cancelled}=delivery,total=acked+pending+expired+cancelled;
+  const detail=acked+" acknowledged · "+pending+" pending · "+expired+" expired · "+cancelled+" cancelled";
+  const states=[];
+  if(acked)states.push(["Delivered"+(total>acked?" ("+acked+"/"+total+")":""),"info",detail]);
+  if(pending)states.push(["Delivery pending"+(total>1?" ("+pending+")":""),"warn",detail]);
+  if(!acked&&!pending)states.push([total?(expired&&cancelled?"Expired / cancelled":expired?"Delivery expired":"Delivery cancelled"):"Not delivered","neutral",total?detail:"No delivery offers were created."]);
+  return states;
+}
+function deliveryBadges(parent,delivery,expected=false){
+  for(const [label,tone,detail] of deliveryStatuses(delivery,expected)){
+    const state=badge(parent,label,tone);
+    if(detail)state.title=detail;
+  }
+}
+function archivalReviewBadge(parent,resolved=false){
+  badge(parent,"Archival review requested"+(resolved?" (resolved)":""),resolved?"neutral":"warn").title=
+    "Only permanent archival was sent to review; delivery is independent.";
 }
 function stageCard(item){
   const row=document.createElement("section");row.className="stage-card";row.dataset.candidate=item.candidate_id;
@@ -3282,8 +3344,8 @@ function stageCard(item){
     item.outputs?.[0]?.metadata?.title||item.input?.locator||item.input?.file?.name||"Staged source";
   const titleRow=sourceTitle(main,title,tweet&&(tweet.reply_to||tweet.is_reply)?["Reply"]:[]);
   stageStatus(titleRow,item,main);
-  if(item.forwarding_approved)badge(titleRow,"Forwarding approved","info").title=
-    "Only the archival decision remains. Check Consumers for delivery status.";
+  deliveryBadges(titleRow,item.delivery,item.forwarding_approved||item.state==="forwarded");
+  if(item.archival_review_requested||item.forwarding_approved)archivalReviewBadge(titleRow,item.archival_review_resolved);
   const count=item.output_count>1?item.output_count+" documents":null;
   if(count)quietText(main,count);
   const body=append(row,"div","");body.className="stage-card-body";
@@ -3319,27 +3381,16 @@ function auditCard(item){
   const main=append(head,"div","");main.className="stage-card-heading";
   row.auditItem=item;
   const actions={saved:item.correction?.action?.startsWith("withdraw_")?"Originally saved":"Saved",
-    filtered:item.correction&&["save","forward","save_and_forward"].includes(item.correction.action)?"Originally rejected":"Rejected"};
+    filtered:item.correction&&["save","forward","save_and_forward"].includes(item.correction.action)?"Originally set aside":"Set aside"};
   const tweet=item.tweet_preview;
   const labels=[item.authors?.join(", "),item.author_key].filter(Boolean);
   const title=tweet?.handle?[tweet.author,"@"+tweet.handle].filter(Boolean).join(" · "):labels[0]||item.title||"Source";
   const titleRow=sourceTitle(main,title,tweet&&(tweet.reply_to||tweet.is_reply)?["Reply"]:[]);
   if(item.manual_review&&item.correction?.action==="discard")badge(titleRow,"Discarded","danger");
-  else if(actions[item.action])badge(titleRow,actions[item.action],item.action==="filtered"?"danger":"good");
-  const delivered=item.delivery;
-  if(delivered){
-    const {delivered:acked,pending,expired,cancelled}=delivered,total=acked+pending+expired+cancelled;
-    const detail=acked+" acknowledged · "+pending+" pending · "+expired+" expired · "+cancelled+" cancelled";
-    if(acked)badge(titleRow,"Delivered"+(total>acked?" ("+acked+"/"+total+")":""),"info").title=detail;
-    if(pending)badge(titleRow,"Delivery pending"+(total>1?" ("+pending+")":""),"warn").title=detail;
-    if(!acked&&!pending)badge(titleRow,total?(expired&&cancelled?"Expired / cancelled":expired?"Delivery expired":"Delivery cancelled"):"Not delivered","neutral").title=total?detail:"No delivery offers were created.";
-  }else if(["forwarded","forwarded_review"].includes(item.action)||item.action==="saved"&&item.delivery_allowed)
-    badge(titleRow,"Delivery status unavailable","neutral");
-  if(item.action==="forwarded_review"){
-    const resolved=item.archival_review_resolved||item.correction?.action==="save"||item.correction?.discarded_review;
-    badge(titleRow,"Archival review requested"+(resolved?" (resolved)":""),resolved?"neutral":"warn").title=
-      "Only permanent archival was sent to review; delivery is independent.";
-  }
+  else if(actions[item.action])badge(titleRow,actions[item.action],item.action==="filtered"?"neutral":"good");
+  deliveryBadges(titleRow,item.delivery,["forwarded","forwarded_review"].includes(item.action)||item.action==="saved"&&item.delivery_allowed);
+  if(item.action==="forwarded_review")archivalReviewBadge(titleRow,
+    item.archival_review_resolved||item.correction?.action==="save"||item.correction?.discarded_review);
   const detail=["Processed "+shortDate(item.acted_at)];
   if(item.same_post_decisions>1)detail.push(item.same_post_decisions+" decisions for this post");
   if(item.reused_from)detail.push("Assessment reused");
@@ -3366,11 +3417,11 @@ function auditCard(item){
   }
   renderAdmissionAssessment(row,{proposed:item.classified!==false,effective:item.effective,rationale:item.rationale,reason:item.reason});
   const correctionCopy={
-    save:{label:"Save to library",done:"Saved to library",
+    save:{label:"Save",done:"Saved to library",
       help:"Save permanently without initiating a new delivery."},
     forward:{label:"Forward",done:"Released for delivery",help:"Approve delivery without saving to the library."},
     save_and_forward:{label:"Save & forward",done:"Saved and released for delivery"},
-    archive_transient:{label:"Save to library",done:"Saved to library",help:"Keep a permanent copy of the already forwarded post."},
+    archive_transient:{label:"Save",done:"Saved to library",help:"Keep a permanent copy of the already forwarded post."},
     withdraw_irrelevant:{label:"Irrelevant",effect:"Remove from library only · Relevance feedback",done:"Irrelevant · Removed from library",
       help:"Record irrelevance and remove from normal library access. Queued deliveries can be cancelled; acknowledged deliveries cannot be recalled. In-progress deliveries are also left intact."},
     retract_irrelevant:{label:"Irrelevant",effect:"Cancel pending delivery",done:"Irrelevant · Correction recorded",
@@ -3385,7 +3436,7 @@ function auditCard(item){
   if(item.correction){
     const status=append(row,"footer","");status.className="stage-card-actions";
     const correction=item.correction;
-    const manualCopy={discard:"Discarded · Negative utility",dont_archive:"Not archived · Archival feedback"};
+    const manualCopy={discard:"Discarded · Negative utility",dont_archive:"Not saved · Archival feedback"};
     quietText(status,(correction.origin==="manual_review"?"Review feedback · ":"Corrected · ")+(manualCopy[correction.action]||correctionCopy[correction.action]?.done||humanLabel(correction.action))+
       (correction.cancelled_pending?" · Pending delivery cancelled":"")+
       (correction.discarded_review?" · Removed from staging":""));
@@ -3458,7 +3509,9 @@ async function list(offset=0,refresh=false){
     }
     preserveViewport(()=>{
       const panel=field("results");
-      stageTotal=data.total;matchCount("stage-match-count",data.total);
+      stageTotal=data.total;
+      stageUnclassified=!audit&&view==="inbox"&&Number.isSafeInteger(data.unclassified_total)?data.unclassified_total:null;
+      matchCount("stage-match-count",data.total);
       if(audit){
         if(!appendPage)panel.replaceChildren();
         const existing=new Set([...panel.children].map(row=>row.dataset.scrollKey));
@@ -3654,8 +3707,9 @@ function queueStageDiscard(items){
     {requests:items.map(({candidate_id,revision})=>({candidate_id,revision,request_id:requestId()}))});
 }
 function reviewStatusText(item,action){
-  if(item.state==="forwarded")return "Forwarding approved; review is complete.";
-  if(action==="deliver"&&item.forwarding_approved)return "Forwarding approval is recorded. Check Consumers for delivery status.";
+  if(item.state==="forwarded"||action==="deliver"&&item.forwarding_approved)
+    return deliveryStatuses(item.delivery,true).map(x=>x[0]).join(" · ")+
+      (item.state==="forwarded"?"; review is complete.":"; archival review remains open.");
   if(item.state==="promoted")return "The source is saved in the library.";
   if(item.state==="discarded")return "The item was discarded.";
   if(item.state==="filtered")return "The item is set aside.";
@@ -3837,7 +3891,7 @@ async function loadStageCard(card){
         const media=button(primary,"Save + media",()=>runStageAction(card,item,"archive_only","Save + media",requestId(),"all",null));
         media.title="Save to the library with attachments, without initiating delivery.";
       }
-      const forwardLabel=item.forwarding_approved?"Don't archive":"Forward";
+      const forwardLabel=item.forwarding_approved?"Don't save":"Forward";
       const forward=button(primary,forwardLabel,()=>runStageAction(card,item,"deliver",forwardLabel,requestId(),null,null));
       forward.title=item.forwarding_approved?"Close this review without sending again or saving to the library.":
         "Queue for matching consumers without archiving and complete the review. Subscription filters and expiry apply.";
@@ -3883,8 +3937,8 @@ function updateBulkContent(){
   for(const [label,action,eligible,media] of [
     ["Save selected","archive_only",items.every(canForwardStage)],
     ["Save selected + media","archive_only",items.every(canSaveTweet)&&items.some(tweetHasMedia),"all"],
-    [items.every(i=>i.forwarding_approved)?"Don't archive selected":items.some(i=>i.forwarding_approved)?
-      "Forward / don't archive selected":"Forward selected","deliver",items.every(canForwardStage)],
+    [items.every(i=>i.forwarding_approved)?"Don't save selected":items.some(i=>i.forwarding_approved)?
+      "Forward / don't save selected":"Forward selected","deliver",items.every(canForwardStage)],
     ["Save & forward selected","save_and_forward",items.every(canForwardStage)&&items.every(i=>!i.forwarding_approved)],
     ["Acquire selected","acquire",items.every(i=>i.state==="inbox"&&i.retrieval==="unacquired"&&!i.tweet_preview&&!i.input?.vision_model&&!awaitingAcquisition(i))],
     ["Set aside selected","filter",items.every(i=>i.state==="inbox")],
@@ -3943,10 +3997,18 @@ function syncStageClassification(){
   const action=field("stage-classify"),run=stageClassification;
   const matching=run?.scope===undoScope()&&stageView==="inbox";
   const phase=matching?run.phase:null;
-  action.textContent=phase==="paused"?"Resume reclassification":phase==="pausing"?"Pausing…":
-    phase?"Pause reclassification":"Classify unclassified";
+  const available=Number.isSafeInteger(stageUnclassified)&&stageUnclassified>0;
+  const hidden=stageView!=="inbox"||!matching&&!available;
   action.disabled=phase==="pausing"||(!phase||phase==="paused")&&(stageActionBusy||stageListBusy)||
-    !matching&&stageClassificationBusy();
+    !matching&&(!available||stageClassificationBusy());
+  const label=phase==="paused"?"Resume reclassification":phase==="pausing"?"Pausing…":
+    phase?"Pause reclassification":"Classify unclassified";
+  const count=!phase&&available?formatNumber(stageUnclassified):"";
+  if(action.hidden!==hidden||action.dataset.label!==label||action.dataset.count!==count)preserveViewport(()=>{
+    action.hidden=hidden;
+    action.dataset.label=label;action.dataset.count=count;action.replaceChildren(document.createTextNode(label));
+    if(count){const badge=append(action,"span",count);badge.className="nav-count";}
+  });
   action.title=phase==="paused"?"Resume the remaining snapshot of matching Inbox items.":phase?
     "Pause after the current batch finishes; a paid inference is not interrupted.":
     "Retry classification of matching unclassified Inbox items with current admission policy and budgets.";
@@ -3987,6 +4049,7 @@ async function classifyUnclassified(){
   }
   if(stageActionBusy||stageListBusy||stageView!=="inbox")return;
   let run=stageClassification;
+  if(!(run?.scope===undoScope()&&run.phase==="paused")&&!(stageUnclassified>0))return;
   if(run?.scope!==undoScope()||run.phase!=="paused"){
     run={scope:undoScope(),key:stageClassificationKey(),phase:"running",items:null,processed:0,classified:0,skipped:0,reasons:{},dispositions:{}};
     stageClassification=run;
@@ -3994,7 +4057,7 @@ async function classifyUnclassified(){
   selectedStage.clear();syncStageSelection();
   let reconciled=false,summary=null;
   try{
-    if(!run.items)run.items=(await allMatchingStage(true)).filter(i=>!i.classified&&!i.forwarding_approved);
+    if(!run.items)run.items=(await allMatchingStage(true)).filter(i=>i.unclassified);
     if(!run.items.length){field("status").textContent="No unclassified matching Inbox items.";return;}
     syncStageClassification();
     const status=await call("/api/v2/connectors/classifier");
@@ -4029,7 +4092,7 @@ async function classifyUnclassified(){
     }else{
       summary=run.classified+" classified · "+run.skipped+" skipped."+
         Object.entries(run.reasons).map(([reason,count])=>" · "+humanLabel(reason)+": "+count).join("")+
-        Object.entries(run.dispositions).map(([state,count])=>" · "+({promoted:"Saved",filtered:"Set aside",transient:"Forwarded",forwarded_review:"Forwarded; archival review (Inbox)",staged:"Left in review"}[state]||humanLabel(state))+": "+count).join("");
+        Object.entries(run.dispositions).map(([state,count])=>" · "+({promoted:"Saved",filtered:"Set aside",transient:"Delivery approved",forwarded_review:"Delivery approved; archival review (Inbox)",staged:"Left in review"}[state]||humanLabel(state))+": "+count).join("");
     }
     field("status").textContent=summary;
   }catch(error){

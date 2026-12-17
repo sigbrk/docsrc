@@ -136,6 +136,7 @@ def audit(library,actor: Actor,collection: str,*,days: int|None=None,
     if not actor.can_manage_identity or not actor.can_review:
         raise CoreError("classifier audit requires owner access")
     from .catalog import FILTER_KINDS
+    from .delivery import OFFER_DISPOSITION_SQL,OFFER_COUNTS_SQL
     if (kind and kind not in FILTER_KINDS) or (days is not None and not 1<=days<=365) or not 1<=limit<=100 or offset<0 or outcome not in AUDIT_OUTCOMES or len(query)>200 or len(author)>200:
         raise ValueError("invalid classifier audit window, outcome or pagination")
     retained=settings(library.db,collection)[1].audit_retention_days
@@ -195,19 +196,12 @@ def audit(library,actor: Actor,collection: str,*,days: int|None=None,
         AND i.keep_review=1
     ), states AS (
         SELECT b.actor,b.request_id,d.state,
-          CASE WHEN d.state='acked' THEN 'delivered'
-               WHEN o.expired_at IS NOT NULL OR (d.state IN ('pending','leased') AND o.deadline<=?) THEN 'expired'
-               WHEN d.state IN ('pending','leased') THEN 'pending'
-               WHEN d.state='revoked' THEN 'cancelled' END AS disposition
+          """+OFFER_DISPOSITION_SQL+""" AS disposition
         FROM bound b LEFT JOIN delivery_events e ON e.collection=b.collection AND e.version_id=b.version_id AND e.kind='accepted'
         LEFT JOIN consumer_deliveries d ON d.collection=e.collection AND d.event_id=e.id
         LEFT JOIN delivery_ext_offers o ON o.subscription_id=d.subscription_id AND o.event_id=d.event_id
     ), summary AS (
-        SELECT actor,request_id,
-          count(CASE WHEN disposition='delivered' THEN 1 END) AS delivered,
-          count(CASE WHEN disposition='pending' THEN 1 END) AS pending,
-          count(CASE WHEN disposition='expired' THEN 1 END) AS expired,
-          count(CASE WHEN disposition='cancelled' THEN 1 END) AS cancelled
+        SELECT actor,request_id,"""+OFFER_COUNTS_SQL+"""
         FROM states GROUP BY actor,request_id
     )
     SELECT a.*,s.delivered,s.pending,s.expired,s.cancelled,c.state AS review_state FROM recent a
@@ -1074,7 +1068,7 @@ def admit_automatic_delivery(library,actor: Actor,collection: str,request_id: st
     versions=[]
     for packet in packets:
         public=public_assessment(assessment,asdict(packet.metadata),packet.provenance.observed_at.isoformat())
-        admitted=transient.admit(library,actor,collection,packet,public,candidate_id=candidate_id if keep_review else None)
+        admitted=transient.admit(library,actor,collection,packet,public,candidate_id=candidate_id)
         versions.append(admitted["version_id"])
     with library.db:
         bind_delivery_versions(library.db,collection,actor.id,request_id,versions)
@@ -1138,6 +1132,32 @@ def _staged_policy(db,collection: str,candidate: str,config: ClassifierSettings)
     return policy,reason,author,source["actor"] if source else None
 
 
+def unclassified_candidates(db, collection: str, candidate: str|None=None) -> set[str]:
+    """Unclassified Inbox candidates available for a fenced retry snapshot.
+
+    Metadata only: evidence, current rubric and budgets are checked by the
+    actual retry. In-progress/authorized pending acquisition and previously
+    approved forwarding are not new classification work.
+    """
+    sql="""SELECT c.id FROM stage_candidates c WHERE c.collection=? AND c.state='inbox'
+        AND c.retrieval!='acquiring'
+        AND NOT (c.retrieval='unacquired' AND EXISTS (
+            SELECT 1 FROM stage_requests r JOIN capture_requests x
+            ON (x.collection,x.actor,x.core_id)=(r.collection,r.actor,r.id)
+            WHERE (r.collection,r.candidate_id)=(c.collection,c.id)
+            AND x.handling='stage' AND x.retrieval=1))
+        AND NOT EXISTS (SELECT 1 FROM stage_requests r JOIN admission_decisions d
+            ON (d.collection,d.actor,d.request_id)=(r.collection,r.actor,r.id)
+            WHERE (r.collection,r.candidate_id)=(c.collection,c.id) AND d.proposed IS NOT NULL)
+        AND NOT EXISTS (SELECT 1 FROM delivery_ext_reviews r
+            WHERE (r.collection,r.candidate_id)=(c.collection,c.id)
+            AND r.disposition='delivery' AND r.completed_at IS NOT NULL)
+        AND NOT EXISTS (SELECT 1 FROM delivery_ext_intakes i
+            WHERE (i.collection,i.candidate_id)=(c.collection,c.id))"""
+    return {r[0] for r in db.execute(sql+(" AND c.id=?" if candidate else ""),
+        (collection,candidate) if candidate else (collection,))}
+
+
 def classify_staged_steps(library,actor: Actor,collection: str,items: list[tuple[str,int]],*,provider=None):
     """Retry unclassified Inbox candidates using the existing inference lane.
 
@@ -1175,14 +1195,8 @@ def classify_staged_steps(library,actor: Actor,collection: str,items: list[tuple
             for candidate,version in items[start:start+config.batch_size]:
                 try:
                     row=staging._row(collection,candidate)
-                    if (row["state"]!="inbox" or row["revision"]!=version or row["retrieval"]=="acquiring"
-                        or candidate in library.active_review_acquisitions or db.execute("""SELECT 1 FROM stage_requests r
-                        JOIN admission_decisions d ON (d.collection,d.actor,d.request_id)=(r.collection,r.actor,r.id)
-                        WHERE r.collection=? AND r.candidate_id=? AND d.proposed IS NOT NULL""",(collection,candidate)).fetchone()
-                        or db.execute("""SELECT 1 FROM delivery_ext_reviews WHERE collection=? AND candidate_id=?
-                        AND disposition='delivery' AND completed_at IS NOT NULL""",(collection,candidate)).fetchone()
-                        or db.execute("""SELECT 1 FROM delivery_ext_intakes WHERE collection=? AND candidate_id=?""",
-                            (collection,candidate)).fetchone()):
+                    if (row["revision"]!=version or candidate in library.active_review_acquisitions
+                        or candidate not in unclassified_candidates(db,collection,candidate)):
                         continue
                     resolved=_staged_policy(db,collection,candidate,config)
                     if resolved is None:continue
