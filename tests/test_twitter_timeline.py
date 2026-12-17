@@ -581,6 +581,115 @@ class TimelineTest(unittest.TestCase):
                 {"https://x.com/active":True,"https://x.com/paused":False})
             self.assertTrue(item["enabled"])
 
+    def test_append_authors_during_discovery_keeps_active_lease_and_cutoffs(self):
+        from docsrc.core.io_steps import run_inline
+        current=[NOW]
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            scheduler=Scheduler(lib,get=lambda *_:page(node(42)),clock=lambda:current[0])
+            original=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
+                settings={"default_media":"none","accounts":[{"author_url":"https://x.com/fixture","include_thread":False},
+                    {"author_url":"https://x.com/paused","enabled":False}]}))
+            steps=scheduler.poll_steps(LOCAL_OWNER,original["id"],author_url="https://x.com/fixture")
+            request=next(steps)
+            active=scheduler._row(original["id"])
+            before=json.loads(active["counts"])["author_schedule"]
+            current[0]+=timedelta(minutes=2)
+            status=original
+            for handle in ("second","third"):
+                definition=status["definition"]
+                updated={**definition,"settings":{**definition["settings"],"accounts":[
+                    *definition["settings"]["accounts"],{"author_url":"https://x.com/"+handle}]}}
+                status=scheduler.configure(LOCAL_OWNER,ScheduleDefinition.model_validate(updated),expected_revision=status["revision"])
+                self.assertIsNone(status["pending_configuration"])
+                author=next(a for a in status["authors"] if a["author_url"]=="https://x.com/"+handle)
+                self.assertEqual(author["due_at"],current[0].isoformat(timespec="microseconds"))
+                self.assertIsNone(author["last_attempt"])
+            changed=scheduler._row(original["id"])
+            self.assertEqual(changed["lease_epoch"],active["lease_epoch"])
+            self.assertEqual(changed["lease_until"],active["lease_until"])
+            current_states=json.loads(changed["counts"])["author_schedule"]
+            for key in before:self.assertEqual(before[key],current_states[key])
+            self.assertEqual(current_states["https://x.com/second"]["created_at"],current[0].isoformat(timespec="microseconds"))
+            self.assertEqual(status["revision"],original["revision"]+2)
+            def remaining():
+                value=yield request
+                while True:
+                    try:pending=steps.send(value)
+                    except StopIteration as done:return done.value
+                    value=yield pending
+            completed=run_inline(remaining())
+            self.assertIsNone(completed["error_code"],completed)
+            self.assertEqual(completed["counts"],{"replayed":0,"staged":1})
+            self.assertEqual(len(completed["authors"]),4)
+            self.assertFalse(next(a for a in completed["authors"] if a["author_url"]=="https://x.com/paused")["enabled"])
+            self.assertIsNotNone(next(a for a in completed["authors"] if a["author_url"]=="https://x.com/fixture")["last_completed_end"])
+            self.assertEqual(completed["revision"],status["revision"])
+
+    def test_append_author_with_retained_batch_preserves_frozen_retry(self):
+        from unittest.mock import patch
+        current=[NOW]
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            scheduler=Scheduler(lib,get=lambda *_:page(node(42)),clock=lambda:current[0])
+            original=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
+                settings={"default_media":"none","accounts":[{"author_url":"https://x.com/fixture","include_thread":False}]}))
+            with patch.object(Staging,"stage",side_effect=CoreError("synthetic stalled intake")):
+                failed=scheduler.poll(LOCAL_OWNER,original["id"])
+            self.assertTrue(failed["pending_batch"],failed)
+            frozen=db.execute("SELECT plan,work_id FROM connector_batches WHERE instance_id=?",(original["id"],)).fetchone()
+            old_state=json.loads(scheduler._row(original["id"])["counts"])["author_schedule"]["https://x.com/fixture"]
+            definition=failed["definition"]
+            updated={**definition,"settings":{**definition["settings"],"accounts":[
+                *definition["settings"]["accounts"],{"author_url":"https://x.com/second"}]}}
+            added=scheduler.configure(LOCAL_OWNER,ScheduleDefinition.model_validate(updated),expected_revision=failed["revision"])
+            self.assertIsNone(added["pending_configuration"])
+            self.assertEqual(len(added["authors"]),2)
+            self.assertEqual(added["batch_digest"],failed["batch_digest"])
+            self.assertEqual(tuple(db.execute("SELECT plan,work_id FROM connector_batches WHERE instance_id=?",
+                (original["id"],)).fetchone()),tuple(frozen))
+            row=scheduler._row(original["id"])
+            self.assertEqual(json.loads(row["counts"])["author_schedule"]["https://x.com/fixture"],old_state)
+            self.assertEqual(row["due_at"],old_state["due_at"])
+            # A pure addition left queued by the previous implementation
+            # is adopted by the normal scheduler recovery, even while paused.
+            definition=added["definition"]
+            desired=ScheduleDefinition.model_validate({**definition,"settings":{**definition["settings"],"accounts":[
+                *definition["settings"]["accounts"],{"author_url":"https://x.com/third"}]}})
+            from docsrc.connectors.registry import validate
+            normalized,_,_=validate(desired,scheduler.registry)
+            accounting=json.loads(row["counts"])
+            accounting["pending_configuration"]={"definition":normalized.model_dump(mode="json"),"revision":added["revision"]+1}
+            with db:db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",
+                (json.dumps(accounting),original["id"]))
+            self.assertEqual(scheduler.run_due(LOCAL_OWNER),[])
+            recovered=scheduler.list(LOCAL_OWNER)[0]
+            self.assertIsNone(recovered["pending_configuration"])
+            self.assertEqual(len(recovered["authors"]),3)
+            self.assertEqual(recovered["batch_digest"],failed["batch_digest"])
+            success=scheduler.poll(LOCAL_OWNER,original["id"])
+            self.assertFalse(success["pending_batch"],success)
+            self.assertEqual(success["counts"],{"replayed":0,"staged":1})
+            self.assertEqual(len(success["authors"]),3)
+
+    def test_pause_fences_lease_after_immediate_author_addition(self):
+        from docsrc.connectors.scheduler import LeaseLost
+        with open_installation(self.state) as (i,db):
+            scheduler=Scheduler(Library(i,db),clock=lambda:NOW)
+            original=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",settings={
+                "accounts":[{"author_url":"https://x.com/fixture"}]}))
+            lease=scheduler._claim(LOCAL_OWNER,original["id"],original["revision"],author_key="https://x.com/fixture")
+            definition=original["definition"]
+            changed={**definition,"settings":{**definition["settings"],"accounts":[
+                *definition["settings"]["accounts"],{"author_url":"https://x.com/second"}]}}
+            added=scheduler.configure(LOCAL_OWNER,ScheduleDefinition.model_validate(changed),expected_revision=original["revision"])
+            self.assertIsNone(added["pending_configuration"])
+            scheduler._fence(lease)
+            paused=scheduler.control(LOCAL_OWNER,original["id"],added["revision"],enabled=False)
+            self.assertIsNone(paused["lease_until"])
+            self.assertEqual(len(paused["authors"]),2)
+            with self.assertRaises(LeaseLost):scheduler._fence(lease)
+
     def test_add_and_edit_authors_during_poll(self):
         current=[NOW]
         with open_installation(self.state) as (i,db):

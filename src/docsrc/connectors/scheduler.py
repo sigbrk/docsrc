@@ -648,20 +648,46 @@ class Scheduler:
         row=self._row(instance_id)
         accounting=_poll_counts(row["counts"])
         pending=accounting.get("pending_configuration")
-        if not pending or (row["lease_until"] and row["lease_until"]>_stamp(self.clock())):
+        if not pending:
             return False
-        if self.db.execute("SELECT 1 FROM connector_batches WHERE instance_id=?",(instance_id,)).fetchone():
+        active=bool(row["lease_until"] and row["lease_until"]>_stamp(self.clock()))
+        batch=self.db.execute("SELECT state FROM connector_batches WHERE instance_id=?",(instance_id,)).fetchone()
+        definition,_,config=validate(ScheduleDefinition.model_validate(pending["definition"]),self.registry)
+        additions_only=False
+        if (active or batch) and definition.kind=="twitter" and isinstance(config,TwitterSettings):
+            # An append that leaves every existing author and shared setting
+            # unchanged cannot change the leased/frozen author's inputs.
+            old,_,old_accounts,selected=self._twitter_state(row)
+            desired=definition.model_dump(mode="json")
+            existing=[a for a in desired["settings"]["accounts"] if canonical_author(a["author_url"]) in old_accounts]
+            projected={**desired,"settings":{**desired["settings"],"accounts":existing}}
+            additions_only=len(config.accounts)>len(old_accounts) and projected==old.model_dump(mode="json")
+        if (active or batch) and not additions_only:
             return False
         from docsrc.core.collections import require_collection_writable
         require_collection_writable(self.db,row["collection"])
-        definition,_,config=validate(ScheduleDefinition.model_validate(pending["definition"]),self.registry)
         due=self._configuration_state(row,definition,config,accounting)
+        if additions_only:
+            # Preserve all existing checkpoints verbatim, including the
+            # selected author projected into the in-flight runtime columns.
+            accounting["author_schedule"].update(old_accounts)
+            due=ts.schedule_due(config,accounting["author_schedule"],self.clock(),
+                                pending=selected if batch and batch["state"]=="ready" else None)
         accounting.pop("pending_configuration")
         with self.db:
             self.db.execute("UPDATE connector_instances SET definition=?,config_revision=? WHERE id=?",
                             (_json(definition.model_dump(mode="json")),pending["revision"],instance_id))
-            self.db.execute("""UPDATE connector_runtime SET counts=?,due_at=?,lease_epoch=lease_epoch+1,lease_until=NULL
-                            WHERE instance_id=?""",(_json(accounting),due,instance_id))
+            if active:
+                # Keep this exact lease's original revision binding. Only
+                # additions proven compatible above can reach this branch;
+                # every control or other applied edit advances the epoch.
+                accounting.setdefault("lease_configuration_revision",row["config_revision"])
+                self.db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",
+                                (_json(accounting),instance_id))
+            else:
+                accounting.pop("lease_configuration_revision",None)
+                self.db.execute("""UPDATE connector_runtime SET counts=?,due_at=?,lease_epoch=lease_epoch+1,lease_until=NULL
+                                WHERE instance_id=?""",(_json(accounting),due,instance_id))
         return True
 
     def _advance_control_revision(self,row) -> None:
@@ -825,6 +851,7 @@ class Scheduler:
         if row["lease_until"] and row["lease_until"]>_stamp(now):
             raise Conflict("connector lease is still active")
         accounting=_poll_counts(row["counts"])
+        accounting.pop("lease_configuration_revision",None)
         if twitter:
             if author_key is None:
                 raise CoreError("select an eligible author before polling")
@@ -875,10 +902,15 @@ class Scheduler:
         return Lease(instance_id,row["generation"],row["config_revision"],epoch,deadline,begin,end,
                      json.loads(row["cursor"]) if row["cursor"] is not None else None,definition,author_key)
 
+    @staticmethod
+    def _lease_revision_matches(row,lease: Lease) -> bool:
+        return (row["config_revision"]==lease.revision or
+                _poll_counts(row["counts"]).get("lease_configuration_revision")==lease.revision)
+
     def _fence(self,lease: Lease, *, deadline: bool=True) -> None:
         row=self._row(lease.instance_id)
         if (row["generation"]!=lease.generation or row["lease_epoch"]!=lease.epoch
-                or row["config_revision"]!=lease.revision or row["lease_until"] is None):
+                or not self._lease_revision_matches(row,lease) or row["lease_until"] is None):
             raise LeaseLost("connector lease or configuration changed")
         if deadline and self.clock()>=lease.deadline:
             raise BudgetExceeded("connector lease deadline exceeded")
@@ -1428,7 +1460,7 @@ class Scheduler:
             # A post-checkpoint scratch cleanup failure is visible via the
             # pending cleanup row, not a failed or repeated provider poll.
             row=self._row(instance_id)
-            if row["lease_until"] is None and row["lease_epoch"]==lease.epoch and row["config_revision"]==lease.revision:
+            if row["lease_until"] is None and row["lease_epoch"]==lease.epoch and self._lease_revision_matches(row,lease):
                 return self._view(row)
             return self._fail(lease,exc)
 

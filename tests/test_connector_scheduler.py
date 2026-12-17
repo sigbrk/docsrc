@@ -356,7 +356,7 @@ class SchedulerTest(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM connector_items").fetchone()[0],1)
             self.assertEqual(json.loads(db.execute("SELECT cursor FROM connector_runtime").fetchone()[0]),{"opaque":[1]})
 
-    def test_extension_author_monitoring_is_scoped_revisioned_and_queued(self):
+    def test_extension_author_monitoring_is_scoped_revisioned_and_safe_during_poll(self):
         from docsrc.server.auth import Credentials
         from docsrc.core.collections import create_collection
         from docsrc.core.admission_policy import ClassifierSettings, SourcePolicy
@@ -387,13 +387,14 @@ class SchedulerTest(unittest.TestCase):
                 save(missing,"MixedCase")
             with self.assertRaises(ValueError):
                 save(first,"Other")
-            # A lease freezes the current definition; subsequent author edits
-            # merge against the queued desired revision, not the stale active one.
+            # Pure additions can activate without replacing a frozen lease.
+            # Edits of existing authors still merge against the desired revision.
             db.execute("UPDATE connector_runtime SET lease_until=? WHERE instance_id=?",
                 ((self.now+timedelta(minutes=5)).isoformat(),"reference-twitter"))
             db.commit()
             second=save(inspect("Second"),"Second",priority=True)
-            self.assertTrue(second["queued"])
+            self.assertFalse(second["queued"])
+            self.assertEqual(len(scheduler.list(LOCAL_OWNER)[0]["authors"]),2)
             changed=save(inspect("mixedcase"),"mixedcase",media="all")
             self.assertTrue(changed["queued"])
             self.assertTrue(inspect("Second")["account"]["priority"])

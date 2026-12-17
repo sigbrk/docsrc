@@ -729,16 +729,20 @@ async function waitUntil(check, description, timeout=30000) {
         const input=route.request().postDataJSON();
         assert.equal(input.revision,health.revision);
         assert.equal(input.definition.settings.accounts.at(-1).author_url,"https://x.com/duringpoll");
-        health={...health,pending_configuration:{revision:health.revision+1,definition:input.definition}};
+        health={...health,revision:health.revision+1,definition:input.definition,pending_configuration:null,
+          authors:[...health.authors,{author_url:"https://x.com/duringpoll",enabled:true,priority:false,
+            due_at:health.status_at||new Date(Date.now()-1000).toISOString(),last_attempt:null,last_success:null,last_completed_end:null,
+            interval_seconds:900,initial_mode:"from_now",counts:{},intake_totals:{},failure_count:0,overdue_seconds:0}]};
         return route.fulfill({status:200,contentType:"application/json",body:JSON.stringify(health)});
       });
       try{
         await twitterRow.locator('button[data-author-add="bottom"]').click();
         await connectorInline.getByLabel("Author profile URL",{exact:true}).fill("https://x.com/duringpoll");
         await connectorInline.getByRole("button",{name:"Add author",exact:true}).click();
-        const queued=twitterRow.locator(".watched-author").filter({hasText:"@duringpoll"});
-        await queued.getByText("Addition queued",{exact:true}).waitFor();
-        assert.equal(await queued.getByRole("button",{name:"Edit",exact:true}).isEnabled(),true);
+        const added=twitterRow.locator(".watched-author").filter({hasText:"@duringpoll"});
+        await added.getByText("Awaiting first poll",{exact:true}).waitFor();
+        await added.getByText("Waiting for current poll",{exact:true}).waitFor();
+        assert.equal(await added.getByRole("button",{name:"Edit",exact:true}).isEnabled(),true);
         assert.equal(await twitterRow.locator('button[data-author-add="bottom"]').isEnabled(),true);
       }finally{await page.unroute(configurePath);}
       assert.equal(await twitterRow.getByRole("button",{name:"Run once",exact:true}).isDisabled(),true);
@@ -748,9 +752,9 @@ async function waitUntil(check, description, timeout=30000) {
       await page.route(pollPath,route=>{
         const input=route.request().postDataJSON();
         assert.equal(input.action,"pause");
-        assert.equal(input.revision,corrected.revision);
+        assert.equal(input.revision,health.revision);
         pausedDuringPoll=true;
-        health={...healthyIdle,enabled:false,revision:corrected.revision+1,lease_until:null};
+        health={...health,enabled:false,revision:health.revision+1,lease_until:null,progress:{phase:"idle"}};
         return route.fulfill({status:200,contentType:"application/json",body:JSON.stringify(health)});
       });
       await twitterRow.getByRole("button",{name:"Pause",exact:true}).click();

@@ -365,6 +365,8 @@ def _review_ready(library,actor,collection,candidate_id,revision,request_id,*,di
     db=library.db
     require_collection_writable(db,collection)
     binding=fingerprint([candidate_id,revision,disposition,labels] + ([media] if media is not None else []))
+    automatic_approval=db.execute("""SELECT 1 FROM delivery_ext_intakes WHERE collection=? AND candidate_id=?
+        LIMIT 1""",(collection,candidate_id)).fetchone() is not None
     old=db.execute("""SELECT * FROM delivery_ext_reviews WHERE collection=? AND actor=? AND request_id=?""",
                    (collection,actor.id,request_id)).fetchone()
     if old:
@@ -379,9 +381,9 @@ def _review_ready(library,actor,collection,candidate_id,revision,request_id,*,di
         is_archived=row["state"]=="promoted" and disposition=="delivery"
         if row["revision"]!=revision or not (is_archived or row["state"]=="inbox" and row["retrieval"]=="ready"):
             raise Conflict("acquire and review the current frozen candidate first")
-        if not is_archived and disposition=="delivery" and labels and db.execute("""
+        if not is_archived and disposition=="delivery" and labels and (automatic_approval or db.execute("""
                 SELECT 1 FROM delivery_ext_reviews WHERE collection=? AND candidate_id=?
-                AND disposition='delivery' AND completed_at IS NOT NULL""",(collection,candidate_id)).fetchone():
+                AND disposition='delivery' AND completed_at IS NOT NULL""",(collection,candidate_id)).fetchone()):
             raise Conflict("cannot change a previously forwarded classification")
         if is_archived:
             # A later delivery approval is independent of a completed archive-only
@@ -489,6 +491,26 @@ def _review_ready(library,actor,collection,candidate_id,revision,request_id,*,di
             if labels:
                 raise Conflict("cannot change a previously forwarded classification")
             results=json.loads(previous["result"])["items"]
+        elif automatic_approval:
+            # The classifier already made a durable forwarding approval.
+            # Closing its remaining archival review must never offer again
+            # or reacquire transient custody, even if the payload expired.
+            if labels:
+                raise Conflict("cannot change a previously forwarded classification")
+            results=[]
+            for packet in staging._packets(row):
+                prior=find(db,collection,packet)
+                if prior:
+                    results.append({**{k:prior[k] for k in ("source_id","version_id","event_id")},
+                                    "status":prior["state"]})
+                else:
+                    # Automatic intake can also have found an already saved
+                    # exact version. Report that duplicate without offering it.
+                    source=library._source(collection,packet.identity)
+                    existing=db.execute("SELECT id FROM versions WHERE source_id=? AND fingerprint=?",
+                        (source["id"],packet_fingerprint(packet))).fetchone() if source else None
+                    if existing:
+                        results.append({"source_id":source["id"],"version_id":existing["id"],"status":"duplicate"})
         else:
             results=[]
             for packet in staging._packets(row):
@@ -498,6 +520,7 @@ def _review_ready(library,actor,collection,candidate_id,revision,request_id,*,di
                 results.append(admit(library,actor,collection,packet,assessment,candidate_id=candidate_id))
         result=_forward_result(db,collection,candidate_id,revision+1,results)
         result["resolved"]=True
+        if previous or automatic_approval:result["already_approved"]=True
     with db:
         if disposition=="delivery":
             db.execute("UPDATE stage_candidates SET revision=revision+1 WHERE collection=? AND id=? AND revision=?",

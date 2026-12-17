@@ -1757,6 +1757,8 @@ function connectorDue(item,source,inProgress=false){
   if(!source.pending_batch&&cooldown>now&&cooldown>=due)
     return [label,"Cooldown until "+shortDate(item.provider_pause_until||item.provider_backoff_until),"warn"];
   if(due>now)return [label,shortDate(source.due_at)];
+  if(source.author_url&&["discovering","admitting"].includes(item.progress?.phase))
+    return [label,"Waiting for current poll","warn"];
   if(!source.pending_batch&&gate>now)return [label,"Due · provider pacing","warn"];
   const minutes=Math.floor((now-due)/60000);
   return [label,minutes?"Due · "+connectorMinutes(minutes)+" overdue":"Due now","warn"];
@@ -1990,7 +1992,10 @@ function renderConnectorsContent(items,force=false){
     else if(!twitter&&item.error_code)badge(states,"poll failed","danger");
     else if(!twitter&&item.coverage)badge(states,item.coverage==="provider_window"?"Window finished (provider-limited)":item.coverage);
     if(item.pending_batch&&!running)badge(states,"Pending batch","warn");
-    if(item.pending_configuration)quietText(row,"Configuration queued · applies after the current poll or pending batch settles.");
+    const blockingAuthor=progress.account?" (@"+progress.account.split("/").pop()+")":"";
+    if(item.pending_configuration)quietText(row,"Configuration queued · "+(item.pending_batch?
+      "Waiting for the pending batch"+blockingAuthor+" to settle.":running?
+      "Waiting for the current poll"+blockingAuthor+" to finish.":"Waiting for the scheduler to apply changes."));
     const act=async(action,digest=null,authorUrl=null)=>{
       if(connectorBusy.has(item.generation)||connectorEditPanel)return;
       const sweep=action==="poll"&&twitter&&!authorUrl;
@@ -3221,6 +3226,8 @@ function stageCard(item){
     item.outputs?.[0]?.metadata?.title||item.input?.locator||item.input?.file?.name||"Staged source";
   const titleRow=sourceTitle(main,title,tweet&&(tweet.reply_to||tweet.is_reply)?["Reply"]:[]);
   stageStatus(titleRow,item,main);
+  if(item.forwarding_approved)badge(titleRow,"Forwarding approved","info").title=
+    "Only the archival decision remains. Check Consumers for delivery status.";
   const count=item.output_count>1?item.output_count+" documents":null;
   if(count)quietText(main,count);
   const body=append(row,"div","");body.className="stage-card-body";
@@ -3643,7 +3650,8 @@ async function runStageAction(card,item,action,label,key,media=null,labels=null)
       if(receipt.status!=="promoted")throw Error("Save not confirmed; inspect current candidate state.");
       savedNotice("Saved to library.",receipt.outputs);
     }else if(action==="deliver"){
-      field("status").textContent=forwardingMessage(receipt);
+      const confirmation=forwardingMessage(receipt);
+      field("status").textContent=item.forwarding_approved?"Archival review closed. Forwarding unchanged.":confirmation;
     }else if(action==="save_and_forward"){
       if(receipt.status!=="saved_and_forwarded")throw Error("Save and forward not confirmed.");
       savedNotice("Saved to library. "+forwardingMessage(receipt),receipt.outputs);
@@ -3768,7 +3776,7 @@ async function loadStageCard(card){
       // Secondary controls belong with the assessment, never among outcomes.
       const assessment=card.row.querySelector(".stage-classification")||panel;
       const settings=append(assessment,"div","");settings.className="stage-classification-settings";
-      if(item.forwarding_approved)quietText(settings,"Already queued for forwarding.");
+      if(item.forwarding_approved)quietText(settings,"Only the archival decision remains.");
       const toggle=button(settings,"Classification overrides",()=>{
         override.hidden=!override.hidden;
         toggle.setAttribute("aria-expanded",String(!override.hidden));
@@ -3798,7 +3806,8 @@ async function loadStageCard(card){
         const media=button(primary,"Save + media",()=>runStageAction(card,item,"archive_only","Save + media",requestId(),"all",forwardLabels()));
         media.title="Save to the library with attachments, without initiating delivery.";
       }
-      const forward=button(primary,item.forwarding_approved?"Finish review":"Forward",()=>runStageAction(card,item,"deliver","Forward",requestId(),null,item.forwarding_approved?null:forwardLabels()));
+      const forwardLabel=item.forwarding_approved?"Don't archive":"Forward";
+      const forward=button(primary,forwardLabel,()=>runStageAction(card,item,"deliver",forwardLabel,requestId(),null,item.forwarding_approved?null:forwardLabels()));
       forward.title=item.forwarding_approved?"Close this review without sending again or saving to the library.":
         "Queue for matching consumers without archiving and complete the review. Subscription filters and expiry apply.";
       if(!item.forwarding_approved){
@@ -3843,7 +3852,8 @@ function updateBulkContent(){
   for(const [label,action,eligible,media] of [
     ["Save selected","archive_only",items.every(canForwardStage)],
     ["Save selected + media","archive_only",items.every(canSaveTweet)&&items.some(tweetHasMedia),"all"],
-    ["Forward selected","deliver",items.every(canForwardStage)],
+    [items.every(i=>i.forwarding_approved)?"Don't archive selected":items.some(i=>i.forwarding_approved)?
+      "Forward / don't archive selected":"Forward selected","deliver",items.every(canForwardStage)],
     ["Save & forward selected","save_and_forward",items.every(canForwardStage)&&items.every(i=>!i.forwarding_approved)],
     ["Acquire selected","acquire",items.every(i=>i.state==="inbox"&&i.retrieval==="unacquired"&&!i.tweet_preview&&!i.input?.vision_model&&!awaitingAcquisition(i))],
     ["Set aside selected","filter",items.every(i=>i.state==="inbox")],
@@ -3876,7 +3886,8 @@ function updateBulkContent(){
         }
         selectedStage.clear();
         if(activePage==="staging-page")await list();
-        const message=completed+(action==="filter"?" moved to Set aside. Restore from the Set aside tab.":action==="restore"?" restored to Inbox.":action==="deliver"?" approved for forwarding.":action==="archive_only"?" saved to library.":action==="save_and_forward"?" saved and approved for forwarding.":" completed")+(errors?" · "+errors+" require review":"");
+        const message=completed+(action==="filter"?" moved to Set aside. Restore from the Set aside tab.":action==="restore"?" restored to Inbox.":action==="deliver"?items.every(i=>i.forwarding_approved)?" archival reviews closed. Forwarding unchanged.":
+          items.some(i=>i.forwarding_approved)?" completed (forwarded or archival review closed).":" approved for forwarding.":action==="archive_only"?" saved to library.":action==="save_and_forward"?" saved and approved for forwarding.":" completed")+(errors?" · "+errors+" require review":"");
         if(saved.length)savedNotice(message,saved);else field("status").textContent=message;
         if(errors){
           field("notice").classList.add("error");

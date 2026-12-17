@@ -113,13 +113,13 @@ def update_configuration(old_definition: ScheduleDefinition,old_config: TwitterS
                          now: datetime) -> dict:
     before={canonical_author(a.author_url):a for a in old_config.accounts}
     result={}
-    for index,account in enumerate(config.accounts):
+    for account in config.accounts:
         key=canonical_author(account.author_url)
         if key not in accounts:
-            # New authors get their own creation cutoff and staggered first
-            # run; existing authors' window boundaries are never reset.
-            due=stamp(now+timedelta(seconds=0 if account.priority else index*config.min_interval_seconds/max(1,len(config.accounts))))
-            result[key]=new_state(definition,config,account,stamp(now),due)
+            # An explicitly added author is due immediately. The shared
+            # provider gate already spaces requests; a large existing list
+            # must not impose an artificial first-poll delay.
+            result[key]=new_state(definition,config,account,stamp(now),stamp(now))
             continue
         previous=before[key]
         state=dict(accounts[key])

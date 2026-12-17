@@ -520,6 +520,38 @@ class AdmissionIntegrationTest(unittest.TestCase):
                     Staging(lib).review(LOCAL_OWNER,ReviewCommand("manual-discard-after-review",row["id"],row["revision"],"discard"))
             self.assertTrue(all(item["archival_review_resolved"] for item in audit()))
 
+    def test_close_automatic_archival_review_never_readmits_or_reforwards(self):
+        self.now=datetime.now(timezone.utc)
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);self.configured(lib)
+            delivery.create_subscription(lib,LOCAL_OWNER,"reference","consumer","from_now")
+            scheduler=self.scheduler(lib,self.adapter(("review",)))
+            scheduler.configure(LOCAL_OWNER,self.fixture())
+            partial=assessment()
+            partial["archival_value"]={"label":"durable","confidence":.2}
+            with patch.object(classifier,"infer",return_value=result(partial)):
+                self.assertIsNone(scheduler.poll(LOCAL_OWNER,"reference-fixture")["error_code"])
+            stage=Staging(lib)
+            candidate=stage.list(LOCAL_OWNER)["items"][0]
+            self.assertTrue(candidate["forwarding_approved"])
+            offers=[tuple(r) for r in db.execute("SELECT * FROM consumer_deliveries")]
+            events=[tuple(r) for r in db.execute("SELECT * FROM delivery_events")]
+            with self.assertRaisesRegex(Conflict,"previously forwarded"):
+                transient.review(lib,LOCAL_OWNER,"reference",candidate["candidate_id"],candidate["revision"],
+                    "invalid-label-change",labels={"relevance":"irrelevant"})
+            with patch.object(transient,"admit",side_effect=AssertionError("must not readmit already approved post")):
+                receipt=transient.review(lib,LOCAL_OWNER,"reference",candidate["candidate_id"],candidate["revision"],"close-archive-review")
+                self.assertTrue(receipt["already_approved"])
+                self.assertTrue(receipt["resolved"])
+                self.assertEqual(receipt,transient.review(lib,LOCAL_OWNER,"reference",candidate["candidate_id"],
+                    candidate["revision"],"close-archive-review"))
+            self.assertEqual(stage.show(LOCAL_OWNER,candidate["candidate_id"])["state"],"forwarded")
+            self.assertEqual(stage.list(LOCAL_OWNER)["items"],[])
+            self.assertEqual(lib.list(LOCAL_OWNER),[])
+            self.assertEqual([tuple(r) for r in db.execute("SELECT * FROM consumer_deliveries")],offers)
+            self.assertEqual([tuple(r) for r in db.execute("SELECT * FROM delivery_events")],events)
+            self.assertTrue(classifier.audit(lib,LOCAL_OWNER,"reference")["items"][0]["archival_review_resolved"])
+
     def test_saved_and_delivered_corrections_have_distinct_feedback(self):
         from uuid import uuid4
         from docsrc.core.admission_corrections import correct_steps

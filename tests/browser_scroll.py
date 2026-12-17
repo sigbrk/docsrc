@@ -466,6 +466,24 @@ with sync_playwright() as pw:
           restorePendingActions();return Promise.all([refreshSearchSuggestions("stage",selectedCollection),list()]);
         }""")
     prepare_staging()
+    staging.locator("#results .stage-card").first.get_by_role("button",name="Forward",exact=True).wait_for()
+    staging.evaluate("""async()=>{
+      fixtureItems[0]={...fixtureItems[0],forwarding_approved:true,revision:2};
+      await list(0,true);
+    }""")
+    first_review=staging.locator("#results .stage-card").first
+    first_review.get_by_role("button",name="Don't archive",exact=True).wait_for()
+    assert first_review.get_by_text("Forwarding approved",exact=True).is_visible()
+    assert not first_review.get_by_role("button",name="Forward",exact=True).count()
+    assert not first_review.get_by_role("button",name="Save & forward",exact=True).count()
+    first_review.locator(".stage-select input").check()
+    assert staging.locator("#bulk").get_by_role("button",name="Don't archive selected",exact=True).is_visible()
+    staging.get_by_role("button",name="Clear selection").click()
+    staging.evaluate("""async()=>{
+      fixtureItems[0]={...fixtureItems[0],forwarding_approved:false,revision:3};
+      await list(0,true);
+    }""")
+    staging.locator("#results .stage-card").first.get_by_role("button",name="Forward",exact=True).wait_for()
     assert staging.locator("#stage-author").get_attribute("list")=="stage-author-options"
     assert staging.locator("#stage-author-options option").count()==3
     staging.locator("#stage-author").fill("@fixturea")
