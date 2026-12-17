@@ -1442,8 +1442,15 @@ function renderConnectorClassifierContent(value){
   const facts=[["Model",config.model],["Last run",last?shortDate(last.started_at):"Never"],
     ["Requests today",formatNumber(usage.requests||0)+" / "+formatNumber(config.daily_requests)],
     ["Input / output tokens today",formatNumber(usage.input_tokens||0)+" / "+formatNumber(usage.output_tokens||0)]];
-  if(config.daily_cost_usd!=null)facts.push(["Estimated reserved cost","$"+Number(usage.reserved_cost||0).toFixed(3)+" / $"+config.daily_cost_usd]);
-  connectorFacts(panel,facts);
+  if(config.daily_cost_usd!=null)facts.push(["Estimated budget cost","$"+Math.max(usage.reserved_cost||0,usage.reported_cost||0).toFixed(3)+" / $"+config.daily_cost_usd]);
+  const usageFacts=connectorFacts(panel,facts);
+  if(usage.budget_tokens!=null){
+    const held=Math.max(0,usage.budget_tokens-(usage.input_tokens||0)-(usage.output_tokens||0));
+    const budget=append(usageFacts.children[3],"small","Budget: "+formatNumber(usage.budget_tokens)+" / "+formatNumber(config.daily_tokens));
+    budget.className="classifier-budget-detail";
+    budget.title="UTC day · Provider-reported usage for settled requests, plus "+formatNumber(held)+" tokens reserved for running or unreported requests. New calls must fit their estimated reservation within the remaining budget.";
+    if(usage.budget_tokens>=config.daily_tokens)budget.classList.add("warning-text");
+  }
   if(last?.error_code)quietText(panel,"Last classifier failure: "+humanLabel(last.error_code)).classList.add("warning-text");
   classificationCounts(panel,connectorClassifier);
 }
@@ -1538,7 +1545,7 @@ function classifierEditor(parent){
     ["max_input_tokens","Input tokens per batch",2048,1048576,classifierTokenLabel,limits],
     ["max_output_tokens","Output tokens per batch",1024,65536,classifierTokenLabel,limits],
     ["daily_requests","Requests per day",1,100000,formatNumber,daily],
-    ["daily_tokens","Reserved tokens per day",1024,1000000000,classifierTokenLabel,daily]
+    ["daily_tokens","Tokens per day",1024,1000000000,classifierTokenLabel,daily]
   ]){
     const isToken=display===classifierTokenLabel,choices=isToken?
       classifierTokenChoices(min,max,config[key]):powersOfTwo(min,max);
@@ -1916,7 +1923,8 @@ function connectorPollStatus(parent,item,running,focusedStamp=null){
   if(missing)facts.push(["Completed coverage",missing===active.length?"Not established":missing+" not established"]);
   if(overdue.length)facts.push(["Coverage overdue",overdue.length+" of "+active.length+" authors · worst "+
     connectorMinutes(Math.ceil(Math.max(...overdue.map(s=>s.overdue_seconds))/60)),"warn"]);
-  connectorFacts(section,facts);
+  const pollFacts=connectorFacts(section,facts);
+  if(overdue.length)pollFacts.lastElementChild.title="Time beyond the allowed coverage lag, measured from the last completed poll window or monitoring start. Uses the author override, priority interval, or connector maximum interval.";
   const problems=[];
   if(authors&&errors.length)problems.push(errors.length+" of "+authors.length+" authors with unresolved poll errors");
   const worst=sources.reduce((a,b)=>(b.failure_count||0)>(a?.failure_count||0)?b:a,null);
@@ -2337,6 +2345,7 @@ function renderConnectorsContent(items,force=false){
         if(author.rate_per_day!=null)context.push(Math.round(author.rate_per_day*10)/10+" posts/day");
         const source=definition.settings.accounts.find(x=>x.author_url===author.author_url);
         if(source){
+          renderAuthorOrigin(a,source.discovery_context,item.generation+":"+author.author_url);
           const policy=item.classifier_revision===connectorClassifier?.revision&&author.effective_policy?
             author.effective_policy:resolveSourcePolicy(connectorPolicy(definition),source.policy??legacySourcePolicy(source.admission));
           const replyMode=author.reply_mode||(source.include_replies===false?"disabled":source.reply_criteria||"selective");
@@ -2352,7 +2361,13 @@ function renderConnectorsContent(items,force=false){
           ["Last successful page",author.last_success?shortDate(author.last_success):"Never"],
           ["Latest discovered post",author.discovery?.latest_published_at?shortDate(author.discovery.latest_published_at):"Not recorded"]];
         const factsList=connectorFacts(a,facts);
-        if(author.last_completed_end)factsList.firstElementChild.title=(established?"Completed coverage: ":"Completed poll window (no discovered posts): ")+shortDate(author.last_completed_end);
+        const coverageHelp=[
+          author.last_completed_end?(established?"Completed coverage: ":"Completed poll window (no discovered posts): ")+shortDate(author.last_completed_end):
+            author.coverage_anchor?"Monitoring started: "+shortDate(author.coverage_anchor):"",
+          author.coverage_target_seconds!=null?"Coverage overdue when the last completed window (or monitoring start) is more than "+
+            connectorMinutes(Math.ceil(author.coverage_target_seconds/60))+" old. Paused authors and connectors are exempt.":""
+        ].filter(Boolean).join(" · ");
+        if(coverageHelp)factsList.firstElementChild.title=coverageHelp;
         if(author.error_code){
           const line=quietText(a,connectorError(author.error_code)+" · "+author.failure_count+" consecutive failure"+
             (author.failure_count===1?"":"s"));line.classList.add("connector-author-error");
@@ -2647,6 +2662,77 @@ function authorEditor(item,author,host,before=null,position="top"){
   });
 }
 
+const openAuthorOrigins=new Set();
+function renderAuthorOrigin(parent,value,key){
+  if(!value||!(value.note||value.url||value.excerpt||value.post))return;
+  const details=append(parent,"details","");details.className="author-origin";
+  append(details,"summary","Followed because"+(value.post?.handle?" · @"+value.post.handle:""));
+  details.open=openAuthorOrigins.has(key);
+  details.ontoggle=()=>{if(details.isConnected){if(details.open)openAuthorOrigins.add(key);else openAuthorOrigins.delete(key);}};
+  if(value.note)append(details,"p",value.note).className="staged-tweet-text";
+  if(value.post)showTweetPost(details,value.post,{detail:true,author:true});
+  else{
+    if(value.excerpt)append(details,"p",value.excerpt).className="staged-tweet-text";
+    if(value.url){
+      try{const url=new URL(value.url);if(["http:","https:"].includes(url.protocol)&&!url.username&&!url.password)link(details,"Origin reference",url.href);}catch{}
+    }
+  }
+}
+function originEditor(parent,value,control){
+  value=value||{};
+  const details=append(parent,"details","");details.className="provider-wide author-origin-editor";
+  append(details,"summary","Followed because");
+  details.open=!!(value.note||value.url||value.post||value.excerpt);
+  const note=control(details,"Discovery note",value.note,{area:true,maxLength:800});
+  note.placeholder="What made you start following this author?";
+  const url=control(details,"Origin link",value.url,{type:"url",maxLength:2048});
+  url.placeholder="Optional post, endorsement or reference";
+  const tools=panelActions(details);
+  const preview=append(details,"div","");preview.className="author-origin-preview";
+  const message=quietText(details,"");
+  const excerpt=control(details,"Pasted excerpt",value.excerpt,{area:true,maxLength:1200});
+  excerpt.placeholder="Paste the relevant text if a reference cannot be retrieved";
+  const include=control(details,"Include excerpt in classifier context",value.include_excerpt??true,{type:"checkbox"});
+  let post=value.post||null,busy=false,epoch=0;
+  function isPost(){
+    try{const u=new URL(url.value.trim());return ["http:","https:"].includes(u.protocol)&&
+      ["x.com","twitter.com","www.x.com","www.twitter.com","mobile.twitter.com"].includes(u.host.toLowerCase())&&
+      /^\/(?:[A-Za-z0-9_]{1,15}|i\/web)\/status\/\d{1,25}(?:\/[^?#]*)?$/.test(u.pathname);}catch{return false;}
+  }
+  function refresh(){
+    fetch.disabled=busy||!isPost()||!!post;
+    fetch.hidden=!isPost()&&!busy;
+    fetch.textContent=busy?"Retrieving…":"Fetch post";
+    preview.replaceChildren();preview.hidden=!post;
+    if(post)showTweetPost(preview,post,{detail:true,author:true});
+    excerpt.parentElement.hidden=!!post;excerpt.disabled=!!post;
+    include.parentElement.hidden=!post&&!excerpt.value.trim();
+  }
+  async function retrieve(){
+    if(busy||post||!isPost())return;
+    const ticket=++epoch,locator=url.value.trim();
+    busy=true;message.textContent="";refresh();
+    try{
+      const result=await call("/api/v2/connectors/author-origin-preview",{locator});
+      if(ticket!==epoch||!details.isConnected)return;
+      post=result;url.value=post.url;excerpt.value="";
+    }catch{
+      if(ticket===epoch&&details.isConnected)message.textContent="Post unavailable. Paste an excerpt instead.";
+    }finally{if(ticket===epoch){busy=false;refresh();}}
+  }
+  const fetch=button(tools,"Fetch post",retrieve,"quiet");
+  url.addEventListener("input",()=>{epoch++;busy=false;post=null;message.textContent="";refresh();});
+  url.addEventListener("paste",()=>setTimeout(()=>{if(details.isConnected)void retrieve();},0));
+  excerpt.addEventListener("input",refresh);
+  refresh();
+  return ()=>{
+    if(busy)throw Error("Wait for the origin post retrieval to finish.");
+    const result={url:url.value.trim(),note:note.value.trim(),excerpt:post?"":excerpt.value.trim(),
+      post,include_excerpt:include.checked};
+    return result.url||result.note||result.excerpt||result.post?result:null;
+  };
+}
+
 function providerSettings(panel,kind,values,{editing=false,definition={},authorStates=[],authorMode=undefined,sharedOnly=false,effectivePacing=null,
   policyParent=()=>connectorPolicy(definition,collectionPolicyForEditor()),
   inheritanceScope=key=>authorInheritance(connectorOverrides(definition),key),settingsParent=()=>values}={}) {
@@ -2757,6 +2843,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       function validateReason(){reason.setCustomValidity(reason.value.length>2048?
         "Shorten the monitoring reason to 2,048 characters before saving.":"");}
       reason.addEventListener("input",validateReason);validateReason();
+      const readOrigin=originEditor(row,value.discovery_context,control);
       const initial=control(row,"Author initial collection",value.initial_mode||(existing?definition.initial_mode:"from_now")||"from_now",
         {choices:[["from_now","From now"],["backfill","Backfill"],["available","Available recent posts"]]});
       const days=control(row,"Author backfill days",value.backfill_days??(existing?definition.backfill_days:null)??7,
@@ -2817,7 +2904,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       const readCriteria=()=>archiveAll||replies.value==="disabled"?preferredCriteria:replies.value;
       const policy=classifierPolicyEditor(row,value.policy??legacySourcePolicy(value.admission),policyParent,
         {prefix:"Account",inheritanceScope,exampleSource:()=>({kind:"twitter",author:url.value}),onEffectiveArchive:syncReplies});
-      const entry={row,url,media,image,video,thread,replies,readCriteria,policy,reason,initial,days,interval,priority,updateMedia,existing,value};entries.push(entry);
+      const entry={row,url,media,image,video,thread,replies,readCriteria,policy,reason,readOrigin,initial,days,interval,priority,updateMedia,existing,value};entries.push(entry);
       if(existing){
         // FxTwitter lookup can be case-sensitive. Permit spelling-case
         // corrections inline, without a separate unlock button or identity change.
@@ -2850,7 +2937,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
         throw Error("Remove and add the author to change its handle.");
       const accounts=sharedOnly?values.accounts:entries.map(e=>({
         // Monitoring state is controlled by the author card's Pause/Resume action.
-        author_url:e.url.value,monitoring_reason:e.reason.value,priority:e.priority.checked,enabled:e.existing?(e.value.enabled??true):true,initial_mode:e.initial.value,
+        author_url:e.url.value,monitoring_reason:e.reason.value,discovery_context:e.readOrigin(),priority:e.priority.checked,enabled:e.existing?(e.value.enabled??true):true,initial_mode:e.initial.value,
         backfill_days:e.initial.value==="backfill"?Number(e.days.value):null,
         poll_interval_seconds:e.interval.value?Math.round(Number(e.interval.value)*60):null,
         media:e.media.value||null,image_max_bytes:Math.round(Number(e.image.value)*1024*1024),video_max_bytes:Math.round(Number(e.video.value)*1024*1024),
@@ -3560,10 +3647,6 @@ async function changeSourcePreference(state,key,value,label){
   if(!result)return;
   const text=result.saved.pending_configuration?"Source preference queued":"Source preference updated";
   field("status").textContent=text+" · "+result.label+" · "+label;
-  // The inverse is fenced to this one field. Other source edits and
-  // collection/connector inheritance remain intact, even across reload.
-  queuePendingAction(text+" · "+result.label+" · "+label,[],"source_preference_undo",
-    {target:state.target,field:key,expected:value,value:old,page:"connectors-page"},{undo:true});
 }
 function renderSourceMenu(open,states,selected=states.length===1?0:null){
   if(activeSourceMenu!==open||!open.trigger.isConnected){if(activeSourceMenu===open)closeSourceMenu();return;}
@@ -3960,6 +4043,7 @@ function forgetPendingAction(id){writePendingActions(readPendingActions().filter
 function restorePendingActions(){
   try{
     for(const job of readPendingActions()){
+      if(job.kind==="source_preference_undo"){forgetPendingAction(job.id);continue;}
       if(job.scope===undoScope()&&!undoActions.has(job.id))schedulePendingAction(job);
     }
   }catch(error){field("notice").classList.add("error");field("status").textContent="Could not restore pending actions: "+error.message;}
@@ -4001,11 +4085,6 @@ async function executePendingAction(job){
   const data=job.data;
   if(job.kind==="discard")return executeStageDiscard(job);
   if(job.kind==="audit")return applyAuditCorrection(data);
-  if(job.kind==="source_preference_undo"){
-    const result=await mutateSourcePreference(data.target,data.field,data.expected,data.value,{scope:job.scope});
-    if(result)field("status").textContent=(result.saved.pending_configuration?"Preference restoration queued":"Source preference restored")+" · "+result.label;
-    return;
-  }
   if(job.kind==="tag_edit")return applyTagEdit(data.input,data.plan,data.route,job.scope);
   if(job.kind==="author_remove"){
     const current=(await call("/api/v2/connectors/status")).items.find(i=>i.generation===data.generation);

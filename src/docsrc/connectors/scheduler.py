@@ -40,7 +40,7 @@ from . import twitter_schedule as ts
 from .twitter import TwitterSettings
 from docsrc.acquisition.tweet_timeline import canonical_author, TimelinePaginationStalled, enrich_reply_observation
 
-MAX_CONFIG_BYTES=65536
+MAX_CONFIG_BYTES=512*1024
 MAX_CURSOR_BYTES=65536
 MAX_BATCH_BYTES=MAX_PACKET_BYTES
 MAX_INSTANCES=100
@@ -495,7 +495,8 @@ class Scheduler:
                     "discovery":state.get("discovery",{}),
                     "coverage_lag_seconds":_coverage_lag(state["last_completed_end"],now),
                     "progress":author_progress,
-                    "pending_batch":bool(ready and selected==key),"overdue_seconds":late})
+                    "pending_batch":bool(ready and selected==key),"overdue_seconds":late,
+                    "coverage_target_seconds":target,"coverage_anchor":state["last_completed_end"] or state["created_at"]})
             gate,pause=ts.provider_timing(self.db,now)
             extra={"authors":authors,"classifier_revision":policy_revision,"provider_schedule":ts.provider_capacity(self.db,now),
                    "removed_author_intake":{k:v for k,v in removed.items() if v>0},
@@ -1002,7 +1003,8 @@ class Scheduler:
             policy=item.resolved_policy or classification_config.defaults.resolve(legacy_override(admission))
             if item.change!="upsert":
                 policy=policy.model_copy(update={"admission":"review"})
-            policy_snapshot={"policy":policy.model_dump(mode="json"),"monitoring_reason":item.monitoring_reason}
+            origin={"discovery_context":item.discovery_context} if item.discovery_context else {}
+            policy_snapshot={"policy":policy.model_dump(mode="json"),"monitoring_reason":item.monitoring_reason,**origin}
             policy_key=fingerprint(policy_snapshot)
             policies.setdefault(policy_key,policy_snapshot)
             if isinstance(item.input,DocumentPacket):
@@ -1027,7 +1029,7 @@ class Scheduler:
                             "author_key":item.author_key or lease.author_key,"post_type":item.post_type,"metadata":asdict(item.metadata),
                             "policy_key":policy_key,"observed_at":_stamp(item.observed_at),
                             **({"reply_criteria":account.reply_criteria} if lease.author_key is not None and item.post_type=="reply" else {}),
-                            **payload})
+                            **origin,**payload})
         size=sum(map(len,blobs.values()))
         plan={"items":entries,"cursor":result.next_cursor,"coverage":result.coverage,"replayed":replayed,
               "classifier":{"revision":revision,"config":classification_config.model_dump(mode="json")},

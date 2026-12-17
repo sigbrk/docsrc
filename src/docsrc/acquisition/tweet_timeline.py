@@ -153,6 +153,11 @@ def _status_json(path: str, get: Fetcher | None=None) -> dict:
     return response
 
 
+def fetch_public_status(locator: str, get: Fetcher | None=None) -> dict:
+    sid=live_status_id(locator)
+    return validate_status(_status_json("i/status/"+sid,get).get("tweet"),expected_id=sid)
+
+
 def fetch_reply_parent(reference: dict, get: Fetcher | None=None) -> dict:
     """One bounded public status lookup; no media."""
     sid=reference["id"]

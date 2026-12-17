@@ -45,6 +45,34 @@ def page(*nodes,bottom=None):
 
 
 class TimelineTest(unittest.TestCase):
+    def test_origin_capture_is_bounded_and_bound_to_the_exact_post(self):
+        from docsrc.core.follow_context import AuthorDiscoveryContext,fetch_followed_post
+        from docsrc.connectors.twitter import TwitterAccount
+        calls=[]
+        def get(url,limit,host):
+            calls.append((url,limit,host))
+            return json.dumps({"code":200,"tweet":node(42,author="Endorser",text="x"*1500)}).encode()
+        post=fetch_followed_post("https://twitter.com/Endorser/status/42",get)
+        self.assertEqual(calls,[("https://api.fxtwitter.com/i/status/42",1024*1024,"api.fxtwitter.com")])
+        self.assertEqual(post.handle,"endorser")
+        self.assertEqual(post.url,"https://x.com/endorser/status/42")
+        self.assertEqual(post.text,"x"*1200)
+        self.assertTrue(post.truncated)
+        context=AuthorDiscoveryContext(url=post.url,post=post,note="Endorsement by trusted researcher")
+        account=TwitterAccount(author_url="https://x.com/fixture",discovery_context=context)
+        restored=TwitterAccount.model_validate_json(account.model_dump_json()).discovery_context
+        self.assertEqual(restored,context)
+        self.assertEqual(restored.classifier_context()["origin_post"]["text"],post.text)
+        self.assertNotIn("url",restored.classifier_context()["origin_post"])
+        self.assertEqual(restored.model_copy(update={"include_excerpt":False}).classifier_context(),
+                         {"owner_note":context.note})
+        with self.assertRaises(ValueError):
+            fetch_followed_post("https://x.com/Endorser/status/43",get)
+        with self.assertRaises(ValueError):
+            AuthorDiscoveryContext(url="https://x.com/endorser/status/43",post=post)
+        with self.assertRaises(ValueError):
+            fetch_followed_post("https://example.com/status/42",get)
+
     def setUp(self):
         tmp=tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

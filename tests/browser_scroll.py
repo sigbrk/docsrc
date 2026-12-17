@@ -63,7 +63,7 @@ with sync_playwright() as pw:
     }""",fixture)
     page.evaluate("""()=>{
       const value={...connectorClassifier,config:{...connectorClassifier.config,enabled:true},
-        usage:{...connectorClassifier.usage,input_tokens:664311,output_tokens:13514},outcomes:{archive:3,review:7,filter:2},
+        usage:{...connectorClassifier.usage,input_tokens:664311,output_tokens:13514,budget_tokens:700000},outcomes:{archive:3,review:7,filter:2},
         last_run:{started_at:"2026-12-15T10:00:00Z",state:"succeeded"}};
       renderConnectorClassifier(value);
     }""")
@@ -72,6 +72,7 @@ with sync_playwright() as pw:
     facts=classifier_panel.locator(".connector-facts")
     assert facts.get_by_text("Input / output tokens today",exact=True).is_visible()
     assert facts.get_by_text("664,311 / 13,514",exact=True).is_visible()
+    assert "700,000 / 1,000,000" in facts.inner_text()
     assert facts.locator("dt").count()==4
     assert facts.locator("dt").all_text_contents()==["Model","Last run","Requests today","Input / output tokens today"]
     collection_strip=page.locator("#connector-collection-status .count-strip")
@@ -82,7 +83,7 @@ with sync_playwright() as pw:
     assert classifier_panel.get_by_role("button",name="Close settings",exact=True).get_attribute("aria-expanded")=="true"
     page.locator("#classifier-model").fill("codex:gpt-6-luna")
     assert "credits" in classifier_panel.locator(".token-credit-estimate").first.inner_text()
-    daily=classifier_panel.get_by_role("slider",name="Reserved tokens per day",exact=True)
+    daily=classifier_panel.get_by_role("slider",name="Tokens per day",exact=True)
     assert daily.get_attribute("aria-valuetext")=="1,000,000 tokens"
     daily.press("ArrowRight")
     assert daily.get_attribute("aria-valuetext")=="2,097,152 tokens"
@@ -116,6 +117,17 @@ with sync_playwright() as pw:
     assert not connector.locator(".connector-inline-editor").count()
     connector.get_by_role("button",name="Add author",exact=True).first.click()
     add_author=connector.locator(".connector-inline-editor")
+    add_author.locator(".author-origin-editor summary").click()
+    add_author.get_by_label("Discovery note",exact=True).fill("A useful endorsement")
+    add_author.get_by_label("Pasted excerpt",exact=True).fill("A retained observation")
+    assert add_author.get_by_label("Include excerpt in classifier context",exact=True).is_checked()
+    page.evaluate("""()=>{const original=call;call=async(path,body)=>path.endsWith("/author-origin-preview")?
+      {url:"https://x.com/fixture/status/123",author:"Fixture",handle:"fixture",published_at:"2026-12-15T10:00:00Z",
+      captured_at:"2026-12-15T11:00:00Z",text:"Verified original post",truncated:false}:original(path,body);}""")
+    add_author.get_by_label("Origin link",exact=True).fill("https://x.com/Fixture/status/123")
+    add_author.get_by_role("button",name="Fetch post",exact=True).click()
+    add_author.get_by_text("Verified original post",exact=True).wait_for()
+    assert not add_author.get_by_label("Pasted excerpt",exact=True).is_visible()
     reply_mode=add_author.get_by_label("Replies",exact=True)
     archive=add_author.get_by_label("Archive policy",exact=True)
     assert reply_mode.input_value()=="normal"
@@ -865,21 +877,22 @@ with sync_playwright() as pw:
     rect=menu.bounding_box()
     assert rect and rect["x"]>=0 and rect["y"]>=0 and rect["x"]+rect["width"]<=1280 and rect["y"]+rect["height"]<=820,rect
     menu.get_by_role("button",name="Archive relevant material worth keeping long-term",exact=True).click()
-    staging.wait_for_function("sourceWrites.length===1 && readPendingActions().length===1")
+    staging.wait_for_function("sourceWrites.length===1 && readPendingActions().length===0")
     assert staging.evaluate("sourceWrites[0].definition.settings.accounts[0].policy.archive")=="relevant_and_durable"
     assert staging.evaluate("sourceWrites[0].definition.settings.accounts[1]")==fixture["items"][0]["definition"]["settings"]["accounts"][1]
     assert trigger.is_visible()
     trigger.click()
     menu.get_by_role("button",name="Use normal replies",exact=True).wait_for()
     menu.get_by_role("button",name="Pause author",exact=True).click()
-    staging.wait_for_function("sourceWrites.length===2 && readPendingActions().length===2")
+    staging.wait_for_function("sourceWrites.length===2 && readPendingActions().length===0")
     assert staging.evaluate("sourceWrites[1].definition.settings.accounts[0].enabled")==False
-    # Undo one field preserves the later pause and unrelated author changes.
+    # Reverse an ordinary preference directly, without an Undo job; preserve unrelated edits.
     staging.evaluate("sourceStatus.items[0].definition.settings.accounts[1].monitoring_reason='Other author edited';sourceStatus.items[0].revision++")
-    staging.locator("#undo-actions .undo-action").filter(has_text="Archive relevant material worth keeping long-term").get_by_role("button",name="Undo").click()
+    trigger.click()
+    menu.get_by_role("button",name="Resume author",exact=True).click()
     staging.wait_for_function("sourceWrites.length===3")
-    assert staging.evaluate("sourceWrites[2].definition.settings.accounts[0].policy")==None
-    assert staging.evaluate("sourceWrites[2].definition.settings.accounts[0].enabled")==False
+    assert staging.evaluate("sourceWrites[2].definition.settings.accounts[0].policy.archive")=="relevant_and_durable"
+    assert staging.evaluate("sourceWrites[2].definition.settings.accounts[0].enabled")==True
     assert staging.evaluate("sourceWrites[2].definition.settings.accounts[1].monitoring_reason")=="Other author edited"
     # Pending configuration is the mutable revision, not the runtime's
     # frozen policy; polling-window locks still protect discovery.
@@ -893,7 +906,7 @@ with sync_playwright() as pw:
     menu.get_by_text("Configuration queued",exact=True).wait_for()
     assert menu.get_by_role("button",name="Disable replies",exact=True).is_disabled()
     assert menu.get_by_role("button",name="Use normal replies",exact=True).is_enabled()
-    assert menu.get_by_role("button",name="Resume author",exact=True).is_enabled()
+    assert menu.get_by_role("button",name="Pause author",exact=True).is_enabled()
     menu.get_by_role("button",name="Disable automatic delivery",exact=True).click()
     staging.wait_for_function("sourceWrites.length===4")
     assert staging.evaluate("sourceWrites[3].definition.settings.accounts[0].policy.archive")=="none"

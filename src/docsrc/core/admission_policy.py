@@ -247,7 +247,8 @@ def disposition(policy: SourcePolicy,effective: dict,*,stale: bool=False) -> str
     return "delivery_pending" if policy.delivery_enabled else "filter"
 
 
-def rubric_digest(policy: SourcePolicy,reason: str,reply_criteria: ReplyCriteria|None=None) -> str:
+def rubric_digest(policy: SourcePolicy,reason: str,reply_criteria: ReplyCriteria|None=None,*,discovery_context: dict|None=None) -> str:
     return fingerprint({"schema_version":1,"rubric":policy.classifier.model_dump(mode="json"),
                         "monitoring_reason":reason,
+                        **({"discovery_context":discovery_context} if discovery_context else {}),
                         **({"reply_criteria":reply_criteria} if reply_criteria is not None else {})})

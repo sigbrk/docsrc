@@ -7,6 +7,7 @@ from typing import Literal
 from pydantic import Field, model_validator
 
 from docsrc.acquisition.tweet_timeline import HOST, MAX_PAGE_BYTES, canonical_author, provider_author_url, cursor_value, fetch_page
+from docsrc.core.follow_context import AuthorDiscoveryContext
 from docsrc.core.models import AdmissionPolicy, fingerprint
 from docsrc.core.admission_policy import PolicyOverride,ReplyCriteria,ResolvedSourcePolicy,SourcePolicy,legacy_override
 from .base import Config, Discovery, PollContext, PollResult, PollBudgetExceeded
@@ -36,6 +37,7 @@ class TwitterAccount(Config):
     enabled: bool = True
     priority: bool = False
     monitoring_reason: str = Field(default="",max_length=2048)
+    discovery_context: AuthorDiscoveryContext | None = None
     initial_mode: Literal["available","from_now","backfill"] | None = None
     backfill_days: int | None = Field(default=None,ge=1,le=90)
     poll_interval_seconds: int | None = Field(default=None,ge=300,le=604800)
@@ -141,7 +143,8 @@ class TwitterConnector:
             account.admission or context.admission_default,item.request,
             revision_evidence=item.revision,resolved_policy=policy,
             monitoring_reason=account.monitoring_reason,author_key=canonical_author(account.author_url),
-            post_type="reply" if item.is_reply else "post") for item in page.items
+            post_type="reply" if item.is_reply else "post",
+            discovery_context=account.discovery_context.classifier_context() if account.discovery_context else None) for item in page.items
             if account.include_replies or not item.is_reply)
         # Every page settles in the common durable scheduler before cursor
         # advance. Coverage is provider_window, never complete history.

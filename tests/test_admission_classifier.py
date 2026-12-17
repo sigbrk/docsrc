@@ -160,7 +160,8 @@ class AdmissionIntegrationTest(unittest.TestCase):
                 effective=ctx.policy.resolve(PolicyOverride(classifier=RubricAddition(
                     relevance_boundaries="author-boundaries",positive_examples=[author])))
                 return PollResult((replace(discovery(ctx,"one",text="Meaningful synthetic evidence"),
-                    resolved_policy=effective,author_key="fixture-author",monitoring_reason="author-context"),),{"opaque":[1]},"complete_window")
+                    resolved_policy=effective,author_key="fixture-author",monitoring_reason="author-context",
+                    discovery_context={"owner_note":"Historical endorsement","owner_supplied_excerpt":"Original observation"}),),{"opaque":[1]},"complete_window")
             scheduler=self.scheduler(lib,FixtureAdapter(discover))
             definition=self.fixture().model_copy(update={"policy":PolicyOverride(classifier=RubricAddition(
                 research_interests="connector-criteria",positive_examples=[connector]))})
@@ -173,6 +174,7 @@ class AdmissionIntegrationTest(unittest.TestCase):
                 prompt=rubric["rubric"]
                 self.assertEqual(rubric["monitoring_reason"],"author-context")
                 self.assertNotIn("author-context",prompt)
+                self.assertEqual(rubric["discovery_context"],{"owner_note":"Historical endorsement","owner_supplied_excerpt":"Original observation"})
                 for text in ("collection-criteria","connector-criteria","author-boundaries",
                              "collection-example","connector-example","author-example"):
                     self.assertEqual(prompt.count(text),1)
@@ -561,6 +563,7 @@ class AdmissionIntegrationTest(unittest.TestCase):
             self.assertEqual(candidate["classifications"][0]["reason"],"daily_budget_exhausted")
             definition=status["definition"]
             definition["settings"]["accounts"][0]["reply_criteria"]="normal"
+            definition["settings"]["accounts"][0]["discovery_context"]={"note":"Current owner observation","excerpt":"Retained endorsement","include_excerpt":False}
             scheduler.configure(LOCAL_OWNER,ScheduleDefinition.model_validate(definition),expected_revision=status["revision"])
             classifier.configure(lib,LOCAL_OWNER,"reference",1,config.model_copy(update={"daily_tokens":100000000}))
             with patch.object(classifier,"infer",return_value=result(assessment(relevance="irrelevant"))) as infer:
@@ -568,6 +571,8 @@ class AdmissionIntegrationTest(unittest.TestCase):
                     [(candidate["candidate_id"],candidate["revision"])]))
                 self.assertEqual(retried["classified"],1)
                 self.assertEqual(retried["dispositions"],{"filtered":1})
+                rubric=next(iter(infer.call_args.args[2]["operator_rubrics"].values()))
+                self.assertEqual(rubric["discovery_context"],{"owner_note":"Current owner observation"})
                 item=infer.call_args.args[2]["items"][0]
                 self.assertEqual(item["reply_criteria"],"normal")
                 self.assertEqual(item["source"]["text"],"Agreed.")
@@ -1159,6 +1164,25 @@ class AdmissionIntegrationTest(unittest.TestCase):
             self.assertEqual(db.execute("SELECT reason FROM admission_decisions").fetchone()[0],"archive_all_bypasses_classifier")
             self.assertEqual(db.execute("SELECT count(*) FROM admission_runs").fetchone()[0],0)
             self.assertEqual(db.execute("SELECT count(*) FROM admission_audit").fetchone()[0],0)
+
+    def test_completed_reservations_release_unused_budget(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            self.configured(lib,batch_size=1,daily_tokens=30000)
+            scheduler=self.scheduler(lib,self.adapter(("one","two","three","four","five")))
+            scheduler.configure(LOCAL_OWNER,self.fixture())
+            with patch.object(classifier,"infer",return_value=result(assessment())) as infer:
+                poll=scheduler.poll(LOCAL_OWNER,"reference-fixture")
+                self.assertIsNone(poll["error_code"],poll)
+                self.assertEqual(infer.call_count,5)
+            usage=classifier._usage(db,"reference",self.clock())
+            self.assertEqual(usage["budget_tokens"],1000)
+            self.assertGreater(usage["reserved_tokens"],30000)
+            with db:
+                db.execute("UPDATE admission_runs SET state='uncertain',input_tokens=NULL,output_tokens=NULL WHERE id=(SELECT id FROM admission_runs LIMIT 1)")
+            usage=classifier._usage(db,"reference",self.clock())
+            held=db.execute("SELECT reserved_tokens FROM admission_runs WHERE state='uncertain'").fetchone()[0]
+            self.assertEqual(usage["budget_tokens"],800+held)
 
     def test_invalid_response_and_budget_recover_as_review(self):
         with open_installation(self.state) as (i,db):

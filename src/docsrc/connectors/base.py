@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+import json
 import time
 from typing import Callable, ClassVar, Literal, Protocol, TypeVar
 from urllib.parse import urlsplit
@@ -100,6 +101,7 @@ class Discovery:
     monitoring_reason: str = ""
     author_key: str | None = None
     post_type: Literal["post","reply"] | None = None
+    discovery_context: dict | None = None
 
     def __post_init__(self) -> None:
         if not (self.provider_item_id and self.revision_key
@@ -117,6 +119,8 @@ class Discovery:
                 or not isinstance(self.monitoring_reason,str) or len(self.monitoring_reason.encode())>8192
                 or self.author_key is not None and (not isinstance(self.author_key,str) or len(self.author_key.encode())>1024)):
             raise ValueError("invalid resolved source policy")
+        if self.discovery_context is not None and (not isinstance(self.discovery_context,dict) or len(json.dumps(self.discovery_context,ensure_ascii=False).encode())>16384):
+            raise ValueError("invalid author discovery context")
         if isinstance(self.input, DocumentPacket) and (
             self.identity != self.input.identity or self.metadata != self.input.metadata
             or self.observed_at != self.input.provenance.observed_at

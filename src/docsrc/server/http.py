@@ -56,6 +56,10 @@ class TweetPreviewInput(Strict):
     media: str=Field(default="all",pattern=r"^(none|images|all)$")
 
 
+class OriginPreviewInput(Strict):
+    locator: str=Field(max_length=2048)
+
+
 class ReviewInput(Strict):
     request_id: str=Field(max_length=128)
     revision: int=Field(ge=1)
@@ -485,6 +489,9 @@ class Handler(BaseHTTPRequestHandler):
         route=unscoped_route(self.path)
         if route is None:
             return False
+        if route=="/api/v2/connectors/author-origin-preview":
+            self._buffered_body=self._body(MAX_REQUEST)
+            return True
         if route in {"/api/v2/tweet-preview","/api/v2/captures","/api/v2/images"}:
             # Receive bounded request bytes on the request thread.
             self._buffered_body=self._body(MAX_IMAGE_REQUEST if route.endswith("/images") else MAX_REQUEST)
@@ -868,6 +875,12 @@ class Handler(BaseHTTPRequestHandler):
                                               supplied.get("locator") or (supplied.get("file") or {}).get("name"))
                 receipts.append({**receipt,"dashboard":display})
             self._json(200,{"items":receipts,"next_offset":offset+limit if len(rows)>limit else None})
+            return
+        if path=="/api/v2/connectors/author-origin-preview" and post:
+            model=self._model(OriginPreviewInput)
+            from docsrc.core.follow_context import fetch_followed_post
+            value=yield IO(lambda:fetch_followed_post(model.locator))
+            self._json(200,value.model_dump(mode="json"))
             return
         scheduler=Scheduler(lib)
         if path=="/api/v2/connectors/classifier":
