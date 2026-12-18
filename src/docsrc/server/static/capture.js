@@ -2931,9 +2931,15 @@ function renderConnectorsContent(items,force=false){
             result=await call("/api/v2/connectors/"+item.id+"/actions",
               {revision,action,generation:item.generation,...(digest?{digest}:{}),...(url?{author_url:url}:{})});
             if(!stillHere())return;
-            if(action==="poll"&&!result.deferred_reason&&sweep)
-              outcomes.set(url,result.error_code?"failed":result.coverage==="continuation"?"continuation":"complete");
-            await refreshConnectors();
+            if(action==="poll"&&!result.deferred_reason){
+              if(sweep)outcomes.set(url,result.error_code?"failed":result.coverage==="continuation"?"continuation":"complete");
+              // The action returns the committed checkpoint. An in-flight
+              // status response may still describe the previous page.
+              ++connectorStatusLoad;
+              connectorItems=connectorItems.map(current=>current.generation===result.generation&&
+                (!current.status_at||current.status_at<=result.status_at)?result:current);
+              renderConnectors(connectorItems,authorDrafts.size>0);
+            }else await refreshConnectors();
             if(!stillHere())return;
             if(action!=="poll"||result.deferred_reason!=="provider_pacing")break;
             const delay=Date.parse(result.deferred_until)-Date.now()+150;
@@ -2979,9 +2985,12 @@ function renderConnectorsContent(items,force=false){
         const captionUploads=action==="poll"&&result?.definition?.kind==="youtube"?
           (sweep?result.authors:result.authors.filter(a=>a.author_url===authorUrl)).flatMap(a=>a.caption_queue||[]):[];
         const captionStatus=captionUploads.length?captionQueueSummary(captionUploads,result.definition.settings.caption_delay_seconds,connectorNow(result)):"";
+        const pollStatus=action==="poll"&&(result?.coverage==="continuation"?
+          "Page processed. Coverage advances when the current window finishes.":result?.last_completed_end?
+          "Polling window finished through "+shortDate(result.last_completed_end)+".":"Collection page completed.");
         field("status").textContent=sweep?summary()+(stop?" · "+stop:"")+(captionStatus?" · "+captionStatus:""):
           stop|| (result?.error_code?(result.error_detail||connectorError(result.error_code)):
-          action==="poll"?"Collection page"+(result?.coverage==="continuation"?" completed; continuation queued.":" completed.")+(captionStatus?" "+captionStatus+".":""):
+          pollStatus?pollStatus+(captionStatus?" "+captionStatus+".":""):
             "Connector "+action+" completed.");
       }catch(error){
         if(stillHere())throw Error(sweep?summary()+" · Stopped: "+error.message:error.message);
@@ -3101,6 +3110,7 @@ function renderConnectorsContent(items,force=false){
         const due=connectorDue(item,author,inProgress);
         const [status,tone]=inProgress?["Running","warn"]:pending?["Pending batch","warn"]:
           author.error_code?["Poll failed","danger"]:paused?["Paused","neutral"]:
+          author.window_begin&&author.overdue_seconds?["Catching up","warn"]:
           author.overdue_seconds?["Coverage overdue","warn"]:author.window_begin?["Continuing","neutral"]:
           backfill?["Backfilling","neutral"]:!author.last_attempt?["Awaiting first poll","neutral"]:["Monitoring","good"];
         badge(heading,status,tone);
@@ -3118,7 +3128,7 @@ function renderConnectorsContent(items,force=false){
         }
         quietText(a,context.join(" · ")).classList.add("connector-author-policy");
         const established=authorHasCoverage(author);
-        const coverage=established?coverageAge(author.coverage_lag_seconds):
+        const coverage=established?"Through "+shortDate(author.last_completed_end)+" · "+coverageAge(author.coverage_lag_seconds):
           (author.last_completed_end?"No posts discovered":"Not established")+
           (author.overdue_seconds?" · "+connectorMinutes(Math.ceil(author.overdue_seconds/60))+" overdue":"");
         const coverageTone=author.overdue_seconds?"warn":established&&author.coverage_lag_seconds!=null&&!paused&&!author.error_code?"good":null;
@@ -3127,7 +3137,7 @@ function renderConnectorsContent(items,force=false){
           ["Latest discovered post",author.discovery?.latest_published_at?shortDate(author.discovery.latest_published_at):"Not recorded"]];
         const factsList=connectorFacts(a,facts);
         const coverageHelp=[
-          author.last_completed_end?(established?"Completed coverage: ":"Completed poll window (no discovered posts): ")+shortDate(author.last_completed_end):
+          author.last_completed_end?"Coverage is measured from the end of the last completed poll window. It advances when that window's final page settles.":
             author.coverage_anchor?"Monitoring started: "+shortDate(author.coverage_anchor):"",
           author.coverage_target_seconds!=null?"Coverage overdue when the last completed window (or monitoring start) is more than "+
             connectorMinutes(Math.ceil(author.coverage_target_seconds/60))+" old. Paused authors and connectors are exempt.":""

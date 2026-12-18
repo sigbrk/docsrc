@@ -1293,6 +1293,47 @@ async function assertConnectorPanels(group,watchList){
       assert.equal(await twitterRow.locator(":scope > .connector-collection-metrics").getByText("Collection reliability",{exact:true}).count(),1);
       assert.equal(await twitterRow.getByText("Collection watch-list totals",{exact:true}).count(),0);
       assert.equal(await busyAuthor.getByText("Recorded author intake",{exact:true}).count(),0);
+      // An enabled connector checks one page per Poll now. The committed
+      // poll reply must update coverage while the next status read is slow.
+      await page.unroute(progressPath);
+      await page.unroute(pollPath);
+      const currentTime=Date.now(),checkedThrough=new Date(currentTime).toISOString();
+      const previousCutoff=new Date(currentTime-7200000).toISOString();
+      const coverageSnapshot=(phase)=>{
+        const complete=phase===2,continuation=phase===1;
+        const stats={coverage:continuation?"continuation":"provider_window",last_success:phase?checkedThrough:previousCutoff,
+          last_completed_end:complete?checkedThrough:previousCutoff,coverage_lag_seconds:complete?0:7200,
+          window_begin:continuation?previousCutoff:null,window_end:continuation?checkedThrough:null};
+        const snapshot=pollResult(3);
+        return {...snapshot,...stats,enabled:true,status_at:new Date(currentTime+phase*1000).toISOString(),
+          authors:snapshot.authors.map((a,index)=>index?a:{...a,...stats,enabled:true,overdue_seconds:complete?0:3600})};
+      };
+      let coveragePolls=0,releaseCoverageReads;
+      const holdCoverageReads=new Promise(resolve=>{releaseCoverageReads=resolve;});
+      await page.route(progressPath,async route=>{
+        const snapshot=coverageSnapshot(coveragePolls);
+        if(coveragePolls)await holdCoverageReads;
+        const response=await route.fetch(),data=await response.json();
+        data.items=data.items.map(item=>item.id===snapshot.id?snapshot:item);
+        await route.fulfill({response,json:data});
+      });
+      await page.route(pollPath,route=>{
+        assert.equal(route.request().postDataJSON().action,"poll");
+        return route.fulfill({json:coverageSnapshot(++coveragePolls)});
+      });
+      try{
+        await busyAuthor.getByText(/Through .*2h 0m behind/).waitFor();
+        const pollNow=busyAuthor.getByRole("button",{name:"Poll now",exact:true});
+        await pollNow.click();
+        const pollNotice=page.locator("#status");
+        await pollNotice.filter({hasText:"Page processed. Coverage advances when the current window finishes."}).waitFor();
+        await busyAuthor.getByText("Catching up",{exact:true}).waitFor();
+        assert.equal(await busyAuthor.getByText(/Through .*2h 0m behind/).count(),1);
+        await pollNow.click();
+        await pollNotice.filter({hasText:"Polling window finished through"}).waitFor();
+        await busyAuthor.getByText(/Through .*<1 min behind/).waitFor();
+        assert.equal(coveragePolls,2);
+      }finally{releaseCoverageReads();}
       // The header must surface a background failure even if a different
       // author just succeeded, and retain the error after recovery.
       const stamp=new Date().toISOString();

@@ -1169,6 +1169,7 @@ class TimelineTest(unittest.TestCase):
             self.assertEqual(run_at(0)[0]["counts"]["staged"],1)
             self.assertEqual(run_at(15)[0]["counts"]["staged"],1)
             opened=run_at(300)[0]["authors"][1]
+            self.assertEqual(opened["coverage_lag_seconds"],300)
             failed=run_at(315)[0]
             self.assertEqual(failed["authors"][1]["error_code"],"invalid_or_incomplete_provider_result")
             self.assertEqual(failed["last_poll_error"]["detail"],"timeline results are not an array")
@@ -1187,10 +1188,14 @@ class TimelineTest(unittest.TestCase):
             self.assertEqual((bad["window_begin"],bad["window_end"]),(opened["window_begin"],opened["window_end"]))
             recovered=run_at(540)[0]["authors"][1]
             self.assertEqual(recovered["last_completed_end"],opened["window_end"])
+            self.assertEqual(recovered["coverage_lag_seconds"],240)
             self.assertEqual(recovered["intake_totals"],{"staged":3})
             self.assertIsNone(recovered["error_code"])
+            caught_up=run_at(840)[0]["authors"][1]
+            self.assertEqual(caught_up["coverage_lag_seconds"],0)
+            self.assertEqual(caught_up["intake_totals"],recovered["intake_totals"])
             self.assertEqual(calls,[("bad",None),("good",None),("bad",None),("bad","stale"),
-                                    ("good",None),("bad","stale"),("bad","stale"),("bad",None)])
+                                    ("good",None),("bad","stale"),("bad","stale"),("bad",None),("bad",None)])
 
     def test_initial_backfill_seeds_rate_and_author_totals_across_pages(self):
         current=[NOW]
