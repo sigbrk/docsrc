@@ -27,6 +27,9 @@ from .base import HistoricalStep, PollBudgetExceeded, PollLimits, history_reques
 from .twitter import TwitterSettings
 
 
+FOCAL_ONLY_DETAIL="fxtwitter-timeline; historical thread unavailable"
+
+
 def _encode_blob(data: bytes) -> str:
     return base64.b64encode(data).decode("ascii")
 
@@ -112,8 +115,9 @@ class TwitterHistory:
                            (self.collection,self.actor.id,rid)).fetchone():
             receipt=self.lib.receipt(self.actor,self.collection,rid)
             if receipt.status=="saved" and self.db.execute("""SELECT 1 FROM observations
-                WHERE actor=? AND collection=? AND request_id=? AND detail=?""",
-                (self.actor.id,self.collection,rid,"fxtwitter-timeline; historical thread unavailable")).fetchone():
+                WHERE actor=? AND collection=? AND request_id=? AND detail IN (?,?,?)""",
+                (self.actor.id,self.collection,rid,FOCAL_ONLY_DETAIL,
+                 FOCAL_ONLY_DETAIL+"; type=post",FOCAL_ONLY_DETAIL+"; type=reply")).fetchone():
                 state["focal_only"]=state.get("focal_only",0)+1
             self._settle(state,"saved" if receipt.status=="saved" else "existing")
             return True
@@ -203,7 +207,7 @@ class TwitterHistory:
                     # to an unverified oEmbed excerpt or a permanently
                     # stalled job. The shared producer labels partial coverage.
                     packet=produce(replace(request,tweet_thread=False),tweet_transport=transport,tweet_replay=True)
-                    packet=replace(packet,provenance=replace(packet.provenance,detail="fxtwitter-timeline; historical thread unavailable"))
+                    packet=replace(packet,provenance=replace(packet.provenance,detail=FOCAL_ONLY_DETAIL))
                     focal_only=True
                 else:
                     return ("need",{"url":need.url,"limit":need.limit})
@@ -238,6 +242,7 @@ class TwitterHistory:
                 if retained>self.definition.budget.bytes:
                     raise PollBudgetExceeded("Verified timeline evidence exceeds the connector response-size budget.")
                 entry={"id":item.identity.external_id,"date":item.published_at.isoformat(),
+                    "post_type":"reply" if item.is_reply else "post",
                     "identity_digest":identity_digest(item.identity),"request":plan,
                     "blobs":{k:_encode_blob(v) for k,v in blobs.items()}}
                 entry["request_id"]=history_request_id(entry,state["pages"]+1,ordinal)
@@ -269,6 +274,9 @@ class TwitterHistory:
             return
         if phase not in {"packet","focal_packet"}:
             raise TwitterArchiveError("Unexpected historical tweet result. Resume to retry.")
+        if (post_type:=entry.get("post_type")) in ("post","reply"):
+            value=replace(value,provenance=replace(value.provenance,
+                detail=f"{value.provenance.detail}; type={post_type}"))
         receipt=self.lib.save(self.actor,IntakeRequest(history_request_id(entry),self.collection,
             AdmissionPolicy.AUTO_SAVE,value),delivery_enabled=False)
         if phase=="focal_packet" and receipt.status=="saved":

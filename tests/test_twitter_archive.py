@@ -187,6 +187,21 @@ class TwitterHistoryTest(unittest.TestCase):
             job=self.step(s)
             self.assertEqual(job["status"],"completed",job)
             self.assertEqual(len(self.calls),2)
+            item=s.list(LOCAL_OWNER)[0]
+            for status in (item,item["authors"][0]):
+                self.assertEqual(status["intake_totals"],{"saved":2})
+                self.assertEqual(status["intake_progress"]["discovered"],2)
+                self.assertEqual(status["acceptance"]["saved_only"],2)
+                self.assertEqual(status["acceptance"]["by_post_type"],{
+                    "post":{"discovered":1,"accepted":1},"reply":{"discovered":1,"accepted":1},
+                    "unknown":{"discovered":0,"accepted":0}})
+            self.assertEqual(item["authors"][0]["historical_saved"],2)
+            self.assertIsNone(item["authors"][0]["window_summary"])
+            # Older archive receipts predate recording the verified focal type.
+            with db:
+                db.execute("UPDATE observations SET detail='fxtwitter-timeline' WHERE observed_external_id='42'")
+            lifetime=s.overview(LOCAL_OWNER,"reference",start=None,end=0,step=1)[0]["lifetime"]
+            self.assertEqual(lifetime["acceptance"]["by_post_type"]["unknown"],{"discovered":1,"accepted":1})
             self.action(s,s.list(LOCAL_OWNER)[0],"archive_start")
             self.step(s,5)
             self.assertEqual(self.step(s)["counts"]["existing"],1)
@@ -194,6 +209,11 @@ class TwitterHistoryTest(unittest.TestCase):
             self.step(s)
             self.assertEqual(self.step(s)["counts"]["existing"],2)
             self.assertEqual(len(self.calls),4)
+            after=s.list(LOCAL_OWNER)[0]
+            # The second scan can now capture the one post past the original anchor.
+            self.assertEqual(after["authors"][0]["archive"]["counts"]["saved"],1)
+            self.assertEqual(after["acceptance"]["accepted"],3)
+            self.assertEqual(after["authors"][0]["acceptance"]["accepted"],3)
 
     def test_repeated_status_on_later_page_is_existing_not_a_second_save(self):
         with open_installation(self.root) as (i,db):

@@ -1459,22 +1459,24 @@ function confirmArchive(item,source,desired){
   button(footer,"Cancel",()=>dialog.close());
   dialog.addEventListener("close",()=>dialog.remove(),{once:true});dialog.showModal();
 }
-function archiveControls(section,item,source,desired,localBusy){
+function archiveStatus(parent,item,source){
+  const job=source.archive;
+  if(!job)return;
+  const section=statSection(parent,"Historical archival");
+  const status=job.status!=="running"?humanLabel(job.status):!item.enabled?"Waiting for connector resume":
+    job.waiting_for_quota?"Waiting for quota":job.last_error?"Waiting to retry":"Running";
+  connectorFacts(section,[["Status",status],
+    ["Archived",formatNumber(job.counts.saved)+" saved · "+formatNumber(job.counts.existing)+" already saved · "+formatNumber(job.counts.skipped)+" skipped"],
+    ...(job.oldest_at?[["Oldest processed",shortDate(job.oldest_at)]]:[]),
+    ...(job.status==="running"&&item.enabled&&(job.waiting_for_quota||job.last_error)&&Date.parse(job.due_at)>Date.now()?[["Next check",shortDate(job.due_at)]]:[])]);
+  if(job.focal_only)quietText(section,formatNumber(job.focal_only)+" "+(job.focal_only===1?"post":"posts")+" saved from verified timeline evidence because thread retrieval was unavailable.");
+  if(job.counts.skipped>(job.skipped_failed||0))quietText(section,item.definition.kind==="twitter"?"Skipped: previously removed or withdrawn posts.":"Skipped: gated posts without subscriber acquisition, or previously removed sources.");
+  if(job.skipped_failed)quietText(section,formatNumber(job.skipped_failed)+" failed "+(job.skipped_failed===1?"post":"posts")+" skipped manually.");
+  if(job.last_error)quietText(section,connectorDiagnostic(job.last_error.code,job.last_error.detail)).classList.add("connector-author-error");
+}
+function archiveControls(tools,item,source,desired,localBusy){
   if(!Object.prototype.hasOwnProperty.call(source,"archive"))return;
   const job=source.archive;
-  if(job){
-    const status=job.status!=="running"?humanLabel(job.status):!item.enabled?"Waiting for connector resume":
-      job.waiting_for_quota?"Waiting for quota":job.last_error?"Waiting to retry":"Running";
-    connectorFacts(section,[["Historical archive",status],
-      ["Archived",formatNumber(job.counts.saved)+" saved · "+formatNumber(job.counts.existing)+" already saved · "+formatNumber(job.counts.skipped)+" skipped"],
-      ...(job.oldest_at?[["Oldest processed",shortDate(job.oldest_at)]]:[]),
-      ...(job.status==="running"&&item.enabled&&(job.waiting_for_quota||job.last_error)&&Date.parse(job.due_at)>Date.now()?[["Next check",shortDate(job.due_at)]]:[])]);
-    if(job.focal_only)quietText(section,formatNumber(job.focal_only)+" "+(job.focal_only===1?"post":"posts")+" saved from verified timeline evidence because thread retrieval was unavailable.");
-    if(job.counts.skipped>(job.skipped_failed||0))quietText(section,item.definition.kind==="twitter"?"Skipped: previously removed or withdrawn posts.":"Skipped: gated posts without subscriber acquisition, or previously removed sources.");
-    if(job.skipped_failed)quietText(section,formatNumber(job.skipped_failed)+" failed "+(job.skipped_failed===1?"post":"posts")+" skipped manually.");
-    if(job.last_error)quietText(section,connectorDiagnostic(job.last_error.code,job.last_error.detail)).classList.add("connector-author-error");
-  }
-  const tools=panelActions(section);
   const action=(label,name)=>{const b=button(tools,label,()=>archiveAction(item,source,name));b.disabled=!desired||localBusy;return b;};
   if(!job||["completed","cancelled"].includes(job.status)){
     const start=action(job?"Archive again":"Archive history","archive_start");
@@ -2735,8 +2737,9 @@ function reattachWatchEditor(item,member,card,header){
 const connectorAuthorFilters=new Map(),connectorAuthorOrder=new Map();
 function authorHasCoverage(author){
   // A checked-through window may legitimately be empty (e.g. From now).
-  // Keep the scheduler checkpoint but do not present it as post coverage.
-  return !!author.last_completed_end&&(author.intake_progress?.discovered??author.acceptance?.discovered??0)>0;
+  // Historical Saves contribute to collection totals, independent of live coverage.
+  const discovered=author.intake_progress?.discovered??author.acceptance?.discovered??0;
+  return !!author.last_completed_end&&discovered>(author.historical_saved||0);
 }
 function effectiveWatchPolicy(author,item){
   const definition=author.queued_addition?editableConnectorDefinition(item):item.definition;
@@ -3137,8 +3140,8 @@ function renderConnectorsContent(items,force=false){
         connectorCollectionMetrics(a,author);
         if(authorProgress||localAuthor||pending)connectorProgress(a,authorProgress,inProgress,pending);
         connectorWindowStats(a,author,item.generation+":"+author.author_url);
+        archiveStatus(a,item,author);
         const desiredAuthor=desired.settings.accounts.find(x=>x.author_url.toLowerCase()===author.author_url.toLowerCase());
-        archiveControls(a,item,author,desiredAuthor,localBusy);
         const tools=panelActions(a);
         const prioritize=button(tools,desiredAuthor?.priority?"Remove priority":"Prioritize",()=>changeAuthor(author,true));
         const priorityLimit=twitterSetting(desired.settings,"priority_author_limit");
@@ -3148,6 +3151,7 @@ function renderConnectorsContent(items,force=false){
           "Priority authors are checked first when due, using the configured priority interval or shorter ordinary minimum.";
         const pause=button(tools,desiredAuthor?.enabled?"Pause author":"Resume author",()=>changeAuthor(author));
         const poll=button(tools,"Poll now",()=>act("poll",null,author.author_url));
+        archiveControls(tools,item,author,desiredAuthor,localBusy);
         const remove=button(tools,"Remove author",()=>queuePendingAction("Removing @"+author.author_url.split("/").pop(),[a.dataset.undoKey],"author_remove",{generation:item.generation,revision:editableConnectorRevision(item),author_url:author.author_url}),"danger");
         authorEdit.dataset.unavailable=String(!desiredAuthor);pause.disabled=!desiredAuthor;
         const queuedMessages=[];
@@ -3211,7 +3215,7 @@ function renderConnectorsContent(items,force=false){
           if(channelProgress||localChannel||pending)connectorProgress(section,channelProgress,inProgress,pending);
           if(!rss)connectorCaptionQueue(section,channel,item);
           connectorWindowStats(section,channel,item.generation+":"+channel.author_url);
-          archiveControls(section,item,channel,desiredChannel,localBusy);
+          archiveStatus(section,item,channel);
         }
         if(!desiredChannel)quietText(section,"Removal queued.").classList.add("warning-text");
         else if(desiredChannel.enabled!==channel.enabled)quietText(section,desiredChannel.enabled?"Resume queued.":"Pause queued.").classList.add("warning-text");
@@ -3223,6 +3227,7 @@ function renderConnectorsContent(items,force=false){
           pause.disabled=!desiredChannel;
           const poll=button(tools,"Poll now",()=>act("poll",null,channel.author_url));
           poll.disabled=running||localBusy||item.pending_batch&&!pending;
+          archiveControls(tools,item,channel,desiredChannel,localBusy);
         }
         const remove=button(tools,"Remove "+memberNoun,()=>queuePendingAction("Removing "+(rss?channel.endpoint:youtubeChannelName(channel)),[section.dataset.undoKey],"author_remove",
           {generation:item.generation,revision:editableConnectorRevision(item),author_url:channel.author_url}),"danger");

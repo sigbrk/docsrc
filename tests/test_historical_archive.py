@@ -113,6 +113,15 @@ class ArchiveTest(unittest.TestCase):
             job = self.step(s)  # overlapping final page
             self.assertEqual(job["status"], "completed", job)
             self.assertEqual(job["counts"], {"saved": 2, "existing": 0, "skipped": 0})
+            status=s.list(LOCAL_OWNER)[0]
+            for totals in (status,status["authors"][0]):
+                self.assertEqual(totals["intake_totals"]["saved"],3)
+                self.assertEqual(totals["intake_progress"]["discovered"],3)
+                self.assertEqual(totals["acceptance"]["accepted"],3)
+                self.assertEqual(totals["acceptance"]["saved_only"],2)
+            start=int(NOW.timestamp())
+            activity=s.overview(LOCAL_OWNER,"reference",start=start,end=start+3600,step=3600)[0]["activity"][0]
+            self.assertEqual((activity["discovered"],activity["saved_only"],activity["classified"]),(3,2,0))
             self.assertEqual(db.execute("SELECT count(*) FROM documents").fetchone()[0], 2)
             self.assertIn(BODY.encode(), lib.read_artifact(LOCAL_OWNER, original_id, None, "original", "substack-post.html"))
             self.assertNotEqual(db.execute("SELECT current_version_id FROM documents WHERE id=?", (original_id,)).fetchone()[0],

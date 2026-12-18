@@ -202,12 +202,40 @@ def _candidate_delivery() -> str:
     ))"""
 
 
+def _historical_intake(kind: str, window: tuple[int,int] | None) -> tuple[str, tuple]:
+    # Confirmed archive Saves already have immutable, scoped receipts.
+    # Their saved URLs were verified against the watched author/publication
+    # and remain available after the job is replaced or cancelled.
+    if kind not in archive.PROVIDERS:
+        return "", ()
+    locator="json_extract(v.metadata,'$.source_url')"
+    boundary="/status/" if kind=="twitter" else "/p/"
+    suffix="" if kind=="twitter" else "/feed"
+    producer="native-tweet-fetch" if kind=="twitter" else "substack-archive"
+    author=f"lower(substr({locator},1,instr({locator},'{boundary}')-1))||'{suffix}'"
+    post_type="""CASE WHEN o.detail LIKE '%; type=post' THEN 'post'
+                       WHEN o.detail LIKE '%; type=reply' THEN 'reply' ELSE 'unknown' END""" if kind=="twitter" else "'unknown'"
+    within="AND unixepoch(o.observed_at)>=? AND unixepoch(o.observed_at)<?" if window else ""
+    # Start with the indexed archive actor prefix before joining receipt data.
+    return f"""UNION ALL
+        SELECT x.collection,r.actor,r.id,NULL,o.observed_at,'saved','unaccepted',
+            {author},{post_type},1,0,1
+        FROM requests r CROSS JOIN scope x
+        CROSS JOIN observations o ON (o.actor,o.collection,o.request_id)=(r.actor,r.collection,r.id)
+        CROSS JOIN versions v ON v.id=r.version_id
+        WHERE r.collection=x.collection AND r.actor GLOB 'archive-*' AND r.status='saved'
+            AND o.producer=? AND instr({locator},'{boundary}')>0
+            AND julianday(o.observed_at)>=julianday(x.created_at)
+        {within}""", (producer,*(window or ()))
+
+
 def _routed_intake(row,accounting: dict,window: tuple[int,int]|None=None) -> tuple[str,tuple]:
     """Canonical disposition projection, optionally limited to observed revisions in a time window."""
     cohort=accounting.get("review_cohort",{}).get("candidates",[])
     within="WHERE unixepoch(ci.observed_at)>=? AND unixepoch(ci.observed_at)<?" if window else ""
+    historical,historical_args=_historical_intake(json.loads(row["definition"])["kind"],window)
     sql=f"""WITH scope AS (
-        SELECT ? AS collection,? AS actor,? AS instance_id,? AS eviction_actor
+        SELECT ? AS collection,? AS actor,? AS instance_id,? AS eviction_actor,? AS created_at
     ), cohort AS (
         SELECT json_extract(value,'$[0]') AS candidate_id,json_extract(value,'$[1]') AS author_key
         FROM json_each(?)
@@ -243,19 +271,22 @@ def _routed_intake(row,accounting: dict,window: tuple[int,int]|None=None) -> tup
              OR c.id IN (SELECT candidate_id FROM automatically_forwarded)
              OR {_candidate_delivery()}
              OR (ci.disposition IN ('saved','promoted') AND
-                    {_archived_delivery("x.collection","x.actor","ci.request_id")})) AS forwarded
+                    {_archived_delivery("x.collection","x.actor","ci.request_id")})) AS forwarded,
+            0 AS historical
         FROM scope x JOIN connector_items ci ON ci.instance_id=x.instance_id
         LEFT JOIN stage_requests sr ON (sr.collection,sr.actor,sr.id)=(x.collection,x.actor,ci.request_id)
         LEFT JOIN stage_candidates c ON (c.collection,c.id)=(sr.collection,sr.candidate_id)
         LEFT JOIN cohort co ON co.candidate_id=c.id
         {within}
+        {historical}
     ), routed AS (
         SELECT *, CASE WHEN disposition IN ('duplicate','suppressed') THEN 'not_admitted'
             WHEN saved AND forwarded THEN 'saved_and_forwarded'
             WHEN saved THEN 'saved_only' WHEN forwarded THEN 'forwarded_only' ELSE review_outcome END AS outcome
         FROM items
     ) """
-    return sql,(row["collection"],"connector-"+row["generation"],row["id"],EVICTION_ACTOR,_json(cohort),*(window or ()))
+    return sql,(row["collection"],"connector-"+row["generation"],row["id"],EVICTION_ACTOR,row["created_at"],
+                _json(cohort),*(window or ()),*historical_args)
 
 
 def _intake_activity(db,row,accounting: dict,start: int,end: int,step: int) -> list[dict]:
@@ -268,12 +299,12 @@ def _intake_activity(db,row,accounting: dict,start: int,end: int,step: int) -> l
     sql,args=_routed_intake(row,accounting,(start,end))
     buckets=[Counter() for _ in range((end-start)//step)]
     for result in db.execute(sql+"""SELECT (unixepoch(s.observed_at)-?)/? AS bucket,s.outcome,count(*) AS n,
-        sum(EXISTS (SELECT 1 FROM admission_decisions d WHERE (d.collection,d.actor,d.request_id)=
+        sum(NOT s.historical AND (EXISTS (SELECT 1 FROM admission_decisions d WHERE (d.collection,d.actor,d.request_id)=
                 (s.collection,s.actor,s.request_id) AND d.proposed IS NOT NULL AND d.outcome IS NOT NULL)
             OR EXISTS (SELECT 1 FROM stage_requests r JOIN admission_decisions d
                 ON (d.collection,d.actor,d.request_id)=(r.collection,r.actor,r.id)
                 WHERE r.collection=s.collection AND r.candidate_id=s.candidate_id
-                AND d.actor LIKE 'stage-classifier-%' AND d.proposed IS NOT NULL AND d.outcome IS NOT NULL)) AS classified
+                AND d.actor LIKE 'stage-classifier-%' AND d.proposed IS NOT NULL AND d.outcome IS NOT NULL))) AS classified
         FROM routed s GROUP BY bucket,s.outcome""",(*args,start,step)):
         bucket=buckets[result["bucket"]]
         bucket[result["outcome"]]+=result["n"]
@@ -283,21 +314,27 @@ def _intake_activity(db,row,accounting: dict,start: int,end: int,step: int) -> l
             for b in buckets]
 
 
-def _acceptance(db,row,accounting: dict,totals: dict,progress: dict|None) -> tuple[dict,dict]:
+def _acceptance(db,row,accounting: dict,totals: dict,progress: dict|None) -> tuple[dict,dict,int,Counter]:
     """Count each discovered item revision once, independent of review sample size."""
     # Legacy review cohort evidence is only used for missing author attribution.
     memberships={key:state["created_at"] for key,state in accounting.get("author_schedule",{}).items()}
     sql,args=_routed_intake(row,accounting)
-    groups=db.execute(sql+"""    SELECT s.author_key,s.outcome,s.post_type,count(*) AS total,
-        sum(CASE WHEN s.observed_at>=m.value THEN 1 ELSE 0 END) AS current_count,
-        sum(CASE WHEN s.observed_at>=m.value AND s.disposition IN ('saved','promoted') THEN 1 ELSE 0 END) AS current_direct_saved,
-        sum(CASE WHEN s.observed_at>=m.value AND s.disposition='transient' THEN 1 ELSE 0 END) AS current_direct_forwarded
-    FROM routed s LEFT JOIN json_each(?) m ON m.key=s.author_key
-    GROUP BY s.author_key,s.outcome,s.post_type""",(*args,_json(memberships))).fetchall()
+    groups=db.execute(sql+""", attributed AS (
+        SELECT s.*,CASE WHEN s.historical THEN julianday(s.observed_at)>=julianday(m.value)
+                       ELSE s.observed_at>=m.value END AS current_member
+        FROM routed s LEFT JOIN json_each(?) m ON m.key=s.author_key
+    ) SELECT author_key,outcome,post_type,count(*) AS total,sum(historical) AS archived,
+        count(*) FILTER (WHERE current_member) AS current_count,
+        count(*) FILTER (WHERE current_member AND historical) AS current_archived,
+        count(*) FILTER (WHERE current_member AND NOT historical AND disposition IN ('saved','promoted')) AS current_direct_saved,
+        count(*) FILTER (WHERE current_member AND disposition='transient') AS current_direct_forwarded
+    FROM attributed GROUP BY author_key,outcome,post_type""",(*args,_json(memberships))).fetchall()
     all_counts=Counter()
     recorded={}
     typed=Counter()
     typed_authors={}
+    archived=0
+    author_archived=Counter()
     for group in groups:
         outcome=group["outcome"]
         all_counts[outcome]+=group["total"]
@@ -312,7 +349,9 @@ def _acceptance(db,row,accounting: dict,totals: dict,progress: dict|None) -> tup
         current[outcome]+=group["current_count"]
         current["direct_saved"]+=group["current_direct_saved"]
         current["direct_forwarded"]+=group["current_direct_forwarded"]
-    aggregate={**_outcome_counts(all_counts),"discovered":_intake_progress(totals,progress)["discovered"],"unattributed":0}
+        archived+=group["archived"]
+        author_archived[group["author_key"]]+=group["current_archived"]
+    aggregate={**_outcome_counts(all_counts),"discovered":_intake_progress(totals,progress)["discovered"]+archived,"unattributed":0}
     # Outstanding frozen entries are discovered but not accepted yet.
     if progress:
         for kind,number in progress.get("pending_types",{}).items():
@@ -332,14 +371,14 @@ def _acceptance(db,row,accounting: dict,totals: dict,progress: dict|None) -> tup
         missing_saved=max(0,counts.get("saved",0)+counts.get("promoted",0)-current["direct_saved"])
         missing_forwarded=max(0,counts.get("transient",0)-current["direct_forwarded"])
         expected=sum(counts.get(k,0) for k in ("saved","promoted","transient","staged","filtered","discarded"))
-        known=sum(current[k] for k in (*_ACCEPTANCE_KEYS,*_REVIEW_KEYS,"unaccepted"))
+        known=sum(current[k] for k in (*_ACCEPTANCE_KEYS,*_REVIEW_KEYS,"unaccepted"))-author_archived[key]
         current["saved_only"]+=missing_saved
         current["forwarded_only"]+=missing_forwarded
         authors[key]={**_outcome_counts(current),"unattributed":max(0,expected-known)}
         if twitter:
             discovered=_intake_progress(counts,progress if progress and progress.get("author_key")==key else None)["discovered"]
-            authors[key]["by_post_type"]=_post_type_counts(typed_authors.get(key,Counter()),discovered,authors[key]["accepted"])
-    return aggregate,authors
+            authors[key]["by_post_type"]=_post_type_counts(typed_authors.get(key,Counter()),discovered+author_archived[key],authors[key]["accepted"])
+    return aggregate,authors,archived,author_archived
 
 
 def _post_type_counts(counts,discovered: int,accepted: int) -> dict:
@@ -520,7 +559,10 @@ class Scheduler:
                         for entry in plan["items"] if entry["item_key"] not in settled]
             progress.update(completed=sum(counts.values()),total=len(keys)+plan["replayed"],counts=dict(counts),author_key=plan.get("author"))
         classification,author_classification=classifier.source_counts(self.db,row["collection"],"connector-"+row["generation"])
-        acceptance,author_acceptance=_acceptance(self.db,row,accounting,totals,progress if ready else None)
+        acceptance,author_acceptance,archived,author_archived=_acceptance(
+            self.db,row,accounting,totals,progress if ready else None)
+        if archived:
+            totals["saved"]=totals.get("saved",0)+archived
         extra={}
         waiting_total=0
         if definition["kind"] in ws.WATCH_KINDS:
@@ -547,6 +589,10 @@ class Scheduler:
                 late=max(0,int((now-anchor).total_seconds())-target) if account.enabled and row["enabled"] else 0
                 author_progress=dict(progress) if selected==key and (active or ready) else None
                 author_totals=attribution.get(key,{})
+                historical_saved=author_archived[key]
+                if historical_saved:
+                    author_totals={**author_totals,"saved":author_totals.get("saved",0)+historical_saved}
+                    removed["saved"]-=historical_saved
                 # Ready items have already left the prospective caption queue;
                 # use that cursor, not the old committed queue, to avoid counting
                 # the same upload twice on retry or during partial admission.
@@ -577,7 +623,8 @@ class Scheduler:
                     "discovery":state.get("discovery",{}),
                     "coverage_lag_seconds":_coverage_lag(state["last_completed_end"],now),
                     "progress":author_progress,
-                    **({"archive":self.archives.view(row["id"],key)} if definition["kind"] in archive.PROVIDERS else {}),
+                    **({"archive":self.archives.view(row["id"],key),"historical_saved":historical_saved}
+                       if definition["kind"] in archive.PROVIDERS else {}),
                     "pending_batch":bool(ready and selected==key),"overdue_seconds":late,
                     "coverage_target_seconds":target,"coverage_anchor":state["last_completed_end"] or state["created_at"]})
             extra={"authors":authors,"classifier_revision":policy_revision,
