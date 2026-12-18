@@ -136,7 +136,7 @@ async function assertArchiveHttpInspector(page,publication){
   const statusPath="**/collections/reference/connectors/status",opsPath="**/collections/reference/operations";
   const errorPath="**/collections/reference/connectors/errors/"+id;
   const record={id,at,kind:"substack",lane:"archive",status:400,host:"fixture.substack.com",
-    source:"fixture.substack.com",endpoint:"/api/v1/archive",offset:0,limit:50,sort:"new",
+    source:"fixture.substack.com",endpoint:"/api/v1/archive",offset:0,sort:"new",
     subscriber_request:true,content_type:"application/json",body_json:body};
   let recorded=false,jobId;
   const failure=()=>({code:"http_400",detail:"HTTP 400",...(recorded?{at,response_id:id,phase:"request"}:{})});
@@ -189,7 +189,8 @@ async function assertArchiveHttpInspector(page,publication){
     await dialog.waitFor();
     await dialog.getByText("GET fixture.substack.com/api/v1/archive",{exact:true}).waitFor();
     await dialog.getByText("Subscriber session",{exact:true}).waitFor();
-    await dialog.getByText("50",{exact:true}).waitFor();
+    await dialog.getByText("Offset",{exact:true}).waitFor();
+    assert.equal(await dialog.getByText("Limit",{exact:true}).count(),0);
     const response=dialog.locator('pre[aria-label="JSON response body"]');
     assert.equal(await response.locator("code").textContent(),body);
     assert.equal(await response.locator("script").count(),0);

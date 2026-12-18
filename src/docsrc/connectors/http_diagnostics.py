@@ -62,7 +62,7 @@ def http_failure(error, provider, source_key, lane, at, *, request_url=None, aut
             result["endpoint"] = request.path
             query = ARCHIVE_QUERY.fullmatch(request.query)
             if query:
-                result.update(sort="new", offset=int(query[1]) if query[1] else 0, limit=int(query[2]))
+                result.update(sort="new", offset=int(query[1]) if query[1] else 0)
         elif request.path.startswith("/api/v1/posts/"):
             result["endpoint"] = "/api/v1/posts/{slug}"
         elif request.path == "/feed":
