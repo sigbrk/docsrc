@@ -131,12 +131,13 @@ async function assertConnectorFilters(group,plural){
 }
 
 async function assertConsumerDeliveryControls(page,cli,root,origin){
+  const collection=["--collection","reference"];
   const file=path.join(root,"manual-consumer-forward.md");
   fs.writeFileSync(file,"# Consumer audit fixture\n\nSaved before this subscription exists.\n");
-  const saved=cli("add",file);
-  const sub=cli("consumers","create","manual-forward-feed","--backfill","from_now","--filter","relevant");
+  const saved=cli(...collection,"add",file);
+  const sub=cli(...collection,"consumers","create","manual-forward-feed","--backfill","from_now","--filter","relevant");
   const base=origin+"/api/v2/delivery/"+sub.id;
-  const token=cli("consumers","token",sub.id).token;
+  const token=cli(...collection,"consumers","token",sub.id).token;
   const headers={Authorization:"Bearer "+token,"Content-Type":"application/json"};
   const caps=await fetch(base+"/capabilities",{headers});
   assert.equal(caps.status,200);
@@ -182,13 +183,13 @@ async function assertConsumerDeliveryControls(page,cli,root,origin){
   const undo=page.locator('#undo-actions .undo-action[aria-label="Deleting feed '+sub.name+'"]').getByRole("button",{name:"Undo",exact:true});
   await remove.click();
   await undo.click();
-  assert.equal(cli("consumers","list").items.some(item=>item.id===sub.id),true);
+  assert.equal(cli(...collection,"consumers","list").items.some(item=>item.id===sub.id),true);
   await page.clock.install();
   await remove.click();
   await undo.waitFor();
   await page.clock.fastForward(31000);
   await feed.waitFor({state:"detached"});
-  assert.equal(cli("consumers","list").items.some(item=>item.id===sub.id),false);
+  assert.equal(cli(...collection,"consumers","list").items.some(item=>item.id===sub.id),false);
   assert.equal((await fetch(base+"/capabilities",{headers})).status,401);
 }
 
