@@ -122,7 +122,7 @@ class ArchiveTest(unittest.TestCase):
                                         (active["id"],)).fetchone()[0], 0)
             self.assertNotIn("never-retain", db.execute("SELECT state FROM connector_archives").fetchone()[0])
             # Subsequent RSS with a different GUID must not duplicate/downgrade.
-            self.rss = preview_feed(f"<p>{PREVIEW}</p>", key="new-guid")
+            self.rss = preview_feed(f"<p>{PREVIEW}</p><a href='{POST}'>Read more</a>", key="new-guid")
             self.calls.clear()
             current = s.list(LOCAL_OWNER)[0]
             result = s.poll(LOCAL_OWNER, current["id"])
@@ -130,6 +130,19 @@ class ArchiveTest(unittest.TestCase):
             self.assertEqual(self.calls, [A])
             self.assertEqual(db.execute("SELECT count(*) FROM documents").fetchone()[0], 2)
             self.assertIn(BODY.encode(), lib.read_artifact(LOCAL_OWNER, original_id, None, "original", "substack-post.html"))
+            # A changed access marker can signal a public/paid transition;
+            # one successful verification is enough if the body and access
+            # are actually unchanged.
+            saved_version=db.execute("SELECT current_version_id FROM documents WHERE id=?",(original_id,)).fetchone()[0]
+            self.rss=preview_feed(f"<p>{PREVIEW}</p>",key="new-guid")
+            self.calls.clear()
+            self.assertIsNone(s.poll(LOCAL_OWNER,current["id"])["error_code"])
+            self.assertEqual(self.calls,[A,"authenticated:"+HOME+"/api/v1/posts/example"])
+            self.assertEqual(db.execute("SELECT current_version_id FROM documents WHERE id=?",(original_id,)).fetchone()[0],saved_version)
+            self.assertEqual(db.execute("SELECT count(*) FROM consumer_deliveries WHERE subscription_id=?",(active["id"],)).fetchone()[0],0)
+            self.calls.clear()
+            self.assertIsNone(s.poll(LOCAL_OWNER,current["id"])["error_code"])
+            self.assertEqual(self.calls,[A])
 
     def test_paid_skip_pause_resume_and_cancel(self):
         with open_installation(self.state) as (i, db):
@@ -611,6 +624,61 @@ class ArchiveTest(unittest.TestCase):
             self.assertNotEqual(current["id"],old["id"])
             self.assertNotIn("substack/paid",json.loads(current["metadata"])["tags"])
             self.assertNotIn("substack/subscriber-acquired",json.loads(current["metadata"])["tags"])
+
+    def test_archive_only_public_article_preserves_first_live_revisions(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);s=self.scheduler(lib)
+            self.archive_records=[{**self.entry(42,"example","everyone",1),"title":"Example post"}]
+            self.rss=b"<rss><channel></channel></rss>"
+            self.paid_response=response(audience="everyone")
+            def public_get(url,size,host):
+                if url.endswith("/example"):
+                    self.calls.append(url)
+                    return self.paid_response
+                return self.get(url,size,host)
+            s.get=public_get
+            item=self.configure(s,subscriber=False)
+            self.assertIsNone(s.poll(LOCAL_OWNER,item["id"])["error_code"])
+            self.action(s,s.list(LOCAL_OWNER)[0],"archive_start")
+            self.step(s,0);self.step(s,5)
+            original=db.execute("SELECT id,current_version_id FROM documents").fetchone()
+            self.rss=preview_feed(f"<p>{BODY}</p>")
+            self.calls.clear()
+            self.assertIsNone(s.poll(LOCAL_OWNER,item["id"])["error_code"])
+            self.assertEqual(self.calls,[A])
+            # A free article edited to remove its ending is not a preview.
+            shorter=" ".join(BODY.split()[:-5])
+            self.paid_response=response(shorter,audience="everyone",wordcount=len(shorter.split()))
+            self.rss=preview_feed(f"<p>{shorter}</p>",key="shorter")
+            self.assertIsNone(s.poll(LOCAL_OWNER,item["id"])["error_code"])
+            current=db.execute("SELECT id,current_version_id FROM documents").fetchone()
+            self.assertEqual(current["id"],original["id"])
+            self.assertNotEqual(current["current_version_id"],original["current_version_id"])
+            self.assertIn(shorter.encode(),lib.read_artifact(LOCAL_OWNER,current["id"],None,"original","substack-post.html"))
+
+    def test_archive_only_article_title_revision_with_same_body(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);s=self.scheduler(lib)
+            self.archive_records=[{**self.entry(42,"example","everyone",1),"title":"Example post"}]
+            self.rss=b"<rss><channel></channel></rss>"
+            self.paid_response=response(audience="everyone")
+            def public_get(url,size,host):
+                if url.endswith("/example"):
+                    self.calls.append(url)
+                    return self.paid_response
+                return self.get(url,size,host)
+            s.get=public_get
+            item=self.configure(s,subscriber=False)
+            self.assertIsNone(s.poll(LOCAL_OWNER,item["id"])["error_code"])
+            self.action(s,s.list(LOCAL_OWNER)[0],"archive_start")
+            self.step(s,0);self.step(s,5)
+            original=db.execute("SELECT id,current_version_id FROM documents").fetchone()
+            self.rss=preview_feed(f"<p>{BODY}</p>").replace(b"<title>Example post</title>",b"<title>Revised title</title>")
+            self.assertIsNone(s.poll(LOCAL_OWNER,item["id"])["error_code"])
+            current=db.execute("SELECT d.id,d.current_version_id,v.metadata FROM documents d JOIN versions v ON v.id=d.current_version_id").fetchone()
+            self.assertEqual(current["id"],original["id"])
+            self.assertNotEqual(current["current_version_id"],original["current_version_id"])
+            self.assertEqual(json.loads(current["metadata"])["title"],"Revised title")
 
     def test_archived_free_article_can_receive_verified_public_updates(self):
         with open_installation(self.state) as (i,db):

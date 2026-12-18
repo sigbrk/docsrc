@@ -375,6 +375,14 @@ def _previous_feed_item(scheduler,actor,source,collection):
     return None
 
 
+def _previous_archive_record(scheduler,actor,source,collection):
+    if scheduler.db.execute("""SELECT 1 FROM artifacts WHERE version_id=?
+        AND role='provider_record' AND name='substack-archive-record.json'""",(source["current_version_id"],)).fetchone():
+        return json.loads(scheduler.library.read_artifact(actor,source["id"],source["current_version_id"],
+                          "provider_record","substack-archive-record.json",collection))
+    return None
+
+
 def _changed_preview(scheduler,actor,source,item,canonical,collection):
     # A new RSS GUID or tracking link alone is not an article change.
     current=next((asset for asset in item.input.assets
@@ -390,17 +398,33 @@ def _changed_preview(scheduler,actor,source,item,canonical,collection):
     # the different retrieval format.
     full=scheduler.library.read_artifact(actor,source["id"],source["current_version_id"],
                 "original","substack-post.html",collection).decode()
-    title=json.loads(scheduler.db.execute("SELECT metadata FROM versions WHERE id=?",
-                        (source["current_version_id"],)).fetchone()[0])["title"]
-    return latest[0][0]!=title or bool(latest[1] and not " ".join(plain_html(full).split()).startswith(latest[1]))
+    record=_previous_archive_record(scheduler,actor,source,collection)
+    old=json.loads(scheduler.db.execute("SELECT metadata FROM versions WHERE id=?",
+                        (source["current_version_id"],)).fetchone()[0])
+    title=record["title"] if record is not None else old["title"]
+    gated=(record["audience"] in GATED_AUDIENCES if record is not None else
+           "substack/subscriber-acquired" in old["tags"])
+    text=" ".join(plain_html(full).split())
+    # A shortened public article is a real revision, not a gated preview.
+    # When a gated article has no marker, revalidate once rather than
+    # assuming the public prefix still represents a subscriber-only post.
+    changed=(not latest[2] or not text.startswith(latest[1])) if gated else (latest[2] or latest[1]!=text)
+    return latest[0][0]!=title or changed
 
 
 def _changed_article_metadata(scheduler,actor,source,item,collection):
     # Compare provider metadata, not a user-corrected title or the different
     # metadata format of an archive-only article's first live observation.
     previous=_previous_feed_item(scheduler,actor,source,collection)
-    if previous is not None and _provider_metadata(_details(previous)[0])!=_provider_metadata(item.metadata):
-        return True
+    if previous is not None:
+        if _provider_metadata(_details(previous)[0])!=_provider_metadata(item.metadata):
+            return True
+    else:
+        record=_previous_archive_record(scheduler,actor,source,collection)
+        # Title is directly comparable across listing and RSS. Byline and
+        # publication-time formats can differ on the first RSS observation.
+        if record is not None and record["title"]!=item.metadata.title:
+            return True
     old=json.loads(scheduler.db.execute("SELECT metadata FROM versions WHERE id=?",
         (source["current_version_id"],)).fetchone()[0])
     labels={"substack/subscriber-acquired","substack/paid"}
