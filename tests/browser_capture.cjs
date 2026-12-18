@@ -1829,8 +1829,18 @@ async function assertConnectorPanels(group,watchList){
     assert.equal(await reviewRow.locator("footer").getByRole("link",{name:"Download original note",exact:true}).count(),1);
     // Reauthenticate on the next explicit review refresh; source content
     // is never hidden to trigger a read.
-    await page.context().clearCookies();
-    await page.getByRole("button",{name:"Refresh review queue",exact:true}).click();
+    const previousReviewRow=await reviewRow.elementHandle();
+    const refreshPattern=/\/index\/reviews\?/;
+    let releaseRefresh;
+    const heldRefresh=new Promise(resolve=>{releaseRefresh=resolve;});
+    await page.route(refreshPattern,async route=>{await heldRefresh;await route.continue();},{times:1});
+    try{
+      await page.context().clearCookies();
+      const refreshRequested=page.waitForRequest(refreshPattern);
+      await page.getByRole("button",{name:"Refresh review queue",exact:true}).click();
+      await refreshRequested;
+      assert.equal(await previousReviewRow.evaluate(row=>row.isConnected&&!!row.closest("[inert]")),true);
+    }finally{releaseRefresh();}
     if(!trusted){
       await page.getByLabel("Access token").waitFor({state:"visible"});
       await page.getByLabel("Access token").fill(owner.token);
@@ -1838,6 +1848,10 @@ async function assertConnectorPanels(group,watchList){
       await page.locator("#status").filter({hasText:"Signed in."}).waitFor();
       await page.getByRole("button",{name:"Refresh review queue",exact:true}).click();
     }
+    // The old preview stays visible while the queue refresh is in flight.
+    // Wait for the replacement before opening its inline editor.
+    await waitUntil(async()=>!await previousReviewRow.evaluate(row=>row.isConnected),"review queue refresh");
+    await previousReviewRow.dispose();
     await sourcePreview.filter({hasText:"A staged browser input"}).waitFor();
     assert.equal(await page.locator("#status").filter({hasText:"authentication required"}).count(),0);
     // Inline rename preserves the provisional definition and all assignments.

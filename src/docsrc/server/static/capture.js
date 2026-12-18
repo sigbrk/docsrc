@@ -6377,6 +6377,7 @@ function metadataForm(record){
 // executed by the server's existing bounded worker, never in the browser.
 let indexState, indexFormRevision=0, indexTopics=[], indexSignature, indexPollBusy=false;
 let indexTopicRevision=null,reviewRevision=null,reviewOffset=0,reviewNext=null,reviewLoaded=false,reviewDirty=false;
+let reviewLoad=0;
 let reviewPreviews=[],reviewPreviewBusy=false;
 let reviewModeRevision=null,reviewSavedMode=null;
 const reviewSelected=new Map();
@@ -7675,22 +7676,35 @@ document.addEventListener("visibilitychange",()=>{
 });
 
 async function reviewPanel(offset=0) {
+  const panel=field("semantic-review-documents"),load=++reviewLoad;
   const scope=field("semantic-review-scope").value;
   const params=new URLSearchParams({limit:"20",offset:String(offset),pending:scope==="0"?"0":"1",
     reindex:scope==="reindex"?"1":"0",query:field("semantic-review-query").value.trim()});
-  let data=await call(indexEndpoint("reviews")+"?"+params);
-  // Keep the full taxonomy and the review list on one revision. An editor
-  // holding an earlier revision is fenced even if a poll updates the cache.
-  if(indexTopicRevision!==data.revision||indexState?.taxonomy_revision!==data.revision){
-    await indexStatus();await taxonomyPanel();
+  // Keep the current previews visible, but prevent edits to rows an active
+  // refresh is about to replace.
+  panel.inert=true;panel.setAttribute("aria-busy","true");
+  let data;
+  try{
     data=await call(indexEndpoint("reviews")+"?"+params);
-    if(indexTopicRevision!==data.revision||indexState.taxonomy_revision!==data.revision)throw Error("Index changed during review load; refresh again.");
+    if(load!==reviewLoad)return;
+    // Keep the taxonomy and review list on the same revision.
+    if(indexTopicRevision!==data.revision||indexState?.taxonomy_revision!==data.revision){
+      await indexStatus();await taxonomyPanel();
+      data=await call(indexEndpoint("reviews")+"?"+params);
+      if(indexTopicRevision!==data.revision||indexState?.taxonomy_revision!==data.revision)throw Error("Index changed during review load; refresh again.");
+    }
+  }catch(error){
+    if(load===reviewLoad)throw error;
+    return;
+  }finally{
+    if(load===reviewLoad){panel.inert=false;panel.removeAttribute("aria-busy");}
   }
+  if(load!==reviewLoad)return;
   reviewRevision=data.revision;reviewOffset=offset;reviewNext=data.next_offset;reviewLoaded=true;reviewDirty=false;
   updateReviewStatus({...indexState,...data,taxonomy_revision:data.revision});
   matchCount("semantic-review-match-count",data.total);
   reviewSelected.clear();updateReviewBulk();
-  const panel=field("semantic-review-documents");panel.replaceChildren();reviewPreviews=[];
+  panel.replaceChildren();reviewPreviews=[];
   for(const item of data.items){
     const row=append(panel,"section",""),tags=new Set(item.reindex?item.pending:[...item.approved,...item.pending]);row.className="review-document";
     const summaryDraft=item.reindex?{selected:"proposed",before:item.reindex.before_summary,proposed:item.reindex.proposed_summary}:null;
