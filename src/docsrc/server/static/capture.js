@@ -2938,9 +2938,18 @@ const authorFilters=[
   ["behind","Behind coverage","Coverage lag exceeds twice the current poll interval or 15 minutes, whichever is greater",
     (a,item)=>item.enabled&&a.enabled&&authorHasCoverage(a)&&a.coverage_lag_seconds!=null&&a.coverage_lag_seconds>Math.max(900,2*(a.interval_seconds||0))],
   ["failed","Poll failed","Unresolved poll error",a=>!!a.error_code],
-  ["review","Awaiting review","At least one item awaiting review",a=>a.acceptance?.pending_review>0],
+  ["review","Awaiting review","At least one item from this author is pending in Staging’s review workflow",a=>a.acceptance?.pending_review>0],
   ["first","No coverage yet","Authors without a completed window or without discovered posts",a=>!authorHasCoverage(a)]
 ];
+function authorFilterHelp(help,settings){
+  return typeof help==="function"?help(settings):help;
+}
+function authorFilterBadges(heading,filters,settings,status){
+  const tones={priority:"neutral",signal:"good",noise:"warn",behind:"warn",failed:"danger",review:"warn",first:"neutral"};
+  for(const [key,label,help] of filters){
+    if(tones[key]&&label!==status)badge(heading,label,tones[key]).title=authorFilterHelp(help,settings);
+  }
+}
 function authorSignal(a,preferences=authorSignalSettings()){
   const c=a.acceptance||{},accepted=c.accepted||0;
   const resolved=accepted+(c.discarded||0)+(c.set_aside||0);
@@ -3261,11 +3270,28 @@ function renderConnectorsContent(items,force=false){
       filterBar.setAttribute("role","group");filterBar.setAttribute("aria-label","Filter monitored authors");
       const selectedFilter=authorFilters.find(f=>f[0]===connectorAuthorFilters.get(item.generation))||authorFilters[0];
       const signalSettings=authorSignalSettings();
+      const queuedAuthors=desired.settings.accounts.filter(x=>!item.authors.some(a=>a.author_url.toLowerCase()===x.author_url.toLowerCase()))
+        .map(a=>({...a,queued_addition:true}));
+      const authors=[...item.authors,...queuedAuthors];
+      const counts=new Map(authorFilters.map(([key])=>[key,0]));
+      const matches=new Map(authors.map(author=>{
+        const filters=authorFilters.filter(([key,,,predicate])=>{
+          if(!predicate(author,item,signalSettings))return false;
+          counts.set(key,counts.get(key)+1);
+          return true;
+        });
+        return [author,filters];
+      }));
       for(const [key,label,help] of authorFilters){
         const control=button(filterBar,label,()=>{
           connectorAuthorFilters.set(item.generation,key);renderConnectors(connectorItems,true);
         },"quiet");
-        control.title=typeof help==="function"?help(signalSettings):help;
+        const count=counts.get(key),detail=authorFilterHelp(help,signalSettings);
+        const counter=append(control,"span",formatNumber(count));
+        counter.className="nav-count library-count author-filter-count";
+        counter.setAttribute("aria-hidden","true");
+        control.title=detail+" · "+formatNumber(count)+(count===1?" matching author":" matching authors");
+        control.setAttribute("aria-description",control.title);
         control.setAttribute("aria-pressed",String(selectedFilter[0]===key));
       }
       const orderLabel=append(filterBar,"label","Sort");orderLabel.className="author-order";
@@ -3283,17 +3309,15 @@ function renderConnectorsContent(items,force=false){
         const {header:authorHeader,identity:heading}=panelHeading(a,"@"+queued.author_url.split("/").pop());
         badge(heading,"Addition queued","warn");
         watchRoutingBadge(heading,queued,item);
-        if(queued.priority)badge(heading,"Priority","neutral");
+        authorFilterBadges(heading,matches.get(queued),signalSettings);
         watchEditControl(item,queued,a,authorHeader);
         const tools=panelActions(a);
         const remove=button(tools,"Remove author",()=>queuePendingAction("Removing @"+queued.author_url.split("/").pop(),[a.dataset.undoKey],"author_remove",{generation:item.generation,revision:editableConnectorRevision(item),author_url:queued.author_url}),"danger");
         remove.disabled=desired.settings.accounts.length<=1;
         reattachWatchEditor(item,queued,a,authorHeader);
       }
-      const queuedAuthors=desired.settings.accounts.filter(x=>!item.authors.some(a=>a.author_url.toLowerCase()===x.author_url.toLowerCase()))
-        .map(a=>({...a,queued_addition:true}));
-      for(const author of orderAuthors([...item.authors,...queuedAuthors],order.value)){
-        if(!selectedFilter[3](author,item,signalSettings)&&!authorDrafts.has(authorDraftKey(item,author.author_url)))continue;
+      for(const author of orderAuthors(authors,order.value)){
+        if(!matches.get(author).includes(selectedFilter)&&!authorDrafts.has(authorDraftKey(item,author.author_url)))continue;
         if(author.queued_addition){renderQueuedAuthor(author);continue;}
         const a=append(author.enabled?group:pausedGroup,"section","");a.className="watched-author";
         a.dataset.author=author.author_url;a.dataset.undoKey="author:"+item.generation+":"+author.author_url;
@@ -3314,7 +3338,7 @@ function renderConnectorsContent(items,force=false){
           backfill?["Backfilling","neutral"]:!author.last_attempt?["Awaiting first poll","neutral"]:["Monitoring","good"];
         badge(heading,status,tone);
         watchRoutingBadge(heading,author,item);
-        if(author.priority)badge(heading,"Priority","neutral");
+        authorFilterBadges(heading,matches.get(author),signalSettings,status);
         if(author.monitoring_reason)append(a,"p",author.monitoring_reason).className="monitoring-reason";
         const context=[(author.initial_mode==="backfill"?"Backfill "+author.backfill_days+" days":humanLabel(author.initial_mode)),
           "Every "+Math.round(author.interval_seconds/60*10)/10+" min"];
@@ -4572,6 +4596,10 @@ async function selectAllStage(){
   }finally{stageActionBusy=false;syncStageSelection();}
 }
 const stageCards=new Map();
+const stageFooterResize=new ResizeObserver(entries=>{
+  for(const {target} of entries)
+    target.parentElement?.style.setProperty("--stage-footer-height",target.offsetHeight+"px");
+});
 function setStageView(view){
   if(!["inbox","filtered","all","audit"].includes(view))return;
   const changed=stageView!==view;
@@ -4590,7 +4618,7 @@ function setStageView(view){
   if(activePage==="staging-page")rememberNavigation();
   if(changed){
     stageGeneration++;stagePending=false;stageOffset=0;
-    selectedStage.clear();stageCards.clear();syncStageSelection();
+    selectedStage.clear();stageFooterResize.disconnect();stageCards.clear();syncStageSelection();
     field("results").replaceChildren();resetStagePagination();field("staging-capacity").textContent="";
   }
 }
@@ -4752,7 +4780,8 @@ function forwardingMessage(receipt){
     "Queued for "+count+" matching "+(count===1?"subscription.":"subscriptions.");
 }
 function tweetHasMedia(item){
-  return !!item.tweet_preview?.has_media||!!item.outputs?.some(o=>o.has_media||o.artifacts?.some(a=>a.role==="media"));
+  return !!item.tweet_preview?.has_media||!!item.images?.length||
+    !!item.outputs?.some(o=>o.has_media||o.artifacts?.some(a=>a.role==="media"));
 }
 // Shared badges report the same receipt facts in Staging and Classifier audit.
 function deliveryStatuses(delivery,expected=false){
@@ -5048,6 +5077,7 @@ function stageCard(item){
   if(tweet)showTweetPreview(body,tweet);
   showAdmissionAssessment(row,item);
   const footer=append(row,"footer","");footer.className="source-card-footer stage-card-actions";
+  stageFooterResize.observe(footer);
   const card={item,row,body,footer,titleRow,state:awaitingAcquisition(item)?"waiting":"queued"};
   if(card.state==="waiting")quietText(body,"Acquisition is pending. The acquired text will appear here when ready.");
   else if(!tweet)quietText(body,"Loading source…");
@@ -5239,6 +5269,8 @@ async function list(offset=0,refresh=false){
           const card=refresh&&same?old:stageCard(item);
           stageCards.set(item.candidate_id,card);rows.push(card.row);
         }
+        if(!appendPage)for(const [id,card] of previous)
+          if(stageCards.get(id)!==card)stageFooterResize.unobserve(card.footer);
         if(appendPage)panel.append(...rows);else panel.replaceChildren(...rows);
         if(!panel.children.length)emptyState(panel,(stageSourceScope||Object.values(stageApplied).some(Boolean))?"No candidates match this search.":
           view==="filtered"?"No items set aside.":view==="inbox"?"Inbox is empty. Check Set aside for deferred items.":"No staging history.");
@@ -5421,7 +5453,9 @@ function removeDiscardedCard(id){
   stageGeneration++;stageListBusy=false;
   preserveViewport(()=>{
     selectedStage.delete(id);
-    stageCards.get(id)?.row.remove();stageCards.delete(id);updateBulk();
+    const card=stageCards.get(id);
+    if(card){stageFooterResize.unobserve(card.footer);card.row.remove();}
+    stageCards.delete(id);updateBulk();
   });
 }
 function discardLabel(count){return "Discarding "+count+" "+(count===1?"item":"items");}
@@ -5542,6 +5576,44 @@ async function runStageAction(card,item,action,label,key,media=null,labels=null)
     syncStageSelection();
   }
 }
+function showStagedImages(parent,item,output){
+  const images=(item.images||[]).filter(image=>image.output===output);
+  if(!images.length)return;
+  const gallery=append(parent,"div","");gallery.className="stage-images";
+  const endpoint="/api/v2/staging/"+item.candidate_id+"/image";
+  for(const [index,image] of images.entries()){
+    const slot=append(gallery,"div","");slot.className="stage-image";
+    const source=scopedPath(endpoint+"?"+new URLSearchParams({revision:String(item.revision),image:image.id}));
+    function show(){
+      slot.replaceChildren();
+      const preview=append(slot,"img","");
+      preview.alt="Staged image "+(index+1);
+      preview.loading="lazy";
+      preview.decoding="async";
+      preview.onerror=()=>{
+        if(preview.isConnected)slot.textContent="Image preview unavailable.";
+      };
+      preview.src=source;
+    }
+    if(image.ready){show();continue;}
+    const control=button(slot,"Load image",async()=>{
+      control.disabled=true;
+      control.textContent="Loading image…";
+      message.textContent="";
+      try{
+        await call(endpoint,{revision:item.revision,image:image.id});
+        if(slot.isConnected)preserveViewport(show);
+      }catch(error){
+        message.textContent=error.message;
+        control.textContent="Retry image";
+        control.setAttribute("aria-label","Retry image "+(index+1));
+        control.disabled=false;
+      }
+    },"quiet");
+    control.setAttribute("aria-label","Load image "+(index+1));
+    const message=append(slot,"small","");message.setAttribute("role","status");
+  }
+}
 async function loadStageCard(card){
   card.state="loading";
   const panel=card.body;
@@ -5580,6 +5652,7 @@ async function loadStageCard(card){
         showTweetPreview(panel,tweet,{detail:true});
     }else if(item.retrieval==="unacquired")quietText(panel,"No acquired content. Acquire it before approval.");
     if(["failed","uncertain"].includes(item.retrieval))quietText(panel,"No verified prepared content. Retry acquisition explicitly if desired.");
+    showStagedImages(panel,item,null);
     });
     const base="/api/v2/staging/"+item.candidate_id;
     const artifacts=[];
@@ -5608,6 +5681,7 @@ async function loadStageCard(card){
         artifacts.push({label:item.outputs.length>1?"Document "+(i+1)+" Markdown":"Acquired Markdown",url:base+"/artifact?"+new URLSearchParams({...selector,role:"markdown",name:"document.md"})});
         for(const asset of output.artifacts||[])artifacts.push({label:asset.name,url:base+"/artifact?"+new URLSearchParams({...selector,role:asset.role,name:asset.name,output:String(i+1)})});
       }
+      showStagedImages(panel,item,i);
     }
     if(!valid())return;
     preserveViewport(()=>{

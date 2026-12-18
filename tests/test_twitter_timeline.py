@@ -1490,6 +1490,66 @@ class TimelineTest(unittest.TestCase):
                 self.assertEqual(detail["tweet_preview"],item["tweet_preview"])
                 self.assertEqual(detail["revision"],item["revision"])
 
+    def test_staged_image_previews_are_private_and_reused_for_save(self):
+        from urllib.error import HTTPError
+        from docsrc.core.commands import Conflict, ReviewCommand
+        from docsrc.core.collection_transfer import _owned_files
+        from docsrc.core.io_steps import run_inline
+        from docsrc.core.transient import review_steps
+
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            staging=Staging(lib)
+            for sid,prepared in ((84,False),(85,True)):
+                request=fetch_page("https://x.com/fixture",begin=BEGIN,end=NOW,include_thread=False,media="none",
+                    get=lambda *_:page(node(sid,media={"photos":[{"url":PHOTO}]}))).items[0].request
+                candidate=staging.stage(LOCAL_OWNER,IntakeRequest(f"stage-image-{sid}","reference",AdmissionPolicy.STAGE,request))
+                if prepared:
+                    candidate=staging.review(LOCAL_OWNER,ReviewCommand(f"acquire-image-{sid}",candidate.candidate_id,
+                        candidate.revision,"acquire"))
+                key=candidate.candidate_id
+                before=staging.capacity(LOCAL_OWNER)["bytes"]
+                with patch("docsrc.acquisition.tweet.live_http") as transport:
+                    detail=staging.show(LOCAL_OWNER,key)
+                    self.assertEqual(len(detail["images"]),1)
+                    image=detail["images"][0]
+                    self.assertFalse(image["ready"])
+                    with self.assertRaises(CoreError):
+                        staging.read_image(LOCAL_OWNER,key,candidate.revision,image["id"])
+                    with self.assertRaises(Conflict):
+                        run_inline(staging.load_image_steps(LOCAL_OWNER,key,candidate.revision+1,image["id"]))
+                    with self.assertRaises(CoreError):
+                        run_inline(staging.load_image_steps(Actor("denied",frozenset()),key,candidate.revision,image["id"]))
+                    transport.assert_not_called()
+
+                    # The sized URL may fail. Reuse the raw URL bytes with their exact provenance.
+                    transport.side_effect=[HTTPError(PHOTO+"?name=medium",404,"missing",None,None),IMAGE]
+                    for _ in range(2):
+                        self.assertEqual(run_inline(staging.load_image_steps(
+                            LOCAL_OWNER,key,candidate.revision,image["id"])),{"ready":True})
+                    self.assertEqual([call.args[0] for call in transport.call_args_list],[PHOTO+"?name=medium",PHOTO])
+                    self.assertEqual(staging.capacity(LOCAL_OWNER)["bytes"],before+len(IMAGE))
+                    detail=staging.show(LOCAL_OWNER,key)
+                    self.assertEqual(detail["revision"],candidate.revision)
+                    self.assertTrue(detail["images"][0]["ready"])
+                    self.assertEqual(staging.read_image(LOCAL_OWNER,key,candidate.revision,image["id"]),("image/jpeg",IMAGE))
+                    cached=db.execute("""SELECT id FROM stage_payloads WHERE candidate_id=?
+                        AND json_extract(plan,'$.kind')='preview_image'""",(key,)).fetchone()["id"]
+                    files,_=_owned_files(db,"reference")
+                    self.assertTrue(any(entry["path"].startswith("staging/"+cached+"/") for entry in files))
+
+                    transport.reset_mock()
+                    result=run_inline(review_steps(lib,LOCAL_OWNER,"reference",key,candidate.revision,
+                        f"save-image-{sid}",disposition="archive_only",media="all"))
+                    self.assertEqual(result["status"],"promoted")
+                    transport.assert_not_called()
+                output=staging.show(LOCAL_OWNER,key)["outputs"][0]
+                artifacts=lib._artifacts(output["version_id"])
+                image_asset=next(a for a in artifacts if a["role"]=="media")
+                self.assertEqual(lib.read_artifact(LOCAL_OWNER,output["document_id"],output["version_id"],
+                    "media",image_asset["name"]),IMAGE)
+                self.assertFalse(db.execute("SELECT 1 FROM stage_payloads WHERE candidate_id=?",(key,)).fetchone())
+
 
     def test_save_infers_author_and_rejects_mismatched_flags_before_discovery(self):
         self.assertEqual(url_profile("https://x.com/Fixture"),"tweet-author")

@@ -340,13 +340,12 @@ def review_steps(library,actor,collection,candidate_id,revision,request_id,*,dis
             directory,plan=stage._payload(row,"input_payload")
             timeline=(plan["kind"]=="request" and not plan["request"].get("vision_model")
                       and _timeline_preview(directory,plan["request"],detail=False) is not None)
-            reacquire=(timeline and row["retrieval"]=="ready" and media=="all"
-                       and plan["request"]["tweet_media"]!="all")
+            reacquire=media=="all" and stage.needs_tweet_media(row)
             if media is not None and not timeline:
                 if row["retrieval"]!="ready" or any(
                         p.provenance.producer!="native-tweet-fetch" for p in stage._packets(row)):
                     raise CoreError("media choice requires a verified native tweet")
-            if timeline and (reacquire or row["retrieval"] in ("unacquired","failed","uncertain")):
+            if reacquire or (timeline and row["retrieval"] in ("unacquired","failed","uncertain")):
                 yield from stage.review_steps(actor,acquire,collection,timeline_media=media)
                 revision+=1
     return _review_ready(library,actor,collection,candidate_id,revision,request_id,

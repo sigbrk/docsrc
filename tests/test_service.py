@@ -1377,7 +1377,17 @@ serve(Path(sys.argv[1]),port=0,authentication="required")
         base="/api/v2/staging/"+pic["candidate_id"]
         raw=self.owner_call("GET",base+"/artifact?"+urlencode({"revision":pic["revision"],"role":"original","name":"fixture.png"}))
         self.assertEqual(raw,PNG)
+        preview,=self.owner_call("GET",base)["images"]
+        self.assertTrue(preview["ready"])
+        selector={"revision":pic["revision"],"image":preview["id"]}
+        image_url=base+"/image?"+urlencode(selector)
+        code,headers,body=self.http("GET",image_url,headers={"Cookie":self.cookie})
+        self.assertEqual((code,headers["Content-Type"],body),(200,"image/png",PNG))
+        self.assertEqual(headers["X-Content-Type-Options"],"nosniff")
+        self.assertEqual(self.http("POST",base+"/image",selector,{"Cookie":self.cookie,"Origin":self.origin})[0],403)
+        self.assertEqual(self.owner_call("POST",base+"/image",selector),{"ready":True})
         self.assertEqual(self.owner_call("POST",base+"/actions",{"request_id":"discard-image","revision":pic["revision"],"action":"discard"})["status"],"discarded")
+        self.assertEqual(self.http("GET",image_url,headers={"Cookie":self.cookie})[0],409)
         detail=self.owner_call("GET","/api/v2/staging/"+txt["candidate_id"])
         self.assertEqual(detail["capture_annotations"][0]["note"],value["context"]["user_note"])
         self.assertEqual(detail["outputs"][0]["preview"],"Exact selected text\n")

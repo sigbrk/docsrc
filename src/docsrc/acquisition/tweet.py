@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 import json
 import re
 import time
+from collections.abc import Callable
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 
@@ -14,7 +15,8 @@ from docsrc.core.filesystem import MAX_ARTIFACT_BYTES, MAX_PACKET_BYTES
 from docsrc.core.models import Artifact, DocumentMetadata, DocumentPacket, Provenance, DocumentIdentity, sha256
 from .network import clean_url
 from .render import markdown_text
-from .tweet_fetch import LIVE_TWEET_SETTINGS, LiveTweetFetcher, live_check_http_url, live_http
+from .tweet_fetch import (LIVE_TWEET_SETTINGS, LiveTweetFetcher, image_request_url,
+                          live_check_http_url, live_http, live_media_extension)
 from .tweet_identity import live_status_id, normalize_twitter_author_key, canonical_tweet_identity, live_match_evidence
 
 MAX_REQUESTS = 48
@@ -23,6 +25,40 @@ MEDIA_TYPES = {
     "webp": "image/webp", "avif": "image/avif", "heic": "image/heic",
     "mp4": "video/mp4", "mov": "video/quicktime", "webm": "video/webm",
 }
+BROWSER_IMAGES = {MEDIA_TYPES[ext] for ext in ("jpg","png","gif","webp","avif")}
+TweetMediaCache = dict[str, tuple[str, Callable[[], bytes]]]
+
+
+def staged_tweet_image_url(url: object) -> bool:
+    if not isinstance(url,str):
+        return False
+    try:
+        live_check_http_url(url,True)
+        parts=urlsplit(url)
+        return parts.netloc in ("pbs.twimg.com","pbs.twimg.com:443") and parts.path.startswith("/media/") and not parts.fragment
+    except ValueError:
+        return False
+
+
+def browser_image_type(data: bytes) -> str:
+    media_type=MEDIA_TYPES[live_media_extension(data)]
+    if media_type not in BROWSER_IMAGES:
+        raise ValueError("unsupported browser image format")
+    return media_type
+
+
+def fetch_staged_tweet_image(url: str, limit: int) -> tuple[str, str, bytes]:
+    if not staged_tweet_image_url(url):
+        raise ValueError("invalid X attachment URL")
+    transport=_bounded_transport()
+    for attempt in dict.fromkeys((image_request_url(url,LIVE_TWEET_SETTINGS["imageSize"]),url)):
+        try:
+            data=transport(attempt,media=True,limit=limit)
+            return attempt,browser_image_type(data),data
+        except (OSError,ValueError,CoreError) as exc:
+            if isinstance(exc,HTTPError) and exc.code==429:
+                raise CoreError("X is rate limiting image requests. Try again later.") from exc
+    raise CoreError("Could not load the image from X. It may be unavailable or exceed the configured image size limit.")
 
 
 def remote_media_link(url: str, *, preview: bool = False) -> str:
@@ -38,27 +74,33 @@ def remote_media_link(url: str, *, preview: bool = False) -> str:
     return f"[Media not archived](<{url}>)"
 
 
-def _bounded_transport(remaining_bytes: int = MAX_PACKET_BYTES - 8 * 1024 * 1024, *, request_transport=None):
+def _bounded_transport(remaining_bytes: int = MAX_PACKET_BYTES - 8 * 1024 * 1024, *, request_transport=None,
+                       media_cache: TweetMediaCache | None = None):
     started = time.monotonic()
     remaining = remaining_bytes
     requests = 0
     rate_limit: HTTPError | None = None
+    cached={attempt:read for attempt,read in (media_cache or {}).values()}
 
     def transport(url: str, *, media: bool = False, retries: int = 2, limit: int | None = None) -> bytes:
         nonlocal remaining, requests, rate_limit
-        if rate_limit is not None:
-            raise rate_limit
-        if requests >= MAX_REQUESTS or remaining <= 0 or time.monotonic() - started > 120:
+        if remaining <= 0:
             raise CoreError("tweet acquisition budget exhausted")
-        requests += 1
         cap=min(remaining,MAX_ARTIFACT_BYTES,limit if limit is not None else MAX_ARTIFACT_BYTES)
-        try:
-            data = (request_transport or live_http)(url, media=media, retries=retries,
-                             limit=cap)
-        except HTTPError as exc:
-            if exc.code == 429:
-                rate_limit = exc
-            raise
+        if media and url in cached:
+            data=cached[url]()
+        else:
+            if rate_limit is not None:
+                raise rate_limit
+            if requests >= MAX_REQUESTS or time.monotonic() - started > 120:
+                raise CoreError("tweet acquisition budget exhausted")
+            requests += 1
+            try:
+                data=(request_transport or live_http)(url,media=media,retries=retries,limit=cap)
+            except HTTPError as exc:
+                if exc.code == 429:
+                    rate_limit = exc
+                raise
         if not data or len(data) > cap:
             raise CoreError("tweet response exceeds budget or is empty")
         remaining -= len(data)
@@ -76,9 +118,10 @@ def _archive_media(media: dict[str,Artifact], data: bytes, extension: str) -> st
 def tweet(locator: str, *, record: Artifact | None = None, include_thread: bool = True, media_mode: str = "all",
           image_max_bytes: int = MAX_ARTIFACT_BYTES, video_max_bytes: int = MAX_ARTIFACT_BYTES,
           preview: bool = False, caption_language: str | None = None,
-          request_transport=None, paced_replay: bool = False) -> DocumentPacket:
+          request_transport=None, paced_replay: bool = False,
+          media_cache: TweetMediaCache | None = None) -> DocumentPacket:
     status_id = live_status_id(locator)
-    transport=_bounded_transport(request_transport=request_transport)
+    transport=_bounded_transport(request_transport=request_transport,media_cache=media_cache)
     media: dict[str,Artifact]={}
 
     def archive(data: bytes, extension: str) -> str:
@@ -106,6 +149,7 @@ def tweet(locator: str, *, record: Artifact | None = None, include_thread: bool 
         settings, transport=transport, archive_media=archive, embed_local=embed_local,
         clock=now.isoformat, warn=lambda _message: None,
         escape_text=markdown_text, remote_embed=remote_embed, paced_replay=paced_replay,
+        preferred_media_urls={url:attempt for url,(attempt,_) in (media_cache or {}).items()},
     )
     if record is None or include_thread:
         data = fetcher.fetch(locator)
@@ -208,7 +252,8 @@ def without_tweet_media(packet: DocumentPacket) -> DocumentPacket:
     return replace(packet,markdown=body.encode("utf-8"),assets=assets)
 
 
-def complete_tweet_media(packet: DocumentPacket, *, image_max_bytes: int, video_max_bytes: int) -> DocumentPacket:
+def complete_tweet_media(packet: DocumentPacket, *, image_max_bytes: int, video_max_bytes: int,
+                         media_cache: TweetMediaCache | None = None) -> DocumentPacket:
     """Download only missing attachments recorded in an already reviewed tweet."""
     if packet.provenance.producer!="native-tweet-fetch":
         raise CoreError("media acquisition requires a native tweet")
@@ -218,9 +263,10 @@ def complete_tweet_media(packet: DocumentPacket, *, image_max_bytes: int, video_
     remaining=MAX_PACKET_BYTES-8*1024*1024-len(packet.markdown)-sum(len(a.data) for a in (*packet.assets,*packet.observation_assets))
     fetcher=LiveTweetFetcher(dict(LIVE_TWEET_SETTINGS,downloadMediaKinds=("image","video"),
         imageMaxBytes=image_max_bytes,videoMaxBytes=video_max_bytes),
-        transport=_bounded_transport(remaining),archive_media=lambda data,ext:_archive_media(media,data,ext),
+        transport=_bounded_transport(remaining,media_cache=media_cache),archive_media=lambda data,ext:_archive_media(media,data,ext),
         embed_local=lambda ref,suffix:f"![[{ref}{suffix}]]",clock=lambda:"",warn=lambda _:None,
-        escape_text=markdown_text,remote_embed=lambda url,_suffix:remote_media_link(url))
+        escape_text=markdown_text,remote_embed=lambda url,_suffix:remote_media_link(url),
+        preferred_media_urls={url:attempt for url,(attempt,_) in (media_cache or {}).items()})
     body=packet.markdown.decode("utf-8")
     for i,item in enumerate(evidence["media"]):
         if item.get("local_path"):continue

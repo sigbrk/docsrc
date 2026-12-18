@@ -6,7 +6,7 @@ durable multi-output save path. No provider work runs on Stage or recovery.
 """
 from __future__ import annotations
 
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta, timezone
 import json
 import os
@@ -19,13 +19,15 @@ from typing import Any, TYPE_CHECKING
 from uuid import uuid4
 
 from docsrc.acquisition.dispatch import acquisition_cache_key, produce, validate_request
+from docsrc.acquisition.tweet import (BROWSER_IMAGES, TweetMediaCache, browser_image_type,
+                                     fetch_staged_tweet_image, staged_tweet_image_url)
 from .acquisition_group import create_group, finish_group, group_row
 from .io_steps import IO, run_inline
 from .commands import Actor, Conflict, CoreError, IntegrityError, IntakeRequest, ReviewCommand, StageReceipt
 from .collections import require_collection_writable, validate_collection_id
 from .catalog import FILTER_KINDS, KINDS, FILE_TYPES, classify_metadata
-from .filesystem import checked_dir, fsync_dir, verify, write_new, read_regular
-from .models import AcquisitionRequest, AdmissionPolicy, DocumentPacket, fingerprint
+from .filesystem import artifact_limit, checked_dir, fsync_dir, verify, write_new, read_regular
+from .models import AcquisitionRequest, AdmissionPolicy, DocumentPacket, fingerprint, sha256
 from .prepared import decode_packet, decode_request, encode_packets, encode_request
 from .retention import identity_digest, require_active, require_identity, require_request, require_cache
 from .tweet_reconciliation import choose_source
@@ -40,6 +42,19 @@ FREE_RESERVE = 16 * 1024**2
 TERMINAL = ("promoted", "discarded")
 OVERFLOW_POLICIES = ("reject", "oldest-first")
 EVICTION_ACTOR = "system-stage-eviction"
+
+
+@dataclass(frozen=True)
+class StagedImage:
+    output: int | None
+    url: str | None = None
+    directory: Path | None = None
+    entry: dict | None = None
+
+    def read(self) -> bytes:
+        if self.directory is None or self.entry is None:
+            raise CoreError("load this staged image first")
+        return verify(self.directory/self.entry["sha256"],self.entry["sha256"],self.entry["size"])
 
 
 def _tweet_post_preview(value: object,limit: int,expected_id: str|None=None) -> dict:
@@ -81,18 +96,25 @@ def timeline_post_preview(node: object,observations: dict[str,bytes],*,expected_
     return result
 
 
-def _timeline_preview(directory: Path, request: dict, *, detail: bool) -> dict | None:
-    """Present already retained tweet evidence without acquisition or writes."""
+def _timeline_record(directory: Path, request: dict) -> bytes | None:
     if request.get("profile")!="tweet":
         return None
-    from docsrc.acquisition.tweet_identity import live_status_id
     from docsrc.acquisition.tweet_timeline import MAX_RECORD_BYTES
     records=[entry for entry in request["evidence"]
              if (entry["role"],entry["name"])==("tweet_record","timeline-content.json")]
     if len(records)!=1 or not 0<records[0]["size"]<=MAX_RECORD_BYTES:
         return None
     record=records[0]
-    raw=verify(directory/record["sha256"],record["sha256"],record["size"])
+    return verify(directory/record["sha256"],record["sha256"],record["size"])
+
+
+def _timeline_preview(directory: Path, request: dict, *, detail: bool) -> dict | None:
+    """Present already retained tweet evidence without acquisition or writes."""
+    from docsrc.acquisition.tweet_identity import live_status_id
+    from docsrc.acquisition.tweet_timeline import MAX_RECORD_BYTES
+    raw=_timeline_record(directory,request)
+    if raw is None:
+        return None
     observations={}
     for entry in request.get("observation_assets",[]):
         if (entry["role"]=="provider_record" and entry["name"] in {"reply-focal.json","reply-parent.json"}
@@ -106,6 +128,39 @@ def _timeline_preview(directory: Path, request: dict, *, detail: bool) -> dict |
     result["media_mode"]=request["tweet_media"]
     result["include_thread"]=request["tweet_thread"]
     return result
+
+
+def _timeline_images(directory: Path, request: dict) -> list[str]:
+    from docsrc.acquisition.tweet_fetch import LiveTweetFetcher
+    from docsrc.acquisition.tweet_identity import live_status_id
+    from docsrc.acquisition.tweet_timeline import validate_status
+    raw=_timeline_record(directory,request)
+    if raw is None:
+        return []
+    urls={}
+    try:
+        node=validate_status(json.loads(raw),expected_id=live_status_id(request["locator"]))
+        # Match the native renderer's depth and attachment selection.
+        for _ in range(13):
+            if not isinstance(node,dict):
+                break
+            for url in LiveTweetFetcher.attachment_urls(node):
+                if staged_tweet_image_url(url):
+                    urls[url]=None
+            node=node.get("quote")
+    except (ValueError,TypeError,AttributeError,OverflowError):
+        return []
+    return list(urls)
+
+
+def _prepared_tweet_media(directory: Path, packet: dict) -> list[dict]:
+    if packet["identity"]["namespace"]!="tweet_status" or packet["provenance"]["producer"]!="native-tweet-fetch":
+        return []
+    for entry in packet["assets"]:
+        if (entry["role"],entry["name"])==("provenance","observation.json"):
+            data=verify(directory/entry["sha256"],entry["sha256"],entry["size"])
+            return json.loads(data)["media"]
+    return []
 
 
 def _prepared_reply_preview(directory: Path,plan: dict,timeline: dict|None=None) -> dict|None:
@@ -316,7 +371,7 @@ class Staging:
         return self.capacity(actor, collection)
 
     def _capacity_plan(self, collection: str, candidate_id: str, size: int,
-                       new_candidate: bool) -> list:
+                       new_candidate: bool, *, allow_eviction: bool = True) -> list:
         require_collection_writable(self.db,collection)
         usage=self._usage(collection)
         message="staging capacity exceeded; review or discard existing candidates"
@@ -328,7 +383,7 @@ class Staging:
                          usage["installation_bytes"]+size-INSTALLATION_BYTES)
         if not count_needed and not bytes_needed:
             return []
-        if usage["overflow_policy"]!="oldest-first" or size>usage["max_bytes"]:
+        if not allow_eviction or usage["overflow_policy"]!="oldest-first" or size>usage["max_bytes"]:
             raise CoreError(message)
         # Plan the complete eviction before deleting anything. Protect
         # set-aside, acquiring, uncertain, promoting and pending review items.
@@ -363,9 +418,10 @@ class Staging:
             self._release(row,"discarding")
 
     def _write_payload(self, collection: str, candidate_id: str, plan: dict,
-                       blobs: dict[str, bytes], *, new_candidate: bool = False) -> tuple[str,list]:
+                       blobs: dict[str, bytes], *, new_candidate: bool = False,
+                       allow_eviction: bool = True) -> tuple[str,list]:
         size = sum(map(len, blobs.values()))
-        victims=self._capacity_plan(collection,candidate_id,size,new_candidate)
+        victims=self._capacity_plan(collection,candidate_id,size,new_candidate,allow_eviction=allow_eviction)
         payload_id = uuid4().hex
         directory = self.root / payload_id
         if os.path.lexists(directory):
@@ -396,6 +452,55 @@ class Staging:
     def _packets(self, row) -> tuple[DocumentPacket, ...]:
         directory, plan = self._payload(row, "prepared_payload")
         return tuple(decode_packet(directory, item) for item in plan["packets"])
+
+    def _cached_images(self, row):
+        for payload in self.db.execute("""SELECT id,plan FROM stage_payloads WHERE collection=? AND candidate_id=?
+            AND status='owned' AND json_extract(plan,'$.kind')='preview_image'""",(row["collection"],row["id"])):
+            directory=self.root/payload["id"]
+            checked_dir(directory)
+            yield directory,json.loads(payload["plan"])
+
+    def _tweet_media_cache(self, row) -> TweetMediaCache:
+        from functools import partial
+
+        return {plan["url"]:(plan["requested_url"],partial(verify,directory/plan["image"]["sha256"],
+                   plan["image"]["sha256"],plan["image"]["size"])) for directory,plan in self._cached_images(row)}
+
+    def needs_tweet_media(self, row) -> bool:
+        if row["retrieval"]!="ready":
+            return False
+        directory,plan=self._payload(row,"prepared_payload")
+        return any(not item.get("local_path")
+                   for packet in plan["packets"] for item in _prepared_tweet_media(directory,packet))
+
+    def _images(self, row) -> dict[str, StagedImage]:
+        directory,plan=self._payload(row,"prepared_payload" if row["prepared_payload"] else "input_payload")
+        images={}
+        cached={p["url"]:(path,p["image"]) for path,p in self._cached_images(row)}
+
+        def add_remote(url: str, output: int | None):
+            path,entry=cached.get(url,(None,None))
+            images.setdefault(fingerprint(["stage-image",output,url]),StagedImage(output,url,path,entry))
+
+        def add_owned(entry: dict, output: int | None):
+            if entry["media_type"] in BROWSER_IMAGES:
+                images.setdefault(fingerprint(["stage-image",output,entry["sha256"]]),
+                                  StagedImage(output,directory=directory,entry=entry))
+
+        if plan["kind"]=="request":
+            request=plan["request"]
+            if request["file"]:
+                add_owned(request["file"],None)
+            for url in _timeline_images(directory,request):
+                add_remote(url,None)
+        else:
+            for output,packet in enumerate(plan["packets"]):
+                for entry in packet["assets"]:
+                    add_owned(entry,output)
+                for item in _prepared_tweet_media(directory,packet):
+                    if not item.get("local_path") and staged_tweet_image_url(item.get("url")):
+                        add_remote(item["url"],output)
+        return images
 
     def _baseline(self, collection: str, packets: tuple[DocumentPacket, ...]) -> list:
         result = []
@@ -650,6 +755,9 @@ class Staging:
                 result["tweet_preview"]=timeline
             if preview:
                 result["input"]["evidence"] = [*request["evidence"], *request["observation_assets"]]
+        if preview and row["state"] in ("inbox","filtered") and row["retrieval"]!="acquiring":
+            result["images"]=[{"id":key,"output":image.output,"ready":image.entry is not None}
+                              for key,image in self._images(row).items()]
         return result
 
     @staticmethod
@@ -1233,6 +1341,51 @@ class Staging:
         entry = matches[0]
         return verify(directory/entry["sha256"],entry["sha256"],entry["size"])
 
+    def _current_image(self, collection: str, candidate_id: str, revision: int, image_id: str):
+        row=self._row(collection,candidate_id)
+        if (row["revision"]!=revision or row["state"] not in ("inbox","filtered")
+                or row["retrieval"]=="acquiring"):
+            raise Conflict("candidate changed or is not available for review")
+        image=self._images(row).get(image_id)
+        if image is None:
+            raise CoreError("unknown staged image")
+        return row,image
+
+    def read_image(self, actor: Actor, candidate_id: str, revision: int, image_id: str,
+                   collection: str = "reference") -> tuple[str, bytes]:
+        self._review_permission(actor,collection)
+        _,image=self._current_image(collection,candidate_id,revision,image_id)
+        data=image.read()
+        return browser_image_type(data),data
+
+    def load_image_steps(self, actor: Actor, candidate_id: str, revision: int, image_id: str,
+                         collection: str = "reference"):
+        self._review_permission(actor,collection)
+        require_collection_writable(self.db,collection)
+        row,image=self._current_image(collection,candidate_id,revision,image_id)
+        if image.entry is not None:
+            return {"ready":True}
+        if image.url is None:
+            raise CoreError("staged image is unavailable")
+        _,plan=self._payload(row,"input_payload")
+        limit=plan["request"]["tweet_image_max_bytes"] if plan["kind"]=="request" else AcquisitionRequest(
+            image.url,profile="tweet").tweet_image_max_bytes
+        storage_limit=artifact_limit()
+        if storage_limit is not None:
+            limit=min(limit,storage_limit)
+        requested_url,media_type,data=yield IO(lambda:fetch_staged_tweet_image(image.url,limit))
+        require_collection_writable(self.db,collection)
+        _,current=self._current_image(collection,candidate_id,revision,image_id)
+        if current.entry is None:
+            digest=sha256(data)
+            entry={"sha256":digest,"size":len(data),"media_type":media_type}
+            payload_id,_=self._write_payload(collection,candidate_id,
+                {"kind":"preview_image","url":image.url,"requested_url":requested_url,"image":entry},
+                {digest:data},allow_eviction=False)
+            with self.db:
+                self.db.execute("UPDATE stage_payloads SET status='owned' WHERE id=?",(payload_id,))
+        return {"ready":True}
+
     def _release(self, row, state: str) -> None:
         if state=="discarding":
             self.db.execute("""UPDATE capture_requests SET note=NULL,rationale=NULL,confidence='unassessed' WHERE EXISTS
@@ -1321,7 +1474,7 @@ class Staging:
         if plan["kind"]=="request" and plan["request"].get("vision_model"):
             raise CoreError("hosted vision requires separate authorized review")
         self.library.require_promotion_fence(collection)
-        reacquire=timeline and row["retrieval"]=="ready" and media=="all" and plan["request"]["tweet_media"]!="all"
+        reacquire=media=="all" and self.needs_tweet_media(row)
         if row["retrieval"]=="ready" and not reacquire:
             return (yield from self.review_steps(actor,promotion,collection,timeline_media=media))
         if not reacquire and row["retrieval"] not in {"unacquired","failed","uncertain"}:
@@ -1374,10 +1527,12 @@ class Staging:
             if reacquire and self._baseline(collection,frozen)!=json.loads(row["baseline"]):
                 raise Conflict("accepted source changed since review; refresh and review again")
             directory,plan = self._payload(row,"input_payload")
-            request = decode_request(directory,plan["request"])
+            request = (decode_request(directory,plan["request"]) if plan["kind"]=="request" else
+                       AcquisitionRequest(frozen[0].metadata.source_url,profile="tweet"))
             if timeline_media is not None:
                 request=replace(request,tweet_media=timeline_media)
             profile = validate_request(request)
+            media_cache=self._tweet_media_cache(row) if profile=="tweet" else {}
             if request.vision_model and not (actor.can_use_hosted_vision and command.allow_hosted_vision):
                 raise CoreError("hosted vision requires explicit authorized reviewer approval")
             cache_key = acquisition_cache_key(request,profile)
@@ -1435,9 +1590,11 @@ class Staging:
                     if reacquire:
                         from docsrc.acquisition.tweet import complete_tweet_media
                         result=yield IO(lambda:tuple(complete_tweet_media(p,image_max_bytes=request.tweet_image_max_bytes,
-                            video_max_bytes=request.tweet_video_max_bytes) for p in frozen))
+                            video_max_bytes=request.tweet_video_max_bytes,
+                            **({"media_cache":media_cache} if media_cache else {})) for p in frozen))
                     else:
                         result = yield IO(lambda: produce(request, installation_state=self.library.installation.state,
+                            **({"tweet_media_cache":media_cache} if media_cache else {}),
                             **({"tweet_transport":tweet_transport} if profile=="tweet" and tweet_transport is not None else {})))
                 finally:
                     self.library.active_review_acquisitions.discard(row["id"])

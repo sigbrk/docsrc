@@ -203,12 +203,13 @@ def _owned_files(db: sqlite3.Connection, collection: str, roots: dict[str, Path]
     for row in _rows(db, "stage_payloads", collection):
         if row["status"] != "owned" or not HEX_ID.fullmatch(row["id"]):
             raise IntegrityError("unsettled or invalid staged payload")
+        plan=json.loads(row["plan"])
         owner = db.execute("""SELECT 1 FROM stage_candidates WHERE collection=? AND id=?
-            AND (input_payload=? OR prepared_payload=?)""",
-            (collection, row["candidate_id"], row["id"], row["id"])).fetchone()
+            AND (input_payload=? OR prepared_payload=? OR (? AND state IN ('inbox','filtered')))""",
+            (collection,row["candidate_id"],row["id"],row["id"],plan["kind"]=="preview_image")).fetchone()
         if owner is None:
             raise IntegrityError("staged payload has no authorized owner")
-        blobs = _stage_entries(json.loads(row["plan"]))
+        blobs = _stage_entries(plan)
         if sum(blobs.values()) != row["byte_size"]:
             raise IntegrityError("staged payload size mismatch")
         directory = "staging/" + row["id"]

@@ -1004,6 +1004,13 @@ async function assertConnectorPanels(group,watchList){
     assert.equal(cli("connectors","list").items.find(x=>x.definition.kind==="twitter").authors[0].archive.status,"cancelled");
     await priorityCard.getByRole("button",{name:"Prioritize",exact:true}).click();
     await priorityCard.getByText("Priority",{exact:true}).waitFor();
+    const filters=twitterRow.getByRole("group",{name:"Filter monitored authors"});
+    const priorityFilter=filters.getByRole("button",{name:"Priority",exact:true});
+    assert.equal(await priorityFilter.locator(".nav-count").textContent(),"1");
+    assert.match(await filters.getByRole("button",{name:"Awaiting review",exact:true}).getAttribute("title"),/Staging’s review workflow/);
+    await priorityFilter.click();
+    assert.equal(await twitterRow.locator(".watched-author").count(),1);
+    await filters.getByRole("button",{name:"All authors",exact:true}).click();
     assert.equal(cli("connectors","list").items.find(x=>x.definition.kind==="twitter").definition.settings.accounts[0].priority,true);
     await priorityCard.getByRole("button",{name:"Remove priority",exact:true}).click();
     await priorityCard.getByRole("button",{name:"Prioritize",exact:true}).waitFor();
@@ -2466,7 +2473,7 @@ async function assertConnectorPanels(group,watchList){
     // each review or making a provider request. Core HTTP tests cover the
     // real verified evidence read and authorization.
     const stagingPattern=/\/collections\/reference\/staging\?/;
-    const tweetText="Already retained tweet <script>fixture()</script>\nSecond line";
+    const tweetText="Already retained tweet <script>fixture()</script>\n"+("A line of retained evidence.\n".repeat(160));
     const preview={author:"Fixture Writer",handle:"fixture",published_at:"2026-01-01T12:00:00Z",
       text:tweetText,url:"https://x.com/fixture/status/42",truncated:false,has_media:true,media_mode:"none",include_thread:false,
       reply_to:{id:"40",handle:"parent",url:"https://x.com/parent/status/40"},
@@ -2501,10 +2508,27 @@ async function assertConnectorPanels(group,watchList){
     const disabledAssessment={reason:"classifier_disabled",policy:{archive:"all_relevant"},proposed:null,outcome:"review",
       effective:{relevance:{label:"uncertain",confidence:0},archival_value:{label:"uncertain",confidence:0},time_sensitivity:{label:"uncertain",confidence:0}}};
     const tweetDetailPattern="**/collections/reference/staging/"+"a".repeat(32);
+    const imageId="3".repeat(64),readyImageId="4".repeat(64);
+    const imagePattern=tweetDetailPattern+"/image";
+    const imageGetPattern=new RegExp("/collections/reference/staging/"+"a".repeat(32)+"/image\\?");
+    const pixels=Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l/QAAAAASUVORK5CYII=","base64");
+    let imagePosts=0;
+    await page.route(imagePattern,route=>{
+      assert.equal(route.request().method(),"POST");
+      assert.deepEqual(route.request().postDataJSON(),{revision:1,image:imageId});
+      imagePosts++;
+      return route.fulfill({json:{ready:true}});
+    });
+    await page.route(imageGetPattern,route=>{
+      const id=new URL(route.request().url()).searchParams.get("image");
+      assert.ok(id===readyImageId||id===imageId&&imagePosts===1);
+      return route.fulfill({status:200,contentType:"image/png",body:pixels});
+    });
     let detailCalls=0;
     await page.route(tweetDetailPattern,route=>route.fulfill({status:200,contentType:"application/json",
       body:JSON.stringify({candidate_id:"a".repeat(32),state:"inbox",retrieval:"unacquired",revision:++detailCalls===1?2:1,
         auto_acquire:false,input:{locator:preview.url,profile:"tweet"},tweet_preview:preview,
+        images:[{id:readyImageId,output:null,ready:true},{id:imageId,output:null,ready:imagePosts>0}],
         classifications:[Object.fromEntries(Object.entries(disabledAssessment).reverse())]})}));
     const parentPattern="**/collections/reference/staging/"+"a".repeat(32)+"/reply-context";
     let parentCalls=0;
@@ -2566,7 +2590,7 @@ async function assertConnectorPanels(group,watchList){
       await tweet.getByRole("button",{name:"Save",exact:true}).waitFor();
       assert.equal(detailCalls,2);
       await tweet.locator(".staged-tweet-preview > div .staged-tweet-text").waitFor();
-      assert.equal(await tweet.locator(".staged-tweet-preview > div .staged-tweet-text").textContent(),tweetText);
+      assert.ok(tweetText.startsWith(await tweet.locator(".staged-tweet-preview > div .staged-tweet-text").textContent()));
       assert.equal(await tweet.locator(".staged-quote-context .staged-tweet-text").textContent(),"Quoted fixture post");
       await tweet.locator(".staged-reply-context .staged-tweet-text").filter({hasText:"Immediate parent only"}).waitFor();
       assert.equal(parentCalls,1);
@@ -2581,6 +2605,22 @@ async function assertConnectorPanels(group,watchList){
       assert.ok(await missing.locator(".stage-classification").evaluate(el=>el.previousElementSibling.classList.contains("stage-card-body")&&el.nextElementSibling.tagName==="FOOTER"));
       assert.equal(await missing.getByText("Replied-to post unavailable",{exact:true}).count(),0);
       assert.equal(await tweet.getByText("Tweet text available",{exact:true}).count(),0);
+      await tweet.getByRole("button",{name:"Expand",exact:true}).click();
+      for(const viewport of [{width:1280,height:900},{width:390,height:844}]){
+        await page.setViewportSize(viewport);
+        await tweet.evaluate(el=>window.scrollTo(0,el.getBoundingClientRect().top+window.scrollY+800));
+        const discard=tweet.getByRole("button",{name:"Discard",exact:true});
+        const layout=await discard.evaluate(el=>{
+          const rect=el.getBoundingClientRect(),card=el.closest(".stage-card").getBoundingClientRect();
+          const collapse=el.closest(".stage-card").querySelector(".source-reading-toggle button");
+          const collapseRect=collapse.getBoundingClientRect();
+          return {canClick:el.contains(document.elementFromPoint(rect.x+rect.width/2,rect.y+rect.height/2)),
+            canCollapse:collapse.contains(document.elementFromPoint(collapseRect.x+collapseRect.width/2,collapseRect.y+collapseRect.height/2)),
+            remaining:card.bottom-innerHeight};
+        });
+        assert.ok(layout.remaining>100&&layout.canClick&&layout.canCollapse,JSON.stringify(layout));
+      }
+      await page.setViewportSize({width:1280,height:900});
       await tweet.getByRole("button",{name:"Discard",exact:true}).click();
       const discardUndo=page.locator('#undo-actions .undo-action[aria-label="Discarding 1 item"]').getByRole("button",{name:"Undo",exact:true});
       await discardUndo.waitFor();
@@ -2588,8 +2628,17 @@ async function assertConnectorPanels(group,watchList){
       assert.equal(tweetSaved,false);
       await discardUndo.click();
       await tweet.waitFor({state:"visible"});
-      assert.equal(await tweet.locator("script,img").count(),0);
+      assert.equal(await tweet.locator("script").count(),0);
       await tweet.locator("footer").getByRole("button",{name:"Save",exact:true}).waitFor({state:"visible"});
+      const cachedPreview=tweet.getByRole("img",{name:"Staged image 1",exact:true});
+      await cachedPreview.scrollIntoViewIfNeeded();
+      await waitUntil(()=>cachedPreview.evaluate(img=>img.complete&&img.naturalWidth===1),"already cached image");
+      assert.equal(imagePosts,0);
+      await tweet.getByRole("button",{name:"Load image 2",exact:true}).click();
+      const loadedPreview=tweet.getByRole("img",{name:"Staged image 2",exact:true});
+      await loadedPreview.scrollIntoViewIfNeeded();
+      await waitUntil(()=>loadedPreview.evaluate(img=>img.complete&&img.naturalWidth===1),"image loaded on demand");
+      assert.equal(imagePosts,1);
       assert.equal(await tweet.getByRole("button",{name:"Save + media",exact:true}).count(),1);
       assert.equal(await missing.getByRole("button",{name:"Save + media",exact:true}).count(),0);
       await missing.locator("footer").getByRole("button",{name:"Forward",exact:true}).click();
@@ -2653,7 +2702,7 @@ async function assertConnectorPanels(group,watchList){
       await page.getByRole("button",{name:"Back to library",exact:true}).click();
       await inline.waitFor();
     }finally{
-      for(const pattern of [stagingPattern,tweetDetailPattern,tweetActionPattern,parentPattern,librarySearchPattern,versionsPattern,versionPreviewPattern,suggestionsPattern,missingPattern,missingParentPattern,forwardPattern])
+      for(const pattern of [stagingPattern,tweetDetailPattern,tweetActionPattern,parentPattern,imagePattern,imageGetPattern,librarySearchPattern,versionsPattern,versionPreviewPattern,suggestionsPattern,missingPattern,missingParentPattern,forwardPattern])
         await page.unroute(pattern);
     }
     const pubmedFile=path.join(root,"pubmed-panels.json");

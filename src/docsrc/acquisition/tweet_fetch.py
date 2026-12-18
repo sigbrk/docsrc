@@ -106,6 +106,16 @@ def live_media_extension(b):
     raise ValueError('unsupported or invalid image/video response')
 
 
+def image_request_url(url: str, size: str) -> str:
+    from urllib.parse import parse_qsl, urlencode, urlunparse
+    parts = urlparse(url)
+    if parts.hostname != "pbs.twimg.com":
+        return url
+    query = dict(parse_qsl(parts.query, keep_blank_values=True))
+    query["name"] = size
+    return urlunparse(parts._replace(query=urlencode(query)))
+
+
 class TweetRequestNeeded(Exception):
     """A resumable archive transport needs one more provider response."""
     def __init__(self, url: str, limit: int):
@@ -121,7 +131,8 @@ class LiveTweetFetcher:
                  warn: Callable[[str], None],
                  escape_text: Callable[[str], str] = lambda value: value,
                  remote_embed: Callable[[str, str], str] | None = None,
-                 paced_replay: bool = False):
+                 paced_replay: bool = False,
+                 preferred_media_urls: dict[str, str] | None = None):
         self.settings = settings
         self.transport = transport
         self.archive_media = archive_media
@@ -131,6 +142,7 @@ class LiveTweetFetcher:
         self.escape_text = escape_text
         self.remote_embed = remote_embed
         self.paced_replay = paced_replay
+        self.preferred_media_urls = preferred_media_urls or {}
         self.downloads: dict[str, str] = {}
         self.failed_downloads: set[str] = set()
         self.responses: list[dict] = []
@@ -190,8 +202,8 @@ class LiveTweetFetcher:
             except Exception:
                 pass  # translation is best effort; retain original text
 
-    def media_urls(self, node):
-        mode = self.settings['mediaMode']
+    @staticmethod
+    def attachment_urls(node, mode="all"):
         media = node.get('media') or {}
         if mode == 'none' or not isinstance(media, dict):
             return []
@@ -199,6 +211,9 @@ class LiveTweetFetcher:
         videos = media.get('videos') or []
         items = photos if mode == 'images' else (photos + videos or media.get('all') or [])
         return list(dict.fromkeys(m['url'] for m in items if isinstance(m, dict) and isinstance(m.get('url'), str) and m['url']))
+
+    def media_urls(self, node):
+        return self.attachment_urls(node,self.settings["mediaMode"])
 
     def download(self, url: str, kind: str | None = None, limit: int | None = None) -> str:
         if url in self.downloads:
@@ -233,12 +248,7 @@ class LiveTweetFetcher:
         return None
 
     def media_embed(self, url, kind: str | None = None):
-        from urllib.parse import parse_qsl, urlencode, urlunparse
-        sized = url
-        p = urlparse(url)
-        if p.hostname == 'pbs.twimg.com':
-            q = dict(parse_qsl(p.query, keep_blank_values=True)); q['name'] = self.settings['imageSize']
-            sized = urlunparse(p._replace(query=urlencode(q)))
+        sized = image_request_url(url,self.settings["imageSize"])
         width = int(self.settings['mediaWidth'])
         suffix = f'|{width}' if width else ''
         record = {'url': url, 'requested_url': sized}
@@ -249,7 +259,9 @@ class LiveTweetFetcher:
         limit = (min(self.settings["imageMaxBytes"],self.settings["videoMaxBytes"]) if kind is None
             else self.settings["imageMaxBytes" if kind=="image" else "videoMaxBytes"]) if kinds is not None else None
         if selected:
-            for attempt in dict.fromkeys((sized, url)):
+            preferred=self.preferred_media_urls.get(url)
+            attempts=(preferred,sized,url) if preferred in (sized,url) else (sized,url)
+            for attempt in dict.fromkeys(attempts):
                 try:
                     local = self.download(attempt, kind if kinds is not None else None, limit)
                     record.update(requested_url=attempt, local_path=local)

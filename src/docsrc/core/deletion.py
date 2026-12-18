@@ -155,6 +155,8 @@ def _stage_entries(plan: dict) -> dict[str,int]:
     elif plan["kind"]=="request":
         r=plan["request"]
         entries=[*r["evidence"],*r["observation_assets"]]+([r["file"]] if r["file"] else [])
+    elif plan["kind"]=="preview_image":
+        entries=[plan["image"]]
     else:
         raise IntegrityError("unknown staged payload format")
     for e in entries:
@@ -189,7 +191,7 @@ def _linked_staging(library: Library, collection: str, document_id: str, identit
                     if any(matches):
                         linked=True
                         mixed |= not all(matches)
-                else:
+                elif plan["kind"]=="request":
                     request=decode_request(library.installation.staging/payload["id"],plan["request"])
                     hint=acquisition_identity(request)
                     linked |= hint in identities
