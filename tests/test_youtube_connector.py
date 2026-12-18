@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from docsrc.acquisition.author_urls import youtube_channel_locator
 from docsrc.acquisition.native_io import NativeProcessError
-from docsrc.core import admission_classifier
+from docsrc.core import admission_classifier, delivery
 from docsrc.core.admission_policy import ClassifierSettings
 from docsrc.connectors.base import ScheduleDefinition
 from docsrc.connectors.scheduler import Scheduler
@@ -88,6 +88,8 @@ class YouTubeTest(unittest.TestCase):
         with open_installation(self.state) as (installation,db), patch("docsrc.acquisition.transcripts.require"), patch(
                 "docsrc.acquisition.transcripts.bounded_stdout",side_effect=self.downloader):
             lib=Library(installation,db)
+            all_feed=delivery.create_subscription(lib,LOCAL_OWNER,"reference","all-uploads","from_now")
+            relevant=delivery.create_subscription(lib,LOCAL_OWNER,"reference","relevant-uploads","from_now",filter="relevant")
             scheduler=Scheduler(lib,get=self.get,clock=lambda:self.now)
             created=scheduler.configure(LOCAL_OWNER,self.definition())
             self.assertEqual([a["interval_seconds"] for a in created["authors"]],[3600,86400])
@@ -105,6 +107,10 @@ class YouTubeTest(unittest.TestCase):
             self.assertEqual([a["channel_id"] for a in three["authors"]],[A,B])
             self.assertEqual({r["external_id"] for r in lib.list(LOCAL_OWNER)},{TWO,THREE})
             self.assertEqual(three["authors"][0]["acceptance"]["accepted"],1)
+            forwarded=delivery.delivery_audit(lib,LOCAL_OWNER,"reference",subscription=all_feed["id"])["items"]
+            self.assertEqual({row["status"] for row in forwarded},{"pending"})
+            self.assertEqual(len(forwarded),2)
+            self.assertEqual(delivery.delivery_audit(lib,LOCAL_OWNER,"reference",subscription=relevant["id"])["items"],[])
             self.raw[A]=self.raw[A].replace(b"Fixture upload description",b"Edited description")
             restarted=Scheduler(lib,get=self.get,clock=lambda:self.now)
             self.assertEqual(restarted.poll(LOCAL_OWNER,created["id"],author_url=A)["counts"],{"replayed":0})

@@ -29,6 +29,8 @@ FILTERS = {"all_admitted","relevant","time_sensitive","archived"}
 DEFAULT_HORIZONS = {"hours":86400,"days":7*86400,"weeks":28*86400}
 LEASE_SECONDS = 120
 MAX_SUBSCRIPTIONS = 64
+MAX_FORWARD_DOCUMENTS = 100
+AUDIT_OUTCOMES = {"all", "delivered", "pending", "expired", "cancelled"}
 HEX = re.compile(r"[0-9a-f]{32}")
 DIGEST = re.compile(r"[0-9a-f]{64}")
 MAX_USER_CONTEXT = 16000
@@ -184,24 +186,28 @@ def _enqueue(db,collection,subscription,event,due,*,variant="archive",content=Tr
         deadline,rule=_deadline(_subscription(db,subscription,collection),assessment_for(db,collection,event),due) if content else (None,None)
         db.execute("INSERT INTO delivery_ext_offers VALUES (?,?,?,?,?,?,NULL)",
                    (collection,subscription,event,variant,deadline,rule))
+    return bool(changed)
+
+
+def _matches_filter(selection,assessment,*,archived):
+    effective=assessment.get("effective",{})
+    relevance=effective.get("relevance",{}).get("label")
+    sensitivity=effective.get("time_sensitivity",{}).get("label")
+    return (selection=="all_admitted" or selection=="archived" and archived or
+            relevance=="relevant" and (selection=="relevant" or
+                                       selection=="time_sensitive" and sensitivity=="time_sensitive"))
 
 
 def offer_matching(db,collection,event,due,*,archived,only_subscription=None):
     if db.execute("SELECT 1 FROM delivery_events WHERE collection=? AND accepted_event_id=? AND kind IN ('withdraw','delete')",(collection,event)).fetchone():
         return
     assessment=assessment_for(db,collection,event)
-    effective=assessment.get("effective",{})
-    relevance=effective.get("relevance",{}).get("label")
-    sensitivity=effective.get("time_sensitivity",{}).get("label")
     for sub in db.execute("SELECT id,filter FROM consumer_subscriptions WHERE collection=? AND state<>'revoked'",
                           (collection,)).fetchall():
         sid=sub[0]
         if only_subscription is not None and sid!=only_subscription:
             continue
-        selection=sub["filter"]
-        if (selection=="archived" and archived or selection=="all_admitted" or
-                selection=="relevant" and relevance=="relevant" or
-                selection=="time_sensitive" and relevance=="relevant" and sensitivity=="time_sensitive"):
+        if _matches_filter(sub["filter"],assessment,archived=archived):
             _enqueue(db,collection,sid,event,due,variant="archive" if archived else "transient")
 
 
@@ -422,6 +428,66 @@ def control_subscription(library: Library, actor: Actor, collection: str, subscr
             db.execute("""UPDATE consumer_deliveries SET state='pending',lease_id=NULL,lease_until=NULL
                 WHERE subscription_id=? AND state='leased'""",(subscription,))
     return _view(db,_subscription(db,subscription,collection))
+
+
+def delete_subscription(library: Library, actor: Actor, collection: str, subscription: str,
+                        revision: int) -> dict:
+    """Remove a feed, its credentials and its per-feed delivery history."""
+    _owner(library,actor,collection,write=True)
+    db=library.db
+    with db:
+        row=_subscription(db,subscription,collection)
+        if type(revision) is not int or row["revision"]!=revision:
+            raise Conflict("subscription revision changed")
+        for table in ("consumer_credentials","delivery_ext_offers","consumer_deliveries"):
+            db.execute(f"DELETE FROM {table} WHERE subscription_id=?",(subscription,))
+        db.execute("DELETE FROM consumer_subscriptions WHERE collection=? AND id=?",(collection,subscription))
+    return {"subscription_id":subscription,"status":"deleted"}
+
+
+def forward_archived(library: Library, actor: Actor, collection: str,
+                     documents: tuple[tuple[str,str],...], targets: tuple[tuple[str,int],...], *,
+                     override_filters: bool=False) -> dict[str,int]:
+    """Explicitly offer the selected current versions to the chosen feeds only."""
+    _owner(library,actor,collection,write=True)
+    if (type(override_filters) is not bool or not 1<=len(documents)<=MAX_FORWARD_DOCUMENTS or len({key for key,_ in documents})!=len(documents)
+            or not 1<=len(targets)<=MAX_SUBSCRIPTIONS or len({key for key,_ in targets})!=len(targets)
+            or any(not HEX.fullmatch(key) or not HEX.fullmatch(version) for key,version in documents)):
+        raise ValueError("invalid library forwarding selection")
+    library.require_promotion_fence(collection)
+    db=library.db
+    now=_stamp(_now())
+    counts={"queued":0,"already_offered":0,"filtered":0,"expired":0}
+    with db:
+        feeds=[]
+        for sid,revision in targets:
+            feed=_subscription(db,sid,collection)
+            if type(revision) is not int or feed["revision"]!=revision or feed["state"]=="revoked":
+                raise Conflict("consumer changed or revoked; select the feed again")
+            feeds.append(feed)
+        for document,version in documents:
+            event=db.execute("""SELECT e.id FROM documents s JOIN delivery_events e
+                ON (e.collection,e.document_id,e.version_id)=(s.collection,s.id,s.current_version_id)
+                WHERE s.collection=? AND s.id=? AND s.current_version_id=? AND s.visibility='active'
+                  AND e.kind='accepted' AND NOT EXISTS (SELECT 1 FROM delivery_events r
+                    WHERE r.collection=e.collection AND r.accepted_event_id=e.id AND r.kind IN ('withdraw','delete'))""",
+                (collection,document,version)).fetchone()
+            if event is None:
+                raise Conflict("saved document changed or is unavailable; select its current version again")
+            event_id=event["id"]
+            assessment=assessment_for(db,collection,event_id)
+            offered={r[0] for r in db.execute("SELECT subscription_id FROM consumer_deliveries WHERE collection=? AND event_id=?",
+                                              (collection,event_id))}
+            for feed in feeds:
+                if feed["id"] in offered:
+                    counts["already_offered"]+=1
+                elif not override_filters and not _matches_filter(feed["filter"],assessment,archived=True):
+                    counts["filtered"]+=1
+                elif (deadline:=_deadline(feed,assessment,now)[0]) is not None and deadline<=now:
+                    counts["expired"]+=1
+                elif _enqueue(db,collection,feed["id"],event_id,now):
+                    counts["queued"]+=1
+    return counts
 
 
 def issue_token(library: Library, actor: Actor, collection: str, subscription: str) -> dict:
@@ -701,6 +767,42 @@ OFFER_DISPOSITION_SQL = """CASE WHEN d.state='acked' THEN 'delivered'
     WHEN d.state='revoked' THEN 'cancelled' END"""
 OFFER_COUNTS_SQL = ", ".join(f"count(CASE WHEN disposition='{key}' THEN 1 END) AS {key}"
                             for key in ("delivered","pending","expired","cancelled"))
+
+
+def delivery_audit(library: Library, actor: Actor, collection: str, *, days: int=7,
+                   subscription: str|None=None, outcome: str="all", limit: int=25, offset: int=0) -> dict:
+    """Bounded activity from the actual per-feed delivery ledger."""
+    _owner(library,actor,collection)
+    if not (1<=days<=365 and 1<=limit<=100 and 0<=offset<=1000000 and outcome in AUDIT_OUTCOMES):
+        raise ValueError("invalid delivery audit range")
+    db=library.db
+    if subscription is not None:
+        _subscription(db,subscription,collection)
+    now=_now()
+    items=[dict(row) for row in db.execute(f"""WITH offers AS (
+        SELECT d.subscription_id,s.name AS consumer,e.id AS event_id,e.document_id,e.version_id,o.variant,d.attempts,
+               {OFFER_DISPOSITION_SQL} AS status,
+               CASE WHEN d.state='acked' THEN d.acked_at
+                    WHEN o.expired_at IS NOT NULL THEN o.expired_at
+                    WHEN d.state IN ('pending','leased') AND o.deadline<=? THEN o.deadline
+                    ELSE d.due_at END AS at
+        FROM consumer_subscriptions s JOIN consumer_deliveries d ON (d.collection,d.subscription_id)=(s.collection,s.id)
+        JOIN delivery_ext_offers o ON (o.subscription_id,o.event_id)=(d.subscription_id,d.event_id)
+        JOIN delivery_events e ON (e.collection,e.id)=(d.collection,d.event_id)
+        WHERE s.collection=? AND (? IS NULL OR s.id=?) AND e.kind='accepted'
+    ), page AS (
+        SELECT * FROM offers WHERE at>=? AND (?='all' OR status=?)
+        ORDER BY at DESC,subscription_id,event_id LIMIT ? OFFSET ?
+    ) SELECT page.*, (v.id IS NOT NULL) AS library_available,
+        coalesce(json_extract(v.metadata,'$.title'),json_extract(a.assessment,'$.document.title')) AS title
+    FROM page LEFT JOIN documents doc ON doc.id=page.document_id AND doc.collection=? AND doc.visibility='active'
+    LEFT JOIN versions v ON v.id=page.version_id AND v.document_id=doc.id
+    LEFT JOIN delivery_ext_transients t ON t.event_id=page.event_id AND t.state='owned'
+    LEFT JOIN delivery_ext_assessments a ON a.event_id=page.event_id AND t.event_id IS NOT NULL
+    ORDER BY page.at DESC,page.subscription_id,page.event_id""",
+        (_stamp(now),_stamp(now),collection,subscription,subscription,_stamp(now-timedelta(days=days)),
+         outcome,outcome,limit+1,offset,collection))]
+    return {"items":items[:limit],"next_offset":offset+limit if len(items)>limit else None}
 
 
 def candidate_delivery_counts(db: sqlite3.Connection, collection: str, candidate_id: str,

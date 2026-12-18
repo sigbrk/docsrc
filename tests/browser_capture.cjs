@@ -130,6 +130,68 @@ async function assertConnectorFilters(group,plural){
   assert.equal(await cards.count(),total);
 }
 
+async function assertConsumerDeliveryControls(page,cli,root,origin){
+  const file=path.join(root,"manual-consumer-forward.md");
+  fs.writeFileSync(file,"# Consumer audit fixture\n\nSaved before this subscription exists.\n");
+  const saved=cli("add",file);
+  const sub=cli("consumers","create","manual-forward-feed","--backfill","from_now","--filter","relevant");
+  const base=origin+"/api/v2/delivery/"+sub.id;
+  const token=cli("consumers","token",sub.id).token;
+  const headers={Authorization:"Bearer "+token,"Content-Type":"application/json"};
+  const caps=await fetch(base+"/capabilities",{headers});
+  assert.equal(caps.status,200);
+  headers["X-Docsrc-Installation"]=(await caps.json()).installation_id;
+  const pull=async()=>{
+    const response=await fetch(base+"/pull",{method:"POST",headers,body:"{}"});
+    assert.equal(response.status,200);
+    return response.json();
+  };
+  assert.equal((await pull()).event,null);
+  await page.evaluate(({source_id,version_id})=>openCapturedDocument(source_id,version_id),saved);
+  const card=page.locator('#library-results .library-card[data-source-id="'+saved.source_id+'"]');
+  await card.getByRole("button",{name:"Forward",exact:true}).click();
+  const dialog=page.getByRole("dialog",{name:"Forward to consumers",exact:true});
+  const forward=dialog.getByRole("button",{name:"Forward",exact:true});
+  assert.equal(await forward.isDisabled(),true);
+  await dialog.getByRole("checkbox",{name:sub.name,exact:true}).check();
+  await forward.click();
+  await page.locator("#status").getByText(/did not match feed filters/).waitFor();
+  assert.equal((await pull()).event,null);
+  await card.getByRole("checkbox").check();
+  await page.getByRole("button",{name:"Forward selected",exact:true}).click();
+  await dialog.getByRole("checkbox",{name:sub.name,exact:true}).check();
+  await dialog.getByRole("checkbox",{name:/Include documents that don’t match/}).check();
+  await forward.click();
+  await page.locator("#status").getByText("1 queued for delivery.",{exact:true}).waitFor();
+  await page.getByRole("button",{name:"Consumers",exact:true}).click();
+  const feed=page.locator('#consumer-list>section[data-subscription-id="'+sub.id+'"]');
+  const audit=page.getByRole("region",{name:"Consumer audit",exact:true});
+  await feed.getByRole("button",{name:"Delivery audit",exact:true}).click();
+  await audit.getByText("Delivery pending",{exact:true}).waitFor();
+
+  const leased=await pull();
+  assert.equal(leased.event.version_id,saved.version_id);
+  const receipt=await fetch(base+"/events/"+leased.event.id+"/ack",{method:"POST",headers,body:JSON.stringify({
+    ack_id:"8".repeat(32),lease_id:leased.lease_id,event_digest:leased.event.event_digest,manifest_digest:leased.event.manifest_digest})});
+  assert.equal(receipt.status,200);
+  await audit.getByLabel("Status",{exact:true}).selectOption("delivered");
+  await audit.getByRole("cell",{name:"Acknowledged",exact:true}).waitFor();
+  assert.equal(await audit.locator("tbody tr").count(),1);
+
+  const remove=feed.getByRole("button",{name:"Delete feed",exact:true});
+  const undo=page.locator('#undo-actions .undo-action[aria-label="Deleting feed '+sub.name+'"]').getByRole("button",{name:"Undo",exact:true});
+  await remove.click();
+  await undo.click();
+  assert.equal(cli("consumers","list").items.some(item=>item.id===sub.id),true);
+  await page.clock.install();
+  await remove.click();
+  await undo.waitFor();
+  await page.clock.fastForward(31000);
+  await feed.waitFor({state:"detached"});
+  assert.equal(cli("consumers","list").items.some(item=>item.id===sub.id),false);
+  assert.equal((await fetch(base+"/capabilities",{headers})).status,401);
+}
+
 (async () => {
   const lan=process.argv.includes("--lan")?Object.values(os.networkInterfaces()).flat().find(x=>{
     if(!x||x.family!=="IPv4"||x.internal)return false;
@@ -1872,7 +1934,7 @@ async function assertConnectorFilters(group,plural){
     assert.ok(!(await libraryCard.locator(".rendered-markdown").textContent()).includes("private_marker"));
     assert.equal(await libraryCard.getByRole("button",{name:/^(Versions|Manage source|Read saved content|Hide content|Withdraw access|Artifacts)$/}).count(),0);
     const libraryFooter=libraryCard.locator("footer");
-    assert.deepEqual(await libraryFooter.locator("button").allTextContents(),["Delete","Correct metadata","Reindex"]);
+    assert.deepEqual(await libraryFooter.locator("button").allTextContents(),["Forward","Delete","Correct metadata","Reindex"]);
     await libraryFooter.getByRole("button",{name:"Correct metadata",exact:true}).click();
     await page.locator("#library-action-dialog").getByRole("button",{name:"Save metadata",exact:true}).waitFor();
     await page.locator("#library-action-dialog").getByRole("button",{name:"Cancel",exact:true}).click();
@@ -2856,6 +2918,7 @@ async function assertConnectorFilters(group,plural){
     const pubmedCard=page.locator('#connector-list > [data-connector-kind="pubmed"]');
     await assertConnectorPanels(pubmedCard);
     await assertConnectorFilters(pubmedCard,"searches");
+    await assertConsumerDeliveryControls(page,cli,root,origin);
     if(!trusted) {
       await page.getByRole("button",{name:"Sign out",exact:true}).click();
       await page.getByLabel("Access token").waitFor();
