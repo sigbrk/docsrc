@@ -1386,10 +1386,15 @@ function renderConnectorSchedulerContent(status,stale=false){
   if(current?.error_code)quietText(panel,"Scheduler check failed. Inspect recovery status.");
   for(const q of connectorArchiveQuotas){
     if(!connectorItems.some(i=>i.definition.kind===q.provider))continue;
-    const label=connectorKinds.find(k=>k.kind===q.provider)?.label||humanLabel(q.provider);
+    const twitter=q.provider==="twitter";
+    const label=twitter?connectorProviderName(q.provider):connectorKinds.find(k=>k.kind===q.provider)?.label||humanLabel(q.provider);
     const row=append(panel,"div","");
-    connectorFacts(row,[[label+" history",q.share_percent+"% · "+formatNumber(q.archive_attempts)+"/"+formatNumber(q.archive_limit)+" requests this hour"],
-      ["Live requests",formatNumber(q.live_attempts)+" / "+formatNumber(q.effective_requests_per_hour??q.requests_per_hour)+" hourly capacity"]]);
+    const capacity=formatNumber(q.effective_requests_per_hour??q.requests_per_hour);
+    const history=formatNumber(q.archive_attempts),base=formatNumber(q.archive_limit),live=formatNumber(q.live_attempts);
+    connectorFacts(row,twitter?[[label+" history",q.share_percent+"% base share · "+base+"/h"],
+      ["Requests this hour",live+" live · "+history+" archive · "+capacity+" capacity"]]:
+      [[label+" history",q.share_percent+"% · "+history+"/"+base+" requests this hour"],
+       ["Live requests",live+" / "+capacity+" hourly capacity"]]);
     if(q.pause_until&&Date.parse(q.pause_until)>Date.now())quietText(row,"Provider cooldown until "+shortDate(q.pause_until));
     else if(!q.share_percent)quietText(row,"Historical requests paused by quota.");
     else if(!q.archive_limit)quietText(row,"Archive allocation below one request per hour. Increase the share or hourly capacity within provider pacing limits.");
@@ -1402,14 +1407,16 @@ function editArchiveQuota(q,label){
   const dialog=append(document.body,"dialog","");dialog.className="classification-example-dialog";
   dialog.setAttribute("aria-label",label+" archive quota");
   append(dialog,"h3",label+" archive quota");
-  quietText(dialog,"Installation-wide local request budget. Live monitoring has priority; history uses only its allocated share of remaining capacity.");
+  const twitter=q.provider==="twitter";
+  quietText(dialog,twitter?"Live polling has priority. X history can use its base share and unused live request slots.":
+    "Installation-wide local request budget. Live monitoring has priority; history uses only its allocated share of remaining capacity.");
   const form=append(dialog,"form","");form.className="form-grid";
   const capacity=choiceSlider(form,"Hourly request capacity",[1,5,10,20,30,60,120,240,480,960,1800,3600],q.requests_per_hour,v=>formatNumber(v)+"/h");
   const share=choiceSlider(form,"Historical share",[0,1,2,5,10,15,20,25,30,40,50,75,100],q.share_percent,v=>v+"%");
   const summary=quietText(form,"");
   const update=()=>{
     const effective=Math.min(capacity.read(),q.provider_pacing_limit??3600);
-    summary.textContent=Math.floor(effective*share.read()/100)+" archive requests per hour"+
+    summary.textContent=Math.floor(effective*share.read()/100)+(twitter?" base archive requests per hour":" archive requests per hour")+
       (effective<capacity.read()?" · Provider pacing limits capacity to "+formatNumber(effective)+"/h":"");
   };
   capacity.input.addEventListener("input",update);share.input.addEventListener("input",update);update();

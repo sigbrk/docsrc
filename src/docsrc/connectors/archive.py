@@ -9,6 +9,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 import json
+from math import ceil
 from urllib.error import HTTPError
 from uuid import uuid4
 
@@ -56,15 +57,39 @@ def store_quota(db, value):
 
 def quota_view(db, provider, now):
     data = quota(db, provider, now)
-    pacing_capacity = int(ts.provider_pacing(db).page_budget) if provider == "twitter" else 3600
+    pacing = ts.provider_pacing(db) if provider == "twitter" else None
+    pacing_capacity = int(pacing.page_budget) if pacing else 3600
     capacity = min(data["requests_per_hour"], pacing_capacity)
     limit = capacity * data["share_percent"] // 100
-    available = max(stamp(now), data["next_archive_at"] or stamp(now), data["pause_until"] or stamp(now))
-    if provider == "twitter":
+    next_archive = data["next_archive_at"]
+    if pacing and limit and next_archive:
+        # Keep the persisted deadline in its original base-share units so
+        # existing reservations and quota edits still recover the last attempt.
+        last = datetime.fromisoformat(next_archive) - timedelta(seconds=3600 / limit)
+        next_archive = stamp(last + timedelta(seconds=3600 / capacity))
+    available = max(stamp(now), next_archive or stamp(now), data["pause_until"] or stamp(now))
+    if pacing:
         available = max(available, ts.provider_gate(db, now))
-    if (not limit or data["archive_attempts"] >= limit
-            or data["archive_attempts"] + data["live_attempts"] >= capacity):
-        available = max(available, stamp(datetime.fromtimestamp((data["window_hour"]+1)*3600,timezone.utc)))
+        # Leave the next slot to any scheduled live poll due before our
+        # request would release the shared provider gate.
+        live_due = db.execute("""SELECT min(r.due_at) FROM connector_runtime r
+            JOIN connector_instances i ON i.id=r.instance_id
+            WHERE i.enabled=1 AND json_extract(i.definition,'$.kind')='twitter'
+            AND NOT EXISTS (SELECT 1 FROM collection_transfers t WHERE t.collection=i.collection)""").fetchone()[0]
+        gap = timedelta(seconds=pacing.page_gap_seconds)
+        if live_due and live_due < stamp(now + gap):
+            available = max(available, stamp(max(now, datetime.fromisoformat(live_due)) + gap))
+    used = data["archive_attempts"] + data["live_attempts"]
+    if not limit or used >= capacity or data["archive_attempts"] >= limit:
+        start = datetime.fromtimestamp(data["window_hour"] * 3600, timezone.utc)
+        retry = start + timedelta(hours=1)
+        if pacing and limit and used < capacity:
+            # Release elapsed live slots one at a time. Live attempts and
+            # earlier borrows both count against them, leaving future slots
+            # available for polling. The combined hourly cap still applies.
+            slots_needed = used - limit + 1
+            retry = start + timedelta(microseconds=ceil(slots_needed * 3_600_000_000 / (capacity - limit)))
+        available = max(available, stamp(retry))
     return {**data, "archive_limit": limit, "effective_requests_per_hour": capacity,
             "provider_pacing_limit": pacing_capacity, "available_at": available}
 
@@ -287,13 +312,24 @@ class ArchiveManager:
             return None
         # Round robin by oldest last attempted slice, across all collections.
         now = self.clock()
+        current = stamp(now)
+        # Re-evaluate eligible X quota waiters as live schedules and available
+        # slots change, including checkpoints written by the old quota policy.
+        x_waiting = self.db.execute("""SELECT 1 FROM connector_archives a
+            JOIN connector_instances i ON i.id=a.instance_id
+            WHERE a.status='running' AND a.due_at>? AND i.enabled=1
+            AND json_extract(i.definition,'$.kind')='twitter' LIMIT 1""", (current,)).fetchone()
+        x_available = bool(x_waiting and quota_view(self.db, "twitter", now)["available_at"] <= current)
         rows = self.db.execute("""SELECT a.instance_id,a.source_key,i.collection,i.generation,i.config_revision
             FROM connector_archives a JOIN connector_instances i ON i.id=a.instance_id
-            WHERE a.status='running' AND a.due_at<=? AND i.enabled=1
+            WHERE a.status='running' AND i.enabled=1
+            AND (a.due_at<=? OR (? AND json_extract(i.definition,'$.kind')='twitter'
+                AND json_extract(a.state,'$.waiting_for_quota')=1))
             AND NOT EXISTS (SELECT 1 FROM collection_transfers t WHERE t.collection=i.collection)
             AND NOT EXISTS (SELECT 1 FROM connector_batches b WHERE b.instance_id=i.id)
             AND NOT EXISTS (SELECT 1 FROM connector_runtime r WHERE r.instance_id=i.id AND r.lease_until>?)
-            ORDER BY coalesce(json_extract(a.state,'$.last_step_at'),a.due_at),a.instance_id,a.source_key""", (stamp(now),stamp(now))).fetchall()
+            ORDER BY coalesce(json_extract(a.state,'$.last_step_at'),a.due_at),a.instance_id,a.source_key""",
+            (current, x_available, current)).fetchall()
         for candidate in rows:
             if candidate["collection"] not in actor.collections:
                 continue

@@ -882,7 +882,14 @@ async function assertConnectorPanels(group,watchList){
     await collectionActivity.getByRole("button",{name:"24h",exact:true}).click();
     await connectorChart.waitFor();
     await page.locator("#connector-classifier").waitFor();
-    await page.locator("#connector-scheduler-status").getByText("Scheduler",{exact:true}).waitFor();
+    const schedulerStatus=page.locator("#connector-scheduler-status");
+    await schedulerStatus.getByText("Scheduler",{exact:true}).waitFor();
+    const xQuota=schedulerStatus.locator(":scope > div").filter({hasText:"X / Twitter history"});
+    await xQuota.getByText("10% base share · 12/h",{exact:true}).waitFor();
+    await xQuota.getByRole("button",{name:"Edit archive quota",exact:true}).click();
+    const xQuotaDialog=page.getByRole("dialog",{name:"X / Twitter archive quota"});
+    await xQuotaDialog.getByText("Live polling has priority. X history can use its base share and unused live request slots.",{exact:true}).waitFor();
+    await xQuotaDialog.getByRole("button",{name:"Cancel",exact:true}).click();
     // Finder remains available from the collection-only overview.
     await sourceFinder.fill("Alt Fixture");
     await finderMatches.getByRole("option").filter({hasText:"X / Twitter"}).click();

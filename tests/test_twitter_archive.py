@@ -1,5 +1,5 @@
 """X history shares the live scheduler, but has independent durable progress."""
-from datetime import timedelta
+from datetime import datetime, timedelta
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -74,8 +74,8 @@ class TwitterHistoryTest(unittest.TestCase):
         return s.archives.control(LOCAL_OWNER,item["id"],"https://x.com/Fixture",action,item["revision"],
             item["generation"],job["revision"] if job else None,job["job_id"] if job else None)
 
-    def step(self,s,minutes=0):
-        self.now+=timedelta(minutes=minutes)
+    def step(self,s,minutes=0,*,seconds=0):
+        self.now+=timedelta(minutes=minutes,seconds=seconds)
         s.run_due(LOCAL_OWNER)
         return s.list(LOCAL_OWNER)[0]["authors"][0]["archive"]
 
@@ -90,16 +90,24 @@ class TwitterHistoryTest(unittest.TestCase):
             self.assertEqual(len(self.calls),1)
             self.assertGreater(ts.provider_gate(db,self.now),archive.stamp(self.now))
             self.step(s)  # local render requests thread
-            self.step(s)  # quota denies immediate thread query
+            job=self.step(s)  # quota denies immediate thread query
+            self.assertTrue(job["waiting_for_quota"])
+            self.assertEqual(job["due_at"],archive.stamp(self.now+timedelta(seconds=30)))
+            self.step(s,seconds=29)
             self.assertEqual(len(self.calls),1)
-            self.step(s,5) # thread 404
+            self.step(s,seconds=1) # thread 404
             self.assertEqual(self.calls[-1],"/2/thread/42")
             self.step(s)  # fallback status requested
+            self.assertTrue(self.step(s)["waiting_for_quota"])
             self.assertEqual(archive.quota_view(db,"twitter",self.now)["archive_attempts"],2)
+            # A job saved by the previous policy may still have a longer
+            # scheduled wait. Its charged attempts and checkpoint carry over.
+            with db:
+                db.execute("UPDATE connector_archives SET due_at=?",(archive.stamp(self.now+timedelta(minutes=5)),))
         # Restart before fallback. Neither listing nor the failed thread call repeats.
         with open_installation(self.root) as (i,db):
             lib=Library(i,db);s=self.scheduler(lib)
-            self.step(s,5)
+            self.step(s,seconds=30)
             self.assertEqual(self.calls[-1],"/i/status/42")
             self.step(s)
             self.step(s,5)
@@ -122,6 +130,51 @@ class TwitterHistoryTest(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM consumer_deliveries WHERE subscription_id=?",
                                         (subscription["id"],)).fetchone()[0],0)
             self.assertNotIn("Synthetic post",db.execute("SELECT state FROM connector_archives").fetchone()[0])
+
+    def test_archive_borrows_only_elapsed_unused_live_slots(self):
+        with open_installation(self.root) as (i,db):
+            archive.set_quota(db,"twitter",NOW,12,25)  # Three base slots, nine live slots.
+            for minutes in (0,5,10):
+                self.assertTrue(archive.reserve(db,"twitter",NOW+timedelta(minutes=minutes)))
+            for minutes in (12,14):
+                archive.live_attempt(db,"twitter",NOW+timedelta(minutes=minutes))
+            at=NOW+timedelta(minutes=15)
+            self.assertFalse(archive.reserve(db,"twitter",at))
+            eligible=NOW+timedelta(minutes=20)
+            self.assertEqual(archive.quota_view(db,"twitter",at)["available_at"],archive.stamp(eligible))
+            self.assertTrue(archive.reserve(db,"twitter",eligible))
+            for _ in range(6):
+                archive.live_attempt(db,"twitter",eligible)
+            self.assertFalse(archive.reserve(db,"twitter",NOW+timedelta(minutes=59)))
+            self.assertTrue(archive.reserve(db,"twitter",NOW+timedelta(hours=1)))
+            archive.set_quota(db,"twitter",NOW+timedelta(hours=1),12,0)
+            self.assertFalse(archive.reserve(db,"twitter",NOW+timedelta(hours=2)))
+
+    def test_archive_leaves_gap_for_next_scheduled_live_poll(self):
+        with open_installation(self.root) as (i,db):
+            lib=Library(i,db)
+            def get(url,*args):
+                self.calls.append("archive" if "with_replies" in parse_qs(urlsplit(url).query) else "live")
+                return page(self.focal)
+            s=Scheduler(lib,clock=lambda:self.now,get=get)
+            item=s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",interval_seconds=900,
+                initial_mode="available",
+                settings={"adaptive_polling":False,"accounts":[{"author_url":"https://x.com/fixture",
+                          "include_replies":False,"include_thread":False,"media":"none"}]}))
+            s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+            s.run_due(LOCAL_OWNER)
+            item=s.list(LOCAL_OWNER)[0]
+            deadline=datetime.fromisoformat(item["due_at"])
+            self.assertGreater(deadline,self.now+timedelta(seconds=15))
+            self.now=deadline-timedelta(seconds=1)
+            self.action(s,item,"archive_start")
+            self.assertTrue(self.step(s)["waiting_for_quota"])
+            self.assertEqual(self.calls,["live"])
+            self.step(s,seconds=1)
+            self.assertEqual(self.calls,["live","live"])
+            self.assertEqual(archive.quota_view(db,"twitter",self.now)["archive_attempts"],0)
+            self.step(s,seconds=15)
+            self.assertEqual(self.calls,["live","live","archive"])
 
     def test_focal_only_no_extra_requests_and_rescan(self):
         with open_installation(self.root) as (i,db):
@@ -174,6 +227,7 @@ class TwitterHistoryTest(unittest.TestCase):
             self.assertEqual(gate,archive.stamp(self.now+timedelta(minutes=30)))
             result=s.poll(LOCAL_OWNER,item["id"],author_url="https://x.com/fixture")
             self.assertEqual(result["deferred_until"],gate)
+            self.assertTrue(self.step(s,29)["waiting_for_quota"])
             self.assertEqual(len(self.calls),2)
 
     def test_provider_pacing_edit_repaces_and_wakes_archive_waiter(self):
