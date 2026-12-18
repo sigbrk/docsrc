@@ -19,7 +19,7 @@ from docsrc.core.filesystem import verify
 from docsrc.core.models import AdmissionPolicy, Artifact, DocumentIdentity, DocumentMetadata, fingerprint
 from docsrc.core.retention import suppressed
 from .base import HistoricalStep, PollBudgetExceeded, PollLimits, history_request_id, scoped_fetch
-from .rss import CONTENT, _details, _text, feed_item_identity, item_key
+from .rss import CONTENT, _details, _text, feed_item_identity, item_key, publication_date
 from .substack import LIKELY_PAID_PREVIEW, _terminal_preview, article_packet, publication_feed
 
 
@@ -185,17 +185,16 @@ class SubstackHistory:
             (self.collection, entry["url"], len(entry["url"]), entry["url"])).fetchall():
             if canonical_or_none(json.loads(r["metadata"]).get("source_url"), self.host) != entry["url"]:
                 continue
-            if r["visibility"] != "active":
-                candidates[r["id"]] = r
+            # Withdrawal hides the source from ordinary reads, but the same
+            # exact feed evidence is required before it can suppress a post.
+            artifact = self.db.execute("""SELECT path,sha256,size FROM artifacts WHERE version_id=?
+                AND role='provider_record' AND name='item.xml'""", (r["current_version_id"],)).fetchone()
+            if artifact is None:
                 continue
-            if not self.db.execute("SELECT 1 FROM artifacts WHERE version_id=? AND role='provider_record' AND name='item.xml'",
-                                   (r["current_version_id"],)).fetchone():
-                continue
-            node = ET.fromstring(self.lib.read_artifact(self.actor, r["id"], r["current_version_id"],
-                                                       "provider_record", "item.xml", self.collection))
+            node = ET.fromstring(verify(self.lib._path(artifact["path"]),artifact["sha256"],artifact["size"]))
             expected = feed_item_identity(self.publication.endpoint, item_key(node))
-            if (self.lib._document(self.collection, expected) is not None
-                    and self.lib._document(self.collection, expected)["id"] == r["id"]
+            match = self.lib._document(self.collection, expected)
+            if (match is not None and match["id"] == r["id"]
                     and canonical_or_none(_details(node)[0].source_url, self.host) == entry["url"]):
                 candidates[r["id"]] = r
         if len(candidates) > 1:
@@ -356,6 +355,27 @@ def _provider_metadata(metadata):
     return (metadata.title,metadata.authors,metadata.published_at)
 
 
+def _same_publication_time(before: str | None, after: str) -> bool:
+    old_date, new_date = publication_date(before or ""), publication_date(after)
+    if old_date is None or new_date is None:
+        return before == after
+    # RSS dates can have second precision while the archive has milliseconds.
+    if not old_date.microsecond or not new_date.microsecond:
+        return old_date.replace(microsecond=0) == new_date.replace(microsecond=0)
+    return old_date == new_date
+
+
+def _metadata_changed(before, after) -> bool:
+    title, authors, date = before
+    new_title, new_authors, new_date = after
+    return (new_title != title or bool(new_authors and new_authors != authors)
+            or bool(new_date and not _same_publication_time(date, new_date)))
+
+
+def _archive_metadata(record):
+    return (record["title"], tuple(record["authors"]), record["date"])
+
+
 def _preview_text(node, canonical):
     metadata,text,_=_details(node)
     text=" ".join(text.split())
@@ -401,7 +421,7 @@ def _changed_preview(scheduler,actor,source,item,canonical,collection):
     record=_previous_archive_record(scheduler,actor,source,collection)
     old=json.loads(scheduler.db.execute("SELECT metadata FROM versions WHERE id=?",
                         (source["current_version_id"],)).fetchone()[0])
-    title=record["title"] if record is not None else old["title"]
+    before=_archive_metadata(record) if record is not None else (old["title"],tuple(old["authors"]),old["published_at"])
     gated=(record["audience"] in GATED_AUDIENCES if record is not None else
            "substack/subscriber-acquired" in old["tags"])
     text=" ".join(plain_html(full).split())
@@ -409,7 +429,7 @@ def _changed_preview(scheduler,actor,source,item,canonical,collection):
     # When a gated article has no marker, revalidate once rather than
     # assuming the public prefix still represents a subscriber-only post.
     changed=(not latest[2] or not text.startswith(latest[1])) if gated else (latest[2] or latest[1]!=text)
-    return latest[0][0]!=title or changed
+    return _metadata_changed(before,latest[0]) or changed
 
 
 def _changed_article_metadata(scheduler,actor,source,item,collection):
@@ -420,16 +440,12 @@ def _changed_article_metadata(scheduler,actor,source,item,collection):
     previous=_previous_feed_item(scheduler,actor,source,collection)
     if previous is not None:
         before=_details(previous)[0]
-        after=item.metadata
-        if (before.title!=after.title or
-                after.authors and after.authors!=(before.authors or tuple(old["authors"])) or
-                after.published_at and after.published_at!=(before.published_at or old["published_at"])):
+        if _metadata_changed((before.title,before.authors or tuple(old["authors"]),
+                              before.published_at or old["published_at"]),_provider_metadata(item.metadata)):
             return True
     else:
         record=_previous_archive_record(scheduler,actor,source,collection)
-        # Title is directly comparable across listing and RSS. Byline and
-        # publication-time formats can differ on the first RSS observation.
-        if record is not None and record["title"]!=item.metadata.title:
+        if record is not None and _metadata_changed(_archive_metadata(record),_provider_metadata(item.metadata)):
             return True
     labels={"substack/subscriber-acquired","substack/paid"}
     return labels.intersection(old["tags"])!=labels.intersection(item.intake_tags)

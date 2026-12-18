@@ -92,7 +92,7 @@ async function service(name,collections){
   await page.locator("#captureOptions summary").click();
   await page.locator("#mode").selectOption("content");
   await page.locator("#content").fill("Synthetic browser content routed to biology.");
-  await page.getByRole("button",{name:"Capture",exact:true}).click();
+  await page.getByRole("button",{name:"Save to library",exact:true}).click();
   await page.locator(".receipt-label").filter({hasText:"Saved"}).waitFor();
   assert.equal(home.cli("--collection","biology","library","list").length,1);
   assert.equal(home.cli("--collection","finance","library","list").length,0);

@@ -1,5 +1,6 @@
 """Historical import is independent of live polling, bounded and archive-only."""
 from datetime import timedelta
+from email.utils import format_datetime
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -569,6 +570,44 @@ class ArchiveTest(unittest.TestCase):
             result=Catalog(lib).search(LOCAL_OWNER,monitored_source=ident)
             self.assertEqual(result["total"],2,result)
 
+    def test_withdrawn_preview_requires_same_publication_evidence(self):
+        from docsrc.core.deletion import withdraw
+
+        other_feed="https://other.example/feed"
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);s=self.scheduler(lib)
+            self.archive_records[0]["audience"]="everyone"
+            self.rss=preview_feed("<p>Publication preview</p>",key="free-guid").replace(
+                POST.encode(),(HOME+"/p/free").encode())
+
+            def get(url,size,host):
+                if url==other_feed:
+                    return preview_feed("<p>External feed excerpt</p>",key="external-guid")
+                if url==HOME+"/api/v1/posts/example":
+                    self.calls.append(url)
+                    return response(audience="everyone")
+                return self.get(url,size,host)
+
+            s.get=get
+            other=s.configure(LOCAL_OWNER,ScheduleDefinition(kind="rss",initial_mode="available",
+                admission_default="auto_save",settings={"feeds":[{"endpoint":other_feed}]}))
+            item=self.configure(s,subscriber=False)
+            for connector in (other,item):
+                self.assertIsNone(s.poll(LOCAL_OWNER,connector["id"])["error_code"])
+            for source in db.execute("SELECT id,current_version_id FROM documents").fetchall():
+                withdraw(lib,LOCAL_OWNER,source["id"],source["current_version_id"])
+
+            self.action(s,item,"archive_start")
+            s.run_due(LOCAL_OWNER)
+            self.now+=timedelta(minutes=5)
+            s.run_due(LOCAL_OWNER)
+            s.run_due(LOCAL_OWNER)
+            job=s.archives.view(item["id"],A)
+            self.assertEqual(job["counts"],{"saved":1,"existing":0,"skipped":1})
+            self.assertIn(HOME+"/api/v1/posts/example",self.calls)
+            self.assertNotIn(HOME+"/api/v1/posts/free",self.calls)
+            self.assertEqual(db.execute("SELECT count(*) FROM documents WHERE visibility='withdrawn'").fetchone()[0],2)
+
     def test_changed_preview_with_same_body_does_not_deliver_or_refetch(self):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db);s=self.scheduler(lib)
@@ -687,6 +726,44 @@ class ArchiveTest(unittest.TestCase):
             self.rss=self.rss.replace(b"</item>",(f"<author>Author</author><pubDate>{metadata['published_at']}</pubDate></item>").encode())
             self.assertIsNone(s.poll(LOCAL_OWNER,item["id"])["error_code"])
             self.assertEqual(db.execute("SELECT current_version_id FROM documents").fetchone()[0],current["current_version_id"])
+
+    def test_archive_only_article_byline_and_date_revision_with_same_body(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);s=self.scheduler(lib)
+            date=(NOW-timedelta(days=1)).replace(microsecond=123000)
+            self.archive_records=[{**self.entry(42,"example","everyone",1),"title":"Example post",
+                                  "post_date":date.isoformat()}]
+            self.rss=b"<rss><channel/></rss>"
+
+            def get(url,size,host):
+                if url==HOME+"/api/v1/posts/example":
+                    self.calls.append(url)
+                    return response(audience="everyone")
+                return self.get(url,size,host)
+
+            s.get=get
+            item=self.configure(s,subscriber=False)
+            self.assertIsNone(s.poll(LOCAL_OWNER,item["id"])["error_code"])
+            self.action(s,s.list(LOCAL_OWNER)[0],"archive_start")
+            self.step(s,0);self.step(s,5)
+            original=db.execute("SELECT id,current_version_id FROM documents").fetchone()
+            with_metadata=preview_feed(f"<p>{BODY}</p>").replace(b"</item>",
+                f"<author>Author</author><pubDate>{format_datetime(date)}</pubDate></item>".encode())
+            self.rss=with_metadata
+            self.calls.clear()
+            self.assertIsNone(s.poll(LOCAL_OWNER,item["id"])["error_code"])
+            self.assertEqual(self.calls,[A])
+
+            revised_date=format_datetime(date-timedelta(hours=1))
+            self.rss=with_metadata.replace(b"<author>Author</author>",b"<author>Corrected Author</author>").replace(
+                format_datetime(date).encode(),revised_date.encode())
+            self.assertIsNone(s.poll(LOCAL_OWNER,item["id"])["error_code"])
+            current=db.execute("SELECT d.id,d.current_version_id,v.metadata FROM documents d JOIN versions v ON v.id=d.current_version_id").fetchone()
+            self.assertEqual(current["id"],original["id"])
+            self.assertNotEqual(current["current_version_id"],original["current_version_id"])
+            metadata=json.loads(current["metadata"])
+            self.assertEqual(metadata["authors"],["Corrected Author"])
+            self.assertEqual(metadata["published_at"],revised_date)
 
     def test_archived_free_article_can_receive_verified_public_updates(self):
         with open_installation(self.state) as (i,db):
