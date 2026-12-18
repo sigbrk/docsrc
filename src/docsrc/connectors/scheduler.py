@@ -50,6 +50,7 @@ from .substack import subscriber_revision
 from . import archive
 from .substack_archive import reconcile_live, reconcile_subscriber_update
 from docsrc.acquisition.tweet_timeline import canonical_author, TimelinePaginationStalled, enrich_reply_observation
+from docsrc.acquisition.tweet_fetch import check_api_rate_limit
 
 MAX_CONFIG_BYTES=512*1024
 MAX_CURSOR_BYTES=65536
@@ -1599,6 +1600,8 @@ class Scheduler:
 
         try:
             result=(self.subscriber_get if subscriber else self.get)(url,size,host)
+            if lease.definition.kind=="twitter":
+                check_api_rate_limit(url,result)
         except Exception as error:
             record(error)
             raise

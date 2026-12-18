@@ -142,6 +142,21 @@ class TwitterHistoryTest(unittest.TestCase):
             self.assertEqual(self.step(s)["counts"]["existing"],2)
             self.assertEqual(len(self.calls),4)
 
+    def test_repeated_status_on_later_page_is_existing_not_a_second_save(self):
+        with open_installation(self.root) as (i,db):
+            s=self.scheduler(Library(i,db))
+            def repeated(url,*_):
+                return page(self.focal) if "cursor=" in url else page(self.focal,bottom="next")
+            s.get=repeated
+            self.action(s,self.configure(s,thread=False),"archive_start")
+            self.step(s)
+            self.assertEqual(self.step(s)["counts"]["saved"],1)
+            self.step(s,5)
+            job=self.step(s)
+            self.assertEqual(job["counts"],{"saved":1,"existing":1,"skipped":0})
+            self.assertEqual(self.step(s)["status"],"completed")
+            self.assertEqual(db.execute("SELECT count(*) FROM documents").fetchone()[0],1)
+
     def test_rate_limit_pauses_both_lanes_and_preserves_request(self):
         with open_installation(self.root) as (i,db):
             s=self.scheduler(Library(i,db))
@@ -229,6 +244,23 @@ class TwitterHistoryTest(unittest.TestCase):
             self.step(s)
             self.assertEqual(self.step(s)["status"],"completed")
             self.assertEqual(db.execute("SELECT count(*) FROM documents").fetchone()[0],1)
+
+    def test_live_json_rate_limit_records_installation_cooldown(self):
+        with open_installation(self.root) as (i,db):
+            s=self.scheduler(Library(i,db))
+            item=self.configure(s,thread=False)
+            definition=ScheduleDefinition.model_validate(item["definition"])
+            definition.settings["accounts"][0]["enabled"]=True
+            item=s.configure(LOCAL_OWNER,definition,expected_revision=item["revision"])
+            self.action(s,item,"archive_start")
+            s.get=lambda *_:b'{"code":429}'
+            self.now+=timedelta(minutes=1)
+            result=s.poll(LOCAL_OWNER,item["id"],author_url="https://x.com/Fixture")
+            self.assertEqual(result["error_code"],"rate_limited",result)
+            self.assertEqual(archive.quota_view(db,"twitter",self.now)["pause_until"],
+                             archive.stamp(self.now+timedelta(minutes=5)))
+            self.assertEqual(archive.quota_view(db,"twitter",self.now)["live_attempts"],1)
+            self.assertFalse(archive.reserve(db,"twitter",self.now))
 
     def test_unavailable_thread_preserves_verified_focal_and_continues(self):
         def terminal(url,size,host):

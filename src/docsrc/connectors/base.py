@@ -13,7 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
 from docsrc.acquisition.network import clean_url, MAX_EXACT_JSON_INTEGER
 from docsrc.core.admission_policy import PolicyOverride,SourcePolicy,legacy_override
 from docsrc.core.models import (
-    AcquisitionRequest, AdmissionPolicy, DocumentMetadata, DocumentPacket, DocumentIdentity,
+    AcquisitionRequest, AdmissionPolicy, DocumentMetadata, DocumentPacket, DocumentIdentity, fingerprint,
 )
 
 Fetcher = Callable[[str, int, str], bytes]
@@ -25,6 +25,18 @@ class HistoricalStep:
     """One off-writer historical operation; only network lookups reserve API quota."""
     work: Callable[[], object]
     provider_request: bool = True
+
+
+def history_request_id(entry: dict, page: int | None = None, ordinal: int = 0) -> str:
+    """Bind a Save receipt to one durable listing occurrence.
+
+    A later occurrence of an already-saved post is existing content, not
+    replay of an interrupted Save for that occurrence. Retain the original
+    key for an already checkpointed item from before occurrence IDs.
+    """
+    if page is not None:
+        return "post-"+fingerprint([entry["id"],page,ordinal])
+    return entry.get("request_id") or "post-"+fingerprint([entry["id"]])
 
 
 class Config(BaseModel):

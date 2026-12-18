@@ -418,21 +418,39 @@ def delete(library: Library, actor: Actor, document_id: str, digest: str, collec
             register_revocation(library,collection,document_id,record["version_id"],"delete")
         for item in plan["identity_digests"]:
             db.execute("INSERT INTO suppressed_identities VALUES (?,?,?)",(collection,item,document_id))
-        # Archived timeline checkpoints can contain private pending focal
-        # evidence. Remove it as part of the suppression fence, even in a
-        # paused job, and invalidate any in-flight archive result.
+        # Historical checkpoints can contain private pending article metadata
+        # or focal evidence. Remove it as part of the suppression fence, even
+        # in a paused job, and invalidate any in-flight archive result.
+        from docsrc.connectors.substack_archive import entry_identities
         digests=set(plan["identity_digests"])
-        for row in db.execute("""SELECT a.instance_id,a.source_key FROM connector_archives a JOIN connector_instances i
+        for row in db.execute("""SELECT a.instance_id,a.source_key,json_extract(i.definition,'$.kind') AS kind
+                                 FROM connector_archives a JOIN connector_instances i
                                  ON a.instance_id=i.id WHERE i.collection=?""",(collection,)).fetchall():
             state=json.loads(db.execute("SELECT state FROM connector_archives WHERE instance_id=? AND source_key=?",
                          (row["instance_id"],row["source_key"])).fetchone()[0])
-            remaining=[entry for entry in state["pending"] if entry.get("identity_digest") not in digests]
-            removed=len(state["pending"])-len(remaining)
+            remaining=[]
+            removed=[]
+            for entry in state["pending"]:
+                keys=({identity_digest(identity) for identity in entry_identities(row["source_key"],entry)}
+                      if row["kind"]=="substack" else {entry.get("identity_digest")})
+                (removed if keys & digests else remaining).append(entry)
             if removed:
+                focal_removed=removed[0] is state["pending"][0]
+                if focal_removed:
+                    # The error and skip permission described that focal
+                    # item, not the next retained one.
+                    state.pop("last_error",None)
+                    state.pop("waiting_for_quota",None)
+                    state.pop("retry_failures",None)
                 state["pending"]=remaining
-                state["counts"]["skipped"]+=removed
-                db.execute("""UPDATE connector_archives SET revision=revision+1,state=?
-                    WHERE instance_id=? AND source_key=?""",(_json(state),row["instance_id"],row["source_key"]))
+                state["counts"]["skipped"]+=len(removed)
+                oldest=min((entry["date"] for entry in removed),key=datetime.fromisoformat)
+                if not state.get("oldest_at") or datetime.fromisoformat(oldest)<datetime.fromisoformat(state["oldest_at"]):
+                    state["oldest_at"]=oldest
+                db.execute("""UPDATE connector_archives SET revision=revision+1,state=?,
+                    due_at=CASE WHEN ? THEN ? ELSE due_at END
+                    WHERE instance_id=? AND source_key=?""",
+                    (_json(state),focal_removed,state["last_step_at"],row["instance_id"],row["source_key"]))
         for key in sorted({r["cache_key"] for r in [*plan["requests"],*plan["groups"]] if r["cache_key"]}):
             db.execute("INSERT OR IGNORE INTO suppressed_acquisitions VALUES (?,?,?)",(collection,key,document_id))
         for candidate in plan["candidates"]:

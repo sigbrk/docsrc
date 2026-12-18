@@ -10,13 +10,12 @@ from __future__ import annotations
 import base64
 from dataclasses import replace
 from datetime import datetime, timezone
-import json
 import time
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
 
 from docsrc.acquisition.dispatch import produce
-from docsrc.acquisition.tweet_fetch import TweetRequestNeeded, live_check_http_url, live_http
+from docsrc.acquisition.tweet_fetch import TweetRequestNeeded, check_api_rate_limit, live_check_http_url, live_http
 from docsrc.acquisition.tweet_identity import twitter_key_from_url
 from docsrc.acquisition.tweet_timeline import HOST, MAX_PAGE_BYTES, fetch_page, canonical_author, cursor_value
 from docsrc.core.commands import IntakeRequest
@@ -24,7 +23,7 @@ from docsrc.core.filesystem import artifact_limit
 from docsrc.core.models import AdmissionPolicy, DocumentIdentity, DocumentPacket, fingerprint, sha256
 from docsrc.core.prepared import encode_request, decode_request_bytes
 from docsrc.core.retention import identity_digest, suppressed
-from .base import HistoricalStep, PollBudgetExceeded, PollLimits, scoped_fetch
+from .base import HistoricalStep, PollBudgetExceeded, PollLimits, history_request_id, scoped_fetch
 from .twitter import TwitterSettings
 
 
@@ -34,16 +33,6 @@ def _encode_blob(data: bytes) -> str:
 
 def _decode_blob(value: str) -> bytes:
     return base64.b64decode(value,validate=True)
-
-
-def _check_rate_limit(raw: bytes, url: str) -> None:
-    if urlsplit(url).hostname==HOST:
-        try:
-            value=json.loads(raw)
-        except (ValueError,UnicodeError):
-            return
-        if isinstance(value,dict) and value.get("code")==429:
-            raise HTTPError(url,429,"rate limited",None,None)
 
 
 class TwitterArchiveError(ValueError):
@@ -71,7 +60,7 @@ class TwitterHistory:
         get=scoped_fetch(frozenset({HOST,"publish.twitter.com"}),self.scheduler.get,limits,
                          time.monotonic()+limits.seconds)
         raw=get(url,size,host)
-        _check_rate_limit(raw,url)
+        check_api_rate_limit(url,raw)
         return raw
 
     def _page(self, state):
@@ -99,9 +88,6 @@ class TwitterHistory:
     def _identity(self, entry):
         return DocumentIdentity("tweet_status",entry["id"])
 
-    def _request_id(self, entry):
-        return "post-"+fingerprint([entry["id"]])
-
     def _settle(self,state,outcome):
         entry=state["pending"].pop(0)
         previous=state.get("oldest_at")
@@ -112,7 +98,7 @@ class TwitterHistory:
     def _existing(self,state):
         entry=state["pending"][0]
         identity=self._identity(entry)
-        rid=self._request_id(entry)
+        rid=history_request_id(entry)
         if suppressed(self.db,self.collection,[identity]) or self.db.execute(
                 "SELECT 1 FROM revoked_requests WHERE collection=? AND actor=? AND id=?",
                 (self.collection,self.actor.id,rid)).fetchone():
@@ -243,7 +229,7 @@ class TwitterHistory:
                 page=page.finish_at_repeated_cursor()
             pending=[]
             retained=skipped=0
-            for item in page.items:
+            for ordinal,item in enumerate(page.items):
                 if suppressed(self.db,self.collection,[item.identity]):
                     skipped+=1
                     continue
@@ -251,9 +237,11 @@ class TwitterHistory:
                 retained+=sum(map(len,blobs.values()))
                 if retained>self.definition.budget.bytes:
                     raise PollBudgetExceeded("Verified timeline evidence exceeds the connector response-size budget.")
-                pending.append({"id":item.identity.external_id,"date":item.published_at.isoformat(),
+                entry={"id":item.identity.external_id,"date":item.published_at.isoformat(),
                     "identity_digest":identity_digest(item.identity),"request":plan,
-                    "blobs":{k:_encode_blob(v) for k,v in blobs.items()}})
+                    "blobs":{k:_encode_blob(v) for k,v in blobs.items()}}
+                entry["request_id"]=history_request_id(entry,state["pages"]+1,ordinal)
+                pending.append(entry)
             state["counts"]["skipped"]+=skipped
             state.update(pending=pending,cursor=page.next_cursor,seen=seen,pages=state["pages"]+1,
                          exhausted=page.next_cursor is None)
@@ -281,7 +269,7 @@ class TwitterHistory:
             return
         if phase not in {"packet","focal_packet"}:
             raise TwitterArchiveError("Unexpected historical tweet result. Resume to retry.")
-        receipt=self.lib.save(self.actor,IntakeRequest(self._request_id(entry),self.collection,
+        receipt=self.lib.save(self.actor,IntakeRequest(history_request_id(entry),self.collection,
             AdmissionPolicy.AUTO_SAVE,value),delivery_enabled=False)
         if phase=="focal_packet" and receipt.status=="saved":
             state["focal_only"]=state.get("focal_only",0)+1

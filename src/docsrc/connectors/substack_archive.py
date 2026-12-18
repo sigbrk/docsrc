@@ -18,7 +18,7 @@ from docsrc.core.commands import Actor, CoreError, IntakeRequest
 from docsrc.core.filesystem import verify
 from docsrc.core.models import AdmissionPolicy, Artifact, DocumentIdentity, DocumentMetadata, fingerprint
 from docsrc.core.retention import suppressed
-from .base import HistoricalStep, PollBudgetExceeded, PollLimits, scoped_fetch
+from .base import HistoricalStep, PollBudgetExceeded, PollLimits, history_request_id, scoped_fetch
 from .rss import CONTENT, _details, _text, feed_item_identity, item_key
 from .substack import LIKELY_PAID_PREVIEW, _terminal_preview, article_packet, publication_feed
 
@@ -29,6 +29,13 @@ def url_identity(canonical):
 
 def native_identity(host, post_id):
     return DocumentIdentity("substack_post", fingerprint([host, post_id]))
+
+
+def entry_identities(endpoint, entry):
+    """Exact identities shared by historical acquisition and deletion."""
+    return (native_identity(urlsplit(endpoint).hostname, entry["id"]), url_identity(entry["url"]),
+            feed_item_identity(endpoint, entry["url"]),
+            feed_item_identity(endpoint, entry["url"] + "/"))
 
 
 def has_article(db, source):
@@ -163,9 +170,7 @@ class SubstackHistory:
         return get(url, size, self.host)
 
     def identities(self, entry):
-        return (native_identity(self.host, entry["id"]), url_identity(entry["url"]),
-                feed_item_identity(self.publication.endpoint, entry["url"]),
-                feed_item_identity(self.publication.endpoint, entry["url"] + "/"))
+        return entry_identities(self.publication.endpoint, entry)
 
     def find(self, entry):
         ids = self.identities(entry)
@@ -216,7 +221,9 @@ class SubstackHistory:
     def settle(self, state, outcome):
         entry = state["pending"].pop(0)
         state["counts"][outcome] += 1
-        state["oldest_at"] = entry["date"]
+        previous=state.get("oldest_at")
+        if previous is None or datetime.fromisoformat(entry["date"])<datetime.fromisoformat(previous):
+            state["oldest_at"] = entry["date"]
 
     def prepare(self, state):
         if not state["pending"]:
@@ -229,7 +236,7 @@ class SubstackHistory:
                 authenticated=self.publication.acquisition == "subscriber", listing=True)))
         entry = state["pending"][0]
         ids = self.identities(entry)
-        request_id = "post-" + fingerprint([entry["id"]])
+        request_id = history_request_id(entry)
         if suppressed(self.db, self.collection, ids) or self.db.execute(
                 "SELECT 1 FROM revoked_requests WHERE collection=? AND actor=? AND id=?",
                 (self.collection, self.actor.id, request_id)).fetchone():
@@ -291,7 +298,8 @@ class SubstackHistory:
                 state["finished"] = True
                 return
             state.pop("empty_overlap",None)
-            state["pending"] = [e for e in new if datetime.fromisoformat(e["date"]) <= datetime.fromisoformat(state["anchor"])]
+            state["pending"] = [{**e,"request_id":history_request_id(e,state["pages"],ordinal)}
+                for ordinal,e in enumerate(new) if datetime.fromisoformat(e["date"]) <= datetime.fromisoformat(state["anchor"])]
             state["offset"] += len(page) - 1
             state["overlap"] = page[-1]["id"]
             return
@@ -333,12 +341,12 @@ class SubstackHistory:
             self.bind(source, entry)
         metadata = DocumentMetadata(entry["title"], entry["url"], tuple(entry["authors"]), entry["date"], tags)
         evidence = Artifact("provider_record", "substack-archive-record.json", "application/json",
-                            json.dumps({k: v for k, v in entry.items() if k != "preview_words"},
+                            json.dumps({k: v for k, v in entry.items() if k not in {"preview_words","request_id"}},
                                        ensure_ascii=True, sort_keys=True).encode())
         packet, article_tags = article_packet(ids[2], metadata, post, self.scheduler.clock(),
                                                (*assets, evidence), producer="substack-archive")
         packet = replace(packet, metadata=replace(metadata, tags=(*tags, *article_tags)))
-        receipt = self.lib.save(self.actor, IntakeRequest("post-" + fingerprint([entry["id"]]),
+        receipt = self.lib.save(self.actor, IntakeRequest(history_request_id(entry),
             self.collection, AdmissionPolicy.AUTO_SAVE, packet), delivery_enabled=False)
         self.bind({"id": receipt.document_id}, entry)
         self.settle(state, "saved" if receipt.status == "saved" else "existing")

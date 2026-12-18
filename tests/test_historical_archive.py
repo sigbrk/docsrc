@@ -309,6 +309,72 @@ class ArchiveTest(unittest.TestCase):
             job=self.step(s,15)
             self.assertEqual(job["pending"],2,job)
 
+    def test_quota_increase_wakes_rate_limited_job_after_cooldown(self):
+        with open_installation(self.state) as (i,db):
+            s=self.scheduler(Library(i,db))
+            item=self.configure(s,subscriber=False)
+            s.poll(LOCAL_OWNER,item["id"])
+            archive.set_quota(db,"substack",self.now,10,10)
+            self.action(s,s.list(LOCAL_OWNER)[0],"archive_start")
+            def limited(url,*_):
+                raise HTTPError(url,429,"rate limited",{"Retry-After":"300"},None)
+            s.get=limited
+            job=self.step(s,0)
+            self.assertEqual(job["due_at"],archive.stamp(self.now+timedelta(hours=1)))
+            self.assertTrue(job["waiting_for_quota"])
+            self.now+=timedelta(minutes=10)
+            archive.set_quota(db,"substack",self.now,120,10)
+            s.get=self.get
+            job=self.step(s,0)
+            self.assertEqual(job["pending"],2,job)
+            self.assertEqual(archive.quota_view(db,"substack",self.now)["archive_attempts"],2)
+
+    def test_transient_archive_error_retries_independently_of_live_interval(self):
+        with open_installation(self.state) as (i,db):
+            s=self.scheduler(Library(i,db))
+            item=self.configure(s,subscriber=False)
+            s.poll(LOCAL_OWNER,item["id"])
+            self.action(s,s.list(LOCAL_OWNER)[0],"archive_start")
+            def unavailable(url,*_):
+                raise HTTPError(url,503,"unavailable",None,None)
+            s.get=unavailable
+            job=self.step(s,0)
+            self.assertEqual(job["status"],"running")
+            self.assertEqual(job["due_at"],archive.stamp(self.now+timedelta(seconds=30)))
+            self.assertEqual(self.step(s,1)["waiting_for_quota"],True)
+            s.get=self.get
+            self.assertEqual(self.step(s,4)["pending"],2)
+
+    def test_deleting_failed_pending_article_clears_private_metadata_and_skip_permission(self):
+        from docsrc.core.deletion import delete,plan_delete
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);s=self.scheduler(lib)
+            item=self.configure(s,subscriber=False)
+            item=s.poll(LOCAL_OWNER,item["id"])
+            source=db.execute("SELECT id FROM documents").fetchone()[0]
+            definition=ScheduleDefinition.model_validate(item["definition"])
+            definition.settings["feeds"][0]["acquisition"]="subscriber"
+            item=s.configure(LOCAL_OWNER,definition,expected_revision=item["revision"])
+            self.action(s,item,"archive_start")
+            self.step(s,0)
+            self.step(s,5)
+            self.paid_response=response(PREVIEW)
+            failed=self.step(s,5)
+            self.assertEqual(failed["status"],"paused",failed)
+            self.assertTrue(failed["can_skip"])
+            delete(lib,LOCAL_OWNER,source,plan_delete(lib,LOCAL_OWNER,source)["digest"])
+            restored=s.list(LOCAL_OWNER)[0]
+            job=restored["authors"][0]["archive"]
+            self.assertEqual(job["pending"],1)
+            self.assertFalse(job["can_skip"])
+            self.assertIsNone(job["last_error"])
+            self.assertGreater(job["revision"],failed["revision"])
+            state=json.loads(db.execute("SELECT state FROM connector_archives").fetchone()[0])
+            self.assertEqual([e["id"] for e in state["pending"]],[41])
+            self.assertNotIn(POST,json.dumps(state["pending"]))
+            self.action(s,restored,"archive_resume")
+            self.assertEqual(self.step(s,5)["counts"],{"saved":1,"existing":0,"skipped":1})
+
     def test_preview_deleted_before_archive_is_suppressed_by_canonical_url(self):
         from docsrc.core.deletion import delete,plan_delete
         with open_installation(self.state) as (i,db):

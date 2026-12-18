@@ -14,9 +14,8 @@ from uuid import uuid4
 
 from docsrc.core.commands import Actor, Conflict
 from docsrc.core.io_steps import IO
-from docsrc.core.models import fingerprint
 from . import watch_schedule as ws, twitter_schedule as ts
-from .base import PollBudgetExceeded
+from .base import PollBudgetExceeded, history_request_id
 from .substack_archive import SubstackHistory
 from .twitter_archive import TwitterHistory, TwitterArchiveError
 from docsrc.acquisition.tweet_timeline import TimelinePaginationStalled
@@ -165,10 +164,10 @@ class ArchiveManager:
         return self.db.execute("SELECT * FROM connector_archives WHERE instance_id=? AND source_key=?",
                                (instance_id, source_key)).fetchone()
 
-    def _has_intake(self, instance_id, job_id, post_id):
+    def _has_intake(self, instance_id, job_id, entry):
         return self.db.execute("""SELECT 1 FROM requests WHERE collection=
             (SELECT collection FROM connector_instances WHERE id=?) AND actor=? AND id=?""",
-            (instance_id,"archive-"+job_id,"post-"+fingerprint([post_id]))).fetchone() is not None
+            (instance_id,"archive-"+job_id,history_request_id(entry))).fetchone() is not None
 
     def view(self, instance_id, source_key):
         # Status polling must not load or serialize the private checkpoint's
@@ -180,6 +179,7 @@ class ArchiveManager:
             json_extract(state,'$.last_error') AS last_error,
             json_array_length(state,'$.pending') AS pending,
             json_extract(state,'$.pending[0].id') AS pending_id,
+            json_extract(state,'$.pending[0].request_id') AS pending_request_id,
             coalesce(json_extract(state,'$.waiting_for_quota'),0) AS waiting_for_quota,
             coalesce(json_extract(state,'$.pages'),0) AS pages,
             coalesce(json_extract(state,'$.focal_only'),0) AS focal_only,
@@ -190,11 +190,13 @@ class ArchiveManager:
             return None
         fields=dict(row)
         pending_id=fields.pop("pending_id")
+        pending_request_id=fields.pop("pending_request_id")
         return {**fields, "counts":json.loads(row["counts"]),
                 "last_error":json.loads(row["last_error"]) if row["last_error"] else None,
                 "waiting_for_quota":bool(row["waiting_for_quota"]),
                 "can_skip":bool(row["status"]=="paused" and row["last_error"] and pending_id is not None
-                                and not self._has_intake(instance_id,row["job_id"],pending_id))}
+                                and not self._has_intake(instance_id,row["job_id"],
+                                    {"id":pending_id,"request_id":pending_request_id}))}
 
     def remove_missing(self, instance_id, config):
         keys = {ws.member_key(a) for a in config.accounts}
@@ -240,7 +242,7 @@ class ArchiveManager:
                 if action=="archive_skip":
                     if not state["pending"] or not state.get("last_error"):
                         raise Conflict("Only a failed pending post can be skipped.")
-                    if self._has_intake(instance_id,row["job_id"],state["pending"][0]["id"]):
+                    if self._has_intake(instance_id,row["job_id"],state["pending"][0]):
                         raise Conflict("This post has a saved or pending intake. Resolve the intake or identity conflict and resume instead of skipping it.")
                     entry=state["pending"].pop(0)
                     state["counts"]["skipped"]+=1
@@ -253,6 +255,7 @@ class ArchiveManager:
                 if after == "running":
                     state.pop("last_error", None)
                     state.pop("waiting_for_quota",None)
+                    state.pop("retry_failures",None)
                 self.db.execute("""UPDATE connector_archives SET revision=revision+1,status=?,due_at=?,state=?
                     WHERE instance_id=? AND source_key=?""", (after, now, encoded(state), instance_id, source_key))
         return self.scheduler._view(self.scheduler._row(instance_id))
@@ -316,6 +319,7 @@ class ArchiveManager:
                     return None
                 state.pop("last_error", None)
                 state.pop("waiting_for_quota", None)
+                state.pop("retry_failures",None)
                 status = "completed" if state.get("finished") else "running"
                 due = stamp(self.clock())
             except Exception as error:
@@ -334,13 +338,27 @@ class ArchiveManager:
                 transient = isinstance(error, (NetworkFailure, OSError)) and not isinstance(error, HTTPError)
                 transient = transient or isinstance(error, HTTPError) and (error.code == 429 or 500 <= error.code <= 599)
                 status = "running" if transient else "paused"
-                # Rate limiting already supplied a shared retry time.
-                # Do not turn a five-minute cooldown into a day-long wait
-                # just because live monitoring has a daily interval.
+                # A 429 already supplied a shared retry time. Mark it as
+                # quota-dependent so a later allocation edit wakes the job.
+                # Other transient errors use bounded backoff, not a possibly
+                # week-long live monitoring interval.
                 instant=self.clock()
-                due = (quota_view(self.db,definition.kind,instant)["available_at"]
-                       if isinstance(error,HTTPError) and error.code==429
-                       else stamp(instant+timedelta(seconds=definition.interval_seconds)))
+                if isinstance(error,HTTPError) and error.code==429:
+                    state["waiting_for_quota"]=True
+                    due=quota_view(self.db,definition.kind,instant)["available_at"]
+                elif transient:
+                    failures=min(16,state.get("retry_failures",0)+1)
+                    state["retry_failures"]=failures
+                    if definition.kind=="twitter":
+                        pacing=ts.provider_pacing(self.db)
+                        delay=min(pacing.backoff_max_seconds,pacing.backoff_initial_seconds*2**(failures-1))
+                    else:
+                        # Reuse the existing live retry base and the
+                        # configured polling interval as the retry ceiling.
+                        delay=min(definition.interval_seconds,30*2**(failures-1))
+                    due=stamp(instant+timedelta(seconds=delay))
+                else:
+                    due=stamp(instant)
             # A control/configuration change invalidates the entire old step.
             # Quota reservations remain charged even when results are discarded.
             if self.matches(row):
