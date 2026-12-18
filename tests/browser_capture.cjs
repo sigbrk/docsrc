@@ -132,6 +132,7 @@ async function assertConnectorFilters(group,plural){
 
 async function assertArchiveHttpInspector(page,publication){
   const at=new Date().toISOString(),id="4".repeat(32);
+  const body=JSON.stringify({message:"Invalid offset",details:Array(50).fill("<script>fixture</script>")},null,2);
   const statusPath="**/collections/reference/connectors/status",opsPath="**/collections/reference/operations";
   let recorded=false,jobId;
   const failure=()=>({code:"http_400",detail:"HTTP 400",...(recorded?{at,response_id:id,phase:"request"}:{})});
@@ -155,7 +156,7 @@ async function assertArchiveHttpInspector(page,publication){
       author_key:"https://fixture.substack.com/feed",state:"paused"}];
     json.operations.http_failures=recorded?[{id,at,kind:"substack",lane:"archive",status:400,host:"fixture.substack.com",
       source:"fixture.substack.com",endpoint:"/api/v1/archive",offset:0,limit:100,sort:"new",
-      subscriber_request:true,content_type:"application/json"}]:[];
+      subscriber_request:true,content_type:"application/json",body_json:body}]:[];
     await route.fulfill({response,json});
   });
   try{
@@ -186,6 +187,10 @@ async function assertArchiveHttpInspector(page,publication){
     await dialog.getByText("GET fixture.substack.com/api/v1/archive",{exact:true}).waitFor();
     await dialog.getByText("Subscriber session",{exact:true}).waitFor();
     await dialog.getByText("100",{exact:true}).waitFor();
+    const response=dialog.locator('pre[aria-label="JSON response body"]');
+    assert.equal(await response.locator("code").textContent(),body);
+    assert.equal(await response.locator("script").count(),0);
+    assert.ok(await response.evaluate(el=>el.scrollHeight>el.clientHeight));
     await dialog.getByRole("button",{name:"Close",exact:true}).click();
     const errorButton=page.locator("#http-response-errors").getByRole("button",{name:"HTTP 400",exact:true});
     assert.equal(await errorButton.isVisible(),true);

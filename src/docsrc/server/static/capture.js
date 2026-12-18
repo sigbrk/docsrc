@@ -1025,6 +1025,14 @@ function httpFailureDialog(record,archiveError=null){
     ...(record.retry_after_seconds!==undefined?[["Retry after",formatNumber(record.retry_after_seconds)+" seconds"]]:[]),
     ...(record.retry_after_at?[["Retry after",dateStamp(record.retry_after_at)]]:[]),
     ...(record.cloudflare_ray?[["Cloudflare Ray ID",record.cloudflare_ray]]:[])]);
+  if(record){
+    append(dialog,"h4","Response body");
+    if(record.body_json){
+      const body=append(dialog,"pre","");body.className="connector-response-body";body.tabIndex=0;
+      body.setAttribute("aria-label","JSON response body");
+      append(body,"code",record.body_json);
+    }else quietText(dialog,"No JSON response body was recorded.");
+  }
   button(panelActions(dialog),"Close",()=>dialog.close());
   dialog.addEventListener("close",()=>dialog.remove(),{once:true});dialog.showModal();
 }

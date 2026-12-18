@@ -288,9 +288,12 @@ class ArchiveTest(unittest.TestCase):
         started=datetime.now(timezone.utc)
         self.now=started
         body=BytesIO(b'{"message":"private provider response"}')
+        preview='{\n  "message": "Invalid offset"\n}'
         def archive_rejected(url,*_):
-            raise HTTPError(url,400,"private reason",{"Content-Type":"application/json; charset=UTF-8",
+            error=HTTPError(url,400,"private reason",{"Content-Type":"application/json; charset=UTF-8",
                 "Content-Length":"39","CF-Ray":"0123456789abcdef-IAD","Set-Cookie":"private cookie"},body)
+            error.body_json=preview
+            raise error
 
         with open_installation(self.state) as (i,db):
             library=Library(i,db)
@@ -315,7 +318,7 @@ class ArchiveTest(unittest.TestCase):
                 "kind":"substack","lane":"archive","status":400,"host":urlsplit(HOME).hostname,
                 "source":urlsplit(HOME).hostname,"subscriber_request":True,"endpoint":"/api/v1/archive",
                 "sort":"new","offset":0,"limit":100,"content_type":"application/json","content_length":39,
-                "cloudflare_ray":"0123456789abcdef-IAD"})
+                "cloudflare_ray":"0123456789abcdef-IAD","body_json":preview})
             self.assertNotIn("private",db.execute("SELECT counts FROM connector_runtime").fetchone()[0])
 
             self.now+=timedelta(hours=23)

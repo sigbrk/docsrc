@@ -408,7 +408,7 @@ def _fetch(url: str,size: int,host: str) -> bytes:
     # deadlines, without relaxing the connector's scoped-origin policy.
     options={"user_agent":"ingest-source/1.0 (local tweet archive)","accept":"application/json",
              "timeout":15,"read_seconds":45} if host=="api.fxtwitter.com" else {}
-    data=fetch(url,size,host,http_errors=True,**options)
+    data=fetch(url,size,host,http_errors=True,capture_error_json=True,**options)
     if not isinstance(data,bytes):
         raise ValueError("unexpected connector fetch result")
     return data

@@ -190,6 +190,7 @@ progress::-moz-progress-bar{background:var(--accent);border-radius:8px}
 .table-scroll tbody tr:hover{background:var(--surface-2)}
 .table-scroll tr:last-child td{border-bottom:none}
 pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:480px;overflow-y:auto;font:12px/1.65 ui-monospace,SFMono-Regular,Consolas,monospace;background:var(--surface-2);border:1px solid var(--border);border-radius:8px;padding:14px}
+.connector-response-body{max-height:min(40dvh,24rem);overscroll-behavior:contain}
 pre.source-preview{font:14px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;max-height:540px}
 .source-summary{color:var(--muted);line-height:1.65}
 .form-grid,#index-config,#research-form,.capture-form,#tag-form{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:start;gap:14px}

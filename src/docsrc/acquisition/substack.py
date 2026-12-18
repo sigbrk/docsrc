@@ -135,7 +135,7 @@ def _fetch_json(url: str, size: int, host: str, *, authenticated: bool,
     cookie = session_cookie(host, installation_state=installation_state) if authenticated else None
     try:
         return fetch(url, size, host, content_type="application/json",
-                     accept="application/json", http_errors=True, cookie_header=cookie)
+                     accept="application/json", http_errors=True, capture_error_json=True, cookie_header=cookie)
     except HTTPError as exc:
         if authenticated and exc.code in (401, 403):
             error = SubstackAccessError(

@@ -51,6 +51,8 @@ def http_failure(error, provider, source_key, lane, at, *, request_url=None, aut
         result["source"] = "@" + source.path[1:]
     if authenticated is not None:
         result["subscriber_request"] = authenticated
+    if body_json := getattr(response, "body_json", None):
+        result["body_json"] = body_json
 
     # Paths may contain private article slugs, tokens or opaque cursors.
     # Retain only known route templates and Substack's numeric listing inputs.
