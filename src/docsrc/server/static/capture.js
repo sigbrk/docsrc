@@ -9334,11 +9334,12 @@ for(const id of ["source-directory-category","source-directory-platform","source
 let splitAuthorChoices=[], splitAuthors=new Set(), splitPreview=null, splitTimer, splitEpoch=0;
 
 function splitAuthorOptions(){
-  const query=field("collection-split-author-query").value.trim().toLowerCase();
-  const choices=splitAuthorChoices.filter(({key,label})=>!splitAuthors.has(key)&&
-    [key,label,"@"+key].some(value=>value.toLowerCase().includes(query)));
-  field("collection-split-author").replaceChildren(new Option("Choose author",""),
-    ...choices.map(({key,label})=>new Option(label===key?label:label+" ("+key+")",key)));
+  const choices=splitAuthorChoices.filter(({key})=>!splitAuthors.has(key));
+  renderAuthorSearchChoices(field("collection-split-author-options"),{
+    authors:choices.map(({key})=>key),
+    author_labels:Object.fromEntries(choices.map(({key,label})=>[key,label])),
+    author_aliases:Object.fromEntries(choices.map(({key,aliases})=>[key,aliases||[]])),
+  },undoScope());
   const selected=field("collection-split-authors");
   selected.replaceChildren();
   for(const key of splitAuthors){
@@ -9422,9 +9423,22 @@ field("collection-split-copy").onclick=async()=>{
   input.focus();input.select();
 };
 field("collection-split-output").oninput=updateSplitCommand;
-field("collection-split-author-query").oninput=splitAuthorOptions;
-field("collection-split-author").onchange=event=>{
-  if(event.target.value&&splitAuthors.size<32)splitAuthors.add(event.target.value);
+function addSplitAuthor(showError=false){
+  const input=field("collection-split-author"),author=searchAuthor(input.id,input.value,{knownOnly:true});
+  if(!author){
+    if(showError&&input.value.trim())field("collection-split-status").textContent="Choose a legacy author from the suggestions.";
+    return;
+  }
+  if(splitAuthors.size>=32){
+    field("collection-split-status").textContent="Up to 32 legacy authors can be selected.";
+    return;
+  }
+  splitAuthors.add(author);
+  input.value="";
   splitAuthorOptions();queueSplitPreview();
+}
+field("collection-split-author").onchange=()=>addSplitAuthor();
+field("collection-split-author").onkeydown=event=>{
+  if(event.key==="Enter"){event.preventDefault();addSplitAuthor(true);}
 };
 field("collection-split-native").onchange=field("collection-split-legacy").onchange=queueSplitPreview;

@@ -385,7 +385,32 @@ async function assertArchiveHttpInspector(page,publication){
     await split.getByRole("checkbox",{name:"Acquired through Docsrc"}).uncheck();
     await split.getByText("Select at least one document.",{exact:true}).waitFor();
     assert.equal(await split.getByLabel("Offline command").isVisible(),false);
-    await split.getByRole("button",{name:"Close",exact:true}).click();
+    const splitPath="**/collections/reference/collection-split/preview";
+    await page.route(splitPath,route=>{
+      const selected=route.request().postDataJSON().authors.includes("fixture writer");
+      return route.fulfill({json:{documents:selected?1:0,legacy_documents:selected?1:0,
+        archive_only_documents:selected?0:1,indexed:0,sources:0,library_bytes:0,blockers:[],
+        legacy_authors:[{key:"fixture writer",label:"Fixture Writer",aliases:["F. Writer"]}]}});
+    });
+    try{
+      await split.getByRole("checkbox",{name:"Acquired through Docsrc"}).check();
+      const input=split.getByLabel("Add a legacy author");
+      const options=split.locator("datalist option");
+      await options.filter({hasText:"F. Writer"}).waitFor({state:"attached"});
+      assert.equal(await input.getAttribute("list"),"collection-split-author-options");
+      await input.fill("F. Writer");
+      const selection=page.waitForRequest(req=>req.url().endsWith("/collection-split/preview")&&
+        req.postDataJSON().authors.includes("fixture writer"));
+      await input.press("Enter");
+      assert.deepEqual((await selection).postDataJSON().authors,["fixture writer"]);
+      await split.getByRole("button",{name:"Remove Fixture Writer from split"}).waitFor();
+      assert.equal(await options.count(),0);
+      const help=split.locator("#collection-split-output-help");
+      assert.deepEqual(await help.locator("code").allTextContents(),["library/","state/"]);
+    }finally{
+      await split.getByRole("button",{name:"Close",exact:true}).click();
+      await page.unroute(splitPath);
+    }
     // A temporary server failure during session refresh is not a sign-out.
     const sessionPattern="**/api/v2/session";
     await page.route(sessionPattern,route=>route.fulfill({status:503,contentType:"application/json",body:'{"detail":"fixture service unavailable"}'}));

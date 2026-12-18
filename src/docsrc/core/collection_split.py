@@ -14,7 +14,7 @@ from uuid import uuid4
 from docsrc.acquisition.identity_hint import acquisition_identity
 
 from . import author_views
-from .author_aliases import load_rules, project_authors
+from .author_aliases import load_rules, project_authors, search_aliases
 from .catalog import Catalog
 from .collection_transfer import (
     SCOPE, _check_quiescent, _check_registry, _check_tables, _copy_files,
@@ -53,6 +53,8 @@ def _inventory(library: Library, actor: Actor, collection: str,
         raise ValueError("choose up to 32 author identities")
     author_keys = set(authors)
     choices: dict[str, str] = {}
+    variants: dict[str, set[str]] = {}
+    handles: set[str] = set()
     selected: list[tuple[str, str, str]] = []
     ignored: list[str] = []
     legacy_count = 0
@@ -73,6 +75,13 @@ def _inventory(library: Library, actor: Actor, collection: str,
                                         rules if row["namespace"] == "tweet_screenshot" else None)
             for key, label in projected:
                 choices.setdefault(key, label)
+                names = variants.setdefault(key, set())
+                names.add(label)
+                suffix = " (@" + key + ")"
+                if row["kind"] == "tweet" and (label.casefold() == "@" + key or label.casefold().endswith(suffix)):
+                    handles.add(key)
+                    if label.casefold().endswith(suffix):
+                        names.add(label[:-len(suffix)])
                 matches |= key in author_keys
         take = (include_legacy or matches) if row["legacy"] else include_native
         if take:
@@ -112,8 +121,11 @@ def _inventory(library: Library, actor: Actor, collection: str,
               "archive_only_documents": len(ignored), "indexed": count, "sources": sources,
               "library_bytes": library_bytes, "blockers": list(dict.fromkeys(blockers))}
     report["digest"] = fingerprint([selection, selected, ignored, legacy_count])
-    report["legacy_authors"] = [{"key": key, "label": label} for key, label in
-                                sorted(choices.items(), key=lambda item: (item[1].casefold(), item[0]))]
+    aliases = search_aliases(library, actor, collection, {key: key for key in choices}, variants, handles)
+    report["legacy_authors"] = [
+        {"key": key, "label": label, "aliases": [name for name in aliases.get(key, ()) if name.casefold() != label.casefold()]}
+        for key, label in sorted(choices.items(), key=lambda item: (item[1].casefold(), item[0]))
+    ]
     return report, ignored
 
 

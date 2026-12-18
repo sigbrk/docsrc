@@ -162,7 +162,7 @@ def parser() -> argparse.ArgumentParser:
     create = collection_actions.add_parser("create")
     create.add_argument("collection_id")
     split = collection_actions.add_parser("split", help="prepare a standalone copy of selected documents for transfer")
-    split.add_argument("target", type=Path, nargs="?", help="new directory for the standalone state and library").completer = completion.directories
+    split.add_argument("target", type=Path, nargs="?", help="new parent folder to create with library/ and state/ inside").completer = completion.directories
     split.add_argument("--no-native", action="store_true", help="exclude documents that originated in Docsrc")
     split.add_argument("--include-legacy", action="store_true", help="include all legacy documents")
     split.add_argument("--include-legacy-author", action="append", default=[], metavar="AUTHOR_KEY",

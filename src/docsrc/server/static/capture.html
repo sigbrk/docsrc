@@ -360,14 +360,17 @@
 <h3 id="collection-split-title">Split collection</h3>
 <p id="collection-split-source" class="muted"></p>
 <div class="form-grid">
-<label>New local directory <input id="collection-split-output" type="text" placeholder="/path/to/research"></label>
+<div class="form-wide">
+<label>New folder for the split <input id="collection-split-output" type="text" placeholder="/path/to/research-split" aria-describedby="collection-split-output-help"></label>
+<p id="collection-split-output-help" class="muted">Enter an absolute path on the computer running Docsrc. Docsrc creates this folder with <code>library/</code> for the vault and <code>state/</code> for the database and private state.</p>
+</div>
 <fieldset class="form-wide">
 <legend>Include documents</legend>
 <label class="consumer-check"><input id="collection-split-native" type="checkbox" checked> Acquired through Docsrc</label>
 <label class="consumer-check"><input id="collection-split-legacy" type="checkbox"> All legacy imports</label>
 </fieldset>
-<label>Find a legacy author <input id="collection-split-author-query" type="search" placeholder="Name or handle"></label>
-<label>Legacy author <select id="collection-split-author" aria-label="Legacy author"></select></label>
+<label class="form-wide">Add a legacy author <input id="collection-split-author" list="collection-split-author-options" maxlength="512" autocomplete="off" placeholder="Name, alias or @handle"></label>
+<datalist id="collection-split-author-options"></datalist>
 <div id="collection-split-authors" class="toolbar form-wide" aria-label="Included legacy authors"></div>
 </div>
 <p id="collection-split-status" class="muted" role="status"></p>

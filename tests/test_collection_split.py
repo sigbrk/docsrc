@@ -80,12 +80,23 @@ class CollectionSplitTest(unittest.TestCase):
             self.assertEqual(native.document_id, native_history.document_id)
             topic = Topic("a" * 32, "research/liquidity", "Liquidity", "Description")
             registry = SemanticRegistry(db)
-            taxonomy = Taxonomy((Topic("b" * 32, "research", "Research", "Parent"), topic))
+            archive_topic = Topic("c" * 32, "research/archive", "Archive", "Assigned only in the archive")
+            unused_topic = Topic("d" * 32, "research/future", "Future", "Never assigned", ("New leads",))
+            provisional_topic = Topic("e" * 32, "research/draft", "Draft", "Unassigned and provisional")
+            taxonomy = Taxonomy((Topic("b" * 32, "research", "Research", "Parent"),
+                                 topic, archive_topic, unused_topic, provisional_topic))
             revision = registry.replace_taxonomy(LOCAL_OWNER, "reference", 0, taxonomy)
+            with db:
+                db.execute("INSERT INTO semantic_provisional_topics VALUES (?,?)", ("reference", provisional_topic.id))
+                db.execute("""INSERT INTO sources(id,collection,name,kind,aliases,categories,revision)
+                    VALUES (?, 'reference', ?, 'person', ?, '[]', 1)""",
+                           ("f" * 32, keep_author, json.dumps(["K. Writer"])))
             for row in (native, updated_legacy):
                 job = registry.claim(LOCAL_OWNER, "reference", revision, (row.version_id,), "fixture")
                 registry.complete(LOCAL_OWNER, "reference", job.id, {"documents": [
-                    {"version_id": row.version_id, "topic_ids": [topic.id], "summary": "Fixture summary."}]})
+                    {"version_id": row.version_id,
+                     "topic_ids": [topic.id if row == native else archive_topic.id],
+                     "summary": "Fixture summary."}]})
                 semantic_notes.publish(library, LOCAL_OWNER, "reference", row.document_id, row.version_id)
 
             staged_packet = packet("staged", "INDEPENDENT QUEUE MARKER")
@@ -106,6 +117,8 @@ class CollectionSplitTest(unittest.TestCase):
             self.assertEqual((summary["documents"], summary["legacy_documents"], summary["indexed"]), (2, 1, 1))
             self.assertFalse(summary["blockers"])
             self.assertGreater(summary["library_bytes"], 0)
+            self.assertIn({"key": "keep writer", "label": keep_author, "aliases": ["K. Writer"]},
+                          summary["legacy_authors"])
             with self.assertRaises(WriterActive):
                 create_split(self.state, "reference", self.output)
         (self.library / "Untracked note.md").write_text("UNMANAGED MARKER")
@@ -131,7 +144,7 @@ class CollectionSplitTest(unittest.TestCase):
             self.assertEqual(len(library.versions(LOCAL_OWNER, native.document_id)), 2)
             self.assertEqual((copy.library / native.markdown_path).read_bytes(), before[Path(native.markdown_path)])
             self.assertEqual(Catalog(library).vocabulary(LOCAL_OWNER), ("manual/empty",))
-            self.assertEqual(SemanticRegistry(db).taxonomy(LOCAL_OWNER, "reference")[0], revision)
+            self._assert_taxonomy(db, revision, taxonomy, provisional_topic)
             self.assertEqual(Staging(library).show(LOCAL_OWNER, queued.candidate_id)["state"], "inbox")
             self.assertIsNone(db.execute("SELECT 1 FROM stage_candidates WHERE id=?", (linked.candidate_id,)).fetchone())
             self.assertEqual({r[0] for r in db.execute("SELECT request_id FROM admission_audit")}, {"stage-keep", "filtered"})
@@ -152,7 +165,18 @@ class CollectionSplitTest(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM admission_audit").fetchone()[0], 2)
             self.assertEqual(Staging(library).show(LOCAL_OWNER, queued.candidate_id)["state"], "inbox")
             self.assertEqual(SemanticRegistry(db).status(LOCAL_OWNER, "reference")["current_projections"], 1)
+            self._assert_taxonomy(db, revision, taxonomy, provisional_topic)
             self.assertIsNone(db.execute("PRAGMA foreign_key_check").fetchone())
+
+    def _assert_taxonomy(self, db, revision, taxonomy, provisional_topic):
+        registry = SemanticRegistry(db)
+        actual_revision, including_provisional = registry.taxonomy(LOCAL_OWNER, "reference", include_provisional=True)
+        self.assertEqual(actual_revision, revision)
+        self.assertEqual(including_provisional.by_id, taxonomy.by_id)
+        self.assertNotIn(provisional_topic.id, registry.taxonomy(LOCAL_OWNER, "reference")[1].by_id)
+        # Only the retained document has an assignment, while every taxonomy
+        # definition, including the never-used and archive-only paths, survives.
+        self.assertEqual([r[0] for r in db.execute("SELECT topic_id FROM semantic_topic_assignments")], ["a" * 32])
 
     def test_mixed_group_keeps_individual_receipt_and_omits_parent(self):
         with open_installation(self.state) as (source, db):
