@@ -1,6 +1,7 @@
 """Historical import is independent of live polling, bounded and archive-only."""
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
+from io import BytesIO
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -49,7 +50,9 @@ class ArchiveTest(unittest.TestCase):
             return self.rss
         if "/api/v1/archive?" in url:
             args = parse_qs(urlsplit(url).query)
-            offset, limit = int(args["offset"][0]), int(args["limit"][0])
+            offset, limit = int(args.get("offset",["0"])[0]), int(args["limit"][0])
+            self.assertNotEqual(args.get("offset"),["0"])
+            self.assertLessEqual(limit,50)
             return json.dumps(self.archive_records[offset:offset + limit]).encode()
         if url.endswith("/example"):
             return response(PREVIEW)
@@ -267,18 +270,93 @@ class ArchiveTest(unittest.TestCase):
     def test_archive_cookie_scope(self):
         from docsrc.acquisition.substack import fetch_archive, SubstackAccessError
         from unittest.mock import patch
-        endpoint=HOME+"/api/v1/archive?sort=new&offset=0&limit=25"
+        endpoint=HOME+"/api/v1/archive?sort=new&limit=50"
         host=urlsplit(HOME).hostname
         with patch("docsrc.acquisition.substack.session_cookie",return_value="substack.sid=fixture") as cookie, \
                 patch("docsrc.acquisition.substack.fetch",return_value=b"[]") as get:
             self.assertEqual(fetch_archive(endpoint,100,host),b"[]")
+            self.assertEqual(fetch_archive(endpoint.replace("&limit", "&offset=49&limit"),100,host),b"[]")
             self.assertEqual(get.call_args.kwargs["cookie_header"],"substack.sid=fixture")
             for bad in (endpoint+"&redirect=https://other.example",endpoint.replace(host,"other.example"),
-                        HOME+"/api/v1/posts/example",endpoint.replace("limit=25","limit=1000")):
+                        HOME+"/api/v1/posts/example",endpoint.replace("limit=50","limit=51"),
+                        endpoint.replace("&limit", "&offset=0&limit")):
                 with self.assertRaises(SubstackAccessError):
                     fetch_archive(bad,100,host)
-            self.assertEqual(cookie.call_count,1)
-            self.assertEqual(get.call_count,1)
+            self.assertEqual(cookie.call_count,2)
+            self.assertEqual(get.call_count,2)
+
+    def test_http_errors_show_bounded_details_and_expire(self):
+        from docsrc.connectors.http_diagnostics import expire_connector_diagnostics
+        from docsrc.core.status import connector_http_failure, operations
+
+        started=datetime.now(timezone.utc)
+        self.now=started
+        body=BytesIO(b'{"message":"private provider response"}')
+        preview='{\n  "message": "Invalid offset"\n}'
+        def archive_rejected(url,*_):
+            error=HTTPError(url,400,"private reason",{"Content-Type":"application/json; charset=UTF-8",
+                "Content-Length":"39","CF-Ray":"0123456789abcdef-IAD","Set-Cookie":"private cookie"},body)
+            error.body_json=preview
+            raise error
+
+        with open_installation(self.state) as (i,db):
+            library=Library(i,db)
+            scheduler=self.scheduler(library)
+            item=self.configure(scheduler)
+            scheduler.poll(LOCAL_OWNER,item["id"])
+            scheduler.subscriber_archive_get=archive_rejected
+            self.action(scheduler,scheduler.list(LOCAL_OWNER)[0],"archive_start")
+            with patch.object(body,"read",wraps=body.read) as read:
+                job=self.step(scheduler,0)
+                read.assert_not_called()
+            self.assertEqual(job["status"],"paused",job)
+            entries=operations(library,LOCAL_OWNER)["operations"]
+            response,=entries["http_failures"]
+            self.assertEqual(connector_http_failure(library,LOCAL_OWNER,"reference",response["id"]),response)
+            failure,=entries["archive_failures"]
+            self.assertEqual((failure["state"],failure["response_id"]),("paused",response["id"]))
+            slot=scheduler.list(LOCAL_OWNER)[0]["poll_activity"]["buckets"][-1]
+            self.assertEqual((slot["archive_errors"],slot["poll_errors"],slot["failed"]),(1,0,0))
+            event,=slot["errors"]
+            self.assertEqual((event["scope"],event["response_id"]),("archive",response["id"]))
+            self.assertEqual(response,{"id":job["last_error"]["response_id"],"at":archive.stamp(started),
+                "kind":"substack","lane":"archive","status":400,"host":urlsplit(HOME).hostname,
+                "source":urlsplit(HOME).hostname,"subscriber_request":True,"endpoint":"/api/v1/archive",
+                "sort":"new","offset":0,"limit":50,"content_type":"application/json","content_length":39,
+                "cloudflare_ray":"0123456789abcdef-IAD","body_json":preview})
+            self.assertNotIn("private",db.execute("SELECT counts FROM connector_runtime").fetchone()[0])
+
+            self.now+=timedelta(hours=23)
+            def poll_rejected(url,*_):
+                raise HTTPError(url,502,"bad gateway",{"Content-Type":"text/html"},None)
+            scheduler.get=poll_rejected
+            poll=scheduler.poll(LOCAL_OWNER,item["id"])
+            poll_id=poll["last_poll_error"]["response_id"]
+            self.assertEqual(poll["error_code"],"http_502")
+            self.now=started+timedelta(hours=24)
+            with patch("docsrc.core.status.datetime") as clock:
+                clock.now.return_value=self.now
+                entries=operations(library,LOCAL_OWNER)["operations"]
+                current,=entries["http_failures"]
+                self.assertEqual((current["id"],current["endpoint"],current["lane"]),(poll_id,"/feed","poll"))
+                active,=entries["archive_failures"]
+                self.assertNotIn("response_id",active)
+                self.assertIsNone(connector_http_failure(library,LOCAL_OWNER,"reference",response["id"]))
+            job=scheduler.list(LOCAL_OWNER)[0]["authors"][0]["archive"]
+            self.assertEqual((job["status"],job["last_error"]["code"]),("paused","http_400"))
+            self.assertNotIn("response_id",job["last_error"])
+            expire_connector_diagnostics(db,self.now)
+            retained=json.loads(db.execute("SELECT counts FROM connector_runtime").fetchone()[0])
+            self.assertEqual([event["id"] for event in retained["http_failures"]],[poll_id])
+            self.assertEqual(retained["poll_activity"]["archive_errors"],[])
+            with db:
+                db.execute("""UPDATE connector_archives SET state=json_set(state,'$.last_error',
+                           json('{"code":"http_400","detail":"HTTP 400"}'))""")
+            with patch("docsrc.core.status.datetime") as clock:
+                clock.now.return_value=self.now
+                legacy,=operations(library,LOCAL_OWNER)["operations"]["archive_failures"]
+            self.assertEqual((legacy["code"],legacy["detail"],legacy["state"]),("http_400","HTTP 400","paused"))
+            self.assertNotIn("at",legacy)
 
     def test_existing_article_reused_and_deleted_article_not_reimported(self):
         from docsrc.core.deletion import delete, plan_delete
@@ -414,6 +492,11 @@ class ArchiveTest(unittest.TestCase):
             self.assertNotIn("/private/archive",json.dumps(job))
             self.assertFalse(job["waiting_for_quota"])
             self.assertEqual(job["pending"],1)
+            slot=s.list(LOCAL_OWNER)[0]["poll_activity"]["buckets"][-1]
+            self.assertEqual(slot["archive_errors"],1)
+            error,=slot["errors"]
+            self.assertEqual((error["code"],error["phase"]),("archive_storage_io","processing"))
+            self.assertNotIn("response_id",error)
             self.action(s,s.list(LOCAL_OWNER)[0],"archive_resume")
             self.assertEqual(self.step(s,5)["counts"]["saved"],1)
 

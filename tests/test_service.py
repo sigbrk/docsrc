@@ -977,9 +977,12 @@ serve(state,0,authentication="required")
 
     def test_archive_control_and_quota_are_owner_only(self):
         self.start()
+        response_route="/api/v2/connectors/errors/"+"1"*32
+        self.assertEqual(self.http("GET",response_route,headers=self.bearer())[0],403)
         quota={"provider":"substack","requests_per_hour":120,"share_percent":15}
         self.assertEqual(self.http("POST","/api/v2/connectors/archive-quota",quota,headers=self.bearer())[0],403)
         self.login()
+        self.assertEqual(self.http("GET",response_route,headers={"Cookie":self.cookie})[0],404)
         value=self.owner_call("POST","/api/v2/connectors/archive-quota",quota)
         self.assertEqual(value["archive_limit"],18)
         item=self.owner_call("POST","/api/v2/connectors/configure",{"definition":{

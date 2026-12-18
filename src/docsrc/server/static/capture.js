@@ -994,6 +994,82 @@ async function overview(){
 setInterval(()=>{
   if(activePage==="overview-page"&&selectedCollection&&!overviewLoading&&!document.hidden&&!sessionSuspended)void overview();
 },15000);
+function connectorErrorSource(error){
+  const source=error?.author_url||error?.author_key;
+  if(!source)return null;
+  if(isFeedKind(error.kind))return source.includes("://")?rssFeedName(source):source;
+  if(source.includes("://"))return connectorHandle({author_url:source});
+  return error.kind==="twitter"?"@"+source:error.kind==="youtube"?youtubeChannelName({channel_id:source}):source;
+}
+function archiveErrorInfo(kind,source){
+  const job=source.archive;
+  return job?.last_error?{...job.last_error,kind,scope:"archive",state:job.status,author_url:source.author_url}:null;
+}
+function connectorFailureDialog(error,record){
+  const dialog=append(document.body,"dialog","");dialog.className="classification-example-dialog";
+  const archival=error?.scope==="archive"||record?.lane==="archive";
+  const title=record?"HTTP "+record.status+" response details":archival?"Historical archival error details":"Polling error details";
+  const time=record?.at||error?.at;
+  const source=connectorErrorSource(error)||record?.source||record?.host;
+  const step=({preparation:"Preparing archive step",request:"Provider request",processing:"Processing response",
+    discovery:"Discovery",admission:"Admission"})[error?.phase];
+  dialog.setAttribute("aria-label",title);
+  append(dialog,"h3",title);
+  detailList(dialog,[["Connector",connectorProviderName(record?.kind||error.kind)],
+    ...(source?[["Source",source]]:[]),
+    ["Operation",archival?"Historical archival":"Live polling"],
+    ...(time?[["Time",dateStamp(time)]]:[]),
+    ...(archival&&error?.state?[["Archive status",humanLabel(error.state)]]:[]),
+    ...(step?[["Step",step]]:[]),
+    ...(error?.code?[["Error",connectorDiagnostic(error.code,error.detail)]]:[]),
+    ...(!record?[["HTTP response","Unavailable for this failure"]]:[])]);
+  if(record)detailList(dialog,[["Request","GET "+(record.host||"")+(record.endpoint||"")],
+    ...(record.sort!==undefined?[["Sort",record.sort],["Offset",record.offset],["Limit",record.limit]]:[]),
+    ...(record.subscriber_request!==undefined?[["Access",record.subscriber_request?"Subscriber session":"Public"]]:[]),
+    ...(record.content_type?[["Response type",record.content_type]]:[]),
+    ...(record.content_length!==undefined?[["Response length",formatNumber(record.content_length)+" bytes"]]:[]),
+    ...(record.retry_after_seconds!==undefined?[["Retry after",formatNumber(record.retry_after_seconds)+" seconds"]]:[]),
+    ...(record.retry_after_at?[["Retry after",dateStamp(record.retry_after_at)]]:[]),
+    ...(record.cloudflare_ray?[["Cloudflare Ray ID",record.cloudflare_ray]]:[])]);
+  if(record){
+    append(dialog,"h4","Response body");
+    if(record.body_json){
+      const body=append(dialog,"pre","");body.className="connector-response-body";body.tabIndex=0;
+      body.setAttribute("aria-label","JSON response body");
+      append(body,"code",record.body_json);
+    }else quietText(dialog,"No JSON response body was recorded.");
+  }
+  button(panelActions(dialog),"Close",()=>dialog.close());
+  dialog.addEventListener("close",()=>dialog.remove(),{once:true});dialog.showModal();
+}
+function httpFailuresPanel(panel,records,archiveErrors){
+  const group=append(panel,"section","");group.className="card operation-group";group.id="http-response-errors";
+  append(group,"h3","Connector errors");
+  if(!records.length&&!archiveErrors.length){quietText(group,"No recent HTTP errors or archive failures.");return;}
+  const archivesByResponse=new Map(archiveErrors.filter(e=>e.response_id).map(e=>[e.response_id,e]));
+  const responseIds=new Set(records.map(r=>r.id));
+  const entries=[...records.map(record=>[record,archivesByResponse.get(record.id)]),
+    ...archiveErrors.filter(e=>!responseIds.has(e.response_id)).map(e=>[null,e])];
+  entries.sort(([a,ae],[b,be])=>(b?.at||be?.at||"").localeCompare(a?.at||ae?.at||""));
+  tableRows(group,["When","Connector","Source","Operation","Error"],entries.map(([record,archiveError])=>{
+    const time=record?.at||archiveError?.at;
+    const message=record?"HTTP "+record.status:connectorError(archiveError.code);
+    const action=connectorFailureLine(document.createDocumentFragment(),message,
+      archiveError?{...archiveError,scope:"archive"}:null,record);
+    return [time?dateStamp(time):null,connectorProviderName(record?.kind||archiveError.kind),
+      connectorErrorSource(archiveError)||record?.source||record?.host,
+      archiveError||record?.lane==="archive"?"Historical archival":"Live polling",action];
+  }));
+}
+let connectorFailureRequest=0;
+async function inspectConnectorFailure(error,record){
+  const request=++connectorFailureRequest,scope=undoScope(),page=activePage,tab=activeConnectorTab;
+  if(!record&&error?.response_id){
+    try{record=await call("/api/v2/connectors/errors/"+error.response_id);}catch{}
+  }
+  if(request===connectorFailureRequest&&scope===undoScope()&&page===activePage&&tab===activeConnectorTab)
+    connectorFailureDialog(error,record);
+}
 async function operations(data) {
   data=data||await call("/api/v2/operations");
   const panel=field("ops");panel.replaceChildren();
@@ -1020,8 +1096,10 @@ async function operations(data) {
     else quietText(report,"All selected catalog projections verified.");
     field("status").textContent=result.indexed+" indexed · "+result.issues.length+" issues";
   });
+  httpFailuresPanel(panel,data.operations.http_failures||[],data.operations.archive_failures||[]);
   const names={semantic_notes:"Semantic note publication",deliveries:"Pending consumer deliveries",connectors:"Connector runtime",saves:"Pending saves",acquisitions:"Pending acquisitions",deletions:"Pending deletions",reviews:"Review operations",independent_reviews:"Pending forwarding and archive approvals"};
   for(const [key,items] of Object.entries(data.operations)){
+    if(key==="http_failures"||key==="archive_failures")continue;
     const group=append(panel,"section","");group.className="card operation-group";
     append(group,"h3",names[key]||humanLabel(key));
     if(!items.length){quietText(group,"No entries.");continue;}
@@ -1709,7 +1787,13 @@ function archiveStatus(parent,item,source){
   if(job.focal_only)quietText(section,formatNumber(job.focal_only)+" "+(job.focal_only===1?"post":"posts")+" saved from verified timeline evidence because thread retrieval was unavailable.");
   if(job.counts.skipped>(job.skipped_failed||0))quietText(section,item.definition.kind==="twitter"?"Skipped: previously removed or withdrawn posts.":"Skipped: gated posts without subscriber acquisition, or previously removed sources.");
   if(job.skipped_failed)quietText(section,formatNumber(job.skipped_failed)+" failed "+(job.skipped_failed===1?"post":"posts")+" skipped manually.");
-  if(job.last_error)quietText(section,connectorDiagnostic(job.last_error.code,job.last_error.detail)).classList.add("connector-author-error");
+  const error=archiveErrorInfo(item.definition.kind,source);
+  if(error)connectorFailureLine(section,connectorDiagnostic(error.code,error.detail),error);
+}
+function connectorFailureLine(parent,message,error,record=null){
+  const control=button(parent,message,()=>inspectConnectorFailure(error,record),"connector-author-error connector-error-control");
+  control.setAttribute("aria-haspopup","dialog");
+  return control;
 }
 function syncConnectorProgressNotices(items){
   const seenArchives=new Set();
@@ -2637,18 +2721,31 @@ function connectorActivity(parent,activity,generation,focusedStamp=null,lastErro
   if(!activity||!Array.isArray(activity.buckets)||activity.buckets.length!==24)return;
   const buckets=activity.buckets;
   const sum=key=>buckets.reduce((total,b)=>total+(b[key]||0),0);
-  const ok=sum("ok"),failed=sum("failed"),pollErrors=sum("poll_errors");
+  const ok=sum("ok"),failed=sum("failed"),pollErrors=sum("poll_errors"),archiveErrors=sum("archive_errors");
+  const unresolvedArchives=sources.map(source=>archiveErrorInfo(kind,source)).filter(Boolean);
   const chart=append(parent,"div","");chart.className="connector-activity";
-  append(chart,"h5","Discovery requests · last 24h");
+  append(chart,"h5","Connector activity · last 24h");
   const totals=append(chart,"div","");totals.className="connector-activity-totals";
   const plural=(n,word)=>formatNumber(n)+" "+word+(n===1?"":"s");
   const requestOK=n=>formatNumber(n)+" "+(n===1?"request":"requests")+" OK";
   const requestFailed=n=>formatNumber(n)+" failed "+(n===1?"request":"requests");
+  const archiveCount=bucket=>bucket.archive_errors?" · "+plural(bucket.archive_errors,"archive error"):"";
   append(totals,"span",requestOK(ok)).className="connector-activity-ok";
   append(totals,"span",requestFailed(failed)).className="connector-activity-failed";
   const pollTotal=append(totals,"span",plural(pollErrors,"poll error"));
   if(pollErrors)pollTotal.className="connector-activity-failed";
   pollTotal.title="Poll errors include processing or admission failures after a successful discovery request.";
+  if(archiveErrors)append(totals,"span",plural(archiveErrors,"archive error")).className="connector-activity-failed";
+  if(unresolvedArchives.length){
+    const unresolved=append(chart,"section","");unresolved.className="connector-archive-errors";
+    unresolved.setAttribute("aria-label","Unresolved archive errors");
+    append(unresolved,"h5","Unresolved archive errors");
+    const list=append(unresolved,"ul","");
+    for(const error of unresolvedArchives){
+      connectorFailureLine(append(list,"li",""),connectorErrorSource(error)+" — "+
+        connectorDiagnostic(error.code,error.detail),error);
+    }
+  }
   const samples=sum("latency_samples"),latency=ms=>ms>=1000?(ms/1000).toFixed(2)+" s":Math.round(ms)+" ms";
   if(samples){
     const max=Math.max(...buckets.map(b=>b.latency_max_ms||0));
@@ -2656,7 +2753,7 @@ function connectorActivity(parent,activity,generation,focusedStamp=null,lastErro
   }
   const plot=append(chart,"div","");plot.className="connector-activity-plot";
   plot.setAttribute("role","group");
-  plot.setAttribute("aria-label","24-hour discovery requests. Select an hourly column for details.");
+  plot.setAttribute("aria-label","24-hour connector activity. Select an hourly column for details.");
   const peak=Math.max(1,...buckets.map(b=>b.ok+b.failed));
   const startMs=b=>Date.parse(b.start);
   const contains=(b,stamp)=>stamp!=null&&startMs(b)<=stamp&&stamp<startMs(b)+3600000;
@@ -2666,9 +2763,10 @@ function connectorActivity(parent,activity,generation,focusedStamp=null,lastErro
     const column=append(plot,"button","");column.type="button";column.className="connector-activity-column";
     column.dataset.generation=generation;column.dataset.stamp=index===lastIndex?"current":String(startMs(bucket)+1800000);
     column.setAttribute("aria-label",(index===lastIndex?"Current slot · ":"")+range(bucket)+" · "+
-      requestOK(bucket.ok)+" · "+requestFailed(bucket.failed)+" · "+plural(bucket.poll_errors,"poll error"));
+      requestOK(bucket.ok)+" · "+requestFailed(bucket.failed)+" · "+plural(bucket.poll_errors,"poll error")+archiveCount(bucket));
     column.dataset.ok=String(bucket.ok);column.dataset.failed=String(bucket.failed);
     if(bucket.poll_errors)column.dataset.pollErrors=String(bucket.poll_errors);
+    if(bucket.archive_errors)column.dataset.archiveErrors=String(bucket.archive_errors);
     column.onclick=()=>select(index,true);
     columns.push(column);
     if(bucket.failed){
@@ -2692,7 +2790,7 @@ function connectorActivity(parent,activity,generation,focusedStamp=null,lastErro
     columns.forEach((column,i)=>column.setAttribute("aria-pressed",String(i===index)));
     details.replaceChildren();
     append(details,"h5",(index===lastIndex?"Current slot · ":"")+range(bucket));
-    quietText(details,requestOK(bucket.ok)+" · "+requestFailed(bucket.failed)+" · "+plural(bucket.poll_errors,"poll error"));
+    quietText(details,requestOK(bucket.ok)+" · "+requestFailed(bucket.failed)+" · "+plural(bucket.poll_errors,"poll error")+archiveCount(bucket));
     if(bucket.latency_samples)quietText(details,"Latency: "+latency(bucket.latency_total_ms/bucket.latency_samples)+
       " avg · "+latency(bucket.latency_max_ms)+" max");
 
@@ -2700,18 +2798,21 @@ function connectorActivity(parent,activity,generation,focusedStamp=null,lastErro
     // Older counters may lack details. The persisted last poll error can
     // account for one known occurrence, but never invent the others.
     const knownPolls=errors.filter(e=>e.scope==="poll").reduce((n,e)=>n+e.count,0);
-    const authorKey=key=>kind==="youtube"?key||null:key?.toLowerCase()||null;
-    const lastAuthor=authorKey(lastError?.author_url?.split("/").pop());
+    const authorKey=key=>!key?null:isFeedKind(kind)?key.replace(/^https?:\/\//,"").split("/")[0]:
+      kind==="youtube"?key.split("/").pop():key.split("/").pop().toLowerCase();
+    const lastAuthor=authorKey(lastError?.author_url);
     if(lastError&&contains(bucket,Date.parse(lastError.at))&&knownPolls<bucket.poll_errors&&
        !errors.some(e=>e.scope==="poll"&&e.code===lastError.code&&
-         authorKey(e.author_key)===lastAuthor&&e.at===lastError.at))
+         authorKey(e.author_url||e.author_key)===lastAuthor&&e.at===lastError.at))
       errors.push({...lastError,scope:"poll",author_key:lastAuthor,count:1});
     const pairs=new Map();
     for(const error of errors){
-      const key=JSON.stringify([error.author_key,error.code,error.detail,error.phase]);
-      const pair=pairs.get(key)||{...error,requests:0,polls:0};
-      if(error.scope==="request")pair.requests+=error.count;else pair.polls+=error.count;
-      if(error.at>pair.at)pair.at=error.at;
+      const key=JSON.stringify([error.author_url||error.author_key,error.code,error.detail,error.phase,error.job_id]);
+      const pair=pairs.get(key)||{...error,requests:0,polls:0,archives:0};
+      if(error.scope==="request")pair.requests+=error.count;
+      else if(error.scope==="archive")pair.archives+=error.count;
+      else pair.polls+=error.count;
+      if(error.at>pair.at){pair.at=error.at;pair.response_id=error.response_id||pair.response_id;}
       pairs.set(key,pair);
     }
     if(pairs.size){
@@ -2719,11 +2820,15 @@ function connectorActivity(parent,activity,generation,focusedStamp=null,lastErro
       for(const pair of [...pairs.values()].sort((a,b)=>b.at.localeCompare(a.at))){
         const li=append(list,"li","");
         const occurrences=[pair.requests?plural(pair.requests,"request"):"",pair.polls?
-          plural(pair.polls,pair.phase==="admission"?"admission error":"poll error"):""].filter(Boolean).join(" · ");
-        const author=pair.author_key?(kind==="youtube"?youtubeChannelName({channel_id:pair.author_key}):"@"+pair.author_key):null;
-        append(li,"strong",(author?author+" — ":"")+connectorDiagnostic(pair.code,pair.detail));
+          plural(pair.polls,pair.phase==="admission"?"admission error":"poll error"):"",
+          pair.archives?plural(pair.archives,"archive error"):""].filter(Boolean).join(" · ");
+        const error={...pair,kind};
+        const author=connectorErrorSource(error);
+        const message=(author?author+" — ":"")+connectorDiagnostic(pair.code,pair.detail);
+        connectorFailureLine(li,message,error);
         const recovered=pair.polls&&sources.some(source=>!source.error_code&&
-          authorKey(source.author_url?.split("/").pop())===authorKey(pair.author_key)&&Date.parse(source.last_success)>Date.parse(pair.at));
+          (pair.author_url?sameConnectorSource(kind,source.author_url,pair.author_url):
+            authorKey(source.author_url)===authorKey(pair.author_key))&&Date.parse(source.last_success)>Date.parse(pair.at));
         append(li,"span",dateStamp(pair.at,occurrences+" · ",recovered?" · Later poll succeeded":"")).className="connector-error-occurrences";
       }
       if(list.children.length>3){
@@ -2743,9 +2848,9 @@ function connectorActivity(parent,activity,generation,focusedStamp=null,lastErro
         };
       }
     }
-    const unlisted=Math.max(0,bucket.failed+bucket.poll_errors-errors.reduce((n,e)=>n+e.count,0));
+    const unlisted=Math.max(0,bucket.failed+bucket.poll_errors+(bucket.archive_errors||0)-errors.reduce((n,e)=>n+e.count,0));
     if(unlisted)quietText(details,plural(unlisted,"outcome")+" without stored details.");
-    if(!bucket.failed&&!bucket.poll_errors)quietText(details,activity.since&&Date.parse(activity.since)<startMs(bucket)+3600000?
+    if(!bucket.failed&&!bucket.poll_errors&&!bucket.archive_errors)quietText(details,activity.since&&Date.parse(activity.since)<startMs(bucket)+3600000?
       "No errors recorded in this slot.":"No recorded activity in this slot.");
   }
   const stamp=connectorActivitySelection.get(generation);
@@ -2806,6 +2911,26 @@ function connectorPollTimes(source,inProgress=false){
       (inProgress||source.error_code||Math.floor(Date.parse(attempt)/60000)!==Math.floor(Date.parse(success)/60000)))
     entries.push(["Last attempt",dateStamp(attempt)]);
   return entries;
+}
+function sameConnectorSource(kind,first,second){
+  return kind==="twitter"?first?.toLowerCase()===second?.toLowerCase():first===second;
+}
+function connectorMemberFailure(parent,item,source){
+  if(!source.error_code)return;
+  const kind=item.definition.kind;
+  const failure=[source.last_poll_error,item.last_poll_error].find(error=>error?.code===source.error_code&&
+    sameConnectorSource(kind,error.author_url,source.author_url));
+  const error={...failure,kind,author_url:source.author_url,code:source.error_code,at:failure?.at||source.last_attempt};
+  connectorFailureLine(parent,connectorDiagnostic(error.code,error.detail)+" · "+source.failure_count+
+    " consecutive failure"+(source.failure_count===1?"":"s"),error);
+}
+function connectorMemberDetails(parent,item,source,progress,inProgress,pending){
+  connectorMemberFailure(parent,item,source);
+  connectorCollectionMetrics(parent,source);
+  if(progress||inProgress||pending)connectorProgress(parent,progress,inProgress,pending);
+  if(item.definition.kind==="youtube")connectorCaptionQueue(parent,source,item);
+  connectorWindowStats(parent,source,item.generation+":"+source.author_url);
+  archiveStatus(parent,item,source);
 }
 // The provider group is structural only: each operational panel is a sibling
 // card, sharing its connector identity, tab selection and pending-removal fence.
@@ -2871,14 +2996,15 @@ function connectorPollStatus(parent,item,running,focusedStamp=null){
   const unresolved=errors.slice().sort((a,b)=>(b.last_attempt||"").localeCompare(a.last_attempt||""))[0];
   const last=item.last_poll_error;
   if(!authors&&(last||unresolved)){
-    const current=last&&errors.find(s=>s.error_code===last.code&&(!authors||
-      s.author_url.toLowerCase()===last.author_url?.toLowerCase()));
-    const who=connectorHandle(last||unresolved);
+    const kind=item.definition.kind;
+    const current=last&&errors.find(s=>s.error_code===last.code);
+    const error=last?{...last,kind}:{kind,code:unresolved.error_code,at:unresolved.last_attempt};
+    const who=connectorErrorSource(error);
     const time=last?.at?shortDate(last.at):unresolved?.last_attempt?"attempt "+shortDate(unresolved.last_attempt):null;
     const diagnostic=append(section,"div","");diagnostic.className="connector-last-error";
     append(diagnostic,"strong",(current||!last?"Last error":"Last recorded error")+
       (who?" · "+who:"")+(time?" · "+time:""));
-    append(diagnostic,"p",connectorDiagnostic(last?.code||unresolved.error_code,last?.detail));
+    connectorFailureLine(diagnostic,connectorDiagnostic(error.code,error.detail),error);
     if(last?.phase==="admission")quietText(diagnostic,"Admission failed.");
     if(unresolved&&!current&&last)
       quietText(diagnostic,(connectorHandle(unresolved)||"Current error")+": "+connectorError(unresolved.error_code));
@@ -3530,14 +3656,7 @@ function renderConnectorsContent(items,force=false){
             connectorMinutes(Math.ceil(author.coverage_target_seconds/60))+" old. Paused authors and connectors are exempt.":""
         ].filter(Boolean).join(" · ");
         if(coverageHelp)factsList.firstElementChild.title=coverageHelp;
-        if(author.error_code){
-          const line=quietText(a,connectorError(author.error_code)+" · "+author.failure_count+" consecutive failure"+
-            (author.failure_count===1?"":"s"));line.classList.add("connector-author-error");
-        }
-        connectorCollectionMetrics(a,author);
-        if(authorProgress||localAuthor||pending)connectorProgress(a,authorProgress,inProgress,pending);
-        connectorWindowStats(a,author,item.generation+":"+author.author_url);
-        archiveStatus(a,item,author);
+        connectorMemberDetails(a,item,author,authorProgress,inProgress,pending);
         const desiredAuthor=desired.settings.accounts.find(x=>x.author_url.toLowerCase()===author.author_url.toLowerCase());
         const tools=panelActions(a);
         const prioritize=button(tools,desiredAuthor?.priority?"Remove priority":"Prioritize",()=>changeAuthor(author,true));
@@ -3598,15 +3717,7 @@ function renderConnectorsContent(items,force=false){
             "Every "+Math.round(channel.interval_seconds/3600*100)/100+" h",
             (mixedRouting?"Feed default: ":"")+policyLine(effectiveWatchPolicy(channel,item),{routing:mixedRouting})].join(" · ")).classList.add("connector-author-policy");
           connectorFacts(section,[connectorDue(item,channel,inProgress),["Last successful page",channel.last_success?dateStamp(channel.last_success):"Never"]]);
-          const last=item.last_poll_error;
-          const detail=last?.author_url===channel.author_url&&last.code===channel.error_code?last.detail:null;
-          if(channel.error_code)quietText(section,connectorDiagnostic(channel.error_code,detail)+" · "+channel.failure_count+" consecutive failure"+
-            (channel.failure_count===1?"":"s")).classList.add("connector-author-error");
-          connectorCollectionMetrics(section,channel);
-          if(channelProgress||localChannel||pending)connectorProgress(section,channelProgress,inProgress,pending);
-          if(!rss)connectorCaptionQueue(section,channel,item);
-          connectorWindowStats(section,channel,item.generation+":"+channel.author_url);
-          archiveStatus(section,item,channel);
+          connectorMemberDetails(section,item,channel,channelProgress,inProgress,pending);
         }
         if(!desiredChannel)quietText(section,"Removal queued.").classList.add("warning-text");
         else if(desiredChannel.enabled!==channel.enabled)quietText(section,desiredChannel.enabled?"Resume queued.":"Pause queued.").classList.add("warning-text");

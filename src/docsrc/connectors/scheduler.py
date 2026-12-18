@@ -40,6 +40,7 @@ from docsrc.core.models import AcquisitionRequest, AdmissionPolicy, DocumentPack
 from docsrc.core.prepared import encode_packets, encode_request, decode_packet, decode_request
 from docsrc.core.retention import identity_digest
 from .base import Discovery, Fetcher, PollContext, PollLimits, PollResult, PollBudgetExceeded, ScheduleDefinition, SourceConnector, scoped_fetch
+from .http_diagnostics import current_http_reference, http_failure, http_failure_cutoff
 from .registry import CONNECTORS, validate
 from . import twitter_schedule as ts
 from . import watch_schedule as ws
@@ -77,6 +78,12 @@ def _poll_counts(value: str) -> dict:
     return stored
 
 
+def _record_http_failure(accounting, response, now):
+    cutoff=http_failure_cutoff(now)
+    recent=[event for event in accounting.get("http_failures",[]) if event["at"]>cutoff]
+    accounting["http_failures"]=[*recent,response][-MAX_ACTIVITY_ERRORS:]
+
+
 def _stamp(value: datetime) -> str:
     if value.utcoffset() is None:
         raise ValueError("scheduler clock must be timezone-aware")
@@ -88,26 +95,30 @@ def _activity_end(now: datetime) -> int:
 
 
 def _activity_error_key(error: dict) -> tuple:
-    return tuple(error.get(k) for k in ("scope","author_key","code","detail","phase"))
+    return tuple(error.get(k) for k in ("scope","author_key","author_url","code","detail","phase","job_id"))
 
 
-def _record_activity(accounting: dict,now: datetime,*,ok: int=0,failed: int=0,poll_errors: int=0,
+def _record_activity(accounting: dict,now: datetime,*,ok: int=0,failed: int=0,poll_errors: int=0,archive_errors: int=0,
                      error: dict|None=None,elapsed_ms: int|None=None) -> None:
     end=_activity_end(now)
     history=accounting.setdefault("poll_activity",{"since":_stamp(now),"bins":{}})
-    bins={key:counts for key,counts in history["bins"].items()
-          if end-ACTIVITY_BUCKETS<=int(key)<end}
+    bins_key="archive_bins" if archive_errors else "bins"
+    errors_key="archive_errors" if archive_errors else "errors"
+    bins={key:counts for key,counts in history.get(bins_key,{}).items() if end-ACTIVITY_BUCKETS<=int(key)<end}
     key=str(end-1)
-    # Older buckets contain only the three outcome counters.
-    before=bins.get(key,[])
-    before=before+[0]*(6-len(before))
-    bins[key]=[before[0]+ok,before[1]+failed,before[2]+poll_errors,
-               before[3]+int(elapsed_ms is not None),before[4]+(elapsed_ms or 0),
-               max(before[5],elapsed_ms or 0)]
-    history["bins"]=bins
+    if archive_errors:
+        bins[key]=bins.get(key,0)+archive_errors
+    else:
+        # Older discovery buckets contain only the three outcome counters.
+        before=bins.get(key,[])
+        before=before+[0]*(6-len(before))
+        bins[key]=[before[0]+ok,before[1]+failed,before[2]+poll_errors,
+                   before[3]+int(elapsed_ms is not None),before[4]+(elapsed_ms or 0),
+                   max(before[5],elapsed_ms or 0)]
+    history[bins_key]=bins
     # Preserve the exact aggregate counts even if the bounded detail log
     # overflows. Group repeated identical diagnostics within a five-minute bin.
-    details=[e for e in history.get("errors",[]) if end-ACTIVITY_BUCKETS<=e["bin"]<end]
+    details=[e for e in history.get(errors_key,[]) if end-ACTIVITY_BUCKETS<=e["bin"]<end]
     if error is not None:
         match=next((e for e in details if e["bin"]==end-1 and
                     _activity_error_key(e)==_activity_error_key(error)),None)
@@ -116,33 +127,37 @@ def _record_activity(accounting: dict,now: datetime,*,ok: int=0,failed: int=0,po
             count+=match["count"]
             details.remove(match)
         details.append({**error,"bin":end-1,"at":_stamp(now),"count":count})
-    history["errors"]=details[-MAX_ACTIVITY_ERRORS:]
+    history[errors_key]=details[-MAX_ACTIVITY_ERRORS:]
 
 
 def _activity_view(accounting: dict,now: datetime) -> dict:
     history=accounting.get("poll_activity",{})
     end=_activity_end(now)
     bins=history.get("bins",{})
+    archive_bins=history.get("archive_bins",{})
+    events=[*history.get("errors",[]),*history.get("archive_errors",[])]
     hours=[]
     for start in range(end-ACTIVITY_BUCKETS,end,ACTIVITY_PER_HOUR):
         counts=[0]*6
+        archived=0
         for index in range(start,start+ACTIVITY_PER_HOUR):
             for column,n in enumerate(bins.get(str(index),())):
                 counts[column]=max(counts[column],n) if column==5 else counts[column]+n
+            archived+=archive_bins.get(str(index),0)
         grouped={}
-        for event in history.get("errors",[]):
+        for event in events:
             if start<=event["bin"]<start+ACTIVITY_PER_HOUR:
                 key=_activity_error_key(event)
-                item={k:v for k,v in event.items() if k!="bin"}
+                item=current_http_reference({k:v for k,v in event.items() if k!="bin"},now)
                 if key in grouped:
                     item["count"]+=grouped[key]["count"]
                 grouped[key]=item
         errors=sorted(grouped.values(),key=lambda e:e["at"],reverse=True)
         hours.append({"start":_stamp(datetime.fromtimestamp(start*ACTIVITY_SECONDS,timezone.utc)),
-                      "ok":counts[0],"failed":counts[1],"poll_errors":counts[2],
+                      "ok":counts[0],"failed":counts[1],"poll_errors":counts[2],"archive_errors":archived,
                       "latency_samples":counts[3],"latency_total_ms":counts[4],
                       "latency_max_ms":counts[5] if counts[3] else None,
-                      "errors":errors,"unlisted_errors":max(0,counts[1]+counts[2]-sum(e["count"] for e in errors))})
+                      "errors":errors,"unlisted_errors":max(0,counts[1]+counts[2]+archived-sum(e["count"] for e in errors))})
     return {"since":history.get("since"),"buckets":hours}
 
 
@@ -393,7 +408,7 @@ def _fetch(url: str,size: int,host: str) -> bytes:
     # deadlines, without relaxing the connector's scoped-origin policy.
     options={"user_agent":"ingest-source/1.0 (local tweet archive)","accept":"application/json",
              "timeout":15,"read_seconds":45} if host=="api.fxtwitter.com" else {}
-    data=fetch(url,size,host,http_errors=True,**options)
+    data=fetch(url,size,host,http_errors=True,capture_error_json=True,**options)
     if not isinstance(data,bytes):
         raise ValueError("unexpected connector fetch result")
     return data
@@ -613,6 +628,7 @@ class Scheduler:
                         if definition["kind"]=="youtube" else {"endpoint":account.endpoint}),
                     **{k:state[k] for k in ("due_at","last_attempt","last_success","last_completed_end","failure_count",
                           "error_code","coverage","window_begin","window_end","rate_per_day","interval_seconds")},
+                    "last_poll_error":current_http_reference(state.get("last_poll_error"),now),
                     "window_summary":state["counts"]["window"],"counts":state["counts"]["page"],
                     "intake_totals":author_totals,"page":cursor.get("pages",0)+1,
                     "intake_progress":author_intake,
@@ -646,7 +662,7 @@ class Scheduler:
                 "classification":classification,"discovery":accounting.get("discovery",{}),
                 "last_completed_end":row["last_completed_end"],
                 "coverage_lag_seconds":_coverage_lag(row["last_completed_end"],now),
-                "error_code":row["error_code"],"last_poll_error":accounting.get("last_poll_error"),
+                "error_code":row["error_code"],"last_poll_error":current_http_reference(accounting.get("last_poll_error"),now),
                 "poll_activity":_activity_view(accounting,now),"progress":progress,
                 "window_begin":row["window_begin"],"window_end":row["window_end"],
                 "pending_batch":ready,
@@ -1588,7 +1604,8 @@ class Scheduler:
         self._apply_pending_configuration(lease.instance_id)
         return self._view(self._row(lease.instance_id))
 
-    def _checkpoint_author(self,lease: Lease,*,completed: bool=False,provider_pause: str | None=None) -> None:
+    def _checkpoint_author(self,lease: Lease,*,completed: bool=False,provider_pause: str | None=None,
+                           failure: dict | None=None) -> None:
         """Commit selected-author state in the same transaction as the page."""
         row=self._row(lease.instance_id)
         root=_poll_counts(row["counts"])
@@ -1604,6 +1621,10 @@ class Scheduler:
             state["interval_seconds"]=(ts.allocated_interval(self.db,self.clock(),definition,config,account,state.get("rate_per_day"))
                 if definition.kind=="twitter" else ws.interval(definition,config,account,state.get("rate_per_day")))
         state.update({k:row[k] for k in ws.RUNTIME_FIELDS},counts={"page":root["page"],"window":root["window"]})
+        if failure:
+            state["last_poll_error"]=failure
+        else:
+            state.pop("last_poll_error",None)
         if completed:
             state["due_at"]=_stamp(self.clock()+timedelta(seconds=(ts.provider_pacing(self.db).page_gap_seconds if definition.kind=="twitter" else getattr(config,"page_gap_seconds",1)) if
                 lease.end<self.clock()-timedelta(seconds=state["interval_seconds"]) else state["interval_seconds"]))
@@ -1661,12 +1682,19 @@ class Scheduler:
             elapsed_ms=max(0,round((time.monotonic()-started)*1000))
             diagnostic=None if error is None else {
                 "scope":"request","author_key":(urlsplit(lease.author_key).netloc if lease.definition.kind in ws.FEED_KINDS else lease.author_key.rsplit("/",1)[-1]) if lease.author_key else None,
-                "code":_poll_error_code(error),"detail":_poll_error_detail(error),"phase":"discovery"}
+                "author_url":lease.author_key,"code":_poll_error_code(error),"detail":_poll_error_detail(error),"phase":"discovery"}
             def commit():
                 archive.cooldown(self.db,lease.definition.kind,self.clock(),error)
                 with self.db:
                     self._fence(lease,deadline=False)
                     root=_poll_counts(self._row(lease.instance_id)["counts"])
+                    now=self.clock()
+                    response=http_failure(error,lease.definition.kind,lease.author_key,"poll",_stamp(now),
+                        request_url=url,authenticated=subscriber if lease.definition.kind=="substack" else None)
+                    if response:
+                        _record_http_failure(root,response,now)
+                        error.response_id=response["id"]
+                        diagnostic["response_id"]=response["id"]
                     if lease.definition.kind=="twitter" and isinstance(error,HTTPError) and error.code==429:
                         delay=300
                         retry=error.headers.get("Retry-After") if error.headers else None
@@ -1722,6 +1750,8 @@ class Scheduler:
                                       (lease.instance_id,)).fetchone() is not None
             accounting["last_poll_error"]={"at":_stamp(now),"code":code,"detail":detail,
                 "author_url":lease.author_key,"phase":"admission" if admitting else "discovery"}
+            if response_id:=getattr(exc,"response_id",None):
+                accounting["last_poll_error"]["response_id"]=response_id
             # A stale opaque cursor can fail forever. Rewind only discovery
             # after three consecutive failures on a continuation, never a
             # ready/writing batch and never the fixed window or watermark.
@@ -1739,17 +1769,27 @@ class Scheduler:
                                 (_json(reset),lease.instance_id))
                 detail=(detail or "Provider page unavailable.")[:440]+" Pagination restarted; incomplete window retained."
                 accounting["last_poll_error"]["detail"]=detail
-            _record_activity(accounting,now,poll_errors=1,error={
+            failure=accounting["last_poll_error"]
+            _record_activity(accounting,now,poll_errors=1,error={**failure,
                 "scope":"poll","author_key":(urlsplit(lease.author_key).netloc if lease.definition.kind in ws.FEED_KINDS else lease.author_key.rsplit("/",1)[-1]) if lease.author_key else None,
-                "code":code,"detail":detail,"phase":"admission" if admitting else "discovery"})
+                })
             self.db.execute("""UPDATE connector_runtime SET failure_count=?,error_code=?,due_at=?,lease_until=NULL,counts=?
                             WHERE instance_id=?""",(failures,code,retry_at,_json(accounting),lease.instance_id))
             if lease.author_key is not None:
-                self._checkpoint_author(lease,provider_pause=retry_at if lease.definition.kind=="twitter" and code=="rate_limited" else None)
+                self._checkpoint_author(lease,failure=failure,
+                    provider_pause=retry_at if lease.definition.kind=="twitter" and code=="rate_limited" else None)
         self._apply_pending_configuration(lease.instance_id)
         result=self._view(self._row(lease.instance_id))
         result["error_detail"]=detail
         return result
+
+    def record_archive_failure(self,instance_id,source_key,job_id,error,response,now):
+        accounting=_poll_counts(self._row(instance_id)["counts"])
+        if response:
+            _record_http_failure(accounting,response,now)
+        _record_activity(accounting,now,archive_errors=1,
+                         error={**error,"scope":"archive","author_key":source_key,"job_id":job_id})
+        self.db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",(_json(accounting),instance_id))
 
     def poll(self,actor: Actor,instance_id: str,*,expected_revision: int | None=None,
              expected_generation: str | None=None,manual: bool=True,author_url: str | None=None) -> dict:

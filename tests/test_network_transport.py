@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
 from docsrc.acquisition.network import (
-    NetworkFailure, ProviderResponseError, connect_public, fetch, failure_detail,
+    MAX_ERROR_JSON_BYTES, NetworkFailure, ProviderResponseError, connect_public, fetch, failure_detail,
 )
 
 V6 = (socket.AF_INET6, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("2606:4700::1111",443,0,0))
@@ -116,3 +116,25 @@ class NetworkTransportTest(unittest.TestCase):
                 fetch(f"https://{HOST}/2/thread/42",4096,HOST,http_errors=True)
             self.assertEqual(failure_detail(err.exception),"HTTP 403")
         self.fixture(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 7\r\nConnection: close\r\n\r\nprivate",denied)
+
+    def test_http_error_json_preview_redacts_request_credentials_and_credential_fields(self):
+        body = b'{"error":{"message":"Invalid offset for session-fixture","accessToken":"private-token"}}'
+        def denied():
+            with self.assertRaises(HTTPError) as err:
+                fetch(f"https://{HOST}/error",2 * MAX_ERROR_JSON_BYTES,HOST,http_errors=True,
+                      capture_error_json=True,cookie_header="substack.sid=session-fixture")
+            self.assertEqual(err.exception.code,400)
+            self.assertEqual(err.exception.body_json, '{\n  "error": {\n    "message": "Invalid offset for [redacted]",\n'
+                                                      '    "accessToken": "[redacted]"\n  }\n}')
+        self.fixture(b"HTTP/1.1 400 Bad Request\r\nContent-Type: application/problem+json\r\nConnection: close\r\n\r\n"+body,denied)
+
+    def test_unavailable_json_preview_preserves_original_http_error(self):
+        def denied():
+            with self.assertRaises(HTTPError) as err:
+                fetch(f"https://{HOST}/error",2 * MAX_ERROR_JSON_BYTES,HOST,http_errors=True,capture_error_json=True)
+            self.assertEqual(err.exception.code,400)
+            self.assertIsNone(err.exception.body_json)
+        for media, body in [(b"text/html",b"<html>error</html>"),(b"application/json",b'{"unfinished":'),
+                            (b"application/json",b'"'+b'x'*MAX_ERROR_JSON_BYTES+b'"')]:
+            with self.subTest(media=media, body_bytes=len(body)):
+                self.fixture(b"HTTP/1.1 400 Bad Request\r\nContent-Type: "+media+b"\r\nConnection: close\r\n\r\n"+body,denied)

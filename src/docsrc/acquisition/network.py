@@ -1,8 +1,9 @@
 """Bounded public-origin retrieval shared by acquisition and connectors."""
 from __future__ import annotations
 
-from http.client import HTTPConnection, HTTPSConnection, HTTPException
+from http.client import HTTPConnection, HTTPSConnection, HTTPException, HTTPResponse
 import ipaddress
+import json
 import os
 from ipaddress import ip_address
 import re
@@ -23,6 +24,7 @@ PRIVATE_URL_PARAMETERS = frozenset({
 # The dashboard transports byte budgets as JSON numbers. This is a numerical
 # representation boundary, not a resource-policy ceiling.
 MAX_EXACT_JSON_INTEGER = (1 << 53) - 1
+MAX_ERROR_JSON_BYTES = 16 * 1024
 
 
 def configured_mib(variable: str, default_bytes: int) -> int:
@@ -175,8 +177,69 @@ def connect_public(host: str, *, port: int, timeout: float, tls: bool) -> socket
     raise NetworkFailure(f"{host}: {detail}") from last_error
 
 
+def _read_body(response: HTTPResponse, connection: socket.socket, host: str, limit: int,
+               timeout: float, read_seconds: float) -> bytes:
+    declared = response.getheader("Content-Length")
+    if declared is not None and (not declared.isdecimal() or int(declared) > limit):
+        raise ProviderResponseError(f"{host}: invalid or excessive provider response length (limit {limit} bytes)")
+    result = bytearray()
+    until = time.monotonic() + read_seconds
+    while len(result) <= limit:
+        remaining = until - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("provider read deadline")
+        # A Connection: close response can close the socket at end of body.
+        if response.isclosed():
+            part = b""
+        else:
+            connection.settimeout(min(timeout, remaining))
+            part = response.read1(min(16384, limit + 1 - len(result)))
+        if not part:
+            if declared is not None and len(result) != int(declared):
+                raise ProviderResponseError(f"{host}: incomplete provider response")
+            return bytes(result)
+        result.extend(part)
+    raise ProviderResponseError(f"{host}: provider response exceeds byte limit ({limit} bytes)")
+
+
+def _redact_error_json(value: object, secrets: tuple[str, ...]) -> object:
+    if isinstance(value, str):
+        for secret in secrets:
+            value = value.replace(secret, "[redacted]")
+        return value
+    if isinstance(value, list):
+        return [_redact_error_json(item, secrets) for item in value]
+    if isinstance(value, dict):
+        result = {}
+        for key, item in value.items():
+            name = re.sub(r"[^a-z0-9]", "", key.lower())
+            sensitive = (name in PRIVATE_URL_PARAMETERS or
+                         name.endswith(("token", "signature", "credential", "secret", "password", "apikey", "cookie")))
+            result[_redact_error_json(key, secrets)] = "[redacted]" if sensitive else _redact_error_json(item, secrets)
+        return result
+    return value
+
+
+def _error_json(response: HTTPResponse, connection: socket.socket, host: str, limit: int,
+                timeout: float, read_seconds: float, cookie_header: str | None) -> str | None:
+    media = response.getheader("Content-Type", "").split(";", 1)[0].strip().lower()
+    if (not (media == "application/json" or media.endswith("+json")) or
+            response.getheader("Content-Encoding", "identity").lower() != "identity"):
+        return None
+    try:
+        body = _read_body(response, connection, host, min(limit, MAX_ERROR_JSON_BYTES),
+                          timeout, min(timeout, read_seconds))
+        secrets = tuple(sorted((value.strip() for part in (cookie_header or "").split(";")
+                               if (value := part.partition("=")[2]).strip()), key=len, reverse=True))
+        pretty = json.dumps(_redact_error_json(json.loads(body), secrets), indent=2, allow_nan=False)
+        return pretty if len(pretty) <= MAX_ERROR_JSON_BYTES else None
+    except (OSError, HTTPException, ValueError, RecursionError):
+        return None
+
+
 def fetch(url: str, limit: int, allowed_host: str, *, content_type: str | tuple[str, ...] | None = None,
           allow_redirects: bool = False, http_errors: bool = False,
+          capture_error_json: bool = False,
           user_agent: str = "Docsrc/0.1", accept: str = "*/*",
           timeout: float = 8, read_seconds: float = 15,
           cookie_header: str | None = None) -> bytes | tuple[str, bytes]:
@@ -217,7 +280,10 @@ def fetch(url: str, limit: int, allowed_host: str, *, content_type: str | tuple[
                 if location:
                     raise Redirect(location)
             if http_errors and res.status != 200:
-                raise HTTPError(url, res.status, "provider HTTP error", res.headers, None)
+                error = HTTPError(url, res.status, "provider HTTP error", res.headers, None)
+                if capture_error_json and 400 <= res.status <= 599:
+                    error.body_json = _error_json(res, secured, allowed_host, limit, timeout, read_seconds, cookie_header)
+                raise error
             if res.status != 200:
                 raise ProviderResponseError(f"{allowed_host}: HTTP {res.status}")
             if res.getheader("Content-Encoding", "identity").lower() != "identity":
@@ -227,31 +293,8 @@ def fetch(url: str, limit: int, allowed_host: str, *, content_type: str | tuple[
             allowed = content_type if typed else (content_type,)
             if content_type and media not in allowed:
                 raise UnsupportedMedia("unsupported provider media type")
-            declared = res.getheader("Content-Length")
-            if declared is not None and (
-                not declared.isdecimal() or int(declared) > limit
-            ):
-                raise ProviderResponseError(f"{allowed_host}: invalid or excessive provider response length (limit {limit} bytes)")
-            result = bytearray()
-            until = time.monotonic() + read_seconds
-            while len(result) <= limit:
-                remaining = until-time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError("provider read deadline")
-                # A Connection: close response can already own and close
-                # the socket when Content-Length is exhausted. Do not touch
-                # that descriptor again just to detect end of body.
-                if res.isclosed():
-                    part = b""
-                else:
-                    secured.settimeout(min(timeout,remaining))
-                    part = res.read1(min(16384, limit + 1 - len(result)))
-                if not part:
-                    if declared is not None and len(result) != int(declared):
-                        raise ProviderResponseError(f"{allowed_host}: incomplete provider response")
-                    return (media, bytes(result)) if typed else bytes(result)
-                result.extend(part)
-            raise ProviderResponseError(f"{allowed_host}: provider response exceeds byte limit ({limit} bytes)")
+            body = _read_body(res, secured, allowed_host, limit, timeout, read_seconds)
+            return (media, body) if typed else body
         except HTTPError:
             raise
         except (OSError, HTTPException) as exc:
