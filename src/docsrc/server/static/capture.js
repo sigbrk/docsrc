@@ -994,6 +994,43 @@ async function overview(){
 setInterval(()=>{
   if(activePage==="overview-page"&&selectedCollection&&!overviewLoading&&!document.hidden&&!sessionSuspended)void overview();
 },15000);
+function httpFailureDialog(record){
+  const dialog=append(document.body,"dialog","");dialog.className="classification-example-dialog";
+  const title="HTTP "+record.status;
+  dialog.setAttribute("aria-label",title+" response details");
+  append(dialog,"h3",title+" response details");
+  detailList(dialog,[["Connector",connectorProviderName(record.kind)],["Source",record.source],
+    ["Operation",record.lane==="archive"?"Historical archival":"Live polling"],["Time",dateStamp(record.at)],
+    ["Request","GET "+(record.host||"")+(record.endpoint||"")],
+    ...(record.sort!==undefined?[["Sort",record.sort],["Offset",record.offset],["Limit",record.limit]]:[]),
+    ...(record.subscriber_request!==undefined?[["Access",record.subscriber_request?"Subscriber session":"Public"]]:[]),
+    ...(record.content_type?[["Response type",record.content_type]]:[]),
+    ...(record.content_length!==undefined?[["Response length",formatNumber(record.content_length)+" bytes"]]:[]),
+    ...(record.retry_after_seconds!==undefined?[["Retry after",formatNumber(record.retry_after_seconds)+" seconds"]]:[]),
+    ...(record.retry_after_at?[["Retry after",dateStamp(record.retry_after_at)]]:[]),
+    ...(record.cloudflare_ray?[["Cloudflare Ray ID",record.cloudflare_ray]]:[])]);
+  button(panelActions(dialog),"Close",()=>dialog.close());
+  dialog.addEventListener("close",()=>dialog.remove(),{once:true});dialog.showModal();
+}
+function httpFailuresPanel(panel,records){
+  const group=append(panel,"section","");group.className="card operation-group";group.id="http-response-errors";
+  append(group,"h3","Recent HTTP errors");
+  if(!records.length){quietText(group,"No connector HTTP errors in the last 24 hours.");return;}
+  tableRows(group,["When","Connector","Source","Operation","Response"],records.map(record=>{
+    const action=button(document.createDocumentFragment(),"HTTP "+record.status,()=>httpFailureDialog(record),"quiet");
+    action.id="http-failure-"+record.id;
+    return [dateStamp(record.at),connectorProviderName(record.kind),record.source||record.host,
+      record.lane==="archive"?"Historical archival":"Live polling",action];
+  }));
+}
+async function inspectHttpFailure(id){
+  const scope=undoScope();
+  await showPage("operations-page");
+  if(scope!==undoScope()||activePage!=="operations-page")return;
+  const action=field("http-failure-"+id);
+  (action||field("http-response-errors"))?.scrollIntoView({block:"center"});
+  if(action){action.focus({preventScroll:true});action.click();}
+}
 async function operations(data) {
   data=data||await call("/api/v2/operations");
   const panel=field("ops");panel.replaceChildren();
@@ -1020,8 +1057,10 @@ async function operations(data) {
     else quietText(report,"All selected catalog projections verified.");
     field("status").textContent=result.indexed+" indexed · "+result.issues.length+" issues";
   });
+  httpFailuresPanel(panel,data.operations.http_failures||[]);
   const names={semantic_notes:"Semantic note publication",deliveries:"Pending consumer deliveries",connectors:"Connector runtime",saves:"Pending saves",acquisitions:"Pending acquisitions",deletions:"Pending deletions",reviews:"Review operations",independent_reviews:"Pending forwarding and archive approvals"};
   for(const [key,items] of Object.entries(data.operations)){
+    if(key==="http_failures")continue;
     const group=append(panel,"section","");group.className="card operation-group";
     append(group,"h3",names[key]||humanLabel(key));
     if(!items.length){quietText(group,"No entries.");continue;}
@@ -1657,7 +1696,11 @@ function archiveStatus(parent,item,source){
   if(job.focal_only)quietText(section,formatNumber(job.focal_only)+" "+(job.focal_only===1?"post":"posts")+" saved from verified timeline evidence because thread retrieval was unavailable.");
   if(job.counts.skipped>(job.skipped_failed||0))quietText(section,item.definition.kind==="twitter"?"Skipped: previously removed or withdrawn posts.":"Skipped: gated posts without subscriber acquisition, or previously removed sources.");
   if(job.skipped_failed)quietText(section,formatNumber(job.skipped_failed)+" failed "+(job.skipped_failed===1?"post":"posts")+" skipped manually.");
-  if(job.last_error)quietText(section,connectorDiagnostic(job.last_error.code,job.last_error.detail)).classList.add("connector-author-error");
+  if(job.last_error)connectorFailureLine(section,connectorDiagnostic(job.last_error.code,job.last_error.detail),job.last_error.response_id);
+}
+function connectorFailureLine(parent,message,responseId){
+  const line=responseId?button(parent,message,()=>inspectHttpFailure(responseId),"quiet"):quietText(parent,message);
+  line.classList.add("connector-author-error");
 }
 function syncConnectorProgressNotices(items){
   const seenArchives=new Set();
@@ -2826,7 +2869,7 @@ function connectorPollStatus(parent,item,running,focusedStamp=null){
     const diagnostic=append(section,"div","");diagnostic.className="connector-last-error";
     append(diagnostic,"strong",(current||!last?"Last error":"Last recorded error")+
       (who?" · "+who:"")+(time?" · "+time:""));
-    append(diagnostic,"p",connectorDiagnostic(last?.code||unresolved.error_code,last?.detail));
+    connectorFailureLine(diagnostic,connectorDiagnostic(last?.code||unresolved.error_code,last?.detail),last?.response_id);
     if(last?.phase==="admission")quietText(diagnostic,"Admission failed.");
     if(unresolved&&!current&&last)
       quietText(diagnostic,(connectorHandle(unresolved)||"Current error")+": "+connectorError(unresolved.error_code));
@@ -3479,8 +3522,9 @@ function renderConnectorsContent(items,force=false){
         ].filter(Boolean).join(" · ");
         if(coverageHelp)factsList.firstElementChild.title=coverageHelp;
         if(author.error_code){
-          const line=quietText(a,connectorError(author.error_code)+" · "+author.failure_count+" consecutive failure"+
-            (author.failure_count===1?"":"s"));line.classList.add("connector-author-error");
+          const last=item.last_poll_error;
+          connectorFailureLine(a,connectorError(author.error_code)+" · "+author.failure_count+" consecutive failure"+
+            (author.failure_count===1?"":"s"),last?.author_url===author.author_url&&last.code===author.error_code?last.response_id:null);
         }
         connectorCollectionMetrics(a,author);
         if(authorProgress||localAuthor||pending)connectorProgress(a,authorProgress,inProgress,pending);
@@ -3547,9 +3591,9 @@ function renderConnectorsContent(items,force=false){
             (mixedRouting?"Feed default: ":"")+policyLine(effectiveWatchPolicy(channel,item),{routing:mixedRouting})].join(" · ")).classList.add("connector-author-policy");
           connectorFacts(section,[connectorDue(item,channel,inProgress),["Last successful page",channel.last_success?dateStamp(channel.last_success):"Never"]]);
           const last=item.last_poll_error;
-          const detail=last?.author_url===channel.author_url&&last.code===channel.error_code?last.detail:null;
-          if(channel.error_code)quietText(section,connectorDiagnostic(channel.error_code,detail)+" · "+channel.failure_count+" consecutive failure"+
-            (channel.failure_count===1?"":"s")).classList.add("connector-author-error");
+          const error=last?.author_url===channel.author_url&&last.code===channel.error_code?last:null;
+          if(channel.error_code)connectorFailureLine(section,connectorDiagnostic(channel.error_code,error?.detail)+" · "+channel.failure_count+" consecutive failure"+
+            (channel.failure_count===1?"":"s"),error?.response_id);
           connectorCollectionMetrics(section,channel);
           if(channelProgress||localChannel||pending)connectorProgress(section,channelProgress,inProgress,pending);
           if(!rss)connectorCaptionQueue(section,channel,item);

@@ -1,0 +1,88 @@
+"""Bounded request and response metadata for connector troubleshooting."""
+from __future__ import annotations
+
+from datetime import timedelta, timezone
+from email.utils import parsedate_to_datetime
+import re
+from urllib.error import HTTPError
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+
+HTTP_FAILURE_RETENTION = timedelta(hours=24)
+
+
+def http_failure_cutoff(now):
+    return (now - HTTP_FAILURE_RETENTION).astimezone(timezone.utc).isoformat(timespec="microseconds")
+
+
+def current_http_reference(error, now):
+    if error and error.get("response_id") and error.get("at", "") <= http_failure_cutoff(now):
+        return {key:value for key,value in error.items() if key != "response_id"}
+    return error
+
+
+def expire_http_failures(db, now):
+    cutoff = http_failure_cutoff(now)
+    with db:
+        db.execute("""UPDATE connector_runtime AS runtime SET counts=json_set(counts,'$.http_failures',json((
+            SELECT json_group_array(json(f.value)) FROM json_each(runtime.counts,'$.http_failures') f
+            WHERE json_extract(f.value,'$.at')>?)))
+            WHERE EXISTS (SELECT 1 FROM json_each(runtime.counts,'$.http_failures') f
+                WHERE json_extract(f.value,'$.at')<=?)""", (cutoff,cutoff))
+
+
+def http_failure(error, provider, source_key, lane, at, *, request_url=None, authenticated=None):
+    if authenticated is None:
+        authenticated = getattr(error, "subscriber_request", None)
+    response = error if isinstance(error, HTTPError) else getattr(error, "http_response", None)
+    if not isinstance(response, HTTPError) or not 100 <= response.code <= 599:
+        return None
+
+    try:
+        request = urlsplit(request_url or response.url or "")
+    except ValueError:
+        request = urlsplit("")
+    source = urlsplit(source_key or "")
+    result = {"id":uuid4().hex, "at":at, "lane":lane, "status":response.code,
+              "host":request.hostname, "source":source.hostname}
+    if provider == "twitter" and re.fullmatch(r"/[A-Za-z0-9_]{1,15}", source.path):
+        result["source"] = "@" + source.path[1:]
+    if authenticated is not None:
+        result["subscriber_request"] = authenticated
+
+    # Paths may contain private article slugs, tokens or opaque cursors.
+    # Retain only known route templates and Substack's numeric listing inputs.
+    if provider == "substack":
+        if request.path == "/api/v1/archive":
+            result["endpoint"] = request.path
+            query = re.fullmatch(r"sort=new&offset=([0-9]{1,16})&limit=([0-9]{1,3})", request.query)
+            if query:
+                result.update(sort="new", offset=int(query[1]), limit=int(query[2]))
+        elif request.path.startswith("/api/v1/posts/"):
+            result["endpoint"] = "/api/v1/posts/{slug}"
+        elif request.path == "/feed":
+            result["endpoint"] = "/feed"
+
+    headers = response.headers or {}
+    media = headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+    if media in {"application/json", "application/problem+json", "text/html", "text/plain",
+                 "text/xml", "application/xml", "application/rss+xml", "application/atom+xml"}:
+        result["content_type"] = media
+    size = headers.get("Content-Length", "")
+    if re.fullmatch(r"[0-9]{1,15}", size):
+        result["content_length"] = int(size)
+    retry = headers.get("Retry-After", "")
+    if re.fullmatch(r"[0-9]{1,10}", retry):
+        result["retry_after_seconds"] = int(retry)
+    elif 0 < len(retry) <= 64:
+        try:
+            retry_at = parsedate_to_datetime(retry)
+            if retry_at.utcoffset() is not None:
+                result["retry_after_at"] = retry_at.isoformat()
+        except (ValueError, OverflowError):
+            pass
+    ray = headers.get("CF-Ray", "")
+    if re.fullmatch(r"[A-Fa-f0-9]{16}-[A-Z]{3}", ray):
+        result["cloudflare_ray"] = ray
+    return result

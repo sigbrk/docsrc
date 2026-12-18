@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import datetime, timezone
 
+from docsrc.connectors.http_diagnostics import http_failure_cutoff
 from .commands import Actor
 from .library import Library
 from .staging import Staging
@@ -109,6 +111,13 @@ def operations(library: Library, actor: Actor, collection: str = "reference") ->
     }
     pending={name:[dict(row) for row in db.execute(sql,(collection,))]
              for name,sql in queries.items()}
+    pending["http_failures"]=[{"kind":row["kind"],**json.loads(row["failure"])} for row in db.execute("""
+        SELECT json_extract(i.definition,'$.kind') AS kind, f.value AS failure
+        FROM connector_instances i JOIN connector_runtime r ON r.instance_id=i.id
+        JOIN json_each(r.counts,'$.http_failures') f
+        WHERE i.collection=? AND json_extract(f.value,'$.at')>?
+        ORDER BY json_extract(f.value,'$.at') DESC, json_extract(f.value,'$.id') DESC LIMIT 50
+        """, (collection,http_failure_cutoff(datetime.now(timezone.utc))))]
     return {**health,"operations":pending,"page_limit":50}
 
 

@@ -17,6 +17,7 @@ from docsrc.core.commands import Actor, Conflict
 from docsrc.core.io_steps import IO
 from . import watch_schedule as ws, twitter_schedule as ts
 from .base import PollBudgetExceeded, history_request_id
+from .http_diagnostics import current_http_reference, http_failure
 from .substack_archive import SubstackHistory
 from .twitter_archive import TwitterHistory, TwitterArchiveError
 from docsrc.acquisition.tweet_timeline import TimelinePaginationStalled
@@ -239,7 +240,7 @@ class ArchiveManager:
         pending_id=fields.pop("pending_id")
         pending_request_id=fields.pop("pending_request_id")
         return {**fields, "counts":json.loads(row["counts"]),
-                "last_error":json.loads(row["last_error"]) if row["last_error"] else None,
+                "last_error":current_http_reference(json.loads(row["last_error"]),self.clock()) if row["last_error"] else None,
                 "waiting_for_quota":bool(row["waiting_for_quota"]),
                 "can_skip":bool(row["status"]=="paused" and row["last_error"] and pending_id is not None
                                 and not self._has_intake(instance_id,row["job_id"],
@@ -347,6 +348,7 @@ class ArchiveManager:
             scope = row["collection"]
             worker = Actor("archive-" + row["job_id"], frozenset({scope}), can_save=True, can_manage_identity=True)
             provider_failure=False
+            response=None
             try:
                 self.scheduler._owner(actor, scope)
                 self.library.recover()
@@ -397,7 +399,12 @@ class ArchiveManager:
                           "Resolve any pending save, deletion, promotion or identity conflict, then resume."
                           if code in {"conflict","reconciliation_required","admission_blocked"} else
                           "Archive could not safely continue. Check the source and resume.")
-                state["last_error"] = {"code": code, "detail": _poll_error_detail(error) or (str(error) if isinstance(error, (PollBudgetExceeded, TwitterArchiveError, TimelinePaginationStalled)) else advice)}
+                instant=self.clock()
+                state["last_error"] = {"at":stamp(instant), "code": code, "detail": _poll_error_detail(error) or (str(error) if isinstance(error, (PollBudgetExceeded, TwitterArchiveError, TimelinePaginationStalled)) else advice)}
+                if provider_failure:
+                    response=http_failure(error,definition.kind,row["source_key"],"archive",stamp(instant))
+                    if response:
+                        state["last_error"]["response_id"]=response["id"]
                 state.pop("waiting_for_quota",None)
                 transient = isinstance(error, (NetworkFailure, OSError)) and not isinstance(error, HTTPError) and not local_io
                 transient = transient or isinstance(error, HTTPError) and (error.code in (408,429) or 500 <= error.code <= 599)
@@ -406,7 +413,6 @@ class ArchiveManager:
                 # quota-dependent so a later allocation edit wakes the job.
                 # Other transient errors use bounded backoff, not a possibly
                 # week-long live monitoring interval.
-                instant=self.clock()
                 if provider_failure and isinstance(error,HTTPError) and error.code==429:
                     state["waiting_for_quota"]=True
                     due=quota_view(self.db,definition.kind,instant)["available_at"]
@@ -428,6 +434,8 @@ class ArchiveManager:
             if self.matches(row):
                 state["last_step_at"]=stamp(self.clock())
                 with self.db:
+                    if response:
+                        self.scheduler.record_archive_http_failure(row["instance_id"],response,instant)
                     self.db.execute("""UPDATE connector_archives SET status=?,due_at=?,state=?
                         WHERE instance_id=? AND source_key=? AND job_id=? AND revision=?""",
                         (status, due, encoded(state), row["instance_id"], row["source_key"], row["job_id"], row["revision"]))

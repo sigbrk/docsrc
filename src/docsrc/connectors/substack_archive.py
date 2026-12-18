@@ -167,7 +167,11 @@ class SubstackHistory:
         limits = PollLimits(**self.definition.budget.model_dump())
         transport = (self.scheduler.subscriber_archive_get if listing else self.scheduler.subscriber_get) if authenticated else self.scheduler.get
         get = scoped_fetch(frozenset({self.host}), transport, limits, time.monotonic()+limits.seconds)
-        return get(url, size, self.host)
+        try:
+            return get(url, size, self.host)
+        except (HTTPError, SubstackAccessError) as error:
+            error.subscriber_request = authenticated
+            raise
 
     def identities(self, entry):
         return entry_identities(self.publication.endpoint, entry)

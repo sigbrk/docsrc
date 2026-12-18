@@ -1,6 +1,7 @@
 """Historical import is independent of live polling, bounded and archive-only."""
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
+from io import BytesIO
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -279,6 +280,55 @@ class ArchiveTest(unittest.TestCase):
                     fetch_archive(bad,100,host)
             self.assertEqual(cookie.call_count,1)
             self.assertEqual(get.call_count,1)
+
+    def test_http_errors_show_bounded_details_and_expire(self):
+        from docsrc.connectors.http_diagnostics import expire_http_failures
+        from docsrc.core.status import operations
+
+        started=datetime.now(timezone.utc)
+        self.now=started
+        body=BytesIO(b'{"message":"private provider response"}')
+        def archive_rejected(url,*_):
+            raise HTTPError(url,400,"private reason",{"Content-Type":"application/json; charset=UTF-8",
+                "Content-Length":"39","CF-Ray":"0123456789abcdef-IAD","Set-Cookie":"private cookie"},body)
+
+        with open_installation(self.state) as (i,db):
+            library=Library(i,db)
+            scheduler=self.scheduler(library)
+            item=self.configure(scheduler)
+            scheduler.poll(LOCAL_OWNER,item["id"])
+            scheduler.subscriber_archive_get=archive_rejected
+            self.action(scheduler,scheduler.list(LOCAL_OWNER)[0],"archive_start")
+            with patch.object(body,"read",wraps=body.read) as read:
+                job=self.step(scheduler,0)
+                read.assert_not_called()
+            self.assertEqual(job["status"],"paused",job)
+            response,=operations(library,LOCAL_OWNER)["operations"]["http_failures"]
+            self.assertEqual(response,{"id":job["last_error"]["response_id"],"at":archive.stamp(started),
+                "kind":"substack","lane":"archive","status":400,"host":urlsplit(HOME).hostname,
+                "source":urlsplit(HOME).hostname,"subscriber_request":True,"endpoint":"/api/v1/archive",
+                "sort":"new","offset":0,"limit":100,"content_type":"application/json","content_length":39,
+                "cloudflare_ray":"0123456789abcdef-IAD"})
+            self.assertNotIn("private",db.execute("SELECT counts FROM connector_runtime").fetchone()[0])
+
+            self.now+=timedelta(hours=23)
+            def poll_rejected(url,*_):
+                raise HTTPError(url,502,"bad gateway",{"Content-Type":"text/html"},None)
+            scheduler.get=poll_rejected
+            poll=scheduler.poll(LOCAL_OWNER,item["id"])
+            poll_id=poll["last_poll_error"]["response_id"]
+            self.assertEqual(poll["error_code"],"http_502")
+            self.now=started+timedelta(hours=24)
+            with patch("docsrc.core.status.datetime") as clock:
+                clock.now.return_value=self.now
+                current,=operations(library,LOCAL_OWNER)["operations"]["http_failures"]
+                self.assertEqual((current["id"],current["endpoint"],current["lane"]),(poll_id,"/feed","poll"))
+            job=scheduler.list(LOCAL_OWNER)[0]["authors"][0]["archive"]
+            self.assertEqual((job["status"],job["last_error"]["code"]),("paused","http_400"))
+            self.assertNotIn("response_id",job["last_error"])
+            expire_http_failures(db,self.now)
+            retained=json.loads(db.execute("SELECT counts FROM connector_runtime").fetchone()[0])["http_failures"]
+            self.assertEqual([event["id"] for event in retained],[poll_id])
 
     def test_existing_article_reused_and_deleted_article_not_reimported(self):
         from docsrc.core.deletion import delete, plan_delete

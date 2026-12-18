@@ -130,6 +130,43 @@ async function assertConnectorFilters(group,plural){
   assert.equal(await cards.count(),total);
 }
 
+async function assertArchiveHttpInspector(page,publication){
+  const at=new Date().toISOString(),id="4".repeat(32);
+  const statusPath="**/collections/reference/connectors/status",opsPath="**/collections/reference/operations";
+  await page.route(statusPath,async route=>{
+    const response=await route.fetch(),json=await response.json();
+    const source=json.items.find(item=>item.definition.kind==="substack")?.authors[0];
+    if(source?.archive)Object.assign(source.archive,{status:"paused",
+      last_error:{code:"http_400",detail:"HTTP 400",at,response_id:id}});
+    await route.fulfill({response,json});
+  });
+  await page.route(opsPath,async route=>{
+    const response=await route.fetch(),json=await response.json();
+    json.operations.http_failures=[{id,at,kind:"substack",lane:"archive",status:400,host:"fixture.substack.com",
+      source:"fixture.substack.com",endpoint:"/api/v1/archive",offset:0,limit:100,sort:"new",
+      subscriber_request:true,content_type:"application/json"}];
+    await route.fulfill({response,json});
+  });
+  try{
+    await page.evaluate(()=>refreshConnectors());
+    await publication.getByRole("button",{name:/HTTP 400/}).click();
+    const dialog=page.getByRole("dialog",{name:"HTTP 400 response details",exact:true});
+    await dialog.waitFor();
+    await dialog.getByText("GET fixture.substack.com/api/v1/archive",{exact:true}).waitFor();
+    await dialog.getByText("Subscriber session",{exact:true}).waitFor();
+    await dialog.getByText("100",{exact:true}).waitFor();
+    await dialog.getByRole("button",{name:"Close",exact:true}).click();
+    const errorButton=page.locator("#http-response-errors").getByRole("button",{name:"HTTP 400",exact:true});
+    assert.equal(await errorButton.isVisible(),true);
+    await errorButton.click();
+    await dialog.getByRole("button",{name:"Close",exact:true}).click();
+  }finally{
+    await page.unroute(statusPath);await page.unroute(opsPath);
+  }
+  await page.getByRole("button",{name:"Connectors",exact:true}).click();
+  await page.getByRole("tab",{name:"Substack",exact:true}).click();
+}
+
 (async () => {
   const lan=process.argv.includes("--lan")?Object.values(os.networkInterfaces()).flat().find(x=>{
     if(!x||x.family!=="IPv4"||x.internal)return false;
@@ -802,6 +839,7 @@ async function assertConnectorFilters(group,plural){
     await publicationActions.getByRole("button",{name:"Cancel archive",exact:true}).click();
     await publicationActions.getByRole("button",{name:"Archive again",exact:true}).waitFor();
     assert.equal(subConfig().authors[0].archive.status,"cancelled");
+    await assertArchiveHttpInspector(page,subPublication);
     await subPublication.getByRole("button",{name:"Pause publication",exact:true}).click();
     await subPublication.getByRole("button",{name:"Resume publication",exact:true}).waitFor();
     assert.equal(subConfig().definition.settings.feeds[0].enabled,false);

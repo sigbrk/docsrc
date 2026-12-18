@@ -40,6 +40,7 @@ from docsrc.core.models import AcquisitionRequest, AdmissionPolicy, DocumentPack
 from docsrc.core.prepared import encode_packets, encode_request, decode_packet, decode_request
 from docsrc.core.retention import identity_digest
 from .base import Discovery, Fetcher, PollContext, PollLimits, PollResult, PollBudgetExceeded, ScheduleDefinition, SourceConnector, scoped_fetch
+from .http_diagnostics import current_http_reference, http_failure, http_failure_cutoff
 from .registry import CONNECTORS, validate
 from . import twitter_schedule as ts
 from . import watch_schedule as ws
@@ -75,6 +76,12 @@ def _poll_counts(value: str) -> dict:
     if not isinstance(stored.get("page"),dict) or "window" not in stored:
         raise IntegrityError("invalid connector accounting")
     return stored
+
+
+def _record_http_failure(accounting, response, now):
+    cutoff=http_failure_cutoff(now)
+    recent=[event for event in accounting.get("http_failures",[]) if event["at"]>cutoff]
+    accounting["http_failures"]=[*recent,response][-MAX_ACTIVITY_ERRORS:]
 
 
 def _stamp(value: datetime) -> str:
@@ -646,7 +653,7 @@ class Scheduler:
                 "classification":classification,"discovery":accounting.get("discovery",{}),
                 "last_completed_end":row["last_completed_end"],
                 "coverage_lag_seconds":_coverage_lag(row["last_completed_end"],now),
-                "error_code":row["error_code"],"last_poll_error":accounting.get("last_poll_error"),
+                "error_code":row["error_code"],"last_poll_error":current_http_reference(accounting.get("last_poll_error"),now),
                 "poll_activity":_activity_view(accounting,now),"progress":progress,
                 "window_begin":row["window_begin"],"window_end":row["window_end"],
                 "pending_batch":ready,
@@ -1667,6 +1674,12 @@ class Scheduler:
                 with self.db:
                     self._fence(lease,deadline=False)
                     root=_poll_counts(self._row(lease.instance_id)["counts"])
+                    now=self.clock()
+                    response=http_failure(error,lease.definition.kind,lease.author_key,"poll",_stamp(now),
+                        request_url=url,authenticated=subscriber if lease.definition.kind=="substack" else None)
+                    if response:
+                        _record_http_failure(root,response,now)
+                        error.response_id=response["id"]
                     if lease.definition.kind=="twitter" and isinstance(error,HTTPError) and error.code==429:
                         delay=300
                         retry=error.headers.get("Retry-After") if error.headers else None
@@ -1722,6 +1735,8 @@ class Scheduler:
                                       (lease.instance_id,)).fetchone() is not None
             accounting["last_poll_error"]={"at":_stamp(now),"code":code,"detail":detail,
                 "author_url":lease.author_key,"phase":"admission" if admitting else "discovery"}
+            if response_id:=getattr(exc,"response_id",None):
+                accounting["last_poll_error"]["response_id"]=response_id
             # A stale opaque cursor can fail forever. Rewind only discovery
             # after three consecutive failures on a continuation, never a
             # ready/writing batch and never the fixed window or watermark.
@@ -1750,6 +1765,11 @@ class Scheduler:
         result=self._view(self._row(lease.instance_id))
         result["error_detail"]=detail
         return result
+
+    def record_archive_http_failure(self,instance_id,response,now):
+        accounting=_poll_counts(self._row(instance_id)["counts"])
+        _record_http_failure(accounting,response,now)
+        self.db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",(_json(accounting),instance_id))
 
     def poll(self,actor: Actor,instance_id: str,*,expected_revision: int | None=None,
              expected_generation: str | None=None,manual: bool=True,author_url: str | None=None) -> dict:

@@ -138,9 +138,11 @@ def _fetch_json(url: str, size: int, host: str, *, authenticated: bool,
                      accept="application/json", http_errors=True, cookie_header=cookie)
     except HTTPError as exc:
         if authenticated and exc.code in (401, 403):
-            raise SubstackAccessError(
+            error = SubstackAccessError(
                 f"Substack rejected the authenticated request (HTTP {exc.code}). Open the post in your signed-in "
-                "browser, confirm the subscription permits access, refresh the local session cookie and retry.") from None
+                "browser, confirm the subscription permits access, refresh the local session cookie and retry.")
+            error.http_response = exc
+            raise error from None
         raise
 
 
