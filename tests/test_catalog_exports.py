@@ -84,12 +84,15 @@ class CatalogExportTest(unittest.TestCase):
             book=replace(pdf,identity=DocumentIdentity("file","book-pdf"),provenance=Provenance("native-pdf-book",datetime.now(timezone.utc)))
             first=self.save(lib,"pdf",pdf);second=self.save(lib,"book",book)
             self.save(lib,"plain",packet("plain","Plain","Plain text"))
-            suggestions=catalog.suggestions(LOCAL_OWNER)
+            suggestions=catalog.suggestions(LOCAL_OWNER,profile_names={"haremfinacer":"Current X profile"})
             self.assertEqual(set(suggestions["available_kinds"]),{"tweet","document","book"})
             self.assertEqual(set(suggestions["available_file_types"]),{".pdf",".txt"})
             names=suggestions["authors"]
             self.assertEqual(len(names),1)
             self.assertTrue(names[0].endswith("(@haremfinacer)"))
+            self.assertTrue({"Harem Finacer","Harem Finance","Harem Financer","Current X profile"}
+                            <= set(suggestions["author_aliases"][names[0]]))
+            self.assertEqual(suggestions["author_values"][names[0]],"@haremfinacer")
             self.assertEqual(len(catalog.search(LOCAL_OWNER,Selection(author=(names[0],)))["items"]),3)
             self.assertEqual({r["document_id"] for r in catalog.search(LOCAL_OWNER,Selection(kind=("file:.pdf",)))["items"]},{first.document_id,second.document_id})
             self.assertEqual([r["document_id"] for r in catalog.search(LOCAL_OWNER,Selection(kind=("book",)))["items"]],[second.document_id])

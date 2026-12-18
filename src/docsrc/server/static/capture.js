@@ -5876,7 +5876,7 @@ function updateBulkContent(){
 }
 field("filters").onsubmit=report(async()=>{
   if(stageActionBusy)return;
-  stageApplied={query:field("stage-keyword").value.trim(),author:field("stage-author").value.trim(),kind:field("stage-kind").value};
+  stageApplied={query:field("stage-keyword").value.trim(),author:searchAuthor("stage-author"),kind:field("stage-kind").value};
   clearStageSelection();rememberNavigation();await list();
 });
 field("stage-sort").onchange=report(async()=>{
@@ -6548,31 +6548,45 @@ function renderTypeOptions(types,data,selected=types.value){
   if([...types.options].some(o=>o.value===selected))types.value=selected;
 }
 let suggestionEpoch=0;
+const authorSearchChoices=new WeakMap();
+const authorSearchKey=value=>value.normalize("NFKC").trim().toLowerCase().replace(/^@/,"");
+function renderAuthorSearchChoices(list,data,scope){
+  const choices=[...new Set(data.authors||[])].map(value=>{
+    const labels=[...new Set([data.author_labels?.[value],...(data.author_aliases?.[value]||[])])].filter(Boolean);
+    return {value,label:labels.join(" · "),aliases:labels,search:data.author_values?.[value]||value};
+  });
+  list.replaceChildren(...choices.map(choice=>new Option(choice.label||choice.value,choice.value)));
+  authorSearchChoices.set(list,{scope,choices});
+}
+function searchAuthor(id,value=field(id).value,{knownOnly=false}={}){
+  const choices=authorSearchChoices.get(field(id).list);
+  const term=value.trim();
+  if(choices?.scope===undoScope()){
+    const exact=choices.choices.find(choice=>choice.value===term||choice.search===term);
+    if(exact)return exact.search;
+    const key=authorSearchKey(term),matches=new Set();
+    for(const choice of choices.choices)
+      if([choice.value,choice.search,...choice.aliases].some(label=>authorSearchKey(label)===key))matches.add(choice.search);
+    if(matches.size===1)return [...matches][0];
+  }
+  return knownOnly?"":term;
+}
 async function refreshSearchSuggestions(prefix,collection){
   const staging=prefix==="stage",index=prefix==="index",page=staging?"staging-page":index?"index-page":"library-page";
-  const authors=index?null:field(prefix+"-author-options"),epoch=++suggestionEpoch;
-  if(authors&&authors.dataset.collection!==collection){
-    authors.replaceChildren();authors.dataset.collection=collection;
-    if(!staging)field("library-tag-options").replaceChildren();
+  const authors=field((index?"research":prefix)+"-author-options"),epoch=++suggestionEpoch,scope=undoScope();
+  if(authors.dataset.scope!==scope){
+    authors.replaceChildren();authors.dataset.scope=scope;
+    if(!staging&&!index)field("library-tag-options").replaceChildren();
   }
   try{
     const params=staging?new URLSearchParams({state:stageView,...(stageView==="audit"?{
       days:field("classifier-audit-days").value,outcome:field("classifier-audit-outcome").value}:{})}):null;
     const data=await call(staging?"/api/v2/staging/suggestions?"+params:"/api/v2/library/suggestions");
-    if(epoch!==suggestionEpoch||collection!==selectedCollection||activePage!==page)return;
+    if(epoch!==suggestionEpoch||scope!==undoScope()||collection!==selectedCollection||activePage!==page)return;
     const types=field(prefix+"-kind"),selected=types.value||(staging&&types.options.length===1?stageApplied.kind:"");
     renderTypeOptions(types,data,selected);
-    if(index){
-      const list=field("research-author-options");
-      list.replaceChildren(...[...new Set(data.authors||[])].map(value=>{
-        const option=new Option(data.author_labels?.[value]||value,value);return option;
-      }));
-      return;
-    }
-    for(const [id,values] of [[prefix+"-author-options",data.authors],...(!staging?[["library-tag-options",data.tags]]:[])]){
-      const list=field(id);
-      list.replaceChildren(...[...new Set(values||[])].map(v=>{const option=document.createElement("option");option.value=v;if(id.endsWith("-author-options")&&data.author_labels?.[v])option.label=data.author_labels[v];return option;}));
-    }
+    renderAuthorSearchChoices(authors,data,scope);
+    if(!staging&&!index)field("library-tag-options").replaceChildren(...[...new Set(data.tags||[])].map(tag=>new Option(tag,tag)));
   }catch{/* Search remains usable if suggestions are unavailable. */}
 }
 async function library(offset=0,keepSelection=false,refreshTags=true) {
@@ -6581,11 +6595,12 @@ async function library(offset=0,keepSelection=false,refreshTags=true) {
   if(appendPage&&(libraryLoading||libraryWithdrawn||offset!==libraryNext||!libraryApplied))return;
   const mode=activeLibraryTab,tagMode=mode==="tags",
     origin=appendPage?libraryApplied.origin:tagMode?libraryTagOrigin():field("library-source-tag-origin").value;
+  const author=appendPage||tagMode?"":searchAuthor("library-author");
   // Pagination uses the last submitted filter, not unfinished edits in the search form.
   const filters=appendPage?libraryApplied.filters:tagMode?{query:null,author:[],tags:librarySelectedTag?[librarySelectedTag]:[],since:null,until:null,tag_origin:origin}:
     {query:field("library-keyword").value||null,
     ...(librarySourceScope?{monitored_source:librarySourceScope.id}:{}),
-    author:field("library-author").value?[field("library-author").value]:[],
+    author:author?[author]:[],
     kind:field("library-kind").value?[field("library-kind").value]:[],
     tags:field("library-tag").value?[field("library-tag").value]:[],
     since:field("library-since").value||null,until:field("library-until").value||null,tag_origin:origin};
@@ -7021,7 +7036,7 @@ function modelOptions() {
 function scopeOptions() {
   // Manual preferences are independent of schedule revision changes.
   const prior=indexInheritedScope;
-  return {author:linesOf("index-authors"),tags:linesOf("index-tags"),
+  return {author:linesOf("index-authors").map(name=>searchAuthor("index-author-pick",name)),tags:linesOf("index-tags"),
     kind:field("index-kind").value==="__saved__"?prior?.kind||[]:field("index-kind").value?[field("index-kind").value]:[],since:prior?.since||null,until:prior?.until||null,
     all_sources:field("index-all").checked};
 }
@@ -7050,13 +7065,16 @@ async function checkIndexScope(scope=scopeOptions()){
 }
 for(const id of ["index-authors","index-tags","index-all","index-kind"])field(id).addEventListener("input",markScopeUnchecked);
 field("index-kind").addEventListener("change",()=>{if(field("index-kind").value)field("index-all").checked=false;markScopeUnchecked();});
-field("index-author-pick").onchange=()=>{
+function addIndexAuthor(){
   const pick=field("index-author-pick");
-  if(!pick.value)return;
+  const author=searchAuthor(pick.id,pick.value,{knownOnly:true});
+  if(!author)return;
   const authors=linesOf("index-authors");
-  if(!authors.includes(pick.value))field("index-authors").value=[...authors,pick.value].join("\n");
+  if(!authors.includes(author))field("index-authors").value=[...authors,author].join("\n");
   field("index-all").checked=false;pick.value="";markScopeUnchecked();
-};
+}
+field("index-author-pick").onchange=addIndexAuthor;
+field("index-author-pick").onkeydown=event=>{if(event.key==="Enter"){event.preventDefault();addIndexAuthor();}};
 field("index-check-scope").onclick=report(()=>checkIndexScope());
 function runReason(reason){
   return ({scope_exhausted:"All selected document versions classified.",snapshot_changed:"Some selected versions changed, were withdrawn or were indexed elsewhere.",batch_limit:"Model-call limit reached.",
@@ -7469,9 +7487,6 @@ async function authorCoverage(offset=0) {
       field("index-authors").focus();
     },"quiet");
   });
-  const pick=field("index-author-pick");
-  if(offset===0)pick.replaceChildren(new Option("Choose from registered authors…",""));
-  for(const a of data.items)if(![...pick.options].some(o=>o.value===a.author_key))pick.append(new Option(a.display+" ("+a.unindexed+" unindexed)",a.author_key));
   authorNext=data.next_offset;field("index-authors-next").hidden=authorNext===null;
 }
 let authorReviewOffset=0,authorReviewNext=null,authorReviewGeneration=0,authorReviewBusy=false;
@@ -7482,7 +7497,7 @@ async function authorIdentityReview(offset=0){
   field("author-review-summary").textContent="Scanning registered author metadata…";
   try{
     const q=new URLSearchParams({limit:"25",offset:String(offset),view:field("author-review-view").value,
-      query:field("author-review-query").value.trim()});
+      query:searchAuthor("author-review-query")});
     const data=await call(indexEndpoint("author-review")+"?"+q);
     if(generation!==authorReviewGeneration)return;
     authorReviewOffset=offset;authorReviewNext=data.next_offset;
@@ -8304,7 +8319,7 @@ field("index-consolidate").onclick=report(async()=>{
   field("status").textContent=result.state==="idle"?"Fewer than two topics.":"Taxonomy review job started.";
 });
 field("dossier-form").onsubmit=report(async()=>{
-  const body={topic:field("dossier-topic").value.trim(),author:field("dossier-author").value.trim()||null,
+  const body={topic:field("dossier-topic").value.trim(),author:searchAuthor("dossier-author")||null,
     model:modelSelection("dossier"),max_input_tokens:numberOf("dossier-input"),max_output_tokens:numberOf("dossier-output")};
   const result=await call(indexEndpoint("dossier"),{...body,allow_hosted:true});
   await indexDashboard(false);
@@ -8314,8 +8329,9 @@ field("dossier-form").onsubmit=report(async()=>{
   }else field("status").textContent="Dossier synthesis started.";
 });
 function researchFilters() {
+  const author=searchAuthor("research-author");
   return {query:field("research-query").value.trim()||null,
-    author:field("research-author").value.trim()?[field("research-author").value.trim()]:[],
+    author:author?[author]:[],
     topics:field("research-topic").value.trim()?[field("research-topic").value.trim()]:[],
     since:field("research-since").value.trim()||null,until:field("research-until").value.trim()||null};
 }

@@ -815,15 +815,26 @@ class Staging:
         return not kind or kind in self._candidate_types(row)
 
     def suggestions(self,actor: Actor,collection: str="reference",*,state: str="all",
-                    days: int|None=None,outcome: str="all") -> dict:
+                    days: int|None=None,outcome: str="all",profile_names: dict[str,str]|None=None) -> dict:
         self._review_permission(actor,collection)
-        authors={};labels={}
+        from docsrc.export.corpus import sx_key
+        from .author_aliases import search_aliases
+
+        authors={};labels={};variants={};handles=set()
         def add(value,label=None):
             if isinstance(value,str) and value.strip():
                 value=self._handle(value) or value.strip()
-                key=authors.setdefault(value.casefold(),value)
-                if isinstance(label,str) and label.strip() and label.casefold()!=key.casefold():
-                    labels.setdefault(key,label.strip()[:256])
+                key=sx_key(value)
+                choice=authors.setdefault(value.casefold(),value)
+                if value.startswith("@"):
+                    handles.add(key)
+                if isinstance(label,str) and label.strip() and label.casefold()!=choice.casefold():
+                    label=label.strip()[:256]
+                    labels.setdefault(choice,label)
+                    variants.setdefault(key,set()).add(label)
+                    suffix=" (@"+key+")"
+                    if key in handles and label.casefold().endswith(suffix):
+                        variants[key].add(label[:-len(suffix)])
         for r in self.db.execute("""SELECT DISTINCT d.author_key FROM admission_decisions d
             WHERE d.collection=? AND d.author_key IS NOT NULL AND (EXISTS (
                 SELECT 1 FROM stage_requests r WHERE (r.collection,r.actor,r.id)=(d.collection,d.actor,d.request_id))
@@ -872,7 +883,10 @@ class Staging:
             sql,args=self._matching_rows(collection,state,"","")
             for row in self.db.execute(sql,args):
                 available.update(self._candidate_types(row))
-        return {"authors":sorted(authors.values(),key=str.casefold),"author_labels":labels,"kinds":list(KINDS),"file_types":list(FILE_TYPES),
+        choices={sx_key(value):value for value in sorted(authors.values(),key=lambda name:name.startswith("@"))}
+        aliases=search_aliases(self.library,actor,collection,choices,variants,handles,profile_names)
+        return {"authors":sorted(authors.values(),key=str.casefold),"author_labels":labels,"author_aliases":aliases,
+                "kinds":list(KINDS),"file_types":list(FILE_TYPES),
                 "available_kinds":sorted(available.intersection(KINDS)),
                 "available_file_types":sorted(ext for ext in FILE_TYPES if "file:"+ext in available)}
 

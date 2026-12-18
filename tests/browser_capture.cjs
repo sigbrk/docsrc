@@ -2526,7 +2526,9 @@ async function assertConnectorPanels(group,watchList){
       accepted_at:"2026-01-01T12:00:00Z",preview:{nodes:threadNodes,truncated:false}};
     const librarySearchPattern="**/collections/reference/library/search";
     const suggestionsPattern="**/collections/reference/library/suggestions";
-    await page.route(suggestionsPattern,route=>route.fulfill({json:{authors:["Fixture Writer","Fixture Writer"],tags:["economics","economics/credit"],kinds:["tweet","document","book"],file_types:[".pdf",".txt"]}}));
+    await page.route(suggestionsPattern,route=>route.fulfill({json:{authors:["Fixture Writer","Fixture Writer"],
+      author_aliases:{"Fixture Writer":["Former byline","Alternate profile"]},
+      tags:["economics","economics/credit"],kinds:["tweet","document","book"],file_types:[".pdf",".txt"]}}));
     const longRow={...savedRow,kind:"document",source_id:"f".repeat(32),metadata:{...savedRow.metadata,title:"Long fixture document"},
       preview:{nodes:Array.from({length:140},(_,n)=>["p",["Paragraph "+n+" "+("Long evidence. ".repeat(12))]]),truncated:false}};
     const secondRow={...savedRow,source_id:"1".repeat(32),metadata:{...savedRow.metadata,title:"Automatically appended fixture"}};
@@ -2732,6 +2734,11 @@ async function assertConnectorPanels(group,watchList){
       assert.equal(await page.getByRole("button",{name:"Next sources",exact:true}).count(),0);
       await page.locator('#library-author-options option[value="Fixture Writer"]').waitFor({state:"attached"});
       assert.equal(await page.locator('#library-author-options option[value="Fixture Writer"]').count(),1);
+      assert.match(await page.locator('#library-author-options option[value="Fixture Writer"]').textContent(),/Former byline/);
+      await page.locator("#library-author").fill("Former byline");
+      const aliasRequest=page.waitForRequest(request=>request.url().endsWith("/library/search"));
+      await page.locator("#library-filters").getByRole("button",{name:"Search",exact:true}).click();
+      assert.deepEqual((await aliasRequest).postDataJSON().author,["Fixture Writer"]);
       await page.locator("#library-kind").selectOption("file:.pdf");
       await page.locator("#library-filters").getByRole("button",{name:"Search",exact:true}).click();
       await waitUntil(()=>libraryKinds.some(k=>k?.includes("file:.pdf")),"original file type filter");

@@ -1098,7 +1098,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path=="/api/v2/library/suggestions" and not post:
             if parsed.query:raise ValueError("invalid library suggestions query")
-            self._json(200,Catalog(lib).suggestions(actor,collection))
+            self._json(200,Catalog(lib).suggestions(actor,collection,profile_names=app.source_profiles.author_names(collection)))
             return
         if path=="/api/v2/library/tags" and not post:
             q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=1)
@@ -1248,7 +1248,8 @@ class Handler(BaseHTTPRequestHandler):
             if set(q)-{"state","days","outcome"} or any(len(v)!=1 for v in q.values()):
                 raise ValueError("invalid staging suggestions query")
             self._json(200,staging.suggestions(actor,collection,state=q.get("state",["all"])[0],
-                days=int(q["days"][0]) if q.get("days",[""])[0] else None,outcome=q.get("outcome",["all"])[0]))
+                days=int(q["days"][0]) if q.get("days",[""])[0] else None,outcome=q.get("outcome",["all"])[0],
+                profile_names=app.source_profiles.author_names(collection)))
             return
         if path=="/api/v2/staging" and not post:
             q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=9)

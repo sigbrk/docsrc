@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import tempfile
 import unicodedata
+from urllib.parse import urlsplit
 
 from docsrc.acquisition.tweet_identity import normalize_twitter_author_key
 from docsrc.export.corpus import sx_key, sx_meta_authors
@@ -87,6 +88,50 @@ def verified_display(metadata: dict, handle: str) -> str:
     if label is None and len(labels)==1 and sx_key(labels[0])!=handle and alias_key(labels[0]):
         label=labels[0].strip()+suffix
     return label if label and not any(ord(c)<32 or ord(c)==127 for c in label) else "@"+handle
+
+
+def search_aliases(library, actor: Actor, collection: str, choices: dict[str, str],
+                   variants: dict[str, set[str]], handles: set[str],
+                   profile_names: dict[str, str] | None = None) -> dict[str, list[str]]:
+    """Decorate existing search values with their evidenced and owner-assigned names."""
+    if not choices:
+        return {}
+    aliases={key:set(variants.get(key,())) for key in choices}
+    for name,rule in load_rules(library.installation.state,collection).items():
+        if rule["handle"] in handles:
+            aliases[rule["handle"]].add(name)
+    for handle in handles.intersection(profile_names or {}):
+        aliases[handle].add(profile_names[handle])
+    if actor.can_manage_identity and actor.can_review:
+        sources={}
+        for row in library.db.execute("""SELECT s.id,s.name,s.aliases,e.platform,e.locator
+            FROM sources s LEFT JOIN source_endpoints e ON (e.collection,e.source_id)=(s.collection,s.id)
+            WHERE s.collection=?""",(collection,)):
+            if row["id"] not in sources:
+                sources[row["id"]]=({row["name"],*json.loads(row["aliases"])},set())
+            names,linked=sources[row["id"]]
+            if row["platform"]=="twitter":
+                linked.add(row["locator"].rsplit("/",1)[-1].casefold())
+            elif row["platform"]=="substack":
+                host=urlsplit(row["locator"]).hostname or ""
+                if host.endswith(".substack.com"):
+                    names.add(host.removesuffix(".substack.com"))
+        named=choices.keys()-handles
+        for names,linked in sources.values():
+            # Explicit endpoint identity takes precedence for X. For other
+            # authors, use the owner's exact registered names and aliases.
+            keys=(linked&handles)|({sx_key(name) for name in names}&named)
+            for key in keys:
+                aliases[key].update(names)
+    result={}
+    for key,value in choices.items():
+        other={}
+        for label in sorted(aliases[key],key=lambda name:(name.casefold(),name)):
+            if label.strip() and label.casefold()!=value.casefold():
+                other.setdefault(label.casefold(),label)
+        if other:
+            result[value]=list(other.values())
+    return result
 
 
 def project_authors(metadata: dict, kind: str, tweet_handle: str | None,

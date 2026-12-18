@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any, Callable
 
 from docsrc.acquisition.dispatch import FILE_PROFILES
 from docsrc.export.corpus import SX_KINDS, clean_tweet_body, strip_markdown_frontmatter, sx_date, sx_key, sx_terms
-from .author_aliases import load_rules, project_authors
+from .author_aliases import load_rules, project_authors, search_aliases
 from .commands import Actor, CoreError, IntegrityError
 from .metadata import normalize_user_tag, normalize_path_tag_component, build_path_tag_trie, tags_from_relpath
 from .models import DocumentPacket
@@ -490,18 +490,31 @@ class Catalog:
                              (collection,))
         return {"items":[dict(row) for row in rows],"unindexed":self.missing_count(actor,collection)}
 
-    def suggestions(self, actor: Actor, collection: str = "reference") -> dict:
+    def suggestions(self, actor: Actor, collection: str = "reference", *,
+                    profile_names: dict[str, str] | None = None) -> dict:
         """Collection-scoped author names and known tag paths for search."""
         actor.require(collection)
         # Select a single current display per author identity, not one per
         # year or historical spelling. Prefer the most recently accepted.
-        authors=sorted({row[0] for row in self.db.execute("""SELECT display FROM (
-            SELECT u.display,row_number() OVER (PARTITION BY u.author_key
-                ORDER BY v.accepted_at DESC,s.id) AS rank
+        choices={};variants={};handles=set()
+        for row in self.db.execute("""SELECT u.author_key,u.display,c.kind
             FROM library_authors u JOIN library_catalog c ON c.document_id=u.document_id
             JOIN documents s ON s.id=c.document_id AND s.current_version_id=c.version_id
             JOIN versions v ON v.id=c.version_id
-            WHERE s.collection=? AND s.visibility='active') WHERE rank=1""",(collection,))},key=str.casefold)
+            WHERE s.collection=? AND s.visibility='active'
+            GROUP BY u.author_key,u.display,c.kind ORDER BY max(v.accepted_at) DESC,min(s.id)""",(collection,)):
+            key,label=row["author_key"],row["display"]
+            choices.setdefault(key,label)
+            variants.setdefault(key,set()).add(label)
+            suffix=" (@"+key+")"
+            if row["kind"]=="tweet" and (label.casefold()==("@"+key) or label.casefold().endswith(suffix)):
+                handles.add(key)
+                variants[key].add("@"+key)
+                if label.casefold().endswith(suffix):
+                    variants[key].add(label[:-len(suffix)])
+        authors=sorted(set(choices.values()),key=str.casefold)
+        aliases=search_aliases(self.library,actor,collection,choices,variants,handles,profile_names)
+        values={choices[key]:"@"+key for key in handles}
         tags=self.tag_suggestions(actor,collection)
         available_kinds=[r[0] for r in self.db.execute("""SELECT DISTINCT c.kind FROM library_catalog c
             JOIN documents s ON s.id=c.document_id AND s.current_version_id=c.version_id
@@ -512,7 +525,8 @@ class Catalog:
             JOIN json_each(?) ext ON substr(lower(a.name),-length(ext.value))=ext.value
             WHERE s.collection=? AND s.visibility='active'""",(json.dumps(FILE_TYPES),collection))]
         return {"authors":authors,"tags":sorted(tags,key=str.casefold),"kinds":list(KINDS),"file_types":list(FILE_TYPES),
-                "available_kinds":available_kinds,"available_file_types":available_files}
+                "available_kinds":available_kinds,"available_file_types":available_files,
+                **({"author_aliases":aliases} if aliases else {}),**({"author_values":values} if values else {})}
 
     def tags(self, actor: Actor, collection: str = "reference", *, tag_origin: str = "all",
              include_descendants: bool = False) -> dict:

@@ -200,7 +200,7 @@
 <form id="index-config">
 <fieldset class="index-field-section index-scope-fields"><legend>Document selection</legend>
 <label>Authors <textarea id="index-authors" rows="2" maxlength="4096" placeholder="Exact author keys, one per line"></textarea></label>
-<label>Choose an existing author <select id="index-author-pick"><option value="">Choose from registered authors…</option></select></label>
+<label>Choose an existing author <input id="index-author-pick" list="research-author-options" maxlength="512" autocomplete="off" placeholder="Name, alias or handle"></label>
 <label>Tags <textarea id="index-tags" rows="2" maxlength="4096" placeholder="One tag per line"></textarea></label>
 <label>Document type <select id="index-kind"><option value="">All types</option></select></label>
 <label class="scope-all"><input id="index-all" type="checkbox"> All accepted documents in this collection</label>
@@ -263,7 +263,7 @@
 <p class="muted">Scan this collection for Twitter screenshot authors recorded only by display name. Match them to existing evidenced handles. Suggestions never change authors until approved. No model calls or document text are needed.</p>
 <form id="author-review-filter" class="toolbar">
 <label>View <select id="author-review-view"><option value="unresolved">Unresolved</option><option value="mapped">Approved mappings</option><option value="all">All</option></select></label>
-<input id="author-review-query" aria-label="Filter author names" placeholder="Filter name or handle…" maxlength="512">
+<input id="author-review-query" aria-label="Filter author names" list="research-author-options" autocomplete="off" placeholder="Filter name or handle…" maxlength="512">
 <button type="submit" class="primary">Scan authors</button></form>
 <p id="author-review-summary" class="muted" role="status">Scan to find author groups.</p>
 </section>
@@ -281,7 +281,7 @@
 <section id="index-dossiers-view" data-index-view role="tabpanel" aria-labelledby="index-tab-dossiers" hidden>
 <form id="dossier-form" class="card form-grid index-panel"><div class="panel-heading index-wide"><div class="status-title"><h3>Thematic dossiers</h3></div></div>
 <label>Dossier topic <input id="dossier-topic" maxlength="512" required></label>
-<label>Dossier author <input id="dossier-author" maxlength="512" placeholder="All authors"></label>
+<label>Dossier author <input id="dossier-author" list="research-author-options" maxlength="512" autocomplete="off" placeholder="All authors"></label>
 <div class="model-picker" id="dossier-model-picker"><label for="dossier-model">Synthesis model</label><div class="model-picker-input"><input id="dossier-model" required maxlength="256" autocomplete="off" spellcheck="false" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="dossier-model-options" placeholder="codex or openai:MODEL" aria-describedby="dossier-model-catalog-status"><button id="dossier-model-browse" type="button" aria-label="Browse Codex models" aria-controls="dossier-model-options" aria-expanded="false">▾</button></div><div id="dossier-model-options" class="model-options" role="listbox" aria-label="Codex model suggestions" hidden></div></div>
 <label id="dossier-reasoning-field" class="model-reasoning" hidden>Reasoning effort <select id="dossier-reasoning" aria-describedby="dossier-reasoning-hint"><option value="">Default</option></select><span id="dossier-reasoning-hint" class="muted"></span></label>
 <div class="model-catalog-help"><button id="dossier-model-refresh" type="button" class="quiet">Refresh model suggestions</button><p id="dossier-model-catalog-status" class="muted" role="status">Select or type an exact model ID.</p></div>

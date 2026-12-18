@@ -186,6 +186,8 @@ class StagingTest(unittest.TestCase):
                 dispatch.close()
 
     def test_staging_search_and_all_matching_selection(self):
+        from docsrc.connectors.base import ScheduleDefinition
+        from docsrc.connectors.scheduler import Scheduler
         from docsrc.core.collections import create_collection
         with open_installation(self.state) as (i,db):
             stage=Staging(Library(i,db))
@@ -205,6 +207,13 @@ class StagingTest(unittest.TestCase):
             self.assertEqual(stage.list(LOCAL_OWNER,kind="file:.txt",author="fixture")["total"],30)
             self.assertEqual(stage.list(LOCAL_OWNER,kind="tweet")["total"],0)
             self.assertEqual(stage.suggestions(LOCAL_OWNER)["authors"],["Fixture Author","Other Author"])
+            Scheduler(stage.library).configure(LOCAL_OWNER,ScheduleDefinition(
+                kind="substack",settings={"feeds":[{"endpoint":"https://fixture-news.substack.com/feed"}]}))
+            with db:
+                db.execute("""UPDATE sources SET name='Fixture Author',aliases='["Former byline"]'
+                    WHERE collection='reference'""")
+            self.assertEqual(stage.suggestions(LOCAL_OWNER)["author_aliases"]["Fixture Author"],
+                             ["fixture-news","Former byline"])
             self.assertEqual(len(stage.list(LOCAL_OWNER,query="research",author="fixture",limit=25,offset=25)["items"]),5)
             selected=stage.list(LOCAL_OWNER,query="research",author="fixture",selection=True)["items"]
             self.assertEqual({item["candidate_id"] for item in selected},{r.candidate_id for r in matches[1:]})
@@ -216,6 +225,7 @@ class StagingTest(unittest.TestCase):
             stage.stage(owner,command("other-match",packet("other-match"),collection="other"))
             self.assertEqual(len(stage.list(owner,"other",author="fixture",selection=True)["items"]),1)
             self.assertEqual(stage.suggestions(owner,"other")["authors"],["Fixture Author"])
+            self.assertEqual(stage.suggestions(owner,"other")["author_aliases"],{})
             self.assertEqual(len(stage.list(LOCAL_OWNER,author="fixture",selection=True)["items"]),30)
 
     def test_stage_is_private_and_replay_never_changes_policy(self):

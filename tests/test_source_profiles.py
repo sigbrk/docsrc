@@ -96,6 +96,8 @@ class SourceProfilesTest(unittest.TestCase):
             self.assertEqual(data,{"items":[{"platform":"twitter","locator":"https://x.com/mixedcase",
                                             "display_name":"Fixture","description":"Bio"}],"pending":False})
             self.assertEqual(cache.profiles("reference",endpoints),data)
+            self.assertEqual(cache.author_names("reference"),{"mixedcase":"Fixture"})
+            self.assertEqual(cache.author_names("another"),{})
             self.assertEqual(lookup_mock.call_count,1)
             self.assertTrue(cache.profiles("another",endpoints)["pending"])
 

@@ -194,6 +194,14 @@ class SourceProfileCache:
             entry.ready_at = now + (SUCCESS_TTL if result else FAILURE_TTL)
             entry.pending = None
 
+    def author_names(self, collection: str) -> dict[str, str]:
+        """Alias suggestions only consume profiles the presentation cache already has."""
+        with self._lock:
+            self._settle(time.monotonic())
+            return {locator.rsplit("/",1)[-1].casefold():entry.value["display_name"]
+                    for (scope,platform,locator),entry in self._entries.items()
+                    if scope==collection and platform=="twitter" and entry.value.get("display_name")}
+
     def profiles(self, collection: str, directory: dict, *, platform: str | None = None) -> dict:
         """Read immediately, scheduling bounded work for tracked endpoints."""
         selected_platform = platform
