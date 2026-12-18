@@ -56,13 +56,13 @@ def http_failure(error, provider, source_key, lane, at, *, request_url=None, aut
         result["body_json"] = body_json
 
     # Paths may contain private article slugs, tokens or opaque cursors.
-    # Retain only known route templates and Substack's numeric listing inputs.
+    # Retain only known route templates and whether a continuation was requested.
     if provider == "substack":
         if request.path == "/api/v1/archive":
             result["endpoint"] = request.path
             query = ARCHIVE_QUERY.fullmatch(request.query)
             if query:
-                result.update(sort="new", offset=int(query[1]) if query[1] else 0)
+                result.update(sort="new", continuation=query[1] is not None)
         elif request.path.startswith("/api/v1/posts/"):
             result["endpoint"] = "/api/v1/posts/{slug}"
         elif request.path == "/feed":

@@ -7,12 +7,12 @@ import json
 import re
 import time
 from urllib.error import HTTPError
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import urlsplit
 import xml.etree.ElementTree as ET
 
 from docsrc.acquisition.render import plain_html
 from docsrc.acquisition.substack import (
-    GATED_AUDIENCES, KNOWN_AUDIENCES, SubstackAccessError, parse_post, post_endpoint, verify_body,
+    GATED_AUDIENCES, KNOWN_AUDIENCES, SubstackAccessError, archive_listing_url, parse_post, post_endpoint, verify_body,
 )
 from docsrc.core.commands import Actor, CoreError, IntakeRequest
 from docsrc.core.filesystem import verify
@@ -95,15 +95,17 @@ def verified_deleted_post_urls(library, source, identities):
 
 
 def parse_page(raw, host):
-    """The web archive currently uses offset pagination; reject ambiguous rows.
+    """Read a cursor-paginated web archive page and reject ambiguous rows.
 
     Only the validated listing fields survive the response. Never save the
     publisher's entire response, user data, or a public preview.
     """
     try:
-        value = json.loads(raw)
-        if isinstance(value, dict):
-            value = value.get("posts")
+        envelope = json.loads(raw)
+        if not isinstance(envelope, dict):
+            raise ValueError
+        value, cursor = envelope.get("posts"), envelope.get("nextCursor")
+        archive_listing_url(host, cursor)
         # Bound validation work even if the provider changes its default.
         if not isinstance(value, list) or len(value) > 50:
             raise ValueError
@@ -134,7 +136,7 @@ def parse_page(raw, host):
         if any(datetime.fromisoformat(a["date"]) < datetime.fromisoformat(b["date"])
                for a, b in zip(result, result[1:])):
             raise ValueError
-        return result
+        return result, cursor
     except (ValueError, TypeError, KeyError, AttributeError, RecursionError) as exc:
         raise SubstackAccessError("Substack archive listing format or post identity could not be verified. "
                                   "Check the publication URL; the archive checkpoint has not advanced.") from None
@@ -154,7 +156,16 @@ class SubstackHistory:
 
     @staticmethod
     def initial_checkpoint():
-        return {"offset": 0, "overlap": None, "pages": 0}
+        return {"cursor": None, "seen": [], "pages": 0}
+
+    def queue_batch(self, state):
+        remaining = state.pop("buffered", [])
+        size = self.definition.budget.items
+        state["pending"] = remaining[:size]
+        if len(remaining) > size:
+            state["buffered"] = remaining[size:]
+        if not remaining and state.get("exhausted"):
+            state["finished"] = True
 
     def fetch(self, url, size, *, authenticated=False, listing=False):
         limits = PollLimits(**self.definition.budget.model_dump())
@@ -223,12 +234,18 @@ class SubstackHistory:
 
     def prepare(self, state):
         if not state["pending"]:
+            if state.get("buffered") or state.get("exhausted"):
+                self.queue_batch(state)
+                return None
             if state.get("pages",0)>=self.publication.archive_max_pages:
                 raise PollBudgetExceeded("Historical publication page limit reached. Increase the maximum archive pages and resume.")
-            query = {"sort": "new"}
-            if state["offset"]:
-                query["offset"] = state["offset"]
-            url = f"https://{self.host}/api/v1/archive?" + urlencode(query)
+            if "offset" in state:
+                # Older jobs discarded nextCursor. Replay listings to find
+                # the last consumed row without repeating any article intake.
+                state.update(cursor=None, seen=[], resume_after=state.pop("overlap", None))
+                state.pop("offset")
+                state.pop("empty_overlap", None)
+            url = archive_listing_url(self.host, state["cursor"])
             return HistoricalStep(lambda: ("page", self.fetch(url,
                 min(self.publication.max_feed_bytes, self.definition.budget.bytes),
                 authenticated=self.publication.acquisition == "subscriber", listing=True)))
@@ -273,36 +290,27 @@ class SubstackHistory:
     def accept(self, state, result):
         phase, raw = result
         if phase == "page":
-            page = parse_page(raw, self.host)
-            overlap = state["overlap"]
-            overlap_index = next((i for i,e in enumerate(page) if e["id"]==overlap), None)
-            if overlap is not None:
-                # A newly published post can shift the previous last row
-                # farther into this page. Resume after the verified marker.
-                # If the marker disappears, do not silently skip posts.
-                if overlap_index is None:
-                    raise SubstackAccessError("Publication archive changed during pagination. Cancel and start archival again; "
-                                              "already saved articles will be reused.")
-            start = 0 if overlap_index is None else overlap_index + 1
-            new = page[start:start + self.definition.budget.items]
-            state["pages"]=state.get("pages",0)+1
-            if not new:
-                if overlap_index is not None and overlap_index > 0:
-                    marker=fingerprint([e["id"] for e in page])
-                    if state.get("empty_overlap")==marker:
-                        raise SubstackAccessError("Publication archive pagination repeated the same page without new posts. Resume to retry, or cancel and start again.")
-                    state["empty_overlap"]=marker
-                    state["offset"] += overlap_index
-                    return
-                state["finished"] = True
-                return
-            state.pop("empty_overlap",None)
-            state["pending"] = [{**e,"request_id":history_request_id(e,state["pages"],ordinal)}
-                for ordinal,e in enumerate(new) if datetime.fromisoformat(e["date"]) <= datetime.fromisoformat(state["anchor"])]
-            # Resume at the last row consumed, even when the provider's
-            # default returns more rows than this step's item budget.
-            state["offset"] += start + len(new) - 1
-            state["overlap"] = new[-1]["id"]
+            page, cursor = parse_page(raw, self.host)
+            seen = [*state["seen"], fingerprint(state["cursor"])]
+            identity = fingerprint([entry["id"] for entry in page])
+            if ((cursor is not None and (not page or fingerprint(cursor) in seen))
+                    or (page and identity == state.get("last_listing"))):
+                raise SubstackAccessError("Publication archive pagination did not advance. Resume to retry, or cancel and start again.")
+            if (marker := state.get("resume_after")) is not None:
+                match = next((index for index, entry in enumerate(page) if entry["id"] == marker), None)
+                if match is not None:
+                    page = page[match + 1:]
+                    state.pop("resume_after")
+                elif cursor is None:
+                    raise SubstackAccessError("The saved archive checkpoint could not be found. Cancel and start archival again to reuse already saved articles.")
+                else:
+                    page = []
+            pages = state["pages"] + 1
+            anchor = datetime.fromisoformat(state["anchor"])
+            state.update(cursor=cursor, seen=seen, last_listing=identity, pages=pages, exhausted=cursor is None,
+                         buffered=[{**entry,"request_id":history_request_id(entry,pages,index)}
+                                   for index,entry in enumerate(page) if datetime.fromisoformat(entry["date"]) <= anchor])
+            self.queue_batch(state)
             return
         entry = state["pending"][0]
         if phase == "preview" and raw is None:

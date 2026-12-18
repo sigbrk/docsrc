@@ -221,7 +221,7 @@ def _redact_error_json(value: object, secrets: tuple[str, ...]) -> object:
 
 
 def _error_json(response: HTTPResponse, connection: socket.socket, host: str, limit: int,
-                timeout: float, read_seconds: float, cookie_header: str | None) -> str | None:
+                timeout: float, read_seconds: float, cookie_header: str | None, query: str) -> str | None:
     media = response.getheader("Content-Type", "").split(";", 1)[0].strip().lower()
     if (not (media == "application/json" or media.endswith("+json")) or
             response.getheader("Content-Encoding", "identity").lower() != "identity"):
@@ -229,9 +229,14 @@ def _error_json(response: HTTPResponse, connection: socket.socket, host: str, li
     try:
         body = _read_body(response, connection, host, min(limit, MAX_ERROR_JSON_BYTES),
                           timeout, min(timeout, read_seconds))
-        secrets = tuple(sorted((value.strip() for part in (cookie_header or "").split(";")
-                               if (value := part.partition("=")[2]).strip()), key=len, reverse=True))
-        pretty = json.dumps(_redact_error_json(json.loads(body), secrets), indent=2, allow_nan=False)
+        secrets = {value.strip() for part in (cookie_header or "").split(";")
+                   if (value := part.partition("=")[2]).strip()}
+        for part in query.split("&"):
+            key, _, value = part.partition("=")
+            if key == "cursor" and value:
+                secrets.update((value, unquote_plus(value)))
+        pretty = json.dumps(_redact_error_json(json.loads(body), tuple(sorted(secrets, key=len, reverse=True))),
+                            indent=2, allow_nan=False)
         return pretty if len(pretty) <= MAX_ERROR_JSON_BYTES else None
     except (OSError, HTTPException, ValueError, RecursionError):
         return None
@@ -282,7 +287,7 @@ def fetch(url: str, limit: int, allowed_host: str, *, content_type: str | tuple[
             if http_errors and res.status != 200:
                 error = HTTPError(url, res.status, "provider HTTP error", res.headers, None)
                 if capture_error_json and 400 <= res.status <= 599:
-                    error.body_json = _error_json(res, secured, allowed_host, limit, timeout, read_seconds, cookie_header)
+                    error.body_json = _error_json(res, secured, allowed_host, limit, timeout, read_seconds, cookie_header, target.query)
                 raise error
             if res.status != 200:
                 raise ProviderResponseError(f"{allowed_host}: HTTP {res.status}")

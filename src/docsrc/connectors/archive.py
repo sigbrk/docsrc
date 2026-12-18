@@ -300,6 +300,7 @@ class ArchiveManager:
                         state["oldest_at"]=entry["date"]
                 if after == "cancelled":
                     state["pending"] = []
+                    state.pop("buffered", None)
                 if after in {"running","cancelled"}:
                     state.pop("last_error", None)
                     state.pop("waiting_for_quota",None)

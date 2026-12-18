@@ -430,21 +430,25 @@ def delete(library: Library, actor: Actor, document_id: str, digest: str, collec
                                  ON a.instance_id=i.id WHERE i.collection=?""",(collection,)).fetchall():
             state=json.loads(db.execute("SELECT state FROM connector_archives WHERE instance_id=? AND source_key=?",
                          (row["instance_id"],row["source_key"])).fetchone()[0])
-            remaining=[]
+            focal=next(iter(state["pending"]),None)
             removed=[]
-            for entry in state["pending"]:
-                keys=({identity_digest(identity) for identity in entry_identities(row["source_key"],entry)}
-                      if row["kind"]=="substack" else {entry.get("identity_digest")})
-                (removed if keys & digests else remaining).append(entry)
+            for queue in ("pending","buffered"):
+                if queue not in state:
+                    continue
+                remaining=[]
+                for entry in state[queue]:
+                    keys=({identity_digest(identity) for identity in entry_identities(row["source_key"],entry)}
+                          if row["kind"]=="substack" else {entry.get("identity_digest")})
+                    (removed if keys & digests else remaining).append(entry)
+                state[queue]=remaining
             if removed:
-                focal_removed=removed[0] is state["pending"][0]
+                focal_removed=removed[0] is focal
                 if focal_removed:
                     # The error and skip permission described that focal
                     # item, not the next retained one.
                     state.pop("last_error",None)
                     state.pop("waiting_for_quota",None)
                     state.pop("retry_failures",None)
-                state["pending"]=remaining
                 state["counts"]["skipped"]+=len(removed)
                 oldest=min((entry["date"] for entry in removed),key=datetime.fromisoformat)
                 if not state.get("oldest_at") or datetime.fromisoformat(oldest)<datetime.fromisoformat(state["oldest_at"]):

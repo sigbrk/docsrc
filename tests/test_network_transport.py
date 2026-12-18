@@ -117,14 +117,14 @@ class NetworkTransportTest(unittest.TestCase):
             self.assertEqual(failure_detail(err.exception),"HTTP 403")
         self.fixture(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 7\r\nConnection: close\r\n\r\nprivate",denied)
 
-    def test_http_error_json_preview_redacts_request_credentials_and_credential_fields(self):
-        body = b'{"error":{"message":"Invalid offset for session-fixture","accessToken":"private-token"}}'
+    def test_http_error_json_preview_redacts_request_credentials_cursor_and_credential_fields(self):
+        body = b'{"error":{"message":"Invalid cursor for session-fixture: page+secret","accessToken":"private-token"}}'
         def denied():
             with self.assertRaises(HTTPError) as err:
-                fetch(f"https://{HOST}/error",2 * MAX_ERROR_JSON_BYTES,HOST,http_errors=True,
+                fetch(f"https://{HOST}/error?cursor=page%2Bsecret",2 * MAX_ERROR_JSON_BYTES,HOST,http_errors=True,
                       capture_error_json=True,cookie_header="substack.sid=session-fixture")
             self.assertEqual(err.exception.code,400)
-            self.assertEqual(err.exception.body_json, '{\n  "error": {\n    "message": "Invalid offset for [redacted]",\n'
+            self.assertEqual(err.exception.body_json, '{\n  "error": {\n    "message": "Invalid cursor for [redacted]: [redacted]",\n'
                                                       '    "accessToken": "[redacted]"\n  }\n}')
         self.fixture(b"HTTP/1.1 400 Bad Request\r\nContent-Type: application/problem+json\r\nConnection: close\r\n\r\n"+body,denied)
 
