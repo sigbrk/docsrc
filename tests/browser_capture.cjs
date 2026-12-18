@@ -91,14 +91,12 @@ async function setByteSlider(input,bytes,display){
   },bytes),true,"Expected exact byte notch "+bytes);
   assert.equal(await input.locator("..").locator("output").textContent(),display);
 }
-// All provider panels share the same card surface and full-width sibling
-// hierarchy. Only watch-list providers contain nested membership cards.
-async function assertConnectorPanels(group,watchList){
+// Provider panels share a full-width sibling hierarchy with nested source cards.
+async function assertConnectorPanels(group){
   await group.waitFor();
-  assert.ok(await group.evaluate((el,watchList)=>{
+  assert.ok(await group.evaluate(el=>{
     const panels=[...el.children];
-    const required=["connector-header-card","connector-poll-status","connector-collection-metrics",
-      ...(watchList?["connector-members-card"]:[])];
+    const required=["connector-header-card","connector-poll-status","connector-collection-metrics","connector-members-card"];
     const groupStyle=getComputedStyle(el);
     if(groupStyle.borderTopWidth!=="0px"||groupStyle.backgroundColor!=="rgba(0, 0, 0, 0)")return false;
     if(panels.length!==required.length||!panels.every((panel,i)=>{
@@ -108,8 +106,28 @@ async function assertConnectorPanels(group,watchList){
         Math.abs(rect.width-groupRect.width)<1&&(!i||rect.top>panels[i-1].getBoundingClientRect().bottom);
     }))return false;
     const members=[...el.querySelectorAll(".watched-author")];
-    return watchList?members.length>0&&members.every(member=>panels[3].contains(member)):!members.length;
-  },watchList),"Provider panels must be full-width sibling cards; memberships stay nested");
+    return members.length>0&&members.every(member=>panels[3].contains(member));
+  }),"Provider panels must be full-width sibling cards, with source cards nested inside the monitored panel");
+}
+
+async function assertConnectorFilters(group,plural){
+  const filters=group.getByRole("group",{name:"Filter monitored "+plural});
+  for(const name of ["Archive only","Forward only","High signal","High noise","Behind coverage","Poll failed","Awaiting review","No coverage yet"]){
+    await filters.getByRole("button",{name,exact:true}).waitFor();
+  }
+  const all=filters.getByRole("button",{name:"All "+plural,exact:true});
+  const both=filters.getByRole("button",{name:"Archive & forward",exact:true});
+  const cards=group.locator(".watched-author");
+  const routed=cards.locator('.source-routing-badge[data-routing="archive-forward"]');
+  const total=await cards.count(),matching=await routed.count();
+  assert.equal(await all.locator(".nav-count").textContent(),String(total));
+  assert.equal(await both.locator(".nav-count").textContent(),String(matching));
+  await both.click();
+  assert.equal(await both.getAttribute("aria-pressed"),"true");
+  assert.equal(await cards.count(),matching);
+  assert.equal(await routed.count(),matching);
+  await all.click();
+  assert.equal(await cards.count(),total);
 }
 
 (async () => {
@@ -430,7 +448,8 @@ async function assertConnectorPanels(group,watchList){
     assert.equal(await ytConnector.isHidden(),true);
     assert.equal(await ytConnector.count(),1,"Overview hides, rather than destroys, configured connectors");
     await youtubeTab.click();
-    await assertConnectorPanels(ytConnector,true);
+    await assertConnectorPanels(ytConnector);
+    await assertConnectorFilters(ytConnector,"channels");
     // A successful discovery plus a caption-download failure is not a
     // transport failure. Backfill and delayed captions must count at every level.
     const videoFixture=ytConfig(),videoAuthor=videoFixture.authors[0],videoNow=new Date().toISOString();
@@ -716,7 +735,8 @@ async function assertConnectorPanels(group,watchList){
     await subCard.getByRole("heading",{name:"Substack",exact:true}).waitFor();
     const subTab=connectorTabs.getByRole("tab",{name:"Substack",exact:true});
     await subTab.click();
-    await assertConnectorPanels(subCard,true);
+    await assertConnectorPanels(subCard);
+    await assertConnectorFilters(subCard,"publications");
     await page.setViewportSize({width:390,height:844});
     const publicationHeader=subCard.locator(".monitored-authors-heading");
     const sortBounds=await publicationHeader.getByRole("combobox",{name:"Sort monitored publications"}).boundingBox();
@@ -753,7 +773,8 @@ async function assertConnectorPanels(group,watchList){
       const feed={endpoint:"https://mixed.example/feed",policy:{archive:"none",delivery_enabled:true},
         author_overrides:{writer:{archive:"all"}}};
       const item={definition:{kind:"rss",settings:{feeds:[feed]}}};
-      const chip=watchRoutingBadge(parent,feed,item);
+      const {policy,mode}=sourceRouting(feed,item);
+      const chip=routingBadge(parent,policy,mode==="mixed");
       return [...labels,[chip.textContent,chip.dataset.tone]];
     }),[["Archive only","neutral"],["Forward only","neutral"],["Archive & forward","neutral"],
       ["No archive or forwarding","neutral"],["Mixed routing","neutral"]]);
@@ -799,7 +820,9 @@ async function assertConnectorPanels(group,watchList){
     await page.getByLabel("Author processing",{exact:true}).selectOption("automatic");
     await page.getByRole("button",{name:"Save connector",exact:true}).click();
     await page.locator("#connector-list").getByRole("heading",{name:"RSS",exact:true}).waitFor();
-    await assertConnectorPanels(page.locator('#connector-list > [data-connector-kind="rss"]'),true);
+    const initialRssCard=page.locator('#connector-list > [data-connector-kind="rss"]');
+    await assertConnectorPanels(initialRssCard);
+    await assertConnectorFilters(initialRssCard,"feeds");
     const feed=cli("connectors","list").items[0];
     assert.equal(feed.enabled,false);
     assert.equal(feed.definition.settings.feeds[0].author_overrides["fixture author"].admission,"automatic");
@@ -1079,7 +1102,8 @@ async function assertConnectorPanels(group,watchList){
     await finderMatches.getByRole("option").filter({hasText:"X / Twitter"}).click();
     assert.equal(await page.locator("#connector-overview").isHidden(),true);
     assert.equal(await rssCard.isHidden(),true);
-    await assertConnectorPanels(twitterCard,true);
+    await assertConnectorPanels(twitterCard);
+    await assertConnectorFilters(twitterCard,"authors");
     assert.ok(!(await page.locator("#connector-list").innerText()).includes("reference-twitter"));
     const networkStatus=twitterRow.locator(':scope > [aria-label="Network and polling status"]');
     await networkStatus.locator(".connector-facts").getByText("Never",{exact:true}).waitFor();
@@ -1565,7 +1589,7 @@ async function assertConnectorPanels(group,watchList){
       assert.equal(await hasErrorBorder(),true,"Three consecutive unresolved failures accent the card");
       const metrics=twitterRow.locator(":scope > .connector-collection-metrics");
       await metrics.getByText("Collection reliability",{exact:true}).waitFor();
-      await assertConnectorPanels(twitterRow,true);
+      await assertConnectorPanels(twitterRow);
       assert.equal(await metrics.locator(".count-strip").count(),1);
       for(const [name,count] of [["Discovered","6"],["Saved directly","3"],["Sent to staging","1"],["Library duplicates","1"],["Awaiting intake","1"]]){
         const metric=metrics.locator(".count-strip>div").filter({has:page.getByText(name,{exact:true})});
@@ -2829,7 +2853,9 @@ async function assertConnectorPanels(group,watchList){
     cli("connectors","configure",pubmedFile);
     await page.getByRole("button",{name:"Connectors",exact:true}).click();
     await page.getByRole("tab",{name:"PubMed",exact:true}).click();
-    await assertConnectorPanels(page.locator('#connector-list > [data-connector-kind="pubmed"]'),false);
+    const pubmedCard=page.locator('#connector-list > [data-connector-kind="pubmed"]');
+    await assertConnectorPanels(pubmedCard);
+    await assertConnectorFilters(pubmedCard,"searches");
     if(!trusted) {
       await page.getByRole("button",{name:"Sign out",exact:true}).click();
       await page.getByLabel("Access token").waitFor();
