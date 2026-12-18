@@ -1,6 +1,7 @@
 {
   "schema": "CaptureCapabilities/v2",
   "capture_only": true,
+  "tweet_captions": true,
   "protocol_versions": [
     2
   ],

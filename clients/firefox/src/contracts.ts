@@ -92,6 +92,7 @@ export type Capabilities = {
     principalId: string;
     authentication: 'trusted' | 'required';
     authorMonitoring?: boolean;
+    tweetCaptions?: boolean;
 };
 export type Draft = {
     destination: string;
@@ -104,6 +105,7 @@ export type Draft = {
     rationale: string;
     handling: Handling;
     observation: Observation;
+    tweetCaptionLanguage?: string;
     confirmed: boolean;
 };
 export type Envelope = {
@@ -332,7 +334,7 @@ export function richCapabilities(v: unknown): Capabilities {
     const installationId = installationIdentity(o.installation_id);
     const principalId = safeId(o.principal_id);
     const authentication = enumValue(o.authentication,['trusted','required'] as const);
-    return { version: 2, destinations, limits, dashboardPath, installationId, principalId, authentication, captureTags: o.capture_tags === true, authorMonitoring: o.author_monitoring === true && authentication === 'trusted' };
+    return { version: 2, destinations, limits, dashboardPath, installationId, principalId, authentication, captureTags: o.capture_tags === true, authorMonitoring: o.author_monitoring === true && authentication === 'trusted', tweetCaptions: o.tweet_captions === true };
 }
 export function retrievalAvailable(target: Destination, raw?: string): boolean {
     if (!target.acquisition.includes('server_if_allowed') || !raw || monitorProfile(raw)) return false;
@@ -438,6 +440,16 @@ export function envelope(input: unknown, caps: Capabilities, captureId: string, 
     const content = supplied ? { text: str(obs.snapshot?.content, caps.limits.text) } : obs.snapshot ? { snapshot: { ...obs.snapshot, extractor: safeId(obs.snapshot.extractor), warnings: [...new Set([...obs.snapshot.warnings, ...obs.warnings])].slice(0,20) } } : {};
     if (!supplied && obs.snapshot && new Set([...obs.snapshot.warnings,...obs.warnings]).size > 20) fail('Too many provenance warnings.');
     const item: Record<string, unknown> = { item_id: '1', kind: 'web_capture', capture_intent: intent, acquisition_policy: acquisition, profile_hint: ['community','content'].includes(obs.profile_hint) ? 'generic' : obs.profile_hint, user_assessment: { confidence, ...(rationale ? { rationale } : {}) }, handling_intent: handling, ...(obs.locator ? { locator: obs.locator } : {}), observed_at: obs.observed_at, metadata: wireMetadata, ...content };
+    if (d.tweetCaptionLanguage !== undefined) {
+        if (!caps.tweetCaptions || !target.mechanisms?.includes('public_focal_post'))
+            fail('Video captions are unavailable on this server.');
+        if (obs.profile_hint !== 'tweet' || sensitivity !== 'public' || acquisition !== 'server_if_allowed' || !['auto','url'].includes(mode))
+            fail('Video captions require retrieval of an individual public X post.');
+        const language = str(d.tweetCaptionLanguage, 32);
+        if (!/^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$/.test(language))
+            fail('Enter a caption language code such as en or pt-BR.');
+        item.tweet_caption_language = language;
+    }
     if (!target.assessment || (confidence === 'unassessed' && !rationale))
         delete item.user_assessment;
 

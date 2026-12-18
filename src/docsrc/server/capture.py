@@ -102,6 +102,7 @@ class Item(Strict):
     capture_intent: Literal["auto","link_only","url_only","bookmark","page","selection","content_only"] | None=None
     acquisition_policy: Literal["none","server_if_allowed"] | None=None
     profile_hint: Literal["article","tweet","youtube","pdf","generic"] | None=None
+    tweet_caption_language: str | None=Field(default=None,max_length=32)
     metadata: dict[str,str]=Field(default_factory=dict,max_length=20)
     handling_intent: Literal["retain","stage"]="retain"
     user_assessment: Assessment | None=None
@@ -169,7 +170,8 @@ def capabilities(actor: Actor, *, capture_only: bool) -> dict:
     profiles=["explicit_bookmark","browser_snapshot","https_plain_text","https_html","public_focal_post"]
     if shutil.which("pdftotext"):
         profiles.append("https_pdf")
-    if shutil.which("yt-dlp"):
+    caption_tool_available=bool(shutil.which("yt-dlp"))
+    if caption_tool_available:
         profiles.append("public_caption_track")
     destinations=sorted(actor.collections)
     return {"schema":"CaptureCapabilities/v2","status":"CaptureStatus/v2","protocol_versions":[2],
@@ -179,7 +181,8 @@ def capabilities(actor: Actor, *, capture_only: bool) -> dict:
             "inputs":["text","explicit_bookmark","browser_snapshot"],
             "acquisition_policies":["none","server_if_allowed"],"retrieval_profiles":profiles[2:],
             "processing_states":["queued","leased","registered","needs_review","needs_reconciliation","failed","dismissed","blocked_clinical"],
-            "stage":True,"tweet_preview":True,"assessment":"SourceAssessment/v1","dashboard_path":"/",
+            "stage":True,"tweet_preview":True,"tweet_captions":caption_tool_available,
+            "assessment":"SourceAssessment/v1","dashboard_path":"/",
             "limits":{"selection_bytes":65536,"snapshot_bytes":1048576,"request_bytes":MAX_REQUEST,
                       "metadata_fields":20,"image_bytes":MAX_IMAGE}}
 
@@ -256,6 +259,9 @@ def _prepare(capture: Capture,actor: Actor, *, received_at: str) -> tuple[Intake
         raise ValueError("selection requires explicit selection intent")
     if retrieval and (not locator or (has_content and capture.sensitivity!="public")):
         raise ValueError("restricted/unknown snapshots cannot authorize server retrieval")
+    if item.tweet_caption_language is not None and (not retrieval or item.profile_hint!="tweet"
+            or intent not in {"auto","link_only","url_only"} or capture.sensitivity!="public"):
+        raise ValueError("video captions require retrieval of an individual public X post")
     if intent=="auto" and capture.sensitivity!="public":
         raise ValueError("unknown or restricted capture requires an explicit intent")
     if intent=="auto" and not has_content and not retrieval:
@@ -276,7 +282,8 @@ def _prepare(capture: Capture,actor: Actor, *, received_at: str) -> tuple[Intake
         tweet_media=item.metadata.get("tweet_media","all")
         if "tweet_media" in item.metadata and (item.profile_hint!="tweet" or tweet_media not in {"none","images","all"}):
             raise ValueError("invalid tweet media policy")
-        value=AcquisitionRequest(locator,profile="auto",tags=tags,observation_assets=tuple(extras),tweet_media=tweet_media)
+        value=AcquisitionRequest(locator,profile="auto",tags=tags,observation_assets=tuple(extras),
+                                 tweet_media=tweet_media,tweet_caption_language=item.tweet_caption_language)
         # Do not grant hosted model access or arbitrary provider profiles
         # through a browser capture. Shared URL dispatch owns retrieval.
         if resolve_profile(value) not in {"website","tweet","youtube"}:

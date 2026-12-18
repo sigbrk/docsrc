@@ -26,6 +26,11 @@
       <div id="contentPanel" hidden><label for="content">Text to save</label><textarea id="content" rows="4"></textarea></div>
       <label for="sensitivity">Sensitivity</label><select id="sensitivity"><option value="public">Public</option><option value="restricted">Restricted</option><option value="unknown">Unknown</option></select>
     </details>
+    <div id="tweetCaptions" hidden>
+      <label for="tweetCaptionLanguage">Video caption language</label>
+      <input id="tweetCaptionLanguage" placeholder="en" maxlength="32" spellcheck="false" autocomplete="off" aria-describedby="tweetCaptionHint">
+      <p id="tweetCaptionHint" class="hint">Leave blank to skip captions.</p>
+    </div>
     <div class="capture-actions"><button id="submit" class="primary" type="button">Save to library</button><button id="stageSubmit" type="button">Send to staging</button></div>
   </div>
   <div id="monitorPanel" hidden><button id="monitorRetry" type="button" hidden>Retry monitoring</button><form id="monitorForm" hidden></form></div>

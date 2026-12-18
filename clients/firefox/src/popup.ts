@@ -1,4 +1,4 @@
-import { type Draft, type Mode, type Observation, type Sensitivity, type Target, type Handling, locator } from './contracts.js';
+import { type Draft, type Mode, type Observation, type Sensitivity, type Target, type Handling, locator, recognize, retrievalAvailable } from './contracts.js';
 import { syncTagPicker } from './tag-picker.js';
 import { syncMonitoring } from './monitor-editor.js';
 import { monitorProfile, profileTitle } from './monitoring.js';
@@ -118,13 +118,20 @@ function updateConstraints() {
     for(const [id,handling] of [['submit','retain'],['stageSubmit','stage']] as const)
         $<HTMLButtonElement>(id).disabled=busy||!state.viewBinding||!cap?.handling.includes(handling);
     const profile=monitorProfile(target.url);
+    const url=val('url');
+    const canRequestCaptions=!!(state.capabilities?.tweetCaptions && cap?.mechanisms?.includes('public_focal_post') &&
+        (mode==='url'||mode==='auto'&&!target.selectionAvailable) && val('sensitivity')==='public' &&
+        retrievalAvailable(cap,url) && recognize(locator(url)).profile==='tweet');
+    hide('tweetCaptions', !canRequestCaptions);
+    field('tweetCaptionLanguage').disabled = !canRequestCaptions;
     const pageTitle=target.title || (profile ? '@'+profile.handle : target.linkTarget ? 'Selected link' : 'Capture input');
     text('pageTitle', profile?profileTitle(pageTitle,profile):pageTitle);
     text('sourceLabel', mode === 'content' && !profile ? 'Pasted text' : profile?.url || val('url'));
     text('sourceKind', profile?'Author monitoring':(mode==='selection'||mode==='auto'&&target.selectionAvailable)?'Selected text':mode==='content'?'Pasted text':mode==='bookmark'?'Bookmark only':mode==='url'?'Retrieve this URL':mode==='paired'?'URL and supplied text':mode==='page'?'Visible page text':target.observation?.profile_hint==='tweet'?'Individual post and available context':'Current document');
 
 }
-for (const id of ['mode', 'url'])
+field('url').addEventListener('input',()=>{field('tweetCaptionLanguage').value='';});
+for (const id of ['mode', 'url', 'sensitivity'])
     $(id).addEventListener('input', updateConstraints);
 
 async function submitCapture(handling:Handling) {
@@ -136,6 +143,7 @@ async function submitCapture(handling:Handling) {
     select('profileSelect').disabled=true;
     select('destination').disabled=true;
     const binding=state.viewBinding,profileId=state.activeProfile,destination=val('destination');
+    const captionLanguage = field('tweetCaptionLanguage').disabled ? '' : val('tweetCaptionLanguage').trim();
     const chosen=handling==='stage'?'stageSubmit':'submit';
     text(chosen, 'Capturing…');
     notice('Capturing…');
@@ -162,7 +170,7 @@ async function submitCapture(handling:Handling) {
             destination, mode, sensitivity, acquisition: fetch ? 'server_if_allowed' : 'none',
             note: val('note'), tags: val('tags').split(/[\s,]+/).filter(Boolean),
             confidence: 'unassessed', rationale: '', handling,
-            observation: obs, confirmed: true,
+            observation: obs, confirmed: true, ...(captionLanguage ? {tweetCaptionLanguage: captionLanguage} : {}),
         };
         const result = await call<ViewState>('submit', { draft: { ...draft, clientKey },profileId,viewBinding:binding });
         show(result, true);
@@ -207,7 +215,7 @@ async function refreshRecent() {
     }
 }
 action('refresh', refreshRecent);
-action('newCapture', () => { clientKey = crypto.randomUUID(); for (const id of ['content', 'note', 'tags'])
+action('newCapture', () => { clientKey = crypto.randomUUID(); for (const id of ['content', 'note', 'tags', 'tweetCaptionLanguage'])
     field(id).value = ''; show(state, false); notice('New capture.'); });
 action('dashboard', async () => { if (!state.dashboard)
     throw Error('Dashboard not configured.'); await browser.tabs.create({ url: state.dashboard }); });

@@ -17,6 +17,7 @@ const cases={
  'article-hybrid':draft({mode:'auto',observation:{...snap('https://example.org/article','article_extract','Observed article'),profile_hint:'article',warnings:['media_not_archived']}}),
  'selection':draft({mode:'selection',acquisition:'none',observation:snap('https://example.org/article','selection','  Exact selection 😀\n')}),
  'tweet':draft({mode:'page',acquisition:'none',observation:snap('https://x.com/fixture/status/42','visible_post','Focal post only')}),
+ 'tweet-with-captions':draft({mode:'auto',observation:obs('https://x.com/fixture/status/42'),tweetCaptionLanguage:'en'}),
  'youtube':draft({mode:'auto',observation:obs('https://www.youtube.com/watch?v=abcdefghijk')}),
  'pdf':draft({mode:'auto',observation:obs('https://example.org/fixture.pdf')}),
  'text':draft({mode:'content',acquisition:'none',observation:contentObservation('  Supplied text\n日本語')}),
