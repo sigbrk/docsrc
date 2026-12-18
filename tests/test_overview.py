@@ -47,6 +47,17 @@ class OverviewTest(unittest.TestCase):
                 self.assertEqual(value["activity"]["connectors"],[])
                 self.assertEqual(value["index"]["active_sources"],0)
                 self.assertIn("last_check",value["scheduler_status"])
+            handler.path="/api/v2/collections/reference/overview?days=7&intake=lifetime"
+            run_inline(handler._route())
+            code,value=result.pop()
+            pulse=value["activity"]
+            self.assertEqual(code,200)
+            self.assertEqual(pulse["lifetime"]["intake_progress"]["discovered"],0)
+            self.assertEqual((pulse["days"],pulse["bucket_seconds"],len(pulse["buckets"])),(7,86400,7))
+            self.assertTrue(all(b["acknowledged"]==b["indexed"]==0 for b in pulse["buckets"]))
+            handler.path="/api/v2/overview?intake=bad"
+            with self.assertRaises(ValueError):
+                run_inline(handler._route())
             for days,slots in ((1,24),(7,7),(30,30),("lifetime",0)):
                 handler.path=f"/api/v2/collections/reference/connectors/activity?days={days}"
                 self.assertTrue(snapshot_route("GET",handler.path))

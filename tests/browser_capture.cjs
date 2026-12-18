@@ -122,6 +122,18 @@ async function assertConnectorPanels(group,watchList){
       assert.equal(await page.locator("#overview").getByRole("button",{name:label,exact:true}).getAttribute("aria-pressed"),"true");
       assert.equal(await page.locator("#overview .overview-chart-column").count(),slots*3);
     }
+    const overviewReliability=page.locator('[data-scroll-key="overview-intake"]');
+    await overviewReliability.getByRole("heading",{name:"Collection reliability",exact:true}).waitFor();
+    await overviewReliability.getByRole("button",{name:"7d",exact:true}).click();
+    await waitUntil(()=>intake.locator(".overview-chart-column").count().then(n=>n===7),"overview weekly activity");
+    await overviewReliability.getByRole("button",{name:"Lifetime",exact:true}).click();
+    await overviewReliability.locator(".intake-strip").waitFor();
+    assert.equal(await overviewReliability.getByRole("button",{name:"Lifetime",exact:true}).getAttribute("aria-pressed"),"true");
+    assert.equal(await overviewReliability.locator(".overview-chart").count(),0);
+    assert.equal(await page.locator("#overview .overview-chart-column").count(),14);
+    await page.locator('[data-scroll-key="overview-connectors"] .overview-connector-period').filter({hasText:/^Lifetime$/}).waitFor();
+    await overviewReliability.getByRole("button",{name:"24h",exact:true}).click();
+    await waitUntil(()=>intake.locator(".overview-chart-column").count().then(n=>n===24),"overview daily activity");
     const selected=intake.locator('.overview-chart-column[aria-pressed="true"]');
     await selected.focus();
     await page.keyboard.press("ArrowLeft");
@@ -298,7 +310,8 @@ async function assertConnectorPanels(group,watchList){
     assert.equal(await collectionActivity.locator(".intake-strip").count(),1);
     assert.equal(await collectionActivity.locator('[data-metric="awaiting_intake"] strong').textContent(),"0");
     assert.equal(await connectorChart.count(),0);
-    const providerHealth=collectionActivity.locator(".overview-connector-table");
+    const providerHealth=page.locator("#connector-overview > #connector-health-summary .overview-connector-table");
+    assert.equal(await collectionActivity.locator(".overview-connector-table").count(),0);
     await providerHealth.getByRole("button",{name:"YouTube",exact:true}).waitFor();
     for(const [period,slots] of [["7d",7],["30d",30],["Lifetime",0],["24h",24]]){
       await collectionActivity.getByRole("button",{name:period,exact:true}).click();
@@ -508,6 +521,11 @@ async function assertConnectorPanels(group,watchList){
 
     const topChannelAdd=ytConnector.locator('button[data-author-add="top"]');
     const bottomChannelAdd=ytConnector.locator('button[data-author-add="bottom"]');
+    const channelOrder=ytConnector.getByRole("combobox",{name:"Sort monitored channels",exact:true});
+    assert.equal(await topChannelAdd.evaluate(el=>!!el.parentElement.querySelector("select")),true);
+    await channelOrder.selectOption("added-desc");
+    assert.equal(await channelOrder.inputValue(),"added-desc");
+    await channelOrder.selectOption("configured");
     await topChannelAdd.click();
     const addChannelEditor=ytConnector.locator(":scope > .connector-members-card > .connector-inline-editor");
     assert.equal(await addChannelEditor.evaluate(el=>el.previousElementSibling.classList.contains("monitored-authors-heading")),true,
@@ -640,6 +658,12 @@ async function assertConnectorPanels(group,watchList){
     const subTab=connectorTabs.getByRole("tab",{name:"Substack",exact:true});
     await subTab.click();
     await assertConnectorPanels(subCard,true);
+    await page.setViewportSize({width:390,height:844});
+    const publicationHeader=subCard.locator(".monitored-authors-heading");
+    const sortBounds=await publicationHeader.getByRole("combobox",{name:"Sort monitored publications"}).boundingBox();
+    const addBounds=await publicationHeader.getByRole("button",{name:"Add publication",exact:true}).boundingBox();
+    assert.ok(Math.abs(sortBounds.y-addBounds.y)<=2,"Sort and Add publication share a row on mobile");
+    await page.setViewportSize({width:1280,height:900});
     await subCard.getByRole("button",{name:"Add publication",exact:true}).first().click();
     const publicationDraft=subCard.locator(".connector-inline-editor");
     await publicationDraft.getByLabel("Publication URL",{exact:true}).fill("https://unfinished.substack.com");
@@ -876,6 +900,13 @@ async function assertConnectorPanels(group,watchList){
     assert.equal(await sourcePage.locator(".source-category-name").filter({hasText:"Global Macro"}).count(),1);
     await sourcePage.getByLabel("Category",{exact:true}).selectOption("tag:global macro");
     const selectedSource=sourceCard("Fixture analyst");
+    await selectedSource.getByRole("button",{name:"Crypto",exact:true}).click();
+    assert.equal(await sourcePage.getByLabel("Category",{exact:true}).inputValue(),"tag:crypto");
+    assert.equal(await sourcePage.locator(".source-directory-group").count(),1);
+    assert.equal(await sourcePage.locator(".source-category-name").textContent(),"Crypto");
+    assert.equal(await sourcePage.locator(".source-category-name").evaluate(el=>document.activeElement===el),true);
+    await selectedSource.getByRole("button",{name:"Global Macro",exact:true}).press("Enter");
+    assert.equal(await sourcePage.getByLabel("Category",{exact:true}).inputValue(),"tag:global macro");
     await selectedSource.getByRole("button",{name:"Merge",exact:true}).click();
     const rssSource=cli("sources","list").items.find(s=>s.name==="example.org");
     await sourceEdit.getByLabel("Source to merge",{exact:true}).selectOption(rssSource.id);
@@ -954,14 +985,19 @@ async function assertConnectorPanels(group,watchList){
     await page.locator("#connector-classifier").waitFor();
     const schedulerStatus=page.locator("#connector-scheduler-status");
     await schedulerStatus.getByText("Scheduler",{exact:true}).waitFor();
-    const xQuota=schedulerStatus.locator(".scheduler-provider-quota").filter({has:page.getByRole("heading",{name:"X / Twitter requests",exact:true})});
+    const quotaTable=schedulerStatus.locator(".scheduler-quota-table");
+    const xQuota=quotaTable.getByRole("row").filter({has:page.getByRole("button",{name:"X / Twitter",exact:true})});
+    assert.equal(await xQuota.locator("svg.source-platform-icon").count(),1);
     await xQuota.getByText("12 requests per hour (10%)",{exact:true}).waitFor();
     await xQuota.getByText("120 combined requests per hour",{exact:true}).waitFor();
-    await xQuota.getByText("Live requests this hour",{exact:true}).waitFor();
+    await quotaTable.getByRole("columnheader",{name:"Live requests this hour",exact:true}).waitFor();
+    assert.equal(await xQuota.getByText("Live requests this hour",{exact:true}).count(),0);
     await xQuota.getByRole("button",{name:"Edit archive quota",exact:true}).click();
     const xQuotaDialog=page.getByRole("dialog",{name:"X / Twitter archive quota"});
     await xQuotaDialog.getByText(/Live monitoring continues within provider limits/).waitFor();
     await xQuotaDialog.getByRole("button",{name:"Cancel",exact:true}).click();
+    await xQuota.getByRole("button",{name:"X / Twitter",exact:true}).click();
+    assert.equal(await twitterTab.getAttribute("aria-selected"),"true");
     const overviewPath="**/collections/reference/overview";
     await page.route(overviewPath,async route=>{
       const response=await route.fetch(),data=await response.json();
@@ -1608,6 +1644,9 @@ async function assertConnectorPanels(group,watchList){
       const swept=[];
       health={...health,enabled:false,error_code:null,pending_batch:false,
         authors:health.authors.map(a=>({...a,enabled:true,pending_batch:false}))};
+      // The previous paused snapshot still contains the author added during the poll.
+      await waitUntil(()=>page.evaluate(()=>connectorItems.find(item=>item.id==="reference-twitter")?.authors.length===2),
+        "watch-list status after resetting the sweep fixture");
       await networkStatus.getByText("Paused",{exact:true}).waitFor();
       let blockSweep=false;
       await page.route(pollPath,async route=>{

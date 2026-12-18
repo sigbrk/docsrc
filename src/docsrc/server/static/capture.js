@@ -602,7 +602,7 @@ function retainedCapacityBreakdown(capacity){
     [capacity.transient_items,"delivery copies"],[capacity.other_candidate_items,"in progress"]]
     .filter(([count])=>count>0).map(([count,label])=>formatNumber(count)+" "+label).join(" · ");
 }
-let overviewDays=1,overviewRequest=0,overviewLoading=false;
+let overviewDays=1,overviewLifetime=false,overviewRequest=0,overviewLoading=false;
 const overviewChartSelections=new Map();
 const overviewPeriod=days=>days==="lifetime"?"Lifetime":days===1?"Last 24 hours":`Last ${days} days`;
 const overviewSum=(buckets,key)=>buckets.reduce((sum,b)=>sum+(b[key]||0),0);
@@ -625,6 +625,10 @@ function overviewPanel(parent,key,title,action){
   return {panel,...heading};
 }
 function overviewConnectorAction(kind){return async()=>{await showPage("connectors-page");selectConnectorTab(kind);};}
+function openConnectorProvider(kind){
+  selectConnectorTab(kind);
+  field("connector-tab-"+kind)?.focus({preventScroll:true});
+}
 function connectorProviderButton(parent,kind,run){
   const control=button(parent,connectorProviderName(kind),run,"quiet");
   control.classList.add("overview-provider-button");control.prepend(connectorProviderIcon(kind));
@@ -798,10 +802,21 @@ function renderIntakeActivity(panel,pulse,chartKey,showPending=false){
   countsRow(section,{saved_only:sum("saved_only"),saved_and_forwarded:both,forwarded_only:sum("forwarded_only")},{saved_and_forwarded:"Saved & forwarded"});
   if((!showPending&&waiting)||captions)quietText(panel,[!showPending&&waiting?formatNumber(waiting)+" awaiting intake now":null,captions?formatNumber(captions)+" waiting for captions/replay now":null].filter(Boolean).join(" · ")+" (not yet in settled history)");
 }
-function renderOverviewIntake(parent,pulse,now){
-  const {panel,header}=overviewPanel(parent,"intake","Source intake");
-  activityPeriods(header,pulse.days,async days=>{overviewDays=days;await overview();});
-  renderIntakeActivity(panel,pulse,"intake");
+function renderCollectionReliability(panel,pulse,chartKey,showPending=false){
+  if(pulse.lifetime){
+    quietText(panel,"Lifetime · all retained discoveries, including outstanding intake and captions").classList.add("overview-context");
+    connectorIntakeRow(panel,pulse.lifetime);
+  }else renderIntakeActivity(panel,pulse,chartKey,showPending);
+}
+function renderOverviewIntake(parent,pulse){
+  const {panel,header}=overviewPanel(parent,"intake","Collection reliability");
+  panel.classList.add("overview-reliability");
+  activityPeriods(header,pulse.lifetime?"lifetime":pulse.days,async days=>{
+    overviewLifetime=days==="lifetime";
+    if(!overviewLifetime)overviewDays=days;
+    await overview();
+  },true);
+  renderCollectionReliability(panel,pulse,"intake");
   const classifier=pulse.classifier,footer=append(panel,"div","");footer.className="overview-classifier";
   const {header:classifierHeader,identity}=panelHeading(footer,"Admission classifier","h4");badge(identity,classifier.enabled?"Enabled":"Disabled",classifier.enabled?"good":"neutral");
   const run=classifier.last_run;
@@ -823,7 +838,7 @@ function renderOverviewConnectors(parent,pulse,heartbeat,now){
   const state=!enabled?"Idle":heartbeat.error_code?"Check failed":heartbeat.delayed?"Check delayed":!heartbeat.last_check?"Starting":"Active";
   append(scheduler,"strong","Scheduler");badge(scheduler,state,!enabled||!heartbeat.last_check?"neutral":heartbeat.error_code?"danger":heartbeat.delayed?"warn":"good");
   quietText(scheduler,heartbeat.last_completed_check?dateStamp(heartbeat.last_completed_check,"Last completed check: "):"Last completed check: Never");
-  quietText(scheduler,overviewPeriod(pulse.days)).classList.add("overview-connector-period");
+  quietText(scheduler,overviewPeriod(pulse.lifetime?"lifetime":pulse.days)).classList.add("overview-connector-period");
   renderConnectorHealthTable(panel,pulse,now,overviewConnectorAction);
 }
 function renderConnectorHealthTable(panel,pulse,now,openProvider){
@@ -891,7 +906,7 @@ function renderOverview(data){
   delete root.dataset.stale;
   const detailsOpen=root.querySelector('[data-scroll-key="overview-recovery"]')?.open||false;
   preserveViewport(()=>{
-    root.replaceChildren();renderOverviewHealth(root,data,now);renderOverviewIntake(root,pulse,now);
+    root.replaceChildren();renderOverviewHealth(root,data,now);renderOverviewIntake(root,pulse);
     renderOverviewConnectors(root,pulse,data.scheduler_status,now);
     const automation=append(root,"div","");automation.className="overview-grid";
     renderOverviewConsumers(automation,pulse,now);renderOverviewIndex(automation,index,pulse,now);
@@ -927,7 +942,10 @@ async function overview(){
   overviewLoading=true;
   const stillHere=()=>request===overviewRequest&&scope===undoScope()&&activePage==="overview-page"&&!sessionSuspended;
   try{
-    const data=await call("/api/v2/overview"+(days===1?"":"?days="+days));
+    const params=new URLSearchParams();
+    if(days!==1)params.set("days",days);
+    if(overviewLifetime)params.set("intake","lifetime");
+    const data=await call("/api/v2/overview"+(params.size?"?"+params:""));
     if(!stillHere())return;
     renderOverview(data);field("overview-updated").replaceChildren(dateStamp(data.activity.as_of,"Updated "));
   }catch(error){
@@ -1468,6 +1486,8 @@ function connectorError(code){
 function renderConnectorScheduler(status,stale=false){return preserveViewport(()=>renderConnectorSchedulerContent(status,stale));}
 function renderConnectorSchedulerContent(status,stale=false){
   const panel=field("connector-scheduler-status");
+  const focus=panel.contains(document.activeElement)?document.activeElement.dataset.overviewFocus:null;
+  const scroll=panel.querySelector(".scheduler-quota-table")?.scrollLeft||0;
   if(!stale)connectorScheduler=status||null;
   const current=connectorScheduler;
   panel.hidden=false;panel.replaceChildren();
@@ -1482,22 +1502,38 @@ function renderConnectorSchedulerContent(status,stale=false){
   else if(current?.delayed)quietText(panel,"Check delayed by at least 60 seconds; the shared writer may be busy.");
   if(current?.error_code)quietText(panel,"Scheduler check failed. Inspect recovery status.");
   const quotas=connectorArchiveQuotas.filter(q=>connectorItems.some(i=>i.definition.kind===q.provider));
-  if(quotas.length)quietText(panel,"Request counts cover this installation. Live requests have priority. The cutoff pauses archival when live and archive requests together reach it.");
-  for(const q of quotas){
+  if(!quotas.length)return;
+  quietText(panel,"Request counts cover this installation. Live requests have priority. The cutoff pauses archival when live and archive requests together reach it.");
+  const now=Date.now();
+  const rows=quotas.map(q=>{
     const twitter=q.provider==="twitter";
-    const label=twitter?connectorProviderName(q.provider):connectorKinds.find(k=>k.kind===q.provider)?.label||humanLabel(q.provider);
-    const row=statSection(panel,label+" requests");row.classList.add("scheduler-provider-quota");
+    const label=connectorProviderName(q.provider),provider=document.createElement("div");
+    const action=connectorProviderButton(provider,q.provider,()=>openConnectorProvider(q.provider));
+    action.dataset.overviewFocus="quota-provider-"+q.provider;
     const capacity=formatNumber(q.effective_requests_per_hour??q.requests_per_hour);
-    const history=formatNumber(q.archive_attempts),base=formatNumber(q.archive_limit),live=formatNumber(q.live_attempts);
-    connectorFacts(row,[["Live requests this hour",live],["Archive requests this hour",history],
-      ["Archive allocation",base+" requests per hour ("+q.share_percent+"%)"],
-      ["Archive cutoff",capacity+" combined requests per hour"]]);
-    if(twitter&&q.archive_limit)quietText(row,"X history can also use unused live request slots.");
-    if(q.pause_until&&Date.parse(q.pause_until)>Date.now())quietText(row,"Provider cooldown until "+shortDate(q.pause_until));
-    else if(!q.share_percent)quietText(row,"Historical requests paused by quota.");
-    else if(!q.archive_limit)quietText(row,"Archive allocation below one request per hour. Increase the share or hourly capacity within provider pacing limits.");
-    else if(q.available_at&&Date.parse(q.available_at)>Date.now())quietText(row,"Next archive request after "+shortDate(q.available_at));
-    button(panelActions(row),"Edit archive quota",()=>editArchiveQuota(q,label),"quiet");
+    const allocation=document.createElement("div");
+    append(allocation,"strong",formatNumber(q.archive_limit)+" requests per hour ("+q.share_percent+"%)");
+    const edit=button(allocation,"Edit archive quota",()=>editArchiveQuota(q,label),"quiet");
+    edit.classList.add("scheduler-quota-edit");
+    edit.dataset.overviewFocus="quota-edit-"+q.provider;
+    if(twitter&&q.archive_limit)quietText(allocation,"Can use unused live request slots.");
+    if(q.pause_until&&Date.parse(q.pause_until)>now)quietText(provider,dateStamp(q.pause_until,"Provider cooldown until "));
+    else if(!q.share_percent)quietText(provider,"Historical requests paused by quota.");
+    else if(!q.archive_limit)quietText(provider,"Archive allocation below one request per hour. Increase the share or hourly capacity within provider pacing limits.");
+    else if(q.available_at&&Date.parse(q.available_at)>now)quietText(provider,dateStamp(q.available_at,"Next archive request after "));
+    return [provider,formatNumber(q.live_attempts),formatNumber(q.archive_attempts),allocation,
+      capacity+" combined requests per hour"];
+  });
+  const table=tableRows(panel,["Connector","Live requests this hour","Archive requests this hour","Archive allocation","Archive cutoff"],rows);
+  table.classList.add("overview-connector-table","scheduler-quota-table");
+  table.tabIndex=0;
+  table.setAttribute("role","region");
+  table.setAttribute("aria-label","Scheduler request counts");
+  table.dataset.overviewFocus="scheduler-quota-table";
+  table.scrollLeft=scroll;
+  if(focus){
+    const target=[...panel.querySelectorAll("[data-overview-focus]")].find(control=>control.dataset.overviewFocus===focus);
+    target?.focus({preventScroll:true});
   }
 }
 function editArchiveQuota(q,label){
@@ -1686,7 +1722,8 @@ async function connectors() {
   ++connectorActivityRequest;connectorActivityLoading=false;connectorActivityAt=0;
   connectorScheduler=null;connectorArchiveQuotas=[];connectorClassifier=null;classifierSignature="";readCollectionDraft=null;
   if(modelPickers.classifier){closeModelPicker(modelPickers.classifier);delete modelPickers.classifier;}
-  field("connector-scheduler-status").hidden=true;field("connector-classifier").hidden=true;field("connector-collection-status").hidden=true;
+  for(const id of ["connector-scheduler-status","connector-classifier","connector-collection-status","connector-health-summary"])
+    field(id).hidden=true;
   const create=field("connector-new");
   create.disabled=true;
   connectorKinds=[];
@@ -2864,9 +2901,9 @@ function refreshWatchDraft(draft){
   for(const editor of draft.panel.querySelectorAll(".classifier-policy-editor,.author-provider-fields"))
     editor.dispatchEvent(new Event("policyrefresh"));
 }
-function watchAddControl(item,row,position,container=row){
+function watchAddControl(item,row,position,container=row,anchor=container){
   const kind=item.definition.kind,noun=watchMemberNoun(kind);
-  const add=button(container,"Add "+noun,()=>authorEditor(item,null,row,container===row?add.nextSibling:container.nextSibling,position));
+  const add=button(container,"Add "+noun,()=>authorEditor(item,null,row,(container===row?add:anchor).nextSibling,position));
   add.classList.add("author-edit-trigger");
   add.dataset.authorAdd=position;add.dataset.scrollKey="author-add:"+item.generation+":"+position;
   add.dataset.memberNoun=noun;
@@ -2889,7 +2926,7 @@ function reattachWatchEditor(item,member,card,header){
   const draft=authorDrafts.get(authorDraftKey(item,member.author_url));
   if(draft){card.insertBefore(draft.panel,header.nextSibling);refreshWatchDraft(draft);}
 }
-const connectorAuthorFilters=new Map(),connectorAuthorOrder=new Map();
+const connectorAuthorFilters=new Map(),connectorWatchOrder=new Map();
 function authorHasCoverage(author){
   // A checked-through window may legitimately be empty (e.g. From now).
   // Historical Saves contribute to collection totals, independent of live coverage.
@@ -2955,7 +2992,28 @@ function authorSignal(a,preferences=authorSignalSettings()){
   const resolved=accepted+(c.discarded||0)+(c.set_aside||0);
   return resolved>=preferences.minimum?accepted/resolved:NaN;
 }
-function orderAuthors(authors,order){
+function watchListHeading(panel,item){
+  const noun=watchMemberNoun(item.definition.kind);
+  const {header}=panelHeading(panel,"Monitored "+noun+"s","h4");
+  header.classList.add("monitored-authors-heading");
+  const controls=append(header,"div","");controls.className="toolbar watch-list-controls";
+  const label=append(controls,"label","Sort");label.className="watch-list-order";
+  const order=append(label,"select","");
+  order.id="watch-order-"+item.generation;
+  order.setAttribute("aria-label","Sort monitored "+noun+"s");
+  for(const [value,text] of [["configured","Configured order"],["added-asc","Added: oldest first"],["added-desc","Added: newest first"],["acceptance-desc","Acceptance rate ↓"],["acceptance-asc","Acceptance rate ↑"]]){
+    append(order,"option",text).value=value;
+  }
+  order.value=connectorWatchOrder.get(item.generation)||"configured";
+  order.title="Sort by when the "+noun+" was added or by the share of discoveries accepted. Entries without discoveries appear last when sorting by acceptance rate.";
+  order.onchange=()=>{
+    connectorWatchOrder.set(item.generation,order.value);renderConnectors(connectorItems,true);
+    field(order.id)?.focus({preventScroll:true});
+  };
+  watchAddControl(item,panel,"top",controls,header);
+  return order.value;
+}
+function orderWatchMembers(authors,order){
   if(order==="added-asc"||order==="added-desc"){
     // Membership creation is independent of the last successful poll.
     // Queued additions are newer than active memberships; ties preserve configured order.
@@ -2985,26 +3043,22 @@ async function selectConnectorActivityPeriod(days){
   connectorActivityDays=days;await refreshConnectorActivity(true);
 }
 function renderConnectorActivity(pulse){
-  const panel=field("connector-collection-status"),now=Date.parse(pulse.as_of);
-  const focus=panel.contains(document.activeElement)?document.activeElement.dataset.overviewFocus:null;
+  const panel=field("connector-collection-status"),health=field("connector-health-summary"),now=Date.parse(pulse.as_of);
+  const active=document.activeElement;
+  const focus=panel.contains(active)||health.contains(active)?active.dataset.overviewFocus:null;
   preserveViewport(()=>{
     panel.hidden=false;panel.replaceChildren();delete panel.dataset.stale;
     const {header}=panelHeading(panel,"Collection reliability");
     activityPeriods(header,pulse.days,selectConnectorActivityPeriod,true);
     quietText(panel,dateStamp(pulse.as_of,"Updated ")).classList.add("connector-activity-updated");
-    if(pulse.days==="lifetime"){
-      quietText(panel,"Lifetime · all retained discoveries, including outstanding intake and captions").classList.add("overview-context");
-      connectorIntakeRow(panel,pulse.lifetime);
-    }else renderIntakeActivity(panel,pulse,"connector-intake",true);
-    const section=append(panel,"section","");section.className="connector-health-summary";
-    const {identity}=panelHeading(section,"Source connectors","h4");
+    renderCollectionReliability(panel,pulse,"connector-intake",true);
+    health.hidden=false;health.replaceChildren();
+    const {identity}=panelHeading(health,"Source connectors");
     connectorHealthBadge(identity,pulse,now);
-    renderConnectorHealthTable(section,pulse,now,kind=>()=>{
-      selectConnectorTab(kind);
-      field("connector-tab-"+kind)?.focus({preventScroll:true});
-    });
+    renderConnectorHealthTable(health,pulse,now,kind=>()=>openConnectorProvider(kind));
     if(focus){
-      const target=[...panel.querySelectorAll("[data-overview-focus]")].find(el=>el.dataset.overviewFocus===focus);
+      const controls=panel.parentElement.querySelectorAll("[data-overview-focus]");
+      const target=[...controls].find(el=>el.dataset.overviewFocus===focus);
       target?.focus({preventScroll:true});
     }
   });
@@ -3016,6 +3070,7 @@ async function refreshConnectorActivity(force=false){
     ++connectorActivityRequest;connectorActivityLoading=false;connectorActivityAt=0;
     panel.dataset.scope=scope;delete panel.dataset.stale;panel.removeAttribute("aria-busy");panel.hidden=false;panel.replaceChildren();
     panelHeading(panel,"Collection reliability");quietText(panel,"Loading activity…");
+    field("connector-health-summary").hidden=true;
   }
   if(!force&&(connectorActivityLoading||Date.now()-connectorActivityAt<CONNECTOR_ACTIVITY_REFRESH_MS))return;
   const request=++connectorActivityRequest,days=connectorActivityDays;
@@ -3262,10 +3317,8 @@ function renderConnectorsContent(items,force=false){
     }
     if(!watchList)connectorWindowStats(reliability,item,item.generation);
     const members=watchList?connectorPanel(row,item,"members-card"):null;
+    const memberOrder=watchList?watchListHeading(members,item):null;
     if(twitter){
-      const {header:authorsHeading}=panelHeading(members,"Monitored authors","h4");
-      authorsHeading.classList.add("monitored-authors-heading");
-      watchAddControl(item,members,"top",authorsHeading);
       const filterBar=append(members,"div","");filterBar.className="author-filter-bar";
       filterBar.setAttribute("role","group");filterBar.setAttribute("aria-label","Filter monitored authors");
       const selectedFilter=authorFilters.find(f=>f[0]===connectorAuthorFilters.get(item.generation))||authorFilters[0];
@@ -3294,14 +3347,6 @@ function renderConnectorsContent(items,force=false){
         control.setAttribute("aria-description",control.title);
         control.setAttribute("aria-pressed",String(selectedFilter[0]===key));
       }
-      const orderLabel=append(filterBar,"label","Sort");orderLabel.className="author-order";
-      const order=append(orderLabel,"select","");order.setAttribute("aria-label","Sort monitored authors");
-      for(const [value,label] of [["configured","Configured order"],["added-asc","Added: oldest first"],["added-desc","Added: newest first"],["acceptance-desc","Acceptance rate ↓"],["acceptance-asc","Acceptance rate ↑"]]){
-        const option=append(order,"option",label);option.value=value;
-      }
-      order.value=connectorAuthorOrder.get(item.generation)||"configured";
-      order.title="Sort by when the author was added to this watch list, or by accepted / discovered rate. Authors without discoveries come last for rate sorting.";
-      order.onchange=()=>{connectorAuthorOrder.set(item.generation,order.value);renderConnectors(connectorItems,true);};
       const {group,pausedSection,pausedTitle,pausedGroup}=watchListGroups(members,item,"authors");
       function renderQueuedAuthor(queued){
         const a=append(queued.enabled?group:pausedGroup,"section","");a.className="watched-author";
@@ -3316,7 +3361,7 @@ function renderConnectorsContent(items,force=false){
         remove.disabled=desired.settings.accounts.length<=1;
         reattachWatchEditor(item,queued,a,authorHeader);
       }
-      for(const author of orderAuthors(authors,order.value)){
+      for(const author of orderWatchMembers(authors,memberOrder)){
         if(!matches.get(author).includes(selectedFilter)&&!authorDrafts.has(authorDraftKey(item,author.author_url)))continue;
         if(author.queued_addition){renderQueuedAuthor(author);continue;}
         const a=append(author.enabled?group:pausedGroup,"section","");a.className="watched-author";
@@ -3411,13 +3456,10 @@ function renderConnectorsContent(items,force=false){
       watchAddControl(item,members,"bottom");
     }else if(watchList){
       const memberNoun=watchMemberNoun(definition.kind),memberField=watchMemberField(definition.kind);
-      const {header:channelsHeading}=panelHeading(members,"Monitored "+memberNoun+"s","h4");
-      channelsHeading.classList.add("monitored-authors-heading");
-      watchAddControl(item,members,"top",channelsHeading);
       const {group,pausedSection,pausedTitle,pausedGroup}=watchListGroups(members,item,memberNoun+"s");
       const queued=desired.settings[memberField].filter(x=>!item.authors.some(a=>sameWatchMember(definition.kind,a,x)))
         .map(a=>({...a,author_url:rss?a.endpoint:youtubeEndpoint(a).locator,queued_addition:true}));
-      for(const channel of [...item.authors,...queued]){
+      for(const channel of orderWatchMembers([...item.authors,...queued],memberOrder)){
         const section=append(channel.enabled?group:pausedGroup,"section","");section.className="watched-author";
         section.dataset.author=channel.author_url;section.dataset.undoKey="author:"+item.generation+":"+channel.author_url;
         const {header,identity:heading}=panelHeading(section,rss?rssFeedName(channel.endpoint):youtubeChannelName(channel));
@@ -8681,6 +8723,16 @@ function filterSourceDirectory(){
   if(sourceDirectoryEditor||sourceDirectoryRename||sourceDirectoryBusy)return;
   preserveViewport(()=>renderSourceDirectory({keepOpen:false}));
 }
+function visitSourceCategory(key){
+  if(sourceDirectoryEditor||sourceDirectoryRename||sourceDirectoryBusy)
+    throw Error("Save or cancel the current edit before opening a category.");
+  const value="tag:"+key;
+  field("source-directory-category").value=value;
+  filterSourceDirectory();
+  const group=field("source-directory-list").querySelector(".source-directory-group");
+  group?.scrollIntoView({block:"start"});
+  group?.querySelector(".source-category-name")?.focus({preventScroll:true});
+}
 // A source shortcut uses the durable directory ID, not one of its display
 // names. Additional author/keyword filters still narrow the selected source.
 function readMonitoredScope(route){
@@ -8724,8 +8776,9 @@ function sourceCard(parent,item,groupKey,visibleEndpoints){
   append(title,"h3",sourceDisplayName(item));
   if(item.kind!=="unknown")badge(title,sourceKinds[item.kind],"neutral");
   for(const [i,label] of item.categories.entries()){
-    const tag=badge(title,label,"neutral");tag.textContent=label;tag.classList.add("source-category-badge");
-    categoryRenameTrigger(tag,item.category_keys[i]);
+    const tag=button(title,label,()=>visitSourceCategory(item.category_keys[i]),"quiet");
+    tag.classList.add("source-category-badge");
+    tag.title="View the "+label+" category";
   }
   const controls=append(heading,"div","");controls.className="toolbar source-directory-actions";
   const edit=button(controls,"Edit",()=>openSourceDirectoryEditor(card,item,"edit",edit));

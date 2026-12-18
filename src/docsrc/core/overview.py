@@ -104,12 +104,16 @@ def indexing_activity(library: Library,actor: Actor,collection: str,*,days: int=
 
 
 def activity(library: Library,actor: Actor,collection: str,*,days: int=1,
+             lifetime_intake: bool=False,
              now: datetime|None=None) -> dict:
-    """Bounded rolling activity and current subsystem status, without writes."""
+    """Overview status with optional lifetime intake and rolling subsystem charts."""
     if type(days) is not int or days not in {1,7,30}:
         raise ValueError("overview period must be 1, 7 or 30 days")
     instant=now or datetime.now(timezone.utc)
-    pulse=connector_activity(library,actor,collection,days=days,now=instant)
+    pulse=connector_activity(library,actor,collection,days="lifetime" if lifetime_intake else days,now=instant)
+    indexing=indexing_activity(library,actor,collection,days=days,now=instant)
+    if lifetime_intake:
+        pulse.update(days=days,bucket_seconds=indexing["bucket_seconds"],buckets=indexing["buckets"])
     end=int(instant.timestamp())+1
     start=end-days*86400
     step=pulse["bucket_seconds"]
@@ -146,13 +150,10 @@ def activity(library: Library,actor: Actor,collection: str,*,days: int=1,
                           "last_ack_at":detail.get("last_ack_at"),
                           "oldest_due_at":detail.get("oldest_due_at")})
 
-    indexing=indexing_activity(library,actor,collection,days=days,now=instant)
-    indexed=[bucket["indexed"] for bucket in indexing["buckets"]]
-    last_indexed_batch=indexing["last_indexed_batch"]
-    for bucket,ack_count,index_count in zip(pulse["buckets"],acked,indexed,strict=True):
-        bucket.update(acknowledged=ack_count,indexed=index_count)
+    for bucket,ack_count,index_bucket in zip(pulse["buckets"],acked,indexing["buckets"],strict=True):
+        bucket.update(acknowledged=ack_count,indexed=index_bucket["indexed"])
     classifier=admission_classifier.status(library,actor,collection)
-    return {**pulse,"consumers":consumers,"last_indexed_batch":last_indexed_batch,
+    return {**pulse,"consumers":consumers,"last_indexed_batch":indexing["last_indexed_batch"],
             "classifier":{"enabled":classifier["config"]["enabled"],
                           "daily_requests":classifier["config"]["daily_requests"],
                           "daily_tokens":classifier["config"]["daily_tokens"],

@@ -1031,8 +1031,8 @@ class Handler(BaseHTTPRequestHandler):
         if path=="/api/v2/overview" and not post:
             from docsrc.core.overview import activity
             from docsrc.core.semantic_registry import SemanticRegistry
-            q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=1)
-            if set(q)-{"days"} or any(len(v)!=1 for v in q.values()):
+            q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=2)
+            if set(q)-{"days","intake"} or any(len(v)!=1 for v in q.values()) or q.get("intake",["lifetime"])!=["lifetime"]:
                 raise ValueError("invalid overview period")
             days=int(q.get("days",["1"])[0])
             health=status(lib,actor,collection)
@@ -1042,7 +1042,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200,{**health,"scheduler":"enabled" if health["enabled_connectors"] else "idle",
                             "delivery":"configured" if health["consumer_subscriptions"] else "not_configured",
                             "scheduler_status":app.connector_heartbeat.view(),
-                            "activity":activity(lib,actor,collection,days=days),
+                            "activity":activity(lib,actor,collection,days=days,lifetime_intake="intake" in q),
                             "index":index})
             return
         if path=="/api/v2/operations" and not post:

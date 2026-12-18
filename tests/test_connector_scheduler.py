@@ -211,6 +211,10 @@ class SchedulerTest(unittest.TestCase):
             self.assertEqual(lifetime["lifetime"]["intake_progress"]["discovered"],4)
             self.assertEqual(lifetime["connectors"][0]["totals"],{"discovered":4,"accepted":3,"unattributed":0})
             self.assertEqual(lifetime["buckets"],[])
+            overview=activity(lib,LOCAL_OWNER,"reference",days=7,lifetime_intake=True,now=self.now+timedelta(days=100))
+            self.assertEqual(overview["lifetime"],lifetime["lifetime"])
+            self.assertEqual(overview["connectors"],lifetime["connectors"])
+            self.assertEqual(len(overview["buckets"]),7)
             self.assertEqual(db.total_changes,before)
             # A settled revision is not another discovery when replayed.
             for days,slots in ((1,24),(7,7),(30,30)):

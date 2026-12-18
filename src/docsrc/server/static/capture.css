@@ -819,8 +819,10 @@ select option:disabled{color:var(--muted)}
 .author-filter-bar button[aria-pressed=true]{color:var(--accent);border-color:var(--accent);background:var(--surface-2)}
 .acceptance-type-coverage{font-size:11px;color:var(--muted)}
 
-.author-filter-bar .author-order{display:flex;align-items:center;gap:6px;margin:0 0 0 auto;white-space:nowrap}
-.author-order select{min-width:0;max-width:100%}
+.watch-list-controls{flex-wrap:nowrap;gap:6px;max-width:100%}
+.watch-list-controls>button{flex:none}
+.watch-list-order{display:flex;flex-wrap:nowrap;align-items:center;gap:6px;margin:0;min-width:0;white-space:nowrap}
+.watch-list-order select{flex:1 1 auto;min-width:0;max-width:100%}
 #stage-classify .nav-count{margin-left:6px;font-variant-numeric:tabular-nums}
 /* The source action menu belongs to the card header, not its review footer.
    Top-layer popover escapes the clipped card and stays within the viewport. */
@@ -868,7 +870,7 @@ select option:disabled{color:var(--muted)}
 #source-directory-filters{align-items:end}
 #source-directory-filters>label{min-width:0;flex:1 1 140px}
 #source-directory-filters>label:first-child{flex:2 1 240px}
-.source-directory-group{margin:14px 0}
+.source-directory-group{margin:14px 0;scroll-margin-top:calc(var(--top-height) + 12px)}
 .source-directory-group>summary{gap:12px;font-size:15px}
 .source-directory-group>summary>.muted{margin-left:auto;font-size:12px}
 .source-directory-rows{margin:10px 0 18px}
@@ -888,7 +890,8 @@ select option:disabled{color:var(--muted)}
 .source-directory-editor{border-top:1px solid var(--border);margin-top:14px;padding-top:14px}
 .source-directory-editor .form-wide{grid-column:1/-1}
 .source-directory-editor textarea{width:100%;resize:vertical}
-.source-category-name,.source-category-badge{cursor:text}
+.source-category-name{cursor:text}
+.source-directory-card .source-category-badge{min-height:24px;padding:3px 8px;margin:0;font-size:11px;border-radius:5px}
 .source-category-rename{width:min(100%,360px);min-width:0;padding:5px 8px}
 
 .source-directory-quick-actions{margin-top:10px;gap:8px}
@@ -901,6 +904,7 @@ select option:disabled{color:var(--muted)}
 #overview>.overview-grid{align-items:start}
 #overview>.overview-grid>.card{height:100%}
 .overview-panel>.panel-heading{margin-bottom:12px}
+.overview-reliability{container:metrics / inline-size}
 .overview-health{border-left:3px solid var(--good)}
 .overview-health[data-tone=warn],#overview[data-stale=true] .overview-health{border-left-color:var(--warn)}
 #overview[data-stale=true] .overview-health .state-pill{background:var(--warn-soft);color:var(--warn)}
@@ -968,8 +972,7 @@ select option:disabled{color:var(--muted)}
 }
 .overview-connector-period{margin-left:auto!important}
 
-/* The connector Overview reuses the dashboard intake chart and health table
-   inside its existing collection-wide reliability card. */
+/* Shared provider tables, badges and period controls. */
 .overview-periods{flex-wrap:wrap}
 .overview-provider-button{display:inline-flex;align-items:center;gap:6px}
 .overview-provider-button .source-platform-icon{width:16px;height:16px;flex:none}
@@ -977,8 +980,9 @@ select option:disabled{color:var(--muted)}
 #connector-collection-status .overview-chart-heading p{margin:0}
 #connector-collection-status .connector-activity-updated{font-size:11px;margin:0 0 6px;color:var(--muted)}
 #connector-collection-status[data-stale=true] .connector-activity-updated{color:var(--warn)}
-.connector-health-summary{border-top:1px solid var(--border);padding-top:12px;margin-top:14px}
-.connector-health-summary>.panel-heading{margin-bottom:8px}
+#connector-health-summary>.panel-heading{margin-bottom:8px}
+.scheduler-quota-table{margin-top:12px}
+.scheduler-quota-table .scheduler-quota-edit{display:block;margin-top:8px}
 
 /* Indexing & research: the same flat operational panels as the overview. */
 #index-navigation{position:sticky;top:var(--connector-sticky-top,var(--top-height));z-index:8;margin:12px 0 16px;padding:3px}
