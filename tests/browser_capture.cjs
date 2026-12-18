@@ -385,11 +385,17 @@ async function assertArchiveHttpInspector(page,publication){
     await split.getByRole("checkbox",{name:"Acquired through Docsrc"}).uncheck();
     await split.getByText("Select at least one document.",{exact:true}).waitFor();
     assert.equal(await split.getByLabel("Offline command").isVisible(),false);
+    const copySplit=split.getByRole("button",{name:"Copy offline split command"});
+    assert.equal(await copySplit.isVisible(),true);
+    assert.equal(await copySplit.isDisabled(),true);
     const splitPath="**/collections/reference/collection-split/preview";
     await page.route(splitPath,route=>{
       const selected=route.request().postDataJSON().authors.includes("fixture writer");
       return route.fulfill({json:{documents:selected?1:0,legacy_documents:selected?1:0,
         archive_only_documents:selected?0:1,indexed:0,sources:0,library_bytes:0,blockers:[],
+        manual_tags:5,semantic_tags:8,staging_inbox:3,staging_set_aside:2,pending_deliveries:4,audit_records:6,
+        state_directory:"/fixture/state",collection:"reference",include_native:true,include_legacy:false,
+        authors:selected?["fixture writer"]:[],digest:"d".repeat(64),
         legacy_authors:[{key:"fixture writer",label:"Fixture Writer",aliases:["F. Writer"]}]}});
     });
     try{
@@ -406,7 +412,20 @@ async function assertArchiveHttpInspector(page,publication){
       await split.getByRole("button",{name:"Remove Fixture Writer from split"}).waitFor();
       assert.equal(await options.count(),0);
       const help=split.locator("#collection-split-output-help");
-      assert.deepEqual(await help.locator("code").allTextContents(),["library/","state/"]);
+      assert.deepEqual(await help.locator("code").allTextContents(),["~/Documents/research-split","library/","state/"]);
+      const tally=label=>split.locator("dt").filter({hasText:label}).locator("+ dd");
+      assert.equal(await tally("Semantic tag definitions").textContent(),"8");
+      assert.equal(await tally("Manual tag paths").textContent(),"5");
+      assert.equal(await tally("Staging inbox").textContent(),"3");
+      assert.equal(await tally("Staging set aside").textContent(),"2");
+      assert.equal(await tally("Pending consumer deliveries").textContent(),"4");
+      const destination=split.getByLabel("New folder for the split");
+      await destination.fill("relative/path");
+      await split.getByText("Use a full path or a path starting with ~/ and include a new folder name.").waitFor();
+      assert.equal(await copySplit.isDisabled(),true);
+      await destination.fill("~/Documents/research-split");
+      assert.equal(await copySplit.isEnabled(),true);
+      assert.match(await split.getByLabel("Offline command").inputValue(),/split '~\/Documents\/research-split'/);
     }finally{
       await split.getByRole("button",{name:"Close",exact:true}).click();
       await page.unroute(splitPath);

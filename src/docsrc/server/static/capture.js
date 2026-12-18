@@ -9331,7 +9331,7 @@ clearableSearch(field("source-directory-query"),filterSourceDirectory);
 for(const id of ["source-directory-category","source-directory-platform","source-directory-status"])
   field(id).onchange=()=>{updateSourceFinderOptions();filterSourceDirectory();};
 
-let splitAuthorChoices=[], splitAuthors=new Set(), splitPreview=null, splitTimer, splitEpoch=0;
+let splitAuthorChoices=[], splitAuthors=new Set(), splitPreview=null, splitPreviewError="", splitTimer, splitEpoch=0;
 
 function splitAuthorOptions(){
   const choices=splitAuthorChoices.filter(({key})=>!splitAuthors.has(key));
@@ -9354,9 +9354,18 @@ function splitAuthorOptions(){
 function updateSplitCommand(){
   const target=field("collection-split-output").value.trim();
   const plan=splitPreview;
-  const show=Boolean(plan?.documents&&plan.blockers.length===0&&target.startsWith("/")&&target!=="/"&&!/[\r\n]/.test(target));
-  field("collection-split-offline").hidden=!show;
-  if(!show){field("collection-split-command").value="";return;}
+  const command=field("collection-split-command"),copy=field("collection-split-copy");
+  let reason="";
+  if(!plan)reason=splitPreviewError||"Calculating selection…";
+  else if(plan.blockers.length)reason=plan.blockers.join(" · ");
+  else if(!plan.documents)reason="Select at least one document.";
+  else if(!target)reason="Enter a new folder for the split.";
+  else if(!/^(?:\/|~\/)[^\r\n]*[^/\r\n]\/*$/.test(target))
+    reason="Use a full path or a path starting with ~/ and include a new folder name.";
+  field("collection-split-status").textContent=reason;
+  copy.disabled=Boolean(reason);
+  field("collection-split-offline").hidden=copy.disabled;
+  if(copy.disabled){command.value="";return;}
   const quote=value=>"'"+String(value).replaceAll("'","'\\''")+"'";
   const args=["doc","--installation",quote(plan.state_directory),"--collection",quote(plan.collection),
     "collections","split",quote(target)];
@@ -9364,15 +9373,14 @@ function updateSplitCommand(){
   if(plan.include_legacy)args.push("--include-legacy");
   for(const key of plan.authors)args.push("--include-legacy-author",quote(key));
   args.push("--confirm",quote(plan.digest));
-  field("collection-split-command").value=args.join(" ");
+  command.value=args.join(" ");
 }
 
 function queueSplitPreview(){
   clearTimeout(splitTimer);
   const epoch=++splitEpoch;
-  splitPreview=null;updateSplitCommand();
-  const status=field("collection-split-status"),preview=field("collection-split-preview");
-  status.textContent="Calculating selection…";
+  splitPreview=null;splitPreviewError="";updateSplitCommand();
+  const preview=field("collection-split-preview");
   preview.setAttribute("aria-busy","true");
   splitTimer=setTimeout(async()=>{
     try{
@@ -9388,13 +9396,16 @@ function queueSplitPreview(){
       detailList(preview,[["Documents in split",formatNumber(plan.documents)],
         ["Legacy documents included",formatNumber(plan.legacy_documents)],
         ["Documents only in archive",formatNumber(plan.archive_only_documents)],
-        ["Semantically indexed",formatNumber(plan.indexed)],["Configured sources",formatNumber(plan.sources)],
-        ["Registered library files",formatBytes(plan.library_bytes)]]);
-      status.textContent=plan.blockers.join(" · ");
+        ["Semantically indexed",formatNumber(plan.indexed)],
+        ["Semantic tag definitions",formatNumber(plan.semantic_tags)],["Manual tag paths",formatNumber(plan.manual_tags)],
+        ["Staging inbox",formatNumber(plan.staging_inbox)],["Staging set aside",formatNumber(plan.staging_set_aside)],
+        ["Pending consumer deliveries",formatNumber(plan.pending_deliveries)],
+        ["Admission audit records",formatNumber(plan.audit_records)],
+        ["Configured sources",formatNumber(plan.sources)],["Registered library files",formatBytes(plan.library_bytes)]]);
       updateSplitCommand();
     }catch(error){
       if(epoch!==splitEpoch)return;
-      preview.replaceChildren();status.textContent=error.message;
+      preview.replaceChildren();splitPreview=null;splitPreviewError=error.message;updateSplitCommand();
     }finally{
       if(epoch===splitEpoch)preview.setAttribute("aria-busy","false");
     }
@@ -9421,6 +9432,7 @@ field("collection-split-copy").onclick=async()=>{
     }
   }catch{}
   input.focus();input.select();
+  field("collection-split-status").textContent="Command selected. Copy it using your keyboard or browser menu.";
 };
 field("collection-split-output").oninput=updateSplitCommand;
 function addSplitAuthor(showError=false){

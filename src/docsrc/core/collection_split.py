@@ -11,7 +11,7 @@ import tempfile
 from typing import Callable
 from uuid import uuid4
 
-from docsrc.acquisition.identity_hint import acquisition_identity
+from docsrc.acquisition.identity_hint import reference_identity
 
 from . import author_views
 from .author_aliases import load_rules, project_authors, search_aliases
@@ -132,7 +132,25 @@ def _inventory(library: Library, actor: Actor, collection: str,
 def preview(library: Library, actor: Actor, collection: str, *,
             include_native: bool = True, include_legacy: bool = False,
             authors: tuple[str, ...] = ()) -> dict:
-    return _inventory(library, actor, collection, include_native, include_legacy, authors)[0]
+    report, ignored = _inventory(library, actor, collection, include_native, include_legacy, authors)
+    db = library.db
+    # Project into temporary tables on the existing snapshot. The savepoint
+    # discards even a partial projection before the connection can be reused.
+    query_only = db.execute("PRAGMA query_only").fetchone()[0]
+    db.execute("PRAGMA query_only=OFF")
+    try:
+        db.execute("SAVEPOINT split_preview")
+        try:
+            _index_exclusions(library, collection, ignored)
+            new_paths, _ = _new_vocabulary_paths(db, collection)
+            report.update(_tallies(db, collection, new_paths))
+        finally:
+            db.execute("ROLLBACK TO split_preview")
+            db.execute("RELEASE split_preview")
+    finally:
+        if query_only:
+            db.execute("PRAGMA query_only=ON")
+    return report
 
 
 # Every table in the transfer inventory needs an explicit policy here. Even
@@ -203,7 +221,7 @@ UNFINISHED = {"deletion_files", "connector_batches", "save_intents", "replacemen
 
 
 def _excluded_candidates(library: Library, collection: str, identities: set[DocumentIdentity],
-                         urls: set[str], originals: set[str]) -> None:
+                         urls: set[str], originals: set[str], *, verify_payloads: bool) -> None:
     """Keep independent queue items and omit an entire inseparable mixed input."""
     db = library.db
     db.execute("""INSERT OR IGNORE INTO excluded_candidates
@@ -219,21 +237,27 @@ def _excluded_candidates(library: Library, collection: str, identities: set[Docu
                           or (p["metadata"].get("source_url") or "") in urls
                           for p in plan["packets"])
         elif plan["kind"] == "request":
-            request = decode_request(library.installation.staging / row["id"], plan["request"])
+            request = plan["request"]
+            if verify_payloads:
+                decode_request(library.installation.staging / row["id"], request)
+            original = request["file"]
+            locator = request["locator"]
             # Some failed requests have no valid native locator to resolve.
             try:
-                hint = acquisition_identity(request)
+                hint = reference_identity(locator, request["profile"], original["name"] if original else None,
+                                          original["sha256"] if original else None)
             except (CoreError, ValueError):
                 hint = None
-            exclude = (hint in identities or request.locator in urls
-                       or (hint is None and request.file is not None and request.file.digest in originals))
+            exclude = (hint in identities or locator in urls
+                       or (hint is None and original is not None and original["sha256"] in originals))
         else:
             continue  # Auxiliary preview image. Its candidate determines ownership.
         if exclude:
             db.execute("INSERT OR IGNORE INTO excluded_candidates VALUES (?)", (row["candidate_id"],))
 
 
-def _index_exclusions(library: Library, collection: str, ignored: list[str]) -> set[str]:
+def _index_exclusions(library: Library, collection: str, ignored: list[str], *,
+                      verify_payloads: bool = False) -> set[str]:
     db = library.db
     # The source connection is opened with mode=ro. Temp tables never enter
     # the live registry and let both sparse and very large selections join by key.
@@ -275,7 +299,8 @@ def _index_exclusions(library: Library, collection: str, ignored: list[str]) -> 
         AND version_id IN (SELECT id FROM excluded_versions)""")}
     urls = {r[0] for r in db.execute("""SELECT DISTINCT json_extract(metadata,'$.source_url')
         FROM versions WHERE id IN (SELECT id FROM excluded_versions)""") if r[0]}
-    _excluded_candidates(library, collection, identities, urls, originals)
+    if ignored:
+        _excluded_candidates(library, collection, identities, urls, originals, verify_payloads=verify_payloads)
     db.execute("""INSERT OR IGNORE INTO excluded_candidates
         SELECT r.candidate_id FROM delivery_ext_reviews r,json_each(r.result,'$.items') j
         WHERE r.collection=? AND json_extract(j.value,'$.version_id') IN (SELECT id FROM excluded_versions)""", (collection,))
@@ -371,14 +396,14 @@ def _copy_registry(source: sqlite3.Connection, target: sqlite3.Connection, colle
             raise IntegrityError("split has incomplete registry references")
 
 
-def _retain_tag_paths(source: sqlite3.Connection, target: sqlite3.Connection, collection: str) -> list[str]:
-    """Keep usable manual paths that would otherwise lose their only assignment."""
-    approved = {r[0] for r in target.execute("SELECT tag FROM path_tag_vocabulary")}
+def _new_vocabulary_paths(db: sqlite3.Connection, collection: str) -> tuple[list[str], list[str]]:
+    """Plan usable manual paths that would otherwise lose their only assignment."""
+    approved = {r[0] for r in db.execute("SELECT tag FROM path_tag_vocabulary WHERE collection=?", (collection,))}
     def key(tag: str) -> tuple[str, ...]:
         return tuple(normalize_path_tag_component(part) for part in tag.split("/"))
     reserved = {key(tag) for tag in approved}
-    unavailable = []
-    for row in source.execute("""SELECT DISTINCT t.tag FROM library_tags t JOIN documents d ON d.id=t.document_id
+    additions, unavailable = [], []
+    for row in db.execute("""SELECT DISTINCT t.tag FROM library_tags t JOIN documents d ON d.id=t.document_id
         WHERE d.collection=? AND d.id IN (SELECT id FROM excluded_documents)
         AND NOT EXISTS (SELECT 1 FROM library_tags t2 JOIN documents d2 ON d2.id=t2.document_id
             WHERE d2.collection=d.collection AND t2.tag=t.tag
@@ -391,9 +416,27 @@ def _retain_tag_paths(source: sqlite3.Connection, target: sqlite3.Connection, co
         if not all(normalized) or normalized in reserved:
             unavailable.append(tag)
             continue
-        target.execute("INSERT INTO path_tag_vocabulary VALUES (?,?)", (collection, tag))
+        additions.append(tag)
         reserved.add(normalized)
-    return unavailable
+    return additions, unavailable
+
+
+def _tallies(db: sqlite3.Connection, collection: str, new_paths: list[str]) -> dict[str, int]:
+    manual = set(new_paths)
+    manual.update(r[0] for r in db.execute(f"""SELECT t.tag FROM library_tags t JOIN documents d ON d.id=t.document_id
+        WHERE d.collection=? AND {KEPT_DOCUMENT}
+        UNION SELECT tag FROM path_tag_vocabulary WHERE collection=?""", (collection, collection)))
+    semantic = db.execute("SELECT count(*) FROM semantic_topics WHERE collection=?", (collection,)).fetchone()[0]
+    staging = db.execute(f"""SELECT count(*) AS staging_items,
+        count(*) FILTER (WHERE state='inbox') AS staging_inbox,
+        count(*) FILTER (WHERE state='filtered') AS staging_set_aside
+        FROM stage_candidates WHERE collection=? AND {PROJECTED_ROWS['stage_candidates']}""", (collection,)).fetchone()
+    pending = db.execute(f"""SELECT count(*) FROM consumer_deliveries
+        WHERE collection=? AND state='pending' AND {KEPT_EVENT}""", (collection,)).fetchone()[0]
+    audit = db.execute(f"""SELECT count(*) FROM admission_audit
+        WHERE collection=? AND {PROJECTED_ROWS['admission_audit']}""", (collection,)).fetchone()[0]
+    return {"manual_tags": len(manual), "semantic_tags": semantic, **dict(staging),
+            "pending_deliveries": pending, "audit_records": audit}
 
 
 def create_split(state: Path, collection_name: str | None, output: Path, *,
@@ -408,7 +451,7 @@ def create_split(state: Path, collection_name: str | None, output: Path, *,
             ensure_separate(root, output)
         checked_dir(output.parent)
         if os.path.lexists(output):
-            raise Conflict("choose a new, nonexistent split directory")
+            raise Conflict("split folder already exists. Choose an unused name inside an existing folder and let Docsrc create it.")
         for parent in output.parents:
             if os.path.lexists(parent / ".docsrc/installation.json") or os.path.lexists(parent / "registry.sqlite3"):
                 raise Conflict("split output cannot be inside an existing installation or managed library")
@@ -432,7 +475,9 @@ def create_split(state: Path, collection_name: str | None, output: Path, *,
         # Use temporary tables on a read-only connection. All migrations,
         # reconciliation and any database mutations below apply to the target.
         db.execute("PRAGMA query_only=OFF")
-        digests = _index_exclusions(library, collection, ignored)
+        digests = _index_exclusions(library, collection, ignored, verify_payloads=True)
+        new_paths, unavailable = _new_vocabulary_paths(db, collection)
+        report.update(_tallies(db, collection, new_paths))
         with tempfile.TemporaryDirectory(prefix=".docsrc-split-", dir=output.parent) as folder:
             staged = Path(folder)
             target = Installation(uuid4().hex, staged / "state", staged / "library")
@@ -444,7 +489,8 @@ def create_split(state: Path, collection_name: str | None, output: Path, *,
             with closing(connect(target.state, create=True)) as dest_db:
                 _copy_registry(db, dest_db, collection, digests)
                 with dest_db:
-                    unavailable = _retain_tag_paths(db, dest_db, collection)
+                    dest_db.executemany("INSERT INTO path_tag_vocabulary VALUES (?,?)",
+                                        ((collection, tag) for tag in new_paths))
                 if dest_db.execute("""SELECT 1 FROM versions v WHERE NOT EXISTS (
                     SELECT 1 FROM artifacts a WHERE a.version_id=v.id
                     AND a.role='markdown' AND a.name='document.md') LIMIT 1""").fetchone():

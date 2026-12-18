@@ -361,8 +361,8 @@
 <p id="collection-split-source" class="muted"></p>
 <div class="form-grid">
 <div class="form-wide">
-<label>New folder for the split <input id="collection-split-output" type="text" placeholder="/path/to/research-split" aria-describedby="collection-split-output-help"></label>
-<p id="collection-split-output-help" class="muted">Enter an absolute path on the computer running Docsrc. Docsrc creates this folder with <code>library/</code> for the vault and <code>state/</code> for the database and private state.</p>
+<label>New folder for the split <input id="collection-split-output" type="text" placeholder="~/Documents/research-split" aria-describedby="collection-split-output-help"></label>
+<p id="collection-split-output-help" class="muted">Enter the full path to a new folder, such as <code>~/Documents/research-split</code>. Leave that folder uncreated. Docsrc creates it with <code>library/</code> for the vault and <code>state/</code> for the database and private state.</p>
 </div>
 <fieldset class="form-wide">
 <legend>Include documents</legend>
@@ -373,14 +373,18 @@
 <datalist id="collection-split-author-options"></datalist>
 <div id="collection-split-authors" class="toolbar form-wide" aria-label="Included legacy authors"></div>
 </div>
-<p id="collection-split-status" class="muted" role="status"></p>
 <div id="collection-split-preview"></div>
 <div id="collection-split-offline" hidden>
 <p>Stop the source Docsrc service and run this command on the same computer. The new installation will have paused automation. Keep the source offline as your archive when the server takes over.</p>
 <label>Offline command <textarea id="collection-split-command" rows="4" readonly></textarea></label>
-<button type="button" id="collection-split-copy">Copy command</button>
 </div>
-<div class="panel-actions"><button type="button" id="collection-split-close">Close</button></div>
+<div class="collection-split-footer">
+<p id="collection-split-status" class="muted" role="status"></p>
+<div class="panel-actions">
+<button type="button" id="collection-split-close">Close</button>
+<button type="button" id="collection-split-copy" class="primary" aria-describedby="collection-split-status" disabled>Copy offline split command</button>
+</div>
+</div>
 </dialog>
 
 <div class="settings-grid"><section class="card"><h3>ChatGPT subscription</h3>

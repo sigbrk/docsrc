@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from docsrc.connectors.base import ScheduleDefinition
 from docsrc.connectors.scheduler import Scheduler
@@ -16,8 +17,8 @@ from docsrc.core.collection_split import create_split, preview
 from docsrc.core.collection_transfer import (
     activate_transfer, commit_transfer, export_transfer, import_transfer, plan_transfer,
 )
-from docsrc.core.commands import Conflict, IntegrityError, IntakeRequest, LOCAL_OWNER, WriterActive
-from docsrc.core.installation import initialize, open_installation
+from docsrc.core.commands import Conflict, IntegrityError, IntakeRequest, LOCAL_OWNER, ReviewCommand, WriterActive
+from docsrc.core.installation import initialize, open_installation, open_read_snapshot
 from docsrc.core.library import Library
 from docsrc.core.models import AcquisitionRequest, AdmissionPolicy, Artifact
 from docsrc.core.retention import identity_digest
@@ -106,6 +107,11 @@ class CollectionSplitTest(unittest.TestCase):
             linked = Staging(library).stage(LOCAL_OWNER, IntakeRequest("stage-drop", "reference",
                                             AdmissionPolicy.STAGE, excluded_packet))
 
+            staging = Staging(library)
+            set_aside = staging.stage(LOCAL_OWNER, IntakeRequest("stage-set-aside", "reference",
+                AdmissionPolicy.STAGE, AcquisitionRequest("https://example.org/set-aside")))
+            staging.review(LOCAL_OWNER, ReviewCommand("filter-set-aside", set_aside.candidate_id,
+                                                     set_aside.revision, "filter"))
             self._audit(db, "stage-keep", staged_packet.identity, "INDEPENDENT AUDIT MARKER")
             self._audit(db, "stage-drop", excluded_packet.identity, "LINKED AUDIT MARKER")
             self._audit(db, "filtered", packet("filtered", "Filtered").identity, "FILTERED AUDIT MARKER")
@@ -113,8 +119,15 @@ class CollectionSplitTest(unittest.TestCase):
             queue_entry = dict(db.execute("SELECT * FROM consumer_deliveries WHERE event_id=?",
                                           (active_event["id"],)).fetchone())
             origin_ids = {r[0] for r in db.execute("SELECT id FROM documents")}
-            summary = preview(library, LOCAL_OWNER, "reference", authors=("keep writer",))
+            with open_read_snapshot(self.state) as (snapshot, ro):
+                with patch("docsrc.core.collection_split.decode_request", side_effect=AssertionError("preview read a staged payload")):
+                    summary = preview(Library(snapshot, ro), LOCAL_OWNER, "reference", authors=("keep writer",))
+                self.assertEqual(ro.execute("PRAGMA query_only").fetchone()[0], 1)
+                self.assertIsNone(ro.execute("SELECT 1 FROM sqlite_temp_master").fetchone())
             self.assertEqual((summary["documents"], summary["legacy_documents"], summary["indexed"]), (2, 1, 1))
+            expected_tallies = {"semantic_tags": 5, "manual_tags": 2, "staging_items": 2, "staging_inbox": 1,
+                                "staging_set_aside": 1, "pending_deliveries": 3, "audit_records": 2}
+            self.assertEqual({key: summary[key] for key in expected_tallies}, expected_tallies)
             self.assertFalse(summary["blockers"])
             self.assertGreater(summary["library_bytes"], 0)
             self.assertIn({"key": "keep writer", "label": keep_author, "aliases": ["K. Writer"]},
@@ -126,12 +139,12 @@ class CollectionSplitTest(unittest.TestCase):
         result = create_split(self.state, "reference", self.output, authors=("keep writer",), confirmed=summary["digest"])
         self.assertNotEqual(result["installation_id"], self.source.id)
         self.assertEqual(self._vault_bytes(), before)
-        self.assertEqual(result["audit_records"], 2)
+        self.assertEqual({key: result[key] for key in expected_tallies}, expected_tallies)
         with open_installation(self.state) as (source, db):
             self.assertEqual({r[0] for r in db.execute("SELECT id FROM documents")}, origin_ids)
             self.assertEqual(db.execute("SELECT count(*) FROM collection_transfers").fetchone()[0], 0)
             self.assertEqual(db.execute("SELECT enabled FROM connector_instances").fetchone()[0], 1)
-            self.assertEqual(db.execute("SELECT count(*) FROM stage_candidates").fetchone()[0], 2)
+            self.assertEqual(db.execute("SELECT count(*) FROM stage_candidates").fetchone()[0], 3)
             self.assertEqual(db.execute("SELECT count(*) FROM admission_audit").fetchone()[0], 3)
         self.assertFalse((self.output / "library" / "Untracked note.md").exists())
         raw_db = (self.output / "state" / "registry.sqlite3").read_bytes()
@@ -163,6 +176,8 @@ class CollectionSplitTest(unittest.TestCase):
             library = Library(target, db)
             self.assertEqual(activate_transfer(library, "reference", approval)["status"], "active")
             self.assertEqual(db.execute("SELECT count(*) FROM admission_audit").fetchone()[0], 2)
+            self.assertEqual(db.execute("SELECT count(*) FROM stage_candidates WHERE state='filtered'").fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT count(*) FROM consumer_deliveries WHERE state='pending'").fetchone()[0], 3)
             self.assertEqual(Staging(library).show(LOCAL_OWNER, queued.candidate_id)["state"], "inbox")
             self.assertEqual(SemanticRegistry(db).status(LOCAL_OWNER, "reference")["current_projections"], 1)
             self._assert_taxonomy(db, revision, taxonomy, provisional_topic)
@@ -195,6 +210,17 @@ class CollectionSplitTest(unittest.TestCase):
             row = db.execute("SELECT parent_id,ordinal FROM acquisition_requests").fetchone()
             self.assertEqual(tuple(row), (None, None))
             self.assertEqual(Library(copy, db).receipt(LOCAL_OWNER, "reference", receipts[1].request_id), receipts[1])
+
+    def test_existing_folder_is_untouched(self):
+        with open_installation(self.state) as (source, db):
+            self._save(Library(source, db), "first")
+        self.output.mkdir()
+        existing = self.output / "existing.txt"
+        existing.write_text("Keep this")
+        with self.assertRaisesRegex(Conflict, "Choose an unused name inside an existing folder"):
+            create_split(self.state, "reference", self.output)
+        self.assertEqual(list(self.output.iterdir()), [existing])
+        self.assertEqual(existing.read_text(), "Keep this")
 
     def test_cli_plan_stale_selection_and_failed_copy_publish_nothing(self):
         with open_installation(self.state) as (source, db):
