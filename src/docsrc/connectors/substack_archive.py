@@ -12,7 +12,7 @@ import xml.etree.ElementTree as ET
 
 from docsrc.acquisition.render import plain_html
 from docsrc.acquisition.substack import (
-    ARCHIVE_LISTING_SIZE, GATED_AUDIENCES, KNOWN_AUDIENCES, SubstackAccessError, parse_post, post_endpoint, verify_body,
+    GATED_AUDIENCES, KNOWN_AUDIENCES, SubstackAccessError, parse_post, post_endpoint, verify_body,
 )
 from docsrc.core.commands import Actor, CoreError, IntakeRequest
 from docsrc.core.filesystem import verify
@@ -94,7 +94,7 @@ def verified_deleted_post_urls(library, source, identities):
     return result
 
 
-def parse_page(raw, host, limit):
+def parse_page(raw, host):
     """The web archive currently uses offset pagination; reject ambiguous rows.
 
     Only the validated listing fields survive the response. Never save the
@@ -104,7 +104,8 @@ def parse_page(raw, host, limit):
         value = json.loads(raw)
         if isinstance(value, dict):
             value = value.get("posts")
-        if not isinstance(value, list) or len(value) > limit:
+        # Bound validation work even if the provider changes its default.
+        if not isinstance(value, list) or len(value) > 50:
             raise ValueError
         result = []
         for entry in value:
@@ -150,18 +151,10 @@ class SubstackHistory:
         self.collection = definition.collection
         self.host = urlsplit(publication.endpoint).hostname
         self.limit = min(publication.max_article_bytes, definition.budget.bytes)
-        # Respect the provider limit and the configured item budget. One
-        # extra record verifies continuity of the offset cursor.
-        self.page_size = min(ARCHIVE_LISTING_SIZE, definition.budget.items + 1)
 
     @staticmethod
     def initial_checkpoint():
         return {"offset": 0, "overlap": None, "pages": 0}
-
-    def listing_size(self,state):
-        # The first page has no overlap record; do not exceed the
-        # configured item budget merely to reserve a future overlap slot.
-        return self.page_size if state["overlap"] is not None else min(self.page_size,self.definition.budget.items)
 
     def fetch(self, url, size, *, authenticated=False, listing=False):
         limits = PollLimits(**self.definition.budget.model_dump())
@@ -235,7 +228,6 @@ class SubstackHistory:
             query = {"sort": "new"}
             if state["offset"]:
                 query["offset"] = state["offset"]
-            query["limit"] = self.listing_size(state)
             url = f"https://{self.host}/api/v1/archive?" + urlencode(query)
             return HistoricalStep(lambda: ("page", self.fetch(url,
                 min(self.publication.max_feed_bytes, self.definition.budget.bytes),
@@ -281,7 +273,7 @@ class SubstackHistory:
     def accept(self, state, result):
         phase, raw = result
         if phase == "page":
-            page = parse_page(raw, self.host, self.listing_size(state))
+            page = parse_page(raw, self.host)
             overlap = state["overlap"]
             overlap_index = next((i for i,e in enumerate(page) if e["id"]==overlap), None)
             if overlap is not None:
@@ -291,7 +283,8 @@ class SubstackHistory:
                 if overlap_index is None:
                     raise SubstackAccessError("Publication archive changed during pagination. Cancel and start archival again; "
                                               "already saved articles will be reused.")
-            new = page[overlap_index+1:] if overlap is not None else page
+            start = 0 if overlap_index is None else overlap_index + 1
+            new = page[start:start + self.definition.budget.items]
             state["pages"]=state.get("pages",0)+1
             if not new:
                 if overlap_index is not None and overlap_index > 0:
@@ -306,8 +299,10 @@ class SubstackHistory:
             state.pop("empty_overlap",None)
             state["pending"] = [{**e,"request_id":history_request_id(e,state["pages"],ordinal)}
                 for ordinal,e in enumerate(new) if datetime.fromisoformat(e["date"]) <= datetime.fromisoformat(state["anchor"])]
-            state["offset"] += len(page) - 1
-            state["overlap"] = page[-1]["id"]
+            # Resume at the last row consumed, even when the provider's
+            # default returns more rows than this step's item budget.
+            state["offset"] += start + len(new) - 1
+            state["overlap"] = new[-1]["id"]
             return
         entry = state["pending"][0]
         if phase == "preview" and raw is None:

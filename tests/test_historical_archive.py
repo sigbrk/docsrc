@@ -50,10 +50,14 @@ class ArchiveTest(unittest.TestCase):
             return self.rss
         if "/api/v1/archive?" in url:
             args = parse_qs(urlsplit(url).query)
-            offset, limit = int(args.get("offset",["0"])[0]), int(args["limit"][0])
+            if "limit" in args:
+                error=HTTPError(url,400,"Invalid value",{"Content-Type":"application/json"},None)
+                error.body_json=json.dumps({"errors":[{"location":"query","param":"limit",
+                    "value":int(args["limit"][0]),"msg":"Invalid value"}]})
+                raise error
+            offset = int(args.get("offset",["0"])[0])
             self.assertNotEqual(args.get("offset"),["0"])
-            self.assertLessEqual(limit,50)
-            return json.dumps(self.archive_records[offset:offset + limit]).encode()
+            return json.dumps(self.archive_records[offset:offset + 12]).encode()
         if url.endswith("/example"):
             return response(PREVIEW)
         return response(BODY, id=41, slug="free", canonical_url=HOME + "/p/free", audience="everyone")
@@ -270,16 +274,15 @@ class ArchiveTest(unittest.TestCase):
     def test_archive_cookie_scope(self):
         from docsrc.acquisition.substack import fetch_archive, SubstackAccessError
         from unittest.mock import patch
-        endpoint=HOME+"/api/v1/archive?sort=new&limit=50"
+        endpoint=HOME+"/api/v1/archive?sort=new"
         host=urlsplit(HOME).hostname
         with patch("docsrc.acquisition.substack.session_cookie",return_value="substack.sid=fixture") as cookie, \
                 patch("docsrc.acquisition.substack.fetch",return_value=b"[]") as get:
             self.assertEqual(fetch_archive(endpoint,100,host),b"[]")
-            self.assertEqual(fetch_archive(endpoint.replace("&limit", "&offset=49&limit"),100,host),b"[]")
+            self.assertEqual(fetch_archive(endpoint+"&offset=11",100,host),b"[]")
             self.assertEqual(get.call_args.kwargs["cookie_header"],"substack.sid=fixture")
             for bad in (endpoint+"&redirect=https://other.example",endpoint.replace(host,"other.example"),
-                        HOME+"/api/v1/posts/example",endpoint.replace("limit=50","limit=51"),
-                        endpoint.replace("&limit", "&offset=0&limit")):
+                        HOME+"/api/v1/posts/example",endpoint+"&limit=50",endpoint+"&offset=0"):
                 with self.assertRaises(SubstackAccessError):
                     fetch_archive(bad,100,host)
             self.assertEqual(cookie.call_count,2)
@@ -322,7 +325,7 @@ class ArchiveTest(unittest.TestCase):
             self.assertEqual(response,{"id":job["last_error"]["response_id"],"at":archive.stamp(started),
                 "kind":"substack","lane":"archive","status":400,"host":urlsplit(HOME).hostname,
                 "source":urlsplit(HOME).hostname,"subscriber_request":True,"endpoint":"/api/v1/archive",
-                "sort":"new","offset":0,"limit":50,"content_type":"application/json","content_length":39,
+                "sort":"new","offset":0,"content_type":"application/json","content_length":39,
                 "cloudflare_ray":"0123456789abcdef-IAD","body_json":preview})
             self.assertNotIn("private",db.execute("SELECT counts FROM connector_runtime").fetchone()[0])
 
@@ -944,7 +947,7 @@ class ArchiveTest(unittest.TestCase):
                 self.assertIsNone(s.poll(LOCAL_OWNER,item["id"],author_url=home)["error_code"])
             self.assertEqual(self.calls,[HOME+"/feed",second+"/feed"])
 
-    def test_first_page_respects_item_budget(self):
+    def test_default_listing_respects_item_budget_without_skipping_rows(self):
         with open_installation(self.state) as (i,db):
             s=self.scheduler(Library(i,db))
             item=self.configure(s,subscriber=False)
@@ -956,6 +959,13 @@ class ArchiveTest(unittest.TestCase):
             self.assertEqual(self.step(s,0)["pending"],1)
             self.step(s,0)
             self.assertEqual(self.step(s,5)["pending"],1)
+            self.step(s,5)
+            completed=self.step(s,5)
+            self.assertEqual(completed["status"],"completed",completed)
+            self.assertEqual(completed["counts"],{"saved":1,"existing":0,"skipped":1})
+            listing=HOME+"/api/v1/archive?sort=new"
+            self.assertEqual([url for url in self.calls if url.startswith(listing)],
+                             [listing,listing,listing+"&offset=1"])
 
     def test_clock_rewind_does_not_reset_charged_quota(self):
         with open_installation(self.state) as (_,db):

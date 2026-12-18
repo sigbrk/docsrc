@@ -26,8 +26,7 @@ PAID_AUDIENCES = frozenset({"only_paid", "founding"})
 FREE_SUBSCRIBER_AUDIENCES = frozenset({"only_free", "only_subscribers"})
 GATED_AUDIENCES = PAID_AUDIENCES | FREE_SUBSCRIBER_AUDIENCES
 KNOWN_AUDIENCES = GATED_AUDIENCES | {"everyone"}
-ARCHIVE_LISTING_SIZE = 50
-ARCHIVE_QUERY = re.compile(r"sort=new(?:&offset=([1-9][0-9]{0,15}))?&limit=([1-9][0-9]{0,2})")
+ARCHIVE_QUERY = re.compile(r"sort=new(?:&offset=([1-9][0-9]{0,15}))?")
 
 
 class SubstackAccessError(ProviderResponseError):
@@ -127,9 +126,8 @@ def fetch_archive(url: str, size: int, host: str, *, authenticated: bool = True,
     # Credentials are scoped to the explicit publication and this exact
     # archive listing route, never to arbitrary links or redirect targets.
     base, _, query = url.partition("?")
-    page = ARCHIVE_QUERY.fullmatch(query)
     if (not publication_host(host) or base != f"https://{host}/api/v1/archive"
-            or page is None or int(page[2]) > ARCHIVE_LISTING_SIZE):
+            or ARCHIVE_QUERY.fullmatch(query) is None):
         raise SubstackAccessError("Invalid authenticated Substack archive endpoint.")
     return _fetch_json(url, size, host, authenticated=authenticated, installation_state=installation_state)
 
