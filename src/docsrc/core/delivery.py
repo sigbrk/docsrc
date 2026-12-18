@@ -454,7 +454,6 @@ def forward_archived(library: Library, actor: Actor, collection: str,
             or not 1<=len(targets)<=MAX_SUBSCRIPTIONS or len({key for key,_ in targets})!=len(targets)
             or any(not HEX.fullmatch(key) or not HEX.fullmatch(version) for key,version in documents)):
         raise ValueError("invalid library forwarding selection")
-    library.require_promotion_fence(collection)
     db=library.db
     now=_stamp(_now())
     counts={"queued":0,"already_offered":0,"filtered":0,"expired":0}
