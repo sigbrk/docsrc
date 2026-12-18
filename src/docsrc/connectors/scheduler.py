@@ -95,7 +95,7 @@ def _activity_end(now: datetime) -> int:
 
 
 def _activity_error_key(error: dict) -> tuple:
-    return tuple(error.get(k) for k in ("scope","author_key","code","detail","phase","job_id"))
+    return tuple(error.get(k) for k in ("scope","author_key","author_url","code","detail","phase","job_id"))
 
 
 def _record_activity(accounting: dict,now: datetime,*,ok: int=0,failed: int=0,poll_errors: int=0,archive_errors: int=0,
@@ -628,6 +628,7 @@ class Scheduler:
                         if definition["kind"]=="youtube" else {"endpoint":account.endpoint}),
                     **{k:state[k] for k in ("due_at","last_attempt","last_success","last_completed_end","failure_count",
                           "error_code","coverage","window_begin","window_end","rate_per_day","interval_seconds")},
+                    "last_poll_error":current_http_reference(state.get("last_poll_error"),now),
                     "window_summary":state["counts"]["window"],"counts":state["counts"]["page"],
                     "intake_totals":author_totals,"page":cursor.get("pages",0)+1,
                     "intake_progress":author_intake,
@@ -1603,7 +1604,8 @@ class Scheduler:
         self._apply_pending_configuration(lease.instance_id)
         return self._view(self._row(lease.instance_id))
 
-    def _checkpoint_author(self,lease: Lease,*,completed: bool=False,provider_pause: str | None=None) -> None:
+    def _checkpoint_author(self,lease: Lease,*,completed: bool=False,provider_pause: str | None=None,
+                           failure: dict | None=None) -> None:
         """Commit selected-author state in the same transaction as the page."""
         row=self._row(lease.instance_id)
         root=_poll_counts(row["counts"])
@@ -1619,6 +1621,10 @@ class Scheduler:
             state["interval_seconds"]=(ts.allocated_interval(self.db,self.clock(),definition,config,account,state.get("rate_per_day"))
                 if definition.kind=="twitter" else ws.interval(definition,config,account,state.get("rate_per_day")))
         state.update({k:row[k] for k in ws.RUNTIME_FIELDS},counts={"page":root["page"],"window":root["window"]})
+        if failure:
+            state["last_poll_error"]=failure
+        else:
+            state.pop("last_poll_error",None)
         if completed:
             state["due_at"]=_stamp(self.clock()+timedelta(seconds=(ts.provider_pacing(self.db).page_gap_seconds if definition.kind=="twitter" else getattr(config,"page_gap_seconds",1)) if
                 lease.end<self.clock()-timedelta(seconds=state["interval_seconds"]) else state["interval_seconds"]))
@@ -1676,7 +1682,7 @@ class Scheduler:
             elapsed_ms=max(0,round((time.monotonic()-started)*1000))
             diagnostic=None if error is None else {
                 "scope":"request","author_key":(urlsplit(lease.author_key).netloc if lease.definition.kind in ws.FEED_KINDS else lease.author_key.rsplit("/",1)[-1]) if lease.author_key else None,
-                "code":_poll_error_code(error),"detail":_poll_error_detail(error),"phase":"discovery"}
+                "author_url":lease.author_key,"code":_poll_error_code(error),"detail":_poll_error_detail(error),"phase":"discovery"}
             def commit():
                 archive.cooldown(self.db,lease.definition.kind,self.clock(),error)
                 with self.db:
@@ -1688,6 +1694,7 @@ class Scheduler:
                     if response:
                         _record_http_failure(root,response,now)
                         error.response_id=response["id"]
+                        diagnostic["response_id"]=response["id"]
                     if lease.definition.kind=="twitter" and isinstance(error,HTTPError) and error.code==429:
                         delay=300
                         retry=error.headers.get("Retry-After") if error.headers else None
@@ -1762,13 +1769,15 @@ class Scheduler:
                                 (_json(reset),lease.instance_id))
                 detail=(detail or "Provider page unavailable.")[:440]+" Pagination restarted; incomplete window retained."
                 accounting["last_poll_error"]["detail"]=detail
-            _record_activity(accounting,now,poll_errors=1,error={
+            failure=accounting["last_poll_error"]
+            _record_activity(accounting,now,poll_errors=1,error={**failure,
                 "scope":"poll","author_key":(urlsplit(lease.author_key).netloc if lease.definition.kind in ws.FEED_KINDS else lease.author_key.rsplit("/",1)[-1]) if lease.author_key else None,
-                "code":code,"detail":detail,"phase":"admission" if admitting else "discovery"})
+                })
             self.db.execute("""UPDATE connector_runtime SET failure_count=?,error_code=?,due_at=?,lease_until=NULL,counts=?
                             WHERE instance_id=?""",(failures,code,retry_at,_json(accounting),lease.instance_id))
             if lease.author_key is not None:
-                self._checkpoint_author(lease,provider_pause=retry_at if lease.definition.kind=="twitter" and code=="rate_limited" else None)
+                self._checkpoint_author(lease,failure=failure,
+                    provider_pause=retry_at if lease.definition.kind=="twitter" and code=="rate_limited" else None)
         self._apply_pending_configuration(lease.instance_id)
         result=self._view(self._row(lease.instance_id))
         result["error_detail"]=detail

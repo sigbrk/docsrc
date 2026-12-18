@@ -50,7 +50,9 @@ class ArchiveTest(unittest.TestCase):
             return self.rss
         if "/api/v1/archive?" in url:
             args = parse_qs(urlsplit(url).query)
-            offset, limit = int(args["offset"][0]), int(args["limit"][0])
+            offset, limit = int(args.get("offset",["0"])[0]), int(args["limit"][0])
+            self.assertNotEqual(args.get("offset"),["0"])
+            self.assertLessEqual(limit,50)
             return json.dumps(self.archive_records[offset:offset + limit]).encode()
         if url.endswith("/example"):
             return response(PREVIEW)
@@ -268,22 +270,24 @@ class ArchiveTest(unittest.TestCase):
     def test_archive_cookie_scope(self):
         from docsrc.acquisition.substack import fetch_archive, SubstackAccessError
         from unittest.mock import patch
-        endpoint=HOME+"/api/v1/archive?sort=new&offset=0&limit=25"
+        endpoint=HOME+"/api/v1/archive?sort=new&limit=50"
         host=urlsplit(HOME).hostname
         with patch("docsrc.acquisition.substack.session_cookie",return_value="substack.sid=fixture") as cookie, \
                 patch("docsrc.acquisition.substack.fetch",return_value=b"[]") as get:
             self.assertEqual(fetch_archive(endpoint,100,host),b"[]")
+            self.assertEqual(fetch_archive(endpoint.replace("&limit", "&offset=49&limit"),100,host),b"[]")
             self.assertEqual(get.call_args.kwargs["cookie_header"],"substack.sid=fixture")
             for bad in (endpoint+"&redirect=https://other.example",endpoint.replace(host,"other.example"),
-                        HOME+"/api/v1/posts/example",endpoint.replace("limit=25","limit=1000")):
+                        HOME+"/api/v1/posts/example",endpoint.replace("limit=50","limit=51"),
+                        endpoint.replace("&limit", "&offset=0&limit")):
                 with self.assertRaises(SubstackAccessError):
                     fetch_archive(bad,100,host)
-            self.assertEqual(cookie.call_count,1)
-            self.assertEqual(get.call_count,1)
+            self.assertEqual(cookie.call_count,2)
+            self.assertEqual(get.call_count,2)
 
     def test_http_errors_show_bounded_details_and_expire(self):
         from docsrc.connectors.http_diagnostics import expire_connector_diagnostics
-        from docsrc.core.status import operations
+        from docsrc.core.status import connector_http_failure, operations
 
         started=datetime.now(timezone.utc)
         self.now=started
@@ -308,6 +312,7 @@ class ArchiveTest(unittest.TestCase):
             self.assertEqual(job["status"],"paused",job)
             entries=operations(library,LOCAL_OWNER)["operations"]
             response,=entries["http_failures"]
+            self.assertEqual(connector_http_failure(library,LOCAL_OWNER,"reference",response["id"]),response)
             failure,=entries["archive_failures"]
             self.assertEqual((failure["state"],failure["response_id"]),("paused",response["id"]))
             slot=scheduler.list(LOCAL_OWNER)[0]["poll_activity"]["buckets"][-1]
@@ -317,7 +322,7 @@ class ArchiveTest(unittest.TestCase):
             self.assertEqual(response,{"id":job["last_error"]["response_id"],"at":archive.stamp(started),
                 "kind":"substack","lane":"archive","status":400,"host":urlsplit(HOME).hostname,
                 "source":urlsplit(HOME).hostname,"subscriber_request":True,"endpoint":"/api/v1/archive",
-                "sort":"new","offset":0,"limit":100,"content_type":"application/json","content_length":39,
+                "sort":"new","offset":0,"limit":50,"content_type":"application/json","content_length":39,
                 "cloudflare_ray":"0123456789abcdef-IAD","body_json":preview})
             self.assertNotIn("private",db.execute("SELECT counts FROM connector_runtime").fetchone()[0])
 
@@ -336,6 +341,7 @@ class ArchiveTest(unittest.TestCase):
                 self.assertEqual((current["id"],current["endpoint"],current["lane"]),(poll_id,"/feed","poll"))
                 active,=entries["archive_failures"]
                 self.assertNotIn("response_id",active)
+                self.assertIsNone(connector_http_failure(library,LOCAL_OWNER,"reference",response["id"]))
             job=scheduler.list(LOCAL_OWNER)[0]["authors"][0]["archive"]
             self.assertEqual((job["status"],job["last_error"]["code"]),("paused","http_400"))
             self.assertNotIn("response_id",job["last_error"])

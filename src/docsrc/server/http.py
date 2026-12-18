@@ -26,7 +26,7 @@ from docsrc.core.commands import Actor,CoreError,Conflict,IntegrityError,ReviewC
 from docsrc.core.collections import create_collection,select_collection
 from docsrc.core.deletion import plan_delete,delete,withdraw,withdrawn,plan_batch_delete,delete_batch,MAX_BATCH_SOURCES
 from docsrc.core.staging import Staging
-from docsrc.core.status import status,operations,recover_operations,navigation_counts
+from docsrc.core.status import status,operations,recover_operations,navigation_counts,connector_http_failure
 from docsrc.core import delivery
 from docsrc.core.metadata_edit import MetadataEdit,correct_metadata
 from docsrc.connectors.scheduler import Scheduler,MAX_CONFIG_BYTES
@@ -262,6 +262,7 @@ def snapshot_route(method,path):
         return (route in {"/","/ui.css","/capture.css","/capture.js","/api/v2/research/capabilities"} or route in _METADATA_GET
             or bool(re.fullmatch(r"/api/v2/library/"+HEX+r"/versions(?:/"+HEX+r"/(?:preview|body-preview))?",route))
             or bool(re.fullmatch(r"/api/v2/staging/"+HEX+r"(?:/preview|/image)?",route))
+            or bool(re.fullmatch(r"/api/v2/connectors/errors/"+HEX,route))
             or bool(re.fullmatch(r"/api/v2/index/(?:reindex-history|dossiers)/"+HEX,route)))
     return method=="POST" and route in {"/api/v2/library/search","/api/v2/research/search",
         "/api/v2/index/scope","/api/v2/session","/api/v2/session/logout","/api/v2/navigation-counts"}
@@ -1047,6 +1048,14 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path=="/api/v2/operations" and not post:
             self._json(200,operations(lib,actor,collection))
+            return
+        connector_error=re.fullmatch(r"/api/v2/connectors/errors/("+HEX+r")",path)
+        if connector_error and not post:
+            record=connector_http_failure(lib,actor,collection,connector_error[1])
+            if record is None:
+                self._json(404,{"error":"HTTP response no longer available"})
+            else:
+                self._json(200,record)
             return
         if path=="/api/v2/operations/recover" and post:
             self._model(EmptyInput)

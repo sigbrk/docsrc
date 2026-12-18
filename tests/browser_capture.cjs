@@ -134,6 +134,10 @@ async function assertArchiveHttpInspector(page,publication){
   const at=new Date().toISOString(),id="4".repeat(32);
   const body=JSON.stringify({message:"Invalid offset",details:Array(50).fill("<script>fixture</script>")},null,2);
   const statusPath="**/collections/reference/connectors/status",opsPath="**/collections/reference/operations";
+  const errorPath="**/collections/reference/connectors/errors/"+id;
+  const record={id,at,kind:"substack",lane:"archive",status:400,host:"fixture.substack.com",
+    source:"fixture.substack.com",endpoint:"/api/v1/archive",offset:0,limit:50,sort:"new",
+    subscriber_request:true,content_type:"application/json",body_json:body};
   let recorded=false,jobId;
   const failure=()=>({code:"http_400",detail:"HTTP 400",...(recorded?{at,response_id:id,phase:"request"}:{})});
   await page.route(statusPath,async route=>{
@@ -154,11 +158,10 @@ async function assertArchiveHttpInspector(page,publication){
     const response=await route.fetch(),json=await response.json();
     json.operations.archive_failures=[{...failure(),kind:"substack",job_id:jobId,
       author_key:"https://fixture.substack.com/feed",state:"paused"}];
-    json.operations.http_failures=recorded?[{id,at,kind:"substack",lane:"archive",status:400,host:"fixture.substack.com",
-      source:"fixture.substack.com",endpoint:"/api/v1/archive",offset:0,limit:100,sort:"new",
-      subscriber_request:true,content_type:"application/json",body_json:body}]:[];
+    json.operations.http_failures=recorded?[record]:[];
     await route.fulfill({response,json});
   });
+  await page.route(errorPath,route=>route.fulfill({json:record}));
   try{
     await page.evaluate(()=>refreshConnectors());
     const network=page.locator('[data-connector-kind="substack"]').getByRole("region",{name:"Network and polling status"});
@@ -173,7 +176,7 @@ async function assertArchiveHttpInspector(page,publication){
     await legacy.getByText("Unavailable for this failure",{exact:true}).waitFor();
     await legacy.getByText("Paused",{exact:true}).waitFor();
     await legacy.getByRole("button",{name:"Close",exact:true}).click();
-    await page.locator("#http-response-errors").getByRole("button",{name:/HTTP 400/}).waitFor();
+    assert.equal(await page.getByRole("tab",{name:"Substack",exact:true}).getAttribute("aria-selected"),"true");
 
     recorded=true;
     await page.getByRole("button",{name:"Connectors",exact:true}).click();
@@ -186,18 +189,20 @@ async function assertArchiveHttpInspector(page,publication){
     await dialog.waitFor();
     await dialog.getByText("GET fixture.substack.com/api/v1/archive",{exact:true}).waitFor();
     await dialog.getByText("Subscriber session",{exact:true}).waitFor();
-    await dialog.getByText("100",{exact:true}).waitFor();
+    await dialog.getByText("50",{exact:true}).waitFor();
     const response=dialog.locator('pre[aria-label="JSON response body"]');
     assert.equal(await response.locator("code").textContent(),body);
     assert.equal(await response.locator("script").count(),0);
     assert.ok(await response.evaluate(el=>el.scrollHeight>el.clientHeight));
     await dialog.getByRole("button",{name:"Close",exact:true}).click();
+    assert.equal(await page.getByRole("tab",{name:"Substack",exact:true}).getAttribute("aria-selected"),"true");
+    assert.equal(await slots.last().getAttribute("aria-pressed"),"true");
+    await page.getByRole("button",{name:"Operations",exact:true}).click();
     const errorButton=page.locator("#http-response-errors").getByRole("button",{name:"HTTP 400",exact:true});
-    assert.equal(await errorButton.isVisible(),true);
     await errorButton.click();
     await dialog.getByRole("button",{name:"Close",exact:true}).click();
   }finally{
-    await page.unroute(statusPath);await page.unroute(opsPath);
+    await page.unroute(statusPath);await page.unroute(opsPath);await page.unroute(errorPath);
   }
   await page.getByRole("button",{name:"Connectors",exact:true}).click();
   await page.getByRole("tab",{name:"Substack",exact:true}).click();
@@ -1713,6 +1718,12 @@ async function assertArchiveHttpInspector(page,publication){
       assert.ok((await hourDetail.textContent()).includes("2 poll errors"));
       assert.ok((await hourDetail.textContent()).includes("@second — Provider HTTP 503"));
       assert.ok((await hourDetail.textContent()).includes("3 requests"));
+      await hourDetail.getByRole("button",{name:/@second — Provider HTTP 503/}).click();
+      const pollFailure=page.getByRole("dialog",{name:"Polling error details",exact:true});
+      await pollFailure.getByText("@second",{exact:true}).waitFor();
+      await pollFailure.getByRole("button",{name:"Close",exact:true}).click();
+      assert.equal(await twitterTab.getAttribute("aria-selected"),"true");
+      assert.equal(await failedColumn.getAttribute("aria-pressed"),"true");
       // Idle updates must not recreate the historical chart selection.
       assert.ok(await page.evaluate(()=>{
         const item=connectorItems.find(x=>x.definition.kind==="twitter");

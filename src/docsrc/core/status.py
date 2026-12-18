@@ -81,6 +81,25 @@ def status(library: Library, actor: Actor, collection: str = "reference") -> dic
           "recovery_required": pending + cleanup + groups + deletions + batches + reviews + stage_cleanup + semantic_intents + transient_cleanup + independent_reviews > 0}
 
 
+def _http_failures(db, collection: str, cutoff: str, response_id: str | None = None) -> list[dict]:
+    return [{"kind":row["kind"],**json.loads(row["failure"])} for row in db.execute("""
+        SELECT json_extract(i.definition,'$.kind') AS kind, f.value AS failure
+        FROM connector_instances i JOIN connector_runtime r ON r.instance_id=i.id
+        JOIN json_each(r.counts,'$.http_failures') f
+        WHERE i.collection=? AND json_extract(f.value,'$.at')>?
+          AND (? IS NULL OR json_extract(f.value,'$.id')=?)
+        ORDER BY json_extract(f.value,'$.at') DESC, json_extract(f.value,'$.id') DESC LIMIT ?
+        """, (collection,cutoff,response_id,response_id,1 if response_id else 50))]
+
+
+def connector_http_failure(library: Library, actor: Actor, collection: str, response_id: str) -> dict | None:
+    actor.require(collection,save=True)
+    if not actor.can_review or not actor.can_manage_identity:
+        raise ValueError("connector error details require owner access")
+    records=_http_failures(library.db,collection,http_failure_cutoff(datetime.now(timezone.utc)),response_id)
+    return records[0] if records else None
+
+
 def operations(library: Library, actor: Actor, collection: str = "reference") -> dict:
     """Bounded summaries of durable work; never expose prepared payloads."""
     health=status(library,actor,collection)
@@ -113,13 +132,7 @@ def operations(library: Library, actor: Actor, collection: str = "reference") ->
              for name,sql in queries.items()}
     now=datetime.now(timezone.utc)
     cutoff=http_failure_cutoff(now)
-    pending["http_failures"]=[{"kind":row["kind"],**json.loads(row["failure"])} for row in db.execute("""
-        SELECT json_extract(i.definition,'$.kind') AS kind, f.value AS failure
-        FROM connector_instances i JOIN connector_runtime r ON r.instance_id=i.id
-        JOIN json_each(r.counts,'$.http_failures') f
-        WHERE i.collection=? AND json_extract(f.value,'$.at')>?
-        ORDER BY json_extract(f.value,'$.at') DESC, json_extract(f.value,'$.id') DESC LIMIT 50
-        """, (collection,cutoff))]
+    pending["http_failures"]=_http_failures(db,collection,cutoff)
     archive_failures={}
     for row in db.execute("""SELECT json_extract(i.definition,'$.kind') AS kind,
             a.job_id,a.source_key,a.status,json_extract(a.state,'$.last_error') AS failure

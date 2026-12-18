@@ -12,7 +12,7 @@ import xml.etree.ElementTree as ET
 
 from docsrc.acquisition.render import plain_html
 from docsrc.acquisition.substack import (
-    GATED_AUDIENCES, KNOWN_AUDIENCES, SubstackAccessError, parse_post, post_endpoint, verify_body,
+    ARCHIVE_LISTING_SIZE, GATED_AUDIENCES, KNOWN_AUDIENCES, SubstackAccessError, parse_post, post_endpoint, verify_body,
 )
 from docsrc.core.commands import Actor, CoreError, IntakeRequest
 from docsrc.core.filesystem import verify
@@ -150,9 +150,9 @@ class SubstackHistory:
         self.collection = definition.collection
         self.host = urlsplit(publication.endpoint).hostname
         self.limit = min(publication.max_article_bytes, definition.budget.bytes)
-        # Provider page size is bounded by the existing configurable item
-        # budget. One extra record verifies continuity of the offset cursor.
-        self.page_size = min(100, definition.budget.items + 1)
+        # Respect the provider limit and the configured item budget. One
+        # extra record verifies continuity of the offset cursor.
+        self.page_size = min(ARCHIVE_LISTING_SIZE, definition.budget.items + 1)
 
     @staticmethod
     def initial_checkpoint():
@@ -232,8 +232,11 @@ class SubstackHistory:
         if not state["pending"]:
             if state.get("pages",0)>=self.publication.archive_max_pages:
                 raise PollBudgetExceeded("Historical publication page limit reached. Increase the maximum archive pages and resume.")
-            url = "https://" + self.host + "/api/v1/archive?" + urlencode(
-                {"sort": "new", "offset": state["offset"], "limit": self.listing_size(state)})
+            query = {"sort": "new"}
+            if state["offset"]:
+                query["offset"] = state["offset"]
+            query["limit"] = self.listing_size(state)
+            url = f"https://{self.host}/api/v1/archive?" + urlencode(query)
             return HistoricalStep(lambda: ("page", self.fetch(url,
                 min(self.publication.max_feed_bytes, self.definition.budget.bytes),
                 authenticated=self.publication.acquisition == "subscriber", listing=True)))

@@ -8,6 +8,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+from docsrc.acquisition.substack import ARCHIVE_QUERY
 
 HTTP_FAILURE_RETENTION = timedelta(hours=24)
 
@@ -59,9 +60,9 @@ def http_failure(error, provider, source_key, lane, at, *, request_url=None, aut
     if provider == "substack":
         if request.path == "/api/v1/archive":
             result["endpoint"] = request.path
-            query = re.fullmatch(r"sort=new&offset=([0-9]{1,16})&limit=([0-9]{1,3})", request.query)
+            query = ARCHIVE_QUERY.fullmatch(request.query)
             if query:
-                result.update(sort="new", offset=int(query[1]), limit=int(query[2]))
+                result.update(sort="new", offset=int(query[1]) if query[1] else 0, limit=int(query[2]))
         elif request.path.startswith("/api/v1/posts/"):
             result["endpoint"] = "/api/v1/posts/{slug}"
         elif request.path == "/feed":

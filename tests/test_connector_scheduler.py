@@ -144,6 +144,9 @@ class SchedulerTest(unittest.TestCase):
             errors=[e for b in second["poll_activity"]["buckets"] for e in b["errors"]]
             self.assertEqual({(e["scope"],e["code"],e["detail"],e["count"]) for e in errors},
                              {("request","http_503","HTTP 503",1),("poll","http_503","HTTP 503",1)})
+            failure=second["last_poll_error"]
+            self.assertEqual({e["response_id"] for e in errors},{failure["response_id"]})
+            self.assertEqual(second["authors"][0]["last_poll_error"],failure)
             self.now+=timedelta(minutes=5)
             scheduler.get=lambda *_:b"not valid XML"
             third=scheduler.poll(LOCAL_OWNER,"reference-rss")
@@ -159,6 +162,7 @@ class SchedulerTest(unittest.TestCase):
             result=scheduler.poll(LOCAL_OWNER,"reference-rss")
             self.assertEqual(counts(result),(3,1,2))
             self.assertEqual(result["failure_count"],0)
+            self.assertIsNone(result["authors"][0]["last_poll_error"])
             self.now=NOW+timedelta(hours=25,minutes=5)
             self.assertEqual(counts(scheduler.list(LOCAL_OWNER)[0]),(0,0,0))
             result=scheduler.poll(LOCAL_OWNER,"reference-rss")
