@@ -63,8 +63,18 @@ fieldset textarea{width:min(100%,620px)}
 .login-brand h1{font-size:28px;margin:0}
 .login-card{max-width:440px;margin:auto;display:grid}
 .login-card label{display:flex;flex-direction:column;align-items:stretch}
-#notification-dock{position:fixed;top:calc(var(--top-height) + 12px);right:12px;width:max-content;max-width:min(360px,calc(100vw - 24px));max-height:45dvh;overflow:auto;z-index:51;display:grid;gap:8px;pointer-events:none;overflow-anchor:none}
+#notification-dock{
+  --notification-top:calc(max(var(--top-height),var(--notification-header-height,0px)) + 12px);
+  position:fixed;top:var(--notification-top);right:12px;width:max-content;max-width:min(360px,calc(100vw - 24px));
+  max-height:calc(100dvh - var(--notification-top) - max(12px,env(safe-area-inset-bottom)));
+  z-index:51;display:flex;flex-direction:column;gap:8px;pointer-events:none;overflow-wrap:anywhere;
+}
+#notification-dock:not(:has(#status:not(:empty),.undo-action,.operation-notice:not([hidden]))){display:none}
 #notification-dock :is(button,a){pointer-events:auto}
+#notification-scroll{min-height:0;overflow:auto;overscroll-behavior:contain;overflow-anchor:none}
+#notification-scroll:focus-visible{outline:var(--focus-ring);outline-offset:var(--focus-offset)}
+#notification-stack{display:grid;gap:8px}
+#notification-pages{display:flex;flex:none;justify-content:flex-end;gap:8px;padding:6px;border:1px solid var(--border);border-radius:9px;background:var(--surface)}
 #notice,.operation-notice{display:flex;align-items:start;gap:14px;border:1px solid var(--border-strong);border-left:3px solid var(--accent);border-radius:9px;background:var(--surface);padding:11px 12px;box-shadow:0 6px 25px #0002}
 #notice{grid-row:1}
 #notice:has(#status:empty){display:none}

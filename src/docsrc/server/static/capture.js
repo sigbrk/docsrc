@@ -227,10 +227,36 @@ function removeNotice(node){
 }
 // Mouse interaction with a transient overlay should not move focus to an
 // element that is about to disappear. Keyboard activation remains supported.
-for(const overlay of [field("notice"),field("undo-actions"),field("operation-notices")])
-  overlay.addEventListener("mousedown",event=>{
-    if(event.target.closest("button")&&event.button===0)event.preventDefault();
-  });
+const notificationDock=field("notification-dock");
+notificationDock.addEventListener("mousedown",event=>{
+  if(event.target.closest("button")&&event.button===0)event.preventDefault();
+});
+const notificationScroll=field("notification-scroll"),notificationStack=field("notification-stack"),
+  notificationPages=field("notification-pages"),earlierNotifications=field("notifications-earlier"),
+  laterNotifications=field("notifications-later");
+function updateNotificationPages(){
+  notificationPages.hidden=notificationStack.scrollHeight<=notificationDock.clientHeight;
+  earlierNotifications.disabled=notificationScroll.scrollTop<=1;
+  laterNotifications.disabled=notificationScroll.scrollTop+notificationScroll.clientHeight>=notificationScroll.scrollHeight-1;
+}
+const notificationResize=new ResizeObserver(updateNotificationPages);
+notificationResize.observe(notificationDock);
+notificationResize.observe(notificationStack);
+notificationScroll.addEventListener("scroll",updateNotificationPages);
+earlierNotifications.onclick=()=>notificationScroll.scrollBy(0,-notificationScroll.clientHeight*.8);
+laterNotifications.onclick=()=>notificationScroll.scrollBy(0,notificationScroll.clientHeight*.8);
+// The text is click-through, so a wheel event there lands on the workspace.
+// Route vertical scrolling inside an overflowing dock to its list.
+window.addEventListener("wheel",event=>{
+  if(notificationPages.hidden||event.ctrlKey||Math.abs(event.deltaX)>=Math.abs(event.deltaY)||
+     notificationScroll.contains(event.target))return;
+  const rect=notificationScroll.getBoundingClientRect();
+  if(event.clientX<rect.left||event.clientX>=rect.right||event.clientY<rect.top||event.clientY>=rect.bottom)return;
+  const mode=event.deltaMode;
+  const unit=mode===WheelEvent.DOM_DELTA_PAGE?notificationScroll.clientHeight:
+    mode===WheelEvent.DOM_DELTA_LINE?parseFloat(getComputedStyle(notificationScroll).lineHeight):1;
+  event.preventDefault();notificationScroll.scrollBy(0,event.deltaY*unit);
+},{passive:false,capture:true});
 
 // Defer irreversible actions; the original fenced request is sent only
 // after the undo window. Pending server mutations survive reloads.
@@ -847,6 +873,7 @@ function renderConnectorHealthTable(panel,pulse,now,openProvider){
     const node=document.createElement("div"),title=append(node,"div","");title.className="status-title";
     const action=connectorProviderButton(title,item.kind,openProvider(item.kind));action.dataset.overviewFocus="connector-"+item.kind;
     const [state,tone]=overviewConnectorState(item,now);badge(title,state,tone);
+    if(state!=="Polling"&&["discovering","admitting"].includes(item.phase))badge(title,"Polling","info");
     const parts=[`${item.active} / ${item.monitored} active`];
     if(item.overdue_sources)parts.push(item.overdue_sources+" overdue");
     if(item.awaiting_intake)parts.push(item.awaiting_intake+" awaiting intake");
@@ -1109,6 +1136,20 @@ field("author-signal-form").onsubmit=report(()=>{
   connectorSignature="";
   field("status").textContent="Author signal thresholds saved.";
 });
+function scheduledPollNotificationKey(){
+  return "docsrc-scheduled-poll-notifications:"+browserSession?.installation;
+}
+function scheduledPollNotificationsEnabled(){
+  try{return !!browserSession?.installation&&localStorage.getItem(scheduledPollNotificationKey())==="true";}
+  catch{return false;}
+}
+field("scheduled-poll-notifications").onchange=report(async()=>{
+  const control=field("scheduled-poll-notifications");
+  try{localStorage.setItem(scheduledPollNotificationKey(),String(control.checked));}
+  catch(error){control.checked=scheduledPollNotificationsEnabled();throw error;}
+  if(control.checked)await refreshConnectors();
+  else removeProgressNotice("scheduled-poll");
+});
 async function settings() {
   const controls=field("staging-limits").querySelectorAll("input,select,button");
   for(const control of controls)control.disabled=true;
@@ -1286,7 +1327,9 @@ async function showPage(page) {
   else if(page==="settings-page"){
     // Routing is browser-local. Initialize synchronously on navigation, not
     // after remote settings calls that may overwrite in-progress edits.
-    loadObsidianRouting();loadGptSubscription();loadAuthorSignal();await settings();
+    loadObsidianRouting();loadGptSubscription();loadAuthorSignal();
+    field("scheduled-poll-notifications").checked=scheduledPollNotificationsEnabled();
+    await settings();
   }
   else if(page==="operations-page")await operations();
 }
@@ -1611,6 +1654,7 @@ function archiveStatus(parent,item,source){
 }
 function syncConnectorProgressNotices(items){
   const seenArchives=new Set();
+  const showScheduled=scheduledPollNotificationsEnabled();
   let scheduled=null;
   for(const item of items){
     const id="poll:"+item.generation,manual=progressNotices.get(id),phase=item.progress||{};
@@ -1618,7 +1662,7 @@ function syncConnectorProgressNotices(items){
     if(polling&&manual?.state==="running"){
       const detail=phase.total==null?"Retrieving provider page…":formatNumber(phase.completed)+" / "+formatNumber(phase.total)+" items processed";
       progressNotice(id,manual.heading.textContent,{detail,value:manual.targets==null?phase.completed:manual.attempted,total:manual.targets??phase.total});
-    }else if(polling&&!connectorBusy.has(item.generation)&&!scheduled)scheduled=item;
+    }else if(showScheduled&&polling&&!connectorBusy.has(item.generation)&&!scheduled)scheduled=item;
     for(const source of item.authors||[]){
       const job=source.archive;
       if(!job)continue;
@@ -2390,6 +2434,7 @@ field("connector-tabs").onkeydown=event=>{
 const connectorNavigationResize=new ResizeObserver(()=>{
   const bar=document.querySelector(".topbar");
   const top=getComputedStyle(bar).position==="sticky"?bar.offsetHeight:0;
+  notificationDock.style.setProperty("--notification-header-height",top+"px");
   for(const [pageId,navId] of [["connectors-page","connector-navigation"],["index-page","index-navigation"]]){
     const page=field(pageId),nav=field(navId);
     page.style.setProperty("--connector-sticky-top",top+"px");
@@ -2733,6 +2778,13 @@ function connectorPollStatus(parent,item,running,focusedStamp=null){
   // the badge; reserve the card border for repeated unresolved active failures.
   section.dataset.persistentError=String(active.some(source=>source.error_code&&source.failure_count>=3));
   badge(heading,state,tone);
+  const progress=item.progress;
+  if(authors&&["discovering","admitting"].includes(progress?.phase)){
+    const source=authors.find(author=>author.author_url===progress.account);
+    const name=source&&(isFeedKind(item.definition.kind)?rssFeedName(source.endpoint):connectorHandle(source));
+    meter(section,name?"Polling "+name:"Polling",progress.completed,progress.total,
+      progress.total==null?"Retrieving provider page…":undefined);
+  }
   const facts=connectorPollTimes({last_success:latest("last_success"),last_attempt:latest("last_attempt")},running);
   if(!authors)facts.push(connectorDue(item,item,running));
   const lags=active.filter(s=>s.coverage_lag_seconds!=null);
@@ -3550,9 +3602,9 @@ function renderConnectorsContent(items,force=false){
 }
 let connectorRefreshBusy=false;
 setInterval(async()=>{
-  if(activePage!=="connectors-page"&&!progressIsActive("poll:")&&!progressIsActive("archive:")&&!progressIsActive("scheduled-poll")||
-      !selectedCollection||document.hidden||sessionSuspended||
-      !connectorKinds.length||connectorRefreshBusy)return;
+  if(!selectedCollection||document.hidden||sessionSuspended||connectorRefreshBusy)return;
+  if(activePage==="connectors-page"? !connectorKinds.length :
+      !scheduledPollNotificationsEnabled()&&!progressIsActive("poll:")&&!progressIsActive("archive:")&&!progressIsActive("scheduled-poll"))return;
   connectorRefreshBusy=true;
   try{await refreshConnectors();}catch{/* retain confirmed status; explicit reload shows service errors */}
   finally{connectorRefreshBusy=false;}

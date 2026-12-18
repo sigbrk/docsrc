@@ -7,9 +7,10 @@
 <p id="trusted-warning" class="connection-warning" hidden>Authentication disabled: every reachable private-network peer has full access.</p>
 <form id="connect" class="card login-card" hidden><h2>Connect to your workspace</h2><label>Access token <input id="token" type="password" required autocomplete="off"></label><button class="primary">Connect</button></form>
 <section id="reconnect-card" class="card login-card" hidden><h2>Workspace connection</h2><p id="reconnect-message" role="status"></p><button id="reconnect" type="button" class="primary">Retry connection</button></section>
-<div id="notification-dock"><div id="undo-actions" aria-label="Pending actions"></div>
+<div id="notification-dock" role="region" aria-label="Notifications"><div id="notification-scroll" role="group" aria-label="Notification list" tabindex="0"><div id="notification-stack"><div id="undo-actions" aria-label="Pending actions"></div>
 <div id="notice"><div class="notice-content"><p role="status" id="status"></p></div><button id="dismiss-status" type="button" aria-label="Dismiss notification">×</button></div>
-<div id="operation-notices" aria-label="Operation notifications"></div></div>
+<div id="operation-notices" aria-label="Operation notifications"></div></div></div>
+<div id="notification-pages" hidden><button id="notifications-earlier" type="button" class="quiet" aria-controls="notification-scroll">Earlier notifications</button><button id="notifications-later" type="button" class="quiet" aria-controls="notification-scroll">More notifications</button></div></div>
 <section id="dashboard" hidden>
 <aside class="sidebar">
 <div class="brand"><span class="brand-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3h9l4 4v14H6z M14 3v5h5 M9 12h7 M9 16h7"/></svg></span><div><strong>Docsrc</strong><span>Research workspace</span></div></div>
@@ -354,7 +355,10 @@
 <label>Minimum resolved items <input id="author-min-resolved" type="number" min="1" max="1000000" step="1" required></label>
 <p class="muted capture-wide">Applies to author filters across connectors and collections in this browser. Only accepted, discarded and set-aside items count as resolved.</p>
 <div class="toolbar capture-wide"><button type="submit">Save thresholds</button></div>
-</form></section><section class="card"><h3>Open notes in Obsidian</h3>
+</form></section><section class="card"><h3>Notifications</h3>
+<label><input id="scheduled-poll-notifications" type="checkbox"> Show scheduled connector poll notifications</label>
+<p class="muted">For debugging in this browser. Poll progress is also available on connector pages.</p>
+</section><section class="card"><h3>Open notes in Obsidian</h3>
 <p class="muted">Optional mapping for this browser and installation. In Obsidian's vault switcher, copy the exact vault ID. If the Docsrc library is inside the vault, enter its path relative to the vault root. Leave the path empty only if the library itself is the vault root.</p>
 <form id="obsidian-routing" class="form-grid">
 <label>Obsidian vault ID <input id="obsidian-vault" maxlength="16" pattern="[0-9a-fA-F]{16}" required placeholder="16-character vault ID" autocomplete="off"></label>

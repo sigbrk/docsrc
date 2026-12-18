@@ -17,6 +17,62 @@ async function waitUntil(check, description, timeout=30000) {
   throw Error("Timed out: "+description);
 }
 
+async function assertNotificationDock(page) {
+  const viewport=page.viewportSize(),dock=page.getByRole("region",{name:"Notifications",exact:true});
+  const scroll=dock.getByRole("group",{name:"Notification list",exact:true});
+  const dismissStatus=dock.getByRole("button",{name:"Dismiss notification",exact:true});
+  if(await dismissStatus.isVisible())await dismissStatus.click();
+  assert.equal(await dock.isHidden(),true);
+  for(const size of [{width:1280,height:900},{width:390,height:740}]){
+    await page.setViewportSize(size);
+    await page.evaluate(()=>{
+      field("status").textContent="Fixture notification";
+      offerUndo("Fixture change",()=>{});
+      for(let i=0;i<4;i++)progressNotice("dock-"+i,"Fixture operation "+i,{value:2,total:3,detail:"Processing the retained sources."});
+    });
+    const cards=dock.locator(".operation-notice:not([hidden])");
+    assert.ok(await dock.evaluate(el=>{
+      const rect=el.getBoundingClientRect(),header=document.querySelector(".topbar");
+      const headerClear=getComputedStyle(header).position!=="sticky"||rect.top>=header.getBoundingClientRect().bottom;
+      const scroll=el.querySelector("#notification-scroll");
+      return headerClear&&rect.height>innerHeight*.45&&rect.bottom<=innerHeight-11&&scroll.scrollHeight<=scroll.clientHeight+1;
+    }),"A stack that fits should stay visible past the middle of the viewport");
+    await dock.getByRole("button",{name:"Undo",exact:true}).click();
+
+    await page.evaluate(()=>{
+      for(let i=4;i<18;i++)progressNotice("dock-"+i,"Fixture operation "+i,{value:2,total:3,detail:"Processing the retained sources."});
+      window.scrollTo(0,140);
+    });
+    const more=dock.getByRole("button",{name:"More notifications",exact:true});
+    await more.waitFor();
+    const pageScroll=await page.evaluate(()=>window.scrollY);
+    const message=cards.first().getByText("Processing the retained sources.",{exact:true});
+    const box=await message.boundingBox();
+    assert.ok(await message.evaluate(el=>{
+      const rect=el.getBoundingClientRect();
+      return !document.elementFromPoint(rect.left+5,rect.top+5)?.closest("#notification-dock");
+    }),"Notification text should leave workspace clicks available");
+    await page.mouse.move(box.x+5,box.y+5);
+    await page.mouse.wheel(0,300);
+    await waitUntil(()=>scroll.evaluate(el=>el.scrollTop>0),"wheel scrolls the notification stack");
+    assert.equal(await page.evaluate(()=>window.scrollY),pageScroll,"Scrolling notifications leaves the workspace in place");
+    const offset=await scroll.evaluate(el=>el.scrollTop);
+    await more.click();
+    assert.ok(await scroll.evaluate((el,offset)=>el.scrollTop>offset,offset),"The overflow control advances the notification list");
+    await scroll.press("End");
+    await waitUntil(()=>scroll.evaluate(el=>el.scrollHeight-el.clientHeight-el.scrollTop<=1),"keyboard scrolls to the last notification");
+    await cards.last().getByRole("button",{name:"Dismiss Fixture operation 17 notification",exact:true}).click();
+    assert.equal(await cards.count(),17);
+    await page.evaluate(()=>{
+      for(let i=0;i<18;i++)removeProgressNotice("dock-"+i);
+    });
+    await dismissStatus.click();
+    assert.equal(await dock.isHidden(),true);
+    await page.evaluate(()=>window.scrollTo(0,0));
+  }
+  await page.setViewportSize(viewport);
+}
+
 // Select a byte notch by its exact accessible value, not a rounded label
 // or positional index that changes when an existing custom value is present.
 async function setByteSlider(input,bytes,display){
@@ -100,6 +156,7 @@ async function assertConnectorPanels(group,watchList){
     }
     if(lan){await page.locator("#lan-warning").waitFor({state:"visible"});assert.equal(await page.evaluate(()=>isSecureContext),false);}
     await page.locator("#overview .overview-health").waitFor();
+    await assertNotificationDock(page);
     assert.deepEqual(await page.evaluate(()=>{
       const now=Date.parse("2026-01-02T00:00:00Z"),day=now-86400000;
       return [shortDate(now-35000,now),shortDate(now-120000,now),shortDate(now-5700000,now),
@@ -1598,6 +1655,20 @@ async function assertConnectorPanels(group,watchList){
       health={...health,enabled:true,lease_until:new Date(Date.now()+600000).toISOString(),
         progress:{phase:"discovering",account:"https://x.com/Fixture"}};
       await twitterRow.getByText("Running",{exact:true}).first().waitFor();
+      const inlinePoll=networkStatus.getByRole("progressbar",{name:"Polling @Fixture",exact:true});
+      await inlinePoll.waitFor();
+      assert.equal(await inlinePoll.getAttribute("value"),null);
+      const scheduledNotice=page.locator("#operation-notices .operation-notice > div > strong").filter({hasText:/^X \/ Twitter polling$/});
+      assert.equal(await scheduledNotice.isVisible(),false);
+      await page.getByRole("button",{name:"Settings",exact:true}).click();
+      const debugPolls=page.getByRole("checkbox",{name:"Show scheduled connector poll notifications"});
+      assert.equal(await debugPolls.isChecked(),false);
+      await debugPolls.check();
+      await scheduledNotice.waitFor();
+      await debugPolls.uncheck();
+      await scheduledNotice.waitFor({state:"hidden"});
+      await page.getByRole("button",{name:"Connectors",exact:true}).click();
+      await inlinePoll.waitFor();
       assert.equal(await twitterRow.getByRole("button",{name:"Connector settings",exact:true}).isEnabled(),true);
       assert.equal(await twitterRow.locator('button[data-author-add="top"]').isEnabled(),true);
       assert.equal(await twitterRow.locator('button[data-author-add="bottom"]').isEnabled(),true);
