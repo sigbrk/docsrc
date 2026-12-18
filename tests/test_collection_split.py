@@ -13,7 +13,7 @@ from docsrc.connectors.scheduler import Scheduler
 from docsrc.core import delivery, semantic_notes
 from docsrc.core.acquisition_group import create_group
 from docsrc.core.catalog import Catalog
-from docsrc.core.collection_split import create_split, preview
+from docsrc.core.collection_split import _split_destination_conflict, create_split, preview
 from docsrc.core.collection_transfer import (
     activate_transfer, commit_transfer, export_transfer, import_transfer, plan_transfer,
 )
@@ -217,10 +217,30 @@ class CollectionSplitTest(unittest.TestCase):
         self.output.mkdir()
         existing = self.output / "existing.txt"
         existing.write_text("Keep this")
-        with self.assertRaisesRegex(Conflict, "Choose an unused name inside an existing folder"):
+        with self.assertRaisesRegex(Conflict, "Choose an unused name inside an existing folder") as raised:
             create_split(self.state, "reference", self.output)
+        self.assertIn(repr(str(self.output.resolve())), str(raised.exception))
         self.assertEqual(list(self.output.iterdir()), [existing])
         self.assertEqual(existing.read_text(), "Keep this")
+
+    def test_destination_case_matching_follows_filesystem(self):
+        with open_installation(self.state) as (source, db):
+            self._save(Library(source, db), "first")
+        occupied = self.root / "Documents"
+        occupied.mkdir()
+        requested = self.root / "documents"
+        if requested.exists():
+            with self.assertRaises(Conflict) as raised:
+                create_split(self.state, "reference", requested)
+            self.assertIn(f"resolves this spelling to {str(occupied.resolve())!r}", str(raised.exception))
+        else:
+            # Exercise the collision diagnostic on case-sensitive test volumes.
+            # An alias is only reported after samefile confirms the match.
+            with patch.object(Path, "samefile", autospec=True, return_value=True):
+                detail = str(_split_destination_conflict(requested))
+            self.assertIn(f"resolves this spelling to {str(occupied)!r}", detail)
+            self.assertEqual(create_split(self.state, "reference", requested)["status"], "ready")
+        self.assertFalse(list(occupied.iterdir()))
 
     def test_cli_plan_stale_selection_and_failed_copy_publish_nothing(self):
         with open_installation(self.state) as (source, db):

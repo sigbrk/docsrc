@@ -439,6 +439,24 @@ def _tallies(db: sqlite3.Connection, collection: str, new_paths: list[str]) -> d
             "pending_deliveries": pending, "audit_records": audit}
 
 
+def _split_destination_conflict(output: Path) -> Conflict:
+    """Describe a collision already reported by the filesystem."""
+    detail = f"split destination {str(output)!r} already exists."
+    alias = None
+    try:
+        for sibling in output.parent.iterdir():
+            if sibling.name == output.name:
+                alias = None
+                break
+            if sibling.name.casefold() == output.name.casefold() and sibling.samefile(output):
+                alias = sibling
+    except OSError:
+        pass  # A lookup failure cannot make an occupied path safe to use.
+    if alias is not None:
+        detail += f" The filesystem resolves this spelling to {str(alias)!r}."
+    return Conflict(detail + " Choose an unused name inside an existing folder and let Docsrc create it.")
+
+
 def create_split(state: Path, collection_name: str | None, output: Path, *,
                  include_native: bool = True, include_legacy: bool = False, authors: tuple[str, ...] = (),
                  confirmed: str | None = None, progress: Callable[[str], None] | None = None) -> dict:
@@ -451,7 +469,7 @@ def create_split(state: Path, collection_name: str | None, output: Path, *,
             ensure_separate(root, output)
         checked_dir(output.parent)
         if os.path.lexists(output):
-            raise Conflict("split folder already exists. Choose an unused name inside an existing folder and let Docsrc create it.")
+            raise _split_destination_conflict(output)
         for parent in output.parents:
             if os.path.lexists(parent / ".docsrc/installation.json") or os.path.lexists(parent / "registry.sqlite3"):
                 raise Conflict("split output cannot be inside an existing installation or managed library")
@@ -528,7 +546,10 @@ def create_split(state: Path, collection_name: str | None, output: Path, *,
                 report["staging_items"] = dest_db.execute("SELECT count(*) FROM stage_candidates").fetchone()[0]
                 report["audit_records"] = dest_db.execute("SELECT count(*) FROM admission_audit").fetchone()[0]
             fsync_dir(staged)
-            output.mkdir(mode=0o700)
+            try:
+                output.mkdir(mode=0o700)
+            except FileExistsError as exc:
+                raise _split_destination_conflict(output) from exc
             try:
                 os.rename(staged, output)
             except BaseException:
