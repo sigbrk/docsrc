@@ -294,7 +294,11 @@ def review(library,actor,collection,candidate_id,revision,request_id,*,dispositi
                                    disposition=disposition,labels=labels,media=media,user_context=user_context))
 
 
-def review_steps(library,actor,collection,candidate_id,revision,request_id,*,disposition="delivery",labels=None,media=None,record_feedback=True,user_context=None):
+class ReviewNeedsAcquisition(Exception):
+    """An independent review needs the I/O lane before it can change state."""
+
+
+def review_steps(library,actor,collection,candidate_id,revision,request_id,*,disposition="delivery",labels=None,media=None,record_feedback=True,user_context=None,allow_acquisition=True):
     """Resolve review with explicit archive and delivery choices.
 
     Reuse the durable acquisition receipt for verified timeline posts.
@@ -346,6 +350,11 @@ def review_steps(library,actor,collection,candidate_id,revision,request_id,*,dis
                         p.provenance.producer!="native-tweet-fetch" for p in stage._packets(row)):
                     raise CoreError("media choice requires a verified native tweet")
             if reacquire or (timeline and row["retrieval"] in ("unacquired","failed","uncertain")):
+                # The HTTP writer can try a prepared save without occupying
+                # the I/O lane. Stop before reserving a retrieval or changing
+                # the revision so the full request can be revalidated there.
+                if not allow_acquisition:
+                    raise ReviewNeedsAcquisition
                 yield from stage.review_steps(actor,acquire,collection,timeline_media=media)
                 revision+=1
     return _review_ready(library,actor,collection,candidate_id,revision,request_id,

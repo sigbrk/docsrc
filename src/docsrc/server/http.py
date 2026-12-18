@@ -26,6 +26,7 @@ from docsrc.core.commands import Actor,CoreError,Conflict,IntegrityError,ReviewC
 from docsrc.core.collections import create_collection,select_collection
 from docsrc.core.deletion import plan_delete,delete,withdraw,withdrawn,plan_batch_delete,delete_batch,MAX_BATCH_SOURCES
 from docsrc.core.staging import Staging
+from docsrc.core.transient import ReviewNeedsAcquisition
 from docsrc.core.status import status,operations,recover_operations,navigation_counts
 from docsrc.core import delivery
 from docsrc.core.metadata_edit import MetadataEdit,correct_metadata
@@ -554,9 +555,12 @@ class Handler(BaseHTTPRequestHandler):
                 action=json.loads(self._buffered_body).get("action")
             except (ValueError,AttributeError):
                 return False
-            # Forward can prepare an unacquired retained timeline before
-            # admission. Its I/O suspension must use the same lane as Save.
-            return action in ("poll","acquire","save_tweet","deliver","archive_only","save_and_forward")
+            if route.startswith("/api/v2/staging/") and action in ("save_tweet","archive_only","save_and_forward"):
+                # Try on the writer against current, authorized candidate
+                # state. Only a save that needs acquisition joins the I/O lane.
+                self._allow_review_acquisition=False
+                return False
+            return action in ("poll","acquire","deliver")
         return False
 
     def _route(self):
@@ -1329,7 +1333,8 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError("independent review does not authorize hosted vision")
                     result=yield from transient.review_steps(lib,actor,collection,match[1],m.revision,m.request_id,
                         disposition={"deliver":"delivery","save_and_forward":"save_and_forward"}.get(m.action,"archive_only"),
-                        labels=m.labels,media=m.media,user_context=m.user_context)
+                        labels=m.labels,media=m.media,user_context=m.user_context,
+                        allow_acquisition=getattr(self,"_allow_review_acquisition",True))
                     self._json(200,result)
                     return
                 if m.labels is not None:
@@ -1401,12 +1406,18 @@ class Handler(BaseHTTPRequestHandler):
             elif not (snapshot_route(self.command,self.path) and self._read_snapshot()):
                 network=self._network_mutation()
                 queued=time.perf_counter()
+                self._writer_wait=0.0
                 def begin():
-                    self._writer_wait=time.perf_counter()-queued
+                    self._writer_wait+=time.perf_counter()-queued
                     return self._route()
                 self._defer_response=True
                 try:
-                    dispatch.call(begin,network=network)
+                    try:
+                        dispatch.call(begin,network=network)
+                    except ReviewNeedsAcquisition:
+                        self._allow_review_acquisition=True
+                        queued=time.perf_counter()
+                        dispatch.call(begin,network=True)
                 finally:
                     self._defer_response=False
                 self._send(*self._prepared_response)

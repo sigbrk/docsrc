@@ -1472,6 +1472,113 @@ serve(Path(sys.argv[1]),port=0,authentication="required")
         self.assertEqual(inline["version_count"],1)
         self.assertIn("Quoted evidence",json.dumps(inline["preview"]["nodes"]))
 
+    def test_prepared_saves_pass_a_stalled_x_poll_and_missing_media_waits(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from docsrc.acquisition.tweet_timeline import fetch_page
+        from docsrc.connectors.base import ScheduleDefinition
+        from docsrc.connectors.scheduler import Scheduler
+        from docsrc.core.commands import ReviewCommand
+        from docsrc.core.staging import Staging
+        from test_twitter_timeline import BEGIN, NOW, PHOTO, node, page
+
+        with open_installation(self.state) as (installation,db):
+            library=Library(installation,db)
+            stage=Staging(library)
+            connector=Scheduler(library).configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",
+                initial_mode="backfill",backfill_days=1,settings={"accounts":[{"author_url":"https://x.com/fixture"}]}))
+            candidates=[]
+            for sid,initial_media in ((71,"none"),(72,"all"),(73,"none")):
+                timeline=page(node(sid,media={"photos":[{"url":PHOTO}]}))
+                request=fetch_page("https://x.com/fixture",begin=BEGIN,end=NOW,include_thread=False,
+                    media=initial_media,get=lambda *_:timeline).items[0].request
+                candidate=stage.stage(LOCAL_OWNER,IntakeRequest(f"stage-{sid}","reference",AdmissionPolicy.STAGE,request))
+                with patch("docsrc.acquisition.tweet.live_http",return_value=PNG):
+                    candidates.append(stage.review(LOCAL_OWNER,ReviewCommand(f"prepare-{sid}",
+                        candidate.candidate_id,candidate.revision,"acquire")))
+
+        (self.state/"fixture-media.png").write_bytes(PNG)
+        launcher="""
+import sys,time
+from pathlib import Path
+from docsrc.acquisition import tweet
+from docsrc.connectors.scheduler import Scheduler
+from docsrc.server.runtime import serve
+state=Path(sys.argv[1])
+def stalled(kind):
+    (state/(kind+"-started")).touch()
+    deadline=time.monotonic()+12
+    while not (state/(kind+"-released")).exists():
+        if time.monotonic()>=deadline:
+            raise AssertionError("fixture timed out: "+kind)
+        time.sleep(.02)
+def fetch_page(self,lease,url,size,host,mutate,*,subscriber=False):
+    assert host=="api.fxtwitter.com" and not subscriber
+    stalled("poll")
+    return b'{"code":200,"results":[],"cursor":{"top":null,"bottom":null}}'
+def fetch_media(url,*,media=False,**kwargs):
+    assert media and url.startswith("https://pbs.twimg.com/media/fixture")
+    with (state/"media-requests").open("a") as requests:
+        requests.write("download\\n")
+    stalled("media")
+    return (state/"fixture-media.png").read_bytes()
+Scheduler._provider_get=fetch_page
+tweet.live_http=fetch_media
+serve(state,0,authentication="required")
+"""
+        self.start(launcher=launcher)
+        self.login()
+
+        def wait_started(kind):
+            marker=self.state/(kind+"-started")
+            deadline=time.monotonic()+5
+            while not marker.exists() and time.monotonic()<deadline:
+                time.sleep(.02)
+            self.assertTrue(marker.exists(),f"{kind} did not start")
+
+        def save(candidate,media,key):
+            path="/api/v2/staging/"+candidate.candidate_id+"/actions"
+            return self.owner_call("POST",path,{"request_id":key,"revision":candidate.revision,
+                                               "action":"archive_only","media":media})
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            poll=pool.submit(self.owner_call,"POST","/api/v2/connectors/"+connector["id"]+"/actions",
+                             {"revision":connector["revision"],"generation":connector["generation"],"action":"poll"})
+            try:
+                wait_started("poll")
+                missing=pool.submit(save,candidates[2],"all","fetch-missing-media")
+                # Each prepared save must finish before the poll is released.
+                text=save(candidates[0],"none","save-prepared-text")
+                local_media=save(candidates[1],"all","save-prepared-media")
+                self.assertEqual([r["status"] for r in (text,local_media)],["promoted","promoted"])
+                self.assertFalse(poll.done())
+                self.assertFalse(missing.done())
+                self.assertFalse((self.state/"media-started").exists())
+                self.assertEqual(len(self.owner_call("GET","/api/v2/library")["items"]),2)
+
+                (self.state/"poll-released").touch()
+                self.assertIsNone(poll.result(timeout=5)["error_code"])
+                wait_started("media")
+                self.assertFalse(missing.done())
+                self.assertEqual(len(self.owner_call("GET","/api/v2/library")["items"]),2)
+                (self.state/"media-released").touch()
+                saved=missing.result(timeout=5)
+                self.assertEqual(saved["status"],"promoted")
+                self.assertEqual(save(candidates[2],"all","fetch-missing-media"),saved)
+            finally:
+                (self.state/"poll-released").touch()
+                (self.state/"media-released").touch()
+        self.assertEqual((self.state/"media-requests").read_text(),"download\n")
+        self.stop()
+        with open_installation(self.state) as (installation,db):
+            library=Library(installation,db)
+            for receipt,count in ((text,0),(local_media,1),(saved,1)):
+                output,=receipt["outputs"]
+                media=[artifact for artifact in library._artifacts(output["version_id"]) if artifact["role"]=="media"]
+                self.assertEqual(len(media),count)
+                for artifact in media:
+                    self.assertEqual(library.read_artifact(LOCAL_OWNER,output["source_id"],output["version_id"],
+                                                           "media",artifact["name"]),PNG)
+
     def test_forward_unacquired_timeline_through_http_service(self):
         from docsrc.acquisition.tweet_timeline import fetch_page
         from docsrc.core import delivery

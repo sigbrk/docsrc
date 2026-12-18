@@ -4630,6 +4630,7 @@ async function openCapturedCandidate(id,state){
 }
 
 let stageOffset=0,stagePending=false,stageGeneration=0,stageListBusy=false,stageActionBusy=false;
+const stageSaves=new Map();
 let stageClassification=null;
 const stageClassificationBusy=()=>!!stageClassification&&stageClassification.phase!=="paused";
 const stageBusy=()=>stageActionBusy||stageClassificationBusy();
@@ -4675,7 +4676,7 @@ function stageQuery(params={}){
 function selectableStage(item){
   const card=stageCards.get(item.candidate_id);
   return ["inbox","filtered"].includes(item.state)&&!awaitingAcquisition(item)&&!undoPending("stage:"+item.candidate_id)
-    &&!card?.row.querySelector(".stage-action-feedback[role=alert]");
+    &&!stageSaves.has(contextDraftKey(item))&&!card?.row.querySelector(".stage-action-feedback[role=alert]");
 }
 function syncStageSelection(){
   if(stageClassification?.phase==="paused"&&stageClassification.scope!==undoScope())stageClassification=null;
@@ -5382,7 +5383,11 @@ async function list(offset=0,refresh=false){
           const old=previous.get(item.candidate_id),same=old&&stageKey(old.item)===stageKey(item);
           const selected=selectedStage.get(item.candidate_id);
           if(selected&&(selected.revision!==item.revision||!selectableStage(item)))selectedStage.delete(item.candidate_id);
-          const card=refresh&&same?old:stageCard(item);
+          // Retain the exact card, controls and progress through a refresh
+          // while its save is acquiring or waiting for a durable receipt.
+          const saving=stageSaves.get(contextDraftKey(item));
+          const card=saving||(refresh&&same?old:stageCard(item));
+          if(saving&&saving!==old)stageFooterResize.observe(card.footer);
           stageCards.set(item.candidate_id,card);rows.push(card.row);
         }
         if(!appendPage)for(const [id,card] of previous)
@@ -5619,7 +5624,6 @@ function reviewStatusText(item,action){
 }
 async function showStageActionFailure(card,item,action,label,error,feedback,message,controls){
   feedback.setAttribute("role","alert");
-  field("status").textContent="";
   selectedStage.delete(item.candidate_id);
   const check=card.row.querySelector(".stage-select input");
   if(check)check.checked=false;
@@ -5643,24 +5647,30 @@ async function showStageActionFailure(card,item,action,label,error,feedback,mess
   button(actions,"Inspect operations",()=>showPage("operations-page"),"quiet");
 }
 async function runStageAction(card,item,action,label,key,media=null,labels=null){
-  if(!contextAllowsAction(action,[item]))return;
-  const draftKey=contextDraftKey(item),userContext=forwardingAction(action,item)?stageUserContext(item):null;
+  const scope=undoScope(),id=item.candidate_id,draftKey=contextDraftKey(item);
+  if(stageSaves.has(draftKey)||undoPending("stage:"+id)||!contextAllowsAction(action,[item]))return;
   if(action==="discard"){queueStageDiscard([item]);return;}
   if(stageBusy())return;
+  const userContext=forwardingAction(action,item)?stageUserContext(item):null;
   const hosted=action==="acquire"&&!!item.input?.vision_model;
   if(hosted&&!confirm("Authorize hosted vision for this candidate (one paid call per configured model, including fallbacks)?"))return;
-  stageActionBusy=true;syncStageSelection();
-  const controls=[...card.row.querySelectorAll("button,input,select,textarea")];
+  const saving=["archive_only","save_tweet","promote","save_and_forward"].includes(action);
+  if(saving){stageSaves.set(draftKey,card);selectedStage.delete(id);}
+  else stageActionBusy=true;
+  syncStageSelection();
+  const controls=[...card.row.querySelectorAll("button,input,select,textarea")].filter(control=>!control.disabled);
   for(const c of controls)c.disabled=true;
   card.row.querySelector(".stage-action-feedback")?.remove();
   const feedback=append(card.row,"div","");feedback.className="stage-action-feedback";feedback.setAttribute("role","status");
   const progress=meter(feedback,label+" in progress",0,null);
   const detail=action==="promote"?"Saving to library…":action==="acquire"?"Acquiring content…":label+" in progress…";
   const message=quietText(feedback,detail);
-  progressNotice("stage-action",label,{detail});
-  let failed=false;
+  const notice="stage-action-"+key;
+  progressNotice(notice,label,{detail,scope});
+  let failed=false,saved=false;
   try{
     const receipt=await reviewAction(item,action,hosted,key,media,labels,userContext);
+    if(scope!==undoScope())return;
     if(["save_tweet","promote","archive_only"].includes(action)){
       if(receipt.status!=="promoted")throw Error("Save not confirmed; inspect current candidate state.");
       savedNotice("Saved to library.",receipt.outputs);
@@ -5678,17 +5688,33 @@ async function runStageAction(card,item,action,label,key,media=null,labels=null)
         action==="filter"?"Restored to Inbox.":"Moved to Set aside.",{undo:true});
     }else field("status").textContent=label+" completed.";
     stageContextDrafts.delete(draftKey);
-    if(activePage==="staging-page")await list(stageOffset,true);
-    feedback.remove();
+    if(saving){
+      saved=true;
+      preserveViewport(()=>{
+        if(stageCards.get(id)===card)stageCards.delete(id);
+        stageFooterResize.unobserve(card.footer);card.row.remove();
+      });
+    }else{
+      if(activePage==="staging-page")await list(stageOffset,true);
+      feedback.remove();
+    }
   }catch(error){
     failed=true;
     progress.remove();
-    await showStageActionFailure(card,item,action,label,error,feedback,message,controls);
+    removeProgressNotice(notice);
+    if(scope===undoScope()){
+      if(activePage!=="staging-page"||!card.row.isConnected)field("status").textContent=label+" not confirmed: "+error.message;
+      if(card.row.isConnected)await showStageActionFailure(card,item,action,label,error,feedback,message,controls);
+    }
   }finally{
-    stageActionBusy=false;
-    removeProgressNotice("stage-action");
+    if(saving)stageSaves.delete(draftKey);else stageActionBusy=false;
+    removeProgressNotice(notice);
     progress.remove();
     if(!failed)for(const c of controls)c.disabled=false;
+    if(saved&&scope===undoScope()){
+      void refreshNavigationCounts(true);
+      if(activePage==="staging-page")void list(stageOffset,true).catch(()=>{});
+    }
     syncStageSelection();
   }
 }

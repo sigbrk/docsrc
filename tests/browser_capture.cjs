@@ -130,6 +130,65 @@ async function assertConnectorFilters(group,plural){
   assert.equal(await cards.count(),total);
 }
 
+async function assertIndependentStagingSaves(page){
+  const ids=["2".repeat(32),"3".repeat(32)];
+  const items=new Map(ids.map((candidate_id,i)=>{
+    const url="https://x.com/fixture/status/"+(50+i);
+    const tweet_preview={author:"Save fixture",handle:"fixture",url,text:"Post "+(i+1),has_media:i===1};
+    return [candidate_id,{candidate_id,revision:1,state:"inbox",retrieval:"ready",
+      tweet_preview,input:{locator:url,profile:"tweet"},outputs:[]}];
+  }));
+  const posts=[];
+  let releaseSave,releaseRefresh,holdRefresh=false,refreshes=0;
+  const pendingSave=new Promise(resolve=>{releaseSave=resolve;});
+  const pendingRefresh=new Promise(resolve=>{releaseRefresh=resolve;});
+  const pattern=/\/collections\/reference\/staging(?:\?|\/[23]{32}(?:\/actions)?$)/;
+  await page.route(pattern,async route=>{
+    const url=new URL(route.request().url()),id=url.pathname.split("/").at(-1);
+    if(id==="actions"){
+      const candidate=url.pathname.split("/").at(-2);
+      const {action,revision,media}=route.request().postDataJSON();
+      posts.push({candidate,action,revision,media});
+      if(candidate===ids[0])await pendingSave;
+      items.delete(candidate);
+      return route.fulfill({json:{status:"promoted",revision:2,outputs:[]}});
+    }
+    if(id!=="staging")return route.fulfill({json:items.get(id)});
+    if(holdRefresh){refreshes++;await pendingRefresh;}
+    return route.fulfill({json:{items:[...items.values()],total:items.size,next_offset:null,
+      capacity:{items:items.size,max_items:1000,bytes:0,max_bytes:1048576,overflow_policy:"reject"}}});
+  });
+  try{
+    await page.getByRole("button",{name:"Staging",exact:true}).click();
+    const [first,second]=ids.map(id=>page.locator('#results .stage-card[data-candidate="'+id+'"]'));
+    const firstSave=first.getByRole("button",{name:"Save",exact:true});
+    const secondSave=second.getByRole("button",{name:"Save + media",exact:true});
+    await secondSave.waitFor();
+    await firstSave.click();
+    await waitUntil(()=>posts.length===1,"first save is waiting for confirmation");
+    assert.equal(await firstSave.isDisabled(),true);
+    assert.equal(await secondSave.isEnabled(),true);
+    assert.equal(await second.getByRole("checkbox").isEnabled(),true);
+
+    await page.getByRole("button",{name:"Overview",exact:true}).click();
+    await page.getByRole("region",{name:"Notifications",exact:true}).getByRole("button",{name:"Dismiss Save notification"}).waitFor();
+    await page.getByRole("button",{name:"Staging",exact:true}).click();
+    await first.getByRole("progressbar").waitFor();
+    assert.equal(await firstSave.isDisabled(),true);
+
+    holdRefresh=true;releaseSave();
+    await waitUntil(()=>refreshes>0,"confirmed save starts a background refresh");
+    await first.waitFor({state:"detached"});
+    await secondSave.click();
+    await second.waitFor({state:"detached"});
+    assert.deepEqual(posts,ids.map((candidate,i)=>({candidate,action:"archive_only",revision:1,media:i?"all":"none"})));
+    releaseRefresh();
+    await page.locator("#results").getByText(/Inbox is empty/).waitFor();
+  }finally{
+    releaseSave();releaseRefresh();await page.unroute(pattern);
+  }
+}
+
 (async () => {
   const lan=process.argv.includes("--lan")?Object.values(os.networkInterfaces()).flat().find(x=>{
     if(!x||x.family!=="IPv4"||x.internal)return false;
@@ -2848,6 +2907,7 @@ async function assertConnectorFilters(group,plural){
       for(const pattern of [stagingPattern,tweetDetailPattern,tweetActionPattern,parentPattern,imagePattern,imageGetPattern,librarySearchPattern,versionsPattern,versionPreviewPattern,suggestionsPattern,missingPattern,missingParentPattern,forwardPattern])
         await page.unroute(pattern);
     }
+    await assertIndependentStagingSaves(page);
     const pubmedFile=path.join(root,"pubmed-panels.json");
     fs.writeFileSync(pubmedFile,JSON.stringify({kind:"pubmed",collection:"reference",settings:{query:"synthetic panel fixture"}}));
     cli("connectors","configure",pubmedFile);
