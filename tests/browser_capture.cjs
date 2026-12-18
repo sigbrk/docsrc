@@ -100,6 +100,15 @@ async function assertConnectorPanels(group,watchList){
     }
     if(lan){await page.locator("#lan-warning").waitFor({state:"visible"});assert.equal(await page.evaluate(()=>isSecureContext),false);}
     await page.locator("#overview .overview-health").waitFor();
+    assert.deepEqual(await page.evaluate(()=>{
+      const now=Date.parse("2026-01-02T00:00:00Z"),day=now-86400000;
+      return [shortDate(now-35000,now),shortDate(now-120000,now),shortDate(now-5700000,now),
+        shortDate(day+1000,now),shortDate(day,now)===absoluteDate(day),shortDate(now+1000,now)===absoluteDate(now+1000)];
+    }),["35 sec ago","2 min ago","1 h 35 min ago","23 h 59 min ago",true,true]);
+    const updatedOverview=page.locator("#overview-updated time");
+    await updatedOverview.waitFor();
+    assert.ok(await updatedOverview.getAttribute("title"));
+    await waitUntil(()=>updatedOverview.textContent().then(text=>/sec ago/.test(text)),"relative timestamp ticks without refreshing the page");
     assert.equal(await page.locator("#overview pre").count(),0);
     assert.equal(await page.locator("#overview .overview-intake-strip [data-metric]").count(),6);
     assert.equal(await page.locator("#overview .overview-chart").count(),3);
@@ -287,6 +296,7 @@ async function assertConnectorPanels(group,watchList){
     await lifetimePeriod.waitFor();
     assert.equal(await lifetimePeriod.getAttribute("aria-pressed"),"true");
     assert.equal(await collectionActivity.locator(".intake-strip").count(),1);
+    assert.equal(await collectionActivity.locator('[data-metric="awaiting_intake"] strong').textContent(),"0");
     assert.equal(await connectorChart.count(),0);
     const providerHealth=collectionActivity.locator(".overview-connector-table");
     await providerHealth.getByRole("button",{name:"YouTube",exact:true}).waitFor();
@@ -447,7 +457,7 @@ async function assertConnectorPanels(group,watchList){
     await page.getByRole("button",{name:"Sources",exact:true}).click();
     const source=page.locator("#sources-page .source-directory-card").filter({has:page.getByRole("heading",{name:"@Fixture1",exact:true})});
     await source.getByRole("link",{name:"https://www.youtube.com/@Fixture1",exact:true}).waitFor();
-    assert.equal(await source.locator(".source-routing-badge").count(),0,"Removed endpoints have no current routing policy");
+    assert.equal(await source.locator(".source-routing-badge").count(),1,"A monitored endpoint shows its routing policy");
     await source.getByRole("button",{name:"Connector settings",exact:true}).click();
     await firstChannel.waitFor();
     await waitUntil(()=>firstChannel.getByRole("button",{name:"Edit",exact:true}).evaluate(el=>document.activeElement===el),
@@ -571,6 +581,7 @@ async function assertConnectorPanels(group,watchList){
     assert.equal(await remainingSource.getByRole("img",{name:"YouTube",exact:true}).count(),0);
     await page.locator("#source-directory-status").selectOption("removed");
     await source.getByRole("link",{name:"https://www.youtube.com/@Fixture1",exact:true}).waitFor();
+    assert.equal(await source.locator(".source-routing-badge").count(),0,"Removed endpoints have no current routing policy");
     assert.equal(await source.getByRole("link",{name:"https://temporary.example/feed",exact:true}).count(),0,
       "Historical mappings remain accessible only with the corresponding status filter");
     await page.locator("#source-directory-status").selectOption("tracked");
@@ -943,12 +954,31 @@ async function assertConnectorPanels(group,watchList){
     await page.locator("#connector-classifier").waitFor();
     const schedulerStatus=page.locator("#connector-scheduler-status");
     await schedulerStatus.getByText("Scheduler",{exact:true}).waitFor();
-    const xQuota=schedulerStatus.locator(":scope > div").filter({hasText:"X / Twitter history"});
-    await xQuota.getByText("10% base share · 12/h",{exact:true}).waitFor();
+    const xQuota=schedulerStatus.locator(".scheduler-provider-quota").filter({has:page.getByRole("heading",{name:"X / Twitter requests",exact:true})});
+    await xQuota.getByText("12 requests per hour (10%)",{exact:true}).waitFor();
+    await xQuota.getByText("120 combined requests per hour",{exact:true}).waitFor();
+    await xQuota.getByText("Live requests this hour",{exact:true}).waitFor();
     await xQuota.getByRole("button",{name:"Edit archive quota",exact:true}).click();
     const xQuotaDialog=page.getByRole("dialog",{name:"X / Twitter archive quota"});
-    await xQuotaDialog.getByText("Live polling has priority. X history can use its base share and unused live request slots.",{exact:true}).waitFor();
+    await xQuotaDialog.getByText(/Live monitoring continues within provider limits/).waitFor();
     await xQuotaDialog.getByRole("button",{name:"Cancel",exact:true}).click();
+    const overviewPath="**/collections/reference/overview";
+    await page.route(overviewPath,async route=>{
+      const response=await route.fetch(),data=await response.json();
+      data.activity.connectors=data.activity.connectors.map(item=>item.kind==="twitter"?{
+        ...item,enabled:true,failed_sources:2,failure_count:3}:item);
+      await route.fulfill({response,json:data});
+    });
+    try{
+      await page.getByRole("button",{name:"Overview",exact:true}).click();
+      const attention=page.locator('#overview .overview-alert[data-provider="twitter"]');
+      const provider=attention.getByRole("button",{name:"X / Twitter",exact:true});
+      await provider.waitFor();
+      assert.equal(await provider.locator(".source-platform-icon").count(),1);
+      await provider.click();
+      assert.equal(await twitterTab.getAttribute("aria-selected"),"true");
+      await overviewTab.click();
+    }finally{await page.unroute(overviewPath);}
     // Finder remains available from the collection-only overview.
     await sourceFinder.fill("Alt Fixture");
     await finderMatches.getByRole("option").filter({hasText:"X / Twitter"}).click();
@@ -1498,7 +1528,7 @@ async function assertConnectorPanels(group,watchList){
       await hourDetail.getByText("No errors recorded in this slot.",{exact:true}).waitFor();
       assert.ok((await busyAuthor.locator(".connector-author-error").textContent()).includes("Provider returned an invalid or incomplete page."));
       assert.equal(await networkStatus.locator(".connector-last-error").count(),0);
-      assert.equal(await networkStatus.locator(".connector-facts").getByText(await page.evaluate(s=>shortDate(s),stamp),{exact:true}).count(),1);
+      assert.equal(await networkStatus.locator('.connector-facts time[datetime="'+stamp+'"]').count(),1);
       health={...health,provider_backoff_until:new Date(Date.now()+120000).toISOString(),
         authors:health.authors.map(a=>({...a,enabled:a.error_code?false:a.enabled}))};
       await networkStatus.getByText("Provider backoff",{exact:true}).waitFor();
@@ -1639,7 +1669,16 @@ async function assertConnectorPanels(group,watchList){
     try{
       await page.locator("#capture-feedback progress").waitFor();
       assert.equal(await page.locator("#capture-submit").isDisabled(),true);
-      await page.locator("#notice-progress").waitFor();
+      const ongoingCapture=page.locator("#operation-notices .operation-notice").filter({has:page.getByText("Capture",{exact:true})});
+      await ongoingCapture.locator("progress").waitFor();
+      assert.equal(await ongoingCapture.locator("progress").getAttribute("value"),null);
+      await page.getByRole("button",{name:"Operations",exact:true}).click();
+      await ongoingCapture.locator("progress").waitFor();
+      await ongoingCapture.getByRole("button",{name:"Dismiss Capture notification"}).click();
+      await ongoingCapture.waitFor({state:"hidden"});
+      await page.getByRole("button",{name:"Capture",exact:true}).click();
+      await page.locator("#capture-feedback progress").waitFor();
+      assert.equal(await ongoingCapture.isHidden(),true);
     }finally{releaseCapture();}
     await submitted;
     await page.unroute(capturePattern);
