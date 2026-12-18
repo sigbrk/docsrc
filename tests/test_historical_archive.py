@@ -299,38 +299,38 @@ class ArchiveTest(unittest.TestCase):
             self.assertEqual(cookie.call_count,2)
             self.assertEqual(get.call_count,2)
 
-    def test_resume_old_offset_checkpoint_after_substack_rejects_page_two(self):
-        first_page=[self.entry(100+i,f"saved-{i}","everyone",i+1) for i in range(12)]
-        self.archive_records=[*first_page,self.entry(41,"free","everyone",13)]
+    def test_restart_old_offset_archive_reuses_saved_article(self):
+        self.archive_records=[self.entry(41,"free","everyone",1)]
         with open_installation(self.state) as (i, db):
             s=self.scheduler(Library(i,db))
             item=self.configure(s,subscriber=False)
             s.poll(LOCAL_OWNER,item["id"])
             self.action(s,s.list(LOCAL_OWNER)[0],"archive_start")
+            self.step(s,0)
+            self.assertEqual(self.step(s)["counts"]["saved"],1)
             row=s.archives.row(item["id"],A)
             state=json.loads(row["state"])
-            for key in ("cursor","seen"):
+            for key in ("cursor","seen","exhausted","last_listing"):
                 state.pop(key)
-            state.update(offset=11,overlap=first_page[-1]["id"],pages=1,
-                         last_error={"code":"http_400","detail":"HTTP 400"},
-                         counts={"saved":12,"existing":0,"skipped":0})
+            state.update(offset=0,overlap=41,last_error={"code":"http_400","detail":"HTTP 400"})
             with db:
                 db.execute("UPDATE connector_archives SET status='paused',state=? WHERE job_id=?",
                            (json.dumps(state),row["job_id"]))
             self.calls.clear()
             self.action(s,s.list(LOCAL_OWNER)[0],"archive_resume")
             job=self.step(s,0)
-            self.assertEqual((job["status"],job["pending"],job["counts"]["saved"]),("running",0,12))
+            self.assertEqual((job["status"],job["counts"]["saved"]),("paused",1))
+            self.assertIn("Cancel the archive and start Archive history again",job["last_error"]["detail"])
+            self.assertEqual(self.calls,[])
             self.assertEqual(job["job_id"],row["job_id"])
-        with open_installation(self.state) as (i, db):
-            s=self.scheduler(Library(i,db))
+            self.action(s,s.list(LOCAL_OWNER)[0],"archive_cancel")
+            self.action(s,s.list(LOCAL_OWNER)[0],"archive_start")
             self.assertEqual(self.step(s)["pending"],1)
             self.step(s)
             completed=self.step(s)
-            self.assertEqual(completed["status"],"completed",completed)
-            self.assertEqual(completed["counts"],{"saved":13,"existing":0,"skipped":0})
-        listing=HOME+"/api/v1/archive?sort=new"
-        self.assertEqual(self.calls,[listing,listing+"&cursor=after%3A111",HOME+"/api/v1/posts/free"])
+            self.assertEqual(completed["status"],"completed")
+            self.assertEqual(completed["counts"],{"saved":0,"existing":1,"skipped":0})
+            self.assertEqual(self.calls,[HOME+"/api/v1/archive?sort=new"])
 
     def test_http_errors_show_bounded_details_and_expire(self):
         from docsrc.connectors.http_diagnostics import expire_connector_diagnostics

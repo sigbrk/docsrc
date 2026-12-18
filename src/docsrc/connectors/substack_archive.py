@@ -233,18 +233,14 @@ class SubstackHistory:
             state["oldest_at"] = entry["date"]
 
     def prepare(self, state):
+        if "cursor" not in state or state.get("resume_after") is not None:
+            raise SubstackAccessError("This archive uses an older Substack checkpoint. Cancel the archive and start Archive history again to reuse already saved articles.")
         if not state["pending"]:
             if state.get("buffered") or state.get("exhausted"):
                 self.queue_batch(state)
                 return None
             if state.get("pages",0)>=self.publication.archive_max_pages:
                 raise PollBudgetExceeded("Historical publication page limit reached. Increase the maximum archive pages and resume.")
-            if "offset" in state:
-                # Older jobs discarded nextCursor. Replay listings to find
-                # the last consumed row without repeating any article intake.
-                state.update(cursor=None, seen=[], resume_after=state.pop("overlap", None))
-                state.pop("offset")
-                state.pop("empty_overlap", None)
             url = archive_listing_url(self.host, state["cursor"])
             return HistoricalStep(lambda: ("page", self.fetch(url,
                 min(self.publication.max_feed_bytes, self.definition.budget.bytes),
@@ -296,15 +292,6 @@ class SubstackHistory:
             if ((cursor is not None and (not page or fingerprint(cursor) in seen))
                     or (page and identity == state.get("last_listing"))):
                 raise SubstackAccessError("Publication archive pagination did not advance. Resume to retry, or cancel and start again.")
-            if (marker := state.get("resume_after")) is not None:
-                match = next((index for index, entry in enumerate(page) if entry["id"] == marker), None)
-                if match is not None:
-                    page = page[match + 1:]
-                    state.pop("resume_after")
-                elif cursor is None:
-                    raise SubstackAccessError("The saved archive checkpoint could not be found. Cancel and start archival again to reuse already saved articles.")
-                else:
-                    page = []
             pages = state["pages"] + 1
             anchor = datetime.fromisoformat(state["anchor"])
             state.update(cursor=cursor, seen=seen, last_listing=identity, pages=pages, exhausted=cursor is None,
