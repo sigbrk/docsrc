@@ -133,23 +133,48 @@ async function assertConnectorFilters(group,plural){
 async function assertArchiveHttpInspector(page,publication){
   const at=new Date().toISOString(),id="4".repeat(32);
   const statusPath="**/collections/reference/connectors/status",opsPath="**/collections/reference/operations";
+  let recorded=false,jobId;
+  const failure=()=>({code:"http_400",detail:"HTTP 400",...(recorded?{at,response_id:id,phase:"request"}:{})});
   await page.route(statusPath,async route=>{
     const response=await route.fetch(),json=await response.json();
-    const source=json.items.find(item=>item.definition.kind==="substack")?.authors[0];
-    if(source?.archive)Object.assign(source.archive,{status:"paused",
-      last_error:{code:"http_400",detail:"HTTP 400",at,response_id:id}});
+    const substack=json.items.find(item=>item.definition.kind==="substack"),source=substack?.authors[0];
+    if(source?.archive){
+      jobId=source.archive.job_id;
+      Object.assign(source.archive,{status:"paused",last_error:failure()});
+      if(recorded){
+        const slot=substack.poll_activity.buckets.at(-1);
+        slot.archive_errors=1;
+        slot.errors.push({...failure(),scope:"archive",job_id:jobId,author_key:source.author_url,count:1});
+      }
+    }
     await route.fulfill({response,json});
   });
   await page.route(opsPath,async route=>{
     const response=await route.fetch(),json=await response.json();
-    json.operations.http_failures=[{id,at,kind:"substack",lane:"archive",status:400,host:"fixture.substack.com",
+    json.operations.archive_failures=[{...failure(),kind:"substack",job_id:jobId,
+      author_key:"https://fixture.substack.com/feed",state:"paused"}];
+    json.operations.http_failures=recorded?[{id,at,kind:"substack",lane:"archive",status:400,host:"fixture.substack.com",
       source:"fixture.substack.com",endpoint:"/api/v1/archive",offset:0,limit:100,sort:"new",
-      subscriber_request:true,content_type:"application/json"}];
+      subscriber_request:true,content_type:"application/json"}]:[];
     await route.fulfill({response,json});
   });
   try{
     await page.evaluate(()=>refreshConnectors());
+    const errors=page.locator('[data-connector-kind="substack"] .connector-activity-detail');
+    await errors.getByRole("heading",{name:"Unresolved archive errors",exact:true}).waitFor();
     await publication.getByRole("button",{name:/HTTP 400/}).click();
+    const legacy=page.getByRole("dialog",{name:"Historical archival error details",exact:true});
+    await legacy.getByText("Unavailable for this failure",{exact:true}).waitFor();
+    await legacy.getByText("Paused",{exact:true}).waitFor();
+    await legacy.getByRole("button",{name:"Close",exact:true}).click();
+    await page.locator("#http-response-errors").getByRole("button",{name:/HTTP 400/}).waitFor();
+
+    recorded=true;
+    await page.getByRole("button",{name:"Connectors",exact:true}).click();
+    await page.getByRole("tab",{name:"Substack",exact:true}).click();
+    await page.evaluate(()=>refreshConnectors());
+    await errors.getByText(/1 archive error/).first().waitFor();
+    await errors.getByRole("button",{name:/HTTP 400/}).click();
     const dialog=page.getByRole("dialog",{name:"HTTP 400 response details",exact:true});
     await dialog.waitFor();
     await dialog.getByText("GET fixture.substack.com/api/v1/archive",{exact:true}).waitFor();
@@ -1658,7 +1683,7 @@ async function assertArchiveHttpInspector(page,publication){
       assert.ok(!(await networkStatus.textContent()).includes("Transport outcomes"));
       assert.ok(!(await metrics.textContent()).includes("excluding replays"));
       const activityChart=networkStatus.locator(".connector-activity");
-      await activityChart.getByText("Discovery requests · last 24h",{exact:true}).waitFor();
+      await activityChart.getByText("Connector activity · last 24h",{exact:true}).waitFor();
       const chartTotals=activityChart.locator(".connector-activity-totals");
       assert.equal(await chartTotals.getByText("8 requests OK",{exact:true}).count(),1);
       assert.equal(await chartTotals.getByText("3 failed requests",{exact:true}).count(),1);

@@ -22,14 +22,15 @@ def current_http_reference(error, now):
     return error
 
 
-def expire_http_failures(db, now):
+def expire_connector_diagnostics(db, now):
     cutoff = http_failure_cutoff(now)
     with db:
-        db.execute("""UPDATE connector_runtime AS runtime SET counts=json_set(counts,'$.http_failures',json((
-            SELECT json_group_array(json(f.value)) FROM json_each(runtime.counts,'$.http_failures') f
-            WHERE json_extract(f.value,'$.at')>?)))
-            WHERE EXISTS (SELECT 1 FROM json_each(runtime.counts,'$.http_failures') f
-                WHERE json_extract(f.value,'$.at')<=?)""", (cutoff,cutoff))
+        for path in ("$.http_failures","$.poll_activity.archive_errors"):
+            db.execute("""UPDATE connector_runtime AS runtime SET counts=json_set(counts,?,json((
+                SELECT json_group_array(json(f.value)) FROM json_each(runtime.counts,?) f
+                WHERE json_extract(f.value,'$.at')>?)))
+                WHERE EXISTS (SELECT 1 FROM json_each(runtime.counts,?) f
+                    WHERE json_extract(f.value,'$.at')<=?)""", (path,path,cutoff,path,cutoff))
 
 
 def http_failure(error, provider, source_key, lane, at, *, request_url=None, authenticated=None):

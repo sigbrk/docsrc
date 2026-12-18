@@ -23,7 +23,7 @@ from docsrc.core.commands import CoreError,Conflict
 from docsrc.acquisition.model_download import model_download_consent
 from docsrc.core.collections import local_installation_actor
 from docsrc.connectors.scheduler import Scheduler,LeaseLost
-from docsrc.connectors.http_diagnostics import expire_http_failures
+from docsrc.connectors.http_diagnostics import expire_connector_diagnostics
 from docsrc.core.filesystem import fsync_dir,write_new
 from docsrc.core.installation import open_installation, require_migration_ready
 from docsrc.core.library import Library
@@ -261,7 +261,7 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
                 if time.monotonic()>=next_maintenance:
                     from docsrc.core.transient import maintain
                     try:
-                        expire_http_failures(db,scheduler.clock())
+                        expire_connector_diagnostics(db,scheduler.clock())
                     except sqlite3.Error:
                         pass  # Reads enforce expiry even if maintenance must retry.
                     for row in db.execute("SELECT id FROM collections").fetchall():

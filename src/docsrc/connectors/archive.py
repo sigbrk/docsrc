@@ -348,7 +348,8 @@ class ArchiveManager:
             scope = row["collection"]
             worker = Actor("archive-" + row["job_id"], frozenset({scope}), can_save=True, can_manage_identity=True)
             provider_failure=False
-            response=None
+            response=failure=None
+            phase="preparation"
             try:
                 self.scheduler._owner(actor, scope)
                 self.library.recover()
@@ -367,6 +368,7 @@ class ArchiveManager:
                     # Bounded provider requests or shared producer rendering
                     # run off the writer; subscriber credentials stay local.
                     try:
+                        phase="request"
                         result = yield IO(task.work)
                     except Exception as error:
                         provider_failure=task.provider_request
@@ -377,6 +379,7 @@ class ArchiveManager:
                         return None
                     self.scheduler._owner(actor, scope)
                     self.library.require_promotion_fence(scope)
+                    phase="processing"
                     adapter.accept(state, result)
                 if not self.matches(row):
                     return None
@@ -400,11 +403,13 @@ class ArchiveManager:
                           if code in {"conflict","reconciliation_required","admission_blocked"} else
                           "Archive could not safely continue. Check the source and resume.")
                 instant=self.clock()
-                state["last_error"] = {"at":stamp(instant), "code": code, "detail": _poll_error_detail(error) or (str(error) if isinstance(error, (PollBudgetExceeded, TwitterArchiveError, TimelinePaginationStalled)) else advice)}
+                failure = {"at":stamp(instant), "code":code, "phase":phase,
+                           "detail":_poll_error_detail(error) or (str(error) if isinstance(error, (PollBudgetExceeded, TwitterArchiveError, TimelinePaginationStalled)) else advice)}
                 if provider_failure:
                     response=http_failure(error,definition.kind,row["source_key"],"archive",stamp(instant))
                     if response:
-                        state["last_error"]["response_id"]=response["id"]
+                        failure["response_id"]=response["id"]
+                state["last_error"]=failure
                 state.pop("waiting_for_quota",None)
                 transient = isinstance(error, (NetworkFailure, OSError)) and not isinstance(error, HTTPError) and not local_io
                 transient = transient or isinstance(error, HTTPError) and (error.code in (408,429) or 500 <= error.code <= 599)
@@ -434,8 +439,8 @@ class ArchiveManager:
             if self.matches(row):
                 state["last_step_at"]=stamp(self.clock())
                 with self.db:
-                    if response:
-                        self.scheduler.record_archive_http_failure(row["instance_id"],response,instant)
+                    if failure:
+                        self.scheduler.record_archive_failure(row["instance_id"],row["source_key"],row["job_id"],failure,response,instant)
                     self.db.execute("""UPDATE connector_archives SET status=?,due_at=?,state=?
                         WHERE instance_id=? AND source_key=? AND job_id=? AND revision=?""",
                         (status, due, encoded(state), row["instance_id"], row["source_key"], row["job_id"], row["revision"]))

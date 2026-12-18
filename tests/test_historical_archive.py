@@ -282,7 +282,7 @@ class ArchiveTest(unittest.TestCase):
             self.assertEqual(get.call_count,1)
 
     def test_http_errors_show_bounded_details_and_expire(self):
-        from docsrc.connectors.http_diagnostics import expire_http_failures
+        from docsrc.connectors.http_diagnostics import expire_connector_diagnostics
         from docsrc.core.status import operations
 
         started=datetime.now(timezone.utc)
@@ -303,7 +303,14 @@ class ArchiveTest(unittest.TestCase):
                 job=self.step(scheduler,0)
                 read.assert_not_called()
             self.assertEqual(job["status"],"paused",job)
-            response,=operations(library,LOCAL_OWNER)["operations"]["http_failures"]
+            entries=operations(library,LOCAL_OWNER)["operations"]
+            response,=entries["http_failures"]
+            failure,=entries["archive_failures"]
+            self.assertEqual((failure["state"],failure["response_id"]),("paused",response["id"]))
+            slot=scheduler.list(LOCAL_OWNER)[0]["poll_activity"]["buckets"][-1]
+            self.assertEqual((slot["archive_errors"],slot["poll_errors"],slot["failed"]),(1,0,0))
+            event,=slot["errors"]
+            self.assertEqual((event["scope"],event["response_id"]),("archive",response["id"]))
             self.assertEqual(response,{"id":job["last_error"]["response_id"],"at":archive.stamp(started),
                 "kind":"substack","lane":"archive","status":400,"host":urlsplit(HOME).hostname,
                 "source":urlsplit(HOME).hostname,"subscriber_request":True,"endpoint":"/api/v1/archive",
@@ -321,14 +328,26 @@ class ArchiveTest(unittest.TestCase):
             self.now=started+timedelta(hours=24)
             with patch("docsrc.core.status.datetime") as clock:
                 clock.now.return_value=self.now
-                current,=operations(library,LOCAL_OWNER)["operations"]["http_failures"]
+                entries=operations(library,LOCAL_OWNER)["operations"]
+                current,=entries["http_failures"]
                 self.assertEqual((current["id"],current["endpoint"],current["lane"]),(poll_id,"/feed","poll"))
+                active,=entries["archive_failures"]
+                self.assertNotIn("response_id",active)
             job=scheduler.list(LOCAL_OWNER)[0]["authors"][0]["archive"]
             self.assertEqual((job["status"],job["last_error"]["code"]),("paused","http_400"))
             self.assertNotIn("response_id",job["last_error"])
-            expire_http_failures(db,self.now)
-            retained=json.loads(db.execute("SELECT counts FROM connector_runtime").fetchone()[0])["http_failures"]
-            self.assertEqual([event["id"] for event in retained],[poll_id])
+            expire_connector_diagnostics(db,self.now)
+            retained=json.loads(db.execute("SELECT counts FROM connector_runtime").fetchone()[0])
+            self.assertEqual([event["id"] for event in retained["http_failures"]],[poll_id])
+            self.assertEqual(retained["poll_activity"]["archive_errors"],[])
+            with db:
+                db.execute("""UPDATE connector_archives SET state=json_set(state,'$.last_error',
+                           json('{"code":"http_400","detail":"HTTP 400"}'))""")
+            with patch("docsrc.core.status.datetime") as clock:
+                clock.now.return_value=self.now
+                legacy,=operations(library,LOCAL_OWNER)["operations"]["archive_failures"]
+            self.assertEqual((legacy["code"],legacy["detail"],legacy["state"]),("http_400","HTTP 400","paused"))
+            self.assertNotIn("at",legacy)
 
     def test_existing_article_reused_and_deleted_article_not_reimported(self):
         from docsrc.core.deletion import delete, plan_delete
@@ -464,6 +483,11 @@ class ArchiveTest(unittest.TestCase):
             self.assertNotIn("/private/archive",json.dumps(job))
             self.assertFalse(job["waiting_for_quota"])
             self.assertEqual(job["pending"],1)
+            slot=s.list(LOCAL_OWNER)[0]["poll_activity"]["buckets"][-1]
+            self.assertEqual(slot["archive_errors"],1)
+            error,=slot["errors"]
+            self.assertEqual((error["code"],error["phase"]),("archive_storage_io","processing"))
+            self.assertNotIn("response_id",error)
             self.action(s,s.list(LOCAL_OWNER)[0],"archive_resume")
             self.assertEqual(self.step(s,5)["counts"]["saved"],1)
 

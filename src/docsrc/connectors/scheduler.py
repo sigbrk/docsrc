@@ -95,26 +95,30 @@ def _activity_end(now: datetime) -> int:
 
 
 def _activity_error_key(error: dict) -> tuple:
-    return tuple(error.get(k) for k in ("scope","author_key","code","detail","phase"))
+    return tuple(error.get(k) for k in ("scope","author_key","code","detail","phase","job_id"))
 
 
-def _record_activity(accounting: dict,now: datetime,*,ok: int=0,failed: int=0,poll_errors: int=0,
+def _record_activity(accounting: dict,now: datetime,*,ok: int=0,failed: int=0,poll_errors: int=0,archive_errors: int=0,
                      error: dict|None=None,elapsed_ms: int|None=None) -> None:
     end=_activity_end(now)
     history=accounting.setdefault("poll_activity",{"since":_stamp(now),"bins":{}})
-    bins={key:counts for key,counts in history["bins"].items()
-          if end-ACTIVITY_BUCKETS<=int(key)<end}
+    bins_key="archive_bins" if archive_errors else "bins"
+    errors_key="archive_errors" if archive_errors else "errors"
+    bins={key:counts for key,counts in history.get(bins_key,{}).items() if end-ACTIVITY_BUCKETS<=int(key)<end}
     key=str(end-1)
-    # Older buckets contain only the three outcome counters.
-    before=bins.get(key,[])
-    before=before+[0]*(6-len(before))
-    bins[key]=[before[0]+ok,before[1]+failed,before[2]+poll_errors,
-               before[3]+int(elapsed_ms is not None),before[4]+(elapsed_ms or 0),
-               max(before[5],elapsed_ms or 0)]
-    history["bins"]=bins
+    if archive_errors:
+        bins[key]=bins.get(key,0)+archive_errors
+    else:
+        # Older discovery buckets contain only the three outcome counters.
+        before=bins.get(key,[])
+        before=before+[0]*(6-len(before))
+        bins[key]=[before[0]+ok,before[1]+failed,before[2]+poll_errors,
+                   before[3]+int(elapsed_ms is not None),before[4]+(elapsed_ms or 0),
+                   max(before[5],elapsed_ms or 0)]
+    history[bins_key]=bins
     # Preserve the exact aggregate counts even if the bounded detail log
     # overflows. Group repeated identical diagnostics within a five-minute bin.
-    details=[e for e in history.get("errors",[]) if end-ACTIVITY_BUCKETS<=e["bin"]<end]
+    details=[e for e in history.get(errors_key,[]) if end-ACTIVITY_BUCKETS<=e["bin"]<end]
     if error is not None:
         match=next((e for e in details if e["bin"]==end-1 and
                     _activity_error_key(e)==_activity_error_key(error)),None)
@@ -123,33 +127,37 @@ def _record_activity(accounting: dict,now: datetime,*,ok: int=0,failed: int=0,po
             count+=match["count"]
             details.remove(match)
         details.append({**error,"bin":end-1,"at":_stamp(now),"count":count})
-    history["errors"]=details[-MAX_ACTIVITY_ERRORS:]
+    history[errors_key]=details[-MAX_ACTIVITY_ERRORS:]
 
 
 def _activity_view(accounting: dict,now: datetime) -> dict:
     history=accounting.get("poll_activity",{})
     end=_activity_end(now)
     bins=history.get("bins",{})
+    archive_bins=history.get("archive_bins",{})
+    events=[*history.get("errors",[]),*history.get("archive_errors",[])]
     hours=[]
     for start in range(end-ACTIVITY_BUCKETS,end,ACTIVITY_PER_HOUR):
         counts=[0]*6
+        archived=0
         for index in range(start,start+ACTIVITY_PER_HOUR):
             for column,n in enumerate(bins.get(str(index),())):
                 counts[column]=max(counts[column],n) if column==5 else counts[column]+n
+            archived+=archive_bins.get(str(index),0)
         grouped={}
-        for event in history.get("errors",[]):
+        for event in events:
             if start<=event["bin"]<start+ACTIVITY_PER_HOUR:
                 key=_activity_error_key(event)
-                item={k:v for k,v in event.items() if k!="bin"}
+                item=current_http_reference({k:v for k,v in event.items() if k!="bin"},now)
                 if key in grouped:
                     item["count"]+=grouped[key]["count"]
                 grouped[key]=item
         errors=sorted(grouped.values(),key=lambda e:e["at"],reverse=True)
         hours.append({"start":_stamp(datetime.fromtimestamp(start*ACTIVITY_SECONDS,timezone.utc)),
-                      "ok":counts[0],"failed":counts[1],"poll_errors":counts[2],
+                      "ok":counts[0],"failed":counts[1],"poll_errors":counts[2],"archive_errors":archived,
                       "latency_samples":counts[3],"latency_total_ms":counts[4],
                       "latency_max_ms":counts[5] if counts[3] else None,
-                      "errors":errors,"unlisted_errors":max(0,counts[1]+counts[2]-sum(e["count"] for e in errors))})
+                      "errors":errors,"unlisted_errors":max(0,counts[1]+counts[2]+archived-sum(e["count"] for e in errors))})
     return {"since":history.get("since"),"buckets":hours}
 
 
@@ -1766,9 +1774,12 @@ class Scheduler:
         result["error_detail"]=detail
         return result
 
-    def record_archive_http_failure(self,instance_id,response,now):
+    def record_archive_failure(self,instance_id,source_key,job_id,error,response,now):
         accounting=_poll_counts(self._row(instance_id)["counts"])
-        _record_http_failure(accounting,response,now)
+        if response:
+            _record_http_failure(accounting,response,now)
+        _record_activity(accounting,now,archive_errors=1,
+                         error={**error,"scope":"archive","author_key":source_key,"job_id":job_id})
         self.db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",(_json(accounting),instance_id))
 
     def poll(self,actor: Actor,instance_id: str,*,expected_revision: int | None=None,
