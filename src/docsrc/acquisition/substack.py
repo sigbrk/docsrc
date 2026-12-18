@@ -12,7 +12,7 @@ import os
 from pathlib import Path
 import re
 from urllib.error import HTTPError
-from urllib.parse import urlsplit
+from urllib.parse import unquote_plus, urlencode, urlsplit
 
 from .network import clean_url, fetch, ProviderResponseError, configured_mib
 from .render import plain_html
@@ -26,7 +26,7 @@ PAID_AUDIENCES = frozenset({"only_paid", "founding"})
 FREE_SUBSCRIBER_AUDIENCES = frozenset({"only_free", "only_subscribers"})
 GATED_AUDIENCES = PAID_AUDIENCES | FREE_SUBSCRIBER_AUDIENCES
 KNOWN_AUDIENCES = GATED_AUDIENCES | {"everyone"}
-ARCHIVE_QUERY = re.compile(r"sort=new(?:&offset=([1-9][0-9]{0,15}))?")
+ARCHIVE_QUERY = re.compile(r"sort=new(?:&cursor=((?:[A-Za-z0-9_.~+\-]|%[0-9A-F]{2})+))?")
 
 
 class SubstackAccessError(ProviderResponseError):
@@ -121,14 +121,28 @@ def fetch_post(url: str, size: int, host: str, *, authenticated: bool = True,
     return _fetch_json(url, size, host, authenticated=authenticated, installation_state=installation_state)
 
 
+def archive_listing_url(host: str, cursor: str | None) -> str:
+    query = {"sort": "new"}
+    if cursor is not None:
+        if (not isinstance(cursor, str) or not 0 < len(cursor) <= 2048
+                or any(ord(c) < 32 or ord(c) == 127 for c in cursor)):
+            raise SubstackAccessError("Invalid Substack archive cursor.")
+        query["cursor"] = cursor
+    return clean_url(f"https://{host}/api/v1/archive?" + urlencode(query))
+
+
 def fetch_archive(url: str, size: int, host: str, *, authenticated: bool = True,
                   installation_state: Path | None = None) -> bytes:
     # Credentials are scoped to the explicit publication and this exact
     # archive listing route, never to arbitrary links or redirect targets.
     base, _, query = url.partition("?")
-    if (not publication_host(host) or base != f"https://{host}/api/v1/archive"
-            or ARCHIVE_QUERY.fullmatch(query) is None):
-        raise SubstackAccessError("Invalid authenticated Substack archive endpoint.")
+    match = ARCHIVE_QUERY.fullmatch(query)
+    try:
+        if (not publication_host(host) or base != f"https://{host}/api/v1/archive" or not match
+                or url != archive_listing_url(host, unquote_plus(match[1], errors="strict") if match[1] else None)):
+            raise ValueError
+    except ValueError:
+        raise SubstackAccessError("Invalid authenticated Substack archive endpoint.") from None
     return _fetch_json(url, size, host, authenticated=authenticated, installation_state=installation_state)
 
 

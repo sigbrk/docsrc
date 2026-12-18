@@ -1043,7 +1043,9 @@ function connectorFailureDialog(error,record){
     ...(error?.code?[["Error",connectorDiagnostic(error.code,error.detail)]]:[]),
     ...(!record?[["HTTP response","Unavailable for this failure"]]:[])]);
   if(record)detailList(dialog,[["Request","GET "+(record.host||"")+(record.endpoint||"")],
-    ...(record.sort!==undefined?[["Sort",record.sort],["Offset",record.offset]]:[]),
+    ...(record.sort!==undefined?[["Sort",record.sort]]:[]),
+    ...(record.continuation!==undefined?[["Page",record.continuation?"Continuation":"First page"]]:[]),
+    ...(record.offset!==undefined?[["Offset",record.offset]]:[]),
     ...(record.limit!==undefined?[["Limit",record.limit]]:[]),
     ...(record.subscriber_request!==undefined?[["Access",record.subscriber_request?"Subscriber session":"Public"]]:[]),
     ...(record.content_type?[["Response type",record.content_type]]:[]),

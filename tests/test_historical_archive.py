@@ -30,6 +30,7 @@ class ArchiveTest(unittest.TestCase):
         initialize(self.state, Path(tmp.name) / "notes")
         self.now = NOW
         self.calls = []
+        self.archive_page_size = 12
         self.archive_records = [
             self.entry(42, "example", "only_paid", 1),
             self.entry(41, "free", "everyone", 2),
@@ -43,6 +44,10 @@ class ArchiveTest(unittest.TestCase):
                 "audience": audience, "title": slug, "publishedBylines": [{"name": "Author"}],
                 "private": "never-retain"}
 
+    @staticmethod
+    def listing(posts, cursor=None):
+        return json.dumps({"posts":posts,"nextCursor":cursor}).encode()
+
     def get(self, url, size, host):
         self.assertEqual(host, urlsplit(HOME).hostname)
         self.calls.append(url)
@@ -50,14 +55,17 @@ class ArchiveTest(unittest.TestCase):
             return self.rss
         if "/api/v1/archive?" in url:
             args = parse_qs(urlsplit(url).query)
-            if "limit" in args:
+            if invalid := next((key for key in ("limit","offset") if key in args),None):
                 error=HTTPError(url,400,"Invalid value",{"Content-Type":"application/json"},None)
-                error.body_json=json.dumps({"errors":[{"location":"query","param":"limit",
-                    "value":int(args["limit"][0]),"msg":"Invalid value"}]})
+                error.body_json=json.dumps({"errors":[{"location":"query","param":invalid,
+                    "value":args[invalid][0],"msg":"Invalid value"}]})
                 raise error
-            offset = int(args.get("offset",["0"])[0])
-            self.assertNotEqual(args.get("offset"),["0"])
-            return json.dumps(self.archive_records[offset:offset + 12]).encode()
+            cursor=args.get("cursor",[None])[0]
+            start=0 if cursor is None else next(i+1 for i,entry in enumerate(self.archive_records)
+                                                if cursor==f"after:{entry['id']}")
+            end=start+self.archive_page_size
+            posts=self.archive_records[start:end]
+            return self.listing(posts,f"after:{posts[-1]['id']}" if end<len(self.archive_records) else None)
         if url.endswith("/example"):
             return response(PREVIEW)
         return response(BODY, id=41, slug="free", canonical_url=HOME + "/p/free", audience="everyone")
@@ -117,7 +125,7 @@ class ArchiveTest(unittest.TestCase):
             self.step(s)  # subscriber article
             self.assertTrue(self.calls[-1].startswith("authenticated:"))
             self.step(s)  # free article
-            job = self.step(s)  # overlapping final page
+            job = self.step(s)  # exhausted listing and all entries settled
             self.assertEqual(job["status"], "completed", job)
             self.assertEqual(job["counts"], {"saved": 2, "existing": 0, "skipped": 0})
             status=s.list(LOCAL_OWNER)[0]
@@ -193,7 +201,7 @@ class ArchiveTest(unittest.TestCase):
             s.poll(LOCAL_OWNER, item["id"])
             # Different archive article from the live one.
             self.archive_records = [self.entry(43, "old", "only_paid", 1)]
-            self.get = lambda url, size, host: (json.dumps(self.archive_records).encode()
+            self.get = lambda url, size, host: (self.listing(self.archive_records)
                 if "/archive?" in url else response(PREVIEW, id=43, slug="old", canonical_url=HOME+"/p/old"))
             s.get = self.get
             s.subscriber_archive_get = self.get
@@ -254,19 +262,23 @@ class ArchiveTest(unittest.TestCase):
             self.assertEqual(job["pending"],0)
             self.assertEqual(archive.quota_view(db,"substack",self.now)["archive_attempts"],1)
 
-    def test_overlap_handles_new_post_without_skipping_or_saving_newer_than_anchor(self):
+    def test_cursor_resumes_after_restart_without_skipping_existing_entries(self):
         with open_installation(self.state) as (i, db):
+            self.archive_page_size=1
             s = self.scheduler(Library(i,db))
             item = self.configure(s,subscriber=False)
             s.poll(LOCAL_OWNER,item["id"])
             self.action(s,s.list(LOCAL_OWNER)[0],"archive_start")
             self.step(s,0)
             self.step(s,0)  # skip gated
-            self.step(s)  # save free
-            self.archive_records.insert(0,self.entry(99,"new", "everyone",0))
+        self.archive_records.insert(0,self.entry(99,"new", "everyone",0))
+        with open_installation(self.state) as (i, db):
+            s = self.scheduler(Library(i,db))
             job = self.step(s)
             self.assertEqual(job["status"],"running",job)
-            self.assertEqual(job["pending"],0)
+            self.assertEqual(job["pending"],1)
+            self.assertTrue(self.calls[-1].endswith("&cursor=after%3A42"))
+            self.step(s)  # save free
             job = self.step(s)
             self.assertEqual(job["status"],"completed",job)
             self.assertEqual(job["counts"],{"saved":1,"existing":0,"skipped":1})
@@ -279,14 +291,48 @@ class ArchiveTest(unittest.TestCase):
         with patch("docsrc.acquisition.substack.session_cookie",return_value="substack.sid=fixture") as cookie, \
                 patch("docsrc.acquisition.substack.fetch",return_value=b"[]") as get:
             self.assertEqual(fetch_archive(endpoint,100,host),b"[]")
-            self.assertEqual(fetch_archive(endpoint+"&offset=11",100,host),b"[]")
+            self.assertEqual(fetch_archive(endpoint+"&cursor=next%2B%2F%3D",100,host),b"[]")
             self.assertEqual(get.call_args.kwargs["cookie_header"],"substack.sid=fixture")
             for bad in (endpoint+"&redirect=https://other.example",endpoint.replace(host,"other.example"),
-                        HOME+"/api/v1/posts/example",endpoint+"&limit=50",endpoint+"&offset=0"):
+                        HOME+"/api/v1/posts/example",endpoint+"&limit=50",endpoint+"&offset=11",
+                        endpoint+"&cursor=abc&cursor=def",endpoint+"&cursor=%00"):
                 with self.assertRaises(SubstackAccessError):
                     fetch_archive(bad,100,host)
             self.assertEqual(cookie.call_count,2)
             self.assertEqual(get.call_count,2)
+
+    def test_restart_old_offset_archive_reuses_saved_article(self):
+        self.archive_records=[self.entry(41,"free","everyone",1)]
+        with open_installation(self.state) as (i, db):
+            s=self.scheduler(Library(i,db))
+            item=self.configure(s,subscriber=False)
+            s.poll(LOCAL_OWNER,item["id"])
+            self.action(s,s.list(LOCAL_OWNER)[0],"archive_start")
+            self.step(s,0)
+            self.assertEqual(self.step(s)["counts"]["saved"],1)
+            row=s.archives.row(item["id"],A)
+            state=json.loads(row["state"])
+            for key in ("cursor","seen","exhausted","last_listing"):
+                state.pop(key)
+            state.update(offset=0,overlap=41,last_error={"code":"http_400","detail":"HTTP 400"})
+            with db:
+                db.execute("UPDATE connector_archives SET status='paused',state=? WHERE job_id=?",
+                           (json.dumps(state),row["job_id"]))
+            self.calls.clear()
+            self.action(s,s.list(LOCAL_OWNER)[0],"archive_resume")
+            job=self.step(s,0)
+            self.assertEqual((job["status"],job["counts"]["saved"]),("paused",1))
+            self.assertIn("Cancel the archive and start Archive history again",job["last_error"]["detail"])
+            self.assertEqual(self.calls,[])
+            self.assertEqual(job["job_id"],row["job_id"])
+            self.action(s,s.list(LOCAL_OWNER)[0],"archive_cancel")
+            self.action(s,s.list(LOCAL_OWNER)[0],"archive_start")
+            self.assertEqual(self.step(s)["pending"],1)
+            self.step(s)
+            completed=self.step(s)
+            self.assertEqual(completed["status"],"completed")
+            self.assertEqual(completed["counts"],{"saved":0,"existing":1,"skipped":0})
+            self.assertEqual(self.calls,[HOME+"/api/v1/archive?sort=new"])
 
     def test_http_errors_show_bounded_details_and_expire(self):
         from docsrc.connectors.http_diagnostics import expire_connector_diagnostics
@@ -325,7 +371,7 @@ class ArchiveTest(unittest.TestCase):
             self.assertEqual(response,{"id":job["last_error"]["response_id"],"at":archive.stamp(started),
                 "kind":"substack","lane":"archive","status":400,"host":urlsplit(HOME).hostname,
                 "source":urlsplit(HOME).hostname,"subscriber_request":True,"endpoint":"/api/v1/archive",
-                "sort":"new","offset":0,"content_type":"application/json","content_length":39,
+                "sort":"new","continuation":False,"content_type":"application/json","content_length":39,
                 "cloudflare_ray":"0123456789abcdef-IAD","body_json":preview})
             self.assertNotIn("private",db.execute("SELECT counts FROM connector_runtime").fetchone()[0])
 
@@ -503,6 +549,26 @@ class ArchiveTest(unittest.TestCase):
             self.action(s,s.list(LOCAL_OWNER)[0],"archive_resume")
             self.assertEqual(self.step(s,5)["counts"]["saved"],1)
 
+    def test_deleting_article_removes_buffered_listing_entry(self):
+        from docsrc.core.deletion import delete,plan_delete
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);s=self.scheduler(lib)
+            item=self.configure(s,subscriber=False)
+            item=s.poll(LOCAL_OWNER,item["id"])
+            document=db.execute("SELECT id FROM documents").fetchone()[0]
+            definition=ScheduleDefinition.model_validate(item["definition"])
+            definition.budget.items=1
+            item=s.configure(LOCAL_OWNER,definition,expected_revision=item["revision"])
+            self.archive_records=[self.entry(41,"free","everyone",1),self.entry(42,"example","only_paid",2)]
+            self.action(s,item,"archive_start")
+            self.step(s,0)
+            state=json.loads(db.execute("SELECT state FROM connector_archives").fetchone()[0])
+            self.assertEqual([entry["id"] for entry in state["buffered"]],[42])
+            delete(lib,LOCAL_OWNER,document,plan_delete(lib,LOCAL_OWNER,document)["digest"])
+            self.assertEqual(self.step(s)["counts"],{"saved":1,"existing":0,"skipped":1})
+            self.assertEqual(self.step(s)["status"],"completed")
+            self.assertNotIn(HOME+"/api/v1/posts/example",self.calls)
+
     def test_deleting_failed_pending_article_clears_private_metadata_and_skip_permission(self):
         from docsrc.core.deletion import delete,plan_delete
         with open_installation(self.state) as (i,db):
@@ -559,6 +625,7 @@ class ArchiveTest(unittest.TestCase):
 
     def test_repeated_listing_and_page_ceiling_are_recoverable(self):
         with open_installation(self.state) as (i,db):
+            self.archive_page_size=1
             s=self.scheduler(Library(i,db))
             item=self.configure(s,subscriber=False)
             s.poll(LOCAL_OWNER,item["id"])
@@ -566,7 +633,7 @@ class ArchiveTest(unittest.TestCase):
             definition.settings["feeds"][0]["archive_max_pages"]=1
             item=s.configure(LOCAL_OWNER,definition,expected_revision=item["revision"])
             self.action(s,item,"archive_start")
-            self.step(s,0);self.step(s,0);self.step(s,5)
+            self.step(s,0);self.step(s,0)
             job=self.step(s,5)
             self.assertEqual(job["status"],"paused")
             self.assertIn("maximum archive pages",job["last_error"]["detail"])
@@ -574,12 +641,11 @@ class ArchiveTest(unittest.TestCase):
             definition.settings["feeds"][0]["archive_max_pages"]=10
             item=s.configure(LOCAL_OWNER,definition,expected_revision=item["revision"])
             self.action(s,item,"archive_resume")
-            # A provider ignoring offset must not be looped indefinitely.
-            s.get=lambda *_:json.dumps(self.archive_records).encode()
-            self.step(s,0)
+            # A provider returning the same cursor must not loop indefinitely.
+            s.get=lambda *_:self.listing(self.archive_records[:1],"after:42")
             job=self.step(s,5)
             self.assertEqual(job["status"],"paused")
-            self.assertIn("repeated the same page",job["last_error"]["detail"])
+            self.assertIn("did not advance",job["last_error"]["detail"])
 
     def test_failed_post_can_be_skipped_without_losing_remainder(self):
         with open_installation(self.state) as (i,db):
@@ -916,7 +982,7 @@ class ArchiveTest(unittest.TestCase):
             if url.endswith("/feed"):
                 return by_home[home]
             if "/api/v1/archive?" in url:
-                return json.dumps([self.entry(42,"example","only_paid",1)]).replace(HOME,home).encode()
+                return self.listing([self.entry(42,"example","only_paid",1)]).replace(HOME.encode(),home.encode())
             return response(PREVIEW).replace(HOME.encode(),home.encode())
         def paid(url,size,host):
             self.calls.append("authenticated:"+url)
@@ -964,8 +1030,7 @@ class ArchiveTest(unittest.TestCase):
             self.assertEqual(completed["status"],"completed",completed)
             self.assertEqual(completed["counts"],{"saved":1,"existing":0,"skipped":1})
             listing=HOME+"/api/v1/archive?sort=new"
-            self.assertEqual([url for url in self.calls if url.startswith(listing)],
-                             [listing,listing,listing+"&offset=1"])
+            self.assertEqual([url for url in self.calls if url.startswith(listing)],[listing])
 
     def test_clock_rewind_does_not_reset_charged_quota(self):
         with open_installation(self.state) as (_,db):

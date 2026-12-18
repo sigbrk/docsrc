@@ -423,32 +423,15 @@ def delete(library: Library, actor: Actor, document_id: str, digest: str, collec
         # Historical checkpoints can contain private pending article metadata
         # or focal evidence. Remove it as part of the suppression fence, even
         # in a paused job, and invalidate any in-flight archive result.
-        from docsrc.connectors.substack_archive import entry_identities
+        from docsrc.connectors.archive import prune_checkpoint
         digests=set(plan["identity_digests"])
         for row in db.execute("""SELECT a.instance_id,a.source_key,json_extract(i.definition,'$.kind') AS kind
                                  FROM connector_archives a JOIN connector_instances i
                                  ON a.instance_id=i.id WHERE i.collection=?""",(collection,)).fetchall():
             state=json.loads(db.execute("SELECT state FROM connector_archives WHERE instance_id=? AND source_key=?",
                          (row["instance_id"],row["source_key"])).fetchone()[0])
-            remaining=[]
-            removed=[]
-            for entry in state["pending"]:
-                keys=({identity_digest(identity) for identity in entry_identities(row["source_key"],entry)}
-                      if row["kind"]=="substack" else {entry.get("identity_digest")})
-                (removed if keys & digests else remaining).append(entry)
+            removed,focal_removed=prune_checkpoint(state,row["kind"],row["source_key"],digests)
             if removed:
-                focal_removed=removed[0] is state["pending"][0]
-                if focal_removed:
-                    # The error and skip permission described that focal
-                    # item, not the next retained one.
-                    state.pop("last_error",None)
-                    state.pop("waiting_for_quota",None)
-                    state.pop("retry_failures",None)
-                state["pending"]=remaining
-                state["counts"]["skipped"]+=len(removed)
-                oldest=min((entry["date"] for entry in removed),key=datetime.fromisoformat)
-                if not state.get("oldest_at") or datetime.fromisoformat(oldest)<datetime.fromisoformat(state["oldest_at"]):
-                    state["oldest_at"]=oldest
                 db.execute("""UPDATE connector_archives SET revision=revision+1,state=?,
                     due_at=CASE WHEN ? THEN ? ELSE due_at END
                     WHERE instance_id=? AND source_key=?""",

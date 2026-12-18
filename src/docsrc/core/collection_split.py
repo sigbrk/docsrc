@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from contextlib import closing
-from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -342,28 +341,14 @@ def _index_exclusions(library: Library, collection: str, ignored: list[str], *,
 
 def _copy_archival_checkpoint(row: dict, excluded: set[str], kind: str) -> None:
     """Keep the checkpoint and remove verified excluded focal inputs."""
-    from docsrc.connectors.substack_archive import entry_identities
+    from docsrc.connectors.archive import prune_checkpoint
 
     state = json.loads(row["state"])
-    pending = state["pending"]
-    removed = []
-    remaining = []
-    for entry in pending:
-        keys = ({identity_digest(identity) for identity in entry_identities(row["source_key"], entry)}
-                if kind == "substack" else {entry.get("identity_digest")})
-        (removed if keys & excluded else remaining).append(entry)
+    removed, focal_removed = prune_checkpoint(state, kind, row["source_key"], excluded)
     if not removed:
         return
-    if pending[0] is removed[0]:
-        for field in ("last_error", "waiting_for_quota", "retry_failures"):
-            state.pop(field, None)
+    if focal_removed:
         row["due_at"] = state["last_step_at"]
-    state["pending"] = remaining
-    state["counts"]["skipped"] += len(removed)
-    dates = [entry["date"] for entry in removed]
-    if state.get("oldest_at"):
-        dates.append(state["oldest_at"])
-    state["oldest_at"] = min(dates, key=datetime.fromisoformat)
     row["revision"] += 1
     row["state"] = json.dumps(state)
 

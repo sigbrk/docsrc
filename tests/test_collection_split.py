@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from docsrc.connectors.base import ScheduleDefinition
 from docsrc.connectors.scheduler import Scheduler
+from docsrc.connectors.substack_archive import url_identity
 from docsrc.core import delivery, semantic_notes
 from docsrc.core.acquisition_group import create_group
 from docsrc.core.catalog import Catalog
@@ -224,6 +225,33 @@ class CollectionSplitTest(unittest.TestCase):
             row = db.execute("SELECT parent_id,ordinal FROM acquisition_requests").fetchone()
             self.assertEqual(tuple(row), (None, None))
             self.assertEqual(Library(copy, db).receipt(LOCAL_OWNER, "reference", receipts[1].request_id), receipts[1])
+
+    def test_split_keeps_the_cursor_and_only_retained_archive_entries(self):
+        home = "https://fixture.substack.com"
+        retained = {"id": 41, "url": home + "/p/retained", "date": NOW.isoformat()}
+        excluded = {"id": 42, "url": home + "/p/excluded", "date": NOW.isoformat()}
+        with open_installation(self.state) as (source, db):
+            library = Library(source, db)
+            self._save(library, "native")
+            old = self._save(library, "old", producer="legacy-ingest-web")
+            library.add_alias(LOCAL_OWNER, old.document_id, url_identity(excluded["url"]), "Fixture identity")
+            scheduler = Scheduler(library, clock=lambda: NOW)
+            connector = scheduler.configure(LOCAL_OWNER, ScheduleDefinition(kind="substack",
+                settings={"feeds": [{"endpoint": home}]}))
+            scheduler.archives.control(LOCAL_OWNER, connector["id"], home, "archive_start",
+                                       connector["revision"], connector["generation"], None, None)
+            checkpoint = json.loads(db.execute("SELECT state FROM connector_archives").fetchone()[0])
+            checkpoint.update(cursor="continuation", buffered=[retained, excluded])
+            with db:
+                db.execute("UPDATE connector_archives SET state=?", (json.dumps(checkpoint),))
+        create_split(self.state, "reference", self.output)
+        with open_installation(self.output / "state") as (_, db):
+            state = json.loads(db.execute("SELECT state FROM connector_archives").fetchone()[0])
+            self.assertEqual(state["cursor"], checkpoint["cursor"])
+            self.assertEqual(state["buffered"], [retained])
+            self.assertEqual(state["counts"]["skipped"], 1)
+        with open_read_snapshot(self.state) as (_, db):
+            self.assertEqual(json.loads(db.execute("SELECT state FROM connector_archives").fetchone()[0]), checkpoint)
 
     def test_existing_folder_is_untouched(self):
         with open_installation(self.state) as (source, db):
