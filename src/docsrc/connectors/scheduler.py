@@ -1728,7 +1728,7 @@ class Scheduler:
             # Already admitted revisions replay via the ordinary ledger.
             rewind=(lease.definition.kind=="twitter" and failures>=3 and
                     isinstance(lease.cursor,dict) and bool(lease.cursor.get("cursor")) and
-                    code in {"timeline_pagination_stalled","invalid_or_incomplete_provider_result","http_404"} and
+                    code in ws.X_TIMELINE_RETRY_ERRORS and
                     not self.db.execute("SELECT 1 FROM connector_batches WHERE instance_id=?",
                                         (lease.instance_id,)).fetchone())
             if rewind:

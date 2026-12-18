@@ -15,6 +15,9 @@ from .substack import SubstackSettings, publication_feed
 WatchAccount = TwitterAccount | YouTubeChannel | RSSFeed
 WatchSettings = TwitterSettings | YouTubeSettings | RSSSettings
 WATCH_KINDS = frozenset({"twitter", "youtube"}) | FEED_KINDS
+X_TIMELINE_RETRY_ERRORS = frozenset({
+    "timeline_pagination_stalled", "invalid_or_incomplete_provider_result", "http_404",
+})
 
 
 def watch_key(url: str, kind: str) -> str:
@@ -127,6 +130,10 @@ def choose(config: WatchSettings,accounts: dict,now: datetime,*,manual: bool=Fal
 def priority(config: WatchSettings,state: dict,now: datetime,key: str) -> tuple:
     if isinstance(config, RSSSettings):
         return (0, state["due_at"], key)
+    # A malformed page, stale cursor or missing timeline can be author-local.
+    # Give other due authors a chance after the shared provider backoff.
+    if isinstance(config,TwitterSettings) and state["error_code"] in X_TIMELINE_RETRY_ERRORS:
+        return (3,state["due_at"],key)
     historical=not state["last_completed_end"] or (
         state["window_end"] is not None and datetime.fromisoformat(state["window_end"])<
             now-timedelta(seconds=config.max_interval_seconds))

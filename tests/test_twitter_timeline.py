@@ -1133,6 +1133,65 @@ class TimelineTest(unittest.TestCase):
             self.assertIsNone(views["reference-twitter"]["provider_pause_until"])
             self.assertEqual(views["finance-twitter"]["last_poll_error"]["code"],"rate_limited")
 
+    def test_malformed_priority_continuation_yields_to_due_healthy_author(self):
+        from docsrc.connectors.twitter_schedule import stamp
+
+        current=[NOW]
+        calls=[]
+        first_post=node(41,author="bad",date=NOW+timedelta(minutes=1))
+        def get(url,*_):
+            parsed=urlsplit(url)
+            author=parsed.path.split("/")[-2]
+            cursor=parse_qs(parsed.query).get("cursor",[None])[0]
+            calls.append((author,cursor))
+            if current[0]<NOW+timedelta(minutes=5):
+                return page(node(40 if author=="bad" else 50,author=author))
+            if author=="good":
+                return page(node(51,author=author,date=NOW+timedelta(minutes=4)))
+            if cursor=="stale":
+                return b'{"code":200,"results":null}'
+            if current[0]==NOW+timedelta(minutes=5):
+                return page(first_post,bottom="stale")
+            return page(first_post,node(42,author=author,date=NOW+timedelta(minutes=2)))
+
+        with open_installation(self.state) as (i,db):
+            scheduler=Scheduler(Library(i,db),get=get,clock=lambda:current[0])
+            definition=ScheduleDefinition(kind="twitter",initial_mode="available",settings={"min_interval_seconds":300,
+                "accounts":[{"author_url":"https://x.com/good","poll_interval_seconds":300},
+                            {"author_url":"https://x.com/bad","poll_interval_seconds":300,"priority":True}]})
+            item=scheduler.configure(LOCAL_OWNER,definition)
+            scheduler.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+
+            def run_at(seconds):
+                current[0]=NOW+timedelta(seconds=seconds)
+                return scheduler.run_due(LOCAL_OWNER)
+
+            self.assertEqual(run_at(0)[0]["counts"]["staged"],1)
+            self.assertEqual(run_at(15)[0]["counts"]["staged"],1)
+            opened=run_at(300)[0]["authors"][1]
+            failed=run_at(315)[0]
+            self.assertEqual(failed["authors"][1]["error_code"],"invalid_or_incomplete_provider_result")
+            self.assertEqual(failed["last_poll_error"]["detail"],"timeline results are not an array")
+            self.assertEqual(failed["provider_backoff_until"],stamp(NOW+timedelta(seconds=345)))
+            self.assertEqual(run_at(344),[])
+            healthy=run_at(345)[0]
+            self.assertEqual(calls[-1],("good",None))
+            self.assertEqual(healthy["authors"][0]["intake_totals"],{"staged":2})
+            self.assertIsNone(healthy["provider_backoff_until"])
+
+            self.assertEqual(run_at(360)[0]["authors"][1]["failure_count"],2)
+            rewound=run_at(420)[0]
+            self.assertIn("Pagination restarted",rewound["last_poll_error"]["detail"])
+            bad=rewound["authors"][1]
+            self.assertEqual(bad["last_completed_end"],opened["last_completed_end"])
+            self.assertEqual((bad["window_begin"],bad["window_end"]),(opened["window_begin"],opened["window_end"]))
+            recovered=run_at(540)[0]["authors"][1]
+            self.assertEqual(recovered["last_completed_end"],opened["window_end"])
+            self.assertEqual(recovered["intake_totals"],{"staged":3})
+            self.assertIsNone(recovered["error_code"])
+            self.assertEqual(calls,[("bad",None),("good",None),("bad",None),("bad","stale"),
+                                    ("good",None),("bad","stale"),("bad","stale"),("bad",None)])
+
     def test_initial_backfill_seeds_rate_and_author_totals_across_pages(self):
         current=[NOW]
         calls=[]
