@@ -3587,6 +3587,30 @@ function connectorSourceControl(parent,value,reason,existing,locator,platform,co
   });
   return ()=>selection;
 }
+function addMemberDraftControls(panel,entries,noun,addSource){
+  const add=button(panel,"Add "+noun,()=>{
+    addSource();
+    const entry=entries.at(-1);
+    addCancel(entry);
+    updateCancelButtons();
+    entry.row.querySelector("input").focus();
+  });
+  function updateCancelButtons(){
+    for(const entry of entries)entry.cancel.hidden=entries.length===1;
+  }
+  function addCancel(entry){
+    entry.cancel=button(entry.row,"Cancel adding "+noun,()=>{
+      const index=entries.indexOf(entry);
+      entries.splice(index,1);entry.row.remove();
+      updateCancelButtons();
+      (entries[index]?.row.querySelector("input")||add).focus();
+    },"quiet");
+    entry.row.firstElementChild.after(entry.cancel);
+  }
+  entries.forEach(addCancel);
+  updateCancelButtons();
+}
+
 function providerSettings(panel,kind,values,{editing=false,definition={},authorStates=[],authorMode=undefined,sharedOnly=false,effectivePacing=null,
   policyParent=()=>connectorPolicy(definition,collectionPolicyForEditor()),
   inheritanceScope=key=>authorInheritance(connectorOverrides(definition),key),settingsParent=()=>values}={}) {
@@ -3691,7 +3715,6 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
           admission:null,policy:policy(),author_policies:{},author_overrides:Object.fromEntries(pairs)};
       }};
       entries.push(entry);
-      if(!focused)button(row,"Remove "+noun,()=>{if(entries.length<=1)throw Error("Keep at least one feed.");entries.splice(entries.indexOf(entry),1);row.remove();},"quiet danger");
     }
     if(focused){
       const value=authorMode===null?{}:values.feeds.find(f=>f.endpoint===authorMode);
@@ -3699,7 +3722,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       addFeed(value,authorMode!==null);
     }else if(values.feeds?.length)for(const value of values.feeds)addFeed(value,editing);
     else addFeed();
-    if(!focused)button(panel,"Add "+noun,()=>addFeed());
+    if(!focused)addMemberDraftControls(panel,entries,noun,addFeed);
     return ()=>{
       const feeds=entries.map(e=>e.read());
       return {feeds:focused?(authorMode===null?[...values.feeds,...feeds]:
@@ -3756,10 +3779,6 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       const source=connectorSourceControl(row,value,reason,existing,id,"youtube",control);
       const policy=classifierPolicyEditor(row,value.policy??legacySourcePolicy(value.admission),policyParent,{prefix:"Channel",inheritanceScope});
       const entry={row,id,initial,uploads,interval,lang,existing,value,priority,reason,source,policy};entries.push(entry);
-      if(!focused)button(row,"Remove channel",()=>{
-        if(entries.length<=1)throw Error("Keep at least one watched channel. To remove the last channel, delete the paused connector.");
-        entries.splice(entries.indexOf(entry),1);row.remove();
-      },"quiet danger");
     }
     if(sharedOnly)rows.hidden=true;
     else if(focused){
@@ -3768,7 +3787,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       addChannel(channel,authorMode!==null);
     }else if(values.channels?.length)for(const channel of values.channels)addChannel(channel,editing);
     else addChannel();
-    if(!focused&&!sharedOnly)button(panel,"Add channel",()=>addChannel());
+    if(!focused&&!sharedOnly)addMemberDraftControls(panel,entries,"channel",addChannel);
     const seconds=input=>Math.round(Number(input.value)*3600);
     return ()=>{
       if(!sharedOnly&&!entries.length)throw Error("Add at least one channel.");
@@ -3920,10 +3939,6 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
         url.addEventListener("input",validateHandle);
         url.title="Only handle capitalization can change for an existing author.";
       }
-      if(!focused)button(row,"Remove account",()=>{
-        const index=entries.indexOf(entry);entries.splice(index,1);row.remove();
-        offerUndo("Account removed from draft",()=>{if(rows.isConnected){entries.splice(index,0,entry);rows.insertBefore(row,rows.children[index]||null);}});
-      },"quiet danger");
     }
     if(sharedOnly)rows.hidden=true;
     else if(focused){
@@ -3934,7 +3949,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
     else addAccount();
     defaultMedia.onchange=()=>entries.forEach(e=>e.updateMedia());
     panel.addEventListener("policyrefresh",()=>entries.forEach(e=>e.updateMedia()));
-    if(!focused&&!sharedOnly)button(panel,"Add account",()=>addAccount());
+    if(!focused&&!sharedOnly)addMemberDraftControls(panel,entries,"account",addAccount);
     return ()=>{
       if(!sharedOnly&&!entries.length)throw Error("Add at least one watched account, or delete the connector.");
       const low=readMin(),high=readMax();

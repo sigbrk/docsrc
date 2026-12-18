@@ -729,7 +729,18 @@ async function assertConnectorPanels(group,watchList){
     assert.equal(await editor.getByLabel("Connector name",{exact:true}).count(),0);
     assert.equal(await editor.getByLabel("ID",{exact:true}).count(),0);
     assert.equal(await editor.getByLabel("Display name (optional)",{exact:true}).count(),0);
-    await page.locator("#connector-editor").getByLabel("Author profile URL",{exact:true}).fill("https://twitter.com/fixture/media?si=x#top");
+    const authorUrls=editor.getByLabel("Author profile URL",{exact:true});
+    const authorUrl="https://twitter.com/fixture/media?si=x#top";
+    await authorUrls.fill(authorUrl);
+    const addAccount=editor.getByRole("button",{name:"Add account",exact:true});
+    await addAccount.click();
+    assert.equal(await authorUrls.count(),2);
+    assert.equal(await authorUrls.nth(1).inputValue(),"");
+    const extraAccount=editor.locator(".provider-rows > fieldset").nth(1);
+    await extraAccount.getByRole("button",{name:"Cancel adding account",exact:true}).click();
+    assert.equal(await authorUrls.count(),1);
+    assert.equal(await authorUrls.inputValue(),authorUrl);
+    assert.equal(await editor.getByRole("button",{name:"Cancel adding account",exact:true}).count(),0);
     await page.locator("#connector-editor").getByLabel("Download media",{exact:true}).selectOption("none");
     assert.equal(await editor.getByLabel("Replies",{exact:true}).inputValue(),"normal");
     // Verify the new author form sends only the monitoring reason. Seed an
@@ -746,6 +757,7 @@ async function assertConnectorPanels(group,watchList){
       await page.locator("#connector-list").getByRole("heading",{name:"X / Twitter",exact:true}).waitFor();
     }finally{await page.unroute(configurePath);}
     const twitter=cli("connectors","list").items.find(x=>x.definition.kind==="twitter");
+    assert.equal(twitter.definition.settings.accounts.length,1);
     assert.equal(twitter.definition.settings.accounts[0].media,"none");
     assert.equal(twitter.definition.settings.accounts[0].include_replies,true);
     assert.equal(twitter.definition.settings.accounts[0].reply_criteria,"selective");
