@@ -33,16 +33,17 @@ def live_check_http_url(url, media=False):
         raise ValueError('unexpected tweet API/media URL')
 
 
-def check_api_rate_limit(url: str, data: bytes) -> None:
-    """FxTwitter can report a 429 in an HTTP-success JSON response."""
+def check_api_retryable_status(url: str, data: bytes) -> None:
+    """FxTwitter can report transient HTTP errors in an HTTP-success JSON response."""
     if urlsplit(url).hostname != "api.fxtwitter.com":
         return
     try:
         obj=json.loads(data)
     except (ValueError,UnicodeError,RecursionError):
         return
-    if isinstance(obj,dict) and obj.get("code")==429:
-        raise urllib.error.HTTPError(url,429,"rate limited",None,None)
+    code=obj.get("code") if isinstance(obj,dict) else None
+    if type(code) is int and (code in (408,429) or 500 <= code <= 599):
+        raise urllib.error.HTTPError(url,code,"FxTwitter transient response",None,None)
 
 
 def live_http(url: str, *, media: bool = False, retries: int = 2,
@@ -72,7 +73,7 @@ def live_http(url: str, *, media: bool = False, retries: int = 2,
                     if not isinstance(data, bytes):
                         raise ValueError('unexpected tweet response')
                     if not media and on_error is not None:
-                        check_api_rate_limit(current,data)
+                        check_api_retryable_status(current,data)
                     return data
                 except Redirect as redirect:
                     current = clean_url(urljoin(current, redirect.location))

@@ -176,6 +176,52 @@ class TwitterHistoryTest(unittest.TestCase):
             self.assertEqual(result["deferred_until"],gate)
             self.assertEqual(len(self.calls),2)
 
+    def test_provider_pacing_edit_repaces_and_wakes_archive_waiter(self):
+        with open_installation(self.root) as (i,db):
+            s=self.scheduler(Library(i,db))
+            self.action(s,self.configure(s,thread=False,page_gap_seconds=300),"archive_start")
+            self.step(s)
+            self.step(s)
+            job=self.step(s)
+            self.assertTrue(job["waiting_for_quota"],job)
+            self.assertEqual(archive.quota_view(db,"twitter",self.now)["archive_limit"],1)
+            item=s.list(LOCAL_OWNER)[0]
+            definition=ScheduleDefinition.model_validate(item["definition"])
+            definition.settings["page_gap_seconds"]=30
+            item=s.configure(LOCAL_OWNER,definition,expected_revision=item["revision"])
+            job=item["authors"][0]["archive"]
+            self.assertEqual(job["due_at"],archive.stamp(self.now))
+            self.assertEqual(archive.quota_view(db,"twitter",self.now)["next_archive_at"],
+                             archive.stamp(self.now+timedelta(minutes=5)))
+            job=self.step(s,5)
+            self.assertEqual(job["pending"],1)
+            self.assertEqual(archive.quota_view(db,"twitter",self.now)["archive_attempts"],2)
+            # Tightening the pacing after the next reservation must extend its spacing.
+            item=s.list(LOCAL_OWNER)[0]
+            definition=ScheduleDefinition.model_validate(item["definition"])
+            definition.settings["page_gap_seconds"]=180
+            s.configure(LOCAL_OWNER,definition,expected_revision=item["revision"])
+            self.assertEqual(archive.quota_view(db,"twitter",self.now)["next_archive_at"],
+                             archive.stamp(self.now+timedelta(minutes=30)))
+
+    def test_embedded_temporary_api_status_retries_without_focal_fallback(self):
+        with open_installation(self.root) as (i,db):
+            s=self.scheduler(Library(i,db))
+            self.action(s,self.configure(s),"archive_start")
+            self.step(s)
+            self.step(s)
+            s.get=lambda *_:b'{"code":503}'
+            job=self.step(s,5)
+            self.assertEqual(job["status"],"running",job)
+            self.assertEqual(job["last_error"]["code"],"http_503")
+            self.assertEqual(job["pending"],1)
+            self.assertEqual(job["focal_only"],0)
+            s.get=self.get
+            self.step(s,5)
+            self.step(s)
+            self.assertEqual(self.calls[-1],"/2/thread/42")
+            self.assertEqual(archive.quota_view(db,"twitter",self.now)["archive_attempts"],3)
+
     def test_page_ceiling_requires_explicit_resume(self):
         with open_installation(self.root) as (i,db):
             s=self.scheduler(Library(i,db))

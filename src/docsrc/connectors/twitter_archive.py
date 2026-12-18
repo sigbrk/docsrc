@@ -15,7 +15,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlsplit
 
 from docsrc.acquisition.dispatch import produce
-from docsrc.acquisition.tweet_fetch import TweetRequestNeeded, check_api_rate_limit, live_check_http_url, live_http
+from docsrc.acquisition.tweet_fetch import TweetRequestNeeded, check_api_retryable_status, live_check_http_url, live_http
 from docsrc.acquisition.tweet_identity import twitter_key_from_url
 from docsrc.acquisition.tweet_timeline import HOST, MAX_PAGE_BYTES, fetch_page, canonical_author, cursor_value
 from docsrc.core.commands import IntakeRequest
@@ -60,7 +60,7 @@ class TwitterHistory:
         get=scoped_fetch(frozenset({HOST,"publish.twitter.com"}),self.scheduler.get,limits,
                          time.monotonic()+limits.seconds)
         raw=get(url,size,host)
-        check_api_rate_limit(url,raw)
+        check_api_retryable_status(url,raw)
         return raw
 
     def _page(self, state):

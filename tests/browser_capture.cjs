@@ -2376,7 +2376,9 @@ async function assertConnectorPanels(group,watchList){
       capacity:{items:tweetSaved?0:1,max_items:1000,bytes:1024,max_bytes:1048576,overflow_policy:"oldest-first"},next_offset:null})}));
     try{
       await page.getByRole("button",{name:"Staging",exact:true}).click();
-      const tweet=page.locator("#results .stage-card").filter({hasText:"Fixture Writer"});
+      const tweet=page.locator('#results .stage-card[data-candidate="'+"a".repeat(32)+'"]');
+      await tweet.getByRole("button",{name:/^(Save|Retry source)$/}).waitFor();
+      assert.equal(await tweet.getByRole("button",{name:"Retry source",exact:true}).count(),0,await tweet.innerText());
       await tweet.locator(".staged-tweet-preview > div .staged-tweet-text").waitFor();
       assert.equal(await tweet.locator(".staged-tweet-preview > div .staged-tweet-text").textContent(),tweetText);
       assert.equal(await tweet.locator(".staged-quote-context .staged-tweet-text").textContent(),"Quoted fixture post");

@@ -293,6 +293,37 @@ class ArchiveTest(unittest.TestCase):
             self.assertEqual(reduced["archive_attempts"],2)
             self.assertEqual(reduced["available_at"],archive.stamp(later+timedelta(minutes=12)))
 
+    def test_zero_share_round_trip_keeps_reservation_spacing(self):
+        with open_installation(self.state) as (_,db):
+            archive.set_quota(db,"substack",NOW,120,10)
+            self.assertTrue(archive.reserve(db,"substack",NOW))
+            archive.set_quota(db,"substack",NOW+timedelta(minutes=1),120,0)
+            view=archive.set_quota(db,"substack",NOW+timedelta(minutes=2),60,10)
+            self.assertEqual(view["available_at"],archive.stamp(NOW+timedelta(minutes=10)))
+            self.assertEqual(view["archive_attempts"],1)
+            archive.set_quota(db,"substack",NOW+timedelta(minutes=2),60,0)
+            rewound=archive.set_quota(db,"substack",NOW-timedelta(minutes=1),120,10)
+            self.assertEqual(rewound["next_archive_at"],archive.stamp(NOW+timedelta(minutes=5)))
+            self.assertEqual(rewound["archive_attempts"],1)
+
+    def test_cancel_clears_stale_error_and_quota_wait(self):
+        with open_installation(self.state) as (i,db):
+            s=self.scheduler(Library(i,db))
+            item=self.configure(s,subscriber=False)
+            s.poll(LOCAL_OWNER,item["id"])
+            self.action(s,s.list(LOCAL_OWNER)[0],"archive_start")
+            def limited(url,*_):
+                raise HTTPError(url,429,"rate limited",{"Retry-After":"900"},None)
+            s.get=limited
+            job=self.step(s,0)
+            self.assertTrue(job["waiting_for_quota"])
+            self.assertIsNotNone(job["last_error"])
+            job=self.action(s,s.list(LOCAL_OWNER)[0],"archive_cancel")["authors"][0]["archive"]
+            self.assertEqual(job["status"],"cancelled")
+            self.assertFalse(job["waiting_for_quota"])
+            self.assertIsNone(job["last_error"])
+            self.assertEqual(job["pending"],0)
+
     def test_429_retries_on_provider_cooldown_not_daily_poll(self):
         with open_installation(self.state) as (i,db):
             s=self.scheduler(Library(i,db))

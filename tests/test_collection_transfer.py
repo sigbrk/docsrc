@@ -1,7 +1,7 @@
 """Portable collection transfer: disposable SQLite/files and offline handoff."""
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import sqlite3
@@ -115,6 +115,12 @@ class CollectionTransferTest(unittest.TestCase):
             job=scheduler.archives.control(bio,sub["id"],"https://fixture.substack.com/feed","archive_start",
                 sub["revision"],sub["generation"],None,None)["authors"][0]["archive"]
             archive.set_quota(db,"substack",NOW,240,20)
+            # A quota-dependent historical job is part of the portable snapshot.
+            with db:
+                db.execute("""UPDATE connector_archives SET state=json_set(state,'$.waiting_for_quota',json('true')),
+                    due_at=? WHERE instance_id='biology-substack'""",
+                    (archive.stamp(NOW+timedelta(hours=1)),))
+            job=scheduler.archives.view("biology-substack","https://fixture.substack.com/feed")
             bio_directory = directory.list_sources(db,bio,"biology")
             self.assertIsNone(scheduler.poll(bio, "biology-rss")["error_code"])
             cursor = db.execute("SELECT cursor FROM connector_runtime WHERE instance_id='biology-rss'").fetchone()[0]
@@ -154,6 +160,11 @@ class CollectionTransferTest(unittest.TestCase):
             ):
                 with self.assertRaises(Conflict):
                     action()
+            # An installation-wide quota edit from another collection cannot
+            # change a frozen job or invalidate the exported snapshot.
+            archive.set_quota(db,"substack",NOW,480,20)
+            self.assertEqual(Scheduler(lib,clock=lambda:NOW).archives.view(
+                "biology-substack","https://fixture.substack.com/feed"),job)
             # The other collection remains independently writable.
             lib.save(fin, command("finance-new", "another finance document", collection="finance"))
 
@@ -224,7 +235,11 @@ class CollectionTransferTest(unittest.TestCase):
         with open_installation(target_state) as (i, db):
             lib = Library(i, db)
             bio = local_collection_actor(db, "biology")
+            before=datetime.now(timezone.utc)
             self.assertEqual(activate_transfer(lib, "biology", approval)["status"], "active")
+            activated=Scheduler(lib,clock=lambda:NOW).archives.view("biology-substack","https://fixture.substack.com/feed")
+            self.assertTrue(before<=datetime.fromisoformat(activated["due_at"])<=datetime.now(timezone.utc))
+            self.assertEqual({**activated,"due_at":job["due_at"]},job)
             self.assertEqual(activate_transfer(lib, "biology", approval)["status"], "active")
             self.assertEqual(db.execute("SELECT count(*) FROM collection_lineage").fetchone()[0], 1)
             # Reissue a new token for the historical capture actor only by

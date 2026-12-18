@@ -69,6 +69,41 @@ def quota_view(db, provider, now):
             "provider_pacing_limit": pacing_capacity, "available_at": available}
 
 
+def repaced(data, old_limit, limit):
+    # Retain the last charged instant, including across a disabled allocation.
+    # With zero allocation, next_archive_at holds that instant rather than a
+    # deadline. Older disabled rows may hold a future deadline: retain it
+    # conservatively, as we do for a clock that moves backwards.
+    if old_limit != limit and data["next_archive_at"]:
+        last = datetime.fromisoformat(data["next_archive_at"])
+        if old_limit:
+            last -= timedelta(seconds=3600 / old_limit)
+        data["next_archive_at"] = stamp(last + timedelta(seconds=3600 / limit) if limit else last)
+
+
+def wake_waiters(db, provider, now):
+    # Installation settings must never mutate a frozen collection snapshot.
+    db.execute("""UPDATE connector_archives SET due_at=? WHERE status='running'
+        AND json_extract(state,'$.waiting_for_quota')=1 AND instance_id IN
+        (SELECT i.id FROM connector_instances i WHERE json_extract(i.definition,'$.kind')=?
+         AND NOT EXISTS (SELECT 1 FROM collection_transfers t WHERE t.collection=i.collection))""",
+        (stamp(now),provider))
+
+
+def pacing_changed(db, provider, old_limit, now):
+    """Recompute an existing allocation after provider settings or fences change.
+
+    Called in the same transaction as the change in effective capacity.
+    """
+    current=quota_view(db,provider,now)
+    if current["archive_limit"]!=old_limit:
+        data=quota(db,provider,now)
+        if data["next_archive_at"]:
+            repaced(data,old_limit,current["archive_limit"])
+            store_quota(db,data)
+        wake_waiters(db,provider,now)
+
+
 def set_quota(db, provider, now, requests_per_hour, share_percent):
     if (provider not in PROVIDERS or type(requests_per_hour) is not int
             or not 1 <= requests_per_hour <= 3600 or type(share_percent) is not int
@@ -80,26 +115,13 @@ def set_quota(db, provider, now, requests_per_hour, share_percent):
     if share_percent and not limit:
         raise ValueError("Archive allocation is below one request per hour at the current provider pacing limit. Increase capacity or share, or set share to zero.")
     data = quota(db, provider, now)
-    # Keep already charged calls and any real provider cooldown, but revise
-    # the spacing imposed by the previous allocation instead of leaving a
-    # newly increased share blocked for up to an hour.
-    if limit and limit != old["archive_limit"] and data["next_archive_at"]:
-        previous = datetime.fromisoformat(data["next_archive_at"])
-        candidate = now + timedelta(seconds=3600 / limit)
-        if old["archive_limit"]:
-            candidate = previous - timedelta(seconds=3600 / old["archive_limit"]) + timedelta(seconds=3600 / limit)
-        else:
-            candidate = min(candidate, previous)
-        data["next_archive_at"] = stamp(max(now, candidate))
+    repaced(data,old["archive_limit"],limit)
     data.update(requests_per_hour=requests_per_hour, share_percent=share_percent)
     with db:
         store_quota(db, data)
         # Re-evaluate waiters against new settings, without accelerating
         # error retries or discarding completed request accounting.
-        db.execute("""UPDATE connector_archives SET due_at=? WHERE status='running'
-            AND json_extract(state,'$.waiting_for_quota')=1 AND instance_id IN
-            (SELECT id FROM connector_instances WHERE json_extract(definition,'$.kind')=?)""",
-            (stamp(now),provider))
+        wake_waiters(db,provider,now)
     return quota_view(db, provider, now)
 
 
@@ -252,7 +274,7 @@ class ArchiveManager:
                         state["oldest_at"]=entry["date"]
                 if after == "cancelled":
                     state["pending"] = []
-                if after == "running":
+                if after in {"running","cancelled"}:
                     state.pop("last_error", None)
                     state.pop("waiting_for_quota",None)
                     state.pop("retry_failures",None)
@@ -336,7 +358,7 @@ class ArchiveManager:
                 state["last_error"] = {"code": code, "detail": _poll_error_detail(error) or (str(error) if isinstance(error, (PollBudgetExceeded, TwitterArchiveError, TimelinePaginationStalled)) else advice)}
                 state.pop("waiting_for_quota",None)
                 transient = isinstance(error, (NetworkFailure, OSError)) and not isinstance(error, HTTPError)
-                transient = transient or isinstance(error, HTTPError) and (error.code == 429 or 500 <= error.code <= 599)
+                transient = transient or isinstance(error, HTTPError) and (error.code in (408,429) or 500 <= error.code <= 599)
                 status = "running" if transient else "paused"
                 # A 429 already supplied a shared retry time. Mark it as
                 # quota-dependent so a later allocation edit wakes the job.

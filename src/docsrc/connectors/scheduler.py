@@ -50,7 +50,7 @@ from .substack import subscriber_revision
 from . import archive
 from .substack_archive import reconcile_live, reconcile_subscriber_update
 from docsrc.acquisition.tweet_timeline import canonical_author, TimelinePaginationStalled, enrich_reply_observation
-from docsrc.acquisition.tweet_fetch import check_api_rate_limit
+from docsrc.acquisition.tweet_fetch import check_api_retryable_status
 
 MAX_CONFIG_BYTES=512*1024
 MAX_CURSOR_BYTES=65536
@@ -717,11 +717,15 @@ class Scheduler:
                     accounting.update(author_schedule=accounts,selected_author=None,
                                       intake_by_author={key:{} for key in accounts})
                     due=ws.schedule_due(config,accounts,self.clock())
+                pacing_at=self.clock()
+                old_limit=archive.quota_view(self.db,"twitter",pacing_at)["archive_limit"] if normalized.kind=="twitter" else None
                 self.db.execute("INSERT INTO connector_instances VALUES (?,?,?,?,?,1,0,?)",
                                 (normalized.id,normalized.collection,uuid4().hex,encoded,scope,now))
                 self.db.execute("INSERT INTO connector_runtime(instance_id,due_at,counts) VALUES (?,?,?)",
                                 (normalized.id,due,_json(accounting)))
                 directory.register_definition(self.db,incoming)
+                if old_limit is not None:
+                    archive.pacing_changed(self.db,"twitter",old_limit,pacing_at)
             else:
                 if prior["collection"]!=normalized.collection:
                     raise Conflict("connector collection changed")
@@ -841,6 +845,8 @@ class Scheduler:
             due=ws.schedule_due(config,accounting["author_schedule"],self.clock(),
                                 pending=selected if batch and batch["state"]=="ready" else None)
         accounting.pop("pending_configuration")
+        pacing_at=self.clock()
+        old_limit=archive.quota_view(self.db,"twitter",pacing_at)["archive_limit"] if definition.kind=="twitter" else None
         with self.db:
             self.db.execute("UPDATE connector_instances SET definition=?,config_revision=? WHERE id=?",
                             (_json(definition.model_dump(mode="json")),pending["revision"],instance_id))
@@ -857,6 +863,8 @@ class Scheduler:
                 accounting.pop("lease_configuration_revision",None)
                 self.db.execute("""UPDATE connector_runtime SET counts=?,due_at=?,lease_epoch=lease_epoch+1,lease_until=NULL
                                 WHERE instance_id=?""",(_json(accounting),due,instance_id))
+            if old_limit is not None:
+                archive.pacing_changed(self.db,"twitter",old_limit,pacing_at)
         return True
 
     def _advance_control_revision(self,row) -> None:
@@ -906,11 +914,15 @@ class Scheduler:
             raise Conflict("settle or explicitly discard the pending connector batch before deleting")
         # Intake requests, source versions, staging and observation evidence
         # are owned by the library, not the schedule. Do not delete them.
+        pacing_at=self.clock()
+        old_limit=archive.quota_view(self.db,"twitter",pacing_at)["archive_limit"] if json.loads(row["definition"])["kind"]=="twitter" else None
         with self.db:
             self.db.execute("DELETE FROM connector_archives WHERE instance_id=?",(instance_id,))
             self.db.execute("DELETE FROM connector_items WHERE instance_id=?",(instance_id,))
             self.db.execute("DELETE FROM connector_runtime WHERE instance_id=?",(instance_id,))
             self.db.execute("DELETE FROM connector_instances WHERE id=?",(instance_id,))
+            if old_limit is not None:
+                archive.pacing_changed(self.db,"twitter",old_limit,pacing_at)
         return {"id":instance_id,"deleted":True}
 
     def discard_pending(self,actor: Actor,instance_id: str,expected_revision: int,digest: str) -> dict:
@@ -1601,7 +1613,7 @@ class Scheduler:
         try:
             result=(self.subscriber_get if subscriber else self.get)(url,size,host)
             if lease.definition.kind=="twitter":
-                check_api_rate_limit(url,result)
+                check_api_retryable_status(url,result)
         except Exception as error:
             record(error)
             raise

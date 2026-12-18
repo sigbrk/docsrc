@@ -8,6 +8,7 @@ commits the handoff on the source. No host credentials travel with data.
 from __future__ import annotations
 
 from contextlib import contextmanager, closing
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -373,10 +374,14 @@ def export_transfer(library: Library, collection: str, bundle: Path, confirmed: 
     state = _state(db, collection)
     if state is None:
         secret = secrets.token_hex(32)
+        from docsrc.connectors import archive
+        now=datetime.now(timezone.utc)
+        old_limit=archive.quota_view(db,"twitter",now)["archive_limit"]
         with db:
             db.execute("INSERT INTO collection_transfers VALUES (?,?,'frozen',?,NULL,?,?,?)",
                        (collection, uuid4().hex, library.installation.id, confirmed,
                         hashlib.sha256(secret.encode("ascii")).hexdigest(), secret))
+            archive.pacing_changed(db,"twitter",old_limit,now)
         state = _state(db, collection)
     elif state["snapshot_digest"] != confirmed:
         raise Conflict("frozen snapshot changed; abort or restore exact bytes")
@@ -572,10 +577,16 @@ def activate_transfer(library: Library, collection: str, approval: dict) -> dict
         raise Conflict("source cutover authorization is missing or invalid")
     if _snapshot(db, collection, _roots(library))["snapshot_digest"] != row["snapshot_digest"]:
         raise Conflict("imported snapshot changed; cannot activate")
+    from docsrc.connectors import archive
+    now=datetime.now(timezone.utc)
+    old_limit=archive.quota_view(db,"twitter",now)["archive_limit"]
     with db:
         db.execute("INSERT INTO collection_lineage VALUES (?,?,?,?,?)",
                    (collection, row["transfer_id"], row["source_installation"], row["target_installation"], row["snapshot_digest"]))
         db.execute("DELETE FROM collection_transfers WHERE collection=?", (collection,))
+        archive.pacing_changed(db,"twitter",old_limit,now)
+        for provider in archive.PROVIDERS:
+            archive.wake_waiters(db,provider,now)
     return {"status": "active", "transfer_id": row["transfer_id"]}
 
 
@@ -584,6 +595,12 @@ def abort_transfer(library: Library, collection: str, transfer_id: str) -> dict:
     row = _state(db, collection)
     if row is None or row["state"] != "frozen" or row["transfer_id"] != transfer_id:
         raise Conflict("only the matching uncommitted source transfer can be aborted")
+    from docsrc.connectors import archive
+    now=datetime.now(timezone.utc)
+    old_limit=archive.quota_view(db,"twitter",now)["archive_limit"]
     with db:
         db.execute("DELETE FROM collection_transfers WHERE collection=?", (collection,))
+        archive.pacing_changed(db,"twitter",old_limit,now)
+        for provider in archive.PROVIDERS:
+            archive.wake_waiters(db,provider,now)
     return {"status": "active", "aborted_transfer": transfer_id}
