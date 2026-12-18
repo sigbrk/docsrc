@@ -256,7 +256,7 @@ laterNotifications.onclick=()=>notificationScroll.scrollBy(0,notificationScroll.
 // Route vertical scrolling inside an overflowing dock to its list.
 function scrollNotifications(event){
   if(event.ctrlKey||Math.abs(event.deltaX)>=Math.abs(event.deltaY)||
-     notificationScroll.contains(event.target))return;
+     notificationScroll.contains(event.target)||event.target.closest?.("dialog[open],[popover]"))return;
   const rect=notificationScroll.getBoundingClientRect();
   if(event.clientX<rect.left||event.clientX>=rect.right||event.clientY<rect.top||event.clientY>=rect.bottom)return;
   const mode=event.deltaMode;
