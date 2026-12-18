@@ -583,6 +583,8 @@ class Scheduler:
         if definition["kind"] in ws.WATCH_KINDS:
             reasons={ep.locator:values["monitoring_reason"] for ep,values in directory.endpoint_records(definition)}
             model,config,schedules,selected=self._watch_state(row)
+            archive_wait=(self.archives.wait(row["id"],definition["kind"],now)
+                          if definition["kind"] in archive.PROVIDERS and row["enabled"] else None)
             policy_revision,collection_config=classifier.settings(self.db,row["collection"])
             connector_policy=model.resolve_policy(collection_config.defaults)
             authors=[]
@@ -601,6 +603,11 @@ class Scheduler:
                 anchor=datetime.fromisoformat(state["last_completed_end"] or state["created_at"])
                 target=account.poll_interval_seconds or (ws.interval(model,config,account,state.get("rate_per_day"))
                     if account.priority else getattr(config,"max_interval_seconds",model.interval_seconds))
+                if definition["kind"]=="twitter" and not account.poll_interval_seconds:
+                    if account.tier=="low":
+                        target=config.low_max_interval_seconds
+                    elif account.tier=="high":
+                        target=state["interval_seconds"]
                 late=max(0,int((now-anchor).total_seconds())-target) if account.enabled and row["enabled"] else 0
                 author_progress=dict(progress) if selected==key and (active or ready) else None
                 author_totals=attribution.get(key,{})
@@ -622,7 +629,7 @@ class Scheduler:
                     "effective_policy":account.resolve_policy(connector_policy).model_dump(exclude={"classifier"}),
                     "priority":account.priority,"monitoring_reason":reasons[key],"initial_mode":mode,"backfill_days":days,
                     "monitoring_started_at":state["created_at"],
-                    **({"reply_mode":account.reply_mode} if definition["kind"]=="twitter" else
+                    **({"reply_mode":account.reply_mode,"poll_tier":account.tier} if definition["kind"]=="twitter" else
                        {"channel_id":account.channel_id,"gap_detected":cursor.get("gap_detected",False),
                         "pending_captions":waiting,"caption_queue":queue,"backfill_uploads":account.backfill_uploads}
                         if definition["kind"]=="youtube" else {"endpoint":account.endpoint}),
@@ -639,7 +646,7 @@ class Scheduler:
                     "discovery":state.get("discovery",{}),
                     "coverage_lag_seconds":_coverage_lag(state["last_completed_end"],now),
                     "progress":author_progress,
-                    **({"archive":self.archives.view(row["id"],key),"historical_saved":historical_saved}
+                    **({"archive":self.archives.view(row["id"],key,archive_wait),"historical_saved":historical_saved}
                        if definition["kind"] in archive.PROVIDERS else {}),
                     "pending_batch":bool(ready and selected==key),"overdue_seconds":late,
                     "coverage_target_seconds":target,"coverage_anchor":state["last_completed_end"] or state["created_at"]})
@@ -1618,7 +1625,10 @@ class Scheduler:
             seconds=(lease.end-ws.activity_start(lease.definition,account,state)).total_seconds()
             if seconds>0:
                 state["rate_per_day"]=ws.update_rate(state.get("rate_per_day"),root["window"].get("activity_count",0),seconds)
-            state["interval_seconds"]=(ts.allocated_interval(self.db,self.clock(),definition,config,account,state.get("rate_per_day"))
+            if definition.kind=="twitter" and (attempts:=root["window"].get("request_attempts")):
+                previous=state.get("requests_per_poll",attempts)
+                state["requests_per_poll"]=0.75*previous+0.25*attempts
+            state["interval_seconds"]=(ts.allocated_interval(self.db,self.clock(),definition,config,account,state)
                 if definition.kind=="twitter" else ws.interval(definition,config,account,state.get("rate_per_day")))
         state.update({k:row[k] for k in ws.RUNTIME_FIELDS},counts={"page":root["page"],"window":root["window"]})
         if failure:
@@ -1653,9 +1663,7 @@ class Scheduler:
                 _,pause=ts.provider_timing(self.db,now)
                 if pause:
                     raise HTTPError("https://api.fxtwitter.com",429,"rate limited",None,None)
-                archive.live_attempt(self.db,"twitter",now)
-                with self.db:
-                    ts.note_request(self.db,lease.instance_id,self.clock())
+                archive.live_attempt(self.db,"twitter",now,lease.instance_id)
             mutate(commit)
         def failed(_url,error):
             mutate(lambda:archive.cooldown(self.db,"twitter",self.clock(),error))
@@ -1671,10 +1679,7 @@ class Scheduler:
         def reserve():
             self._fence(lease)
             if lease.definition.kind in archive.PROVIDERS:
-                archive.live_attempt(self.db,lease.definition.kind,self.clock())
-            if lease.definition.kind=="twitter":
-                with self.db:
-                    ts.note_request(self.db,lease.instance_id,self.clock())
+                archive.live_attempt(self.db,lease.definition.kind,self.clock(),lease.instance_id)
         mutate(reserve)
         started=time.monotonic()
 

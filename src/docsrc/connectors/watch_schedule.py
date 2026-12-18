@@ -6,7 +6,7 @@ import json
 
 from docsrc.acquisition.tweet_timeline import canonical_author
 from .base import ScheduleDefinition
-from .twitter import TwitterAccount, TwitterSettings
+from .twitter import POLL_TIERS, TwitterAccount, TwitterSettings
 from .youtube import YouTubeChannel, YouTubeSettings, channel_key
 
 from .rss import FEED_KINDS, RSSFeed, RSSSettings, feed_endpoint
@@ -61,6 +61,12 @@ def initial_floor(definition: ScheduleDefinition,account: WatchAccount,created: 
     return datetime.fromisoformat(created)-timedelta(days=(days or 0) if mode=="backfill" else 1 if mode=="available" else 0)
 
 
+def interval_bounds(config: WatchSettings, account: WatchAccount) -> tuple[int,int]:
+    if isinstance(config, TwitterSettings) and account.tier=="low":
+        return config.low_min_interval_seconds,config.low_max_interval_seconds
+    return config.min_interval_seconds,config.max_interval_seconds
+
+
 def interval(definition: ScheduleDefinition,config: WatchSettings,account: WatchAccount,
              rate: float|None) -> int:
     if account.poll_interval_seconds is not None:
@@ -69,11 +75,11 @@ def interval(definition: ScheduleDefinition,config: WatchSettings,account: Watch
         return definition.interval_seconds
     if account.priority:
         return min(config.min_interval_seconds,config.priority_interval_seconds)
+    lo,hi=interval_bounds(config,account)
     if not config.adaptive_polling:
-        return config.max_interval_seconds
+        return hi
     # Target a shorter interval as observed activity rises. EWMA is based on
     # newly observed statuses in completed, non-overlapping time samples.
-    lo,hi=config.min_interval_seconds,config.max_interval_seconds
     return max(lo,min(hi,round(hi/(1+max(0,rate or 0)/20))))
 
 
@@ -132,12 +138,21 @@ def priority(config: WatchSettings,state: dict,now: datetime,key: str) -> tuple:
         return (0, state["due_at"], key)
     # A malformed page, stale cursor or missing timeline can be author-local.
     # Give other due authors a chance after the shared provider backoff.
-    if isinstance(config,TwitterSettings) and state["error_code"] in X_TIMELINE_RETRY_ERRORS:
-        return (3,state["due_at"],key)
     historical=not state["last_completed_end"] or (
         state["window_end"] is not None and datetime.fromisoformat(state["window_end"])<
             now-timedelta(seconds=config.max_interval_seconds))
     account=next(a for a in config.accounts if member_key(a)==key)
+    if isinstance(config,TwitterSettings):
+        due=state["due_at"]
+        if state["error_code"] in X_TIMELINE_RETRY_ERRORS:
+            return (5,due,key)
+        # Aging applies after the ordinary minimum so a continuous stream of
+        # High work still gives healthy overdue authors a turn.
+        if now-datetime.fromisoformat(due)>=timedelta(seconds=config.min_interval_seconds):
+            return (0,due,key)
+        if historical and state["window_begin"]:
+            return (4,due,key)
+        return (1+POLL_TIERS.index(account.tier),due,key)
     urgent=account.priority and (not historical or not state["window_begin"])
     return (0 if urgent else 2 if historical else 1,state["due_at"],key)
 
@@ -166,9 +181,14 @@ def update_configuration(old_definition: ScheduleDefinition,old_config: WatchSet
         new_interval=interval(definition,config,account,state.get("rate_per_day"))
         # Do not reset capacity-allocated pacing on unrelated policy edits.
         minimum=maximum=new_interval
-        if not isinstance(config, RSSSettings) and account.poll_interval_seconds is None and not account.priority:
-            minimum,maximum=config.min_interval_seconds,config.max_interval_seconds
-        if old_interval!=new_interval or previous.priority!=account.priority or not minimum<=state["interval_seconds"]<=maximum:
+        tier_changed=isinstance(config,TwitterSettings) and previous.tier!=account.tier
+        if isinstance(config,TwitterSettings) and account.poll_interval_seconds is None:
+            minimum,maximum=interval_bounds(config,account)
+            if account.tier=="high":
+                minimum=new_interval
+        elif not isinstance(config,RSSSettings) and account.poll_interval_seconds is None and not account.priority:
+            minimum,maximum=interval_bounds(config,account)
+        if old_interval!=new_interval or tier_changed or previous.priority!=account.priority or not minimum<=state["interval_seconds"]<=maximum:
             state["interval_seconds"]=new_interval
             # Recalculate in both directions for completed healthy windows.
             # Open pagination and retry deadlines must remain untouched.
