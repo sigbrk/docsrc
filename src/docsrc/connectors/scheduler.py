@@ -1250,6 +1250,8 @@ class Scheduler:
             # Provider-derived labels are prospective intake metadata, not a
             # change to previously observed immutable provider revisions.
             value=item.input
+            if item.intake_metadata is not None:
+                value=replace(value,metadata=item.intake_metadata)
             if item.intake_tags:
                 if isinstance(value,DocumentPacket):
                     value=replace(value,metadata=replace(value.metadata,tags=(*value.metadata.tags,*item.intake_tags)))
@@ -1280,7 +1282,7 @@ class Scheduler:
                             "request_id":prefix+fingerprint(request_key),
                             "identity":asdict(item.identity),"admission":admission.value,
                             "author_key":item.author_key if lease.definition.kind in ws.FEED_KINDS else item.author_key or lease.author_key,"post_type":item.post_type,
-                            **({"source_key":lease.author_key} if lease.definition.kind in ws.FEED_KINDS else {}),"metadata":asdict(item.metadata),
+                            **({"source_key":lease.author_key} if lease.definition.kind in ws.FEED_KINDS else {}),"metadata":asdict(item.intake_metadata or item.metadata),
                             "policy_key":policy_key,"observed_at":_stamp(item.observed_at),
                             **({"reply_criteria":account.reply_criteria} if lease.definition.kind=="twitter" and item.post_type=="reply" else {}),
                             **origin,**payload})

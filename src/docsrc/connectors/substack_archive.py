@@ -415,9 +415,15 @@ def _changed_preview(scheduler,actor,source,item,canonical,collection):
 def _changed_article_metadata(scheduler,actor,source,item,collection):
     # Compare provider metadata, not a user-corrected title or the different
     # metadata format of an archive-only article's first live observation.
+    old=json.loads(scheduler.db.execute("SELECT metadata FROM versions WHERE id=?",
+        (source["current_version_id"],)).fetchone()[0])
     previous=_previous_feed_item(scheduler,actor,source,collection)
     if previous is not None:
-        if _provider_metadata(_details(previous)[0])!=_provider_metadata(item.metadata):
+        before=_details(previous)[0]
+        after=item.metadata
+        if (before.title!=after.title or
+                after.authors and after.authors!=(before.authors or tuple(old["authors"])) or
+                after.published_at and after.published_at!=(before.published_at or old["published_at"])):
             return True
     else:
         record=_previous_archive_record(scheduler,actor,source,collection)
@@ -425,8 +431,6 @@ def _changed_article_metadata(scheduler,actor,source,item,collection):
         # publication-time formats can differ on the first RSS observation.
         if record is not None and record["title"]!=item.metadata.title:
             return True
-    old=json.loads(scheduler.db.execute("SELECT metadata FROM versions WHERE id=?",
-        (source["current_version_id"],)).fetchone()[0])
     labels={"substack/subscriber-acquired","substack/paid"}
     return labels.intersection(old["tags"])!=labels.intersection(item.intake_tags)
 
@@ -555,6 +559,14 @@ def reconcile_article_update(scheduler,lease,result,unavailable=()):
             scheduler.library._verify_version(source["current_version_id"])
             noops.append(_noop_key(source,item))
         else:
-            items.append(item)
+            # RSS may omit a byline or publication date present in the
+            # archive listing or earlier verified revision. Retain known
+            # metadata on the packet; keep discovery/receipt evidence exact.
+            old=json.loads(scheduler.db.execute("SELECT metadata FROM versions WHERE id=?",
+                    (source["current_version_id"],)).fetchone()[0])
+            metadata=item.input.metadata
+            items.append(replace(item,intake_metadata=replace(metadata,
+                authors=metadata.authors or tuple(old["authors"]),
+                published_at=metadata.published_at or old["published_at"])))
     _remember_noops(scheduler,lease,noops)
     return replace(result,items=tuple(items))

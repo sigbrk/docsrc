@@ -143,6 +143,9 @@ class Discovery:
     # Derived intake labels are not immutable provider metadata. Apply only
     # to new frozen admissions, never to the provider revision binding.
     intake_tags: tuple[str, ...] = ()
+    # A verified prior article may supply missing metadata for the accepted
+    # packet without changing the immutable discovery/receipt binding.
+    intake_metadata: DocumentMetadata | None = None
 
     def __post_init__(self) -> None:
         if not (self.provider_item_id and self.revision_key
@@ -162,6 +165,9 @@ class Discovery:
             raise ValueError("invalid resolved source policy")
         if self.discovery_context is not None and (not isinstance(self.discovery_context,dict) or len(json.dumps(self.discovery_context,ensure_ascii=False).encode())>16384):
             raise ValueError("invalid author discovery context")
+        if self.intake_metadata is not None and (not isinstance(self.input,DocumentPacket)
+                or not isinstance(self.intake_metadata,DocumentMetadata)):
+            raise ValueError("invalid intake metadata")
         if isinstance(self.input, DocumentPacket) and (
             self.identity != self.input.identity or self.metadata != self.input.metadata
             or self.observed_at != self.input.provenance.observed_at

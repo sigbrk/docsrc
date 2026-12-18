@@ -678,7 +678,15 @@ class ArchiveTest(unittest.TestCase):
             current=db.execute("SELECT d.id,d.current_version_id,v.metadata FROM documents d JOIN versions v ON v.id=d.current_version_id").fetchone()
             self.assertEqual(current["id"],original["id"])
             self.assertNotEqual(current["current_version_id"],original["current_version_id"])
-            self.assertEqual(json.loads(current["metadata"])["title"],"Revised title")
+            metadata=json.loads(current["metadata"])
+            self.assertEqual(metadata["title"],"Revised title")
+            self.assertEqual(metadata["authors"],["Author"])
+            self.assertEqual(metadata["published_at"],self.archive_records[0]["post_date"])
+            # Reappearing metadata that matches the preserved archive values
+            # is not another article revision.
+            self.rss=self.rss.replace(b"</item>",(f"<author>Author</author><pubDate>{metadata['published_at']}</pubDate></item>").encode())
+            self.assertIsNone(s.poll(LOCAL_OWNER,item["id"])["error_code"])
+            self.assertEqual(db.execute("SELECT current_version_id FROM documents").fetchone()[0],current["current_version_id"])
 
     def test_archived_free_article_can_receive_verified_public_updates(self):
         with open_installation(self.state) as (i,db):
