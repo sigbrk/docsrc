@@ -283,9 +283,11 @@ async function assertConnectorPanels(group,watchList){
     assert.equal(await page.locator("#connector-overview").isVisible(),true);
     const collectionActivity=page.locator("#connector-collection-status");
     const connectorChart=collectionActivity.locator(".overview-chart");
-    await connectorChart.waitFor();
-    assert.equal(await connectorChart.locator(".overview-chart-column").count(),24);
-    assert.equal(await collectionActivity.locator(".overview-intake-strip [data-metric]").count(),6);
+    const lifetimePeriod=collectionActivity.getByRole("button",{name:"Lifetime",exact:true});
+    await lifetimePeriod.waitFor();
+    assert.equal(await lifetimePeriod.getAttribute("aria-pressed"),"true");
+    assert.equal(await collectionActivity.locator(".intake-strip").count(),1);
+    assert.equal(await connectorChart.count(),0);
     const providerHealth=collectionActivity.locator(".overview-connector-table");
     await providerHealth.getByRole("button",{name:"YouTube",exact:true}).waitFor();
     for(const [period,slots] of [["7d",7],["30d",30],["Lifetime",0],["24h",24]]){

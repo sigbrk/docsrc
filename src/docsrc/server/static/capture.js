@@ -2792,7 +2792,7 @@ function orderAuthors(authors,order){
     return order==="acceptance-desc"?y-x:x-y;
   });
 }
-let connectorActivityDays=1,connectorActivityRequest=0,connectorActivityLoading=false,connectorActivityAt=0;
+let connectorActivityDays="lifetime",connectorActivityRequest=0,connectorActivityLoading=false,connectorActivityAt=0;
 const CONNECTOR_ACTIVITY_REFRESH_MS=15000;
 function connectorActivityVisible(){
   return activePage==="connectors-page"&&activeConnectorTab==="overview"&&selectedCollection&&
