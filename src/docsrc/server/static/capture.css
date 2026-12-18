@@ -322,9 +322,10 @@ pre.source-preview{font:14px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",sys
 .connector-activity-column>.connector-activity-failed{background:var(--danger)}
 .connector-activity-axis{display:flex;justify-content:space-between;font-size:10px;color:var(--muted);margin-top:2px}
 .connector-activity>p{font-size:11px}
+.connector-archive-errors{margin-top:8px}
 .connector-activity-detail{margin-top:8px;padding:8px 10px;border:1px solid var(--border);border-radius:var(--control-radius);font-size:12px;overflow-wrap:anywhere}
-.connector-activity-detail ul{margin:5px 0;padding-left:18px}
-.connector-activity-detail li{margin:5px 0;color:var(--muted)}
+:is(.connector-activity-detail,.connector-archive-errors) ul{margin:5px 0;padding-left:18px}
+:is(.connector-activity-detail,.connector-archive-errors) li{margin:5px 0;color:var(--muted)}
 .connector-activity-detail li strong{color:var(--text)}
 #connector-editor :is(input,select,textarea):disabled{background:var(--surface-3);color:var(--muted);opacity:.65;cursor:not-allowed}
 #connector-editor label:has(> :disabled){opacity:.72}

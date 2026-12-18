@@ -160,8 +160,13 @@ async function assertArchiveHttpInspector(page,publication){
   });
   try{
     await page.evaluate(()=>refreshConnectors());
-    const errors=page.locator('[data-connector-kind="substack"] .connector-activity-detail');
-    await errors.getByRole("heading",{name:"Unresolved archive errors",exact:true}).waitFor();
+    const network=page.locator('[data-connector-kind="substack"]').getByRole("region",{name:"Network and polling status"});
+    const unresolved=network.getByRole("region",{name:"Unresolved archive errors"});
+    const errors=network.locator(".connector-activity-detail");
+    const slots=network.locator(".connector-activity-column");
+    await slots.first().click();
+    await unresolved.getByRole("button",{name:/HTTP 400/}).waitFor();
+    assert.equal(await errors.getByRole("button",{name:/HTTP 400/}).count(),0);
     await publication.getByRole("button",{name:/HTTP 400/}).click();
     const legacy=page.getByRole("dialog",{name:"Historical archival error details",exact:true});
     await legacy.getByText("Unavailable for this failure",{exact:true}).waitFor();
@@ -173,6 +178,7 @@ async function assertArchiveHttpInspector(page,publication){
     await page.getByRole("button",{name:"Connectors",exact:true}).click();
     await page.getByRole("tab",{name:"Substack",exact:true}).click();
     await page.evaluate(()=>refreshConnectors());
+    await slots.last().click();
     await errors.getByText(/1 archive error/).first().waitFor();
     await errors.getByRole("button",{name:/HTTP 400/}).click();
     const dialog=page.getByRole("dialog",{name:"HTTP 400 response details",exact:true});

@@ -2669,6 +2669,16 @@ function connectorActivity(parent,activity,generation,focusedStamp=null,lastErro
   if(pollErrors)pollTotal.className="connector-activity-failed";
   pollTotal.title="Poll errors include processing or admission failures after a successful discovery request.";
   if(archiveErrors)append(totals,"span",plural(archiveErrors,"archive error")).className="connector-activity-failed";
+  if(unresolvedArchives.length){
+    const unresolved=append(chart,"section","");unresolved.className="connector-archive-errors";
+    unresolved.setAttribute("aria-label","Unresolved archive errors");
+    append(unresolved,"h5","Unresolved archive errors");
+    const list=append(unresolved,"ul","");
+    for(const error of unresolvedArchives){
+      connectorFailureLine(append(list,"li",""),archiveErrorSource(error)+" — "+
+        connectorDiagnostic(error.code,error.detail),error.response_id,error);
+    }
+  }
   const samples=sum("latency_samples"),latency=ms=>ms>=1000?(ms/1000).toFixed(2)+" s":Math.round(ms)+" ms";
   if(samples){
     const max=Math.max(...buckets.map(b=>b.latency_max_ms||0));
@@ -2775,15 +2785,6 @@ function connectorActivity(parent,activity,generation,focusedStamp=null,lastErro
     if(unlisted)quietText(details,plural(unlisted,"outcome")+" without stored details.");
     if(!bucket.failed&&!bucket.poll_errors&&!bucket.archive_errors)quietText(details,activity.since&&Date.parse(activity.since)<startMs(bucket)+3600000?
       "No errors recorded in this slot.":"No recorded activity in this slot.");
-    const outstanding=unresolvedArchives.filter(error=>!errors.some(event=>event.job_id===error.job_id&&event.at===error.at));
-    if(outstanding.length){
-      append(details,"h5","Unresolved archive errors");
-      const list=append(details,"ul","");
-      for(const error of outstanding){
-        connectorFailureLine(append(list,"li",""),archiveErrorSource(error)+" — "+
-          connectorDiagnostic(error.code,error.detail),error.response_id,error);
-      }
-    }
   }
   const stamp=connectorActivitySelection.get(generation);
   let selected=buckets.findIndex(b=>contains(b,stamp));
