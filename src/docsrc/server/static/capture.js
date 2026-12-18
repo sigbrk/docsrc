@@ -235,7 +235,14 @@ const notificationScroll=field("notification-scroll"),notificationStack=field("n
   notificationPages=field("notification-pages"),earlierNotifications=field("notifications-earlier"),
   laterNotifications=field("notifications-later");
 function updateNotificationPages(){
-  notificationPages.hidden=notificationStack.scrollHeight<=notificationDock.clientHeight;
+  const overflow=notificationStack.scrollHeight>notificationDock.clientHeight;
+  const hidden=!overflow;
+  if(notificationPages.hidden!==hidden){
+    notificationPages.hidden=hidden;
+    notificationScroll.tabIndex=overflow?0:-1;
+    if(overflow)window.addEventListener("wheel",scrollNotifications,{passive:false,capture:true});
+    else window.removeEventListener("wheel",scrollNotifications,true);
+  }
   earlierNotifications.disabled=notificationScroll.scrollTop<=1;
   laterNotifications.disabled=notificationScroll.scrollTop+notificationScroll.clientHeight>=notificationScroll.scrollHeight-1;
 }
@@ -247,8 +254,8 @@ earlierNotifications.onclick=()=>notificationScroll.scrollBy(0,-notificationScro
 laterNotifications.onclick=()=>notificationScroll.scrollBy(0,notificationScroll.clientHeight*.8);
 // The text is click-through, so a wheel event there lands on the workspace.
 // Route vertical scrolling inside an overflowing dock to its list.
-window.addEventListener("wheel",event=>{
-  if(notificationPages.hidden||event.ctrlKey||Math.abs(event.deltaX)>=Math.abs(event.deltaY)||
+function scrollNotifications(event){
+  if(event.ctrlKey||Math.abs(event.deltaX)>=Math.abs(event.deltaY)||
      notificationScroll.contains(event.target))return;
   const rect=notificationScroll.getBoundingClientRect();
   if(event.clientX<rect.left||event.clientX>=rect.right||event.clientY<rect.top||event.clientY>=rect.bottom)return;
@@ -256,7 +263,7 @@ window.addEventListener("wheel",event=>{
   const unit=mode===WheelEvent.DOM_DELTA_PAGE?notificationScroll.clientHeight:
     mode===WheelEvent.DOM_DELTA_LINE?parseFloat(getComputedStyle(notificationScroll).lineHeight):1;
   event.preventDefault();notificationScroll.scrollBy(0,event.deltaY*unit);
-},{passive:false,capture:true});
+}
 
 // Defer irreversible actions; the original fenced request is sent only
 // after the undo window. Pending server mutations survive reloads.

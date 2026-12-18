@@ -37,6 +37,7 @@ async function assertNotificationDock(page) {
       const scroll=el.querySelector("#notification-scroll");
       return headerClear&&rect.height>innerHeight*.45&&rect.bottom<=innerHeight-11&&scroll.scrollHeight<=scroll.clientHeight+1;
     }),"A stack that fits should stay visible past the middle of the viewport");
+    assert.equal(await scroll.getAttribute("tabindex"),"-1");
     await dock.getByRole("button",{name:"Undo",exact:true}).click();
 
     await page.evaluate(()=>{
@@ -45,6 +46,7 @@ async function assertNotificationDock(page) {
     });
     const more=dock.getByRole("button",{name:"More notifications",exact:true});
     await more.waitFor();
+    assert.equal(await scroll.getAttribute("tabindex"),"0");
     const pageScroll=await page.evaluate(()=>window.scrollY);
     const message=cards.first().getByText("Processing the retained sources.",{exact:true});
     const box=await message.boundingBox();
