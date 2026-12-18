@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from typing import Literal
+from urllib.error import HTTPError
 from urllib.parse import urljoin, urlsplit
 import xml.etree.ElementTree as ET
 
@@ -157,18 +158,35 @@ class SubstackConnector(RSSConnector):
             if item.change == "upsert" else item for item in result.items))
 
     def acquire_subscriber(self, item: Discovery, publication: SubstackPublication, get: Fetcher) -> Discovery:
+        result=self.acquire_article(item,publication,get)
+        assert result is not None  # Only anonymous revalidation can skip a gate.
+        return result
+
+    def acquire_article(self, item: Discovery, publication: SubstackPublication, get: Fetcher, *,
+                        public_only: bool=False) -> Discovery | None:
         if not isinstance(item.input, DocumentPacket) or not item.metadata.source_url:
-            raise SubstackAccessError("Subscriber acquisition requires a verified RSS post URL.")
+            raise SubstackAccessError("Substack article acquisition requires a verified RSS post URL.")
         host = urlsplit(publication.endpoint).hostname or ""
         canonical, endpoint = post_endpoint(item.metadata.source_url, host)
         node = ET.fromstring(item.input.assets[0].data)
         preview = plain_html(_text(node, CONTENT + "encoded", "description"))
-        post = parse_post(get(endpoint, publication.max_article_bytes, host), canonical)
+        try:
+            raw=get(endpoint,publication.max_article_bytes,host)
+        except HTTPError as error:
+            if public_only and error.code in (401,403):
+                return None
+            raise
+        post=parse_post(raw,canonical)
+        # A formerly free post may have become gated. Do not replace the
+        # archived body with a preview or try subscriber credentials.
+        if public_only and post.audience!="everyone":
+            return None
         verify_body(post, preview)
         if post.audience in GATED_AUDIENCES and _terminal_preview(post.html, canonical):
             raise SubstackAccessError("Subscriber body still contains the public preview marker.")
         packet, tags = article_packet(item.identity, item.metadata, post, item.observed_at,
-                                      item.input.assets, item.input.observation_assets)
+                                      item.input.assets, item.input.observation_assets,
+                                      producer="substack-public" if public_only else "substack-subscriber")
         return replace(item, input=packet, intake_tags=tags)
 
 

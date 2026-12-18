@@ -49,7 +49,7 @@ def article_post_ids(db, source):
             JOIN artifacts a ON a.version_id=v.id AND a.role='original' AND a.name='substack-post.html'
             JOIN artifacts current ON current.version_id=? AND current.role='original' AND current.name=a.name
               AND current.sha256=a.sha256
-            WHERE v.document_id=? AND o.producer IN ('substack-subscriber','substack-archive')""",
+            WHERE v.document_id=? AND o.producer IN ('substack-subscriber','substack-archive','substack-public')""",
             (source["current_version_id"],source["id"])).fetchall()
     return {int(m[1]) for row in rows if (m:=re.search(r"\bpost_id=(\d+);",row["detail"]))}
 
@@ -352,13 +352,27 @@ class SubstackHistory:
         self.settle(state, "saved" if receipt.status == "saved" else "existing")
 
 
+def _provider_metadata(metadata):
+    return (metadata.title,metadata.authors,metadata.published_at)
+
+
 def _preview_text(node, canonical):
     metadata,text,_=_details(node)
     text=" ".join(text.split())
     html=_text(node,CONTENT+"encoded","description")
-    if _terminal_preview(html,canonical) and text.casefold().endswith("read more"):
+    preview=_terminal_preview(html,canonical)
+    if preview and text.casefold().endswith("read more"):
         text=text[:-len("read more")].rstrip()
-    return metadata.title,text
+    # The access marker itself may change even when the visible words do not.
+    return _provider_metadata(metadata),text,preview
+
+
+def _previous_feed_item(scheduler,actor,source,collection):
+    if scheduler.db.execute("""SELECT 1 FROM artifacts WHERE version_id=?
+        AND role='provider_record' AND name='item.xml'""",(source["current_version_id"],)).fetchone():
+        return ET.fromstring(scheduler.library.read_artifact(actor,source["id"],source["current_version_id"],
+                              "provider_record","item.xml",collection))
+    return None
 
 
 def _changed_preview(scheduler,actor,source,item,canonical,collection):
@@ -368,11 +382,9 @@ def _changed_preview(scheduler,actor,source,item,canonical,collection):
     if current is None:
         return False
     latest=_preview_text(ET.fromstring(current.data),canonical)
-    if scheduler.db.execute("""SELECT 1 FROM artifacts WHERE version_id=?
-        AND role='provider_record' AND name='item.xml'""",(source["current_version_id"],)).fetchone():
-        previous=scheduler.library.read_artifact(actor,source["id"],source["current_version_id"],
-                    "provider_record","item.xml",collection)
-        return latest!=_preview_text(ET.fromstring(previous),canonical)
+    previous=_previous_feed_item(scheduler,actor,source,collection)
+    if previous is not None:
+        return latest!=_preview_text(previous,canonical)
     # Archive-only article: compare the available public prefix with the
     # already verified full body, never manufacture an RSS revision from
     # the different retrieval format.
@@ -380,7 +392,19 @@ def _changed_preview(scheduler,actor,source,item,canonical,collection):
                 "original","substack-post.html",collection).decode()
     title=json.loads(scheduler.db.execute("SELECT metadata FROM versions WHERE id=?",
                         (source["current_version_id"],)).fetchone()[0])["title"]
-    return latest[0]!=title or bool(latest[1] and not " ".join(plain_html(full).split()).startswith(latest[1]))
+    return latest[0][0]!=title or bool(latest[1] and not " ".join(plain_html(full).split()).startswith(latest[1]))
+
+
+def _changed_article_metadata(scheduler,actor,source,item,collection):
+    # Compare provider metadata, not a user-corrected title or the different
+    # metadata format of an archive-only article's first live observation.
+    previous=_previous_feed_item(scheduler,actor,source,collection)
+    if previous is not None and _provider_metadata(_details(previous)[0])!=_provider_metadata(item.metadata):
+        return True
+    old=json.loads(scheduler.db.execute("SELECT metadata FROM versions WHERE id=?",
+        (source["current_version_id"],)).fetchone()[0])
+    labels={"substack/subscriber-acquired","substack/paid"}
+    return labels.intersection(old["tags"])!=labels.intersection(item.intake_tags)
 
 
 def _article_source(scheduler,lease,canonical):
@@ -398,19 +422,47 @@ def _noop_key(source,item):
     return fingerprint([source["id"],source["current_version_id"],item.provider_item_id,item.revision_key])
 
 
-def reconcile_live(scheduler, lease, result):
-    """Keep an archived article from being replaced by a subsequent RSS preview.
+def _source_noops(root,source_key):
+    stored=root.get("archive_rss_noops",{})
+    # Earlier branch versions used one bounded list per connector.
+    return stored if isinstance(stored,list) else stored.get(source_key,[])
 
-    A changed public preview may still trigger normal verified subscriber
-    acquisition. Unchanged previews do not trigger repeated fetches or offers.
+
+def _remember_noops(scheduler,lease,noops):
+    if not noops:
+        return
+    root=json.loads(scheduler._row(lease.instance_id)["counts"])
+    previous=_source_noops(root,lease.author_key)
+    stored=root.get("archive_rss_noops",{})
+    if isinstance(stored,list):
+        stored={}
+    # Keep each publication independently bounded. Edits/removal must not
+    # allow unrelated members to evict its receipts on every poll.
+    root["archive_rss_noops"]={key:value for key,value in stored.items()
+                               if key in root["author_schedule"]}
+    root["archive_rss_noops"][lease.author_key]=list(dict.fromkeys(
+        [*previous,*noops]))[-lease.definition.budget.items:]
+    with scheduler.db:
+        scheduler._fence(lease)
+        scheduler.db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",
+                             (json.dumps(root,sort_keys=True,separators=(",",":")),lease.instance_id))
+
+
+def reconcile_live(scheduler, lease, result):
+    """Keep archived bodies safe while permitting verified live revisions.
+
+    Public-only Substack feeds can revalidate changed archived articles
+    anonymously. Generic RSS and explicit link/bookmark modes never
+    acquire an unexpected Substack API body.
     """
     host = urlsplit(lease.author_key).hostname
     collection = lease.definition.collection
     actor = Actor("connector-" + lease.generation, frozenset({collection}), can_save=True, can_manage_identity=True)
-    subscriber=(lease.definition.kind=="substack" and lease.definition.settings["feeds"][0]["acquisition"]=="subscriber")
+    mode=lease.definition.settings["feeds"][0]["acquisition"] if lease.definition.kind=="substack" else None
     runtime=json.loads(scheduler._row(lease.instance_id)["counts"])
-    noops=set(runtime.get("archive_rss_noops",[]))
-    items = []
+    noops=set(_source_noops(runtime,lease.author_key))
+    items=[]
+    public_updates=[]
     for item in result.items:
         canonical = canonical_or_none(item.metadata.source_url, host)
         if canonical is None or item.change != "upsert":
@@ -429,25 +481,32 @@ def reconcile_live(scheduler, lease, result):
             scheduler.library.add_alias(actor, source["id"], item.identity,
                                         "Verified same-publication archive and RSS post URL.", collection)
             items.append(item)
-        elif (subscriber and _noop_key(source,item) not in noops
+        elif (mode in {"subscriber","provider_record"} and _noop_key(source,item) not in noops
               and _changed_preview(scheduler,actor,source,item,canonical,collection)):
             # Verify the newly retrieved native ID before binding a new GUID.
+            if mode=="provider_record":
+                public_updates.append(len(items))
             items.append(item)
         else:
             scheduler.library.add_alias(actor,source["id"],identity,
                                         "Verified same-publication article and canonical URL.",collection)
-    return replace(result, items=tuple(items))
+    return replace(result,items=tuple(items)),tuple(public_updates)
 
 
-def reconcile_subscriber_update(scheduler,lease,result):
+def reconcile_article_update(scheduler,lease,result,unavailable=()):
     """Fence a live update against the native ID of an existing article."""
     host=urlsplit(lease.author_key).hostname
     collection=lease.definition.collection
     actor=Actor("connector-"+lease.generation,frozenset({collection}),can_save=True,can_manage_identity=True)
     items=[]
     noops=[]
+    for item in unavailable:
+        canonical=canonical_or_none(item.metadata.source_url,host)
+        source=_article_source(scheduler,lease,canonical) if canonical else None
+        if source is not None and source["visibility"]=="active" and has_article(scheduler.db,source):
+            noops.append(_noop_key(source,item))
     for item in result.items:
-        if item.change!="upsert" or getattr(getattr(item.input,"provenance",None),"producer",None)!="substack-subscriber":
+        if item.change!="upsert" or getattr(getattr(item.input,"provenance",None),"producer",None) not in {"substack-subscriber","substack-public"}:
             items.append(item)
             continue
         canonical=canonical_or_none(item.metadata.source_url,host)
@@ -460,25 +519,18 @@ def reconcile_subscriber_update(scheduler,lease,result):
             continue
         post=re.search(r"\bpost_id=(\d+);",item.input.provenance.detail)
         if post is None or article_post_ids(scheduler.db,source)!={int(post[1])}:
-            raise SubstackAccessError("The subscriber response's native post identity differs from the previously archived article. Check the publication before retrying; the saved article was not replaced.")
+            raise SubstackAccessError("The Substack response's native post identity differs from the previously archived article. Check the publication before retrying; the saved article was not replaced.")
         for identity in (item.identity,url_identity(canonical),native_identity(host,int(post[1]))):
             scheduler.library.add_alias(actor,source["id"],identity,
                                         "Verified same-publication subscriber post ID and canonical URL.",collection)
         current=scheduler.db.execute("""SELECT sha256 FROM artifacts WHERE version_id=?
             AND role='original' AND name='substack-post.html'""",(source["current_version_id"],)).fetchone()
         body=next((a for a in item.input.assets if a.role=="original" and a.name=="substack-post.html"),None)
-        if body is not None and body.digest==current["sha256"]:
+        if (body is not None and body.digest==current["sha256"]
+                and not _changed_article_metadata(scheduler,actor,source,item,collection)):
             scheduler.library._verify_version(source["current_version_id"])
             noops.append(_noop_key(source,item))
         else:
             items.append(item)
-    if noops:
-        # A new source version invalidates the key automatically. Bound the
-        # cache by the ordinary configured item budget across this connector.
-        root=json.loads(scheduler._row(lease.instance_id)["counts"])
-        root["archive_rss_noops"]=list(dict.fromkeys([*root.get("archive_rss_noops",[]),*noops]))[-lease.definition.budget.items:]
-        with scheduler.db:
-            scheduler._fence(lease)
-            scheduler.db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",
-                                 (json.dumps(root,sort_keys=True,separators=(",",":")),lease.instance_id))
+    _remember_noops(scheduler,lease,noops)
     return replace(result,items=tuple(items))

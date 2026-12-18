@@ -1360,6 +1360,7 @@ function connectorError(code){
     timeline_pagination_stalled:"Timeline pagination stalled; collection window incomplete.",
     budget_exceeded:"Safety budget reached; the current cursor has not advanced.",
     admission_blocked:"A discovered item could not be admitted; the current batch is retained.",
+    archive_storage_io:"Local archive storage I/O failed. Check disk space and access to the Docsrc state and library folders, then resume.",
     youtube_retrieval_failed:"Transcript retrieval failed; the current batch is retained.",
     youtube_auth_required:"YouTube authentication required; the current batch is retained.",
     substack_access_unverified:"Substack subscriber access or article coverage could not be verified.",
@@ -4297,12 +4298,16 @@ stageObserver.observe(field("stage-sentinel"));
 function stageQuery(params={}){
   return new URLSearchParams({...stageApplied,sort:stageSort,...(stageSourceScope?{monitored_source:stageSourceScope.id}:{}),...params});
 }
-function selectableStage(item){return ["inbox","filtered"].includes(item.state)&&!awaitingAcquisition(item)&&!undoPending("stage:"+item.candidate_id);}
+function selectableStage(item){
+  const card=stageCards.get(item.candidate_id);
+  return ["inbox","filtered"].includes(item.state)&&!awaitingAcquisition(item)&&!undoPending("stage:"+item.candidate_id)
+    &&!card?.row.querySelector(".stage-action-feedback[role=alert]");
+}
 function syncStageSelection(){
   if(stageClassification?.phase==="paused"&&stageClassification.scope!==undoScope())stageClassification=null;
   for(const [id,card] of stageCards){
     const check=card.row.querySelector(".stage-select input");
-    if(check){check.checked=selectedStage.has(id);check.disabled=stageBusy();}
+    if(check){check.checked=selectedStage.has(id);check.disabled=stageBusy()||!selectableStage(card.item);}
   }
   field("stage-selection").hidden=stageView==="audit";
   for(const id of ["stage-select-all","stage-clear-selection","stage-refresh"])
@@ -4369,7 +4374,14 @@ function stageStatus(panel,item,progressParent){
     const progress=append(progressParent,"progress","");progress.className="stage-progress";progress.setAttribute("aria-label",label);
   }
 }
-function stageKey(item){return JSON.stringify([item.candidate_id,item.state,item.retrieval,item.revision,item.auto_acquire,!!item.tweet_preview,!!item.forwarding_approved,item.delivery??null,!!item.archival_review_requested,!!item.archival_review_resolved,item.classifications??[],item.preference_sources??[]]);}
+function stageKey(item){
+  // JSON object key order is not part of the candidate's revision.
+  return JSON.stringify([item.candidate_id,item.state,item.retrieval,item.revision,item.auto_acquire,
+    !!item.tweet_preview,!!item.forwarding_approved,item.delivery??null,!!item.archival_review_requested,
+    !!item.archival_review_resolved,item.classifications??[],item.preference_sources??[]],
+    (_,value)=>value&&typeof value==="object"&&!Array.isArray(value)?
+      Object.fromEntries(Object.keys(value).sort().map(key=>[key,value[key]])):value);
+}
 function showAdmissionAssessment(parent,item){
   const value=item.classifications?.[0];
   if(!value||["classifier_disabled","archive_all_bypasses_classifier"].includes(value.reason))return;
@@ -5240,6 +5252,7 @@ async function showStageActionFailure(card,item,action,label,error,feedback,mess
     await list(stageOffset,true);
     feedback.remove();
     for(const c of controls)if(c.isConnected)c.disabled=false;
+    syncStageSelection();
   },"quiet");
   button(actions,"Inspect operations",()=>showPage("operations-page"),"quiet");
 }
@@ -5250,7 +5263,7 @@ async function runStageAction(card,item,action,label,key,media=null,labels=null)
   if(stageBusy())return;
   const hosted=action==="acquire"&&!!item.input?.vision_model;
   if(hosted&&!confirm("Authorize hosted vision for this candidate (one paid call per configured model, including fallbacks)?"))return;
-  stageActionBusy=true;
+  stageActionBusy=true;syncStageSelection();
   const controls=[...card.row.querySelectorAll("button,input,select,textarea")];
   for(const c of controls)c.disabled=true;
   card.row.querySelector(".stage-action-feedback")?.remove();
@@ -5287,6 +5300,7 @@ async function runStageAction(card,item,action,label,key,media=null,labels=null)
     stageActionBusy=false;
     progress.remove();
     if(!failed)for(const c of controls)c.disabled=false;
+    syncStageSelection();
   }
 }
 async function loadStageCard(card){
@@ -5306,6 +5320,14 @@ async function loadStageCard(card){
       card.state="stale";
       preserveViewport(()=>{panel.replaceChildren();quietText(panel,"Candidate changed. Refreshing the current list…");});
       if(activePage==="staging-page")await list(stageOffset,true);
+      // The list and detail can briefly disagree. A refresh may reuse this
+      // exact card when its summary has not changed yet; never leave an
+      // inert stale placeholder or spin through automatic retries.
+      if(valid())preserveViewport(()=>{
+        card.state="error";panel.replaceChildren();
+        quietText(panel,"Candidate details still differ from the current list. Retry source to load the latest version.");
+        button(card.footer,"Retry source",()=>{card.state="queued";void pumpStageCards();},"quiet");
+      });
       return;
     }
     const tweet=item.tweet_preview||item.reply_preview;

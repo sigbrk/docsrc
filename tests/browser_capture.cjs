@@ -970,7 +970,7 @@ async function assertConnectorPanels(group,watchList){
     assert.equal(await authorInline.getByLabel("Monitoring reason (used by classifier)",{exact:true}).inputValue(),"Fixture hardware specialist\n\nPrior distinct research context");
     const negativeExamples=authorInline.locator(".classifier-example-group").filter({hasText:"Negative examples"});
     assert.equal(await authorInline.getByRole("button",{name:"Choose from posts",exact:true}).count(),3);
-    const examplesPattern="**/staging/examples?*";
+    const examplesPattern=/\/staging\/examples\?/;
     await page.route(examplesPattern,route=>{
       const state=new URL(route.request().url()).searchParams.get("state");
       return route.fulfill({json:{items:state==="rejected"?[{candidate_id:"fixture",
@@ -1873,7 +1873,7 @@ async function assertConnectorPanels(group,watchList){
       pending:["finance/research","new-topic"],reindex:{state:"pending",before_model:"old-model",model:"new-model",
         before_summary:existing.summary,proposed_summary:"New fixture summary.",before_tags:existing.approved,
         proposed_tags:["finance/research","new-topic"],approved_tags:null}};
-    const reviewPattern="**/index/reviews?*";
+    const reviewPattern=/\/index\/reviews\?/;
     let currentProposal=fixtureProposal;
     let submittedReplacement=null;
     const approvalPattern="**/index/review-documents";
@@ -2288,7 +2288,7 @@ async function assertConnectorPanels(group,watchList){
     // Synthetic retained-timeline summary tests the inbox without opening
     // each review or making a provider request. Core HTTP tests cover the
     // real verified evidence read and authorization.
-    const stagingPattern="**/collections/reference/staging?*";
+    const stagingPattern=/\/collections\/reference\/staging\?/;
     const tweetText="Already retained tweet <script>fixture()</script>\nSecond line";
     const preview={author:"Fixture Writer",handle:"fixture",published_at:"2026-01-01T12:00:00Z",
       text:tweetText,url:"https://x.com/fixture/status/42",truncated:false,has_media:true,media_mode:"none",include_thread:false,
@@ -2324,9 +2324,11 @@ async function assertConnectorPanels(group,watchList){
     const disabledAssessment={reason:"classifier_disabled",policy:{archive:"all_relevant"},proposed:null,outcome:"review",
       effective:{relevance:{label:"uncertain",confidence:0},archival_value:{label:"uncertain",confidence:0},time_sensitivity:{label:"uncertain",confidence:0}}};
     const tweetDetailPattern="**/collections/reference/staging/"+"a".repeat(32);
+    let detailCalls=0;
     await page.route(tweetDetailPattern,route=>route.fulfill({status:200,contentType:"application/json",
-      body:JSON.stringify({candidate_id:"a".repeat(32),state:"inbox",retrieval:"unacquired",revision:1,
-        auto_acquire:false,input:{locator:preview.url,profile:"tweet"},tweet_preview:preview,classifications:[disabledAssessment]})}));
+      body:JSON.stringify({candidate_id:"a".repeat(32),state:"inbox",retrieval:"unacquired",revision:++detailCalls===1?2:1,
+        auto_acquire:false,input:{locator:preview.url,profile:"tweet"},tweet_preview:preview,
+        classifications:[Object.fromEntries(Object.entries(disabledAssessment).reverse())]})}));
     const parentPattern="**/collections/reference/staging/"+"a".repeat(32)+"/reply-context";
     let parentCalls=0;
     await page.route(parentPattern,route=>{
@@ -2377,8 +2379,15 @@ async function assertConnectorPanels(group,watchList){
     try{
       await page.getByRole("button",{name:"Staging",exact:true}).click();
       const tweet=page.locator('#results .stage-card[data-candidate="'+"a".repeat(32)+'"]');
-      await tweet.getByRole("button",{name:/^(Save|Retry source)$/}).waitFor();
-      assert.equal(await tweet.getByRole("button",{name:"Retry source",exact:true}).count(),0,await tweet.innerText());
+      // An inconsistent detail response followed by an unchanged summary
+      // must offer a retry, not leave an inert or endlessly refreshing card.
+      const retrySource=tweet.getByRole("button",{name:"Retry source",exact:true});
+      await retrySource.waitFor();
+      assert.match(await tweet.innerText(),/Candidate details still differ/);
+      assert.equal(detailCalls,1);
+      await retrySource.click();
+      await tweet.getByRole("button",{name:"Save",exact:true}).waitFor();
+      assert.equal(detailCalls,2);
       await tweet.locator(".staged-tweet-preview > div .staged-tweet-text").waitFor();
       assert.equal(await tweet.locator(".staged-tweet-preview > div .staged-tweet-text").textContent(),tweetText);
       assert.equal(await tweet.locator(".staged-quote-context .staged-tweet-text").textContent(),"Quoted fixture post");
@@ -2411,6 +2420,7 @@ async function assertConnectorPanels(group,watchList){
       await failure.getByText(/Acquisition was interrupted/).waitFor();
       assert.equal(await failure.getByRole("button",{name:"Inspect operations",exact:true}).isVisible(),true);
       assert.equal(await missing.locator("footer").getByRole("button",{name:"Forward",exact:true}).isDisabled(),true);
+      assert.equal(await missing.getByRole("checkbox").isDisabled(),true);
       await failure.getByRole("button",{name:"Refresh item",exact:true}).click();
       await missing.locator("footer").getByRole("button",{name:"Forward",exact:true}).click();
       await missing.waitFor({state:"detached"});
@@ -2457,7 +2467,7 @@ async function assertConnectorPanels(group,watchList){
       assert.equal(await page.getByRole("button",{name:"Next sources",exact:true}).count(),0);
       await page.locator('#library-author-options option[value="Fixture Writer"]').waitFor({state:"attached"});
       assert.equal(await page.locator('#library-author-options option[value="Fixture Writer"]').count(),1);
-      await page.getByLabel("Document type",{exact:true}).selectOption("file:.pdf");
+      await page.locator("#library-kind").selectOption("file:.pdf");
       await page.locator("#library-filters").getByRole("button",{name:"Search",exact:true}).click();
       await waitUntil(()=>libraryKinds.some(k=>k?.includes("file:.pdf")),"original file type filter");
       await page.locator('#library-tag-options option[value="economics/credit"]').waitFor({state:"attached"});

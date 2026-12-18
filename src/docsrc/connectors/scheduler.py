@@ -48,7 +48,7 @@ from .rss import receipt_key as rss_receipt_key, publication_date as rss_publica
 from .twitter import TwitterSettings
 from .substack import subscriber_revision
 from . import archive
-from .substack_archive import reconcile_live, reconcile_subscriber_update
+from .substack_archive import reconcile_live, reconcile_article_update
 from docsrc.acquisition.tweet_timeline import canonical_author, TimelinePaginationStalled, enrich_reply_observation
 from docsrc.acquisition.tweet_fetch import check_api_retryable_status
 
@@ -1167,6 +1167,29 @@ class Scheduler:
             return replace(result,items=tuple(items))
         return (yield IO(enrich))
 
+    def _public_archive_observations(self,lease,result,adapter,publication,get,indices):
+        # Already settled RSS revisions do not need another anonymous API
+        # request merely because the current accepted body has changed.
+        fresh={index for index in indices if not self.db.execute(
+            "SELECT 1 FROM connector_items WHERE instance_id=? AND item_key=?",
+            (lease.instance_id,rss_receipt_key(lease.author_key,
+                fingerprint([result.items[index].provider_item_id,result.items[index].revision_key])))).fetchone()}
+        if not fresh:
+            return result,()
+        def enrich():
+            items=[]
+            unavailable=[]
+            for index,item in enumerate(result.items):
+                if index in fresh:
+                    update=adapter.acquire_article(item,publication,get,public_only=True)
+                    if update is None:
+                        unavailable.append(item)
+                        continue
+                    item=update
+                items.append(item)
+            return replace(result,items=tuple(items)),tuple(unavailable)
+        return (yield IO(enrich))
+
     def _freeze(self,lease: Lease,result: PollResult,*,classification: tuple[int,ClassifierSettings]|None=None) -> dict:
         self._fence(lease)
         if (result.coverage not in {"complete_window","provider_window","continuation"}
@@ -1750,12 +1773,19 @@ class Scheduler:
                     result=yield from self._reply_observations(lease,result,get)
                 if lease.definition.kind in ws.FEED_KINDS:
                     self._fence(lease)
-                    result=reconcile_live(self,lease,result)
+                    result,public_updates=reconcile_live(self,lease,result)
+                else:
+                    public_updates=()
                 if subscriber:
                     result=yield from self._subscriber_observations(lease,result,adapter,config.feeds[0],get)
                     self._fence(lease)
-                    result=reconcile_subscriber_update(self,lease,result)
+                    result=reconcile_article_update(self,lease,result)
                 elif lease.definition.kind=="substack":
+                    if public_updates:
+                        result,unavailable=yield from self._public_archive_observations(
+                            lease,result,adapter,config.feeds[0],get,public_updates)
+                        self._fence(lease)
+                        result=reconcile_article_update(self,lease,result,unavailable)
                     # Disabling subscriber acquisition must not downgrade
                     # an already acquired version of the same RSS item.
                     result=replace(result,items=tuple(

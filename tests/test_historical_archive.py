@@ -376,6 +376,24 @@ class ArchiveTest(unittest.TestCase):
             s.get=self.get
             self.assertEqual(self.step(s,4)["pending"],2)
 
+    def test_local_save_io_failure_pauses_without_network_retry(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);s=self.scheduler(lib)
+            item=self.configure(s,subscriber=False)
+            s.poll(LOCAL_OWNER,item["id"])
+            self.archive_records=self.archive_records[1:]
+            self.action(s,s.list(LOCAL_OWNER)[0],"archive_start")
+            self.step(s,0)
+            with patch.object(lib,"save",side_effect=OSError(28,"private path","/private/archive")):
+                job=self.step(s,5)
+            self.assertEqual(job["status"],"paused",job)
+            self.assertEqual(job["last_error"]["code"],"archive_storage_io")
+            self.assertNotIn("/private/archive",json.dumps(job))
+            self.assertFalse(job["waiting_for_quota"])
+            self.assertEqual(job["pending"],1)
+            self.action(s,s.list(LOCAL_OWNER)[0],"archive_resume")
+            self.assertEqual(self.step(s,5)["counts"]["saved"],1)
+
     def test_deleting_failed_pending_article_clears_private_metadata_and_skip_permission(self):
         from docsrc.core.deletion import delete,plan_delete
         with open_installation(self.state) as (i,db):
@@ -559,6 +577,127 @@ class ArchiveTest(unittest.TestCase):
             second=s.poll(LOCAL_OWNER,item["id"])
             self.assertIsNone(second["error_code"],second)
             self.assertEqual(self.calls,[A])
+
+    def test_same_verified_body_with_changed_title_is_a_live_revision(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);s=self.scheduler(lib)
+            item=self.configure(s)
+            self.assertIsNone(s.poll(LOCAL_OWNER,item["id"])["error_code"])
+            self.archive_records=self.archive_records[:1]
+            self.action(s,s.list(LOCAL_OWNER)[0],"archive_start")
+            self.step(s,0);self.step(s,0);self.step(s,5)
+            original=db.execute("SELECT id,current_version_id FROM documents").fetchone()
+            self.rss=self.rss.replace(b"<title>Example post</title>",b"<title>Corrected title</title>")
+            self.assertIsNone(s.poll(LOCAL_OWNER,item["id"])["error_code"])
+            current=db.execute("SELECT d.id,d.current_version_id,v.metadata FROM documents d JOIN versions v ON v.id=d.current_version_id").fetchone()
+            self.assertEqual(current["id"],original["id"])
+            self.assertNotEqual(current["current_version_id"],original["current_version_id"])
+            self.assertEqual(json.loads(current["metadata"])["title"],"Corrected title")
+
+    def test_same_body_access_change_updates_paid_labels(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);s=self.scheduler(lib)
+            item=self.configure(s)
+            self.assertIsNone(s.poll(LOCAL_OWNER,item["id"])["error_code"])
+            self.archive_records=self.archive_records[:1]
+            self.action(s,s.list(LOCAL_OWNER)[0],"archive_start")
+            self.step(s,0);self.step(s,0);self.step(s,5)
+            old=db.execute("SELECT v.id,v.metadata FROM documents d JOIN versions v ON v.id=d.current_version_id").fetchone()
+            self.assertIn("substack/paid",json.loads(old["metadata"])["tags"])
+            self.rss=preview_feed(f"<p>{PREVIEW}</p>")
+            self.paid_response=response(audience="everyone")
+            self.assertIsNone(s.poll(LOCAL_OWNER,item["id"])["error_code"])
+            current=db.execute("SELECT v.id,v.metadata FROM documents d JOIN versions v ON v.id=d.current_version_id").fetchone()
+            self.assertNotEqual(current["id"],old["id"])
+            self.assertNotIn("substack/paid",json.loads(current["metadata"])["tags"])
+            self.assertNotIn("substack/subscriber-acquired",json.loads(current["metadata"])["tags"])
+
+    def test_archived_free_article_can_receive_verified_public_updates(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);s=self.scheduler(lib)
+            self.archive_records=[self.entry(42,"example","everyone",1)]
+            # Start with an archived free article, then change its RSS body.
+            self.rss=preview_feed(f"<p>{BODY}</p>")
+            self.paid_response=response(audience="everyone")
+            def public_get(url,size,host):
+                if url.endswith("/example"):
+                    self.calls.append(url)
+                    return self.paid_response
+                return self.get(url,size,host)
+            s.get=public_get
+            item=self.configure(s,subscriber=False)
+            self.assertIsNone(s.poll(LOCAL_OWNER,item["id"])["error_code"])
+            self.action(s,s.list(LOCAL_OWNER)[0],"archive_start")
+            self.step(s,0);self.step(s,5)
+            original=db.execute("SELECT id,current_version_id FROM documents").fetchone()
+            revised=BODY+" Updated public article text."
+            self.paid_response=response(revised,audience="everyone",wordcount=len(revised.split()))
+            self.rss=preview_feed(f"<p>{revised}</p>",key="updated")
+            self.calls.clear()
+            self.assertIsNone(s.poll(LOCAL_OWNER,item["id"])["error_code"])
+            current=db.execute("SELECT id,current_version_id FROM documents").fetchone()
+            self.assertEqual(current["id"],original["id"])
+            self.assertNotEqual(current["current_version_id"],original["current_version_id"])
+            self.assertIn(revised.encode(),lib.read_artifact(LOCAL_OWNER,current["id"],None,"original","substack-post.html"))
+            self.assertEqual(self.calls,[A,HOME+"/api/v1/posts/example"])
+            # A formerly free article becoming gated cannot replace the full
+            # copy with a preview or cause subscriber-cookie access.
+            self.rss=preview_feed(f"<p>{PREVIEW}</p><a href='{POST}'>Read more</a>",key="gated")
+            self.paid_response=response(PREVIEW,audience="only_paid")
+            self.calls.clear()
+            self.assertIsNone(s.poll(LOCAL_OWNER,item["id"])["error_code"])
+            self.assertEqual(db.execute("SELECT current_version_id FROM documents").fetchone()[0],current["current_version_id"])
+            self.assertEqual(self.calls,[A,HOME+"/api/v1/posts/example"])
+            self.calls.clear()
+            self.assertIsNone(s.poll(LOCAL_OWNER,item["id"])["error_code"])
+            self.assertEqual(self.calls,[A])
+            # Even a full public article cannot overwrite a different
+            # native post that happens to share the same URL.
+            self.rss=preview_feed("<p>An unrelated article</p>",key="different-post")
+            self.paid_response=response(audience="everyone",id=99)
+            failed=s.poll(LOCAL_OWNER,item["id"])
+            self.assertEqual(failed["error_code"],"substack_access_unverified",failed)
+            self.assertEqual(db.execute("SELECT current_version_id FROM documents").fetchone()[0],current["current_version_id"])
+
+    def test_noop_revision_cache_is_independent_per_publication(self):
+        second="https://other.example"
+        by_home={home:self.rss.replace(HOME.encode(),home.encode()) for home in (HOME,second)}
+        def get(url,size,host):
+            home="https://"+host
+            self.calls.append(url)
+            if url.endswith("/feed"):
+                return by_home[home]
+            if "/api/v1/archive?" in url:
+                return json.dumps([self.entry(42,"example","only_paid",1)]).replace(HOME,home).encode()
+            return response(PREVIEW).replace(HOME.encode(),home.encode())
+        def paid(url,size,host):
+            self.calls.append("authenticated:"+url)
+            return response().replace(HOME.encode(),("https://"+host).encode())
+        with open_installation(self.state) as (i,db):
+            s=Scheduler(Library(i,db),clock=lambda:self.now,get=get,
+                        subscriber_get=paid,subscriber_archive_get=get)
+            item=s.configure(LOCAL_OWNER,ScheduleDefinition(kind="substack",interval_seconds=86400,
+                initial_mode="available",admission_default="auto_save",budget={"items":1},
+                settings={"feeds":[{"endpoint":home,"acquisition":"subscriber"} for home in by_home]}))
+            item=s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+            for home in by_home:
+                self.assertIsNone(s.poll(LOCAL_OWNER,item["id"],author_url=home)["error_code"])
+                current=s.list(LOCAL_OWNER)[0]
+                s.archives.control(LOCAL_OWNER,current["id"],home,"archive_start",current["revision"],
+                                   current["generation"],None,None)
+            archive.set_quota(db,"substack",self.now,3600,100)
+            for _ in range(10):
+                self.now+=timedelta(seconds=1)
+                s.run_due(LOCAL_OWNER)
+            self.assertTrue(all(a["archive"]["status"]=="completed" for a in s.list(LOCAL_OWNER)[0]["authors"]))
+            for home in by_home:
+                by_home[home]=preview_feed("<p>The beginning of the article. The remaining discussion</p>",
+                                           key="changed-preview-only").replace(HOME.encode(),home.encode())
+                self.assertIsNone(s.poll(LOCAL_OWNER,item["id"],author_url=home)["error_code"])
+            self.calls.clear()
+            for home in by_home:
+                self.assertIsNone(s.poll(LOCAL_OWNER,item["id"],author_url=home)["error_code"])
+            self.assertEqual(self.calls,[HOME+"/feed",second+"/feed"])
 
     def test_first_page_respects_item_budget(self):
         with open_installation(self.state) as (i,db):

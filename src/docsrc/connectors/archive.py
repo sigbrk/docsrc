@@ -310,6 +310,7 @@ class ArchiveManager:
             state = json.loads(row["state"])
             scope = row["collection"]
             worker = Actor("archive-" + row["job_id"], frozenset({scope}), can_save=True, can_manage_identity=True)
+            provider_failure=False
             try:
                 self.scheduler._owner(actor, scope)
                 self.library.recover()
@@ -330,7 +331,9 @@ class ArchiveManager:
                     try:
                         result = yield IO(task.work)
                     except Exception as error:
-                        cooldown(self.db, definition.kind, self.clock(), error)
+                        provider_failure=task.provider_request
+                        if provider_failure:
+                            cooldown(self.db, definition.kind, self.clock(), error)
                         raise
                     if not self.matches(row):
                         return None
@@ -349,7 +352,10 @@ class ArchiveManager:
                     return None
                 from .scheduler import _poll_error_code, _poll_error_detail
                 from docsrc.acquisition.network import NetworkFailure
-                code = _poll_error_code(error)
+                # Local corpus/registry I/O problems require operator repair,
+                # not endless network retries. Never include private paths.
+                local_io=isinstance(error,OSError) and not isinstance(error,(NetworkFailure,HTTPError)) and not provider_failure
+                code = "archive_storage_io" if local_io else _poll_error_code(error)
                 advice = ("Increase the relevant item, response-size or time budget in connector/publication settings, then resume."
                           if code=="budget_exceeded" else
                           "Resolve any pending save, deletion, promotion or identity conflict, then resume."
@@ -357,7 +363,7 @@ class ArchiveManager:
                           "Archive could not safely continue. Check the source and resume.")
                 state["last_error"] = {"code": code, "detail": _poll_error_detail(error) or (str(error) if isinstance(error, (PollBudgetExceeded, TwitterArchiveError, TimelinePaginationStalled)) else advice)}
                 state.pop("waiting_for_quota",None)
-                transient = isinstance(error, (NetworkFailure, OSError)) and not isinstance(error, HTTPError)
+                transient = isinstance(error, (NetworkFailure, OSError)) and not isinstance(error, HTTPError) and not local_io
                 transient = transient or isinstance(error, HTTPError) and (error.code in (408,429) or 500 <= error.code <= 599)
                 status = "running" if transient else "paused"
                 # A 429 already supplied a shared retry time. Mark it as
@@ -365,7 +371,7 @@ class ArchiveManager:
                 # Other transient errors use bounded backoff, not a possibly
                 # week-long live monitoring interval.
                 instant=self.clock()
-                if isinstance(error,HTTPError) and error.code==429:
+                if provider_failure and isinstance(error,HTTPError) and error.code==429:
                     state["waiting_for_quota"]=True
                     due=quota_view(self.db,definition.kind,instant)["available_at"]
                 elif transient:
