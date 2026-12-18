@@ -379,6 +379,13 @@ async function assertArchiveHttpInspector(page,publication){
     assert.equal(await page.evaluate(()=>csrf),csrfBefore);
     assert.equal(await page.locator("#connect").isVisible(),false);
     assert.equal(await page.locator("#reconnect-card").isVisible(),false);
+    await page.getByRole("button",{name:"Split collection",exact:true}).click();
+    const split=page.getByRole("dialog",{name:"Split collection",exact:true});
+    await split.getByText("Documents in split",{exact:true}).waitFor();
+    await split.getByRole("checkbox",{name:"Acquired through Docsrc"}).uncheck();
+    await split.getByText("Select at least one document.",{exact:true}).waitFor();
+    assert.equal(await split.getByLabel("Offline command").isVisible(),false);
+    await split.getByRole("button",{name:"Close",exact:true}).click();
     // A temporary server failure during session refresh is not a sign-out.
     const sessionPattern="**/api/v2/session";
     await page.route(sessionPattern,route=>route.fulfill({status:503,contentType:"application/json",body:'{"detail":"fixture service unavailable"}'}));

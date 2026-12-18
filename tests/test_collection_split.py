@@ -1,0 +1,189 @@
+"""Nondestructive selection, custody and ordinary handoff with disposable state."""
+from dataclasses import replace
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from docsrc.connectors.base import ScheduleDefinition
+from docsrc.connectors.scheduler import Scheduler
+from docsrc.core import delivery, semantic_notes
+from docsrc.core.acquisition_group import create_group
+from docsrc.core.catalog import Catalog
+from docsrc.core.collection_split import create_split, preview
+from docsrc.core.collection_transfer import (
+    activate_transfer, commit_transfer, export_transfer, import_transfer, plan_transfer,
+)
+from docsrc.core.commands import Conflict, IntegrityError, IntakeRequest, LOCAL_OWNER, WriterActive
+from docsrc.core.installation import initialize, open_installation
+from docsrc.core.library import Library
+from docsrc.core.models import AcquisitionRequest, AdmissionPolicy, Artifact
+from docsrc.core.retention import identity_digest
+from docsrc.core.semantic import Taxonomy, Topic
+from docsrc.core.semantic_registry import SemanticRegistry
+from docsrc.core.staging import Staging
+from test_collection_transfer import NOW, packet
+
+
+class CollectionSplitTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.state = self.root / "state"
+        self.library = self.root / "vault"
+        self.output = self.root / "split"
+        self.source = initialize(self.state, self.library)
+
+    def _save(self, library, key, *, body=None, author="New Writer", producer="local", request=None, tags=()):
+        item = packet(key, body or key)
+        item = replace(item, metadata=replace(item.metadata, authors=(author,), tags=tags),
+                       provenance=replace(item.provenance, producer=producer))
+        return library.save(LOCAL_OWNER, IntakeRequest(request or key, "reference", AdmissionPolicy.AUTO_SAVE, item))
+
+    def _audit(self, db, request, identity, text):
+        with db:
+            db.execute("""INSERT INTO admission_decisions(collection,actor,request_id,input_digest,rubric_digest,
+                config_revision,policy,model,created_at,finished_at,effective,outcome)
+                VALUES ('reference','local-owner',?,'input','rubric',1,'{}','fixture',?,?,'{}','filter')""",
+                       (request, NOW.isoformat(), NOW.isoformat()))
+            db.execute("INSERT INTO admission_audit VALUES ('reference','local-owner',?,?,?,?,?, 'filtered')",
+                       (request, json.dumps([identity_digest(identity)]), json.dumps({"excerpt": text}),
+                        NOW.isoformat(), NOW.isoformat()))
+
+    def _vault_bytes(self):
+        return {p.relative_to(self.library): p.read_bytes() for p in self.library.rglob("*") if p.is_file()}
+
+    def test_split_and_transfer_preserve_selected_history_index_queue_and_audit(self):
+        keep_author = "Keep Writer"
+        with open_installation(self.state) as (source, db):
+            library = Library(source, db)
+            scheduler = Scheduler(library, clock=lambda: NOW)
+            config = scheduler.configure(LOCAL_OWNER, ScheduleDefinition(
+                kind="rss", settings={"endpoint": "https://example.org/feed.xml"}))
+            scheduler.control(LOCAL_OWNER, config["id"], config["revision"], enabled=True)
+            subscription = delivery.create_subscription(library, LOCAL_OWNER, "reference", "fixture", "from_now")
+            delivery.control_subscription(library, LOCAL_OWNER, "reference", subscription["id"],
+                                          subscription["revision"], "resume")
+
+            legacy_keep = self._save(library, "legacy-keep", author=keep_author, producer="legacy-ingest-web")
+            legacy_drop = self._save(library, "legacy-drop", body="ARCHIVE ONLY MARKER",
+                                     author="Other Writer", producer="legacy-ingest-web", tags=("manual/empty",))
+            # Later acceptance of a new representation leaves pre-Docsrc origin intact.
+            updated_legacy = self._save(library, "legacy-drop", body="ARCHIVE HISTORY MARKER",
+                                         author="Other Writer", request="update-legacy", producer="native", tags=("manual/empty",))
+            native_history = self._save(library, "native", body="First revision")
+            native = self._save(library, "native", body="Second revision", request="second", tags=("manual/live",))
+            self.assertEqual(updated_legacy.document_id, legacy_drop.document_id)
+            self.assertEqual(native.document_id, native_history.document_id)
+            topic = Topic("a" * 32, "research/liquidity", "Liquidity", "Description")
+            registry = SemanticRegistry(db)
+            taxonomy = Taxonomy((Topic("b" * 32, "research", "Research", "Parent"), topic))
+            revision = registry.replace_taxonomy(LOCAL_OWNER, "reference", 0, taxonomy)
+            for row in (native, updated_legacy):
+                job = registry.claim(LOCAL_OWNER, "reference", revision, (row.version_id,), "fixture")
+                registry.complete(LOCAL_OWNER, "reference", job.id, {"documents": [
+                    {"version_id": row.version_id, "topic_ids": [topic.id], "summary": "Fixture summary."}]})
+                semantic_notes.publish(library, LOCAL_OWNER, "reference", row.document_id, row.version_id)
+
+            staged_packet = packet("staged", "INDEPENDENT QUEUE MARKER")
+            queued = Staging(library).stage(LOCAL_OWNER, IntakeRequest("stage-keep", "reference",
+                                           AdmissionPolicy.STAGE, staged_packet))
+            excluded_packet = packet("legacy-drop", "LINKED QUEUE MARKER")
+            linked = Staging(library).stage(LOCAL_OWNER, IntakeRequest("stage-drop", "reference",
+                                            AdmissionPolicy.STAGE, excluded_packet))
+
+            self._audit(db, "stage-keep", staged_packet.identity, "INDEPENDENT AUDIT MARKER")
+            self._audit(db, "stage-drop", excluded_packet.identity, "LINKED AUDIT MARKER")
+            self._audit(db, "filtered", packet("filtered", "Filtered").identity, "FILTERED AUDIT MARKER")
+            active_event = dict(db.execute("SELECT * FROM delivery_events WHERE version_id=?", (native.version_id,)).fetchone())
+            queue_entry = dict(db.execute("SELECT * FROM consumer_deliveries WHERE event_id=?",
+                                          (active_event["id"],)).fetchone())
+            origin_ids = {r[0] for r in db.execute("SELECT id FROM documents")}
+            summary = preview(library, LOCAL_OWNER, "reference", authors=("keep writer",))
+            self.assertEqual((summary["documents"], summary["legacy_documents"], summary["indexed"]), (2, 1, 1))
+            self.assertFalse(summary["blockers"])
+            self.assertGreater(summary["library_bytes"], 0)
+            with self.assertRaises(WriterActive):
+                create_split(self.state, "reference", self.output)
+        (self.library / "Untracked note.md").write_text("UNMANAGED MARKER")
+        before = self._vault_bytes()
+        result = create_split(self.state, "reference", self.output, authors=("keep writer",), confirmed=summary["digest"])
+        self.assertNotEqual(result["installation_id"], self.source.id)
+        self.assertEqual(self._vault_bytes(), before)
+        self.assertEqual(result["audit_records"], 2)
+        with open_installation(self.state) as (source, db):
+            self.assertEqual({r[0] for r in db.execute("SELECT id FROM documents")}, origin_ids)
+            self.assertEqual(db.execute("SELECT count(*) FROM collection_transfers").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT enabled FROM connector_instances").fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT count(*) FROM stage_candidates").fetchone()[0], 2)
+            self.assertEqual(db.execute("SELECT count(*) FROM admission_audit").fetchone()[0], 3)
+        self.assertFalse((self.output / "library" / "Untracked note.md").exists())
+        raw_db = (self.output / "state" / "registry.sqlite3").read_bytes()
+        for marker in (b"ARCHIVE ONLY MARKER", b"LINKED AUDIT MARKER", b"LINKED QUEUE MARKER"):
+            self.assertNotIn(marker, raw_db)
+        with open_installation(self.output / "state") as (copy, db):
+            library = Library(copy, db)
+            self.assertEqual({r[0] for r in db.execute("SELECT id FROM documents")},
+                             {legacy_keep.document_id, native.document_id})
+            self.assertEqual(len(library.versions(LOCAL_OWNER, native.document_id)), 2)
+            self.assertEqual((copy.library / native.markdown_path).read_bytes(), before[Path(native.markdown_path)])
+            self.assertEqual(Catalog(library).vocabulary(LOCAL_OWNER), ("manual/empty",))
+            self.assertEqual(SemanticRegistry(db).taxonomy(LOCAL_OWNER, "reference")[0], revision)
+            self.assertEqual(Staging(library).show(LOCAL_OWNER, queued.candidate_id)["state"], "inbox")
+            self.assertIsNone(db.execute("SELECT 1 FROM stage_candidates WHERE id=?", (linked.candidate_id,)).fetchone())
+            self.assertEqual({r[0] for r in db.execute("SELECT request_id FROM admission_audit")}, {"stage-keep", "filtered"})
+            self.assertEqual(dict(db.execute("SELECT * FROM delivery_events WHERE id=?", (active_event["id"],)).fetchone()),
+                             active_event)
+            self.assertEqual(dict(db.execute("SELECT * FROM consumer_deliveries WHERE event_id=?",
+                                             (active_event["id"],)).fetchone()), queue_entry)
+            self.assertEqual(db.execute("SELECT enabled FROM connector_instances").fetchone()[0], 0)
+            plan = plan_transfer(library, "reference")
+            self.assertTrue(plan["can_export"], plan)
+            bundle = self.root / "bundle"
+            export_transfer(library, "reference", bundle, plan["snapshot_digest"])
+            imported = import_transfer(bundle, self.root / "target")
+            approval = commit_transfer(library, "reference", imported["handoff"])
+        with open_installation(Path(imported["state"])) as (target, db):
+            library = Library(target, db)
+            self.assertEqual(activate_transfer(library, "reference", approval)["status"], "active")
+            self.assertEqual(db.execute("SELECT count(*) FROM admission_audit").fetchone()[0], 2)
+            self.assertEqual(Staging(library).show(LOCAL_OWNER, queued.candidate_id)["state"], "inbox")
+            self.assertEqual(SemanticRegistry(db).status(LOCAL_OWNER, "reference")["current_projections"], 1)
+            self.assertIsNone(db.execute("PRAGMA foreign_key_check").fetchone())
+
+    def test_mixed_group_keeps_individual_receipt_and_omits_parent(self):
+        with open_installation(self.state) as (source, db):
+            library = Library(source, db)
+            old = packet("old", "Legacy")
+            old = replace(old, provenance=replace(old.provenance, producer="legacy-ingest-web"))
+            native = packet("new", "Native")
+            command = IntakeRequest("group", "reference", AdmissionPolicy.AUTO_SAVE, AcquisitionRequest("https://example.org/fixture"))
+            with db:
+                db.execute("""INSERT INTO acquisition_requests(actor,collection,id,binding)
+                    VALUES ('local-owner','reference','group','binding')""")
+            receipts = create_group(library, LOCAL_OWNER, command, "binding", packets=(old, native)).items
+        create_split(self.state, "reference", self.output)
+        with open_installation(self.output / "state") as (copy, db):
+            self.assertFalse(db.execute("SELECT 1 FROM acquisition_groups").fetchone())
+            row = db.execute("SELECT parent_id,ordinal FROM acquisition_requests").fetchone()
+            self.assertEqual(tuple(row), (None, None))
+            self.assertEqual(Library(copy, db).receipt(LOCAL_OWNER, "reference", receipts[1].request_id), receipts[1])
+
+    def test_cli_plan_stale_selection_and_failed_copy_publish_nothing(self):
+        with open_installation(self.state) as (source, db):
+            first = self._save(Library(source, db), "first")
+        base = [sys.executable, "-m", "docsrc", "--installation", str(self.state), "collections", "split"]
+        plan = json.loads(subprocess.check_output([*base, "--plan"]))
+        with open_installation(self.state) as (source, db):
+            self._save(Library(source, db), "new")
+        with self.assertRaisesRegex(Conflict, "selection changed"):
+            create_split(self.state, "reference", self.output, confirmed=plan["digest"])
+        self.assertFalse(self.output.exists())
+        (self.library / first.markdown_path).write_bytes(b"Modified outside Docsrc")
+        with self.assertRaises(IntegrityError):
+            create_split(self.state, "reference", self.output)
+        self.assertFalse(self.output.exists())
+        self.assertFalse(list(self.root.glob(".docsrc-split-*")))

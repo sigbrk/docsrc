@@ -97,6 +97,21 @@ Replace SNAPSHOT_DIGEST with the digest from the successful plan. Import creates
 
 A failed export leaves the source frozen. Use `status` to find the transfer ID; retry into a new bundle directory or run `transfer abort --confirm TRANSFER_ID` on the source before commit. A committed source cannot be aborted; replay commit with the same handoff if its response was lost. Source retirement never deletes files. The handoff/approval and bundle are trusted private operator artifacts, not an authenticated remote protocol; keep approval secrets out of Git and logs. Do not clone an activated installation or manually edit receipts to bypass the single-authority protocol. Pending connector batches and unresolved writes must settle before this initial transfer slice; no live migration or rollback after cutover. A later move back uses another verified transfer.
 
+### Prepare a smaller collection for transfer
+
+Use **Settings → Collections → Split collection** to preview a standalone copy. The default selection includes documents acquired through Docsrc. Add specific legacy authors by their stored author identity, or include the entire legacy archive. Later edits and indexing preserve the original legacy provenance. The preview supplies the command to run on the source computer after stopping the service.
+
+The command line offers the same selection. Find the exact author key and selection digest in the plan output.
+
+```sh
+doc --collection reference collections split --include-legacy-author "author key" --plan
+doc --collection reference collections split /private/research --include-legacy-author "author key" --confirm DIGEST
+```
+
+Use a new directory outside the existing vault and state directory. If selection changed before the stop, run the preview again. The copy has a new installation ID and retains the collection ID, configured sources, connector checkpoints, semantic taxonomy and applicable indexing. It preserves selected history, original evidence, applicable receipts and deliveries, and independent staging and audit records. Entries tied to excluded documents and summaries or replay records spanning both sets stay in the archive. Exact retained files can still quote or contain evidence about other documents. The CLI reports any former manual tag paths that could not be added to the approved vocabulary because their normalized paths are invalid or collide.
+
+Run the ordinary transfer from the new state directory, for example `doc --installation /private/research/state transfer plan`. Keep the original installation offline as the complete archive when you activate the server. On the server, reprovision credentials and resume connectors, consumers and semantic schedules explicitly. Run `doc library views` if you want to regenerate Obsidian navigation pages there.
+
 ### Intended workflow
 
  The acquisition modules and their tests are in tools/ and tests/; service assets and the browser client are in src/docsrc/server/static/ and clients/firefox/. The intended workflow is:

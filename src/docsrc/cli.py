@@ -161,6 +161,15 @@ def parser() -> argparse.ArgumentParser:
     collection_actions.add_parser("list")
     create = collection_actions.add_parser("create")
     create.add_argument("collection_id")
+    split = collection_actions.add_parser("split", help="prepare a standalone copy of selected documents for transfer")
+    split.add_argument("target", type=Path, nargs="?", help="new directory for the standalone state and library").completer = completion.directories
+    split.add_argument("--no-native", action="store_true", help="exclude documents that originated in Docsrc")
+    split.add_argument("--include-legacy", action="store_true", help="include all legacy documents")
+    split.add_argument("--include-legacy-author", action="append", default=[], metavar="AUTHOR_KEY",
+                       help="add legacy documents by this exact author identity")
+    split_mode = split.add_mutually_exclusive_group(required=True)
+    split_mode.add_argument("--plan", action="store_true", help="preview selection without creating files")
+    split_mode.add_argument("--confirm", metavar="SELECTION_DIGEST", help="create the reviewed selection while Docsrc is stopped")
     transfer = commands.add_parser("transfer", help="offline verified collection host transfer")
     transfer_actions = transfer.add_subparsers(dest="transfer_action", required=True)
     transfer_actions.add_parser("plan")
@@ -804,8 +813,10 @@ def execute(library: Library, args: argparse.Namespace) -> int:
             raise CoreError("collections is an installation-wide command")
         if args.collection_action == "list":
             emit({"items": list_collections(db)})
-        else:
+        elif args.collection_action == "create":
             emit({"id": create_collection(db,args.collection_id,library=installation.library)})
+        else:
+            raise CoreError("collection split runs offline through the local CLI")
         return 0
     owner = local_installation_actor(db)
     if args.command == "transfer":
@@ -1183,6 +1194,33 @@ def main(argv: list[str] | None = None) -> int:
                 report=legacy_path_cleanup.plan(args.vault,directory=args.audit_dir,baseline=args.baseline)
             emit(report)
             return int(not report.get("can_apply",report.get("ok",False)))
+        if args.command == "collections" and args.collection_action == "split":
+            from .core.collection_split import create_split, preview
+            from .core.installation import require_migration_ready
+
+            if args.destination is not None:
+                raise ValueError("collection split operates on a local installation")
+            options = {"include_native": not args.no_native, "include_legacy": args.include_legacy,
+                       "authors": tuple(args.include_legacy_author)}
+            if args.plan:
+                if args.target is not None:
+                    raise ValueError("supply an output directory only with --confirm")
+                with open_read_snapshot(args.installation) as (source, db):
+                    require_migration_ready(source)
+                    owner = local_installation_actor(db)
+                    collection = select_collection(owner.collections, args.collection, library=source.library, cwd=Path.cwd())
+                    result = preview(Library(source, db), owner, collection, **options)
+                emit(result)
+                return int(bool(result["blockers"]))
+            if args.target is None:
+                raise ValueError("choose a new output directory for the split")
+            try:
+                result = create_split(args.installation, args.collection, args.target, confirmed=args.confirm,
+                                      progress=lambda message: print(message, file=sys.stderr), **options)
+            except WriterActive as exc:
+                raise CoreError("stop this installation's service before creating the collection split") from exc
+            emit(result)
+            return 0
         if args.command == "backup":
             if args.destination is not None or args.collection is not None:
                 raise ValueError("backup operates on the complete local installation, not a collection or remote destination")

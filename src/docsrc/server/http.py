@@ -134,6 +134,12 @@ class CollectionInput(Strict):
     id: str=Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")
 
 
+class CollectionSplitInput(Strict):
+    include_native: bool = True
+    include_legacy: bool = False
+    authors: list[str] = Field(default_factory=list, max_length=32)
+
+
 class ConsumerInput(Strict):
     name: str=Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")
     backfill: str=Field(pattern=r"^(from_now|current)$")
@@ -276,7 +282,8 @@ def snapshot_route(method,path):
             or bool(re.fullmatch(r"/api/v2/connectors/errors/"+HEX,route))
             or bool(re.fullmatch(r"/api/v2/index/(?:reindex-history|dossiers)/"+HEX,route)))
     return method=="POST" and route in {"/api/v2/library/search","/api/v2/research/search",
-        "/api/v2/index/scope","/api/v2/session","/api/v2/session/logout","/api/v2/navigation-counts"}
+        "/api/v2/index/scope","/api/v2/session","/api/v2/session/logout","/api/v2/navigation-counts",
+        "/api/v2/collection-split/preview"}
 
 
 class HttpServer(ThreadingMixIn, HTTPServer):
@@ -751,6 +758,15 @@ class Handler(BaseHTTPRequestHandler):
             return
         collection=select_collection(actor.collections)
         actor=replace(actor,collections=frozenset({collection}))
+        if path == "/api/v2/collection-split/preview" and scoped and post and not parsed.query:
+            from docsrc.core.collection_split import preview
+
+            model = self._model(CollectionSplitInput)
+            result = preview(lib, actor, collection, include_native=model.include_native,
+                             include_legacy=model.include_legacy, authors=tuple(model.authors))
+            result["state_directory"] = str(lib.installation.state)
+            self._json(200, result)
+            return
         # Owner endpoints are typed commands, not access to paths or shell.
         if path == "/api/v2/sources" and not post and not parsed.query:
             from docsrc.core.source_directory import list_sources

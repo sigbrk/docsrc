@@ -352,6 +352,34 @@
 <label>Keep automatically filtered/uncertain posts (days; blank disables expiry) <input id="recovery-ttl" type="number" min="1" max="365"></label>
 <div class="toolbar"><button type="submit">Save retention settings</button></div></form></section>
 <section id="settings-page" class="dashboard-page" hidden><p class="eyebrow">Administration</p><h2>Settings</h2><div id="settings" class="card"></div>
+<section class="card" aria-labelledby="settings-collections-title">
+<div class="panel-heading"><h3 id="settings-collections-title">Collections</h3>
+<button type="button" id="collection-split-open" aria-haspopup="dialog">Split collection</button></div>
+</section>
+<dialog id="collection-split-dialog" class="classification-example-dialog" aria-labelledby="collection-split-title">
+<h3 id="collection-split-title">Split collection</h3>
+<p id="collection-split-source" class="muted"></p>
+<div class="form-grid">
+<label>New local directory <input id="collection-split-output" type="text" placeholder="/path/to/research"></label>
+<fieldset class="form-wide">
+<legend>Include documents</legend>
+<label class="consumer-check"><input id="collection-split-native" type="checkbox" checked> Acquired through Docsrc</label>
+<label class="consumer-check"><input id="collection-split-legacy" type="checkbox"> All legacy imports</label>
+</fieldset>
+<label>Find a legacy author <input id="collection-split-author-query" type="search" placeholder="Name or handle"></label>
+<label>Legacy author <select id="collection-split-author" aria-label="Legacy author"></select></label>
+<div id="collection-split-authors" class="toolbar form-wide" aria-label="Included legacy authors"></div>
+</div>
+<p id="collection-split-status" class="muted" role="status"></p>
+<div id="collection-split-preview"></div>
+<div id="collection-split-offline" hidden>
+<p>Stop the source Docsrc service and run this command on the same computer. The new installation will have paused automation. Keep the source offline as your archive when the server takes over.</p>
+<label>Offline command <textarea id="collection-split-command" rows="4" readonly></textarea></label>
+<button type="button" id="collection-split-copy">Copy command</button>
+</div>
+<div class="panel-actions"><button type="button" id="collection-split-close">Close</button></div>
+</dialog>
+
 <div class="settings-grid"><section class="card"><h3>ChatGPT subscription</h3>
 <form id="gpt-subscription-form" class="form-grid">
 <label>Plan <select id="gpt-subscription"><option value="plus">Plus</option><option value="pro100">Pro 100</option><option value="pro200">Pro 200</option><option value="pro500">Pro 500</option><option value="other">Other / unknown</option></select></label>

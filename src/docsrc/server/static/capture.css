@@ -1050,3 +1050,7 @@ select option:disabled{color:var(--muted)}
   .index-coverage-strip{gap:8px}
 }
 @media(max-width:780px){#index-navigation{top:0}}
+
+#collection-split-dialog .detail-list{margin:12px 0}
+#collection-split-dialog fieldset{display:grid;gap:6px;border:1px solid var(--border);border-radius:6px}
+#collection-split-command{width:100%;font-family:monospace}

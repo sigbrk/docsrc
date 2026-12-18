@@ -120,20 +120,14 @@ def _row_manifest(db: sqlite3.Connection, collection: str) -> dict:
     return result
 
 
-def _check_quiescent(db: sqlite3.Connection, collection: str) -> list[str]:
+def _check_quiescent(db: sqlite3.Connection, collection: str, *, require_paused: bool = True) -> list[str]:
     # Additional blockers beyond the existing lifecycle checks.
     checks = [
-        ("SELECT 1 FROM connector_instances WHERE collection=? AND enabled=1",
-         "pause all collection connectors before transfer"),
         ("""SELECT 1 FROM connector_runtime r JOIN connector_instances i ON i.id=r.instance_id
             WHERE i.collection=? AND r.lease_until IS NOT NULL""",
          "connector lease must be cleared"),
-        ("SELECT 1 FROM consumer_subscriptions WHERE collection=? AND state='active'",
-         "pause all consumer subscriptions before transfer"),
         ("SELECT 1 FROM consumer_deliveries WHERE collection=? AND state='leased'",
          "clear consumer leases before transfer"),
-        ("SELECT 1 FROM semantic_schedules WHERE collection=? AND enabled=1",
-         "pause automatic semantic indexing before transfer"),
         ("SELECT 1 FROM semantic_jobs WHERE collection=? AND state='running'",
          "settle running semantic batch before transfer"),
         ("SELECT 1 FROM delivery_ext_reviews WHERE collection=? AND completed_at IS NULL",
@@ -147,6 +141,15 @@ def _check_quiescent(db: sqlite3.Connection, collection: str) -> list[str]:
         ("SELECT 1 FROM documents WHERE collection=? AND visibility='deleting'",
          "unfinished source deletion"),
     ]
+    if require_paused:
+        checks[:0] = [
+            ("SELECT 1 FROM connector_instances WHERE collection=? AND enabled=1",
+             "pause all collection connectors before transfer"),
+            ("SELECT 1 FROM consumer_subscriptions WHERE collection=? AND state='active'",
+             "pause all consumer subscriptions before transfer"),
+            ("SELECT 1 FROM semantic_schedules WHERE collection=? AND enabled=1",
+             "pause automatic semantic indexing before transfer"),
+        ]
     return [message for sql, message in checks if db.execute(sql, (collection,)).fetchone()]
 
 

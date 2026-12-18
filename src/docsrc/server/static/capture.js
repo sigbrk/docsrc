@@ -32,7 +32,7 @@ function sessionDetails(session) {
   field("trusted-warning").hidden=session.authentication!=="trusted"||["127.0.0.1","localhost"].includes(location.hostname);
 }
 function requireSignIn(message="Your session is no longer valid. Sign in again to continue.") {
-  closeLibraryAction();closeSourceMenu();sessionSuspended=true;cancelPendingUndo();
+  closeLibraryAction();closeSourceMenu();field("collection-split-dialog").close();sessionSuspended=true;cancelPendingUndo();
   clearProgressNotices();
   field("dashboard").hidden=true;field("login-brand").hidden=false;
   field("reconnect-card").hidden=true;field("connect").hidden=false;
@@ -40,7 +40,7 @@ function requireSignIn(message="Your session is no longer valid. Sign in again t
   field("status").textContent=message;
 }
 function requireReconnect(message,reload=false) {
-  closeLibraryAction();closeSourceMenu();sessionSuspended=true;cancelPendingUndo();
+  closeLibraryAction();closeSourceMenu();field("collection-split-dialog").close();sessionSuspended=true;cancelPendingUndo();
   clearProgressNotices();
   field("dashboard").hidden=true;field("login-brand").hidden=false;field("connect").hidden=true;
   field("reconnect-card").hidden=false;field("reconnect-message").textContent=message;
@@ -9330,3 +9330,101 @@ field("source-directory-query").oninput=filterSourceDirectory;
 clearableSearch(field("source-directory-query"),filterSourceDirectory);
 for(const id of ["source-directory-category","source-directory-platform","source-directory-status"])
   field(id).onchange=()=>{updateSourceFinderOptions();filterSourceDirectory();};
+
+let splitAuthorChoices=[], splitAuthors=new Set(), splitPreview=null, splitTimer, splitEpoch=0;
+
+function splitAuthorOptions(){
+  const query=field("collection-split-author-query").value.trim().toLowerCase();
+  const choices=splitAuthorChoices.filter(({key,label})=>!splitAuthors.has(key)&&
+    [key,label,"@"+key].some(value=>value.toLowerCase().includes(query)));
+  field("collection-split-author").replaceChildren(new Option("Choose author",""),
+    ...choices.map(({key,label})=>new Option(label===key?label:label+" ("+key+")",key)));
+  const selected=field("collection-split-authors");
+  selected.replaceChildren();
+  for(const key of splitAuthors){
+    const label=splitAuthorChoices.find(author=>author.key===key)?.label||key;
+    const remove=button(selected,label+" ×",()=>{
+      splitAuthors.delete(key);splitAuthorOptions();queueSplitPreview();
+    },"quiet");
+    remove.setAttribute("aria-label","Remove "+label+" from split");
+  }
+}
+
+function updateSplitCommand(){
+  const target=field("collection-split-output").value.trim();
+  const plan=splitPreview;
+  const show=Boolean(plan?.documents&&plan.blockers.length===0&&target.startsWith("/")&&target!=="/"&&!/[\r\n]/.test(target));
+  field("collection-split-offline").hidden=!show;
+  if(!show){field("collection-split-command").value="";return;}
+  const quote=value=>"'"+String(value).replaceAll("'","'\\''")+"'";
+  const args=["doc","--installation",quote(plan.state_directory),"--collection",quote(plan.collection),
+    "collections","split",quote(target)];
+  if(!plan.include_native)args.push("--no-native");
+  if(plan.include_legacy)args.push("--include-legacy");
+  for(const key of plan.authors)args.push("--include-legacy-author",quote(key));
+  args.push("--confirm",quote(plan.digest));
+  field("collection-split-command").value=args.join(" ");
+}
+
+function queueSplitPreview(){
+  clearTimeout(splitTimer);
+  const epoch=++splitEpoch;
+  splitPreview=null;updateSplitCommand();
+  const status=field("collection-split-status"),preview=field("collection-split-preview");
+  status.textContent="Calculating selection…";
+  preview.setAttribute("aria-busy","true");
+  splitTimer=setTimeout(async()=>{
+    try{
+      const plan=await call("/api/v2/collection-split/preview",{
+        include_native:field("collection-split-native").checked,
+        include_legacy:field("collection-split-legacy").checked,
+        authors:[...splitAuthors],
+      });
+      if(epoch!==splitEpoch)return;
+      splitPreview=plan;
+      splitAuthorChoices=plan.legacy_authors;splitAuthorOptions();
+      preview.replaceChildren();
+      detailList(preview,[["Documents in split",formatNumber(plan.documents)],
+        ["Legacy documents included",formatNumber(plan.legacy_documents)],
+        ["Documents only in archive",formatNumber(plan.archive_only_documents)],
+        ["Semantically indexed",formatNumber(plan.indexed)],["Configured sources",formatNumber(plan.sources)],
+        ["Registered library files",formatBytes(plan.library_bytes)]]);
+      status.textContent=plan.blockers.join(" · ");
+      updateSplitCommand();
+    }catch(error){
+      if(epoch!==splitEpoch)return;
+      preview.replaceChildren();status.textContent=error.message;
+    }finally{
+      if(epoch===splitEpoch)preview.setAttribute("aria-busy","false");
+    }
+  },200);
+}
+
+field("collection-split-open").onclick=()=>{
+  field("collection-split-source").textContent="Source collection · "+selectedCollection;
+  field("collection-split-dialog").showModal();
+  queueSplitPreview();
+};
+field("collection-split-close").onclick=()=>field("collection-split-dialog").close();
+field("collection-split-dialog").addEventListener("close",()=>{
+  splitEpoch++;clearTimeout(splitTimer);splitPreview=null;
+  field("collection-split-preview").replaceChildren();updateSplitCommand();
+});
+field("collection-split-copy").onclick=async()=>{
+  const input=field("collection-split-command");
+  try{
+    if(navigator.clipboard?.writeText){
+      await navigator.clipboard.writeText(input.value);
+      field("collection-split-status").textContent="Command copied.";
+      return;
+    }
+  }catch{}
+  input.focus();input.select();
+};
+field("collection-split-output").oninput=updateSplitCommand;
+field("collection-split-author-query").oninput=splitAuthorOptions;
+field("collection-split-author").onchange=event=>{
+  if(event.target.value&&splitAuthors.size<32)splitAuthors.add(event.target.value);
+  splitAuthorOptions();queueSplitPreview();
+};
+field("collection-split-native").onchange=field("collection-split-legacy").onchange=queueSplitPreview;
