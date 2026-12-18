@@ -198,6 +198,68 @@ class DeliveryTest(unittest.TestCase):
                 with self.assertRaises(AuthenticationError):
                     delivery.authorize_consumer(db,other,trusted=True,token=credential)
 
+    def test_manual_library_forward_audit_and_permanent_feed_deletion(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db);bio=local_collection_actor(db,"biology")
+            first=start(lib,bio,"biology","chosen")
+            other=start(lib,bio,"biology","unselected")
+            filtered=delivery.create_subscription(lib,bio,"biology","filtered","from_now",filter="relevant")
+            original=lib.save(bio,command("biology","source","Original"),delivery_enabled=False)
+            current=lib.save(bio,command("biology","source","Revised",request="revision"),delivery_enabled=False)
+            selection=((current.document_id,current.version_id),)
+            targets=((first["id"],first["revision"]),(filtered["id"],filtered["revision"]))
+            with self.assertRaises(Conflict):
+                delivery.forward_archived(lib,bio,"biology",((original.document_id,original.version_id),),targets)
+            with self.assertRaises(Conflict):
+                delivery.forward_archived(lib,bio,"biology",selection,((first["id"],first["revision"]+1),))
+            with self.assertRaises(Conflict):
+                delivery.forward_archived(lib,bio,"biology",(*selection,(uuid4().hex,uuid4().hex)),targets)
+            self.assertEqual(delivery.delivery_audit(lib,bio,"biology")["items"],[])
+
+            self.assertEqual(delivery.forward_archived(lib,bio,"biology",selection,targets),
+                             {"queued":1,"already_offered":0,"filtered":1,"expired":0})
+            self.assertEqual(delivery.forward_archived(lib,bio,"biology",selection,targets)["already_offered"],1)
+            self.assertIsNone(delivery.pull(lib,other["id"])["event"])
+            self.assertIsNone(delivery.pull(lib,filtered["id"])["event"])
+            later=delivery.create_subscription(lib,bio,"biology","backfill","current")
+            self.assertIsNone(delivery.pull(lib,later["id"])["event"])
+
+            pending,=delivery.delivery_audit(lib,bio,"biology",outcome="pending")["items"]
+            self.assertEqual((pending["status"],pending["title"],pending["version_id"]),
+                             ("pending","Fixture source",current.version_id))
+            lease=delivery.pull(lib,first["id"])
+            acknowledged=ack(lib,first["id"],lease)
+            entry,=delivery.delivery_audit(lib,bio,"biology",subscription=first["id"],outcome="delivered")["items"]
+            self.assertEqual((entry["at"],entry["attempts"],entry["library_available"]),
+                             (acknowledged["acked_at"],1,1))
+            with patch("docsrc.core.delivery._now",return_value=datetime.now(timezone.utc)+timedelta(days=8)):
+                self.assertEqual(delivery.delivery_audit(lib,bio,"biology",days=7)["items"],[])
+                self.assertEqual(len(delivery.delivery_audit(lib,bio,"biology",days=30)["items"]),1)
+            finance=local_collection_actor(db,"finance")
+            self.assertEqual(delivery.delivery_audit(lib,finance,"finance")["items"],[])
+            with self.assertRaises(CoreError):
+                delivery.delivery_audit(lib,finance,"finance",subscription=first["id"])
+            manual=delivery.forward_archived(lib,bio,"biology",selection,((filtered["id"],filtered["revision"]),),
+                                             override_filters=True)
+            self.assertEqual(manual["queued"],1)
+            self.assertEqual(delivery.pull(lib,filtered["id"])["event"]["version_id"],current.version_id)
+            self.assertEqual(next(item for item in delivery.list_subscriptions(lib,bio,"biology")
+                                  if item["id"]==filtered["id"])["filter"],"relevant")
+
+            self.assertEqual(delivery.forward_archived(lib,bio,"biology",selection,((other["id"],other["revision"]),))["queued"],1)
+            delivery.issue_token(lib,bio,"biology",first["id"])
+            revoked=delivery.control_subscription(lib,bio,"biology",first["id"],first["revision"],"revoke")
+            with self.assertRaises(Conflict):
+                delivery.delete_subscription(lib,bio,"biology",first["id"],first["revision"])
+            delivery.delete_subscription(lib,bio,"biology",first["id"],revoked["revision"])
+            recreated=start(lib,bio,"biology","chosen")
+            self.assertNotEqual(recreated["id"],first["id"])
+            for table in ("delivery_ext_offers","consumer_deliveries","consumer_credentials"):
+                self.assertIsNone(db.execute(f"SELECT 1 FROM {table} WHERE subscription_id=?",(first["id"],)).fetchone())
+            self.assertEqual(delivery.pull(lib,other["id"])["event"]["version_id"],current.version_id)
+            self.assertEqual(len(lib.versions(bio,current.document_id,"biology")),2)
+            self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
+
     def test_portable_delivery_state_and_origin(self):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db);bio=local_collection_actor(db,"biology")

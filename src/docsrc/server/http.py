@@ -157,7 +157,18 @@ class RetentionInput(Strict):
 
 class ConsumerControlInput(Strict):
     revision: int=Field(ge=1)
-    action: str=Field(pattern=r"^(pause|resume|revoke)$")
+    action: str=Field(pattern=r"^(pause|resume|revoke|delete)$")
+
+
+class ForwardDestination(Strict):
+    id: str=Field(pattern=r"^[0-9a-f]{32}$")
+    revision: int=Field(ge=1)
+
+
+class LibraryForwardInput(Strict):
+    items: list[LibrarySelection]=Field(min_length=1,max_length=delivery.MAX_FORWARD_DOCUMENTS)
+    subscriptions: list[ForwardDestination]=Field(min_length=1,max_length=delivery.MAX_SUBSCRIPTIONS)
+    override_filters: bool=Field(default=False,strict=True)
 
 
 class DeliveryLeaseInput(Strict):
@@ -241,7 +252,7 @@ class SearchInput(Strict):
 _METADATA_GET={"/api/v2/capture-tags","/api/v2/access","/api/v2/session","/api/v2/capabilities",
                "/api/v2/collections","/api/v2/overview","/api/v2/navigation-counts","/api/v2/operations","/api/v2/models/codex",
                "/api/v2/settings","/api/v2/sources","/api/v2/sources/profiles","/api/v2/connectors","/api/v2/connectors/status","/api/v2/connectors/activity","/api/v2/connectors/classifier","/api/v2/consumers",
-               "/api/v2/library","/api/v2/library/tags","/api/v2/library/suggestions","/api/v2/library/withdrawn","/api/v2/staging","/api/v2/staging/suggestions","/api/v2/staging/examples","/api/v2/staging/classifier-audit",
+               "/api/v2/consumers/audit","/api/v2/library","/api/v2/library/tags","/api/v2/library/suggestions","/api/v2/library/withdrawn","/api/v2/staging","/api/v2/staging/suggestions","/api/v2/staging/examples","/api/v2/staging/classifier-audit",
                "/api/v2/index/status","/api/v2/index/activity","/api/v2/index/topics","/api/v2/index/authors","/api/v2/index/author-review",
                "/api/v2/index/proposals","/api/v2/index/dossiers","/api/v2/index/reviews"}
 
@@ -885,6 +896,14 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self._json(200,transient.retention(lib.db,collection))
             return
+        if path=="/api/v2/consumers/audit" and not post:
+            q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=5)
+            if set(q)-{"days","subscription","outcome","limit","offset"} or any(len(v)!=1 for v in q.values()):
+                raise ValueError("invalid consumer audit query")
+            self._json(200,delivery.delivery_audit(lib,actor,collection,days=int(q.get("days",["7"])[0]),
+                subscription=q.get("subscription",[None])[0],outcome=q.get("outcome",["all"])[0],
+                limit=int(q.get("limit",["25"])[0]),offset=int(q.get("offset",["0"])[0])))
+            return
         consumer_token=re.fullmatch(r"/api/v2/consumers/("+HEX+r")/token",path)
         if consumer_token and post:
             self._model(EmptyInput)
@@ -899,7 +918,10 @@ class Handler(BaseHTTPRequestHandler):
         consumer_control=re.fullmatch(r"/api/v2/consumers/("+HEX+r")/actions",path)
         if consumer_control and post:
             m=self._model(ConsumerControlInput)
-            self._json(200,delivery.control_subscription(lib,actor,collection,consumer_control[1],m.revision,m.action))
+            if m.action=="delete":
+                self._json(200,delivery.delete_subscription(lib,actor,collection,consumer_control[1],m.revision))
+            else:
+                self._json(200,delivery.control_subscription(lib,actor,collection,consumer_control[1],m.revision,m.action))
             return
         if path=="/api/v2/captures" and not post:
             q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=2)
@@ -1084,6 +1106,12 @@ class Handler(BaseHTTPRequestHandler):
         if path=="/api/v2/library/reconcile" and post:
             self._model(EmptyInput)
             self._json(200,Catalog(lib).rebuild(actor,collection))
+            return
+        if path=="/api/v2/library/forward" and post:
+            m=self._model(LibraryForwardInput)
+            self._json(200,delivery.forward_archived(lib,actor,collection,
+                tuple((item.document_id,item.version_id) for item in m.items),
+                tuple((target.id,target.revision) for target in m.subscriptions),override_filters=m.override_filters))
             return
         match=re.fullmatch(r"/api/v2/library/("+HEX+r")/metadata",path)
         if match and post:

@@ -28,7 +28,26 @@ the displayed revision. Pause cancels outstanding leases without losing their
 events; resume starts leasing again. Permanent subscription revocation cancels
 unacknowledged work and removes its token; historical ACKs remain. It does
 not erase independently retained downstream copies. Use a new subscription
-name for a new authorization.
+name for a new authorization, or delete the old feed to free its name.
+
+**Delete feed** permanently removes the subscription, its credential, queue
+and per-feed acknowledgment history. The dashboard gives a 30-second Undo
+window. Saved documents and copies already held by the consumer remain available
+under their respective ownership. CLI equivalent:
+
+    doc --collection biology consumers delete SUBSCRIPTION_ID --revision N --confirm SUBSCRIPTION_ID
+
+**Consumer audit** lists document delivery records independently of the classifier.
+Filter by feed, period and outcome. Acknowledged means the consumer confirmed
+receipt. Pending rows show their scheduled attempt time, expired rows show their
+expiry, and cancelled rows show their last scheduled time.
+
+In **Library**, use **Forward** on a document or **Forward selected** on a batch,
+then choose the recipient feeds. This queues the selected current versions for
+those feeds using their saved filters and expiry rules. An explicit one-time
+filter override can include unclassified documents without editing the feed.
+Existing offers and acknowledgments are reused. This explicit choice leaves
+automatic routing for the source and other feeds unchanged.
 
 On localhost the default trusted listener requires no token. The consumer
 sends X-Docsrc-Client: 1; on a required-auth listener issue its independent

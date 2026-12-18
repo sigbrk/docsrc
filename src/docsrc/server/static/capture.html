@@ -144,6 +144,7 @@
 <label><input type="checkbox" id="library-select-page">Select loaded documents</label>
 <span id="library-selected-count" class="muted" aria-live="polite">0 selected</span>
 <button type="button" id="library-clear-selection" class="quiet" disabled>Clear selection</button>
+<button type="button" id="library-forward-selected" disabled>Forward selected</button>
 <button type="button" id="library-reindex-selected" disabled>Reindex selected</button>
 <button type="button" id="library-delete-selected" class="danger" disabled>Delete selected</button>
 </div>
@@ -336,6 +337,16 @@
 <div class="toolbar"><button class="primary" type="submit">Create subscription</button></div>
 </form>
 <div id="consumer-list" class="rows"></div>
+<section id="consumer-audit" class="card" aria-labelledby="consumer-audit-title">
+<h3 id="consumer-audit-title">Consumer audit</h3>
+<form id="consumer-audit-filters" class="toolbar">
+<label>Feed <select id="consumer-audit-feed" aria-label="Feed"><option value="">All feeds</option></select></label>
+<label>Period <select id="consumer-audit-days" aria-label="Period"><option value="1">Last 24 hours</option><option value="7" selected>Last 7 days</option><option value="30">Last 30 days</option><option value="90">Last 90 days</option><option value="365">Last year</option></select></label>
+<label>Status <select id="consumer-audit-outcome" aria-label="Status"><option value="all">All statuses</option><option value="delivered">Acknowledged</option><option value="pending">Pending</option><option value="expired">Expired</option><option value="cancelled">Cancelled</option></select></label>
+<button type="submit" class="quiet">Refresh audit</button>
+</form>
+<div id="consumer-audit-results"></div>
+</section>
 <form id="delivery-retention" class="card form-grid consumer-form"><h3 class="form-wide">Private operational retention</h3>
 <label>Transient recovery grace (hours) <input id="transient-grace" type="number" min="0" max="8760" required></label>
 <label>Keep automatically filtered/uncertain posts (days; blank disables expiry) <input id="recovery-ttl" type="number" min="1" max="365"></label>

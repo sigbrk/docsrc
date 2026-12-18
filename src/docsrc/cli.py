@@ -223,10 +223,12 @@ def parser() -> argparse.ArgumentParser:
     promote.add_argument("--request-id")
     revoke_transient=consumer_actions.add_parser("revoke-transient")
     revoke_transient.add_argument("version_id")
-    for action in ("pause","resume","revoke"):
+    for action in ("pause","resume","revoke","delete"):
         control=consumer_actions.add_parser(action)
         control.add_argument("subscription_id")
         control.add_argument("--revision",type=int,required=True)
+        if action=="delete":
+            control.add_argument("--confirm",required=True,metavar="SUBSCRIPTION_ID")
     token=consumer_actions.add_parser("token")
     token.add_argument("subscription_id")
     connectors=commands.add_parser("connectors",help="configure and inspect recurring connectors")
@@ -1012,6 +1014,10 @@ def execute(library: Library, args: argparse.Namespace) -> int:
                 result=transient.revoke(library,actor,args.collection,args.version_id)
         elif action=="token":
             result=delivery.issue_token(library,actor,args.collection,args.subscription_id)
+        elif action=="delete":
+            if args.confirm!=args.subscription_id:
+                raise ValueError("repeat the subscription ID with --confirm to permanently delete it")
+            result=delivery.delete_subscription(library,actor,args.collection,args.subscription_id,args.revision)
         else:
             result=delivery.control_subscription(library,actor,args.collection,args.subscription_id,args.revision,action)
         emit(result)

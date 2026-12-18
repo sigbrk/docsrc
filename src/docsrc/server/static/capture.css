@@ -762,6 +762,7 @@ label.classifier-check{display:flex;flex-direction:row;align-items:center;justif
 /* Subscription operations stay in one card, with no nested bordered cards. */
 .consumer-form>.form-wide{grid-column:1/-1;margin:0}
 .consumer-form>label.consumer-check{flex-direction:row;align-items:center}
+.forward-feed-list>label:not([hidden]){display:flex;align-items:baseline;gap:8px}
 .consumer-disclosure{border:0;padding:8px 0;margin:0;background:transparent}
 .consumer-disclosure>.form-grid{margin-top:12px}
 .consumer-copy-value{display:block;width:100%;resize:vertical;font-family:ui-monospace,monospace}
