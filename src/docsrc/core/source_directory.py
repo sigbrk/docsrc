@@ -230,22 +230,56 @@ def _entry(db: sqlite3.Connection, collection: str, ident: str, revision: int):
     return row
 
 
+def _endpoint_policies(definition: dict, defaults):
+    """Project only routing/admission fields, using the scheduler's inheritance."""
+    from docsrc.connectors.base import ScheduleDefinition
+    from docsrc.connectors import watch_schedule
+    from docsrc.connectors.rss import RSSFeed
+    from .admission_policy import legacy_override
+
+    records = endpoints(definition)
+    if not records:
+        return
+    model = ScheduleDefinition.model_validate(definition)
+    parent = model.resolve_policy(defaults)
+    members = ({watch_schedule.member_key(member): member for member in watch_schedule.settings(model).accounts}
+               if model.kind in watch_schedule.WATCH_KINDS else None)
+    for ep in records:
+        member = members[ep.locator] if members is not None else None
+        policy = member.resolve_policy(parent) if member is not None else parent
+        mixed = False
+        if isinstance(member, RSSFeed):
+            base = policy.archive != "none", policy.delivery_enabled
+            for name in member.author_overrides.keys() | member.author_policies.keys():
+                override = member.author_overrides.get(name) or legacy_override(member.author_policies.get(name))
+                if override is None:
+                    continue
+                archive = override.archive if override.archive is not None else policy.archive
+                delivery = override.delivery_enabled if override.delivery_enabled is not None else policy.delivery_enabled
+                if (archive != "none", delivery) != base:
+                    mixed = True
+                    break
+        yield ep, {"effective_policy":policy.model_dump(exclude={"classifier"}), "routing_mixed":mixed}
+
+
 def list_sources(db: sqlite3.Connection, actor: Actor, collection: str) -> dict:
     _owner(db, actor, collection)
+    from .admission_classifier import settings
+    _, config = settings(db, collection)
     current = {}
     pending = {}
     for row in db.execute("""SELECT i.definition,i.enabled,i.id,i.generation,r.counts
         FROM connector_instances i JOIN connector_runtime r ON r.instance_id=i.id WHERE i.collection=?""", (collection,)):
-        for ep in endpoints(json.loads(row["definition"])):
+        for ep, policy in _endpoint_policies(json.loads(row["definition"]), config.defaults):
             current[ep.platform, ep.locator] = {
                 "label": ep.label, "status": "monitoring" if row["enabled"] and ep.enabled else "paused",
-                "connector_id": row["id"], "generation": row["generation"],
+                "connector_id": row["id"], "generation": row["generation"], **policy,
             }
         queued = json.loads(row["counts"]).get("pending_configuration")
         if queued:
-            for ep in endpoints(queued["definition"]):
+            for ep, policy in _endpoint_policies(queued["definition"], config.defaults):
                 pending[ep.platform,ep.locator] = {"label":ep.label,"status":"pending",
-                    "connector_id":row["id"],"generation":row["generation"]}
+                    "connector_id":row["id"],"generation":row["generation"],**policy}
     items = {}
     for row in db.execute("SELECT * FROM sources WHERE collection=?", (collection,)):
         categories = json.loads(row["categories"])
@@ -258,7 +292,8 @@ def list_sources(db: sqlite3.Connection, actor: Actor, collection: str) -> dict:
         live = current.pop((platform, locator), None) or pending.get((platform,locator))
         items[row["source_id"]]["endpoints"].append({"platform": platform, "locator": locator,
             "monitoring_reason":items[row["source_id"]]["monitoring_reason"],
-            **(live or {"label": locator, "status": "removed", "connector_id": None, "generation": None})})
+            **(live or {"label": locator, "status": "removed", "connector_id": None, "generation": None,
+                      "effective_policy": None, "routing_mixed": False})})
     if current:
         raise IntegrityError("committed connector endpoint missing from the source directory")
     ordered = sorted(items.values(), key=lambda s: (label_key(s["name"]), s["id"]))

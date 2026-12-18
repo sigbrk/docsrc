@@ -1496,8 +1496,10 @@ function ensureConnectorProfiles(){
   const item=connectorItems.find(i=>i.definition.kind==="youtube");
   const channels=item?editableConnectorDefinition(item).settings.channels:[];
   if(!channels.length){connectorProfileRequest=null;clearTimeout(connectorProfileTimer);return;}
-  const scope=undoScope(),load=connectorLoad;
-  const signature=JSON.stringify([scope,load,channels.map(a=>a.channel_id).sort()]);
+  const scope=undoScope(),load=connectorLoad,cache=sourceProfileCache(scope);
+  const keys=sourceProfileKeys(channels.map(youtubeEndpoint));
+  if(sourceProfilesFresh(cache,keys)){connectorProfileRequest=null;clearTimeout(connectorProfileTimer);return;}
+  const signature=JSON.stringify([scope,load,[...keys].sort()]);
   if(connectorProfileRequest?.signature===signature&&Date.now()<connectorProfileRequest.expires)return;
   clearTimeout(connectorProfileTimer);
   const request={signature,expires:Date.now()+15*60*1000};
@@ -1509,10 +1511,7 @@ function ensureConnectorProfiles(){
     try{
       const data=await call("/api/v2/sources/profiles?platform=youtube");
       if(!current())return;
-      if(sourceProfilesScope!==scope){sourceDirectoryProfiles=new Map();sourceProfilesScope=scope;}
-      for(const [key,profile] of sourceDirectoryProfiles)if(profile.platform==="youtube")sourceDirectoryProfiles.delete(key);
-      for(const profile of data.items||[])sourceDirectoryProfiles.set(sourceProfileKey(profile),profile);
-      renderConnectors(connectorItems);
+      if(cacheSourceProfiles(cache,keys,data))renderConnectors(connectorItems);
       if(data.pending)connectorProfileTimer=setTimeout(()=>void refresh(),2000);
     }catch{/* Profile metadata never blocks connector management. */}
   }
@@ -1642,9 +1641,31 @@ function collectionInheritance(key){
 function authorInheritance(override,key){
   return override?.[key]!=null?"connector default":collectionInheritance(key);
 }
-function policyLine(policy){
-  return (policy.admission==="automatic"?"Automatic":"Review")+" · "+
-    archiveChoices.find(([key])=>key===policy.archive)[1]+" · "+(policy.delivery_enabled?"Delivery allowed":"No delivery");
+function policyLine(policy,{routing=true}={}){
+  const parts=[policy.admission==="automatic"?"Automatic":"Review"];
+  if(routing||policy.archive!=="none")parts.push(archiveChoices.find(([key])=>key===policy.archive)[1]);
+  if(routing)parts.push(policy.delivery_enabled?"Delivery allowed":"No delivery");
+  return parts.join(" · ");
+}
+function routingMode(policy){
+  if(!policy||!archiveChoices.some(([key])=>key===policy.archive)||typeof policy.delivery_enabled!=="boolean")return null;
+  return policy.archive==="none"?(policy.delivery_enabled?"forward-only":"neither"):
+    policy.delivery_enabled?"archive-forward":"archive-only";
+}
+const routingLabels={
+  "archive-only":["Archive only","Archival is permitted; forwarding is disabled."],
+  "forward-only":["Forward only","Forwarding is permitted; automatic archival is disabled."],
+  "archive-forward":["Archive & forward","Archival and forwarding are permitted, subject to admission and archival criteria."],
+  "neither":["No archive or forwarding","Automatic archival and forwarding are both disabled."]
+};
+function routingBadge(parent,policy,mixed=false){
+  const mode=routingMode(policy);
+  if(!mode)return;
+  const [label,help]=routingLabels[mode];
+  const tag=badge(parent,mixed?"Mixed routing":label,"neutral");
+  tag.classList.add("source-routing-badge");tag.dataset.routing=mixed?"mixed":mode;
+  tag.title=mixed?"Feed default: "+label+". Author-specific routing policies differ.":help;
+  return tag;
 }
 function classifierControl(parent,label,value,options={}){
   const wrap=append(parent,"label",label);
@@ -2741,23 +2762,42 @@ function authorHasCoverage(author){
   const discovered=author.intake_progress?.discovered??author.acceptance?.discovered??0;
   return !!author.last_completed_end&&discovered>(author.historical_saved||0);
 }
+function watchPolicySource(author,item){
+  const definition=author.queued_addition?editableConnectorDefinition(item):item.definition;
+  return definition.settings[watchMemberField(definition.kind)].find(a=>sameWatchMember(definition.kind,a,author));
+}
 function effectiveWatchPolicy(author,item){
   const definition=author.queued_addition?editableConnectorDefinition(item):item.definition;
   if(!author.queued_addition&&item.classifier_revision===connectorClassifier?.revision&&author.effective_policy)
     return author.effective_policy;
-  const source=definition.settings[watchMemberField(definition.kind)].find(a=>sameWatchMember(definition.kind,a,author));
+  const source=watchPolicySource(author,item);
   return source?resolveSourcePolicy(connectorPolicy(definition),source.policy??legacySourcePolicy(source.admission)):null;
+}
+function watchRoutingBadge(parent,author,item){
+  const policy=effectiveWatchPolicy(author,item);
+  if(!policy)return;
+  const source=watchPolicySource(author,item),mode=routingMode(policy);
+  // A feed's byline overrides may permit a different custody/delivery route
+  // from its default; don't present that default as universal.
+  const mixed=isFeedKind(item.definition.kind)&&source&&[...new Set([
+    ...Object.keys(source.author_overrides||{}),...Object.keys(source.author_policies||{})
+  ])].some(key=>{
+    const override=source.author_overrides?.[key]??legacySourcePolicy(source.author_policies?.[key]);
+    return routingMode({archive:override.archive??policy.archive,
+      delivery_enabled:override.delivery_enabled??policy.delivery_enabled})!==mode;
+  });
+  return routingBadge(parent,policy,mixed);
 }
 const authorFilters=[
   ["all","All authors","Show all monitored authors",()=>true],
   ["priority","Priority","Authors marked for priority monitoring",a=>!!a.priority],
   ["archive-only","Archive only","Effective policy permits archival but not delivery",(a,item)=>{
     const policy=effectiveWatchPolicy(a,item);
-    return !!policy&&policy.archive!=="none"&&!policy.delivery_enabled;
+    return routingMode(policy)==="archive-only";
   }],
   ["forward-only","Forward only","Effective policy permits delivery but never archives automatically (transient)",(a,item)=>{
     const policy=effectiveWatchPolicy(a,item);
-    return !!policy&&policy.archive==="none"&&policy.delivery_enabled;
+    return routingMode(policy)==="forward-only";
   }],
   ["signal","High signal",p=>"At least "+formatNumber(p.minimum)+" resolved items; ≥"+p.high+"% accepted",(a,_,p)=>authorSignal(a,p)>=p.high/100],
   ["noise","High noise",p=>"At least "+formatNumber(p.minimum)+" resolved items; ≤"+p.noise+"% accepted",(a,_,p)=>authorSignal(a,p)<=p.noise/100],
@@ -2887,6 +2927,7 @@ function renderConnectorsContent(items,force=false){
     const desired=editableConnectorDefinition(item);
     const focusedStamp=focusedChart?.generation===item.generation?focusedChart.stamp:null;
     badge(states,item.enabled?"enabled":"paused");
+    if(!watchList)routingBadge(states,connectorPolicy(definition));
     if(running||localBusy)badge(states,"running","warn");
     else if(!watchList&&item.error_code)badge(states,"poll failed","danger");
     else if(!watchList&&item.coverage)badge(states,item.coverage==="provider_window"?"Window finished (provider-limited)":item.coverage);
@@ -3007,7 +3048,7 @@ function renderConnectorsContent(items,force=false){
     const controls=panelActions(header);controls.classList.add("connector-controls");
     edit.dataset.scrollKey="connector-settings:"+item.generation;
     panelToggleState(edit,false,watchList?"Connector settings":"Edit","Close settings");
-    const policyText=quietText(header,policyLine(connectorPolicy(definition)));policyText.classList.add("connector-author-policy");
+    const policyText=quietText(header,policyLine(connectorPolicy(definition),{routing:watchList}));policyText.classList.add("connector-author-policy");
     header.insertBefore(policyText,controls);
     const changeAuthor=async(author,priority=false)=>{
       if(connectorEditPanel||authorSaveBusy)throw Error("Finish saving the current edit first.");
@@ -3084,6 +3125,7 @@ function renderConnectorsContent(items,force=false){
         a.dataset.author=queued.author_url;a.dataset.undoKey="author:"+item.generation+":"+queued.author_url;
         const {header:authorHeader,identity:heading}=panelHeading(a,"@"+queued.author_url.split("/").pop());
         badge(heading,"Addition queued","warn");
+        watchRoutingBadge(heading,queued,item);
         if(queued.priority)badge(heading,"Priority","neutral");
         watchEditControl(item,queued,a,authorHeader);
         const tools=panelActions(a);
@@ -3114,6 +3156,7 @@ function renderConnectorsContent(items,force=false){
           author.overdue_seconds?["Coverage overdue","warn"]:author.window_begin?["Continuing","neutral"]:
           backfill?["Backfilling","neutral"]:!author.last_attempt?["Awaiting first poll","neutral"]:["Monitoring","good"];
         badge(heading,status,tone);
+        watchRoutingBadge(heading,author,item);
         if(author.priority)badge(heading,"Priority","neutral");
         if(author.monitoring_reason)append(a,"p",author.monitoring_reason).className="monitoring-reason";
         const context=[(author.initial_mode==="backfill"?"Backfill "+author.backfill_days+" days":humanLabel(author.initial_mode)),
@@ -3124,7 +3167,7 @@ function renderConnectorsContent(items,force=false){
           renderAuthorOrigin(a,source.discovery_context,item.generation+":"+author.author_url);
           const policy=effectiveWatchPolicy(author,item);
           const replyMode=author.reply_mode||(source.include_replies===false?"disabled":source.reply_criteria||"selective");
-          context.push("Replies: "+(policy.archive==="all"?(replyMode==="disabled"?"No":"Yes"):humanLabel(replyMode)),policyLine(policy));
+          context.push("Replies: "+(policy.archive==="all"?(replyMode==="disabled"?"No":"Yes"):humanLabel(replyMode)),policyLine(policy,{routing:false}));
         }
         quietText(a,context.join(" · ")).classList.add("connector-author-policy");
         const established=authorHasCoverage(author);
@@ -3206,6 +3249,7 @@ function renderConnectorsContent(items,force=false){
           (["backfill","available"].includes(channel.initial_mode)&&!channel.last_completed_end)?["Backfilling","neutral"]:
           !channel.last_attempt?["Awaiting first poll","neutral"]:["Monitoring","good"];
         badge(heading,status,tone);
+        const routing=watchRoutingBadge(heading,channel,item),mixedRouting=routing?.dataset.routing==="mixed";
         if(channel.priority)badge(heading,"Priority","neutral");
         if(channel.gap_detected)badge(heading,"Possible missed uploads","warn");
         const desiredChannel=desired.settings[memberField].find(a=>sameWatchMember(definition.kind,a,channel));
@@ -3215,7 +3259,8 @@ function renderConnectorsContent(items,force=false){
         if(channel.monitoring_reason)append(section,"p",channel.monitoring_reason).className="monitoring-reason";
         if(!channel.queued_addition){
           quietText(section,[(channel.initial_mode==="backfill"?"Backfill "+channel.backfill_days+" days":channel.initial_mode==="available"?(rss?"All available feed items":channel.backfill_uploads?"Backfill "+channel.backfill_uploads+" uploads":"Backfill all available uploads"):humanLabel(channel.initial_mode)),
-            "Every "+Math.round(channel.interval_seconds/3600*100)/100+" h",policyLine(effectiveWatchPolicy(channel,item))].join(" · ")).classList.add("connector-author-policy");
+            "Every "+Math.round(channel.interval_seconds/3600*100)/100+" h",
+            (mixedRouting?"Feed default: ":"")+policyLine(effectiveWatchPolicy(channel,item),{routing:mixedRouting})].join(" · ")).classList.add("connector-author-policy");
           connectorFacts(section,[connectorDue(item,channel,inProgress),["Last successful page",channel.last_success?shortDate(channel.last_success):"Never"]]);
           const last=item.last_poll_error;
           const detail=last?.author_url===channel.author_url&&last.code===channel.error_code?last.detail:null;
@@ -8069,9 +8114,49 @@ void startDashboard();
 // from committed definitions, and never edited by these directory commands.
 let sourceDirectoryItems=[],sourceCategoryRevisions={},sourceDirectoryEditor=null,sourceDirectoryRename=null,sourceDirectoryBusy=false,sourceDirectoryEpoch=0;
 const sourcePlatforms={twitter:"X / Twitter",youtube:"YouTube",rss:"RSS / Atom",substack:"Substack",pubmed:"PubMed"};
-let sourceDirectoryProfiles=new Map(),sourceProfileTimer=null,sourceProfilesScope=null;
+let sourceProfileTimer=null;
+const sourceProfileCaches=new Map();
+const SOURCE_PROFILE_SUCCESS_MS=24*60*60*1000,SOURCE_PROFILE_FAILURE_MS=15*60*1000;
+const SOURCE_PROFILE_SCOPE_LIMIT=4,SOURCE_PROFILE_CACHE_LIMIT=1024;
 const sourceProfileKey=endpoint=>JSON.stringify([endpoint.platform,endpoint.locator]);
-const sourceProfile=endpoint=>sourceProfilesScope===undoScope()?sourceDirectoryProfiles.get(sourceProfileKey(endpoint))||{}:{};
+const sourceProfile=endpoint=>sourceProfileCaches.get(undoScope())?.get(sourceProfileKey(endpoint))?.profile||{};
+function sourceProfileCache(scope){
+  const cache=sourceProfileCaches.get(scope)||new Map();
+  sourceProfileCaches.delete(scope);sourceProfileCaches.set(scope,cache);
+  while(sourceProfileCaches.size>SOURCE_PROFILE_SCOPE_LIMIT)
+    sourceProfileCaches.delete(sourceProfileCaches.keys().next().value);
+  return cache;
+}
+function sourceProfileKeys(endpoints){
+  return new Set(endpoints.filter(ep=>ep.status!=="removed"&&(
+    ["twitter","youtube"].includes(ep.platform)||ep.platform==="rss"&&sourceEndpointBrand(ep)==="rss"
+  )).map(sourceProfileKey));
+}
+function sourceProfilesFresh(cache,keys,now=Date.now()){
+  return [...keys].every(key=>(cache.get(key)?.expiresAt||0)>now);
+}
+function cacheSourceProfiles(cache,keys,data,now=Date.now()){
+  // Keep the last usable profile across a partial response, transient
+  // provider failure, or service restart. Only a settled response marks
+  // the requested keys fresh (including negative results).
+  const received=new Map((data.items||[]).map(profile=>[sourceProfileKey(profile),profile]));
+  let changed=false;
+  for(const [key,profile] of received){
+    const previous=cache.get(key);
+    if(JSON.stringify(previous?.profile)!==JSON.stringify(profile))changed=true;
+    cache.delete(key);cache.set(key,{profile,expiresAt:previous?.expiresAt||0});
+  }
+  if(!data.pending){
+    for(const key of keys){
+      const profile=cache.get(key)?.profile;
+      cache.delete(key);cache.set(key,{profile,expiresAt:now+(received.has(key)?SOURCE_PROFILE_SUCCESS_MS:SOURCE_PROFILE_FAILURE_MS)});
+    }
+  }
+  while(cache.size>SOURCE_PROFILE_CACHE_LIMIT){
+    cache.delete(cache.keys().next().value);changed=true;
+  }
+  return changed;
+}
 function youtubeEndpoint(channel){
   const id=channel.channel_id||channel.author_url?.split("/").pop();
   return {platform:"youtube",locator:"https://www.youtube.com/channel/"+id,label:id};
@@ -8291,33 +8376,34 @@ function updateSourceCategoryFilter(){
 }
 // Profile lookups never delay the initial directory render or destroy an
 // open inline editor. Long-running requests are fenced by the directory epoch.
-async function refreshSourceProfiles(epoch,collection){
-  const current=()=>epoch===sourceDirectoryEpoch&&collection===selectedCollection&&activePage==="sources-page"&&!sessionSuspended;
-  const schedule=()=>{if(current())sourceProfileTimer=setTimeout(()=>void refreshSourceProfiles(epoch,collection),2000);};
+async function refreshSourceProfiles(epoch,collection,{force=false,renderPending=false}={}){
+  const scope=undoScope();
+  const current=()=>scope===undoScope()&&epoch===sourceDirectoryEpoch&&collection===selectedCollection&&activePage==="sources-page"&&!sessionSuspended;
+  const schedule=options=>{if(current())sourceProfileTimer=setTimeout(()=>void refreshSourceProfiles(epoch,collection,options),2000);};
+  const editing=()=>sourceDirectoryEditor||sourceDirectoryRename||sourceDirectoryBusy;
+  const render=()=>preserveViewport(()=>{updateSourceCategoryFilter();renderSourceDirectory();});
   if(!current())return;
-  if(sourceDirectoryEditor||sourceDirectoryRename||sourceDirectoryBusy){schedule();return;}
+  if(editing()){schedule({force,renderPending});return;}
+  if(renderPending)render();
+  const cache=sourceProfileCache(scope),keys=sourceProfileKeys(sourceDirectoryItems.flatMap(item=>item.endpoints));
+  if(!keys.size||(!force&&sourceProfilesFresh(cache,keys)))return;
   try{
     const data=await call("/api/v2/sources/profiles");
     if(!current())return;
-    if(sourceDirectoryEditor||sourceDirectoryRename||sourceDirectoryBusy){schedule();return;}
-    const profiles=new Map((data.items||[]).map(profile=>[sourceProfileKey(profile),profile]));
-    const signature=values=>JSON.stringify([...values.entries()].sort(([a],[b])=>a.localeCompare(b)));
-    if(sourceProfilesScope!==undoScope()||signature(profiles)!==signature(sourceDirectoryProfiles)){
-      sourceDirectoryProfiles=profiles;sourceProfilesScope=undoScope();
-      preserveViewport(()=>{updateSourceCategoryFilter();renderSourceDirectory();});
-    }
-    if(data.pending)schedule();
+    const changed=cacheSourceProfiles(cache,keys,data),defer=changed&&editing();
+    if(changed&&!defer)render();
+    if(data.pending||defer)schedule({force:!!data.pending,renderPending:!!defer});
   }catch{/* Cosmetic provider data must not block source management. */}
 }
-async function loadSourceDirectory(){
+async function loadSourceDirectory(forceProfiles=false){
   if(sourceDirectoryEditor||sourceDirectoryRename||sourceDirectoryBusy)return;
   clearTimeout(sourceProfileTimer);
-  const epoch=++sourceDirectoryEpoch,collection=selectedCollection;
+  const epoch=++sourceDirectoryEpoch,collection=selectedCollection,scope=undoScope();
   const data=await call("/api/v2/sources");
-  if(epoch!==sourceDirectoryEpoch||collection!==selectedCollection||activePage!=="sources-page"||sourceDirectoryEditor||sourceDirectoryRename)return;
+  if(scope!==undoScope()||epoch!==sourceDirectoryEpoch||collection!==selectedCollection||activePage!=="sources-page"||sourceDirectoryEditor||sourceDirectoryRename)return;
   sourceDirectoryItems=data.items;sourceCategoryRevisions=data.category_revisions;
   preserveViewport(()=>{updateSourceCategoryFilter();renderSourceDirectory();});
-  void refreshSourceProfiles(epoch,collection);
+  void refreshSourceProfiles(epoch,collection,{force:forceProfiles});
 }
 function filterSourceDirectory(){
   if(sourceDirectoryEditor||sourceDirectoryRename||sourceDirectoryBusy)return;
@@ -8389,6 +8475,7 @@ function sourceCard(parent,item,groupKey,visibleEndpoints){
     top.append(sourceEndpointIcon(endpoint,profile));
     append(top,"strong",sourceEndpointName(endpoint));
     badge(top,sourceEndpointStatus[endpoint.status],endpoint.status==="monitoring"?"good":endpoint.status==="paused"?"warn":"neutral");
+    routingBadge(top,endpoint.effective_policy,endpoint.routing_mixed);
     if(endpoint.platform!=="pubmed"&&endpoint.locator.startsWith("https://"))
       link(account,sourceEndpointUrl(endpoint),sourceEndpointUrl(endpoint));
     else append(account,"p",endpoint.locator);
@@ -8597,7 +8684,7 @@ function openSourceDirectoryEditor(card,item,mode,trigger,endpoint=null){
   form.onsubmit=report(submit);
   form.querySelector("input,select")?.focus({preventScroll:true});
 }
-field("source-directory-refresh").onclick=report(loadSourceDirectory);
+field("source-directory-refresh").onclick=report(()=>loadSourceDirectory(true));
 field("source-directory-query").oninput=filterSourceDirectory;
 clearableSearch(field("source-directory-query"),filterSourceDirectory);
 for(const id of ["source-directory-category","source-directory-platform","source-directory-status"])

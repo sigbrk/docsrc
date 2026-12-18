@@ -225,6 +225,68 @@ class SourceDirectoryTest(unittest.TestCase):
                 directory.edit(db, LOCAL_OWNER, "reference", directory.EditInput(id=author["id"], revision=1,
                     name="Not allowed", kind="person", aliases=[], categories=[]))
 
+    def test_endpoint_routing_resolves_defaults_overrides_and_publications(self):
+        from docsrc.core.admission_classifier import configure
+        from docsrc.core.admission_policy import ClassifierSettings, SourcePolicy
+        with open_installation(self.state) as (i, db):
+            lib = Library(i, db)
+            scheduler = Scheduler(lib)
+            configure(lib, LOCAL_OWNER, "reference", 0, ClassifierSettings(
+                defaults=SourcePolicy(archive="none", delivery_enabled=False)))
+            x = scheduler.configure(LOCAL_OWNER, ScheduleDefinition(kind="twitter",
+                policy={"archive":"all_relevant"}, settings={"accounts":[
+                    {"author_url":"https://x.com/archive"},
+                    {"author_url":"https://x.com/forward","policy":{"archive":"none","delivery_enabled":True}},
+                    {"author_url":"https://x.com/both","policy":{"delivery_enabled":True}},
+                    {"author_url":"https://x.com/neither","policy":{"archive":"none"}}
+                ]}))
+            scheduler.configure(LOCAL_OWNER, ScheduleDefinition(kind="rss", settings={"feeds":[
+                {"endpoint":"https://mixed.example/feed","policy":{"archive":"all"},
+                 "author_overrides":{"writer":{"delivery_enabled":True}}},
+                {"endpoint":"https://uniform.example/feed","policy":{"archive":"all"},
+                 "author_overrides":{"writer":{"archive":"all_relevant"}}},
+                {"endpoint":"https://legacy.example/feed","author_policies":{"writer":"auto_save"}},
+                {"endpoint":"https://precedence.example/feed","author_policies":{"writer":"auto_save"},
+                 "author_overrides":{"writer":{"archive":"none"}}}
+            ]}))
+            scheduler.configure(LOCAL_OWNER, ScheduleDefinition(kind="substack",
+                policy={"delivery_enabled":True}, settings={"feeds":[{"endpoint":"https://fixture.substack.com/feed"}]}))
+            scheduler.configure(LOCAL_OWNER, YT)
+            scheduler.configure(LOCAL_OWNER, PUBMED)
+            def by_locator():
+                changes=db.total_changes
+                result={ep["locator"]:ep for source in directory.list_sources(db,LOCAL_OWNER,"reference")["items"]
+                        for ep in source["endpoints"]}
+                self.assertEqual(db.total_changes,changes)
+                return result
+            entries=by_locator()
+            expected={"archive":("all_relevant",False),"forward":("none",True),
+                      "both":("all_relevant",True),"neither":("none",False)}
+            for author in x["authors"]:
+                ep=entries[author["author_url"]]
+                self.assertEqual(ep["effective_policy"],author["effective_policy"])
+                self.assertNotIn("classifier",ep["effective_policy"])
+                policy=ep["effective_policy"]
+                self.assertEqual((policy["archive"],policy["delivery_enabled"]),expected[author["author_url"].split("/")[-1]])
+                self.assertFalse(ep["routing_mixed"])
+            for locator,mixed in (("mixed",True),("uniform",False),("legacy",True),("precedence",False)):
+                self.assertEqual(entries[f"https://{locator}.example/feed"]["routing_mixed"],mixed)
+            self.assertEqual(entries["https://fixture.substack.com/feed"]["effective_policy"],
+                             {"admission":"review","archive":"none","delivery_enabled":True})
+            self.assertEqual(entries["fixture query"]["effective_policy"],
+                             {"admission":"review","archive":"none","delivery_enabled":False})
+            sources={source["name"]:source for source in directory.list_sources(db,LOCAL_OWNER,"reference")["items"]}
+            a,b=sources["@archive"],sources["mixed.example"]
+            merged=directory.merge(db,LOCAL_OWNER,"reference",directory.MergeInput(
+                target_id=a["id"],target_revision=a["revision"],other_id=b["id"],other_revision=b["revision"]))
+            endpoints=next(source["endpoints"] for source in merged["items"] if source["id"]==a["id"])
+            self.assertEqual(len(endpoints),2)
+            self.assertEqual({ep["platform"]:ep["routing_mixed"] for ep in endpoints},{"twitter":False,"rss":True})
+            configure(lib, LOCAL_OWNER, "reference", 1, ClassifierSettings(
+                defaults=SourcePolicy(archive="all", delivery_enabled=True)))
+            self.assertEqual(by_locator()["fixture query"]["effective_policy"],
+                             {"admission":"review","archive":"all","delivery_enabled":True})
+
     def test_pending_connector_configuration_is_not_monitoring(self):
         from datetime import datetime, timedelta, timezone
         with open_installation(self.state) as (i, db):
@@ -237,20 +299,30 @@ class SourceDirectoryTest(unittest.TestCase):
                 db.execute("UPDATE connector_runtime SET lease_until=? WHERE instance_id=?",
                            ((now+timedelta(minutes=5)).isoformat(),original["id"]))
             changed = X.model_copy(update={"settings":{"accounts":[
-                {"author_url":"https://x.com/MixedCase","monitoring_reason":"Changed","source_identity":original["definition"]["settings"]["accounts"][0]["source_identity"]},
-                {"author_url":"https://x.com/Added"},
+                {"author_url":"https://x.com/MixedCase","monitoring_reason":"Changed","source_identity":original["definition"]["settings"]["accounts"][0]["source_identity"],
+                 "policy":{"archive":"none"}},
+                {"author_url":"https://x.com/Added","policy":{"delivery_enabled":False}},
             ]}})
             queued = scheduler.configure(LOCAL_OWNER,changed,expected_revision=original["revision"])
             self.assertIsNotNone(queued["pending_configuration"])
             before = directory.list_sources(db,LOCAL_OWNER,"reference")["items"]
             self.assertEqual({s["name"] for s in before},{"@MixedCase","@Other","@Added"})
             self.assertEqual(next(s for s in before if s["name"]=="@Added")["endpoints"][0]["status"],"pending")
+            before_by_name={s["name"]:s["endpoints"][0] for s in before}
+            self.assertEqual(before_by_name["@Added"]["effective_policy"],
+                             {"admission":"review","archive":"all","delivery_enabled":False})
+            self.assertEqual(before_by_name["@MixedCase"]["effective_policy"],
+                             {"admission":"review","archive":"all","delivery_enabled":True})
             self.assertEqual(next(s for s in before if s["name"]=="@MixedCase")["monitoring_reason"],"Changed")
             now += timedelta(minutes=6)
             self.assertTrue(scheduler._apply_pending_configuration(original["id"]))
             after = directory.list_sources(db,LOCAL_OWNER,"reference")["items"]
             self.assertEqual({s["name"] for s in after},{"@MixedCase","@Other","@Added"})
             self.assertEqual(next(s for s in after if s["name"]=="@Other")["endpoints"][0]["status"],"removed")
+            after_by_name={s["name"]:s["endpoints"][0] for s in after}
+            self.assertIsNone(after_by_name["@Other"]["effective_policy"])
+            self.assertEqual(after_by_name["@MixedCase"]["effective_policy"],
+                             {"admission":"review","archive":"none","delivery_enabled":True})
 
     def test_v24_upgrade_seeds_without_mutating_existing_bytes(self):
         # Construct real v24 DDL, preserving the pre-upgrade scheduler bytes.
