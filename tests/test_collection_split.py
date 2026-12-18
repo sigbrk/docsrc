@@ -17,6 +17,7 @@ from docsrc.core.collection_split import _split_destination_conflict, create_spl
 from docsrc.core.collection_transfer import (
     activate_transfer, commit_transfer, export_transfer, import_transfer, plan_transfer,
 )
+from docsrc.core.collections import collection_name, rename_collection
 from docsrc.core.commands import Conflict, IntegrityError, IntakeRequest, LOCAL_OWNER, ReviewCommand, WriterActive
 from docsrc.core.installation import initialize, open_installation, open_read_snapshot
 from docsrc.core.library import Library
@@ -61,6 +62,7 @@ class CollectionSplitTest(unittest.TestCase):
         keep_author = "Keep Writer"
         with open_installation(self.state) as (source, db):
             library = Library(source, db)
+            rename_collection(db, LOCAL_OWNER, "reference", "Full Archive")
             scheduler = Scheduler(library, clock=lambda: NOW)
             config = scheduler.configure(LOCAL_OWNER, ScheduleDefinition(
                 kind="rss", settings={"endpoint": "https://example.org/feed.xml"}))
@@ -121,7 +123,8 @@ class CollectionSplitTest(unittest.TestCase):
             origin_ids = {r[0] for r in db.execute("SELECT id FROM documents")}
             with open_read_snapshot(self.state) as (snapshot, ro):
                 with patch("docsrc.core.collection_split.decode_request", side_effect=AssertionError("preview read a staged payload")):
-                    summary = preview(Library(snapshot, ro), LOCAL_OWNER, "reference", authors=("keep writer",))
+                    summary = preview(Library(snapshot, ro), LOCAL_OWNER, "reference", authors=("keep writer",),
+                                      new_name="Research Archive")
                 self.assertEqual(ro.execute("PRAGMA query_only").fetchone()[0], 1)
                 self.assertIsNone(ro.execute("SELECT 1 FROM sqlite_temp_master").fetchone())
             self.assertEqual((summary["documents"], summary["legacy_documents"], summary["indexed"]), (2, 1, 1))
@@ -136,12 +139,19 @@ class CollectionSplitTest(unittest.TestCase):
                 create_split(self.state, "reference", self.output)
         (self.library / "Untracked note.md").write_text("UNMANAGED MARKER")
         before = self._vault_bytes()
-        result = create_split(self.state, "reference", self.output, authors=("keep writer",), confirmed=summary["digest"])
+        self.assertEqual(summary["display_name"], "Research Archive")
+        with self.assertRaisesRegex(Conflict, "selection changed"):
+            create_split(self.state, "reference", self.output, authors=("keep writer",),
+                         new_name="Different name", confirmed=summary["digest"])
+        result = create_split(self.state, "reference", self.output, authors=("keep writer",),
+                              new_name="Research Archive", confirmed=summary["digest"])
+        self.assertEqual((result["collection"], result["display_name"]), ("reference", "Research Archive"))
         self.assertNotEqual(result["installation_id"], self.source.id)
         self.assertEqual(self._vault_bytes(), before)
         self.assertEqual({key: result[key] for key in expected_tallies}, expected_tallies)
         with open_installation(self.state) as (source, db):
             self.assertEqual({r[0] for r in db.execute("SELECT id FROM documents")}, origin_ids)
+            self.assertEqual(collection_name(db, LOCAL_OWNER, "reference")["display_name"], "Full Archive")
             self.assertEqual(db.execute("SELECT count(*) FROM collection_transfers").fetchone()[0], 0)
             self.assertEqual(db.execute("SELECT enabled FROM connector_instances").fetchone()[0], 1)
             self.assertEqual(db.execute("SELECT count(*) FROM stage_candidates").fetchone()[0], 3)
@@ -170,11 +180,15 @@ class CollectionSplitTest(unittest.TestCase):
             self.assertTrue(plan["can_export"], plan)
             bundle = self.root / "bundle"
             export_transfer(library, "reference", bundle, plan["snapshot_digest"])
+            with self.assertRaisesRegex(Conflict, "read-only"):
+                rename_collection(db, LOCAL_OWNER, "reference", "While frozen")
             imported = import_transfer(bundle, self.root / "target")
             approval = commit_transfer(library, "reference", imported["handoff"])
         with open_installation(Path(imported["state"])) as (target, db):
             library = Library(target, db)
             self.assertEqual(activate_transfer(library, "reference", approval)["status"], "active")
+            self.assertEqual(collection_name(db, LOCAL_OWNER, "reference")["display_name"], "Research Archive")
+            self.assertTrue((target.library / "reference").is_dir())
             self.assertEqual(db.execute("SELECT count(*) FROM admission_audit").fetchone()[0], 2)
             self.assertEqual(db.execute("SELECT count(*) FROM stage_candidates WHERE state='filtered'").fetchone()[0], 1)
             self.assertEqual(db.execute("SELECT count(*) FROM consumer_deliveries WHERE state='pending'").fetchone()[0], 3)

@@ -37,7 +37,7 @@ doc --version
 
 Routine updates to the **same** selected source use `uv tool upgrade docsrc`; a branch switch or pinned-commit change requires the explicit install command above with the desired ref. For deterministic installation, use a full Git commit SHA instead of a moving branch. Upgrading uv itself is not upgrading Docsrc. Stop any running Docsrc service before upgrading the tool, and restart it afterwards. The install/upgrade does not initialize or migrate a vault. 
 
-For an existing v13, v15, v16, v17, v18, v19, v20, v21 or v22 registry, stop the service and other writers, verify a coordinated backup, then run `doc migrate --apply` and `doc doctor --deep`. The migration validates and creates a private registry backup in the same offline operation; `--plan` is optional. See [registry upgrade](docs/SEMANTIC-INDEXING.md#upgrade-an-existing-v13-v15-or-v16-installation). This explicit migration is distinct from `migrate-legacy` and does not modify the vault.
+For an existing v13 or v15–v28 registry, stop the service and other writers, verify a coordinated backup, then run `doc migrate --apply` and `doc doctor --deep`. The migration validates and creates a private registry backup in the same offline operation; `--plan` is optional. See [registry upgrade](docs/SEMANTIC-INDEXING.md#upgrade-an-existing-v13-v15-or-v16-installation). This explicit migration is distinct from `migrate-legacy` and does not modify the vault.
 
 Use `uv tool run --isolated --from "git+https://github.com/sigbrk/docsrc.git@obsidian-legacy-migration" doc --version` to inspect a preview build without replacing your installed tool. To choose an existing interpreter, use `--python /absolute/path/to/python3.12 --no-managed-python`. Developers can install from a checkout with `uv tool install .` or use an editable installation in a separate test environment. The checkout-free GitHub installation, explicit ref switching, and tool upgrade path are exercised by CI on macOS and Linux.
 
@@ -97,15 +97,21 @@ Replace SNAPSHOT_DIGEST with the digest from the successful plan. Import creates
 
 A failed export leaves the source frozen. Use `status` to find the transfer ID; retry into a new bundle directory or run `transfer abort --confirm TRANSFER_ID` on the source before commit. A committed source cannot be aborted; replay commit with the same handoff if its response was lost. Source retirement never deletes files. The handoff/approval and bundle are trusted private operator artifacts, not an authenticated remote protocol; keep approval secrets out of Git and logs. Do not clone an activated installation or manually edit receipts to bypass the single-authority protocol. Pending connector batches and unresolved writes must settle before this initial transfer slice; no live migration or rollback after cutover. A later move back uses another verified transfer.
 
+### Rename a collection
+
+Use **Settings → Collections → Rename collection** or run `doc --collection reference collections rename "Research Library"`. This updates the display name while keeping the collection ID, vault paths, and client bindings. `doc collections list` reports IDs and any assigned display names. A single collection can be renamed without supplying `--collection`.
+
+Collection display names require registry v29. Upgrade each installation you will use for a new transfer. Finish or abort any transfer in progress before upgrading.
+
 ### Prepare a smaller collection for transfer
 
-Use **Settings → Collections → Split collection** to preview a standalone copy. The default selection includes documents acquired through Docsrc. Use the author autocomplete to include specific legacy authors, or include the entire legacy archive. Later edits and indexing preserve the original legacy provenance. The tally includes semantic tag definitions, manual tag paths, staging and delivery queues, and audit records for the split. Use **Copy offline split command** to copy the command, then run it on the source computer after stopping the service.
+Use **Settings → Collections → Split collection** to preview a standalone copy. The default selection includes documents acquired through Docsrc. Use the author autocomplete to include specific legacy authors, or include the entire legacy archive. Set **New collection name** to name the standalone copy, or leave it blank to inherit the source name. Later edits and indexing preserve the original legacy provenance. The tally includes semantic tag definitions, manual tag paths, staging and delivery queues, and audit records for the split. Use **Copy offline split command** to copy the command, then run it on the source computer after stopping the service.
 
 The command line offers the same selection. Find the exact author key and selection digest in the plan output.
 
 ```sh
-doc --collection reference collections split --include-legacy-author "author key" --plan
-doc --collection reference collections split /private/research --include-legacy-author "author key" --confirm DIGEST
+doc --collection reference collections split --new-name "Research Archive" --include-legacy-author "author key" --plan
+doc --collection reference collections split /private/research --new-name "Research Archive" --include-legacy-author "author key" --confirm DIGEST
 ```
 
 Choose a folder that does not exist yet, outside the original vault and private state directory. You can use a full path or start with `~/`, such as `~/Documents/research-split`. Docsrc creates that parent folder with the vault in `library/` and the database and private state in `state/`. If selection changed before the stop, run the preview again. The copy has a new installation ID and retains the collection ID, configured sources, connector checkpoints, the complete semantic taxonomy including unassigned tags, and applicable indexing. It preserves selected history, original evidence, applicable receipts and deliveries, and independent staging and audit records. Entries tied to excluded documents and summaries or replay records spanning both sets stay in the archive. Exact retained files can still quote or contain evidence about other documents. The CLI reports any former manual tag paths that could not be added to the approved vocabulary because their normalized paths are invalid or collide.

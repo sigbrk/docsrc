@@ -379,6 +379,20 @@ async function assertArchiveHttpInspector(page,publication){
     assert.equal(await page.evaluate(()=>csrf),csrfBefore);
     assert.equal(await page.locator("#connect").isVisible(),false);
     assert.equal(await page.locator("#reconnect-card").isVisible(),false);
+    const renameButton=page.getByRole("button",{name:"Rename collection",exact:true});
+    const renameDialog=page.getByRole("dialog",{name:"Rename collection",exact:true});
+    const renameInput=renameDialog.getByLabel("Collection display name");
+    const saveName=renameDialog.getByRole("button",{name:"Save name",exact:true});
+    await renameButton.click();
+    await renameInput.fill("Research Library");
+    await saveName.click();
+    await renameDialog.waitFor({state:"hidden"});
+    assert.equal(await page.locator("#current-collection").textContent(),"Research Library");
+    assert.equal(await page.locator("#dest").inputValue(),"reference");
+    await renameButton.click();
+    await renameInput.fill("reference");
+    await saveName.click();
+    await renameDialog.waitFor({state:"hidden"});
     await page.getByRole("button",{name:"Split collection",exact:true}).click();
     const split=page.getByRole("dialog",{name:"Split collection",exact:true});
     await split.getByText("Documents in split",{exact:true}).waitFor();
@@ -390,11 +404,13 @@ async function assertArchiveHttpInspector(page,publication){
     assert.equal(await copySplit.isDisabled(),true);
     const splitPath="**/collections/reference/collection-split/preview";
     await page.route(splitPath,route=>{
-      const selected=route.request().postDataJSON().authors.includes("fixture writer");
+      const body=route.request().postDataJSON();
+      const selected=body.authors.includes("fixture writer");
       return route.fulfill({json:{documents:selected?1:0,legacy_documents:selected?1:0,
         archive_only_documents:selected?0:1,indexed:0,sources:0,library_bytes:0,blockers:[],
         manual_tags:5,semantic_tags:8,staging_inbox:3,staging_set_aside:2,pending_deliveries:4,audit_records:6,
         state_directory:"/fixture/state",collection:"reference",include_native:true,include_legacy:false,
+        display_name:body.new_name||"reference",new_name:body.new_name,
         authors:selected?["fixture writer"]:[],digest:"d".repeat(64),
         legacy_authors:[{key:"fixture writer",label:"Fixture Writer",aliases:["F. Writer"]}]}});
     });
@@ -426,6 +442,9 @@ async function assertArchiveHttpInspector(page,publication){
       await destination.fill("~/Documents/research-split");
       assert.equal(await copySplit.isEnabled(),true);
       assert.match(await split.getByLabel("Offline command").inputValue(),/split '~\/Documents\/research-split'/);
+      await split.getByLabel("New collection name (optional)").fill("Research Archive");
+      await split.getByText("Research Archive",{exact:true}).waitFor();
+      assert.match(await split.getByLabel("Offline command").inputValue(),/--new-name 'Research Archive'/);
     }finally{
       await split.getByRole("button",{name:"Close",exact:true}).click();
       await page.unroute(splitPath);

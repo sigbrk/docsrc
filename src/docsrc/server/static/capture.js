@@ -1,6 +1,23 @@
 const field = id => document.getElementById(id);
 let pending, csrf, selectedCollection;
 let browserSession=null,sessionRenewal=null,sessionSuspended=false,dashboardStarting=false;
+let collectionNames=new Map();
+const collectionLabel=id=>collectionNames.get(id)||id;
+
+function refreshCollectionLabels(){
+  const options=[...field("collection-select").options].filter(option=>option.value);
+  const counts=new Map();
+  for(const option of options){
+    const label=collectionLabel(option.value);
+    counts.set(label,(counts.get(label)||0)+1);
+  }
+  for(const option of options){
+    const label=collectionLabel(option.value);
+    option.textContent=counts.get(label)>1?label+" · "+option.value:label;
+  }
+  field("current-collection").textContent=selectedCollection?collectionLabel(selectedCollection):"No collection";
+  for(const option of field("dest").options)option.textContent=collectionLabel(option.value);
+}
 const SESSION_CHECK_MS=5*60*1000;
 let librarySourceScope=null,stageSourceScope=null;
 let activePage = "overview-page", activeIndexTab="index-build-view", activeLibraryTab="sources", libraryNext, captureNext;
@@ -24,6 +41,8 @@ function scopedPath(path) {
 }
 function sessionDetails(session) {
   csrf=session.csrf;
+  collectionNames=new Map(Object.entries(session.collection_names||{}));
+  refreshCollectionLabels();
   browserSession={authentication:session.authentication,mode:session.session_mode,
     installation:session.installation_id,checkedAt:Date.now(),
     expiresAt:Date.now()+Math.max(0,session.expires_in)*1000};
@@ -32,7 +51,7 @@ function sessionDetails(session) {
   field("trusted-warning").hidden=session.authentication!=="trusted"||["127.0.0.1","localhost"].includes(location.hostname);
 }
 function requireSignIn(message="Your session is no longer valid. Sign in again to continue.") {
-  closeLibraryAction();closeSourceMenu();field("collection-split-dialog").close();sessionSuspended=true;cancelPendingUndo();
+  closeLibraryAction();closeSourceMenu();field("collection-split-dialog").close();field("collection-rename-dialog").close();sessionSuspended=true;cancelPendingUndo();
   clearProgressNotices();
   field("dashboard").hidden=true;field("login-brand").hidden=false;
   field("reconnect-card").hidden=true;field("connect").hidden=false;
@@ -40,7 +59,7 @@ function requireSignIn(message="Your session is no longer valid. Sign in again t
   field("status").textContent=message;
 }
 function requireReconnect(message,reload=false) {
-  closeLibraryAction();closeSourceMenu();field("collection-split-dialog").close();sessionSuspended=true;cancelPendingUndo();
+  closeLibraryAction();closeSourceMenu();field("collection-split-dialog").close();field("collection-rename-dialog").close();sessionSuspended=true;cancelPendingUndo();
   clearProgressNotices();
   field("dashboard").hidden=true;field("login-brand").hidden=false;field("connect").hidden=true;
   field("reconnect-card").hidden=false;field("reconnect-message").textContent=message;
@@ -1306,6 +1325,65 @@ field("collection-create").onsubmit=report(async()=>{
   const result=await call("/api/v2/collections",{id:field("collection-id").value});
   switchCollection(result.id);
 });
+let renameCollectionDraft=null,renameCollectionEpoch=0,renameCollectionSaving=false;
+function collectionRenameControls(ready,saving=false){
+  field("collection-rename-save").disabled=!ready;
+  field("collection-rename-name").disabled=!ready;
+  field("collection-rename-close").disabled=saving;
+}
+field("collection-rename-open").onclick=async()=>{
+  const dialog=field("collection-rename-dialog"),input=field("collection-rename-name"),status=field("collection-rename-status");
+  const path=scopedPath("/api/v2/name"),epoch=++renameCollectionEpoch;
+  renameCollectionDraft=null;
+  input.value="";
+  field("collection-rename-id").textContent=selectedCollection;
+  status.textContent="Loading collection name…";
+  collectionRenameControls(false);
+  dialog.showModal();
+  try{
+    const record=await call(path);
+    if(epoch!==renameCollectionEpoch)return;
+    renameCollectionDraft={...record,path};
+    input.value=record.display_name;
+    status.textContent="";
+    collectionRenameControls(true);
+    input.focus();
+    input.select();
+  }catch(error){
+    if(epoch===renameCollectionEpoch)status.textContent=error.message;
+  }
+};
+field("collection-rename-close").onclick=()=>field("collection-rename-dialog").close();
+field("collection-rename-dialog").addEventListener("cancel",event=>{
+  if(renameCollectionSaving)event.preventDefault();
+});
+field("collection-rename-dialog").addEventListener("close",()=>{
+  renameCollectionEpoch++;
+  renameCollectionDraft=null;
+  renameCollectionSaving=false;
+});
+field("collection-rename-form").onsubmit=async event=>{
+  event.preventDefault();
+  const draft=renameCollectionDraft,epoch=renameCollectionEpoch,status=field("collection-rename-status");
+  if(!draft||renameCollectionSaving)return;
+  const name=field("collection-rename-name").value.trim();
+  if(!name){status.textContent="Enter a collection name.";return;}
+  renameCollectionSaving=true;
+  collectionRenameControls(false,true);
+  try{
+    const result=await call(draft.path,{display_name:name,revision:draft.revision});
+    if(epoch!==renameCollectionEpoch)return;
+    collectionNames.set(result.id,result.display_name);
+    refreshCollectionLabels();
+    field("collection-rename-dialog").close();
+    field("status").textContent="Collection renamed.";
+  }catch(error){
+    if(epoch!==renameCollectionEpoch)return;
+    renameCollectionSaving=false;
+    collectionRenameControls(true);
+    status.textContent=error.message;
+  }
+};
 async function connected(session) {
   const resume=sessionSuspended&&browserSession?.installation===session.installation_id&&
     selectedCollection&&session.collections.includes(selectedCollection);
@@ -1331,9 +1409,9 @@ async function connected(session) {
   selector.value=selectedCollection||"";
   field("collection-picker").hidden=available.length===1;
   field("current-collection").hidden=available.length!==1;
-  field("current-collection").textContent=selectedCollection||"No collection";
   field("dashboard-nav").hidden=!selectedCollection;
   field("dest").replaceChildren(...(selectedCollection?[new Option(selectedCollection,selectedCollection)]:[]));
+  refreshCollectionLabels();
   field("capture").hidden=!selectedCollection;
   if(selectedCollection) {
     const requestedPage=route.get("page"),requestedTab=route.get("index");
@@ -9371,6 +9449,7 @@ function updateSplitCommand(){
     "collections","split",quote(target)];
   if(!plan.include_native)args.push("--no-native");
   if(plan.include_legacy)args.push("--include-legacy");
+  if(plan.new_name)args.push("--new-name",quote(plan.new_name));
   for(const key of plan.authors)args.push("--include-legacy-author",quote(key));
   args.push("--confirm",quote(plan.digest));
   command.value=args.join(" ");
@@ -9388,12 +9467,14 @@ function queueSplitPreview(){
         include_native:field("collection-split-native").checked,
         include_legacy:field("collection-split-legacy").checked,
         authors:[...splitAuthors],
+        new_name:field("collection-split-name").value.trim()||null,
       });
       if(epoch!==splitEpoch)return;
       splitPreview=plan;
       splitAuthorChoices=plan.legacy_authors;splitAuthorOptions();
       preview.replaceChildren();
-      detailList(preview,[["Documents in split",formatNumber(plan.documents)],
+      detailList(preview,[["Collection name",plan.display_name||collectionLabel(selectedCollection)],
+        ["Documents in split",formatNumber(plan.documents)],
         ["Legacy documents included",formatNumber(plan.legacy_documents)],
         ["Documents only in archive",formatNumber(plan.archive_only_documents)],
         ["Semantically indexed",formatNumber(plan.indexed)],
@@ -9413,7 +9494,8 @@ function queueSplitPreview(){
 }
 
 field("collection-split-open").onclick=()=>{
-  field("collection-split-source").textContent="Source collection · "+selectedCollection;
+  field("collection-split-source").textContent="Source collection · "+collectionLabel(selectedCollection);
+  field("collection-split-name").placeholder=collectionLabel(selectedCollection);
   field("collection-split-dialog").showModal();
   queueSplitPreview();
 };
@@ -9435,6 +9517,7 @@ field("collection-split-copy").onclick=async()=>{
   field("collection-split-status").textContent="Command selected. Copy it using your keyboard or browser menu.";
 };
 field("collection-split-output").oninput=updateSplitCommand;
+field("collection-split-name").oninput=queueSplitPreview;
 function addSplitAuthor(showError=false){
   const input=field("collection-split-author"),author=searchAuthor(input.id,input.value,{knownOnly:true});
   if(!author){

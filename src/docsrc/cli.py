@@ -16,7 +16,10 @@ from .acquisition.batch import discover, file_request, load_url_lists
 from .acquisition.dispatch import IMPLEMENTED, UnsupportedProfile, produce, url_profile
 from . import completion
 from .core.intake import acquire
-from .core.collections import create_collection, list_collections, local_collection_actor, local_installation_actor, select_collection
+from .core.collections import (
+    collection_names, create_collection, local_collection_actor, local_installation_actor,
+    rename_collection, select_collection,
+)
 from .core.commands import Actor, CoreError, IntegrityError, IntakeRequest, ReviewCommand, WriterActive, wire_document_fields
 from .core.staging import Staging
 from .core.deletion import plan_delete, delete, withdraw, withdrawn
@@ -161,12 +164,15 @@ def parser() -> argparse.ArgumentParser:
     collection_actions.add_parser("list")
     create = collection_actions.add_parser("create")
     create.add_argument("collection_id")
+    rename = collection_actions.add_parser("rename", help="set a collection's display name")
+    rename.add_argument("display_name")
     split = collection_actions.add_parser("split", help="prepare a standalone copy of selected documents for transfer")
     split.add_argument("target", type=Path, nargs="?", help="new parent folder to create with library/ and state/ inside").completer = completion.directories
     split.add_argument("--no-native", action="store_true", help="exclude documents that originated in Docsrc")
     split.add_argument("--include-legacy", action="store_true", help="include all legacy documents")
     split.add_argument("--include-legacy-author", action="append", default=[], metavar="AUTHOR_KEY",
                        help="add legacy documents by this exact author identity")
+    split.add_argument("--new-name", metavar="DISPLAY_NAME", help="display name for the standalone copy")
     split_mode = split.add_mutually_exclusive_group(required=True)
     split_mode.add_argument("--plan", action="store_true", help="preview selection without creating files")
     split_mode.add_argument("--confirm", metavar="SELECTION_DIGEST", help="create the reviewed selection while Docsrc is stopped")
@@ -809,10 +815,17 @@ def execute(library: Library, args: argparse.Namespace) -> int:
         emit(create(library,checkpoint_dir=args.checkpoint_dir))
         return 0
     if args.command == "collections":
-        if args.collection is not None:
+        if args.destination is not None:
+            raise CoreError("collection administration is local only")
+        owner = local_installation_actor(db)
+        if args.collection_action == "rename":
+            collection = select_collection(owner.collections, args.collection, library=installation.library, cwd=Path.cwd())
+            emit(rename_collection(db, owner, collection, args.display_name))
+        elif args.collection is not None:
             raise CoreError("collections is an installation-wide command")
-        if args.collection_action == "list":
-            emit({"items": list_collections(db)})
+        elif args.collection_action == "list":
+            names = collection_names(db, owner.collections)
+            emit({"items": sorted(owner.collections), **({"collection_names": names} if names else {})})
         elif args.collection_action == "create":
             emit({"id": create_collection(db,args.collection_id,library=installation.library)})
         else:
@@ -1201,7 +1214,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.destination is not None:
                 raise ValueError("collection split operates on a local installation")
             options = {"include_native": not args.no_native, "include_legacy": args.include_legacy,
-                       "authors": tuple(args.include_legacy_author)}
+                       "authors": tuple(args.include_legacy_author), "new_name": args.new_name}
             if args.plan:
                 if args.target is not None:
                     raise ValueError("supply an output directory only with --confirm")

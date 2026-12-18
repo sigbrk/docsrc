@@ -354,12 +354,28 @@
 <section id="settings-page" class="dashboard-page" hidden><p class="eyebrow">Administration</p><h2>Settings</h2><div id="settings" class="card"></div>
 <section class="card" aria-labelledby="settings-collections-title">
 <div class="panel-heading"><h3 id="settings-collections-title">Collections</h3>
-<button type="button" id="collection-split-open" aria-haspopup="dialog">Split collection</button></div>
+<div class="toolbar">
+<button type="button" id="collection-rename-open" aria-haspopup="dialog">Rename collection</button>
+<button type="button" id="collection-split-open" aria-haspopup="dialog">Split collection</button>
+</div></div>
 </section>
+<dialog id="collection-rename-dialog" class="classification-example-dialog" aria-labelledby="collection-rename-title">
+<h3 id="collection-rename-title">Rename collection</h3>
+<p class="muted">Collection ID <code id="collection-rename-id"></code></p>
+<form id="collection-rename-form">
+<label>Collection display name <input id="collection-rename-name" type="text" maxlength="128" required></label>
+<p id="collection-rename-status" class="muted" role="status"></p>
+<div class="panel-actions">
+<button type="button" id="collection-rename-close">Cancel</button>
+<button type="submit" id="collection-rename-save" class="primary" disabled>Save name</button>
+</div>
+</form>
+</dialog>
 <dialog id="collection-split-dialog" class="classification-example-dialog" aria-labelledby="collection-split-title">
 <h3 id="collection-split-title">Split collection</h3>
 <p id="collection-split-source" class="muted"></p>
 <div class="form-grid">
+<label class="form-wide">New collection name (optional) <input id="collection-split-name" type="text" maxlength="128"></label>
 <div class="form-wide">
 <label>New folder for the split <input id="collection-split-output" type="text" placeholder="~/Documents/research-split" aria-describedby="collection-split-output-help"></label>
 <p id="collection-split-output-help" class="muted">Enter the full path to a new folder, such as <code>~/Documents/research-split</code>. Leave that folder uncreated. Docsrc creates it with <code>library/</code> for the vault and <code>state/</code> for the database and private state.</p>

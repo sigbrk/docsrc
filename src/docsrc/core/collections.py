@@ -9,6 +9,7 @@ from dataclasses import replace
 from pathlib import Path
 import re
 import sqlite3
+from unicodedata import category
 
 from .commands import Actor, Conflict, CoreError, LOCAL_OWNER
 from .filesystem import checked_dir
@@ -20,6 +21,50 @@ _COLLECTION_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 def list_collections(db: sqlite3.Connection) -> list[str]:
     """Only for the installation owner, not untrusted API clients."""
     return [row[0] for row in db.execute("SELECT id FROM collections ORDER BY id")]
+
+
+COLLECTION_NAME_LIMIT = 128
+
+
+def normalize_collection_name(value: str) -> str:
+    name = value.strip()
+    if (not 1 <= len(name) <= COLLECTION_NAME_LIMIT
+            or any(category(char) in {"Cc", "Cs", "Zl", "Zp"} for char in name)):
+        raise ValueError(f"Enter a single-line collection name of 1 to {COLLECTION_NAME_LIMIT} characters.")
+    return name
+
+
+def collection_names(db: sqlite3.Connection, allowed: frozenset[str]) -> dict[str, str]:
+    """Explicit display names, scoped to the caller's collection IDs."""
+    return {row[0]: row[1] for row in db.execute("SELECT collection,display_name FROM collection_names ORDER BY collection")
+            if row[0] in allowed}
+
+
+def collection_name(db: sqlite3.Connection, actor: Actor, collection: str) -> dict:
+    actor.require(collection)
+    row = db.execute("SELECT display_name,revision FROM collection_names WHERE collection=?", (collection,)).fetchone()
+    return {"id": collection, "display_name": row[0] if row else collection, "revision": row[1] if row else 0}
+
+
+def rename_collection(db: sqlite3.Connection, actor: Actor, collection: str, display_name: str, *,
+                      expected_revision: int | None = None) -> dict:
+    """Change a label under the installation writer without rekeying anything."""
+    actor.require(collection, save=True)
+    if not actor.can_manage_identity:
+        raise CoreError("collection rename requires an owner")
+    name = normalize_collection_name(display_name)
+    with db:
+        require_collection_writable(db, collection)
+        current = collection_name(db, actor, collection)
+        if expected_revision is not None and current["revision"] != expected_revision:
+            raise Conflict("The collection name changed. Reopen Rename collection to load the current name.")
+        if name == current["display_name"]:
+            return current
+        revision = current["revision"] + 1
+        db.execute("""INSERT INTO collection_names VALUES (?,?,?)
+            ON CONFLICT(collection) DO UPDATE SET display_name=excluded.display_name,revision=excluded.revision""",
+                   (collection, name, revision))
+    return {"id": collection, "display_name": name, "revision": revision}
 
 
 def validate_collection_id(collection: str) -> str:

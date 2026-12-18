@@ -20,7 +20,7 @@ from .collection_transfer import (
     SCOPE, _check_quiescent, _check_registry, _check_tables, _copy_files,
     _owned_files, _roots, _verify_files,
 )
-from .collections import local_collection_actor
+from .collections import collection_name, local_collection_actor, normalize_collection_name, rename_collection
 from .commands import Actor, Conflict, CoreError, IntegrityError
 from .deletion import _blockers
 from .filesystem import checked_dir, fsync_dir, write_new
@@ -45,7 +45,8 @@ MAX_AUTHORS = 32
 
 
 def _inventory(library: Library, actor: Actor, collection: str,
-               include_native: bool, include_legacy: bool, authors: tuple[str, ...]) -> tuple[dict, list[str]]:
+               include_native: bool, include_legacy: bool, authors: tuple[str, ...],
+               new_name: str | None) -> tuple[dict, list[str]]:
     actor.require(collection, save=True)
     if not actor.can_manage_identity:
         raise CoreError("collection split requires an owner")
@@ -117,6 +118,9 @@ def _inventory(library: Library, actor: Actor, collection: str,
         "installation_id": library.installation.id, "collection": collection, "include_native": include_native,
         "include_legacy": include_legacy, "authors": sorted(author_keys),
     }
+    name = normalize_collection_name(new_name) if new_name is not None else None
+    display_name = name if name is not None else collection_name(db, actor, collection)["display_name"]
+    selection.update(new_name=name, display_name=display_name)
     report = {**selection, "documents": len(selected), "legacy_documents": legacy_count,
               "archive_only_documents": len(ignored), "indexed": count, "sources": sources,
               "library_bytes": library_bytes, "blockers": list(dict.fromkeys(blockers))}
@@ -131,8 +135,8 @@ def _inventory(library: Library, actor: Actor, collection: str,
 
 def preview(library: Library, actor: Actor, collection: str, *,
             include_native: bool = True, include_legacy: bool = False,
-            authors: tuple[str, ...] = ()) -> dict:
-    report, ignored = _inventory(library, actor, collection, include_native, include_legacy, authors)
+            authors: tuple[str, ...] = (), new_name: str | None = None) -> dict:
+    report, ignored = _inventory(library, actor, collection, include_native, include_legacy, authors, new_name)
     db = library.db
     # Project into temporary tables on the existing snapshot. The savepoint
     # discards even a partial projection before the connection can be reused.
@@ -156,7 +160,7 @@ def preview(library: Library, actor: Actor, collection: str, *,
 # Every table in the transfer inventory needs an explicit policy here. Even
 # tables without foreign keys can contain document-scoped data and receipts.
 WHOLE_COLLECTION = {
-    "collections", "collection_lineage", "path_tag_vocabulary", "staging_limits",
+    "collections", "collection_names", "collection_lineage", "path_tag_vocabulary", "staging_limits",
     "sources", "source_endpoints", "connector_instances", "connector_runtime", "connector_items",
     "semantic_taxonomies", "semantic_topics", "semantic_jobs", "semantic_schedules",
     "semantic_taxonomy_proposals", "semantic_review_settings", "semantic_provisional_topics",
@@ -459,7 +463,7 @@ def _split_destination_conflict(output: Path) -> Conflict:
 
 def create_split(state: Path, collection_name: str | None, output: Path, *,
                  include_native: bool = True, include_legacy: bool = False, authors: tuple[str, ...] = (),
-                 confirmed: str | None = None, progress: Callable[[str], None] | None = None) -> dict:
+                 new_name: str | None = None, confirmed: str | None = None, progress: Callable[[str], None] | None = None) -> dict:
     from .collections import local_installation_actor, select_collection
 
     state, output = normalized_root(state), normalized_root(output)
@@ -477,7 +481,7 @@ def create_split(state: Path, collection_name: str | None, output: Path, *,
                                        library=source.library, cwd=Path.cwd())
         actor = local_collection_actor(db, collection)
         library = Library(source, db)
-        report, ignored = _inventory(library, actor, collection, include_native, include_legacy, authors)
+        report, ignored = _inventory(library, actor, collection, include_native, include_legacy, authors, new_name)
         if confirmed is not None and confirmed != report["digest"]:
             raise Conflict("split selection changed; preview it again before creating the copy")
         if report["blockers"]:
@@ -506,6 +510,8 @@ def create_split(state: Path, collection_name: str | None, output: Path, *,
             write_new(target.marker, marker_bytes(target.id))
             with closing(connect(target.state, create=True)) as dest_db:
                 _copy_registry(db, dest_db, collection, digests)
+                if report["new_name"] is not None:
+                    rename_collection(dest_db, actor, collection, report["new_name"])
                 with dest_db:
                     dest_db.executemany("INSERT INTO path_tag_vocabulary VALUES (?,?)",
                                         ((collection, tag) for tag in new_paths))

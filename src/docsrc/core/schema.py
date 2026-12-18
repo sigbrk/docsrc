@@ -1,5 +1,5 @@
 """Initial unified registry schema; no legacy database is opened."""
-SCHEMA_VERSION = 28
+SCHEMA_VERSION = 29
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS installation (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -9,6 +9,11 @@ CREATE TABLE IF NOT EXISTS installation (
 );
 CREATE TABLE IF NOT EXISTS collections (
     id TEXT PRIMARY KEY
+);
+CREATE TABLE IF NOT EXISTS collection_names (
+    collection TEXT PRIMARY KEY REFERENCES collections(id),
+    display_name TEXT NOT NULL CHECK (length(display_name) BETWEEN 1 AND 128),
+    revision INTEGER NOT NULL CHECK (revision >= 1)
 );
 CREATE TABLE IF NOT EXISTS collection_transfers (
     collection TEXT PRIMARY KEY REFERENCES collections(id),

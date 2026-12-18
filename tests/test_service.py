@@ -1048,6 +1048,28 @@ serve(Path(sys.argv[1]),0,authentication="required")
         self.owner_call("POST","/api/v2/settings/credentials/"+self.other["credential_id"]+"/revoke",{})
         self.assertEqual(self.http("GET","/api/v2/capabilities",headers=self.bearer(self.other))[0],401)
 
+    def test_collection_display_name_uses_owner_scope_and_revision(self):
+        self.start()
+        owner = self.login()
+        path = "/api/v2/collections/reference/name"
+        initial = {"id": "reference", "display_name": "reference", "revision": 0}
+        body = {"display_name": "Research Library", "revision": 0}
+        self.assertEqual(self.owner_call("GET", path), initial)
+        self.assertEqual(self.http("POST", path, body, self.bearer())[0], 403)
+        self.assertEqual(self.http("POST", path, body, {"Cookie": self.cookie, "Origin": self.origin})[0], 403)
+        updated = {"id": "reference", "display_name": "Research Library", "revision": 1}
+        self.assertEqual(self.owner_call("POST", path, body), updated)
+        self.assertEqual(self.http("POST", path, body, owner)[0], 409)
+        self.assertEqual(self.owner_call("GET", "/api/v2/collections"),
+                         {"items": ["reference"], "collection_names": {"reference": "Research Library"}})
+        self.assertEqual(self.owner_call("GET", "/api/v2/session")["collection_names"], {"reference": "Research Library"})
+        result = self.cli("--collection", "reference", "collections", "rename", "Renamed through CLI")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.owner_call("GET", path),
+                         {"id": "reference", "display_name": "Renamed through CLI", "revision": 2})
+        self.assertEqual(json.loads(self.http("GET", "/api/v2/capabilities", headers=self.bearer())[2])["destinations"],
+                         ["reference"])
+
     def test_multiple_collections_and_implicit_scoped_capture(self):
         self.start()
         self.assertEqual(self.cli("collections","create","biology").returncode,0)

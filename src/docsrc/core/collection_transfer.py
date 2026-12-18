@@ -40,7 +40,7 @@ DIGEST = re.compile(r"[0-9a-f]{64}")
 # Explicit ownership rules, including children whose scope is indirect.
 # Every new authoritative table must be classified before export can run.
 DIRECT = (
-    "collection_lineage", "documents", "document_aliases", "path_tag_vocabulary",
+    "collection_names", "collection_lineage", "documents", "document_aliases", "path_tag_vocabulary",
     "export_checkpoints", "requests", "acquisition_requests",
     "acquisition_groups", "observations", "observation_artifacts",
     "staging_limits", "stage_payloads", "stage_candidates", "stage_requests",

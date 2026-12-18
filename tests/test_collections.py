@@ -42,6 +42,22 @@ class CollectionCliTest(unittest.TestCase):
         self.cli("library", "list", ok=False)
         self.assertEqual(self.data("library", "list", collection="reference"), [])
 
+    def test_rename_changes_only_the_display_name(self) -> None:
+        self.assertEqual(self.data("collections", "rename", "Collected notes"),
+                         {"id": "reference", "display_name": "Collected notes", "revision": 1})
+        self.assertEqual(self.data("collections", "rename", "Collected notes")["revision"], 1)
+        self.assertEqual(self.data("collections", "rename", "Research & analysis", collection="reference"),
+                         {"id": "reference", "display_name": "Research & analysis", "revision": 2})
+        self.assertEqual(self.data("collections", "list"),
+                         {"items": ["reference"], "collection_names": {"reference": "Research & analysis"}})
+        self.assertEqual({entry.name for entry in self.library.iterdir()}, {".docsrc", "reference"})
+        self.cli("collections", "rename", "  ", ok=False)
+        self.cli("collections", "rename", "a\nb", ok=False)
+        self.cli("library", "list", collection="Research & analysis", ok=False)
+        self.cli("collections", "create", "other")
+        self.cli("collections", "rename", "Ambiguous", ok=False)
+        self.assertEqual(self.data("collections", "rename", "From the library", collection="other")["id"], "other")
+
     def test_single_named_collection_needs_no_selector(self) -> None:
         self.state = self.root / "other-state"
         self.library = self.root / "other-library"
