@@ -1029,4 +1029,9 @@ def version_delivery_state(db: sqlite3.Connection, collection: str, versions: tu
         return "pending"
     if states and states=={"acked"}:
         return "acknowledged"
-    return "revoked" if states else "not_configured"
+    if states:
+        return "revoked"
+    if versions and all(db.execute("SELECT 1 FROM admission_delivery_blocks WHERE collection=? AND version_id=?",
+                                   (collection,version)).fetchone() for version in versions):
+        return "not_released"
+    return "not_configured"

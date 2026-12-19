@@ -52,6 +52,10 @@ filter override can include unclassified documents without editing the feed.
 Existing offers and acknowledgments are reused. This explicit choice leaves
 automatic routing for the source and other feeds unchanged.
 
+**Save to library** in the Firefox popup or dashboard Capture page retains the
+item locally. A capture saved this way is excluded from automatic offers and
+consumer backfill. Use **Forward** in the popup or **Library → Forward** to send it.
+
 In the Firefox popup, **Forward** uses the selected collection's consumer
 filters with the same retrieval choices as Save. It sends the item through
 private delivery custody without adding a Library entry. The popup reports

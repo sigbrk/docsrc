@@ -423,7 +423,21 @@ serve(state,0,authentication="required")
         self.assertEqual(self.http("POST",base1+"/pull",{},auth1)[0],409)
         capture=envelope("Synthetic consumer reference")
         received=self.capture_call(capture)
-        self.assertEqual(received["items"][0]["delivery_state"],"pending")
+        self.assertEqual(received["items"][0]["reference_state"],"saved")
+        self.assertEqual(received["items"][0]["delivery_state"],"not_released")
+        self.assertEqual(self.capture_call(capture),received)
+        for base,auth in ((base1,auth1),(base2,auth2)):
+            code,_,raw=self.http("POST",base+"/pull",{},auth|pin)
+            self.assertEqual(code,200,raw)
+            self.assertIsNone(json.loads(raw)["event"])
+        backfill=self.owner_call("POST","/api/v2/consumers",{"name":"library-backfill","backfill":"current"})
+        self.assertEqual(backfill["counts"].get("pending",0),0)
+        row,=self.owner_call("GET","/api/v2/library")["items"]
+        forwarded=self.owner_call("POST","/api/v2/library/forward",{
+            "items":[{key:row[key] for key in ("source_id","version_id")}],
+            "subscriptions":[{"id":feed["id"],"revision":feed["revision"]} for feed in (one,two)],
+        })
+        self.assertEqual(forwarded["queued"],2)
         code,_,raw=self.http("POST",base1+"/pull",{},auth1|pin)
         self.assertEqual(code,200,raw)
         lease=json.loads(raw)
@@ -454,7 +468,7 @@ serve(state,0,authentication="required")
         self.assertEqual(code,200,raw)
         self.assertEqual(json.loads(self.http("GET","/api/v2/captures/"+capture["capture_id"],headers=self.bearer())[2])["items"][0]["delivery_state"],"acknowledged")
         self.login()
-        self.assertEqual(len(self.owner_call("GET","/api/v2/consumers")["items"]),2)
+        self.assertEqual(len(self.owner_call("GET","/api/v2/consumers")["items"]),3)
         self.stop()
         self.start(authentication=None)
         native={"X-Docsrc-Client":"1"}

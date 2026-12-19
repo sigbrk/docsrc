@@ -92,7 +92,8 @@ with open_installation(Path(argv[1])) as (installation,db):
   s=await connect("Office",office.origin);const officeId=s.activeProfile;
   await call("remember",{profileId:officeId,destination:"history"});
   const originalFetch=globalThis.fetch;
-  let pausedDiscovery,pausedLookup,dropReceipt=false;
+  let pausedDiscovery,pausedLookup,dropReceipt=false,recordTweetDrafts=false;
+  const tweetDrafts=[];
   const pauseDiscovery=()=>{
    const waiting=Promise.withResolvers(),release=Promise.withResolvers();
    pausedDiscovery={waiting,release};
@@ -106,6 +107,9 @@ with open_installation(Path(argv[1])) as (installation,db):
    }
    if(pausedLookup&&String(input)===home.origin+"/api/v2/collections/biology/capture-lookup")await pausedLookup.promise;
    const response=await originalFetch(input,init);
+   if(String(input)===home.origin+"/api/v2/capabilities"&&response.ok){
+    return Response.json({...await response.json(),tweet_captions:true});
+   }
    if(dropReceipt&&init?.method==="POST"&&String(input)===home.origin+"/api/v2/collections/biology/captures"&&response.status===202){
     dropReceipt=false;
     await response.body?.cancel();
@@ -117,7 +121,13 @@ with open_installation(Path(argv[1])) as (installation,db):
   const page=await browser.newPage({viewport:{width:360,height:300}});
   const errors=[];
   page.on("pageerror",error=>errors.push(error.message));
-  await page.exposeFunction("fixtureMessage",message=>listener(message,sender));
+  await page.exposeFunction("fixtureMessage",message=>{
+   if(recordTweetDrafts&&message.type==="submit"){
+    tweetDrafts.push(message.draft);
+    return {ok:false,error:"Fixture recorded the tweet draft"};
+   }
+   return listener(message,sender);
+  });
   await page.addInitScript(()=>{globalThis.browser={runtime:{sendMessage:message=>globalThis.fixtureMessage(message)}};});
   await page.route("https://extension.fixture/**",route=>{
    const name=new URL(route.request().url()).pathname.slice(1);
@@ -147,6 +157,7 @@ with open_installation(Path(argv[1])) as (installation,db):
   assert.deepEqual(await values(),["biology","finance"]);
   await collection.selectOption("biology");
   await page.waitForFunction(()=>document.getElementById("submit").disabled===false&&document.getElementById("destination").value==="biology");
+  const feed=home.cli("--collection","biology","consumers","create","browser-forward","--backfill","from_now");
   await page.locator("#captureOptions summary").click();
   await page.locator("#mode").selectOption("content");
   await page.locator("#content").fill("Synthetic browser content routed to biology.");
@@ -159,7 +170,7 @@ with open_installation(Path(argv[1])) as (installation,db):
   assert.equal(home.cli("--collection","biology","library","list").length,1);
   assert.equal(home.cli("--collection","finance","library","list").length,0);
   assert.equal(office.cli("--collection","history","library","list").length,0);
-  const feed=home.cli("--collection","biology","consumers","create","browser-forward","--backfill","from_now");
+  assert.equal(home.cli("--collection","biology","consumers","list").items.find(s=>s.id===feed.id).counts.pending??0,0);
   await page.locator("#captureOptions summary").click();
   await page.locator("#mode").selectOption("content");
   await page.locator("#content").fill("Forward only from the browser popup.");
@@ -194,6 +205,20 @@ with open_installation(Path(argv[1])) as (installation,db):
   await page.locator("#captureOptions summary").click();
   const media=page.getByLabel("Include images and videos",{exact:true});
   assert.equal(await media.isChecked(),true);
+  await page.locator("#mode").selectOption("url");
+  const language=page.getByLabel("Video caption language",{exact:true});
+  assert.equal(await language.inputValue(),"en");
+  recordTweetDrafts=true;
+  const saveTweet=page.getByRole("button",{name:"Save to library",exact:true});
+  await saveTweet.click();
+  await page.locator("#notice").filter({hasText:"Fixture recorded the tweet draft"}).waitFor();
+  assert.equal(tweetDrafts[0].tweetCaptionLanguage,"en");
+  await language.fill("");
+  await saveTweet.click();
+  await page.locator("#notice").filter({hasText:"Fixture recorded the tweet draft"}).waitFor();
+  assert.equal(tweetDrafts.length,2);
+  assert.equal(tweetDrafts[1].tweetCaptionLanguage,undefined);
+  recordTweetDrafts=false;
   await media.uncheck();
   await collection.selectOption("biology");
   await page.locator("#captureLookup").filter({hasText:/^No forward recorded$/}).waitFor();

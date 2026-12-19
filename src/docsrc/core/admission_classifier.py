@@ -1591,10 +1591,12 @@ def candidate_assessments(db,collection: str,candidate: str) -> list[dict]:
 def archive_delivery_policy(db,collection: str,actor: str,request_id: str) -> tuple[bool,bool]:
     """Bind v1 archival release to the exact intake/promotion lineage.
 
-    An explicit existing manual Save has no classifier decision and keeps
-    its established authorization. A source-level delivery denial is never
-    silently changed by archive-only review.
+    Capture Save is archive-only. Its binding is recorded before publication,
+    so recovery enforces the same delivery choice.
     """
+    if db.execute("""SELECT 1 FROM capture_requests
+        WHERE (actor,collection,core_id)=(?,?,?) AND handling='retain'""",(actor,collection,request_id)).fetchone():
+        return False,False
     rows=db.execute("""SELECT policy FROM admission_decisions WHERE collection=? AND actor=? AND request_id=?
         UNION ALL
         SELECT d.policy FROM acquisition_requests a JOIN stage_candidates c

@@ -248,7 +248,10 @@ function updateConstraints() {
     text('sourceKind', profile?'Author monitoring':(mode==='selection'||mode==='auto'&&target.selectionAvailable)?'Selected text':mode==='content'?'Pasted text':mode==='bookmark'?'Bookmark only':mode==='url'?'Retrieve this URL':mode==='paired'?'URL and supplied text':mode==='page'?'Visible page text':target.observation?.profile_hint==='tweet'?'Individual post and available context':'Current document');
     syncCaptureLookup(mode);
 }
-field('url').addEventListener('input',()=>{field('tweetCaptionLanguage').value='';});
+field('url').addEventListener('input',()=>{
+    const language=field('tweetCaptionLanguage');
+    language.value=language.defaultValue;
+});
 for (const id of ['mode', 'url', 'sensitivity'])
     $(id).addEventListener('input', updateConstraints);
 
@@ -392,8 +395,14 @@ function refreshRecentOnOpen() {
     void refreshRecent();
 }
 action('refresh', refreshRecent);
-action('newCapture', () => { clientKey = crypto.randomUUID(); for (const id of ['content', 'note', 'tags', 'tweetCaptionLanguage'])
-    field(id).value = ''; show(state, false); notice('New capture.'); });
+action('newCapture', () => {
+    clientKey = crypto.randomUUID();
+    for (const id of ['content', 'note', 'tags', 'tweetCaptionLanguage']) {
+        const input=field(id);
+        input.value=input.defaultValue;
+    }
+    show(state, false); notice('New capture.');
+});
 action('dashboard', async () => { if (!state.dashboard)
     throw Error('Dashboard not configured.'); await browser.tabs.create({ url: state.dashboard }); });
 async function init() {
