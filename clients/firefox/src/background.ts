@@ -218,9 +218,11 @@ async function attempt(p:Pending) {
     try {
         // Reconcile the original request before replay after a crash/lost reply.
         let r=p.attempts>1?await byRequest(opts,a.token,p.id,p.destination):undefined;
-        if(!r) r=await send(opts,a.token,p.body,p.destination);
         const request=JSON.parse(p.body) as {submitted_at:string;items:Record<string,unknown>[]};
-        const submitted=request.items[0]!,item=r.items[0]!;
+        const submitted=request.items[0]!;
+        if(!r||submitted.handling_intent==='forward'&&r.items[0]?.state==='needs_reconciliation')
+            r=await send(opts,a.token,p.body,p.destination);
+        const item=r.items[0]!;
         if(r.request_key!==p.id||item.handling_intent!==submitted.handling_intent) fail('Receipt binding mismatch.');
         const last:ReceiptEntry={base:p.base,binding:p.binding,clientKey:p.id,submittedAt:request.submitted_at,
             requestDigest:p.requestDigest,receipt:r,checkedAt:Date.now(),requestedRetrieval:submitted.acquisition_policy==='server_if_allowed'};

@@ -268,6 +268,7 @@ class ArchiveQuotaInput(Strict):
 
 
 class SearchInput(Strict):
+    bookmarked: bool = False
     monitored_source: str = Field(default="",pattern=r"^(?:[0-9a-f]{32})?$")
     query: str | None=Field(default=None,max_length=4096)
     topics: list[str]=Field(default_factory=list,max_length=32)
@@ -280,6 +281,10 @@ class SearchInput(Strict):
     offset: int=Field(default=0,ge=0,le=1000000)
     dashboard_previews: bool=False
     tag_origin: str=Field(default="all",pattern=r"^(all|manual|semantic)$")
+
+
+class BookmarkInput(Strict):
+    bookmarked: bool
 
 
 # Explicit read-only allowlist: committed metadata, verified bounded
@@ -764,7 +769,10 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path in {"/api/v2/captures","/api/v2/images"} and post:
             body=self._body(MAX_IMAGE_REQUEST if path.endswith("/images") else MAX_REQUEST)
-            result=yield from submit_steps(lib,actor,body,image=path.endswith("/images"))
+            try:
+                result=yield from submit_steps(lib,actor,body,image=path.endswith("/images"))
+            except delivery.WaitingCapacity as exc:
+                raise HttpError(429,str(exc)) from exc
             self._json(202,result)
             return
         match=re.fullmatch(r"/api/v2/captures/(?:by-request/)?([0-9a-fA-F-]{36})",path)
@@ -1154,12 +1162,14 @@ class Handler(BaseHTTPRequestHandler):
             days=int(q.get("days",["1"])[0])
             health=status(lib,actor,collection)
             index=SemanticRegistry(lib.db).status(actor,collection)
-            index.update(catalog_missing=Catalog(lib).missing_count(actor,collection),
+            catalog=Catalog(lib)
+            index.update(catalog_missing=catalog.missing_count(actor,collection),
                          manual_run=app.semantic_scheduler.manual_status(actor,collection) if app.semantic_scheduler else None)
             self._json(200,{**health,"scheduler":"enabled" if health["enabled_connectors"] else "idle",
                             "delivery":"configured" if health["consumer_subscriptions"] else "not_configured",
                             "scheduler_status":app.connector_heartbeat.view(),
                             "activity":activity(lib,actor,collection,days=days,lifetime_intake="intake" in q),
+                            "bookmarks":catalog.recent_bookmarks(actor,collection,5),
                             "index":index})
             return
         if path=="/api/v2/operations" and not post:
@@ -1203,9 +1213,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path=="/api/v2/library/forward" and post:
             m=self._model(LibraryForwardInput)
-            self._json(200,delivery.forward_archived(lib,actor,collection,
+            result=delivery.forward_archived(lib,actor,collection,
                 tuple((item.document_id,item.version_id) for item in m.items),
-                tuple((target.id,target.revision) for target in m.subscriptions),override_filters=m.override_filters))
+                tuple((target.id,target.revision) for target in m.subscriptions),override_filters=m.override_filters)
+            catalog=Catalog(lib)
+            self._json(200,{**result,"forwarding_states":{
+                item.document_id:catalog.dashboard_state(collection,item.document_id)["forwarding_state"] for item in m.items}})
             return
         match=re.fullmatch(r"/api/v2/library/("+HEX+r")/metadata",path)
         if match and post:
@@ -1257,7 +1270,13 @@ class Handler(BaseHTTPRequestHandler):
                     body=body_preview(data)
                     return {"nodes":markdown_nodes(body["text"],tweet=kind=="tweet"),"truncated":body["truncated"]}
             self._json(200,Catalog(lib).search(actor,Selection(tuple(m.author),tuple(m.tags),tuple(m.kind),m.since,m.until,tuple(m.topics)),collection,
-                                               query=m.query,limit=m.limit,offset=m.offset,dashboard_preview=preview,tag_origin=m.tag_origin,monitored_source=m.monitored_source))
+                                               query=m.query,limit=m.limit,offset=m.offset,dashboard_preview=preview,tag_origin=m.tag_origin,
+                                               monitored_source=m.monitored_source,bookmarked=m.bookmarked))
+            return
+        match=re.fullmatch(r"/api/v2/library/("+HEX+r")/bookmark",path)
+        if match and post:
+            m=self._model(BookmarkInput)
+            self._json(200,Catalog(lib).set_bookmark(actor,collection,match[1],m.bookmarked))
             return
         if path=="/api/v2/library/batch-delete-plan" and post:
             m=self._model(BatchDeletePlanInput)
@@ -1272,7 +1291,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         match=re.fullmatch(r"/api/v2/library/("+HEX+r")/versions",path)
         if match and not post:
-            self._json(200,{"items":lib.versions(actor,match[1],collection)})
+            items=lib.versions(actor,match[1],collection)
+            self._json(200,{"items":items,**Catalog(lib).dashboard_state(collection,match[1])})
             return
         match=re.fullmatch(r"/api/v2/library/("+HEX+r")/versions/("+HEX+r")/(markdown|preview|body-preview)",path)
         if match and not post:

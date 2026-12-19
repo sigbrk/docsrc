@@ -42,6 +42,7 @@ button{overflow-wrap:anywhere}
 .submit-action{width:100%;margin-top:14px;min-height:40px}
 .capture-actions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-top:14px}
 .capture-actions button{min-height:40px}
+.capture-actions #stageSubmit{grid-column:1/-1}
 #monitorStatus:empty,#receiptFeedback:empty{display:none}
 .preview{white-space:pre-wrap;overflow-wrap:anywhere;max-height:165px;overflow:auto;border-left:2px solid var(--border-strong);padding:8px 12px;background:var(--surface-2);font-size:13px;margin:8px 0}
 .receipt-list{list-style:none;margin:6px 0 0;padding:0}
@@ -50,6 +51,7 @@ button{overflow-wrap:anywhere}
 .receipt-heading h2{margin:0}
 .receipt-label{font-size:13px}
 .receipt-label[data-status="Saved"]{color:var(--good)}
+.receipt-label[data-status="Forwarded"]{color:var(--good)}
 .receipt-label[data-status="Failed"]{color:var(--danger)}
 .receipt-label[data-status="stale"],.receipt-label[data-status="Status unknown"]{color:var(--muted)}
 .receipt-detail{font-size:12px;margin-top:2px}

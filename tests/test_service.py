@@ -1309,6 +1309,10 @@ serve(Path(sys.argv[1]),port=0,authentication="required")
         rows=self.owner_call("GET","/api/v2/library")["items"]
         self.assertEqual(len(rows),3)
         selected=[{k:r[k] for k in ("source_id","version_id")} for r in rows[:2]]
+        for row in reversed(rows):
+            self.owner_call("POST","/api/v2/library/"+row["source_id"]+"/bookmark",{"bookmarked":True})
+        self.assertEqual([b["source_id"] for b in self.owner_call("GET","/api/v2/overview")["bookmarks"]],
+                         [row["source_id"] for row in rows])
         body={"items":selected}
         plan_path="/api/v2/library/batch-delete-plan"
         delete_path="/api/v2/library/batch-delete"
@@ -1323,6 +1327,9 @@ serve(Path(sys.argv[1]),port=0,authentication="required")
         self.assertEqual(result["status"],"completed")
         self.assertEqual(result["completed"],2)
         self.assertEqual([r["source_id"] for r in self.owner_call("GET","/api/v2/library")["items"]],[rows[2]["source_id"]])
+        bookmarks=self.owner_call("POST","/api/v2/library/search",{"bookmarked":True,"dashboard_previews":True})
+        self.assertEqual([row["source_id"] for row in bookmarks["items"]],[rows[2]["source_id"]])
+        self.assertTrue(bookmarks["items"][0]["bookmarked"])
         self.assertEqual(self.owner_call("GET","/api/v2/navigation-counts")["library"],1)
 
     def test_capture_replay_exact_bytes_download_and_deletion(self):
@@ -1522,6 +1529,39 @@ serve(Path(sys.argv[1]),port=0,authentication="required")
         self.assertTrue(result["resolved"])
         self.assertEqual(self.owner_call("GET","/api/v2/library")["items"],[])
         self.assertEqual(self.owner_call("GET","/api/v2/operations")["pending_independent_reviews"],0)
+
+    def test_capture_forward_only_replays_and_preserves_library(self):
+        from docsrc.core import delivery
+        with open_installation(self.state) as (installed,db):
+            lib=Library(installed,db)
+            sub=delivery.create_subscription(lib,LOCAL_OWNER,"reference","capture-forward","from_now")
+            delivery.create_subscription(lib,LOCAL_OWNER,"reference","archive-feed","from_now",filter="archived")
+            token=delivery.issue_token(lib,LOCAL_OWNER,"reference",sub["id"])["token"]
+        self.start()
+        self.login()
+        value=envelope("Forwarded browser text",handling="forward")
+        sent=self.capture_call(value)
+        item=sent["items"][0]
+        self.assertEqual((item["handling_intent"],item["disposition"],item["delivery_state"]),("forward","forwarded","pending"))
+        self.assertFalse(item["native_commit_verified"])
+        self.assertEqual(self.capture_call(value),sent)
+        self.assertEqual(self.owner_call("GET","/api/v2/library")["items"],[])
+        self.assertEqual(self.owner_call("GET","/api/v2/staging")["items"],[])
+        base="/api/v2/delivery/"+sub["id"]
+        headers={"Authorization":"Bearer "+token,"X-Docsrc-Installation":self.info["installation_id"]}
+        code,_,raw=self.http("POST",base+"/pull",{},headers)
+        self.assertEqual(code,200,raw)
+        leased=json.loads(raw)
+        event=leased["event"]
+        self.assertEqual(event["version_id"],item["source_version_id"].replace("-",""))
+        self.assertNotIn("Private review note",json.dumps(leased))
+        ack={"ack_id":"b"*32,"lease_id":leased["lease_id"],"event_digest":event["event_digest"],
+             "manifest_digest":event["manifest_digest"]}
+        self.assertEqual(self.http("POST",base+"/events/"+event["id"]+"/ack",ack,headers)[0],200)
+        self.assertEqual(self.capture_call(value)["items"][0]["delivery_state"],"acknowledged")
+        self.assertIsNone(json.loads(self.http("POST",base+"/pull",{},headers)[2])["event"])
+        feeds=self.owner_call("GET","/api/v2/consumers")["items"]
+        self.assertEqual(next(row for row in feeds if row["name"]=="archive-feed")["counts"].get("pending",0),0)
 
     def test_library_inline_preview_retains_deep_reply_chain(self):
         from datetime import timedelta

@@ -10,14 +10,15 @@ from datetime import datetime, timezone
 import json
 import re
 import shutil
+from subprocess import TimeoutExpired
 from typing import Annotated, Literal
 from uuid import UUID, uuid5, NAMESPACE_URL
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, field_validator
 
-from docsrc.acquisition.dispatch import resolve_profile, validate_request
+from docsrc.acquisition.dispatch import produce, resolve_profile, validate_request
 from docsrc.acquisition.images import validate_image
-from docsrc.acquisition.network import clean_url
+from docsrc.acquisition.network import clean_url, failure_detail
 from docsrc.acquisition.render import markdown_text
 from docsrc.acquisition.tweet_identity import live_status_id
 from docsrc.acquisition.media_native import video_id
@@ -25,7 +26,7 @@ from docsrc.core.commands import Actor, Conflict, CoreError, IntegrityError, Int
 from docsrc.core.collections import select_collection, require_collection_writable, local_installation_actor
 from docsrc.core.delivery import version_delivery_state
 from docsrc.core.intake import acquire_steps
-from docsrc.core.io_steps import run_inline
+from docsrc.core.io_steps import IO, run_inline
 from docsrc.core.library import Library
 from docsrc.core.models import AcquisitionRequest, AdmissionPolicy, Artifact, DocumentMetadata, DocumentPacket, Provenance, DocumentIdentity, fingerprint, sha256
 from docsrc.core.filesystem import verify
@@ -104,7 +105,7 @@ class Item(Strict):
     profile_hint: Literal["article","tweet","youtube","pdf","generic"] | None=None
     tweet_caption_language: str | None=Field(default=None,max_length=32)
     metadata: dict[str,str]=Field(default_factory=dict,max_length=20)
-    handling_intent: Literal["retain","stage"]="retain"
+    handling_intent: Literal["retain","stage","forward"]="retain"
     user_assessment: Assessment | None=None
     observed_at: str | None=Field(default=None,max_length=80)
 
@@ -181,7 +182,7 @@ def capabilities(actor: Actor, *, capture_only: bool) -> dict:
             "inputs":["text","explicit_bookmark","browser_snapshot"],
             "acquisition_policies":["none","server_if_allowed"],"retrieval_profiles":profiles[2:],
             "processing_states":["queued","leased","registered","needs_review","needs_reconciliation","failed","dismissed","blocked_clinical"],
-            "stage":True,"tweet_preview":True,"tweet_captions":caption_tool_available,
+            "stage":True,"forward":actor.can_save,"tweet_preview":True,"tweet_captions":caption_tool_available,
             "assessment":"SourceAssessment/v1","dashboard_path":"/",
             "limits":{"selection_bytes":65536,"snapshot_bytes":1048576,"request_bytes":MAX_REQUEST,
                       "metadata_fields":20,"image_bytes":MAX_IMAGE}}
@@ -339,6 +340,12 @@ def capture_status(library: Library,actor: Actor,capture_id: str,collection: str
         return None
     db=library.db
     args=(actor.id,row["collection"],row["core_id"])
+    forward=db.execute("""SELECT f.event_id,f.coverage,e.version_id,e.occurred_at,
+            EXISTS(SELECT 1 FROM delivery_waiting w WHERE (w.collection,w.event_id)=(f.collection,f.event_id)) AS waiting,
+            EXISTS(SELECT 1 FROM delivery_events r WHERE (r.collection,r.accepted_event_id)=(f.collection,f.event_id)) AS revoked,
+            EXISTS(SELECT 1 FROM delivery_ext_transients t WHERE (t.collection,t.event_id)=(f.collection,f.event_id) AND t.state='owned') AS in_custody
+        FROM capture_forwards f LEFT JOIN delivery_events e ON (e.collection,e.id)=(f.collection,f.event_id)
+        WHERE (f.actor,f.collection,f.capture_id)=(?,?,?)""",(actor.id,collection,cid)).fetchone()
     result={"item_id":str(uuid5(NAMESPACE_URL,actor.id+":"+collection+":"+cid)),"client_item_id":row["client_item_id"],
             "processing_state":"needs_reconciliation","handling_intent":row["handling"],
             "disposition":"staged" if row["handling"]=="stage" else "retained","reference_state":"unknown",
@@ -347,7 +354,17 @@ def capture_status(library: Library,actor: Actor,capture_id: str,collection: str
             "coverage":None,"reason_code":"not_finalized","native_commit_verified":False,"retryable":False,
             "source_version_id":None,"delivery_state":"not_released","updated_at":row["received_at"],
             "payload_available":False,"retention":"unavailable","revision":None}
-    if db.execute("SELECT 1 FROM revoked_requests WHERE actor=? AND collection=? AND id=?",args).fetchone():
+    if forward is not None:
+        result.update(handling_intent="forward",disposition="forwarded",reference_state="vault_not_applicable")
+        if forward["event_id"]:
+            state=("revoked" if forward["revoked"] else "waiting" if forward["waiting"] else
+                   version_delivery_state(db,collection,(forward["version_id"],)))
+            result.update(processing_state="registered",coverage=forward["coverage"],delivery_state=state,
+                          source_version_id=str(UUID(forward["version_id"])),updated_at=forward["occurred_at"],
+                          retrieval_state="complete" if row["retrieval"] else "not_requested",reason_code=None,
+                          payload_available=bool(forward["in_custody"]),
+                          retention="available" if forward["in_custody"] else "unavailable")
+    elif db.execute("SELECT 1 FROM revoked_requests WHERE actor=? AND collection=? AND id=?",args).fetchone():
         result.update(processing_state="dismissed",reference_state="unavailable",retention="deleted",
                       reason_code="deleted",delivery_state="revoked",assessment={"confidence":"unassessed"})
     else:
@@ -477,6 +494,39 @@ def submit(library: Library,actor: Actor,raw: bytes,*,image: bool=False) -> dict
     return run_inline(submit_steps(library,actor,raw,image=image))
 
 
+def _forward_steps(library: Library, actor: Actor, command: IntakeRequest, capture_id: str):
+    from docsrc.core.retention import require_request
+    from docsrc.core.transient import admit
+
+    db=library.db
+    collection=command.collection
+    binding=(actor.id,collection,capture_id)
+    actor.require(collection,save=True)
+    require_request(db,actor.id,collection,command.request_id)
+    packet=command.input
+    if isinstance(packet,AcquisitionRequest):
+        request=packet
+        try:
+            packet=yield IO(lambda:produce(request,installation_state=library.installation.state))
+        except (OSError,TimeoutExpired) as exc:
+            raise CoreError(f"retrieval failed before forwarding: {failure_detail(exc)}") from exc
+    if not isinstance(packet,DocumentPacket):
+        raise IntegrityError("capture forwarding requires one document")
+    # A parallel retry can finish while the current attempt is acquiring.
+    if db.execute("""SELECT event_id FROM capture_forwards
+        WHERE (actor,collection,capture_id)=(?,?,?)""",binding).fetchone()["event_id"]:
+        return
+    require_request(db,actor.id,collection,command.request_id)
+    assessment={"published_at":packet.metadata.published_at,
+                "observed_at":packet.provenance.observed_at.isoformat(),"assessed_at":_now()}
+
+    def record(event_id: str) -> None:
+        db.execute("""UPDATE capture_forwards SET event_id=?,coverage=?
+            WHERE (actor,collection,capture_id)=(?,?,?)""",(event_id,packet.coverage,*binding))
+
+    admit(library,actor,collection,packet,assessment,record_forward=record)
+
+
 def submit_steps(library: Library,actor: Actor,raw: bytes,*,image: bool=False):
     try:
         model=(ImageCapture if image else Capture).model_validate_json(raw)
@@ -496,6 +546,9 @@ def submit_steps(library: Library,actor: Actor,raw: bytes,*,image: bool=False):
     if row is not None and row["binding"]!=binding:
         raise Conflict("capture ID already binds different serialized bytes")
     command,meta=_prepare_image(model,actor) if image else _prepare(model,actor,received_at=received_at)
+    forwarding=meta["handling"]=="forward"
+    if forwarding:
+        actor.require(collection,save=True)
     if row is None:
         args=(actor.id,command.collection,command.request_id)
         if any(db.execute(f"SELECT 1 FROM {table} WHERE actor=? AND collection=? AND id=?",args).fetchone()
@@ -504,8 +557,11 @@ def submit_steps(library: Library,actor: Actor,raw: bytes,*,image: bool=False):
         with db:
             db.execute("INSERT INTO capture_requests VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                        (actor.id,command.collection,meta["capture_id"],command.request_id,binding,
-                        meta["client_item_id"],meta["handling"],meta["scope"],int(meta["retrieval"]),
+                        meta["client_item_id"],"retain" if forwarding else meta["handling"],meta["scope"],int(meta["retrieval"]),
                         meta["confidence"],meta["note"],meta["rationale"],received_at))
+            if forwarding:
+                db.execute("INSERT INTO capture_forwards (actor,collection,capture_id) VALUES (?,?,?)",
+                           (actor.id,collection,cid))
     else:
         status=capture_status(library,actor,meta["capture_id"],collection)
         if status["items"][0]["processing_state"] in {"registered","needs_review","dismissed"}:
@@ -515,7 +571,10 @@ def submit_steps(library: Library,actor: Actor,raw: bytes,*,image: bool=False):
                                (meta["note"],meta["rationale"],actor.id,command.collection,cid))
             return status
     try:
-        yield from acquire_steps(library,actor,command)
+        if forwarding:
+            yield from _forward_steps(library,actor,command,cid)
+        else:
+            yield from acquire_steps(library,actor,command)
     except (CoreError,ValueError,OSError):
         # A rejected submission keeps only the wire binding. Exact retry
         # can restore annotations from the original submitted bytes.

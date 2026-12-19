@@ -26,12 +26,14 @@ fieldset textarea{width:min(100%,620px)}
 .row-heading h3,.row-heading h4{flex:1;min-width:0}
 #dashboard{display:grid;grid-template-columns:var(--side-width) minmax(0,1fr);min-height:100vh}
 .sidebar{background:var(--sidebar);border-right:1px solid var(--border);height:100dvh;position:sticky;top:0;display:flex;flex-direction:column;min-width:0;padding:18px 12px 14px}
-.brand,.login-brand{display:flex;align-items:center;gap:11px}
-.brand{display:grid;grid-template-columns:auto minmax(0,1fr);padding:5px 8px 23px;border-bottom:1px solid var(--border)}
+.brand>a,.login-brand{display:flex;align-items:center;gap:11px}
+.brand{display:grid;grid-template-columns:minmax(0,1fr);padding:5px 8px 23px;border-bottom:1px solid var(--border)}
+.brand>a{width:fit-content;border-radius:var(--control-radius);color:var(--text);text-decoration:none}
+.brand>a:hover strong{color:var(--accent)}
 .brand:has(.sidebar-notice:not([hidden])){row-gap:4px;padding-bottom:4px}
 .sidebar-notice{grid-column:1/-1;margin:0;color:var(--warn);font-size:11px;line-height:1.4}
 .brand strong{display:block;font-size:19px;font-weight:700;letter-spacing:-.045em;line-height:1.15}
-.brand>div>span{display:block;color:var(--muted);font-size:11px;margin-top:4px}
+.brand-name>span{display:block;color:var(--muted);font-size:11px;margin-top:4px}
 .brand-icon{display:grid;place-items:center;width:37px;height:37px;flex:none;background:var(--accent);color:var(--accent-ink);border-radius:10px}
 .brand-icon svg{height:23px;width:23px}
 #dashboard-nav{display:flex;flex-direction:column;gap:3px;overflow-y:auto;overflow-x:hidden;padding:12px 0;flex:1}
@@ -614,8 +616,14 @@ button.connector-error-control:hover,button.connector-error-control:focus-visibl
 /* Active library selection uses the same compact controls as staging. */
 .library-bulk{position:sticky;top:65px;z-index:2;background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:10px 12px;margin:12px 0}
 .library-bulk #library-selected-count{flex:1}
-.library-card-heading{display:grid;grid-template-columns:24px minmax(0,1fr);align-items:start;gap:10px}
+.library-card-heading{display:grid;grid-template-columns:24px minmax(0,1fr) auto;align-items:start;gap:10px}
 .library-card-heading h3{margin:0 0 8px;min-width:0}
+.library-bookmark{display:grid;place-items:center;width:35px;padding:6px}
+.library-bookmark svg{width:17px;height:17px;fill:none;stroke:currentColor;stroke-width:1.7}
+.library-bookmark[aria-pressed="true"]{color:var(--accent);background:var(--accent-soft);border-color:var(--accent)}
+.library-bookmark[aria-pressed="true"] svg{fill:currentColor}
+.overview-bookmarks{display:grid;gap:6px}
+.overview-bookmarks>button{text-align:left;overflow-wrap:anywhere}
 .library-select{padding-top:3px;cursor:pointer;justify-content:center}
 .library-select input{margin:0;width:18px;height:18px}
 #library-results>section.library-selected{border-color:var(--accent)}

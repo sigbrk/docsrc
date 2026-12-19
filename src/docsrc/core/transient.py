@@ -123,7 +123,7 @@ def recover(library,collection):
 
 
 def admit(library, actor: Actor, collection: str, packet: DocumentPacket, assessment: dict,
-          *, now=None, candidate_id=None) -> dict:
+          *, now=None, candidate_id=None, record_forward=None) -> dict:
     """Admission is invoked only by authorized automatic policy or owner review.
 
     Persist intent before creating files; publish immutable event and queue
@@ -142,6 +142,9 @@ def admit(library, actor: Actor, collection: str, packet: DocumentPacket, assess
     key=packet_fingerprint(packet)
     prior=find(db,collection,packet)
     if prior:
+        if record_forward is not None:
+            with db:
+                record_forward(prior["event_id"])
         return {"document_id":prior["document_id"],"version_id":prior["version_id"],
                 "event_id":prior["event_id"],"status":prior["state"]}
     source=library._document(collection,packet.identity)
@@ -151,6 +154,14 @@ def admit(library, actor: Actor, collection: str, packet: DocumentPacket, assess
         if existing:
             # Already admitted as permanent content: do not read or copy
             # its vault representation into the transient store.
+            if record_forward is not None:
+                event=db.execute("""SELECT id FROM delivery_events
+                    WHERE collection=? AND version_id=? AND kind='accepted'""",(collection,existing["id"])).fetchone()
+                if event is None:
+                    raise IntegrityError("saved version has no delivery event")
+                with db:
+                    delivery.offer_matching(db,collection,event["id"],_stamp(now or _now()),archived=True,wait=True)
+                    record_forward(event["id"])
             return {"document_id":source["id"],"version_id":existing["id"],"status":"duplicate"}
     delivery.require_waiting_capacity(db,collection,assessment,candidate_id)
     reserved=reserved_source(db,collection,packet.identity)
@@ -194,6 +205,8 @@ def admit(library, actor: Actor, collection: str, packet: DocumentPacket, assess
         delivery.store_assessment(db,collection,event["id"],assessment,manifest=manifest(row),variant="transient")
         db.execute("UPDATE delivery_ext_transients SET state='owned',event_id=? WHERE version_id=?",(event["id"],version))
         delivery.offer_matching(db,collection,event["id"],stamp,archived=False,wait=True)
+        if record_forward is not None:
+            record_forward(event["id"])
     return {"document_id":document_id,"version_id":version,"event_id":event["id"],"status":"admitted"}
 
 

@@ -201,6 +201,7 @@ KEPT_OFFER = KEPT_EVENT + """
 
 PROJECTED_ROWS = {
     "documents": "id NOT IN (SELECT id FROM excluded_documents)",
+    "library_bookmarks": KEPT_DOCUMENT,
     "versions": KEPT_DOCUMENT,
     "artifacts": KEPT_VERSION,
     "document_aliases": KEPT_DOCUMENT,
@@ -221,7 +222,13 @@ PROJECTED_ROWS = {
     "observation_artifacts": "(actor, request_id) NOT IN (SELECT actor, id FROM excluded_requests)",
     "acquisition_requests": "(actor, id) NOT IN (SELECT actor, id FROM excluded_requests)",
     "acquisition_groups": "(actor, id) NOT IN (SELECT actor, id FROM excluded_requests)",
-    "capture_requests": "(actor, core_id) NOT IN (SELECT actor, id FROM excluded_requests)",
+    "capture_requests": "(actor, core_id) NOT IN (SELECT actor, id FROM excluded_requests) AND NOT EXISTS "
+                        "(SELECT 1 FROM capture_forwards f WHERE (f.actor,f.collection,f.capture_id)="
+                        "(capture_requests.actor,capture_requests.collection,capture_requests.capture_id) "
+                        "AND f.event_id IS NOT NULL AND f.event_id NOT IN (SELECT id FROM retained_events))",
+    "capture_forwards": "(event_id IS NULL OR " + KEPT_EVENT + ") AND (actor, capture_id) IN "
+                        "(SELECT actor,capture_id FROM capture_requests c WHERE c.collection=capture_forwards.collection "
+                        "AND (actor,core_id) NOT IN (SELECT actor,id FROM excluded_requests))",
     "stage_candidates": "id NOT IN (SELECT id FROM excluded_candidates)",
     "stage_payloads": KEPT_CANDIDATE,
     "stage_requests": KEPT_CANDIDATE,

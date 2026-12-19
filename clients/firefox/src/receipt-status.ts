@@ -1,6 +1,6 @@
 import type { Receipt } from './contracts.js';
 export const RECENT_LIMIT = 5;
-export type CaptureLabel = 'Submitted' | 'Processing' | 'Saved' | 'Already saved' | 'Staged' | 'Partially saved' | 'Failed' | 'Status unknown' | 'Dismissed' | 'Filtered' | 'Deleted' | 'Withdrawn' | 'Unavailable' | 'Registered' | 'Review required';
+export type CaptureLabel = 'Submitted' | 'Processing' | 'Saved' | 'Already saved' | 'Staged' | 'Partially saved' | 'Failed' | 'Status unknown' | 'Dismissed' | 'Filtered' | 'Deleted' | 'Withdrawn' | 'Unavailable' | 'Registered' | 'Review required' | 'Forward queued' | 'Forwarded' | 'Waiting for consumer';
 export type Outcome = { label: CaptureLabel; detail: string };
 export type ReceiptEntry = { base: string; binding: string; clientKey: string; submittedAt?: string; requestDigest?: string; receipt: Receipt; checkedAt?: number; stale?: boolean; requestedRetrieval?: boolean };
 export function outcome(i: Receipt['items'][number], requested?: boolean): Outcome {
@@ -17,6 +17,14 @@ export function outcome(i: Receipt['items'][number], requested?: boolean): Outco
     };
     const reason = i.reason ? ` (${reasons[i.reason] || i.reason})` : '';
     const unknown = (detail: string) => result('Status unknown', detail);
+    if (i.handling_intent === 'forward' && i.disposition === 'forwarded') {
+        if (i.state !== 'registered' || i.reference_state !== 'vault_not_applicable' || !i.version_id || i.native_commit_verified)
+            return unknown('Forwarding has no confirmed delivery receipt.');
+        if (i.delivery_state === 'acknowledged') return result('Forwarded','A consumer acknowledged delivery.');
+        if (i.delivery_state === 'pending') return result('Forward queued','Queued for the matching consumers in this collection.');
+        if (i.delivery_state === 'waiting') return result('Waiting for consumer','Route this forward from Consumers in Docsrc.');
+        return result('Unavailable','The forward has no active or acknowledged consumer delivery.');
+    }
     {
         if (i.reference_state === 'withdrawn') return result('Withdrawn','Reference was withdrawn; previous save is not current.');
         if (i.retention === 'deleted') return result('Deleted','Retained input was deleted.');

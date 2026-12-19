@@ -967,6 +967,15 @@ function renderOverview(data){
   const detailsOpen=root.querySelector('[data-scroll-key="overview-recovery"]')?.open||false;
   preserveViewport(()=>{
     root.replaceChildren();renderOverviewHealth(root,data,now);renderOverviewIntake(root,pulse);
+    const {panel:bookmarks}=overviewPanel(root,"bookmarks","Bookmarks",["View bookmarks",()=>{
+      activeLibraryTab="bookmarks";return showPage("library-page");
+    }]);
+    const saved=append(bookmarks,"div","");saved.className="overview-bookmarks";
+    for(const item of data.bookmarks||[]){
+      const control=button(saved,item.title,()=>openCapturedDocument(item.source_id,null),"quiet");
+      control.dataset.overviewFocus="bookmark:"+item.source_id;
+    }
+    if(!saved.children.length)quietText(saved,"No bookmarks yet.");
     renderOverviewConnectors(root,pulse,data.scheduler_status,now);
     const automation=append(root,"div","");automation.className="overview-grid";
     renderOverviewConsumers(automation,pulse,now);renderOverviewIndex(automation,index,pulse,now);
@@ -1428,7 +1437,7 @@ async function connected(session) {
     const requestedPage=route.get("page"),requestedTab=route.get("index");
     if(document.querySelectorAll(".dashboard-page").length&&[...document.querySelectorAll(".dashboard-page")].some(p=>p.id===requestedPage))activePage=requestedPage;
     if([...document.querySelectorAll("[data-index-view]")].some(p=>p.id===requestedTab))activeIndexTab=requestedTab;
-    if(route.get("library")==="tags")activeLibraryTab="tags";
+    if(["tags","bookmarks"].includes(route.get("library")))activeLibraryTab=route.get("library");
     if(activePage==="library-page"&&activeLibraryTab==="sources")setMonitoredScope("library",readMonitoredScope(route));
     if(activePage==="staging-page")setMonitoredScope("stage",readMonitoredScope(route));
     if(activePage==="staging-page"){
@@ -1454,6 +1463,7 @@ field("connect").onsubmit=report(async()=>connected(await call("/api/v2/session"
 field("logout").onclick=report(async()=>{await call("/api/v2/session/logout",{});location.reload();});
 function rememberNavigation() {
   if(!selectedCollection)return;
+  field("brand-home").href="#"+new URLSearchParams({collection:selectedCollection,page:"overview-page"});
   const route=new URLSearchParams({collection:selectedCollection,page:activePage});
   if(activePage==="index-page")route.set("index",activeIndexTab);
   if(activePage==="library-page")route.set("library",activeLibraryTab);
@@ -1509,6 +1519,10 @@ async function showPage(page) {
   else if(page==="operations-page")await operations();
 }
 for(const b of document.querySelectorAll("[data-panel]"))b.onclick=report(()=>showPage(b.dataset.panel));
+field("brand-home").onclick=event=>{
+  if(event.metaKey||event.ctrlKey||event.shiftKey||event.altKey)return;
+  return report(()=>showPage("overview-page"))(event);
+};
 field("overview-capture").onclick=report(()=>showPage("capture-page"));
 field("dismiss-status").onclick=()=>preserveViewport(()=>{
   if(field("notice").contains(document.activeElement))document.activeElement.blur();
@@ -4930,6 +4944,12 @@ function setCaptureBusy(busy){
 }
 function receiptPresentation(receipt){
   const item=receipt.items[0],d=receipt.dashboard||{};
+  if(item.handling_intent==="forward"&&item.processing_state==="registered"){
+    const [title,tone]=libraryForwardingLabels({
+      pending:"queued",acknowledged:"forwarded",waiting:"waiting"
+    }[item.delivery_state]||"unavailable");
+    return {title,detail:"See consumer delivery history.",tone,busy:false};
+  }
   if(d.stage_state==="forwarded")return {title:"Delivery approved",detail:"Review is complete. Check Staging or Consumers for delivery receipts.",tone:"info",busy:false};
   if(item.reference_state==="saved"&&item.native_commit_verified)return {
     title:item.already_saved?"Already in library":"Saved to library",
@@ -5138,7 +5158,8 @@ async function openCapturedDocument(source,version){
     const epoch=libraryLoadEpoch,collection=selectedCollection;
     const value=chosen.kind==="book"?null:await call("/api/v2/library/"+source+"/versions/"+chosen.version_id+"/preview");
     if(epoch!==libraryLoadEpoch||collection!==selectedCollection||activePage!=="library-page")return;
-    const record={...chosen,source_id:source,preview:value?{nodes:value.nodes,truncated:value.body_truncated??value.truncated}:null};
+    const record={...chosen,source_id:source,bookmarked:data.bookmarked,forwarding_state:data.forwarding_state,
+      preview:value?{nodes:value.nodes,truncated:value.body_truncated??value.truncated}:null};
     clearLibrarySelection();results.replaceChildren();
     libraryRows=chosen.is_current?[record]:[];resetLibraryPagination();
     card=renderLibraryCard(record,"all",!chosen.is_current);
@@ -6807,6 +6828,12 @@ async function openLibraryForward(items){
         receipt.already_offered?formatNumber(receipt.already_offered)+" already offered":"",
         receipt.filtered?formatNumber(receipt.filtered)+" did not match feed filters":"",
         receipt.expired?formatNumber(receipt.expired)+" past feed expiry":""].filter(Boolean).join(" · ")+".";
+      if(activePage==="library-page"){
+        for(const card of field("library-results").querySelectorAll(".library-card")){
+          const state=receipt.forwarding_states?.[card.dataset.sourceId],status=card.querySelector(".library-forward-status");
+          if(state&&status)showLibraryForwardStatus(status,state);
+        }
+      }
     }catch(error){message.textContent=error.message;message.classList.add("error-text");}
     finally{sending=false;submit.disabled=!selected.size;cancel.disabled=choices.disabled=false;}
   };
@@ -6973,13 +7000,13 @@ const libraryTagOrigin=()=>field("library-tag-origin").value;
 let libraryTagSelecting=false,libraryTagUpdateRoot="";
 const libraryTagBranches=new Set();
 function syncLibraryTabs(){
-  const tags=activeLibraryTab==="tags";
+  const tags=activeLibraryTab==="tags",documents=activeLibraryTab==="sources";
   field("library-layout").dataset.mode=activeLibraryTab;
   field("library-layout").dataset.selecting=String(libraryTagSelecting);
   field("library-tag-browser").hidden=!tags;
   field("library-tag-context").hidden=!tags;
-  field("library-filters").hidden=tags||libraryWithdrawn;
-  field("show-withdrawn").hidden=tags;
+  field("library-filters").hidden=!documents||libraryWithdrawn;
+  field("show-withdrawn").hidden=!documents;
   for(const b of document.querySelectorAll("[data-library-tab]"))
     b.setAttribute("aria-pressed",String(b.dataset.libraryTab===activeLibraryTab));
 }
@@ -7266,11 +7293,11 @@ async function library(offset=0,keepSelection=false,refreshTags=true) {
   if(libraryBatchBusy)throw Error("Finish the library operation first.");
   const appendPage=offset>0;
   if(appendPage&&(libraryLoading||libraryWithdrawn||offset!==libraryNext||!libraryApplied))return;
-  const mode=activeLibraryTab,tagMode=mode==="tags",
-    origin=appendPage?libraryApplied.origin:tagMode?libraryTagOrigin():field("library-source-tag-origin").value;
-  const author=appendPage||tagMode?"":searchAuthor("library-author");
+  const mode=activeLibraryTab,tagMode=mode==="tags",bookmarkMode=mode==="bookmarks",
+    origin=appendPage?libraryApplied.origin:tagMode?libraryTagOrigin():bookmarkMode?"all":field("library-source-tag-origin").value;
+  const author=appendPage||tagMode||bookmarkMode?"":searchAuthor("library-author");
   // Pagination uses the last submitted filter, not unfinished edits in the search form.
-  const filters=appendPage?libraryApplied.filters:tagMode?{query:null,author:[],tags:librarySelectedTag?[librarySelectedTag]:[],since:null,until:null,tag_origin:origin}:
+  const filters=appendPage?libraryApplied.filters:bookmarkMode?{bookmarked:true}:tagMode?{query:null,author:[],tags:librarySelectedTag?[librarySelectedTag]:[],since:null,until:null,tag_origin:origin}:
     {query:field("library-keyword").value||null,
     ...(librarySourceScope?{monitored_source:librarySourceScope.id}:{}),
     author:author?[author]:[],
@@ -7310,20 +7337,60 @@ async function library(offset=0,keepSelection=false,refreshTags=true) {
         librarySelection.delete(row.source_id);
       libraryRows.push(row);existing.add(row.source_id);panel.append(renderLibraryCard(row,origin));
     }
-    if(!appendPage&&!libraryRows.length)emptyState(panel,"No matching saved documents.");
+    if(!appendPage&&!libraryRows.length)emptyState(panel,bookmarkMode?"No bookmarks yet.":"No matching saved documents.");
     if(!appendPage&&data.unindexed)append(panel,"p",data.unindexed+" unindexed documents require reconciliation.");
     // The sentinel moves as rows are inserted above it; never follow that movement.
     if(scrollPosition!==null&&window.scrollY!==scrollPosition)window.scrollTo({top:scrollPosition,behavior:"instant"});
     });
     libraryApplied={origin,filters,collection};
     libraryNext=Number.isSafeInteger(data.next_offset)&&data.next_offset>offset?data.next_offset:null;
-    if(!appendPage&&!tagMode)void refreshSearchSuggestions("library",collection);
+    if(!appendPage&&!tagMode&&!bookmarkMode)void refreshSearchSuggestions("library",collection);
   }finally{
     if(epoch===libraryLoadEpoch){
       libraryLoading=false;syncLibrarySelection();syncLibraryPagination();
       requestAnimationFrame(maybeLoadMoreLibrary);
     }
   }
+}
+function libraryForwardingLabels(state){
+  return {
+    forwarded:["Forwarded","good"],queued:["Forward queued","info"],waiting:["Waiting for consumer","warn"],
+    unforwarded:["Not forwarded","neutral"],unavailable:["Forward unavailable","neutral"]
+  }[state]||["Not forwarded","neutral"];
+}
+function showLibraryForwardStatus(status,state){
+  const [label,tone]=libraryForwardingLabels(state);
+  status.textContent=label;
+  status.className="state-pill library-forward-status";
+  status.dataset.tone=tone;
+}
+function libraryBookmarkControl(heading,row){
+  const title=row.metadata.title;
+  const control=button(heading,"",async()=>{
+    const scope=undoScope(),wanted=!row.bookmarked;
+    control.disabled=true;showBookmark(wanted);
+    try{
+      const saved=await call("/api/v2/library/"+row.source_id+"/bookmark",{bookmarked:wanted});
+      row.bookmarked=saved.bookmarked;
+      if(scope!==undoScope())return;
+      showBookmark(row.bookmarked);
+      if(activePage==="library-page"&&activeLibraryTab==="bookmarks"&&!row.bookmarked)await library(0,true,false);
+    }catch(error){
+      showBookmark(row.bookmarked);
+      throw error;
+    }finally{control.disabled=false;}
+  },"library-bookmark");
+  const svg=document.createElementNS("http://www.w3.org/2000/svg","svg");
+  svg.setAttribute("viewBox","0 0 20 20");svg.setAttribute("aria-hidden","true");
+  const path=document.createElementNS(svg.namespaceURI,"path");
+  path.setAttribute("d","M5 3h10v14l-5-3-5 3z");svg.append(path);control.append(svg);
+  function showBookmark(marked){
+    const action=marked?"Remove bookmark":"Bookmark";
+    control.setAttribute("aria-pressed",String(!!marked));
+    control.setAttribute("aria-label",action+" "+title);
+    control.title=action;
+  }
+  showBookmark(row.bookmarked);
 }
 function renderLibraryCard(row,origin,historical=false){
   const section=document.createElement("section");section.className="library-card";
@@ -7336,7 +7403,11 @@ function renderLibraryCard(row,origin,historical=false){
     check.onchange=report(()=>setLibrarySelected(row,check.checked));
   }
   if(historical)heading.classList.add("no-selection");
-  sourceTitle(heading,row.metadata.title,[...(row.kind==="book"?["Book"]:[]),...(historical?["Historical capture"]:[])]);
+  const title=sourceTitle(heading,row.metadata.title,[...(row.kind==="book"?["Book"]:[]),...(historical?["Historical capture"]:[])]);
+  if(!historical){
+    showLibraryForwardStatus(append(title,"span",""),row.forwarding_state);
+    libraryBookmarkControl(heading,row);
+  }
   if(row.kind!=="book")quietText(section,[row.date_key||row.metadata.published_at,
     ...row.metadata.authors].filter(Boolean).join(" · "));
   if(row.semantic_summary&&row.kind!=="book")append(section,"p",row.semantic_summary).className="source-summary";

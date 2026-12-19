@@ -52,6 +52,13 @@ filter override can include unclassified documents without editing the feed.
 Existing offers and acknowledgments are reused. This explicit choice leaves
 automatic routing for the source and other feeds unchanged.
 
+In the Firefox popup, **Forward** uses the selected collection's consumer
+filters with the same retrieval choices as Save. It sends the item through
+private delivery custody without adding a Library entry. The popup reports
+when delivery is queued, acknowledged, or waiting for a consumer. Library
+cards show forwarding state from retained delivery records across versions
+of each saved document.
+
 ### Waiting for consumer
 
 An explicit forwarding approval with zero matching subscriptions is shown

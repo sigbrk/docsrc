@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime, timezone
 import calendar
 from email.utils import parsedate_to_datetime
 import json
@@ -14,7 +14,8 @@ from typing import TYPE_CHECKING, Any, Callable
 from docsrc.acquisition.dispatch import FILE_PROFILES
 from docsrc.export.corpus import SX_KINDS, clean_tweet_body, strip_markdown_frontmatter, sx_date, sx_key, sx_terms
 from .author_aliases import load_rules, project_authors, search_aliases
-from .commands import Actor, CoreError, IntegrityError
+from .commands import Actor, Conflict, CoreError, IntegrityError
+from .collections import require_collection_writable
 from .metadata import normalize_user_tag, normalize_path_tag_component, build_path_tag_trie, tags_from_relpath
 from .models import DocumentPacket
 
@@ -167,6 +168,42 @@ class Catalog:
     def __init__(self, library: Library):
         self.library=library
         self.db=library.db
+
+    def set_bookmark(self, actor: Actor, collection: str, document: str, marked: bool) -> dict:
+        actor.require(collection,save=True)
+        require_collection_writable(self.db,collection)
+        with self.db:
+            if not self.db.execute("""SELECT 1 FROM documents
+                WHERE collection=? AND id=? AND visibility='active'""",(collection,document)).fetchone():
+                raise Conflict("Document is no longer available.")
+            if marked:
+                self.db.execute("""INSERT OR IGNORE INTO library_bookmarks VALUES (?,?,?)""",
+                                (collection,document,datetime.now(timezone.utc).isoformat(timespec="microseconds")))
+            else:
+                self.db.execute("DELETE FROM library_bookmarks WHERE collection=? AND document_id=?",
+                                (collection,document))
+        return {"bookmarked":marked}
+
+    def recent_bookmarks(self, actor: Actor, collection: str, limit: int) -> list[dict]:
+        actor.require(collection)
+        return [dict(row) for row in self.db.execute("""SELECT b.document_id,json_extract(v.metadata,'$.title') AS title
+            FROM library_bookmarks b JOIN documents s ON (s.collection,s.id)=(b.collection,b.document_id)
+            JOIN versions v ON v.id=s.current_version_id
+            WHERE b.collection=? AND s.visibility='active'
+            ORDER BY b.marked_at DESC,b.document_id LIMIT ?""",(collection,limit))]
+
+    def dashboard_state(self, collection: str, document: str) -> dict:
+        row=self.db.execute("""SELECT EXISTS(SELECT 1 FROM library_bookmarks b
+            WHERE (b.collection,b.document_id)=(:collection,:document)) AS bookmarked,
+            coalesce((SELECT max(CASE WHEN d.state='acked' THEN 3 WHEN d.state IN ('pending','leased') THEN 2
+                WHEN w.event_id IS NOT NULL THEN 1 ELSE 0 END)
+                FROM delivery_events e
+                LEFT JOIN consumer_deliveries d ON (d.collection,d.event_id)=(e.collection,e.id)
+                LEFT JOIN delivery_waiting w ON w.event_id=e.id
+                WHERE (e.collection,e.document_id)=(:collection,:document) AND e.kind='accepted'),0) AS delivery
+            """,{"collection":collection,"document":document}).fetchone()
+        return {"bookmarked":bool(row["bookmarked"]),
+                "forwarding_state":("unforwarded","waiting","queued","forwarded")[row["delivery"]]}
 
     def missing_count(self, actor: Actor, collection: str) -> int:
         actor.require(collection)
@@ -321,7 +358,8 @@ class Catalog:
     def _rows_sql(self, actor: Actor, selection: Selection, collection: str = "reference",
              *, query: str | None = None, limit: int = 100, offset: int = 0,
              semantic_unindexed: bool = False,
-             version_ids: tuple[str, ...] | None = None, tag_origin: str = "all", source_filter: SourceFilter | None = None):
+             version_ids: tuple[str, ...] | None = None, tag_origin: str = "all", source_filter: SourceFilter | None = None,
+             bookmarked: bool = False):
         actor.require(collection)
         if not 1 <= limit <= 10001 or not 0 <= offset <= 1_000_000:
             raise ValueError("invalid library page")
@@ -391,6 +429,9 @@ class Catalog:
             # Multiple independent signals outrank isolated hits. Preserve
             # ordinary FTS BM25 ordering when no semantic metadata matches.
             order="(2*topic_match+summary_match+lexical_match) DESC,score,s.id"
+        if bookmarked:
+            joins+=" JOIN library_bookmarks b ON (b.collection,b.document_id)=(s.collection,s.id)"
+            order="b.marked_at DESC,s.id"
         columns="""SELECT s.id AS document_id,s.namespace,s.external_id,v.id AS version_id,
                   v.coverage,v.metadata,v.accepted_at,c.kind,c.date_key,c.year,a.path AS markdown_path,
                   a.sha256 AS markdown_sha256,coalesce(p.path,a.path) AS visible_markdown_path,
@@ -424,17 +465,19 @@ class Catalog:
 
     def search(self, actor: Actor, selection: Selection = Selection(), collection: str = "reference",
                *, query: str | None = None, limit: int = 50, offset: int = 0,
-               dashboard_preview: Callable[[bytes,str],dict] | None = None, tag_origin: str = "all", monitored_source: str = "") -> dict:
+               dashboard_preview: Callable[[bytes,str],dict] | None = None, tag_origin: str = "all", monitored_source: str = "",
+               bookmarked: bool = False) -> dict:
         if not 1<=limit<=100:
             raise ValueError("search limit must be 1–100")
         from .source_filter import load_source_filter
         source_filter=load_source_filter(self.db,actor,collection,monitored_source) if monitored_source else None
         sql,args,count_sql,count_args=self._rows_sql(actor,selection,collection,query=query,
-            limit=limit+1,offset=offset,tag_origin=tag_origin,source_filter=source_filter)
+            limit=limit+1,offset=offset,tag_origin=tag_origin,source_filter=source_filter,bookmarked=bookmarked)
         rows=self._page_rows(sql,args)
         total=len(rows) if not offset and len(rows)<=limit else self.db.execute(count_sql,count_args).fetchone()[0]
         for row in rows[:limit]:
             if dashboard_preview is not None:
+                row.update(self.dashboard_state(collection,row["document_id"]))
                 row["version_count"]=self.db.execute(
                     "SELECT count(*) FROM versions WHERE document_id=?",(row["document_id"],)).fetchone()[0]
                 # Book cards show title and type only. Their exact artifacts
@@ -445,8 +488,8 @@ class Catalog:
             if dashboard_preview is not None:
                 row["preview"]=dashboard_preview(verified,row["kind"])
         return {"items":rows[:limit],"next_offset":offset+limit if len(rows)>limit else None,
-                "total":total,"unindexed":self.missing_count(actor,collection),
-                "semantic_coverage":self.semantic_coverage(actor,selection,collection,tag_origin=tag_origin,source_filter=source_filter)}
+                "total":total,"unindexed":0 if bookmarked else self.missing_count(actor,collection),
+                "semantic_coverage":None if bookmarked else self.semantic_coverage(actor,selection,collection,tag_origin=tag_origin,source_filter=source_filter)}
 
     def rebuild(self, actor: Actor, collection: str = "reference") -> dict:
         actor.require(collection,save=True)

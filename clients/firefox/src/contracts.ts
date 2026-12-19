@@ -12,7 +12,7 @@ export type Profile = 'article' | 'tweet' | 'youtube' | 'pdf' | 'community' | 'g
 export type Intent = 'auto' | 'link_only' | 'page' | 'selection' | 'content_only';
 export type Scope = 'article_extract' | 'visible_post' | 'selection' | 'content_only';
 export type Confidence = 'unassessed' | 'low' | 'medium' | 'high';
-export type Handling = 'retain' | 'stage';
+export type Handling = 'retain' | 'stage' | 'forward';
 export type Snapshot = {
     scope: Scope;
     format: 'text' | 'markdown';
@@ -268,7 +268,7 @@ export const INTENTS = ['auto', 'link_only', 'page', 'selection', 'content_only'
 export const ACQUISITIONS = ['none', 'server_if_allowed'] as const;
 export const SENSITIVITIES = ['unknown', 'restricted', 'public'] as const;
 export const CONFIDENCES = ['unassessed', 'low', 'medium', 'high'] as const;
-export const HANDLINGS = ['retain', 'stage'] as const;
+export const HANDLINGS = ['retain', 'stage', 'forward'] as const;
 export function recognize(url: string): {
     profile: Profile;
     id?: string;
@@ -324,7 +324,10 @@ export function richCapabilities(v: unknown): Capabilities {
         if (snapshot) intents.push('page','selection');
         if (snapshot || suppliedText || acquisition.includes('server_if_allowed')) intents.push('auto');
         if (suppliedText) intents.push('content_only');
-        return { id, label: id, profiles: [...PROFILES], intents, acquisition, assessment: true, handling: o.stage ? ['retain','stage'] : ['retain'], sensitivity, mechanisms: mechanisms.filter(p => p !== 'explicit_bookmark' || bookmark).filter(p => p !== 'browser_snapshot' || snapshot), suppliedText };
+        const handling: Handling[] = ['retain'];
+        if (o.stage === true) handling.push('stage');
+        if (o.forward === true) handling.push('forward');
+        return { id, label: id, profiles: [...PROFILES], intents, acquisition, assessment: true, handling, sensitivity, mechanisms: mechanisms.filter(p => p !== 'explicit_bookmark' || bookmark).filter(p => p !== 'browser_snapshot' || snapshot), suppliedText };
     });
     if (new Set(destinations.map(d => d.id)).size !== ids.length) fail('Duplicate destinations.');
     const advertised = new Set(destinations.flatMap(d => d.mechanisms || []).filter(p => p !== 'explicit_bookmark' && p !== 'browser_snapshot'));
@@ -478,9 +481,9 @@ export function receipt(value: unknown, destination: string, expectedId?: string
             user_assessment: { confidence: enumValue(obj(i.assessment).confidence, CONFIDENCES) },
             coverage: nullable(i.coverage, v => safeId(v)), accepted_scope: safeId(i.accepted_scope),
             retrieval_state: enumValue(i.retrieval_state, ['requested','complete','failed','blocked','not_requested'] as const),
-            delivery_state: enumValue(i.delivery_state, ['not_released','not_configured','pending','quarantined','acknowledged','revoked','unavailable'] as const),
+            delivery_state: enumValue(i.delivery_state, ['not_released','not_configured','pending','waiting','quarantined','acknowledged','revoked','unavailable'] as const),
             reference_state: enumValue(i.reference_state, ['saved','partially_saved','unknown','not_saved','staged','withdrawn','unavailable','vault_not_applicable'] as const),
-            disposition: enumValue(i.disposition, ['retained','staged','filtered'] as const),
+            disposition: enumValue(i.disposition, ['retained','staged','filtered','forwarded'] as const),
             retention: enumValue(i.retention, ['available','deleted','unavailable'] as const),
             native_commit_verified: bool(i.native_commit_verified), already_saved: bool(i.already_saved), retryable: bool(i.retryable), payload_available: bool(i.payload_available),
             updated_at: iso(i.updated_at), revision, publication_state: enumValue(i.publication_state, ['unknown'] as const),

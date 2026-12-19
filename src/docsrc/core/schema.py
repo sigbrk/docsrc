@@ -1,5 +1,5 @@
 """Initial unified registry schema; no legacy database is opened."""
-SCHEMA_VERSION = 31
+SCHEMA_VERSION = 32
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS installation (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -750,6 +750,25 @@ CREATE TABLE IF NOT EXISTS delivery_events (
     CHECK ((kind='accepted')=(accepted_event_id IS NULL))
 );
 CREATE INDEX IF NOT EXISTS delivery_events_document ON delivery_events(collection,document_id);
+CREATE TABLE IF NOT EXISTS capture_forwards (
+    actor TEXT NOT NULL,
+    collection TEXT NOT NULL,
+    capture_id TEXT NOT NULL,
+    event_id TEXT,
+    coverage TEXT,
+    PRIMARY KEY (actor,collection,capture_id),
+    FOREIGN KEY (actor,collection,capture_id) REFERENCES capture_requests(actor,collection,capture_id) ON DELETE CASCADE,
+    FOREIGN KEY (collection,event_id) REFERENCES delivery_events(collection,id),
+    CHECK ((event_id IS NULL)=(coverage IS NULL))
+);
+CREATE TABLE IF NOT EXISTS library_bookmarks (
+    collection TEXT NOT NULL,
+    document_id TEXT NOT NULL,
+    marked_at TEXT NOT NULL,
+    PRIMARY KEY (collection,document_id),
+    FOREIGN KEY (collection,document_id) REFERENCES documents(collection,id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS library_bookmarks_recent ON library_bookmarks(collection,marked_at DESC,document_id);
 CREATE TABLE IF NOT EXISTS delivery_waiting (
     collection TEXT NOT NULL,
     event_id TEXT PRIMARY KEY,
@@ -805,6 +824,7 @@ CREATE TABLE IF NOT EXISTS consumer_deliveries (
         OR (state<>'acked' AND ack_id IS NULL AND acked_at IS NULL AND ack_lease_id IS NULL))
 );
 CREATE INDEX IF NOT EXISTS consumer_delivery_due ON consumer_deliveries(subscription_id,state,due_at);
+CREATE INDEX IF NOT EXISTS consumer_deliveries_event_state ON consumer_deliveries(collection,event_id,state);
 CREATE UNIQUE INDEX IF NOT EXISTS consumer_one_lease ON consumer_deliveries(subscription_id) WHERE state='leased';
 -- Installation-specific; never copied in collection bundles.
 CREATE TABLE IF NOT EXISTS consumer_credentials (

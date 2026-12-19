@@ -257,6 +257,7 @@ async function assertConsumerDeliveryControls(page,cli,root,origin){
   assert.equal((await pull()).event,null);
   await page.evaluate(({source_id,version_id})=>openCapturedDocument(source_id,version_id),saved);
   const card=page.locator('#library-results .library-card[data-source-id="'+saved.source_id+'"]');
+  await card.getByText("Not forwarded",{exact:true}).waitFor();
   await card.getByRole("button",{name:"Forward",exact:true}).click();
   const dialog=page.getByRole("dialog",{name:"Forward to consumers",exact:true});
   const forward=dialog.getByRole("button",{name:"Forward",exact:true});
@@ -271,6 +272,7 @@ async function assertConsumerDeliveryControls(page,cli,root,origin){
   await dialog.getByRole("checkbox",{name:/Include documents that don’t match/}).check();
   await forward.click();
   await page.locator("#status").getByText("1 queued for delivery.",{exact:true}).waitFor();
+  await card.getByText("Forward queued",{exact:true}).waitFor();
   await page.getByRole("button",{name:"Consumers",exact:true}).click();
   const feed=page.locator('#consumer-list>section[data-subscription-id="'+sub.id+'"]');
   const audit=page.getByRole("region",{name:"Consumer audit",exact:true});
@@ -285,6 +287,25 @@ async function assertConsumerDeliveryControls(page,cli,root,origin){
   await audit.getByLabel("Status",{exact:true}).selectOption("delivered");
   await audit.getByRole("cell",{name:"Acknowledged",exact:true}).waitFor();
   assert.equal(await audit.locator("tbody tr").count(),1);
+
+  await page.getByRole("button",{name:"Library",exact:true}).click();
+  await card.getByText("Forwarded",{exact:true}).waitFor();
+  const title=await card.locator(".source-title h3").textContent();
+  const mark=card.getByRole("button",{name:"Bookmark "+title,exact:true});
+  const unmark=card.getByRole("button",{name:"Remove bookmark "+title,exact:true});
+  await mark.click();
+  await unmark.and(page.locator(":enabled")).waitFor();
+  await page.getByRole("link",{name:"Docsrc overview",exact:true}).click();
+  const overviewBookmarks=page.locator('[data-scroll-key="overview-bookmarks"]');
+  await overviewBookmarks.getByRole("button",{name:title,exact:true}).click();
+  await card.getByRole("heading",{name:title,exact:true}).waitFor();
+  await page.getByRole("link",{name:"Docsrc overview",exact:true}).click();
+  await overviewBookmarks.getByRole("button",{name:"View bookmarks",exact:true}).click();
+  await page.getByRole("button",{name:"Bookmarks",exact:true}).and(page.locator('[aria-pressed="true"]')).waitFor();
+  await page.reload();
+  await unmark.click();
+  await page.locator("#library-results").getByText("No bookmarks yet.",{exact:true}).waitFor();
+  await page.getByRole("button",{name:"Consumers",exact:true}).click();
 
   const remove=feed.getByRole("button",{name:"Delete feed",exact:true});
   const undo=page.locator('#undo-actions .undo-action[aria-label="Deleting feed '+sub.name+'"]').getByRole("button",{name:"Undo",exact:true});
@@ -3195,7 +3216,7 @@ async function assertArchiveHttpInspector(page,publication){
         .getByRole("button",{name:"Versions",exact:true}).count(),0);
       assert.equal(await inline.locator("footer").getByRole("button",{name:"Correct metadata",exact:true}).count(),1);
       const book=page.locator("#library-results>section").filter({hasText:"Fixture book"});
-      assert.equal(await book.locator(".source-title .state-pill").textContent(),"Book");
+      await book.locator(".source-title").getByText("Book",{exact:true}).waitFor();
       assert.equal(await book.locator(".library-source-body").count(),0);
       const long=page.locator("#library-results>section").filter({hasText:"Long fixture document"});
       await long.getByRole("button",{name:"Expand",exact:true}).waitFor();

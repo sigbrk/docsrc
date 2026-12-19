@@ -69,6 +69,7 @@ class CollectionTransferTest(unittest.TestCase):
         cookie.write_text("substack.sid=transfer-cookie-regression")
         cookie.chmod(0o600)
         capture_id = str(uuid4())
+        forward_id = str(uuid4())
         raw = json.dumps({
             "schema_version": 2, "capture_id": capture_id, "source_channel": "fixture",
             "sensitivity": "unknown", "items": [{"item_id": "entry", "text": "captured fixture",
@@ -100,6 +101,13 @@ class CollectionTransferTest(unittest.TestCase):
             old = credentials.create("capture", "old capture", collection="biology")
             old_actor = credentials.authenticate(old["token"]).actor
             captured = submit(lib, old_actor, raw)
+            forwarded = json.loads(raw)
+            forwarded["capture_id"]=forward_id
+            forwarded["items"][0].update(text="transferred forward-only fixture",handling_intent="forward")
+            forward_receipt=submit(lib,old_actor,json.dumps(forwarded).encode())
+            self.assertEqual(forward_receipt["items"][0]["delivery_state"],"waiting")
+            Catalog(lib).set_bookmark(bio,"biology",first.document_id,True)
+            Catalog(lib).set_bookmark(fin,"finance",other.document_id,True)
             scheduler = Scheduler(lib, get=lambda *_: FEED, clock=lambda: NOW)
             config = scheduler.configure(bio, ScheduleDefinition(collection="biology",
                 kind="rss", settings={"endpoint": "https://example.org/feed"}, initial_mode="available"))
@@ -219,6 +227,9 @@ class CollectionTransferTest(unittest.TestCase):
             self.assertEqual(Staging(lib).capacity(bio,"biology")["overflow_policy"],"oldest-first")
             self.assertTrue(Catalog(lib).search(bio, collection="biology", query="updated biological")["items"])
             self.assertEqual(capture_status(lib, old_actor, capture_id), captured)
+            self.assertEqual(capture_status(lib,old_actor,forward_id),forward_receipt)
+            self.assertEqual([row["document_id"] for row in Catalog(lib).recent_bookmarks(bio,"biology",5)],[first.document_id])
+            self.assertEqual(db.execute("SELECT count(*) FROM library_bookmarks").fetchone()[0],1)
             with self.assertRaises(Conflict):
                 lib.save(bio, command("blocked", "blocked"))
             with self.assertRaises(Conflict):

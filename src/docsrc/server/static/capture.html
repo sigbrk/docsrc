@@ -12,7 +12,7 @@
 <div id="notification-pages" hidden><button id="notifications-earlier" type="button" class="quiet" aria-controls="notification-scroll">Earlier notifications</button><button id="notifications-later" type="button" class="quiet" aria-controls="notification-scroll">More notifications</button></div></div>
 <section id="dashboard" hidden>
 <aside class="sidebar">
-<div class="brand"><span class="brand-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3h9l4 4v14H6z M14 3v5h5 M9 12h7 M9 16h7"/></svg></span><div><strong>Docsrc</strong><span>Research workspace</span></div>
+<div class="brand"><a id="brand-home" href="#page=overview-page" aria-label="Docsrc overview"><span class="brand-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3h9l4 4v14H6z M14 3v5h5 M9 12h7 M9 16h7"/></svg></span><span class="brand-name"><strong>Docsrc</strong><span>Research workspace</span></span></a>
 <p id="trusted-warning" class="sidebar-notice" title="Anyone who can reach this dashboard has full access." hidden>Full access without sign-in</p></div>
 <nav id="dashboard-nav" aria-label="Dashboard sections">
 <span class="nav-group">Workspace</span>
@@ -103,6 +103,7 @@
 <div class="index-nav" role="group" aria-label="Library views">
 <button type="button" data-library-tab="sources" aria-pressed="true">Documents</button>
 <button type="button" data-library-tab="tags" aria-pressed="false">Tags</button>
+<button type="button" data-library-tab="bookmarks" aria-pressed="false">Bookmarks</button>
 </div>
 <div id="library-layout" class="library-layout" data-mode="sources">
 <aside id="library-tag-browser" class="card" aria-label="Tag browser" hidden>

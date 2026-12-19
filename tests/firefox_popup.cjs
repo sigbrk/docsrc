@@ -65,7 +65,7 @@ async function service(name,collections){
   s=await call("remember",{profileId:homeId,destination:"finance"});
   s=await connect("Office",office.origin);const officeId=s.activeProfile;
   await call("remember",{profileId:officeId,destination:"history"});
-  browser=await chromium.launch({headless:true,args:["--no-proxy-server"]});
+  browser=await chromium.launch({headless:true,executablePath:process.env.CAPTURE_TEST_CHROMIUM||undefined,args:["--no-proxy-server"]});
   const page=await browser.newPage();
   const errors=[];
   page.on("pageerror",error=>errors.push(error.message));
@@ -97,6 +97,14 @@ async function service(name,collections){
   assert.equal(home.cli("--collection","biology","library","list").length,1);
   assert.equal(home.cli("--collection","finance","library","list").length,0);
   assert.equal(office.cli("--collection","history","library","list").length,0);
+  const feed=home.cli("--collection","biology","consumers","create","browser-forward","--backfill","from_now");
+  await page.getByRole("button",{name:"New capture",exact:true}).click();
+  await page.locator("#mode").selectOption("content");
+  await page.locator("#content").fill("Forward only from the browser popup.");
+  await page.getByRole("button",{name:"Forward",exact:true}).click();
+  await page.locator(".receipt-label").filter({hasText:/^Forward queued$/}).waitFor();
+  assert.equal(home.cli("--collection","biology","library","list").length,1);
+  assert.equal(home.cli("--collection","biology","consumers","list").items.find(s=>s.id===feed.id).counts.pending,1);
   await server.selectOption(officeId);
   await page.waitForFunction(()=>document.getElementById("destination").value==="history");
   assert.deepEqual(await values(),["history","physics"]);
@@ -107,7 +115,7 @@ async function service(name,collections){
   await server.selectOption(homeId);
   await page.waitForFunction(()=>document.getElementById("destination").value==="biology");
   assert.deepEqual(errors,[]);
-  console.log("Built capture popup: two real servers, current collection lists, actual Save routing and remembered selection passed.");
+  console.log("Built capture popup: two real servers, saved and forward-only routing, and remembered collection selection passed.");
  }finally{
   if(browser)await browser.close();
   for(const p of children){

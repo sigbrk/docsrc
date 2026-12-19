@@ -1,4 +1,4 @@
-import { type Draft, type Mode, type Observation, type Sensitivity, type Target, type Handling, locator, recognize, retrievalAvailable } from './contracts.js';
+import { type Draft, type Mode, type Observation, type Sensitivity, type Target, type Handling, HANDLINGS, locator, recognize, retrievalAvailable } from './contracts.js';
 import { syncTagPicker } from './tag-picker.js';
 import { syncMonitoring } from './monitor-editor.js';
 import { monitorProfile, profileTitle } from './monitoring.js';
@@ -10,6 +10,7 @@ let clientKey = crypto.randomUUID();
 let busy = false;
 let receiptOnly = false;
 let refreshing = false;
+const captureActions = {retain: ['submit','Save to library'], forward: ['forwardSubmit','Forward'], stage: ['stageSubmit','Send to staging']} as const;
 const field = (id: string) => $<HTMLInputElement>(id);
 const select = (id: string) => $<HTMLSelectElement>(id);
 function renderReceipts(s: ViewState) {
@@ -83,8 +84,7 @@ select('profileSelect').addEventListener('change',async()=>{
     busy=true;
     select('profileSelect').disabled=true;
     select('destination').disabled=true;
-    $<HTMLButtonElement>('submit').disabled=true;
-    $<HTMLButtonElement>('stageSubmit').disabled=true;
+    updateConstraints();
     try {
         const s=await call<ViewState>('switchProfile',{id:val('profileSelect')});
         clientKey=crypto.randomUUID();
@@ -99,8 +99,7 @@ select('destination').addEventListener('change',async()=>{
     busy=true;
     select('profileSelect').disabled=true;
     select('destination').disabled=true;
-    $<HTMLButtonElement>('submit').disabled=true;
-    $<HTMLButtonElement>('stageSubmit').disabled=true;
+    updateConstraints();
     try {
         const s=await call<ViewState>('remember',{profileId:state.activeProfile,destination:val('destination')});
         clientKey=crypto.randomUUID();
@@ -115,8 +114,11 @@ function updateConstraints() {
     hide('contentPanel', mode !== 'content' && mode !== 'paired');
     field('url').readOnly = ['auto', 'page', 'selection'].includes(mode) || !!target.linkTarget;
     hide('urlPanel', mode === 'content' || field('url').readOnly);
-    for(const [id,handling] of [['submit','retain'],['stageSubmit','stage']] as const)
-        $<HTMLButtonElement>(id).disabled=busy||!state.viewBinding||!cap?.handling.includes(handling);
+    for(const handling of HANDLINGS)
+        $<HTMLButtonElement>(captureActions[handling][0]).disabled=busy||!state.viewBinding||!cap?.handling.includes(handling);
+    $('forwardSubmit').title=cap?.handling.includes('forward')
+        ? 'Forward to consumers in this collection without saving to the Library'
+        : 'Update the Docsrc server to enable forwarding';
     const profile=monitorProfile(target.url);
     const url=val('url');
     const canRequestCaptions=!!(state.capabilities?.tweetCaptions && cap?.mechanisms?.includes('public_focal_post') &&
@@ -144,9 +146,10 @@ async function submitCapture(handling:Handling) {
     select('destination').disabled=true;
     const binding=state.viewBinding,profileId=state.activeProfile,destination=val('destination');
     const captionLanguage = field('tweetCaptionLanguage').disabled ? '' : val('tweetCaptionLanguage').trim();
-    const chosen=handling==='stage'?'stageSubmit':'submit';
-    text(chosen, 'Capturing…');
-    notice('Capturing…');
+    const [chosen,label]=captureActions[handling];
+    const progress=handling==='forward'?'Forwarding…':'Capturing…';
+    text(chosen, progress);
+    notice(progress);
     try {
         let mode = val('mode') as Mode;
         const sensitivity = val('sensitivity') as Sensitivity;
@@ -174,17 +177,18 @@ async function submitCapture(handling:Handling) {
         };
         const result = await call<ViewState>('submit', { draft: { ...draft, clientKey },profileId,viewBinding:binding });
         show(result, true);
-        notice(result.pending ? result.pending.message : 'Capture submitted.');
+        notice(result.pending ? result.pending.message : handling==='forward' ? 'Forwarding receipt received.' : 'Capture submitted.');
     } finally {
         $('sourcePanel').inert = false;
         busy = false;
-        text(chosen,handling==='stage'?'Send to staging':'Save to library');
+        text(chosen,label);
         updateConstraints();
         select('profileSelect').disabled=!!state.pending;
         select('destination').disabled=!!state.pending;
     }
 }
 action('submit',()=>submitCapture('retain'));
+action('forwardSubmit',()=>submitCapture('forward'));
 action('stageSubmit',()=>submitCapture('stage'));
 for (const id of ['settings', 'openSettings'])
     action(id, () => browser.runtime.openOptionsPage());
