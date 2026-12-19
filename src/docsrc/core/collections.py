@@ -72,6 +72,12 @@ def validate_collection_id(collection: str) -> str:
     return collection
 
 
+def validate_vault_folder(name: str) -> str:
+    if not _COLLECTION_ID.fullmatch(name):
+        raise ValueError("Use a vault folder name of 1–64 lowercase letters, digits, underscores or hyphens, starting with a letter or digit.")
+    return name
+
+
 def storage_key(db: sqlite3.Connection, collection: str) -> str:
     row = db.execute("SELECT storage_key FROM collection_storage WHERE collection=?", (collection,)).fetchone()
     return validate_collection_id(row[0] if row else collection)

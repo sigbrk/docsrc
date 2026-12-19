@@ -30,7 +30,9 @@ from docsrc.core.models import AcquisitionRequest, AdmissionPolicy, Artifact, sh
 from docsrc.core.representation import LEGACY_FORMAT, LEGACY_ROLE, read_representation
 from docsrc.core.retention import identity_digest
 from docsrc.core.semantic import Taxonomy, Topic
+from docsrc.core.semantic_pipeline import indexing_body
 from docsrc.core.semantic_registry import SemanticRegistry
+from docsrc.core.semantic_sections import Section, digest as section_digest
 from docsrc.core.staging import Staging
 from test_collection_transfer import NOW, packet
 from test_connectors import FEED
@@ -392,6 +394,83 @@ class CollectionSplitTest(unittest.TestCase):
             self.assertEqual(dict(db.execute("SELECT * FROM delivery_events WHERE id=?",
                                              (source_delivery["id"],)).fetchone()), source_delivery)
             self.assertFalse(db.execute("SELECT 1 FROM collection_transfers").fetchone())
+        self.assertEqual(self._vault_bytes(), before)
+
+    def test_uuid_server_vault_folder_relocates_linked_notes_and_legacy_evidence(self):
+        old_path = "reference/documents/Imported/Adopted.md"
+        source_path = self.library / old_path
+        source_path.parent.mkdir(parents=True)
+        with open_installation(self.state) as (i, db):
+            library = Library(i, db)
+            linked = self._save(library, "linked")
+            body = f"[[{linked.markdown_path}#Heading|Link]]\n\n`[[{linked.markdown_path}]]`\n"
+            original = body.encode()
+            source_path.write_bytes(original)
+            item = packet("legacy", "Fixture")
+            evidence = item.assets[0]
+            proof = {"format": LEGACY_FORMAT, "identity": asdict(item.identity), "legacy_path": old_path,
+                     "markdown_sha256": sha256(original), "logical_markdown": body}
+            item = replace(item, markdown=original, metadata=replace(item.metadata, authors=("Keep Author",)),
+                           provenance=replace(item.provenance, producer="legacy-ingest-web"),
+                           assets=(*item.assets, Artifact(LEGACY_ROLE, "representation.json", "application/json",
+                                                        json.dumps(proof).encode())))
+            historical = library.save(LOCAL_OWNER, IntakeRequest("adopt", "reference", AdmissionPolicy.AUTO_SAVE, item),
+                                      adoption=AdoptedPaths(old_path, original, {}))
+            native_body = f"![Attachment](docsrc-asset:{evidence.digest})\n\n" + body
+            item = replace(item, markdown=native_body.encode(), assets=(evidence,),
+                           provenance=replace(item.provenance, producer="fixture"))
+            current = library.save(LOCAL_OWNER, IntakeRequest("refresh", "reference", AdmissionPolicy.AUTO_SAVE, item))
+            current_bytes = source_path.read_bytes()
+            self.assertIn(b".docsrc/assets/reference/", current_bytes)
+            kind = db.execute("SELECT kind FROM versions WHERE id=?", (current.version_id,)).fetchone()[0]
+            text = indexing_body(current_bytes, kind)
+            registry = SemanticRegistry(db)
+            topic = Topic("c" * 32, "finance", "Finance", "A retained classification")
+            revision = registry.replace_taxonomy(LOCAL_OWNER, "reference", 0, Taxonomy((topic,)))
+            section = Section("section", section_digest(text), len(text), 0, text.index("\n\n") + 2)
+            claim = registry.claim(LOCAL_OWNER, "reference", revision, (current.version_id,), "fixture", section=section)
+            registry.complete(LOCAL_OWNER, "reference", claim.id, {"documents": [
+                {"version_id": current.version_id, "topic_ids": [topic.id], "summary": "First section."}]})
+            summary = preview(library, LOCAL_OWNER, "reference", authors=("keep author",),
+                              server_transfer=True, vault_folder="finance", new_name="Finance")
+        before = self._vault_bytes()
+        result = server_transfer.prepare(self.state, "reference", confirmed=summary["digest"], authors=("keep author",),
+                                         vault_folder="finance", new_name="Finance")
+        self.assertEqual(result["storage_key"], "finance")
+        with self.assertRaisesRegex(Conflict, "selection changed"):
+            server_transfer.prepare(self.state, "reference", confirmed=summary["digest"], authors=("keep author",),
+                                    vault_folder="biology", new_name="Finance")
+        imported = import_transfer(Path(result["bundle"]), self.root / "server")
+        key = result["collection"]
+        approval = server_transfer.commit(self.state, result["workspace"], imported["handoff"])
+        with open_installation(Path(imported["state"])) as (i, db):
+            library = Library(i, db)
+            actor = local_collection_actor(db, key)
+            activate_transfer(library, key, approval)
+            self.assertFalse((i.library / "reference").exists())
+            self.assertFalse((i.library / ".docsrc/assets/reference").exists())
+            visible = (i.library / "finance/documents/Imported/Adopted.md").read_text()
+            self.assertIn(".docsrc/assets/finance/", visible)
+            self.assertIn(f"[[{linked.markdown_path.replace('reference/', 'finance/', 1)}#Heading|Link]]", visible)
+            self.assertIn(f"`[[{linked.markdown_path}]]`", visible)
+            old = read_representation(library, historical.document_id, historical.version_id)[-1]
+            self.assertIn(b"[[finance/", old)
+            new = read_representation(library, current.document_id, current.version_id)[-1]
+            self.assertIn(f"docsrc-asset:{evidence.digest}".encode(), new)
+            section_row = db.execute("SELECT * FROM semantic_sections WHERE version_id=?", (current.version_id,)).fetchone()
+            relocated_text = indexing_body(visible.encode(), kind)
+            self.assertEqual((section_row["body_sha256"], section_row["end_char"], section_row["summary"]),
+                             (section_digest(relocated_text), relocated_text.index("\n\n") + 2, "First section."))
+            self.assertFalse(plan_delete(library, actor, current.document_id, key)["blockers"])
+            consumer = delivery.create_subscription(library, actor, key, "git", "current")
+            for _ in range(2):
+                offer = delivery.pull(library, consumer["id"])
+                event = offer["event"]
+                if event is None or event["version_id"] == current.version_id:
+                    break
+                delivery.acknowledge(library, consumer["id"], event["id"], offer["lease_id"],
+                                     "a" * 32, event["event_digest"], event["manifest_digest"])
+            self.assertEqual(event["version_id"], current.version_id)
         self.assertEqual(self._vault_bytes(), before)
 
     def test_existing_folder_is_untouched(self):

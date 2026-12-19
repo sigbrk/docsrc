@@ -32,12 +32,12 @@ MARKDOWN_ROLE = "markdown"
 def legacy_owned_path(key: str, path: str) -> bool:
     """A migrated collection file, never private legacy state or user notes."""
     rel=PurePosixPath(path)
-    return (key=="reference" and not rel.is_absolute() and rel.as_posix()==path
+    return (not rel.is_absolute() and rel.as_posix()==path
             and len(rel.parts)>=3 and rel.parts[0]==key and ".." not in rel.parts
             and not any(x.startswith(".") for x in rel.parts[1:-1])
             and not any(ord(c)<32 or ord(c)==127 or c=="\\" for c in path)
             and rel.parts[1] in {"tweets","books","documents","clippings","images","websites","transcripts"}
-            and rel.parts[:3]!=("reference","tweets","authors"))
+            and rel.parts[1:3]!=("tweets","authors"))
 
 
 @dataclass(frozen=True)
@@ -392,7 +392,7 @@ class Library:
         content_key = packet_fingerprint(packet)
         adoption_binding=None
         if adoption is not None:
-            if (not actor.can_manage_identity or actor.id!="local-owner" or request.resave_of is not None
+            if (not actor.can_manage_identity or actor.id!="local-owner" or request.collection!="reference" or request.resave_of is not None
                     or acquisition_binding is not None or not packet.provenance.producer.startswith("legacy-ingest-")
                     or not legacy_owned_path(storage_key(self.db, request.collection),adoption.markdown_path)
                     or PurePosixPath(adoption.markdown_path).suffix.lower()!=".md"

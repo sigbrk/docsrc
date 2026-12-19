@@ -175,6 +175,7 @@ def parser() -> argparse.ArgumentParser:
     split.add_argument("--new-name", metavar="DISPLAY_NAME", help="display name for the standalone copy")
     split.add_argument("--server-transfer", action="store_true",
                        help="prepare a UUID collection and transfer bundle in the installation's private workspace")
+    split.add_argument("--vault-folder", help="name of the server collection folder under library/")
     split_mode = split.add_mutually_exclusive_group(required=True)
     split_mode.add_argument("--plan", action="store_true", help="preview selection without creating files")
     split_mode.add_argument("--confirm", metavar="SELECTION_DIGEST", help="create the reviewed selection while Docsrc is stopped")
@@ -1219,7 +1220,8 @@ def main(argv: list[str] | None = None) -> int:
             if args.destination is not None:
                 raise ValueError("collection split operates on a local installation")
             options = {"include_native": not args.no_native, "include_legacy": args.include_legacy,
-                       "authors": tuple(args.include_legacy_author), "new_name": args.new_name}
+                       "authors": tuple(args.include_legacy_author), "new_name": args.new_name,
+                       "vault_folder": args.vault_folder}
             if args.plan:
                 if args.target is not None:
                     raise ValueError("supply an output directory only with --confirm")

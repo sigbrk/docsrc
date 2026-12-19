@@ -9434,14 +9434,17 @@ function splitAuthorOptions(){
 function updateSplitCommand(){
   const serverTransfer=field("collection-split-mode").value==="server";
   field("collection-split-folder").hidden=serverTransfer;
+  field("collection-split-vault-folder").hidden=!serverTransfer;
   field("collection-split-server-help").hidden=!serverTransfer;
   const target=field("collection-split-output").value.trim();
+  const vaultFolder=field("collection-split-vault-name").value.trim();
   const plan=splitPreview;
   const command=field("collection-split-command"),copy=field("collection-split-copy");
   let reason="";
   if(!plan)reason=splitPreviewError||"Calculating selection…";
   else if(plan.blockers.length)reason=plan.blockers.join(" · ");
   else if(!plan.documents)reason="Select at least one document.";
+  else if(serverTransfer&&!vaultFolder)reason="Enter a server vault folder name.";
   else if(!serverTransfer&&!target)reason="Enter a new folder for the split.";
   else if(!serverTransfer&&!/^(?:\/|~\/)[^\r\n]*[^/\r\n]\/*$/.test(target))
     reason="Use a full path or a path starting with ~/ and include a new folder name.";
@@ -9453,6 +9456,7 @@ function updateSplitCommand(){
   const quote=value=>"'"+String(value).replaceAll("'","'\\''")+"'";
   const args=["doc","--installation",quote(plan.state_directory),"--collection",quote(plan.collection),
     "collections","split",serverTransfer?"--server-transfer":quote(target)];
+  if(serverTransfer)args.push("--vault-folder",quote(plan.vault_folder));
   if(!plan.include_native)args.push("--no-native");
   if(plan.include_legacy)args.push("--include-legacy");
   if(plan.new_name)args.push("--new-name",quote(plan.new_name));
@@ -9477,12 +9481,15 @@ function queueSplitPreview(){
         authors:[...splitAuthors],
         new_name:field("collection-split-name").value.trim()||null,
         server_transfer:field("collection-split-mode").value==="server",
+        vault_folder:field("collection-split-mode").value==="server"
+          ? field("collection-split-vault-name").value.trim()||null : null,
       });
       if(epoch!==splitEpoch)return;
       splitPreview=plan;
       splitAuthorChoices=plan.legacy_authors;splitAuthorOptions();
       preview.replaceChildren();
       detailList(preview,[["Collection name",plan.display_name||collectionLabel(selectedCollection)],
+        ...(plan.vault_folder?[["Server vault folder","library/"+plan.vault_folder+"/"]]:[]),
         ["Documents in split",formatNumber(plan.documents)],
         ["Legacy documents included",formatNumber(plan.legacy_documents)],
         ["Documents only in archive",formatNumber(plan.archive_only_documents)],
@@ -9527,6 +9534,7 @@ field("collection-split-copy").onclick=async()=>{
   field("collection-split-status").textContent="Command selected. Copy it using your keyboard or browser menu.";
 };
 field("collection-split-output").oninput=updateSplitCommand;
+field("collection-split-vault-name").oninput=queueSplitPreview;
 field("collection-split-mode").onchange=queueSplitPreview;
 field("collection-split-name").oninput=queueSplitPreview;
 function addSplitAuthor(showError=false){

@@ -383,6 +383,10 @@
 <option value="standalone">Standalone local copy</option>
 </select>
 </div>
+<div id="collection-split-vault-folder" class="form-wide">
+<label>Server vault folder <input id="collection-split-vault-name" type="text" placeholder="finance" maxlength="64" aria-describedby="collection-split-vault-help" autocapitalize="none" spellcheck="false"></label>
+<p id="collection-split-vault-help" class="muted">Choose a folder name such as <code>finance</code> or <code>biology</code>. Docsrc puts the collection in <code>library/&lt;folder&gt;/</code> on the server.</p>
+</div>
 <div id="collection-split-folder" class="form-wide" hidden>
 <label>New folder for the split <input id="collection-split-output" type="text" placeholder="~/Documents/research-split" aria-describedby="collection-split-output-help"></label>
 <p id="collection-split-output-help" class="muted">Enter the full path to a new folder, such as <code>~/Documents/research-split</code>. Leave that folder uncreated. Docsrc creates it with <code>library/</code> for the vault and <code>state/</code> for the database and private state.</p>

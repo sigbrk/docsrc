@@ -19,7 +19,9 @@ from .collection_transfer import (
     SCOPE, _check_quiescent, _check_registry, _check_tables, _copy_files,
     _owned_files, _roots, _verify_files,
 )
-from .collections import collection_name, local_collection_actor, normalize_collection_name, rename_collection, storage_key
+from .collections import (
+    collection_name, local_collection_actor, normalize_collection_name, rename_collection, storage_key, validate_vault_folder,
+)
 from .commands import Actor, Conflict, CoreError, IntegrityError
 from .deletion import _blockers
 from .filesystem import checked_dir, fsync_dir, write_new
@@ -46,7 +48,7 @@ SERVER_WORKSPACES = "server-transfers"
 
 def _inventory(library: Library, actor: Actor, collection: str,
                include_native: bool, include_legacy: bool, authors: tuple[str, ...],
-               new_name: str | None, server_transfer: bool) -> tuple[dict, list[str]]:
+               new_name: str | None, server_transfer: bool, vault_folder: str | None) -> tuple[dict, list[str]]:
     actor.require(collection, save=True)
     if not actor.can_manage_identity:
         raise CoreError("collection split requires an owner")
@@ -124,6 +126,10 @@ def _inventory(library: Library, actor: Actor, collection: str,
     selection.update(new_name=name, display_name=display_name)
     if server_transfer:
         selection["server_transfer"] = True
+    if vault_folder is not None:
+        if not server_transfer:
+            raise ValueError("Choose Server transfer bundle to set a vault folder.")
+        selection["vault_folder"] = validate_vault_folder(vault_folder)
     report = {**selection, "documents": len(selected), "legacy_documents": legacy_count,
               "archive_only_documents": len(ignored), "indexed": count, "sources": sources,
               "library_bytes": library_bytes, "blockers": list(dict.fromkeys(blockers))}
@@ -138,8 +144,10 @@ def _inventory(library: Library, actor: Actor, collection: str,
 
 def preview(library: Library, actor: Actor, collection: str, *,
             include_native: bool = True, include_legacy: bool = False,
-            authors: tuple[str, ...] = (), new_name: str | None = None, server_transfer: bool = False) -> dict:
-    report, ignored = _inventory(library, actor, collection, include_native, include_legacy, authors, new_name, server_transfer)
+            authors: tuple[str, ...] = (), new_name: str | None = None, server_transfer: bool = False,
+            vault_folder: str | None = None) -> dict:
+    report, ignored = _inventory(library, actor, collection, include_native, include_legacy, authors,
+                                 new_name, server_transfer, vault_folder)
     db = library.db
     # Project into temporary tables on the existing snapshot. The savepoint
     # discards even a partial projection before the connection can be reused.
@@ -494,7 +502,7 @@ def _split_destination_conflict(output: Path) -> Conflict:
 def create_split(state: Path, collection_name: str | None, output: Path, *,
                  include_native: bool = True, include_legacy: bool = False, authors: tuple[str, ...] = (),
                  new_name: str | None = None, confirmed: str | None = None, progress: Callable[[str], None] | None = None,
-                 server_collection: str | None = None) -> dict:
+                 server_collection: str | None = None, vault_folder: str | None = None) -> dict:
     from .collections import local_installation_actor, select_collection
 
     state, output = normalized_root(state), normalized_root(output)
@@ -520,7 +528,8 @@ def create_split(state: Path, collection_name: str | None, output: Path, *,
         destination = server_collection or collection
         folder_key = storage_key(db, collection)
         library = Library(source, db)
-        report, ignored = _inventory(library, actor, collection, include_native, include_legacy, authors, new_name, server_transfer)
+        report, ignored = _inventory(library, actor, collection, include_native, include_legacy, authors,
+                                     new_name, server_transfer, vault_folder)
         if confirmed is not None and confirmed != report["digest"]:
             raise Conflict("split selection changed; preview it again before creating the copy")
         if report["blockers"]:
@@ -579,6 +588,12 @@ def create_split(state: Path, collection_name: str | None, output: Path, *,
                                  for entry in entries), key=lambda entry: (entry["root"], entry["path"]))
                 if _owned_files(dest_db, destination, _roots(copy)) != (copied, dirs):
                     raise IntegrityError("split file inventory differs from the source selection")
+                if vault_folder is not None and vault_folder != folder_key:
+                    from .split_storage import relocate
+                    announce("Relocating the copied vault folder and its managed links")
+                    relocate(copy, destination, folder_key, vault_folder, copied)
+                    folder_key = vault_folder
+                    copied, dirs = _owned_files(dest_db, destination, _roots(copy))
                 announce("Rebuilding search and verifying the standalone collection")
                 result = Catalog(copy).rebuild(target_actor, destination)
                 if result["issues"]:

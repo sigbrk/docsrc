@@ -12,7 +12,7 @@ from .collection_split import SERVER_WORKSPACES, create_split
 from .collection_transfer import DIGEST, HEX_ID, _open_bundle, _state, commit_transfer, export_transfer, plan_transfer
 from .collections import (
     collection_name, local_collection_actor, local_installation_actor, normalize_collection_name,
-    select_collection, storage_key, validate_collection_id,
+    select_collection, storage_key, validate_collection_id, validate_vault_folder,
 )
 from .commands import Conflict, IntegrityError
 from .filesystem import checked_dir, fsync_dir, read_regular, write_new
@@ -57,14 +57,19 @@ def _read_plan(workspace: Path) -> dict:
 
 def prepare(state: Path, collection: str | None, *, confirmed: str, include_native: bool = True,
             include_legacy: bool = False, authors: tuple[str, ...] = (), new_name: str | None = None,
-            progress: Callable[[str], None] | None = None) -> dict:
+            vault_folder: str | None = None, progress: Callable[[str], None] | None = None) -> dict:
     state = normalized_root(state)
     with open_read_snapshot(state) as (installation, db):
         require_migration_ready(installation)
         source_collection = select_collection(local_installation_actor(db).collections, collection,
                                               library=installation.library, cwd=Path.cwd(), db=db)
     name = normalize_collection_name(new_name) if new_name is not None else None
-    selection = fingerprint([include_native, include_legacy, sorted(set(authors)), name])
+    if vault_folder is not None:
+        validate_vault_folder(vault_folder)
+    options = [include_native, include_legacy, sorted(set(authors)), name]
+    if vault_folder is not None:
+        options.append(vault_folder)
+    selection = fingerprint(options)
     workspace = _workspace(state, confirmed, create=True)
     plan_path = workspace / "selection.json"
     split = workspace / "split"
@@ -94,7 +99,7 @@ def prepare(state: Path, collection: str | None, *, confirmed: str, include_nati
                 fsync_dir(workspace)
             create_split(state, source_collection, split, confirmed=confirmed, include_native=include_native,
                          include_legacy=include_legacy, authors=authors, new_name=new_name,
-                         progress=progress, server_collection=target)
+                         progress=progress, server_collection=target, vault_folder=vault_folder)
         with open_installation(split / "state") as (sender, db):
             library = Library(sender, db)
             actor = local_collection_actor(db, target)

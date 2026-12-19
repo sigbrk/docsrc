@@ -284,7 +284,8 @@ def plan_delete(library: Library, actor: Actor, document_id: str, collection: st
             parts=path_parts(path)
             native=(len(parts)==4 and parts[:3]==(".docsrc","assets",key) and re.fullmatch(
                     re.escape(first["sha256"])+r"(?:\.[a-z0-9]+)?",parts[3]))
-            if not native and not native_asset_path(key,path,first["sha256"]) and not legacy_owned_path(key,path):
+            legacy = (adopted or key == "reference") and legacy_owned_path(key,path)
+            if not native and not native_asset_path(key,path,first["sha256"]) and not legacy:
                 blockers.append("unexpected registered artifact path: "+path)
     # The visible enrichment is owned separately; include it in the same
     # exact confirmation and durable quarantine/purge, not an untracked file.

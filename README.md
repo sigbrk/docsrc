@@ -105,17 +105,17 @@ Collection display names were introduced in registry v29. Upgrade existing insta
 
 ### Prepare a smaller collection for transfer
 
-Use **Settings → Collections → Split collection**. **Server transfer bundle** is the default. Select new documents and any legacy authors to keep, then set **New collection name** or leave it blank to inherit the source name. The tally includes manual and semantic tags, staging and audit records, and the pending consumer deliveries kept in the archive. Stop the source service and run the copied **Server transfer** command on the source computer. Run the same command again to resume an interrupted preparation.
+Use **Settings → Collections → Split collection**. **Server transfer bundle** is the default. Select new documents and any legacy authors to keep. Set **Server vault folder** to a name such as `finance` and set **New collection name** or leave it blank to inherit the source name. The tally includes manual and semantic tags, staging and audit records, and the pending consumer deliveries kept in the archive. Stop the source service and run the copied server transfer command on the source computer. Run the same command again to resume an interrupted preparation.
 
-The prepared bundle contains a new UUID collection. The storage key keeps the existing registered vault paths and note bytes. Selected document and version history, the complete semantic taxonomy (including unused tags), applicable indexing, configured sources, connector checkpoints, staging and admission audit travel with the copy. The old consumer subscriptions, queues and ACKs stay in the original archive. Retained delivery events let a fresh subscription backfill eligible current notes. Host credentials stay local. The original collection is never frozen by this workflow.
+The prepared bundle contains a new UUID collection stored in `library/<folder>/`. Docsrc moves the copied registered files and updates local links to retained files when their targets change. Original files in the source vault stay intact. Selected document and version history, the complete semantic taxonomy (including unused tags), applicable indexing, configured sources, connector checkpoints, staging and admission audit travel with the copy. The old consumer subscriptions, queues and ACKs stay in the original archive. Retained delivery events let a fresh subscription backfill eligible current notes. Host credentials stay local. The original collection is never frozen by this workflow.
 
 Use registry v30 for the source and destination. On the CLI, prepare the bundle with the confirmed selection, then use the ordinary import and activation:
 
 ```sh
 umask 077
 # Source host. Start with --plan to get DIGEST, then use the same filters with --confirm.
-doc --collection reference collections split --server-transfer --new-name "Research Library" --include-legacy-author "author key" --plan
-doc --collection reference collections split --server-transfer --new-name "Research Library" --include-legacy-author "author key" --confirm DIGEST
+doc --collection reference collections split --server-transfer --vault-folder finance --new-name "Research Library" --include-legacy-author "author key" --plan
+doc --collection reference collections split --server-transfer --vault-folder finance --new-name "Research Library" --include-legacy-author "author key" --confirm DIGEST
 # Copy the reported bundle privately to the server and run:
 doc transfer import /private/copied-bundle /private/docsrc-server > handoff.json
 # Copy handoff.json back to the source host and use the reported workspace ID:

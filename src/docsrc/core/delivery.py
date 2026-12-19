@@ -74,6 +74,30 @@ def split_event_digest(row: dict, collection: str) -> str:
     return fingerprint(header)
 
 
+def refresh_split_manifest(db: sqlite3.Connection, collection: str, version: str) -> None:
+    """Rebind copied delivery content after a vault-link rewrite in an unpublished split."""
+    manifest = _manifest(db, version)
+    digest = fingerprint(manifest)
+    for row in db.execute("SELECT * FROM delivery_events WHERE collection=? AND version_id=?",
+                          (collection, version)).fetchall():
+        header = _header(row)
+        accepted = row["accepted_event_id"] or row["id"]
+        promoted = db.execute("SELECT 1 FROM delivery_ext_archived WHERE event_id=?", (accepted,)).fetchone()
+        if promoted:
+            db.execute("UPDATE delivery_ext_archived SET manifest_digest=? WHERE event_id=?", (digest, accepted))
+        else:
+            header.pop("event_digest")
+            header["manifest_digest"] = digest
+            db.execute("UPDATE delivery_events SET manifest_digest=?,event_digest=? WHERE id=?",
+                       (digest, fingerprint(header), row["id"]))
+        if row["kind"] == "accepted":
+            record = _assessment_record(db, collection, accepted)
+            context = record.get("_delivery_context")
+            if context and "archive" in context["digests"]:
+                context["digests"]["archive"] = fingerprint(_with_context(manifest, context["entry"]))
+                _write_assessment(db, collection, accepted, record)
+
+
 def _event(library: Library, collection: str, source: str, version: str, prior_version: str | None,
            kind: str, manifest_digest: str, accepted_event_id: str | None, occurred_at: str) -> dict:
     db = library.db
