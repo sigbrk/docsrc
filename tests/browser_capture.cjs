@@ -262,7 +262,7 @@ async function assertConsumerDeliveryControls(page,cli,root,origin){
   assert.equal((await pull()).event,null);
   await page.evaluate(({source_id,version_id})=>openCapturedDocument(source_id,version_id),saved);
   const card=page.locator('#library-results .library-card[data-source-id="'+saved.source_id+'"]');
-  await card.getByText("Not forwarded",{exact:true}).waitFor();
+  await card.getByText("Not delivered",{exact:true}).waitFor();
   await card.getByRole("button",{name:"Forward",exact:true}).click();
   const dialog=page.getByRole("dialog",{name:"Forward to consumers",exact:true});
   const forward=dialog.getByRole("button",{name:"Forward",exact:true});
@@ -277,7 +277,7 @@ async function assertConsumerDeliveryControls(page,cli,root,origin){
   await dialog.getByRole("checkbox",{name:/Include documents that don’t match/}).check();
   await forward.click();
   await page.locator("#status").getByText("1 queued for delivery.",{exact:true}).waitFor();
-  await card.getByText("Forward queued",{exact:true}).waitFor();
+  await card.getByText("Delivery pending",{exact:true}).waitFor();
   await page.getByRole("button",{name:"Consumers",exact:true}).click();
   const feed=page.locator('#consumer-list>section[data-subscription-id="'+sub.id+'"]');
   const audit=page.getByRole("region",{name:"Consumer audit",exact:true});
@@ -295,7 +295,7 @@ async function assertConsumerDeliveryControls(page,cli,root,origin){
 
   // The earlier search fixture can leave an active Library filter.
   await page.evaluate(({source_id})=>openCapturedDocument(source_id,null),saved);
-  await card.getByText("Forwarded",{exact:true}).waitFor();
+  await card.getByText("Delivered",{exact:true}).waitFor();
   const title=await card.locator(".source-title h3").textContent();
   const mark=card.getByRole("button",{name:"Bookmark "+title,exact:true});
   const unmark=card.getByRole("button",{name:"Remove bookmark "+title,exact:true});
@@ -475,6 +475,16 @@ async function assertArchiveHttpInspector(page,publication){
     assert.equal(await page.locator("#overview .overview-chart").count(),3);
     assert.match(await page.locator("#overview .overview-health").innerText(),/No operational alerts/);
     const intake=page.locator("#overview .overview-chart").first();
+    assert.equal(await intake.locator(".overview-chart-column").count(),0);
+    assert.match(await intake.innerText(),/No activity in the last 24 hours/);
+    const overviewActivityPath="**/collections/reference/overview*";
+    await page.route(overviewActivityPath,async route=>{
+      const response=await route.fetch();
+      const data=await response.json();
+      Object.assign(data.activity.buckets[0],{discovered:1,accepted:1,acknowledged:1,indexed:1});
+      await route.fulfill({response,json:data});
+    });
+    await page.evaluate(()=>overview());
     assert.equal(await intake.locator(".overview-chart-column").count(),24);
     // Changing the period updates all activity series, not current backlog.
     for(const [label,slots] of [["7d",7],["30d",30],["24h",24]]){
@@ -505,10 +515,23 @@ async function assertArchiveHttpInspector(page,publication){
     assert.equal(await recovery.getAttribute("open"),"");
     assert.equal(await intake.locator('.overview-chart-column[aria-pressed="true"]').getAttribute("data-bucket"),"22");
     await recovery.locator("summary").click();
+    await page.unroute(overviewActivityPath);
+    await page.locator("#overview-capture").press("Enter");
+    assert.equal(await page.evaluate(()=>document.activeElement.id),"content");
+    await page.getByRole("link",{name:"Docsrc overview",exact:true}).click();
     await page.getByLabel("Appearance",{exact:true}).selectOption("dark");
     assert.equal(await page.locator("html").getAttribute("data-theme"),"dark");
     await page.setViewportSize({width:390,height:844});
     assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth+1));
+    await page.getByRole("button",{name:"All sections",exact:true}).click();
+    await page.locator('#dashboard-nav [data-panel="connectors-page"]').click();
+    assert.equal(await page.locator("#page-label").textContent(),"Connectors");
+    assert.equal(await page.locator("#dashboard-nav").isHidden(),true);
+    assert.equal(await page.evaluate(()=>document.activeElement.textContent),"Source connectors");
+    await page.getByRole("button",{name:"All sections",exact:true}).click();
+    assert.equal(await page.locator('#dashboard-nav [aria-current="page"]').textContent(),"Connectors");
+    await page.keyboard.press("Escape");
+    assert.equal(await page.locator("#dashboard-nav").isHidden(),true);
     await page.setViewportSize({width:1280,height:900});
     assert.equal(await page.locator("#collection-picker").isVisible(),false);
     // Force the client past its renewal deadline, then check renewal with
@@ -2250,6 +2273,7 @@ async function assertArchiveHttpInspector(page,publication){
     await page.locator("#capture-feedback").getByRole("button",{name:"Open staging",exact:true}).click();
     const staged=page.locator("#results .stage-card").first();
     await staged.locator(".rendered-markdown").filter({hasText:"A staged browser input"}).waitFor();
+    assert.match(await staged.locator(".stage-card-heading h3").textContent(),/A staged browser input/);
     await page.locator("#staging-nav-count").filter({hasText:/^1$/}).waitFor();
     assert.equal(await staged.locator(".rendered-markdown").count(),1);
     assert.equal(await staged.getByRole("button",{name:/Read acquired content/}).count(),0);
@@ -2946,6 +2970,7 @@ async function assertArchiveHttpInspector(page,publication){
     await tagTree.getByRole("button",{name:"Select tag batch-delete-fixture",exact:true}).waitFor({state:"detached"});
     await page.locator("#library-all-tags .library-tag-count").filter({hasText:/^0$/}).waitFor();
     await page.locator('[data-library-tab="sources"]').click();
+    await page.locator("#library-filter-options summary").click();
     await page.locator("#library-source-tag-origin").selectOption("semantic");
     await page.locator("#library-results").filter({hasText:"No matching saved documents."}).waitFor();
     await page.locator("#library-source-tag-origin").selectOption("all");
@@ -2991,6 +3016,8 @@ async function assertArchiveHttpInspector(page,publication){
     assert.equal(await tagTree.getByRole("button",{name:"Select tag updated-batch-fixture",exact:true}).locator(".library-tag-count").textContent(),"1");
     assert.equal(cli("--collection","biology","library","list").length,4);
     await page.locator('[data-library-tab="sources"]').click();
+    const libraryFilters=page.locator("#library-filter-options");
+    if(await libraryFilters.getAttribute("open")===null)await libraryFilters.locator("summary").click();
     await page.locator("#library-tag").fill("");
     await page.locator("#library-keyword").fill("batch");
     await page.locator("#library-filters").getByRole("button",{name:"Search",exact:true}).click();
@@ -3218,6 +3245,7 @@ async function assertArchiveHttpInspector(page,publication){
       assert.equal(imagePosts,1);
       assert.equal(await tweet.getByRole("button",{name:"Save + media",exact:true}).count(),1);
       assert.equal(await missing.getByRole("button",{name:"Save + media",exact:true}).count(),0);
+      await missing.locator(".stage-forwarding summary").click();
       await missing.locator("footer").getByRole("button",{name:"Forward",exact:true}).click();
       const failure=missing.locator(".stage-action-feedback");
       await failure.getByText(/Acquisition was interrupted/).waitFor();
@@ -3225,9 +3253,11 @@ async function assertArchiveHttpInspector(page,publication){
       assert.equal(await missing.locator("footer").getByRole("button",{name:"Forward",exact:true}).isDisabled(),true);
       assert.equal(await missing.getByRole("checkbox").isDisabled(),true);
       await failure.getByRole("button",{name:"Refresh item",exact:true}).click();
+      await missing.locator(".stage-forwarding:not([open]) summary").click();
       await missing.locator("footer").getByRole("button",{name:"Forward",exact:true}).click();
       await missing.waitFor({state:"detached"});
       assert.equal(forwarded,true);
+      await tweet.locator(".stage-forwarding summary").click();
       assert.equal(await tweet.locator("footer").getByRole("button",{name:"Save & forward",exact:true}).count(),1);
       assert.ok(!(await tweet.getByRole("button",{name:"Set aside",exact:true}).getAttribute("class")||"").includes("quiet"));
       assert.equal(await tweet.getByRole("button",{name:"Review "+"a".repeat(32),exact:true}).count(),0);
@@ -3303,10 +3333,13 @@ async function assertArchiveHttpInspector(page,publication){
       await page.locator('#library-author-options option[value="Fixture Writer"]').waitFor({state:"attached"});
       assert.equal(await page.locator('#library-author-options option[value="Fixture Writer"]').count(),1);
       assert.match(await page.locator('#library-author-options option[value="Fixture Writer"]').textContent(),/Former byline/);
+      await page.locator("#library-filter-options summary").click();
       await page.locator("#library-author").fill("Former byline");
       const aliasRequest=page.waitForRequest(request=>request.url().endsWith("/library/search"));
       await page.locator("#library-filters").getByRole("button",{name:"Search",exact:true}).click();
       assert.deepEqual((await aliasRequest).postDataJSON().author,["Fixture Writer"]);
+      await page.locator("#library-filter-options[open]").waitFor({state:"detached"});
+      await page.locator("#library-filter-options summary").click();
       await page.locator("#library-kind").selectOption("file:.pdf");
       await page.locator("#library-filters").getByRole("button",{name:"Search",exact:true}).click();
       await waitUntil(()=>libraryKinds.some(k=>k?.includes("file:.pdf")),"original file type filter");

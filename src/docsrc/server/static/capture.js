@@ -456,8 +456,14 @@ function reconcileNavigationSoon(){
 }
 function clearNavigationCounts(){
   navigationStagingConfirmed=null;
-  for(const id of ["staging-nav-count","library-nav-count"]){
-    const el=field(id);el.hidden=true;el.textContent="";el.removeAttribute("title");
+  for(const section of ["staging","library"]){
+    setNavigationCount(section,"",0,"");
+  }
+}
+function setNavigationCount(section,label,count,title){
+  for(const location of ["nav","shortcut"]){
+    const el=field(section+"-"+location+"-count");
+    el.textContent=label;el.hidden=!count;el.title=title;
   }
 }
 function pendingNavigationDiscards(){
@@ -466,9 +472,9 @@ function pendingNavigationDiscards(){
 function renderNavigationStaging(){
   if(navigationStagingConfirmed===null||navigationCountCollection!==selectedCollection)return null;
   const pending=pendingNavigationDiscards().filter(entry=>entry.inbox).length;
-  const n=Math.max(0,navigationStagingConfirmed-pending),el=field("staging-nav-count");
-  el.textContent=formatNumber(n);el.hidden=n===0;
-  el.title=formatNumber(n)+" inbox candidates (ignores search filters"+(pending?"; excludes "+formatNumber(pending)+" pending discards":"")+")";
+  const n=Math.max(0,navigationStagingConfirmed-pending);
+  setNavigationCount("staging",formatNumber(n),n,
+    formatNumber(n)+" inbox candidates (ignores search filters"+(pending?"; excludes "+formatNumber(pending)+" pending discards":"")+")");
   return n;
 }
 function projectStageDiscards(job){
@@ -516,8 +522,7 @@ async function refreshNavigationCounts(force=false){
       }
     }
     if(Number.isSafeInteger(counts.library)&&counts.library>=0){
-      const el=field("library-nav-count");el.textContent=compactCount(counts.library);
-      el.title=formatNumber(counts.library)+" active documents";el.hidden=counts.library===0;
+      setNavigationCount("library",compactCount(counts.library),counts.library,formatNumber(counts.library)+" active documents");
     }
     const displayed=renderNavigationStaging();
     return displayed===null?counts:{...counts,staging:displayed};
@@ -822,13 +827,18 @@ const overviewIntakeSeries=[
   {key:"not-admitted",label:"Duplicates / suppressed",value:b=>b.not_admitted},
   {key:"other",label:"Other / unresolved",value:b=>b.unaccepted},
 ];
-function renderOverviewChart(parent,pulse,key,title,series,unit,{compact=false}={}){
+function renderOverviewChart(parent,pulse,key,title,series,unit,{compact=false,collapseEmpty=false}={}){
   const buckets=pulse.buckets,chart=append(parent,"div","");chart.className="overview-chart";
   if(compact)chart.classList.add("overview-chart-compact");
   const header=append(chart,"div","");header.className="overview-chart-heading";
   append(header,"h4",title);quietText(header,unit+" / "+(pulse.bucket_seconds===3600?"hour":"day"));
   const values=buckets.map(b=>series.map(s=>s.value(b)||0));
   const peak=Math.max(0,...values.map(v=>v.reduce((a,n)=>a+n,0)));
+  if(!peak&&collapseEmpty){
+    chart.classList.add("overview-chart-empty");
+    quietText(chart,"No activity in the last "+(pulse.days===1?"24 hours":pulse.days+" days")+".");
+    return;
+  }
   // Use a round integer scale without implying activity where there is none.
   const magnitude=10**Math.floor(Math.log10(Math.max(1,peak)));
   const max=Math.max(2,Math.ceil(peak/magnitude)*magnitude);
@@ -872,7 +882,6 @@ function renderOverviewChart(parent,pulse,key,title,series,unit,{compact=false}=
     columns.forEach((column,index)=>{column.setAttribute("aria-pressed",String(i===index));column.tabIndex=i===index?0:-1;});
     detail.textContent=(i===buckets.length-1?"Current slot · ":"")+slotLabel(buckets[i])+" · "+series.map((s,j)=>formatNumber(values[i][j])+" "+s.label.toLowerCase()).join(" · ");
   }
-  if(!peak)chart.classList.add("overview-chart-empty");
   select(selected);
 }
 function activityPeriods(header,selected,onPeriod,includeLifetime=false){
@@ -888,21 +897,22 @@ function renderIntakeActivity(panel,pulse,chartKey,showPending=false){
   const waiting=pulse.connectors.reduce((s,c)=>s+c.awaiting_intake,0),captions=pulse.connectors.reduce((s,c)=>s+c.waiting_captions,0);
   const counts=countsRow(panel,{discovered,classified:sum("classified"),accepted,
     rejected:sum("set_aside")+sum("discarded")+sum("evicted"),saved:sum("saved_only")+both,forwarded:sum("forwarded_only")+both,
-    ...(showPending?{awaiting_intake:waiting}:{})},{rejected:"Set aside / discarded",awaiting_intake:"Awaiting intake"});
+    ...(showPending?{awaiting_intake:waiting}:{})},{rejected:"Set aside / discarded",awaiting_intake:"Awaiting intake",forwarded:"Approved for forwarding"});
   counts.classList.add("overview-intake-strip");
   const metric=(key,caption)=>append(counts.querySelector('[data-metric="'+key+'"]'),"span",caption);
   metric("discovered","Settled revisions");metric("classified","Retained assessments");metric("accepted",discovered?Math.round(100*accepted/discovered)+"% of discovered":"No discoveries");
   counts.querySelector('[data-metric="accepted"] strong').classList.add("good-text");
-  metric("saved","Archived");metric("forwarded","Delivery approved");
+  metric("saved","Archived");
   if(showPending){
     metric("awaiting_intake","Current backlog");
     if(waiting)counts.querySelector('[data-metric="awaiting_intake"] strong').classList.add("warning-text");
   }
   counts.querySelector('[data-metric="classified"]').title="Unique settled revisions with a retained completed model assessment, including assessed staging retries. Bypassed or failed inference is not classified.";
-  counts.querySelector('[data-metric="forwarded"]').title="Admission or approval for delivery, not consumer acknowledgment. Saved and forwarded overlap.";
-  renderOverviewChart(panel,pulse,chartKey,"Discovery activity",overviewIntakeSeries,"Revisions");
+  counts.querySelector('[data-metric="forwarded"]').title="Includes automatic and manual approval. Some approved documents are also saved.";
+  renderOverviewChart(panel,pulse,chartKey,"Discovery activity",overviewIntakeSeries,"Revisions",{collapseEmpty:!showPending});
   const section=statSection(panel,"Accepted breakdown",{secondary:true});
-  countsRow(section,{saved_only:sum("saved_only"),saved_and_forwarded:both,forwarded_only:sum("forwarded_only")},{saved_and_forwarded:"Saved & forwarded"});
+  countsRow(section,{saved_only:sum("saved_only"),saved_and_forwarded:both,forwarded_only:sum("forwarded_only")},
+    {saved_and_forwarded:"Saved & approved for forwarding",forwarded_only:"Approved for forwarding only"});
   if((!showPending&&waiting)||captions)quietText(panel,[!showPending&&waiting?formatNumber(waiting)+" awaiting intake now":null,captions?formatNumber(captions)+" waiting for captions/replay now":null].filter(Boolean).join(" · ")+" (not yet in settled history)");
 }
 function renderCollectionReliability(panel,pulse,chartKey,showPending=false){
@@ -972,7 +982,7 @@ function renderOverviewConsumers(parent,pulse,now){
   const counts=countsRow(panel,{acknowledged:overviewSum(pulse.buckets,"acknowledged"),pending:active.reduce((n,c)=>n+(c.counts.pending||0),0),leased:active.reduce((n,c)=>n+(c.counts.leased||0),0)},
     {acknowledged:"Acknowledged · "+(pulse.days===1?"24h":pulse.days+"d"),pending:"Pending now",leased:"In progress"});
   counts.classList.add("overview-secondary-strip");
-  renderOverviewChart(panel,pulse,"acked","ACK activity",[{key:"accepted",label:"Acknowledged",value:b=>b.acknowledged}],"Deliveries",{compact:true});
+  renderOverviewChart(panel,pulse,"acked","ACK activity",[{key:"accepted",label:"Acknowledged",value:b=>b.acknowledged}],"Deliveries",{compact:true,collapseEmpty:true});
   for(const consumer of active){
     const row=append(panel,"div","");row.className="overview-consumer-row";
     const left=append(row,"div",""),title=append(left,"div","");title.className="status-title";append(title,"h4",consumer.name);badge(title,consumer.state);
@@ -995,7 +1005,7 @@ function renderOverviewIndex(parent,index,pulse,now){
   quietText(panel,formatNumber(index.unindexed)+" unindexed · "+formatNumber(index.partial_sources)+" partial · "+formatNumber(index.pending_publication)+" awaiting publication");
   const stats=countsRow(panel,{indexed:overviewSum(pulse.buckets,"indexed"),pending_tag_reviews:index.pending_review_documents,topics:index.topics},
     {indexed:"Indexed · "+(pulse.days===1?"24h":pulse.days+"d")});stats.classList.add("overview-secondary-strip");
-  renderOverviewChart(panel,pulse,"indexed","Indexing activity",indexedActivitySeries,"Document passes",{compact:true});
+  renderOverviewChart(panel,pulse,"indexed","Indexing activity",indexedActivitySeries,"Document passes",{compact:true,collapseEmpty:true});
   quietText(panel,"Last successful classification job: "+overviewAge(pulse.last_indexed_batch,now)+(schedule?.enabled?" · Next check: "+overviewDue(schedule.due_at,now):""));
   if(index.pending_review_documents||index.provisional_topics){
     const actions=panelActions(panel);quietText(actions,formatNumber(index.provisional_topics)+" provisional topics");
@@ -1010,7 +1020,19 @@ function renderOverview(data){
   delete root.dataset.stale;
   const detailsOpen=root.querySelector('[data-scroll-key="overview-recovery"]')?.open||false;
   preserveViewport(()=>{
-    root.replaceChildren();renderOverviewHealth(root,data,now);renderOverviewIntake(root,pulse);
+    root.replaceChildren();renderOverviewHealth(root,data,now);
+    if(data.staging.inbox_items){
+      const inbox=append(root,"section","");inbox.className="card overview-review";
+      const count=data.staging.inbox_items;
+      append(inbox,"h3",formatNumber(count)+(count===1?" item":" items")+" in the staging inbox");
+      const review=button(inbox,"Review staging",()=>{
+        setStageView("inbox");
+        resetStageFilters();
+        return showPage("staging-page");
+      },"quiet");
+      review.dataset.overviewFocus="review-inbox";
+    }
+    renderOverviewIntake(root,pulse);
     const {panel:bookmarks}=overviewPanel(root,"bookmarks","Bookmarks",["View bookmarks",()=>{
       activeLibraryTab="bookmarks";return showPage("library-page");
     }]);
@@ -1024,7 +1046,7 @@ function renderOverview(data){
     const automation=append(root,"div","");automation.className="overview-grid";
     renderOverviewConsumers(automation,pulse,now);renderOverviewIndex(automation,index,pulse,now);
     const workspace=append(root,"div","");workspace.className="overview-grid";
-    const {panel:capacity,identity}=overviewPanel(workspace,"staging","Private staging",["Review staging",()=>showPage("staging-page")]);
+    const {panel:capacity,identity}=overviewPanel(workspace,"staging","Private staging");
     badge(identity,formatNumber(data.staging.inbox_items)+" inbox",data.staging.backpressure?"warn":"neutral");
     meter(capacity,"Retained items",data.staging.items,data.staging.max_items);
     const breakdown=retainedCapacityBreakdown(data.staging);if(breakdown)quietText(capacity,breakdown);
@@ -1477,6 +1499,8 @@ async function connected(session) {
   field("collection-picker").hidden=available.length===1;
   field("current-collection").hidden=available.length!==1;
   field("dashboard-nav").hidden=!selectedCollection;
+  field("dashboard-shortcuts").hidden=!selectedCollection;
+  field("skip-dashboard").hidden=!selectedCollection;
   field("dest").replaceChildren(...(selectedCollection?[new Option(selectedCollection,selectedCollection)]:[]));
   refreshCollectionLabels();
   field("capture").hidden=!selectedCollection;
@@ -1499,7 +1523,7 @@ async function connected(session) {
       sortField.value=stageSort;
       if(route.has("stage"))setStageView(route.get("stage"));
     }
-    restorePendingActions();await showPage(activePage);
+    restorePendingActions();await showPage(activePage,{focus:false});
   }
   else {
     for(const p of document.querySelectorAll(".dashboard-page"))p.hidden=true;
@@ -1529,7 +1553,7 @@ function rememberNavigation() {
   }
   history.replaceState(null,"","#"+route.toString());
 }
-async function showPage(page) {
+async function showPage(page,{focus=true,captureInput=false}={}) {
   if(!selectedCollection)return;
   if(libraryBatchBusy||stageActionBusy)throw Error("Finish the batch operation before navigating.");
   closeSourceMenu();
@@ -1541,12 +1565,22 @@ async function showPage(page) {
   }
   cancelIndexConfirmation();activePage=page;rememberNavigation();
   for(const p of document.querySelectorAll(".dashboard-page"))p.hidden=p.id!==page;
-  for(const b of document.querySelectorAll("[data-panel]")){
+  for(const b of document.querySelectorAll("#dashboard-nav [data-panel]")){
     const current=b.dataset.panel===page;b.setAttribute("aria-pressed",String(current));
     if(current){b.setAttribute("aria-current","page");field("page-label").textContent=b.querySelector("span").textContent.trim();}
     else b.removeAttribute("aria-current");
   }
+  for(const b of field("dashboard-shortcuts").querySelectorAll("[data-shortcut]")){
+    if(b.dataset.shortcut===page)b.setAttribute("aria-current","page");
+    else b.removeAttribute("aria-current");
+  }
+  field("section-picker").setAttribute("aria-expanded","false");
   window.scrollTo({top:0,behavior:"auto"});
+  if(focus){
+    const heading=field(page).querySelector("h2");
+    heading.tabIndex=-1;
+    (captureInput&&!field("capture").hidden?field("content"):heading).focus({preventScroll:true});
+  }
   void refreshNavigationCounts();
   if(page==="overview-page")await overview();
   else if(page==="capture-page")await captures();
@@ -1566,11 +1600,25 @@ async function showPage(page) {
   else if(page==="operations-page")await operations();
 }
 for(const b of document.querySelectorAll("[data-panel]"))b.onclick=report(()=>showPage(b.dataset.panel));
+for(const b of document.querySelectorAll("[data-shortcut]"))b.onclick=report(()=>showPage(b.dataset.shortcut));
+field("section-picker").onclick=()=>{
+  const picker=field("section-picker");
+  picker.setAttribute("aria-expanded",String(picker.getAttribute("aria-expanded")!=="true"));
+};
+field("section-picker").closest(".sidebar").addEventListener("keydown",event=>{
+  const picker=field("section-picker");
+  if(event.key==="Escape"&&picker.getAttribute("aria-expanded")==="true"){
+    event.preventDefault();picker.setAttribute("aria-expanded","false");picker.focus();
+  }
+});
+field("skip-dashboard").onclick=event=>{
+  event.preventDefault();field("dashboard-content").focus();
+};
 field("brand-home").onclick=event=>{
   if(event.metaKey||event.ctrlKey||event.shiftKey||event.altKey)return;
   return report(()=>showPage("overview-page"))(event);
 };
-field("overview-capture").onclick=report(()=>showPage("capture-page"));
+field("overview-capture").onclick=report(()=>showPage("capture-page",{captureInput:true}));
 field("dismiss-status").onclick=()=>preserveViewport(()=>{
   if(field("notice").contains(document.activeElement))document.activeElement.blur();
   field("status").textContent="";field("notice").classList.remove("error");
@@ -4991,7 +5039,7 @@ function receiptPresentation(receipt){
     }[item.delivery_state]||"unavailable");
     return {title,detail:"See consumer delivery history.",tone,busy:false};
   }
-  if(d.stage_state==="forwarded")return {title:"Delivery approved",detail:"Review is complete. Check Staging or Consumers for delivery receipts.",tone:"info",busy:false};
+  if(d.stage_state==="forwarded")return {title:"Approved for forwarding",detail:"Review is complete. Check Staging or Consumers for delivery receipts.",tone:"info",busy:false};
   if(item.reference_state==="saved"&&item.native_commit_verified)return {
     title:item.already_saved?"Already in library":"Saved to library",
     detail:[d.title,item.coverage?"Coverage: "+humanLabel(item.coverage):null].filter(Boolean).join(" · "),
@@ -5244,6 +5292,19 @@ function matchCount(id,total){
   const label=Number.isSafeInteger(total)?formatNumber(total)+" matching "+(total===1?"result":"results"):"";
   if(field(id).textContent!==label)field(id).textContent=label;
 }
+function appliedQueueFilters(prefix,values){
+  const row=field(prefix+"-applied"),text=values.filter(Boolean).join(" · ");
+  row.hidden=!text;
+  if(row.firstElementChild.textContent!==text)row.firstElementChild.textContent=text;
+}
+function selectedOption(id,value=field(id).value){
+  return [...field(id).options].find(option=>option.value===value)?.textContent||humanLabel(value.replace(/^file:/,""));
+}
+function closeQueueFilters(prefix){
+  const details=field(prefix+"-filter-options");
+  if(details.contains(document.activeElement))details.querySelector("summary").focus({preventScroll:true});
+  details.open=false;
+}
 function syncStagePagination(){
   const sentinel=field("stage-sentinel"),status=field("stage-pagination-status");
   sentinel.hidden=stageNext===null;
@@ -5285,8 +5346,10 @@ function syncStageSelection(){
   field("stage-selection").hidden=stageView==="audit";
   for(const id of ["stage-select-all","stage-clear-selection","stage-refresh"])
     field(id).disabled=(id==="stage-refresh"?stageActionBusy:stageBusy())||stageListBusy||id==="stage-clear-selection"&&!selectedStage.size;
+  field("stage-clear-selection").hidden=!selectedStage.size;
   field("stage-sort").disabled=stageActionBusy;
   field("stage-source-clear").disabled=stageBusy();
+  field("stage-clear-filters").disabled=stageBusy();
   syncStageClassification();
   updateBulk();
   if(!stageActionBusy&&!stageListBusy)requestAnimationFrame(maybeLoadMoreStage);
@@ -5320,7 +5383,7 @@ function setStageView(view){
   for(const tab of document.querySelectorAll("[data-stage-view]"))
     tab.setAttribute("aria-pressed",String(tab.dataset.stageView===view));
   field("stage-view-description").textContent={
-    inbox:"Review incoming sources. Items you set aside are kept privately in the Set aside tab.",
+    inbox:"",
     filtered:"These items are retained privately, not saved. Automatically filtered items expire according to recovery settings (14 days by default). Restore to inbox to review them, or select their text as rubric examples from the author editor.",
     all:"All staging candidates, including approved and discarded history.",
     audit:"Classifier decisions, review feedback and consumer delivery status."
@@ -5333,6 +5396,7 @@ function setStageView(view){
     stageGeneration++;stagePending=false;stageOffset=0;
     selectedStage.clear();stageFooterResize.disconnect();stageCards.clear();syncStageSelection();
     field("results").replaceChildren();resetStagePagination();field("staging-capacity").textContent="";
+    appliedQueueFilters("stage",[]);
   }
 }
 function awaitingAcquisition(item){
@@ -5772,13 +5836,13 @@ function stageCard(item){
   if(["inbox","filtered"].includes(item.state)&&!awaitingAcquisition(item)){
     const selection=append(head,"label","");selection.className="stage-select";
     const check=append(selection,"input","");check.type="checkbox";check.checked=selectedStage.has(item.candidate_id);
-    check.setAttribute("aria-label","Select "+item.candidate_id);
     check.onchange=()=>{if(check.checked)selectedStage.set(item.candidate_id,item);else selectedStage.delete(item.candidate_id);syncStageSelection();};
   }else head.classList.add("no-selection");
   const main=append(head,"div","");main.className="stage-card-heading";
   const tweet=item.tweet_preview;
   const title=tweet?[tweet.author,"@"+tweet.handle].filter(Boolean).join(" · "):
     item.outputs?.[0]?.metadata?.title||item.input?.locator||item.input?.file?.name||"Staged source";
+  head.querySelector("input")?.setAttribute("aria-label","Select "+title);
   const titleRow=sourceTitle(main,title,tweet&&(tweet.reply_to||tweet.is_reply)?["Reply"]:[]);
   stageStatus(titleRow,item,main);
   if(item.waiting_capacity_blocked)badge(titleRow,"Waiting limit reached","warn").title=
@@ -5788,6 +5852,7 @@ function stageCard(item){
     badge(titleRow,"Likely paid preview","warn").title="Substack public RSS ended with a link to read the rest. Access is not verified.";
   else if(item.outputs?.some(output=>output.metadata?.tags?.includes("substack/subscriber-acquired")))
     badge(titleRow,"Subscriber article","neutral").title="Substack returned a subscriber body; full text coverage is not yet verified.";
+  if(item.forwarding_approved&&!item.delivery)badge(titleRow,"Approved for forwarding","neutral");
   deliveryBadges(titleRow,item.delivery,item.forwarding_approved||item.state==="forwarded");
   if(item.archival_review_requested||item.forwarding_approved)archivalReviewBadge(titleRow,item.archival_review_resolved);
   const count=item.output_count>1?item.output_count+" documents":null;
@@ -5834,7 +5899,9 @@ function auditCard(item){
   const titleRow=sourceTitle(main,title,tweet&&(tweet.reply_to||tweet.is_reply)?["Reply"]:[]);
   if(item.manual_review&&item.correction?.action==="discard")badge(titleRow,"Discarded","danger");
   else if(actions[item.action])badge(titleRow,actions[item.action],item.action==="filtered"?"neutral":"good");
-  deliveryBadges(titleRow,item.delivery,["forwarded","forwarded_review"].includes(item.action)||item.action==="saved"&&item.delivery_allowed);
+  const approved=["forwarded","forwarded_review"].includes(item.action);
+  if(approved&&!item.delivery)badge(titleRow,"Approved for forwarding","neutral");
+  deliveryBadges(titleRow,item.delivery,approved||item.action==="saved"&&item.delivery_allowed);
   if(item.action==="forwarded_review")archivalReviewBadge(titleRow,
     item.archival_review_resolved||item.correction?.action==="save"||item.correction?.discarded_review);
   const detail=["Processed "+shortDate(item.acted_at)];
@@ -5961,6 +6028,15 @@ async function list(offset=0,refresh=false){
       stageTotal=data.total;
       stageUnclassified=!audit&&view==="inbox"&&Number.isSafeInteger(data.unclassified_total)?data.unclassified_total:null;
       matchCount("stage-match-count",data.total);
+      appliedQueueFilters("stage",[
+        stageApplied.query&&"Keyword: "+stageApplied.query,
+        stageApplied.author&&"Author: "+stageApplied.author,
+        stageApplied.kind&&"Type: "+selectedOption("stage-kind",stageApplied.kind),
+        stageSort!=="newest"&&"Sort: "+selectedOption("stage-sort"),
+        audit&&field("classifier-audit-days").selectedIndex>0&&selectedOption("classifier-audit-days"),
+        audit&&field("classifier-audit-outcome").selectedIndex>0&&selectedOption("classifier-audit-outcome")
+      ]);
+      field("staging-capacity-label").textContent=audit?"Audit retention":"Staging capacity";
       if(audit){
         if(!appendPage)panel.replaceChildren();
         const existing=new Set([...panel.children].map(row=>row.dataset.scrollKey));
@@ -6005,7 +6081,10 @@ async function list(offset=0,refresh=false){
     });
     if(!audit){void pumpStageCards();void pumpReplyContexts();}
   }catch(error){
-    if(current()&&!appendPage)field("staging-capacity").textContent="Could not load results. Refresh to retry.";
+    if(current()&&!appendPage){
+      field("staging-capacity-label").textContent="Results unavailable";
+      field("staging-capacity").textContent="Could not load results. Refresh to retry.";
+    }
     throw error;
   }finally{
     if(current()){
@@ -6404,6 +6483,17 @@ async function loadStageCard(card){
     const tweet=item.tweet_preview||item.reply_preview;
     preserveViewport(()=>{
     panel.replaceChildren();
+    const preview=item.outputs?.[0]?.preview;
+    if(!tweet&&card.titleRow.firstElementChild.textContent==="Supplied text"&&typeof preview==="string"){
+      const line=preview.trim().split(/\r?\n/,1)[0].replace(/^#{1,6}\s+/,"").trim();
+      if(line){
+        const chars=Array.from(line);
+        const title=chars.length>100?chars.slice(0,97).join("").trimEnd()+"…":line;
+        card.titleRow.firstElementChild.textContent=title;
+        badge(card.titleRow,"Supplied text","neutral");
+        card.row.querySelector(".stage-select input")?.setAttribute("aria-label","Select "+title);
+      }
+    }
     if(tweet){
       if((tweet.reply_to||tweet.is_reply)&&![...card.titleRow.querySelectorAll(".state-pill")].some(label=>label.textContent==="Reply"))
         badge(card.titleRow,"Reply","neutral");
@@ -6445,7 +6535,6 @@ async function loadStageCard(card){
     }
     if(!valid())return;
     preserveViewport(()=>{
-    append(panel,"hr","").className="stage-source-separator";
     const metadata=collapsible(panel,"Source details & evidence");metadata.classList.add("stage-details");
     const markdown=artifacts.filter(a=>a.label==="Acquired Markdown"||/^Document \d+ Markdown$/.test(a.label));
     if(markdown.length){
@@ -6491,13 +6580,9 @@ async function loadStageCard(card){
         const media=button(primary,"Save + media",()=>runStageAction(card,item,"archive_only","Save + media",requestId(),"all",null));
         media.title="Save to the library with attachments, without initiating delivery.";
       }
-      const forwardLabel=item.forwarding_approved?"Don't save":"Forward";
-      const forward=button(primary,forwardLabel,()=>runStageAction(card,item,"deliver",forwardLabel,requestId(),null,null));
-      forward.title=item.forwarding_approved?"Close this review without sending again or saving to the library.":
-        "Queue for matching consumers without archiving and complete the review. Subscription filters and expiry apply.";
-      if(!item.forwarding_approved){
-        const both=button(primary,"Save & forward",()=>runStageAction(card,item,"save_and_forward","Save & forward",requestId(),null,null));
-        both.title="Save to the library and queue for matching consumers using the source's configured acquisition settings.";
+      if(item.forwarding_approved){
+        const skip=button(primary,"Don't save",()=>runStageAction(card,item,"deliver","Don't save",requestId(),null,null));
+        skip.title="Close this review without sending again or saving to the library.";
       }
       if(item.retrieval==="ready"){
         const recheck=button(metadata,"Recheck version",()=>runStageAction(card,item,"refresh","Recheck version",requestId()),"quiet");
@@ -6516,6 +6601,15 @@ async function loadStageCard(card){
         aside.title="Keep privately in Staging → Set aside; restore to Inbox later.";
       }
       button(secondary,"Discard",()=>runStageAction(card,item,"discard","Discard",requestId()),"danger");
+    }
+    if(ready&&!item.forwarding_approved){
+      const forwarding=append(actions,"details","");forwarding.className="stage-forwarding";
+      append(forwarding,"summary","Forwarding");
+      const choices=append(forwarding,"div","");choices.className="stage-action-group";
+      const forward=button(choices,"Forward",()=>runStageAction(card,item,"deliver","Forward",requestId(),null,null));
+      forward.title="Queue for matching consumers without archiving and complete the review. Subscription filters and expiry apply.";
+      const both=button(choices,"Save & forward",()=>runStageAction(card,item,"save_and_forward","Save & forward",requestId(),null,null));
+      both.title="Save to the library and queue for matching consumers using the source's configured acquisition settings.";
     }
     card.state="loaded";
     });
@@ -6596,6 +6690,19 @@ field("filters").onsubmit=report(async()=>{
   if(stageActionBusy)return;
   stageApplied={query:field("stage-keyword").value.trim(),author:searchAuthor("stage-author"),kind:field("stage-kind").value};
   clearStageSelection();rememberNavigation();await list();
+  if(activePage==="staging-page")closeQueueFilters("stage");
+});
+function resetStageFilters(){
+  stageApplied={query:"",author:"",kind:""};stageSort="newest";
+  for(const id of ["stage-keyword","stage-author","stage-kind"])field(id).value="";
+  field("stage-sort").value=stageSort;
+  for(const id of ["classifier-audit-days","classifier-audit-outcome"])field(id).selectedIndex=0;
+  setMonitoredScope("stage",null);clearStageSelection();
+}
+field("stage-clear-filters").onclick=report(async()=>{
+  if(stageBusy())return;
+  field("stage-keyword").focus({preventScroll:true});
+  resetStageFilters();closeQueueFilters("stage");rememberNavigation();await list();
 });
 field("stage-sort").onchange=report(async()=>{
   if(stageActionBusy){field("stage-sort").value=stageSort;return;}
@@ -6603,7 +6710,9 @@ field("stage-sort").onchange=report(async()=>{
 });
 field("stage-refresh").onclick=report(()=>{if(!stageActionBusy){void refreshSearchSuggestions("stage",selectedCollection);return list(stageOffset,true);}});
 field("stage-select-all").onclick=report(selectAllStage);
-field("stage-clear-selection").onclick=clearStageSelection;
+field("stage-clear-selection").onclick=()=>{
+  clearStageSelection();field("stage-select-all").focus({preventScroll:true});
+};
 field("stage-classify").onclick=report(classifyUnclassified);
 function stageClassificationKey(){return undoScope()+"|"+stageView+"|"+JSON.stringify([stageApplied,stageSourceScope?.id]);}
 function syncStageClassification(){
@@ -6706,7 +6815,7 @@ async function classifyUnclassified(){
     }
     summary=run.classified+" classified · "+run.skipped+" skipped."+
       Object.entries(run.reasons).map(([reason,count])=>" · "+humanLabel(reason)+": "+count).join("")+
-      Object.entries(run.dispositions).map(([state,count])=>" · "+({promoted:"Saved",filtered:"Set aside",transient:"Delivery approved",forwarded_review:"Delivery approved; archival review (Inbox)",staged:"Left in review"}[state]||humanLabel(state))+": "+count).join("");
+      Object.entries(run.dispositions).map(([state,count])=>" · "+({promoted:"Saved",filtered:"Set aside",transient:"Approved for forwarding",forwarded_review:"Approved for forwarding · archival review in Inbox",staged:"Left in review"}[state]||humanLabel(state))+": "+count).join("");
     if(run.processed<run.items.length){
       run.phase="paused";
       summary="Reclassification paused · "+run.processed+" / "+run.items.length+" processed. "+summary;
@@ -6820,7 +6929,8 @@ function syncLibrarySelectionContent(){
   const visible=libraryRows.filter(row=>!undoPending("library:"+row.source_id));
   const selectedHere=visible.filter(row=>librarySelection.has(row.source_id)).length;
   const all=visible.length>0&&selectedHere===visible.length;
-  field("library-bulk").hidden=libraryTagSelecting||libraryWithdrawn||(!libraryRows.length&&!n);
+  field("library-bulk").hidden=libraryTagSelecting||libraryWithdrawn||!n;
+  field("library-select-loaded").hidden=libraryTagSelecting||libraryWithdrawn||!visible.length;
   const master=field("library-select-page");
   master.checked=all;master.indeterminate=selectedHere>0&&!all;
   master.disabled=locked||!visible.length;
@@ -6932,7 +7042,9 @@ field("library-select-page").onchange=report(()=>{
   }
   for(const row of libraryRows)setLibrarySelected(row,checked);
 });
-field("library-clear-selection").onclick=report(clearLibrarySelection);
+field("library-clear-selection").onclick=report(()=>{
+  clearLibrarySelection();field("library-select-page").focus({preventScroll:true});
+});
 function libraryBatchInput(selection){
   return {items:selection.map(({source_id,version_id})=>({source_id,version_id}))};
 }
@@ -7410,6 +7522,14 @@ async function library(offset=0,keepSelection=false,refreshTags=true) {
     const panel=field("library-results"),scrollPosition=appendPage?window.scrollY:null;
     preserveViewport(()=>{
     matchCount("library-match-count",data.total);
+    if(!appendPage)appliedQueueFilters("library",tagMode||bookmarkMode?[]:[
+      filters.query&&"Keyword: "+filters.query,
+      author&&"Author: "+author,
+      filters.tags[0]&&"Tag: "+filters.tags[0],
+      filters.kind[0]&&"Type: "+selectedOption("library-kind"),
+      origin!=="all"&&selectedOption("library-source-tag-origin"),
+      filters.since&&"Since "+filters.since,filters.until&&"Until "+filters.until
+    ]);
     if(!appendPage){
       closeLibraryAction();panel.replaceChildren();libraryRows=[];
     }
@@ -7438,9 +7558,9 @@ async function library(offset=0,keepSelection=false,refreshTags=true) {
 }
 function libraryForwardingLabels(state){
   return {
-    forwarded:["Forwarded","good"],queued:["Forward queued","info"],waiting:["Waiting for consumer","warn"],
-    unforwarded:["Not forwarded","neutral"],unavailable:["Forward unavailable","neutral"]
-  }[state]||["Not forwarded","neutral"];
+    forwarded:["Delivered","info"],queued:["Delivery pending","warn"],waiting:["Waiting for consumer","warn"],
+    unforwarded:["Not delivered","neutral"],unavailable:["Delivery status unavailable","neutral"]
+  }[state]||["Not delivered","neutral"];
 }
 function showLibraryForwardStatus(status,state){
   const [label,tone]=libraryForwardingLabels(state);
@@ -7501,7 +7621,13 @@ function renderLibraryCard(row,origin,historical=false){
   const base="/api/v2/library/"+row.source_id,version=base+"/versions/"+row.version_id;
   if(row.kind!=="book"&&row.preview){
     const body=append(section,"div","");body.className="library-source-body";
-    expandableSource(body,target=>{renderSourceMarkdown(target,row.preview.nodes);if(row.preview.truncated)quietText(target,"Preview limited; download the full Markdown.");});
+    expandableSource(body,target=>{
+      const preview=renderSourceMarkdown(target,row.preview.nodes),first=preview.firstElementChild;
+      const normalized=text=>text.trim().replace(/\s+/g," ");
+      if(first?.matches("h1,h2,h3,h4,h5,h6")&&!first.querySelector("a[href]")&&
+         normalized(first.textContent)===normalized(row.metadata.title))first.remove();
+      if(row.preview.truncated)quietText(target,"Preview limited; download the full Markdown.");
+    });
     renderSourceImages(body,row.preview.images||[],"Saved",
       image=>version+"/image?"+new URLSearchParams({role:image.role,name:image.name}));
   }
@@ -7516,8 +7642,17 @@ function renderLibraryCard(row,origin,historical=false){
   obsidianLink(footer,row);
   return section;
 }
-field("library-filters").onsubmit=report(()=>library());
+field("library-filters").onsubmit=report(async()=>{
+  await library();
+  if(activePage==="library-page")closeQueueFilters("library");
+});
 field("library-source-tag-origin").onchange=report(()=>library());
+field("library-clear-filters").onclick=report(()=>{
+  if(libraryBatchBusy)return;
+  field("library-keyword").focus({preventScroll:true});
+  resetLibraryFilters();closeQueueFilters("library");rememberNavigation();
+  return library();
+});
 field("show-withdrawn").onclick=report(async()=>{
   if(libraryBatchBusy)return;
   if(libraryWithdrawn){await library();return;}
@@ -8870,6 +9005,7 @@ function renderSourceMarkdown(parent,nodes){
     }
   }
   addChildren(body,nodes);parent.append(body);
+  return body;
 }
 function reviewPreviewsVisible(){
   return activePage==="index-page"&&activeIndexTab==="index-review-view"&&
@@ -9591,6 +9727,11 @@ function setMonitoredScope(prefix,scope){
   field(prefix+"-source-scope").hidden=!scope;
   field(prefix+"-source-label").textContent=scope?"Source: "+scope.name:"";
 }
+function resetLibraryFilters(){
+  for(const id of ["library-keyword","library-author","library-kind","library-tag","library-since","library-until"])field(id).value="";
+  field("library-source-tag-origin").value="all";
+  setMonitoredScope("library",null);
+}
 field("library-source-clear").onclick=report(()=>{
   if(libraryBatchBusy)return;
   setMonitoredScope("library",null);rememberNavigation();return library();
@@ -9603,15 +9744,12 @@ async function visitSourceDocuments(item,page){
   if(libraryBatchBusy||stageActionBusy)throw Error("Finish the batch operation before navigating.");
   if(page==="library-page"){
     activeLibraryTab="sources";libraryWithdrawn=false;
-    for(const id of ["library-keyword","library-author","library-kind","library-tag","library-since","library-until"])field(id).value="";
-    field("library-source-tag-origin").value="all";
+    resetLibraryFilters();
     setMonitoredScope("library",{id:item.id,name:sourceDisplayName(item)});
   }else{
-    stageApplied={query:"",author:"",kind:""};
-    for(const id of ["stage-keyword","stage-author","stage-kind"])field(id).value="";
-    stageSort="newest";field("stage-sort").value=stageSort;
+    resetStageFilters();
     setMonitoredScope("stage",{id:item.id,name:sourceDisplayName(item)});
-    setStageView("inbox");clearStageSelection();
+    setStageView("inbox");
   }
   await showPage(page);
 }

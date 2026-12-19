@@ -11,9 +11,16 @@
 <div id="operation-notices" aria-label="Operation notifications"></div></div></div>
 <div id="notification-pages" hidden><button id="notifications-earlier" type="button" class="quiet" aria-controls="notification-scroll">Earlier notifications</button><button id="notifications-later" type="button" class="quiet" aria-controls="notification-scroll">More notifications</button></div></div>
 <section id="dashboard" hidden>
+<a id="skip-dashboard" href="#dashboard-content">Skip to content</a>
 <aside class="sidebar">
 <div class="brand"><a id="brand-home" href="#page=overview-page" aria-label="Docsrc overview"><span class="brand-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3h9l4 4v14H6z M14 3v5h5 M9 12h7 M9 16h7"/></svg></span><span class="brand-name"><strong>Docsrc</strong><span>Research workspace</span></span></a>
+<button id="section-picker" type="button" class="quiet" aria-expanded="false" aria-controls="dashboard-nav">All sections</button>
 <p id="trusted-warning" class="sidebar-notice" title="Anyone who can reach this dashboard has full access." hidden>Full access without sign-in</p></div>
+<nav id="dashboard-shortcuts" aria-label="Quick navigation">
+<button type="button" data-shortcut="capture-page">Capture</button>
+<button type="button" data-shortcut="staging-page">Staging <span id="staging-shortcut-count" class="nav-count" aria-hidden="true" hidden></span></button>
+<button type="button" data-shortcut="library-page">Library <span id="library-shortcut-count" class="nav-count library-count" aria-hidden="true" hidden></span></button>
+</nav>
 <nav id="dashboard-nav" aria-label="Dashboard sections">
 <span class="nav-group">Workspace</span>
 <button type="button" data-panel="overview-page" aria-pressed="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z"/></svg><span>Overview</span></button>
@@ -41,10 +48,10 @@
 </details>
 <label class="theme-label">Theme <select id="theme-select" aria-label="Appearance"><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select></label>
 </div></header>
-<div class="workspace-content">
-<section id="overview-page" class="dashboard-page"><div class="page-heading"><div><p class="eyebrow">Workspace</p><h2>Overview</h2><p id="overview-updated" class="muted" role="status">Loading status…</p></div><button class="primary" type="button" id="overview-capture">New capture</button></div><div id="overview"></div></section>
+<div class="workspace-content" id="dashboard-content" tabindex="-1">
+<section id="overview-page" class="dashboard-page"><div class="page-heading"><div><h2>Overview</h2><p id="overview-updated" class="muted" role="status">Loading status…</p></div><button class="primary" type="button" id="overview-capture">New capture</button></div><div id="overview"></div></section>
 <section id="capture-page" class="dashboard-page" hidden>
-<div class="page-heading"><div><p class="eyebrow">Workspace</p><h2>Capture</h2><p class="muted">Paste a link or text, or attach an image. Save directly or review it first.</p></div></div>
+<div class="page-heading"><h2>Capture</h2></div>
 <form id="capture" class="card capture-form" hidden>
 <label hidden>Destination <select id="dest"></select></label>
 <div id="capture-content"><label for="content">Link or text</label><textarea id="content" rows="5" placeholder="Paste a URL or enter text…" aria-describedby="input-detection"></textarea><p id="input-detection" class="muted" role="status"></p></div>
@@ -65,19 +72,22 @@
 <div id="capture-results" class="rows"></div><button id="capture-next" hidden>Next captures</button>
 </section>
 <section id="staging-page" class="dashboard-page" hidden>
-<div class="page-heading"><div><p class="eyebrow">Workspace</p><h2>Private staging</h2><p class="muted">Approve content to save it in the library, set it aside for later, or discard it permanently.</p></div></div>
+<div class="page-heading"><h2>Private staging</h2></div>
 <form id="filters" class="staging-toolbar">
 <div class="stage-tabs" role="group" aria-label="Staging views">
 <button type="button" data-stage-view="inbox" aria-pressed="true">Inbox</button>
 <button type="button" data-stage-view="filtered" aria-pressed="false">Set aside</button>
 <button type="button" data-stage-view="all" aria-pressed="false">All</button>
 <button type="button" data-stage-view="audit" aria-pressed="false">Classifier audit</button>
-</div><label id="classifier-audit-window" hidden>Period <select id="classifier-audit-days"><option value="1">Last 24 hours</option><option value="7">Last 7 days</option><option value="14">Last 14 days</option><option value="30">Last 30 days</option><option value="">All retained</option></select></label><label id="classifier-audit-outcome-field" hidden>Outcome <select id="classifier-audit-outcome"><option value="all">All outcomes</option><option value="saved_only">Saved only</option><option value="delivered_only">Delivered only</option><option value="saved_and_delivered">Saved &amp; delivered</option><option value="pending">Delivery pending</option><option value="waiting">Waiting for consumer</option><option value="rejected">Set aside / discarded</option><option value="archival_review">Archival review requested</option><option value="undelivered">Expired / cancelled delivery</option><option value="no_offers">No delivery offers</option><option value="corrected">Corrected</option></select></label><button type="button" id="stage-refresh" class="quiet">Refresh</button><span id="staging-capacity" class="muted"></span>
-<div class="staging-search toolbar filter-form">
-<label>Keyword <input id="stage-keyword" maxlength="200" placeholder="Title, URL, tag or post text"></label>
+</div>
+<div class="queue-search">
+<label>Keyword <input id="stage-keyword" type="search" maxlength="200" placeholder="Title, URL, tag or post text"></label>
+<button class="primary" type="submit">Search</button>
+<details id="stage-filter-options" class="queue-filter-options">
+<summary>Filters</summary>
+<div class="toolbar filter-form">
 <label>Author <input id="stage-author" maxlength="200" list="stage-author-options" placeholder="Name or @handle" autocomplete="off"></label>
 <datalist id="stage-author-options"></datalist>
-<div id="stage-source-scope" class="toolbar source-scope" hidden><span id="stage-source-label" class="muted"></span><button type="button" id="stage-source-clear" class="quiet">Clear source</button></div>
 <label>Document type <select id="stage-kind"><option value="">All types</option></select></label>
 <label>Sort by <select id="stage-sort" title="Relevance uses the percentage shown on the card. Confidence uses the lowest confidence across relevance, archival value and time sensitivity. Unclassified items come last when sorting by either.">
 <option value="newest">Newest first</option>
@@ -86,9 +96,20 @@
 <option value="confidence_asc">Confidence ↑ (lowest first)</option>
 <option value="confidence_desc">Confidence ↓ (highest first)</option>
 </select></label>
-<button class="primary" type="submit">Search</button>
+<label id="classifier-audit-window" hidden>Period <select id="classifier-audit-days"><option value="1">Last 24 hours</option><option value="7">Last 7 days</option><option value="14">Last 14 days</option><option value="30">Last 30 days</option><option value="">All retained</option></select></label>
+<label id="classifier-audit-outcome-field" hidden>Outcome <select id="classifier-audit-outcome"><option value="all">All outcomes</option><option value="saved_only">Saved only</option><option value="delivered_only">Delivered only</option><option value="saved_and_delivered">Saved &amp; delivered</option><option value="pending">Delivery pending</option><option value="waiting">Waiting for consumer</option><option value="rejected">Set aside / discarded</option><option value="archival_review">Archival review requested</option><option value="undelivered">Expired / cancelled delivery</option><option value="no_offers">No delivery offers</option><option value="corrected">Corrected</option></select></label>
+<button type="submit" class="quiet">Apply filters</button>
+</div>
+</details>
+</div>
+<div class="queue-summary">
 <span id="stage-match-count" class="muted search-result-count" role="status"></span>
-</div></form><p id="stage-view-description" class="muted">Review incoming documents. Items you set aside are kept privately in the Set aside tab.</p>
+<details class="queue-capacity"><summary id="staging-capacity-label">Staging capacity</summary><p id="staging-capacity" class="muted"></p></details>
+<button type="button" id="stage-refresh" class="quiet">Refresh</button>
+</div>
+<div id="stage-applied" class="queue-applied" hidden><span class="muted"></span><button type="button" id="stage-clear-filters" class="quiet">Clear filters</button></div>
+<div id="stage-source-scope" class="toolbar source-scope" hidden><span id="stage-source-label" class="muted"></span><button type="button" id="stage-source-clear" class="quiet">Clear source</button></div>
+</form><p id="stage-view-description" class="muted"></p>
 <div id="stage-selection" class="toolbar" role="group" aria-label="Staging batch selection">
 <button type="button" id="stage-select-all">Select all matching</button>
 <button type="button" id="stage-clear-selection" class="quiet">Clear selection</button>
@@ -99,7 +120,7 @@
 <div id="results" class="rows staging-rows"></div><div id="stage-sentinel" hidden><p id="stage-pagination-status" class="muted" role="status"></p></div>
 </section>
 <section id="library-page" class="dashboard-page" hidden>
-<p class="eyebrow">Workspace</p><h2>Library</h2><p class="muted">Browse accepted documents, versions, metadata and original evidence.</p>
+<h2>Library</h2>
 <div class="index-nav" role="group" aria-label="Library views">
 <button type="button" data-library-tab="sources" aria-pressed="true">Documents</button>
 <button type="button" data-library-tab="tags" aria-pressed="false">Tags</button>
@@ -127,22 +148,34 @@
 </aside>
 <div class="library-main">
 <p id="library-tag-context" class="library-tag-context" role="status" hidden></p>
-<form id="library-filters" class="card toolbar filter-form">
-<label>Keyword <input id="library-keyword" maxlength="200"></label>
+<form id="library-filters" class="queue-toolbar">
+<div class="queue-search">
+<label>Keyword <input id="library-keyword" type="search" maxlength="200"></label>
+<button class="primary" type="submit">Search</button>
+<details id="library-filter-options" class="queue-filter-options">
+<summary>Filters</summary>
+<div class="toolbar filter-form">
 <label>Author <input id="library-author" maxlength="200" list="library-author-options" autocomplete="off"></label>
 <datalist id="library-author-options"></datalist>
-<div id="library-source-scope" class="toolbar source-scope" hidden><span id="library-source-label" class="muted"></span><button type="button" id="library-source-clear" class="quiet">Clear source</button></div>
 <label>Tag <input id="library-tag" maxlength="200" list="library-tag-options" autocomplete="off"></label>
 <datalist id="library-tag-options"></datalist>
 <label>Document type <select id="library-kind"><option value="">All types</option></select></label>
 <label>Tag origin <select id="library-source-tag-origin"><option value="all">All documents</option><option value="manual">Manually tagged</option><option value="semantic">Semantically tagged</option></select></label>
 <label>Since <input id="library-since" placeholder="YYYY-MM-DD" maxlength="10"></label>
 <label>Until <input id="library-until" placeholder="YYYY-MM-DD" maxlength="10"></label>
-<button class="primary">Search</button></form>
-<p id="library-match-count" class="muted search-result-count" role="status"></p>
+<button class="quiet" type="submit">Apply filters</button>
+</div>
+</details>
+</div>
+<div id="library-applied" class="queue-applied" hidden><span class="muted"></span><button type="button" id="library-clear-filters" class="quiet">Clear filters</button></div>
+<div id="library-source-scope" class="toolbar source-scope" hidden><span id="library-source-label" class="muted"></span><button type="button" id="library-source-clear" class="quiet">Clear source</button></div>
+</form>
+<div class="queue-summary">
+<span id="library-match-count" class="muted search-result-count" role="status"></span>
+<label id="library-select-loaded" hidden><input type="checkbox" id="library-select-page">Select loaded documents</label>
 <button id="show-withdrawn" type="button" class="quiet">Withdrawn documents</button>
+</div>
 <div id="library-bulk" class="toolbar library-bulk" role="group" aria-label="Library batch selection" hidden>
-<label><input type="checkbox" id="library-select-page">Select loaded documents</label>
 <span id="library-selected-count" class="muted" aria-live="polite">0 selected</span>
 <button type="button" id="library-clear-selection" class="quiet" disabled>Clear selection</button>
 <button type="button" id="library-forward-selected" disabled>Forward selected</button>
@@ -309,7 +342,7 @@
 <p id="source-directory-count" role="status" class="muted"></p>
 <div id="source-directory-list"></div>
 </section>
-<section id="connectors-page" class="dashboard-page" hidden><div class="page-heading"><div><p class="eyebrow">Automation</p><h2>Source connectors</h2><p class="muted">Configure recurring monitoring and document ingestion.</p></div><button id="connector-new" class="primary" type="button" disabled>New connector</button></div>
+<section id="connectors-page" class="dashboard-page" hidden><div class="page-heading"><div><h2>Source connectors</h2><p class="muted">Configure recurring monitoring and document ingestion.</p></div><button id="connector-new" class="primary" type="button" disabled>New connector</button></div>
 <div id="connector-navigation" hidden>
 <div id="connector-tabs" class="stage-tabs" role="tablist" aria-label="Connector providers"></div>
 <div class="connector-finder">
@@ -326,7 +359,7 @@
 </div>
 <div id="connector-list" role="tabpanel"></div>
 </section>
-<section id="consumers-page" class="dashboard-page" hidden><p class="eyebrow">Automation</p><h2>Consumers</h2>
+<section id="consumers-page" class="dashboard-page" hidden><h2>Consumers</h2>
 <p class="muted">Source policies authorize delivery. Each consumer receives that stream unless you choose a narrower filter. Git and other external consumers pull and acknowledge documents independently of the archive.</p>
 <form id="consumer-create" class="card form-grid consumer-form">
 <h3 class="form-wide">Add subscription</h3>
@@ -356,7 +389,7 @@
 <label>Transient recovery grace (hours) <input id="transient-grace" type="number" min="0" max="8760" required></label>
 <label>Keep automatically filtered/uncertain posts (days; blank disables expiry) <input id="recovery-ttl" type="number" min="1" max="365"></label>
 <div class="toolbar"><button type="submit">Save retention settings</button></div></form></section>
-<section id="settings-page" class="dashboard-page" hidden><p class="eyebrow">Administration</p><h2>Settings</h2><div id="settings" class="card"></div>
+<section id="settings-page" class="dashboard-page" hidden><h2>Settings</h2><div id="settings" class="card"></div>
 <section class="card" aria-labelledby="settings-collections-title">
 <div class="panel-heading"><h3 id="settings-collections-title">Collections</h3>
 <div class="toolbar">
@@ -477,5 +510,5 @@
 <button>Update vocabulary</button></form></section></div>
 <h3>Credentials</h3><p>Issue tokens with the trusted local CLI. Tokens are never displayed here.</p><div id="credentials" class="rows"></div>
 </section>
-<section id="operations-page" class="dashboard-page" hidden><p class="eyebrow">Administration</p><h2>Operations</h2><p class="muted">Inspect durable work and recover interrupted operations without acquiring new documents.</p><div id="ops"></div></section>
+<section id="operations-page" class="dashboard-page" hidden><h2>Operations</h2><p class="muted">Inspect durable work and recover interrupted operations without acquiring new documents.</p><div id="ops"></div></section>
 </div></div></section></main><script src="/capture.js" defer></script></html>
