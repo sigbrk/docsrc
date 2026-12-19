@@ -22,7 +22,7 @@ from docsrc.core.collection_transfer import (
     activate_transfer, commit_transfer, export_transfer, import_transfer, plan_transfer,
 )
 from docsrc.core.collections import collection_name, create_collection, local_collection_actor, rename_collection, select_collection
-from docsrc.core.commands import Conflict, IntegrityError, IntakeRequest, LOCAL_OWNER, ReviewCommand, WriterActive
+from docsrc.core.commands import Conflict, CoreError, IntegrityError, IntakeRequest, LOCAL_OWNER, ReviewCommand, WriterActive
 from docsrc.core.deletion import plan_delete
 from docsrc.core.installation import initialize, open_installation, open_read_snapshot
 from docsrc.core.io_steps import run_inline
@@ -542,6 +542,7 @@ class CollectionSplitTest(unittest.TestCase):
         ssh.write_text(f"#!{sys.executable}\nimport os, shlex, sys\n"
                        "assert sys.argv[1:4] == ['-T', '--', 'fixture-host']\n"
                        "command = shlex.split(sys.argv[-1])\n"
+                       "if command[0] == 'doc': sys.exit(127)\n"
                        "assert command[0] == '/custom path/doc'\n"
                        "os.execv(sys.executable, [sys.executable, '-m', 'docsrc', *command[1:]])\n")
         ssh.chmod(0o700)
@@ -556,6 +557,9 @@ class CollectionSplitTest(unittest.TestCase):
 
         with patch.dict(os.environ, {"PATH": str(bin_dir) + os.pathsep + os.environ["PATH"]}):
             args = (self.state, prepared["workspace"], "fixture-host", target)
+            with self.assertRaisesRegex(CoreError, "retry with --remote-doc"):
+                server_transfer.send(*args)
+            self.assertFalse(target.exists())
             with patch.object(server_transfer, "_ssh_json", side_effect=lose_activation_reply):
                 with self.assertRaisesRegex(OSError, "activation reply lost"):
                     server_transfer.send(*args, remote_doc="/custom path/doc")

@@ -175,7 +175,11 @@ def _ssh_json(destination: str, command: list[str], send: Callable[[BinaryIO], N
                     send(output)
             except BrokenPipeError:
                 pass  # Report the remote exit below, with its diagnostic on stderr.
-            if process.wait():
+            exit_code = process.wait()
+            if exit_code == 127:
+                raise CoreError("SSH could not find the remote Docsrc executable. Run 'command -v doc' in a terminal on the server, "
+                                "then retry with --remote-doc and the absolute path it reports.")
+            if exit_code:
                 raise CoreError("SSH transfer step failed. Check the server error and retry this same command.")
         reply.seek(0)
         payload = reply.read(16385)

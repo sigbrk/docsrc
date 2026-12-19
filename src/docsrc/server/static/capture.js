@@ -9431,6 +9431,40 @@ function splitAuthorOptions(){
   }
 }
 
+function quoteSplitArgument(value){return "'"+String(value).replaceAll("'","'\\''")+"'";}
+
+function updateSplitSshCommand(plan){
+  const panel=field("collection-split-server-help");
+  const command=field("collection-split-send"),copy=field("collection-split-copy-send");
+  const status=field("collection-split-ssh-status");
+  panel.hidden=!plan;
+  command.value="";
+  copy.disabled=true;
+  status.hidden=true;
+  status.textContent="";
+  if(!plan)return;
+
+  const host=field("collection-split-ssh-host").value.trim();
+  const target=field("collection-split-ssh-root").value;
+  const remoteDoc=field("collection-split-ssh-executable").value;
+  const absolutePath=value=>value.startsWith("/")&&!/[\x00-\x1f\x7f]/.test(value);
+  let problem="";
+  if(host||target||remoteDoc){
+    if(!host||!/^[\x21-\x7e]+$/.test(host)||host.startsWith("-"))
+      problem="Enter an SSH host, alias, or user@host.";
+    else if(!absolutePath(target))problem="Enter an absolute path for the server installation.";
+    else if(remoteDoc&&!absolutePath(remoteDoc))problem="Enter an absolute path to the remote Docsrc executable.";
+  }
+  if(problem){status.textContent=problem;status.hidden=false;return;}
+
+  const quote=quoteSplitArgument;
+  const args=["doc","--installation",quote(plan.state_directory),"transfer","send-split",quote(plan.workspace),
+    host?quote(host):"USER@HOST",target?quote(target):"/absolute/server-root"];
+  if(remoteDoc)args.push("--remote-doc",quote(remoteDoc));
+  command.value=args.join(" ");
+  copy.disabled=false;
+}
+
 function updateSplitCommand(){
   const serverTransfer=field("collection-split-mode").value==="server";
   field("collection-split-folder").hidden=serverTransfer;
@@ -9440,7 +9474,6 @@ function updateSplitCommand(){
   const plan=splitPreview;
   field("collection-split-vault-name").placeholder=plan?.vault_folder||"";
   const command=field("collection-split-command"),copy=field("collection-split-copy");
-  const send=field("collection-split-send"),copySend=field("collection-split-copy-send");
   let reason="";
   if(!plan)reason=splitPreviewError||"Calculating selection…";
   else if(plan.blockers.length)reason=plan.blockers.join(" · ");
@@ -9451,12 +9484,10 @@ function updateSplitCommand(){
   field("collection-split-status").textContent=reason;
   copy.disabled=Boolean(reason);
   copy.textContent=serverTransfer?"Copy prepare command":"Copy offline split command";
-  copySend.disabled=copy.disabled||!serverTransfer;
-  field("collection-split-server-help").hidden=copySend.disabled;
   field("collection-split-offline").hidden=copy.disabled;
-  send.value="";
+  updateSplitSshCommand(!copy.disabled&&serverTransfer?plan:null);
   if(copy.disabled){command.value="";return;}
-  const quote=value=>"'"+String(value).replaceAll("'","'\\''")+"'";
+  const quote=quoteSplitArgument;
   const args=["doc","--installation",quote(plan.state_directory),"--collection",quote(plan.collection),
     "collections","split",serverTransfer?"--server-transfer":quote(target)];
   if(serverTransfer&&vaultFolder)args.push("--vault-folder",quote(plan.vault_folder));
@@ -9467,8 +9498,6 @@ function updateSplitCommand(){
   args.push("--confirm",quote(plan.digest));
   if(serverTransfer)args.push("--workspace",quote(plan.workspace));
   command.value=args.join(" ");
-  if(serverTransfer)send.value=
-    ["doc","--installation",quote(plan.state_directory),"transfer","send-split",quote(plan.workspace),"USER@HOST","/absolute/server-root"].join(" ");
 }
 
 function queueSplitPreview(){
@@ -9538,6 +9567,8 @@ async function copySplitCommand(input){
 }
 field("collection-split-copy").onclick=()=>copySplitCommand(field("collection-split-command"));
 field("collection-split-copy-send").onclick=()=>copySplitCommand(field("collection-split-send"));
+for(const id of ["collection-split-ssh-host","collection-split-ssh-root","collection-split-ssh-executable"])
+  field(id).oninput=updateSplitCommand;
 field("collection-split-output").oninput=updateSplitCommand;
 field("collection-split-vault-name").oninput=queueSplitPreview;
 field("collection-split-mode").onchange=queueSplitPreview;

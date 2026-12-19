@@ -467,6 +467,16 @@ async function assertArchiveHttpInspector(page,publication){
       assert.equal(await copySsh.isEnabled(),true);
       await copySsh.click();
       await split.getByText(/^Command (copied|selected)\./).waitFor();
+      const prepare=await split.getByLabel("Prepare command").inputValue();
+      await split.getByText("SSH details (optional)",{exact:true}).click();
+      await split.getByLabel("SSH host or alias").fill("dev");
+      assert.equal(await copySsh.isDisabled(),true);
+      await split.getByLabel("Server installation path").fill("/srv/Dev's vault");
+      await split.getByLabel("Remote Docsrc executable (optional)").fill("/private/User Tools/doc");
+      assert.equal(await copySsh.isEnabled(),true);
+      assert.equal(await sshCommand.inputValue(),"doc --installation '/fixture/state' transfer send-split '"+
+        "e".repeat(32)+"' 'dev' '/srv/Dev'\\''s vault' --remote-doc '/private/User Tools/doc'");
+      assert.equal(await split.getByLabel("Prepare command").inputValue(),prepare);
       await split.getByLabel("Server vault folder (optional)",{exact:true}).fill("finance");
       await split.getByText("library/finance/",{exact:true}).waitFor();
       assert.equal(await copyTransfer.isEnabled(),true);

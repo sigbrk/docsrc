@@ -409,10 +409,20 @@
 <button type="button" id="collection-split-copy" class="primary" aria-describedby="collection-split-status" disabled>Copy prepare command</button>
 </div>
 <div id="collection-split-server-help" hidden>
-<p>Once preparation reports <code>ready</code>, replace <code>USER@HOST</code> and <code>/absolute/server-root</code> in the SSH command. Run it on this computer to copy, import, and activate the collection.</p>
+<p>Once preparation reports <code>ready</code>, run the SSH command on this computer to copy, import, and activate the collection. Leave SSH details blank to copy a template.</p>
+<details id="collection-split-ssh-details" class="disclosure">
+<summary>SSH details (optional)</summary>
+<div class="form-grid">
+<label>SSH host or alias <input id="collection-split-ssh-host" type="text" placeholder="user@server or an SSH alias" autocapitalize="off" autocomplete="off" spellcheck="false"></label>
+<label>Server installation path <input id="collection-split-ssh-root" type="text" placeholder="/absolute/server-root" autocapitalize="off" autocomplete="off" spellcheck="false"></label>
+<label class="form-wide">Remote Docsrc executable (optional) <input id="collection-split-ssh-executable" type="text" placeholder="/absolute/path/to/doc" aria-describedby="collection-split-ssh-executable-help" autocapitalize="off" autocomplete="off" spellcheck="false"></label>
+<small id="collection-split-ssh-executable-help" class="form-wide muted">If SSH cannot find <code>doc</code>, enter the path shown by <code>command -v doc</code> in a terminal on the server.</small>
+</div>
+</details>
 <label>SSH command <textarea id="collection-split-send" rows="3" readonly></textarea></label>
+<p id="collection-split-ssh-status" class="muted" role="status" hidden></p>
 <div class="panel-actions">
-<button type="button" id="collection-split-copy-send" class="quiet" aria-describedby="collection-split-status" disabled>Copy SSH command</button>
+<button type="button" id="collection-split-copy-send" class="quiet" aria-describedby="collection-split-ssh-status collection-split-status" disabled>Copy SSH command</button>
 </div>
 </div>
 <div class="collection-split-footer">
