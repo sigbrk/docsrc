@@ -68,7 +68,7 @@ class CollectionCliTest(unittest.TestCase):
         paper.write_text("# Fixture\n", encoding="utf-8")
         self.cli("add", str(paper))
         self.assertEqual(len(self.data("library", "list")), 1)
-        self.assertEqual(self.data("status")["sources"], 1)
+        self.assertEqual(self.data("status")["documents"], 1)
 
     def test_save_search_review_export_and_retention_are_scoped(self) -> None:
         for name in ("biology", "finance"):

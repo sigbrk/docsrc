@@ -308,7 +308,7 @@
 <p id="source-directory-count" role="status" class="muted"></p>
 <div id="source-directory-list"></div>
 </section>
-<section id="connectors-page" class="dashboard-page" hidden><div class="page-heading"><div><p class="eyebrow">Automation</p><h2>Source connectors</h2><p class="muted">Configure recurring source discovery and ingestion.</p></div><button id="connector-new" class="primary" type="button" disabled>New connector</button></div>
+<section id="connectors-page" class="dashboard-page" hidden><div class="page-heading"><div><p class="eyebrow">Automation</p><h2>Source connectors</h2><p class="muted">Configure recurring monitoring and document ingestion.</p></div><button id="connector-new" class="primary" type="button" disabled>New connector</button></div>
 <div id="connector-navigation" hidden>
 <div id="connector-tabs" class="stage-tabs" role="tablist" aria-label="Connector providers"></div>
 <div class="connector-finder">
@@ -384,8 +384,8 @@
 </select>
 </div>
 <div id="collection-split-vault-folder" class="form-wide">
-<label>Server vault folder <input id="collection-split-vault-name" type="text" placeholder="finance" maxlength="64" aria-describedby="collection-split-vault-help" autocapitalize="none" spellcheck="false"></label>
-<p id="collection-split-vault-help" class="muted">Choose a folder name such as <code>finance</code> or <code>biology</code>. Docsrc puts the collection in <code>library/&lt;folder&gt;/</code> on the server.</p>
+<label>Server vault folder (optional) <input id="collection-split-vault-name" type="text" maxlength="64" aria-describedby="collection-split-vault-help" autocapitalize="none" spellcheck="false"></label>
+<p id="collection-split-vault-help" class="muted">Leave blank to use the collection name as a folder name, such as <code>library/finance/</code> for Finance.</p>
 </div>
 <div id="collection-split-folder" class="form-wide" hidden>
 <label>New folder for the split <input id="collection-split-output" type="text" placeholder="~/Documents/research-split" aria-describedby="collection-split-output-help"></label>
@@ -403,7 +403,7 @@
 <div id="collection-split-preview"></div>
 <div id="collection-split-offline" hidden>
 <p>Stop the source Docsrc service and run this command on the same computer. Keep the source offline as your archive when the server takes over.</p>
-<p id="collection-split-server-help">Docsrc creates a collection with a new ID and prepares its transfer bundle in a private workspace. Copy the reported bundle to the server and run <code>doc transfer import BUNDLE NEW_SERVER_ROOT &gt; handoff.json</code>. Copy <code>handoff.json</code> back here and run <code id="collection-split-commit"></code>. Return <code>approval.json</code> to the server and run <code>doc --installation NEW_SERVER_ROOT/state transfer activate approval.json</code>.</p>
+<p id="collection-split-server-help">After preparation, copy, import, and activate over SSH from this computer. In the following command, enter your SSH login and the absolute path to a new server installation: <code id="collection-split-send"></code></p>
 <label>Offline command <textarea id="collection-split-command" rows="4" readonly></textarea></label>
 </div>
 <div class="collection-split-footer">

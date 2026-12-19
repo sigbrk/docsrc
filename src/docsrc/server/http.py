@@ -1081,7 +1081,16 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("connector generation required for deletion")
                 result=scheduler.delete(actor,match[1],m.revision,m.generation)
             else:
-                result=scheduler.control(actor,match[1],m.revision,enabled=m.action=="resume")
+                try:
+                    result=scheduler.control(actor,match[1],m.revision,enabled=m.action=="resume",
+                                             expected_generation=m.generation)
+                except Conflict as exc:
+                    if lib.db.execute("SELECT 1 FROM collection_transfers WHERE collection=? AND state='incoming'",
+                                      (collection,)).fetchone():
+                        detail="Activate this incoming collection with its transfer approval before resuming connectors."
+                    else:
+                        detail="Connector state changed. The connector status will refresh. Try the action again."
+                    raise HttpError(409, detail) from exc
             self._json(200,result)
             return
         if path=="/api/v2/navigation-counts":

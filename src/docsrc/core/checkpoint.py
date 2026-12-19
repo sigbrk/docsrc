@@ -372,7 +372,7 @@ def _registry_check(path: Path, value: dict):
             WHERE s.visibility='active' AND c.document_id IS NULL""").fetchone()[0]
         if missing:
             raise IntegrityError("checkpoint has missing catalog projections")
-        counts={"sources":db.execute("SELECT count(*) FROM documents").fetchone()[0],
+        counts={"documents":db.execute("SELECT count(*) FROM documents").fetchone()[0],
                 "versions":db.execute("SELECT count(*) FROM versions").fetchone()[0]}
     if _hash_file(path)!=value["registry"]:
         raise IntegrityError("checkpoint database changed during verification")

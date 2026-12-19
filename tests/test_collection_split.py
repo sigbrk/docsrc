@@ -2,6 +2,7 @@
 from dataclasses import asdict, replace
 from datetime import timedelta
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -312,7 +313,7 @@ class CollectionSplitTest(unittest.TestCase):
             old_lease = delivery.pull(library, old["id"])
             self.assertIsNotNone(old_lease.get("lease_id"))
             selection = preview(library, LOCAL_OWNER, "reference", authors=("keep author",),
-                                new_name="Server Library", server_transfer=True)
+                                new_name="Server Library", server_transfer=True, vault_folder="reference")
             self.assertFalse(selection["blockers"], selection)
             self.assertGreater(selection["archive_pending_deliveries"], 0)
             self.assertEqual(selection["pending_deliveries"], 0)
@@ -323,7 +324,8 @@ class CollectionSplitTest(unittest.TestCase):
         def interrupted(library, collection, path, digest):
             fail_export(library, collection, path, digest)
             raise OSError("interrupted after writing the bundle")
-        options = dict(confirmed=selection["digest"], authors=("keep author",), new_name="Server Library")
+        options = dict(confirmed=selection["digest"], authors=("keep author",), new_name="Server Library",
+                       vault_folder="reference")
         with patch.object(server_transfer, "export_transfer", side_effect=interrupted):
             with self.assertRaisesRegex(OSError, "interrupted"):
                 server_transfer.prepare(self.state, "reference", **options)
@@ -511,6 +513,77 @@ class CollectionSplitTest(unittest.TestCase):
         with open_read_snapshot(Path(imported["state"])) as (_, db):
             self.assertEqual(db.execute("SELECT collection FROM stage_candidates WHERE id=?",
                                         (candidate.candidate_id,)).fetchone()[0], new["collection"])
+
+    def test_ssh_cutover_replays_and_resumes_rekeyed_x_connector(self):
+        with open_installation(self.state) as (installation, db):
+            library = Library(installation, db)
+            note = self._save(library, "fixture")
+            scheduler = Scheduler(library, clock=lambda: NOW)
+            definition = ScheduleDefinition(kind="twitter", settings={"accounts": [
+                {"author_url": "https://x.com/OfflineFixture", "enabled": False},
+            ]})
+            original = scheduler.configure(LOCAL_OWNER, definition)
+            # The writer can stop between completing a poll and applying its
+            # durable queued edit. The edit still belongs to the new UUID.
+            row = scheduler._row(original["id"])
+            counts = json.loads(row["counts"])
+            counts["pending_configuration"] = {
+                "definition": json.loads(row["definition"]), "revision": original["revision"] + 1,
+            }
+            with db:
+                db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?", (json.dumps(counts), row["id"]))
+            plan = preview(library, LOCAL_OWNER, "reference", new_name="Finance & Markets", server_transfer=True)
+            self.assertEqual(plan["vault_folder"], "finance-markets")
+        prepared = server_transfer.prepare(self.state, "reference", confirmed=plan["digest"],
+                                           workspace_id=plan["workspace"], new_name="Finance & Markets")
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        ssh = bin_dir / "ssh"
+        ssh.write_text(f"#!{sys.executable}\nimport os, shlex, sys\n"
+                       "assert sys.argv[1:4] == ['-T', '--', 'fixture-host']\n"
+                       "command = shlex.split(sys.argv[-1])\n"
+                       "assert command[0] == '/custom path/doc'\n"
+                       "os.execv(sys.executable, [sys.executable, '-m', 'docsrc', *command[1:]])\n")
+        ssh.chmod(0o700)
+        target = self.root / "server with spaces"
+        call = server_transfer._ssh_json
+
+        def lose_activation_reply(destination, command, write):
+            result = call(destination, command, write)
+            if command[-2:] == ["activate", "-"]:
+                raise OSError("activation reply lost")
+            return result
+
+        with patch.dict(os.environ, {"PATH": str(bin_dir) + os.pathsep + os.environ["PATH"]}):
+            args = (self.state, prepared["workspace"], "fixture-host", target)
+            with patch.object(server_transfer, "_ssh_json", side_effect=lose_activation_reply):
+                with self.assertRaisesRegex(OSError, "activation reply lost"):
+                    server_transfer.send(*args, remote_doc="/custom path/doc")
+            result = server_transfer.send(*args, remote_doc="/custom path/doc")
+            self.assertEqual(result["status"], "active")
+            with self.assertRaisesRegex(Conflict, "different SSH destination or server path"):
+                server_transfer.send(self.state, prepared["workspace"], "fixture-host", self.root / "other")
+        collection = prepared["collection"]
+        with open_installation(target / "state") as (installation, db):
+            self.assertTrue((installation.library / note.markdown_path.replace("reference/", "finance-markets/", 1)).is_file())
+            scheduler = Scheduler(Library(installation, db), clock=lambda: NOW)
+            actor = local_collection_actor(db, collection)
+            view = scheduler.list(actor)[0]
+            self.assertEqual((view["id"], view["generation"]), (collection + "-twitter", original["generation"]))
+            self.assertEqual(view["pending_configuration"]["definition"]["collection"], collection)
+            scheduler.settle_pending_configurations(actor)
+            view = scheduler.list(actor)[0]
+            self.assertIsNone(view["pending_configuration"])
+            self.assertEqual(view["revision"], original["revision"] + 1)
+            with self.assertRaisesRegex(Conflict, "revision changed"):
+                scheduler.control(actor, view["id"], original["revision"], enabled=True)
+            with self.assertRaisesRegex(Conflict, "generation changed"):
+                scheduler.control(actor, view["id"], view["revision"], enabled=True, expected_generation="wrong")
+            self.assertTrue(scheduler.control(actor, view["id"], view["revision"], enabled=True,
+                                              expected_generation=original["generation"])["enabled"])
+        with open_read_snapshot(self.state) as (installation, db):
+            self.assertTrue((installation.library / note.markdown_path).is_file())
+            self.assertFalse(db.execute("SELECT 1 FROM collection_transfers").fetchone())
 
     def test_split_omits_mixed_forwarding_review_and_keeps_retained_accepted_event(self):
         with open_installation(self.state) as (i, db):

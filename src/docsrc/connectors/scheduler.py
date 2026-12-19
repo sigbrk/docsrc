@@ -939,9 +939,12 @@ class Scheduler:
             self.db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",(_json(accounting),row["id"]))
         self.db.execute("UPDATE connector_instances SET config_revision=? WHERE id=?",(revision,row["id"]))
 
-    def control(self,actor: Actor,instance_id: str,expected_revision: int,*,enabled: bool) -> dict:
+    def control(self,actor: Actor,instance_id: str,expected_revision: int,*,enabled: bool,
+                expected_generation: str | None = None) -> dict:
         row=self._row(instance_id)
         self._owner(actor,row["collection"])
+        if expected_generation is not None and expected_generation != row["generation"]:
+            raise Conflict("connector generation changed")
         return self._control(row,expected_revision,enabled=enabled)
 
     def _control(self,row,expected_revision: int,*,enabled: bool) -> dict:
@@ -1895,7 +1898,7 @@ class Scheduler:
     def run_due(self,actor: Actor,*,limit: int=1) -> list[dict]:
         return run_inline(self.run_due_steps(actor,limit=limit))
 
-    def run_due_steps(self,actor: Actor,*,limit: int=1,mutate: Callable=lambda work:work()):
+    def settle_pending_configurations(self, actor: Actor) -> None:
         # Recover queued edits even if the connector was paused or the
         # service stopped after checkpointing but before applying them.
         if actor.can_manage_identity and actor.can_review:
@@ -1906,6 +1909,9 @@ class Scheduler:
                 if row["collection"] in actor.collections:
                     self._owner(actor,row["collection"])
                     self._apply_pending_configuration(row["id"])
+
+    def run_due_steps(self,actor: Actor,*,limit: int=1,mutate: Callable=lambda work:work()):
+        self.settle_pending_configurations(actor)
         results=[]
         for id in self.due(limit=limit,collections=actor.collections):
             results.append((yield from self.poll_steps(actor,id,manual=False,mutate=mutate)))

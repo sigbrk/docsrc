@@ -850,7 +850,7 @@ serve(state,0,authentication="required")
         try:
             began=time.monotonic()
             self.assertEqual(self.owner_call("GET","/api/v2/collections")["items"],["reference"])
-            self.assertEqual(self.owner_call("GET","/api/v2/overview")["sources"],0)
+            self.assertEqual(self.owner_call("GET","/api/v2/overview")["documents"],0)
             self.assertEqual(self.owner_call("POST","/api/v2/library/search",{"query":"fixture"})["items"],[])
             # The session store is synchronized and authentication is based
             # on committed metadata, even during a blocked writer transaction.
@@ -1098,8 +1098,8 @@ serve(Path(sys.argv[1]),0,authentication="required")
         data=self.owner_call("GET","/api/v2/collections/biology/library")
         self.assertEqual(len(data["items"]),1)
         self.assertEqual(self.owner_call("GET","/api/v2/collections/finance/library")["items"],[])
-        self.assertEqual(self.owner_call("GET","/api/v2/collections/biology/overview")["sources"],1)
-        self.assertEqual(self.owner_call("GET","/api/v2/collections/finance/overview")["sources"],0)
+        self.assertEqual(self.owner_call("GET","/api/v2/collections/biology/overview")["documents"],1)
+        self.assertEqual(self.owner_call("GET","/api/v2/collections/finance/overview")["documents"],0)
         for days,n in [(1,24),(7,7),(30,30)]:
             pulse=self.owner_call("GET",f"/api/v2/collections/biology/overview?days={days}")
             self.assertEqual(len(pulse["activity"]["buckets"]),n)

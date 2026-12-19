@@ -61,8 +61,8 @@ def status(library: Library, actor: Actor, collection: str = "reference") -> dic
     transfer=db.execute("SELECT state,transfer_id FROM collection_transfers WHERE collection=?",(collection,)).fetchone()
     return {"installation_id": installation.id, "library": str(installation.library), "collection":collection,
           "transfer":dict(transfer) if transfer else None,
-          "sources": count("SELECT count(*) FROM documents WHERE collection=? AND visibility='active'"),
-          "withdrawn_sources": count("SELECT count(*) FROM documents WHERE collection=? AND visibility='withdrawn'"),
+          "documents": count("SELECT count(*) FROM documents WHERE collection=? AND visibility='active'"),
+          "withdrawn_documents": count("SELECT count(*) FROM documents WHERE collection=? AND visibility='withdrawn'"),
           "pending_deletions": deletions,
           "versions": count("SELECT count(*) FROM versions v JOIN documents s ON s.id=v.document_id WHERE s.collection=?"),
           "pending_saves": pending, "pending_save_cleanup": cleanup, "pending_acquisition_groups": groups,

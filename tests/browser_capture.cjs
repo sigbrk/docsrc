@@ -415,7 +415,8 @@ async function assertArchiveHttpInspector(page,publication){
         manual_tags:5,semantic_tags:8,staging_inbox:3,staging_set_aside:2,pending_deliveries:4,audit_records:6,
         state_directory:"/fixture/state",collection:"reference",include_native:true,include_legacy:false,
         display_name:body.new_name||"reference",new_name:body.new_name,
-        server_transfer:body.server_transfer,archive_pending_deliveries:7,vault_folder:body.vault_folder,
+        server_transfer:body.server_transfer,archive_pending_deliveries:7,
+        vault_folder:body.server_transfer?(body.vault_folder||"research-archive"):null,
         authors:selected?["fixture writer"]:[],digest:"d".repeat(64),workspace:"e".repeat(32),
         legacy_authors:[{key:"fixture writer",label:"Fixture Writer",aliases:["F. Writer"]}]}});
     });
@@ -453,8 +454,11 @@ async function assertArchiveHttpInspector(page,publication){
       await split.getByLabel("Split output",{exact:true}).selectOption("server");
       await split.getByText("Pending consumer deliveries in archive",{exact:true}).waitFor();
       assert.equal(await tally("Pending consumer deliveries in archive").textContent(),"7");
-      assert.equal(await copyTransfer.isDisabled(),true);
-      await split.getByLabel("Server vault folder",{exact:true}).fill("finance");
+      await split.getByText("library/research-archive/",{exact:true}).waitFor();
+      assert.equal(await copyTransfer.isEnabled(),true);
+      assert.doesNotMatch(await split.getByLabel("Offline command").inputValue(),/--vault-folder/);
+      assert.match(await split.locator("#collection-split-send").textContent(),/transfer send-split 'e{32}' USER@HOST/);
+      await split.getByLabel("Server vault folder (optional)",{exact:true}).fill("finance");
       await split.getByText("library/finance/",{exact:true}).waitFor();
       assert.equal(await copyTransfer.isEnabled(),true);
       assert.match(await split.getByLabel("Offline command").inputValue(),/split --server-transfer --vault-folder 'finance' --new-name 'Research Archive'/);
@@ -2953,7 +2957,7 @@ async function assertArchiveHttpInspector(page,publication){
       const tweet=page.locator('#results .stage-card[data-candidate="'+"a".repeat(32)+'"]');
       // An inconsistent detail response followed by an unchanged summary
       // must offer a retry, not leave an inert or endlessly refreshing card.
-      const retrySource=tweet.getByRole("button",{name:"Retry source",exact:true});
+      const retrySource=tweet.getByRole("button",{name:"Retry document",exact:true});
       await retrySource.waitFor();
       assert.match(await tweet.innerText(),/Candidate details still differ/);
       assert.equal(detailCalls,1);

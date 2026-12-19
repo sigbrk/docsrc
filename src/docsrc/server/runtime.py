@@ -216,6 +216,13 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
         # Only explicitly enabled connectors are due. No new provider work
         # occurs merely because an installation exists.
         scheduler=Scheduler(lib)
+        # Publish the first connector view after adopting any settled queued
+        # edits. A user can act on the revision shown as soon as the UI opens.
+        try:
+            scheduler.settle_pending_configurations(local_installation_actor(db))
+        except (CoreError, OSError, ValueError, sqlite3.Error):
+            # Keep the dashboard accessible if a queued edit needs recovery.
+            pass
         from docsrc.core.semantic_schedule import Scheduler as SemanticScheduler,recover_interrupted
         recover_interrupted(db)
         semantic_scheduler=SemanticScheduler(lib)

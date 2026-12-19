@@ -3,18 +3,25 @@ from __future__ import annotations
 
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+import shlex
 import shutil
-from typing import Callable
+import subprocess
+import tarfile
+import tempfile
+from typing import BinaryIO, Callable
 from uuid import UUID, uuid4
 
 from .collection_split import SERVER_WORKSPACES, create_split
-from .collection_transfer import DIGEST, HEX_ID, _open_bundle, _state, commit_transfer, export_transfer, plan_transfer
+from .collection_transfer import (
+    DIGEST, HEX_ID, _matching_handoff, _open_bundle, _state,
+    commit_transfer, export_transfer, import_transfer, plan_transfer,
+)
 from .collections import (
     collection_name, local_collection_actor, local_installation_actor, normalize_collection_name,
     select_collection, storage_key, validate_collection_id, validate_vault_folder,
 )
-from .commands import Conflict, IntegrityError
+from .commands import Conflict, CoreError, IntegrityError
 from .filesystem import checked_dir, fsync_dir, read_regular, write_new
 from .installation import normalized_root, open_installation, open_read_snapshot, require_migration_ready, writer_lock
 from .library import Library
@@ -149,6 +156,116 @@ def commit(state: Path, workspace_id: str, handoff: dict) -> dict:
         plan = _read_plan(workspace)
         if plan["source_installation"] != installation.id:
             raise Conflict("server-transfer workspace belongs to a different installation")
-        _private_directory(workspace / "split")
-        with open_installation(workspace / "split" / "state") as (sender, db):
-            return commit_transfer(Library(sender, db), plan["collection"], handoff)
+        return _commit_workspace(workspace, plan["collection"], handoff)
+
+
+def _commit_workspace(workspace: Path, collection: str, handoff: dict) -> dict:
+    _private_directory(workspace / "split")
+    with open_installation(workspace / "split" / "state") as (sender, db):
+        return commit_transfer(Library(sender, db), collection, handoff)
+
+
+def _ssh_json(destination: str, command: list[str], send: Callable[[BinaryIO], None]) -> dict:
+    with tempfile.TemporaryFile() as reply:
+        with subprocess.Popen(["ssh", "-T", "--", destination, shlex.join(command)],
+                              stdin=subprocess.PIPE, stdout=reply) as process:
+            assert process.stdin is not None
+            try:
+                with process.stdin as output:
+                    send(output)
+            except BrokenPipeError:
+                pass  # Report the remote exit below, with its diagnostic on stderr.
+            if process.wait():
+                raise CoreError("SSH transfer step failed. Check the server error and retry this same command.")
+        reply.seek(0)
+        payload = reply.read(16385)
+    try:
+        result = json.loads(payload) if len(payload) <= 16384 else None
+    except ValueError:
+        result = None
+    if not isinstance(result, dict):
+        raise IntegrityError("invalid response from server transfer command")
+    return result
+
+
+def _send_bundle(bundle: Path, manifest: dict, output: BinaryIO) -> None:
+    with tarfile.open(fileobj=output, mode="w|") as stream:
+        for name in ("manifest.json", "registry.sqlite3", "library", "state",
+                     *("state/" + path for path in manifest["stage_directories"]),
+                     *(entry["root"] + "/" + entry["path"] for entry in manifest["files"])):
+            stream.add(bundle / name, arcname=name, recursive=False)
+
+
+def _bundle_member(member: tarfile.TarInfo, directory: str) -> tarfile.TarInfo:
+    path = PurePosixPath(member.name)
+    if (path.is_absolute() or path.as_posix() != member.name or ".." in path.parts
+            or not path.parts or not (member.isreg() or member.isdir())
+            or path.parts[0] not in {"library", "state", "manifest.json", "registry.sqlite3"}):
+        raise IntegrityError("unexpected member in SSH transfer bundle")
+    safe = tarfile.data_filter(member, directory)
+    if safe is None:
+        raise IntegrityError("unexpected member in SSH transfer bundle")
+    return safe.replace(mode=0o700 if safe.isdir() else 0o600)
+
+
+def receive(target: Path, stream: BinaryIO) -> dict:
+    target = normalized_root(target)
+    checked_dir(target.parent)
+    with tempfile.TemporaryDirectory(prefix=".docsrc-receive-", dir=target.parent) as folder:
+        try:
+            with tarfile.open(fileobj=stream, mode="r|") as archive:
+                archive.extractall(folder, filter=_bundle_member)
+        except tarfile.TarError as exc:
+            raise IntegrityError("SSH transfer bundle is incomplete or invalid") from exc
+        return import_transfer(Path(folder), target)
+
+
+def send(state: Path, workspace_id: str, destination: str, target: Path, *, remote_doc: str = "doc",
+         progress: Callable[[str], None] | None = None) -> dict:
+    if (not destination or destination.startswith("-") or not destination.isascii()
+            or any(char.isspace() or not char.isprintable() for char in destination)):
+        raise ValueError("use an SSH host or user@host from your SSH configuration")
+    if not target.is_absolute():
+        raise ValueError("use an absolute path for the new server installation root")
+    state = normalized_root(state)
+    with open_read_snapshot(state) as (installation, _):
+        require_migration_ready(installation)
+    workspace = _workspace(state, workspace_id)
+    with writer_lock(workspace):
+        plan = _read_plan(workspace)
+        if plan["source_installation"] != installation.id:
+            raise Conflict("server-transfer workspace belongs to a different installation")
+        binding = {"destination": destination, "target": str(target)}
+        handoff_path = workspace / "ssh-handoff.json"
+        if not os.path.lexists(handoff_path):
+            bundle = workspace / "bundle"
+            with _open_bundle(bundle) as (_, manifest):
+                if manifest["collection"] != plan["collection"]:
+                    raise IntegrityError("server-transfer bundle does not match the workspace collection")
+                if progress is not None:
+                    progress("Copying and importing the verified bundle over SSH")
+                incoming = _ssh_json(destination, [remote_doc, "transfer", "receive-split", str(target)],
+                                     lambda output: _send_bundle(bundle, manifest, output))
+            handoff = incoming.get("handoff")
+            # Verify the receipt against the frozen copy before making it the
+            # retry checkpoint. Retirement can safely replay after a lost reply.
+            with open_read_snapshot(workspace / "split" / "state") as (_, db):
+                saved = _state(db, plan["collection"])
+                if saved is None:
+                    raise IntegrityError("server-transfer workspace has no frozen handoff")
+                _matching_handoff(saved, handoff)
+            write_new(handoff_path, json.dumps({"target": binding, "handoff": handoff}).encode())
+
+        saved_handoff = json.loads(read_regular(handoff_path, 16384))
+        if saved_handoff["target"] != binding:
+            raise Conflict("this workspace is already bound to a different SSH destination or server path")
+        approval = _commit_workspace(workspace, plan["collection"], saved_handoff["handoff"])
+        if progress is not None:
+            progress("Activating the new server collection")
+        result = _ssh_json(destination, [remote_doc, "--installation", str(target / "state"),
+                                       "transfer", "activate", "-"],
+                           lambda output: output.write(json.dumps(approval).encode()))
+        if result != {"status": "active", "transfer_id": approval["transfer_id"]}:
+            raise IntegrityError("server did not confirm activation of this transfer")
+        return {**result, "collection": plan["collection"], "state": str(target / "state"),
+                "library": str(target / "library")}

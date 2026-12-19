@@ -972,8 +972,8 @@ function renderOverview(data){
     quietText(capacity,formatBytes(data.staging.free_bytes)+" free disk space · "+formatBytes(data.staging.installation_bytes)+" installation staging usage");
     overviewAction(capacity,"Staging limits","settings-page");
     const {panel:library}=overviewPanel(workspace,"library","Library",["Browse library",()=>showPage("library-page")]);
-    countsRow(library,{saved_documents:data.sources,accepted_versions:data.versions});
-    if(data.withdrawn_sources)quietText(library,formatNumber(data.withdrawn_sources)+" withdrawn documents");
+    countsRow(library,{saved_documents:data.documents,accepted_versions:data.versions});
+    if(data.withdrawn_documents)quietText(library,formatNumber(data.withdrawn_documents)+" withdrawn documents");
     const technical=collapsible(root,"Installation and recovery details");technical.dataset.scrollKey="overview-recovery";technical.open=detailsOpen;
     const summary=technical.querySelector("summary");summary.dataset.overviewFocus="recovery";
     badge(summary,data.recovery_required?"Pending operations":"No recovery required",data.recovery_required?"warn":"good");
@@ -1114,7 +1114,7 @@ async function operations(data) {
     const report=append(panel,"section","");report.className="card";
     append(report,"h3","Reconciliation result");
     countsRow(report,{indexed:result.indexed,issues:result.issues.length});
-    if(result.issues.length)tableRows(report,["Source","Version","Issue"],result.issues.map(r=>[r.source_id,r.version_id,r.error]));
+    if(result.issues.length)tableRows(report,["Document","Version","Issue"],result.issues.map(r=>[r.source_id,r.version_id,r.error]));
     else quietText(report,"All selected catalog projections verified.");
     field("status").textContent=result.indexed+" indexed · "+result.issues.length+" issues";
   });
@@ -1924,7 +1924,7 @@ function archiveControls(tools,item,source,desired,localBusy){
       const skip=action("Skip failed post & resume","archive_skip");
       skip.title="Leave this failed post out of this job and continue with the next post. Starting a new job can retry it.";
     }
-    action("Cancel archive","archive_cancel").title="Stop this historical job; already saved sources remain.";
+    action("Cancel archive","archive_cancel").title="Stop this historical job. Already saved documents remain.";
   }
 }
 let connectorProfileRequest=null,connectorProfileTimer=null;
@@ -2452,14 +2452,14 @@ function classifierEditor(parent){
   const model=classifierSection(form,"Model");
   const enabled=classifierControl(model,"Enable admission classifier",config.enabled,{type:"checkbox"});
   enabled.parentElement.classList.add("classifier-wide");
-  enabled.title="Enabling sends permitted source text to the selected model provider.";
+  enabled.title="Enabling sends permitted document text to the selected model provider.";
   appendClassifierModel(model,config.model);
   const limits=classifierSection(form,"Inference limits"),daily=classifierSection(form,"Daily budget");
   const numeric={};
   const budgetSliders={};
   for(const [key,label,min,max,display,host] of [
     ["batch_size","Items per batch",1,32,formatNumber,limits],
-    ["max_item_bytes","Source text limit",512,65536,compactByteLabel,limits],
+    ["max_item_bytes","Document text limit",512,65536,compactByteLabel,limits],
     ["max_input_tokens","Input tokens per batch",2048,1048576,classifierTokenLabel,limits],
     ["max_output_tokens","Output tokens per batch",1024,65536,classifierTokenLabel,limits],
     ["daily_requests","Requests per day",1,100000,formatNumber,daily],
@@ -2696,7 +2696,7 @@ function connectorProgress(parent,progress,running,pending=false){
       for(const item of progress.pending_items)link(append(list,"li",""),item.title,item.url);
     }
   }else{
-    if(!pending||running)meter(status,"Discovering sources",0,null,running?"Retrieving provider page…":"Preparing poll…");
+    if(!pending||running)meter(status,"Discovering documents",0,null,running?"Retrieving provider page…":"Preparing poll…");
     else quietText(status,"Pending batch requires attention");
   }
 }
@@ -4835,7 +4835,7 @@ setInterval(async()=>{
 async function openCapturedDocument(source,version){
   const data=await call("/api/v2/library/"+source+"/versions");
   const current=data.items.find(v=>v.is_current);
-  if(!current)throw Error("This source is no longer available.");
+  if(!current)throw Error("This document is no longer available.");
   const chosen=version?data.items.find(v=>v.version_id===version):current;
   if(!chosen)throw Error("This saved version is no longer available.");
   activeLibraryTab="sources";
@@ -5440,7 +5440,7 @@ function stageCard(item){
   stageFooterResize.observe(footer);
   const card={item,row,body,footer,titleRow,state:awaitingAcquisition(item)?"waiting":"queued"};
   if(card.state==="waiting")quietText(body,"Acquisition is pending. The acquired text will appear here when ready.");
-  else if(!tweet)quietText(body,"Loading source…");
+  else if(!tweet)quietText(body,"Loading document…");
   return card;
 }
 async function pumpStageCards(){
@@ -5979,7 +5979,7 @@ async function loadStageCard(card){
   const panel=card.body;
   preserveViewport(()=>{
     card.footer.replaceChildren();
-    panel.setAttribute("aria-busy","true");if(!panel.childNodes.length)quietText(panel,"Loading source…");
+    panel.setAttribute("aria-busy","true");if(!panel.childNodes.length)quietText(panel,"Loading document…");
   });
   const collection=selectedCollection;
   const valid=()=>collection===selectedCollection&&card.row.isConnected&&
@@ -5996,8 +5996,8 @@ async function loadStageCard(card){
       // inert stale placeholder or spin through automatic retries.
       if(valid())preserveViewport(()=>{
         card.state="error";panel.replaceChildren();
-        quietText(panel,"Candidate details still differ from the current list. Retry source to load the latest version.");
-        button(card.footer,"Retry source",()=>{card.state="queued";void pumpStageCards();},"quiet");
+        quietText(panel,"Candidate details still differ from the current list. Retry to load the latest version.");
+        button(card.footer,"Retry document",()=>{card.state="queued";void pumpStageCards();},"quiet");
       });
       return;
     }
@@ -6101,7 +6101,7 @@ async function loadStageCard(card){
       }
       if(item.retrieval==="ready"){
         const recheck=button(metadata,"Recheck version",()=>runStageAction(card,item,"refresh","Recheck version",requestId()),"quiet");
-        recheck.title="Recheck the accepted-source baseline without downloading again.";
+        recheck.title="Recheck the accepted document baseline without downloading again.";
       }
     }else if(item.state==="inbox"&&!awaitingAcquisition(item)&&["unacquired","failed","uncertain"].includes(item.retrieval)){
       const label=item.retrieval==="unacquired"?"Acquire content":"Retry acquisition";
@@ -6124,7 +6124,7 @@ async function loadStageCard(card){
     if(valid())preserveViewport(()=>{
       card.state="error";panel.replaceChildren();card.footer.replaceChildren();
       quietText(panel,error.message);
-      button(card.footer,"Retry source",()=>{card.state="queued";void pumpStageCards();},"quiet");
+      button(card.footer,"Retry document",()=>{card.state="queued";void pumpStageCards();},"quiet");
     });
   }finally{panel.removeAttribute("aria-busy");}
 }
@@ -6347,7 +6347,7 @@ function contentDisclosure(parent,label,path,initial=null){
     toggle.textContent=open?"Hide content":label;
     const generation=++revision;
     if(!open){content.replaceChildren();content.removeAttribute("aria-busy");return;}
-    content.replaceChildren();quietText(content,"Loading source…");content.setAttribute("aria-busy","true");
+    content.replaceChildren();quietText(content,"Loading document…");content.setAttribute("aria-busy","true");
     try{
       const value=await call(path);
       if(generation!==revision||!content.isConnected)return;
@@ -6399,7 +6399,7 @@ async function commitLibraryAction(path,body,message,undoMetadata){
   let receipt;
   try{receipt=await call(path,body);}
   catch(error){
-    feedback.textContent=error.message+" Check the current source before retrying an unconfirmed action.";
+    feedback.textContent=error.message+" Check the current document before retrying an unconfirmed action.";
     return;
   }finally{
     libraryBatchBusy=false;syncLibrarySelection();
@@ -6756,7 +6756,7 @@ function renderLibraryTagCount(choice,total,descendants){
   if(!Number.isSafeInteger(total)||total<0){choice.removeAttribute("aria-description");return;}
   const count=append(choice,"span",compactCount(total));
   count.className="nav-count library-count library-tag-count";
-  count.title=formatNumber(total)+" sources"+(descendants?" including descendants":"");
+  count.title=formatNumber(total)+" documents"+(descendants?" including descendants":"");
   count.setAttribute("aria-hidden","true");
   choice.setAttribute("aria-description",count.title);
 }
@@ -6892,7 +6892,7 @@ function syncLibraryPaginationContent(){
   status.replaceChildren();
   if(libraryLoading)status.textContent="Loading more documents…";
   else if(libraryPaginationFailed){
-    status.append("Could not load more sources. ");
+    status.append("Could not load more documents. ");
     button(status,"Retry",()=>{libraryPaginationFailed=false;void loadMoreLibrary();},"quiet");
   }
 }
@@ -7459,7 +7459,7 @@ field("index-check-scope").onclick=report(()=>checkIndexScope());
 function runReason(reason){
   return ({scope_exhausted:"All selected document versions classified.",snapshot_changed:"Some selected versions changed, were withdrawn or were indexed elsewhere.",batch_limit:"Model-call limit reached.",
     operator_stop:"Stopped at your request.",operator_cancelled:"Cancelled by operator. No further batches in this run will start.",
-    source_changed:"A source changed during indexing.",blocked_sources:"Remaining sources need attention. Run doc index preflight to check local notes, or review section/input limits.",publication_pending:"Classifications are committed; publish the remaining notes without another model call.",
+    source_changed:"A document changed during indexing.",blocked_sources:"Remaining documents need attention. Run doc index preflight to check local notes, or review section/input limits.",publication_pending:"Classifications are committed; publish the remaining notes without another model call.",
     provider_error:"Model request failed.",invalid_response:"Model response failed validation.",publication_failed:"Classification committed, but note publication needs attention.",
     prepare_failed:"Could not prepare the next batch. Check scope, credentials and taxonomy/input budget.",
     interrupted:"Job was interrupted."})[reason]||humanLabel(reason||"");
@@ -7655,7 +7655,7 @@ function renderManualRunContent(s){
       else append(panel,"p",run.refresh&&run.reason==="scope_exhausted"?"All selected documents proposed for review. Active classifications are unchanged until approval.":runReason(run.reason));
     }
     if(run.refresh&&run.oversized?.length){
-      quietText(panel,"Blocked sources retain their previous classification.");
+      quietText(panel,"Blocked documents retain their previous classification.");
       const details=collapsible(panel,"Blocked selected versions ("+run.oversized.length+")");
       tableRows(details,["Version","Reason","Estimated tokens"],run.oversized.map(item=>[
         item.version_id,humanLabel(item.reason),formatNumber(item.estimated_tokens)]));
@@ -7900,9 +7900,9 @@ async function authorIdentityReview(offset=0){
         for(const account of group.candidates){
           const line=append(matches,"div","");line.className="author-match";
           const left=append(line,"div","");append(left,"strong",account.display);
-          quietText(left,formatNumber(account.sources)+" registered sources with @"+account.handle);
+          quietText(left,formatNumber(account.sources)+" registered documents with @"+account.handle);
           const actions=append(line,"div","");actions.className="toolbar";
-          button(actions,"Inspect source",()=>openCapturedDocument(account.sample.source_id,account.sample.version_id),"quiet");
+          button(actions,"Inspect document",()=>openCapturedDocument(account.sample.source_id,account.sample.version_id),"quiet");
           if(!group.mapping)button(actions,"Select @"+account.handle,()=>{target.value="@"+account.handle;target.focus();},"quiet");
         }
         if(group.candidate_count>group.candidates.length)quietText(card,"More exact-name matches exist. Enter the correct evidenced handle manually.");
@@ -8341,7 +8341,7 @@ field("semantic-review-approve-reindex").onclick=report(async()=>{
   if(!data.items.length){await reviewPanel(0);return;}
   const count=data.items.length;
   if(!await confirmInline("Approve "+count+(data.next_offset!==null?" of "+data.pending_reindex_documents:"")+
-    " pending reindex proposals with their current proposed tags and summaries? Manual tags and source content remain unchanged.",
+    " pending reindex proposals with their current proposed tags and summaries? Manual tags and document content remain unchanged.",
     "Approve "+count+" proposals"))return;
   if(collection!==selectedCollection||reviewDirty)throw Error("Review changed; reload before approving.");
   await reviewMutation("review-documents",{revision:data.revision,edits:data.items.map(item=>documentEdit(item,new Set(item.pending)))});
@@ -8399,11 +8399,11 @@ function expandableSource(parent,render){
 function renderSourceMarkdown(parent,nodes){
   const body=document.createElement("div");body.className="rendered-markdown";
   function addChildren(target,children,depth=0){
-    if(!Array.isArray(children)||depth>48)throw Error("Invalid source preview.");
+    if(!Array.isArray(children)||depth>48)throw Error("Invalid document preview.");
     for(const node of children){
       if(typeof node==="string"){target.append(document.createTextNode(node));continue;}
       if(!Array.isArray(node)||!markdownTags.has(node[0])||!Array.isArray(node[1]))
-        throw Error("Invalid source preview.");
+        throw Error("Invalid document preview.");
       const el=document.createElement(node[0]),attrs=node[2]||{};
       if(node[0]==="a"&&typeof attrs.href==="string"){
         try{
@@ -8425,7 +8425,7 @@ function reviewPreviewsVisible(){
     !field("index-review-view").hidden&&!document.hidden&&!sessionSuspended;
 }
 function queueReviewPreview(p){
-  p.state="queued";p.preview.replaceChildren();quietText(p.preview,"Loading source…");
+  p.state="queued";p.preview.replaceChildren();quietText(p.preview,"Loading document…");
 }
 async function pumpReviewPreviews(){
   if(reviewPreviewBusy||!reviewPreviewsVisible())return;
@@ -8447,7 +8447,7 @@ async function pumpReviewPreviews(){
         if(!p.preview.isConnected)continue;
         p.preview.replaceChildren();quietText(p.preview,error.message);
         p.state="error";
-        button(p.preview,"Retry source",()=>{queueReviewPreview(p);void pumpReviewPreviews();},"quiet");
+        button(p.preview,"Retry document",()=>{queueReviewPreview(p);void pumpReviewPreviews();},"quiet");
       }
     }
   }
@@ -8756,7 +8756,7 @@ field("research-export").onclick=report(async()=>{
     const a=document.createElement("a");a.href=url;a.download="docsrc-"+selectedCollection+"-corpus.md";
     document.body.append(a);a.click();a.remove();
   }finally{setTimeout(()=>URL.revokeObjectURL(url),1000);}
-  field("status").textContent=data.sources+" sources · "+data.estimated_tokens+" estimated tokens · "+
+  field("status").textContent=data.sources+" documents · "+data.estimated_tokens+" estimated tokens · "+
     (data.omitted_sources===null?data.omitted+" omitted entries":data.omitted_sources+" omitted sources");
 });
 setInterval(async()=>{
@@ -9439,12 +9439,12 @@ function updateSplitCommand(){
   const target=field("collection-split-output").value.trim();
   const vaultFolder=field("collection-split-vault-name").value.trim();
   const plan=splitPreview;
+  field("collection-split-vault-name").placeholder=plan?.vault_folder||"";
   const command=field("collection-split-command"),copy=field("collection-split-copy");
   let reason="";
   if(!plan)reason=splitPreviewError||"Calculating selection…";
   else if(plan.blockers.length)reason=plan.blockers.join(" · ");
   else if(!plan.documents)reason="Select at least one document.";
-  else if(serverTransfer&&!vaultFolder)reason="Enter a server vault folder name.";
   else if(!serverTransfer&&!target)reason="Enter a new folder for the split.";
   else if(!serverTransfer&&!/^(?:\/|~\/)[^\r\n]*[^/\r\n]\/*$/.test(target))
     reason="Use a full path or a path starting with ~/ and include a new folder name.";
@@ -9456,7 +9456,7 @@ function updateSplitCommand(){
   const quote=value=>"'"+String(value).replaceAll("'","'\\''")+"'";
   const args=["doc","--installation",quote(plan.state_directory),"--collection",quote(plan.collection),
     "collections","split",serverTransfer?"--server-transfer":quote(target)];
-  if(serverTransfer)args.push("--vault-folder",quote(plan.vault_folder));
+  if(serverTransfer&&vaultFolder)args.push("--vault-folder",quote(plan.vault_folder));
   if(!plan.include_native)args.push("--no-native");
   if(plan.include_legacy)args.push("--include-legacy");
   if(plan.new_name)args.push("--new-name",quote(plan.new_name));
@@ -9464,8 +9464,8 @@ function updateSplitCommand(){
   args.push("--confirm",quote(plan.digest));
   if(serverTransfer)args.push("--workspace",quote(plan.workspace));
   command.value=args.join(" ");
-  if(serverTransfer)field("collection-split-commit").textContent=
-    ["doc","--installation",quote(plan.state_directory),"transfer","commit-split",quote(plan.workspace),"handoff.json",">","approval.json"].join(" ");
+  if(serverTransfer)field("collection-split-send").textContent=
+    ["doc","--installation",quote(plan.state_directory),"transfer","send-split",quote(plan.workspace),"USER@HOST","/absolute/server-root"].join(" ");
 }
 
 function queueSplitPreview(){

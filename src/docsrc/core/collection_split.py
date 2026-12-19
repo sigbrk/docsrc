@@ -20,7 +20,8 @@ from .collection_transfer import (
     _owned_files, _roots, _verify_files,
 )
 from .collections import (
-    collection_name, local_collection_actor, normalize_collection_name, rename_collection, storage_key, validate_vault_folder,
+    collection_name, default_vault_folder, local_collection_actor, normalize_collection_name, rename_collection,
+    storage_key, validate_vault_folder,
 )
 from .commands import Actor, Conflict, CoreError, IntegrityError
 from .deletion import _blockers
@@ -126,10 +127,10 @@ def _inventory(library: Library, actor: Actor, collection: str,
     selection.update(new_name=name, display_name=display_name)
     if server_transfer:
         selection["server_transfer"] = True
-    if vault_folder is not None:
-        if not server_transfer:
-            raise ValueError("Choose Server transfer bundle to set a vault folder.")
-        selection["vault_folder"] = validate_vault_folder(vault_folder)
+        selection["vault_folder"] = (validate_vault_folder(vault_folder) if vault_folder is not None else
+                                    default_vault_folder(display_name, storage_key(db, collection)))
+    elif vault_folder is not None:
+        raise ValueError("Choose Server transfer bundle to set a vault folder.")
     report = {**selection, "documents": len(selected), "legacy_documents": legacy_count,
               "archive_only_documents": len(ignored), "indexed": count, "sources": sources,
               "library_bytes": library_bytes, "blockers": list(dict.fromkeys(blockers))}
@@ -566,6 +567,7 @@ def create_split(state: Path, collection_name: str | None, output: Path, *,
         library = Library(source, db)
         report, ignored = _inventory(library, actor, collection, include_native, include_legacy, authors,
                                      new_name, server_transfer, vault_folder)
+        vault_folder = report.get("vault_folder")
         if confirmed is not None and confirmed != report["digest"]:
             raise Conflict("split selection changed; preview it again before creating the copy")
         if report["blockers"]:

@@ -175,7 +175,7 @@ def parser() -> argparse.ArgumentParser:
     split.add_argument("--new-name", metavar="DISPLAY_NAME", help="display name for the standalone copy")
     split.add_argument("--server-transfer", action="store_true",
                        help="prepare a UUID collection and transfer bundle in the installation's private workspace")
-    split.add_argument("--vault-folder", help="name of the server collection folder under library/")
+    split.add_argument("--vault-folder", help="server folder under library/ (defaults to the collection name as a folder name)")
     split.add_argument("--workspace", metavar="WORKSPACE_ID", help="server-transfer preparation ID from the preview")
     split_mode = split.add_mutually_exclusive_group(required=True)
     split_mode.add_argument("--plan", action="store_true", help="preview selection without creating files")
@@ -194,8 +194,15 @@ def parser() -> argparse.ArgumentParser:
     commit_split = transfer_actions.add_parser("commit-split", help="commit the handoff of a prepared server split")
     commit_split.add_argument("workspace", metavar="WORKSPACE_ID")
     commit_split.add_argument("handoff",type=Path,help="JSON result of transfer import").completer = completion.files
+    send_split = transfer_actions.add_parser("send-split", help="copy, import and activate a prepared split over SSH")
+    send_split.add_argument("workspace", metavar="WORKSPACE_ID")
+    send_split.add_argument("host", help="SSH host or user@host")
+    send_split.add_argument("target", type=Path, help="absolute path for the new server installation root")
+    send_split.add_argument("--remote-doc", default="doc", help="Docsrc executable on the server (defaults to doc on PATH)")
+    receive_split = transfer_actions.add_parser("receive-split", help="import a prepared split streamed over SSH")
+    receive_split.add_argument("target", type=Path, help="new root containing state/ and library/")
     activate = transfer_actions.add_parser("activate")
-    activate.add_argument("approval",type=Path,help="JSON result of source transfer commit").completer = completion.files
+    activate.add_argument("approval",type=Path,help="JSON result of source transfer commit, or - for stdin").completer = completion.files
     abort = transfer_actions.add_parser("abort")
     abort.add_argument("--confirm",required=True,metavar="TRANSFER_ID")
     init = commands.add_parser("init")
@@ -855,7 +862,10 @@ def execute(library: Library, args: argparse.Namespace) -> int:
                 raise ValueError("invalid transfer handoff")
             result=commit_transfer(library,collection,handoff.get("handoff",handoff))
         elif action=="activate":
-            approval=json.loads(read_regular(args.approval,16384))
+            payload = sys.stdin.buffer.read(16385) if args.approval == Path("-") else read_regular(args.approval, 16384)
+            if len(payload) > 16384:
+                raise ValueError("transfer approval is too large")
+            approval=json.loads(payload)
             if not isinstance(approval,dict):
                 raise ValueError("invalid transfer approval")
             result=activate_transfer(library,collection,approval)
@@ -1341,6 +1351,16 @@ def main(argv: list[str] | None = None) -> int:
                 raise CoreError("import obtains its collection from the verified bundle")
             from .core.collection_transfer import import_transfer
             emit(import_transfer(args.bundle,args.target))
+            return 0
+        if args.command == "transfer" and args.transfer_action in {"send-split", "receive-split"}:
+            if args.collection is not None:
+                raise CoreError("SSH transfer obtains its collection from the prepared split")
+            from .core.server_transfer import receive, send
+            if args.transfer_action == "receive-split":
+                emit(receive(args.target, sys.stdin.buffer))
+            else:
+                emit(send(args.installation, args.workspace, args.host, args.target, remote_doc=args.remote_doc,
+                          progress=lambda message: print(message, file=sys.stderr, flush=True)))
             return 0
         if args.command == "transfer" and args.transfer_action == "commit-split":
             if args.collection is not None or args.destination is not None:

@@ -9,7 +9,7 @@ from dataclasses import replace
 from pathlib import Path
 import re
 import sqlite3
-from unicodedata import category
+from unicodedata import category, normalize
 
 from .commands import Actor, Conflict, CoreError, IntegrityError, LOCAL_OWNER
 from .filesystem import checked_dir
@@ -76,6 +76,12 @@ def validate_vault_folder(name: str) -> str:
     if not _COLLECTION_ID.fullmatch(name):
         raise ValueError("Use a vault folder name of 1–64 lowercase letters, digits, underscores or hyphens, starting with a letter or digit.")
     return name
+
+
+def default_vault_folder(display_name: str, fallback: str) -> str:
+    ascii_name = normalize("NFKD", display_name.casefold()).encode("ascii", "ignore").decode("ascii")
+    folder = re.sub(r"[^a-z0-9_-]+", "-", ascii_name).strip("-_")[:64].rstrip("-_")
+    return folder or fallback
 
 
 def storage_key(db: sqlite3.Connection, collection: str) -> str:

@@ -141,17 +141,25 @@ Collection display names were introduced in registry v29. Upgrade existing insta
 
 ### Prepare a smaller collection for transfer
 
-Use **Settings → Collections → Split collection**. **Server transfer bundle** is the default. Select new documents and any legacy authors to keep. Set **Server vault folder** to a name such as `finance` and set **New collection name** or leave it blank to inherit the source name. The tally includes manual and semantic tags, staging and audit records, and the pending consumer deliveries kept in the archive. Stop the source service and run the copied server transfer command on the source computer. Run the same command again to resume an interrupted preparation.
+Use **Settings → Collections → Split collection**. **Server transfer bundle** is the default. Select new documents and any legacy authors to keep. Set **New collection name** or leave it blank to inherit the original name. **Server vault folder** is optional. Docsrc normalizes the display name to a folder name such as `finance` for Finance, and the preview shows the resulting path. The tally includes manual and semantic tags, staging and audit records, and the pending consumer deliveries kept in the archive. Stop the source service and run the copied command on the source computer. Repeat that command to resume an interrupted preparation.
 
 The prepared bundle contains a new UUID collection stored in `library/<folder>/`. Docsrc moves the copied registered files and updates local links to retained files when their targets change. Original files in the source vault stay intact. Selected document and version history, the complete semantic taxonomy (including unused tags), applicable indexing, configured sources, connector checkpoints, staging and admission audit travel with the copy. The old consumer subscriptions, queues and ACKs stay in the original archive. Retained delivery events let a fresh subscription backfill eligible current notes. Host credentials stay local. The original collection is never frozen by this workflow.
 
-Use registry v30 for the source and destination. On the CLI, prepare the bundle with the confirmed selection, then use the ordinary import and activation:
+Use the same Docsrc build with registry v30 on both machines. After preparation, run the following command **on the source computer** with the reported workspace ID. The SSH account needs `doc` on its remote PATH. Use `--remote-doc /absolute/path/to/doc` if needed. SSH uses your normal host configuration and host-key verification.
+
+```sh
+doc --installation /private/local-state transfer send-split WORKSPACE_ID user@server /private/docsrc-server
+```
+
+Docsrc copies the verified bundle, imports it into the new root, retires the private prepared copy, and activates the server collection. Repeat the same command after an interrupted handoff. On the server, start Docsrc with `doc --installation /private/docsrc-server/state serve`.
+
+For a manual handoff, use the ordinary import and activation commands. The transfer manifest lists registry tables by name. `documents` counts captured documents, and `sources` counts monitored publishers, people, and feeds.
 
 ```sh
 umask 077
 # Source host. Start with --plan to get DIGEST and WORKSPACE, then use the same filters with --confirm.
-doc --collection reference collections split --server-transfer --vault-folder finance --new-name "Research Library" --include-legacy-author "author key" --plan
-doc --collection reference collections split --server-transfer --vault-folder finance --new-name "Research Library" --include-legacy-author "author key" --confirm DIGEST --workspace WORKSPACE
+doc --collection reference collections split --server-transfer --new-name Finance --include-legacy-author "author key" --plan
+doc --collection reference collections split --server-transfer --new-name Finance --include-legacy-author "author key" --confirm DIGEST --workspace WORKSPACE
 # Copy the reported bundle privately to the server and run:
 doc transfer import /private/copied-bundle /private/docsrc-server > handoff.json
 # Copy handoff.json back to the source host and use the reported workspace ID:
