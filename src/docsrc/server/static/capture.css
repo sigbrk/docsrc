@@ -9,11 +9,17 @@
   --dashboard-meta-size:.93rem;
   --dashboard-reading-size:1.125rem;
 }
-/* JetBrains Mono v24 (Google Fonts), SIL OFL 1.1. Loaded only in Terminal. */
+/* JetBrainsMono Nerd Font Mono from Nerd Fonts v3.5.1. */
 @font-face{
-  font-family:"JetBrains Mono";
-  src:url("/jetbrains-mono.woff2") format("woff2");
-  font-weight:100 800;
+  font-family:"JetBrainsMono Nerd Font Mono";
+  src:url("/jetbrainsmono-nerd-font-mono-regular.woff2") format("woff2");
+  font-weight:400;
+  font-display:swap;
+}
+@font-face{
+  font-family:"JetBrainsMono Nerd Font Mono";
+  src:url("/jetbrainsmono-nerd-font-mono-bold.woff2") format("woff2");
+  font-weight:700;
   font-display:swap;
 }
 :root[data-theme="terminal"]{
@@ -25,7 +31,7 @@
   --danger:#f2aaa1; --danger-soft:#382423; --info:#a4c8f1; --info-soft:#212e43;
   --focus-ring:2px solid var(--accent); --control-radius:5px; --radius:8px; --shadow:none;
   --dashboard-title-size:clamp(1.8rem,3vw,2.65rem);
-  font-family:"JetBrains Mono",ui-monospace,"Cascadia Mono",Consolas,monospace;
+  font-family:"JetBrainsMono Nerd Font Mono",ui-monospace,"Cascadia Mono",Consolas,monospace;
   scrollbar-color:var(--border-strong) var(--bg);
 }
 :root[data-theme="terminal"] :is(pre,code,.job-identifier,.consumer-copy-value,#collection-split-command,#collection-split-send){font-family:inherit}
@@ -33,8 +39,7 @@
 :root[data-theme="terminal"] :is(.page-heading,.dashboard-page>h2){border-bottom:1px solid var(--border);padding-bottom:.75rem}
 :root[data-theme="terminal"] :is(.dashboard-page>h2,.page-heading h2){color:var(--accent);line-height:1.16}
 :root[data-theme="terminal"] :is(.dashboard-page>h2,.page-heading h2)::before{
-  content:"";display:inline-block;width:.34em;height:.34em;margin-inline:0 .47em;
-  border:solid currentColor;border-width:2px 2px 0 0;transform:translateY(-.12em) rotate(45deg);
+  content:"\e0b1" / "";margin-inline-end:.55em;font-size:.58em;font-weight:400;vertical-align:.28em;
 }
 :root[data-theme="terminal"] .nav-group{letter-spacing:.09em;text-transform:uppercase;font-size:.79rem}
 :root[data-theme="terminal"] .brand-icon{background:var(--accent-soft);color:var(--accent);border-radius:var(--control-radius)}
@@ -43,6 +48,7 @@
 :root[data-theme="terminal"] #overview:not([data-stale=true])>.overview-health[data-tone=good],
 :root[data-theme="terminal"] #overview>.overview-review{background:transparent;border:0;padding:0}
 :root[data-theme="terminal"] #overview:not([data-stale=true])>.overview-health[data-tone=good] h3{color:var(--good)}
+:root[data-theme="terminal"] :is(.overview-chart-detail,.overview-history-note){text-wrap:pretty}
 :root[data-theme="terminal"] :is(input,textarea){caret-color:var(--accent)}
 :root[data-theme="terminal"] ::selection{background:#20578f;color:#fff}
 @media(max-width:600px){

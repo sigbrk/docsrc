@@ -533,11 +533,12 @@ async function assertArchiveHttpInspector(page,publication){
     await appearance.selectOption("terminal");
     assert.equal(await page.locator("html").getAttribute("data-theme"),"terminal");
     assert.ok(await page.evaluate(async()=>{
-      const faces=await document.fonts.load('14px "JetBrains Mono"');
-      return faces.some(face=>face.status==="loaded");
+      const regular=await document.fonts.load('400 14px "JetBrainsMono Nerd Font Mono"',"\uE0B1");
+      const bold=await document.fonts.load('700 14px "JetBrainsMono Nerd Font Mono"');
+      return [...regular,...bold].filter(face=>face.status==="loaded").length===2;
     }));
     for(const selector of ["#overview-page h2",".brand-name>span","#overview-capture"]){
-      assert.match(await page.locator(selector).evaluate(element=>getComputedStyle(element).fontFamily),/^"JetBrains Mono"/);
+      assert.match(await page.locator(selector).evaluate(element=>getComputedStyle(element).fontFamily),/^"JetBrainsMono Nerd Font Mono"/);
     }
     await page.reload();
     await appearance.waitFor();
