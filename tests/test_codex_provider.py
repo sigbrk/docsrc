@@ -317,20 +317,21 @@ class RestrictedCodexTest(unittest.TestCase):
                 self.assertNotIn("secret-token", str(detail))
 
     def test_native_fail_closed_advisory(self):
-        # Recorded JSONL shape from both official binaries in CI run 48786026157.
         raw = b'{"ok":true}'
         advisory = {"type": "item.completed", "item": {
             "id": "item_0", "type": "error",
             "message": ("Code Mode is unavailable because code-mode host is disabled. "
                         "Code mode will fail closed; enable `features.code_mode_host` and install `codex-code-mode-host`."),
         }}
-        for phase in (None, "final_answer"):
-            events = [json.loads(line) for line in self.events(raw, output_tokens=7,
-                                                               startup=(advisory,)).splitlines()]
-            if phase is not None:
-                events[3]["item"]["phase"] = phase
-            stream = ("\n".join(json.dumps(event) for event in events) + "\n").encode()
-            self.assertEqual(cp._decode_events(stream, raw), cp.CodexResult(raw, 42, 7))
+        warning = {**advisory, "item": {**advisory["item"], "severity": "warning"}}
+        for notice in (advisory, warning):
+            for phase in (None, "final_answer"):
+                events = [json.loads(line) for line in self.events(raw, output_tokens=7,
+                                                                   startup=(notice,)).splitlines()]
+                if phase is not None:
+                    events[3]["item"]["phase"] = phase
+                stream = ("\n".join(json.dumps(event) for event in events) + "\n").encode()
+                self.assertEqual(cp._decode_events(stream, raw), cp.CodexResult(raw, 42, 7))
 
         def invalid_startup(item):
             return self.events(raw, startup=(item,))
@@ -342,9 +343,14 @@ class RestrictedCodexTest(unittest.TestCase):
         command = {"type": "item.started", "item": {"type": "command_execution", "command": "forbidden"}}
         for stream in (
             invalid_startup(fallback),
+            invalid_startup({**fallback, "item": {**fallback["item"], "severity": "warning"}}),
             invalid_startup(altered),
+            invalid_startup({**advisory, "item": {**advisory["item"], "severity": "error"}}),
+            invalid_startup({**warning, "item": {**warning["item"], "detail": "unrecognized"}}),
             self.events(raw, startup=(advisory, advisory)),
+            self.events(raw, startup=(advisory, warning)),
             self.events(raw, extra=(advisory,)),
+            self.events(raw, extra=(warning,)),
             self.events(raw, startup=(advisory,), extra=(command,)),
             self.events(raw, startup=(advisory,)).split(b"\n", 1)[1],
             self.events(raw, startup=(advisory,)) + json.dumps(advisory).encode() + b"\n",

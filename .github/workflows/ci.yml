@@ -207,6 +207,8 @@ jobs:
             sha256: '9ed2110b4f0a2792faa7ee5a6bec2c56c14204470affbdef0f03c4c184299c42'
           - version: '0.177.1'
             sha256: '0304e5c3ff83b47a2aa6ba64799b9c5fcbb94ade19c6129afa10b64900e154d5'
+          - version: '0.179.0'
+            sha256: '8b465d21c85547983e2b4c789f5c05075b746fcff7cd67455b65481c78c93e74'
     steps:
       - uses: actions/checkout@v4
         with:
