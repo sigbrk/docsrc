@@ -32,6 +32,7 @@ from docsrc.core.commands import Actor, Conflict, CoreError, IntegrityError, Int
 from docsrc.core.filesystem import MAX_PACKET_BYTES, checked_dir, fsync_dir, write_new
 from docsrc.core.intake import acquire_steps
 from docsrc.core import admission_classifier as classifier
+from docsrc.core.delivery import WaitingCapacity, protect_waiting_candidate
 from docsrc.core.admission_policy import ClassifierSettings,legacy_override
 from docsrc.core.staging import Staging, EVICTION_ACTOR
 from docsrc.core.io_steps import IO, run_inline
@@ -1510,15 +1511,23 @@ class Scheduler:
                             packets=staging._packets(row) if row["retrieval"]=="ready" else ()
                     if packets:
                         self._fence(lease)
-                        classifier.admit_automatic_delivery(self.library,actor,collection,entry["request_id"],
-                            assessment,packets,candidate_id)
-                        disposition="transient"
-                        if candidate_id and not keep_review:
-                            row=staging._row(collection,candidate_id)
-                            reviewer=Actor(actor.id,actor.collections,can_save=True,can_stage=True,can_review=True)
-                            yield from staging.review_steps(reviewer,ReviewCommand(
-                                "transient-release-"+fingerprint(entry["request_id"]),candidate_id,row["revision"],"discard"),collection)
-                            candidate_id=None
+                        try:
+                            classifier.admit_automatic_delivery(self.library,actor,collection,entry["request_id"],
+                                assessment,packets,candidate_id)
+                        except WaitingCapacity:
+                            if candidate_id is None:
+                                receipt=staging.stage(actor,command)
+                                candidate_id=receipt.candidate_id
+                                protect_waiting_candidate(self.db,collection,candidate_id)
+                            disposition="staged"
+                        else:
+                            disposition="transient"
+                            if candidate_id and not keep_review:
+                                row=staging._row(collection,candidate_id)
+                                reviewer=Actor(actor.id,actor.collections,can_save=True,can_stage=True,can_review=True)
+                                yield from staging.review_steps(reviewer,ReviewCommand(
+                                    "transient-release-"+fingerprint(entry["request_id"]),candidate_id,row["revision"],"discard"),collection)
+                                candidate_id=None
                     else:
                         disposition=receipt.status if receipt else "staged"
                 else:

@@ -1593,8 +1593,91 @@ async function consumerAudit(offset=0){
 field("consumer-audit-filters").onsubmit=report(()=>consumerAudit());
 for(const id of ["consumer-audit-feed","consumer-audit-days","consumer-audit-outcome"])
   field(id).onchange=report(()=>consumerAudit());
+let waitingRequest=0;
+async function waitingForConsumer(feeds,offset=0){
+  const request=++waitingRequest,scope=undoScope(),panel=field("consumer-waiting-results");
+  const data=await call("/api/v2/consumers/waiting?offset="+offset);
+  if(request!==waitingRequest||scope!==undoScope()||activePage!=="consumers-page")return;
+  if(offset>=data.total&&offset>0)return waitingForConsumer(feeds,Math.max(0,offset-50));
+  preserveViewport(()=>{
+    const sameScope=panel.dataset.waitingScope===scope;
+    const previousFeed=sameScope?panel.querySelector("select")?.value:"";
+    const previousItems=new Set(sameScope?[...panel.querySelectorAll("input[type=checkbox]:checked")].map(box=>box.value):[]);
+    panel.dataset.waitingScope=scope;
+    panel.replaceChildren();
+    quietText(panel,data.total?formatNumber(data.total)+" waiting · "+
+      formatNumber(data.transient_items)+" of "+formatNumber(data.max_items)+" temporary holds used":"No forwards waiting.");
+    if(data.blocked_staging){
+      quietText(panel,formatNumber(data.blocked_staging)+" kept in staging. Retry Forward after making space or adding a matching subscription.");
+      button(panel,"Open Inbox",()=>{setStageView("inbox");return showPage("staging-page");},"quiet");
+    }
+    if(data.items.length){
+      const targets=feeds.filter(item=>item.state!=="revoked");
+      const actions=panelActions(panel);
+      const selectAll=button(actions,"Select all shown",()=>{for(const box of boxes)box.checked=true;update();},"quiet");
+      const feed=append(actions,"select","");
+      feed.setAttribute("aria-label","Destination subscription");
+      feed.replaceChildren(new Option(targets.length?"Choose a subscription":"Create a subscription first",""),
+        ...targets.map(item=>new Option(item.name,item.id)));
+      feed.value=targets.some(item=>item.id===previousFeed)?previousFeed:targets.length===1?targets[0].id:"";
+      feed.disabled=!targets.length;
+      const selected=()=>data.items.filter((row,i)=>boxes[i].checked).map(row=>row.event_id);
+      const route=button(actions,"Route selected",async()=>{
+        const target=targets.find(item=>item.id===feed.value);
+        if(!target)return;
+        route.disabled=true;
+        try{
+          const receipt=await call("/api/v2/consumers/waiting/actions",{events:selected(),subscription:target.id,revision:target.revision});
+          await consumers();
+          field("status").textContent=receipt.queued+" queued."+(receipt.filtered?" "+receipt.filtered+" still waiting because of the filter.":"")+
+            (receipt.expired?" "+receipt.expired+" still waiting because of the expiry policy.":"")+
+            (receipt.unavailable?" "+receipt.unavailable+" no longer available.":"");
+        }finally{update();}
+      },"primary");
+      const dismiss=button(actions,"Dismiss selected",()=>{
+        const events=selected();
+        queueRequest("Dismissing waiting forwards",events.map(id=>"waiting:"+id),
+          "/api/v2/consumers/waiting/actions",{events},"consumers-page","Waiting forwards dismissed.");
+        update();
+      },"danger");
+      const update=()=>{
+        const ids=selected(),pending=ids.some(id=>undoPending("waiting:"+id));
+        route.disabled=!feed.value||!ids.length||pending;
+        dismiss.disabled=!ids.length||pending;
+        selectAll.disabled=ids.length===boxes.length;
+      };
+      const boxes=[];
+      tableRows(panel,["Document","Approved","Reason held"],data.items.map(row=>{
+        const title=row.title||row.source_url||row.version_id;
+        const label=document.createElement("label");
+        label.dataset.undoKey="waiting:"+row.event_id;
+        const checkbox=append(label,"input","");
+        checkbox.type="checkbox";checkbox.value=row.event_id;checkbox.checked=previousItems.has(row.event_id);
+        checkbox.onchange=update;boxes.push(checkbox);
+        append(label,"span",title);
+        return [label,dateStamp(row.approved_at),row.reason==="no_subscription"?"No subscription":"No matching subscription"];
+      }));
+      feed.onchange=update;update();syncUndoRows();
+      if(offset||offset+data.items.length<data.total){
+        const pages=panelActions(panel);
+        if(offset)button(pages,"Previous",()=>waitingForConsumer(feeds,Math.max(0,offset-50)),"quiet");
+        if(offset+data.items.length<data.total)button(pages,"Next",()=>waitingForConsumer(feeds,offset+50),"quiet");
+      }
+    }
+    const settings=append(panel,"details","");append(settings,"summary","Temporary holding limit");
+    const form=append(settings,"form","");
+    const limit=choiceSlider(form,"Maximum temporary holds",powersOfTwo(1,100000),data.max_items,formatNumber);
+    const save=append(form,"button","Save limit");save.type="submit";
+    form.onsubmit=report(async()=>{
+      await call("/api/v2/consumers/waiting/settings",{revision:data.revision,max_items:limit.read()});
+      await waitingForConsumer(feeds,offset);
+      field("status").textContent="Temporary holding limit saved.";
+    });
+  });
+}
 async function consumers() {
   const data=await call("/api/v2/consumers");
+  const listener=data.listener_origin||location.origin;
   preserveViewport(()=>{
   const panel=field("consumer-list");
   const open=new Set([...panel.querySelectorAll("details[data-scroll-key][open]")].map(el=>el.dataset.scrollKey));
@@ -1647,7 +1730,7 @@ async function consumers() {
       });
       const connect=collapsible(row,"Connect an external consumer");connect.classList.add("consumer-disclosure");
       connect.dataset.scrollKey="consumer-connect:"+item.id;connect.open=open.has(connect.dataset.scrollKey);
-      detailList(connect,[["Subscription ID",item.id],["Collection",item.collection],["Installation ID",browserSession?.installation],["Docsrc endpoint",location.origin]]);
+      detailList(connect,[["Subscription ID",item.id],["Collection",item.collection],["Installation ID",browserSession?.installation],["Docsrc endpoint",listener]]);
       const hasToken=append(connect,"p",item.credential_configured?"Consumer token configured.":browserSession?.authentication==="required"?"Consumer token required.":"Trusted access: token optional.");
       const tokenBox=append(connect,"div","");
       const issue=button(connect,item.credential_configured?"Replace consumer token":"Create consumer token",async()=>{
@@ -1664,9 +1747,10 @@ async function consumers() {
         }finally{issue.disabled=false;}
       });
       append(connect,"h4","Git adapter");
+      if(listener!==location.origin)quietText(connect,"Run the Git adapter where it can reach the Docsrc listener shown above.");
       quietText(connect,"Create and clone a separate private repository outside the archive. Run this command from your Docsrc checkout after replacing the clone path and remote URL. The consumer stays running, checks for new deliveries every five seconds, and reports successful commits. Stop with Ctrl-C.");
       const command=["python clients/git-delivery/consume.py",
-        "--docsrc "+location.origin,"--installation "+browserSession?.installation,
+        "--docsrc "+listener,"--installation "+browserSession?.installation,
         "--collection "+item.collection,"--subscription "+item.id,
         '--repo "/path/to/private-feed-clone"','--remote "PRIVATE_GIT_URL"',"--branch main","--confirm-private-destination"].join(" ");
       copyConsumerValue(connect,"Git adapter command",command);
@@ -1682,6 +1766,7 @@ async function consumers() {
   if(data.items.some(item=>item.id===selected))feed.value=selected;
   });
   void consumerAudit();
+  await waitingForConsumer(data.items);
   const retention=await call("/api/v2/consumers/retention");
   retentionRevision=retention.revision;
   field("transient-grace").value=retention.grace_seconds/3600;
@@ -5134,6 +5219,8 @@ function canForwardStage(item){
 function forwardingMessage(receipt){
   if(!["delivery_approved","saved_and_forwarded"].includes(receipt.status))throw Error("Forwarding approval not confirmed; inspect the current candidate.");
   const count=receipt.matched_subscriptions;
+  if(receipt.waiting_for_consumer)return "Waiting for consumer. "+receipt.waiting_for_consumer+" retained for routing in Consumers."+
+    (count?" Other items queued for "+count+" matching subscriptions.":"");
   return count===undefined?"Delivery status unavailable.":count===0?"Not delivered · No matching subscriptions.":
     "Queued for "+count+" matching "+(count===1?"subscription.":"subscriptions.");
 }
@@ -5144,12 +5231,13 @@ function tweetHasMedia(item){
 // Shared badges report the same receipt facts in Staging and Classifier audit.
 function deliveryStatuses(delivery,expected=false){
   if(!delivery)return expected?[["Delivery status unavailable","neutral"]]:[];
-  const {delivered:acked,pending,expired,cancelled}=delivery,total=acked+pending+expired+cancelled;
+  const {delivered:acked,pending,expired,cancelled,waiting=0}=delivery,total=acked+pending+expired+cancelled;
   const detail=acked+" acknowledged · "+pending+" pending · "+expired+" expired · "+cancelled+" cancelled";
   const states=[];
   if(acked)states.push(["Delivered"+(total>acked?" ("+acked+"/"+total+")":""),"info",detail]);
   if(pending)states.push(["Delivery pending"+(total>1?" ("+pending+")":""),"warn",detail]);
-  if(!acked&&!pending)states.push([total?(expired&&cancelled?"Expired / cancelled":expired?"Delivery expired":"Delivery cancelled"):"Not delivered","neutral",total?detail:"No delivery offers were created."]);
+  if(waiting)states.push(["Waiting for consumer","warn","Approved and retained for routing in Consumers."]);
+  if(!acked&&!pending&&!waiting)states.push([total?(expired&&cancelled?"Expired / cancelled":expired?"Delivery expired":"Delivery cancelled"):"Not delivered","neutral",total?detail:"No delivery offers were created."]);
   return states;
 }
 function deliveryBadges(parent,delivery,expected=false){
@@ -5423,6 +5511,8 @@ function stageCard(item){
     item.outputs?.[0]?.metadata?.title||item.input?.locator||item.input?.file?.name||"Staged source";
   const titleRow=sourceTitle(main,title,tweet&&(tweet.reply_to||tweet.is_reply)?["Reply"]:[]);
   stageStatus(titleRow,item,main);
+  if(item.waiting_capacity_blocked)badge(titleRow,"Waiting limit reached","warn").title=
+    "Kept in staging. Retry Forward after making space in Consumers or adding a matching subscription.";
   if(item.input?.tags?.includes("substack/likely-paid-preview")||
      item.outputs?.some(output=>output.metadata?.tags?.includes("substack/likely-paid-preview")))
     badge(titleRow,"Likely paid preview","warn").title="Substack public RSS ended with a link to read the rest. Access is not verified.";
@@ -6304,13 +6394,12 @@ async function classifyUnclassified(){
       if(activePage==="staging-page"&&stageView==="inbox")
         try{await list(0,true);reconciled=true;}catch{/* retain the last confirmed view */}
     }
+    summary=run.classified+" classified · "+run.skipped+" skipped."+
+      Object.entries(run.reasons).map(([reason,count])=>" · "+humanLabel(reason)+": "+count).join("")+
+      Object.entries(run.dispositions).map(([state,count])=>" · "+({promoted:"Saved",filtered:"Set aside",transient:"Delivery approved",forwarded_review:"Delivery approved; archival review (Inbox)",staged:"Left in review"}[state]||humanLabel(state))+": "+count).join("");
     if(run.processed<run.items.length){
       run.phase="paused";
-      summary="Reclassification paused · "+run.processed+" / "+run.items.length+" processed.";
-    }else{
-      summary=run.classified+" classified · "+run.skipped+" skipped."+
-        Object.entries(run.reasons).map(([reason,count])=>" · "+humanLabel(reason)+": "+count).join("")+
-        Object.entries(run.dispositions).map(([state,count])=>" · "+({promoted:"Saved",filtered:"Set aside",transient:"Delivery approved",forwarded_review:"Delivery approved; archival review (Inbox)",staged:"Left in review"}[state]||humanLabel(state))+": "+count).join("");
+      summary="Reclassification paused · "+run.processed+" / "+run.items.length+" processed. "+summary;
     }
     field("status").textContent=summary;
   }catch(error){

@@ -184,7 +184,7 @@ WHOLE_COLLECTION = {
     "sources", "source_endpoints", "connector_instances", "connector_runtime", "connector_items",
     "semantic_taxonomies", "semantic_topics", "semantic_jobs", "semantic_schedules",
     "semantic_taxonomy_proposals", "semantic_review_settings", "semantic_provisional_topics",
-    "admission_settings", "admission_runs", "consumer_subscriptions", "delivery_ext_retention",
+    "admission_settings", "admission_runs", "consumer_subscriptions", "delivery_ext_retention", "delivery_waiting_limits",
     "suppressed_identities", "suppressed_acquisitions", "revoked_requests", "deletion_operations",
 }
 
@@ -236,6 +236,8 @@ PROJECTED_ROWS = {
     "delivery_ext_offers": KEPT_OFFER,
     "delivery_ext_assessments": KEPT_EVENT,
     "delivery_ext_archived": KEPT_EVENT,
+    "delivery_waiting": KEPT_EVENT,
+    "delivery_waiting_staged": KEPT_CANDIDATE,
     "delivery_ext_transients": "version_id NOT IN (SELECT id FROM excluded_transients)",
     "admission_decisions": "(actor, request_id) NOT IN (SELECT actor, id FROM excluded_requests UNION "
                            "SELECT actor,id FROM excluded_audit)",

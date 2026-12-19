@@ -740,8 +740,9 @@ class Library:
                     raise IntegrityError("source no longer matches save intent")
                 write_projection(self.db, projection)
                 from .delivery import register_accepted
-                from .admission_classifier import delivery_allowed, accepted_assessment
-                allowed=plan.get("delivery_enabled",True) and delivery_allowed(self.db,plan["collection"],plan["actor"],plan["request_id"])
+                from .admission_classifier import archive_delivery_policy, accepted_assessment
+                allowed,wait=archive_delivery_policy(self.db,plan["collection"],plan["actor"],plan["request_id"])
+                allowed=allowed and plan.get("delivery_enabled",True)
                 # A metadata-only correction is not new source delivery consent.
                 if previous and plan["provenance"]["producer"]=="metadata-reconcile" and self.db.execute(
                         "SELECT 1 FROM admission_delivery_blocks WHERE collection=? AND version_id=?",
@@ -749,6 +750,7 @@ class Library:
                     allowed=False
                 register_accepted(self,plan["collection"],plan["document_id"],plan["version_id"],
                                   previous["version_id"] if previous else None,plan["accepted_at"],delivery_enabled=allowed,
+                                  wait=wait and not plan.get("tag_only",False),
                                   assessment=accepted_assessment(self.db,plan["collection"],plan["actor"],plan["request_id"],
                                                                  plan["metadata"],plan["provenance"]["observed_at"]))
                 if plan["resave_of"] is not None:

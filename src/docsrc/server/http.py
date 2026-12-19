@@ -171,6 +171,17 @@ class RetentionInput(Strict):
     recovery_seconds: int|None=Field(default=None,ge=3600,le=365*86400)
 
 
+class WaitingLimitInput(Strict):
+    revision: int=Field(ge=0)
+    max_items: int=Field(ge=1,le=100000)
+
+
+class WaitingResolveInput(Strict):
+    events: list[str]=Field(min_length=1,max_length=100)
+    subscription: str|None=None
+    revision: int|None=Field(default=None,ge=1)
+
+
 class ConsumerControlInput(Strict):
     revision: int=Field(ge=1)
     action: str=Field(pattern=r"^(pause|resume|revoke|delete)$")
@@ -268,7 +279,7 @@ class SearchInput(Strict):
 _METADATA_GET={"/api/v2/capture-tags","/api/v2/access","/api/v2/session","/api/v2/capabilities",
                "/api/v2/collections","/api/v2/name","/api/v2/overview","/api/v2/navigation-counts","/api/v2/operations","/api/v2/models/codex",
                "/api/v2/settings","/api/v2/sources","/api/v2/sources/profiles","/api/v2/connectors","/api/v2/connectors/status","/api/v2/connectors/activity","/api/v2/connectors/classifier","/api/v2/consumers",
-               "/api/v2/consumers/audit","/api/v2/library","/api/v2/library/tags","/api/v2/library/suggestions","/api/v2/library/withdrawn","/api/v2/staging","/api/v2/staging/suggestions","/api/v2/staging/examples","/api/v2/staging/classifier-audit",
+               "/api/v2/consumers/audit","/api/v2/consumers/waiting","/api/v2/library","/api/v2/library/tags","/api/v2/library/suggestions","/api/v2/library/withdrawn","/api/v2/staging","/api/v2/staging/suggestions","/api/v2/staging/examples","/api/v2/staging/classifier-audit",
                "/api/v2/index/status","/api/v2/index/activity","/api/v2/index/topics","/api/v2/index/authors","/api/v2/index/author-review",
                "/api/v2/index/proposals","/api/v2/index/dossiers","/api/v2/index/reviews"}
 
@@ -923,7 +934,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200,delivery.create_subscription(lib,actor,collection,m.name,m.backfill,
                     filter=m.filter,max_age_seconds=m.max_age_seconds,horizon_seconds=m.horizon_seconds))
             else:
-                self._json(200,{"items":delivery.list_subscriptions(lib,actor,collection)})
+                self._json(200,{"items":delivery.list_subscriptions(lib,actor,collection),"listener_origin":self.request_origin})
             return
         if path=="/api/v2/consumers/retention":
             from docsrc.core import transient
@@ -932,6 +943,22 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200,transient.configure(lib,actor,collection,m.revision,m.grace_seconds,m.recovery_seconds))
             else:
                 self._json(200,transient.retention(lib.db,collection))
+            return
+        if path=="/api/v2/consumers/waiting" and not post:
+            q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=2)
+            if set(q)-{"limit","offset"} or any(len(v)!=1 for v in q.values()):
+                raise ValueError("invalid waiting forwards query")
+            self._json(200,delivery.list_waiting(lib,actor,collection,
+                limit=int(q.get("limit",["50"])[0]),offset=int(q.get("offset",["0"])[0])))
+            return
+        if path=="/api/v2/consumers/waiting/settings" and post:
+            m=self._model(WaitingLimitInput)
+            self._json(200,delivery.configure_waiting(lib,actor,collection,m.revision,m.max_items))
+            return
+        if path=="/api/v2/consumers/waiting/actions" and post:
+            m=self._model(WaitingResolveInput)
+            self._json(200,delivery.resolve_waiting(lib,actor,collection,tuple(m.events),
+                subscription=m.subscription,revision=m.revision))
             return
         if path=="/api/v2/consumers/audit" and not post:
             q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=5)

@@ -72,7 +72,7 @@
 <button type="button" data-stage-view="filtered" aria-pressed="false">Set aside</button>
 <button type="button" data-stage-view="all" aria-pressed="false">All</button>
 <button type="button" data-stage-view="audit" aria-pressed="false">Classifier audit</button>
-</div><label id="classifier-audit-window" hidden>Period <select id="classifier-audit-days"><option value="1">Last 24 hours</option><option value="7">Last 7 days</option><option value="14">Last 14 days</option><option value="30">Last 30 days</option><option value="">All retained</option></select></label><label id="classifier-audit-outcome-field" hidden>Outcome <select id="classifier-audit-outcome"><option value="all">All outcomes</option><option value="saved_only">Saved only</option><option value="delivered_only">Delivered only</option><option value="saved_and_delivered">Saved &amp; delivered</option><option value="pending">Delivery pending</option><option value="rejected">Set aside / discarded</option><option value="archival_review">Archival review requested</option><option value="undelivered">Expired / cancelled delivery</option><option value="no_offers">No delivery offers</option><option value="corrected">Corrected</option></select></label><button type="button" id="stage-refresh" class="quiet">Refresh</button><span id="staging-capacity" class="muted"></span>
+</div><label id="classifier-audit-window" hidden>Period <select id="classifier-audit-days"><option value="1">Last 24 hours</option><option value="7">Last 7 days</option><option value="14">Last 14 days</option><option value="30">Last 30 days</option><option value="">All retained</option></select></label><label id="classifier-audit-outcome-field" hidden>Outcome <select id="classifier-audit-outcome"><option value="all">All outcomes</option><option value="saved_only">Saved only</option><option value="delivered_only">Delivered only</option><option value="saved_and_delivered">Saved &amp; delivered</option><option value="pending">Delivery pending</option><option value="waiting">Waiting for consumer</option><option value="rejected">Set aside / discarded</option><option value="archival_review">Archival review requested</option><option value="undelivered">Expired / cancelled delivery</option><option value="no_offers">No delivery offers</option><option value="corrected">Corrected</option></select></label><button type="button" id="stage-refresh" class="quiet">Refresh</button><span id="staging-capacity" class="muted"></span>
 <div class="staging-search toolbar filter-form">
 <label>Keyword <input id="stage-keyword" maxlength="200" placeholder="Title, URL, tag or post text"></label>
 <label>Author <input id="stage-author" maxlength="200" list="stage-author-options" placeholder="Name or @handle" autocomplete="off"></label>
@@ -337,6 +337,10 @@
 <div class="toolbar"><button class="primary" type="submit">Create subscription</button></div>
 </form>
 <div id="consumer-list" class="rows"></div>
+<section id="consumer-waiting" class="card" aria-labelledby="consumer-waiting-title">
+<h3 id="consumer-waiting-title">Waiting for consumer</h3>
+<div id="consumer-waiting-results"></div>
+</section>
 <section id="consumer-audit" class="card" aria-labelledby="consumer-audit-title">
 <h3 id="consumer-audit-title">Consumer audit</h3>
 <form id="consumer-audit-filters" class="toolbar">

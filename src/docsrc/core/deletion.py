@@ -676,6 +676,7 @@ def _purge_registry(library: Library, operation, plan: dict) -> None:
             db.execute("DELETE FROM acquisition_requests WHERE actor=? AND collection=? AND id=?",args)
         for candidate in plan["candidates"]:
             cid=candidate["id"]
+            db.execute("DELETE FROM delivery_waiting_staged WHERE candidate_id=?",(cid,))
             db.execute("""UPDATE stage_candidates SET state='discarded',retrieval='none',
                 input_payload=NULL,prepared_payload=NULL,baseline=NULL,updated_at=? WHERE id=?""",(_now(),cid))
             db.execute("DELETE FROM stage_payloads WHERE candidate_id=?",(cid,))

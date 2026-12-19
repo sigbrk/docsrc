@@ -1,5 +1,5 @@
 """Initial unified registry schema; no legacy database is opened."""
-SCHEMA_VERSION = 30
+SCHEMA_VERSION = 31
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS installation (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -750,6 +750,25 @@ CREATE TABLE IF NOT EXISTS delivery_events (
     CHECK ((kind='accepted')=(accepted_event_id IS NULL))
 );
 CREATE INDEX IF NOT EXISTS delivery_events_document ON delivery_events(collection,document_id);
+CREATE TABLE IF NOT EXISTS delivery_waiting (
+    collection TEXT NOT NULL,
+    event_id TEXT PRIMARY KEY,
+    approved_at TEXT NOT NULL,
+    variant TEXT NOT NULL CHECK (variant IN ('archive','transient')),
+    reason TEXT NOT NULL CHECK (reason IN ('no_subscription','no_matching_subscription')),
+    FOREIGN KEY (collection,event_id) REFERENCES delivery_events(collection,id)
+);
+CREATE INDEX IF NOT EXISTS delivery_waiting_collection ON delivery_waiting(collection,approved_at,event_id);
+CREATE TABLE IF NOT EXISTS delivery_waiting_limits (
+    collection TEXT PRIMARY KEY REFERENCES collections(id),
+    revision INTEGER NOT NULL CHECK (revision > 0),
+    max_items INTEGER NOT NULL CHECK (max_items BETWEEN 1 AND 100000)
+);
+CREATE TABLE IF NOT EXISTS delivery_waiting_staged (
+    collection TEXT NOT NULL,
+    candidate_id TEXT PRIMARY KEY,
+    FOREIGN KEY (collection,candidate_id) REFERENCES stage_candidates(collection,id) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS consumer_subscriptions (
     id TEXT PRIMARY KEY,
     collection TEXT NOT NULL REFERENCES collections(id),

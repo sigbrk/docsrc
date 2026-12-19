@@ -276,6 +276,9 @@ class CollectionSplitTest(unittest.TestCase):
                        provenance=replace(item.provenance, producer="legacy-ingest-web"))
         with open_installation(self.state) as (i, db):
             library = Library(i, db)
+            from docsrc.core import transient
+            held_packet = packet("held-forward", "Waiting for the server consumer.")
+            held = transient.admit(library, LOCAL_OWNER, "reference", held_packet, {})
             old = delivery.create_subscription(library, LOCAL_OWNER, "reference", "git", "from_now")
             adopted = library.save(LOCAL_OWNER, IntakeRequest("adopt", "reference", AdmissionPolicy.AUTO_SAVE, item),
                                    adoption=AdoptedPaths(adopted_path, adopted_markdown, {}))
@@ -355,11 +358,15 @@ class CollectionSplitTest(unittest.TestCase):
             self.assertEqual(registry.taxonomy(actor, target_id)[1].by_id.keys(), {topic.id, unused.id})
             self.assertEqual(registry.classification(actor, target_id, native.document_id).summary, "Stored summary.")
             self.assertEqual(db.execute("SELECT count(*) FROM consumer_subscriptions").fetchone()[0], 0)
+            waiting = delivery.list_waiting(library, actor, target_id)
+            self.assertEqual([row["event_id"] for row in waiting["items"]], [held["event_id"]])
             rebound = dict(db.execute("SELECT * FROM delivery_events WHERE id=?", (source_delivery["id"],)).fetchone())
             self.assertEqual(delivery._header(rebound)["collection"], target_id)
             self.assertNotEqual(rebound["event_digest"], source_delivery["event_digest"])
             self.assertEqual(rebound["manifest_digest"], source_delivery["manifest_digest"])
             new = delivery.create_subscription(library, actor, target_id, "git", "current")
+            self.assertEqual(delivery.resolve_waiting(library, actor, target_id, (held["event_id"],),
+                subscription=new["id"], revision=new["revision"])["queued"], 1)
             self.assertGreater(db.execute("SELECT count(*) FROM consumer_deliveries WHERE subscription_id=?",
                                           (new["id"],)).fetchone()[0], 0)
             self.assertEqual(db.execute("SELECT count(*) FROM connector_instances WHERE enabled=1").fetchone()[0], 0)
@@ -386,10 +393,13 @@ class CollectionSplitTest(unittest.TestCase):
                 create_collection(db, "reference", library=i.library)
             author_views.refresh(library, target_id, enable=True)
             self.assertTrue(all(f["path"].startswith("reference/") for f in author_views.inventory(library, target_id)["files"]))
-            checkpoint.create(library)
-            self.assertTrue(checkpoint.verify_checkpoint(i.library, private_state=i.state)[0]["restore_ready"])
+            backup = self.root / "server-checkpoint"
+            checkpoint.create(library, checkpoint_dir=backup)
+            self.assertTrue(checkpoint.verify_checkpoint(i.library, private_state=i.state,
+                                                         checkpoint_dir=backup)[0]["restore_ready"])
         with open_read_snapshot(self.state) as (_, db):
             self.assertEqual(db.execute("SELECT id FROM consumer_subscriptions").fetchone()[0], old["id"])
+            self.assertEqual(db.execute("SELECT event_id FROM delivery_waiting").fetchone()[0], held["event_id"])
             self.assertIsNotNone(db.execute("SELECT 1 FROM consumer_deliveries WHERE lease_id=?",
                                             (old_lease["lease_id"],)).fetchone())
             self.assertEqual(db.execute("SELECT enabled FROM connector_instances WHERE id=?", (rss["id"],)).fetchone()[0], 1)

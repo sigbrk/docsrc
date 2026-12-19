@@ -57,10 +57,14 @@ class Client:
     def __init__(self,origin,installation,collection,subscription,token):
         parsed=urlsplit(origin)
         try:
+            port=parsed.port
+        except ValueError:
+            raise ValueError("invalid port in --docsrc; use an HTTP origin such as http://127.0.0.1:8766") from None
+        try:
             ip=ipaddress.ip_address(parsed.hostname)
         except ValueError:
             ip=None
-        if (parsed.scheme!="http" or parsed.username or parsed.password or parsed.path not in ("","/")
+        if (parsed.scheme!="http" or port==0 or parsed.username or parsed.password or parsed.path not in ("","/")
                 or parsed.query or parsed.fragment or
                 not (parsed.hostname=="localhost" or ip and (ip.is_loopback or ip.version==4 and ip.is_private))):
             raise ValueError("pin a trusted Docsrc localhost/private LAN HTTP origin")

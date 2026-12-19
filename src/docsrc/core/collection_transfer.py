@@ -59,6 +59,7 @@ DIRECT = (
     "admission_settings", "admission_runs", "admission_decisions", "admission_audit", "admission_delivery_blocks",
     "delivery_ext_assessments", "delivery_ext_offers", "delivery_ext_archived",
     "delivery_ext_transients", "delivery_ext_retention", "delivery_ext_reviews", "delivery_ext_intakes",
+    "delivery_waiting", "delivery_waiting_limits", "delivery_waiting_staged",
 )
 SCOPE = {
     "collections": "id=?",

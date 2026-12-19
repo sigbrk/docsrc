@@ -218,6 +218,8 @@ def _enqueue(db,collection,subscription,event,due,*,variant="archive",content=Tr
         deadline,rule=_deadline(_subscription(db,subscription,collection),assessment_for(db,collection,event),due) if content else (None,None)
         db.execute("INSERT INTO delivery_ext_offers VALUES (?,?,?,?,?,?,NULL)",
                    (collection,subscription,event,variant,deadline,rule))
+        if content:
+            db.execute("DELETE FROM delivery_waiting WHERE collection=? AND event_id=?", (collection,event))
     return bool(changed)
 
 
@@ -230,22 +232,64 @@ def _matches_filter(selection,assessment,*,archived):
                                        selection=="time_sensitive" and sensitivity=="time_sensitive"))
 
 
-def offer_matching(db,collection,event,due,*,archived,only_subscription=None):
+def _subscriptions(db,collection):
+    return db.execute("SELECT id,filter FROM consumer_subscriptions WHERE collection=? AND state<>'revoked'",
+                      (collection,)).fetchall()
+
+
+class WaitingCapacity(Conflict):
+    """Temporary custody for unrouted forwards has reached its configured limit."""
+
+
+def waiting_limit(db,collection):
+    row=db.execute("SELECT revision,max_items FROM delivery_waiting_limits WHERE collection=?", (collection,)).fetchone()
+    return dict(row) if row else {"revision":0,"max_items":100}
+
+
+def require_waiting_capacity(db,collection,assessment,candidate_id=None):
+    if any(_matches_filter(s["filter"],assessment,archived=False) for s in _subscriptions(db,collection)):
+        return
+    count=db.execute("SELECT count(*) FROM delivery_waiting WHERE collection=? AND variant='transient'",
+                     (collection,)).fetchone()[0]
+    if count>=waiting_limit(db,collection)["max_items"]:
+        if candidate_id:
+            protect_waiting_candidate(db,collection,candidate_id)
+        raise WaitingCapacity("Waiting for consumer is full. Route or dismiss waiting forwards, or raise the limit in Consumers.")
+
+
+def protect_waiting_candidate(db,collection,candidate_id):
+    with db:
+        db.execute("""INSERT OR IGNORE INTO delivery_waiting_staged
+            SELECT collection,id FROM stage_candidates WHERE collection=? AND id=? AND state='inbox'""",
+                   (collection,candidate_id))
+
+
+def offer_matching(db,collection,event,due,*,archived,wait=False,only_subscription=None):
     if db.execute("SELECT 1 FROM delivery_events WHERE collection=? AND accepted_event_id=? AND kind IN ('withdraw','delete')",(collection,event)).fetchone():
         return
+    # Held forwards have their own explicit owner routing, including after
+    # promotion to the library. Archived backfill does not consume that hold.
+    if db.execute("SELECT 1 FROM delivery_waiting WHERE collection=? AND event_id=?", (collection,event)).fetchone():
+        return
     assessment=assessment_for(db,collection,event)
-    for sub in db.execute("SELECT id,filter FROM consumer_subscriptions WHERE collection=? AND state<>'revoked'",
-                          (collection,)).fetchall():
+    subscriptions=_subscriptions(db,collection)
+    matched=False
+    for sub in subscriptions:
         sid=sub[0]
         if only_subscription is not None and sid!=only_subscription:
             continue
         if _matches_filter(sub["filter"],assessment,archived=archived):
+            matched=True
             _enqueue(db,collection,sid,event,due,variant="archive" if archived else "transient")
+    if wait and not matched and not db.execute("SELECT 1 FROM consumer_deliveries WHERE collection=? AND event_id=?", (collection,event)).fetchone():
+        db.execute("INSERT INTO delivery_waiting VALUES (?,?,?,?,?)",
+                   (collection,event,due,"archive" if archived else "transient",
+                    "no_matching_subscription" if subscriptions else "no_subscription"))
 
 
 def register_accepted(library: Library, collection: str, source: str, version: str,
                       prior_version: str | None, accepted_at: str, *, delivery_enabled: bool=True,
-                      assessment: dict|None=None) -> None:
+                      assessment: dict|None=None, wait: bool=False) -> None:
     """Called only inside the accepted-version publication transaction."""
     db=library.db
     if not db.in_transaction:
@@ -276,7 +320,7 @@ def register_accepted(library: Library, collection: str, source: str, version: s
     if not delivery_enabled:
         db.execute("INSERT OR IGNORE INTO admission_delivery_blocks VALUES (?,?)",(collection,version))
         return
-    offer_matching(db,collection,event["id"],accepted_at,archived=True)
+    offer_matching(db,collection,event["id"],accepted_at,archived=True,wait=wait)
 
 
 def pending_offers(db,collection,version,*,now=None) -> int:
@@ -288,10 +332,17 @@ def pending_offers(db,collection,version,*,now=None) -> int:
         AND (o.deadline IS NULL OR o.deadline>?)""",(collection,version,_stamp(now or _now()))).fetchone()[0]
 
 
+def waiting_for_version(db,collection,version):
+    return db.execute("""SELECT 1 FROM delivery_waiting w JOIN delivery_events e ON e.id=w.event_id
+        WHERE w.collection=? AND e.version_id=?""", (collection,version)).fetchone() is not None
+
+
 def cancel_pending_offers(db,collection,version,*,now=None) -> int:
     """Cancel unleased offers; neither active leases nor ACKs are recalled."""
     if not db.in_transaction:
         raise IntegrityError("delivery cancellation requires a transaction")
+    db.execute("""DELETE FROM delivery_waiting WHERE collection=? AND event_id IN (
+        SELECT id FROM delivery_events WHERE collection=? AND version_id=?)""", (collection,collection,version))
     return db.execute("""UPDATE consumer_deliveries SET state='revoked',lease_id=NULL,lease_until=NULL
         WHERE collection=? AND state='pending' AND event_id IN (
             SELECT id FROM delivery_events WHERE collection=? AND version_id=? AND kind='accepted')
@@ -316,6 +367,7 @@ def register_revocation(library: Library, collection: str, source: str, version:
     now = _stamp(_now())
     event = _event(library,collection,source,version,original["prior_version_id"],
                    kind,original["manifest_digest"],original["id"],now)
+    db.execute("DELETE FROM delivery_waiting WHERE collection=? AND event_id=?", (collection,original["id"]))
     purge_context(db,collection,original["id"])
     # An ACK is immutable history; unacknowledged content becomes unavailable
     # immediately. Even a consumer that merely received a lease may have copied
@@ -358,6 +410,91 @@ def _subscription(db: sqlite3.Connection, subscription: str, collection: str | N
     if row is None or (collection is not None and row["collection"]!=collection):
         raise CoreError("unknown consumer subscription")
     return row
+
+
+_WAITING_ROWS = """FROM delivery_waiting w
+    JOIN delivery_events e ON (e.collection,e.id)=(w.collection,w.event_id)
+    LEFT JOIN versions v ON v.id=e.version_id
+    LEFT JOIN documents d ON (d.collection,d.id)=(e.collection,e.document_id)
+    LEFT JOIN delivery_ext_transients t ON (t.collection,t.event_id)=(w.collection,w.event_id)
+    WHERE w.collection=?"""
+
+
+def list_waiting(library: Library, actor: Actor, collection: str, *, limit=50, offset=0) -> dict:
+    _owner(library,actor,collection)
+    if not 1<=limit<=100 or offset<0:
+        raise ValueError("invalid waiting forwards page")
+    db=library.db
+    rows=db.execute("""SELECT w.event_id,w.approved_at,w.reason,e.version_id,w.variant='archive' AS archived,
+        json_extract(v.metadata,'$.title') AS saved_title
+        """+_WAITING_ROWS+""" ORDER BY w.approved_at,e.sequence LIMIT ? OFFSET ?""",
+        (collection,limit,offset)).fetchall()
+    items=[]
+    for row in rows:
+        document=assessment_for(db,collection,row["event_id"]).get("document",{})
+        item=dict(row)
+        title=item.pop("saved_title")
+        items.append({**item,"title":title or document.get("title"),"source_url":document.get("source_url")})
+    counts=db.execute("""SELECT count(*),count(*) FILTER (WHERE variant='transient') FROM delivery_waiting WHERE collection=?""",
+                      (collection,)).fetchone()
+    blocked=db.execute("SELECT count(*) FROM delivery_waiting_staged WHERE collection=?", (collection,)).fetchone()[0]
+    return {"items":items,"total":counts[0],"transient_items":counts[1],"blocked_staging":blocked,
+            **waiting_limit(db,collection)}
+
+
+def configure_waiting(library: Library, actor: Actor, collection: str, revision: int, max_items: int) -> dict:
+    _owner(library,actor,collection,write=True)
+    if type(max_items) is not int or not 1<=max_items<=100000:
+        raise ValueError("waiting forward limit must be between 1 and 100000")
+    db=library.db
+    with db:
+        if waiting_limit(db,collection)["revision"]!=revision:
+            raise Conflict("waiting forward limit changed; reload Consumers")
+        db.execute("""INSERT INTO delivery_waiting_limits VALUES (?,?,?)
+            ON CONFLICT(collection) DO UPDATE SET revision=excluded.revision,max_items=excluded.max_items""",
+            (collection,revision+1,max_items))
+    return waiting_limit(db,collection)
+
+
+def resolve_waiting(library: Library, actor: Actor, collection: str, events: tuple[str,...], *,
+                    subscription: str|None=None, revision: int|None=None) -> dict:
+    """Route exact held events to one selected subscription, or dismiss them."""
+    _owner(library,actor,collection,write=True)
+    if not 1<=len(events)<=100 or len(set(events))!=len(events) or any(not HEX.fullmatch(key) for key in events):
+        raise ValueError("invalid waiting forward selection")
+    if subscription is None and (revision is not None or not actor.can_delete):
+        raise CoreError("dismissing waiting forwards requires owner deletion authority")
+    db=library.db
+    now=_stamp(_now())
+    result={"queued":0,"dismissed":0,"filtered":0,"expired":0,"unavailable":0,"already_queued":0}
+    with db:
+        feed=_subscription(db,subscription,collection) if subscription is not None else None
+        if feed and (revision!=feed["revision"] or feed["state"]=="revoked"):
+            raise Conflict("consumer changed or revoked; select the feed again")
+        for event in events:
+            if feed and db.execute("""SELECT 1 FROM consumer_deliveries
+                WHERE collection=? AND subscription_id=? AND event_id=?""", (collection,subscription,event)).fetchone():
+                result["already_queued"]+=1
+                continue
+            row=db.execute("""SELECT w.variant='archive' AS archived,v.id AS saved,d.visibility,t.state """+_WAITING_ROWS
+                           +" AND w.event_id=?", (collection,event)).fetchone()
+            if row is None:
+                result["unavailable"]+=1
+            elif feed is None:
+                db.execute("DELETE FROM delivery_waiting WHERE collection=? AND event_id=?", (collection,event))
+                result["dismissed"]+=1
+            elif (row["archived"] and (not row["saved"] or row["visibility"] not in ("active","withdrawn"))
+                  or not row["archived"] and (row["state"]!="owned" or row["visibility"]=="deleting")):
+                result["unavailable"]+=1
+            else:
+                assessment=assessment_for(db,collection,event)
+                if not _matches_filter(feed["filter"],assessment,archived=bool(row["archived"])):
+                    result["filtered"]+=1
+                elif (deadline:=_deadline(feed,assessment,now)[0]) is not None and deadline<=now:
+                    result["expired"]+=1
+                elif _enqueue(db,collection,subscription,event,now,variant="archive" if row["archived"] else "transient"):
+                    result["queued"]+=1
+    return result
 
 
 def _view(db: sqlite3.Connection, row: sqlite3.Row) -> dict:
@@ -868,14 +1005,17 @@ def candidate_delivery_counts(db: sqlite3.Connection, collection: str, candidate
         JOIN requests r ON (r.collection,r.actor,r.id)=(q.collection,q.actor,q.id)
         WHERE r.version_id IS NOT NULL
     ), states AS (
-        SELECT """+OFFER_DISPOSITION_SQL+""" AS disposition FROM bound b
+        SELECT w.event_id AS waiting,"""+OFFER_DISPOSITION_SQL+""" AS disposition FROM bound b
         LEFT JOIN delivery_events e ON e.collection=? AND e.version_id=b.version_id AND e.kind='accepted'
         LEFT JOIN consumer_deliveries d ON (d.collection,d.event_id)=(e.collection,e.id)
         LEFT JOIN delivery_ext_offers o ON (o.subscription_id,o.event_id)=(d.subscription_id,d.event_id)
+        LEFT JOIN delivery_waiting w ON (w.collection,w.event_id)=(e.collection,e.id)
         WHERE b.version_id IS NOT NULL
-    ) SELECT count(*) AS bound,"""+OFFER_COUNTS_SQL+""" FROM states""",
+    ) SELECT count(*) AS bound,count(DISTINCT waiting) AS waiting,"""+OFFER_COUNTS_SQL+""" FROM states""",
         (collection,candidate_id,(now or _now()).astimezone(timezone.utc).isoformat(timespec="microseconds"),collection)).fetchone()
-    return {k:row[k] for k in ("delivered","pending","expired","cancelled")} if row["bound"] else None
+    if not row["bound"]:
+        return None
+    return {k:row[k] for k in ("delivered","pending","expired","cancelled")} | ({"waiting":row["waiting"]} if row["waiting"] else {})
 
 
 def version_delivery_state(db: sqlite3.Connection, collection: str, versions: tuple[str,...]) -> str:

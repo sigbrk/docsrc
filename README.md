@@ -37,7 +37,7 @@ doc --version
 
 Routine updates to the **same** selected source use `uv tool upgrade docsrc`; a branch switch or pinned-commit change requires the explicit install command above with the desired ref. For deterministic installation, use a full Git commit SHA instead of a moving branch. Upgrading uv itself is not upgrading Docsrc. Stop any running Docsrc service before upgrading the tool, and restart it afterwards. The install/upgrade does not initialize or migrate a vault. 
 
-For an existing v13 or v15–v28 registry, stop the service and other writers, verify a coordinated backup, then run `doc migrate --apply` and `doc doctor --deep`. The migration validates and creates a private registry backup in the same offline operation; `--plan` is optional. See [registry upgrade](docs/SEMANTIC-INDEXING.md#upgrade-an-existing-v13-v15-or-v16-installation). This explicit migration is distinct from `migrate-legacy` and does not modify the vault.
+For an existing v13 or v15–v30 registry, stop the service and other writers, verify a coordinated backup, then run `doc migrate --apply` and `doc doctor --deep`. The migration validates and creates a private registry backup in the same offline operation; `--plan` is optional. See [registry upgrade](docs/SEMANTIC-INDEXING.md#upgrade-an-existing-v13-v15-or-v16-installation). This explicit migration is distinct from `migrate-legacy` and does not modify the vault.
 
 Use `uv tool run --isolated --from "git+https://github.com/sigbrk/docsrc.git@obsidian-legacy-migration" doc --version` to inspect a preview build without replacing your installed tool. To choose an existing interpreter, use `--python /absolute/path/to/python3.12 --no-managed-python`. Developers can install from a checkout with `uv tool install .` or use an editable installation in a separate test environment. The checkout-free GitHub installation, explicit ref switching, and tool upgrade path are exercised by CI on macOS and Linux.
 
@@ -147,7 +147,7 @@ The prepared bundle contains a new UUID collection stored in `library/<folder>/`
 
 The split clears a recorded connector lease in the copy after taking the source writer lock. If a connector has an unfinished batch, finish that poll on the source before retrying.
 
-Use the same Docsrc build with registry v30 on both machines. In **2. Transfer to the server**, enter an SSH alias or login and the absolute path of a new server installation. Once preparation reports `ready`, run the copied SSH command **on the source computer**. The terminal shows copy progress in bytes before server import and activation. SSH uses your normal host configuration and host-key verification. If the remote shell cannot find `doc`, run `command -v doc` in a terminal on the server and enter that absolute path in **Remote Docsrc executable** or pass it with `--remote-doc`.
+Use the same Docsrc build with registry v31 on both machines. In **2. Transfer to the server**, enter an SSH alias or login and the absolute path of a new server installation. Once preparation reports `ready`, run the copied SSH command **on the source computer**. The terminal shows copy progress in bytes before server import and activation. SSH uses your normal host configuration and host-key verification. If the remote shell cannot find `doc`, run `command -v doc` in a terminal on the server and enter that absolute path in **Remote Docsrc executable** or pass it with `--remote-doc`.
 
 ```sh
 doc --installation /private/local-state transfer send-split WORKSPACE_ID user@server /private/docsrc-server

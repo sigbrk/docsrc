@@ -23,6 +23,9 @@ or older historical versions). Later revisions have independent events.
 Use the Consumers page for creation, activation, pause, configuration,
 revocation, token issuance, connection details and queue counts, without
 switching to the CLI. The external Git adapter still runs independently: start the dashboard's copyable command in a terminal, where it continues polling (five seconds while idle by default) and reports ACKed commits. An empty queue or paused subscription does not terminate it. Use `--once` only for scheduled one-shot execution. It revalidates its pinned identity and Git remote before publishing; transient operational failures retry with bounded backoff, while authorization and identity failures stop it.
+When the dashboard is behind a reverse proxy, run the Git adapter where it
+can reach the private Docsrc HTTP listener shown in **Connect an external
+consumer**. The copied command uses that listener.
 The subscription ID is stable and distinct from the name. Pause/resume/revoke controls require
 the displayed revision. Pause cancels outstanding leases without losing their
 events; resume starts leasing again. Permanent subscription revocation cancels
@@ -48,6 +51,31 @@ those feeds using their saved filters and expiry rules. An explicit one-time
 filter override can include unclassified documents without editing the feed.
 Existing offers and acknowledgments are reused. This explicit choice leaves
 automatic routing for the source and other feeds unchanged.
+
+### Waiting for consumer
+
+An explicit forwarding approval with zero matching subscriptions is shown
+under **Consumers → Waiting for consumer**. The same commit records the
+exact approved version and holds its temporary payload before staging can
+release it. Archived versions stay in the library. Temporary holds remain
+available across restarts and are exempt from the transient recovery grace
+period until routed or explicitly dismissed.
+
+Choose a subscription and route the selected items. Its filters and expiry
+policy still apply, and items it cannot accept remain waiting. **Include
+current archived documents** is independent of routing waiting forwards.
+An offline or paused worker with a matching subscription continues to build
+its ordinary queue. The same waiting forwards can be inspected or routed
+using `doc consumers waiting` and `doc consumers route-waiting`.
+
+The temporary holding limit is per collection and defaults to 100. At
+capacity, an otherwise unroutable temporary forward stays in the Inbox,
+protected from automatic eviction, for the owner to retry. Archive-backed
+holds reference existing library versions and use no temporary slots.
+Dismiss releases the hold and starts normal grace-period cleanup for
+temporary bytes. An explicit withdrawal or deletion can also cancel a hold.
+The v31 upgrade protects older unoffered transient approvals whose payloads
+are still retained.
 
 On localhost the default trusted listener requires no token. The consumer
 sends X-Docsrc-Client: 1; on a required-auth listener issue its independent

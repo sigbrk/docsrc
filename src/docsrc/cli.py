@@ -242,6 +242,18 @@ def parser() -> argparse.ArgumentParser:
     transients.add_argument("--limit",type=int,default=100)
     transients.add_argument("--offset",type=int,default=0)
     consumer_actions.add_parser("retention",help="show private custody retention settings")
+    waiting=consumer_actions.add_parser("waiting",help="list approved forwards waiting for a consumer")
+    waiting.add_argument("--limit",type=int,default=50)
+    waiting.add_argument("--offset",type=int,default=0)
+    waiting_limit=consumer_actions.add_parser("configure-waiting",help="set the temporary waiting forwards limit")
+    waiting_limit.add_argument("--revision",type=int,required=True)
+    waiting_limit.add_argument("--max-items",type=int,required=True)
+    route_waiting=consumer_actions.add_parser("route-waiting",help="queue exact waiting forwards for one subscription")
+    route_waiting.add_argument("subscription_id")
+    route_waiting.add_argument("--revision",type=int,required=True)
+    route_waiting.add_argument("events",nargs="+")
+    dismiss_waiting=consumer_actions.add_parser("dismiss-waiting",help="release exact waiting forwards from private holding")
+    dismiss_waiting.add_argument("events",nargs="+")
     retention=consumer_actions.add_parser("configure-retention")
     retention.add_argument("--revision",type=int,required=True)
     retention.add_argument("--grace-seconds",type=int,required=True)
@@ -270,7 +282,7 @@ def parser() -> argparse.ArgumentParser:
     audit.add_argument("--days",type=int)
     audit.add_argument("--limit",type=int,default=25)
     audit.add_argument("--offset",type=int,default=0)
-    audit.add_argument("--outcome",choices=("all","saved_only","delivered_only","saved_and_delivered","pending","rejected","archival_review","undelivered","no_offers","corrected"),default="all")
+    audit.add_argument("--outcome",choices=("all","saved_only","delivered_only","saved_and_delivered","pending","waiting","rejected","archival_review","undelivered","no_offers","corrected"),default="all")
     correct=connector_actions.add_parser("correct-classifier",help="apply a fenced classifier audit correction")
     correct.add_argument("actor")
     correct.add_argument("request_id")
@@ -763,7 +775,7 @@ def metadata_read_command(args: argparse.Namespace) -> bool:
         or args.command=="operations" and not args.recover
         or args.command=="auth" and args.auth_action=="list"
         or args.command=="config" and args.config_action=="show"
-        or args.command=="consumers" and args.consumer_action in {"list","transients","retention"}
+        or args.command=="consumers" and args.consumer_action in {"list","transients","retention","waiting"}
         or args.command=="connectors" and args.connector_action in {"list","catalogue","export","classifier","classifier-audit"}
         or args.command=="review" and args.review_action=="capacity"
         or args.command=="search"
@@ -1038,6 +1050,13 @@ def execute(library: Library, args: argparse.Namespace) -> int:
             result=delivery.configure_subscription(library,actor,args.collection,args.subscription_id,args.revision,
                 filter=args.filter,max_age_seconds=args.max_age_seconds,
                 horizon_seconds=delivery.DEFAULT_HORIZONS if args.expire_on_horizon else None)
+        elif action=="waiting":
+            result=delivery.list_waiting(library,actor,args.collection,limit=args.limit,offset=args.offset)
+        elif action=="configure-waiting":
+            result=delivery.configure_waiting(library,actor,args.collection,args.revision,args.max_items)
+        elif action in ("route-waiting","dismiss-waiting"):
+            result=delivery.resolve_waiting(library,actor,args.collection,tuple(args.events),
+                subscription=getattr(args,"subscription_id",None),revision=getattr(args,"revision",None))
         elif action in ("retention","configure-retention","maintain","archive-transient","revoke-transient","transients"):
             from .core import transient
             if action=="transients":

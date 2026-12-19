@@ -1,4 +1,4 @@
-"""Explicit offline upgrade of supported historical registries to v30 (no corpus writes)."""
+"""Explicit offline upgrade of supported historical registries to v31 (no corpus writes)."""
 from __future__ import annotations
 
 from contextlib import closing
@@ -17,8 +17,8 @@ from .filesystem import fsync_dir
 from .installation import Installation, normalized_root, require_migration_ready, writer_lock
 from .schema import SCHEMA, SCHEMA_VERSION
 
-SOURCE_VERSIONS = (13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29)
-TARGET_VERSION = 30
+SOURCE_VERSIONS = (13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30)
+TARGET_VERSION = 31
 ARCHIVE_OBJECTS = {"connector_archives", "connector_archives_due", "archive_provider_quota"}
 REINDEX_OBJECTS = ("semantic_reindex_results", "semantic_one_pending_reindex",
                    "semantic_reindex_review_removed", "semantic_reindex_job_failed")
@@ -64,7 +64,8 @@ def _schemas() -> tuple[dict[int, dict], dict]:
         target = _objects(fresh)
     # Reconstruct the exact previous subscription DDL solely for offline
     # upgrades. The ordinary runtime has one subscription table and contract.
-    v29 = {name: obj for name, obj in target.items() if name != "collection_storage"}
+    v30 = {name: obj for name, obj in target.items() if not name.startswith("delivery_waiting")}
+    v29 = {name: obj for name, obj in v30.items() if name != "collection_storage"}
     v28 = {name: obj for name, obj in v29.items() if name != "collection_names"}
     v27 = {name:obj for name,obj in v28.items() if name not in ARCHIVE_OBJECTS}
     v26 = dict(v27)
@@ -121,7 +122,7 @@ def _schemas() -> tuple[dict[int, dict], dict]:
     sql = sql.replace("role IN ('capture','reader') AND collection IS NOT NULL",
                       "role='capture' AND collection IS NOT NULL")
     old["service_credentials"] = kind, table, sql
-    return {13: old, 15: v15, 16: v16, 17: v17, 18: v18, 19: v19, 20: v20, 21: v21, 22: v22, 23: v23, 24: v24, 25: v25, 26: v26, 27: v27, 28: v28, 29: v29}, target
+    return {13: old, 15: v15, 16: v16, 17: v17, 18: v18, 19: v19, 20: v20, 21: v21, 22: v22, 23: v23, 24: v24, 25: v25, 26: v26, 27: v27, 28: v28, 29: v29, 30: v30}, target
 
 
 def _check(db: sqlite3.Connection) -> None:
@@ -615,7 +616,9 @@ def _migrate(db: sqlite3.Connection, state: Path, path: Path, *,
         report["changes"].append("add independent historical archive checkpoints and installation-local provider quota accounting")
     if version < 29:
         report["changes"].append("add editable collection display names without changing identities or paths")
-    report["changes"].append("separate collection storage keys from identities without moving files")
+    if version < 30:
+        report["changes"].append("separate collection storage keys from identities without moving files")
+    report["changes"].append("protect approved forwards waiting for a matching consumer")
     outstanding=db.execute("SELECT count(*) FROM consumer_deliveries WHERE state='leased'").fetchone()[0] if version<23 else 0
     if outstanding:
         report["changes"].append("return outstanding consumer leases to the pending queue without changing subscriptions")
@@ -662,11 +665,31 @@ def _migrate(db: sqlite3.Connection, state: Path, path: Path, *,
             if _objects(db) != old[28]:
                 raise IntegrityError("migrated registry schema does not match a fresh v28 registry")
             db.execute(old[29]["collection_names"][2])
-        db.execute(target["collection_storage"][2])
+        if version < 30:
+            db.execute(old[30]["collection_storage"][2])
+        for name, (_, _, sql) in target.items():
+            if name.startswith("delivery_waiting"):
+                db.execute(sql)
         if _data_digest(db, preserved_tables) != preserved_digest:
             raise IntegrityError("additive registry migration changed existing records")
+        # A retained transient was already explicitly approved for delivery.
+        # The audit excerpt alone never creates a hold or reconstructs payloads.
+        db.execute("""INSERT INTO delivery_waiting
+            SELECT t.collection,t.event_id,e.occurred_at,'transient',
+                CASE WHEN EXISTS (SELECT 1 FROM consumer_subscriptions s
+                    WHERE s.collection=t.collection AND s.state<>'revoked')
+                    THEN 'no_matching_subscription' ELSE 'no_subscription' END
+            FROM delivery_ext_transients t
+            JOIN delivery_events e ON (e.collection,e.id)=(t.collection,t.event_id)
+            WHERE t.state='owned' AND e.kind='accepted'
+              AND NOT EXISTS (SELECT 1 FROM consumer_deliveries d WHERE d.event_id=t.event_id)
+              AND NOT EXISTS (SELECT 1 FROM delivery_events r WHERE r.accepted_event_id=t.event_id)
+              AND NOT EXISTS (SELECT 1 FROM admission_delivery_blocks b
+                  WHERE (b.collection,b.version_id)=(t.collection,t.version_id))""")
+        db.execute("""UPDATE delivery_ext_transients SET settled_at=NULL
+            WHERE event_id IN (SELECT event_id FROM delivery_waiting)""")
         if _objects(db) != target:
-            raise IntegrityError("migrated registry schema does not match a fresh v30 registry")
+            raise IntegrityError("migrated registry schema does not match a fresh v31 registry")
         _check(db)
         db.execute(f"PRAGMA user_version={TARGET_VERSION}")
         db.commit()

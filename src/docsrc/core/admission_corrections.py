@@ -63,7 +63,7 @@ def _forwarded(db,collection,principal,request,evidence):
 
 def _targets(db,collection,item):
     if item.get("correction"):return {}
-    from .delivery import pending_offers
+    from .delivery import pending_offers, waiting_for_version
     principal,request=item["actor"],item["request_id"]
     target={}
     if item["action"]=="filtered":
@@ -81,8 +81,9 @@ def _targets(db,collection,item):
             stage=_stage(db,collection,principal,request) if item["action"]=="forwarded_review" else None
             if stage and stage["state"] not in {"inbox","filtered"}:stage=None
             pending=pending_offers(db,collection,forwarded["version_id"])
-            if pending or stage:
-                target["retract_irrelevant"]={**forwarded,"stage":stage,"pending":pending}
+            waiting=waiting_for_version(db,collection,forwarded["version_id"])
+            if pending or stage or waiting:
+                target["retract_irrelevant"]={**forwarded,"stage":stage,"pending":pending,"waiting":waiting}
             else:
                 target["feedback_irrelevant"]={}
             if forwarded["state"]=="owned" and not stage:
