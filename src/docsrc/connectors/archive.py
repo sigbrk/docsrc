@@ -275,8 +275,12 @@ class ArchiveManager:
         if live["batch"]:
             return {"reason":"live_batch","until":None}
         quota=quota_view(self.db,provider,now)
-        if quota["wait_reason"]:
-            return {"reason":quota["wait_reason"],"until":quota["available_at"]}
+        reason=quota["wait_reason"]
+        if reason:
+            # An overdue live poll must go first. Its dispatch and runtime
+            # are unknown, so the sliding quota recheck is not an ETA.
+            until=None if reason in {"live_poll_due","allocation_disabled","allocation_too_small"} else quota["available_at"]
+            return {"reason":reason,"until":until}
         return None
 
     def view(self, instance_id, source_key, wait=None):
@@ -301,14 +305,20 @@ class ArchiveManager:
         fields=dict(row)
         pending_id=fields.pop("pending_id")
         pending_request_id=fields.pop("pending_request_id")
+        now=self.clock()
         # A live lease or batch prevents any archive step. Other waits apply to
         # the first listing or a step that has already tried to reserve quota.
         blocking=wait if wait and row["status"]=="running" and (
             wait["reason"] in {"live_poll_active","live_poll_due","live_batch"} or row["waiting_for_quota"]
             or not row["last_error"] and not row["pages"] and not row["pending"]
         ) else None
+        if (row["status"]=="running" and row["last_error"] and not row["waiting_for_quota"]
+                and row["due_at"]>stamp(now)):
+            retry=row["due_at"]
+            blocking=(wait if wait and wait["until"] and wait["until"]>retry
+                      else {"reason":"archive_retry","until":retry})
         return {**fields, "counts":json.loads(row["counts"]),
-                "last_error":current_http_reference(json.loads(row["last_error"]),self.clock()) if row["last_error"] else None,
+                "last_error":current_http_reference(json.loads(row["last_error"]),now) if row["last_error"] else None,
                 "waiting_for_quota":bool(row["waiting_for_quota"]),
                 "wait":blocking,
                 "can_skip":bool(row["status"]=="paused" and row["last_error"] and pending_id is not None

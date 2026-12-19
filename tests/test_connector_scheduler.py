@@ -430,6 +430,10 @@ class SchedulerTest(unittest.TestCase):
                 save(first,"Other")
             # Pure additions can activate without replacing a frozen lease.
             # Edits of existing authors still merge against the desired revision.
+            # The saved watch list predates tier settings on upgraded installations.
+            db.execute("""UPDATE connector_instances SET definition=json_remove(definition,
+                '$.settings.low_min_interval_seconds','$.settings.low_max_interval_seconds',
+                '$.settings.accounts[0].poll_tier') WHERE id='reference-twitter'""")
             db.execute("UPDATE connector_runtime SET lease_until=? WHERE instance_id=?",
                 ((self.now+timedelta(minutes=5)).isoformat(),"reference-twitter"))
             db.commit()

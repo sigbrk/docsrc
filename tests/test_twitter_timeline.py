@@ -1239,6 +1239,7 @@ class TimelineTest(unittest.TestCase):
             initial=scheduler.configure(owner,ScheduleDefinition(kind="twitter",settings={"accounts":[
                 {"author_url":"https://x.com/quiet","enabled":False},
                 {"author_url":"https://x.com/busy","initial_mode":"backfill","backfill_days":1,"media":"none"}]}))
+            initial=scheduler.control(owner,initial["id"],initial["revision"],enabled=True)
             first=scheduler.poll(owner,"reference-twitter",author_url="https://x.com/busy",
                                  expected_revision=initial["revision"],expected_generation=initial["generation"])
             self.assertEqual(first["authors"][1]["intake_totals"],{"staged":30})
@@ -1253,6 +1254,9 @@ class TimelineTest(unittest.TestCase):
             self.assertEqual(author["interval_seconds"],1350)
             self.assertEqual(author["window_summary"]["activity_count"],60)
             self.assertEqual(author["window_summary"]["pages"],2)
+            self.assertEqual(author["window_summary"]["request_attempts"],2)
+            capacity=final["provider_schedule"]
+            self.assertEqual(capacity["target_requests_per_hour"],capacity["target_polls_per_hour"])
             self.assertEqual(author["intake_totals"],{"staged":60})
             self.assertEqual(final["removed_author_intake"],{})
             self.assertEqual(calls,["busy","busy"])

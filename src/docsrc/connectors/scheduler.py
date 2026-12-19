@@ -897,11 +897,15 @@ class Scheduler:
         if (active or batch) and definition.kind=="twitter" and isinstance(config,TwitterSettings):
             # An append that leaves every existing author and shared setting
             # unchanged cannot change the leased/frozen author's inputs.
-            old,_,old_accounts,selected=self._watch_state(row)
+            old,old_config,old_accounts,selected=self._watch_state(row)
             desired=definition.model_dump(mode="json")
+            # Compare normalized settings so new defaults do not turn an
+            # otherwise safe append to a pre-upgrade definition into an edit.
+            committed=directory.strip_definition({**old.model_dump(mode="json"),
+                                                   "settings":old_config.model_dump(mode="json")})
             existing=[a for a in desired["settings"]["accounts"] if canonical_author(a["author_url"]) in old_accounts]
             projected={**desired,"settings":{**desired["settings"],"accounts":existing}}
-            additions_only=len(config.accounts)>len(old_accounts) and projected==old.model_dump(mode="json")
+            additions_only=len(config.accounts)>len(old_accounts) and projected==committed
         if (active or batch) and not additions_only:
             return False
         from docsrc.core.collections import require_collection_writable
@@ -1633,7 +1637,8 @@ class Scheduler:
             seconds=(lease.end-ws.activity_start(lease.definition,account,state)).total_seconds()
             if seconds>0:
                 state["rate_per_day"]=ws.update_rate(state.get("rate_per_day"),root["window"].get("activity_count",0),seconds)
-            if definition.kind=="twitter" and (attempts:=root["window"].get("request_attempts")):
+            if (definition.kind=="twitter" and not root["window"].get("initial_backfill")
+                    and (attempts:=root["window"].get("request_attempts"))):
                 previous=state.get("requests_per_poll",attempts)
                 state["requests_per_poll"]=0.75*previous+0.25*attempts
             state["interval_seconds"]=(ts.allocated_interval(self.db,self.clock(),definition,config,account,state)

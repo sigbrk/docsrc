@@ -1974,6 +1974,7 @@ function archiveProgressStatus(item,job){
     live_slots_reserved:"Waiting for an unused live request slot",
     provider_cooldown:"Provider rate-limit cooldown",
     provider_backoff:"Waiting after a provider error",
+    archive_retry:"Waiting to retry",
     provider_pacing:"Waiting for provider request spacing",
     archive_pacing:"Waiting for archive request spacing",
     live_poll:"Upcoming live poll has priority",

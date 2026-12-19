@@ -832,6 +832,7 @@ select option:disabled{color:var(--muted)}
 
 .connector-slot-errors{overflow-y:auto;scrollbar-gutter:stable}
 .author-filter-bar{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0 12px}
+.author-filter-bar button{display:inline-flex;align-items:center;justify-content:center}
 .author-filter-bar button[aria-pressed=true]{color:var(--accent);border-color:var(--accent);background:var(--surface-2)}
 .acceptance-type-coverage{font-size:11px;color:var(--muted)}
 

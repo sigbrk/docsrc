@@ -183,6 +183,29 @@ class TwitterHistoryTest(unittest.TestCase):
             self.step(s,seconds=15)
             self.assertEqual(self.calls,["live","live","archive"])
 
+    def test_wait_status_preserves_a_delayed_retry_during_live_work(self):
+        with open_installation(self.root) as (i,db):
+            s=self.scheduler(Library(i,db))
+            item=self.configure(s)
+            self.action(s,item,"archive_start")
+
+            def offline(url,*_):
+                raise HTTPError(url,503,"unavailable",None,None)
+
+            s.get=offline
+            job=self.step(s)
+            retry=archive.stamp(self.now+timedelta(seconds=30))
+            self.assertEqual(job["last_error"]["code"],"http_503")
+            self.assertEqual(job["due_at"],retry)
+            with db:
+                db.execute("UPDATE connector_runtime SET lease_until=? WHERE instance_id=?",
+                           (archive.stamp(self.now+timedelta(seconds=60)),item["id"]))
+            job=s.list(LOCAL_OWNER)[0]["authors"][0]["archive"]
+            self.assertEqual(job["wait"],{"reason":"archive_retry","until":retry})
+            self.now+=timedelta(seconds=30)
+            job=s.list(LOCAL_OWNER)[0]["authors"][0]["archive"]
+            self.assertEqual(job["wait"],{"reason":"live_poll_active","until":None})
+
     def test_low_tier_and_archive_both_progress_on_a_busy_watch_list(self):
         # Start with a backlog of due live work, then continue through several
         # ordinary poll intervals on the same paced provider.
@@ -205,6 +228,7 @@ class TwitterHistoryTest(unittest.TestCase):
             item=s.control(LOCAL_OWNER,configured["id"],configured["revision"],enabled=True)
             item=self.action(s,item,"archive_start")
             self.assertEqual(item["authors"][0]["archive"]["wait"]["reason"],"live_poll_due")
+            self.assertIsNone(item["authors"][0]["archive"]["wait"]["until"])
             self.assertEqual(item["provider_schedule"]["regular_budget_per_hour"],108)
             s.run_due(LOCAL_OWNER)
             self.assertEqual(calls[0],(NOW,"high0",False))
