@@ -493,7 +493,7 @@ async function assertArchiveHttpInspector(page,publication){
       assert.equal(await split.getByLabel("Prepare command").inputValue(),prepare);
       await split.getByLabel("Server vault folder (optional)",{exact:true}).fill("finance");
       await split.getByText("library/finance/",{exact:true}).waitFor();
-      assert.equal(await copyTransfer.isEnabled(),true);
+      await waitUntil(()=>copyTransfer.isEnabled(),"refreshed server vault folder preview");
       assert.match(await split.getByLabel("Prepare command").inputValue(),/split --server-transfer --vault-folder 'finance' --new-name 'Research Archive'/);
       assert.match(await split.getByLabel("Prepare command").inputValue(),/--workspace 'e{32}'/);
     }finally{
@@ -1922,7 +1922,7 @@ async function assertArchiveHttpInspector(page,publication){
       await activityChart.locator(".connector-activity-column").last().click();
       await hourDetail.getByText(/Current slot/).waitFor();
       await hourDetail.getByText("No errors recorded in this slot.",{exact:true}).waitFor();
-      assert.ok((await busyAuthor.locator(".connector-author-error").textContent()).includes("Provider returned an invalid or incomplete page."));
+      await busyAuthor.getByRole("button",{name:"timeline provider returned invalid JSON · 3 consecutive failures",exact:true}).waitFor();
       assert.equal(await networkStatus.locator(".connector-last-error").count(),0);
       assert.equal(await networkStatus.locator('.connector-facts time[datetime="'+stamp+'"]').count(),1);
       health={...health,provider_backoff_until:new Date(Date.now()+120000).toISOString(),

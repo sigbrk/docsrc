@@ -66,7 +66,7 @@ fieldset textarea{width:min(100%,620px)}
 .login-card{max-width:440px;margin:auto;display:grid}
 .login-card label{display:flex;flex-direction:column;align-items:stretch}
 #notification-dock{
-  --notification-top:calc(max(var(--top-height),var(--notification-header-height,0px)) + 12px);
+  --notification-top:calc(max(var(--top-height),var(--notification-header-bottom,0px)) + 12px);
   position:fixed;top:var(--notification-top);right:12px;width:max-content;max-width:min(360px,calc(100vw - 24px));
   max-height:calc(100dvh - var(--notification-top) - max(12px,env(safe-area-inset-bottom,0px)));
   z-index:51;display:flex;flex-direction:column;gap:8px;pointer-events:none;overflow-wrap:anywhere;

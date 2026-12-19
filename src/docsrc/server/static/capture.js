@@ -247,6 +247,13 @@ function removeNotice(node){
 // Mouse interaction with a transient overlay should not move focus to an
 // element that is about to disappear. Keyboard activation remains supported.
 const notificationDock=field("notification-dock");
+const dashboardTopbar=document.querySelector(".topbar");
+function alignNotificationDock(){
+  const bottom=getComputedStyle(dashboardTopbar).position==="sticky"?
+    Math.ceil(dashboardTopbar.getBoundingClientRect().bottom):0;
+  notificationDock.style.setProperty("--notification-header-bottom",bottom+"px");
+}
+window.addEventListener("scroll",alignNotificationDock,{passive:true});
 notificationDock.addEventListener("mousedown",event=>{
   if(event.target.closest("button")&&event.button===0)event.preventDefault();
 });
@@ -2741,9 +2748,8 @@ field("connector-tabs").onkeydown=event=>{
 // Keep jump targets and viewport anchoring below the actual sticky navigation,
 // including a wrapped tab row on narrow screens.
 const connectorNavigationResize=new ResizeObserver(()=>{
-  const bar=document.querySelector(".topbar");
-  const top=getComputedStyle(bar).position==="sticky"?bar.offsetHeight:0;
-  notificationDock.style.setProperty("--notification-header-height",top+"px");
+  const top=getComputedStyle(dashboardTopbar).position==="sticky"?dashboardTopbar.offsetHeight:0;
+  alignNotificationDock();
   for(const [pageId,navId] of [["connectors-page","connector-navigation"],["index-page","index-navigation"]]){
     const page=field(pageId),nav=field(navId);
     page.style.setProperty("--connector-sticky-top",top+"px");
@@ -2752,7 +2758,8 @@ const connectorNavigationResize=new ResizeObserver(()=>{
 });
 connectorNavigationResize.observe(field("connector-navigation"));
 connectorNavigationResize.observe(field("index-navigation"));
-connectorNavigationResize.observe(document.querySelector(".topbar"));
+connectorNavigationResize.observe(dashboardTopbar);
+connectorNavigationResize.observe(field("lan-warning"));
 
 function updateConnectorCreate(){
   const create=field("connector-new");
