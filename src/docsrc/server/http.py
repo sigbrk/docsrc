@@ -33,6 +33,7 @@ from docsrc.core import delivery
 from docsrc.core.metadata_edit import MetadataEdit,correct_metadata
 from docsrc.connectors.scheduler import Scheduler,MAX_CONFIG_BYTES
 from docsrc.connectors.base import ScheduleDefinition
+from docsrc.connectors.twitter import PollTier
 from .auth import AuthenticationError,AuthorizationError,Credentials,SESSION_SECONDS,TRUSTED_OWNER
 from .capture import MAX_REQUEST,MAX_IMAGE_REQUEST,capabilities,capture_status,submit_steps,capture_acquisition_requested,capture_tag_suggestions
 from .address import allowed_peer,authority,listener_address
@@ -250,6 +251,14 @@ class ConnectorControlInput(Strict):
     author_url: str | None=Field(default=None,max_length=2048)
     archive_revision: int | None=Field(default=None,ge=1)
     archive_job_id: str | None=Field(default=None,pattern=r"^[0-9a-f]{32}$")
+
+
+class PollTierInput(Strict):
+    generation: str=Field(pattern=r"^[0-9a-f]{32}$")
+    author_url: str=Field(min_length=1,max_length=2048)
+    started_at: str=Field(min_length=1,max_length=64)
+    expected_tier: PollTier
+    poll_tier: PollTier
 
 
 class ArchiveQuotaInput(Strict):
@@ -542,6 +551,9 @@ class Handler(BaseHTTPRequestHandler):
             return False
         route=unscoped_route(self.path)
         if route is None:
+            return False
+        if route=="/api/v2/connectors/twitter/poll-tier":
+            self._buffered_body=self._body()
             return False
         if route=="/api/v2/connectors/configure":
             # Only URL resolution can suspend a configuration command. Keep
@@ -1079,6 +1091,11 @@ class Handler(BaseHTTPRequestHandler):
             definition=m.definition.model_copy(update={"collection":collection})
             result=yield from scheduler.configure_steps(actor,definition,expected_revision=m.revision)
             self._json(200,result)
+            return
+        if path=="/api/v2/connectors/twitter/poll-tier" and post:
+            m=self._model(PollTierInput)
+            self._json(200,scheduler.set_poll_tier(actor,collection,m.author_url,m.poll_tier,
+                generation=m.generation,started_at=m.started_at,expected_tier=m.expected_tier))
             return
         match=re.fullmatch(r"/api/v2/connectors/([A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127})/actions",path)
         if match and post:

@@ -3314,7 +3314,16 @@ function closeConnectorEditor(){
     updateConnectorCreate();syncUndoRows();
   },{closing:panel,returnTo});
 }
-function renderConnectors(items,force=false){return preserveViewport(()=>renderConnectorsContent(items,force));}
+function renderConnectors(items,force=false){
+  const panel=field("connector-list");
+  const interacting=CSS.supports("selector(select:open)")?".connector-poll-tier:open":".connector-poll-tier:focus";
+  if(!force&&activeConnectorTab==="twitter"&&(panel.querySelector(interacting)||
+      [...pollTierWrites.values()].some(edit=>edit.scope===undoScope()))){
+    // Keep the open native control and optimistic selections in place.
+    connectorItems=items;syncPollingTierControls(panel,items);return;
+  }
+  return preserveViewport(()=>renderConnectorsContent(items,force));
+}
 const openPausedAuthors=new Set();
 function watchListGroups(parent,item,noun){
   const group=append(parent,"div","");group.className="watched-authors";
@@ -3446,8 +3455,11 @@ function filterConnectorSources(panel,item,sources,noun){
   }
   function sourceBadges(heading,source,status){
     const route=routing.get(source),routeBadge=routingBadge(heading,route.policy,route.mode==="mixed");
-    for(const [,label,help,,tone] of matches.get(source)){
-      if(tone&&label!==status)badge(heading,label,tone).title=help;
+    for(const [key,label,help,,tone] of matches.get(source)){
+      if(!tone||label===status)continue;
+      const tag=badge(heading,label,tone);
+      tag.title=help;
+      if(key.startsWith("tier-"))tag.classList.add("connector-poll-tier-badge");
     }
     return routeBadge;
   }
@@ -3455,6 +3467,86 @@ function filterConnectorSources(panel,item,sources,noun){
 }
 const xPollTiers=[["high","High"],["standard","Standard"],["low","Low"]];
 function xPollTier(author){return author?.poll_tier??(author?.priority?"high":"standard");}
+const pollTierWrites=new Map();
+let pollTierQueue=Promise.resolve();
+function syncPollingTierControls(panel,items){
+  const item=items.find(entry=>entry.definition.kind==="twitter"),group=panel.querySelector('[data-connector-kind="twitter"]');
+  if(!item||group?.dataset.generation!==item.generation)return;
+  const definition=editableConnectorDefinition(item),accounts=definition.settings.accounts;
+  const desired=new Map(accounts.map(a=>[a.author_url.toLowerCase(),a]));
+  const authors=new Map(item.authors.map(a=>[a.author_url.toLowerCase(),a]));
+  const limit=twitterSetting(definition.settings,"priority_author_limit");
+  const atLimit=accounts.filter(a=>(pollTierWrites.get(authorDraftKey(item,a.author_url))?.target??xPollTier(a))==="high").length>=limit;
+  for(const select of group.querySelectorAll(".connector-poll-tier")){
+    const key=select.dataset.author,account=desired.get(key),author=authors.get(key);
+    const edit=pollTierWrites.get(authorDraftKey(item,key));
+    const value=edit?.target??xPollTier(account);
+    if(select.value!==value)select.value=value;
+    select.disabled=!account||!author||authorDrafts.has(authorDraftKey(item,key));
+    select.options[0].disabled=atLimit&&xPollTier(account)!=="high"&&value!=="high";
+    select.title=select.options[0].disabled?"High tier limit reached ("+limit+"). Change it in Connector settings.":"Polling tier";
+    const status=edit?"Saving tier…":account&&author&&value!==xPollTier(author)?"Tier change queued":"";
+    const note=select.nextElementSibling;
+    if(note.textContent!==status)note.textContent=status;
+    note.hidden=!status;
+    const badge=select.closest(".watched-author").querySelector(".connector-poll-tier-badge");
+    const label=xPollTiers.find(([tier])=>tier===xPollTier(author))[1]+" tier";
+    if(badge&&badge.textContent!==label)badge.textContent=label;
+  }
+  const sources=[...authors.values(),...accounts.filter(a=>!authors.has(a.author_url.toLowerCase()))];
+  for(const [tier] of xPollTiers){
+    const button=field("connector-filter-"+item.generation+"-tier-"+tier);
+    if(!button)continue;
+    const count=sources.filter(a=>xPollTier(a)===tier).length;
+    const counter=button.querySelector(".author-filter-count");
+    const text=formatNumber(count);
+    if(counter.textContent!==text)counter.textContent=text;
+    button.title="Polling tier for this author · "+text+" matching "+(count===1?"author":"authors");
+    button.setAttribute("aria-description",button.title);
+  }
+}
+async function savePollingTier(item,author,target){
+  const key=authorDraftKey(item,author.author_url),scope=undoScope(),installation=browserSession?.installation,session=csrf;
+  const sameSession=()=>!sessionSuspended&&installation===browserSession?.installation&&session===csrf;
+  const ongoing=pollTierWrites.get(key);
+  if(ongoing){ongoing.target=target;renderConnectors(connectorItems);return;}
+  const current=connectorItems.find(x=>x.generation===item.generation);
+  const account=current&&editableConnectorDefinition(current).settings.accounts.find(a=>sameWatchMember("twitter",a,author));
+  if(!account)throw Error("This author changed. Refresh before editing its tier.");
+  const edit={target,scope};pollTierWrites.set(key,edit);
+  const path=scopedPath("/api/v2/connectors/twitter/poll-tier");
+  let expected=xPollTier(account);
+  renderConnectors(connectorItems);
+  // Serial delivery keeps rapid edits below the writer's queue limit, while
+  // every card stays editable and shows its latest selection immediately.
+  const save=pollTierQueue.then(async()=>{
+    while(sameSession()&&edit.target!==expected){
+      const sent=edit.target;
+      const saved=await call(path,{generation:item.generation,author_url:author.author_url,
+        started_at:author.monitoring_started_at,expected_tier:expected,poll_tier:sent});
+      expected=sent;
+      if(!sameSession()||scope!==undoScope())continue;
+      ++connectorStatusLoad;
+      connectorItems=connectorItems.map(x=>{
+        if(x.generation!==saved.generation)return x;
+        const currentRevision=editableConnectorRevision(x),savedRevision=editableConnectorRevision(saved);
+        return savedRevision>currentRevision||savedRevision===currentRevision&&saved.revision>=x.revision?saved:x;
+      });
+      if(activePage==="connectors-page")renderConnectors(connectorItems);
+    }
+  });
+  pollTierQueue=save.catch(()=>{});
+  try{
+    await save;
+  }catch(error){
+    if(!sameSession()||scope!==undoScope())return;
+    void refreshConnectors().catch(()=>{});
+    throw Error("Could not set the polling tier for "+connectorHandle(author)+". "+error.message);
+  }finally{
+    pollTierWrites.delete(key);
+    if(sameSession()&&scope===undoScope()&&activePage==="connectors-page")renderConnectors(connectorItems);
+  }
+}
 function authorSignal(a,preferences=authorSignalSettings()){
   const c=a.acceptance||{},accepted=c.accepted||0;
   const resolved=accepted+(c.discarded||0)+(c.set_aside||0);
@@ -3569,6 +3661,7 @@ function renderConnectorsContent(items,force=false){
   if(!force&&signature===connectorSignature)return;
   connectorSignature=signature;
   const panel=field("connector-list");
+  const focusedTier=panel.querySelector(".connector-poll-tier:focus")?.dataset.author;
   const focusedChart=document.activeElement?.matches(".connector-activity-column")?document.activeElement.dataset:null;
   for(const details of panel.querySelectorAll(".paused-authors")){
     const generation=details.closest("[data-generation]")?.dataset.generation;
@@ -3759,7 +3852,7 @@ function renderConnectorsContent(items,force=false){
       renderConnectors(connectorItems,true);
       try{await refreshConnectors();}catch{/* retain committed result */}
       field("status").textContent=saved.pending_configuration?subject+" change queued.":
-        changes?.poll_tier?"Polling tier updated.":changes?(changes.priority?"Priority monitoring enabled.":"Normal monitoring selected."):
+        changes?(changes.priority?"Priority monitoring enabled.":"Normal monitoring selected."):
         subject+(account.enabled?" paused.":" resumed.");
     };
     if(watchList){
@@ -3860,23 +3953,12 @@ function renderConnectorsContent(items,force=false){
         const desiredAuthor=desired.settings.accounts.find(x=>x.author_url.toLowerCase()===author.author_url.toLowerCase());
         const tools=panelActions(a);
         const tier=append(tools,"select","");
+        tier.className="connector-poll-tier";
+        tier.dataset.author=author.author_url.toLowerCase();
         tier.setAttribute("aria-label","Polling tier");
-        tier.title="Polling tier";
         tier.replaceChildren(...xPollTiers.map(([key,label])=>new Option(label+" tier",key)));
-        tier.value=xPollTier(desiredAuthor);
-        const priorityLimit=twitterSetting(desired.settings,"priority_author_limit");
-        const cap=desired.settings.accounts.filter(a=>xPollTier(a)==="high").length>=priorityLimit;
-        if(cap&&tier.value!=="high"){
-          tier.options[0].disabled=true;
-          tier.title="High tier limit reached ("+priorityLimit+"). Change it in Connector settings.";
-        }
-        tier.disabled=!desiredAuthor||localBusy;
-        tier.onchange=report(async()=>{
-          const target=tier.value;
-          tier.disabled=true;
-          try{await changeAuthor(author,{poll_tier:target,priority:target==="high"});}
-          finally{tier.value=xPollTier(desiredAuthor);tier.disabled=false;}
-        });
+        tier.onchange=report(()=>savePollingTier(item,author,tier.value));
+        append(tools,"small","").setAttribute("role","status");
         const pause=button(tools,desiredAuthor?.enabled?"Pause author":"Resume author",()=>changeAuthor(author));
         const poll=button(tools,"Poll now",()=>act("poll",null,author.author_url));
         archiveControls(tools,item,author,desiredAuthor,localBusy);
@@ -3886,7 +3968,6 @@ function renderConnectorsContent(items,force=false){
         if(!desiredAuthor)queuedMessages.push("Removal queued.");
         else{
           if(desiredAuthor.enabled!==author.enabled)queuedMessages.push(desiredAuthor.enabled?"Resume queued.":"Pause queued.");
-          if(xPollTier(desiredAuthor)!==xPollTier(author))queuedMessages.push("Polling tier change queued.");
         }
         if(queuedMessages.length){
           const queuedStatus=quietText(a,queuedMessages.join(" "));
@@ -3994,6 +4075,8 @@ function renderConnectorsContent(items,force=false){
   }
   if(!items.length)emptyState(panel,"No connectors configured.");
   updateConnectorCreate();syncAuthorDraftControls();syncUndoRows();
+  if(focusedTier&&document.activeElement===document.body)
+    panel.querySelector(`.connector-poll-tier[data-author=${JSON.stringify(focusedTier)}]`)?.focus({preventScroll:true});
 }
 let connectorRefreshBusy=false;
 setInterval(async()=>{
@@ -4148,6 +4231,7 @@ function syncAuthorDraftControls(){
       control.disabled=expanded?authorSaveBusy===key:control.dataset.unavailable==="true";
     }else if(authorDrafts.size&&!control.closest(".connector-inline-editor"))control.disabled=true;
   }
+  syncPollingTierControls(field("connector-list"),connectorItems);
   updateConnectorCreate();
   renderConnectorClassifier(connectorClassifier);
 }

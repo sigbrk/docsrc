@@ -130,6 +130,50 @@ async function assertConnectorFilters(group,plural){
   assert.equal(await cards.count(),total);
 }
 
+async function assertRapidPollTiers(page,group){
+  const first=group.locator('[data-author="https://x.com/fixture" i]');
+  const second=group.locator('[data-author="https://x.com/second"]');
+  const firstTier=first.getByRole("combobox",{name:"Polling tier",exact:true});
+  const secondTier=second.getByRole("combobox",{name:"Polling tier",exact:true});
+  const path="**/connectors/twitter/poll-tier";
+  let paused=false,calls=0,release;
+  const hold=new Promise(resolve=>{release=resolve;});
+  await page.route(path,async route=>{
+    const call=++calls,response=await route.fetch();
+    if(call===1){paused=true;await hold;}
+    await route.fulfill({response});
+  });
+  try{
+    await firstTier.focus();
+    await firstTier.evaluate(select=>{select.dataset.testPreserved="true";});
+    await firstTier.selectOption("high");
+    await waitUntil(()=>paused,"first tier response held");
+    await page.evaluate(()=>refreshConnectors());
+    assert.equal(await firstTier.getAttribute("data-test-preserved"),"true");
+    await secondTier.selectOption("high");
+    await firstTier.selectOption("low");
+    assert.equal(await firstTier.inputValue(),"low");
+    assert.equal(await secondTier.inputValue(),"high");
+    assert.equal(calls,1,"Other edits wait without disabling their dropdowns");
+    release();
+    await first.locator(".connector-poll-tier-badge").filter({hasText:/^Low tier$/}).waitFor();
+    await second.locator(".connector-poll-tier-badge").filter({hasText:/^High tier$/}).waitFor();
+    const status=await page.evaluate(()=>call("/api/v2/connectors/status"));
+    const sources=status.items.find(item=>item.definition.kind==="twitter").authors;
+    const tiers=new Map(sources.map(author=>[author.author_url.toLowerCase(),author.poll_tier]));
+    assert.equal(tiers.get("https://x.com/fixture"),"low");
+    assert.equal(tiers.get("https://x.com/second"),"high");
+  }finally{
+    release();
+    await page.unroute(path);
+  }
+  await firstTier.selectOption("standard");
+  await secondTier.selectOption("standard");
+  await first.locator(".connector-poll-tier-badge").filter({hasText:/^Standard tier$/}).waitFor();
+  await second.locator(".connector-poll-tier-badge").filter({hasText:/^Standard tier$/}).waitFor();
+  await page.evaluate(()=>document.activeElement.blur());
+}
+
 async function assertConsumerDeliveryControls(page,cli,root,origin){
   const collection=["--collection","reference"];
   const file=path.join(root,"manual-consumer-forward.md");
@@ -1551,6 +1595,7 @@ async function assertArchiveHttpInspector(page,publication){
     assert.equal(await addTop.isEnabled(),true);
     assert.equal(await addBottom.isEnabled(),true);
     assert.equal(cli("connectors","list").items.find(x=>x.id==="reference-twitter").definition.settings.accounts[1].enabled,true);
+    await assertRapidPollTiers(page,twitterRow);
     // The classifier uses the same model picker and preserves exact
     // persisted budget values across unrelated edits.
     await overviewTab.click();

@@ -47,7 +47,7 @@ from . import twitter_schedule as ts
 from . import watch_schedule as ws
 from .youtube import caption_queue
 from .rss import receipt_key as rss_receipt_key, publication_date as rss_publication_date
-from .twitter import TwitterSettings
+from .twitter import PollTier, TwitterSettings
 from .substack import subscriber_revision
 from . import archive
 from .substack_archive import reconcile_live, reconcile_article_update
@@ -757,7 +757,8 @@ class Scheduler:
                 definition=definition.model_copy(update={"settings":settings})
         return self._configure(definition,expected_revision=expected_revision)
 
-    def _configure(self,definition: ScheduleDefinition,*,expected_revision: int | None=None) -> dict:
+    def _configure(self,definition: ScheduleDefinition,*,expected_revision: int | None=None,
+                   update_source_directory: bool=True) -> dict:
         # Only called after authorization by configure or the single-author API.
         if not self.db.execute("SELECT 1 FROM collections WHERE id=?",(definition.collection,)).fetchone():
             raise CoreError("unknown connector collection")
@@ -809,7 +810,8 @@ class Scheduler:
                 if scope!=row["scope_digest"]:
                     raise Conflict("connector identity or discovery scope changed; delete the paused connector before recreating it")
                 desired=pending["definition"] if pending else json.loads(row["definition"])
-                directory.register_definition(self.db,incoming)
+                if update_source_directory:
+                    directory.register_definition(self.db,incoming)
                 if stored!=desired:
                     # Validate author transitions now, but recompute runtime
                     # state at the checkpoint using the then-current cursors.
@@ -872,6 +874,30 @@ class Scheduler:
             self._control(self._row(result["id"]),result["revision"],enabled=True)
         return self.monitoring_author(actor,collection,kind,handle)
 
+    def set_poll_tier(self,actor: Actor,collection: str,author_url: str,tier: PollTier, *,
+                      generation: str,started_at: str,expected_tier: PollTier) -> dict:
+        self._owner(actor,collection)
+        row=self._row(f"{collection}-twitter")
+        _,_,accounts,_=self._watch_state(row)
+        key=ws.watch_key(author_url,"twitter")
+        if (row["generation"]!=generation or key not in accounts
+                or accounts[key]["created_at"]!=started_at):
+            raise Conflict("This watched author changed. Refresh before editing its tier.")
+        pending=_poll_counts(row["counts"]).get("pending_configuration")
+        desired=ScheduleDefinition.model_validate(pending["definition"] if pending else json.loads(row["definition"]))
+        config=TwitterSettings.model_validate(desired.settings)
+        for account,source in zip(config.accounts,desired.settings["accounts"],strict=True):
+            if ws.member_key(account)!=key:
+                continue
+            if account.tier==tier:
+                return self._view(row)
+            if account.tier!=expected_tier:
+                raise Conflict("This author's polling tier changed. Refresh before editing it again.")
+            source.update(poll_tier=tier,priority=tier=="high")
+            return self._configure(desired,expected_revision=pending["revision"] if pending else row["config_revision"],
+                                   update_source_directory=False)
+        raise Conflict("Removal of this author is already queued.")
+
     def _configuration_state(self,row,definition: ScheduleDefinition,config,accounting: dict) -> str | None:
         """Project changed settings without resetting established discovery windows."""
         if definition.kind not in ws.WATCH_KINDS:
@@ -893,28 +919,31 @@ class Scheduler:
         batch=self.db.execute("SELECT state FROM connector_batches WHERE instance_id=?",(instance_id,)).fetchone()
         definition,_,config=validate(ScheduleDefinition.model_validate(pending["definition"]),self.registry)
         definition=ScheduleDefinition.model_validate(directory.strip_definition(definition.model_dump(mode="json")))
-        additions_only=False
+        safe_during_poll=False
         if (active or batch) and definition.kind=="twitter" and isinstance(config,TwitterSettings):
-            # An append that leaves every existing author and shared setting
-            # unchanged cannot change the leased/frozen author's inputs.
             old,old_config,old_accounts,selected=self._watch_state(row)
             desired=definition.model_dump(mode="json")
-            # Compare normalized settings so new defaults do not turn an
-            # otherwise safe append to a pre-upgrade definition into an edit.
             committed=directory.strip_definition({**old.model_dump(mode="json"),
                                                    "settings":old_config.model_dump(mode="json")})
-            existing=[a for a in desired["settings"]["accounts"] if canonical_author(a["author_url"]) in old_accounts]
-            projected={**desired,"settings":{**desired["settings"],"accounts":existing}}
-            additions_only=len(config.accounts)>len(old_accounts) and projected==committed
-        if (active or batch) and not additions_only:
+            # Appends and polling tier changes affect scheduling only. Compare
+            # normalized discovery settings before preserving the live lease.
+            for document in (committed,desired):
+                document["settings"]["accounts"]=[{k:v for k,v in a.items() if k not in {"priority","poll_tier"}}
+                    for a in document["settings"]["accounts"] if canonical_author(a["author_url"]) in old_accounts]
+            safe_during_poll=desired==committed
+        if (active or batch) and not safe_during_poll:
             return False
         from docsrc.core.collections import require_collection_writable
         require_collection_writable(self.db,row["collection"])
         due=self._configuration_state(row,definition,config,accounting)
-        if additions_only:
-            # Preserve all existing checkpoints verbatim, including the
-            # selected author projected into the in-flight runtime columns.
-            accounting["author_schedule"].update(old_accounts)
+        if safe_during_poll:
+            # Retain unchanged authors verbatim. The schedule update changes
+            # cadence for edited authors while preserving their open windows.
+            tiers={ws.member_key(a):a.tier for a in config.accounts}
+            for author in old_config.accounts:
+                key=ws.member_key(author)
+                if author.tier==tiers[key]:
+                    accounting["author_schedule"][key]=old_accounts[key]
             due=ws.schedule_due(config,accounting["author_schedule"],self.clock(),
                                 pending=selected if batch and batch["state"]=="ready" else None)
         accounting.pop("pending_configuration")
@@ -926,9 +955,8 @@ class Scheduler:
             if definition.kind in archive.PROVIDERS:
                 self.archives.remove_missing(instance_id,config)
             if active:
-                # Keep this exact lease's original revision binding. Only
-                # additions proven compatible above can reach this branch;
-                # every control or other applied edit advances the epoch.
+                # Keep the in-flight lease's original revision binding for
+                # scheduling-only changes proven compatible above.
                 accounting.setdefault("lease_configuration_revision",row["config_revision"])
                 self.db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",
                                 (_json(accounting),instance_id))

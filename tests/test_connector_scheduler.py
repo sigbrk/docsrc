@@ -553,6 +553,58 @@ class SchedulerTest(unittest.TestCase):
                 release.set()
                 dispatch.close()
 
+    def test_poll_tier_changes_commit_while_discovery_is_stalled(self):
+        from threading import Event
+        from docsrc.server.runtime import WriterDispatch
+
+        release=Event()
+        started=Event()
+
+        def blocked(*_):
+            started.set()
+            if not release.wait(5):
+                raise RuntimeError("test poll timed out")
+            return b'{"code":200,"results":[],"cursor":{"top":null,"bottom":null}}'
+
+        with open_installation(self.state) as (i,db):
+            scheduler=Scheduler(Library(i,db),clock=self.clock,get=blocked)
+            definition=ScheduleDefinition(kind="twitter",initial_mode="available",settings={"accounts":[
+                {"author_url":"https://x.com/"+author} for author in ("first","second","third")]})
+            item=scheduler.configure(LOCAL_OWNER,definition)
+            dispatch=WriterDispatch(db)
+            try:
+                poll=dispatch.submit(lambda:scheduler.poll_steps(LOCAL_OWNER,item["id"],
+                    author_url=item["authors"][0]["author_url"],mutate=dispatch.mutate),network=True)
+                dispatch.run_one()
+                lease_until=scheduler.list(LOCAL_OWNER)[0]["lease_until"]
+                deadline=time.monotonic()+2
+                while not started.is_set() and time.monotonic()<deadline:
+                    if not dispatch.run_one():time.sleep(.01)
+                self.assertTrue(started.is_set())
+                for index,tier in enumerate(("low","high","low")):
+                    author=item["authors"][index]
+                    edit=dispatch.submit(lambda:scheduler.set_poll_tier(LOCAL_OWNER,"reference",author["author_url"],tier,
+                        generation=item["generation"],started_at=author["monitoring_started_at"],expected_tier="standard"))
+                    dispatch.run_one()
+                    self.assertTrue(edit.done())
+                    changed=edit.result()
+                    self.assertIsNone(changed["pending_configuration"])
+                    self.assertEqual(changed["authors"][index]["poll_tier"],tier)
+                    self.assertEqual(changed["lease_until"],lease_until)
+                    self.assertFalse(poll.done())
+                release.set()
+                deadline=time.monotonic()+5
+                while not poll.done() and time.monotonic()<deadline:
+                    if not dispatch.run_one():time.sleep(.01)
+                self.assertTrue(poll.done())
+                finished=poll.result()
+                self.assertIsNone(finished["error_code"])
+                self.assertIsNotNone(finished["authors"][0]["last_completed_end"])
+                self.assertEqual([a["poll_tier"] for a in finished["authors"]],["low","high","low"])
+            finally:
+                release.set()
+                dispatch.close()
+
     def test_queued_configuration_survives_restart_and_frozen_batch_retry(self):
         adapter=FixtureAdapter(lambda c,x:PollResult((discovery(x,"one"),discovery(x,"two")),None,"complete_window"))
         with open_installation(self.state) as (i,db):
