@@ -288,7 +288,8 @@ async function assertConsumerDeliveryControls(page,cli,root,origin){
   await audit.getByRole("cell",{name:"Acknowledged",exact:true}).waitFor();
   assert.equal(await audit.locator("tbody tr").count(),1);
 
-  await page.getByRole("button",{name:"Library",exact:true}).click();
+  // The earlier search fixture can leave an active Library filter.
+  await page.evaluate(({source_id})=>openCapturedDocument(source_id,null),saved);
   await card.getByText("Forwarded",{exact:true}).waitFor();
   const title=await card.locator(".source-title h3").textContent();
   const mark=card.getByRole("button",{name:"Bookmark "+title,exact:true});
