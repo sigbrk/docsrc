@@ -124,7 +124,7 @@ doc transfer commit-split WORKSPACE_ID handoff.json > approval.json
 doc --installation /private/docsrc-server/state transfer activate approval.json
 ```
 
-Pass `--installation` before the command when using a custom source state directory. The private workspace under `state/server-transfers/` retains the prepared transfer and its handoff state. Keep it until you have verified activation. Keep the original installation offline as the complete archive. On the server, reprovision credentials, create a new consumer, and resume the connectors and schedules you want. Use consumer backfill **From now** for future changes only or **Current** to send eligible existing notes.
+Pass `--installation` before the command when using a custom source state directory. The private workspace under `state/server-transfers/` retains the prepared transfer and its handoff state. Keep it until you have verified activation. If the import completed but `handoff.json` is missing or empty, repeat the same import command to recover it before activation. Keep the original installation offline as the complete archive. On the server, reprovision credentials, create a new consumer, and resume the connectors and schedules you want. Use consumer backfill **From now** for future changes only or **Current** to send eligible existing notes.
 
 #### Standalone local copy
 

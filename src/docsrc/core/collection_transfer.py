@@ -27,7 +27,9 @@ from .collections import local_collection_actor, storage_key, storage_keys, vali
 from .commands import Conflict, CoreError, IntegrityError
 from .deletion import _blockers, _stage_entries
 from .filesystem import checked_dir, fsync_dir, managed_path, read_regular, verify, write_new
-from .installation import Installation, connect, ensure_separate, marker_bytes, normalized_root, prevent_nested_libraries
+from .installation import (
+    Installation, connect, ensure_separate, marker_bytes, normalized_root, open_read_snapshot, prevent_nested_libraries,
+)
 from .library import Library
 from .models import fingerprint
 from .schema import SCHEMA, SCHEMA_VERSION
@@ -486,10 +488,16 @@ def _handoff(manifest: dict, target_id: str) -> dict:
         "target_installation": target_id}
 
 
+def _import_result(target: Path, handoff: dict) -> dict:
+    return {"status": "incoming", "state": str(target / "state"), "library": str(target / "library"),
+            "handoff": handoff}
+
+
 def import_transfer(bundle: Path, target: Path) -> dict:
     bundle, target = normalized_root(bundle), normalized_root(target)
     ensure_separate(bundle, target)
-    if os.path.lexists(target):
+    existing = os.path.lexists(target)
+    if existing and not (target / "state" / "registry.sqlite3").is_file():
         raise Conflict("collection import requires a nonexistent target root")
     checked_dir(target.parent)
     for parent in target.parents:
@@ -497,6 +505,18 @@ def import_transfer(bundle: Path, target: Path) -> dict:
             raise Conflict("target cannot be inside an existing installation or managed library")
     with _open_bundle(bundle) as (source, manifest):
         collection = manifest["collection"]
+        if existing:
+            # Recover the exact handoff if publication succeeded but its receipt was lost.
+            with open_read_snapshot(target / "state") as (installation, db):
+                row = _state(db, collection)
+                if installation.library != target / "library" or row is None or row["state"] != "incoming":
+                    raise Conflict("target already exists and is not an incoming copy of this transfer")
+                handoff = _handoff(manifest, installation.id)
+                _matching_handoff(row, handoff)
+                roots = {"state": installation.state, "library": installation.library}
+                if _snapshot(db, collection, roots)["snapshot_digest"] != manifest["snapshot_digest"]:
+                    raise IntegrityError("imported snapshot changed; cannot recover the handoff")
+                return _import_result(target, handoff)
         id = uuid4().hex
         # Build an isolated tree, then publish the complete installation
         # with one rename. Until publication it cannot be used as a service.
@@ -536,8 +556,7 @@ def import_transfer(bundle: Path, target: Path) -> dict:
             if temporary.exists():
                 shutil.rmtree(temporary)
                 fsync_dir(temporary.parent)
-    return {"status": "incoming", "state": str(target / "state"), "library": str(target / "library"),
-            "handoff": _handoff(manifest, id)}
+    return _import_result(target, _handoff(manifest, id))
 
 
 def _matching_handoff(row, handoff: dict) -> None:

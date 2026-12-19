@@ -23,8 +23,9 @@ from .semantic_sections import Section, digest as section_digest
 _MARKDOWN = MarkdownIt("commonmark")
 _LINK = re.compile(r"\[\[(?P<wiki>[^\]|\r\n]+)(?:\|[^\]\r\n]*)?\]\]"
                    r"|\]\((?:<(?P<angle>[^>\r\n]+)>|(?P<plain>[^\s()<>]+))(?=[\s)])")
-_REFERENCE = re.compile(r"^ {0,3}\[[^\]\r\n]+\]:[ \t]*"
-                        r"(?:<(?P<angle>[^>\r\n]+)>|(?P<plain>[^\s<>]+))")
+_CONTAINER = r"(?:[ \t]*(?:>|(?:[-+*]|\d{1,9}[.)])[ \t]+))*[ \t]*"
+_REFERENCE = re.compile(rf"^{_CONTAINER}\[(?:\\[^\r\n]|[^\\\]\r\n])+\]:[ \t]*"
+                        rf"(?:(?:\r\n|\r|\n){_CONTAINER})?")
 _TICKS = re.compile(r"`+")
 
 
@@ -122,13 +123,21 @@ def _rewrite(body: str, target: Callable[[str, bool], str]) -> tuple[str, list[t
     for reference in env.get("references", {}).values():
         first, after = reference["map"]
         offset = offsets[first]
-        match = _REFERENCE.match(body[offset:offsets[after]])
-        if match:
-            start, end = match.span(match.lastgroup)
-            raw = match[match.lastgroup]
-            value = target(raw, False)
-            if value != raw:
-                replacements.append((offset + start, offset + end, value))
+        block = body[offset:offsets[after]]
+        match = _REFERENCE.match(block)
+        if not match:
+            continue
+        start = match.end()
+        dest = _MARKDOWN.helpers.parseLinkDestination(block, start, len(block))
+        if not dest.ok or _MARKDOWN.normalizeLink(dest.str) != reference["href"]:
+            continue
+        value = target(dest.str, False)
+        if value != dest.str:
+            end = dest.pos
+            if block[start] == "<":
+                start += 1
+                end -= 1
+            replacements.append((offset + start, offset + end, value))
     pieces, edits = [], []
     cursor = 0
     for start, end, value in sorted(replacements):

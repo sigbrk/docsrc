@@ -419,6 +419,11 @@ class CollectionSplitTest(unittest.TestCase):
             native_body = f"![Attachment](docsrc-asset:{evidence.digest})\n\n" + body
             native_body += ("\n\n[Evidence][asset]\n\n"
                             f"[asset]: <../../../.docsrc/assets/reference/{evidence.digest}> \"File\"\n\n"
+                            "[Wrapped evidence][wrapped]\n\n"
+                            f"[wrapped]:\n    <../../../.docsrc/assets/reference/{evidence.digest}> \"File\"\n\n"
+                            "> [Quoted evidence][quoted]\n>\n"
+                            f"> [quoted]:\n> <../../../.docsrc/assets/reference/{evidence.digest}> \"File\"\n\n"
+                            f"    [code]: <../../../.docsrc/assets/reference/{evidence.digest}>\n\n"
                             f"``wrapped\n[[{linked.markdown_path}]]``\n\n"
                             f"    [[{linked.markdown_path}]]\n")
             item = replace(item, markdown=native_body.encode(), assets=(evidence,),
@@ -456,6 +461,9 @@ class CollectionSplitTest(unittest.TestCase):
             visible = (i.library / "finance/documents/Imported/Adopted.md").read_text()
             self.assertIn(".docsrc/assets/finance/", visible)
             self.assertIn(f"[asset]: <../../../.docsrc/assets/finance/{evidence.digest}> \"File\"", visible)
+            self.assertIn(f"[wrapped]:\n    <../../../.docsrc/assets/finance/{evidence.digest}> \"File\"", visible)
+            self.assertIn(f"> [quoted]:\n> <../../../.docsrc/assets/finance/{evidence.digest}> \"File\"", visible)
+            self.assertIn(f"    [code]: <../../../.docsrc/assets/reference/{evidence.digest}>", visible)
             self.assertIn(f"[[{linked.markdown_path.replace('reference/', 'finance/', 1)}#Heading|Link]]", visible)
             self.assertIn(f"`[[{linked.markdown_path}]]`", visible)
             self.assertIn(f"``wrapped\n[[{linked.markdown_path}]]``", visible)
