@@ -262,7 +262,7 @@ class ArchiveTest(unittest.TestCase):
             self.assertEqual(job["pending"],0)
             self.assertEqual(archive.quota_view(db,"substack",self.now)["archive_attempts"],1)
 
-    def test_cursor_handles_a_new_post_without_skipping_existing_entries(self):
+    def test_cursor_resumes_after_restart_without_skipping_existing_entries(self):
         with open_installation(self.state) as (i, db):
             self.archive_page_size=1
             s = self.scheduler(Library(i,db))
@@ -271,7 +271,9 @@ class ArchiveTest(unittest.TestCase):
             self.action(s,s.list(LOCAL_OWNER)[0],"archive_start")
             self.step(s,0)
             self.step(s,0)  # skip gated
-            self.archive_records.insert(0,self.entry(99,"new", "everyone",0))
+        self.archive_records.insert(0,self.entry(99,"new", "everyone",0))
+        with open_installation(self.state) as (i, db):
+            s = self.scheduler(Library(i,db))
             job = self.step(s)
             self.assertEqual(job["status"],"running",job)
             self.assertEqual(job["pending"],1)

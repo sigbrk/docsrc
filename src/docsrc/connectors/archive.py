@@ -15,10 +15,11 @@ from uuid import uuid4
 
 from docsrc.core.commands import Actor, Conflict
 from docsrc.core.io_steps import IO
+from docsrc.core.retention import identity_digest
 from . import watch_schedule as ws, twitter_schedule as ts
 from .base import PollBudgetExceeded, history_request_id
 from .http_diagnostics import current_http_reference, http_failure
-from .substack_archive import SubstackHistory
+from .substack_archive import SubstackHistory, entry_identities
 from .twitter_archive import TwitterHistory, TwitterArchiveError
 from docsrc.acquisition.tweet_timeline import TimelinePaginationStalled
 
@@ -34,6 +35,33 @@ def stamp(value):
 
 def encoded(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+
+
+def prune_checkpoint(state, kind, source_key, excluded):
+    """Remove exact focal matches and return whether entries and the failed focal item were removed."""
+    focal = next(iter(state["pending"]), None)
+    removed = []
+    for queue in ("pending", "buffered"):
+        if queue not in state:
+            continue
+        remaining = []
+        for entry in state[queue]:
+            keys = ({identity_digest(identity) for identity in entry_identities(source_key, entry)}
+                    if kind == "substack" else {entry.get("identity_digest")})
+            (removed if keys & excluded else remaining).append(entry)
+        state[queue] = remaining
+    if not removed:
+        return False, False
+    focal_removed = removed[0] is focal
+    if focal_removed:
+        # The error and skip permission described that focal item.
+        for field in ("last_error", "waiting_for_quota", "retry_failures"):
+            state.pop(field, None)
+    state["counts"]["skipped"] += len(removed)
+    oldest = min((entry["date"] for entry in removed), key=datetime.fromisoformat)
+    if not state.get("oldest_at") or datetime.fromisoformat(oldest) < datetime.fromisoformat(state["oldest_at"]):
+        state["oldest_at"] = oldest
+    return True, focal_removed
 
 
 def quota(db, provider, now):

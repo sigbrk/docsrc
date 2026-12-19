@@ -16,7 +16,10 @@ from .acquisition.batch import discover, file_request, load_url_lists
 from .acquisition.dispatch import IMPLEMENTED, UnsupportedProfile, produce, url_profile
 from . import completion
 from .core.intake import acquire
-from .core.collections import create_collection, list_collections, local_collection_actor, local_installation_actor, select_collection
+from .core.collections import (
+    collection_names, create_collection, local_collection_actor, local_installation_actor,
+    rename_collection, select_collection,
+)
 from .core.commands import Actor, CoreError, IntegrityError, IntakeRequest, ReviewCommand, WriterActive, wire_document_fields
 from .core.staging import Staging
 from .core.deletion import plan_delete, delete, withdraw, withdrawn
@@ -161,6 +164,22 @@ def parser() -> argparse.ArgumentParser:
     collection_actions.add_parser("list")
     create = collection_actions.add_parser("create")
     create.add_argument("collection_id")
+    rename = collection_actions.add_parser("rename", help="set a collection's display name")
+    rename.add_argument("display_name")
+    split = collection_actions.add_parser("split", help="prepare a standalone copy of selected documents for transfer")
+    split.add_argument("target", type=Path, nargs="?", help="new parent folder to create with library/ and state/ inside").completer = completion.directories
+    split.add_argument("--no-native", action="store_true", help="exclude documents that originated in Docsrc")
+    split.add_argument("--include-legacy", action="store_true", help="include all legacy documents")
+    split.add_argument("--include-legacy-author", action="append", default=[], metavar="AUTHOR_KEY",
+                       help="add legacy documents by this exact author identity")
+    split.add_argument("--new-name", metavar="DISPLAY_NAME", help="display name for the copy (required for a new server split)")
+    split.add_argument("--server-transfer", action="store_true",
+                       help="prepare a UUID collection and transfer bundle in the installation's private workspace")
+    split.add_argument("--vault-folder", help="server folder under library/ (defaults to the collection name as a folder name)")
+    split.add_argument("--workspace", metavar="WORKSPACE_ID", help="server-transfer preparation ID from the preview")
+    split_mode = split.add_mutually_exclusive_group(required=True)
+    split_mode.add_argument("--plan", action="store_true", help="preview selection without creating files")
+    split_mode.add_argument("--confirm", metavar="SELECTION_DIGEST", help="create the reviewed selection while Docsrc is stopped")
     transfer = commands.add_parser("transfer", help="offline verified collection host transfer")
     transfer_actions = transfer.add_subparsers(dest="transfer_action", required=True)
     transfer_actions.add_parser("plan")
@@ -172,8 +191,18 @@ def parser() -> argparse.ArgumentParser:
     restore.add_argument("target",type=Path,help="new root containing state/ and library/").completer = completion.directories
     commit = transfer_actions.add_parser("commit")
     commit.add_argument("handoff",type=Path,help="JSON result of transfer import").completer = completion.files
+    commit_split = transfer_actions.add_parser("commit-split", help="commit the handoff of a prepared server split")
+    commit_split.add_argument("workspace", metavar="WORKSPACE_ID")
+    commit_split.add_argument("handoff",type=Path,help="JSON result of transfer import").completer = completion.files
+    send_split = transfer_actions.add_parser("send-split", help="copy, import and activate a prepared split over SSH")
+    send_split.add_argument("workspace", metavar="WORKSPACE_ID")
+    send_split.add_argument("host", help="SSH host or user@host")
+    send_split.add_argument("target", type=Path, help="absolute path for the new server installation root")
+    send_split.add_argument("--remote-doc", default="doc", help="Docsrc executable on the server (defaults to doc on PATH)")
+    receive_split = transfer_actions.add_parser("receive-split", help="import a prepared split streamed over SSH")
+    receive_split.add_argument("target", type=Path, help="new root containing state/ and library/")
     activate = transfer_actions.add_parser("activate")
-    activate.add_argument("approval",type=Path,help="JSON result of source transfer commit").completer = completion.files
+    activate.add_argument("approval",type=Path,help="JSON result of source transfer commit, or - for stdin").completer = completion.files
     abort = transfer_actions.add_parser("abort")
     abort.add_argument("--confirm",required=True,metavar="TRANSFER_ID")
     init = commands.add_parser("init")
@@ -213,6 +242,18 @@ def parser() -> argparse.ArgumentParser:
     transients.add_argument("--limit",type=int,default=100)
     transients.add_argument("--offset",type=int,default=0)
     consumer_actions.add_parser("retention",help="show private custody retention settings")
+    waiting=consumer_actions.add_parser("waiting",help="list approved forwards waiting for a consumer")
+    waiting.add_argument("--limit",type=int,default=50)
+    waiting.add_argument("--offset",type=int,default=0)
+    waiting_limit=consumer_actions.add_parser("configure-waiting",help="set the temporary waiting forwards limit")
+    waiting_limit.add_argument("--revision",type=int,required=True)
+    waiting_limit.add_argument("--max-items",type=int,required=True)
+    route_waiting=consumer_actions.add_parser("route-waiting",help="queue exact waiting forwards for one subscription")
+    route_waiting.add_argument("subscription_id")
+    route_waiting.add_argument("--revision",type=int,required=True)
+    route_waiting.add_argument("events",nargs="+")
+    dismiss_waiting=consumer_actions.add_parser("dismiss-waiting",help="release exact waiting forwards from private holding")
+    dismiss_waiting.add_argument("events",nargs="+")
     retention=consumer_actions.add_parser("configure-retention")
     retention.add_argument("--revision",type=int,required=True)
     retention.add_argument("--grace-seconds",type=int,required=True)
@@ -241,7 +282,7 @@ def parser() -> argparse.ArgumentParser:
     audit.add_argument("--days",type=int)
     audit.add_argument("--limit",type=int,default=25)
     audit.add_argument("--offset",type=int,default=0)
-    audit.add_argument("--outcome",choices=("all","saved_only","delivered_only","saved_and_delivered","pending","rejected","archival_review","undelivered","no_offers","corrected"),default="all")
+    audit.add_argument("--outcome",choices=("all","saved_only","delivered_only","saved_and_delivered","pending","waiting","rejected","archival_review","undelivered","no_offers","corrected"),default="all")
     correct=connector_actions.add_parser("correct-classifier",help="apply a fenced classifier audit correction")
     correct.add_argument("actor")
     correct.add_argument("request_id")
@@ -734,7 +775,7 @@ def metadata_read_command(args: argparse.Namespace) -> bool:
         or args.command=="operations" and not args.recover
         or args.command=="auth" and args.auth_action=="list"
         or args.command=="config" and args.config_action=="show"
-        or args.command=="consumers" and args.consumer_action in {"list","transients","retention"}
+        or args.command=="consumers" and args.consumer_action in {"list","transients","retention","waiting"}
         or args.command=="connectors" and args.connector_action in {"list","catalogue","export","classifier","classifier-audit"}
         or args.command=="review" and args.review_action=="capacity"
         or args.command=="search"
@@ -754,7 +795,7 @@ def execute_metadata_read(library: Library, args: argparse.Namespace) -> int:
     from .core.installation import require_migration_ready
     require_migration_ready(library.installation)
     args.collection=select_collection(local_installation_actor(library.db).collections,args.collection,
-                                      library=library.installation.library,cwd=Path.cwd())
+                                      library=library.installation.library,cwd=Path.cwd(),db=library.db)
     actor=local_collection_actor(library.db,args.collection)
     if args.command=="index":
         from .semantic_cli import execute as execute_index
@@ -800,17 +841,26 @@ def execute(library: Library, args: argparse.Namespace) -> int:
         emit(create(library,checkpoint_dir=args.checkpoint_dir))
         return 0
     if args.command == "collections":
-        if args.collection is not None:
+        if args.destination is not None:
+            raise CoreError("collection administration is local only")
+        owner = local_installation_actor(db)
+        if args.collection_action == "rename":
+            collection = select_collection(owner.collections, args.collection, library=installation.library, cwd=Path.cwd(), db=db)
+            emit(rename_collection(db, owner, collection, args.display_name))
+        elif args.collection is not None:
             raise CoreError("collections is an installation-wide command")
-        if args.collection_action == "list":
-            emit({"items": list_collections(db)})
-        else:
+        elif args.collection_action == "list":
+            names = collection_names(db, owner.collections)
+            emit({"items": sorted(owner.collections), **({"collection_names": names} if names else {})})
+        elif args.collection_action == "create":
             emit({"id": create_collection(db,args.collection_id,library=installation.library)})
+        else:
+            raise CoreError("collection split runs offline through the local CLI")
         return 0
     owner = local_installation_actor(db)
     if args.command == "transfer":
         from .core.collection_transfer import plan_transfer,export_transfer,commit_transfer,activate_transfer,abort_transfer
-        collection=select_collection(owner.collections,args.collection,library=installation.library,cwd=Path.cwd())
+        collection=select_collection(owner.collections,args.collection,library=installation.library,cwd=Path.cwd(),db=db)
         action=args.transfer_action
         if action=="plan":
             plan=plan_transfer(library,collection)
@@ -824,7 +874,10 @@ def execute(library: Library, args: argparse.Namespace) -> int:
                 raise ValueError("invalid transfer handoff")
             result=commit_transfer(library,collection,handoff.get("handoff",handoff))
         elif action=="activate":
-            approval=json.loads(read_regular(args.approval,16384))
+            payload = sys.stdin.buffer.read(16385) if args.approval == Path("-") else read_regular(args.approval, 16384)
+            if len(payload) > 16384:
+                raise ValueError("transfer approval is too large")
+            approval=json.loads(payload)
             if not isinstance(approval,dict):
                 raise ValueError("invalid transfer approval")
             result=activate_transfer(library,collection,approval)
@@ -842,7 +895,7 @@ def execute(library: Library, args: argparse.Namespace) -> int:
         contextual = args.collection
         if contextual is None:
             try:
-                contextual = select_collection(owner.collections,library=installation.library,cwd=Path.cwd())
+                contextual = select_collection(owner.collections,library=installation.library,cwd=Path.cwd(),db=db)
             except CoreError:
                 pass
         actor = local_collection_actor(db,contextual) if contextual is not None else owner
@@ -867,7 +920,7 @@ def execute(library: Library, args: argparse.Namespace) -> int:
         elif action in {"classifier","configure-classifier","classifier-audit","correct-classifier"}:
             from .core import admission_classifier
             from .core.admission_policy import ClassifierSettings
-            destination=select_collection(owner.collections,args.collection,library=installation.library,cwd=Path.cwd())
+            destination=select_collection(owner.collections,args.collection,library=installation.library,cwd=Path.cwd(),db=db)
             scoped=local_collection_actor(db,destination)
             if action=="classifier":
                 emit(admission_classifier.status(library,scoped,destination))
@@ -893,7 +946,7 @@ def execute(library: Library, args: argparse.Namespace) -> int:
             else:
                 definition=ScheduleDefinition.model_validate_json(raw)
             destination = (definition.collection if "collection" in definition.model_fields_set else
-                           select_collection(owner.collections,args.collection,library=installation.library,cwd=Path.cwd()))
+                           select_collection(owner.collections,args.collection,library=installation.library,cwd=Path.cwd(),db=db))
             if args.collection is not None and args.collection != destination:
                 raise CoreError("connector definition conflicts with --collection")
             definition=definition.model_copy(update={"collection":destination})
@@ -912,14 +965,14 @@ def execute(library: Library, args: argparse.Namespace) -> int:
             raise CoreError("--collection applies only to capture or reader credential creation")
         if args.auth_action=="create":
             emit(credentials.create(args.role,args.label,collection=(
-                select_collection(owner.collections,args.collection,library=installation.library,cwd=Path.cwd())
+                select_collection(owner.collections,args.collection,library=installation.library,cwd=Path.cwd(),db=db)
                 if args.role in {"capture","reader"} else None),rebind_principal=args.rebind_principal))
         elif args.auth_action=="list":
             emit(credentials.list())
         elif args.auth_action=="revoke":
             emit(credentials.revoke(args.credential_id))
         return 0
-    args.collection = select_collection(owner.collections,args.collection,library=installation.library,cwd=Path.cwd())
+    args.collection = select_collection(owner.collections,args.collection,library=installation.library,cwd=Path.cwd(),db=db)
     actor = local_collection_actor(db,args.collection)
     if args.command=="sources":
         from .core import source_directory as directory
@@ -997,6 +1050,13 @@ def execute(library: Library, args: argparse.Namespace) -> int:
             result=delivery.configure_subscription(library,actor,args.collection,args.subscription_id,args.revision,
                 filter=args.filter,max_age_seconds=args.max_age_seconds,
                 horizon_seconds=delivery.DEFAULT_HORIZONS if args.expire_on_horizon else None)
+        elif action=="waiting":
+            result=delivery.list_waiting(library,actor,args.collection,limit=args.limit,offset=args.offset)
+        elif action=="configure-waiting":
+            result=delivery.configure_waiting(library,actor,args.collection,args.revision,args.max_items)
+        elif action in ("route-waiting","dismiss-waiting"):
+            result=delivery.resolve_waiting(library,actor,args.collection,tuple(args.events),
+                subscription=getattr(args,"subscription_id",None),revision=getattr(args,"revision",None))
         elif action in ("retention","configure-retention","maintain","archive-transient","revoke-transient","transients"):
             from .core import transient
             if action=="transients":
@@ -1156,6 +1216,32 @@ def _approve_model_download(yes: bool = False) -> bool:
     return sys.stdin.readline().strip().lower() in {"y", "yes"}
 
 
+def _send_split(args: argparse.Namespace) -> dict:
+    from .core.server_transfer import send
+
+    last_percent = -1
+
+    def show_copy(copied: int, total: int) -> None:
+        nonlocal last_percent
+        percent = copied * 100 // total
+        if percent == last_percent:
+            return
+        last_percent = percent
+        width = 24
+        complete = percent * width // 100
+        bar = "#" * complete + "-" * (width - complete)
+        print(f"\rSSH copy [{bar}] {percent:3d}%  {copied / 1024**2:.1f}/{total / 1024**2:.1f} MiB",
+              end="\n" if copied == total else "", file=sys.stderr, flush=True)
+
+    try:
+        return send(args.installation, args.workspace, args.host, args.target, remote_doc=args.remote_doc,
+                    progress=lambda message: print(message, file=sys.stderr, flush=True),
+                    copy_progress=show_copy if sys.stderr.isatty() else None)
+    finally:
+        if 0 <= last_percent < 100:
+            print(file=sys.stderr, flush=True)
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     command_parser = parser()
@@ -1183,6 +1269,47 @@ def main(argv: list[str] | None = None) -> int:
                 report=legacy_path_cleanup.plan(args.vault,directory=args.audit_dir,baseline=args.baseline)
             emit(report)
             return int(not report.get("can_apply",report.get("ok",False)))
+        if args.command == "collections" and args.collection_action == "split":
+            from .core.collection_split import create_split, preview
+            from .core.installation import require_migration_ready
+
+            if args.destination is not None:
+                raise ValueError("collection split operates on a local installation")
+            if args.workspace is not None and (args.plan or not args.server_transfer):
+                raise ValueError("--workspace applies when confirming a server-transfer split")
+            options = {"include_native": not args.no_native, "include_legacy": args.include_legacy,
+                       "authors": tuple(args.include_legacy_author), "new_name": args.new_name,
+                       "vault_folder": args.vault_folder}
+            if args.plan:
+                if args.target is not None:
+                    raise ValueError("supply an output directory only with --confirm")
+                if args.server_transfer and args.new_name is None:
+                    raise ValueError("set an explicit collection name with --new-name")
+                with open_read_snapshot(args.installation) as (source, db):
+                    require_migration_ready(source)
+                    owner = local_installation_actor(db)
+                    collection = select_collection(owner.collections, args.collection, library=source.library, cwd=Path.cwd(), db=db)
+                    result = preview(Library(source, db), owner, collection, server_transfer=args.server_transfer, **options)
+                emit(result)
+                return int(bool(result["blockers"]))
+            if args.server_transfer and args.target is not None:
+                raise ValueError("the server transfer uses Docsrc's private workspace; omit the output directory")
+            if not args.server_transfer and args.target is None:
+                raise ValueError("choose a new output directory for the split")
+            try:
+                def progress(message: str) -> None:
+                    print(message, file=sys.stderr)
+                if args.server_transfer:
+                    from .core.server_transfer import prepare
+                    result = prepare(args.installation, args.collection, confirmed=args.confirm, workspace_id=args.workspace,
+                                     progress=progress, **options)
+                else:
+                    result = create_split(args.installation, args.collection, args.target, confirmed=args.confirm,
+                                          progress=progress, **options)
+            except WriterActive as exc:
+                raise CoreError("stop this installation's service before creating the collection split") from exc
+            emit(result)
+            return 0
         if args.command == "backup":
             if args.destination is not None or args.collection is not None:
                 raise ValueError("backup operates on the complete local installation, not a collection or remote destination")
@@ -1271,6 +1398,24 @@ def main(argv: list[str] | None = None) -> int:
                 raise CoreError("import obtains its collection from the verified bundle")
             from .core.collection_transfer import import_transfer
             emit(import_transfer(args.bundle,args.target))
+            return 0
+        if args.command == "transfer" and args.transfer_action in {"send-split", "receive-split"}:
+            if args.collection is not None:
+                raise CoreError("SSH transfer obtains its collection from the prepared split")
+            if args.transfer_action == "receive-split":
+                from .core.server_transfer import receive
+                emit(receive(args.target, sys.stdin.buffer))
+            else:
+                emit(_send_split(args))
+            return 0
+        if args.command == "transfer" and args.transfer_action == "commit-split":
+            if args.collection is not None or args.destination is not None:
+                raise CoreError("commit-split selects the local collection from the saved workspace")
+            from .core.server_transfer import commit
+            handoff = json.loads(read_regular(args.handoff, 16384))
+            if not isinstance(handoff, dict):
+                raise ValueError("invalid transfer handoff")
+            emit(commit(args.installation, args.workspace, handoff.get("handoff", handoff)))
             return 0
         if args.command == "init":
             installation = initialize(args.installation, args.library, collection=args.collection)

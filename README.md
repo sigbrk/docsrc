@@ -37,9 +37,45 @@ doc --version
 
 Routine updates to the **same** selected source use `uv tool upgrade docsrc`; a branch switch or pinned-commit change requires the explicit install command above with the desired ref. For deterministic installation, use a full Git commit SHA instead of a moving branch. Upgrading uv itself is not upgrading Docsrc. Stop any running Docsrc service before upgrading the tool, and restart it afterwards. The install/upgrade does not initialize or migrate a vault. 
 
-For an existing v13, v15, v16, v17, v18, v19, v20, v21 or v22 registry, stop the service and other writers, verify a coordinated backup, then run `doc migrate --apply` and `doc doctor --deep`. The migration validates and creates a private registry backup in the same offline operation; `--plan` is optional. See [registry upgrade](docs/SEMANTIC-INDEXING.md#upgrade-an-existing-v13-v15-or-v16-installation). This explicit migration is distinct from `migrate-legacy` and does not modify the vault.
+For an existing v13 or v15–v30 registry, stop the service and other writers, verify a coordinated backup, then run `doc migrate --apply` and `doc doctor --deep`. The migration validates and creates a private registry backup in the same offline operation; `--plan` is optional. See [registry upgrade](docs/SEMANTIC-INDEXING.md#upgrade-an-existing-v13-v15-or-v16-installation). This explicit migration is distinct from `migrate-legacy` and does not modify the vault.
 
 Use `uv tool run --isolated --from "git+https://github.com/sigbrk/docsrc.git@obsidian-legacy-migration" doc --version` to inspect a preview build without replacing your installed tool. To choose an existing interpreter, use `--python /absolute/path/to/python3.12 --no-managed-python`. Developers can install from a checkout with `uv tool install .` or use an editable installation in a separate test environment. The checkout-free GitHub installation, explicit ref switching, and tool upgrade path are exercised by CI on macOS and Linux.
+
+### Server dependencies
+
+`uv tool install` installs Docsrc and its Python dependencies. Run the [Homebrew installer](deploy/install-homebrew.sh) from a Docsrc checkout on macOS or Linux to add the external tools for captions, media, PDFs, books, OCR, and Git delivery. Add `--codex` if you use Codex for inference.
+
+```sh
+bash deploy/install-homebrew.sh --codex
+```
+
+For a manual Homebrew install, use the commands below. You can reuse an existing `mutool` from MuPDF.
+
+```sh
+brew install uv git yt-dlp ffmpeg poppler pandoc tesseract
+command -v mutool >/dev/null || brew install mupdf-tools
+brew install --cask codex  # Optional for Codex-backed inference
+```
+
+| Feature | Server setup |
+| --- | --- |
+| X monitoring, historical archival, and ordinary media | Docsrc retrieves public posts through FxTwitter. Install `yt-dlp` for optional X video captions. |
+| Substack | Public feeds and archives use the built-in client. For subscriber retrieval, provision a scoped session as the service user. The shared `.substack.com` session goes in `STATE/cookies/substack.com/substack.com.cookie`. Use mode `0700` for the directories and `0600` for the file. [Subscriber cookie setup and per-host files](docs/CONNECTORS.md#experimental-subscriber-acquisition) |
+| Semantic indexing, admission classification, and hosted screenshot extraction | For Codex, sign in as the Docsrc service user with `codex login` or `codex login --device-auth` on a headless host. Alternatively, configure `OPENAI_API_KEY` or `OPENROUTER_API_KEY` for the matching indexing or classifier provider. OpenRouter vision uses `OPENROUTER_API_KEY`. [Semantic indexing](docs/SEMANTIC-INDEXING.md) |
+| External Git consumer | Use Git and the same Python runtime as Docsrc to run the standalone [`consume.py`](clients/git-delivery/consume.py). It uses the Python standard library. Run the command from **Consumers**, with a dedicated private Git clone, Git author identity and remote credentials. Supply a consumer token if the server requires authentication. [Git consumer setup](docs/ADMISSION.md#external-git-consumer) |
+| YouTube | `yt-dlp` resolves channels and fetches captions. If you opt into YouTube cookies, provision `STATE/cookies/youtube.com/youtube.com.cookie`. [YouTube connector](docs/CONNECTORS.md#youtube-channel-monitoring) |
+| PDF, EPUB, DOCX, and OCR | Poppler provides PDF text and image tools, `mutool` reads PDF outlines, Pandoc handles EPUB and DOCX, and Tesseract provides local OCR. |
+| RSS, PubMed, public web, and Markdown/text | These use Docsrc's built-in adapters. The dashboard uses the same Python service and SQLite registry. |
+
+If you only have uv's managed Python, run the adapter from the checkout with `uv run --no-project --python 3.12 python clients/git-delivery/consume.py` followed by the arguments shown in **Consumers**.
+
+For **MOBI/AZW3**, install Calibre for `ebook-convert`. Use `brew install --cask calibre` on macOS or your distro's Calibre package on Linux, such as `sudo apt install calibre` on Debian or Ubuntu.
+
+For **local audio/video transcription** and optional **YouTube audio fallback**, Docsrc calls FFmpeg and `mlx_whisper`. On Apple Silicon macOS, run `uv tool install --python 3.12 mlx-whisper` and `doc model prepare` as the service user. On Linux the CPU package resolves with `uv tool install --python 3.12 --with 'mlx[cpu]' mlx-whisper`. Verify a sample transcription on the server before enabling fallback. [MLX CPU and CUDA requirements](https://github.com/ml-explore/mlx#installation)
+
+For **OpenRouter vision on Linux**, convert HEIC or TIFF inputs to JPEG or PNG first. Docsrc uses macOS `sips` for those conversions.
+
+Put the installed executables on the `PATH` of the account or service unit running Docsrc. Run `doc --installation /path/to/state doctor` as that user and check `dependencies`. Keep credentials on the server and provision them separately after a transfer.
 
 The unified CLI now supports a private installation, saving UTF-8 Markdown/text, PDF text layers, WebVTT, supplied HTML, public websites and explicit bookmarks, deterministic local batches, verified Markdown reads, and registry status:
 
@@ -96,6 +132,60 @@ doc --installation /private/biology-instance/state transfer activate approval.js
 Replace SNAPSHOT_DIGEST with the digest from the successful plan. Import creates `state/` and `library/` beneath a new target directory and rebuilds the search index. It stays read-only until activation; the source remains read-only after commit. The new installation has a single collection, so routine commands do not require a collection flag. Choose an explicit installation path if it is not the default. Reissue owner/capture credentials and explicitly resume connectors as desired. Historical capture principals can be reissued on the activated target with `auth create --role capture --label LABEL --rebind-principal capture-OLD_CREDENTIAL_ID` if they have a retained receipt in that collection. New tokens only; old credentials do not travel. Reconcile uncertain client requests before moving and explicitly change their destination; automated client migration is not yet implemented.
 
 A failed export leaves the source frozen. Use `status` to find the transfer ID; retry into a new bundle directory or run `transfer abort --confirm TRANSFER_ID` on the source before commit. A committed source cannot be aborted; replay commit with the same handoff if its response was lost. Source retirement never deletes files. The handoff/approval and bundle are trusted private operator artifacts, not an authenticated remote protocol; keep approval secrets out of Git and logs. Do not clone an activated installation or manually edit receipts to bypass the single-authority protocol. Pending connector batches and unresolved writes must settle before this initial transfer slice; no live migration or rollback after cutover. A later move back uses another verified transfer.
+
+### Rename a collection
+
+Use **Settings → Collections → Rename collection** or run `doc --collection reference collections rename "Research Library"`. This updates the display name while keeping the collection ID, vault paths, and client bindings. `doc collections list` reports IDs and any assigned display names. A single collection can be renamed without supplying `--collection`.
+
+Collection display names were introduced in registry v29. Upgrade existing installations to the current registry with `doc migrate --apply` while Docsrc is stopped. Finish or abort any transfer in progress first.
+
+### Prepare a smaller collection for transfer
+
+Use **Settings → Collections → Split collection**. **Server transfer bundle** is the default. Enter a **New collection name** and select the documents and legacy authors to keep. **Server vault folder** is optional. Docsrc normalizes the display name to a folder name such as `finance` for Finance, and the preview shows the resulting path. The tally includes manual and semantic tags, staging and audit records, and the pending consumer deliveries kept in the archive. In **1. Prepare the split**, copy the command, stop the source service, and run the command on the source computer. Repeat it to resume an interrupted preparation.
+
+The prepared bundle contains a new UUID collection stored in `library/<folder>/`. Docsrc moves the copied registered files and updates local links to retained files when their targets change. Original files in the source vault stay intact. Selected document and version history, the complete semantic taxonomy (including unused tags), applicable indexing, configured sources, connector checkpoints, staging and admission audit travel with the copy. The old consumer subscriptions, queues and ACKs stay in the original archive. Retained delivery events let a fresh subscription backfill eligible current notes. Host credentials stay local. The original collection is never frozen by this workflow.
+
+The split clears a recorded connector lease in the copy after taking the source writer lock. If a connector has an unfinished batch, finish that poll on the source before retrying.
+
+Use the same Docsrc build with registry v31 on both machines. In **2. Transfer to the server**, enter an SSH alias or login and the absolute path of a new server installation. Once preparation reports `ready`, run the copied SSH command **on the source computer**. The terminal shows copy progress in bytes before server import and activation. SSH uses your normal host configuration and host-key verification. If the remote shell cannot find `doc`, run `command -v doc` in a terminal on the server and enter that absolute path in **Remote Docsrc executable** or pass it with `--remote-doc`.
+
+```sh
+doc --installation /private/local-state transfer send-split WORKSPACE_ID user@server /private/docsrc-server
+```
+
+Docsrc copies the verified bundle, imports it into the new root, retires the private prepared copy, and activates the server collection. Repeat the same command after an interrupted handoff. On the server, start Docsrc with `doc --installation /private/docsrc-server/state serve`.
+
+For a manual handoff, use the ordinary import and activation commands. The transfer manifest lists registry tables by name. `documents` counts captured documents, and `sources` counts monitored publishers, people, and feeds.
+
+```sh
+umask 077
+# Source host. Start with --plan to get DIGEST and WORKSPACE, then use the same filters with --confirm.
+doc --collection reference collections split --server-transfer --new-name Finance --include-legacy-author "author key" --plan
+doc --collection reference collections split --server-transfer --new-name Finance --include-legacy-author "author key" --confirm DIGEST --workspace WORKSPACE
+# Copy the reported bundle privately to the server and run:
+doc transfer import /private/copied-bundle /private/docsrc-server > handoff.json
+# Copy handoff.json back to the source host and use the reported workspace ID:
+doc transfer commit-split WORKSPACE_ID handoff.json > approval.json
+# Return approval.json privately to the server and run:
+doc --installation /private/docsrc-server/state transfer activate approval.json
+```
+
+Pass `--installation` before the command when using a custom source state directory. The private workspace under `state/server-transfers/` retains the prepared transfer and its handoff state. Keep it until you have verified activation. If the import completed but `handoff.json` is missing or empty, repeat the same import command to recover it before activation. Keep the original installation offline as the complete archive. On the server, reprovision credentials, create a new consumer, and resume the connectors and schedules you want. Use consumer backfill **From now** for future changes only or **Current** to send eligible existing notes.
+
+#### Standalone local copy
+
+Choose **Standalone local copy** to create a separate installation for local use or explicit transfer. This mode keeps the original collection ID and copies applicable consumer records into the separate installation with automation paused. Use **Copy offline split command** after choosing the destination.
+
+The command line offers the same selection. Find the exact author key and selection digest in the plan output.
+
+```sh
+doc --collection reference collections split --new-name "Research Archive" --include-legacy-author "author key" --plan
+doc --collection reference collections split /private/research --new-name "Research Archive" --include-legacy-author "author key" --confirm DIGEST
+```
+
+Choose a folder that does not exist yet, outside the original vault and private state directory. You can use a full path or start with `~/`, such as `~/Documents/research-split`. Docsrc creates that parent folder with the vault in `library/` and the database and private state in `state/`. If selection changed before the stop, run the preview again. The copy has a new installation ID and retains the collection ID, configured sources, connector checkpoints, the complete semantic taxonomy including unassigned tags, and applicable indexing. It preserves selected history, original evidence, applicable receipts and deliveries, and independent staging and audit records. Entries tied to excluded documents and summaries or replay records spanning both sets stay in the archive. Exact retained files can still quote or contain evidence about other documents. The CLI reports any former manual tag paths that could not be added to the approved vocabulary because their normalized paths are invalid or collide.
+
+Run the ordinary transfer from the new state directory, for example `doc --installation /private/research/state transfer plan`. Keep the original installation offline as the complete archive when you activate the server. On the server, reprovision credentials and resume connectors, consumers and semantic schedules explicitly. Run `doc library views` if you want to regenerate Obsidian navigation pages there.
 
 ### Intended workflow
 

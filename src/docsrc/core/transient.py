@@ -152,6 +152,7 @@ def admit(library, actor: Actor, collection: str, packet: DocumentPacket, assess
             # Already admitted as permanent content: do not read or copy
             # its vault representation into the transient store.
             return {"document_id":source["id"],"version_id":existing["id"],"status":"duplicate"}
+    delivery.require_waiting_capacity(db,collection,assessment,candidate_id)
     reserved=reserved_source(db,collection,packet.identity)
     document_id=source["id"] if source else reserved[0] if reserved else uuid4().hex
     version=uuid4().hex
@@ -192,7 +193,7 @@ def admit(library, actor: Actor, collection: str, packet: DocumentPacket, assess
                     "source_url":packet.metadata.source_url,"coverage":packet.coverage}}
         delivery.store_assessment(db,collection,event["id"],assessment,manifest=manifest(row),variant="transient")
         db.execute("UPDATE delivery_ext_transients SET state='owned',event_id=? WHERE version_id=?",(event["id"],version))
-        delivery.offer_matching(db,collection,event["id"],stamp,archived=False)
+        delivery.offer_matching(db,collection,event["id"],stamp,archived=False,wait=True)
     return {"document_id":document_id,"version_id":version,"event_id":event["id"],"status":"admitted"}
 
 
@@ -248,9 +249,12 @@ def maintain(library,collection,*,now=None):
         db.execute("""UPDATE delivery_ext_transients SET settled_at=?
             WHERE collection=? AND state='owned' AND settled_at IS NULL AND NOT EXISTS
             (SELECT 1 FROM consumer_deliveries d WHERE d.event_id=delivery_ext_transients.event_id
-             AND d.state IN ('pending','leased'))""",(_stamp(instant),collection))
+             AND d.state IN ('pending','leased'))
+            AND NOT EXISTS (SELECT 1 FROM delivery_waiting w WHERE w.event_id=delivery_ext_transients.event_id)""",
+            (_stamp(instant),collection))
         db.execute("""UPDATE delivery_ext_transients SET state='cleanup'
             WHERE collection=? AND state='owned' AND settled_at<=?
+            AND NOT EXISTS (SELECT 1 FROM delivery_waiting w WHERE w.event_id=delivery_ext_transients.event_id)
             AND NOT EXISTS (SELECT 1 FROM stage_candidates c WHERE c.collection=delivery_ext_transients.collection
               AND c.id=delivery_ext_transients.candidate_id AND c.state IN ('inbox','filtered','promoting'))
             AND NOT EXISTS
@@ -280,6 +284,7 @@ def maintain(library,collection,*,now=None):
             AND NOT EXISTS (SELECT 1 FROM review_requests r WHERE r.candidate_id=c.id
                 AND r.actor NOT LIKE 'connector-%' AND r.actor NOT LIKE 'stage-classifier-%')
             AND NOT EXISTS (SELECT 1 FROM delivery_ext_reviews r WHERE r.candidate_id=c.id)
+            AND NOT EXISTS (SELECT 1 FROM delivery_waiting_staged w WHERE w.candidate_id=c.id)
             LIMIT 100""",(collection,cutoff)).fetchall()
         staging=Staging(library)
         owner=local_collection_actor(db,collection)
@@ -348,8 +353,15 @@ def review_steps(library,actor,collection,candidate_id,revision,request_id,*,dis
             if reacquire or (timeline and row["retrieval"] in ("unacquired","failed","uncertain")):
                 yield from stage.review_steps(actor,acquire,collection,timeline_media=media)
                 revision+=1
-    return _review_ready(library,actor,collection,candidate_id,revision,request_id,
-                         disposition=disposition,labels=labels,media=media,record_feedback=record_feedback,user_context=user_context)
+    from .delivery import WaitingCapacity
+    try:
+        return _review_ready(library,actor,collection,candidate_id,revision,request_id,
+                             disposition=disposition,labels=labels,media=media,record_feedback=record_feedback,user_context=user_context)
+    except WaitingCapacity:
+        with db:
+            db.execute("""DELETE FROM delivery_ext_reviews WHERE (collection,actor,request_id)=(?,?,?)
+                AND disposition='delivery' AND completed_at IS NULL""", (collection,actor.id,request_id))
+        raise
 
 
 def _forward_result(db,collection,candidate_id,revision,items):
@@ -357,8 +369,10 @@ def _forward_result(db,collection,candidate_id,revision,items):
     subscriptions=db.execute("""SELECT COUNT(DISTINCT subscription_id) FROM consumer_deliveries
         WHERE collection=? AND event_id IN (SELECT value FROM json_each(?))""",
         (collection,json.dumps(events))).fetchone()[0]
+    waiting=db.execute("""SELECT count(*) FROM delivery_waiting WHERE collection=?
+        AND event_id IN (SELECT value FROM json_each(?))""", (collection,json.dumps(events))).fetchone()[0]
     return {"status":"delivery_approved","candidate_id":candidate_id,"revision":revision,
-            "items":items,"matched_subscriptions":subscriptions}
+            "items":items,"matched_subscriptions":subscriptions,**({"waiting_for_consumer":waiting} if waiting else {})}
 
 
 def _review_ready(library,actor,collection,candidate_id,revision,request_id,*,disposition,labels,media=None,record_feedback=True,user_context=None):
@@ -477,7 +491,7 @@ def _review_ready(library,actor,collection,candidate_id,revision,request_id,*,di
                             raise Conflict("Saved version cannot receive the requested user context")
                     db.execute("DELETE FROM admission_delivery_blocks WHERE collection=? AND version_id=?",
                                (collection,output["version_id"]))
-                    delivery.offer_matching(db,collection,event[0],stamp,archived=True)
+                    delivery.offer_matching(db,collection,event[0],stamp,archived=True,wait=True)
                     items.append({**output,"event_id":event[0]})
                 result.update(_forward_result(db,collection,candidate_id,receipt.revision,items),
                               status="saved_and_forwarded",save_and_forward=True)
@@ -511,7 +525,7 @@ def _review_ready(library,actor,collection,candidate_id,revision,request_id,*,di
                     # Removing the original block is now an explicitly audited
                     # owner authorization, and these offers only use vault bytes.
                     db.execute("DELETE FROM admission_delivery_blocks WHERE collection=? AND version_id=?",(collection,version))
-                    delivery.offer_matching(db,collection,event["id"],stamp,archived=True)
+                    delivery.offer_matching(db,collection,event["id"],stamp,archived=True,wait=True)
                     results.append({"document_id":output["document_id"],"version_id":version,"event_id":event["id"],"status":"admitted"})
                 result=_forward_result(db,collection,candidate_id,revision+1,results)
                 db.execute("UPDATE stage_candidates SET revision=revision+1 WHERE collection=? AND id=? AND revision=?",

@@ -32,6 +32,7 @@ from docsrc.core.commands import Actor, Conflict, CoreError, IntegrityError, Int
 from docsrc.core.filesystem import MAX_PACKET_BYTES, checked_dir, fsync_dir, write_new
 from docsrc.core.intake import acquire_steps
 from docsrc.core import admission_classifier as classifier
+from docsrc.core.delivery import WaitingCapacity, protect_waiting_candidate
 from docsrc.core.admission_policy import ClassifierSettings,legacy_override
 from docsrc.core.staging import Staging, EVICTION_ACTOR
 from docsrc.core.io_steps import IO, run_inline
@@ -41,7 +42,7 @@ from docsrc.core.prepared import encode_packets, encode_request, decode_packet, 
 from docsrc.core.retention import identity_digest
 from .base import Discovery, Fetcher, PollContext, PollLimits, PollResult, PollBudgetExceeded, ScheduleDefinition, SourceConnector, scoped_fetch
 from .http_diagnostics import current_http_reference, http_failure, http_failure_cutoff
-from .registry import CONNECTORS, validate
+from .registry import CONNECTORS, discovery_scope, validate
 from . import twitter_schedule as ts
 from . import watch_schedule as ws
 from .youtube import caption_queue
@@ -761,9 +762,7 @@ class Scheduler:
         normalized=ScheduleDefinition.model_validate(stored)
         encoded=_json(stored)
         watch=normalized.kind in ws.WATCH_KINDS
-        scope=fingerprint([normalized.collection,normalized.kind,adapter.identity_scope(config),
-                           None if watch else normalized.initial_mode,None if watch else normalized.backfill_days,
-                           adapter.contract_version])
+        scope=discovery_scope(normalized,adapter,config)
         now=_stamp(self.clock())
         prior=self.db.execute("SELECT * FROM connector_instances WHERE id=?",(normalized.id,)).fetchone()
         with self.db:
@@ -941,9 +940,12 @@ class Scheduler:
             self.db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",(_json(accounting),row["id"]))
         self.db.execute("UPDATE connector_instances SET config_revision=? WHERE id=?",(revision,row["id"]))
 
-    def control(self,actor: Actor,instance_id: str,expected_revision: int,*,enabled: bool) -> dict:
+    def control(self,actor: Actor,instance_id: str,expected_revision: int,*,enabled: bool,
+                expected_generation: str | None = None) -> dict:
         row=self._row(instance_id)
         self._owner(actor,row["collection"])
+        if expected_generation is not None and expected_generation != row["generation"]:
+            raise Conflict("connector generation changed")
         return self._control(row,expected_revision,enabled=enabled)
 
     def _control(self,row,expected_revision: int,*,enabled: bool) -> dict:
@@ -1095,10 +1097,7 @@ class Scheduler:
                 or expected_generation is not None and expected_generation!=row["generation"]):
             raise Conflict("connector revision or generation changed")
         definition,adapter,config=validate(ScheduleDefinition.model_validate_json(row["definition"]),self.registry)
-        watch=definition.kind in ws.WATCH_KINDS
-        scope=fingerprint([definition.collection,definition.kind,adapter.identity_scope(config),
-                           None if watch else definition.initial_mode,None if watch else definition.backfill_days,
-                           adapter.contract_version])
+        scope=discovery_scope(definition,adapter,config)
         if row["scope_digest"]!=scope or row["id"]!=definition.id:
             raise Conflict("connector identity or contract changed")
         now=self.clock()
@@ -1106,6 +1105,7 @@ class Scheduler:
             raise Conflict("connector lease is still active")
         accounting=_poll_counts(row["counts"])
         accounting.pop("lease_configuration_revision",None)
+        watch=definition.kind in ws.WATCH_KINDS
         if watch:
             if author_key is None:
                 raise CoreError("select an eligible source before polling")
@@ -1511,15 +1511,23 @@ class Scheduler:
                             packets=staging._packets(row) if row["retrieval"]=="ready" else ()
                     if packets:
                         self._fence(lease)
-                        classifier.admit_automatic_delivery(self.library,actor,collection,entry["request_id"],
-                            assessment,packets,candidate_id)
-                        disposition="transient"
-                        if candidate_id and not keep_review:
-                            row=staging._row(collection,candidate_id)
-                            reviewer=Actor(actor.id,actor.collections,can_save=True,can_stage=True,can_review=True)
-                            yield from staging.review_steps(reviewer,ReviewCommand(
-                                "transient-release-"+fingerprint(entry["request_id"]),candidate_id,row["revision"],"discard"),collection)
-                            candidate_id=None
+                        try:
+                            classifier.admit_automatic_delivery(self.library,actor,collection,entry["request_id"],
+                                assessment,packets,candidate_id)
+                        except WaitingCapacity:
+                            if candidate_id is None:
+                                receipt=staging.stage(actor,command)
+                                candidate_id=receipt.candidate_id
+                                protect_waiting_candidate(self.db,collection,candidate_id)
+                            disposition="staged"
+                        else:
+                            disposition="transient"
+                            if candidate_id and not keep_review:
+                                row=staging._row(collection,candidate_id)
+                                reviewer=Actor(actor.id,actor.collections,can_save=True,can_stage=True,can_review=True)
+                                yield from staging.review_steps(reviewer,ReviewCommand(
+                                    "transient-release-"+fingerprint(entry["request_id"]),candidate_id,row["revision"],"discard"),collection)
+                                candidate_id=None
                     else:
                         disposition=receipt.status if receipt else "staged"
                 else:
@@ -1899,7 +1907,7 @@ class Scheduler:
     def run_due(self,actor: Actor,*,limit: int=1) -> list[dict]:
         return run_inline(self.run_due_steps(actor,limit=limit))
 
-    def run_due_steps(self,actor: Actor,*,limit: int=1,mutate: Callable=lambda work:work()):
+    def settle_pending_configurations(self, actor: Actor) -> None:
         # Recover queued edits even if the connector was paused or the
         # service stopped after checkpointing but before applying them.
         if actor.can_manage_identity and actor.can_review:
@@ -1910,6 +1918,9 @@ class Scheduler:
                 if row["collection"] in actor.collections:
                     self._owner(actor,row["collection"])
                     self._apply_pending_configuration(row["id"])
+
+    def run_due_steps(self,actor: Actor,*,limit: int=1,mutate: Callable=lambda work:work()):
+        self.settle_pending_configurations(actor)
         results=[]
         for id in self.due(limit=limit,collections=actor.collections):
             results.append((yield from self.poll_steps(actor,id,manual=False,mutate=mutate)))

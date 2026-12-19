@@ -405,9 +405,10 @@ def codex_config(model: str) -> CodexConfig:
     return CodexConfig(executable, overrides, env)
 
 
-# Both pinned CLI protocol variants emit this advisory as an error item
-# even though disabling the code-mode host is intentional. The upstream
-# take_unavailable_warning() distinguishes fail-closed from direct fallback.
+# Codex emits this advisory as an error item even though disabling the
+# code-mode host is intentional. Since 0.179.0 it includes warning severity.
+# The upstream take_unavailable_warning() distinguishes fail-closed from
+# direct fallback.
 _CODE_MODE_DISABLED_ADVISORY = (
     "Code Mode is unavailable because code-mode host is disabled. "
     "Code mode will fail closed; enable `features.code_mode_host` and install `codex-code-mode-host`."
@@ -445,7 +446,9 @@ def _decode_events(events: bytes, raw: bytes) -> CodexResult:
                     # arbitrary warnings, duplicate advisories or in-turn errors.
                     if (thread_started and not advisory_seen and kind == "item.completed"
                             and set(item) == {"type", "item"}
-                            and isinstance(event, dict) and set(event) == {"id", "type", "message"}
+                            and isinstance(event, dict)
+                            and event.keys() - {"severity"} == {"id", "type", "message"}
+                            and event.get("severity", "warning") == "warning"
                             and isinstance(event["id"], str) and event["id"]
                             and event["type"] == "error"
                             and event["message"] == _CODE_MODE_DISABLED_ADVISORY):

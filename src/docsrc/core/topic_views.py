@@ -11,7 +11,7 @@ from pathlib import PurePosixPath
 
 from docsrc.acquisition.render import markdown_text
 from docsrc.export.corpus import sx_line
-from .collections import local_collection_actor
+from .collections import local_collection_actor, storage_key
 from .commands import CoreError, IntegrityError
 from .links import relative_wikilink
 from .semantic_registry import SemanticRegistry
@@ -65,6 +65,7 @@ def render(library, collection: str, folders: dict[str,str] | None = None) -> di
     registry's current author/catalog projection and canonical visible path.
     """
     from .author_views import author_folders, _prefix
+    folder_key = storage_key(library.db, collection)
     folders=author_folders(library,collection) if folders is None else folders
     actor = local_collection_actor(library.db, collection)
     revision, taxonomy = SemanticRegistry(library.db).taxonomy(actor, collection)
@@ -145,8 +146,8 @@ def render(library, collection: str, folders: dict[str,str] | None = None) -> di
         pages[path]=value
 
     def folder(key: str | None) -> PurePosixPath:
-        return (collection_root(collection) if key is None else
-                _prefix(collection)/folders[key]/"topics")
+        return (collection_root(folder_key) if key is None else
+                _prefix(folder_key)/folders[key]/"topics")
 
     from .semantic_dossiers import cache_rows,render_cached,topic_digest
     caches=cache_rows(library.db,collection)
@@ -190,6 +191,6 @@ def render(library, collection: str, folders: dict[str,str] | None = None) -> di
                 if per_scope.get(author):
                     lines.append("- "+relative_wikilink((folder(author)/"index.md").as_posix(),path,displays[author]))
         elif key is not None:
-            lines.extend(["",relative_wikilink((collection_root(collection)/"index.md").as_posix(),path,"All collection topics")])
+            lines.extend(["",relative_wikilink((collection_root(folder_key)/"index.md").as_posix(),path,"All collection topics")])
         add(path,"\n".join(lines).rstrip()+"\n")
     return pages

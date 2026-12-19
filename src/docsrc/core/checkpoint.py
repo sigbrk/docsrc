@@ -22,7 +22,7 @@ import tempfile
 from . import corpus_audit
 from .author_views import inventory as view_inventory
 from .collection_transfer import _check_registry, _owned_files
-from .collections import list_collections, validate_collection_id
+from .collections import list_collections, storage_keys, validate_collection_id
 from .commands import Conflict, CoreError, IntegrityError
 from .deletion import _blockers
 from .filesystem import checked_dir, fsync_dir, managed_path, read_regular, write_new
@@ -106,9 +106,9 @@ def _collections(db: sqlite3.Connection) -> list[str]:
     return [validate_collection_id(v) for v in values]
 
 
-def _corpus(vault: Path, collections: list[str]) -> dict:
+def _corpus(vault: Path, keys: dict[str, str]) -> dict:
     entries = {}
-    for name in collections:
+    for name in keys.values():
         # A fresh collection may have no files after a Git checkout.
         if os.path.lexists(vault / name):
             entries.update(_tree(vault, name))
@@ -137,11 +137,13 @@ def _assert_owned(entries: dict, files: list[dict]) -> None:
             raise IntegrityError("managed file missing or changed: " + repr(file["path"]))
 
 
-def _assert_views(entries: dict, views: dict) -> None:
+def _assert_views(entries: dict, views: dict, keys: dict[str, str]) -> None:
     from .author_views import author_view_root
     from .topic_views import is_topic_page
     for name,value in views.items():
-        validate_collection_id(name)
+        if name not in keys:
+            raise IntegrityError("unknown author view collection")
+        key = keys[name]
         if (not isinstance(value,dict) or set(value)!={"complete","files"} or
                 value["complete"] is not True or not isinstance(value["files"],list)):
             raise IntegrityError("refresh incomplete author views before checkpointing")
@@ -149,7 +151,7 @@ def _assert_views(entries: dict, views: dict) -> None:
         for item in value["files"]:
             p=PurePosixPath(item["path"])
             if (p.is_absolute() or p.as_posix()!=item["path"] or ".." in p.parts
-                    or (author_view_root(name,p) is None and not is_topic_page(name,item["path"]))
+                    or (author_view_root(key,p) is None and not is_topic_page(key,item["path"]))
                     or p.suffix!=".md" or item["path"] in seen):
                 raise IntegrityError("invalid author view checkpoint path")
             seen.add(item["path"])
@@ -346,7 +348,8 @@ def _registry_check(path: Path, value: dict):
         if dirs!=value["stage_directories"]:
             raise IntegrityError("checkpoint staging directories differ from database")
         _assert_owned(value["corpus"],owned)
-        _assert_views(value["corpus"],value["author_views"])
+        keys = storage_keys(db)
+        _assert_views(value["corpus"],value["author_views"],keys)
         acknowledgements=value.get("legacy_link_acknowledgements",[])
         if not isinstance(acknowledgements,list):
             raise IntegrityError("invalid checkpoint legacy link acknowledgements")
@@ -369,11 +372,11 @@ def _registry_check(path: Path, value: dict):
             WHERE s.visibility='active' AND c.document_id IS NULL""").fetchone()[0]
         if missing:
             raise IntegrityError("checkpoint has missing catalog projections")
-        counts={"sources":db.execute("SELECT count(*) FROM documents").fetchone()[0],
+        counts={"documents":db.execute("SELECT count(*) FROM documents").fetchone()[0],
                 "versions":db.execute("SELECT count(*) FROM versions").fetchone()[0]}
     if _hash_file(path)!=value["registry"]:
         raise IntegrityError("checkpoint database changed during verification")
-    return counts
+    return counts, keys
 
 
 def _report(folder: Path,value: dict,counts: dict,*,private_verified: bool) -> dict:
@@ -408,7 +411,8 @@ def create(library: Library, *, checkpoint_dir: Path|None=None) -> dict:
         ensure_separate(root,vault)
     # The DB and complete corpus inventory are bound under the same writer
     # authority; two scans detect edits by Obsidian/sync outside that authority.
-    before=_corpus(vault,collections)
+    keys=storage_keys(library.db)
+    before=_corpus(vault,keys)
     owned,private,dirs=_owned(library.db,collections,{"state":installation.state,"library":vault})
     _assert_owned(before,owned)
     _private_files(installation.state,private,dirs,collections)
@@ -417,7 +421,7 @@ def create(library: Library, *, checkpoint_dir: Path|None=None) -> dict:
         value=view_inventory(library,name)
         if value is not None:
             views[name]=value
-    _assert_views(before,views)
+    _assert_views(before,views,keys)
     with tempfile.TemporaryDirectory(prefix="registry-checkpoint-",dir=installation.state) as private_tmp:
         temp=Path(private_tmp)
         dbpath=temp/REGISTRY
@@ -438,8 +442,8 @@ def create(library: Library, *, checkpoint_dir: Path|None=None) -> dict:
         if acks:
             value["legacy_link_acknowledgements"]=acks
         value["digest"]=_digest(value)
-        counts=_registry_check(dbpath,value)
-        if _corpus(vault,collections)!=before:
+        counts,_=_registry_check(dbpath,value)
+        if _corpus(vault,keys)!=before:
             raise Conflict("corpus changed during checkpoint; stop Obsidian and sync, then retry")
         _private_files(installation.state,private,dirs,collections)
         folder=_checkpoint_folder(vault,checkpoint_dir,create=True)
@@ -483,8 +487,8 @@ def verify_checkpoint(vault: Path, *, private_state: Path|None=None, checkpoint_
     value=_read_manifest(folder/MANIFEST)
     if read_regular(managed_path(vault,".docsrc/installation.json"),4096)!=marker_bytes(value["installation_id"]):
         raise IntegrityError("vault installation marker differs from checkpoint")
-    counts=_registry_check(folder/REGISTRY,value)
-    actual=_corpus(vault,value["collections"])
+    counts,keys=_registry_check(folder/REGISTRY,value)
+    actual=_corpus(vault,keys)
     expected=value["corpus"]
     missing=sorted(expected.keys()-actual.keys())
     added=sorted(actual.keys()-expected.keys())
@@ -543,6 +547,7 @@ def restore(vault: Path,state: Path,*,confirm: str,private_state: Path|None=None
                     revision=revision+1,last_status='paused' WHERE enabled=1""")
                 db.execute("UPDATE consumer_subscriptions SET state='paused' WHERE state='active'")
             _check_registry(db)
+            keys = storage_keys(db)
         for name,views in value["author_views"].items():
             write_new(staged/("author-views-"+name+".json"),_json(views))
         if value.get("legacy_link_acknowledgements"):
@@ -572,7 +577,7 @@ def restore(vault: Path,state: Path,*,confirm: str,private_state: Path|None=None
     installation.verify_binding()
     # Git does not retain empty collection directories. Recreate these
     # harmless infrastructure directories only after the verified restore.
-    for name in value["collections"]:
+    for name in keys.values():
         checked_dir(vault/name,create=True)
     require_migration_ready(installation)
     return {**report,"restored":True,"state":str(state),"connectors_paused":True,

@@ -396,6 +396,7 @@ class Staging:
             AND c.retrieval IN ('unacquired','ready','failed')
             AND NOT EXISTS (SELECT 1 FROM review_requests r WHERE r.collection=c.collection
                 AND r.candidate_id=c.id AND r.status='pending')
+            AND NOT EXISTS (SELECT 1 FROM delivery_waiting_staged w WHERE w.candidate_id=c.id)
             ORDER BY c.created_at,c.id""",(collection,candidate_id)):
             victims.append(row)
             released+=row["reclaim_bytes"]
@@ -682,6 +683,8 @@ class Staging:
         if sources:
             result["preference_sources"]=sources
         if row["state"] in ("inbox","filtered"):
+            if self.db.execute("SELECT 1 FROM delivery_waiting_staged WHERE candidate_id=?", (row["id"],)).fetchone():
+                result["waiting_capacity_blocked"]=True
             approved=self.db.execute("""SELECT 1 FROM delivery_ext_reviews
                 WHERE collection=? AND candidate_id=? AND disposition='delivery' AND completed_at IS NOT NULL
                 UNION ALL SELECT 1 FROM delivery_ext_intakes WHERE collection=? AND candidate_id=?
@@ -1401,6 +1404,7 @@ class Staging:
         return {"ready":True}
 
     def _release(self, row, state: str) -> None:
+        self.db.execute("DELETE FROM delivery_waiting_staged WHERE candidate_id=?", (row["id"],))
         if state=="discarding":
             self.db.execute("""UPDATE capture_requests SET note=NULL,rationale=NULL,confidence='unassessed' WHERE EXISTS
                 (SELECT 1 FROM stage_requests r WHERE (r.actor,r.collection,r.id)=(capture_requests.actor,capture_requests.collection,capture_requests.core_id)

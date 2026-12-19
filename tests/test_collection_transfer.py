@@ -189,6 +189,14 @@ class CollectionTransferTest(unittest.TestCase):
         restored = import_transfer(self.bundle, self.target)
         second = import_transfer(self.bundle, self.root / "second-target")
         self.assertEqual(restored["status"], "incoming")
+        self.assertEqual(import_transfer(self.bundle, self.target), restored)
+        imported_note = Path(restored["library"]) / current.markdown_path
+        data = imported_note.read_bytes()
+        imported_note.write_bytes(b"edited incoming note")
+        with self.assertRaises(CoreError):
+            import_transfer(self.bundle, self.target)
+        self.assertEqual(imported_note.read_bytes(), b"edited incoming note")
+        imported_note.write_bytes(data)
         target_state = Path(restored["state"])
         self.assertFalse((target_state / "cookies").exists())
         with open_installation(target_state) as (i, db):
@@ -255,6 +263,8 @@ class CollectionTransferTest(unittest.TestCase):
                 lib.save(bio, command("gone", "delete me", request="new-gone"))
             self.assertEqual(lib.save(bio, command("after", "new authority")).status, "saved")
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
+        with self.assertRaisesRegex(Conflict, "not an incoming copy"):
+            import_transfer(self.bundle, self.target)
 
     def test_stale_plan_corruption_and_abort(self) -> None:
         with open_installation(self.state) as (i, db):

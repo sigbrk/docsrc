@@ -6,20 +6,20 @@ Replaces the supplied X/Twitter Post Embed plugin's legacy ingest-source integra
 
 Use the version of Docsrc containing the Obsidian bridge. Install/update the `doc` executable first. Copy this directory, containing `manifest.json` and `main.js`, into `VAULT/.obsidian/plugins/docsrc-twitter-embed/`. Or download the `docsrc-twitter-embed` ZIP from this repository's successful GitHub Actions regression run, extract its inner plugin folder there. Disable **X/Twitter Post Embed** and leave **Ingest Source** disabled. Do not delete their old data or the old reference directory. Reload Obsidian and enable **Docsrc Twitter Embed**.
 
-On first load the plugin reads only compatible presentation preferences from the old plugin's data.json (including your save-on-paste setting). It never copies credentials or changes the old plugin's data. Configure the backend and collection explicitly before pasting. No legacy CLI invocation or direct registry access remains.
+On first load the plugin reads only compatible presentation preferences from the old plugin's data.json (including your save-on-paste setting). It never copies credentials or changes the old plugin's data. Configure the backend before pasting. No legacy CLI invocation or direct registry access remains.
 
 ## Desktop
 
-Choose **Local CLI** (default on desktop), `doc` on PATH or an absolute executable, optional installation directory, and the collection ID (default `reference`). Use the same Docsrc installation as your CLI. When the library is inside the current vault, saved note links can be copied/opened and owned media links are rebased to the receiving annotation note. When the library is outside this vault, Save still works, but the plugin cannot promise a vault-local note or media link.
+Choose **Local CLI** (default on desktop), `doc` on PATH or an absolute executable, and an optional installation directory. Leave **Collection** blank for a single collection or enter its ID from `doc collections list`. Use the same Docsrc installation as your CLI. When the library is inside the current vault, saved note links can be copied/opened and owned media links are rebased to the receiving annotation note. When the library is outside this vault, Save still works, but the plugin cannot promise a vault-local note or media link.
 
 The new CLI bridge works both offline and with a running service through Docsrc's private same-user socket. A preview uses the shared extractor without registry writes or media downloads. Saving uses a persistent request ID and the ordinary intake/cache; no second provider fetch is necessary to generate a desktop save-on-paste embed. A successful exact receipt determines the saved path. Inline copies are user annotations, not canonical registry files.
 
 ## Desktop/mobile service mode
 
-Choose **Server**, set the exact configured Docsrc origin, and specify the collection. Loopback works on the same device only. For another host use its trusted private IPv4 address and explicitly enable unencrypted private LAN HTTP, or an operator-configured HTTPS endpoint. Do not expose the service publicly. A capture-only credential can be created with:
+Choose **Server** and set the exact configured Docsrc origin. Leave **Collection** blank when there is one authorized destination. After a UUID split, clear an existing `reference` setting or set it to the new collection ID. Loopback works on the same device only. For another host use its trusted private IPv4 address and explicitly enable unencrypted private LAN HTTP, or an operator-configured HTTPS endpoint. Do not expose the service publicly. A capture-only credential can be created with:
 
 ```sh
-doc --collection reference auth create --role capture --label obsidian
+doc --collection COLLECTION_ID auth create --role capture --label obsidian
 ```
 
 Enter it in the plugin's session-token command; it is not written to plugin settings or the pending request. Trusted mode needs no token. Use Reconnect to confirm the server installation and principal. HTTP capture and preview use the scoped v2 API. On mobile the archive stays on the server; there is no unregistered local save fallback. The inline preview can use public media URLs; server-side Save retains media according to the configured policy. Remote save-on-paste uses a transient preview plus a separate canonical capture; it does not read a private library or create a local note. A remote capture token cannot read the server's general library.

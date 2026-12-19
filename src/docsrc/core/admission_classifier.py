@@ -174,10 +174,11 @@ AUDIT_OUTCOMES={
     "delivered_only":"a.action IN ('forwarded','forwarded_review') AND s.delivered>0",
     "saved_and_delivered":"a.action='saved' AND s.delivered>0",
     "pending":"s.pending>0",
+    "waiting":"s.waiting>0",
     "rejected":"a.action='filtered'",
     "archival_review":"a.action='forwarded_review'",
     "undelivered":"s.delivered=0 AND s.pending=0 AND (s.expired+s.cancelled)>0",
-    "no_offers":"a.action IN ('saved','forwarded','forwarded_review') AND s.delivered=0 AND s.pending=0 AND s.expired=0 AND s.cancelled=0",
+    "no_offers":"a.action IN ('saved','forwarded','forwarded_review') AND s.delivered=0 AND s.pending=0 AND s.expired=0 AND s.cancelled=0 AND s.waiting=0",
     "corrected":"json_extract(a.evidence,'$.correction') IS NOT NULL",
 }
 
@@ -284,16 +285,17 @@ def audit(library,actor: Actor,collection: str,*,days: int|None=None,
         WHERE a.action='forwarded_review' AND coalesce(json_array_length(a.evidence,'$.delivery_versions'),0)=0
         AND i.keep_review=1
     ), states AS (
-        SELECT b.actor,b.request_id,d.state,
+        SELECT b.actor,b.request_id,d.state,w.event_id AS waiting,
           """+OFFER_DISPOSITION_SQL+""" AS disposition
         FROM bound b LEFT JOIN delivery_events e ON e.collection=b.collection AND e.version_id=b.version_id AND e.kind='accepted'
         LEFT JOIN consumer_deliveries d ON d.collection=e.collection AND d.event_id=e.id
         LEFT JOIN delivery_ext_offers o ON o.subscription_id=d.subscription_id AND o.event_id=d.event_id
+        LEFT JOIN delivery_waiting w ON (w.collection,w.event_id)=(e.collection,e.id)
     ), summary AS (
-        SELECT actor,request_id,"""+OFFER_COUNTS_SQL+"""
+        SELECT actor,request_id,count(DISTINCT waiting) AS waiting,"""+OFFER_COUNTS_SQL+"""
         FROM states GROUP BY actor,request_id
     )
-    SELECT a.*,s.delivered,s.pending,s.expired,s.cancelled,c.state AS review_state FROM recent a
+    SELECT a.*,s.delivered,s.pending,s.expired,s.cancelled,s.waiting,c.state AS review_state FROM recent a
     LEFT JOIN summary s USING (actor,request_id)
     LEFT JOIN stage_requests r ON a.action='forwarded_review' AND (r.collection,r.actor,r.id)=(a.collection,a.actor,a.request_id)
     LEFT JOIN stage_candidates c ON (c.collection,c.id)=(r.collection,r.candidate_id)
@@ -345,6 +347,8 @@ def audit(library,actor: Actor,collection: str,*,days: int|None=None,
         from .admission_corrections import options
         item["correction_options"]=options(library.db,collection,item)
         item["delivery"]={k:row[k] for k in ("delivered","pending","expired","cancelled")} if row["delivered"] is not None else None
+        if row["waiting"]:
+            item["delivery"]["waiting"]=row["waiting"]
         if item["action"]=="forwarded_review":
             item["archival_review_resolved"]=row["review_state"] in ("promoted","discarded")
         sources=audit_preference_sources(library.db,collection,row["actor"],row["request_id"])
@@ -1509,10 +1513,11 @@ def classify_staged_steps(library,actor: Actor,collection: str,items: list[tuple
                                 yield from staging.review_steps(reviewer,ReviewCommand(
                                     "transient-release-"+fingerprint(request),candidate,row["revision"],"discard"),collection)
                             actual="transient"
-                except (CoreError,ValueError):
+                except (CoreError,ValueError) as exc:
                     # Inference is complete; failed acquisition or promotion
                     # remains available for the existing explicit recovery path.
-                    reasons["disposition_requires_review"]+=1
+                    from .delivery import WaitingCapacity
+                    reasons["waiting_for_consumer_full" if isinstance(exc,WaitingCapacity) else "disposition_requires_review"]+=1
                 with db:
                     # Inference updates the review surface even when routing leaves
                     # an already-ready candidate in the Inbox.
@@ -1586,7 +1591,7 @@ def candidate_assessments(db,collection: str,candidate: str) -> list[dict]:
              "effective":json.loads(row["effective"])} for row in rows]
 
 
-def delivery_allowed(db,collection: str,actor: str,request_id: str) -> bool:
+def archive_delivery_policy(db,collection: str,actor: str,request_id: str) -> tuple[bool,bool]:
     """Bind v1 archival release to the exact intake/promotion lineage.
 
     An explicit existing manual Save has no classifier decision and keeps
@@ -1600,7 +1605,7 @@ def delivery_allowed(db,collection: str,actor: str,request_id: str) -> bool:
         JOIN stage_requests r ON (r.collection,r.candidate_id)=(c.collection,c.id)
         JOIN admission_decisions d ON (d.collection,d.actor,d.request_id)=(r.collection,r.actor,r.id)
         WHERE a.collection=? AND a.actor=? AND a.id=?""",
-        (collection,actor,request_id,collection,actor,request_id))
+        (collection,actor,request_id,collection,actor,request_id)).fetchall()
     manual=db.execute("""SELECT r.result FROM acquisition_requests a JOIN stage_candidates c
         ON (c.collection,c.promotion_actor,c.promotion_id)=(a.collection,a.actor,a.parent_id)
         JOIN delivery_ext_reviews r ON r.collection=c.collection AND r.candidate_id=c.id
@@ -1608,8 +1613,10 @@ def delivery_allowed(db,collection: str,actor: str,request_id: str) -> bool:
         ORDER BY r.rowid DESC LIMIT 1""",
         (collection,actor,request_id)).fetchone()
     if manual:
-        return bool(json.loads(manual["result"] or "{}").get("save_and_forward"))
-    return all(json.loads(row["policy"])["delivery_enabled"] for row in rows)
+        approved=bool(json.loads(manual["result"] or "{}").get("save_and_forward"))
+        return approved,approved
+    approved=all(json.loads(row["policy"])["delivery_enabled"] for row in rows)
+    return approved,approved and bool(rows)
 
 
 def public_assessment(row,metadata,observed_at):

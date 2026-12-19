@@ -23,7 +23,9 @@ from docsrc.core.installation import open_read_snapshot
 from docsrc.core.library import Library
 from docsrc.core.io_steps import IO,run_inline
 from docsrc.core.commands import Actor,CoreError,Conflict,IntegrityError,ReviewCommand
-from docsrc.core.collections import create_collection,select_collection
+from docsrc.core.collections import (
+    COLLECTION_NAME_LIMIT, collection_name, collection_names, create_collection, rename_collection, select_collection,
+)
 from docsrc.core.deletion import plan_delete,delete,withdraw,withdrawn,plan_batch_delete,delete_batch,MAX_BATCH_SOURCES
 from docsrc.core.staging import Staging
 from docsrc.core.status import status,operations,recover_operations,navigation_counts,connector_http_failure
@@ -134,6 +136,20 @@ class CollectionInput(Strict):
     id: str=Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")
 
 
+class CollectionNameInput(Strict):
+    display_name: str = Field(min_length=1, max_length=COLLECTION_NAME_LIMIT)
+    revision: int = Field(ge=0)
+
+
+class CollectionSplitInput(Strict):
+    include_native: bool = True
+    include_legacy: bool = False
+    authors: list[str] = Field(default_factory=list, max_length=32)
+    new_name: str | None = Field(default=None, max_length=COLLECTION_NAME_LIMIT)
+    server_transfer: bool = False
+    vault_folder: str | None = Field(default=None, max_length=64)
+
+
 class ConsumerInput(Strict):
     name: str=Field(pattern=r"^[a-z0-9][a-z0-9_-]{0,63}$")
     backfill: str=Field(pattern=r"^(from_now|current)$")
@@ -153,6 +169,17 @@ class RetentionInput(Strict):
     revision: int=Field(ge=0)
     grace_seconds: int=Field(ge=0,le=365*86400)
     recovery_seconds: int|None=Field(default=None,ge=3600,le=365*86400)
+
+
+class WaitingLimitInput(Strict):
+    revision: int=Field(ge=0)
+    max_items: int=Field(ge=1,le=100000)
+
+
+class WaitingResolveInput(Strict):
+    events: list[str]=Field(min_length=1,max_length=100)
+    subscription: str|None=None
+    revision: int|None=Field(default=None,ge=1)
 
 
 class ConsumerControlInput(Strict):
@@ -250,9 +277,9 @@ class SearchInput(Strict):
 # previews, and synchronized in-memory session operations. Arbitrary GETs
 # (including downloads and destructive-operation planning) are not included.
 _METADATA_GET={"/api/v2/capture-tags","/api/v2/access","/api/v2/session","/api/v2/capabilities",
-               "/api/v2/collections","/api/v2/overview","/api/v2/navigation-counts","/api/v2/operations","/api/v2/models/codex",
+               "/api/v2/collections","/api/v2/name","/api/v2/overview","/api/v2/navigation-counts","/api/v2/operations","/api/v2/models/codex",
                "/api/v2/settings","/api/v2/sources","/api/v2/sources/profiles","/api/v2/connectors","/api/v2/connectors/status","/api/v2/connectors/activity","/api/v2/connectors/classifier","/api/v2/consumers",
-               "/api/v2/consumers/audit","/api/v2/library","/api/v2/library/tags","/api/v2/library/suggestions","/api/v2/library/withdrawn","/api/v2/staging","/api/v2/staging/suggestions","/api/v2/staging/examples","/api/v2/staging/classifier-audit",
+               "/api/v2/consumers/audit","/api/v2/consumers/waiting","/api/v2/library","/api/v2/library/tags","/api/v2/library/suggestions","/api/v2/library/withdrawn","/api/v2/staging","/api/v2/staging/suggestions","/api/v2/staging/examples","/api/v2/staging/classifier-audit",
                "/api/v2/index/status","/api/v2/index/activity","/api/v2/index/topics","/api/v2/index/authors","/api/v2/index/author-review",
                "/api/v2/index/proposals","/api/v2/index/dossiers","/api/v2/index/reviews"}
 
@@ -276,7 +303,8 @@ def snapshot_route(method,path):
             or bool(re.fullmatch(r"/api/v2/connectors/errors/"+HEX,route))
             or bool(re.fullmatch(r"/api/v2/index/(?:reindex-history|dossiers)/"+HEX,route)))
     return method=="POST" and route in {"/api/v2/library/search","/api/v2/research/search",
-        "/api/v2/index/scope","/api/v2/session","/api/v2/session/logout","/api/v2/navigation-counts"}
+        "/api/v2/index/scope","/api/v2/session","/api/v2/session/logout","/api/v2/navigation-counts",
+        "/api/v2/collection-split/preview"}
 
 
 class HttpServer(ThreadingMixIn, HTTPServer):
@@ -617,8 +645,10 @@ class Handler(BaseHTTPRequestHandler):
                 principal,session=app.sessions.authenticate(token,credentials=app.credentials,renew=True)
             # Only a still-authorized session can renew. Its opaque cookie and
             # CSRF token stay unchanged; the bearer credential is never stored.
+            names=collection_names(lib.db,principal.actor.collections)
             self._json(200,{"csrf":session.csrf,"expires_in":max(0,int(session.expires-time.monotonic())),
                 "collections":sorted(principal.actor.collections),"installation_id":lib.installation.id,
+                **({"collection_names": names} if names else {}),
                 "authentication":app.authentication,
                 "session_mode":"trusted" if session.credential_id==TRUSTED_OWNER else "credential"},
                 {"Set-Cookie":f"{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={SESSION_SECONDS}"})
@@ -747,10 +777,28 @@ class Handler(BaseHTTPRequestHandler):
             if post:
                 self._json(200,{"id":create_collection(lib.db,self._model(CollectionInput).id,library=lib.installation.library)})
             else:
-                self._json(200,{"items":sorted(actor.collections)})
+                names=collection_names(lib.db,actor.collections)
+                self._json(200,{"items":sorted(actor.collections), **({"collection_names": names} if names else {})})
             return
         collection=select_collection(actor.collections)
         actor=replace(actor,collections=frozenset({collection}))
+        if path == "/api/v2/name" and scoped and not parsed.query:
+            if post:
+                model = self._model(CollectionNameInput)
+                self._json(200,rename_collection(lib.db,actor,collection,model.display_name,expected_revision=model.revision))
+            else:
+                self._json(200,collection_name(lib.db,actor,collection))
+            return
+        if path == "/api/v2/collection-split/preview" and scoped and post and not parsed.query:
+            from docsrc.core.collection_split import preview
+
+            model = self._model(CollectionSplitInput)
+            result = preview(lib, actor, collection, include_native=model.include_native,
+                             include_legacy=model.include_legacy, authors=tuple(model.authors), new_name=model.new_name,
+                             server_transfer=model.server_transfer, vault_folder=model.vault_folder)
+            result["state_directory"] = str(lib.installation.state)
+            self._json(200, result)
+            return
         # Owner endpoints are typed commands, not access to paths or shell.
         if path == "/api/v2/sources" and not post and not parsed.query:
             from docsrc.core.source_directory import list_sources
@@ -886,7 +934,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200,delivery.create_subscription(lib,actor,collection,m.name,m.backfill,
                     filter=m.filter,max_age_seconds=m.max_age_seconds,horizon_seconds=m.horizon_seconds))
             else:
-                self._json(200,{"items":delivery.list_subscriptions(lib,actor,collection)})
+                self._json(200,{"items":delivery.list_subscriptions(lib,actor,collection),"listener_origin":self.request_origin})
             return
         if path=="/api/v2/consumers/retention":
             from docsrc.core import transient
@@ -895,6 +943,22 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200,transient.configure(lib,actor,collection,m.revision,m.grace_seconds,m.recovery_seconds))
             else:
                 self._json(200,transient.retention(lib.db,collection))
+            return
+        if path=="/api/v2/consumers/waiting" and not post:
+            q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=2)
+            if set(q)-{"limit","offset"} or any(len(v)!=1 for v in q.values()):
+                raise ValueError("invalid waiting forwards query")
+            self._json(200,delivery.list_waiting(lib,actor,collection,
+                limit=int(q.get("limit",["50"])[0]),offset=int(q.get("offset",["0"])[0])))
+            return
+        if path=="/api/v2/consumers/waiting/settings" and post:
+            m=self._model(WaitingLimitInput)
+            self._json(200,delivery.configure_waiting(lib,actor,collection,m.revision,m.max_items))
+            return
+        if path=="/api/v2/consumers/waiting/actions" and post:
+            m=self._model(WaitingResolveInput)
+            self._json(200,delivery.resolve_waiting(lib,actor,collection,tuple(m.events),
+                subscription=m.subscription,revision=m.revision))
             return
         if path=="/api/v2/consumers/audit" and not post:
             q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=5)
@@ -1044,7 +1108,16 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("connector generation required for deletion")
                 result=scheduler.delete(actor,match[1],m.revision,m.generation)
             else:
-                result=scheduler.control(actor,match[1],m.revision,enabled=m.action=="resume")
+                try:
+                    result=scheduler.control(actor,match[1],m.revision,enabled=m.action=="resume",
+                                             expected_generation=m.generation)
+                except Conflict as exc:
+                    if lib.db.execute("SELECT 1 FROM collection_transfers WHERE collection=? AND state='incoming'",
+                                      (collection,)).fetchone():
+                        detail="Activate this incoming collection with its transfer approval before resuming connectors."
+                    else:
+                        detail="Connector state changed. The connector status will refresh. Try the action again."
+                    raise HttpError(409, detail) from exc
             self._json(200,result)
             return
         if path=="/api/v2/navigation-counts":

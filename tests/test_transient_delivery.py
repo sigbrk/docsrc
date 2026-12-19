@@ -46,6 +46,62 @@ class TransientTest(unittest.TestCase):
     def snapshot(self):
         return {str(p.relative_to(self.vault)): p.read_bytes() for p in self.vault.rglob("*") if p.is_file()}
 
+    def test_waiting_forward_survives_cleanup_and_routes_only_to_selected_match(self):
+        now=datetime.now(timezone.utc)
+        packet=command("finance","unrouted","Frozen forward").input
+        with open_installation(self.state) as (i,db):
+            library=Library(i,db)
+            actor=local_collection_actor(db,"finance")
+            delivery.configure_waiting(library,actor,"finance",0,1)
+            transient.configure(library,actor,"finance",0,0,None)
+            held=transient.admit(library,actor,"finance",packet,assessment(now))
+            transient.maintain(library,"finance",now=now+timedelta(days=5))
+            self.assertEqual(delivery.list_waiting(library,actor,"finance")["total"],1)
+        with open_installation(self.state) as (i,db):
+            library=Library(i,db)
+            actor=local_collection_actor(db,"finance")
+            staging=Staging(library)
+            blocked=staging.stage(actor,command("finance","second","Protected",admission=AdmissionPolicy.STAGE))
+            with self.assertRaises(delivery.WaitingCapacity):
+                transient.review(library,actor,"finance",blocked.candidate_id,blocked.revision,"try-forward")
+            self.assertTrue(staging.show(actor,blocked.candidate_id,"finance")["waiting_capacity_blocked"])
+            self.assertFalse(db.execute("SELECT 1 FROM delivery_ext_reviews WHERE completed_at IS NULL").fetchone())
+            mismatch=delivery.create_subscription(library,actor,"finance","archive","current",filter="archived")
+            events=(held["event_id"],)
+            kwargs={"subscription":mismatch["id"],"revision":mismatch["revision"]}
+            self.assertEqual(delivery.resolve_waiting(library,actor,"finance",events,**kwargs)["filtered"],1)
+            destination=subscribe(library,actor,"target","all_admitted")
+            other=subscribe(library,actor,"other","all_admitted")
+            self.assertIsNone(delivery.pull(library,destination["id"])["event"])
+            kwargs={"subscription":destination["id"],"revision":destination["revision"]}
+            self.assertEqual(delivery.resolve_waiting(library,actor,"finance",events,**kwargs)["queued"],1)
+            self.assertEqual(delivery.resolve_waiting(library,actor,"finance",events,**kwargs)["already_queued"],1)
+            self.assertIsNone(delivery.pull(library,other["id"])["event"])
+            lease=delivery.pull(library,destination["id"])
+            self.assertEqual(lease["event"]["id"],held["event_id"])
+            index=next(n for n,item in enumerate(lease["artifacts"]) if item["role"]=="markdown")
+            self.assertEqual(delivery.read_artifact(library,destination["id"],held["event_id"],lease["lease_id"],index),packet.markdown)
+            transient.review(library,actor,"finance",blocked.candidate_id,blocked.revision,"retry-forward")
+            self.assertEqual(delivery.list_waiting(library,actor,"finance")["blocked_staging"],0)
+
+    def test_explicit_archived_forward_waits_and_can_be_dismissed(self):
+        with open_installation(self.state) as (i,db):
+            library=Library(i,db)
+            actor=local_collection_actor(db,"finance")
+            library.save(actor,command("finance","ordinary","Ordinary local save"))
+            self.assertEqual(delivery.list_waiting(library,actor,"finance")["total"],0)
+            staged=Staging(library).stage(actor,command("finance","archive","Archived approval",admission=AdmissionPolicy.STAGE))
+            result=transient.review(library,actor,"finance",staged.candidate_id,staged.revision,"approve",
+                                    disposition="save_and_forward")
+            event=result["items"][0]["event_id"]
+            self.assertEqual(result["waiting_for_consumer"],1)
+            self.assertEqual(delivery.list_waiting(library,actor,"finance")["transient_items"],0)
+            feed=delivery.create_subscription(library,actor,"finance","fresh","current")
+            self.assertFalse(db.execute("SELECT 1 FROM consumer_deliveries WHERE event_id=?", (event,)).fetchone())
+            self.assertEqual(delivery.resolve_waiting(library,actor,"finance",(event,))["dismissed"],1)
+            self.assertEqual(delivery.list_waiting(library,actor,"finance")["total"],0)
+            self.assertEqual(len(library.list(actor,"finance")),2)
+
     def test_private_immutable_offers_expire_and_clean_up(self):
         with open_installation(self.state) as (i, db):
             lib = Library(i, db); actor = local_collection_actor(db, "finance")
@@ -504,6 +560,10 @@ class GitAdapterTest(unittest.TestCase):
         adapter = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(adapter)
         return adapter
+
+    def test_malformed_port_is_reported_before_polling(self):
+        with self.assertRaisesRegex(ValueError,"invalid port in --docsrc"):
+            self.adapter().Client("http://127.0.0.1:8766,","1"*32,"finance","2"*32,None)
 
     def test_watch_waits_when_empty_and_drains_available_events(self):
         from unittest.mock import Mock, patch, call

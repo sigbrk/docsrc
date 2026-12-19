@@ -79,7 +79,7 @@ class CheckpointTest(unittest.TestCase):
             self.assertTrue((self.state/"registry.sqlite3-wal").exists())
             report=checkpoint.create(lib)
             self.assertEqual(report["collections"],["reference","science"])
-            self.assertEqual(report["sources"],3)
+            self.assertEqual(report["documents"],3)
             self.assertTrue(report["restore_ready"])
             self.assertEqual(db.execute("SELECT token_digest FROM service_credentials").fetchone()[0],secret)
             self.assertEqual(len(Catalog(lib).search(LOCAL_OWNER,query="alpha")["items"]),1)
@@ -87,7 +87,7 @@ class CheckpointTest(unittest.TestCase):
             self.save(lib,"third","later delta text")
             second=checkpoint.create(lib)
             self.assertNotEqual(report["digest"],second["digest"])
-            self.assertEqual(second["sources"],4)
+            self.assertEqual(second["documents"],4)
         self.assertEqual(sorted(p.name for p in self.folder.iterdir()),["manifest.json","registry.sqlite3"])
         self.assertNotIn(secret.encode(),(self.folder/"registry.sqlite3").read_bytes())
         with sqlite3.connect((self.folder/"registry.sqlite3").as_uri()+"?mode=ro&immutable=1",uri=True) as db:

@@ -20,6 +20,7 @@ const f=vm.runInContext("({canonical,origin,spans,replaceSpans,formatEmbed,prote
 const Plugin=context.module.exports;
 const serial=x=>JSON.parse(JSON.stringify(x));
 const id="1".repeat(32);
+const collectionId="27d65ca3-d2aa-4f9a-a1ca-d257c41fd438";
 const url="https://x.com/i/status/123";
 
 test("URL normalization, valid host, bare-link selection and note protection",()=>{
@@ -141,12 +142,16 @@ test("local capture persists before submission and retries exact request",async(
     const p=new Plugin();
     p.app={vault:{adapter:new obsidian.FileSystemAdapter()}};
     p.app.vault.adapter.getBasePath=()=>"/vault";
-    p.settings={mode:"local",cli:"doc",installation:"",collection:"reference",mediaMode:"all"};
+    p.settings={mode:"local",cli:"doc",installation:"",collection:"",mediaMode:"all"};
     p.pending=null;
     let persisted=[],attempts=[];
     p.persist=async()=>persisted.push(serial(p.pending));
     p.cli=async(cfg,args)=>{
-        if(args[0]==="status")return {installation_id:id,collection:"reference"};
+        if(args[0]==="status"){
+            assert.equal(cfg.collection,"");
+            return {installation_id:id,collection:collectionId};
+        }
+        assert.equal(cfg.collection,collectionId);
         attempts.push(serial(args));
         assert.ok(persisted[0].id);
         if(attempts.length===1)throw Error("lost reply");
@@ -163,27 +168,42 @@ test("local capture persists before submission and retries exact request",async(
 });
 test("server capture binds receipt and does not serialize session credential",async()=>{
     const p=new Plugin();
-    p.settings={mode:"server",origin:"http://127.0.0.1:8765",allowLan:false,collection:"reference",mediaMode:"images",remoteBinding:null};
+    p.settings={mode:"server",origin:"http://127.0.0.1:8765",allowLan:false,collection:"",mediaMode:"images",remoteBinding:null};
     p.token="session-secret";p.pending=null;
     const saved=[],posts=[];
     p.persist=async()=>saved.push(JSON.stringify({settings:p.settings,pending:p.pending}));
-    const caps={schema:"CaptureCapabilities/v2",capture_only:true,destinations:["reference"],
+    const caps={schema:"CaptureCapabilities/v2",capture_only:true,destinations:[collectionId],
         installation_id:id,principal_id:"capture-fixture",tweet_preview:true};
     p.remoteRequest=async(cfg,endpoint,body,binding,allow404)=>{
-        if(endpoint==="/capabilities")return caps;
+        if(endpoint==="/capabilities"){
+            assert.equal(cfg.collection,binding?collectionId:"");
+            return caps;
+        }
         if(endpoint.startsWith("/captures/by-request/"))return null;
         assert.equal(binding.installation,id);
         assert.equal(binding.principal,"capture-fixture");
         posts.push(body);
         if(posts.length===1)throw Error("lost response");
-        return {schema:"CaptureStatus/v2",capture_id:p.pending.id,destination:"reference",
+        return {schema:"CaptureStatus/v2",capture_id:p.pending.id,destination:collectionId,
             items:[{processing_state:"registered",native_commit_verified:true,reference_state:"saved"}]};
     };
     await assert.rejects(p.capture(url,"save",null));
     assert.ok(p.pending);
     assert.ok(saved.every(x=>!x.includes("session-secret")));
+    assert.equal(JSON.parse(p.pending.wire).requested_destination,collectionId);
     assert.equal(JSON.parse(p.pending.wire).items[0].metadata.tweet_media,"images");
     await p.submitPending();
     assert.equal(posts[0],posts[1]);
     assert.equal(p.pending,null);
+});
+
+test("multiple authorized server collections require explicit selection",async()=>{
+    const p=new Plugin();
+    p.settings={origin:"http://127.0.0.1:8765",allowLan:false,collection:"",remoteBinding:null};
+    p.persist=async()=>{};
+    p.remoteRequest=async()=>({schema:"CaptureCapabilities/v2",capture_only:true,destinations:[collectionId,"biology"],
+        installation_id:id,principal_id:"capture-fixture",tweet_preview:true});
+    await assert.rejects(p.remoteConfig(),/Choose a collection ID/);
+    p.settings.collection=collectionId;
+    assert.equal((await p.remoteConfig()).collection,collectionId);
 });

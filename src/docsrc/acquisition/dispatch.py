@@ -71,9 +71,14 @@ def url_profile(locator: str) -> str:
 
 
 def resolve_profile(request: AcquisitionRequest) -> str:
-    if request.locator is not None:
-        detected = url_profile(request.locator)
-        profile = detected if request.profile == "auto" else request.profile
+    return resolve_reference_profile(request.locator, request.profile, request.file.name if request.file else None)
+
+
+def resolve_reference_profile(locator: str | None, requested: str, file_name: str | None) -> str:
+    """Resolve a profile using the stored input reference alone."""
+    if locator is not None:
+        detected = url_profile(locator)
+        profile = detected if requested == "auto" else requested
         if profile == "bookmark":
             return profile
         if profile in {"feed", "podcast"} and detected in {"website", "feed"}:
@@ -83,12 +88,12 @@ def resolve_profile(request: AcquisitionRequest) -> str:
         if profile != "website" and profile != detected:
             raise UnsupportedProfile("profile does not accept a URL")
         return profile
-    assert request.file is not None
-    suffix = PurePath(request.file.name).suffix.lower()
+    assert file_name is not None
+    suffix = PurePath(file_name).suffix.lower()
     detected = FILE_PROFILES.get(suffix)
     if detected is None:
         raise UnsupportedProfile("unsupported file format")
-    profile = detected if request.profile == "auto" else request.profile
+    profile = detected if requested == "auto" else requested
     if profile != detected and not (
         profile == "book" and suffix == ".pdf"
         or profile in {"tweet-screenshot", "clipping"} and detected == "image"
@@ -96,7 +101,6 @@ def resolve_profile(request: AcquisitionRequest) -> str:
     ):
         raise UnsupportedProfile("profile does not match the supplied file format")
     return profile
-
 
 def validate_request(request: AcquisitionRequest) -> str:
     artifacts = (*request.evidence, *request.observation_assets, *((request.file,) if request.file else ()))

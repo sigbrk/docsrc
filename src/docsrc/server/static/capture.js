@@ -1,6 +1,23 @@
 const field = id => document.getElementById(id);
 let pending, csrf, selectedCollection;
 let browserSession=null,sessionRenewal=null,sessionSuspended=false,dashboardStarting=false;
+let collectionNames=new Map();
+const collectionLabel=id=>collectionNames.get(id)||id;
+
+function refreshCollectionLabels(){
+  const options=[...field("collection-select").options].filter(option=>option.value);
+  const counts=new Map();
+  for(const option of options){
+    const label=collectionLabel(option.value);
+    counts.set(label,(counts.get(label)||0)+1);
+  }
+  for(const option of options){
+    const label=collectionLabel(option.value);
+    option.textContent=counts.get(label)>1?label+" · "+option.value:label;
+  }
+  field("current-collection").textContent=selectedCollection?collectionLabel(selectedCollection):"No collection";
+  for(const option of field("dest").options)option.textContent=collectionLabel(option.value);
+}
 const SESSION_CHECK_MS=5*60*1000;
 let librarySourceScope=null,stageSourceScope=null;
 let activePage = "overview-page", activeIndexTab="index-build-view", activeLibraryTab="sources", libraryNext, captureNext;
@@ -24,6 +41,8 @@ function scopedPath(path) {
 }
 function sessionDetails(session) {
   csrf=session.csrf;
+  collectionNames=new Map(Object.entries(session.collection_names||{}));
+  refreshCollectionLabels();
   browserSession={authentication:session.authentication,mode:session.session_mode,
     installation:session.installation_id,checkedAt:Date.now(),
     expiresAt:Date.now()+Math.max(0,session.expires_in)*1000};
@@ -32,7 +51,7 @@ function sessionDetails(session) {
   field("trusted-warning").hidden=session.authentication!=="trusted"||["127.0.0.1","localhost"].includes(location.hostname);
 }
 function requireSignIn(message="Your session is no longer valid. Sign in again to continue.") {
-  closeLibraryAction();closeSourceMenu();sessionSuspended=true;cancelPendingUndo();
+  closeLibraryAction();closeSourceMenu();field("collection-split-dialog").close();field("collection-rename-dialog").close();sessionSuspended=true;cancelPendingUndo();
   clearProgressNotices();
   field("dashboard").hidden=true;field("login-brand").hidden=false;
   field("reconnect-card").hidden=true;field("connect").hidden=false;
@@ -40,7 +59,7 @@ function requireSignIn(message="Your session is no longer valid. Sign in again t
   field("status").textContent=message;
 }
 function requireReconnect(message,reload=false) {
-  closeLibraryAction();closeSourceMenu();sessionSuspended=true;cancelPendingUndo();
+  closeLibraryAction();closeSourceMenu();field("collection-split-dialog").close();field("collection-rename-dialog").close();sessionSuspended=true;cancelPendingUndo();
   clearProgressNotices();
   field("dashboard").hidden=true;field("login-brand").hidden=false;field("connect").hidden=true;
   field("reconnect-card").hidden=false;field("reconnect-message").textContent=message;
@@ -228,6 +247,13 @@ function removeNotice(node){
 // Mouse interaction with a transient overlay should not move focus to an
 // element that is about to disappear. Keyboard activation remains supported.
 const notificationDock=field("notification-dock");
+const dashboardTopbar=document.querySelector(".topbar");
+function alignNotificationDock(){
+  const bottom=getComputedStyle(dashboardTopbar).position==="sticky"?
+    Math.ceil(dashboardTopbar.getBoundingClientRect().bottom):0;
+  notificationDock.style.setProperty("--notification-header-bottom",bottom+"px");
+}
+window.addEventListener("scroll",alignNotificationDock,{passive:true});
 notificationDock.addEventListener("mousedown",event=>{
   if(event.target.closest("button")&&event.button===0)event.preventDefault();
 });
@@ -953,8 +979,8 @@ function renderOverview(data){
     quietText(capacity,formatBytes(data.staging.free_bytes)+" free disk space · "+formatBytes(data.staging.installation_bytes)+" installation staging usage");
     overviewAction(capacity,"Staging limits","settings-page");
     const {panel:library}=overviewPanel(workspace,"library","Library",["Browse library",()=>showPage("library-page")]);
-    countsRow(library,{saved_documents:data.sources,accepted_versions:data.versions});
-    if(data.withdrawn_sources)quietText(library,formatNumber(data.withdrawn_sources)+" withdrawn documents");
+    countsRow(library,{saved_documents:data.documents,accepted_versions:data.versions});
+    if(data.withdrawn_documents)quietText(library,formatNumber(data.withdrawn_documents)+" withdrawn documents");
     const technical=collapsible(root,"Installation and recovery details");technical.dataset.scrollKey="overview-recovery";technical.open=detailsOpen;
     const summary=technical.querySelector("summary");summary.dataset.overviewFocus="recovery";
     badge(summary,data.recovery_required?"Pending operations":"No recovery required",data.recovery_required?"warn":"good");
@@ -1095,7 +1121,7 @@ async function operations(data) {
     const report=append(panel,"section","");report.className="card";
     append(report,"h3","Reconciliation result");
     countsRow(report,{indexed:result.indexed,issues:result.issues.length});
-    if(result.issues.length)tableRows(report,["Source","Version","Issue"],result.issues.map(r=>[r.source_id,r.version_id,r.error]));
+    if(result.issues.length)tableRows(report,["Document","Version","Issue"],result.issues.map(r=>[r.source_id,r.version_id,r.error]));
     else quietText(report,"All selected catalog projections verified.");
     field("status").textContent=result.indexed+" indexed · "+result.issues.length+" issues";
   });
@@ -1308,6 +1334,65 @@ field("collection-create").onsubmit=report(async()=>{
   const result=await call("/api/v2/collections",{id:field("collection-id").value});
   switchCollection(result.id);
 });
+let renameCollectionDraft=null,renameCollectionEpoch=0,renameCollectionSaving=false;
+function collectionRenameControls(ready,saving=false){
+  field("collection-rename-save").disabled=!ready;
+  field("collection-rename-name").disabled=!ready;
+  field("collection-rename-close").disabled=saving;
+}
+field("collection-rename-open").onclick=async()=>{
+  const dialog=field("collection-rename-dialog"),input=field("collection-rename-name"),status=field("collection-rename-status");
+  const path=scopedPath("/api/v2/name"),epoch=++renameCollectionEpoch;
+  renameCollectionDraft=null;
+  input.value="";
+  field("collection-rename-id").textContent=selectedCollection;
+  status.textContent="Loading collection name…";
+  collectionRenameControls(false);
+  dialog.showModal();
+  try{
+    const record=await call(path);
+    if(epoch!==renameCollectionEpoch)return;
+    renameCollectionDraft={...record,path};
+    input.value=record.display_name;
+    status.textContent="";
+    collectionRenameControls(true);
+    input.focus();
+    input.select();
+  }catch(error){
+    if(epoch===renameCollectionEpoch)status.textContent=error.message;
+  }
+};
+field("collection-rename-close").onclick=()=>field("collection-rename-dialog").close();
+field("collection-rename-dialog").addEventListener("cancel",event=>{
+  if(renameCollectionSaving)event.preventDefault();
+});
+field("collection-rename-dialog").addEventListener("close",()=>{
+  renameCollectionEpoch++;
+  renameCollectionDraft=null;
+  renameCollectionSaving=false;
+});
+field("collection-rename-form").onsubmit=async event=>{
+  event.preventDefault();
+  const draft=renameCollectionDraft,epoch=renameCollectionEpoch,status=field("collection-rename-status");
+  if(!draft||renameCollectionSaving)return;
+  const name=field("collection-rename-name").value.trim();
+  if(!name){status.textContent="Enter a collection name.";return;}
+  renameCollectionSaving=true;
+  collectionRenameControls(false,true);
+  try{
+    const result=await call(draft.path,{display_name:name,revision:draft.revision});
+    if(epoch!==renameCollectionEpoch)return;
+    collectionNames.set(result.id,result.display_name);
+    refreshCollectionLabels();
+    field("collection-rename-dialog").close();
+    field("status").textContent="Collection renamed.";
+  }catch(error){
+    if(epoch!==renameCollectionEpoch)return;
+    renameCollectionSaving=false;
+    collectionRenameControls(true);
+    status.textContent=error.message;
+  }
+};
 async function connected(session) {
   const resume=sessionSuspended&&browserSession?.installation===session.installation_id&&
     selectedCollection&&session.collections.includes(selectedCollection);
@@ -1333,9 +1418,9 @@ async function connected(session) {
   selector.value=selectedCollection||"";
   field("collection-picker").hidden=available.length===1;
   field("current-collection").hidden=available.length!==1;
-  field("current-collection").textContent=selectedCollection||"No collection";
   field("dashboard-nav").hidden=!selectedCollection;
   field("dest").replaceChildren(...(selectedCollection?[new Option(selectedCollection,selectedCollection)]:[]));
+  refreshCollectionLabels();
   field("capture").hidden=!selectedCollection;
   if(selectedCollection) {
     const requestedPage=route.get("page"),requestedTab=route.get("index");
@@ -1515,8 +1600,91 @@ async function consumerAudit(offset=0){
 field("consumer-audit-filters").onsubmit=report(()=>consumerAudit());
 for(const id of ["consumer-audit-feed","consumer-audit-days","consumer-audit-outcome"])
   field(id).onchange=report(()=>consumerAudit());
+let waitingRequest=0;
+async function waitingForConsumer(feeds,offset=0){
+  const request=++waitingRequest,scope=undoScope(),panel=field("consumer-waiting-results");
+  const data=await call("/api/v2/consumers/waiting?offset="+offset);
+  if(request!==waitingRequest||scope!==undoScope()||activePage!=="consumers-page")return;
+  if(offset>=data.total&&offset>0)return waitingForConsumer(feeds,Math.max(0,offset-50));
+  preserveViewport(()=>{
+    const sameScope=panel.dataset.waitingScope===scope;
+    const previousFeed=sameScope?panel.querySelector("select")?.value:"";
+    const previousItems=new Set(sameScope?[...panel.querySelectorAll("input[type=checkbox]:checked")].map(box=>box.value):[]);
+    panel.dataset.waitingScope=scope;
+    panel.replaceChildren();
+    quietText(panel,data.total?formatNumber(data.total)+" waiting · "+
+      formatNumber(data.transient_items)+" of "+formatNumber(data.max_items)+" temporary holds used":"No forwards waiting.");
+    if(data.blocked_staging){
+      quietText(panel,formatNumber(data.blocked_staging)+" kept in staging. Retry Forward after making space or adding a matching subscription.");
+      button(panel,"Open Inbox",()=>{setStageView("inbox");return showPage("staging-page");},"quiet");
+    }
+    if(data.items.length){
+      const targets=feeds.filter(item=>item.state!=="revoked");
+      const actions=panelActions(panel);
+      const selectAll=button(actions,"Select all shown",()=>{for(const box of boxes)box.checked=true;update();},"quiet");
+      const feed=append(actions,"select","");
+      feed.setAttribute("aria-label","Destination subscription");
+      feed.replaceChildren(new Option(targets.length?"Choose a subscription":"Create a subscription first",""),
+        ...targets.map(item=>new Option(item.name,item.id)));
+      feed.value=targets.some(item=>item.id===previousFeed)?previousFeed:targets.length===1?targets[0].id:"";
+      feed.disabled=!targets.length;
+      const selected=()=>data.items.filter((row,i)=>boxes[i].checked).map(row=>row.event_id);
+      const route=button(actions,"Route selected",async()=>{
+        const target=targets.find(item=>item.id===feed.value);
+        if(!target)return;
+        route.disabled=true;
+        try{
+          const receipt=await call("/api/v2/consumers/waiting/actions",{events:selected(),subscription:target.id,revision:target.revision});
+          await consumers();
+          field("status").textContent=receipt.queued+" queued."+(receipt.filtered?" "+receipt.filtered+" still waiting because of the filter.":"")+
+            (receipt.expired?" "+receipt.expired+" still waiting because of the expiry policy.":"")+
+            (receipt.unavailable?" "+receipt.unavailable+" no longer available.":"");
+        }finally{update();}
+      },"primary");
+      const dismiss=button(actions,"Dismiss selected",()=>{
+        const events=selected();
+        queueRequest("Dismissing waiting forwards",events.map(id=>"waiting:"+id),
+          "/api/v2/consumers/waiting/actions",{events},"consumers-page","Waiting forwards dismissed.");
+        update();
+      },"danger");
+      const update=()=>{
+        const ids=selected(),pending=ids.some(id=>undoPending("waiting:"+id));
+        route.disabled=!feed.value||!ids.length||pending;
+        dismiss.disabled=!ids.length||pending;
+        selectAll.disabled=ids.length===boxes.length;
+      };
+      const boxes=[];
+      tableRows(panel,["Document","Approved","Reason held"],data.items.map(row=>{
+        const title=row.title||row.source_url||row.version_id;
+        const label=document.createElement("label");
+        label.dataset.undoKey="waiting:"+row.event_id;
+        const checkbox=append(label,"input","");
+        checkbox.type="checkbox";checkbox.value=row.event_id;checkbox.checked=previousItems.has(row.event_id);
+        checkbox.onchange=update;boxes.push(checkbox);
+        append(label,"span",title);
+        return [label,dateStamp(row.approved_at),row.reason==="no_subscription"?"No subscription":"No matching subscription"];
+      }));
+      feed.onchange=update;update();syncUndoRows();
+      if(offset||offset+data.items.length<data.total){
+        const pages=panelActions(panel);
+        if(offset)button(pages,"Previous",()=>waitingForConsumer(feeds,Math.max(0,offset-50)),"quiet");
+        if(offset+data.items.length<data.total)button(pages,"Next",()=>waitingForConsumer(feeds,offset+50),"quiet");
+      }
+    }
+    const settings=append(panel,"details","");append(settings,"summary","Temporary holding limit");
+    const form=append(settings,"form","");
+    const limit=choiceSlider(form,"Maximum temporary holds",powersOfTwo(1,100000),data.max_items,formatNumber);
+    const save=append(form,"button","Save limit");save.type="submit";
+    form.onsubmit=report(async()=>{
+      await call("/api/v2/consumers/waiting/settings",{revision:data.revision,max_items:limit.read()});
+      await waitingForConsumer(feeds,offset);
+      field("status").textContent="Temporary holding limit saved.";
+    });
+  });
+}
 async function consumers() {
   const data=await call("/api/v2/consumers");
+  const listener=data.listener_origin||location.origin;
   preserveViewport(()=>{
   const panel=field("consumer-list");
   const open=new Set([...panel.querySelectorAll("details[data-scroll-key][open]")].map(el=>el.dataset.scrollKey));
@@ -1569,7 +1737,7 @@ async function consumers() {
       });
       const connect=collapsible(row,"Connect an external consumer");connect.classList.add("consumer-disclosure");
       connect.dataset.scrollKey="consumer-connect:"+item.id;connect.open=open.has(connect.dataset.scrollKey);
-      detailList(connect,[["Subscription ID",item.id],["Collection",item.collection],["Installation ID",browserSession?.installation],["Docsrc endpoint",location.origin]]);
+      detailList(connect,[["Subscription ID",item.id],["Collection",item.collection],["Installation ID",browserSession?.installation],["Docsrc endpoint",listener]]);
       const hasToken=append(connect,"p",item.credential_configured?"Consumer token configured.":browserSession?.authentication==="required"?"Consumer token required.":"Trusted access: token optional.");
       const tokenBox=append(connect,"div","");
       const issue=button(connect,item.credential_configured?"Replace consumer token":"Create consumer token",async()=>{
@@ -1586,9 +1754,10 @@ async function consumers() {
         }finally{issue.disabled=false;}
       });
       append(connect,"h4","Git adapter");
+      if(listener!==location.origin)quietText(connect,"Run the Git adapter where it can reach the Docsrc listener shown above.");
       quietText(connect,"Create and clone a separate private repository outside the archive. Run this command from your Docsrc checkout after replacing the clone path and remote URL. The consumer stays running, checks for new deliveries every five seconds, and reports successful commits. Stop with Ctrl-C.");
       const command=["python clients/git-delivery/consume.py",
-        "--docsrc "+location.origin,"--installation "+browserSession?.installation,
+        "--docsrc "+listener,"--installation "+browserSession?.installation,
         "--collection "+item.collection,"--subscription "+item.id,
         '--repo "/path/to/private-feed-clone"','--remote "PRIVATE_GIT_URL"',"--branch main","--confirm-private-destination"].join(" ");
       copyConsumerValue(connect,"Git adapter command",command);
@@ -1604,6 +1773,7 @@ async function consumers() {
   if(data.items.some(item=>item.id===selected))feed.value=selected;
   });
   void consumerAudit();
+  await waitingForConsumer(data.items);
   const retention=await call("/api/v2/consumers/retention");
   retentionRevision=retention.revision;
   field("transient-grace").value=retention.grace_seconds/3600;
@@ -1846,7 +2016,7 @@ function archiveControls(tools,item,source,desired,localBusy){
       const skip=action("Skip failed post & resume","archive_skip");
       skip.title="Leave this failed post out of this job and continue with the next post. Starting a new job can retry it.";
     }
-    action("Cancel archive","archive_cancel").title="Stop this historical job; already saved sources remain.";
+    action("Cancel archive","archive_cancel").title="Stop this historical job. Already saved documents remain.";
   }
 }
 let connectorProfileRequest=null,connectorProfileTimer=null;
@@ -2374,14 +2544,14 @@ function classifierEditor(parent){
   const model=classifierSection(form,"Model");
   const enabled=classifierControl(model,"Enable admission classifier",config.enabled,{type:"checkbox"});
   enabled.parentElement.classList.add("classifier-wide");
-  enabled.title="Enabling sends permitted source text to the selected model provider.";
+  enabled.title="Enabling sends permitted document text to the selected model provider.";
   appendClassifierModel(model,config.model);
   const limits=classifierSection(form,"Inference limits"),daily=classifierSection(form,"Daily budget");
   const numeric={};
   const budgetSliders={};
   for(const [key,label,min,max,display,host] of [
     ["batch_size","Items per batch",1,32,formatNumber,limits],
-    ["max_item_bytes","Source text limit",512,65536,compactByteLabel,limits],
+    ["max_item_bytes","Document text limit",512,65536,compactByteLabel,limits],
     ["max_input_tokens","Input tokens per batch",2048,1048576,classifierTokenLabel,limits],
     ["max_output_tokens","Output tokens per batch",1024,65536,classifierTokenLabel,limits],
     ["daily_requests","Requests per day",1,100000,formatNumber,daily],
@@ -2578,9 +2748,8 @@ field("connector-tabs").onkeydown=event=>{
 // Keep jump targets and viewport anchoring below the actual sticky navigation,
 // including a wrapped tab row on narrow screens.
 const connectorNavigationResize=new ResizeObserver(()=>{
-  const bar=document.querySelector(".topbar");
-  const top=getComputedStyle(bar).position==="sticky"?bar.offsetHeight:0;
-  notificationDock.style.setProperty("--notification-header-height",top+"px");
+  const top=getComputedStyle(dashboardTopbar).position==="sticky"?dashboardTopbar.offsetHeight:0;
+  alignNotificationDock();
   for(const [pageId,navId] of [["connectors-page","connector-navigation"],["index-page","index-navigation"]]){
     const page=field(pageId),nav=field(navId);
     page.style.setProperty("--connector-sticky-top",top+"px");
@@ -2589,7 +2758,8 @@ const connectorNavigationResize=new ResizeObserver(()=>{
 });
 connectorNavigationResize.observe(field("connector-navigation"));
 connectorNavigationResize.observe(field("index-navigation"));
-connectorNavigationResize.observe(document.querySelector(".topbar"));
+connectorNavigationResize.observe(dashboardTopbar);
+connectorNavigationResize.observe(field("lan-warning"));
 
 function updateConnectorCreate(){
   const create=field("connector-new");
@@ -2618,7 +2788,7 @@ function connectorProgress(parent,progress,running,pending=false){
       for(const item of progress.pending_items)link(append(list,"li",""),item.title,item.url);
     }
   }else{
-    if(!pending||running)meter(status,"Discovering sources",0,null,running?"Retrieving provider page…":"Preparing poll…");
+    if(!pending||running)meter(status,"Discovering documents",0,null,running?"Retrieving provider page…":"Preparing poll…");
     else quietText(status,"Pending batch requires attention");
   }
 }
@@ -4757,7 +4927,7 @@ setInterval(async()=>{
 async function openCapturedDocument(source,version){
   const data=await call("/api/v2/library/"+source+"/versions");
   const current=data.items.find(v=>v.is_current);
-  if(!current)throw Error("This source is no longer available.");
+  if(!current)throw Error("This document is no longer available.");
   const chosen=version?data.items.find(v=>v.version_id===version):current;
   if(!chosen)throw Error("This saved version is no longer available.");
   activeLibraryTab="sources";
@@ -5056,6 +5226,8 @@ function canForwardStage(item){
 function forwardingMessage(receipt){
   if(!["delivery_approved","saved_and_forwarded"].includes(receipt.status))throw Error("Forwarding approval not confirmed; inspect the current candidate.");
   const count=receipt.matched_subscriptions;
+  if(receipt.waiting_for_consumer)return "Waiting for consumer. "+receipt.waiting_for_consumer+" retained for routing in Consumers."+
+    (count?" Other items queued for "+count+" matching subscriptions.":"");
   return count===undefined?"Delivery status unavailable.":count===0?"Not delivered · No matching subscriptions.":
     "Queued for "+count+" matching "+(count===1?"subscription.":"subscriptions.");
 }
@@ -5066,12 +5238,13 @@ function tweetHasMedia(item){
 // Shared badges report the same receipt facts in Staging and Classifier audit.
 function deliveryStatuses(delivery,expected=false){
   if(!delivery)return expected?[["Delivery status unavailable","neutral"]]:[];
-  const {delivered:acked,pending,expired,cancelled}=delivery,total=acked+pending+expired+cancelled;
+  const {delivered:acked,pending,expired,cancelled,waiting=0}=delivery,total=acked+pending+expired+cancelled;
   const detail=acked+" acknowledged · "+pending+" pending · "+expired+" expired · "+cancelled+" cancelled";
   const states=[];
   if(acked)states.push(["Delivered"+(total>acked?" ("+acked+"/"+total+")":""),"info",detail]);
   if(pending)states.push(["Delivery pending"+(total>1?" ("+pending+")":""),"warn",detail]);
-  if(!acked&&!pending)states.push([total?(expired&&cancelled?"Expired / cancelled":expired?"Delivery expired":"Delivery cancelled"):"Not delivered","neutral",total?detail:"No delivery offers were created."]);
+  if(waiting)states.push(["Waiting for consumer","warn","Approved and retained for routing in Consumers."]);
+  if(!acked&&!pending&&!waiting)states.push([total?(expired&&cancelled?"Expired / cancelled":expired?"Delivery expired":"Delivery cancelled"):"Not delivered","neutral",total?detail:"No delivery offers were created."]);
   return states;
 }
 function deliveryBadges(parent,delivery,expected=false){
@@ -5345,6 +5518,8 @@ function stageCard(item){
     item.outputs?.[0]?.metadata?.title||item.input?.locator||item.input?.file?.name||"Staged source";
   const titleRow=sourceTitle(main,title,tweet&&(tweet.reply_to||tweet.is_reply)?["Reply"]:[]);
   stageStatus(titleRow,item,main);
+  if(item.waiting_capacity_blocked)badge(titleRow,"Waiting limit reached","warn").title=
+    "Kept in staging. Retry Forward after making space in Consumers or adding a matching subscription.";
   if(item.input?.tags?.includes("substack/likely-paid-preview")||
      item.outputs?.some(output=>output.metadata?.tags?.includes("substack/likely-paid-preview")))
     badge(titleRow,"Likely paid preview","warn").title="Substack public RSS ended with a link to read the rest. Access is not verified.";
@@ -5362,7 +5537,7 @@ function stageCard(item){
   stageFooterResize.observe(footer);
   const card={item,row,body,footer,titleRow,state:awaitingAcquisition(item)?"waiting":"queued"};
   if(card.state==="waiting")quietText(body,"Acquisition is pending. The acquired text will appear here when ready.");
-  else if(!tweet)quietText(body,"Loading source…");
+  else if(!tweet)quietText(body,"Loading document…");
   return card;
 }
 async function pumpStageCards(){
@@ -5901,7 +6076,7 @@ async function loadStageCard(card){
   const panel=card.body;
   preserveViewport(()=>{
     card.footer.replaceChildren();
-    panel.setAttribute("aria-busy","true");if(!panel.childNodes.length)quietText(panel,"Loading source…");
+    panel.setAttribute("aria-busy","true");if(!panel.childNodes.length)quietText(panel,"Loading document…");
   });
   const collection=selectedCollection;
   const valid=()=>collection===selectedCollection&&card.row.isConnected&&
@@ -5918,8 +6093,8 @@ async function loadStageCard(card){
       // inert stale placeholder or spin through automatic retries.
       if(valid())preserveViewport(()=>{
         card.state="error";panel.replaceChildren();
-        quietText(panel,"Candidate details still differ from the current list. Retry source to load the latest version.");
-        button(card.footer,"Retry source",()=>{card.state="queued";void pumpStageCards();},"quiet");
+        quietText(panel,"Candidate details still differ from the current list. Retry to load the latest version.");
+        button(card.footer,"Retry document",()=>{card.state="queued";void pumpStageCards();},"quiet");
       });
       return;
     }
@@ -6023,7 +6198,7 @@ async function loadStageCard(card){
       }
       if(item.retrieval==="ready"){
         const recheck=button(metadata,"Recheck version",()=>runStageAction(card,item,"refresh","Recheck version",requestId()),"quiet");
-        recheck.title="Recheck the accepted-source baseline without downloading again.";
+        recheck.title="Recheck the accepted document baseline without downloading again.";
       }
     }else if(item.state==="inbox"&&!awaitingAcquisition(item)&&["unacquired","failed","uncertain"].includes(item.retrieval)){
       const label=item.retrieval==="unacquired"?"Acquire content":"Retry acquisition";
@@ -6046,7 +6221,7 @@ async function loadStageCard(card){
     if(valid())preserveViewport(()=>{
       card.state="error";panel.replaceChildren();card.footer.replaceChildren();
       quietText(panel,error.message);
-      button(card.footer,"Retry source",()=>{card.state="queued";void pumpStageCards();},"quiet");
+      button(card.footer,"Retry document",()=>{card.state="queued";void pumpStageCards();},"quiet");
     });
   }finally{panel.removeAttribute("aria-busy");}
 }
@@ -6226,13 +6401,12 @@ async function classifyUnclassified(){
       if(activePage==="staging-page"&&stageView==="inbox")
         try{await list(0,true);reconciled=true;}catch{/* retain the last confirmed view */}
     }
+    summary=run.classified+" classified · "+run.skipped+" skipped."+
+      Object.entries(run.reasons).map(([reason,count])=>" · "+humanLabel(reason)+": "+count).join("")+
+      Object.entries(run.dispositions).map(([state,count])=>" · "+({promoted:"Saved",filtered:"Set aside",transient:"Delivery approved",forwarded_review:"Delivery approved; archival review (Inbox)",staged:"Left in review"}[state]||humanLabel(state))+": "+count).join("");
     if(run.processed<run.items.length){
       run.phase="paused";
-      summary="Reclassification paused · "+run.processed+" / "+run.items.length+" processed.";
-    }else{
-      summary=run.classified+" classified · "+run.skipped+" skipped."+
-        Object.entries(run.reasons).map(([reason,count])=>" · "+humanLabel(reason)+": "+count).join("")+
-        Object.entries(run.dispositions).map(([state,count])=>" · "+({promoted:"Saved",filtered:"Set aside",transient:"Delivery approved",forwarded_review:"Delivery approved; archival review (Inbox)",staged:"Left in review"}[state]||humanLabel(state))+": "+count).join("");
+      summary="Reclassification paused · "+run.processed+" / "+run.items.length+" processed. "+summary;
     }
     field("status").textContent=summary;
   }catch(error){
@@ -6269,7 +6443,7 @@ function contentDisclosure(parent,label,path,initial=null){
     toggle.textContent=open?"Hide content":label;
     const generation=++revision;
     if(!open){content.replaceChildren();content.removeAttribute("aria-busy");return;}
-    content.replaceChildren();quietText(content,"Loading source…");content.setAttribute("aria-busy","true");
+    content.replaceChildren();quietText(content,"Loading document…");content.setAttribute("aria-busy","true");
     try{
       const value=await call(path);
       if(generation!==revision||!content.isConnected)return;
@@ -6321,7 +6495,7 @@ async function commitLibraryAction(path,body,message,undoMetadata){
   let receipt;
   try{receipt=await call(path,body);}
   catch(error){
-    feedback.textContent=error.message+" Check the current source before retrying an unconfirmed action.";
+    feedback.textContent=error.message+" Check the current document before retrying an unconfirmed action.";
     return;
   }finally{
     libraryBatchBusy=false;syncLibrarySelection();
@@ -6678,7 +6852,7 @@ function renderLibraryTagCount(choice,total,descendants){
   if(!Number.isSafeInteger(total)||total<0){choice.removeAttribute("aria-description");return;}
   const count=append(choice,"span",compactCount(total));
   count.className="nav-count library-count library-tag-count";
-  count.title=formatNumber(total)+" sources"+(descendants?" including descendants":"");
+  count.title=formatNumber(total)+" documents"+(descendants?" including descendants":"");
   count.setAttribute("aria-hidden","true");
   choice.setAttribute("aria-description",count.title);
 }
@@ -6814,7 +6988,7 @@ function syncLibraryPaginationContent(){
   status.replaceChildren();
   if(libraryLoading)status.textContent="Loading more documents…";
   else if(libraryPaginationFailed){
-    status.append("Could not load more sources. ");
+    status.append("Could not load more documents. ");
     button(status,"Retry",()=>{libraryPaginationFailed=false;void loadMoreLibrary();},"quiet");
   }
 }
@@ -7381,7 +7555,7 @@ field("index-check-scope").onclick=report(()=>checkIndexScope());
 function runReason(reason){
   return ({scope_exhausted:"All selected document versions classified.",snapshot_changed:"Some selected versions changed, were withdrawn or were indexed elsewhere.",batch_limit:"Model-call limit reached.",
     operator_stop:"Stopped at your request.",operator_cancelled:"Cancelled by operator. No further batches in this run will start.",
-    source_changed:"A source changed during indexing.",blocked_sources:"Remaining sources need attention. Run doc index preflight to check local notes, or review section/input limits.",publication_pending:"Classifications are committed; publish the remaining notes without another model call.",
+    source_changed:"A document changed during indexing.",blocked_sources:"Remaining documents need attention. Run doc index preflight to check local notes, or review section/input limits.",publication_pending:"Classifications are committed; publish the remaining notes without another model call.",
     provider_error:"Model request failed.",invalid_response:"Model response failed validation.",publication_failed:"Classification committed, but note publication needs attention.",
     prepare_failed:"Could not prepare the next batch. Check scope, credentials and taxonomy/input budget.",
     interrupted:"Job was interrupted."})[reason]||humanLabel(reason||"");
@@ -7577,7 +7751,7 @@ function renderManualRunContent(s){
       else append(panel,"p",run.refresh&&run.reason==="scope_exhausted"?"All selected documents proposed for review. Active classifications are unchanged until approval.":runReason(run.reason));
     }
     if(run.refresh&&run.oversized?.length){
-      quietText(panel,"Blocked sources retain their previous classification.");
+      quietText(panel,"Blocked documents retain their previous classification.");
       const details=collapsible(panel,"Blocked selected versions ("+run.oversized.length+")");
       tableRows(details,["Version","Reason","Estimated tokens"],run.oversized.map(item=>[
         item.version_id,humanLabel(item.reason),formatNumber(item.estimated_tokens)]));
@@ -7822,9 +7996,9 @@ async function authorIdentityReview(offset=0){
         for(const account of group.candidates){
           const line=append(matches,"div","");line.className="author-match";
           const left=append(line,"div","");append(left,"strong",account.display);
-          quietText(left,formatNumber(account.sources)+" registered sources with @"+account.handle);
+          quietText(left,formatNumber(account.sources)+" registered documents with @"+account.handle);
           const actions=append(line,"div","");actions.className="toolbar";
-          button(actions,"Inspect source",()=>openCapturedDocument(account.sample.source_id,account.sample.version_id),"quiet");
+          button(actions,"Inspect document",()=>openCapturedDocument(account.sample.source_id,account.sample.version_id),"quiet");
           if(!group.mapping)button(actions,"Select @"+account.handle,()=>{target.value="@"+account.handle;target.focus();},"quiet");
         }
         if(group.candidate_count>group.candidates.length)quietText(card,"More exact-name matches exist. Enter the correct evidenced handle manually.");
@@ -8263,7 +8437,7 @@ field("semantic-review-approve-reindex").onclick=report(async()=>{
   if(!data.items.length){await reviewPanel(0);return;}
   const count=data.items.length;
   if(!await confirmInline("Approve "+count+(data.next_offset!==null?" of "+data.pending_reindex_documents:"")+
-    " pending reindex proposals with their current proposed tags and summaries? Manual tags and source content remain unchanged.",
+    " pending reindex proposals with their current proposed tags and summaries? Manual tags and document content remain unchanged.",
     "Approve "+count+" proposals"))return;
   if(collection!==selectedCollection||reviewDirty)throw Error("Review changed; reload before approving.");
   await reviewMutation("review-documents",{revision:data.revision,edits:data.items.map(item=>documentEdit(item,new Set(item.pending)))});
@@ -8321,11 +8495,11 @@ function expandableSource(parent,render){
 function renderSourceMarkdown(parent,nodes){
   const body=document.createElement("div");body.className="rendered-markdown";
   function addChildren(target,children,depth=0){
-    if(!Array.isArray(children)||depth>48)throw Error("Invalid source preview.");
+    if(!Array.isArray(children)||depth>48)throw Error("Invalid document preview.");
     for(const node of children){
       if(typeof node==="string"){target.append(document.createTextNode(node));continue;}
       if(!Array.isArray(node)||!markdownTags.has(node[0])||!Array.isArray(node[1]))
-        throw Error("Invalid source preview.");
+        throw Error("Invalid document preview.");
       const el=document.createElement(node[0]),attrs=node[2]||{};
       if(node[0]==="a"&&typeof attrs.href==="string"){
         try{
@@ -8347,7 +8521,7 @@ function reviewPreviewsVisible(){
     !field("index-review-view").hidden&&!document.hidden&&!sessionSuspended;
 }
 function queueReviewPreview(p){
-  p.state="queued";p.preview.replaceChildren();quietText(p.preview,"Loading source…");
+  p.state="queued";p.preview.replaceChildren();quietText(p.preview,"Loading document…");
 }
 async function pumpReviewPreviews(){
   if(reviewPreviewBusy||!reviewPreviewsVisible())return;
@@ -8369,7 +8543,7 @@ async function pumpReviewPreviews(){
         if(!p.preview.isConnected)continue;
         p.preview.replaceChildren();quietText(p.preview,error.message);
         p.state="error";
-        button(p.preview,"Retry source",()=>{queueReviewPreview(p);void pumpReviewPreviews();},"quiet");
+        button(p.preview,"Retry document",()=>{queueReviewPreview(p);void pumpReviewPreviews();},"quiet");
       }
     }
   }
@@ -8678,7 +8852,7 @@ field("research-export").onclick=report(async()=>{
     const a=document.createElement("a");a.href=url;a.download="docsrc-"+selectedCollection+"-corpus.md";
     document.body.append(a);a.click();a.remove();
   }finally{setTimeout(()=>URL.revokeObjectURL(url),1000);}
-  field("status").textContent=data.sources+" sources · "+data.estimated_tokens+" estimated tokens · "+
+  field("status").textContent=data.sources+" documents · "+data.estimated_tokens+" estimated tokens · "+
     (data.omitted_sources===null?data.omitted+" omitted entries":data.omitted_sources+" omitted sources");
 });
 setInterval(async()=>{
@@ -9332,3 +9506,185 @@ field("source-directory-query").oninput=filterSourceDirectory;
 clearableSearch(field("source-directory-query"),filterSourceDirectory);
 for(const id of ["source-directory-category","source-directory-platform","source-directory-status"])
   field(id).onchange=()=>{updateSourceFinderOptions();filterSourceDirectory();};
+
+let splitAuthorChoices=[], splitAuthors=new Set(), splitPreview=null, splitPreviewError="", splitTimer, splitEpoch=0;
+
+function splitAuthorOptions(){
+  const choices=splitAuthorChoices.filter(({key})=>!splitAuthors.has(key));
+  renderAuthorSearchChoices(field("collection-split-author-options"),{
+    authors:choices.map(({key})=>key),
+    author_labels:Object.fromEntries(choices.map(({key,label})=>[key,label])),
+    author_aliases:Object.fromEntries(choices.map(({key,aliases})=>[key,aliases||[]])),
+  },undoScope());
+  const selected=field("collection-split-authors");
+  selected.replaceChildren();
+  for(const key of splitAuthors){
+    const label=splitAuthorChoices.find(author=>author.key===key)?.label||key;
+    const remove=button(selected,label+" ×",()=>{
+      splitAuthors.delete(key);splitAuthorOptions();queueSplitPreview();
+    },"quiet");
+    remove.setAttribute("aria-label","Remove "+label+" from split");
+  }
+}
+
+function quoteSplitArgument(value){return "'"+String(value).replaceAll("'","'\\''")+"'";}
+
+function updateSplitSshCommand(plan){
+  const command=field("collection-split-send"),copy=field("collection-split-copy-send");
+  const status=field("collection-split-ssh-status");
+  field("collection-split-send-output").hidden=!plan;
+  command.value="";
+  copy.disabled=true;
+  status.hidden=true;
+  status.textContent="";
+  if(!plan)return;
+
+  const host=field("collection-split-ssh-host").value.trim();
+  const target=field("collection-split-ssh-root").value;
+  const remoteDoc=field("collection-split-ssh-executable").value;
+  const absolutePath=value=>value.startsWith("/")&&!/[\x00-\x1f\x7f]/.test(value);
+  let problem="";
+  if(host||target||remoteDoc){
+    if(!host||!/^[\x21-\x7e]+$/.test(host)||host.startsWith("-"))
+      problem="Enter an SSH host, alias, or user@host.";
+    else if(!absolutePath(target))problem="Enter an absolute path for the server installation.";
+    else if(remoteDoc&&!absolutePath(remoteDoc))problem="Enter an absolute path to the remote Docsrc executable.";
+  }
+  if(problem){status.textContent=problem;status.hidden=false;return;}
+
+  const quote=quoteSplitArgument;
+  const args=["doc","--installation",quote(plan.state_directory),"transfer","send-split",quote(plan.workspace),
+    host?quote(host):"USER@HOST",target?quote(target):"/absolute/server-root"];
+  if(remoteDoc)args.push("--remote-doc",quote(remoteDoc));
+  command.value=args.join(" ");
+  copy.disabled=false;
+}
+
+function updateSplitCommand(){
+  const serverTransfer=field("collection-split-mode").value==="server";
+  field("collection-split-folder").hidden=serverTransfer;
+  field("collection-split-vault-folder").hidden=!serverTransfer;
+  field("collection-split-server-help").hidden=!serverTransfer;
+  const target=field("collection-split-output").value.trim();
+  const vaultFolder=field("collection-split-vault-name").value.trim();
+  const plan=splitPreview;
+  field("collection-split-vault-name").placeholder=plan?.new_name?plan.vault_folder||"":"";
+  const command=field("collection-split-command"),copy=field("collection-split-copy");
+  let reason="";
+  if(!field("collection-split-name").value.trim())reason="Enter a new collection name.";
+  else if(!plan)reason=splitPreviewError||"Calculating selection…";
+  else if(plan.blockers.length)reason=plan.blockers.join(" · ");
+  else if(!plan.documents)reason="Select at least one document.";
+  else if(!serverTransfer&&!target)reason="Enter a new folder for the split.";
+  else if(!serverTransfer&&!/^(?:\/|~\/)[^\r\n]*[^/\r\n]\/*$/.test(target))
+    reason="Use a full path or a path starting with ~/ and include a new folder name.";
+  field("collection-split-status").textContent=reason;
+  copy.disabled=Boolean(reason);
+  copy.textContent=serverTransfer?"Copy prepare command":"Copy offline split command";
+  field("collection-split-offline").hidden=copy.disabled;
+  updateSplitSshCommand(!copy.disabled&&serverTransfer?plan:null);
+  if(copy.disabled){command.value="";return;}
+  const quote=quoteSplitArgument;
+  const args=["doc","--installation",quote(plan.state_directory),"--collection",quote(plan.collection),
+    "collections","split",serverTransfer?"--server-transfer":quote(target)];
+  if(serverTransfer&&vaultFolder)args.push("--vault-folder",quote(plan.vault_folder));
+  if(!plan.include_native)args.push("--no-native");
+  if(plan.include_legacy)args.push("--include-legacy");
+  args.push("--new-name",quote(plan.new_name));
+  for(const key of plan.authors)args.push("--include-legacy-author",quote(key));
+  args.push("--confirm",quote(plan.digest));
+  if(serverTransfer)args.push("--workspace",quote(plan.workspace));
+  command.value=args.join(" ");
+}
+
+function queueSplitPreview(){
+  clearTimeout(splitTimer);
+  const epoch=++splitEpoch;
+  splitPreview=null;splitPreviewError="";updateSplitCommand();
+  const preview=field("collection-split-preview");
+  preview.setAttribute("aria-busy","true");
+  splitTimer=setTimeout(async()=>{
+    try{
+      const plan=await call("/api/v2/collection-split/preview",{
+        include_native:field("collection-split-native").checked,
+        include_legacy:field("collection-split-legacy").checked,
+        authors:[...splitAuthors],
+        new_name:field("collection-split-name").value.trim()||null,
+        server_transfer:field("collection-split-mode").value==="server",
+        vault_folder:field("collection-split-mode").value==="server"
+          ? field("collection-split-vault-name").value.trim()||null : null,
+      });
+      if(epoch!==splitEpoch)return;
+      splitPreview=plan;
+      splitAuthorChoices=plan.legacy_authors;splitAuthorOptions();
+      preview.replaceChildren();
+      detailList(preview,[...(plan.new_name?[["Collection name",plan.display_name]]:[]),
+        ...(plan.new_name&&plan.vault_folder?[["Server vault folder","library/"+plan.vault_folder+"/"]]:[]),
+        ["Documents in split",formatNumber(plan.documents)],
+        ["Legacy documents included",formatNumber(plan.legacy_documents)],
+        ["Documents only in archive",formatNumber(plan.archive_only_documents)],
+        ["Semantically indexed",formatNumber(plan.indexed)],
+        ["Semantic tag definitions",formatNumber(plan.semantic_tags)],["Manual tag paths",formatNumber(plan.manual_tags)],
+        ["Staging inbox",formatNumber(plan.staging_inbox)],["Staging set aside",formatNumber(plan.staging_set_aside)],
+        [plan.server_transfer?"Pending consumer deliveries in archive":"Pending consumer deliveries",
+          formatNumber(plan.server_transfer?plan.archive_pending_deliveries:plan.pending_deliveries)],
+        ["Admission audit records",formatNumber(plan.audit_records)],
+        ["Configured sources",formatNumber(plan.sources)],["Registered library files",formatBytes(plan.library_bytes)]]);
+      updateSplitCommand();
+    }catch(error){
+      if(epoch!==splitEpoch)return;
+      preview.replaceChildren();splitPreview=null;splitPreviewError=error.message;updateSplitCommand();
+    }finally{
+      if(epoch===splitEpoch)preview.setAttribute("aria-busy","false");
+    }
+  },200);
+}
+
+field("collection-split-open").onclick=()=>{
+  field("collection-split-source").textContent="Source collection · "+collectionLabel(selectedCollection);
+  field("collection-split-dialog").showModal();
+  queueSplitPreview();
+};
+field("collection-split-close").onclick=()=>field("collection-split-dialog").close();
+field("collection-split-dialog").addEventListener("close",()=>{
+  splitEpoch++;clearTimeout(splitTimer);splitPreview=null;
+  field("collection-split-preview").replaceChildren();updateSplitCommand();
+});
+async function copySplitCommand(input){
+  try{
+    if(navigator.clipboard?.writeText){
+      await navigator.clipboard.writeText(input.value);
+      field("collection-split-status").textContent="Command copied.";
+      return;
+    }
+  }catch{}
+  input.focus();input.select();
+  field("collection-split-status").textContent="Command selected. Copy it using your keyboard or browser menu.";
+}
+field("collection-split-copy").onclick=()=>copySplitCommand(field("collection-split-command"));
+field("collection-split-copy-send").onclick=()=>copySplitCommand(field("collection-split-send"));
+for(const id of ["collection-split-ssh-host","collection-split-ssh-root","collection-split-ssh-executable"])
+  field(id).oninput=updateSplitCommand;
+field("collection-split-output").oninput=updateSplitCommand;
+field("collection-split-vault-name").oninput=queueSplitPreview;
+field("collection-split-mode").onchange=queueSplitPreview;
+field("collection-split-name").oninput=queueSplitPreview;
+function addSplitAuthor(showError=false){
+  const input=field("collection-split-author"),author=searchAuthor(input.id,input.value,{knownOnly:true});
+  if(!author){
+    if(showError&&input.value.trim())field("collection-split-status").textContent="Choose a legacy author from the suggestions.";
+    return;
+  }
+  if(splitAuthors.size>=32){
+    field("collection-split-status").textContent="Up to 32 legacy authors can be selected.";
+    return;
+  }
+  splitAuthors.add(author);
+  input.value="";
+  splitAuthorOptions();queueSplitPreview();
+}
+field("collection-split-author").onchange=()=>addSplitAuthor();
+field("collection-split-author").onkeydown=event=>{
+  if(event.key==="Enter"){event.preventDefault();addSplitAuthor(true);}
+};
+field("collection-split-native").onchange=field("collection-split-legacy").onchange=queueSplitPreview;

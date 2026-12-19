@@ -4,7 +4,6 @@
 <main id="app">
 <div class="login-brand" id="login-brand"><span class="brand-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3h9l4 4v14H6z M14 3v5h5 M9 12h7 M9 16h7"/></svg></span><div><h1>Docsrc</h1><span class="muted">Personal research workspace</span></div></div>
 <p id="lan-warning" class="connection-warning" hidden>Private LAN HTTP is unencrypted. Only connect on a trusted network; do not expose this service to the internet.</p>
-<p id="trusted-warning" class="connection-warning" hidden>Authentication disabled: every reachable private-network peer has full access.</p>
 <form id="connect" class="card login-card" hidden><h2>Connect to your workspace</h2><label>Access token <input id="token" type="password" required autocomplete="off"></label><button class="primary">Connect</button></form>
 <section id="reconnect-card" class="card login-card" hidden><h2>Workspace connection</h2><p id="reconnect-message" role="status"></p><button id="reconnect" type="button" class="primary">Retry connection</button></section>
 <div id="notification-dock" role="region" aria-label="Notifications"><div id="notification-scroll" role="group" aria-label="Notification list" tabindex="-1"><div id="notification-stack"><div id="undo-actions" aria-label="Pending actions"></div>
@@ -13,7 +12,8 @@
 <div id="notification-pages" hidden><button id="notifications-earlier" type="button" class="quiet" aria-controls="notification-scroll">Earlier notifications</button><button id="notifications-later" type="button" class="quiet" aria-controls="notification-scroll">More notifications</button></div></div>
 <section id="dashboard" hidden>
 <aside class="sidebar">
-<div class="brand"><span class="brand-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3h9l4 4v14H6z M14 3v5h5 M9 12h7 M9 16h7"/></svg></span><div><strong>Docsrc</strong><span>Research workspace</span></div></div>
+<div class="brand"><span class="brand-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3h9l4 4v14H6z M14 3v5h5 M9 12h7 M9 16h7"/></svg></span><div><strong>Docsrc</strong><span>Research workspace</span></div>
+<p id="trusted-warning" class="sidebar-notice" title="Anyone who can reach this dashboard has full access." hidden>Full access without sign-in</p></div>
 <nav id="dashboard-nav" aria-label="Dashboard sections">
 <span class="nav-group">Workspace</span>
 <button type="button" data-panel="overview-page" aria-pressed="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z"/></svg><span>Overview</span></button>
@@ -72,7 +72,7 @@
 <button type="button" data-stage-view="filtered" aria-pressed="false">Set aside</button>
 <button type="button" data-stage-view="all" aria-pressed="false">All</button>
 <button type="button" data-stage-view="audit" aria-pressed="false">Classifier audit</button>
-</div><label id="classifier-audit-window" hidden>Period <select id="classifier-audit-days"><option value="1">Last 24 hours</option><option value="7">Last 7 days</option><option value="14">Last 14 days</option><option value="30">Last 30 days</option><option value="">All retained</option></select></label><label id="classifier-audit-outcome-field" hidden>Outcome <select id="classifier-audit-outcome"><option value="all">All outcomes</option><option value="saved_only">Saved only</option><option value="delivered_only">Delivered only</option><option value="saved_and_delivered">Saved &amp; delivered</option><option value="pending">Delivery pending</option><option value="rejected">Set aside / discarded</option><option value="archival_review">Archival review requested</option><option value="undelivered">Expired / cancelled delivery</option><option value="no_offers">No delivery offers</option><option value="corrected">Corrected</option></select></label><button type="button" id="stage-refresh" class="quiet">Refresh</button><span id="staging-capacity" class="muted"></span>
+</div><label id="classifier-audit-window" hidden>Period <select id="classifier-audit-days"><option value="1">Last 24 hours</option><option value="7">Last 7 days</option><option value="14">Last 14 days</option><option value="30">Last 30 days</option><option value="">All retained</option></select></label><label id="classifier-audit-outcome-field" hidden>Outcome <select id="classifier-audit-outcome"><option value="all">All outcomes</option><option value="saved_only">Saved only</option><option value="delivered_only">Delivered only</option><option value="saved_and_delivered">Saved &amp; delivered</option><option value="pending">Delivery pending</option><option value="waiting">Waiting for consumer</option><option value="rejected">Set aside / discarded</option><option value="archival_review">Archival review requested</option><option value="undelivered">Expired / cancelled delivery</option><option value="no_offers">No delivery offers</option><option value="corrected">Corrected</option></select></label><button type="button" id="stage-refresh" class="quiet">Refresh</button><span id="staging-capacity" class="muted"></span>
 <div class="staging-search toolbar filter-form">
 <label>Keyword <input id="stage-keyword" maxlength="200" placeholder="Title, URL, tag or post text"></label>
 <label>Author <input id="stage-author" maxlength="200" list="stage-author-options" placeholder="Name or @handle" autocomplete="off"></label>
@@ -308,7 +308,7 @@
 <p id="source-directory-count" role="status" class="muted"></p>
 <div id="source-directory-list"></div>
 </section>
-<section id="connectors-page" class="dashboard-page" hidden><div class="page-heading"><div><p class="eyebrow">Automation</p><h2>Source connectors</h2><p class="muted">Configure recurring source discovery and ingestion.</p></div><button id="connector-new" class="primary" type="button" disabled>New connector</button></div>
+<section id="connectors-page" class="dashboard-page" hidden><div class="page-heading"><div><p class="eyebrow">Automation</p><h2>Source connectors</h2><p class="muted">Configure recurring monitoring and document ingestion.</p></div><button id="connector-new" class="primary" type="button" disabled>New connector</button></div>
 <div id="connector-navigation" hidden>
 <div id="connector-tabs" class="stage-tabs" role="tablist" aria-label="Connector providers"></div>
 <div class="connector-finder">
@@ -337,6 +337,10 @@
 <div class="toolbar"><button class="primary" type="submit">Create subscription</button></div>
 </form>
 <div id="consumer-list" class="rows"></div>
+<section id="consumer-waiting" class="card" aria-labelledby="consumer-waiting-title">
+<h3 id="consumer-waiting-title">Waiting for consumer</h3>
+<div id="consumer-waiting-results"></div>
+</section>
 <section id="consumer-audit" class="card" aria-labelledby="consumer-audit-title">
 <h3 id="consumer-audit-title">Consumer audit</h3>
 <form id="consumer-audit-filters" class="toolbar">
@@ -352,6 +356,86 @@
 <label>Keep automatically filtered/uncertain posts (days; blank disables expiry) <input id="recovery-ttl" type="number" min="1" max="365"></label>
 <div class="toolbar"><button type="submit">Save retention settings</button></div></form></section>
 <section id="settings-page" class="dashboard-page" hidden><p class="eyebrow">Administration</p><h2>Settings</h2><div id="settings" class="card"></div>
+<section class="card" aria-labelledby="settings-collections-title">
+<div class="panel-heading"><h3 id="settings-collections-title">Collections</h3>
+<div class="toolbar">
+<button type="button" id="collection-rename-open" aria-haspopup="dialog">Rename collection</button>
+<button type="button" id="collection-split-open" aria-haspopup="dialog">Split collection</button>
+</div></div>
+</section>
+<dialog id="collection-rename-dialog" class="classification-example-dialog" aria-labelledby="collection-rename-title">
+<h3 id="collection-rename-title">Rename collection</h3>
+<p class="muted">Collection ID <code id="collection-rename-id"></code></p>
+<form id="collection-rename-form">
+<label>Collection display name <input id="collection-rename-name" type="text" maxlength="128" required></label>
+<p id="collection-rename-status" class="muted" role="status"></p>
+<div class="panel-actions">
+<button type="button" id="collection-rename-close">Cancel</button>
+<button type="submit" id="collection-rename-save" class="primary" disabled>Save name</button>
+</div>
+</form>
+</dialog>
+<dialog id="collection-split-dialog" class="classification-example-dialog" aria-labelledby="collection-split-title">
+<h3 id="collection-split-title">Split collection</h3>
+<p id="collection-split-source" class="muted"></p>
+<div class="form-grid">
+<label class="form-wide">New collection name <input id="collection-split-name" type="text" maxlength="128" required></label>
+<div class="form-wide">
+<label for="collection-split-mode">Split output</label>
+<select id="collection-split-mode">
+<option value="server">Server transfer bundle</option>
+<option value="standalone">Standalone local copy</option>
+</select>
+</div>
+<div id="collection-split-vault-folder" class="form-wide">
+<label>Server vault folder (optional) <input id="collection-split-vault-name" type="text" maxlength="64" aria-describedby="collection-split-vault-help" autocapitalize="none" spellcheck="false"></label>
+<p id="collection-split-vault-help" class="muted">Leave blank to use the collection name as a folder name, such as <code>library/finance/</code> for Finance.</p>
+</div>
+<div id="collection-split-folder" class="form-wide" hidden>
+<label>New folder for the split <input id="collection-split-output" type="text" placeholder="~/Documents/research-split" aria-describedby="collection-split-output-help"></label>
+<p id="collection-split-output-help" class="muted">Enter the full path to a new folder, such as <code>~/Documents/research-split</code>. Leave that folder uncreated. Docsrc creates it with <code>library/</code> for the vault and <code>state/</code> for the database and private state.</p>
+</div>
+<fieldset class="form-wide">
+<legend>Include documents</legend>
+<label class="consumer-check"><input id="collection-split-native" type="checkbox" checked> Acquired through Docsrc</label>
+<label class="consumer-check"><input id="collection-split-legacy" type="checkbox"> All legacy imports</label>
+</fieldset>
+<label class="form-wide">Add a legacy author <input id="collection-split-author" list="collection-split-author-options" maxlength="512" autocomplete="off" placeholder="Name, alias or @handle"></label>
+<datalist id="collection-split-author-options"></datalist>
+<div id="collection-split-authors" class="toolbar form-wide" aria-label="Included legacy authors"></div>
+</div>
+<div id="collection-split-preview"></div>
+<section class="collection-split-step" aria-labelledby="collection-split-prepare-title">
+<h4 id="collection-split-prepare-title">1. Prepare the split</h4>
+<p>Stop the source Docsrc service, then run the prepare command on this computer. Keep the source offline as your archive when the server takes over.</p>
+<label id="collection-split-offline" hidden>Prepare command <textarea id="collection-split-command" rows="4" readonly></textarea></label>
+<div class="panel-actions">
+<button type="button" id="collection-split-copy" class="primary" aria-describedby="collection-split-status" disabled>Copy prepare command</button>
+</div>
+</section>
+<section id="collection-split-server-help" class="collection-split-step" aria-labelledby="collection-split-send-title" hidden>
+<h4 id="collection-split-send-title">2. Transfer to the server</h4>
+<p>Once preparation reports <code>ready</code>, run the SSH command on this computer to copy, import, and activate the collection. Leave SSH details blank to copy a template.</p>
+<div id="collection-split-ssh-details" class="form-grid">
+<label>SSH host or alias <input id="collection-split-ssh-host" type="text" placeholder="user@server or an SSH alias" autocapitalize="off" autocomplete="off" spellcheck="false"></label>
+<label>Server installation path <input id="collection-split-ssh-root" type="text" placeholder="/absolute/server-root" autocapitalize="off" autocomplete="off" spellcheck="false"></label>
+<label class="form-wide">Remote Docsrc executable (optional) <input id="collection-split-ssh-executable" type="text" placeholder="/absolute/path/to/doc" aria-describedby="collection-split-ssh-executable-help" autocapitalize="off" autocomplete="off" spellcheck="false"></label>
+<small id="collection-split-ssh-executable-help" class="form-wide muted">If SSH cannot find <code>doc</code>, enter the path shown by <code>command -v doc</code> in a terminal on the server.</small>
+</div>
+<label id="collection-split-send-output" hidden>SSH command <textarea id="collection-split-send" rows="3" readonly></textarea></label>
+<p id="collection-split-ssh-status" class="muted" role="status" hidden></p>
+<div class="panel-actions">
+<button type="button" id="collection-split-copy-send" class="primary" aria-describedby="collection-split-ssh-status collection-split-status" disabled>Copy SSH command</button>
+</div>
+</section>
+<div class="collection-split-footer">
+<p id="collection-split-status" class="muted" role="status"></p>
+<div class="panel-actions">
+<button type="button" id="collection-split-close">Close</button>
+</div>
+</div>
+</dialog>
+
 <div class="settings-grid"><section class="card"><h3>ChatGPT subscription</h3>
 <form id="gpt-subscription-form" class="form-grid">
 <label>Plan <select id="gpt-subscription"><option value="plus">Plus</option><option value="pro100">Pro 100</option><option value="pro200">Pro 200</option><option value="pro500">Pro 500</option><option value="other">Other / unknown</option></select></label>

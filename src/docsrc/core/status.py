@@ -61,8 +61,8 @@ def status(library: Library, actor: Actor, collection: str = "reference") -> dic
     transfer=db.execute("SELECT state,transfer_id FROM collection_transfers WHERE collection=?",(collection,)).fetchone()
     return {"installation_id": installation.id, "library": str(installation.library), "collection":collection,
           "transfer":dict(transfer) if transfer else None,
-          "sources": count("SELECT count(*) FROM documents WHERE collection=? AND visibility='active'"),
-          "withdrawn_sources": count("SELECT count(*) FROM documents WHERE collection=? AND visibility='withdrawn'"),
+          "documents": count("SELECT count(*) FROM documents WHERE collection=? AND visibility='active'"),
+          "withdrawn_documents": count("SELECT count(*) FROM documents WHERE collection=? AND visibility='withdrawn'"),
           "pending_deletions": deletions,
           "versions": count("SELECT count(*) FROM versions v JOIN documents s ON s.id=v.document_id WHERE s.collection=?"),
           "pending_saves": pending, "pending_save_cleanup": cleanup, "pending_acquisition_groups": groups,
@@ -77,6 +77,8 @@ def status(library: Library, actor: Actor, collection: str = "reference") -> dic
           "pending_reviews": reviews, "pending_semantic_note_intents": semantic_intents,
           "consumer_subscriptions": count("SELECT count(*) FROM consumer_subscriptions WHERE collection=? AND state<>'revoked'"),
           "pending_deliveries": count("SELECT count(*) FROM consumer_deliveries WHERE collection=? AND state IN ('pending','leased')"),
+          "waiting_for_consumer": count("SELECT count(*) FROM delivery_waiting WHERE collection=?"),
+          "waiting_for_consumer_in_staging": count("SELECT count(*) FROM delivery_waiting_staged WHERE collection=?"),
           "acknowledged_deliveries": count("SELECT count(*) FROM consumer_deliveries WHERE collection=? AND state='acked'"),
           "recovery_required": pending + cleanup + groups + deletions + batches + reviews + stage_cleanup + semantic_intents + transient_cleanup + independent_reviews > 0}
 

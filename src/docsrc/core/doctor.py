@@ -10,6 +10,7 @@ import shutil
 import stat
 
 from .catalog import Catalog
+from .collections import storage_key
 from .commands import Actor, CoreError
 from .filesystem import managed_path, read_regular, verify
 from .library import Library
@@ -88,7 +89,8 @@ def doctor(library: Library, actor: Actor, collection: str, *, deep: bool = Fals
     health = status(library, actor, collection)
     db = library.db
     root = library.installation.library
-    scope = (PurePosixPath(collection), PurePosixPath(".docsrc/assets") / collection)
+    key = storage_key(db, collection)
+    scope = (PurePosixPath(key), PurePosixPath(".docsrc/assets") / key)
     limit = MAX_FINDINGS if all_findings else 100
     findings: list[dict] = []
     counts: Counter = Counter()
@@ -227,7 +229,7 @@ def doctor(library: Library, actor: Actor, collection: str, *, deep: bool = Fals
                     if reason is not None:
                         ignored[reason] += 1
                         continue
-                    if stat.S_ISREG(info.st_mode) and author_view_root(collection,PurePosixPath(path)) is not None:
+                    if stat.S_ISREG(info.st_mode) and author_view_root(key,PurePosixPath(path)) is not None:
                         try:
                             copy=conflict_copy(library,collection,path,view_entries)
                         except (CoreError,OSError,ValueError):

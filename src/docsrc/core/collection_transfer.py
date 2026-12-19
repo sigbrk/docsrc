@@ -23,11 +23,13 @@ from typing import Iterator
 from uuid import uuid4
 
 from .catalog import Catalog
-from .collections import local_collection_actor, validate_collection_id
+from .collections import local_collection_actor, storage_key, storage_keys, validate_collection_id
 from .commands import Conflict, CoreError, IntegrityError
 from .deletion import _blockers, _stage_entries
 from .filesystem import checked_dir, fsync_dir, managed_path, read_regular, verify, write_new
-from .installation import Installation, connect, ensure_separate, marker_bytes, normalized_root, prevent_nested_libraries
+from .installation import (
+    Installation, connect, ensure_separate, marker_bytes, normalized_root, open_read_snapshot, prevent_nested_libraries,
+)
 from .library import Library
 from .models import fingerprint
 from .schema import SCHEMA, SCHEMA_VERSION
@@ -40,7 +42,7 @@ DIGEST = re.compile(r"[0-9a-f]{64}")
 # Explicit ownership rules, including children whose scope is indirect.
 # Every new authoritative table must be classified before export can run.
 DIRECT = (
-    "collection_lineage", "documents", "document_aliases", "path_tag_vocabulary",
+    "collection_names", "collection_storage", "collection_lineage", "documents", "document_aliases", "path_tag_vocabulary",
     "export_checkpoints", "requests", "acquisition_requests",
     "acquisition_groups", "observations", "observation_artifacts",
     "staging_limits", "stage_payloads", "stage_candidates", "stage_requests",
@@ -57,6 +59,7 @@ DIRECT = (
     "admission_settings", "admission_runs", "admission_decisions", "admission_audit", "admission_delivery_blocks",
     "delivery_ext_assessments", "delivery_ext_offers", "delivery_ext_archived",
     "delivery_ext_transients", "delivery_ext_retention", "delivery_ext_reviews", "delivery_ext_intakes",
+    "delivery_waiting", "delivery_waiting_limits", "delivery_waiting_staged",
 )
 SCOPE = {
     "collections": "id=?",
@@ -120,20 +123,10 @@ def _row_manifest(db: sqlite3.Connection, collection: str) -> dict:
     return result
 
 
-def _check_quiescent(db: sqlite3.Connection, collection: str) -> list[str]:
+def _check_quiescent(db: sqlite3.Connection, collection: str, *, require_paused: bool = True,
+                     copy_subscriptions: bool = True, check_connector_leases: bool = True) -> list[str]:
     # Additional blockers beyond the existing lifecycle checks.
     checks = [
-        ("SELECT 1 FROM connector_instances WHERE collection=? AND enabled=1",
-         "pause all collection connectors before transfer"),
-        ("""SELECT 1 FROM connector_runtime r JOIN connector_instances i ON i.id=r.instance_id
-            WHERE i.collection=? AND r.lease_until IS NOT NULL""",
-         "connector lease must be cleared"),
-        ("SELECT 1 FROM consumer_subscriptions WHERE collection=? AND state='active'",
-         "pause all consumer subscriptions before transfer"),
-        ("SELECT 1 FROM consumer_deliveries WHERE collection=? AND state='leased'",
-         "clear consumer leases before transfer"),
-        ("SELECT 1 FROM semantic_schedules WHERE collection=? AND enabled=1",
-         "pause automatic semantic indexing before transfer"),
         ("SELECT 1 FROM semantic_jobs WHERE collection=? AND state='running'",
          "settle running semantic batch before transfer"),
         ("SELECT 1 FROM delivery_ext_reviews WHERE collection=? AND completed_at IS NULL",
@@ -147,10 +140,27 @@ def _check_quiescent(db: sqlite3.Connection, collection: str) -> list[str]:
         ("SELECT 1 FROM documents WHERE collection=? AND visibility='deleting'",
          "unfinished source deletion"),
     ]
+    if copy_subscriptions:
+        checks.insert(0, ("SELECT 1 FROM consumer_deliveries WHERE collection=? AND state='leased'",
+                          "clear consumer leases before transfer"))
+    if check_connector_leases:
+        checks.insert(0, ("""SELECT 1 FROM connector_runtime r JOIN connector_instances i ON i.id=r.instance_id
+                              WHERE i.collection=? AND r.lease_until IS NOT NULL""",
+                          "connector lease must be cleared"))
+    if require_paused:
+        checks[:0] = [
+            ("SELECT 1 FROM connector_instances WHERE collection=? AND enabled=1",
+             "pause all collection connectors before transfer"),
+            ("SELECT 1 FROM consumer_subscriptions WHERE collection=? AND state='active'",
+             "pause all consumer subscriptions before transfer"),
+            ("SELECT 1 FROM semantic_schedules WHERE collection=? AND enabled=1",
+             "pause automatic semantic indexing before transfer"),
+        ]
     return [message for sql, message in checks if db.execute(sql, (collection,)).fetchone()]
 
 
-def _owned_files(db: sqlite3.Connection, collection: str, roots: dict[str, Path] | None = None) -> tuple[list[dict], list[str]]:
+def _owned_files(db: sqlite3.Connection, collection: str, roots: dict[str, Path] | None = None, *,
+                 settings_collection: str | None = None) -> tuple[list[dict], list[str]]:
     """Registry-owned files, plus collection settings when actual roots exist.
 
     Offline checkpoint registry verification can reconstruct the database
@@ -159,6 +169,7 @@ def _owned_files(db: sqlite3.Connection, collection: str, roots: dict[str, Path]
     """
     entries: dict[tuple[str, str], dict] = {}
     stage_dirs: list[str] = []
+    key = storage_key(db, collection)
 
     def add(root: str, path: str, sha256: str, size: int) -> None:
         parts = PurePosixPath(path).parts
@@ -167,14 +178,14 @@ def _owned_files(db: sqlite3.Connection, collection: str, roots: dict[str, Path]
                 any(p in {".", ".."} for p in parts) or
                 not DIGEST.fullmatch(sha256) or type(size) is not int or size < 0):
             raise IntegrityError("invalid transfer file manifest")
-        if root == "library" and not (parts[0] == collection or
-                parts[:3] == (".docsrc", "assets", collection)):
+        if root == "library" and not (parts[0] == key or
+                parts[:3] == (".docsrc", "assets", key)):
             raise IntegrityError("artifact path crosses collection boundary")
         entry = {"root": root, "path": path, "sha256": sha256, "size": size}
-        key = (root, path)
-        if key in entries and entries[key] != entry:
+        location = (root, path)
+        if location in entries and entries[location] != entry:
             raise IntegrityError("conflicting transfer artifact ownership")
-        entries[key] = entry
+        entries[location] = entry
 
     for table in ("artifacts", "observation_artifacts"):
         for row in _rows(db, table, collection):
@@ -185,7 +196,7 @@ def _owned_files(db: sqlite3.Connection, collection: str, roots: dict[str, Path]
             WHERE s.collection=? AND s.id=? AND s.visibility='active'
             AND a.version_id=? AND a.role='markdown' AND a.name='document.md'""",
             (collection,row["document_id"],row["version_id"])).fetchone()
-        if (("library",row["path"]) in entries or not visible.parts or visible.parts[0]!=collection
+        if (("library",row["path"]) in entries or not visible.parts or visible.parts[0]!=key
                 or visible.name.startswith(".") or visible.suffix.lower()!=".md" or accepted is None
                 or accepted["path"]!=visible.with_name(".version-"+row["version_id"]+".md").as_posix()):
             raise IntegrityError("invalid semantic projection ownership in collection")
@@ -232,14 +243,15 @@ def _owned_files(db: sqlite3.Connection, collection: str, roots: dict[str, Path]
         # Explicit collection settings are authoritative portable state.
         from .staging import overflow_policy, overflow_policy_path
         from .author_aliases import load_rules, rule_path, LIMIT as AUTHOR_RULE_LIMIT
-        policy=overflow_policy_path(roots["state"],collection)
+        settings_id = settings_collection if settings_collection is not None else collection
+        policy=overflow_policy_path(roots["state"],settings_id)
         if os.path.lexists(policy):
-            overflow_policy(roots["state"],collection)
+            overflow_policy(roots["state"],settings_id)
             data=read_regular(policy,1024)
             add("state",policy.name,hashlib.sha256(data).hexdigest(),len(data))
-        rules=rule_path(roots["state"],collection)
+        rules=rule_path(roots["state"],settings_id)
         if os.path.lexists(rules):
-            load_rules(roots["state"],collection)
+            load_rules(roots["state"],settings_id)
             data=read_regular(rules,AUTHOR_RULE_LIMIT)
             add("state",rules.name,hashlib.sha256(data).hexdigest(),len(data))
     return [entries[key] for key in sorted(entries)], sorted(stage_dirs)
@@ -304,6 +316,7 @@ def _check_registry(db: sqlite3.Connection) -> None:
     if db.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
         raise CoreError("unsupported collection bundle schema")
     _check_tables(db)
+    storage_keys(db)
     if [r[0] for r in db.execute("PRAGMA integrity_check")] != ["ok"]:
         raise IntegrityError("transfer registry integrity check failed")
     if db.execute("PRAGMA foreign_key_check").fetchone():
@@ -328,14 +341,17 @@ def _registry_digest(path: Path) -> dict:
     return {"sha256": digest.hexdigest(), "size": size}
 
 
-def _copy_files(source: dict[str, Path], target: dict[str, Path], snapshot: dict) -> None:
+def _copy_files(source: dict[str, Path], target: dict[str, Path], snapshot: dict, *,
+                destination_paths: dict[tuple[str, str], str] | None = None) -> None:
+    paths = destination_paths or {}
     for root in target.values():
         checked_dir(root)
     for directory in snapshot["stage_directories"]:
         checked_dir(_file(target["state"], directory, create=True), create=True)
     for entry in snapshot["files"]:
         data = verify(_file(source[entry["root"]], entry["path"]), entry["sha256"], entry["size"])
-        path = _file(target[entry["root"]], entry["path"], create=True)
+        relative = paths.get((entry["root"], entry["path"]), entry["path"])
+        path = _file(target[entry["root"]], relative, create=True)
         write_new(path, data)
         verify(path, entry["sha256"], entry["size"])
 
@@ -474,10 +490,16 @@ def _handoff(manifest: dict, target_id: str) -> dict:
         "target_installation": target_id}
 
 
+def _import_result(target: Path, handoff: dict) -> dict:
+    return {"status": "incoming", "state": str(target / "state"), "library": str(target / "library"),
+            "handoff": handoff}
+
+
 def import_transfer(bundle: Path, target: Path) -> dict:
     bundle, target = normalized_root(bundle), normalized_root(target)
     ensure_separate(bundle, target)
-    if os.path.lexists(target):
+    existing = os.path.lexists(target)
+    if existing and not (target / "state" / "registry.sqlite3").is_file():
         raise Conflict("collection import requires a nonexistent target root")
     checked_dir(target.parent)
     for parent in target.parents:
@@ -485,6 +507,18 @@ def import_transfer(bundle: Path, target: Path) -> dict:
             raise Conflict("target cannot be inside an existing installation or managed library")
     with _open_bundle(bundle) as (source, manifest):
         collection = manifest["collection"]
+        if existing:
+            # Recover the exact handoff if publication succeeded but its receipt was lost.
+            with open_read_snapshot(target / "state") as (installation, db):
+                row = _state(db, collection)
+                if installation.library != target / "library" or row is None or row["state"] != "incoming":
+                    raise Conflict("target already exists and is not an incoming copy of this transfer")
+                handoff = _handoff(manifest, installation.id)
+                _matching_handoff(row, handoff)
+                roots = {"state": installation.state, "library": installation.library}
+                if _snapshot(db, collection, roots)["snapshot_digest"] != manifest["snapshot_digest"]:
+                    raise IntegrityError("imported snapshot changed; cannot recover the handoff")
+                return _import_result(target, handoff)
         id = uuid4().hex
         # Build an isolated tree, then publish the complete installation
         # with one rename. Until publication it cannot be used as a service.
@@ -493,7 +527,7 @@ def import_transfer(bundle: Path, target: Path) -> dict:
             state, library = temporary / "state", temporary / "library"
             for root in (state, library):
                 checked_dir(root, create=True)
-            for directory in (state / "work", state / "staging", library / ".docsrc", library / collection):
+            for directory in (state / "work", state / "staging", library / ".docsrc", library / storage_key(source, collection)):
                 checked_dir(directory, create=True)
             prevent_nested_libraries(library)
             installation = Installation(id, state, library)
@@ -524,8 +558,7 @@ def import_transfer(bundle: Path, target: Path) -> dict:
             if temporary.exists():
                 shutil.rmtree(temporary)
                 fsync_dir(temporary.parent)
-    return {"status": "incoming", "state": str(target / "state"), "library": str(target / "library"),
-            "handoff": _handoff(manifest, id)}
+    return _import_result(target, _handoff(manifest, id))
 
 
 def _matching_handoff(row, handoff: dict) -> None:

@@ -13,6 +13,7 @@ import sqlite3
 from typing import Any
 from uuid import uuid4
 
+from .collections import storage_key
 from .commands import Actor, Conflict, CoreError, IntegrityError, IntakeRequest, Receipt
 from .filesystem import (
     MAX_ARTIFACT_BYTES, MAX_MANAGED_BYTES, MAX_PACKET_BYTES, checked_dir,
@@ -28,15 +29,15 @@ from .retention import require_active, require_identity, require_request, requir
 MARKDOWN_ROLE = "markdown"
 
 
-def legacy_owned_path(collection: str, path: str) -> bool:
+def legacy_owned_path(key: str, path: str) -> bool:
     """A migrated collection file, never private legacy state or user notes."""
     rel=PurePosixPath(path)
-    return (collection=="reference" and not rel.is_absolute() and rel.as_posix()==path
-            and len(rel.parts)>=3 and rel.parts[0]==collection and ".." not in rel.parts
+    return (not rel.is_absolute() and rel.as_posix()==path
+            and len(rel.parts)>=3 and rel.parts[0]==key and ".." not in rel.parts
             and not any(x.startswith(".") for x in rel.parts[1:-1])
             and not any(ord(c)<32 or ord(c)==127 or c=="\\" for c in path)
             and rel.parts[1] in {"tweets","books","documents","clippings","images","websites","transcripts"}
-            and rel.parts[:3]!=("reference","tweets","authors"))
+            and rel.parts[1:3]!=("tweets","authors"))
 
 
 @dataclass(frozen=True)
@@ -300,7 +301,7 @@ class Library:
         return verify(self._path(row["path"]), row["sha256"], row["size"])
 
     def _adopt_asset(self, collection: str, asset: Artifact, path: str) -> tuple[str,bool]:
-        if not legacy_owned_path(collection,path):
+        if not legacy_owned_path(storage_key(self.db, collection),path):
             raise Conflict("legacy attachment is outside the adopted collection")
         owners=self.db.execute("""SELECT a.role,a.sha256,a.size,s.collection
             FROM artifacts a JOIN versions v ON v.id=a.version_id JOIN documents s ON s.id=v.document_id
@@ -314,7 +315,7 @@ class Library:
         return path,True
 
     def _new_note_path(self, collection: str, kind: str, packet: DocumentPacket, document_id: str) -> str:
-        directory = note_directory(collection, kind, packet)
+        directory = note_directory(storage_key(self.db, collection), kind, packet)
         stem = note_stem(packet, kind)
         for name in (stem + ".md", stem + " - " + document_id[:12] + ".md",
                      stem + " - " + document_id + ".md"):
@@ -334,9 +335,10 @@ class Library:
         # An in-place adoption must leave the complete legacy reference tree
         # byte-for-byte unchanged, even when evidence has to be recovered
         # from external roots. Its additional closure remains private.
-        directory = asset_directory(collection, kind, asset)
+        key = storage_key(self.db, collection)
+        directory = asset_directory(key, kind, asset)
         digest, size = asset.digest, len(asset.data)
-        path = (f".docsrc/assets/{collection}/{artifact_storage_name(asset)}" if adoption
+        path = (f".docsrc/assets/{key}/{artifact_storage_name(asset)}" if adoption
                 else f"{directory}/{asset_name(asset)}")
         # Preserve registered originals/attachments of this source, including
         # adopted or earlier native paths. For new sources, share exact bytes
@@ -350,9 +352,9 @@ class Library:
             for row in reused:
                 candidate = row["path"]
                 if row["document_id"] == document_id or str(PurePosixPath(candidate).parent) == directory:
-                    if (legacy_owned_path(collection, candidate)
-                            or native_asset_path(collection, candidate, digest)
-                            or candidate == f".docsrc/assets/{collection}/{artifact_storage_name(asset)}"):
+                    if (legacy_owned_path(key, candidate)
+                            or native_asset_path(key, candidate, digest)
+                            or candidate == f".docsrc/assets/{key}/{artifact_storage_name(asset)}"):
                         path = candidate
                         break
         owners = self.db.execute(
@@ -390,9 +392,9 @@ class Library:
         content_key = packet_fingerprint(packet)
         adoption_binding=None
         if adoption is not None:
-            if (not actor.can_manage_identity or actor.id!="local-owner" or request.resave_of is not None
+            if (not actor.can_manage_identity or actor.id!="local-owner" or request.collection!="reference" or request.resave_of is not None
                     or acquisition_binding is not None or not packet.provenance.producer.startswith("legacy-ingest-")
-                    or not legacy_owned_path(request.collection,adoption.markdown_path)
+                    or not legacy_owned_path(storage_key(self.db, request.collection),adoption.markdown_path)
                     or PurePosixPath(adoption.markdown_path).suffix.lower()!=".md"
                     or not adoption.markdown or packet.observation_assets):
                 raise CoreError("in-place adoption requires an authorized local legacy packet")
@@ -641,7 +643,7 @@ class Library:
             if entry.get("adopt_existing"):
                 # A legacy file is never created or replaced by adoption
                 # recovery. A vanished or modified original blocks recovery.
-                if not legacy_owned_path(plan["collection"],entry["path"]):
+                if not legacy_owned_path(storage_key(self.db, plan["collection"]),entry["path"]):
                     raise IntegrityError("invalid adopted file in durable save intent")
                 verify(target,entry["sha256"],entry["size"])
             elif not os.path.lexists(target):
@@ -738,8 +740,9 @@ class Library:
                     raise IntegrityError("source no longer matches save intent")
                 write_projection(self.db, projection)
                 from .delivery import register_accepted
-                from .admission_classifier import delivery_allowed, accepted_assessment
-                allowed=plan.get("delivery_enabled",True) and delivery_allowed(self.db,plan["collection"],plan["actor"],plan["request_id"])
+                from .admission_classifier import archive_delivery_policy, accepted_assessment
+                allowed,wait=archive_delivery_policy(self.db,plan["collection"],plan["actor"],plan["request_id"])
+                allowed=allowed and plan.get("delivery_enabled",True)
                 # A metadata-only correction is not new source delivery consent.
                 if previous and plan["provenance"]["producer"]=="metadata-reconcile" and self.db.execute(
                         "SELECT 1 FROM admission_delivery_blocks WHERE collection=? AND version_id=?",
@@ -747,6 +750,7 @@ class Library:
                     allowed=False
                 register_accepted(self,plan["collection"],plan["document_id"],plan["version_id"],
                                   previous["version_id"] if previous else None,plan["accepted_at"],delivery_enabled=allowed,
+                                  wait=wait and not plan.get("tag_only",False),
                                   assessment=accepted_assessment(self.db,plan["collection"],plan["actor"],plan["request_id"],
                                                                  plan["metadata"],plan["provenance"]["observed_at"]))
                 if plan["resave_of"] is not None:

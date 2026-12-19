@@ -318,6 +318,9 @@ async function assertArchiveHttpInspector(page,publication){
     }
     if(lan){await page.locator("#lan-warning").waitFor({state:"visible"});assert.equal(await page.evaluate(()=>isSecureContext),false);}
     await page.locator("#overview .overview-health").waitFor();
+    const trustedNotice=page.locator(".sidebar .brand #trusted-warning");
+    assert.equal(await trustedNotice.count(),1);
+    assert.equal(await trustedNotice.isVisible(),trusted&&Boolean(lan));
     await assertNotificationDock(page);
     assert.deepEqual(await page.evaluate(()=>{
       const now=Date.parse("2026-01-02T00:00:00Z"),day=now-86400000;
@@ -379,6 +382,124 @@ async function assertArchiveHttpInspector(page,publication){
     assert.equal(await page.evaluate(()=>csrf),csrfBefore);
     assert.equal(await page.locator("#connect").isVisible(),false);
     assert.equal(await page.locator("#reconnect-card").isVisible(),false);
+    const renameButton=page.getByRole("button",{name:"Rename collection",exact:true});
+    const renameDialog=page.getByRole("dialog",{name:"Rename collection",exact:true});
+    const renameInput=renameDialog.getByLabel("Collection display name");
+    const saveName=renameDialog.getByRole("button",{name:"Save name",exact:true});
+    await renameButton.click();
+    await renameInput.fill("Research Library");
+    await saveName.click();
+    await renameDialog.waitFor({state:"hidden"});
+    assert.equal(await page.locator("#current-collection").textContent(),"Research Library");
+    assert.equal(await page.locator("#dest").inputValue(),"reference");
+    await renameButton.click();
+    await renameInput.fill("reference");
+    await saveName.click();
+    await renameDialog.waitFor({state:"hidden"});
+    await page.getByRole("button",{name:"Split collection",exact:true}).click();
+    const split=page.getByRole("dialog",{name:"Split collection",exact:true});
+    await split.getByText("Documents in split",{exact:true}).waitFor();
+    assert.equal(await split.getByLabel("New folder for the split").isVisible(),false);
+    const copyTransfer=split.getByRole("button",{name:"Copy prepare command",exact:true});
+    assert.equal(await copyTransfer.isVisible(),true);
+    assert.equal(await copyTransfer.isDisabled(),true);
+    await split.getByText("Enter a new collection name.",{exact:true}).waitFor();
+    const name=split.getByLabel("New collection name",{exact:true});
+    const sshHost=split.getByLabel("SSH host or alias");
+    assert.equal(await sshHost.isVisible(),true);
+    assert.equal(await split.getByLabel("Server installation path").isVisible(),true);
+    await split.getByLabel("Split output",{exact:true}).selectOption("standalone");
+    assert.equal(await sshHost.isVisible(),false);
+    assert.equal(await split.getByLabel("Server installation path").isVisible(),false);
+    await split.getByRole("checkbox",{name:"Acquired through Docsrc"}).uncheck();
+    await name.fill("Local Draft");
+    await split.getByText("Select at least one document.",{exact:true}).waitFor();
+    assert.equal(await split.getByLabel("Prepare command").isVisible(),false);
+    const copySplit=split.getByRole("button",{name:"Copy offline split command"});
+    assert.equal(await copySplit.isVisible(),true);
+    assert.equal(await copySplit.isDisabled(),true);
+    const copySsh=split.getByRole("button",{name:"Copy SSH command",exact:true});
+    assert.equal(await copySsh.isVisible(),false);
+    const splitPath="**/collections/reference/collection-split/preview";
+    await page.route(splitPath,route=>{
+      const body=route.request().postDataJSON();
+      const selected=body.authors.includes("fixture writer");
+      return route.fulfill({json:{documents:selected?1:0,legacy_documents:selected?1:0,
+        archive_only_documents:selected?0:1,indexed:0,sources:0,library_bytes:0,blockers:[],
+        manual_tags:5,semantic_tags:8,staging_inbox:3,staging_set_aside:2,pending_deliveries:4,audit_records:6,
+        state_directory:"/fixture/state",collection:"reference",include_native:true,include_legacy:false,
+        display_name:body.new_name||"reference",new_name:body.new_name,
+        server_transfer:body.server_transfer,archive_pending_deliveries:7,
+        vault_folder:body.server_transfer?(body.vault_folder||"research-archive"):null,
+        authors:selected?["fixture writer"]:[],digest:"d".repeat(64),workspace:"e".repeat(32),
+        legacy_authors:[{key:"fixture writer",label:"Fixture Writer",aliases:["F. Writer"]}]}});
+    });
+    try{
+      await split.getByRole("checkbox",{name:"Acquired through Docsrc"}).check();
+      const input=split.getByLabel("Add a legacy author");
+      const options=split.locator("datalist option");
+      await options.filter({hasText:"F. Writer"}).waitFor({state:"attached"});
+      assert.equal(await input.getAttribute("list"),"collection-split-author-options");
+      await input.fill("F. Writer");
+      const selection=page.waitForRequest(req=>req.url().endsWith("/collection-split/preview")&&
+        req.postDataJSON().authors.includes("fixture writer"));
+      await input.press("Enter");
+      assert.deepEqual((await selection).postDataJSON().authors,["fixture writer"]);
+      await split.getByRole("button",{name:"Remove Fixture Writer from split"}).waitFor();
+      assert.equal(await options.count(),0);
+      const help=split.locator("#collection-split-output-help");
+      assert.deepEqual(await help.locator("code").allTextContents(),["~/Documents/research-split","library/","state/"]);
+      const tally=label=>split.locator("dt").filter({hasText:label}).locator("+ dd");
+      assert.equal(await tally("Semantic tag definitions").textContent(),"8");
+      assert.equal(await tally("Manual tag paths").textContent(),"5");
+      assert.equal(await tally("Staging inbox").textContent(),"3");
+      assert.equal(await tally("Staging set aside").textContent(),"2");
+      assert.equal(await tally("Pending consumer deliveries").textContent(),"4");
+      const destination=split.getByLabel("New folder for the split");
+      await destination.fill("relative/path");
+      await split.getByText("Use a full path or a path starting with ~/ and include a new folder name.").waitFor();
+      assert.equal(await copySplit.isDisabled(),true);
+      await destination.fill("~/Documents/research-split");
+      assert.equal(await copySplit.isEnabled(),true);
+      assert.match(await split.getByLabel("Prepare command").inputValue(),/split '~\/Documents\/research-split'/);
+      await name.fill("Research Archive");
+      await split.getByText("Research Archive",{exact:true}).waitFor();
+      assert.match(await split.getByLabel("Prepare command").inputValue(),/--new-name 'Research Archive'/);
+      await split.getByLabel("Split output",{exact:true}).selectOption("server");
+      await split.getByText("Pending consumer deliveries in archive",{exact:true}).waitFor();
+      assert.equal(await tally("Pending consumer deliveries in archive").textContent(),"7");
+      await split.getByText("library/research-archive/",{exact:true}).waitFor();
+      assert.equal(await copyTransfer.isEnabled(),true);
+      await split.getByRole("heading",{name:"1. Prepare the split",exact:true}).waitFor();
+      await split.getByRole("heading",{name:"2. Transfer to the server",exact:true}).waitFor();
+      assert.equal(await copySsh.evaluate(button=>button.classList.contains("primary")),true);
+      assert.doesNotMatch(await split.getByLabel("Prepare command").inputValue(),/--vault-folder/);
+      const sshCommand=split.getByLabel("SSH command",{exact:true});
+      assert.match(await sshCommand.inputValue(),/transfer send-split 'e{32}' USER@HOST/);
+      assert.equal(await copyTransfer.evaluate((prepare,sendId)=>Boolean(
+        prepare.compareDocumentPosition(document.getElementById(sendId))&Node.DOCUMENT_POSITION_FOLLOWING),
+        "collection-split-send"),true);
+      assert.equal(await copySsh.isEnabled(),true);
+      await copySsh.click();
+      await split.getByText(/^Command (copied|selected)\./).waitFor();
+      const prepare=await split.getByLabel("Prepare command").inputValue();
+      await sshHost.fill("dev");
+      assert.equal(await copySsh.isDisabled(),true);
+      await split.getByLabel("Server installation path").fill("/srv/Dev's vault");
+      await split.getByLabel("Remote Docsrc executable (optional)").fill("/private/User Tools/doc");
+      assert.equal(await copySsh.isEnabled(),true);
+      assert.equal(await sshCommand.inputValue(),"doc --installation '/fixture/state' transfer send-split '"+
+        "e".repeat(32)+"' 'dev' '/srv/Dev'\\''s vault' --remote-doc '/private/User Tools/doc'");
+      assert.equal(await split.getByLabel("Prepare command").inputValue(),prepare);
+      await split.getByLabel("Server vault folder (optional)",{exact:true}).fill("finance");
+      await split.getByText("library/finance/",{exact:true}).waitFor();
+      await waitUntil(()=>copyTransfer.isEnabled(),"refreshed server vault folder preview");
+      assert.match(await split.getByLabel("Prepare command").inputValue(),/split --server-transfer --vault-folder 'finance' --new-name 'Research Archive'/);
+      assert.match(await split.getByLabel("Prepare command").inputValue(),/--workspace 'e{32}'/);
+    }finally{
+      await split.getByRole("button",{name:"Close",exact:true}).click();
+      await page.unroute(splitPath);
+    }
     // A temporary server failure during session refresh is not a sign-out.
     const sessionPattern="**/api/v2/session";
     await page.route(sessionPattern,route=>route.fulfill({status:503,contentType:"application/json",body:'{"detail":"fixture service unavailable"}'}));
@@ -1801,7 +1922,7 @@ async function assertArchiveHttpInspector(page,publication){
       await activityChart.locator(".connector-activity-column").last().click();
       await hourDetail.getByText(/Current slot/).waitFor();
       await hourDetail.getByText("No errors recorded in this slot.",{exact:true}).waitFor();
-      assert.ok((await busyAuthor.locator(".connector-author-error").textContent()).includes("Provider returned an invalid or incomplete page."));
+      await busyAuthor.getByRole("button",{name:"timeline provider returned invalid JSON · 3 consecutive failures",exact:true}).waitFor();
       assert.equal(await networkStatus.locator(".connector-last-error").count(),0);
       assert.equal(await networkStatus.locator('.connector-facts time[datetime="'+stamp+'"]').count(),1);
       health={...health,provider_backoff_until:new Date(Date.now()+120000).toISOString(),
@@ -2669,7 +2790,7 @@ async function assertArchiveHttpInspector(page,publication){
     await leafTag.waitFor();
     assert.equal(await parentTag.locator(".library-tag-count").textContent(),"2");
     assert.equal(await leafTag.locator(".library-tag-count").textContent(),"1");
-    assert.equal(await parentTag.locator(".library-tag-count").getAttribute("title"),"2 sources including descendants");
+    assert.equal(await parentTag.locator(".library-tag-count").getAttribute("title"),"2 documents including descendants");
     assert.equal(await tagTree.getByRole("button",{name:/^Expand /}).count(),0);
     await page.locator("#library-tag-origin").selectOption("semantic");
     await tagTree.getByRole("button",{name:"Select tag batch-delete-fixture",exact:true}).waitFor({state:"detached"});
@@ -2869,7 +2990,7 @@ async function assertArchiveHttpInspector(page,publication){
       const tweet=page.locator('#results .stage-card[data-candidate="'+"a".repeat(32)+'"]');
       // An inconsistent detail response followed by an unchanged summary
       // must offer a retry, not leave an inert or endlessly refreshing card.
-      const retrySource=tweet.getByRole("button",{name:"Retry source",exact:true});
+      const retrySource=tweet.getByRole("button",{name:"Retry document",exact:true});
       await retrySource.waitFor();
       assert.match(await tweet.innerText(),/Candidate details still differ/);
       assert.equal(detailCalls,1);
@@ -2977,7 +3098,7 @@ async function assertArchiveHttpInspector(page,publication){
       assert.ok(libraryOffsets.includes(25));
       assert.equal(await inline.count(),1);
       assert.equal(await long.count(),1);
-      assert.equal(await page.getByRole("button",{name:"Next sources",exact:true}).count(),0);
+      assert.equal(await page.getByRole("button",{name:"Next documents",exact:true}).count(),0);
       await page.locator('#library-author-options option[value="Fixture Writer"]').waitFor({state:"attached"});
       assert.equal(await page.locator('#library-author-options option[value="Fixture Writer"]').count(),1);
       assert.match(await page.locator('#library-author-options option[value="Fixture Writer"]').textContent(),/Former byline/);
@@ -3011,7 +3132,6 @@ async function assertArchiveHttpInspector(page,publication){
       await page.getByLabel("Access token").waitFor();
     } else {
       assert.equal(await page.locator("#connect").isVisible(),false);
-      if(lan) assert.equal(await page.locator("#trusted-warning").isVisible(),true);
     }
     assert.deepEqual(errors,[]);
     console.log("Real Chromium dashboard capture/review/version/download/delete flow passed ("+(lan?"LAN HTTP":"loopback HTTP")+")");

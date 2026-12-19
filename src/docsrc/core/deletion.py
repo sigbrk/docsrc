@@ -17,6 +17,7 @@ from uuid import uuid4
 
 from docsrc.acquisition.identity_hint import acquisition_identity
 from .catalog import clear_projection
+from .collections import storage_key
 from .commands import read_document_fields, wire_document_fields, Actor, Conflict, CoreError, IntegrityError
 from .deletion_io import directory, exists, inspect_file, path_parts, quarantine, remove_empty, verify_at
 from .models import DocumentIdentity, fingerprint
@@ -63,7 +64,7 @@ def _blockers(library: Library, collection: str) -> list[str]:
         ("SELECT 1 FROM delivery_ext_reviews WHERE collection=? AND completed_at IS NULL", "unfinished independent review"),
         ("SELECT 1 FROM stage_candidates WHERE collection=? AND (state IN ('promoting','promoted_cleanup','discarding') OR retrieval='acquiring')", "unfinished review action"),
         ("SELECT 1 FROM deletion_operations WHERE collection=? AND status='pending'", "unfinished source deletion"),
-        ("SELECT 1 FROM connector_batches b JOIN connector_instances i ON i.id=b.instance_id WHERE i.collection=?", "unfinished connector batch; settle it before deletion"),
+        ("SELECT 1 FROM connector_batches b JOIN connector_instances i ON i.id=b.instance_id WHERE i.collection=?", "unfinished connector batch. Finish the pending poll before retrying."),
     ]
     return [message for sql,message in checks if db.execute(sql,(collection,)).fetchone()]
 
@@ -257,6 +258,7 @@ def plan_delete(library: Library, actor: Actor, document_id: str, collection: st
     files=[]
     from .library import legacy_owned_path
     from .storage_layout import native_note_path, native_asset_path
+    key = storage_key(db, collection)
     adopted=bool(db.execute("""SELECT 1 FROM artifacts a JOIN versions v ON v.id=a.version_id
                               WHERE v.document_id=? AND a.role='legacy_representation'""",(document_id,)).fetchone())
     for path,refs in sorted(paths.items()):
@@ -271,18 +273,19 @@ def plan_delete(library: Library, actor: Actor, document_id: str, collection: st
             if not exclusive or len(refs)!=1:
                 blockers.append("canonical Markdown has conflicting owners: "+path)
             parts=path_parts(path)
-            native=(len(parts)==4 and parts[0]==collection and parts[2]==document_id
+            native=(len(parts)==4 and parts[0]==key and parts[2]==document_id
                     and parts[3] in {"document.md",".version-"+first["owner"]+".md"})
-            legacy=(adopted and legacy_owned_path(collection,path)
+            legacy=(adopted and legacy_owned_path(key,path)
                     and parts[-1].lower().endswith(".md")
                     and (not parts[-1].startswith(".") or parts[-1]==".version-"+first["owner"]+".md"))
-            if not (native or legacy or native_note_path(collection,path,first["owner"])):
+            if not (native or legacy or native_note_path(key,path,first["owner"])):
                 blockers.append("unexpected canonical Markdown path: "+path)
         else:
             parts=path_parts(path)
-            native=(len(parts)==4 and parts[:3]==(".docsrc","assets",collection) and re.fullmatch(
+            native=(len(parts)==4 and parts[:3]==(".docsrc","assets",key) and re.fullmatch(
                     re.escape(first["sha256"])+r"(?:\.[a-z0-9]+)?",parts[3]))
-            if not native and not native_asset_path(collection,path,first["sha256"]) and not legacy_owned_path(collection,path):
+            legacy = (adopted or key == "reference") and legacy_owned_path(key,path)
+            if not native and not native_asset_path(key,path,first["sha256"]) and not legacy:
                 blockers.append("unexpected registered artifact path: "+path)
     # The visible enrichment is owned separately; include it in the same
     # exact confirmation and durable quarantine/purge, not an untracked file.
@@ -293,7 +296,7 @@ def plan_delete(library: Library, actor: Actor, document_id: str, collection: st
         accepted=db.execute("""SELECT path FROM artifacts WHERE version_id=?
             AND role='markdown' AND name='document.md'""",(projection["version_id"],)).fetchone()
         p=PurePosixPath(path)
-        if (not p.parts or p.parts[0]!=collection or p.name.startswith(".") or p.suffix.lower()!=".md"
+        if (not p.parts or p.parts[0]!=key or p.name.startswith(".") or p.suffix.lower()!=".md"
                 or accepted is None or accepted["path"]!=p.with_name(".version-"+projection["version_id"]+".md").as_posix()
                 or projection["version_id"]!=source["current_version_id"]):
             blockers.append("unexpected semantic projection path: "+path)
@@ -423,36 +426,15 @@ def delete(library: Library, actor: Actor, document_id: str, digest: str, collec
         # Historical checkpoints can contain private pending article metadata
         # or focal evidence. Remove it as part of the suppression fence, even
         # in a paused job, and invalidate any in-flight archive result.
-        from docsrc.connectors.substack_archive import entry_identities
+        from docsrc.connectors.archive import prune_checkpoint
         digests=set(plan["identity_digests"])
         for row in db.execute("""SELECT a.instance_id,a.source_key,json_extract(i.definition,'$.kind') AS kind
                                  FROM connector_archives a JOIN connector_instances i
                                  ON a.instance_id=i.id WHERE i.collection=?""",(collection,)).fetchall():
             state=json.loads(db.execute("SELECT state FROM connector_archives WHERE instance_id=? AND source_key=?",
                          (row["instance_id"],row["source_key"])).fetchone()[0])
-            focal=next(iter(state["pending"]),None)
-            removed=[]
-            for queue in ("pending","buffered"):
-                if queue not in state:
-                    continue
-                remaining=[]
-                for entry in state[queue]:
-                    keys=({identity_digest(identity) for identity in entry_identities(row["source_key"],entry)}
-                          if row["kind"]=="substack" else {entry.get("identity_digest")})
-                    (removed if keys & digests else remaining).append(entry)
-                state[queue]=remaining
+            removed,focal_removed=prune_checkpoint(state,row["kind"],row["source_key"],digests)
             if removed:
-                focal_removed=removed[0] is focal
-                if focal_removed:
-                    # The error and skip permission described that focal
-                    # item, not the next retained one.
-                    state.pop("last_error",None)
-                    state.pop("waiting_for_quota",None)
-                    state.pop("retry_failures",None)
-                state["counts"]["skipped"]+=len(removed)
-                oldest=min((entry["date"] for entry in removed),key=datetime.fromisoformat)
-                if not state.get("oldest_at") or datetime.fromisoformat(oldest)<datetime.fromisoformat(state["oldest_at"]):
-                    state["oldest_at"]=oldest
                 db.execute("""UPDATE connector_archives SET revision=revision+1,state=?,
                     due_at=CASE WHEN ? THEN ? ELSE due_at END
                     WHERE instance_id=? AND source_key=?""",
@@ -694,6 +676,7 @@ def _purge_registry(library: Library, operation, plan: dict) -> None:
             db.execute("DELETE FROM acquisition_requests WHERE actor=? AND collection=? AND id=?",args)
         for candidate in plan["candidates"]:
             cid=candidate["id"]
+            db.execute("DELETE FROM delivery_waiting_staged WHERE candidate_id=?",(cid,))
             db.execute("""UPDATE stage_candidates SET state='discarded',retrieval='none',
                 input_payload=NULL,prepared_payload=NULL,baseline=NULL,updated_at=? WHERE id=?""",(_now(),cid))
             db.execute("DELETE FROM stage_payloads WHERE candidate_id=?",(cid,))
