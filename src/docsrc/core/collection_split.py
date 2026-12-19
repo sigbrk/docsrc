@@ -165,6 +165,10 @@ def preview(library: Library, actor: Actor, collection: str, *,
     finally:
         if query_only:
             db.execute("PRAGMA query_only=ON")
+    if server_transfer:
+        # Opening a new preview creates a new preparation, even when the
+        # document selection is identical. The same command can still resume.
+        report["workspace"] = uuid4().hex
     return report
 
 
@@ -184,6 +188,11 @@ KEPT_VERSION = "version_id NOT IN (SELECT id FROM excluded_versions)"
 KEPT_CANDIDATE = "candidate_id NOT IN (SELECT id FROM excluded_candidates)"
 KEPT_EVENT = "event_id IN (SELECT id FROM retained_events)"
 KEPT_JOB_DOSSIER = "job_id NOT IN (SELECT job_id FROM excluded_dossiers)"
+KEPT_OFFER = KEPT_EVENT + """
+    AND (subscription_id,event_id) NOT IN (
+        SELECT o.subscription_id,o.event_id FROM delivery_ext_offers o
+        JOIN delivery_events e ON e.id=o.event_id
+        WHERE o.variant='transient' AND e.version_id IN (SELECT id FROM excluded_transients))"""
 
 PROJECTED_ROWS = {
     "documents": "id NOT IN (SELECT id FROM excluded_documents)",
@@ -218,8 +227,8 @@ PROJECTED_ROWS = {
                             "(actor, request_id) NOT IN (SELECT actor, id FROM excluded_requests UNION "
                             "SELECT actor,id FROM excluded_audit)",
     "delivery_events": "id IN (SELECT id FROM retained_events)",
-    "consumer_deliveries": KEPT_EVENT,
-    "delivery_ext_offers": KEPT_EVENT,
+    "consumer_deliveries": KEPT_OFFER,
+    "delivery_ext_offers": KEPT_OFFER,
     "delivery_ext_assessments": KEPT_EVENT,
     "delivery_ext_archived": KEPT_EVENT,
     "delivery_ext_transients": "version_id NOT IN (SELECT id FROM excluded_transients)",
@@ -273,6 +282,39 @@ def _excluded_candidates(library: Library, collection: str, identities: set[Docu
             db.execute("INSERT OR IGNORE INTO excluded_candidates VALUES (?)", (row["candidate_id"],))
 
 
+def _exclude_linked_reviews(db: sqlite3.Connection, collection: str) -> None:
+    """Keep forwarding decisions with all of their frozen outputs."""
+    db.execute("""CREATE TEMP TABLE excluded_transients(id TEXT PRIMARY KEY) WITHOUT ROWID""")
+    db.execute("""INSERT INTO excluded_transients SELECT version_id FROM delivery_ext_transients
+        WHERE collection=? AND (document_id IN (SELECT id FROM excluded_documents)
+            OR identity_digest IN (SELECT digest FROM excluded_identities))""", (collection,))
+    db.execute("""CREATE TEMP TABLE split_review_omissions AS
+        WITH RECURSIVE outputs(candidate,version) AS (
+            SELECT r.candidate_id,json_extract(j.value,'$.version_id')
+            FROM delivery_ext_reviews r,json_each(r.result,'$.items') j WHERE r.collection=:collection
+            UNION
+            SELECT r.candidate_id,json_extract(j.value,'$.version_id')
+            FROM delivery_ext_reviews r,json_each(r.result,'$.outputs') j WHERE r.collection=:collection
+        ), custody(candidate,version) AS (
+            SELECT candidate_id,version_id FROM delivery_ext_transients
+            WHERE collection=:collection AND candidate_id IS NOT NULL
+        ), omitted(kind,id) AS (
+            SELECT 'candidate',id FROM excluded_candidates
+            UNION SELECT 'transient',id FROM excluded_transients
+            UNION SELECT 'candidate',candidate FROM outputs WHERE version IN (SELECT id FROM excluded_versions)
+            UNION SELECT 'candidate',o.candidate FROM omitted x JOIN outputs o ON x.id=o.version
+                WHERE x.kind='transient'
+            UNION SELECT 'candidate',c.candidate FROM omitted x JOIN custody c ON x.id=c.version
+                WHERE x.kind='transient'
+            UNION SELECT 'transient',c.version FROM omitted x JOIN custody c ON x.id=c.candidate
+                WHERE x.kind='candidate'
+        ) SELECT kind,id FROM omitted""", {"collection": collection})
+    db.execute("""INSERT OR IGNORE INTO excluded_candidates
+        SELECT id FROM split_review_omissions WHERE kind='candidate'""")
+    db.execute("""INSERT OR IGNORE INTO excluded_transients
+        SELECT id FROM split_review_omissions WHERE kind='transient'""")
+
+
 def _index_exclusions(library: Library, collection: str, ignored: list[str], *,
                       verify_payloads: bool = False) -> set[str]:
     db = library.db
@@ -318,18 +360,11 @@ def _index_exclusions(library: Library, collection: str, ignored: list[str], *,
         FROM versions WHERE id IN (SELECT id FROM excluded_versions)""") if r[0]}
     if ignored:
         _excluded_candidates(library, collection, identities, urls, originals, verify_payloads=verify_payloads)
-    db.execute("""INSERT OR IGNORE INTO excluded_candidates
-        SELECT r.candidate_id FROM delivery_ext_reviews r,json_each(r.result,'$.items') j
-        WHERE r.collection=? AND json_extract(j.value,'$.version_id') IN (SELECT id FROM excluded_versions)""", (collection,))
+    _exclude_linked_reviews(db, collection)
     db.execute("""INSERT OR IGNORE INTO excluded_requests SELECT actor,id FROM stage_requests WHERE collection=?
         AND candidate_id IN (SELECT id FROM excluded_candidates)""", (collection,))
     db.execute("""INSERT OR IGNORE INTO excluded_requests SELECT actor,request_id FROM delivery_ext_intakes
         WHERE collection=? AND candidate_id IN (SELECT id FROM excluded_candidates)""", (collection,))
-    db.execute("""CREATE TEMP TABLE excluded_transients(id TEXT PRIMARY KEY) WITHOUT ROWID""")
-    db.execute("""INSERT INTO excluded_transients SELECT version_id FROM delivery_ext_transients
-        WHERE collection=? AND (document_id IN (SELECT id FROM excluded_documents)
-            OR identity_digest IN (SELECT digest FROM excluded_identities)
-            OR candidate_id IN (SELECT id FROM excluded_candidates))""", (collection,))
     # Mixed model evidence is indivisible. Keep normal acquisition receipts
     # even if the separate audit and classifier decision must stay behind.
     db.execute("CREATE TEMP TABLE excluded_audit(actor TEXT,id TEXT,PRIMARY KEY(actor,id)) WITHOUT ROWID")
@@ -340,9 +375,10 @@ def _index_exclusions(library: Library, collection: str, ignored: list[str], *,
                        WHERE j.value IN (SELECT id FROM excluded_versions UNION SELECT id FROM excluded_transients)))""",
                (collection,))
     db.execute("""CREATE TEMP TABLE retained_events(id TEXT PRIMARY KEY) WITHOUT ROWID""")
-    db.execute("""INSERT INTO retained_events SELECT id FROM delivery_events WHERE collection=?
-        AND document_id NOT IN (SELECT id FROM excluded_documents)
-        AND version_id NOT IN (SELECT id FROM excluded_transients)""", (collection,))
+    db.execute("""INSERT INTO retained_events SELECT e.id FROM delivery_events e WHERE e.collection=?
+        AND e.document_id NOT IN (SELECT id FROM excluded_documents)
+        AND (e.version_id NOT IN (SELECT id FROM excluded_transients)
+             OR EXISTS (SELECT 1 FROM versions v WHERE v.id=e.version_id AND v.document_id=e.document_id))""", (collection,))
     db.execute("""CREATE TEMP TABLE excluded_sections AS
         SELECT job_id FROM semantic_sections WHERE collection=?
         AND document_id IN (SELECT id FROM excluded_documents)""", (collection,))
@@ -471,7 +507,7 @@ def _add_tallies(report: dict, db: sqlite3.Connection, collection: str, new_path
         count(*) FILTER (WHERE state='filtered') AS staging_set_aside
         FROM stage_candidates WHERE collection=? AND {PROJECTED_ROWS['stage_candidates']}""", (collection,)).fetchone()
     pending = db.execute(f"""SELECT count(*) FROM consumer_deliveries
-        WHERE collection=? AND state='pending' AND {KEPT_EVENT}""", (collection,)).fetchone()[0]
+        WHERE collection=? AND state='pending' AND {KEPT_OFFER}""", (collection,)).fetchone()[0]
     audit = db.execute(f"""SELECT count(*) FROM admission_audit
         WHERE collection=? AND {PROJECTED_ROWS['admission_audit']}""", (collection,)).fetchone()[0]
     report.update(manual_tags=len(manual), semantic_tags=semantic, **dict(staging), audit_records=audit,
@@ -502,7 +538,7 @@ def _split_destination_conflict(output: Path) -> Conflict:
 def create_split(state: Path, collection_name: str | None, output: Path, *,
                  include_native: bool = True, include_legacy: bool = False, authors: tuple[str, ...] = (),
                  new_name: str | None = None, confirmed: str | None = None, progress: Callable[[str], None] | None = None,
-                 server_collection: str | None = None, vault_folder: str | None = None) -> dict:
+                 server_collection: str | None = None, workspace: str | None = None, vault_folder: str | None = None) -> dict:
     from .collections import local_installation_actor, select_collection
 
     state, output = normalized_root(state), normalized_root(output)
@@ -511,7 +547,7 @@ def create_split(state: Path, collection_name: str | None, output: Path, *,
         require_migration_ready(source)
         ensure_separate(source.library, output)
         if server_transfer:
-            if confirmed is None or output != state / SERVER_WORKSPACES / confirmed / "split":
+            if not workspace or output != state / SERVER_WORKSPACES / workspace / "split":
                 raise IntegrityError("invalid private server-transfer workspace")
         else:
             ensure_separate(source.state, output)

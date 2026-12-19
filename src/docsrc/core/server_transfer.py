@@ -29,7 +29,7 @@ def _private_directory(path: Path, *, create: bool = False) -> None:
 
 
 def _workspace(state: Path, workspace_id: str, *, create: bool = False) -> Path:
-    if not DIGEST.fullmatch(workspace_id):
+    if not (HEX_ID.fullmatch(workspace_id) or DIGEST.fullmatch(workspace_id)):
         raise ValueError("invalid server-transfer workspace ID")
     root = state / SERVER_WORKSPACES
     _private_directory(root, create=create)
@@ -57,7 +57,8 @@ def _read_plan(workspace: Path) -> dict:
 
 def prepare(state: Path, collection: str | None, *, confirmed: str, include_native: bool = True,
             include_legacy: bool = False, authors: tuple[str, ...] = (), new_name: str | None = None,
-            vault_folder: str | None = None, progress: Callable[[str], None] | None = None) -> dict:
+            vault_folder: str | None = None, workspace_id: str | None = None,
+            progress: Callable[[str], None] | None = None) -> dict:
     state = normalized_root(state)
     with open_read_snapshot(state) as (installation, db):
         require_migration_ready(installation)
@@ -69,8 +70,14 @@ def prepare(state: Path, collection: str | None, *, confirmed: str, include_nati
     options = [include_native, include_legacy, sorted(set(authors)), name]
     if vault_folder is not None:
         options.append(vault_folder)
+    if not DIGEST.fullmatch(confirmed):
+        raise ValueError("invalid server-transfer selection digest")
+    explicit_workspace = workspace_id is not None
+    if explicit_workspace:
+        options.append(confirmed)
     selection = fingerprint(options)
-    workspace = _workspace(state, confirmed, create=True)
+    workspace_id = workspace_id if explicit_workspace else confirmed
+    workspace = _workspace(state, workspace_id, create=True)
     plan_path = workspace / "selection.json"
     split = workspace / "split"
     bundle = workspace / "bundle"
@@ -99,7 +106,7 @@ def prepare(state: Path, collection: str | None, *, confirmed: str, include_nati
                 fsync_dir(workspace)
             create_split(state, source_collection, split, confirmed=confirmed, include_native=include_native,
                          include_legacy=include_legacy, authors=authors, new_name=new_name,
-                         progress=progress, server_collection=target, vault_folder=vault_folder)
+                         progress=progress, server_collection=target, workspace=workspace_id, vault_folder=vault_folder)
         with open_installation(split / "state") as (sender, db):
             library = Library(sender, db)
             actor = local_collection_actor(db, target)
@@ -129,7 +136,7 @@ def prepare(state: Path, collection: str | None, *, confirmed: str, include_nati
                         raise IntegrityError("server-transfer bundle does not match the saved handoff")
                 transfer_id, status = saved["transfer_id"], "retired" if saved["state"] == "retired" else "ready"
             return {"status": status, "collection": target, "display_name": display,
-                    "storage_key": storage_key(db, target), "workspace": confirmed,
+                    "storage_key": storage_key(db, target), "workspace": workspace_id,
                     "bundle": str(bundle), "transfer_id": transfer_id}
 
 

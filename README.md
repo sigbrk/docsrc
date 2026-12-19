@@ -113,9 +113,9 @@ Use registry v30 for the source and destination. On the CLI, prepare the bundle 
 
 ```sh
 umask 077
-# Source host. Start with --plan to get DIGEST, then use the same filters with --confirm.
+# Source host. Start with --plan to get DIGEST and WORKSPACE, then use the same filters with --confirm.
 doc --collection reference collections split --server-transfer --vault-folder finance --new-name "Research Library" --include-legacy-author "author key" --plan
-doc --collection reference collections split --server-transfer --vault-folder finance --new-name "Research Library" --include-legacy-author "author key" --confirm DIGEST
+doc --collection reference collections split --server-transfer --vault-folder finance --new-name "Research Library" --include-legacy-author "author key" --confirm DIGEST --workspace WORKSPACE
 # Copy the reported bundle privately to the server and run:
 doc transfer import /private/copied-bundle /private/docsrc-server > handoff.json
 # Copy handoff.json back to the source host and use the reported workspace ID:

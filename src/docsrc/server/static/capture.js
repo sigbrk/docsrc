@@ -9462,9 +9462,10 @@ function updateSplitCommand(){
   if(plan.new_name)args.push("--new-name",quote(plan.new_name));
   for(const key of plan.authors)args.push("--include-legacy-author",quote(key));
   args.push("--confirm",quote(plan.digest));
+  if(serverTransfer)args.push("--workspace",quote(plan.workspace));
   command.value=args.join(" ");
   if(serverTransfer)field("collection-split-commit").textContent=
-    ["doc","--installation",quote(plan.state_directory),"transfer","commit-split",quote(plan.digest),"handoff.json",">","approval.json"].join(" ");
+    ["doc","--installation",quote(plan.state_directory),"transfer","commit-split",quote(plan.workspace),"handoff.json",">","approval.json"].join(" ");
 }
 
 function queueSplitPreview(){

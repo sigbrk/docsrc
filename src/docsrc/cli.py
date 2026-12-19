@@ -176,6 +176,7 @@ def parser() -> argparse.ArgumentParser:
     split.add_argument("--server-transfer", action="store_true",
                        help="prepare a UUID collection and transfer bundle in the installation's private workspace")
     split.add_argument("--vault-folder", help="name of the server collection folder under library/")
+    split.add_argument("--workspace", metavar="WORKSPACE_ID", help="server-transfer preparation ID from the preview")
     split_mode = split.add_mutually_exclusive_group(required=True)
     split_mode.add_argument("--plan", action="store_true", help="preview selection without creating files")
     split_mode.add_argument("--confirm", metavar="SELECTION_DIGEST", help="create the reviewed selection while Docsrc is stopped")
@@ -1219,6 +1220,8 @@ def main(argv: list[str] | None = None) -> int:
 
             if args.destination is not None:
                 raise ValueError("collection split operates on a local installation")
+            if args.workspace is not None and (args.plan or not args.server_transfer):
+                raise ValueError("--workspace applies when confirming a server-transfer split")
             options = {"include_native": not args.no_native, "include_legacy": args.include_legacy,
                        "authors": tuple(args.include_legacy_author), "new_name": args.new_name,
                        "vault_folder": args.vault_folder}
@@ -1241,7 +1244,8 @@ def main(argv: list[str] | None = None) -> int:
                     print(message, file=sys.stderr)
                 if args.server_transfer:
                     from .core.server_transfer import prepare
-                    result = prepare(args.installation, args.collection, confirmed=args.confirm, progress=progress, **options)
+                    result = prepare(args.installation, args.collection, confirmed=args.confirm, workspace_id=args.workspace,
+                                     progress=progress, **options)
                 else:
                     result = create_split(args.installation, args.collection, args.target, confirmed=args.confirm,
                                           progress=progress, **options)

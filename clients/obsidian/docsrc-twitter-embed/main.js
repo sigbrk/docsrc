@@ -6,7 +6,7 @@ const {Plugin, PluginSettingTab, Setting, Modal, Notice, MarkdownView,
        editorInfoField, editorLivePreviewField} = require("obsidian");
 
 const DEFAULTS = Object.freeze({
-    mode: "local", cli: "doc", installation: "", collection: "reference",
+    mode: "local", cli: "doc", installation: "", collection: "",
     origin: "http://127.0.0.1:8765", allowLan: false, remoteBinding: null,
     autoPasteEmbed: true, saveOnPaste: false, pasteFormat: "blockquote",
     metadataAtTop: false, separatorPosition: "none",
@@ -484,7 +484,7 @@ class DocsrcTwitterEmbed extends Plugin {
     localSettings(){
         if(!Platform.isDesktopApp||!(this.app.vault.adapter instanceof FileSystemAdapter))
             throw new Error("Local CLI is desktop-only. Select Server mode for mobile.");
-        if(!COLLECTION.test(this.settings.collection))throw new Error("Set an explicit collection.");
+        if(this.settings.collection&&!COLLECTION.test(this.settings.collection))throw new Error("Invalid collection ID.");
         return {mode:"local",cli:this.settings.cli,installation:this.settings.installation,
             collection:this.settings.collection,vault:this.app.vault.adapter.getBasePath()};
     }
@@ -494,8 +494,10 @@ class DocsrcTwitterEmbed extends Plugin {
         if(executable!=="doc"&&!path.isAbsolute(executable))throw new Error("Choose doc on PATH or an absolute executable.");
         const base=[];
         if(config.installation)base.push("--installation",config.installation.replace(/^~(?=\/)/,os.homedir()));
-        if(!COLLECTION.test(config.collection))throw new Error("Invalid collection.");
-        base.push("--collection",config.collection);
+        if(config.collection){
+            if(!COLLECTION.test(config.collection))throw new Error("Invalid collection ID.");
+            base.push("--collection",config.collection);
+        }
         const env={...process.env,PATH:[path.join(os.homedir(),".local/bin"),"/opt/homebrew/bin","/usr/local/bin",process.env.PATH||"/usr/bin:/bin"].join(path.delimiter)};
         return await new Promise((resolve,reject)=>{
             execFile(executable,[...base,...args],{cwd:config.vault,env,timeout:600000,maxBuffer:16*1024*1024},
@@ -507,7 +509,8 @@ class DocsrcTwitterEmbed extends Plugin {
     }
     async remoteRequest(config,endpoint,body,binding=null,allow404=false){
         const base=origin(config.origin,config.allowLan);
-        if(!COLLECTION.test(config.collection))throw new Error("Set an explicit collection.");
+        const discovery=!config.collection&&endpoint==="/capabilities"&&body===undefined&&!binding;
+        if(!discovery&&!COLLECTION.test(config.collection))throw new Error("Set an explicit collection.");
         const headers={"X-Docsrc-Client":"1"};
         if(this.token)headers.Authorization="Bearer "+this.token;
         if(binding){
@@ -516,7 +519,8 @@ class DocsrcTwitterEmbed extends Plugin {
         }
         let response;
         try{
-            response=await requestUrl({url:base+"/api/v2/collections/"+config.collection+endpoint,
+            const prefix=discovery?"/api/v2":"/api/v2/collections/"+config.collection;
+            response=await requestUrl({url:base+prefix+endpoint,
                 method:body===undefined?"GET":"POST",headers,contentType:body===undefined?undefined:"application/json",
                 body,throw:false});
         }catch(_){throw new Error("Server response unavailable; any submitted capture remains pending.");}
@@ -529,9 +533,13 @@ class DocsrcTwitterEmbed extends Plugin {
             allowLan:this.settings.allowLan,collection:this.settings.collection};
         const caps=await this.remoteRequest(config,"/capabilities");
         if(caps.schema!=="CaptureCapabilities/v2"||caps.capture_only!==true||
-            !caps.destinations?.includes(config.collection)||!HEX.test(caps.installation_id)||
+            !Array.isArray(caps.destinations)||!HEX.test(caps.installation_id)||
             typeof caps.principal_id!=="string"||!caps.tweet_preview)
             throw new Error("Connect to an authorized, current Docsrc capture service.");
+        if(!config.collection&&caps.destinations.length===1)config.collection=caps.destinations[0];
+        if(!config.collection)throw new Error("Choose a collection ID in the Docsrc plugin settings.");
+        if(typeof config.collection!=="string"||!COLLECTION.test(config.collection)||!caps.destinations.includes(config.collection))
+            throw new Error("Choose an authorized Docsrc collection ID.");
         const binding={installation:caps.installation_id,principal:caps.principal_id};
         const old=this.settings.remoteBinding;
         if(old&&(old.origin!==config.origin||old.collection!==config.collection||
@@ -559,9 +567,10 @@ class DocsrcTwitterEmbed extends Plugin {
         if(this.settings.mode==="local"){
             cfg=this.localSettings();
             const info=await this.cli(cfg,["status"]);
-            if(!HEX.test(info.installation_id)||info.collection!==cfg.collection)
+            if(!HEX.test(info.installation_id)||typeof info.collection!=="string"||!COLLECTION.test(info.collection)||
+               (cfg.collection&&info.collection!==cfg.collection))
                 throw new Error("Unexpected Docsrc installation identity.");
-            cfg={...cfg,expected:info.installation_id};
+            cfg={...cfg,collection:info.collection,expected:info.installation_id};
         }else cfg=await this.remoteConfig();
         const wire=cfg.mode==="server"?JSON.stringify({schema_version:2,capture_id:id,
             source_channel:"obsidian",requested_destination:cfg.collection,sensitivity:"public",
@@ -651,7 +660,7 @@ class DocsrcSettings extends PluginSettingTab {
         for(const [key,label,desc] of [
             ["cli","CLI executable","doc on PATH, or an absolute path to the installed CLI."],
             ["installation","Installation directory","Blank uses the CLI default."],
-            ["collection","Collection","Explicit Docsrc collection ID."],
+            ["collection","Collection","Collection ID from Docsrc. Leave blank if there is only one available collection."],
             ["origin","Service origin","For server mode. Exact HTTP(S) origin."],
         ])new Setting(el).setName(label).setDesc(desc).addText(t=>t.setValue(p.settings[key]).onChange(v=>set(key,v.trim())));
         new Setting(el).setName("Trust unencrypted private LAN").setDesc("HTTP exposes content and credentials to the network.")

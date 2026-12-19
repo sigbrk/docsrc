@@ -9,6 +9,8 @@ import posixpath
 import re
 from urllib.parse import quote, unquote
 
+from markdown_it import MarkdownIt
+
 from .commands import IntegrityError
 from .delivery import refresh_split_manifest
 from .filesystem import MAX_MANAGED_BYTES, checked_dir, fsync_dir, verify, write_new
@@ -18,10 +20,12 @@ from .representation import LEGACY_FORMAT, LEGACY_ROLE, read_representation
 from .semantic_dossiers import member_digest
 from .semantic_sections import Section, digest as section_digest
 
+_MARKDOWN = MarkdownIt("commonmark")
 _LINK = re.compile(r"\[\[(?P<wiki>[^\]|\r\n]+)(?:\|[^\]\r\n]*)?\]\]"
                    r"|\]\((?:<(?P<angle>[^>\r\n]+)>|(?P<plain>[^\s()<>]+))(?=[\s)])")
-_CODE = re.compile(r"(?P<ticks>`+)[^`\r\n]*?(?P=ticks)(?!`)")
-_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+_REFERENCE = re.compile(r"^ {0,3}\[[^\]\r\n]+\]:[ \t]*"
+                        r"(?:<(?P<angle>[^>\r\n]+)>|(?P<plain>[^\s<>]+))")
+_TICKS = re.compile(r"`+")
 
 
 def _relocated_path(path: str, old: str, new: str) -> str:
@@ -59,32 +63,80 @@ def _target(raw: str, path: str, paths: dict[str, str], wiki: bool) -> str:
     return raw
 
 
+def _escaped(text: str, index: int) -> bool:
+    start = index
+    while start and text[start - 1] == "\\":
+        start -= 1
+    return (index - start) % 2 == 1
+
+
+def _inline_code(text: str) -> list[tuple[int, int]]:
+    """Match equal backtick runs once, including spans across wrapped lines."""
+    runs = list(_TICKS.finditer(text))
+    closing = {}
+    next_by_width = {}
+    for index, run in reversed(list(enumerate(runs))):
+        width = run.end() - run.start()
+        if width in next_by_width:
+            closing[index] = next_by_width[width]
+        next_by_width[width] = index
+    spans = []
+    index = 0
+    while index < len(runs):
+        run = runs[index]
+        if index in closing and not _escaped(text, run.start()):
+            end = closing[index]
+            spans.append((run.start(), runs[end].end()))
+            index = end + 1
+        else:
+            index += 1
+    return spans
+
+
 def _rewrite(body: str, target: Callable[[str, bool], str]) -> tuple[str, list[tuple[int, int, int]]]:
+    if "[" not in body:
+        return body, []
+    offsets = [0, *(match.end() for match in re.finditer(r"\r\n|\r|\n", body))]
+    if offsets[-1] != len(body):
+        offsets.append(len(body))
+    env = {}
+    replacements = []
+    for token in _MARKDOWN.parse(body, env):
+        if token.type != "inline" or token.map is None:
+            continue
+        first, after = token.map
+        offset = offsets[first]
+        block = body[offset:offsets[after]]
+        code = iter(_inline_code(block))
+        span = next(code, None)
+        for link in _LINK.finditer(block):
+            while span and span[1] <= link.start():
+                span = next(code, None)
+            if (span and span[0] <= link.start()) or _escaped(block, link.start()):
+                continue
+            start, end = link.span(link.lastgroup)
+            raw = link[link.lastgroup]
+            value = target(raw, link.lastgroup == "wiki")
+            if value != raw:
+                replacements.append((offset + start, offset + end, value))
+    for reference in env.get("references", {}).values():
+        first, after = reference["map"]
+        offset = offsets[first]
+        match = _REFERENCE.match(body[offset:offsets[after]])
+        if match:
+            start, end = match.span(match.lastgroup)
+            raw = match[match.lastgroup]
+            value = target(raw, False)
+            if value != raw:
+                replacements.append((offset + start, offset + end, value))
     pieces, edits = [], []
-    cursor = offset = 0
-    fence = ""
-    for line in body.splitlines(keepends=True):
-        marker = _FENCE.match(line)
-        if marker:
-            token = marker[1]
-            if not fence:
-                fence = token
-            elif token[0] == fence[0] and len(token) >= len(fence) and not line[marker.end():].strip():
-                fence = ""
-        elif not fence:
-            code = [m.span() for m in _CODE.finditer(line)]
-            for link in _LINK.finditer(line):
-                if any(a <= link.start() < b for a, b in code):
-                    continue
-                start, end = link.span(link.lastgroup)
-                raw = link[link.lastgroup]
-                value = target(raw, link.lastgroup == "wiki")
-                if value != raw:
-                    a, b = offset + start, offset + end
-                    edits.append((a, b, len(value)))
-                    pieces.extend((body[cursor:a], value))
-                    cursor = b
-        offset += len(line)
+    cursor = 0
+    for start, end, value in sorted(replacements):
+        if start < cursor:
+            raise IntegrityError("overlapping links in copied Markdown")
+        pieces.extend((body[cursor:start], value))
+        edits.append((start, end, len(value)))
+        cursor = end
     return "".join((*pieces, body[cursor:])), edits
 
 

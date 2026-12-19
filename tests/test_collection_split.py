@@ -13,7 +13,7 @@ from uuid import UUID
 from docsrc.connectors.base import ScheduleDefinition
 from docsrc.connectors.scheduler import Scheduler
 from docsrc.connectors.substack_archive import url_identity
-from docsrc.core import author_views, checkpoint, delivery, semantic_notes, server_transfer
+from docsrc.core import author_views, checkpoint, delivery, semantic_notes, server_transfer, transient
 from docsrc.core.acquisition_group import create_group
 from docsrc.core.catalog import Catalog
 from docsrc.core.collection_split import _split_destination_conflict, create_split, preview
@@ -417,6 +417,10 @@ class CollectionSplitTest(unittest.TestCase):
             historical = library.save(LOCAL_OWNER, IntakeRequest("adopt", "reference", AdmissionPolicy.AUTO_SAVE, item),
                                       adoption=AdoptedPaths(old_path, original, {}))
             native_body = f"![Attachment](docsrc-asset:{evidence.digest})\n\n" + body
+            native_body += ("\n\n[Evidence][asset]\n\n"
+                            f"[asset]: <../../../.docsrc/assets/reference/{evidence.digest}> \"File\"\n\n"
+                            f"``wrapped\n[[{linked.markdown_path}]]``\n\n"
+                            f"    [[{linked.markdown_path}]]\n")
             item = replace(item, markdown=native_body.encode(), assets=(evidence,),
                            provenance=replace(item.provenance, producer="fixture"))
             current = library.save(LOCAL_OWNER, IntakeRequest("refresh", "reference", AdmissionPolicy.AUTO_SAVE, item))
@@ -451,8 +455,11 @@ class CollectionSplitTest(unittest.TestCase):
             self.assertFalse((i.library / ".docsrc/assets/reference").exists())
             visible = (i.library / "finance/documents/Imported/Adopted.md").read_text()
             self.assertIn(".docsrc/assets/finance/", visible)
+            self.assertIn(f"[asset]: <../../../.docsrc/assets/finance/{evidence.digest}> \"File\"", visible)
             self.assertIn(f"[[{linked.markdown_path.replace('reference/', 'finance/', 1)}#Heading|Link]]", visible)
             self.assertIn(f"`[[{linked.markdown_path}]]`", visible)
+            self.assertIn(f"``wrapped\n[[{linked.markdown_path}]]``", visible)
+            self.assertIn(f"    [[{linked.markdown_path}]]", visible)
             old = read_representation(library, historical.document_id, historical.version_id)[-1]
             self.assertIn(b"[[finance/", old)
             new = read_representation(library, current.document_id, current.version_id)[-1]
@@ -472,6 +479,55 @@ class CollectionSplitTest(unittest.TestCase):
                                      "a" * 32, event["event_digest"], event["manifest_digest"])
             self.assertEqual(event["version_id"], current.version_id)
         self.assertEqual(self._vault_bytes(), before)
+
+    def test_fresh_server_preview_prepares_new_queue_snapshot(self):
+        with open_installation(self.state) as (i, db):
+            library = Library(i, db)
+            self._save(library, "initial")
+            first = preview(library, LOCAL_OWNER, "reference", server_transfer=True, vault_folder="finance")
+        def prepare(plan):
+            return server_transfer.prepare(self.state, "reference", confirmed=plan["digest"],
+                                           workspace_id=plan["workspace"], vault_folder="finance")
+        old = prepare(first)
+        with open_installation(self.state) as (i, db):
+            library = Library(i, db)
+            candidate = Staging(library).stage(LOCAL_OWNER, IntakeRequest("new-stage", "reference",
+                AdmissionPolicy.STAGE, packet("new", "New staging evidence")))
+            second = preview(library, LOCAL_OWNER, "reference", server_transfer=True, vault_folder="finance")
+        self.assertEqual(first["digest"], second["digest"])
+        self.assertNotEqual(first["workspace"], second["workspace"])
+        new = prepare(second)
+        self.assertEqual(prepare(first), old)
+        self.assertNotEqual(old["collection"], new["collection"])
+        imported = import_transfer(Path(new["bundle"]), self.root / "fresh-target")
+        with open_read_snapshot(Path(imported["state"])) as (_, db):
+            self.assertEqual(db.execute("SELECT collection FROM stage_candidates WHERE id=?",
+                                        (candidate.candidate_id,)).fetchone()[0], new["collection"])
+
+    def test_split_omits_mixed_forwarding_review_and_keeps_retained_accepted_event(self):
+        with open_installation(self.state) as (i, db):
+            library = Library(i, db)
+            self._save(library, "legacy", producer="legacy-ingest-web")
+            candidate = Staging(library).stage(LOCAL_OWNER, IntakeRequest("staged", "reference",
+                AdmissionPolicy.STAGE, packet("staged", "Separately acquired candidate")))
+            omitted = transient.admit(library, LOCAL_OWNER, "reference", packet("legacy", "Private legacy revision"), {})
+            retained = transient.admit(library, LOCAL_OWNER, "reference", packet("native", "Keep this"), {},
+                                       candidate_id=candidate.candidate_id)
+            transient.promote(library, LOCAL_OWNER, "reference", retained["version_id"], "make-permanent")
+            with db:
+                db.execute("""INSERT INTO delivery_ext_reviews VALUES
+                    ('reference',?,'local-owner','forwarded','binding','{}','delivery',?,?)""",
+                           (candidate.candidate_id, NOW.isoformat(), json.dumps({"items": [omitted, retained]})))
+            before = preview(library, LOCAL_OWNER, "reference", server_transfer=True)
+            self.assertEqual(before["staging_items"], 0)
+        result = server_transfer.prepare(self.state, "reference", confirmed=before["digest"], workspace_id=before["workspace"])
+        imported = import_transfer(Path(result["bundle"]), self.root / "fresh-target")
+        with open_read_snapshot(Path(imported["state"])) as (_, db):
+            self.assertFalse(db.execute("SELECT 1 FROM stage_candidates").fetchone())
+            self.assertFalse(db.execute("SELECT 1 FROM delivery_ext_reviews").fetchone())
+            self.assertFalse(db.execute("SELECT 1 FROM delivery_ext_transients").fetchone())
+            self.assertEqual([row[0] for row in db.execute("SELECT id FROM delivery_events")], [retained["event_id"]])
+            self.assertEqual(db.execute("SELECT count(*) FROM delivery_ext_archived").fetchone()[0], 1)
 
     def test_existing_folder_is_untouched(self):
         with open_installation(self.state) as (source, db):

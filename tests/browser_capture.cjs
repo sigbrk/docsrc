@@ -416,7 +416,7 @@ async function assertArchiveHttpInspector(page,publication){
         state_directory:"/fixture/state",collection:"reference",include_native:true,include_legacy:false,
         display_name:body.new_name||"reference",new_name:body.new_name,
         server_transfer:body.server_transfer,archive_pending_deliveries:7,vault_folder:body.vault_folder,
-        authors:selected?["fixture writer"]:[],digest:"d".repeat(64),
+        authors:selected?["fixture writer"]:[],digest:"d".repeat(64),workspace:"e".repeat(32),
         legacy_authors:[{key:"fixture writer",label:"Fixture Writer",aliases:["F. Writer"]}]}});
     });
     try{
@@ -458,6 +458,7 @@ async function assertArchiveHttpInspector(page,publication){
       await split.getByText("library/finance/",{exact:true}).waitFor();
       assert.equal(await copyTransfer.isEnabled(),true);
       assert.match(await split.getByLabel("Offline command").inputValue(),/split --server-transfer --vault-folder 'finance' --new-name 'Research Archive'/);
+      assert.match(await split.getByLabel("Offline command").inputValue(),/--workspace 'e{32}'/);
     }finally{
       await split.getByRole("button",{name:"Close",exact:true}).click();
       await page.unroute(splitPath);
