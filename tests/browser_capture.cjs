@@ -596,7 +596,13 @@ async function assertArchiveHttpInspector(page,publication){
     const defaultTypeface=await overviewHeading.evaluate(heading=>getComputedStyle(heading).fontFamily);
     await appearance.selectOption("terminal");
     assert.equal(await page.locator("html").getAttribute("data-theme"),"terminal");
-    assert.match(await overviewHeading.evaluate(heading=>getComputedStyle(heading).fontFamily),/monospace/);
+    assert.ok(await page.evaluate(async()=>{
+      const faces=await document.fonts.load('14px "JetBrains Mono"');
+      return faces.some(face=>face.status==="loaded");
+    }));
+    for(const selector of ["#overview-page h2",".brand-name>span","#overview-capture"]){
+      assert.match(await page.locator(selector).evaluate(element=>getComputedStyle(element).fontFamily),/^"JetBrains Mono"/);
+    }
     await page.reload();
     await appearance.waitFor();
     assert.equal(await appearance.inputValue(),"terminal");

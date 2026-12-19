@@ -9,30 +9,47 @@
   --dashboard-meta-size:.93rem;
   --dashboard-reading-size:1.125rem;
 }
+/* JetBrains Mono v24 (Google Fonts), SIL OFL 1.1. Loaded only in Terminal. */
+@font-face{
+  font-family:"JetBrains Mono";
+  src:url("/jetbrains-mono.woff2") format("woff2");
+  font-weight:100 800;
+  font-display:swap;
+}
 :root[data-theme="terminal"]{
   color-scheme:dark;
-  --bg:#151412; --sidebar:#1a1815; --surface:#211e1a; --surface-2:#191714; --surface-3:#302a23;
-  --text:#eee9df; --muted:#b9afa0; --border:#51483c; --border-strong:#81725f;
-  --accent:#e9b568; --accent-hover:#f5c789; --accent-ink:#20160d; --accent-soft:#382b1d;
-  --good:#94c8a6; --good-soft:#202e24; --warn:#f0c28a; --warn-soft:#392a19;
-  --danger:#f2aaa1; --danger-soft:#392422; --info:#a2c7ed; --info-soft:#222e3c;
+  --bg:#161514; --sidebar:#1c1a18; --surface:#1b1e25; --surface-2:#13161c; --surface-3:#272d36;
+  --text:#ebe8e0; --muted:#b2b6bf; --border:#3d434e; --border-strong:#737d8b;
+  --accent:#e6ad59; --accent-hover:#f5c481; --accent-ink:#1d150c; --accent-soft:#36291c;
+  --good:#94c7a8; --good-soft:#1c2a23; --warn:#edbb76; --warn-soft:#33271b;
+  --danger:#f2aaa1; --danger-soft:#382423; --info:#a4c8f1; --info-soft:#212e43;
   --focus-ring:2px solid var(--accent); --control-radius:5px; --radius:8px; --shadow:none;
-  --terminal-font:ui-monospace,"Cascadia Mono","SFMono-Regular",Consolas,"Liberation Mono",monospace;
+  --dashboard-title-size:clamp(1.8rem,3vw,2.65rem);
+  font-family:"JetBrains Mono",ui-monospace,"Cascadia Mono",Consolas,monospace;
+  scrollbar-color:var(--border-strong) var(--bg);
 }
-:root[data-theme="terminal"] :is(h2,.panel-heading h3,.brand strong,.nav-group,#dashboard-nav button,#dashboard-shortcuts button,
-  #section-picker,.overview-periods button,.index-nav button,.stage-tabs button,.count-strip strong,.metric-value,.meter strong,
-  .nav-count,.overview-chart-axis,.overview-chart-scale,time,#installation-paths dd){
-  font-family:var(--terminal-font);
-  letter-spacing:0;
+:root[data-theme="terminal"] :is(pre,code,.job-identifier,.consumer-copy-value,#collection-split-command,#collection-split-send){font-family:inherit}
+:root[data-theme="terminal"] :is(h1,h2,h3,h4,.brand strong,.count-strip strong,.metric-value){letter-spacing:-.025em}
+:root[data-theme="terminal"] :is(.page-heading,.dashboard-page>h2){border-bottom:1px solid var(--border);padding-bottom:.75rem}
+:root[data-theme="terminal"] :is(.dashboard-page>h2,.page-heading h2){color:var(--accent);line-height:1.16}
+:root[data-theme="terminal"] :is(.dashboard-page>h2,.page-heading h2)::before{
+  content:"";display:inline-block;width:.34em;height:.34em;margin-inline:0 .47em;
+  border:solid currentColor;border-width:2px 2px 0 0;transform:translateY(-.12em) rotate(45deg);
 }
-:root[data-theme="terminal"] :is(.dashboard-page>h2,.page-heading h2){color:var(--accent)}
-:root[data-theme="terminal"] .nav-group{letter-spacing:.06em;text-transform:uppercase}
+:root[data-theme="terminal"] .nav-group{letter-spacing:.09em;text-transform:uppercase;font-size:.79rem}
 :root[data-theme="terminal"] .brand-icon{background:var(--accent-soft);color:var(--accent);border-radius:var(--control-radius)}
-:root[data-theme="terminal"] :is(#dashboard-nav button:not([aria-current]),.index-nav button,.stage-tabs button){border-color:var(--border-strong)}
+:root[data-theme="terminal"] :is(#dashboard-nav button:not([aria-current]),.stage-tabs button:not([aria-selected=true],[aria-pressed=true])){border-color:var(--border-strong)}
+:root[data-theme="terminal"] :is(.state-pill,.collection-chip){border:1px solid color-mix(in srgb,currentColor 45%,transparent);border-radius:var(--control-radius)}
+:root[data-theme="terminal"] #overview:not([data-stale=true])>.overview-health[data-tone=good],
+:root[data-theme="terminal"] #overview>.overview-review{background:transparent;border:0;padding:0}
+:root[data-theme="terminal"] #overview:not([data-stale=true])>.overview-health[data-tone=good] h3{color:var(--good)}
 :root[data-theme="terminal"] :is(input,textarea){caret-color:var(--accent)}
-:root[data-theme="terminal"] ::selection{background:#285184;color:var(--text)}
+:root[data-theme="terminal"] ::selection{background:#20578f;color:#fff}
 @media(max-width:600px){
   :root[data-theme="terminal"] .stage-tabs button{padding-inline:6px}
+  :root[data-theme="terminal"] #stage-match-count{flex-basis:100%}
+  :root[data-theme="terminal"] #stage-selection{gap:6px}
+  :root[data-theme="terminal"] #stage-selection button{font-size:.86rem;padding-inline:8px}
 }
 #notice,#undo-actions,#operation-notices{overflow-anchor:none}
 main{min-height:100vh}

@@ -41,8 +41,15 @@ from .address import allowed_peer,authority,listener_address
 
 SESSION_COOKIE="docsrc_session"
 STATIC=Path(__file__).parent/"static"
+STATIC_ASSETS={
+    "/": ("capture.html","text/html; charset=utf-8"),
+    "/ui.css": ("ui.css","text/css; charset=utf-8"),
+    "/capture.css": ("capture.css","text/css; charset=utf-8"),
+    "/capture.js": ("capture.js","text/javascript; charset=utf-8"),
+    "/jetbrains-mono.woff2": ("jetbrains-mono.woff2","font/woff2"),
+}
 HEX=r"[0-9a-f]{32}"
-CSP="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+CSP="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; connect-src 'self'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
 
 
 class HttpError(Exception):
@@ -312,7 +319,7 @@ def snapshot_route(method,path):
     if route is None:
         return False
     if method=="GET":
-        return (route in {"/","/ui.css","/capture.css","/capture.js","/api/v2/research/capabilities"} or route in _METADATA_GET
+        return (route in STATIC_ASSETS or route=="/api/v2/research/capabilities" or route in _METADATA_GET
             or bool(re.fullmatch(r"/api/v2/library/"+HEX+r"/versions(?:/"+HEX+r"/(?:preview|body-preview|image))?",route))
             or bool(re.fullmatch(r"/api/v2/staging/"+HEX+r"(?:/preview|/image)?",route))
             or bool(re.fullmatch(r"/api/v2/connectors/errors/"+HEX,route))
@@ -643,12 +650,10 @@ class Handler(BaseHTTPRequestHandler):
         post=self.command=="POST"
         app=self.app
         lib=app.library
-        if not post and path in {"/","/ui.css","/capture.css","/capture.js"}:
+        if not post and path in STATIC_ASSETS:
             if parsed.query:
                 raise HttpError(404,"unknown resource")
-            name="capture.html" if path=="/" else path[1:]
-            media={"capture.html":"text/html; charset=utf-8","capture.css":"text/css; charset=utf-8","ui.css":"text/css; charset=utf-8",
-                   "capture.js":"text/javascript; charset=utf-8"}[name]
+            name,media=STATIC_ASSETS[path]
             self._send(200,(STATIC/name).read_bytes(),media)
             return
         if path=="/api/v2/access" and not post:
