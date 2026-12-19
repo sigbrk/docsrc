@@ -375,7 +375,7 @@
 <h3 id="collection-split-title">Split collection</h3>
 <p id="collection-split-source" class="muted"></p>
 <div class="form-grid">
-<label class="form-wide">New collection name (optional) <input id="collection-split-name" type="text" maxlength="128"></label>
+<label class="form-wide">New collection name <input id="collection-split-name" type="text" maxlength="128" required></label>
 <div class="form-wide">
 <label for="collection-split-mode">Split output</label>
 <select id="collection-split-mode">
@@ -401,30 +401,29 @@
 <div id="collection-split-authors" class="toolbar form-wide" aria-label="Included legacy authors"></div>
 </div>
 <div id="collection-split-preview"></div>
-<div id="collection-split-offline" hidden>
+<section class="collection-split-step" aria-labelledby="collection-split-prepare-title">
+<h4 id="collection-split-prepare-title">1. Prepare the split</h4>
 <p>Stop the source Docsrc service, then run the prepare command on this computer. Keep the source offline as your archive when the server takes over.</p>
-<label>Prepare command <textarea id="collection-split-command" rows="4" readonly></textarea></label>
-</div>
+<label id="collection-split-offline" hidden>Prepare command <textarea id="collection-split-command" rows="4" readonly></textarea></label>
 <div class="panel-actions">
 <button type="button" id="collection-split-copy" class="primary" aria-describedby="collection-split-status" disabled>Copy prepare command</button>
 </div>
-<div id="collection-split-server-help" hidden>
+</section>
+<section id="collection-split-server-help" class="collection-split-step" aria-labelledby="collection-split-send-title" hidden>
+<h4 id="collection-split-send-title">2. Transfer to the server</h4>
 <p>Once preparation reports <code>ready</code>, run the SSH command on this computer to copy, import, and activate the collection. Leave SSH details blank to copy a template.</p>
-<details id="collection-split-ssh-details" class="disclosure">
-<summary>SSH details (optional)</summary>
-<div class="form-grid">
+<div id="collection-split-ssh-details" class="form-grid">
 <label>SSH host or alias <input id="collection-split-ssh-host" type="text" placeholder="user@server or an SSH alias" autocapitalize="off" autocomplete="off" spellcheck="false"></label>
 <label>Server installation path <input id="collection-split-ssh-root" type="text" placeholder="/absolute/server-root" autocapitalize="off" autocomplete="off" spellcheck="false"></label>
 <label class="form-wide">Remote Docsrc executable (optional) <input id="collection-split-ssh-executable" type="text" placeholder="/absolute/path/to/doc" aria-describedby="collection-split-ssh-executable-help" autocapitalize="off" autocomplete="off" spellcheck="false"></label>
 <small id="collection-split-ssh-executable-help" class="form-wide muted">If SSH cannot find <code>doc</code>, enter the path shown by <code>command -v doc</code> in a terminal on the server.</small>
 </div>
-</details>
-<label>SSH command <textarea id="collection-split-send" rows="3" readonly></textarea></label>
+<label id="collection-split-send-output" hidden>SSH command <textarea id="collection-split-send" rows="3" readonly></textarea></label>
 <p id="collection-split-ssh-status" class="muted" role="status" hidden></p>
 <div class="panel-actions">
-<button type="button" id="collection-split-copy-send" class="quiet" aria-describedby="collection-split-ssh-status collection-split-status" disabled>Copy SSH command</button>
+<button type="button" id="collection-split-copy-send" class="primary" aria-describedby="collection-split-ssh-status collection-split-status" disabled>Copy SSH command</button>
 </div>
-</div>
+</section>
 <div class="collection-split-footer">
 <p id="collection-split-status" class="muted" role="status"></p>
 <div class="panel-actions">

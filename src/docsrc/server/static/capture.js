@@ -9434,10 +9434,9 @@ function splitAuthorOptions(){
 function quoteSplitArgument(value){return "'"+String(value).replaceAll("'","'\\''")+"'";}
 
 function updateSplitSshCommand(plan){
-  const panel=field("collection-split-server-help");
   const command=field("collection-split-send"),copy=field("collection-split-copy-send");
   const status=field("collection-split-ssh-status");
-  panel.hidden=!plan;
+  field("collection-split-send-output").hidden=!plan;
   command.value="";
   copy.disabled=true;
   status.hidden=true;
@@ -9469,13 +9468,15 @@ function updateSplitCommand(){
   const serverTransfer=field("collection-split-mode").value==="server";
   field("collection-split-folder").hidden=serverTransfer;
   field("collection-split-vault-folder").hidden=!serverTransfer;
+  field("collection-split-server-help").hidden=!serverTransfer;
   const target=field("collection-split-output").value.trim();
   const vaultFolder=field("collection-split-vault-name").value.trim();
   const plan=splitPreview;
-  field("collection-split-vault-name").placeholder=plan?.vault_folder||"";
+  field("collection-split-vault-name").placeholder=plan?.new_name?plan.vault_folder||"":"";
   const command=field("collection-split-command"),copy=field("collection-split-copy");
   let reason="";
-  if(!plan)reason=splitPreviewError||"Calculating selection…";
+  if(!field("collection-split-name").value.trim())reason="Enter a new collection name.";
+  else if(!plan)reason=splitPreviewError||"Calculating selection…";
   else if(plan.blockers.length)reason=plan.blockers.join(" · ");
   else if(!plan.documents)reason="Select at least one document.";
   else if(!serverTransfer&&!target)reason="Enter a new folder for the split.";
@@ -9493,7 +9494,7 @@ function updateSplitCommand(){
   if(serverTransfer&&vaultFolder)args.push("--vault-folder",quote(plan.vault_folder));
   if(!plan.include_native)args.push("--no-native");
   if(plan.include_legacy)args.push("--include-legacy");
-  if(plan.new_name)args.push("--new-name",quote(plan.new_name));
+  args.push("--new-name",quote(plan.new_name));
   for(const key of plan.authors)args.push("--include-legacy-author",quote(key));
   args.push("--confirm",quote(plan.digest));
   if(serverTransfer)args.push("--workspace",quote(plan.workspace));
@@ -9521,8 +9522,8 @@ function queueSplitPreview(){
       splitPreview=plan;
       splitAuthorChoices=plan.legacy_authors;splitAuthorOptions();
       preview.replaceChildren();
-      detailList(preview,[["Collection name",plan.display_name||collectionLabel(selectedCollection)],
-        ...(plan.vault_folder?[["Server vault folder","library/"+plan.vault_folder+"/"]]:[]),
+      detailList(preview,[...(plan.new_name?[["Collection name",plan.display_name]]:[]),
+        ...(plan.new_name&&plan.vault_folder?[["Server vault folder","library/"+plan.vault_folder+"/"]]:[]),
         ["Documents in split",formatNumber(plan.documents)],
         ["Legacy documents included",formatNumber(plan.legacy_documents)],
         ["Documents only in archive",formatNumber(plan.archive_only_documents)],
@@ -9545,7 +9546,6 @@ function queueSplitPreview(){
 
 field("collection-split-open").onclick=()=>{
   field("collection-split-source").textContent="Source collection · "+collectionLabel(selectedCollection);
-  field("collection-split-name").placeholder=collectionLabel(selectedCollection);
   field("collection-split-dialog").showModal();
   queueSplitPreview();
 };

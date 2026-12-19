@@ -1053,10 +1053,13 @@ select option:disabled{color:var(--muted)}
 
 #collection-split-dialog .detail-list{grid-template-columns:minmax(0,1fr) auto;gap:6px 12px;margin:12px 0}
 #collection-split-dialog .detail-list dd{margin:0;text-align:right;overflow-wrap:anywhere}
+.collection-split-step{margin-top:20px}
+.collection-split-step>h4{margin:0 0 8px}
+.collection-split-step>p{margin:0 0 12px}
 .collection-split-footer{position:sticky;bottom:0;z-index:1;padding:8px 0;background:var(--surface)}
 .collection-split-footer .panel-actions{margin-top:0}
 #collection-split-status{margin:0 0 6px}
 #collection-split-status:empty{margin:0}
 #collection-split-dialog fieldset{display:grid;gap:6px;border:1px solid var(--border);border-radius:6px}
 #collection-split-command,#collection-split-send{width:100%;font-family:monospace}
-#collection-split-ssh-details>.form-grid{margin:12px 0}
+#collection-split-ssh-details{margin-bottom:12px}

@@ -172,7 +172,7 @@ def parser() -> argparse.ArgumentParser:
     split.add_argument("--include-legacy", action="store_true", help="include all legacy documents")
     split.add_argument("--include-legacy-author", action="append", default=[], metavar="AUTHOR_KEY",
                        help="add legacy documents by this exact author identity")
-    split.add_argument("--new-name", metavar="DISPLAY_NAME", help="display name for the standalone copy")
+    split.add_argument("--new-name", metavar="DISPLAY_NAME", help="display name for the copy (required for a new server split)")
     split.add_argument("--server-transfer", action="store_true",
                        help="prepare a UUID collection and transfer bundle in the installation's private workspace")
     split.add_argument("--vault-folder", help="server folder under library/ (defaults to the collection name as a folder name)")
@@ -1197,6 +1197,32 @@ def _approve_model_download(yes: bool = False) -> bool:
     return sys.stdin.readline().strip().lower() in {"y", "yes"}
 
 
+def _send_split(args: argparse.Namespace) -> dict:
+    from .core.server_transfer import send
+
+    last_percent = -1
+
+    def show_copy(copied: int, total: int) -> None:
+        nonlocal last_percent
+        percent = copied * 100 // total
+        if percent == last_percent:
+            return
+        last_percent = percent
+        width = 24
+        complete = percent * width // 100
+        bar = "#" * complete + "-" * (width - complete)
+        print(f"\rSSH copy [{bar}] {percent:3d}%  {copied / 1024**2:.1f}/{total / 1024**2:.1f} MiB",
+              end="\n" if copied == total else "", file=sys.stderr, flush=True)
+
+    try:
+        return send(args.installation, args.workspace, args.host, args.target, remote_doc=args.remote_doc,
+                    progress=lambda message: print(message, file=sys.stderr, flush=True),
+                    copy_progress=show_copy if sys.stderr.isatty() else None)
+    finally:
+        if 0 <= last_percent < 100:
+            print(file=sys.stderr, flush=True)
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     command_parser = parser()
@@ -1238,6 +1264,8 @@ def main(argv: list[str] | None = None) -> int:
             if args.plan:
                 if args.target is not None:
                     raise ValueError("supply an output directory only with --confirm")
+                if args.server_transfer and args.new_name is None:
+                    raise ValueError("set an explicit collection name with --new-name")
                 with open_read_snapshot(args.installation) as (source, db):
                     require_migration_ready(source)
                     owner = local_installation_actor(db)
@@ -1355,12 +1383,11 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "transfer" and args.transfer_action in {"send-split", "receive-split"}:
             if args.collection is not None:
                 raise CoreError("SSH transfer obtains its collection from the prepared split")
-            from .core.server_transfer import receive, send
             if args.transfer_action == "receive-split":
+                from .core.server_transfer import receive
                 emit(receive(args.target, sys.stdin.buffer))
             else:
-                emit(send(args.installation, args.workspace, args.host, args.target, remote_doc=args.remote_doc,
-                          progress=lambda message: print(message, file=sys.stderr, flush=True)))
+                emit(_send_split(args))
             return 0
         if args.command == "transfer" and args.transfer_action == "commit-split":
             if args.collection is not None or args.destination is not None:

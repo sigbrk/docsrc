@@ -494,16 +494,19 @@ class CollectionSplitTest(unittest.TestCase):
         with open_installation(self.state) as (i, db):
             library = Library(i, db)
             self._save(library, "initial")
-            first = preview(library, LOCAL_OWNER, "reference", server_transfer=True, vault_folder="finance")
+            unnamed = preview(library, LOCAL_OWNER, "reference", server_transfer=True)
+            first = preview(library, LOCAL_OWNER, "reference", server_transfer=True, new_name="Finance")
+        with self.assertRaisesRegex(ValueError, "--new-name"):
+            server_transfer.prepare(self.state, "reference", confirmed=unnamed["digest"], workspace_id=unnamed["workspace"])
         def prepare(plan):
             return server_transfer.prepare(self.state, "reference", confirmed=plan["digest"],
-                                           workspace_id=plan["workspace"], vault_folder="finance")
+                                           workspace_id=plan["workspace"], new_name="Finance")
         old = prepare(first)
         with open_installation(self.state) as (i, db):
             library = Library(i, db)
             candidate = Staging(library).stage(LOCAL_OWNER, IntakeRequest("new-stage", "reference",
                 AdmissionPolicy.STAGE, packet("new", "New staging evidence")))
-            second = preview(library, LOCAL_OWNER, "reference", server_transfer=True, vault_folder="finance")
+            second = preview(library, LOCAL_OWNER, "reference", server_transfer=True, new_name="Finance")
         self.assertEqual(first["digest"], second["digest"])
         self.assertNotEqual(first["workspace"], second["workspace"])
         new = prepare(second)
@@ -560,10 +563,19 @@ class CollectionSplitTest(unittest.TestCase):
             with self.assertRaisesRegex(CoreError, "retry with --remote-doc"):
                 server_transfer.send(*args)
             self.assertFalse(target.exists())
+            samples = []
             with patch.object(server_transfer, "_ssh_json", side_effect=lose_activation_reply):
                 with self.assertRaisesRegex(OSError, "activation reply lost"):
-                    server_transfer.send(*args, remote_doc="/custom path/doc")
-            result = server_transfer.send(*args, remote_doc="/custom path/doc")
+                    server_transfer.send(*args, remote_doc="/custom path/doc",
+                                         copy_progress=lambda copied, total: samples.append((copied, total)))
+            manifest_path = Path(prepared["bundle"]) / "manifest.json"
+            manifest = json.loads(manifest_path.read_bytes())
+            total = manifest_path.stat().st_size + manifest["registry"]["size"] + sum(f["size"] for f in manifest["files"])
+            self.assertEqual(samples[0], (0, total))
+            self.assertEqual(samples[-1], (total, total))
+            self.assertTrue(any(0 < copied < total for copied, _ in samples))
+            result = server_transfer.send(*args, remote_doc="/custom path/doc",
+                                          copy_progress=lambda *_: self.fail("retry recopied the staged bundle"))
             self.assertEqual(result["status"], "active")
             with self.assertRaisesRegex(Conflict, "different SSH destination or server path"):
                 server_transfer.send(self.state, prepared["workspace"], "fixture-host", self.root / "other")
@@ -613,13 +625,13 @@ class CollectionSplitTest(unittest.TestCase):
         with open_installation(self.state) as (installation, db):
             with db:
                 db.execute("DELETE FROM connector_batches WHERE instance_id=?", (connector["id"],))
-            plan = preview(Library(installation, db), LOCAL_OWNER, "reference", server_transfer=True)
+            plan = preview(Library(installation, db), LOCAL_OWNER, "reference", server_transfer=True, new_name="Finance")
             self.assertEqual(plan["blockers"], [])
             with self.assertRaises(WriterActive):
                 create_split(self.state, "reference", self.output)
 
         prepared = server_transfer.prepare(self.state, "reference", confirmed=plan["digest"],
-                                           workspace_id=plan["workspace"])
+                                           workspace_id=plan["workspace"], new_name="Finance")
         imported = import_transfer(Path(prepared["bundle"]), self.root / "server")
         with open_read_snapshot(Path(imported["state"])) as (_, db):
             copied = dict(db.execute("SELECT * FROM connector_runtime").fetchone())
@@ -648,9 +660,10 @@ class CollectionSplitTest(unittest.TestCase):
                 db.execute("""INSERT INTO delivery_ext_reviews VALUES
                     ('reference',?,'local-owner','forwarded','binding','{}','delivery',?,?)""",
                            (candidate.candidate_id, NOW.isoformat(), json.dumps({"items": [omitted, retained]})))
-            before = preview(library, LOCAL_OWNER, "reference", server_transfer=True)
+            before = preview(library, LOCAL_OWNER, "reference", server_transfer=True, new_name="Finance")
             self.assertEqual(before["staging_items"], 0)
-        result = server_transfer.prepare(self.state, "reference", confirmed=before["digest"], workspace_id=before["workspace"])
+        result = server_transfer.prepare(self.state, "reference", confirmed=before["digest"],
+                                         workspace_id=before["workspace"], new_name="Finance")
         imported = import_transfer(Path(result["bundle"]), self.root / "fresh-target")
         with open_read_snapshot(Path(imported["state"])) as (_, db):
             self.assertFalse(db.execute("SELECT 1 FROM stage_candidates").fetchone())

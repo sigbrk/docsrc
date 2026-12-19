@@ -90,6 +90,8 @@ def prepare(state: Path, collection: str | None, *, confirmed: str, include_nati
     bundle = workspace / "bundle"
     with writer_lock(workspace):
         if not os.path.lexists(plan_path):
+            if name is None:
+                raise ValueError("set an explicit collection name with --new-name")
             write_new(plan_path, json.dumps({"source_installation": installation.id,
                                             "source_collection": source_collection,
                                             "collection": str(uuid4()), "options": selection}).encode())
@@ -192,12 +194,49 @@ def _ssh_json(destination: str, command: list[str], send: Callable[[BinaryIO], N
     return result
 
 
-def _send_bundle(bundle: Path, manifest: dict, output: BinaryIO) -> None:
+class _BundleReader:
+    def __init__(self, source: BinaryIO, advance: Callable[[int], None]) -> None:
+        self.source = source
+        self.advance = advance
+
+    def read(self, size: int) -> bytes:
+        data = self.source.read(size)
+        self.advance(len(data))
+        return data
+
+
+def _send_bundle(bundle: Path, manifest: dict, output: BinaryIO,
+                 copy_progress: Callable[[int, int], None] | None = None) -> None:
+    total = (bundle / "manifest.json").stat().st_size + manifest["registry"]["size"]
+    total += sum(entry["size"] for entry in manifest["files"])
+    copied = 0
+
+    def advance(size: int) -> None:
+        nonlocal copied
+        copied += size
+        if copy_progress is not None and copied < total:
+            copy_progress(copied, total)
+
+    if copy_progress is not None:
+        copy_progress(0, total)
     with tarfile.open(fileobj=output, mode="w|") as stream:
         for name in ("manifest.json", "registry.sqlite3", "library", "state",
                      *("state/" + path for path in manifest["stage_directories"]),
                      *(entry["root"] + "/" + entry["path"] for entry in manifest["files"])):
-            stream.add(bundle / name, arcname=name, recursive=False)
+            path = bundle / name
+            member = stream.gettarinfo(str(path), arcname=name)
+            if member is not None and member.isdir():
+                stream.addfile(member)
+            elif member is not None and member.isreg():
+                with path.open("rb") as source:
+                    stream.addfile(member, _BundleReader(source, advance))
+            else:
+                raise IntegrityError("unexpected file type in the prepared transfer bundle")
+    if copied != total:
+        raise IntegrityError("prepared transfer bundle changed while sending")
+    output.flush()
+    if copy_progress is not None:
+        copy_progress(copied, total)
 
 
 def _bundle_member(member: tarfile.TarInfo, directory: str) -> tarfile.TarInfo:
@@ -225,7 +264,8 @@ def receive(target: Path, stream: BinaryIO) -> dict:
 
 
 def send(state: Path, workspace_id: str, destination: str, target: Path, *, remote_doc: str = "doc",
-         progress: Callable[[str], None] | None = None) -> dict:
+         progress: Callable[[str], None] | None = None,
+         copy_progress: Callable[[int, int], None] | None = None) -> dict:
     if (not destination or destination.startswith("-") or not destination.isascii()
             or any(char.isspace() or not char.isprintable() for char in destination)):
         raise ValueError("use an SSH host or user@host from your SSH configuration")
@@ -243,13 +283,21 @@ def send(state: Path, workspace_id: str, destination: str, target: Path, *, remo
         handoff_path = workspace / "ssh-handoff.json"
         if not os.path.lexists(handoff_path):
             bundle = workspace / "bundle"
+            if progress is not None:
+                progress("Verifying the bundle before SSH copy")
             with _open_bundle(bundle) as (_, manifest):
                 if manifest["collection"] != plan["collection"]:
                     raise IntegrityError("server-transfer bundle does not match the workspace collection")
                 if progress is not None:
-                    progress("Copying and importing the verified bundle over SSH")
+                    progress("Copying the verified bundle over SSH")
+
+                def upload(output: BinaryIO) -> None:
+                    _send_bundle(bundle, manifest, output, copy_progress)
+                    if progress is not None:
+                        progress("Waiting for server import")
+
                 incoming = _ssh_json(destination, [remote_doc, "transfer", "receive-split", str(target)],
-                                     lambda output: _send_bundle(bundle, manifest, output))
+                                     upload)
             handoff = incoming.get("handoff")
             # Verify the receipt against the frozen copy before making it the
             # retry checkpoint. Retirement can safely replay after a lost reply.

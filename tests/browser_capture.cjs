@@ -399,8 +399,17 @@ async function assertArchiveHttpInspector(page,publication){
     assert.equal(await split.getByLabel("New folder for the split").isVisible(),false);
     const copyTransfer=split.getByRole("button",{name:"Copy prepare command",exact:true});
     assert.equal(await copyTransfer.isVisible(),true);
+    assert.equal(await copyTransfer.isDisabled(),true);
+    await split.getByText("Enter a new collection name.",{exact:true}).waitFor();
+    const name=split.getByLabel("New collection name",{exact:true});
+    const sshHost=split.getByLabel("SSH host or alias");
+    assert.equal(await sshHost.isVisible(),true);
+    assert.equal(await split.getByLabel("Server installation path").isVisible(),true);
     await split.getByLabel("Split output",{exact:true}).selectOption("standalone");
+    assert.equal(await sshHost.isVisible(),false);
+    assert.equal(await split.getByLabel("Server installation path").isVisible(),false);
     await split.getByRole("checkbox",{name:"Acquired through Docsrc"}).uncheck();
+    await name.fill("Local Draft");
     await split.getByText("Select at least one document.",{exact:true}).waitFor();
     assert.equal(await split.getByLabel("Prepare command").isVisible(),false);
     const copySplit=split.getByRole("button",{name:"Copy offline split command"});
@@ -450,7 +459,7 @@ async function assertArchiveHttpInspector(page,publication){
       await destination.fill("~/Documents/research-split");
       assert.equal(await copySplit.isEnabled(),true);
       assert.match(await split.getByLabel("Prepare command").inputValue(),/split '~\/Documents\/research-split'/);
-      await split.getByLabel("New collection name (optional)").fill("Research Archive");
+      await name.fill("Research Archive");
       await split.getByText("Research Archive",{exact:true}).waitFor();
       assert.match(await split.getByLabel("Prepare command").inputValue(),/--new-name 'Research Archive'/);
       await split.getByLabel("Split output",{exact:true}).selectOption("server");
@@ -458,6 +467,9 @@ async function assertArchiveHttpInspector(page,publication){
       assert.equal(await tally("Pending consumer deliveries in archive").textContent(),"7");
       await split.getByText("library/research-archive/",{exact:true}).waitFor();
       assert.equal(await copyTransfer.isEnabled(),true);
+      await split.getByRole("heading",{name:"1. Prepare the split",exact:true}).waitFor();
+      await split.getByRole("heading",{name:"2. Transfer to the server",exact:true}).waitFor();
+      assert.equal(await copySsh.evaluate(button=>button.classList.contains("primary")),true);
       assert.doesNotMatch(await split.getByLabel("Prepare command").inputValue(),/--vault-folder/);
       const sshCommand=split.getByLabel("SSH command",{exact:true});
       assert.match(await sshCommand.inputValue(),/transfer send-split 'e{32}' USER@HOST/);
@@ -468,8 +480,7 @@ async function assertArchiveHttpInspector(page,publication){
       await copySsh.click();
       await split.getByText(/^Command (copied|selected)\./).waitFor();
       const prepare=await split.getByLabel("Prepare command").inputValue();
-      await split.getByText("SSH details (optional)",{exact:true}).click();
-      await split.getByLabel("SSH host or alias").fill("dev");
+      await sshHost.fill("dev");
       assert.equal(await copySsh.isDisabled(),true);
       await split.getByLabel("Server installation path").fill("/srv/Dev's vault");
       await split.getByLabel("Remote Docsrc executable (optional)").fill("/private/User Tools/doc");
