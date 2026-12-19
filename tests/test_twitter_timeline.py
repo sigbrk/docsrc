@@ -837,7 +837,7 @@ class TimelineTest(unittest.TestCase):
 
     def test_author_backfill_notes_and_adaptive_polling(self):
         from docsrc.core.commands import Conflict
-        from docsrc.connectors.twitter_schedule import allocation,ProviderPacing
+        from docsrc.connectors.twitter_schedule import allocation,PollDemand,ProviderPacing
         from docsrc.connectors.twitter import DEFAULT_BACKOFF_INITIAL_SECONDS,DEFAULT_BACKOFF_MAX_SECONDS
         regular_budget=ProviderPacing(DEFAULT_PAGE_GAP_SECONDS,DEFAULT_BACKOFF_INITIAL_SECONDS,DEFAULT_BACKOFF_MAX_SECONDS).regular_budget
         current=[NOW-timedelta(hours=1)]
@@ -889,10 +889,34 @@ class TimelineTest(unittest.TestCase):
             self.assertEqual(result["authors"][2]["window_summary"]["begin"],
                              (NOW+timedelta(seconds=DEFAULT_PAGE_GAP_SECONDS,days=-3)).isoformat(timespec="microseconds"))
             self.assertEqual(len(Staging(lib).list(LOCAL_OWNER)["items"]),8)
-        rows=[("watch",str(n),300,5400) for n in range(100)]
-        factor=allocation(rows,regular_budget)
-        self.assertGreater(factor,1)
-        self.assertLessEqual(sum(3600/min(hi,lo*factor) for _,_,lo,hi in rows),regular_budget+0.01)
+        rows=[PollDemand("watch",str(n),"standard",300,5400) for n in range(100)]
+        plan=allocation(rows,regular_budget)
+        self.assertGreater(min(plan.values()),300)
+        self.assertLessEqual(sum(3600/value for value in plan.values()),regular_budget+0.01)
+
+    def test_capacity_stretches_low_then_standard_then_high_using_request_cost(self):
+        from docsrc.connectors.twitter_schedule import allocation,PollDemand
+
+        high=PollDemand("watch","high","high",300,1200,requests=2)
+        standard=PollDemand("watch","standard","standard",600,1800,requests=2)
+        low=PollDemand("watch","low","low",3600,10800,requests=3)
+        fixed=PollDemand("watch","fixed","low",3600,3600)
+        rows=[high,standard,low,fixed]
+        ample=allocation(rows,40)
+        self.assertEqual(ample,{row:row.desired for row in rows})
+        low_first=allocation(rows,39)
+        self.assertEqual(low_first[high],high.desired)
+        self.assertEqual(low_first[standard],standard.desired)
+        self.assertGreater(low_first[low],low.desired)
+        standard_next=allocation(rows,32)
+        self.assertEqual(standard_next[high],high.desired)
+        self.assertEqual(standard_next[low],low.maximum)
+        self.assertGreater(standard_next[standard],standard.desired)
+        high_last=allocation(rows,20)
+        self.assertEqual(high_last[standard],standard.maximum)
+        self.assertEqual(high_last[low],low.maximum)
+        self.assertGreater(high_last[high],high.desired)
+        self.assertEqual(high_last[fixed],fixed.desired)
 
     def test_shared_backoff_is_bounded_and_resets_on_any_valid_timeline(self):
         from urllib.error import HTTPError

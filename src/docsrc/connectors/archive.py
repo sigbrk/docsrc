@@ -96,9 +96,18 @@ def quota_view(db, provider, now):
         # existing reservations and quota edits still recover the last attempt.
         last = datetime.fromisoformat(next_archive) - timedelta(seconds=3600 / limit)
         next_archive = stamp(last + timedelta(seconds=3600 / capacity))
-    available = max(stamp(now), next_archive or stamp(now), data["pause_until"] or stamp(now))
+    current=stamp(now)
+    delays=[(current,None)]
+    if next_archive and next_archive>current:
+        delays.append((next_archive,"archive_pacing"))
+    if data["pause_until"] and data["pause_until"]>current:
+        delays.append((data["pause_until"],"provider_cooldown"))
     if pacing:
-        available = max(available, ts.provider_gate(db, now))
+        gate,pause=ts.provider_timing(db,now)
+        if gate>current:
+            reason=("provider_cooldown" if gate==pause else
+                    "provider_backoff" if gate==ts.provider_backoff(db,now) else "provider_pacing")
+            delays.append((gate,reason))
         # Leave the next slot to any scheduled live poll due before our
         # request would release the shared provider gate.
         live_due = db.execute("""SELECT min(r.due_at) FROM connector_runtime r
@@ -107,20 +116,26 @@ def quota_view(db, provider, now):
             AND NOT EXISTS (SELECT 1 FROM collection_transfers t WHERE t.collection=i.collection)""").fetchone()[0]
         gap = timedelta(seconds=pacing.page_gap_seconds)
         if live_due and live_due < stamp(now + gap):
-            available = max(available, stamp(max(now, datetime.fromisoformat(live_due)) + gap))
+            reason="live_poll_due" if live_due<=current else "live_poll"
+            delays.append((stamp(max(now,datetime.fromisoformat(live_due))+gap),reason))
     used = data["archive_attempts"] + data["live_attempts"]
     if not limit or used >= capacity or data["archive_attempts"] >= limit:
         start = datetime.fromtimestamp(data["window_hour"] * 3600, timezone.utc)
         retry = start + timedelta(hours=1)
+        reason="hourly_cutoff" if used>=capacity else "hourly_allocation"
         if pacing and limit and used < capacity:
             # Release elapsed live slots one at a time. Live attempts and
             # earlier borrows both count against them, leaving future slots
             # available for polling. The combined hourly cap still applies.
             slots_needed = used - limit + 1
             retry = start + timedelta(microseconds=ceil(slots_needed * 3_600_000_000 / (capacity - limit)))
-        available = max(available, stamp(retry))
+            reason="live_slots_reserved"
+        delays.append((stamp(retry),reason))
+    available,reason=max(delays,key=lambda delay:delay[0])
+    if not limit:
+        reason="allocation_too_small" if data["share_percent"] else "allocation_disabled"
     return {**data, "archive_limit": limit, "effective_requests_per_hour": capacity,
-            "provider_pacing_limit": pacing_capacity, "available_at": available}
+            "provider_pacing_limit": pacing_capacity, "available_at": available, "wait_reason":reason}
 
 
 def repaced(data, old_limit, limit):
@@ -179,13 +194,15 @@ def set_quota(db, provider, now, requests_per_hour, share_percent):
     return quota_view(db, provider, now)
 
 
-def live_attempt(db, provider, now):
+def live_attempt(db, provider, now, instance_id=None):
     if provider not in PROVIDERS:
         return
     data = quota(db, provider, now)
     data["live_attempts"] += 1
     with db:
         store_quota(db, data)
+        if provider=="twitter" and instance_id is not None:
+            ts.note_request(db,instance_id,now,live=True)
 
 
 def cooldown(db, provider, now, error):
@@ -245,7 +262,24 @@ class ArchiveManager:
             (SELECT collection FROM connector_instances WHERE id=?) AND actor=? AND id=?""",
             (instance_id,"archive-"+job_id,history_request_id(entry))).fetchone() is not None
 
-    def view(self, instance_id, source_key):
+    def wait(self, instance_id, provider, now):
+        active=self.db.execute("""SELECT 1 FROM connector_archives WHERE instance_id=?
+            AND status='running' LIMIT 1""",(instance_id,)).fetchone()
+        if not active:
+            return None
+        live=self.db.execute("""SELECT r.lease_until, EXISTS (SELECT 1 FROM connector_batches b
+            WHERE b.instance_id=r.instance_id) AS batch FROM connector_runtime r WHERE r.instance_id=?""",
+            (instance_id,)).fetchone()
+        if live["lease_until"] and live["lease_until"]>stamp(now):
+            return {"reason":"live_poll_active","until":None}
+        if live["batch"]:
+            return {"reason":"live_batch","until":None}
+        quota=quota_view(self.db,provider,now)
+        if quota["wait_reason"]:
+            return {"reason":quota["wait_reason"],"until":quota["available_at"]}
+        return None
+
+    def view(self, instance_id, source_key, wait=None):
         # Status polling must not load or serialize the private checkpoint's
         # potentially large pending timeline/API bytes on every refresh.
         row = self.db.execute("""SELECT job_id,revision,status,due_at,
@@ -267,9 +301,16 @@ class ArchiveManager:
         fields=dict(row)
         pending_id=fields.pop("pending_id")
         pending_request_id=fields.pop("pending_request_id")
+        # A live lease or batch prevents any archive step. Other waits apply to
+        # the first listing or a step that has already tried to reserve quota.
+        blocking=wait if wait and row["status"]=="running" and (
+            wait["reason"] in {"live_poll_active","live_poll_due","live_batch"} or row["waiting_for_quota"]
+            or not row["last_error"] and not row["pages"] and not row["pending"]
+        ) else None
         return {**fields, "counts":json.loads(row["counts"]),
                 "last_error":current_http_reference(json.loads(row["last_error"]),self.clock()) if row["last_error"] else None,
                 "waiting_for_quota":bool(row["waiting_for_quota"]),
+                "wait":blocking,
                 "can_skip":bool(row["status"]=="paused" and row["last_error"] and pending_id is not None
                                 and not self._has_intake(instance_id,row["job_id"],
                                     {"id":pending_id,"request_id":pending_request_id}))}

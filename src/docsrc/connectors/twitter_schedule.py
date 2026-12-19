@@ -10,17 +10,18 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime,timedelta,timezone
 import json
+from math import ceil
 
 from docsrc.acquisition.tweet_timeline import canonical_author
 from .base import ScheduleDefinition
 from .twitter import (TwitterAccount,TwitterSettings,DEFAULT_PAGE_GAP_SECONDS,
-                      DEFAULT_BACKOFF_INITIAL_SECONDS,DEFAULT_BACKOFF_MAX_SECONDS)
+                      DEFAULT_BACKOFF_INITIAL_SECONDS,DEFAULT_BACKOFF_MAX_SECONDS,POLL_TIERS,PollTier)
 
 TIMELINE_OVERLAP=timedelta(minutes=10)
 from .watch_schedule import (
     RUNTIME_FIELDS, stamp, effective_initial, initial_floor, interval, new_state,
     initial_states, states, schedule_due, choose, priority, update_configuration,
-    activity_start, update_rate,
+    activity_start, update_rate, interval_bounds,
 )
 
 
@@ -109,11 +110,15 @@ def provider_timing(db,now: datetime) -> tuple[str,str|None]:
     return max(result,backoff or current),pause
 
 
-def note_request(db, instance_id: str, now: datetime) -> None:
+def note_request(db, instance_id: str, now: datetime, *, live: bool=False) -> None:
     """Persist a shared provider pacing reservation in the caller's transaction."""
     row=db.execute("SELECT counts FROM connector_runtime WHERE instance_id=?",(instance_id,)).fetchone()
     root=json.loads(row["counts"])
     root["provider_next_at"]=stamp(now+timedelta(seconds=provider_pacing(db).page_gap_seconds))
+    if live:
+        window=root["window"]
+        attempts=window["request_attempts"]=window.get("request_attempts",0)+1
+        root["author_schedule"][root["selected_author"]]["counts"]["window"]["request_attempts"]=attempts
     db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",
                (json.dumps(root,sort_keys=True,separators=(",",":")),instance_id))
 
@@ -122,7 +127,17 @@ def provider_gate(db,now: datetime) -> str:
     return provider_timing(db,now)[0]
 
 
-def demand(db,now: datetime,override: tuple[str,str,float|None]|None=None) -> list[tuple[str,str,int,int]]:
+@dataclass(frozen=True)
+class PollDemand:
+    instance_id: str
+    author: str
+    tier: PollTier
+    desired: int
+    maximum: int
+    requests: float=1
+
+
+def demand(db,override: tuple[str,str,dict]|None=None) -> list[PollDemand]:
     result=[]
     for row in db.execute("""SELECT i.*,r.* FROM connector_instances i JOIN connector_runtime r
         ON r.instance_id=i.id WHERE i.enabled=1 AND json_extract(i.definition,'$.kind')='twitter'
@@ -134,57 +149,79 @@ def demand(db,now: datetime,override: tuple[str,str,float|None]|None=None) -> li
             if not account.enabled:
                 continue
             key=canonical_author(account.author_url)
-            rate=override[2] if override and override[:2]==(row["id"],key) else runtime[key].get("rate_per_day")
-            desired=interval(definition,config,account,rate)
-            maximum=desired if account.priority or account.poll_interval_seconds is not None else config.max_interval_seconds
-            result.append((row["id"],key,desired,maximum))
+            state=override[2] if override and override[:2]==(row["id"],key) else runtime[key]
+            desired=interval(definition,config,account,state.get("rate_per_day"))
+            maximum=desired if account.poll_interval_seconds is not None else interval_bounds(config,account)[1]
+            result.append(PollDemand(row["id"],key,account.tier,desired,maximum,state.get("requests_per_poll",1)))
     return result
 
 
-def allocation(rows: list[tuple[str,str,int,int]],regular_budget: float) -> float:
-    # Stretch adaptive intervals proportionally toward their configured maxima
-    # when the installation would exceed its local regular-poll budget.
-    # Fixed overrides cannot be stretched. Do not invent capacity if even the
-    # maxima exceed the budget; the dashboard exposes that overload.
-    def load(factor: float) -> float:
-        return sum(3600/min(hi,lo*factor) for _,_,lo,hi in rows)
-    if load(1)<=regular_budget:
-        return 1
-    upper=max((hi/lo for _,_,lo,hi in rows),default=1)
-    if load(upper)>=regular_budget:
-        return upper
-    lower=1.0
-    for _ in range(24):
-        mid=(lower+upper)/2
-        if load(mid)>regular_budget:
-            lower=mid
-        else:
-            upper=mid
-    return upper
+def allocation(rows: list[PollDemand],regular_budget: float) -> dict[PollDemand,int]:
+    plan={row:row.desired for row in rows}
+    total=sum(3600*row.requests/row.desired for row in rows)
+    for tier in reversed(POLL_TIERS):
+        if total<=regular_budget:
+            break
+        group=[row for row in rows if row.tier==tier and row.maximum>row.desired]
+        if not group:
+            continue
+        remaining=regular_budget-(total-sum(3600*row.requests/row.desired for row in group))
+        upper=max(row.maximum/row.desired for row in group)
+        lower=1.0
+        if remaining>sum(3600*row.requests/row.maximum for row in group):
+            for _ in range(24):
+                mid=(lower+upper)/2
+                load=sum(3600*row.requests/min(row.maximum,row.desired*mid) for row in group)
+                if load>remaining:
+                    lower=mid
+                else:
+                    upper=mid
+        for row in group:
+            plan[row]=min(row.maximum,ceil(row.desired*upper))
+        total=sum(3600*row.requests/seconds for row,seconds in plan.items())
+    return plan
+
+
+def regular_budget(db,now: datetime,pacing: ProviderPacing) -> float:
+    # Leave room for an enabled archive when all adaptive monitors can fit.
+    # Its requests still yield at dispatch to eligible live work.
+    from .archive import quota
+    active=db.execute("""SELECT 1 FROM connector_archives a JOIN connector_instances i ON i.id=a.instance_id
+        WHERE a.status='running' AND i.enabled=1 AND json_extract(i.definition,'$.kind')='twitter'
+        AND NOT EXISTS (SELECT 1 FROM collection_transfers t WHERE t.collection=i.collection) LIMIT 1""").fetchone()
+    if active:
+        settings=quota(db,"twitter",now)
+        capacity=min(settings["requests_per_hour"],int(pacing.page_budget))
+        reserved=capacity*settings["share_percent"]//100
+        if reserved:
+            return min(pacing.regular_budget,capacity-reserved)
+    return pacing.regular_budget
 
 
 def allocated_interval(db,now: datetime,definition: ScheduleDefinition,config: TwitterSettings,
-                       account: TwitterAccount,rate: float|None) -> int:
-    base=interval(definition,config,account,rate)
+                       account: TwitterAccount,state: dict) -> int:
     key=canonical_author(account.author_url)
-    rows=demand(db,now,(definition.id,key,rate))
-    factor=allocation(rows,provider_pacing(db).regular_budget)
-    if account.priority or account.poll_interval_seconds is not None or not any(r[:2]==(definition.id,key) for r in rows):
-        return base
-    return min(config.max_interval_seconds,max(base,round(base*factor)))
+    rows=demand(db,(definition.id,key,state))
+    plan=allocation(rows,regular_budget(db,now,provider_pacing(db)))
+    return next((seconds for row,seconds in plan.items() if (row.instance_id,row.author)==(definition.id,key)),
+                interval(definition,config,account,state.get("rate_per_day")))
 
 
 def provider_capacity(db,now: datetime) -> dict:
-    rows=demand(db,now)
-    minimum=sum(3600/hi for _,_,_,hi in rows)
-    requested=sum(3600/lo for _,_,lo,_ in rows)
+    rows=demand(db)
+    minimum=sum(3600/row.maximum for row in rows)
+    requested=sum(3600/row.desired for row in rows)
     pacing=provider_pacing(db)
-    factor=allocation(rows,pacing.regular_budget)
-    target=sum(3600/min(hi,lo*factor) for _,_,lo,hi in rows)
+    budget=regular_budget(db,now,pacing)
+    plan=allocation(rows,budget)
+    target=sum(3600/seconds for seconds in plan.values())
+    requests=sum(3600*row.requests/seconds for row,seconds in plan.items())
     capacity=pacing.page_budget
     return {"active_authors":len(rows),"requested_polls_per_hour":round(requested,2),
             "target_polls_per_hour":round(target,2),"minimum_polls_per_hour":round(minimum,2),
-            "regular_budget_per_hour":int(pacing.regular_budget),"page_budget_per_hour":int(capacity),
+            "target_requests_per_hour":round(requests,2),
+            "regular_budget_per_hour":int(budget),"page_budget_per_hour":int(capacity),
             "page_gap_seconds":pacing.page_gap_seconds,"backoff_initial_seconds":pacing.backoff_initial_seconds,
             "backoff_max_seconds":pacing.backoff_max_seconds,
-            "capacity_shortfall":minimum>capacity,"target_exceeds_budget":target>pacing.regular_budget}
+            "capacity_shortfall":sum(3600*row.requests/row.maximum for row in rows)>capacity,
+            "target_exceeds_budget":requests>budget+1e-6}

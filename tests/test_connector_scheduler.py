@@ -446,6 +446,11 @@ class SchedulerTest(unittest.TestCase):
             self.assertTrue(scheduler._apply_pending_configuration("reference-twitter"))
             self.assertEqual(inspect("mixedcase")["account"]["media"],"all")
             self.assertTrue(inspect("Second")["monitored"])
+            low=save(inspect("Second"),"Second",poll_tier="low",priority=False)
+            self.assertEqual(low["account"]["poll_tier"],"low")
+            self.assertFalse(low["account"]["priority"])
+            legacy=save(low,"Second",priority=True)
+            self.assertEqual(legacy["account"]["poll_tier"],"high")
             # Existing paused connector stays paused; capture credentials do
             # not acquire arbitrary connector management rights.
             active=scheduler.list(LOCAL_OWNER)[0]

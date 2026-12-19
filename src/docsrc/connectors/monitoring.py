@@ -49,6 +49,13 @@ class TwitterAuthorMonitoring:
         key=canonical_author(account.author_url)
         for i,old in enumerate(accounts):
             if canonical_author(old.author_url)==key:
+                if (old.poll_tier is not None and raw.get("poll_tier")==old.poll_tier
+                        and isinstance(raw.get("priority"),bool) and raw["priority"]!=old.priority):
+                    # Older popups echo the account and edit only the flag.
+                    account=account.model_copy(update={"poll_tier":"high" if raw["priority"] else "standard",
+                                                       "priority":raw["priority"]})
+                elif "poll_tier" not in raw and account.priority==old.priority:
+                    account=account.model_copy(update={"poll_tier":old.poll_tier})
                 # Respect provider lookup spelling already established by the watch list.
                 accounts[i]=account.model_copy(update={"author_url":old.author_url,
                     **({"caption_language":old.caption_language} if "caption_language" not in raw else {})})

@@ -1,4 +1,4 @@
-import { type Account, type DiscoveryContext, type Example, type Monitoring, type Rubric, monitorProfile } from './monitoring.js';
+import { type Account, type DiscoveryContext, type Example, type Monitoring, type PollTier, type Rubric, monitorProfile } from './monitoring.js';
 import { $, call, hide, text, type ViewState } from './ui.js';
 import type { Target } from './contracts.js';
 
@@ -133,11 +133,14 @@ function renderForm(m:Monitoring,form:HTMLFormElement,onSave:(account:Account)=>
     const discovery=disclosure(form,'Polling and media');
     const checks=el('div','','checks');discovery.append(checks);
     const enabled=box(checks,'Monitor this author',a.enabled);
-    const priority=box(checks,'Priority monitoring',a.priority,'More frequent polling for time-sensitive sources.');
-    priority.disabled=!a.priority&&m.priority_count>=m.priority_author_limit;
     const thread=box(checks,'Include author thread',a.include_thread);
-    if(priority.disabled) discovery.append(el('p','Connector priority limit reached.','hint'));
     const timing=el('div','','two');discovery.append(timing);
+    const tier=optionField(timing,'Polling tier',[['high','High'],['standard','Standard'],['low','Low']],a.poll_tier??(a.priority?'high':'standard'));
+    const atHighLimit=tier.value!=='high'&&m.priority_count>=m.priority_author_limit;
+    for(const option of tier.options){
+        option.disabled=(option.value==='high'&&atHighLimit)||(option.value==='low'&&a.poll_tier===undefined);
+    }
+    if(atHighLimit)tier.title='Connector High tier limit reached.';
     const initial=optionField(m.monitored?timing:initialFields,'Start collecting',history,a.initial_mode??m.initial_mode);
     initial.disabled=m.monitored;
     const poll=number(timing,'Author poll override (minutes)',a.poll_interval_seconds==null?null:a.poll_interval_seconds/60,m.min_interval_seconds/60,m.max_interval_seconds/60,'any');
@@ -187,7 +190,8 @@ function renderForm(m:Monitoring,form:HTMLFormElement,onSave:(account:Account)=>
                 for(const [key,input] of rubrics) classifier[key]=optional(input.value);
                 for(const [key,read] of examples) classifier[key]=read();
             }
-            const account:Account={...a,admission:null,enabled:enabled.checked,priority:priority.checked,monitoring_reason:reason.value,source_identity:sourceIdentity,
+            const account:Account={...a,admission:null,enabled:enabled.checked,priority:tier.value==='high',
+                ...(a.poll_tier===undefined?{}:{poll_tier:tier.value as PollTier}),monitoring_reason:reason.value,source_identity:sourceIdentity,
                 discovery_context:readOrigin(),media:optional(media.value),include_replies:replies.value!=='disabled',reply_criteria:preferred,include_thread:thread.checked,
                 poll_interval_seconds:poll.value?Math.round(Number(poll.value)*60):null,
                 image_max_bytes:Math.round(Number(image.value)*1048576),video_max_bytes:Math.round(Number(video.value)*1048576),
