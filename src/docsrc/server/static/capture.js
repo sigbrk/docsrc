@@ -802,7 +802,7 @@ function renderOverviewHealth(parent,data,now){
   const issues=overviewIssues(data,now);
   const {panel,identity}=overviewPanel(parent,"health",issues.length?"Needs attention":"No operational alerts",["Inspect operations",()=>showPage("operations-page")]);
   panel.classList.add("overview-health");panel.dataset.tone=issues.length?"warn":"good";
-  badge(identity,issues.length?`${issues.length} ${issues.length===1?"issue":"issues"}`:"Current status",issues.length?"warn":"good");
+  if(issues.length)badge(identity,`${issues.length} ${issues.length===1?"issue":"issues"}`,"warn");
   for(const issue of issues){
     const row=append(panel,"div","");row.className="overview-alert";row.dataset.tone=issue.tone;
     const marker=append(row,"span","!");marker.className="overview-alert-marker";marker.setAttribute("aria-hidden","true");
@@ -831,7 +831,7 @@ function renderOverviewChart(parent,pulse,key,title,series,unit,{compact=false,c
   const buckets=pulse.buckets,chart=append(parent,"div","");chart.className="overview-chart";
   if(compact)chart.classList.add("overview-chart-compact");
   const header=append(chart,"div","");header.className="overview-chart-heading";
-  append(header,"h4",title);quietText(header,unit+" / "+(pulse.bucket_seconds===3600?"hour":"day"));
+  append(header,"h4",title);
   const values=buckets.map(b=>series.map(s=>s.value(b)||0));
   const peak=Math.max(0,...values.map(v=>v.reduce((a,n)=>a+n,0)));
   if(!peak&&collapseEmpty){
@@ -839,6 +839,10 @@ function renderOverviewChart(parent,pulse,key,title,series,unit,{compact=false,c
     quietText(chart,"No activity in the last "+(pulse.days===1?"24 hours":pulse.days+" days")+".");
     return;
   }
+  quietText(header,unit+" / "+(pulse.bucket_seconds===3600?"hour":"day"));
+  const legendItems=collapseEmpty?series.filter((_,index)=>values.some(row=>row[index]>0)):series;
+  const describe=index=>series.map((item,i)=>!collapseEmpty||values[index][i]?
+    formatNumber(values[index][i])+" "+item.label.toLowerCase():null).filter(Boolean).join(" · ")||"No activity";
   // Use a round integer scale without implying activity where there is none.
   const magnitude=10**Math.floor(Math.log10(Math.max(1,peak)));
   const max=Math.max(2,Math.ceil(peak/magnitude)*magnitude);
@@ -856,8 +860,7 @@ function renderOverviewChart(parent,pulse,key,title,series,unit,{compact=false,c
   for(let i=0;i<buckets.length;i++){
     const column=append(plot,"button","");column.className="overview-chart-column";column.type="button";
     column.dataset.overviewFocus=key+"-slot-"+i;column.dataset.bucket=String(i);
-    const description=series.map((s,j)=>formatNumber(values[i][j])+" "+s.label.toLowerCase()).join(" · ");
-    column.setAttribute("aria-label",slotLabel(buckets[i])+" · "+description);
+    column.setAttribute("aria-label",slotLabel(buckets[i])+" · "+describe(i));
     for(let j=series.length-1;j>=0;j--)if(values[i][j]){
       const bar=append(column,"span","");bar.className="overview-chart-bar";bar.dataset.series=series[j].key;
       bar.style.height=(values[i][j]/max*100)+"%";
@@ -872,15 +875,15 @@ function renderOverviewChart(parent,pulse,key,title,series,unit,{compact=false,c
   }
   const axis=append(chart,"div","");axis.className="overview-chart-axis";
   append(axis,"span",pulse.days===1?"24h ago":pulse.days+"d ago");append(axis,"span",pulse.days===1?"12h ago":"");append(axis,"span","Now");
-  if(series.length>1){const legend=append(chart,"div","");legend.className="overview-chart-legend";
-    for(const s of series){const item=append(legend,"span","");append(item,"i","").dataset.series=s.key;append(item,"span",s.label);}}
+  if(series.length>1&&legendItems.length){const legend=append(chart,"div","");legend.className="overview-chart-legend";
+    for(const s of legendItems){const item=append(legend,"span","");append(item,"i","").dataset.series=s.key;append(item,"span",s.label);}}
   const detail=quietText(chart,"");detail.classList.add("overview-chart-detail");
   detail.setAttribute("aria-live","polite");
   function select(i,remember=false){
     if(remember){if(i===buckets.length-1)overviewChartSelections.delete(selectionKey);
       else overviewChartSelections.set(selectionKey,Date.parse(buckets[i].start)+pulse.bucket_seconds*500);}
     columns.forEach((column,index)=>{column.setAttribute("aria-pressed",String(i===index));column.tabIndex=i===index?0:-1;});
-    detail.textContent=(i===buckets.length-1?"Current slot · ":"")+slotLabel(buckets[i])+" · "+series.map((s,j)=>formatNumber(values[i][j])+" "+s.label.toLowerCase()).join(" · ");
+    detail.textContent=(i===buckets.length-1?"Current slot · ":"")+slotLabel(buckets[i])+" · "+describe(i);
   }
   select(selected);
 }
@@ -891,37 +894,55 @@ function activityPeriods(header,selected,onPeriod,includeLifetime=false){
     control.setAttribute("aria-pressed",String(days===selected));control.dataset.overviewFocus="period-"+days;
   }
 }
-function renderIntakeActivity(panel,pulse,chartKey,showPending=false){
-  quietText(panel,overviewPeriod(pulse.days)+" · settled connector revisions, with current dispositions").classList.add("overview-context");
+function renderIntakeActivity(panel,pulse,chartKey,{showPending=false,breakdownOpen=false}={}){
   const sum=key=>overviewSum(pulse.buckets,key),discovered=sum("discovered"),accepted=sum("accepted"),both=sum("saved_and_forwarded");
+  const classified=sum("classified"),rejected=sum("set_aside")+sum("discarded")+sum("evicted");
+  const saved=sum("saved_only")+both,forwarded=sum("forwarded_only")+both;
   const waiting=pulse.connectors.reduce((s,c)=>s+c.awaiting_intake,0),captions=pulse.connectors.reduce((s,c)=>s+c.waiting_captions,0);
-  const counts=countsRow(panel,{discovered,classified:sum("classified"),accepted,
-    rejected:sum("set_aside")+sum("discarded")+sum("evicted"),saved:sum("saved_only")+both,forwarded:sum("forwarded_only")+both,
-    ...(showPending?{awaiting_intake:waiting}:{})},{rejected:"Set aside / discarded",awaiting_intake:"Awaiting intake",forwarded:"Approved for forwarding"});
-  counts.classList.add("overview-intake-strip");
-  const metric=(key,caption)=>append(counts.querySelector('[data-metric="'+key+'"]'),"span",caption);
-  metric("discovered","Settled revisions");metric("classified","Retained assessments");metric("accepted",discovered?Math.round(100*accepted/discovered)+"% of discovered":"No discoveries");
-  counts.querySelector('[data-metric="accepted"] strong').classList.add("good-text");
-  metric("saved","Archived");
-  if(showPending){
-    metric("awaiting_intake","Current backlog");
-    if(waiting)counts.querySelector('[data-metric="awaiting_intake"] strong').classList.add("warning-text");
+  const hasActivity=[discovered,classified,accepted,rejected,saved,forwarded].some(Boolean);
+  const labels={rejected:"Set aside / discarded",awaiting_intake:"Awaiting intake",forwarded:"Approved for forwarding"};
+  if(hasActivity||showPending){
+    const context=overviewPeriod(pulse.days)+" · Completed connector discoveries and their current outcomes";
+    quietText(panel,context).classList.add("overview-context");
+    const counts=countsRow(panel,showPending?{discovered,classified,accepted,rejected,saved,forwarded,awaiting_intake:waiting}:
+      {discovered,accepted,saved,forwarded},labels);
+    counts.classList.add("overview-intake-strip");
+    if(!showPending)counts.classList.add("overview-key-metrics");
+    const metric=(key,caption)=>append(counts.querySelector('[data-metric="'+key+'"]'),"span",caption);
+    if(discovered)metric("accepted",Math.round(100*accepted/discovered)+"% of discovered");
+    if(accepted)counts.querySelector('[data-metric="accepted"] strong').classList.add("good-text");
+    if(showPending&&waiting)counts.querySelector('[data-metric="awaiting_intake"] strong').classList.add("warning-text");
+    counts.querySelector('[data-metric="forwarded"]').title="Includes automatic and manual approval. Some approved documents are also saved.";
   }
-  counts.querySelector('[data-metric="classified"]').title="Unique settled revisions with a retained completed model assessment, including assessed staging retries. Bypassed or failed inference is not classified.";
-  counts.querySelector('[data-metric="forwarded"]').title="Includes automatic and manual approval. Some approved documents are also saved.";
   renderOverviewChart(panel,pulse,chartKey,"Discovery activity",overviewIntakeSeries,"Revisions",{collapseEmpty:!showPending});
-  const section=statSection(panel,"Accepted breakdown",{secondary:true});
-  countsRow(section,{saved_only:sum("saved_only"),saved_and_forwarded:both,forwarded_only:sum("forwarded_only")},
-    {saved_and_forwarded:"Saved & approved for forwarding",forwarded_only:"Approved for forwarding only"});
-  if((!showPending&&waiting)||captions)quietText(panel,[!showPending&&waiting?formatNumber(waiting)+" awaiting intake now":null,captions?formatNumber(captions)+" waiting for captions/replay now":null].filter(Boolean).join(" · ")+" (not yet in settled history)");
+  if(hasActivity||showPending){
+    let target=panel;
+    if(!showPending){
+      target=collapsible(panel,"Activity breakdown");
+      target.classList.add("overview-breakdown");
+      target.dataset.scrollKey="overview-activity-breakdown";
+      target.open=breakdownOpen;
+      target.firstElementChild.dataset.overviewFocus="activity-breakdown";
+      countsRow(target,{classified,rejected},labels);
+    }
+    target.querySelector('[data-metric="classified"]').title="Connector revisions with a retained model assessment. Includes assessed staging retries.";
+    const section=statSection(target,"Accepted breakdown",{secondary:true});
+    countsRow(section,{saved_only:sum("saved_only"),saved_and_forwarded:both,forwarded_only:sum("forwarded_only")},
+      {saved_and_forwarded:"Saved & approved for forwarding",forwarded_only:"Approved for forwarding only"});
+  }
+  if((!showPending&&waiting)||captions){
+    const backlog=[!showPending&&waiting?formatNumber(waiting)+" awaiting intake":null,
+      captions?formatNumber(captions)+" waiting for captions or replay":null];
+    quietText(panel,backlog.filter(Boolean).join(" · "));
+  }
 }
-function renderCollectionReliability(panel,pulse,chartKey,showPending=false){
+function renderCollectionReliability(panel,pulse,chartKey,options){
   if(pulse.lifetime){
     quietText(panel,"Lifetime · all retained discoveries, including outstanding intake and captions").classList.add("overview-context");
     connectorIntakeRow(panel,pulse.lifetime);
-  }else renderIntakeActivity(panel,pulse,chartKey,showPending);
+  }else renderIntakeActivity(panel,pulse,chartKey,options);
 }
-function renderOverviewIntake(parent,pulse){
+function renderOverviewIntake(parent,pulse,breakdownOpen){
   const {panel,header}=overviewPanel(parent,"intake","Collection reliability");
   panel.classList.add("overview-reliability");
   activityPeriods(header,pulse.lifetime?"lifetime":pulse.days,async days=>{
@@ -929,14 +950,14 @@ function renderOverviewIntake(parent,pulse){
     if(!overviewLifetime)overviewDays=days;
     await overview();
   },true);
-  renderCollectionReliability(panel,pulse,"intake");
+  renderCollectionReliability(panel,pulse,"intake",{breakdownOpen});
   const classifier=pulse.classifier,footer=append(panel,"div","");footer.className="overview-classifier";
   const {header:classifierHeader,identity}=panelHeading(footer,"Admission classifier","h4");badge(identity,classifier.enabled?"Enabled":"Disabled",classifier.enabled?"good":"neutral");
   const run=classifier.last_run;
   const facts=[["Last run",run?dateStamp(run.started_at,""," · "+humanLabel(run.state)):"Never"]];
   if(classifier.enabled)facts.push(["Requests today",formatNumber(classifier.usage.requests||0)+" / "+formatNumber(classifier.daily_requests)],
     ["Input / output tokens today",formatNumber(classifier.usage.input_tokens||0)+" / "+formatNumber(classifier.usage.output_tokens||0)]);
-  connectorFacts(footer,facts);
+  if(classifier.enabled||run)connectorFacts(footer,facts);
   const control=button(classifierHeader,"Classifier settings",async()=>{await showPage("connectors-page");selectConnectorTab("overview");},"quiet");control.dataset.overviewFocus="classifier";
 }
 function connectorHealthBadge(identity,pulse,now){
@@ -1019,6 +1040,7 @@ function renderOverview(data){
   const focused=root.contains(document.activeElement)?document.activeElement.dataset.overviewFocus:null;
   delete root.dataset.stale;
   const detailsOpen=root.querySelector('[data-scroll-key="overview-recovery"]')?.open||false;
+  const breakdownOpen=root.querySelector('[data-scroll-key="overview-activity-breakdown"]')?.open||false;
   preserveViewport(()=>{
     root.replaceChildren();renderOverviewHealth(root,data,now);
     if(data.staging.inbox_items){
@@ -1032,16 +1054,17 @@ function renderOverview(data){
       },"quiet");
       review.dataset.overviewFocus="review-inbox";
     }
-    renderOverviewIntake(root,pulse);
-    const {panel:bookmarks}=overviewPanel(root,"bookmarks","Bookmarks",["View bookmarks",()=>{
-      activeLibraryTab="bookmarks";return showPage("library-page");
-    }]);
-    const saved=append(bookmarks,"div","");saved.className="overview-bookmarks";
-    for(const item of data.bookmarks||[]){
-      const control=button(saved,item.title,()=>openCapturedDocument(item.source_id,null),"quiet");
-      control.dataset.overviewFocus="bookmark:"+item.source_id;
+    renderOverviewIntake(root,pulse,breakdownOpen);
+    if(data.bookmarks?.length){
+      const {panel:bookmarks}=overviewPanel(root,"bookmarks","Bookmarks",["View bookmarks",()=>{
+        activeLibraryTab="bookmarks";return showPage("library-page");
+      }]);
+      const saved=append(bookmarks,"div","");saved.className="overview-bookmarks";
+      for(const item of data.bookmarks){
+        const control=button(saved,item.title,()=>openCapturedDocument(item.source_id,null),"quiet");
+        control.dataset.overviewFocus="bookmark:"+item.source_id;
+      }
     }
-    if(!saved.children.length)quietText(saved,"No bookmarks yet.");
     renderOverviewConnectors(root,pulse,data.scheduler_status,now);
     const automation=append(root,"div","");automation.className="overview-grid";
     renderOverviewConsumers(automation,pulse,now);renderOverviewIndex(automation,index,pulse,now);
@@ -1345,10 +1368,10 @@ async function settings() {
   const [data,index]=await Promise.all([call("/api/v2/settings"),call(indexEndpoint("status"))]);
   preserveViewport(()=>{
   reviewSavedMode=null;updateReviewStatus(index);
-  const settingsPanel=field("settings");settingsPanel.replaceChildren();
-  append(settingsPanel,"h3","Installation");
-  detailList(settingsPanel,[["Library",data.library],["State directory",data.state_directory],["Installation ID",data.installation_id],["Service origin",data.origin],
-    ["Authentication",humanLabel(data.authentication)],["Private LAN HTTP",data.lan_http]]);
+  const access=field("installation-access"),paths=field("installation-paths");
+  access.replaceChildren();paths.replaceChildren();
+  detailList(access,[["Service origin",data.origin],["Authentication",humanLabel(data.authentication)],["Private LAN HTTP",data.lan_http]]);
+  detailList(paths,[["Library",data.library],["State directory",data.state_directory],["Installation ID",data.installation_id]]);
   field("max-items").value=String(data.staging.max_items);
   field("max-bytes").value=String(data.staging.max_bytes);
   field("staging-overflow").value=data.staging.overflow_policy||"oldest-first";
@@ -1368,7 +1391,7 @@ async function settings() {
       queueRequest("Revoking "+credential.label,[row.dataset.undoKey],path,{},"settings-page","Credential revoked.");
     },"danger");
   }
-  if(!data.credentials.length)emptyState(panel,"No credentials configured.");syncUndoRows();
+  if(!data.credentials.length)quietText(panel,"No credentials configured.");syncUndoRows();
   });
 }
 field("staging-limits").onsubmit=report(async()=>{
@@ -1724,7 +1747,7 @@ async function waitingForConsumer(feeds,offset=0){
     panel.dataset.waitingScope=scope;
     panel.replaceChildren();
     quietText(panel,data.total?formatNumber(data.total)+" waiting · "+
-      formatNumber(data.transient_items)+" of "+formatNumber(data.max_items)+" temporary holds used":"No forwards waiting.");
+      formatNumber(data.transient_items)+" of "+formatNumber(data.max_items)+" temporary holds used":"No documents are waiting for a subscription.");
     if(data.blocked_staging){
       quietText(panel,formatNumber(data.blocked_staging)+" kept in staging. Retry Forward after making space or adding a matching subscription.");
       button(panel,"Open Inbox",()=>{setStageView("inbox");return showPage("staging-page");},"quiet");
@@ -1808,7 +1831,9 @@ async function consumers() {
     connectorFacts(row,[["Receives",filterLabel],["Initial delivery",item.backfill==="from_now"?"New documents only":"Includes current archived documents"],
       ["Expiry",[deliveryAge(item.max_age_seconds),item.horizon_seconds?"Publication age (time-sensitive only)":null].filter(Boolean).join(" · ")||"None"]]);
     const delivery=statSection(row,"Delivery status");
-    countsRow(delivery,{pending:0,leased:0,acked:0,expired:0,...item.counts},{acked:"Acknowledged",leased:"In progress"});
+    const counts={pending:0,leased:0,acked:0,expired:0,...item.counts};
+    if(Object.values(counts).some(Boolean))countsRow(delivery,counts,{acked:"Acknowledged",leased:"In progress"});
+    else quietText(delivery,"No delivery activity yet.");
     const act=async(action)=>{
       await call("/api/v2/consumers/"+item.id+"/actions",{revision:item.revision,action});
       await consumers();
@@ -1879,7 +1904,7 @@ async function consumers() {
     remove.title="Permanently remove the feed, its credentials and its delivery history. Already delivered copies remain with the consumer.";
     row.append(actions);
   }
-  if(!data.items.length)emptyState(panel,"No consumers configured.");syncUndoRows();
+  if(!data.items.length)emptyState(panel,"No subscriptions yet. Add one to deliver approved documents to a consumer.");syncUndoRows();
   const feed=field("consumer-audit-feed"),selected=feed.value;
   feed.replaceChildren(new Option("All feeds",""),...data.items.map(item=>new Option(item.name,item.id)));
   if(data.items.some(item=>item.id===selected))feed.value=selected;
@@ -1891,12 +1916,22 @@ async function consumers() {
   field("transient-grace").value=retention.grace_seconds/3600;
   field("recovery-ttl").value=retention.recovery_seconds===null?"":retention.recovery_seconds/86400;
 }
+function showConsumerCreate(open){
+  const form=field("consumer-create"),toggle=field("consumer-create-toggle");
+  panelToggleState(toggle,open,"Add subscription","Close form");
+  form.hidden=!open;
+  if(open)field("consumer-name").focus();
+  else toggle.focus({preventScroll:true});
+}
+field("consumer-create-toggle").onclick=()=>showConsumerCreate(field("consumer-create").hidden);
+field("consumer-ttl").addEventListener("invalid",()=>{field("consumer-expiry").open=true;});
 field("consumer-create").onsubmit=report(async()=>{
   const result=await call("/api/v2/consumers",{name:field("consumer-name").value,backfill:field("consumer-backfill").value,
     filter:field("consumer-filter").value,
     max_age_seconds:field("consumer-ttl").value?Math.round(Number(field("consumer-ttl").value)*86400):null,
     horizon_seconds:field("consumer-horizon").checked?deliveryHorizons:null});
   field("consumer-name").value="";
+  showConsumerCreate(false);
   await consumers();
   field("status").textContent=result.state==="active"?"Subscription active.":"Existing subscription is paused. Resume it to start delivery.";
 });
@@ -3775,7 +3810,7 @@ function renderConnectorActivity(pulse){
     const {header}=panelHeading(panel,"Collection reliability");
     activityPeriods(header,pulse.days,selectConnectorActivityPeriod,true);
     quietText(panel,dateStamp(pulse.as_of,"Updated ")).classList.add("connector-activity-updated");
-    renderCollectionReliability(panel,pulse,"connector-intake",true);
+    renderCollectionReliability(panel,pulse,"connector-intake",{showPending:true});
     health.hidden=false;health.replaceChildren();
     const {identity}=panelHeading(health,"Source connectors");
     connectorHealthBadge(identity,pulse,now);
@@ -6525,7 +6560,11 @@ async function loadStageCard(card){
           }
           preserveViewport(()=>{
             section.replaceChildren();
-            expandableSource(section,target=>{renderSourceMarkdown(target,nodes);if(truncated)quietText(target,"Preview limited; download the acquired Markdown for the rest.");});
+            const title=item.outputs.length>1?output.metadata?.title:card.titleRow.firstElementChild.textContent;
+            expandableSource(section,target=>{
+              renderSourceMarkdown(target,nodes,title);
+              if(truncated)quietText(target,"Preview limited; download the acquired Markdown for the rest.");
+            });
           });
         }
         artifacts.push({label:item.outputs.length>1?"Document "+(i+1)+" Markdown":"Acquired Markdown",url:base+"/artifact?"+new URLSearchParams({...selector,role:"markdown",name:"document.md"})});
@@ -7622,10 +7661,7 @@ function renderLibraryCard(row,origin,historical=false){
   if(row.kind!=="book"&&row.preview){
     const body=append(section,"div","");body.className="library-source-body";
     expandableSource(body,target=>{
-      const preview=renderSourceMarkdown(target,row.preview.nodes),first=preview.firstElementChild;
-      const normalized=text=>text.trim().replace(/\s+/g," ");
-      if(first?.matches("h1,h2,h3,h4,h5,h6")&&!first.querySelector("a[href]")&&
-         normalized(first.textContent)===normalized(row.metadata.title))first.remove();
+      renderSourceMarkdown(target,row.preview.nodes,row.metadata.title);
       if(row.preview.truncated)quietText(target,"Preview limited; download the full Markdown.");
     });
     renderSourceImages(body,row.preview.images||[],"Saved",
@@ -8982,7 +9018,7 @@ function expandableSource(parent,render){
   },"quiet");
   toggle.setAttribute("aria-expanded","false");
 }
-function renderSourceMarkdown(parent,nodes){
+function renderSourceMarkdown(parent,nodes,cardTitle){
   const body=document.createElement("div");body.className="rendered-markdown";
   function addChildren(target,children,depth=0){
     if(!Array.isArray(children)||depth>48)throw Error("Invalid document preview.");
@@ -9004,8 +9040,12 @@ function renderSourceMarkdown(parent,nodes){
       addChildren(el,node[1],depth+1);target.append(el);
     }
   }
-  addChildren(body,nodes);parent.append(body);
-  return body;
+  addChildren(body,nodes);
+  const first=body.firstElementChild;
+  const normalized=text=>text.trim().replace(/\s+/g," ");
+  if(cardTitle&&first?.matches("h1,h2,h3,h4,h5,h6")&&!first.querySelector("a[href]")&&
+     normalized(first.textContent)===normalized(cardTitle))first.remove();
+  parent.append(body);
 }
 function reviewPreviewsVisible(){
   return activePage==="index-page"&&activeIndexTab==="index-review-view"&&
