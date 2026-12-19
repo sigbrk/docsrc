@@ -8,6 +8,17 @@ export type RecentReceipt = {
     outcome: Outcome;
     items: Array<Omit<Receipt['items'][number], 'user_assessment'> & { confidence?: string }>;
 };
+export type PendingCapture = {
+    id: string;
+    label: string;
+    destination: string;
+    base: string;
+    attempts: number;
+    nextAt: number;
+    blocked: boolean;
+    working: boolean;
+    message: string;
+};
 export type ViewState = {
     profiles?: {id:string;label:string;base:string;destination:string}[];
     activeProfile?: string;
@@ -17,16 +28,9 @@ export type ViewState = {
     connectionError?: string;
     submissionError?: string;
     statusMessage?: string;
+    completedCapture?: string;
     capabilities?: Capabilities;
-    pending?: {
-        id: string;
-        destination: string;
-        base?: string;
-        attempts: number;
-        nextAt: number;
-        blocked: boolean;
-        message: string;
-    };
+    pendingCaptures?: PendingCapture[];
     last?: RecentReceipt;
     recent?: RecentReceipt[];
     dashboard?: string;

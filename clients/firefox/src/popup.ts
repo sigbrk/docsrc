@@ -3,7 +3,7 @@ import { syncTagPicker } from './tag-picker.js';
 import { syncMonitoring } from './monitor-editor.js';
 import { monitorProfile, profileTitle } from './monitoring.js';
 import { contentObservation, locatorObservation } from './extraction.js';
-import { $, val, notice, action, call, setOptions, text, hide, type ViewState } from './ui.js';
+import { $, val, notice, action, call, setOptions, text, hide, type PendingCapture, type ViewState } from './ui.js';
 let state: ViewState = {connected:false};
 let target: Target = { mode: 'auto' };
 let targetReady = false;
@@ -20,10 +20,87 @@ let lookupTimer: ReturnType<typeof setTimeout> | undefined;
 const captureActions = {retain: 'submit', forward: 'forwardSubmit', stage: 'stageSubmit'} as const;
 const field = (id: string) => $<HTMLInputElement>(id);
 const select = (id: string) => $<HTMLSelectElement>(id);
+const pendingActions=new Set<string>();
+const pendingFeedback=new Map<string,string>();
+let pendingSignature='';
+let pendingRefresh=0;
+browser.runtime.onMessage?.addListener((message,sender)=>{
+    if(sender.id!==browser.runtime.id||(message as {type?:string}|null)?.type!=='outboxChanged')return undefined;
+    const mark=++pendingRefresh;
+    void call<PendingCapture[]>('pendingCaptures').then(entries=>{
+        if(mark!==pendingRefresh)return;
+        state={...state,pendingCaptures:entries};
+        renderPending();
+    }).catch(()=>{});
+    return undefined;
+});
+type PendingAction='checkPending'|'retry'|'discard';
+async function updatePending(id:string,kind:PendingAction) {
+    if(pendingActions.has(id))return;
+    if(kind==='discard'&&!confirm('Discard this local submission? If Docsrc received it, the server keeps its copy.'))return;
+    pendingActions.add(id);
+    pendingFeedback.set(id,kind==='checkPending'?'Checking status…':kind==='retry'?'Retrying this submission…':'Discarding local copy…');
+    renderPending();
+    try{
+        const s=await call<ViewState>(kind,{id,confirmed:kind==='discard'});
+        const feedback=s.submissionError??s.statusMessage??(kind==='discard'?'Local submission discarded.':'Durable receipt received.');
+        if(s.pendingCaptures?.some(p=>p.id===id))pendingFeedback.set(id,feedback);
+        else{pendingFeedback.delete(id);notice(feedback,!!s.submissionError);}
+        show(s,receiptOnly);
+    }catch(e){pendingFeedback.set(id,(e as Error).message);}
+    finally{pendingActions.delete(id);renderPending();}
+}
+function renderPending() {
+    const entries=state.pendingCaptures??[];
+    hide('pendingPanel',!entries.length);
+    text('pendingCount',String(entries.length));
+    if(!$('pendingDisclosure').matches('[open]')){
+        if(pendingSignature)$('pendingCaptures').replaceChildren();
+        pendingSignature='';
+        return;
+    }
+    const signature=JSON.stringify([entries,[...pendingActions],[...pendingFeedback]]);
+    if(signature===pendingSignature)return;
+    pendingSignature=signature;
+    const rows=entries.map(p=>{
+        const row=document.createElement('li');
+        row.className='receipt-row';
+        row.dataset.pendingId=p.id;
+        const title=document.createElement('strong');
+        title.textContent=p.label;
+        const destination=document.createElement('p');
+        destination.className='hint';
+        destination.textContent=p.destination+' · '+p.base;
+        const info=document.createElement('p');
+        info.className='receipt-detail';
+        info.setAttribute('role','status');
+        info.textContent=pendingFeedback.get(p.id)??p.message;
+        const identity=document.createElement('p');
+        identity.className='hint';
+        identity.title=p.id;
+        identity.textContent=p.id.slice(0,8)+' · Attempt '+p.attempts+'/5'+
+            (!p.blocked&&!p.working&&p.nextAt>Date.now()?' · Retry after '+new Date(p.nextAt).toLocaleTimeString():'');
+        const controls=document.createElement('div');
+        controls.className='buttons';
+        for(const [kind,label] of [['checkPending','Check status'],['retry','Retry same request'],['discard','Discard local copy']] as const){
+            const button=document.createElement('button');
+            button.type='button';
+            button.textContent=label;
+            button.disabled=p.working||pendingActions.has(p.id)||kind==='retry'&&p.blocked;
+            if(kind==='discard')button.className='danger';
+            button.onclick=()=>void updatePending(p.id,kind);
+            controls.append(button);
+        }
+        row.append(title,destination,info,identity,controls);
+        return row;
+    });
+    $('pendingCaptures').replaceChildren(...rows);
+}
+$('pendingDisclosure').addEventListener('toggle',renderPending);
 function renderReceipts(s: ViewState) {
     const entries = s.recent ?? [];
-    hide('receiptPanel', !entries.length || (!!monitorProfile(target.url) && !s.pending && !receiptOnly));
-    hide('newCapture', !receiptOnly || !!s.pending || !s.connected);
+    hide('receiptPanel', !entries.length || (!!monitorProfile(target.url) && !receiptOnly));
+    hide('newCapture', !receiptOnly || !s.connected);
     const rows = $('recentReceipts');
     rows.replaceChildren();
     for (const [index, entry] of entries.entries()) {
@@ -68,26 +145,21 @@ function show(s: ViewState, showReceipt = false) {
     hide('connectionError',!s.connectionError);
     hide('profilePicker',profiles.length<=1);
     setOptions('profileSelect',profiles.map(p=>({value:p.id,label:p.label+' · '+p.base})),s.activeProfile);
-    select('profileSelect').disabled=!!s.pending||busy;
+    select('profileSelect').disabled=busy;
     text('activeDestination',s.options?.base?((s.options.destination||'Choose collection')+' · '+s.options.base):'');
     hide('activeDestination',!s.options?.base);
-    hide('pendingPanel', !s.pending);
-    const monitor=!!monitorProfile(target.url),draft=!s.pending&&!showReceipt;
+    const monitor=!!monitorProfile(target.url),draft=!showReceipt;
     hide('capturePanel',!draft||monitor);
     hide('sourcePanel',!draft||!targetReady);
     hide('captureDetails',monitor);
     hide('monitorPanel',!monitor);
     hide('dashboard', !s.dashboard);
-    if (s.pending) {
-        text('pendingText', `Capture ${s.pending.id}\nDestination: ${s.pending.destination}${s.pending.base?' · '+s.pending.base:''}\nAttempt ${s.pending.attempts}/5\n${s.pending.message}${s.pending.nextAt > Date.now() ? '\nRetry after ' + new Date(s.pending.nextAt).toLocaleTimeString() : ''}`);
-        $<HTMLButtonElement>('retry').disabled = s.pending.blocked || !s.viewBinding;
-        $<HTMLButtonElement>('checkPending').disabled = !s.viewBinding;
-    }
+    renderPending();
     renderReceipts(s);
     const dest=s.options?.destination??'',available=s.capabilities?.destinations??[];
     setOptions('destination',[...(dest?[]:[{label:'Choose collection',value:''}]),...available.map(d=>({label:d.label,value:d.id}))],dest);
     hide('collectionPicker',!s.connected||available.length===1&&!!dest);
-    select('destination').disabled=!!s.pending||busy;
+    select('destination').disabled=busy;
     updateConstraints();
     if(targetReady)syncMonitoring(s,target,showReceipt);
     syncTagPicker(s);
@@ -114,7 +186,7 @@ async function refreshConnection() {
     refreshRecentOnOpen();
 }
 select('profileSelect').addEventListener('change',async()=>{
-    if(busy||state.pending) return;
+    if(busy) return;
     stopConnectionCheck();
     busy=true;
     const profileId=val('profileSelect');
@@ -130,7 +202,7 @@ select('profileSelect').addEventListener('change',async()=>{
     finally {busy=false;void refreshConnection();}
 });
 select('destination').addEventListener('change',async()=>{
-    if(busy||state.pending||!val('destination')) return;
+    if(busy||!val('destination')) return;
     stopConnectionCheck();
     const previous=state;
     busy=true;
@@ -143,7 +215,7 @@ select('destination').addEventListener('change',async()=>{
         show(s,false);
         notice('Collection selected.');
     } catch(e) {show(previous,receiptOnly);notice((e as Error).message,true);}
-    finally {busy=false;select('profileSelect').disabled=!!state.pending;select('destination').disabled=!!state.pending;updateConstraints();}
+    finally {busy=false;select('profileSelect').disabled=false;select('destination').disabled=false;updateConstraints();}
 });
 function updateConstraints() {
     const mode = val('mode') as Mode;
@@ -201,7 +273,7 @@ function renderCaptureLookup() {
 function syncCaptureLookup(mode:Mode) {
     const {activeProfile,viewBinding}=state;
     let url='';
-    if(state.capabilities?.captureLookup&&viewBinding&&!state.pending&&!receiptOnly&&
+    if(state.capabilities?.captureLookup&&viewBinding&&!receiptOnly&&
         activeProfile===val('profileSelect')&&state.options?.destination===val('destination')&&
         val('sensitivity')==='public'&&!target.observation?.privateSignals&&!monitorProfile(target.url)&&
         mode!=='content'&&mode!=='paired'&&mode!=='selection'&&(mode!=='auto'||!target.selectionAvailable)){
@@ -268,42 +340,26 @@ async function submitCapture(handling:Handling) {
             ...(captionLanguage ? {tweetCaptionLanguage: captionLanguage} : {}),
         };
         const result = await call<ViewState>('submit', { draft: { ...draft, clientKey },profileId,viewBinding:binding });
-        showSubmission(result,handling==='forward' ? 'Forwarding receipt received.' : 'Capture submitted.');
+        const completed=result.completedCapture===clientKey;
+        clientKey=crypto.randomUUID();
+        lookup=undefined;
+        show(result,completed&&result.last?.id===result.completedCapture);
+        const feedback=completed?(handling==='forward'?'Forwarding receipt received.':'Capture submitted.'):
+            (result.statusMessage?result.statusMessage+' ':'')+'Check this capture under Pending submissions.';
+        notice(result.submissionError??feedback,!completed);
     } finally {
         $('capturePanel').inert = false;
         $('sourcePanel').inert = false;
         busy = false;
-        select('profileSelect').disabled=!!state.pending;
-        select('destination').disabled=!!state.pending;
+        select('profileSelect').disabled=false;
+        select('destination').disabled=false;
     }
-}
-function showSubmission(result:ViewState,success:string,pending?:string) {
-    if(result.submissionError){
-        clientKey=crypto.randomUUID();
-        lookup=undefined;
-    }
-    show(result,!result.submissionError);
-    notice(result.submissionError ?? (result.pending ? pending??result.pending.message : success),!!result.submissionError);
 }
 for(const handling of HANDLINGS)
     action(captureActions[handling],()=>submitCapture(handling),updateConstraints);
 action('settings', () => browser.runtime.openOptionsPage());
-action('checkPending', async () => {
-    stopConnectionCheck();
-    notice('Checking this attempt…');
-    const result=await call<ViewState>('checkPending');
-    show(result,!result.pending);
-    notice(result.statusMessage??'Durable receipt verified.');
-},()=>{$<HTMLButtonElement>('checkPending').disabled=!state.viewBinding;});
-action('retry', async () => {
-    stopConnectionCheck();
-    notice('Retrying immutable request…');
-    showSubmission(await call<ViewState>('retry'),'Durable receipt received.','Receipt not confirmed.');
-},()=>{$<HTMLButtonElement>('retry').disabled=!!state.pending?.blocked||!state.viewBinding;});
-action('discard', async () => { if (!confirm('Discard the unsent local copy? This does not cancel an already accepted server capture. Check the central server before recreating it.'))
-    return; stopConnectionCheck(); show(await call<ViewState>('discard', { confirmed: true })); clientKey = crypto.randomUUID(); notice('Local pending copy discarded.'); });
 async function refreshRecent() {
-    if (refreshing || !state.connected || !state.recent?.length || (monitorProfile(target.url) && !state.pending && !receiptOnly)) return;
+    if (refreshing || !state.connected || !state.recent?.length || (monitorProfile(target.url) && !receiptOnly)) return;
     refreshing = true;
     renderReceipts(state);
     const profileId=state.activeProfile,binding=state.viewBinding,mark=connectionCheck;

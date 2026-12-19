@@ -75,7 +75,7 @@ with open_installation(Path(argv[1])) as (installation,db):
   let listener;
   let tabUrl="https://example.org/article";
   const ext="moz-extension://fixture/",noop={addListener(){}};
-  global.browser={storage:{local,session},runtime:{id:"fixture",getURL:p=>ext+p,onMessage:{addListener:f=>listener=f},onInstalled:noop},
+  global.browser={storage:{local,session},runtime:{id:"fixture",getURL:p=>ext+p,sendMessage:async()=>{},onMessage:{addListener:f=>listener=f},onInstalled:noop},
    permissions:{getAll:async()=>({data_collection:DATA_TYPES}),contains:async()=>true,remove:async()=>true,onRemoved:noop},
    menus:{onClicked:noop},tabs:{query:async()=>[{id:1,url:tabUrl,title:"Synthetic reference"}]}};
   await import(pathToFileURL(path.join(dist,"js/background.js")).href);
@@ -152,19 +152,23 @@ with open_installation(Path(argv[1])) as (installation,db):
   await page.locator("#content").fill("Synthetic browser content routed to biology.");
   dropReceipt=true;
   await page.getByRole("button",{name:"Save to library",exact:true}).click();
-  await page.getByText("Unconfirmed submission",{exact:true}).waitFor();
-  await page.getByRole("button",{name:"Check status",exact:true}).click();
-  await page.locator(".receipt-label").filter({hasText:"Saved"}).waitFor();
-  assert.equal(await page.locator("#pendingPanel").isHidden(),true);
+  await page.locator("#notice").filter({hasText:"Check this capture under Pending submissions."}).waitFor();
+  await page.reload();
+  await page.locator("#pendingPanel").waitFor();
+  assert.equal(await page.locator("#pendingDisclosure").getAttribute("open"),null);
   assert.equal(home.cli("--collection","biology","library","list").length,1);
   assert.equal(home.cli("--collection","finance","library","list").length,0);
   assert.equal(office.cli("--collection","history","library","list").length,0);
   const feed=home.cli("--collection","biology","consumers","create","browser-forward","--backfill","from_now");
-  await page.getByRole("button",{name:"New capture",exact:true}).click();
+  await page.locator("#captureOptions summary").click();
   await page.locator("#mode").selectOption("content");
   await page.locator("#content").fill("Forward only from the browser popup.");
   await page.getByRole("button",{name:"Forward",exact:true}).click();
   await page.locator(".receipt-label").filter({hasText:/^Forward queued$/}).waitFor();
+  await page.locator("#pendingDisclosure summary").click();
+  await page.getByRole("button",{name:"Check status",exact:true}).click();
+  await page.locator(".receipt-label").filter({hasText:"Saved"}).waitFor();
+  assert.equal(await page.locator("#pendingPanel").isHidden(),true);
   assert.equal(home.cli("--collection","biology","library","list").length,1);
   assert.equal(home.cli("--collection","biology","consumers","list").items.find(s=>s.id===feed.id).counts.pending,1);
   home.cli("--collection","biology","add","--bookmark","https://example.org/article");

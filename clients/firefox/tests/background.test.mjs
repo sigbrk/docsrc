@@ -13,7 +13,12 @@ function area(){
 }
 const local=area(),session=area();let listener,revoked=false;
 const noop={addListener(){}},ext='moz-extension://test/';
-globalThis.browser={storage:{local,session},runtime:{id:'test',getURL:p=>ext+p,onMessage:{addListener:f=>listener=f},onInstalled:noop},
+const olderId=crypto.randomUUID();
+const olderCapture={id:olderId,profileId:crypto.randomUUID(),base:'http://127.0.0.1:8765',binding:'fixture-binding',
+ destination:'biology',body:'{"items":[{"locator":"https://example.org/older"}]}',requestDigest:'fixture-digest',
+ attempts:1,nextAt:0,blocked:true,message:'Earlier version pending'};
+local.data.pending=structuredClone(olderCapture);
+globalThis.browser={storage:{local,session},runtime:{id:'test',getURL:p=>ext+p,sendMessage:async()=>{},onMessage:{addListener:f=>listener=f},onInstalled:noop},
  permissions:{getAll:async()=>({data_collection:DATA_TYPES}),contains:async()=>!revoked,remove:async()=>true,onRemoved:noop},menus:{onClicked:noop}};
 await import('../dist/js/background.js');
 const sender={id:'test',url:ext+'popup.html'};
@@ -29,6 +34,15 @@ const send=(s,d=draft(s))=>msg('submit',{draft:d,profileId:s.activeProfile,viewB
 const refresh=s=>msg('refresh',{profileId:s.activeProfile,viewBinding:s.viewBinding});
 const collections=s=>s.capabilities?.destinations.map(d=>d.id)??[];
 const clean=()=>msg('disconnect',{discard:true,clear:true});
+const savedPending=id=>local.data['pending:'+id];
+
+test('Updating preserves the previous pending request byte for byte',async()=>{
+ const view=await msg('popupState');
+ assert.equal(view.pendingCaptures[0].id,olderId);
+ assert.deepEqual(savedPending(olderId),olderCapture);
+ assert.equal(local.data.pending,undefined);
+ await clean();
+});
 
 test('Server-dependent collections, remembered choice per server and explicit first choice',async t=>{
  await clean();
@@ -97,22 +111,34 @@ test('Durable lost-response retry across restart, original server and collection
  assert.equal(listener({type:'state'},{id:'test',url:'https://example.org'}),undefined);
  first.controls.loseNext=true;
  s=await send(s,d);
- assert.equal(s.pending.id,key);assert.equal(first.records.size,1);
- const frozen=local.data.pending;
+ assert.deepEqual(s.pendingCaptures.map(p=>p.id),[key]);assert.equal(first.records.size,1);
+ const frozen=savedPending(key);
  assert.equal(JSON.parse(frozen.body).context.user_note,d.note);
  assert.ok(!JSON.stringify(local.data).includes(TOKEN));
- await assert.rejects(select(s,'finance'),/pending capture/);
- await assert.rejects(msg('switchProfile',{id:otherId}),/pending capture/);
- await assert.rejects(connect(other,'First','',true),/pending capture/);
+ s=await send(s,draft(s,crypto.randomUUID(),{note:'Another biology capture'}));
+ assert.equal(s.pendingCaptures.length,1);
+ first.controls.nextStatus=409;
+ s=await select(s,'finance');
+ const failed=await send(s);
+ const otherPending=failed.pendingCaptures.find(x=>x.id!==key);
+ assert.ok(otherPending.blocked);
+ await assert.rejects(connect(other,'First','',true),/pending submissions/);
+ s=await msg('switchProfile',{id:otherId});
+ s=await send(s);
+ assert.equal(s.pendingCaptures.length,2);
  await session.clear();
- s=await msg('state');assert.equal(s.pending.id,key);assert.equal(s.options.destination,'biology');
- assert.equal(local.data.pending.body,frozen.body);
- local.data.pending.nextAt=0;
- s=await msg('retry');assert.equal(s.pending,undefined);assert.equal(s.last.outcome.label,'Staged');
- assert.equal(first.requests.length,1);assert.equal(other.requests.length,0);
- assert.equal(local.data.pending,undefined);assert.ok(!JSON.stringify(local.data).includes(d.note));
- await send(s,d);assert.equal(first.requests.length,1);
+ s=await msg('switchProfile',{id:failed.activeProfile});assert.equal(s.options.destination,'finance');
+ assert.equal(savedPending(key).body,frozen.body);
+ savedPending(key).nextAt=0;
+ s=await msg('retry',{id:key});assert.equal(s.completedCapture,key);
+ assert.equal(s.options.destination,'finance');assert.deepEqual(s.pendingCaptures.map(p=>p.id),[otherPending.id]);
+ assert.equal(first.requests.length,3);assert.equal(other.requests.length,1);
+ assert.equal(savedPending(key),undefined);assert.equal(savedPending(otherPending.id).destination,'finance');
+ s=await select(s,'biology');
+ await send(s,d);assert.equal(first.requests.length,3);
  await assert.rejects(send(s,{...d,note:'changed'}),/key conflict/);
+ s=await msg('discard',{id:otherPending.id,confirmed:true});
+ assert.deepEqual(s.pendingCaptures,[]);
  await clean();
 });
 
@@ -123,12 +149,15 @@ test('Pending credential must be re-entered after restart; no wrong-principal fa
  }});
  let s=await connect(m,'Secure',TOKEN);
  m.controls.loseNext=true;s=await send(s);
- const key=s.pending.id;
+ const key=s.pendingCaptures[0].id;
  await session.clear();s=await msg('state');
- assert.equal(s.connected,false);assert.equal(s.pending.id,key);
- await assert.rejects(connect(m,'Secure',SECOND_TOKEN),/original pending collection credential/);
+ assert.equal(s.connected,false);assert.equal(s.pendingCaptures[0].id,key);
+ s=await connect(m,'Secure',SECOND_TOKEN);
+ s=await select(s,'finance');await send(s);
+ await assert.rejects(msg('checkPending',{id:key}),/original server and collection/);
  s=await connect(m,'Secure',TOKEN);
- local.data.pending.nextAt=0;s=await msg('retry');assert.equal(s.pending,undefined);assert.equal(m.requests.length,1);
+ savedPending(key).nextAt=0;s=await msg('retry',{id:key});
+ assert.deepEqual(s.pendingCaptures,[]);assert.equal(s.options.destination,'finance');assert.equal(m.requests.length,2);
  await clean();
 });
 
@@ -137,22 +166,22 @@ test('A blocked capture can verify the exact receipt without resending',async t=
  const m=await fixture(t,{trusted:true,collections:['biology']});
  const s=await connect(m,'Capture status');
  m.controls.loseNext=true;
- const pending=await send(s);
- local.data.pending.blocked=true;
- const recorded=m.records.get(pending.pending.id),original=recorded.body;
+ const pending=await send(s),id=pending.pendingCaptures[0].id;
+ savedPending(id).blocked=true;
+ const recorded=m.records.get(id),original=recorded.body;
  recorded.body=original+' ';
- await assert.rejects(msg('checkPending'),/different request/);
+ await assert.rejects(msg('checkPending',{id}),/different request/);
  assert.equal(m.requests.length,1);
- assert.ok(local.data.pending);
+ assert.ok(savedPending(id));
  recorded.body=original;
  recorded.receipt.items[0].processing_state='needs_reconciliation';
- const unresolved=await msg('checkPending');
+ const unresolved=await msg('checkPending',{id});
  assert.match(unresolved.statusMessage,/no confirmed result/);
- assert.ok(unresolved.pending);
+ assert.equal(unresolved.pendingCaptures[0].id,id);
  recorded.receipt.items[0].processing_state='needs_review';
- const settled=await msg('checkPending');
- assert.equal(settled.pending,undefined);
- assert.equal(settled.last.id,pending.pending.id);
+ const settled=await msg('checkPending',{id});
+ assert.deepEqual(settled.pendingCaptures,[]);
+ assert.equal(settled.last.id,id);
  assert.equal(settled.last.outcome.label,'Staged');
  assert.equal(m.requests.length,1);
  await clean();
@@ -165,10 +194,30 @@ test('A confirmed save rejection explains the blocker and leaves the popup usabl
  m.controls.captureRejection='The Library version history location is occupied.';
  const rejected=await send(s,draft(s,crypto.randomUUID(),{handling:'retain',sensitivity:'public'}));
  assert.equal(rejected.submissionError,m.controls.captureRejection);
- assert.equal(rejected.pending,undefined);
+ assert.deepEqual(rejected.pendingCaptures,[]);
  m.controls.captureRejection=undefined;
  const next=await send(s,draft(s,crypto.randomUUID(),{handling:'retain',sensitivity:'public'}));
  assert.equal(next.last.outcome.label,'Submitted');
+ await clean();
+});
+
+test('A stalled save does not hold up another submission', {timeout:5000},async t=>{
+ await clean();
+ const m=await fixture(t,{trusted:true,collections:['biology']});
+ const s=await connect(m,'Independent saves');
+ const key=crypto.randomUUID(),firstRequest=Promise.withResolvers(),release=Promise.withResolvers();
+ m.controls.beforeSubmit=body=>{
+  if(JSON.parse(body).capture_id===key){firstRequest.resolve();return release.promise;}
+ };
+ t.after(()=>release.resolve());
+ const stalled=send(s,draft(s,key));
+ await firstRequest.promise;
+ assert.equal((await msg('popupState')).pendingCaptures[0].working,true);
+ const done=await send(s);
+ assert.equal(done.last.outcome.label,'Staged');
+ assert.deepEqual(done.pendingCaptures.map(p=>p.id),[key]);
+ release.resolve();
+ assert.deepEqual((await stalled).pendingCaptures,[]);
  await clean();
 });
 

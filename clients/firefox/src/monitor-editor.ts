@@ -240,12 +240,12 @@ async function load(mark:number){
 }
 export function syncMonitoring(s:ViewState,target:Target,receiptOnly:boolean){
     const p=monitorProfile(target.url);
-    const next=p?[s.viewBinding,s.connected,s.capabilities?.authorMonitoring,s.options?.authentication,s.pending?.id,receiptOnly,
+    const next=p?[s.viewBinding,s.connected,s.capabilities?.authorMonitoring,s.options?.authentication,receiptOnly,
         p.url,target.tabId,!!target.linkTarget,location.hash].join('|'):'';
     if(next===key)return;
     key=next;epoch++;form().replaceChildren();form().inert=false;
     hide('monitorForm',true);hide('monitorRetry',true);setStatus('');showBadge();
-    if(!p||s.pending||receiptOnly||!s.connected)return;
+    if(!p||receiptOnly||!s.connected)return;
     if(target.linkTarget||location.hash){
         setStatus('Open this author’s profile and click Docsrc in the browser toolbar to monitor it.');return;
     }

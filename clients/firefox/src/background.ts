@@ -15,18 +15,66 @@ type Pending = {
     profileId: string; base: string; binding: string; destination: string; id: string;
     body: string; requestDigest: string; attempts: number; nextAt: number; blocked: boolean; message: string;
 };
+type PendingSummary = Omit<Pending,'body'|'requestDigest'> & {label:string;submittedAt:string};
 const session = browser.storage.session, local = browser.storage.local;
-// One durable pending capture, at most 2 MiB. Tokens and transient previews
-// never enter local storage. User explicitly confirms capture and retention.
+// Only the compact index stays in memory. Each exact submission is stored
+// separately, subject to Firefox storage and the server's per-request limit.
+const outbox=new Map<string,PendingSummary>(), sending=new Set<string>();
+const outboxKey=(id:string)=>'pending:'+id;
+const awaitingReceipt='Sending; no durable receipt yet.';
 let serial: Promise<unknown> = Promise.resolve();
 function locked<T>(f: () => Promise<T>): Promise<T> { const next=serial.then(f,f); serial=next.catch(()=>{}); return next; }
-const init=session.setAccessLevel ? session.setAccessLevel({accessLevel:'TRUSTED_CONTEXTS'}) : Promise.resolve();
+const init=Promise.all([session.setAccessLevel?.({accessLevel:'TRUSTED_CONTEXTS'}),loadOutbox()]);
 let connectionRevision=0, popupDiscovery=0;
 async function get<T>(area: StorageArea,key: string): Promise<T|undefined> { return (await area.get(key))[key] as T|undefined; }
 async function servers(): Promise<Server[]> { return await get<Server[]>(local,'servers')??[]; }
 async function activeId(): Promise<string|undefined> { return get<string>(local,'activeServer'); }
 async function active(): Promise<Server|undefined> { const id=await activeId(); return (await servers()).find(s=>s.id===id); }
-async function pending(): Promise<Pending|undefined> { return get<Pending>(local,'pending'); }
+function indexPending(p:Pending) {
+    const {body,requestDigest,...summary}=p;
+    let label='Captured content',submittedAt='';
+    try{
+        const value=JSON.parse(body) as {submitted_at:string;items:{locator?:string;metadata?:{title?:string}}[]};
+        const item=value.items[0];
+        label=item?.metadata?.title||item?.locator||label;
+        submittedAt=value.submitted_at||'';
+    }catch{/* An unreadable envelope remains visible for explicit discard. */}
+    outbox.set(p.id,{...summary,label,submittedAt});
+}
+async function loadOutbox() {
+    const saved=await local.get(null);
+    // Move the previous single entry without changing its bytes or destination.
+    const prior=saved.pending as Pending|undefined;
+    if(prior){
+        const key=outboxKey(prior.id);
+        if(!saved[key]){
+            await local.set({[key]:prior});
+            saved[key]=prior;
+        }
+        await local.remove('pending');
+    }
+    for(const [key,value] of Object.entries(saved)){
+        if(key.startsWith('pending:'))indexPending(value as Pending);
+    }
+}
+async function savePending(p:Pending) {
+    await local.set({[outboxKey(p.id)]:p});
+    indexPending(p);
+}
+async function removePending(id:string) {
+    await local.remove(outboxKey(id));
+    outbox.delete(id);
+    outboxChanged();
+}
+function pending(id:string) {return get<Pending>(local,outboxKey(id));}
+function outboxChanged() {void browser.runtime.sendMessage({type:'outboxChanged'}).catch(()=>{});}
+function pendingCaptures() {
+    return [...outbox.values()].sort((a,b)=>b.submittedAt.localeCompare(a.submittedAt)).map(p=>{
+        const working=sending.has(p.id);
+        return {id:p.id,label:p.label,base:p.base,destination:p.destination,attempts:p.attempts,nextAt:p.nextAt,
+            blocked:p.blocked,working,message:!working&&p.message===awaitingReceipt?'No receipt confirmed. Check this attempt or retry it.':p.message};
+    });
+}
 async function putServer(server: Server) {
     const all=await servers();
     await local.set({servers:all.some(s=>s.id===server.id)?all.map(s=>s.id===server.id?server:s):[...all,server]});
@@ -130,7 +178,6 @@ async function requireConnection() {
     await checkPermissions(a.opts.base);
     return {server,opts:a.opts,a};
 }
-function publicPending(p:Pending) {return {destination:p.destination,base:p.base,id:p.id,attempts:p.attempts,nextAt:p.nextAt,blocked:p.blocked,message:p.message};}
 function publicReceipt(entry:ReceiptEntry) {
     const r=entry.receipt;
     return {id:r.id,destination:r.destination,checkedAt:entry.checkedAt,stale:entry.stale===true||!entry.checkedAt,
@@ -150,7 +197,7 @@ async function saveRecent(server:Server,a:Connection,entries:ReceiptEntry[]) {
     await session.set({[historyKey(server.id,a.opts.destination)]:entries.slice(0,RECENT_LIMIT).map(e=>({...e,receipt:redactReceipt(e.receipt)}))});
 }
 async function state(connectionError?:string) {
-    const all=await servers(),server=await active(),p=await pending();
+    const all=await servers(),server=await active();
     const live=server?await connections(server):[];
     const selected=live.find(c=>c.opts.destination===server?.lastCollection);
     const recent=server&&selected?(await recentFor(server,selected)).map(publicReceipt):[];
@@ -159,7 +206,7 @@ async function state(connectionError?:string) {
     const cap=selected?.capabilities??live[0]?.capabilities;
     const capabilities=cap?{...cap,destinations:live.flatMap(c=>c.capabilities.destinations.filter(d=>d.id===c.opts.destination))}:undefined;
     const dashboard=opts&&dashboardUrl(opts.base,opts.dashboardPath);
-    return {options:opts,connected:live.length>0,connectionError,capabilities,pending:p?publicPending(p):undefined,last:recent[0],recent,
+    return {options:opts,connected:live.length>0,connectionError,capabilities,pendingCaptures:pendingCaptures(),last:recent[0],recent,
         profiles:all.map(s=>({id:s.id,label:s.label,base:s.options.base,destination:s.lastCollection})),
         activeProfile:server?.id,viewBinding:selected?.binding,
         dashboard:dashboard&&opts?.destination?dashboard+'#collection='+encodeURIComponent(opts.destination):dashboard};
@@ -167,8 +214,9 @@ async function state(connectionError?:string) {
 async function connect(raw:unknown,rawToken:unknown,rawName:unknown,replaceExisting=false) {
     const opts=validateOptions(raw),label=profileName(rawName),token=rawToken===''?'':validateToken(rawToken);
     const all=await servers(),existing=all.find(s=>s.label===label);
-    const id=existing?.id??crypto.randomUUID(),p=await pending();
-    if(p&&(p.profileId!==id||replaceExisting||p.base!==opts.base)) fail('Resolve the pending capture before changing servers.');
+    const id=existing?.id??crypto.randomUUID();
+    if(replaceExisting&&[...outbox.values()].some(p=>p.profileId===id))
+        fail('Resolve this server’s pending submissions before replacing it.');
     if(all.some(s=>s.id!==id&&s.options.base===opts.base)) fail('This server is already configured. Select its existing entry.');
     if(!existing&&all.length>=32) fail('Server profile limit reached (32).');
     delete opts.installationId;delete opts.principalId;delete opts.authentication;
@@ -193,12 +241,6 @@ async function connect(raw:unknown,rawToken:unknown,rawName:unknown,replaceExist
         if(!prior&&server.pins.length>=32) fail('Capture credential limit reached (32 per server).');
         server.pins=[...server.pins.filter(x=>x.collection!==collection),{collection,principalId:grant.principalId}];
     }
-    if(p) {
-        if(!caps.destinations.some(d=>d.id===p.destination)) fail('Reconnect with the original pending collection credential.');
-        const original=await connection(server,grant,caps,p.destination);
-        if(original.binding!==p.binding) fail('Reconnect with the original pending collection credential.');
-        server.lastCollection=p.destination;
-    }
     const grants=replaceExisting?[]:await get<Grant[]>(session,tokenKey(id))??[];
     if(replaceExisting) await clearConnection(id);
     await putServer(server);
@@ -211,28 +253,25 @@ async function connect(raw:unknown,rawToken:unknown,rawName:unknown,replaceExist
     return state(error);
 }
 async function switchServer(id:string,deferDiscovery=false) {
-    const p=await pending();
-    if(p&&p.profileId!==id) fail('Resolve the pending capture before switching servers.');
     const server=(await servers()).find(s=>s.id===id);
     if(!server) fail('Unknown server.');
     await local.set({activeServer:id});
     return state(deferDiscovery?undefined:await refreshServer(server));
 }
 async function selectCollection(id:unknown,collection:unknown) {
-    const server=await active(),dest=safeId(collection),p=await pending();
+    const server=await active(),dest=safeId(collection);
     if(!server||server.id!==id) fail('Server selection changed. Reopen the popup.');
-    if(p&&p.destination!==dest) fail('Resolve the pending capture before switching collections.');
     if(!(await connections(server)).some(c=>c.opts.destination===dest)) fail('Collection is not authorized on this server.');
     await putServer({...server,lastCollection:dest});
     return state();
 }
 async function pendingConnection(p:Pending) {
-    const connection=await requireConnection();
-    const {server,opts,a}=connection;
-    if(p.profileId!==server.id||p.base!==opts.base||p.destination!==opts.destination||p.binding!==a.binding||
-       p.requestDigest!==await sha(p.body)||byteLength(p.body)>LIMITS.request)
-        fail('Pending capture binding or bytes changed. Do not replay.');
-    return connection;
+    const server=(await servers()).find(s=>s.id===p.profileId&&s.options.base===p.base);
+    const a=server&&(await connections(server)).find(c=>c.opts.destination===p.destination&&c.binding===p.binding);
+    if(!server||!a) fail('Reconnect this submission’s original server and collection in Settings.');
+    if(p.requestDigest!==await sha(p.body)||byteLength(p.body)>LIMITS.request)
+        fail('The stored request bytes have changed. Check the server receipt before discarding.');
+    return {server,opts:a.opts,a};
 }
 async function acceptReceipt(server:Server,a:Connection,p:Pending,r:Receipt) {
     const request=JSON.parse(p.body) as {submitted_at:string;items:Record<string,unknown>[]};
@@ -243,69 +282,89 @@ async function acceptReceipt(server:Server,a:Connection,p:Pending,r:Receipt) {
         requestDigest:p.requestDigest,receipt:r,checkedAt:Date.now(),requestedRetrieval:submitted.acquisition_policy==='server_if_allowed'};
     const history=await recentFor(server,a);
     await saveRecent(server,a,[last,...history.filter(e=>e.receipt.id!==r.id)]);
-    await local.remove('pending');
-    return state();
+    await removePending(p.id);
 }
-async function checkPending() {
-    const p=await pending();
-    if(!p) return state();
+async function checkPending(id:string) {
+    const p=await pending(id);
+    if(!p||sending.has(id)) return state();
     const {opts,a}=await pendingConnection(p);
     const result=await byRequest(opts,a.token,p.id,p.destination,p.requestDigest);
     if(!result||result.items[0]?.state==='needs_reconciliation')
         return {...await state(),statusMessage:result?'Docsrc has the request, but it has no confirmed result yet.':
             'Docsrc has no receipt for this attempt. Check the existing item in the Library before discarding the local request.'};
     return locked(async()=>{
-        const current=await pending();
-        if(current?.id!==p.id||current.requestDigest!==p.requestDigest) return state();
+        const current=await pending(id);
+        if(!current||current.requestDigest!==p.requestDigest||sending.has(id)) return state();
         const connection=await pendingConnection(current);
-        return acceptReceipt(connection.server,connection.a,current,result);
+        await acceptReceipt(connection.server,connection.a,current,result);
+        return {...await state(),statusMessage:'Durable receipt verified.'};
     });
 }
-async function attempt(p:Pending) {
-    const {server,opts,a}=await pendingConnection(p);
-    if(p.blocked||p.attempts>=5) fail('Retry blocked; reconcile or explicitly discard the pending capture.');
-    if(Date.now()<p.nextAt) fail('Retry-After/backoff has not elapsed.');
-    p.attempts++;
-    p.message='Sending; no durable receipt yet.';
-    await local.set({pending:p});
+async function attempt(id:string) {
+    const {p,server,opts,a}=await locked(async()=>{
+        const p=await pending(id);
+        if(!p) fail('This submission is no longer pending.');
+        if(sending.has(id)) fail('This submission is already sending.');
+        if(p.blocked||p.attempts>=5) fail('This submission needs a status check before you discard its local copy.');
+        if(Date.now()<p.nextAt) fail('Retry after '+new Date(p.nextAt).toLocaleTimeString()+'.');
+        const bound=await pendingConnection(p);
+        p.attempts++;
+        p.message=awaitingReceipt;
+        await savePending(p);
+        sending.add(id);
+        outboxChanged();
+        return {p,...bound};
+    });
+    let receipt:Receipt|undefined,error:unknown;
     try {
         // Reconcile the original request before replay after a crash/lost reply.
-        let r=p.attempts>1?await byRequest(opts,a.token,p.id,p.destination,p.requestDigest):undefined;
-        if(!r||r.items[0]?.state==='needs_reconciliation')
-            r=await send(opts,a.token,p.body,p.destination);
-        return await acceptReceipt(server,a,p,r);
-    } catch(error) {
-        const e=error instanceof ApiError?error:new ApiError('Receipt validation failed; outcome unknown. Reconcile before discarding.');
+        const prior=p.attempts>1?await byRequest(opts,a.token,p.id,p.destination,p.requestDigest):undefined;
+        receipt=prior&&prior.items[0]?.state!=='needs_reconciliation'?prior:await send(opts,a.token,p.body,p.destination);
+    }catch(e){error=e;}
+    return locked(async()=>{
+        sending.delete(id);
+        if(!outbox.has(id)) return state();
+        if(receipt){
+            try{
+                // Settings may have been locked or changed while the network
+                // request was in flight. Keep the outbox entry in that case.
+                await pendingConnection(p);
+                await acceptReceipt(server,a,p,receipt);
+                return {...await state(),completedCapture:id};
+            }catch(e){error=e;}
+        }
+        const e=error instanceof ApiError?error:new ApiError('Receipt not confirmed. Check this attempt before discarding.');
         if(e.code==='already_saved_for_staging'||e.code==='capture_rejected'){
-            await local.remove('pending');
+            await removePending(id);
             return {...await state(),submissionError:e.message};
         }
-        if([401,403,422].includes(e.status)) await clearConnection(server.id);
         p.blocked=![0,401,403,429,500,502,503,504].includes(e.status)||p.attempts>=5;
         p.nextAt=Date.now()+Math.max(e.retryAfter,Math.min(60000,1000*2**p.attempts)+Math.floor(Math.random()*1000));
         p.message=e.message+(p.blocked?' Replay blocked.':' Retry sends identical bytes.');
-        await local.set({pending:p});
-        return state();
-    }
+        await savePending(p);
+        outboxChanged();
+        return {...await state(),statusMessage:p.message};
+    });
 }
 async function submit(input:unknown,profileId:unknown,binding:unknown) {
     const {server,opts,a}=await requireConnection();
     if(profileId!==server.id||binding!==a.binding) fail('Destination changed. Reopen the capture before submitting.');
-    if(await pending()) fail('An immutable pending submission exists. Retry or explicitly discard it first.');
     const draft=obj(input);
     if(draft.destination!==opts.destination) fail('Collection selection changed. Reopen capture.');
     const key=uuid(draft.clientKey),previous=(await recentFor(server,a)).find(e=>e.clientKey===key);
+    if(outbox.has(key)) fail('This capture already has a submission. Check it under Pending submissions.');
     const body=JSON.stringify(envelope(draft,a.capabilities,key,previous?.submittedAt??new Date().toISOString()));
     const requestDigest=await sha(body);
     if(previous) {
         if(previous.requestDigest!==requestDigest) fail('Request key conflict. Start a new capture to submit a different input.');
-        return state();
+        return {...await state(),completedCapture:key};
     }
     const p:Pending={profileId:server.id,base:opts.base,binding:a.binding,destination:opts.destination,
         id:key,body,requestDigest,attempts:0,nextAt:0,blocked:false,message:'Ready to send.'};
     // Persist exact bytes before any POST. A failed disk write sends nothing.
-    await local.set({pending:p});
-    return attempt(p);
+    try{await savePending(p);}
+    catch{fail('Firefox could not store this capture. Check browser storage or resolve entries under Pending submissions.');}
+    return undefined;
 }
 async function targetForPopup() { const tabs = await browser.tabs.query({ active: true, currentWindow: true }); return tabs[0] ? inspectTab(tabs[0], 'auto') : { mode: 'auto', error: 'No active page.' }; }
 async function contextAction(info: MenuInfo, tab?: Tab) {
@@ -350,14 +409,16 @@ async function dispatch(message:unknown,sender:Sender) {
     switch(m.type) {
         case 'state': return reconnectActive();
         case 'popupState': return state();
+        case 'pendingCaptures': return pendingCaptures();
         case 'refreshConnection': return refreshPopupConnection(m.profileId);
         case 'connect': return connect(m.options,m.token,m.profile,m.replace===true);
         case 'switchProfile': return switchServer(String(m.id),m.deferDiscovery===true);
         case 'remember': return selectCollection(m.profileId,m.destination);
         case 'removeProfile': {
-            const id=String(m.id),all=await servers(),selected=all.find(s=>s.id===id),p=await pending();
+            const id=String(m.id),all=await servers(),selected=all.find(s=>s.id===id);
             if(!selected) fail('Unknown server.');
-            if(p?.profileId===id) fail('Resolve pending capture before removing its server.');
+            if([...outbox.values()].some(p=>p.profileId===id))
+                fail('Resolve this server’s pending submissions before removing it.');
             await clearConnection(id);
             const remaining=all.filter(s=>s.id!==id);
             await local.set({servers:remaining});
@@ -371,8 +432,10 @@ async function dispatch(message:unknown,sender:Sender) {
         }
         case 'disconnect': {
             const all=await servers();
-            if(await pending()&&m.discard!==true) fail('Explicitly discard pending data before disconnecting.');
-            await local.remove('pending');
+            if(outbox.size&&m.discard!==true) fail('Explicitly discard pending data before disconnecting.');
+            if(outbox.size)await local.remove([...outbox.keys()].map(outboxKey));
+            outbox.clear();
+            outboxChanged();
             await session.clear();
             for(const base of new Set(all.map(s=>s.options.base)))
                 await browser.permissions.remove({origins:[permissionPattern(base)]}).catch(()=>false);
@@ -436,16 +499,14 @@ async function dispatch(message:unknown,sender:Sender) {
             if(result.status!==200) fail('Author settings were not confirmed. Reopen to inspect current settings.');
             return monitoringResult(result.data,profile,opts.destination);
         }
-        case 'submit': return submit(m.draft,m.profileId,m.viewBinding);
-        case 'checkPending': return checkPending();
-        case 'retry': {
-            const p=await pending();
-            if(!p) fail('No pending submission.');
-            return attempt(p);
-        }
+        case 'submit': return await locked(()=>submit(m.draft,m.profileId,m.viewBinding))??await attempt(uuid(obj(m.draft).clientKey));
+        case 'checkPending': return checkPending(uuid(m.id));
+        case 'retry': return attempt(uuid(m.id));
         case 'discard': {
             if(m.confirmed!==true) fail('Explicit confirmation required.');
-            await local.remove('pending');
+            const id=uuid(m.id);
+            if(sending.has(id)) fail('Wait for this submission to finish sending.');
+            await removePending(id);
             return state();
         }
         case 'refresh': {
@@ -486,7 +547,8 @@ async function dispatch(message:unknown,sender:Sender) {
     }
 }
 const trusted = new Set([browser.runtime.getURL('popup.html'), browser.runtime.getURL('options.html')]);
-const popupReads=new Set(['popupState','refreshConnection','target','extract','captureTags','captureLookup','inspectAuthor','refresh','checkPending']);
+const independentMessages=new Set(['popupState','refreshConnection','target','extract','captureTags','captureLookup','inspectAuthor','refresh',
+    'submit','retry','checkPending','pendingCaptures']);
 browser.runtime.onMessage.addListener((m, sender) => {
     if (sender.id !== browser.runtime.id || !sender.url || !trusted.has(sender.url.split('#')[0]!) ||
         sender.tab?.incognito || sender.frameId && sender.frameId !== 0) return undefined;
@@ -494,10 +556,9 @@ browser.runtime.onMessage.addListener((m, sender) => {
         try { return {ok:true,value:await dispatch(m,sender)}; }
         catch(e) { return {ok:false,error:e instanceof Error ? e.message : 'Extension operation failed.'}; }
     };
-    // Popup reads and network checks run independently. Refreshes take the
-    // mutation lock only when publishing data back to the verified destination.
+    // Network requests take the mutation lock only to claim or settle local work.
     const type=(m as {type?:unknown}|null)?.type;
-    return typeof type==='string'&&popupReads.has(type) ? run() : locked(run);
+    return typeof type==='string'&&independentMessages.has(type) ? run() : locked(run);
 });
 browser.runtime.onInstalled.addListener(() => { void browser.menus.removeAll().then(() => { browser.menus.create({ id: 'capture-page', title: 'Capture page', contexts: ['page'] }); browser.menus.create({ id: 'capture-selection', title: 'Capture selected text', contexts: ['selection'] }); browser.menus.create({ id: 'capture-link', title: 'Capture this link', contexts: ['link'] }); }); });
 browser.menus.onClicked.addListener((i, t) => { void locked(async () => { await init; await contextAction(i, t); }).catch(() => { }); });

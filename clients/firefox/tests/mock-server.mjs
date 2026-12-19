@@ -49,6 +49,7 @@ export function makeMock({trusted=false,collections=['fixture.reference','other.
   if(req.method!=='POST'||path!=='/api/v2/captures')return reply(404,{detail:'not_found'});
   const chunks=[];let size=0;for await(const c of req){size+=c.length;if(size>2097152)return reply(413,{detail:'too_large'});chunks.push(c);}
   const body=Buffer.concat(chunks).toString('utf8');requests.push({path:req.url,body,headers:req.headers});
+  await controls.beforeSubmit?.(body);
   if(controls.captureRejection)return reply(409,{detail:controls.captureRejection},{'X-Docsrc-Error':'capture_rejected'});
   if(controls.nextStatus){const s=controls.nextStatus;controls.nextStatus=0;return reply(s,{detail:'synthetic_failure'},s===429?{'Retry-After':'2'}:{});}
   let request;try{request=JSON.parse(body);}catch{return reply(422,{detail:'invalid'});}

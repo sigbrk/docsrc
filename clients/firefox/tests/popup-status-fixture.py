@@ -34,6 +34,7 @@ with sync_playwright() as pw:
             draft=message['draft']
             assert draft['note']=='Draft survives refresh' and draft['tags']==['research/ai','finance']
             assert draft['confidence']=='unassessed' and draft['rationale']=='' and draft['handling']=='stage'
+            return {'ok':True,'value':{**state,'completedCapture':draft['clientKey']}}
         if message['type'] == 'refresh':
             entry.update(outcome={'label': 'Saved', 'detail': 'Bookmark committed; no source retrieval.'})
             entry['items'][0]['state'] = 'registered'

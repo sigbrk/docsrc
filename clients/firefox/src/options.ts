@@ -64,7 +64,7 @@ action('removeProfile',async()=>{
 });
 action('logout',async()=>show(await call<ViewState>('logout')));
 for(const id of ['disconnect','clear']) action(id,async()=>{
-    if(!confirm('Disconnect all servers and discard any unsent capture stored on this device? Server records are retained.'))
+    if(!confirm('Disconnect all servers and discard all pending submissions on this device? Any request Docsrc received stays on its server.'))
         return;
     show(await call<ViewState>('disconnect',{discard:true,clear:id==='clear'}));
 });

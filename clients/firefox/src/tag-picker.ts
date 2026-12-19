@@ -58,7 +58,7 @@ async function load(){
     finally{if(mark===epoch)loading=false;}
 }
 export function syncTagPicker(s:ViewState){
-    const next=s.connected&&!s.pending?s.viewBinding??'':'';
+    const next=s.connected?s.viewBinding??'':'';
     if(next===binding&&available===!!s.capabilities?.captureTags)return;
     binding=next;available=!!s.capabilities?.captureTags;epoch++;vocabulary=undefined;loading=false;close();
     args={profileId:s.activeProfile,viewBinding:s.viewBinding};
