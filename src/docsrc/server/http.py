@@ -1592,10 +1592,7 @@ class Handler(BaseHTTPRequestHandler):
         except AlreadySavedForStaging as exc:
             self._json(409,{"detail":str(exc)},{"X-Docsrc-Error":"already_saved_for_staging"})
         except CaptureConflict as exc:
-            detail={"detail":str(exc)}
-            if exc.resave_of is not None:
-                detail["resave_of"]=exc.resave_of
-            self._json(409,detail,{"X-Docsrc-Error":exc.code})
+            self._json(409,{"detail":str(exc)},{"X-Docsrc-Error":exc.code})
         except Conflict:
             self._json(409,{"detail":"request or revision conflict; inspect current state"})
         except (IntegrityError,sqlite3.Error,OSError) as exc:

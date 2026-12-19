@@ -1393,40 +1393,34 @@ serve(Path(sys.argv[1]),port=0,authentication="required")
             self.assertEqual(tuple(record),(None,None,"unassessed"))
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
 
-    def test_deleted_capture_requires_an_explicit_owner_save_as_new(self):
+    def test_new_capture_save_readmits_a_deleted_item_but_earlier_capture_does_not(self):
         self.start()
         path="/api/v2/captures"
         original=envelope("Synthetic document to save again")
         first=self.capture_call(original)
-        owner=self.login()
+        self.login()
         old,=self.owner_call("GET","/api/v2/library")["items"]
         base="/api/v2/library/"+old["source_id"]
+        earlier={**original,"capture_id":str(uuid4()),"submitted_at":first["received_at"]}
         plan=self.owner_call("GET",base+"/delete-plan")
         self.assertEqual(self.owner_call("POST",base+"/delete",{"digest":plan["digest"]})["status"],"completed")
 
-        second={**original,"capture_id":str(uuid4())}
-        code,headers,raw=self.http("POST",path,second,self.bearer())
+        code,headers,raw=self.http("POST",path,earlier,self.bearer())
         self.assertEqual((code,headers["X-Docsrc-Error"]),(409,"capture_rejected"),raw)
-        self.assertIn("open Capture in the Docsrc dashboard",json.loads(raw)["detail"])
-        self.assertNotIn("resave_of",json.loads(raw))
-        approved={**second,"capture_id":str(uuid4()),"resave_of":old["source_id"]}
-        self.assertEqual(self.http("POST",path,approved,self.bearer())[0],403)
-
-        code,headers,raw=self.http("POST",path,second,owner)
-        self.assertEqual((code,headers["X-Docsrc-Error"]),(409,"capture_rejected"),raw)
-        self.assertEqual(json.loads(raw)["resave_of"],old["source_id"])
+        self.assertIn("deleted from the Library",json.loads(raw)["detail"])
+        for handling in ("stage","forward"):
+            code,_,raw=self.http("POST",path,envelope(original["items"][0]["text"],handling=handling),self.bearer())
+            self.assertEqual(code,409,raw)
         self.assertEqual(self.owner_call("GET","/api/v2/library")["items"],[])
-        code,_,raw=self.http("POST",path,approved,owner)
-        self.assertEqual(code,202,raw)
-        new=json.loads(raw)["items"][0]
+
+        second={**original,"capture_id":str(uuid4()),"submitted_at":datetime.now(timezone.utc).isoformat()}
+        new=self.capture_call(second)["items"][0]
         self.assertEqual(new["reference_state"],"saved")
         self.assertNotEqual(new["source_version_id"],first["items"][0]["source_version_id"])
         active,=self.owner_call("GET","/api/v2/library")["items"]
         self.assertNotEqual(active["source_id"],old["source_id"])
         self.assertEqual(self.capture_call(original)["items"][0]["retention"],"deleted")
-        code,_,replayed=self.http("POST",path,approved,owner)
-        self.assertEqual(code,202,replayed)
-        self.assertEqual(json.loads(replayed)["items"][0],new)
+        self.assertEqual(self.capture_call(second)["items"][0],new)
 
     def test_staged_image_and_snapshot_review_without_retrieval(self):
         self.start()
@@ -1753,6 +1747,12 @@ serve(Path(sys.argv[1]),0,authentication="required")
         self.assertEqual(self.owner_call("GET","/api/v2/staging")["items"],[])
         self.assertEqual(self.owner_call("GET",base+"/delete-plan")["digest"],plan["digest"])
         self.assertEqual(self.owner_call("POST",base+"/delete",{"digest":plan["digest"]})["status"],"completed")
+        self.capture_call(tweet_capture("all"))
+        fresh,=self.owner_call("GET","/api/v2/library")["items"]
+        self.assertNotEqual(fresh["source_id"],first["source_id"])
+        fresh_version="/api/v2/library/"+fresh["source_id"]+"/versions/"+fresh["version_id"]
+        self.assertEqual(self.owner_call("GET",fresh_version+"/preview")["images"],expected)
+        self.assertEqual(self.owner_call("GET",fresh_version+"/image?"+query),PNG)
 
     def test_tweet_media_upgrade_repairs_missing_index_for_exact_saved_status(self):
         from docsrc.core.models import DocumentIdentity, DocumentMetadata, DocumentPacket, Provenance
@@ -1846,6 +1846,34 @@ serve(Path(sys.argv[1]),0,authentication="required")
             self.assertEqual(db.execute("SELECT count(*) FROM versions").fetchone()[0],1)
             self.assertEqual(db.execute("SELECT note FROM capture_requests").fetchone()[0],
                              value["context"]["user_note"])
+
+    def test_capture_retrieval_started_before_delete_cannot_commit_or_retry_after_it(self):
+        from docsrc.core.deletion import delete, plan_delete
+        from docsrc.core.models import DocumentIdentity, DocumentMetadata, DocumentPacket, Provenance
+        from docsrc.server.capture import CaptureConflict, submit_steps
+
+        url="https://x.com/fixture/status/42"
+        value=envelope(sensitivity="public")
+        value["items"]=[{"item_id":"1","locator":url,"profile_hint":"tweet","capture_intent":"link_only",
+            "acquisition_policy":"server_if_allowed","handling_intent":"retain"}]
+        raw=json.dumps(value).encode()
+        packet=DocumentPacket(DocumentIdentity("tweet_status","42"),DocumentMetadata("Fixture",source_url=url),
+                              b"Fixture response.\n",(),"partial",Provenance("fixture",datetime.now(timezone.utc)))
+        with open_installation(self.state) as (installation,db):
+            library=Library(installation,db)
+            old=library.save(LOCAL_OWNER,IntakeRequest("previous","reference",AdmissionPolicy.AUTO_SAVE,packet))
+            pending=submit_steps(library,LOCAL_OWNER,raw)
+            next(pending)
+            plan=plan_delete(library,LOCAL_OWNER,old.document_id)
+            self.assertTrue(plan["can_delete"],plan["blockers"])
+            delete(library,LOCAL_OWNER,old.document_id,plan["digest"])
+            with self.assertRaises(CaptureConflict) as inflight:
+                pending.send(packet)
+            self.assertEqual(inflight.exception.code,"capture_rejected")
+            with self.assertRaises(CaptureConflict) as replay:
+                next(submit_steps(library,LOCAL_OWNER,raw))
+            self.assertEqual(replay.exception.code,"capture_rejected")
+            self.assertEqual(db.execute("SELECT count(*) FROM documents").fetchone()[0],0)
 
     def test_url_stage_and_explicit_bookmark_use_shared_core(self):
         # A blocked synthetic native acquisition proves that staging is

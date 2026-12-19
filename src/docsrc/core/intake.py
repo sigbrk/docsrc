@@ -17,14 +17,14 @@ def acquire(library: Library, actor: Actor, command: IntakeRequest) -> Receipt |
 
 
 def acquire_steps(library: Library, actor: Actor, command: IntakeRequest, *, before_commit=None, tweet_transport=None,
-                  allow_staged_revisions: bool=False):
+                  allow_staged_revisions: bool=False, capture_at: str | None=None):
     """Reserve on the writer, produce outside it, and revalidate before admission."""
     if command.admission in {AdmissionPolicy.STAGE, AdmissionPolicy.CLASSIFY}:
         from .staging import Staging
         return Staging(library).stage(actor,command,
             reject_saved=command.admission==AdmissionPolicy.STAGE and not allow_staged_revisions)
     if isinstance(command.input,DocumentPacket):
-        return library.save(actor,command)
+        return library.save(actor,command,capture_at=capture_at)
     actor.require(command.collection, save=True)
     if command.resave_of is not None and not actor.can_delete:
         raise CoreError("explicit re-save is not authorized")
@@ -37,6 +37,8 @@ def acquire_steps(library: Library, actor: Actor, command: IntakeRequest, *, bef
         raise CoreError("hosted vision is not authorized for this actor")
     profile = validate_request(request)
     multiple = profile in MULTI_PROFILES
+    if multiple:
+        capture_at=None
     key = request_fingerprint(request, profile)
     binding = fingerprint({"input": key, "admission": command.admission.value,
                            "reprocess": request.reprocess, "relative_path": request.relative_path,
@@ -70,15 +72,16 @@ def acquire_steps(library: Library, actor: Actor, command: IntakeRequest, *, bef
     from docsrc.acquisition.identity_hint import acquisition_identity
     hint = acquisition_identity(request)
     existing = None
+    resaving = False
     if command.resave_of is not None and (multiple or hint is None):
         raise CoreError("explicit re-save requires a single known identity or finalized packet")
     if hint is not None:
-        require_identity(db,command.collection,hint,resave_of=command.resave_of)
+        resaving=require_identity(db,command.collection,hint,resave_of=command.resave_of,capture_at=capture_at) is not None
         existing = library._document(command.collection,hint)
         if existing is not None:
             require_active(db,existing["id"],command.collection)
     cache_key = acquisition_cache_key(request, profile)
-    require_cache(db,command.collection,cache_key,resave_of=command.resave_of)
+    deleted_cache=require_cache(db,command.collection,cache_key,resave_of=command.resave_of,capture_at=capture_at)
     if prior and prior["cache_key"] != cache_key:
         raise Conflict("configured acquisition processor changed; use a new request ID")
     if prior is None:
@@ -93,7 +96,7 @@ def acquire_steps(library: Library, actor: Actor, command: IntakeRequest, *, bef
         group_cache = cached_plan(library, command.collection, cache_key)
         if group_cache is not None:
             return create_group(library, actor, command, binding, cached=group_cache)
-    if not multiple and cache_key is not None and not request.reprocess and command.resave_of is None:
+    if not multiple and cache_key is not None and not request.reprocess and not (resaving or deleted_cache):
         cached = db.execute(
             """SELECT r.version_id,o.observed_namespace,o.observed_external_id
                FROM acquisition_requests a
@@ -113,7 +116,7 @@ def acquire_steps(library: Library, actor: Actor, command: IntakeRequest, *, bef
     # for default same-identity retrieval only; explicit processing options
     # and reprocess requests continue through the native producer.
     if (existing is not None and not multiple and not request.reprocess
-            and command.resave_of is None and hint.namespace=="tweet_status"
+            and not (resaving or deleted_cache) and hint.namespace=="tweet_status"
             and not request.tags and not request.evidence and request.tweet_media=="all" and request.tweet_caption_language is None
             and request.tweet_thread and request.tweet_image_max_bytes==25*1024*1024
             and request.tweet_video_max_bytes==25*1024*1024 and request.vision_model is None
@@ -138,12 +141,12 @@ def acquire_steps(library: Library, actor: Actor, command: IntakeRequest, *, bef
         before_commit()
     library.require_promotion_fence(command.collection)
     require_request(db,*args)
-    require_cache(db,command.collection,cache_key,resave_of=command.resave_of)
+    require_cache(db,command.collection,cache_key,resave_of=command.resave_of,capture_at=capture_at)
     reservation=db.execute("SELECT binding,cache_key FROM acquisition_requests WHERE actor=? AND collection=? AND id=?",args).fetchone()
     if reservation is None or reservation["binding"]!=binding or reservation["cache_key"]!=cache_key:
         raise Conflict("acquisition reservation changed during retrieval")
     if hint is not None:
-        require_identity(db,command.collection,hint,resave_of=command.resave_of)
+        require_identity(db,command.collection,hint,resave_of=command.resave_of,capture_at=capture_at)
     # An overlapping replay can commit while this request is off the writer.
     # The acquisition reservation identifies the exact input, even if the
     # provider supplied different bytes to the two attempts.
@@ -164,7 +167,7 @@ def acquire_steps(library: Library, actor: Actor, command: IntakeRequest, *, bef
         if cache_key is None and final_cache_key is not None:
             # The explicitly approved first-use download happened during the
             # fallback. Bind the acquired output to the installed model.
-            require_cache(db, command.collection, final_cache_key, resave_of=command.resave_of)
+            require_cache(db, command.collection, final_cache_key, resave_of=command.resave_of,capture_at=capture_at)
             with db:
                 db.execute("UPDATE acquisition_requests SET cache_key=? WHERE actor=? AND collection=? AND id=?",
                            (final_cache_key, *args))
@@ -175,4 +178,4 @@ def acquire_steps(library: Library, actor: Actor, command: IntakeRequest, *, bef
     if multiple:
         raise CoreError("expected multi-document acquisition result")
     return library.save(actor, IntakeRequest(command.request_id, command.collection, command.admission, packet,command.resave_of),
-                        acquisition_binding=binding)
+                        acquisition_binding=binding,capture_at=capture_at)

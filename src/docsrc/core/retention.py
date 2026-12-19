@@ -6,14 +6,6 @@ from .commands import Conflict, CoreError, IntakeBlocked
 from .models import DocumentIdentity, fingerprint
 
 
-class DeletedInput(IntakeBlocked):
-    """The input is fenced by a prior Library deletion."""
-
-    def __init__(self, document_id: str, message: str):
-        super().__init__(message)
-        self.document_id = document_id
-
-
 def identity_digest(identity: DocumentIdentity) -> str:
     return fingerprint({"namespace":identity.namespace,"external_id":identity.external_id})
 
@@ -23,17 +15,27 @@ def suppressed(db: sqlite3.Connection, collection: str, identities) -> bool:
                           (collection, identity_digest(identity))).fetchone() for identity in identities)
 
 
+def _capture_follows_deletion(db: sqlite3.Connection, collection: str,
+                              document_id: str, capture_at: str | None) -> bool:
+    return capture_at is not None and db.execute(
+        """SELECT 1 FROM deletion_operations WHERE collection=? AND document_id=?
+           AND status='completed' AND completed_at<?""",(collection,document_id,capture_at)).fetchone() is not None
+
+
 def require_identity(db: sqlite3.Connection, collection: str, identity: DocumentIdentity,
-                     *, resave_of: str | None = None) -> None:
+                     *, resave_of: str | None = None, capture_at: str | None = None) -> str | None:
+    """Check the identity fence and return the deletion being readmitted, if any."""
     row=db.execute("SELECT deleted_document_id FROM suppressed_identities WHERE collection=? AND digest=?",
                    (collection,identity_digest(identity))).fetchone()
+    deleted=row["deleted_document_id"] if row is not None else None
     if resave_of is not None:
-        if row is None or row["deleted_document_id"]!=resave_of or not db.execute(
+        if deleted!=resave_of or not db.execute(
             "SELECT 1 FROM deletion_operations WHERE collection=? AND document_id=? AND status='completed'",
             (collection,resave_of)).fetchone():
             raise IntakeBlocked("Explicit re-save no longer matches a completed deletion. Submit a new Save to check the current Library item.")
-    elif row is not None:
-        raise DeletedInput(row["deleted_document_id"], "This source was explicitly deleted from the Library. An owner must explicitly re-save it.")
+    elif deleted is not None and not _capture_follows_deletion(db,collection,deleted,capture_at):
+        raise IntakeBlocked("This source was deleted from the Library. Use a new Save to add it again.")
+    return deleted
 
 
 def require_request(db: sqlite3.Connection, actor: str, collection: str, request_id: str) -> None:
@@ -43,11 +45,15 @@ def require_request(db: sqlite3.Connection, actor: str, collection: str, request
 
 
 def require_cache(db: sqlite3.Connection, collection: str, key: str | None,
-                  *, resave_of: str | None = None) -> None:
+                  *, resave_of: str | None = None, capture_at: str | None = None) -> bool:
+    """Check the acquisition fence and indicate when cached results must be bypassed."""
     row=db.execute("SELECT deleted_document_id FROM suppressed_acquisitions WHERE collection=? AND cache_key=?",
                    (collection,key)).fetchone() if key is not None else None
-    if row is not None and row["deleted_document_id"]!=resave_of:
-        raise DeletedInput(row["deleted_document_id"], "This acquisition was explicitly deleted from the Library. An owner must explicitly re-save it.")
+    if row is not None:
+        deleted=row["deleted_document_id"]
+        if deleted!=resave_of and not _capture_follows_deletion(db,collection,deleted,capture_at):
+            raise IntakeBlocked("This acquisition was deleted from the Library. Use a new Save to add it again.")
+    return row is not None
 
 
 def require_active(db: sqlite3.Connection, document_id: str, collection: str) -> None:

@@ -377,7 +377,7 @@ class Library:
 
     def save(self, actor: Actor, request: IntakeRequest, *, acquisition_binding: str | None = None,
              adoption: AdoptedPaths | None = None, tag_only: bool = False,
-             defer_views: bool = False, delivery_enabled: bool = True) -> Receipt:
+             defer_views: bool = False, delivery_enabled: bool = True, capture_at: str | None = None) -> Receipt:
         actor.require(request.collection, save=True)
         if request.resave_of is not None and not actor.can_delete:
             raise CoreError("explicit re-save is not authorized")
@@ -435,12 +435,12 @@ class Library:
             return self._receipt(actor, request.collection, request.request_id)
         if not self.db.execute("SELECT 1 FROM collections WHERE id=?", (request.collection,)).fetchone():
             raise CoreError("unknown collection")
-        require_identity(self.db,request.collection,packet.identity,resave_of=request.resave_of)
+        resave_of=require_identity(self.db,request.collection,packet.identity,resave_of=request.resave_of,capture_at=capture_at)
         source = self._document(request.collection, packet.identity)
         source, tweet_match, match_reason = choose_source(self, request.collection, packet, source)
         if adoption is not None and source is not None:
             raise Conflict("in-place adoption cannot replace a registered identity")
-        if request.resave_of is not None and source is not None:
+        if resave_of is not None and source is not None:
             raise Conflict("explicit re-save requires a new canonical source; existing match needs reconciliation")
         promote_from = None
         alias_to_add = None
@@ -460,7 +460,7 @@ class Library:
                                (request.collection,)).fetchone():
                 raise Conflict("settle the running semantic job before changing tags")
         from .transient import find as transient_version, reserved_source
-        admitted=transient_version(self.db,request.collection,packet) if adoption is None and request.resave_of is None else None
+        admitted=transient_version(self.db,request.collection,packet) if adoption is None and resave_of is None else None
         if admitted and (source is None or source["id"]==admitted["document_id"]):
             version_id=admitted["version_id"]
         if source:
@@ -518,7 +518,7 @@ class Library:
                     if os.path.lexists(self._path(previous[name])):
                         raise IntakeBlocked("The Library version history location is occupied. Check the vault for a sync conflict.")
         else:
-            reserved=reserved_source(self.db,request.collection,packet.identity) if request.resave_of is None else None
+            reserved=reserved_source(self.db,request.collection,packet.identity) if resave_of is None else None
             document_id = reserved[0] if reserved else uuid4().hex
             canonical = packet.identity
             kind = classify_packet(packet, canonical.namespace)
@@ -594,7 +594,7 @@ class Library:
             "provenance": provenance, "accepted_at": datetime.now(timezone.utc).isoformat(),
             "manifest": manifest, "observation_manifest": observation_manifest, "duplicate": duplicate,
             "tweet_match": tweet_match, "promote_from": promote_from,
-            "alias_to_add": alias_to_add, "match_reason": match_reason, "resave_of": request.resave_of,
+            "alias_to_add": alias_to_add, "match_reason": match_reason, "resave_of": resave_of,
             "tag_only": tag_only, "defer_views": defer_views, "delivery_enabled": delivery_enabled,
         }
         with self.db:

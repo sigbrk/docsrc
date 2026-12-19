@@ -160,7 +160,6 @@ async function call(path, body, authorization) {
   if(!response.ok){
     const error=new Error(typeof result.detail==="string"?result.detail:"Request failed ("+response.status+")");
     error.code=response.headers.get("X-Docsrc-Error");
-    error.resaveOf=result.resave_of;
     throw error;
   }
   return result;
@@ -5049,10 +5048,6 @@ function renderCaptureFeedback(notify=false){
   panel.dataset.tone=p.tone;
   if(p.busy)meter(panel,p.title,0,null);
   if(captureFeedback.receipt){const actions=append(panel,"div","");actions.className="toolbar";captureReceiptActions(actions,captureFeedback.receipt);}
-  if(captureFeedback.resave){
-    const resave=captureFeedback.resave;
-    button(panelActions(panel),resave.retry?"Retry saving as new":"Save as new",()=>submitDashboardCapture(resave),"primary");
-  }
   const dismissed=progressNotices.get("capture")?.dismissed;
   if(p.busy)progressNotice("capture","Capture",{detail:p.title+(p.detail?" · "+p.detail:"")});
   else removeProgressNotice("capture");
@@ -5077,8 +5072,9 @@ function setCaptureReceipt(receipt,notify=true){
   renderCaptureFeedback(notify&&(!prior||prior.title!==value.title||prior.detail!==value.detail||
     (destinationChanged&&field("status").textContent.startsWith(value.title))));
 }
-async function submitDashboardCapture(resave=null){
+field("capture").onsubmit=report(async()=>{
   if(captureBusy)return;
+  const submittedAt=new Date().toISOString();
   const input=captureInput(),kind=input.kind,value=input.value,handling=field("handling").value;
   if(kind==="image"&&value.trim())throw Error("Capture either the image or the text, not both.");
   if(kind!=="image"&&!value.trim())throw Error("Enter a link or text, or select an image.");
@@ -5109,11 +5105,6 @@ async function submitDashboardCapture(resave=null){
       body={schema_version:2,requested_destination:field("dest").value,source_channel:"web",
         sensitivity:field("sensitivity").value,context:{user_note:field("capture-note").value||null,tags:[]},items:[item]};
     }
-    if(resave){
-      if(resave.path!==path||resave.binding!==JSON.stringify(body))
-        throw Error("The capture inputs changed. Submit them again before saving as new.");
-      body.resave_of=resave.document;
-    }
     const binding=JSON.stringify(body);
     // Never duplicate an uncertain request when retrying the same input.
     if(pending&&(pending.binding!==binding||pending.path!==path)){
@@ -5124,8 +5115,8 @@ async function submitDashboardCapture(resave=null){
       }
       pending=null;
     }
-    if(!pending)pending={binding,path,id:requestId()};
-    const reply=await call(path,{...body,capture_id:pending.id});
+    if(!pending)pending={binding,path,id:requestId(),submittedAt};
+    const reply=await call(path,{...body,capture_id:pending.id,submitted_at:pending.submittedAt});
     pending=null;
     setCaptureReceipt(reply);
     field("content").value="";field("capture-note").value="";field("image-file").value="";
@@ -5135,20 +5126,13 @@ async function submitDashboardCapture(resave=null){
     captureFeedback={label,title:pending?"Capture not confirmed":"Capture could not be submitted",
       detail:error.message+(pending?" Retry the same input to check the outcome without duplicating it.":""),
       tone:"danger",busy:false};
-    if(!resave&&/^[0-9a-f]{32}$/.test(error.resaveOf||"")&&body){
-      captureFeedback.title="Previously deleted";
-      captureFeedback.resave={path,binding:JSON.stringify(body),document:error.resaveOf};
-    }else if(resave&&pending&&pending.path===path&&pending.binding===JSON.stringify(body)){
-      captureFeedback.resave={...resave,retry:true};
-    }
     renderCaptureFeedback(true);
     return;
   }finally{setCaptureBusy(false);}
   // The verified submit response is already authoritative. A delayed
   // history refresh must not turn a successful save into a reported failure.
   try{await captures(0);}catch(error){quietText(field("capture-feedback"),"Receipt history could not refresh: "+error.message);}
-}
-field("capture").onsubmit=report(()=>submitDashboardCapture());
+});
 async function captures(offset=0,refresh=false) {
   if(captureListBusy){
     if(!refresh)captureRefreshQueued=true;
