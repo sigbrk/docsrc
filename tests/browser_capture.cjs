@@ -535,12 +535,12 @@ async function assertArchiveHttpInspector(page,publication){
     assert.ok(await updatedOverview.getAttribute("title"));
     await waitUntil(()=>updatedOverview.textContent().then(text=>/sec ago/.test(text)),"relative timestamp ticks without refreshing the page");
     assert.equal(await page.locator("#overview pre").count(),0);
-    assert.equal(await page.locator("#overview .overview-intake-strip [data-metric]").count(),6);
     assert.equal(await page.locator("#overview .overview-chart").count(),3);
     assert.match(await page.locator("#overview .overview-health").innerText(),/No operational alerts/);
     const intake=page.locator("#overview .overview-chart").first();
     assert.equal(await intake.locator(".overview-chart-column").count(),0);
     assert.match(await intake.innerText(),/No activity in the last 24 hours/);
+    assert.equal(await page.locator("#overview .overview-key-metrics").count(),0);
     const overviewActivityPath="**/collections/reference/overview*";
     await page.route(overviewActivityPath,async route=>{
       const response=await route.fetch();
@@ -550,6 +550,7 @@ async function assertArchiveHttpInspector(page,publication){
     });
     await page.evaluate(()=>overview());
     assert.equal(await intake.locator(".overview-chart-column").count(),24);
+    assert.equal(await page.locator("#overview .overview-key-metrics [data-metric]").count(),4);
     // Changing the period updates all activity series, not current backlog.
     for(const [label,slots] of [["7d",7],["30d",30],["24h",24]]){
       await page.locator("#overview").getByRole("button",{name:label,exact:true}).click();
@@ -559,6 +560,11 @@ async function assertArchiveHttpInspector(page,publication){
     }
     const overviewReliability=page.locator('[data-scroll-key="overview-intake"]');
     await overviewReliability.getByRole("heading",{name:"Collection reliability",exact:true}).waitFor();
+    const breakdown=overviewReliability.locator(".overview-breakdown");
+    assert.equal(await breakdown.locator('[data-metric="classified"]').isHidden(),true);
+    await breakdown.locator("summary").click();
+    await page.evaluate(()=>overview());
+    assert.equal(await breakdown.locator('[data-metric="classified"]').isVisible(),true);
     await overviewReliability.getByRole("button",{name:"7d",exact:true}).click();
     await waitUntil(()=>intake.locator(".overview-chart-column").count().then(n=>n===7),"overview weekly activity");
     await overviewReliability.getByRole("button",{name:"Lifetime",exact:true}).click();
@@ -603,8 +609,11 @@ async function assertArchiveHttpInspector(page,publication){
     const csrfBefore=await page.evaluate(()=>csrf);
     await page.evaluate(()=>{browserSession.expiresAt=Date.now()-1;});
     await page.getByRole("button",{name:"Settings",exact:true}).click();
-    await page.locator("#settings h3").filter({hasText:"Installation"}).waitFor();
-    assert.equal(await page.locator("#settings dt").filter({hasText:"State directory"}).count(),1);
+    await page.locator("#installation-access dt").filter({hasText:"Authentication"}).waitFor();
+    const stateDirectory=page.locator("#installation-paths dt").filter({hasText:"State directory"});
+    assert.equal(await stateDirectory.isHidden(),true);
+    await page.getByText("Paths and installation ID",{exact:true}).click();
+    await stateDirectory.waitFor();
     assert.equal(await page.evaluate(()=>csrf),csrfBefore);
     assert.equal(await page.locator("#connect").isVisible(),false);
     assert.equal(await page.locator("#reconnect-card").isVisible(),false);
@@ -748,7 +757,7 @@ async function assertArchiveHttpInspector(page,publication){
       assert.equal(await page.locator("#reconnect-card").isVisible(),false);
     }
     await page.getByRole("button",{name:"Settings",exact:true}).click();
-    await page.locator("#settings h3").filter({hasText:"Installation"}).waitFor();
+    await page.locator("#installation-access dt").filter({hasText:"Authentication"}).waitFor();
     await page.locator("#max-items").fill("23");
     await page.locator("#max-bytes").fill("1048576");
     await page.locator("#staging-overflow").selectOption("oldest-first");
@@ -761,6 +770,9 @@ async function assertArchiveHttpInspector(page,publication){
     // not require leaving the dashboard or invoking the local CLI.
     await page.getByRole("button",{name:"Consumers",exact:true}).click();
     const consumerForm=page.locator("#consumer-create");
+    assert.equal(await consumerForm.isHidden(),true);
+    await page.getByRole("button",{name:"Add subscription",exact:true}).click();
+    assert.equal(await page.evaluate(()=>document.activeElement.id),"consumer-name");
     assert.equal(await consumerForm.getByLabel("Receive",{exact:true}).inputValue(),"all_admitted");
     assert.equal(await consumerForm.locator("option").filter({hasText:/\(v[12]\)/}).count(),0);
     await consumerForm.getByLabel("Name",{exact:true}).fill("fixture-feed");
@@ -771,6 +783,7 @@ async function assertArchiveHttpInspector(page,publication){
     await consumerForm.getByRole("button",{name:"Create subscription",exact:true}).click();
     const consumer=page.locator("#consumer-list>section").filter({hasText:"fixture-feed"});
     await consumer.getByRole("button",{name:"Pause",exact:true}).waitFor();
+    assert.equal(await consumerForm.isHidden(),true);
     await consumer.getByText("Delivery settings",{exact:true}).click();
     await consumer.getByLabel("Receive",{exact:true}).selectOption("relevant");
     await consumer.getByRole("button",{name:"Save future delivery settings",exact:true}).click();
@@ -789,7 +802,7 @@ async function assertArchiveHttpInspector(page,publication){
     await consumer.getByRole("button",{name:"Activate",exact:true}).waitFor();
     assert.equal(cli("consumers","list").items.find(x=>x.name==="fixture-feed").state,"paused");
     await page.getByRole("button",{name:"Settings",exact:true}).click();
-    await page.locator("#settings h3").filter({hasText:"Installation"}).waitFor();
+    await page.locator("#installation-access dt").filter({hasText:"Authentication"}).waitFor();
     const tagForm=await page.locator("#tag-form").boundingBox();
     const tagInputBox=await page.locator("#tag-input").boundingBox();
     const tagChangeBox=await page.locator("#tag-change").boundingBox();

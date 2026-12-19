@@ -359,15 +359,21 @@
 </div>
 <div id="connector-list" role="tabpanel"></div>
 </section>
-<section id="consumers-page" class="dashboard-page" hidden><h2>Consumers</h2>
-<p class="muted">Source policies authorize delivery. Each consumer receives that stream unless you choose a narrower filter. Git and other external consumers pull and acknowledge documents independently of the archive.</p>
-<form id="consumer-create" class="card form-grid consumer-form">
-<h3 class="form-wide">Add subscription</h3>
+<section id="consumers-page" class="dashboard-page" hidden>
+<div class="page-heading"><h2>Consumers</h2><button id="consumer-create-toggle" class="primary" type="button" aria-expanded="false" aria-controls="consumer-create">Add subscription</button></div>
+<form id="consumer-create" class="card form-grid consumer-form" aria-labelledby="consumer-create-title" hidden>
+<h3 id="consumer-create-title" class="form-wide">New subscription</h3>
+<p class="muted form-wide consumer-form-note">Source policies decide what can be forwarded. The subscription filter can narrow that stream.</p>
 <label>Name <input id="consumer-name" required maxlength="64" pattern="[a-z0-9][a-z0-9_-]{0,63}" placeholder="finance-feed"></label>
 <label>Start with <select id="consumer-backfill" aria-label="Start with"><option value="from_now">New documents only</option><option value="current">Include current archived documents</option></select></label>
 <label>Receive <select id="consumer-filter" aria-label="Receive"><option value="all_admitted">All forwarded documents</option><option value="relevant">Relevant documents</option><option value="time_sensitive">Relevant and time-sensitive</option><option value="archived">Archived documents only</option></select></label>
-<label>Maximum queue age (days, optional) <input id="consumer-ttl" type="number" min="0.000011574074074074073" max="365" step="any" placeholder="No expiry"></label>
-<label class="consumer-check"><input id="consumer-horizon" type="checkbox"> Expire stale time-sensitive posts only</label>
+<details id="consumer-expiry" class="form-wide consumer-expiry">
+<summary>Expiry options</summary>
+<div class="form-grid">
+<label>Maximum queue age (days) <input id="consumer-ttl" type="number" min="0.000011574074074074073" max="365" step="any" placeholder="No expiry"></label>
+<label class="consumer-check"><input id="consumer-horizon" type="checkbox"> Expire stale time-sensitive posts</label>
+</div>
+</details>
 <div class="toolbar"><button class="primary" type="submit">Create subscription</button></div>
 </form>
 <div id="consumer-list" class="rows"></div>
@@ -385,11 +391,14 @@
 </form>
 <div id="consumer-audit-results"></div>
 </section>
-<form id="delivery-retention" class="card form-grid consumer-form"><h3 class="form-wide">Private operational retention</h3>
-<label>Transient recovery grace (hours) <input id="transient-grace" type="number" min="0" max="8760" required></label>
-<label>Keep automatically filtered/uncertain posts (days; blank disables expiry) <input id="recovery-ttl" type="number" min="1" max="365"></label>
-<div class="toolbar"><button type="submit">Save retention settings</button></div></form></section>
-<section id="settings-page" class="dashboard-page" hidden><h2>Settings</h2><div id="settings" class="card"></div>
+<details class="disclosure consumer-retention">
+<summary>Retention settings</summary>
+<form id="delivery-retention" class="form-grid consumer-form">
+<label>Keep temporary copies after delivery settles (hours) <input id="transient-grace" type="number" min="0" max="8760" required></label>
+<label>Keep automatically filtered or uncertain posts (days) <input id="recovery-ttl" type="number" min="1" max="365" placeholder="No expiry"></label>
+<div class="toolbar"><button type="submit">Save retention settings</button></div>
+</form></details></section>
+<section id="settings-page" class="dashboard-page" hidden><h2>Settings</h2>
 <section class="card" aria-labelledby="settings-collections-title">
 <div class="panel-heading"><h3 id="settings-collections-title">Collections</h3>
 <div class="toolbar">
@@ -465,32 +474,10 @@
 <p id="collection-split-status" class="muted collection-split-footer" role="status"></p>
 </dialog>
 
-<div class="settings-grid"><section class="card"><h3>ChatGPT subscription</h3>
-<form id="gpt-subscription-form" class="form-grid">
-<label>Plan <select id="gpt-subscription"><option value="plus">Plus</option><option value="pro100">Pro 100</option><option value="pro200">Pro 200</option><option value="pro500">Pro 500</option><option value="other">Other / unknown</option></select></label>
-<label>Estimated weekly credits <input id="gpt-weekly-credits" type="number" min="1" max="1000000000" step="1" placeholder="Unknown"></label>
-<p id="gpt-subscription-hint" class="muted capture-wide"></p>
-<p class="muted capture-wide">Used for token-cost previews across collections in this browser. Estimates only; other ChatGPT and Codex usage also draws on the allowance.</p>
-<div class="toolbar capture-wide"><button type="submit">Save subscription</button></div>
-</form></section><section class="card"><h3>Author signal thresholds</h3>
-<form id="author-signal-form" class="form-grid">
-<label>High signal (%) <input id="author-high-signal" type="number" min="1" max="100" step="1" required></label>
-<label>High noise (%) <input id="author-high-noise" type="number" min="0" max="99" step="1" required></label>
-<label>Minimum resolved items <input id="author-min-resolved" type="number" min="1" max="1000000" step="1" required></label>
-<p class="muted capture-wide">Applies to author filters across connectors and collections in this browser. Only accepted, discarded and set-aside items count as resolved.</p>
-<div class="toolbar capture-wide"><button type="submit">Save thresholds</button></div>
-</form></section><section class="card"><h3>Notifications</h3>
-<label><input id="scheduled-poll-notifications" type="checkbox"> Show scheduled connector poll notifications</label>
-<p class="muted">For debugging in this browser. Poll progress is also available on connector pages.</p>
-</section><section class="card"><h3>Open notes in Obsidian</h3>
-<p class="muted">Optional mapping for this browser and installation. In Obsidian's vault switcher, copy the exact vault ID. If the Docsrc library is inside the vault, enter its path relative to the vault root. Leave the path empty only if the library itself is the vault root.</p>
-<form id="obsidian-routing" class="form-grid">
-<label>Obsidian vault ID <input id="obsidian-vault" maxlength="16" pattern="[0-9a-fA-F]{16}" required placeholder="16-character vault ID" autocomplete="off"></label>
-<label>Library folder within vault <input id="obsidian-prefix" maxlength="1024" placeholder="e.g. Research/Docsrc" autocomplete="off"></label>
-<button class="primary" type="submit">Save Obsidian routing</button>
-<button id="obsidian-clear" type="button" class="quiet">Clear Obsidian routing</button>
-</form><p id="obsidian-routing-status" class="muted" role="status"></p></section>
-<section class="card"><h3>Semantic indexing</h3>
+<section class="settings-group" aria-labelledby="settings-collection-preferences">
+<h3 id="settings-collection-preferences">Collection preferences</h3>
+<div class="settings-grid">
+<section class="card"><h4>Semantic indexing</h4>
 <form id="semantic-review-mode-form" class="toolbar">
 <label>Review mode <select id="semantic-review-mode">
 <option value="review-new" selected>Review new topics</option>
@@ -498,17 +485,54 @@
 <option value="review-all">Review all assignments</option>
 </select></label><button type="submit">Save review mode</button>
 </form><p class="muted">Applies to future indexing batches.</p></section>
-<section class="card"><h3>Private staging limits</h3><form id="staging-limits" class="form-grid">
+<section class="card"><h4>Private staging limits</h4><form id="staging-limits" class="form-grid">
 <label title="Includes Inbox, Set aside, in-progress candidates and retained delivery copies (not classifier audit entries).">Maximum retained items <input id="max-items" type="number" min="1" max="10000" required disabled></label>
 <label>Maximum bytes <input id="max-bytes" type="number" min="1" max="2147483648" required disabled></label>
 <label>When staging is full <select id="staging-overflow" disabled><option value="oldest-first">Evict oldest inbox candidates (default)</option><option value="reject">Reject new candidates</option></select></label>
-<p class="muted capture-wide">Eviction permanently discards eligible old inbox content when new content needs room. Set-aside items and unfinished operations are protected. Accepted library documents are never affected.</p>
+<p class="muted capture-wide">Eviction permanently discards eligible old inbox items. The library, set-aside items, and unfinished operations are protected.</p>
 <button class="primary" disabled>Save limits</button></form></section>
-<section class="card"><h3>Approved path tags</h3><div id="tag-vocabulary"></div>
+<section class="card"><h4>Approved path tags</h4><div id="tag-vocabulary"></div>
 <form id="tag-form"><label>Tags (one per line) <textarea id="tag-input" rows="3"></textarea></label>
 <label>Change <select id="tag-change"><option value="add">Add</option><option value="remove">Remove</option></select></label>
-<button>Update vocabulary</button></form></section></div>
-<h3>Credentials</h3><p>Issue tokens with the trusted local CLI. Tokens are never displayed here.</p><div id="credentials" class="rows"></div>
+<button>Update vocabulary</button></form></section>
+</div></section>
+<section class="settings-group" aria-labelledby="settings-browser-preferences">
+<h3 id="settings-browser-preferences">Browser preferences</h3>
+<div class="settings-grid"><section class="card"><h4>ChatGPT subscription</h4>
+<form id="gpt-subscription-form" class="form-grid">
+<label>Plan <select id="gpt-subscription"><option value="plus">Plus</option><option value="pro100">Pro 100</option><option value="pro200">Pro 200</option><option value="pro500">Pro 500</option><option value="other">Other / unknown</option></select></label>
+<label>Estimated weekly credits <input id="gpt-weekly-credits" type="number" min="1" max="1000000000" step="1" placeholder="Unknown"></label>
+<p id="gpt-subscription-hint" class="muted capture-wide"></p>
+<p class="muted capture-wide">This estimate sets the allowance used in cost previews. Your ChatGPT and Codex usage draws from the same allowance.</p>
+<div class="toolbar capture-wide"><button type="submit">Save subscription</button></div>
+</form></section><section class="card"><h4>Author signal thresholds</h4>
+<form id="author-signal-form" class="form-grid">
+<label>High signal (%) <input id="author-high-signal" type="number" min="1" max="100" step="1" required></label>
+<label>High noise (%) <input id="author-high-noise" type="number" min="0" max="99" step="1" required></label>
+<label>Minimum resolved items <input id="author-min-resolved" type="number" min="1" max="1000000" step="1" required></label>
+<p class="muted capture-wide">Author filters count accepted, discarded, and set-aside items as resolved.</p>
+<div class="toolbar capture-wide"><button type="submit">Save thresholds</button></div>
+</form></section><section class="card"><h4>Notifications</h4>
+<label><input id="scheduled-poll-notifications" type="checkbox"> Show scheduled connector poll notifications</label>
+<p class="muted">Poll progress is also available on connector pages.</p>
+</section><section class="card"><h4>Open notes in Obsidian</h4>
+<p class="muted">Copy the vault ID from Obsidian’s vault switcher. Enter the library folder relative to that vault, or leave it blank if the library is the vault root.</p>
+<form id="obsidian-routing" class="form-grid">
+<label>Obsidian vault ID <input id="obsidian-vault" maxlength="16" pattern="[0-9a-fA-F]{16}" required placeholder="16-character vault ID" autocomplete="off"></label>
+<label>Library folder within vault <input id="obsidian-prefix" maxlength="1024" placeholder="e.g. Research/Docsrc" autocomplete="off"></label>
+<div class="toolbar"><button class="primary" type="submit">Save Obsidian routing</button>
+<button id="obsidian-clear" type="button" class="quiet">Clear Obsidian routing</button></div>
+</form><p id="obsidian-routing-status" class="muted" role="status"></p></section>
+</div></section>
+<section class="settings-group" aria-labelledby="settings-installation">
+<h3 id="settings-installation">Installation and access</h3>
+<div id="settings" class="card">
+<h4>Installation</h4>
+<div id="installation-access"></div>
+<details class="disclosure installation-details"><summary>Paths and installation ID</summary><div id="installation-paths"></div></details>
+</div>
+<h4>Credentials</h4><p class="muted">Issue tokens with the trusted local CLI.</p><div id="credentials" class="rows"></div>
+</section>
 </section>
 <section id="operations-page" class="dashboard-page" hidden><h2>Operations</h2><p class="muted">Inspect durable work and recover interrupted operations without acquiring new documents.</p><div id="ops"></div></section>
 </div></div></section></main><script src="/capture.js" defer></script></html>
