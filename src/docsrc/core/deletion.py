@@ -17,6 +17,7 @@ from uuid import uuid4
 
 from docsrc.acquisition.identity_hint import acquisition_identity
 from .catalog import clear_projection
+from .collections import storage_key
 from .commands import read_document_fields, wire_document_fields, Actor, Conflict, CoreError, IntegrityError
 from .deletion_io import directory, exists, inspect_file, path_parts, quarantine, remove_empty, verify_at
 from .models import DocumentIdentity, fingerprint
@@ -257,6 +258,7 @@ def plan_delete(library: Library, actor: Actor, document_id: str, collection: st
     files=[]
     from .library import legacy_owned_path
     from .storage_layout import native_note_path, native_asset_path
+    key = storage_key(db, collection)
     adopted=bool(db.execute("""SELECT 1 FROM artifacts a JOIN versions v ON v.id=a.version_id
                               WHERE v.document_id=? AND a.role='legacy_representation'""",(document_id,)).fetchone())
     for path,refs in sorted(paths.items()):
@@ -271,18 +273,18 @@ def plan_delete(library: Library, actor: Actor, document_id: str, collection: st
             if not exclusive or len(refs)!=1:
                 blockers.append("canonical Markdown has conflicting owners: "+path)
             parts=path_parts(path)
-            native=(len(parts)==4 and parts[0]==collection and parts[2]==document_id
+            native=(len(parts)==4 and parts[0]==key and parts[2]==document_id
                     and parts[3] in {"document.md",".version-"+first["owner"]+".md"})
-            legacy=(adopted and legacy_owned_path(collection,path)
+            legacy=(adopted and legacy_owned_path(key,path)
                     and parts[-1].lower().endswith(".md")
                     and (not parts[-1].startswith(".") or parts[-1]==".version-"+first["owner"]+".md"))
-            if not (native or legacy or native_note_path(collection,path,first["owner"])):
+            if not (native or legacy or native_note_path(key,path,first["owner"])):
                 blockers.append("unexpected canonical Markdown path: "+path)
         else:
             parts=path_parts(path)
-            native=(len(parts)==4 and parts[:3]==(".docsrc","assets",collection) and re.fullmatch(
+            native=(len(parts)==4 and parts[:3]==(".docsrc","assets",key) and re.fullmatch(
                     re.escape(first["sha256"])+r"(?:\.[a-z0-9]+)?",parts[3]))
-            if not native and not native_asset_path(collection,path,first["sha256"]) and not legacy_owned_path(collection,path):
+            if not native and not native_asset_path(key,path,first["sha256"]) and not legacy_owned_path(key,path):
                 blockers.append("unexpected registered artifact path: "+path)
     # The visible enrichment is owned separately; include it in the same
     # exact confirmation and durable quarantine/purge, not an untracked file.
@@ -293,7 +295,7 @@ def plan_delete(library: Library, actor: Actor, document_id: str, collection: st
         accepted=db.execute("""SELECT path FROM artifacts WHERE version_id=?
             AND role='markdown' AND name='document.md'""",(projection["version_id"],)).fetchone()
         p=PurePosixPath(path)
-        if (not p.parts or p.parts[0]!=collection or p.name.startswith(".") or p.suffix.lower()!=".md"
+        if (not p.parts or p.parts[0]!=key or p.name.startswith(".") or p.suffix.lower()!=".md"
                 or accepted is None or accepted["path"]!=p.with_name(".version-"+projection["version_id"]+".md").as_posix()
                 or projection["version_id"]!=source["current_version_id"]):
             blockers.append("unexpected semantic projection path: "+path)

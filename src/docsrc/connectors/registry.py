@@ -2,14 +2,23 @@
 from collections.abc import Mapping
 from typing import Any
 
+from docsrc.core.models import fingerprint
 from .base import Config, ScheduleDefinition, SourceConnector
 from .pubmed import PubMedConnector
 from .rss import RSSConnector
 from .substack import SubstackConnector
 from .twitter import TwitterConnector
 from .youtube import YouTubeConnector
+from .watch_schedule import WATCH_KINDS
 
 CONNECTORS: dict[str, SourceConnector[Any]] = {"rss": RSSConnector(), "substack": SubstackConnector(), "pubmed": PubMedConnector(), "twitter": TwitterConnector(), "youtube": YouTubeConnector()}
+
+
+def discovery_scope(definition: ScheduleDefinition, adapter: SourceConnector[Any], config: Config) -> str:
+    watch = definition.kind in WATCH_KINDS
+    return fingerprint([definition.collection, definition.kind, adapter.identity_scope(config),
+                        None if watch else definition.initial_mode, None if watch else definition.backfill_days,
+                        adapter.contract_version])
 
 
 def validate(definition: ScheduleDefinition,

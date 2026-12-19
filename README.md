@@ -101,11 +101,34 @@ A failed export leaves the source frozen. Use `status` to find the transfer ID; 
 
 Use **Settings → Collections → Rename collection** or run `doc --collection reference collections rename "Research Library"`. This updates the display name while keeping the collection ID, vault paths, and client bindings. `doc collections list` reports IDs and any assigned display names. A single collection can be renamed without supplying `--collection`.
 
-Collection display names require registry v29. Upgrade each installation you will use for a new transfer. Finish or abort any transfer in progress before upgrading.
+Collection display names were introduced in registry v29. Upgrade existing installations to the current registry with `doc migrate --apply` while Docsrc is stopped. Finish or abort any transfer in progress first.
 
 ### Prepare a smaller collection for transfer
 
-Use **Settings → Collections → Split collection** to preview a standalone copy. The default selection includes documents acquired through Docsrc. Use the author autocomplete to include specific legacy authors, or include the entire legacy archive. Set **New collection name** to name the standalone copy, or leave it blank to inherit the source name. Later edits and indexing preserve the original legacy provenance. The tally includes semantic tag definitions, manual tag paths, staging and delivery queues, and audit records for the split. Use **Copy offline split command** to copy the command, then run it on the source computer after stopping the service.
+Use **Settings → Collections → Split collection**. **Server transfer bundle** is the default. Select new documents and any legacy authors to keep, then set **New collection name** or leave it blank to inherit the source name. The tally includes manual and semantic tags, staging and audit records, and the pending consumer deliveries kept in the archive. Stop the source service and run the copied **Server transfer** command on the source computer. Run the same command again to resume an interrupted preparation.
+
+The prepared bundle contains a new UUID collection. The storage key keeps the existing registered vault paths and note bytes. Selected document and version history, the complete semantic taxonomy (including unused tags), applicable indexing, configured sources, connector checkpoints, staging and admission audit travel with the copy. The old consumer subscriptions, queues and ACKs stay in the original archive. Retained delivery events let a fresh subscription backfill eligible current notes. Host credentials stay local. The original collection is never frozen by this workflow.
+
+Use registry v30 for the source and destination. On the CLI, prepare the bundle with the confirmed selection, then use the ordinary import and activation:
+
+```sh
+umask 077
+# Source host. Start with --plan to get DIGEST, then use the same filters with --confirm.
+doc --collection reference collections split --server-transfer --new-name "Research Library" --include-legacy-author "author key" --plan
+doc --collection reference collections split --server-transfer --new-name "Research Library" --include-legacy-author "author key" --confirm DIGEST
+# Copy the reported bundle privately to the server and run:
+doc transfer import /private/copied-bundle /private/docsrc-server > handoff.json
+# Copy handoff.json back to the source host and use the reported workspace ID:
+doc transfer commit-split WORKSPACE_ID handoff.json > approval.json
+# Return approval.json privately to the server and run:
+doc --installation /private/docsrc-server/state transfer activate approval.json
+```
+
+Pass `--installation` before the command when using a custom source state directory. The private workspace under `state/server-transfers/` retains the prepared transfer and its handoff state. Keep it until you have verified activation. Keep the original installation offline as the complete archive. On the server, reprovision credentials, create a new consumer, and resume the connectors and schedules you want. Use consumer backfill **From now** for future changes only or **Current** to send eligible existing notes.
+
+#### Standalone local copy
+
+Choose **Standalone local copy** to create a separate installation for local use or explicit transfer. This mode keeps the original collection ID and copies applicable consumer records into the separate installation with automation paused. Use **Copy offline split command** after choosing the destination.
 
 The command line offers the same selection. Find the exact author key and selection digest in the plan output.
 

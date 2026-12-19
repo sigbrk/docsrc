@@ -115,7 +115,7 @@ def _query(args: argparse.Namespace, prefix: str, field: str) -> list[str]:
                 return []
             allowed = frozenset(r[0] for r in db.execute("SELECT id FROM collections"))
             selected = select_collection(allowed, getattr(args, "collection", None),
-                                         library=Path(bound[0]), cwd=Path.cwd())
+                                         library=Path(bound[0]), cwd=Path.cwd(), db=db)
             if field == "author":
                 sql = """SELECT DISTINCT a.author_key FROM library_authors a JOIN documents s ON s.id=a.document_id
                          WHERE s.collection=? AND s.visibility='active'

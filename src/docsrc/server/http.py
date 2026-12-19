@@ -146,6 +146,7 @@ class CollectionSplitInput(Strict):
     include_legacy: bool = False
     authors: list[str] = Field(default_factory=list, max_length=32)
     new_name: str | None = Field(default=None, max_length=COLLECTION_NAME_LIMIT)
+    server_transfer: bool = False
 
 
 class ConsumerInput(Strict):
@@ -781,7 +782,8 @@ class Handler(BaseHTTPRequestHandler):
 
             model = self._model(CollectionSplitInput)
             result = preview(lib, actor, collection, include_native=model.include_native,
-                             include_legacy=model.include_legacy, authors=tuple(model.authors), new_name=model.new_name)
+                             include_legacy=model.include_legacy, authors=tuple(model.authors), new_name=model.new_name,
+                             server_transfer=model.server_transfer)
             result["state_directory"] = str(lib.installation.state)
             self._json(200, result)
             return

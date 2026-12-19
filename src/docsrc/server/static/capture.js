@@ -9432,6 +9432,9 @@ function splitAuthorOptions(){
 }
 
 function updateSplitCommand(){
+  const serverTransfer=field("collection-split-mode").value==="server";
+  field("collection-split-folder").hidden=serverTransfer;
+  field("collection-split-server-help").hidden=!serverTransfer;
   const target=field("collection-split-output").value.trim();
   const plan=splitPreview;
   const command=field("collection-split-command"),copy=field("collection-split-copy");
@@ -9439,22 +9442,25 @@ function updateSplitCommand(){
   if(!plan)reason=splitPreviewError||"Calculating selection…";
   else if(plan.blockers.length)reason=plan.blockers.join(" · ");
   else if(!plan.documents)reason="Select at least one document.";
-  else if(!target)reason="Enter a new folder for the split.";
-  else if(!/^(?:\/|~\/)[^\r\n]*[^/\r\n]\/*$/.test(target))
+  else if(!serverTransfer&&!target)reason="Enter a new folder for the split.";
+  else if(!serverTransfer&&!/^(?:\/|~\/)[^\r\n]*[^/\r\n]\/*$/.test(target))
     reason="Use a full path or a path starting with ~/ and include a new folder name.";
   field("collection-split-status").textContent=reason;
   copy.disabled=Boolean(reason);
+  copy.textContent=serverTransfer?"Copy server transfer command":"Copy offline split command";
   field("collection-split-offline").hidden=copy.disabled;
   if(copy.disabled){command.value="";return;}
   const quote=value=>"'"+String(value).replaceAll("'","'\\''")+"'";
   const args=["doc","--installation",quote(plan.state_directory),"--collection",quote(plan.collection),
-    "collections","split",quote(target)];
+    "collections","split",serverTransfer?"--server-transfer":quote(target)];
   if(!plan.include_native)args.push("--no-native");
   if(plan.include_legacy)args.push("--include-legacy");
   if(plan.new_name)args.push("--new-name",quote(plan.new_name));
   for(const key of plan.authors)args.push("--include-legacy-author",quote(key));
   args.push("--confirm",quote(plan.digest));
   command.value=args.join(" ");
+  if(serverTransfer)field("collection-split-commit").textContent=
+    ["doc","--installation",quote(plan.state_directory),"transfer","commit-split",quote(plan.digest),"handoff.json",">","approval.json"].join(" ");
 }
 
 function queueSplitPreview(){
@@ -9470,6 +9476,7 @@ function queueSplitPreview(){
         include_legacy:field("collection-split-legacy").checked,
         authors:[...splitAuthors],
         new_name:field("collection-split-name").value.trim()||null,
+        server_transfer:field("collection-split-mode").value==="server",
       });
       if(epoch!==splitEpoch)return;
       splitPreview=plan;
@@ -9482,7 +9489,8 @@ function queueSplitPreview(){
         ["Semantically indexed",formatNumber(plan.indexed)],
         ["Semantic tag definitions",formatNumber(plan.semantic_tags)],["Manual tag paths",formatNumber(plan.manual_tags)],
         ["Staging inbox",formatNumber(plan.staging_inbox)],["Staging set aside",formatNumber(plan.staging_set_aside)],
-        ["Pending consumer deliveries",formatNumber(plan.pending_deliveries)],
+        [plan.server_transfer?"Pending consumer deliveries in archive":"Pending consumer deliveries",
+          formatNumber(plan.server_transfer?plan.archive_pending_deliveries:plan.pending_deliveries)],
         ["Admission audit records",formatNumber(plan.audit_records)],
         ["Configured sources",formatNumber(plan.sources)],["Registered library files",formatBytes(plan.library_bytes)]]);
       updateSplitCommand();
@@ -9519,6 +9527,7 @@ field("collection-split-copy").onclick=async()=>{
   field("collection-split-status").textContent="Command selected. Copy it using your keyboard or browser menu.";
 };
 field("collection-split-output").oninput=updateSplitCommand;
+field("collection-split-mode").onchange=queueSplitPreview;
 field("collection-split-name").oninput=queueSplitPreview;
 function addSplitAuthor(showError=false){
   const input=field("collection-split-author"),author=searchAuthor(input.id,input.value,{knownOnly:true});

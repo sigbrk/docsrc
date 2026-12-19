@@ -1,0 +1,142 @@
+"""Prepare a selected collection for the ordinary offline host handoff."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import shutil
+from typing import Callable
+from uuid import UUID, uuid4
+
+from .collection_split import SERVER_WORKSPACES, create_split
+from .collection_transfer import DIGEST, HEX_ID, _open_bundle, _state, commit_transfer, export_transfer, plan_transfer
+from .collections import (
+    collection_name, local_collection_actor, local_installation_actor, normalize_collection_name,
+    select_collection, storage_key, validate_collection_id,
+)
+from .commands import Conflict, IntegrityError
+from .filesystem import checked_dir, fsync_dir, read_regular, write_new
+from .installation import normalized_root, open_installation, open_read_snapshot, require_migration_ready, writer_lock
+from .library import Library
+from .models import fingerprint
+
+
+def _private_directory(path: Path, *, create: bool = False) -> None:
+    checked_dir(path, create=create)
+    info = path.lstat()
+    if info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise IntegrityError("server-transfer workspace must be private and owned by the installation user")
+
+
+def _workspace(state: Path, workspace_id: str, *, create: bool = False) -> Path:
+    if not DIGEST.fullmatch(workspace_id):
+        raise ValueError("invalid server-transfer workspace ID")
+    root = state / SERVER_WORKSPACES
+    _private_directory(root, create=create)
+    workspace = root / workspace_id
+    _private_directory(workspace, create=create)
+    return workspace
+
+
+def _read_plan(workspace: Path) -> dict:
+    plan = json.loads(read_regular(workspace / "selection.json", 4096))
+    if (not isinstance(plan, dict) or set(plan) != {"source_installation", "source_collection", "collection", "options"}
+            or not all(isinstance(value, str) for value in plan.values())
+            or not HEX_ID.fullmatch(plan["source_installation"]) or not DIGEST.fullmatch(plan["options"])):
+        raise IntegrityError("invalid saved server-transfer selection")
+    try:
+        collection = UUID(plan["collection"])
+        valid = collection.version == 4 and str(collection) == plan["collection"]
+    except ValueError:
+        valid = False
+    if not valid:
+        raise IntegrityError("invalid saved server-transfer selection")
+    validate_collection_id(plan["source_collection"])
+    return plan
+
+
+def prepare(state: Path, collection: str | None, *, confirmed: str, include_native: bool = True,
+            include_legacy: bool = False, authors: tuple[str, ...] = (), new_name: str | None = None,
+            progress: Callable[[str], None] | None = None) -> dict:
+    state = normalized_root(state)
+    with open_read_snapshot(state) as (installation, db):
+        require_migration_ready(installation)
+        source_collection = select_collection(local_installation_actor(db).collections, collection,
+                                              library=installation.library, cwd=Path.cwd(), db=db)
+    name = normalize_collection_name(new_name) if new_name is not None else None
+    selection = fingerprint([include_native, include_legacy, sorted(set(authors)), name])
+    workspace = _workspace(state, confirmed, create=True)
+    plan_path = workspace / "selection.json"
+    split = workspace / "split"
+    bundle = workspace / "bundle"
+    with writer_lock(workspace):
+        if not os.path.lexists(plan_path):
+            write_new(plan_path, json.dumps({"source_installation": installation.id,
+                                            "source_collection": source_collection,
+                                            "collection": str(uuid4()), "options": selection}).encode())
+        plan = _read_plan(workspace)
+        target = plan["collection"]
+        if (plan["source_installation"], plan["source_collection"]) != (installation.id, source_collection):
+            raise Conflict("server-transfer workspace belongs to a different source collection")
+        if plan["options"] != selection:
+            raise Conflict("server-transfer selection changed; preview again or retry the original command")
+        if os.path.lexists(split):
+            _private_directory(split)
+            # A power loss between reserving the name and renaming the verified
+            # tree can leave only our empty reservation.
+            if not any(split.iterdir()):
+                split.rmdir()
+                fsync_dir(workspace)
+        if not os.path.lexists(split):
+            for partial_split in workspace.glob(".docsrc-split-*"):
+                _private_directory(partial_split)
+                shutil.rmtree(partial_split)
+                fsync_dir(workspace)
+            create_split(state, source_collection, split, confirmed=confirmed, include_native=include_native,
+                         include_legacy=include_legacy, authors=authors, new_name=new_name,
+                         progress=progress, server_collection=target)
+        with open_installation(split / "state") as (sender, db):
+            library = Library(sender, db)
+            actor = local_collection_actor(db, target)
+            display = collection_name(db, actor, target)["display_name"]
+            if not os.path.lexists(bundle):
+                if progress is not None:
+                    progress("Preparing the verified server transfer bundle")
+                transfer = plan_transfer(library, target)
+                if not transfer["can_export"]:
+                    raise Conflict("server transfer is blocked: " + "; ".join(transfer["blockers"]))
+                partial = workspace / ".partial-bundle"
+                if os.path.lexists(partial):
+                    _private_directory(partial)
+                    shutil.rmtree(partial)
+                    fsync_dir(workspace)
+                result = export_transfer(library, target, partial, transfer["snapshot_digest"])
+                os.rename(partial, bundle)
+                fsync_dir(workspace)
+                transfer_id, status = result["transfer_id"], "ready"
+            else:
+                saved = _state(db, target)
+                with _open_bundle(bundle) as (_, manifest):
+                    if (saved is None or manifest["collection"] != target
+                            or manifest["source_installation"] != sender.id
+                            or manifest["transfer_id"] != saved["transfer_id"]
+                            or manifest["snapshot_digest"] != saved["snapshot_digest"]):
+                        raise IntegrityError("server-transfer bundle does not match the saved handoff")
+                transfer_id, status = saved["transfer_id"], "retired" if saved["state"] == "retired" else "ready"
+            return {"status": status, "collection": target, "display_name": display,
+                    "storage_key": storage_key(db, target), "workspace": confirmed,
+                    "bundle": str(bundle), "transfer_id": transfer_id}
+
+
+def commit(state: Path, workspace_id: str, handoff: dict) -> dict:
+    state = normalized_root(state)
+    with open_read_snapshot(state) as (installation, _):
+        require_migration_ready(installation)
+    workspace = _workspace(state, workspace_id)
+    with writer_lock(workspace):
+        plan = _read_plan(workspace)
+        if plan["source_installation"] != installation.id:
+            raise Conflict("server-transfer workspace belongs to a different installation")
+        _private_directory(workspace / "split")
+        with open_installation(workspace / "split" / "state") as (sender, db):
+            return commit_transfer(Library(sender, db), plan["collection"], handoff)

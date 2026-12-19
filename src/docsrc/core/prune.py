@@ -16,7 +16,7 @@ from urllib.parse import unquote
 
 from .author_views import check_inventory, conflict_copy, inventory
 from .checkpoint import _hash_file, _quiescent
-from .collections import require_collection_writable
+from .collections import require_collection_writable, storage_key
 from .commands import Conflict, CoreError, IntegrityError
 from .doctor import _legacy_views, _untracked_metadata
 from .filesystem import fsync_dir, managed_path, read_regular
@@ -123,7 +123,8 @@ def prune(library, actor, collection, *, confirm=None, discard_generated_conflic
     root=library.installation.library
     files=_files(root)
     owned={_norm(p) for p in _owned(library)}
-    scope=(collection+"/",".docsrc/assets/"+collection+"/")
+    key=storage_key(library.db,collection)
+    scope=(key+"/",".docsrc/assets/"+key+"/")
     rows=list(library.db.execute("""SELECT a.path,a.sha256,a.size,s.id AS document_id,a.role,
              s.current_version_id=v.id AS current
         FROM artifacts a JOIN versions v ON a.version_id=v.id JOIN documents s ON s.id=v.document_id
@@ -146,7 +147,7 @@ def prune(library, actor, collection, *, confirm=None, discard_generated_conflic
         current_views={e["path"]:e for e in check_inventory(library,collection)}
         # Do not remove old generated views until their new replacements
         # have been generated and the complete manifest is intact.
-        if len(current_views)==len(views["files"]) and current_views and not os.path.lexists(root/collection/".ingest"):
+        if len(current_views)==len(views["files"]) and current_views and not os.path.lexists(root/key/".ingest"):
             legacy={_norm(p):(d,n) for p,(d,n) in _legacy_views(library,collection).items()}
     proposed={}
     retained=[]

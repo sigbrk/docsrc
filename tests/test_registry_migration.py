@@ -61,7 +61,7 @@ class RegistryMigrationTest(unittest.TestCase):
         self.assertEqual(code, 0, err)
         result = json.loads(out)
         self.assertEqual(result["status"], "migrated")
-        self.assertEqual(self.version(), 29)
+        self.assertEqual(self.version(), 30)
         self.assertEqual(self.cli("doctor", "--deep")[0], 0)
         self.assertEqual(migration.migrate(self.state)["status"], "up_to_date")
         self.assertEqual(len(list(self.state.glob("registry-v13-backup-*"))), 1)
@@ -130,7 +130,7 @@ class RegistryMigrationTest(unittest.TestCase):
                 migration.migrate(self.state, apply=True)
         result = migration.migrate(self.state, apply=True)
         self.assertNotEqual(result["plan_digest"], plan["plan_digest"])
-        self.assertEqual(self.version(), 29)
+        self.assertEqual(self.version(), 30)
         with sqlite3.connect(self.path) as db:
             self.assertEqual(db.execute("SELECT tag FROM path_tag_vocabulary WHERE collection='reference'").fetchone()[0], "changed")
 
@@ -192,7 +192,7 @@ class RegistryMigrationTest(unittest.TestCase):
         plan=migration.migrate(state)
         self.assertEqual(plan["from_version"],15)
         result=migration.migrate(state,apply=True)
-        self.assertEqual(result["to_version"],29)
+        self.assertEqual(result["to_version"],30)
         self.assertIn("registry-v15-backup-",result["backup"])
         with open_installation(state) as (_,db):
             self.assertEqual(migration._data_digest(db,tables,renamed=True),before)
@@ -296,7 +296,7 @@ class RegistryMigrationTest(unittest.TestCase):
             tables=migration._tables(db)
             before=migration._data_digest(db,tables)
         result=migration.migrate(state,apply=True)
-        self.assertEqual((result["from_version"],result["to_version"]),(20,29))
+        self.assertEqual((result["from_version"],result["to_version"]),(20,30))
         with open_installation(state) as (_,db):
             self.assertEqual(migration._data_digest(db,tables,renamed=True),before)
             self.assertEqual(db.execute("SELECT count(*) FROM stage_rejected_examples").fetchone()[0],0)
@@ -311,7 +311,7 @@ class RegistryMigrationTest(unittest.TestCase):
             tables=migration._tables(db)
             before=migration._data_digest(db,tables)
         result=migration.migrate(state,apply=True)
-        self.assertEqual((result["from_version"],result["to_version"]),(21,29))
+        self.assertEqual((result["from_version"],result["to_version"]),(21,30))
         with open_installation(state) as (_,db):
             self.assertEqual(migration._data_digest(db,tables,renamed=True),before)
             self.assertEqual(db.execute("SELECT count(*) FROM admission_audit").fetchone()[0],0)
@@ -418,7 +418,7 @@ class RegistryMigrationTest(unittest.TestCase):
             logical_before=migration._data_digest(db,logical)
         plan=migration.migrate(state)
         self.assertEqual(plan["from_version"],23)
-        self.assertEqual(plan["to_version"],29)
+        self.assertEqual(plan["to_version"],30)
         self.assertEqual(plan["leases_requeued"],0)
         result=migration.migrate(state,apply=True)
         with sqlite3.connect(result["backup"]) as backup:
@@ -551,6 +551,7 @@ class RegistryMigrationTest(unittest.TestCase):
             self.assertIsNone(s.poll(LOCAL_OWNER,item["id"])["error_code"])
         with sqlite3.connect(self.path) as db:
             with db:
+                db.execute("DROP TABLE collection_storage")
                 db.execute("DROP TABLE collection_names")
                 db.execute("DROP INDEX connector_archives_due")
                 db.execute("DROP TABLE connector_archives")
@@ -560,7 +561,7 @@ class RegistryMigrationTest(unittest.TestCase):
             tables=migration._tables(db)
             before=migration._data_digest(db,tables)
         result=migration.migrate(self.state,apply=True)
-        self.assertEqual((result["from_version"],result["to_version"]),(27,29))
+        self.assertEqual((result["from_version"],result["to_version"]),(27,30))
         with sqlite3.connect(self.path) as db:
             self.assertEqual(migration._data_digest(db,tables),before)
             self.assertEqual(db.execute("SELECT count(*) FROM connector_archives").fetchone()[0],0)
@@ -575,13 +576,14 @@ class RegistryMigrationTest(unittest.TestCase):
         self.assertEqual(code, 0, error)
         files_before = {p: p.read_bytes() for p in self.library.rglob("*") if p.is_file()}
         with sqlite3.connect(self.path) as db:
+            db.execute("DROP TABLE collection_storage")
             db.execute("DROP TABLE collection_names")
             db.execute("PRAGMA user_version=28")
             self.assertEqual(migration._objects(db), migration._schemas()[0][28])
             tables = migration._tables(db)
             digest = migration._data_digest(db, tables)
         result = migration.migrate(self.state, apply=True)
-        self.assertEqual((result["from_version"], result["to_version"]), (28, 29))
+        self.assertEqual((result["from_version"], result["to_version"]), (28, 30))
         with open_installation(self.state) as (_, db):
             self.assertEqual(migration._data_digest(db, tables), digest)
             self.assertFalse(db.execute("SELECT 1 FROM collection_names").fetchone())
@@ -589,6 +591,24 @@ class RegistryMigrationTest(unittest.TestCase):
         self.assertEqual(code, 0, error)
         self.assertEqual(json.loads(output), {"id": "reference", "display_name": "Research Archive", "revision": 1})
         self.assertEqual({p: p.read_bytes() for p in self.library.rglob("*") if p.is_file()}, files_before)
+
+    def test_v29_storage_key_upgrade_keeps_existing_names_and_paths(self):
+        migration.migrate(self.state, apply=True)
+        code, _, error = self.cli("collections", "rename", "Research Archive")
+        self.assertEqual(code, 0, error)
+        with sqlite3.connect(self.path) as db:
+            db.execute("DROP TABLE collection_storage")
+            db.execute("PRAGMA user_version=29")
+            self.assertEqual(migration._objects(db), migration._schemas()[0][29])
+            tables = migration._tables(db)
+            digest = migration._data_digest(db, tables)
+        result = migration.migrate(self.state, apply=True)
+        self.assertEqual((result["from_version"], result["to_version"]), (29, 30))
+        with open_installation(self.state) as (_, db):
+            from docsrc.core.collections import storage_keys
+            self.assertEqual(migration._data_digest(db, tables), digest)
+            self.assertEqual(storage_keys(db), {"reference": "reference"})
+        self.assertTrue((self.library / "reference").is_dir())
 
 
 if __name__ == "__main__":

@@ -14,7 +14,7 @@ import sqlite3
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
-from .collections import local_collection_actor, require_collection_writable
+from .collections import local_collection_actor, require_collection_writable, storage_key
 from .commands import Actor, Conflict, CoreError, IntegrityError
 from .filesystem import fsync_dir, verify, write_new
 from .models import fingerprint, sha256
@@ -68,7 +68,7 @@ def _context(library: Library, collection: str, document_id: str, version_id: st
     """The visible and immutable paths must be adjacent, scoped and distinct."""
     visible = projection["path"] if projection else accepted["path"]
     path = PurePosixPath(visible)
-    if (not path.parts or path.parts[0] != collection or path.name.startswith(".")
+    if (not path.parts or path.parts[0] != storage_key(library.db, collection) or path.name.startswith(".")
             or path.suffix.lower() != ".md"):
         raise IntegrityError("unexpected visible source note path")
     hidden = path.with_name(".version-" + version_id + ".md").as_posix()

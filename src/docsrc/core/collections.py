@@ -11,10 +11,9 @@ import re
 import sqlite3
 from unicodedata import category
 
-from .commands import Actor, Conflict, CoreError, LOCAL_OWNER
+from .commands import Actor, Conflict, CoreError, IntegrityError, LOCAL_OWNER
 from .filesystem import checked_dir
 
-# Collection IDs are also managed path components and portable identifiers.
 _COLLECTION_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 
 
@@ -73,8 +72,22 @@ def validate_collection_id(collection: str) -> str:
     return collection
 
 
+def storage_key(db: sqlite3.Connection, collection: str) -> str:
+    row = db.execute("SELECT storage_key FROM collection_storage WHERE collection=?", (collection,)).fetchone()
+    return validate_collection_id(row[0] if row else collection)
+
+
+def storage_keys(db: sqlite3.Connection) -> dict[str, str]:
+    keys = {row[0]: validate_collection_id(row[1]) for row in db.execute("""SELECT c.id,coalesce(s.storage_key,c.id)
+        FROM collections c LEFT JOIN collection_storage s ON s.collection=c.id ORDER BY c.id""")}
+    if len(set(keys.values())) != len(keys):
+        raise IntegrityError("collections have overlapping managed storage keys")
+    return keys
+
+
 def select_collection(allowed: frozenset[str], explicit: str | None = None, *,
-                      library: Path | None = None, cwd: Path | None = None) -> str:
+                      library: Path | None = None, cwd: Path | None = None,
+                      db: sqlite3.Connection | None = None) -> str:
     """Resolve a destination without guessing between authorized collections."""
     if explicit is not None:
         if explicit not in allowed:
@@ -87,8 +100,11 @@ def select_collection(allowed: frozenset[str], explicit: str | None = None, *,
             parts = cwd.resolve(strict=True).relative_to(library.resolve(strict=True)).parts
         except (ValueError, OSError):
             parts = ()
-        if parts and parts[0] in allowed:
-            return parts[0]
+        if parts:
+            keys = storage_keys(db) if db is not None else {key: key for key in allowed}
+            for collection in allowed:
+                if keys.get(collection) == parts[0]:
+                    return collection
     if len(allowed) == 1:
         return next(iter(allowed))
     raise CoreError("select a collection explicitly; available: " + ", ".join(sorted(allowed)))
@@ -102,8 +118,11 @@ def local_installation_actor(db: sqlite3.Connection) -> Actor:
 def create_collection(db: sqlite3.Connection, collection: str, *, library: Path | None = None) -> str:
     """Idempotently create an empty domain collection under writer authority."""
     validate_collection_id(collection)
+    keys = storage_keys(db)
+    if collection not in keys and collection in keys.values():
+        raise Conflict("another collection already owns that managed folder")
     if library is not None:
-        checked_dir(library / collection, create=True)
+        checked_dir(library / keys.get(collection, collection), create=True)
     with db:
         db.execute("INSERT INTO collections(id) VALUES (?) ON CONFLICT(id) DO NOTHING", (collection,))
     return collection

@@ -396,6 +396,10 @@ async function assertArchiveHttpInspector(page,publication){
     await page.getByRole("button",{name:"Split collection",exact:true}).click();
     const split=page.getByRole("dialog",{name:"Split collection",exact:true});
     await split.getByText("Documents in split",{exact:true}).waitFor();
+    assert.equal(await split.getByLabel("New folder for the split").isVisible(),false);
+    const copyTransfer=split.getByRole("button",{name:"Copy server transfer command"});
+    assert.equal(await copyTransfer.isVisible(),true);
+    await split.getByLabel("Split output",{exact:true}).selectOption("standalone");
     await split.getByRole("checkbox",{name:"Acquired through Docsrc"}).uncheck();
     await split.getByText("Select at least one document.",{exact:true}).waitFor();
     assert.equal(await split.getByLabel("Offline command").isVisible(),false);
@@ -411,6 +415,7 @@ async function assertArchiveHttpInspector(page,publication){
         manual_tags:5,semantic_tags:8,staging_inbox:3,staging_set_aside:2,pending_deliveries:4,audit_records:6,
         state_directory:"/fixture/state",collection:"reference",include_native:true,include_legacy:false,
         display_name:body.new_name||"reference",new_name:body.new_name,
+        server_transfer:body.server_transfer,archive_pending_deliveries:7,
         authors:selected?["fixture writer"]:[],digest:"d".repeat(64),
         legacy_authors:[{key:"fixture writer",label:"Fixture Writer",aliases:["F. Writer"]}]}});
     });
@@ -445,6 +450,11 @@ async function assertArchiveHttpInspector(page,publication){
       await split.getByLabel("New collection name (optional)").fill("Research Archive");
       await split.getByText("Research Archive",{exact:true}).waitFor();
       assert.match(await split.getByLabel("Offline command").inputValue(),/--new-name 'Research Archive'/);
+      await split.getByLabel("Split output",{exact:true}).selectOption("server");
+      await split.getByText("Pending consumer deliveries in archive",{exact:true}).waitFor();
+      assert.equal(await tally("Pending consumer deliveries in archive").textContent(),"7");
+      assert.equal(await copyTransfer.isEnabled(),true);
+      assert.match(await split.getByLabel("Offline command").inputValue(),/split --server-transfer --new-name 'Research Archive'/);
     }finally{
       await split.getByRole("button",{name:"Close",exact:true}).click();
       await page.unroute(splitPath);

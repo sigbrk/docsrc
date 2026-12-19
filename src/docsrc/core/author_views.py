@@ -19,7 +19,7 @@ import unicodedata
 from docsrc.acquisition.render import markdown_text
 from docsrc.acquisition.tweet_identity import normalize_twitter_author_key
 from docsrc.export.corpus import strip_markdown_frontmatter
-from .collections import local_collection_actor, require_collection_writable, validate_collection_id
+from .collections import local_collection_actor, require_collection_writable, storage_key, validate_collection_id
 from .commands import Conflict, CoreError, IntegrityError
 from .filesystem import checked_dir, fsync_dir, managed_path, read_regular, verify, write_new
 from .storage_layout import _stem
@@ -56,6 +56,7 @@ def author_directory(collection: str, path: PurePosixPath) -> PurePosixPath | No
 
 
 def inventory(library, collection: str) -> dict | None:
+    folder_key = storage_key(library.db, collection)
     path = _manifest_path(library, collection)
     if not os.path.lexists(path):
         return None
@@ -69,7 +70,7 @@ def inventory(library, collection: str) -> dict | None:
         if not isinstance(item, dict) or set(item) != {"path", "sha256", "size"}:
             raise IntegrityError("invalid author-view entry")
         p = PurePosixPath(item["path"])
-        if (not (is_topic_page(collection,item["path"]) or author_view_root(collection,p) is not None) or p.as_posix() != item["path"]
+        if (not (is_topic_page(folder_key,item["path"]) or author_view_root(folder_key,p) is not None) or p.as_posix() != item["path"]
                 or ".." in p.parts or "\\" in item["path"] or p.suffix != ".md"
                 or not re.fullmatch(r"[0-9a-f]{64}", item["sha256"])
                 or type(item["size"]) is not int or item["size"] < 0 or item["path"] in seen):
@@ -128,6 +129,7 @@ def invalidate(library, collection: str, *, document_id: str | None = None) -> N
     only the old author's pages; the rest of the tree keeps its exact bytes.
     The incomplete manifest continues to own every unaffected page.
     """
+    folder_key = storage_key(library.db, collection)
     value=inventory(library, collection)
     if value is None:
         return
@@ -150,9 +152,9 @@ def invalidate(library, collection: str, *, document_id: str | None = None) -> N
             p=PurePosixPath(rel)
             data=verify(managed_path(library.installation.library,rel),entry["sha256"],entry["size"])
             contains=document_marker(document_id) in data
-            author_dir=author_directory(collection,p)
+            author_dir=author_directory(folder_key,p)
             if author_dir is not None:
-                if not contains and not is_topic_page(collection,rel):
+                if not contains and not is_topic_page(folder_key,rel):
                     for target in targets:
                         link=relative_wikilink(target,rel)[:-2].encode()
                         if link+b"|" in data or link+b"]]" in data:
@@ -160,15 +162,15 @@ def invalidate(library, collection: str, *, document_id: str | None = None) -> N
                             break
                 if contains or _view_key(data) in keys:
                     folders.add(author_dir)
-            if is_topic_page(collection,rel) and contains:
+            if is_topic_page(folder_key,rel) and contains:
                 affected.add(rel)
                 affected.add(p.with_name("index.md").as_posix())
-                affected.add((collection_root(collection)/"index.md").as_posix())
+                affected.add((collection_root(folder_key)/"index.md").as_posix())
     retained=[]
     removed=[]
     for entry in entries:
         if (folders is not None and entry["path"] not in affected
-                and author_directory(collection,PurePosixPath(entry["path"])) not in folders):
+                and author_directory(folder_key,PurePosixPath(entry["path"])) not in folders):
             retained.append(entry)
             continue
         path = managed_path(library.installation.library, entry["path"])
@@ -186,6 +188,7 @@ def invalidate_topic_memberships(library, collection: str, document_ids: set[str
     Annual pages remain untouched. A definition change can invalidate an
     ancestor dossier even when that definition has no direct assignments.
     """
+    folder_key = storage_key(library.db, collection)
     if document_ids == set() or inventory(library,collection) is None:
         return
     require_collection_writable(library.db,collection)
@@ -194,14 +197,14 @@ def invalidate_topic_memberships(library, collection: str, document_ids: set[str
     markers=tuple(document_marker(sid) for sid in sorted(document_ids or ()))
     affected=set()
     for entry in entries:
-        if not is_topic_page(collection,entry["path"]):
+        if not is_topic_page(folder_key,entry["path"]):
             continue
         path=managed_path(library.installation.library,entry["path"])
         data=verify(path,entry["sha256"],entry["size"])
         if document_ids is None or any(marker in data for marker in markers):
             affected.add(entry["path"])
             affected.add(PurePosixPath(entry["path"]).with_name("index.md").as_posix())
-            affected.add((collection_root(collection)/"index.md").as_posix())
+            affected.add((collection_root(folder_key)/"index.md").as_posix())
     if not affected:
         return
     for entry in entries:
@@ -241,6 +244,7 @@ def author_folders(library, collection: str, prior: dict[str,dict] | None = None
     Verified handles have stable @handle names. Other authors retain their
     readable label; only an actual portable-name collision needs a suffix.
     """
+    folder_key = storage_key(library.db, collection)
     from .author_aliases import load_rules
     approved={r["handle"] for r in load_rules(library.installation.state,collection).values()}
     labels={}
@@ -261,10 +265,10 @@ def author_folders(library, collection: str, prior: dict[str,dict] | None = None
         prior={e["path"]:e for e in check_inventory(library,collection)}
     for path,entry in prior.items():
         p=PurePosixPath(path)
-        directory=author_directory(collection,p)
+        directory=author_directory(folder_key,p)
         if directory is not None and p.parent==directory and p.name=="index.md":
             key=_view_key(verify(managed_path(library.installation.library,path),entry["sha256"],entry["size"]))
-            if key is not None and (key not in previous or directory.parent==_prefix(collection)):
+            if key is not None and (key not in previous or directory.parent==_prefix(folder_key)):
                 previous[key]=directory.name
     names={}
     for key,label in labels.items():
@@ -301,9 +305,10 @@ def author_folders(library, collection: str, prior: dict[str,dict] | None = None
 
 
 def _prune_empty_author_dirs(library, collection: str, removed: list[str]) -> None:
+    folder_key = storage_key(library.db, collection)
     # Only directories that contained manifested generated files qualify.
     # Never recursively delete, adopt, or rename an untracked Obsidian note.
-    roots=set(_author_roots(collection))
+    roots=set(_author_roots(folder_key))
     candidates=set()
     for path in removed:
         for parent in PurePosixPath(path).parents:
@@ -343,12 +348,13 @@ def _render(library, collection: str, folders: dict[str,str] | None = None) -> d
         WHERE s.collection=? AND s.visibility='active'
         ORDER BY u.author_key,c.kind,c.date_key='',c.date_key,s.id
     """, (collection,))
+    folder_key = storage_key(library.db, collection)
     authors: dict[str, list[dict]] = {}
     for row in rows:
         authors.setdefault(row["author_key"], []).append(dict(row))
     pages: dict[str, bytes] = {}
     for key, items in authors.items():
-        folder = _prefix(collection) / folders[key]
+        folder = _prefix(folder_key) / folders[key]
         index = (folder / "index.md").as_posix()
         display = items[0]["display"]
         lines = [_header(display, key)]
@@ -489,6 +495,7 @@ def restore_notes(library, collection: str) -> dict:
 
 def refresh_topics(library, collection: str) -> dict:
     """Update only topic views when indexing changes, retaining annual pages."""
+    folder_key = storage_key(library.db, collection)
     require_collection_writable(library.db,collection)
     value=inventory(library,collection)
     if value is None:
@@ -498,8 +505,8 @@ def refresh_topics(library, collection: str) -> dict:
     if not value["complete"] or len(prior)!=len(value["files"]):
         return refresh(library,collection)
     folders=author_folders(library,collection,prior)
-    expected_indexes={(_prefix(collection)/name/"index.md").as_posix() for name in folders.values()}
-    keep={path:entry for path,entry in prior.items() if not is_topic_page(collection,path)}
+    expected_indexes={(_prefix(folder_key)/name/"index.md").as_posix() for name in folders.values()}
+    keep={path:entry for path,entry in prior.items() if not is_topic_page(folder_key,path)}
     actual_indexes={path for path in keep if PurePosixPath(path).name=="index.md"}
     # Never put topics into a new tree while annual pages remain in the old
     # author tree. A layout transition needs one full verified regeneration.
@@ -541,8 +548,9 @@ def conflict_copy(library, collection: str, relative: str, owned: dict) -> dict 
     Only byte-identical files or a generated page with the same exact
     author/year frontmatter qualify. Unrelated Markdown remains untracked.
     """
+    folder_key = storage_key(library.db, collection)
     p=PurePosixPath(relative)
-    if (author_directory(collection,p)!=p.parent or p.as_posix()!=relative
+    if (author_directory(folder_key,p)!=p.parent or p.as_posix()!=relative
             or p.is_absolute() or ".." in p.parts or "\\" in relative):
         return None
     match=re.fullmatch(r"(index|unknown|[0-9]{4}) ([2-9][0-9]*|1[0-9]+)\.md",p.name)

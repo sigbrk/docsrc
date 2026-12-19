@@ -66,6 +66,14 @@ def _header(row: sqlite3.Row | dict) -> dict:
     return {**header, "event_digest": row["event_digest"]}
 
 
+def split_event_digest(row: dict, collection: str) -> str:
+    """Bind a verified historical event to the new collection's delivery ledger."""
+    header = _header(row)
+    header.pop("event_digest")
+    header["collection"] = collection
+    return fingerprint(header)
+
+
 def _event(library: Library, collection: str, source: str, version: str, prior_version: str | None,
            kind: str, manifest_digest: str, accepted_event_id: str | None, occurred_at: str) -> dict:
     db = library.db

@@ -41,7 +41,7 @@ from docsrc.core.prepared import encode_packets, encode_request, decode_packet, 
 from docsrc.core.retention import identity_digest
 from .base import Discovery, Fetcher, PollContext, PollLimits, PollResult, PollBudgetExceeded, ScheduleDefinition, SourceConnector, scoped_fetch
 from .http_diagnostics import current_http_reference, http_failure, http_failure_cutoff
-from .registry import CONNECTORS, validate
+from .registry import CONNECTORS, discovery_scope, validate
 from . import twitter_schedule as ts
 from . import watch_schedule as ws
 from .youtube import caption_queue
@@ -761,9 +761,7 @@ class Scheduler:
         normalized=ScheduleDefinition.model_validate(stored)
         encoded=_json(stored)
         watch=normalized.kind in ws.WATCH_KINDS
-        scope=fingerprint([normalized.collection,normalized.kind,adapter.identity_scope(config),
-                           None if watch else normalized.initial_mode,None if watch else normalized.backfill_days,
-                           adapter.contract_version])
+        scope=discovery_scope(normalized,adapter,config)
         now=_stamp(self.clock())
         prior=self.db.execute("SELECT * FROM connector_instances WHERE id=?",(normalized.id,)).fetchone()
         with self.db:
@@ -1095,10 +1093,7 @@ class Scheduler:
                 or expected_generation is not None and expected_generation!=row["generation"]):
             raise Conflict("connector revision or generation changed")
         definition,adapter,config=validate(ScheduleDefinition.model_validate_json(row["definition"]),self.registry)
-        watch=definition.kind in ws.WATCH_KINDS
-        scope=fingerprint([definition.collection,definition.kind,adapter.identity_scope(config),
-                           None if watch else definition.initial_mode,None if watch else definition.backfill_days,
-                           adapter.contract_version])
+        scope=discovery_scope(definition,adapter,config)
         if row["scope_digest"]!=scope or row["id"]!=definition.id:
             raise Conflict("connector identity or contract changed")
         now=self.clock()
@@ -1106,6 +1101,7 @@ class Scheduler:
             raise Conflict("connector lease is still active")
         accounting=_poll_counts(row["counts"])
         accounting.pop("lease_configuration_revision",None)
+        watch=definition.kind in ws.WATCH_KINDS
         if watch:
             if author_key is None:
                 raise CoreError("select an eligible source before polling")

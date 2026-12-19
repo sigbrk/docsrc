@@ -1,5 +1,6 @@
 """Nondestructive selection, custody and ordinary handoff with disposable state."""
-from dataclasses import replace
+from dataclasses import asdict, replace
+from datetime import timedelta
 import json
 from pathlib import Path
 import subprocess
@@ -7,27 +8,32 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+from uuid import UUID
 
 from docsrc.connectors.base import ScheduleDefinition
 from docsrc.connectors.scheduler import Scheduler
 from docsrc.connectors.substack_archive import url_identity
-from docsrc.core import delivery, semantic_notes
+from docsrc.core import author_views, checkpoint, delivery, semantic_notes, server_transfer
 from docsrc.core.acquisition_group import create_group
 from docsrc.core.catalog import Catalog
 from docsrc.core.collection_split import _split_destination_conflict, create_split, preview
 from docsrc.core.collection_transfer import (
     activate_transfer, commit_transfer, export_transfer, import_transfer, plan_transfer,
 )
-from docsrc.core.collections import collection_name, rename_collection
+from docsrc.core.collections import collection_name, create_collection, local_collection_actor, rename_collection, select_collection
 from docsrc.core.commands import Conflict, IntegrityError, IntakeRequest, LOCAL_OWNER, ReviewCommand, WriterActive
+from docsrc.core.deletion import plan_delete
 from docsrc.core.installation import initialize, open_installation, open_read_snapshot
-from docsrc.core.library import Library
-from docsrc.core.models import AcquisitionRequest, AdmissionPolicy, Artifact
+from docsrc.core.io_steps import run_inline
+from docsrc.core.library import AdoptedPaths, Library
+from docsrc.core.models import AcquisitionRequest, AdmissionPolicy, Artifact, sha256
+from docsrc.core.representation import LEGACY_FORMAT, LEGACY_ROLE, read_representation
 from docsrc.core.retention import identity_digest
 from docsrc.core.semantic import Taxonomy, Topic
 from docsrc.core.semantic_registry import SemanticRegistry
 from docsrc.core.staging import Staging
 from test_collection_transfer import NOW, packet
+from test_connectors import FEED
 
 
 class CollectionSplitTest(unittest.TestCase):
@@ -252,6 +258,141 @@ class CollectionSplitTest(unittest.TestCase):
             self.assertEqual(state["counts"]["skipped"], 1)
         with open_read_snapshot(self.state) as (_, db):
             self.assertEqual(json.loads(db.execute("SELECT state FROM connector_archives").fetchone()[0]), checkpoint)
+
+    def test_uuid_server_transfer_retries_and_preserves_the_archive(self):
+        adopted_path = "reference/documents/Imported/Adopted Note.md"
+        adopted_markdown = b"# Exact original\n\nOld note body.\n"
+        path = self.library / adopted_path
+        path.parent.mkdir(parents=True)
+        path.write_bytes(adopted_markdown)
+        item = packet("retained-legacy", "Old note body.")
+        legacy = {"format": LEGACY_FORMAT, "identity": asdict(item.identity), "legacy_path": adopted_path,
+                  "markdown_sha256": sha256(adopted_markdown), "logical_markdown": item.markdown.decode()}
+        item = replace(item, assets=(*item.assets, Artifact(LEGACY_ROLE, "representation.json", "application/json",
+                       json.dumps(legacy).encode())), metadata=replace(item.metadata, authors=("Keep Author",)),
+                       provenance=replace(item.provenance, producer="legacy-ingest-web"))
+        with open_installation(self.state) as (i, db):
+            library = Library(i, db)
+            old = delivery.create_subscription(library, LOCAL_OWNER, "reference", "git", "from_now")
+            adopted = library.save(LOCAL_OWNER, IntakeRequest("adopt", "reference", AdmissionPolicy.AUTO_SAVE, item),
+                                   adoption=AdoptedPaths(adopted_path, adopted_markdown, {}))
+            native = self._save(library, "native")
+            self._save(library, "archive-only", author="Other Author", producer="legacy-ingest-web")
+            staging = Staging(library)
+            staging.configure_limits(LOCAL_OWNER, "reference", max_items=12, max_bytes=4096, overflow="reject")
+            staged = staging.stage(LOCAL_OWNER, IntakeRequest("fixture-stage", "reference", AdmissionPolicy.STAGE,
+                                   packet("native", "Prepared replacement")))
+            self._audit(db, "fixture-stage", item.identity, "Retained audit excerpt")
+            registry = SemanticRegistry(db)
+            topic = Topic("e" * 32, "research", "Research", "Assigned")
+            unused = Topic("b" * 32, "unused", "Unused", "Never assigned")
+            revision = registry.replace_taxonomy(LOCAL_OWNER, "reference", 0, Taxonomy((topic, unused)))
+            job = registry.claim(LOCAL_OWNER, "reference", revision, (native.version_id,), "fixture")
+            registry.complete(LOCAL_OWNER, "reference", job.id, {"documents": [
+                {"version_id": native.version_id, "topic_ids": [topic.id], "summary": "Stored summary."}]})
+            semantic_notes.publish(library, LOCAL_OWNER, "reference", native.document_id, native.version_id)
+            author_views.refresh(library, "reference", enable=True)
+            scheduler = Scheduler(library, clock=lambda: NOW, get=lambda *_: FEED)
+            rss = scheduler.configure(LOCAL_OWNER, ScheduleDefinition(
+                kind="rss", initial_mode="available", settings={"endpoint": "https://example.org/feed.xml"}))
+            rss = scheduler.control(LOCAL_OWNER, rss["id"], rss["revision"], enabled=True)
+            rss = scheduler.poll(LOCAL_OWNER, rss["id"])
+            self.assertIsNone(rss["error_code"], rss)
+            substack = scheduler.configure(LOCAL_OWNER, ScheduleDefinition(
+                kind="substack", settings={"feeds": [{"endpoint": "https://example.substack.com"}]}))
+            scheduler.archives.control(LOCAL_OWNER, substack["id"], "https://example.substack.com",
+                                       "archive_start", substack["revision"], substack["generation"], None, None)
+            checkpoint_row = dict(db.execute("SELECT * FROM connector_archives").fetchone())
+            checkpoint_state = json.loads(checkpoint_row["state"])
+            checkpoint_state.update(cursor="opaque-checkpoint", pages=2)
+            with db:
+                db.execute("UPDATE connector_archives SET state=?", (json.dumps(checkpoint_state),))
+            old_lease = delivery.pull(library, old["id"])
+            self.assertIsNotNone(old_lease.get("lease_id"))
+            selection = preview(library, LOCAL_OWNER, "reference", authors=("keep author",),
+                                new_name="Server Library", server_transfer=True)
+            self.assertFalse(selection["blockers"], selection)
+            self.assertGreater(selection["archive_pending_deliveries"], 0)
+            self.assertEqual(selection["pending_deliveries"], 0)
+            source_delivery = dict(db.execute("SELECT * FROM delivery_events WHERE version_id=?",
+                                             (native.version_id,)).fetchone())
+        before = self._vault_bytes()
+        fail_export = server_transfer.export_transfer
+        def interrupted(library, collection, path, digest):
+            fail_export(library, collection, path, digest)
+            raise OSError("interrupted after writing the bundle")
+        options = dict(confirmed=selection["digest"], authors=("keep author",), new_name="Server Library")
+        with patch.object(server_transfer, "export_transfer", side_effect=interrupted):
+            with self.assertRaisesRegex(OSError, "interrupted"):
+                server_transfer.prepare(self.state, "reference", **options)
+        work = self.state / "server-transfers" / selection["digest"]
+        reserved = json.loads((work / "selection.json").read_text())["collection"]
+        prepared = server_transfer.prepare(self.state, "reference", **options)
+        self.assertEqual(prepared, server_transfer.prepare(self.state, "reference", **options))
+        target_id = prepared["collection"]
+        self.assertEqual((target_id, UUID(target_id).version, prepared["storage_key"]), (reserved, 4, "reference"))
+        self.assertEqual(self._vault_bytes(), before)
+        imported = import_transfer(Path(prepared["bundle"]), self.root / "server")
+        approval = server_transfer.commit(self.state, prepared["workspace"], imported["handoff"])
+        self.assertEqual(approval, server_transfer.commit(self.state, prepared["workspace"], imported["handoff"]))
+        with open_installation(Path(imported["state"])) as (i, db):
+            library = Library(i, db)
+            actor = local_collection_actor(db, target_id)
+            activate_transfer(library, target_id, approval)
+            self.assertEqual(collection_name(db, actor, target_id)["display_name"], "Server Library")
+            self.assertFalse(db.execute("SELECT 1 FROM collections WHERE id='reference'").fetchone())
+            self.assertEqual(read_representation(library, adopted.document_id, adopted.version_id)[-1], item.markdown)
+            self.assertEqual((i.library / adopted_path).read_bytes(), adopted_markdown)
+            self.assertFalse(plan_delete(library, actor, adopted.document_id, target_id)["blockers"])
+            self.assertEqual(Staging(library).show(actor, staged.candidate_id, target_id)["state"], "inbox")
+            self.assertEqual(Staging(library).capacity(actor, target_id)["overflow_policy"], "reject")
+            self.assertIn("Retained audit excerpt", db.execute("SELECT evidence FROM admission_audit").fetchone()[0])
+            registry = SemanticRegistry(db)
+            self.assertEqual(registry.taxonomy(actor, target_id)[1].by_id.keys(), {topic.id, unused.id})
+            self.assertEqual(registry.classification(actor, target_id, native.document_id).summary, "Stored summary.")
+            self.assertEqual(db.execute("SELECT count(*) FROM consumer_subscriptions").fetchone()[0], 0)
+            rebound = dict(db.execute("SELECT * FROM delivery_events WHERE id=?", (source_delivery["id"],)).fetchone())
+            self.assertEqual(delivery._header(rebound)["collection"], target_id)
+            self.assertNotEqual(rebound["event_digest"], source_delivery["event_digest"])
+            self.assertEqual(rebound["manifest_digest"], source_delivery["manifest_digest"])
+            new = delivery.create_subscription(library, actor, target_id, "git", "current")
+            self.assertGreater(db.execute("SELECT count(*) FROM consumer_deliveries WHERE subscription_id=?",
+                                          (new["id"],)).fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM connector_instances WHERE enabled=1").fetchone()[0], 0)
+            resumed = db.execute("SELECT * FROM connector_archives").fetchone()
+            self.assertEqual((resumed["instance_id"], resumed["job_id"], json.loads(resumed["state"])),
+                             (target_id + "-substack", checkpoint_row["job_id"], checkpoint_state))
+            scheduler = Scheduler(library, clock=lambda: NOW + timedelta(hours=1), get=lambda *_: FEED)
+            self.assertIsNone(scheduler.poll(actor, target_id + "-rss")["error_code"])
+            def archived_page(url, *_):
+                self.assertTrue(url.endswith("&cursor=opaque-checkpoint"), url)
+                return b'{"posts":[],"nextCursor":null}'
+            scheduler.get = archived_page
+            scheduler.control(actor, target_id + "-substack", substack["revision"], enabled=True)
+            run_inline(scheduler.archives.run_step(actor))
+            self.assertEqual(scheduler.archives.row(target_id + "-substack", checkpoint_row["source_key"])["status"],
+                             "completed")
+            saved = library.save(actor, IntakeRequest("on-server", target_id, AdmissionPolicy.AUTO_SAVE,
+                                                      packet("new-server-item", "Saved after transfer.")))
+            self.assertTrue(saved.markdown_path.startswith("reference/"))
+            other = create_collection(db, "other", library=i.library)
+            self.assertEqual(select_collection(frozenset({target_id, other}), library=i.library,
+                                               cwd=i.library / "reference", db=db), target_id)
+            with self.assertRaisesRegex(Conflict, "owns that managed folder"):
+                create_collection(db, "reference", library=i.library)
+            author_views.refresh(library, target_id, enable=True)
+            self.assertTrue(all(f["path"].startswith("reference/") for f in author_views.inventory(library, target_id)["files"]))
+            checkpoint.create(library)
+            self.assertTrue(checkpoint.verify_checkpoint(i.library, private_state=i.state)[0]["restore_ready"])
+        with open_read_snapshot(self.state) as (_, db):
+            self.assertEqual(db.execute("SELECT id FROM consumer_subscriptions").fetchone()[0], old["id"])
+            self.assertIsNotNone(db.execute("SELECT 1 FROM consumer_deliveries WHERE lease_id=?",
+                                            (old_lease["lease_id"],)).fetchone())
+            self.assertEqual(db.execute("SELECT enabled FROM connector_instances WHERE id=?", (rss["id"],)).fetchone()[0], 1)
+            self.assertEqual(dict(db.execute("SELECT * FROM delivery_events WHERE id=?",
+                                             (source_delivery["id"],)).fetchone()), source_delivery)
+            self.assertFalse(db.execute("SELECT 1 FROM collection_transfers").fetchone())
+        self.assertEqual(self._vault_bytes(), before)
 
     def test_existing_folder_is_untouched(self):
         with open_installation(self.state) as (source, db):

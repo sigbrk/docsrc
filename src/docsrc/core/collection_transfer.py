@@ -23,7 +23,7 @@ from typing import Iterator
 from uuid import uuid4
 
 from .catalog import Catalog
-from .collections import local_collection_actor, validate_collection_id
+from .collections import local_collection_actor, storage_key, storage_keys, validate_collection_id
 from .commands import Conflict, CoreError, IntegrityError
 from .deletion import _blockers, _stage_entries
 from .filesystem import checked_dir, fsync_dir, managed_path, read_regular, verify, write_new
@@ -40,7 +40,7 @@ DIGEST = re.compile(r"[0-9a-f]{64}")
 # Explicit ownership rules, including children whose scope is indirect.
 # Every new authoritative table must be classified before export can run.
 DIRECT = (
-    "collection_names", "collection_lineage", "documents", "document_aliases", "path_tag_vocabulary",
+    "collection_names", "collection_storage", "collection_lineage", "documents", "document_aliases", "path_tag_vocabulary",
     "export_checkpoints", "requests", "acquisition_requests",
     "acquisition_groups", "observations", "observation_artifacts",
     "staging_limits", "stage_payloads", "stage_candidates", "stage_requests",
@@ -120,14 +120,13 @@ def _row_manifest(db: sqlite3.Connection, collection: str) -> dict:
     return result
 
 
-def _check_quiescent(db: sqlite3.Connection, collection: str, *, require_paused: bool = True) -> list[str]:
+def _check_quiescent(db: sqlite3.Connection, collection: str, *, require_paused: bool = True,
+                     copy_subscriptions: bool = True) -> list[str]:
     # Additional blockers beyond the existing lifecycle checks.
     checks = [
         ("""SELECT 1 FROM connector_runtime r JOIN connector_instances i ON i.id=r.instance_id
             WHERE i.collection=? AND r.lease_until IS NOT NULL""",
          "connector lease must be cleared"),
-        ("SELECT 1 FROM consumer_deliveries WHERE collection=? AND state='leased'",
-         "clear consumer leases before transfer"),
         ("SELECT 1 FROM semantic_jobs WHERE collection=? AND state='running'",
          "settle running semantic batch before transfer"),
         ("SELECT 1 FROM delivery_ext_reviews WHERE collection=? AND completed_at IS NULL",
@@ -141,6 +140,9 @@ def _check_quiescent(db: sqlite3.Connection, collection: str, *, require_paused:
         ("SELECT 1 FROM documents WHERE collection=? AND visibility='deleting'",
          "unfinished source deletion"),
     ]
+    if copy_subscriptions:
+        checks.insert(1, ("SELECT 1 FROM consumer_deliveries WHERE collection=? AND state='leased'",
+                          "clear consumer leases before transfer"))
     if require_paused:
         checks[:0] = [
             ("SELECT 1 FROM connector_instances WHERE collection=? AND enabled=1",
@@ -153,7 +155,8 @@ def _check_quiescent(db: sqlite3.Connection, collection: str, *, require_paused:
     return [message for sql, message in checks if db.execute(sql, (collection,)).fetchone()]
 
 
-def _owned_files(db: sqlite3.Connection, collection: str, roots: dict[str, Path] | None = None) -> tuple[list[dict], list[str]]:
+def _owned_files(db: sqlite3.Connection, collection: str, roots: dict[str, Path] | None = None, *,
+                 settings_collection: str | None = None) -> tuple[list[dict], list[str]]:
     """Registry-owned files, plus collection settings when actual roots exist.
 
     Offline checkpoint registry verification can reconstruct the database
@@ -162,6 +165,7 @@ def _owned_files(db: sqlite3.Connection, collection: str, roots: dict[str, Path]
     """
     entries: dict[tuple[str, str], dict] = {}
     stage_dirs: list[str] = []
+    key = storage_key(db, collection)
 
     def add(root: str, path: str, sha256: str, size: int) -> None:
         parts = PurePosixPath(path).parts
@@ -170,14 +174,14 @@ def _owned_files(db: sqlite3.Connection, collection: str, roots: dict[str, Path]
                 any(p in {".", ".."} for p in parts) or
                 not DIGEST.fullmatch(sha256) or type(size) is not int or size < 0):
             raise IntegrityError("invalid transfer file manifest")
-        if root == "library" and not (parts[0] == collection or
-                parts[:3] == (".docsrc", "assets", collection)):
+        if root == "library" and not (parts[0] == key or
+                parts[:3] == (".docsrc", "assets", key)):
             raise IntegrityError("artifact path crosses collection boundary")
         entry = {"root": root, "path": path, "sha256": sha256, "size": size}
-        key = (root, path)
-        if key in entries and entries[key] != entry:
+        location = (root, path)
+        if location in entries and entries[location] != entry:
             raise IntegrityError("conflicting transfer artifact ownership")
-        entries[key] = entry
+        entries[location] = entry
 
     for table in ("artifacts", "observation_artifacts"):
         for row in _rows(db, table, collection):
@@ -188,7 +192,7 @@ def _owned_files(db: sqlite3.Connection, collection: str, roots: dict[str, Path]
             WHERE s.collection=? AND s.id=? AND s.visibility='active'
             AND a.version_id=? AND a.role='markdown' AND a.name='document.md'""",
             (collection,row["document_id"],row["version_id"])).fetchone()
-        if (("library",row["path"]) in entries or not visible.parts or visible.parts[0]!=collection
+        if (("library",row["path"]) in entries or not visible.parts or visible.parts[0]!=key
                 or visible.name.startswith(".") or visible.suffix.lower()!=".md" or accepted is None
                 or accepted["path"]!=visible.with_name(".version-"+row["version_id"]+".md").as_posix()):
             raise IntegrityError("invalid semantic projection ownership in collection")
@@ -235,14 +239,15 @@ def _owned_files(db: sqlite3.Connection, collection: str, roots: dict[str, Path]
         # Explicit collection settings are authoritative portable state.
         from .staging import overflow_policy, overflow_policy_path
         from .author_aliases import load_rules, rule_path, LIMIT as AUTHOR_RULE_LIMIT
-        policy=overflow_policy_path(roots["state"],collection)
+        settings_id = settings_collection if settings_collection is not None else collection
+        policy=overflow_policy_path(roots["state"],settings_id)
         if os.path.lexists(policy):
-            overflow_policy(roots["state"],collection)
+            overflow_policy(roots["state"],settings_id)
             data=read_regular(policy,1024)
             add("state",policy.name,hashlib.sha256(data).hexdigest(),len(data))
-        rules=rule_path(roots["state"],collection)
+        rules=rule_path(roots["state"],settings_id)
         if os.path.lexists(rules):
-            load_rules(roots["state"],collection)
+            load_rules(roots["state"],settings_id)
             data=read_regular(rules,AUTHOR_RULE_LIMIT)
             add("state",rules.name,hashlib.sha256(data).hexdigest(),len(data))
     return [entries[key] for key in sorted(entries)], sorted(stage_dirs)
@@ -307,6 +312,7 @@ def _check_registry(db: sqlite3.Connection) -> None:
     if db.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
         raise CoreError("unsupported collection bundle schema")
     _check_tables(db)
+    storage_keys(db)
     if [r[0] for r in db.execute("PRAGMA integrity_check")] != ["ok"]:
         raise IntegrityError("transfer registry integrity check failed")
     if db.execute("PRAGMA foreign_key_check").fetchone():
@@ -331,14 +337,17 @@ def _registry_digest(path: Path) -> dict:
     return {"sha256": digest.hexdigest(), "size": size}
 
 
-def _copy_files(source: dict[str, Path], target: dict[str, Path], snapshot: dict) -> None:
+def _copy_files(source: dict[str, Path], target: dict[str, Path], snapshot: dict, *,
+                destination_paths: dict[tuple[str, str], str] | None = None) -> None:
+    paths = destination_paths or {}
     for root in target.values():
         checked_dir(root)
     for directory in snapshot["stage_directories"]:
         checked_dir(_file(target["state"], directory, create=True), create=True)
     for entry in snapshot["files"]:
         data = verify(_file(source[entry["root"]], entry["path"]), entry["sha256"], entry["size"])
-        path = _file(target[entry["root"]], entry["path"], create=True)
+        relative = paths.get((entry["root"], entry["path"]), entry["path"])
+        path = _file(target[entry["root"]], relative, create=True)
         write_new(path, data)
         verify(path, entry["sha256"], entry["size"])
 
@@ -496,7 +505,7 @@ def import_transfer(bundle: Path, target: Path) -> dict:
             state, library = temporary / "state", temporary / "library"
             for root in (state, library):
                 checked_dir(root, create=True)
-            for directory in (state / "work", state / "staging", library / ".docsrc", library / collection):
+            for directory in (state / "work", state / "staging", library / ".docsrc", library / storage_key(source, collection)):
                 checked_dir(directory, create=True)
             prevent_nested_libraries(library)
             installation = Installation(id, state, library)

@@ -377,6 +377,13 @@
 <div class="form-grid">
 <label class="form-wide">New collection name (optional) <input id="collection-split-name" type="text" maxlength="128"></label>
 <div class="form-wide">
+<label for="collection-split-mode">Split output</label>
+<select id="collection-split-mode">
+<option value="server">Server transfer bundle</option>
+<option value="standalone">Standalone local copy</option>
+</select>
+</div>
+<div id="collection-split-folder" class="form-wide" hidden>
 <label>New folder for the split <input id="collection-split-output" type="text" placeholder="~/Documents/research-split" aria-describedby="collection-split-output-help"></label>
 <p id="collection-split-output-help" class="muted">Enter the full path to a new folder, such as <code>~/Documents/research-split</code>. Leave that folder uncreated. Docsrc creates it with <code>library/</code> for the vault and <code>state/</code> for the database and private state.</p>
 </div>
@@ -391,7 +398,8 @@
 </div>
 <div id="collection-split-preview"></div>
 <div id="collection-split-offline" hidden>
-<p>Stop the source Docsrc service and run this command on the same computer. The new installation will have paused automation. Keep the source offline as your archive when the server takes over.</p>
+<p>Stop the source Docsrc service and run this command on the same computer. Keep the source offline as your archive when the server takes over.</p>
+<p id="collection-split-server-help">Docsrc creates a collection with a new ID and prepares its transfer bundle in a private workspace. Copy the reported bundle to the server and run <code>doc transfer import BUNDLE NEW_SERVER_ROOT &gt; handoff.json</code>. Copy <code>handoff.json</code> back here and run <code id="collection-split-commit"></code>. Return <code>approval.json</code> to the server and run <code>doc --installation NEW_SERVER_ROOT/state transfer activate approval.json</code>.</p>
 <label>Offline command <textarea id="collection-split-command" rows="4" readonly></textarea></label>
 </div>
 <div class="collection-split-footer">

@@ -1,4 +1,4 @@
-"""Explicit offline upgrade of supported historical registries to v29 (no corpus writes)."""
+"""Explicit offline upgrade of supported historical registries to v30 (no corpus writes)."""
 from __future__ import annotations
 
 from contextlib import closing
@@ -17,8 +17,8 @@ from .filesystem import fsync_dir
 from .installation import Installation, normalized_root, require_migration_ready, writer_lock
 from .schema import SCHEMA, SCHEMA_VERSION
 
-SOURCE_VERSIONS = (13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28)
-TARGET_VERSION = 29
+SOURCE_VERSIONS = (13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29)
+TARGET_VERSION = 30
 ARCHIVE_OBJECTS = {"connector_archives", "connector_archives_due", "archive_provider_quota"}
 REINDEX_OBJECTS = ("semantic_reindex_results", "semantic_one_pending_reindex",
                    "semantic_reindex_review_removed", "semantic_reindex_job_failed")
@@ -64,7 +64,8 @@ def _schemas() -> tuple[dict[int, dict], dict]:
         target = _objects(fresh)
     # Reconstruct the exact previous subscription DDL solely for offline
     # upgrades. The ordinary runtime has one subscription table and contract.
-    v28 = {name: obj for name, obj in target.items() if name != "collection_names"}
+    v29 = {name: obj for name, obj in target.items() if name != "collection_storage"}
+    v28 = {name: obj for name, obj in v29.items() if name != "collection_names"}
     v27 = {name:obj for name,obj in v28.items() if name not in ARCHIVE_OBJECTS}
     v26 = dict(v27)
     kind,table,sql = v26["connector_items"]
@@ -120,7 +121,7 @@ def _schemas() -> tuple[dict[int, dict], dict]:
     sql = sql.replace("role IN ('capture','reader') AND collection IS NOT NULL",
                       "role='capture' AND collection IS NOT NULL")
     old["service_credentials"] = kind, table, sql
-    return {13: old, 15: v15, 16: v16, 17: v17, 18: v18, 19: v19, 20: v20, 21: v21, 22: v22, 23: v23, 24: v24, 25: v25, 26: v26, 27: v27, 28: v28}, target
+    return {13: old, 15: v15, 16: v16, 17: v17, 18: v18, 19: v19, 20: v20, 21: v21, 22: v22, 23: v23, 24: v24, 25: v25, 26: v26, 27: v27, 28: v28, 29: v29}, target
 
 
 def _check(db: sqlite3.Connection) -> None:
@@ -612,7 +613,9 @@ def _migrate(db: sqlite3.Connection, state: Path, path: Path, *,
         report["changes"].append("upgrade singleton RSS feeds to independent watch-list checkpoints and scope existing replay keys")
     if version < 28:
         report["changes"].append("add independent historical archive checkpoints and installation-local provider quota accounting")
-    report["changes"].append("add editable collection display names without changing identities or paths")
+    if version < 29:
+        report["changes"].append("add editable collection display names without changing identities or paths")
+    report["changes"].append("separate collection storage keys from identities without moving files")
     outstanding=db.execute("SELECT count(*) FROM consumer_deliveries WHERE state='leased'").fetchone()[0] if version<23 else 0
     if outstanding:
         report["changes"].append("return outstanding consumer leases to the pending queue without changing subscriptions")
@@ -655,13 +658,15 @@ def _migrate(db: sqlite3.Connection, state: Path, path: Path, *,
             for name, (_, _, sql) in old[28].items():
                 if name in ARCHIVE_OBJECTS:
                     db.execute(sql)
-        if _objects(db) != old[28]:
-            raise IntegrityError("migrated registry schema does not match a fresh v28 registry")
-        db.execute(target["collection_names"][2])
+        if version < 29:
+            if _objects(db) != old[28]:
+                raise IntegrityError("migrated registry schema does not match a fresh v28 registry")
+            db.execute(old[29]["collection_names"][2])
+        db.execute(target["collection_storage"][2])
         if _data_digest(db, preserved_tables) != preserved_digest:
             raise IntegrityError("additive registry migration changed existing records")
         if _objects(db) != target:
-            raise IntegrityError("migrated registry schema does not match a fresh v29 registry")
+            raise IntegrityError("migrated registry schema does not match a fresh v30 registry")
         _check(db)
         db.execute(f"PRAGMA user_version={TARGET_VERSION}")
         db.commit()
