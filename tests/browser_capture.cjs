@@ -734,6 +734,30 @@ async function assertArchiveHttpInspector(page,publication){
     await page.getByRole("button",{name:"New connector",exact:true}).click();
     assert.deepEqual(await page.getByLabel("Kind",{exact:true}).locator("option").evaluateAll(options=>options.map(o=>o.value)),
       ["pubmed","reddit","rss","substack","twitter","youtube"]);
+    const watchDraft=page.locator("#connector-editor");
+    const draftForm=watchDraft.locator("form");
+    for(const [kind,noun,address,value] of [
+      ["reddit","account","Reddit username or profile URL","u/fixtureuser"],
+      ["twitter","account","Author profile URL","https://x.com/fixture"],
+      ["youtube","channel","Channel URL or ID","UC"+"a".repeat(22)],
+      ["rss","feed","Feed URL","https://example.org/feed"],
+      ["substack","publication","Publication URL","https://draft.substack.com"]
+    ]){
+      await watchDraft.getByLabel("Kind",{exact:true}).selectOption(kind);
+      const addresses=watchDraft.getByLabel(address,{exact:true});
+      assert.equal(await draftForm.evaluate(form=>form.checkValidity()),false,kind+" needs at least one source");
+      await addresses.fill(value);
+      await watchDraft.getByRole("button",{name:"Add "+noun,exact:true}).click();
+      assert.equal(await addresses.nth(1).inputValue(),"");
+      assert.equal(await draftForm.evaluate(form=>form.checkValidity()),true,kind+" unused extra row is optional");
+      const extra=watchDraft.locator(".provider-rows > fieldset").nth(1);
+      await extra.getByLabel(/Monitoring reason/).fill("A draft with unsaved settings");
+      assert.equal(await draftForm.evaluate(form=>form.checkValidity()),false,kind+" edited extra row still needs an address");
+      await extra.locator("legend").getByRole("button",{name:"Cancel adding "+noun,exact:true}).click();
+      assert.equal(await addresses.count(),1);
+      assert.equal(await addresses.inputValue(),value);
+    }
+    // Reopen the Reddit form after checking the shared row behavior.
     await page.getByLabel("Kind",{exact:true}).selectOption("reddit");
     const redditEditor=page.locator("#connector-editor");
     assert.equal(await redditEditor.getByLabel("Poll interval",{exact:true}).getAttribute("aria-valuetext"),"15 min");
@@ -762,6 +786,8 @@ async function assertArchiveHttpInspector(page,publication){
     assert.equal(await backfillUploads.inputValue(),"15");
     await backfillUploads.fill("7");
     await page.locator("#connector-editor").getByLabel("Monitoring reason",{exact:true}).nth(0).fill("Fixture video research");
+    await page.getByRole("button",{name:"Add channel",exact:true}).click();
+    assert.equal(await channelInputs.nth(2).inputValue(),"");
     await page.getByRole("button",{name:"Save connector",exact:true}).click();
     const ytConnector=page.locator('#connector-list > [data-connector-kind="youtube"]');
     await ytConnector.waitFor();

@@ -4552,24 +4552,43 @@ function addMemberDraftControls(panel,entries,noun,addSource){
   const add=button(panel,"Add "+noun,()=>{
     addSource();
     const entry=entries.at(-1);
-    addCancel(entry);
-    updateCancelButtons();
-    entry.row.querySelector("input").focus();
+    setup(entry);
+    refresh();
+    entry.address.focus();
   });
-  function updateCancelButtons(){
-    for(const entry of entries)entry.cancel.hidden=entries.length===1;
+  const hasDraft=entry=>entry.address.value.trim()||entry.edited;
+  function refresh(){
+    const anyDraft=entries.some(hasDraft);
+    entries.forEach((entry,index)=>{
+      entry.cancel.hidden=entries.length===1;
+      // Keep either a source address or an explicit cancellation required
+      // for a row whose settings the operator has changed.
+      entry.address.required=!!entry.edited||(!anyDraft&&index===0);
+    });
   }
-  function addCancel(entry){
-    entry.cancel=button(entry.row,"Cancel adding "+noun,()=>{
+  function setup(entry){
+    const legend=entry.row.firstElementChild;
+    legend.classList.add("member-draft-heading");
+    entry.cancel=button(legend,"Cancel adding "+noun,()=>{
       const index=entries.indexOf(entry);
       entries.splice(index,1);entry.row.remove();
-      updateCancelButtons();
-      (entries[index]?.row.querySelector("input")||add).focus();
+      refresh();
+      (entries[index]?.address||add).focus();
     },"quiet");
-    entry.row.firstElementChild.after(entry.cancel);
+    function onEdit(event){
+      if(event.target!==entry.address)entry.edited=true;
+      refresh();
+    }
+    entry.row.addEventListener("input",onEdit);
+    entry.row.addEventListener("change",onEdit);
   }
-  entries.forEach(addCancel);
-  updateCancelButtons();
+  entries.forEach(setup);
+  refresh();
+  return ()=>{
+    const drafts=entries.filter(hasDraft);
+    if(!drafts.length)throw Error("Add at least one "+noun+".");
+    return drafts;
+  };
 }
 
 const redditContentLabels={posts:"Posts",comments:"Comments",both:"Posts and comments"};
@@ -4666,7 +4685,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       const overrides={...Object.fromEntries(Object.entries(value.author_policies||{}).map(([k,v])=>[k,legacySourcePolicy(v)])),...value.author_overrides};
       for(const [name,override] of Object.entries(overrides))addPolicy(name,override);
       button(authorRows,"Add author policy",()=>{if(authors.length>=100)throw Error("Maximum 100 author policies.");addPolicy();});
-      const entry={row,read:()=>{
+      const entry={row,address:endpoint,read:()=>{
         const names=new Set(),pairs=[];
         for(const a of authors){
           const name=a.author.value.trim(),key=name.toLowerCase();
@@ -4690,9 +4709,9 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       addFeed(value,authorMode!==null);
     }else if(values.feeds?.length)for(const value of values.feeds)addFeed(value,editing);
     else addFeed();
-    if(!focused)addMemberDraftControls(panel,entries,noun,addFeed);
+    const readDrafts=focused?()=>entries:addMemberDraftControls(panel,entries,noun,addFeed);
     return ()=>{
-      const feeds=entries.map(e=>e.read());
+      const feeds=readDrafts().map(e=>e.read());
       return {feeds:focused?(authorMode===null?[...values.feeds,...feeds]:
         values.feeds.map(f=>f.endpoint===authorMode?feeds[0]:f)):feeds};
     };
@@ -4727,7 +4746,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       reason.parentElement.classList.add("monitoring-reason-field");
       const source=connectorSourceControl(row,value,reason,existing,url,"reddit",control);
       const policy=classifierPolicyEditor(row,value.policy??legacySourcePolicy(value.admission),policyParent,{prefix:"Account",inheritanceScope});
-      entries.push({row,read:()=>({...value,author_url:url.value,content:content.value,
+      entries.push({row,address:url,read:()=>({...value,author_url:url.value,content:content.value,
         initial_mode:existing?(value.initial_mode??null):initial.value,
         backfill_days:existing?(value.backfill_days??null):initial.value==="backfill"?days.read():null,
         poll_interval_seconds:interval.read(),monitoring_reason:reason.value,source_identity:source(),
@@ -4740,10 +4759,9 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       addAccount(account,authorMode!==null);
     }else if(values.accounts?.length)for(const account of values.accounts)addAccount(account,editing);
     else addAccount();
-    if(!focused&&!sharedOnly)addMemberDraftControls(panel,entries,"account",addAccount);
+    const readDrafts=focused||sharedOnly?()=>entries:addMemberDraftControls(panel,entries,"account",addAccount);
     return ()=>{
-      if(!sharedOnly&&!entries.length)throw Error("Add at least one Reddit account.");
-      const accounts=sharedOnly?values.accounts:entries.map(entry=>entry.read());
+      const accounts=sharedOnly?values.accounts:readDrafts().map(entry=>entry.read());
       if(focused)return {...values,accounts:authorMode===null?[...values.accounts,...accounts]:
         values.accounts.map(a=>a.author_url===authorMode?accounts[0]:a)};
       return {accounts,overlap_hours:overlap.read(),page_size:page.read()};
@@ -4798,7 +4816,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       reason.parentElement.classList.add("monitoring-reason-field");
       const source=connectorSourceControl(row,value,reason,existing,id,"youtube",control);
       const policy=classifierPolicyEditor(row,value.policy??legacySourcePolicy(value.admission),policyParent,{prefix:"Channel",inheritanceScope});
-      const entry={row,id,initial,uploads,interval,lang,existing,value,priority,reason,source,policy};entries.push(entry);
+      const entry={row,address:id,initial,uploads,interval,lang,existing,value,priority,reason,source,policy};entries.push(entry);
     }
     if(sharedOnly)rows.hidden=true;
     else if(focused){
@@ -4807,12 +4825,11 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       addChannel(channel,authorMode!==null);
     }else if(values.channels?.length)for(const channel of values.channels)addChannel(channel,editing);
     else addChannel();
-    if(!focused&&!sharedOnly)addMemberDraftControls(panel,entries,"channel",addChannel);
+    const readDrafts=focused||sharedOnly?()=>entries:addMemberDraftControls(panel,entries,"channel",addChannel);
     const seconds=input=>Math.round(Number(input.value)*3600);
     return ()=>{
-      if(!sharedOnly&&!entries.length)throw Error("Add at least one channel.");
-      const channels=sharedOnly?values.channels:entries.map(e=>({
-        channel_id:e.existing?e.value.channel_id:e.id.value,
+      const channels=sharedOnly?values.channels:readDrafts().map(e=>({
+        channel_id:e.existing?e.value.channel_id:e.address.value,
         initial_mode:e.existing?(e.value.initial_mode??null):e.initial.value,
         backfill_days:e.existing?(e.value.backfill_days??null):null,
         backfill_uploads:e.existing?(e.value.backfill_uploads??null):e.initial.value==="available"?Number(e.uploads.value):null,
@@ -4959,7 +4976,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       const readCriteria=()=>archiveAll||replies.value==="disabled"?preferredCriteria:replies.value;
       const policy=classifierPolicyEditor(row,value.policy??legacySourcePolicy(value.admission),policyParent,
         {prefix:"Account",inheritanceScope,exampleSource:()=>({kind:"twitter",author:url.value}),onEffectiveArchive:syncReplies});
-      const entry={row,url,media,captionLanguage,image,video,thread,replies,readCriteria,policy,reason,source,readOrigin,initial,days,interval,tier,updateMedia,existing,value};entries.push(entry);
+      const entry={row,address:url,media,captionLanguage,image,video,thread,replies,readCriteria,policy,reason,source,readOrigin,initial,days,interval,tier,updateMedia,existing,value};entries.push(entry);
       if(existing){
         // FxTwitter lookup can be case-sensitive. Permit spelling-case
         // corrections inline, without a separate unlock button or identity change.
@@ -4978,18 +4995,17 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
     else addAccount();
     defaultMedia.onchange=()=>entries.forEach(e=>e.updateMedia());
     panel.addEventListener("policyrefresh",()=>entries.forEach(e=>e.updateMedia()));
-    if(!focused&&!sharedOnly)addMemberDraftControls(panel,entries,"account",addAccount);
+    const readDrafts=focused||sharedOnly?()=>entries:addMemberDraftControls(panel,entries,"account",addAccount);
     return ()=>{
-      if(!sharedOnly&&!entries.length)throw Error("Add at least one watched account, or delete the connector.");
       const low=readMin(),high=readMax();
       if(low>high)throw Error("Minimum polling interval must not exceed maximum.");
       if(lowMinimum()>lowMaximum())throw Error("Low tier minimum polling interval must not exceed its maximum.");
       if(readInitialBackoff()>readMaxBackoff())throw Error("Initial backoff must not exceed maximum backoff.");
-      for(const e of entries)if(e.existing&&e.url.value.toLowerCase()!==e.value.author_url.toLowerCase())
+      for(const e of entries)if(e.existing&&e.address.value.toLowerCase()!==e.value.author_url.toLowerCase())
         throw Error("Remove and add the author to change its handle.");
-      const accounts=sharedOnly?values.accounts:entries.map(e=>({
+      const accounts=sharedOnly?values.accounts:readDrafts().map(e=>({
         // Monitoring state is controlled by the author card's Pause/Resume action.
-        author_url:e.url.value,monitoring_reason:e.reason.value,source_identity:e.source(),discovery_context:e.readOrigin(),poll_tier:e.tier.value,priority:e.tier.value==="high",enabled:e.existing?(e.value.enabled??true):true,initial_mode:e.initial.value,
+        author_url:e.address.value,monitoring_reason:e.reason.value,source_identity:e.source(),discovery_context:e.readOrigin(),poll_tier:e.tier.value,priority:e.tier.value==="high",enabled:e.existing?(e.value.enabled??true):true,initial_mode:e.initial.value,
         backfill_days:e.initial.value==="backfill"?Number(e.days.value):null,
         poll_interval_seconds:e.interval.value?Math.round(Number(e.interval.value)*60):null,
         media:e.media.value||null,caption_language:e.captionLanguage.value.trim()||null,image_max_bytes:e.image.read(),video_max_bytes:e.video.read(),
