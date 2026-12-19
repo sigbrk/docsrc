@@ -130,6 +130,113 @@ async function assertConnectorFilters(group,plural){
   assert.equal(await cards.count(),total);
 }
 
+async function assertRapidPollTiers(page,group){
+  const first=group.locator('[data-author="https://x.com/fixture" i]');
+  const second=group.locator('[data-author="https://x.com/second"]');
+  const firstTier=first.getByRole("combobox",{name:"Polling tier",exact:true});
+  const secondTier=second.getByRole("combobox",{name:"Polling tier",exact:true});
+  const path="**/connectors/twitter/poll-tier";
+  let paused=false,calls=0,release;
+  const hold=new Promise(resolve=>{release=resolve;});
+  await page.route(path,async route=>{
+    const call=++calls,response=await route.fetch();
+    if(call===1){paused=true;await hold;}
+    await route.fulfill({response});
+  });
+  try{
+    await firstTier.focus();
+    await firstTier.evaluate(select=>{select.dataset.testPreserved="true";});
+    await firstTier.selectOption("high");
+    await waitUntil(()=>paused,"first tier response held");
+    await page.evaluate(()=>refreshConnectors());
+    assert.equal(await firstTier.getAttribute("data-test-preserved"),"true");
+    await secondTier.selectOption("high");
+    await firstTier.selectOption("low");
+    assert.equal(await firstTier.inputValue(),"low");
+    assert.equal(await secondTier.inputValue(),"high");
+    assert.equal(calls,1,"Other edits wait without disabling their dropdowns");
+    release();
+    await first.locator(".connector-poll-tier-badge").filter({hasText:/^Low tier$/}).waitFor();
+    await second.locator(".connector-poll-tier-badge").filter({hasText:/^High tier$/}).waitFor();
+    const status=await page.evaluate(()=>call("/api/v2/connectors/status"));
+    const sources=status.items.find(item=>item.definition.kind==="twitter").authors;
+    const tiers=new Map(sources.map(author=>[author.author_url.toLowerCase(),author.poll_tier]));
+    assert.equal(tiers.get("https://x.com/fixture"),"low");
+    assert.equal(tiers.get("https://x.com/second"),"high");
+  }finally{
+    release();
+    await page.unroute(path);
+  }
+  await firstTier.selectOption("standard");
+  await secondTier.selectOption("standard");
+  await first.locator(".connector-poll-tier-badge").filter({hasText:/^Standard tier$/}).waitFor();
+  await second.locator(".connector-poll-tier-badge").filter({hasText:/^Standard tier$/}).waitFor();
+  await page.evaluate(()=>document.activeElement.blur());
+}
+
+async function assertPollTierFailureFeedback(page,group){
+  const first=group.locator('[data-author="https://x.com/fixture" i]');
+  const tier=first.getByRole("combobox",{name:"Polling tier",exact:true});
+  const retry=first.getByRole("button",{name:/Retry polling tier for @fixture/i});
+  const badge=first.locator(".connector-poll-tier-badge");
+  const notice=page.locator('.operation-notice[data-state="failed"]').filter({hasText:/Polling tier save failed for @fixture/i});
+  const path="**/connectors/twitter/poll-tier";
+
+  await page.route(path,route=>route.fulfill({status:503,json:{detail:"Writer temporarily unavailable."}}));
+  try{
+    await tier.selectOption("low");
+    await notice.getByText(/Writer temporarily unavailable/).waitFor();
+    await page.evaluate(()=>{field("status").textContent="Another operation finished.";return refreshConnectors();});
+    assert.equal(await tier.inputValue(),"low");
+    assert.equal(await badge.textContent(),"Standard tier");
+    assert.equal(await notice.isVisible(),true);
+    await page.locator('[data-panel="overview-page"]').click();
+    assert.equal(await notice.isVisible(),true);
+    await page.locator('[data-panel="connectors-page"]').click();
+    await page.getByRole("tab",{name:"X / Twitter",exact:true}).click();
+    assert.equal(await tier.inputValue(),"low");
+    await retry.waitFor();
+  }finally{await page.unroute(path);}
+  const stale=await page.evaluate(()=>call("/api/v2/connectors/status"));
+  await retry.click();
+  await badge.filter({hasText:/^Low tier$/}).waitFor();
+  await notice.waitFor({state:"detached"});
+  const statusPath="**/connectors/status";
+  await page.route(statusPath,route=>route.fulfill({json:stale}));
+  try{
+    await page.evaluate(()=>refreshConnectors());
+    assert.equal(await tier.inputValue(),"low");
+    assert.equal(await badge.textContent(),"Low tier");
+  }finally{await page.unroute(statusPath);}
+
+  await page.route(path,async route=>{await route.fetch();await route.abort();});
+  try{
+    await tier.selectOption("high");
+    await badge.filter({hasText:/^High tier$/}).waitFor();
+    await retry.waitFor({state:"hidden"});
+    assert.equal(await notice.count(),0,"A lost reply is reconciled with the committed tier");
+  }finally{await page.unroute(path);}
+
+  const sessionPath="**/api/v2/session";
+  await page.route(sessionPath,async route=>{
+    const response=await route.fetch();
+    await route.fulfill({response,json:{...await response.json(),csrf:"fixture-refreshed-csrf"}});
+  });
+  await page.route(path,route=>route.fulfill({status:403,json:{detail:"invalid CSRF token"}}));
+  try{
+    await tier.selectOption("standard");
+    await notice.getByText(/Session renewed/).waitFor();
+    assert.equal(await tier.inputValue(),"standard");
+    assert.equal(await badge.textContent(),"High tier");
+    await notice.getByRole("button",{name:/Dismiss .* notification/}).click();
+    await retry.waitFor();
+  }finally{await page.unroute(path);await page.unroute(sessionPath);}
+  await page.evaluate(()=>refreshBrowserSession());
+  await retry.click();
+  await badge.filter({hasText:/^Standard tier$/}).waitFor();
+  await retry.waitFor({state:"hidden"});
+}
+
 async function assertConsumerDeliveryControls(page,cli,root,origin){
   const collection=["--collection","reference"];
   const file=path.join(root,"manual-consumer-forward.md");
@@ -1385,19 +1492,23 @@ async function assertArchiveHttpInspector(page,publication){
     await authorActions.getByRole("button",{name:"Cancel archive",exact:true}).click();
     await authorActions.getByRole("button",{name:"Archive again",exact:true}).waitFor();
     assert.equal(cli("connectors","list").items.find(x=>x.definition.kind==="twitter").authors[0].archive.status,"cancelled");
-    await priorityCard.getByRole("button",{name:"Prioritize",exact:true}).click();
-    await priorityCard.getByText("Priority",{exact:true}).waitFor();
+    const tier=authorActions.getByRole("combobox",{name:"Polling tier",exact:true});
+    await tier.selectOption("high");
+    await priorityCard.locator(".state-pill").filter({hasText:/^High tier$/}).waitFor();
     const filters=twitterRow.getByRole("group",{name:"Filter monitored authors"});
-    const priorityFilter=filters.getByRole("button",{name:"Priority",exact:true});
+    const priorityFilter=filters.getByRole("button",{name:"High tier",exact:true});
     assert.equal(await priorityFilter.locator(".nav-count").textContent(),"1");
     assert.match(await filters.getByRole("button",{name:"Awaiting review",exact:true}).getAttribute("title"),/Staging’s review workflow/);
     await priorityFilter.click();
     assert.equal(await twitterRow.locator(".watched-author").count(),1);
     await filters.getByRole("button",{name:"All authors",exact:true}).click();
-    assert.equal(cli("connectors","list").items.find(x=>x.definition.kind==="twitter").definition.settings.accounts[0].priority,true);
-    await priorityCard.getByRole("button",{name:"Remove priority",exact:true}).click();
-    await priorityCard.getByRole("button",{name:"Prioritize",exact:true}).waitFor();
-    assert.equal(cli("connectors","list").items.find(x=>x.definition.kind==="twitter").definition.settings.accounts[0].priority,false);
+    assert.equal(cli("connectors","list").items.find(x=>x.definition.kind==="twitter").definition.settings.accounts[0].poll_tier,"high");
+    await tier.selectOption("low");
+    await priorityCard.locator(".state-pill").filter({hasText:/^Low tier$/}).waitFor();
+    assert.equal(await filters.getByRole("button",{name:"Low tier",exact:true}).locator(".nav-count").textContent(),"1");
+    assert.equal(cli("connectors","list").items.find(x=>x.definition.kind==="twitter").definition.settings.accounts[0].poll_tier,"low");
+    await tier.selectOption("standard");
+    await priorityCard.locator(".state-pill").filter({hasText:/^Standard tier$/}).waitFor();
     const afterPriority=cli("connectors","list").items.find(x=>x.id==="reference-twitter");
     const connectorInline=twitterRow.locator(":scope > .connector-header-card > .connector-inline-editor");
     const authorAddInline=twitterRow.locator(":scope > .connector-members-card > .connector-inline-editor");
@@ -1547,6 +1658,8 @@ async function assertArchiveHttpInspector(page,publication){
     assert.equal(await addTop.isEnabled(),true);
     assert.equal(await addBottom.isEnabled(),true);
     assert.equal(cli("connectors","list").items.find(x=>x.id==="reference-twitter").definition.settings.accounts[1].enabled,true);
+    await assertRapidPollTiers(page,twitterRow);
+    await assertPollTierFailureFeedback(page,twitterRow);
     // The classifier uses the same model picker and preserves exact
     // persisted budget values across unrelated edits.
     await overviewTab.click();
@@ -2047,6 +2160,11 @@ async function assertArchiveHttpInspector(page,publication){
       await page.unroute(pollPath);
       await page.unroute(progressPath);
     }
+    // Reload when switching back to the real connector. Only the mocks had
+    // the higher revisions and the pending batch from the simulated poll.
+    await page.reload();
+    await page.getByRole("button",{name:"Connectors",exact:true}).click();
+    await twitterTab.click();
     await twitterRow.getByRole("button",{name:"Delete connector",exact:true}).click();
     await page.locator('#undo-actions .undo-action[aria-label="Deleting connector"]').getByRole("button",{name:"Undo",exact:true}).waitFor();
     await page.locator("#status").filter({hasText:"Connector deleted."}).waitFor({timeout:45000});

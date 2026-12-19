@@ -23,6 +23,8 @@ DEFAULT_PRIORITY_INTERVAL_SECONDS = 600
 DEFAULT_PAGE_GAP_SECONDS = 15
 DEFAULT_BACKOFF_INITIAL_SECONDS = 30
 DEFAULT_BACKOFF_MAX_SECONDS = 300
+PollTier = Literal["high", "standard", "low"]
+POLL_TIERS = ("high", "standard", "low")
 
 
 class TwitterAccount(SourceMetadata):
@@ -38,10 +40,15 @@ class TwitterAccount(SourceMetadata):
     policy: PolicyOverride | None = None
     enabled: bool = True
     priority: bool = False
+    poll_tier: PollTier | None = None
     discovery_context: AuthorDiscoveryContext | None = None
     initial_mode: Literal["available","from_now","backfill"] | None = None
     backfill_days: int | None = Field(default=None,ge=1,le=90)
     poll_interval_seconds: int | None = Field(default=None,ge=300,le=604800)
+
+    @property
+    def tier(self) -> PollTier:
+        return self.poll_tier or ("high" if self.priority else "standard")
 
     @property
     def reply_mode(self) -> Literal["disabled","selective","normal"]:
@@ -53,6 +60,7 @@ class TwitterAccount(SourceMetadata):
     @model_validator(mode="after")
     def valid(self) -> TwitterAccount:
         self.author_url=provider_author_url(self.author_url)
+        self.priority=self.tier=="high"
         if self.caption_language is not None and not CAPTION_LANGUAGE.fullmatch(self.caption_language):
             raise ValueError("invalid X caption language")
         if (self.initial_mode=="backfill")!=(self.backfill_days is not None):
@@ -68,11 +76,17 @@ class TwitterSettings(Config):
     max_interval_seconds: int = Field(default=5400,ge=300,le=604800)
     priority_interval_seconds: int = Field(default=DEFAULT_PRIORITY_INTERVAL_SECONDS,ge=300,le=3600)
     priority_author_limit: int = Field(default=DEFAULT_PRIORITY_AUTHOR_LIMIT,ge=0,le=20)
+    low_min_interval_seconds: int = Field(default=3600,ge=300,le=604800)
+    low_max_interval_seconds: int = Field(default=10800,ge=300,le=604800)
     page_gap_seconds: int = Field(default=DEFAULT_PAGE_GAP_SECONDS,ge=10,le=300)
     backoff_initial_seconds: int = Field(default=DEFAULT_BACKOFF_INITIAL_SECONDS,ge=15,le=300)
     backoff_max_seconds: int = Field(default=DEFAULT_BACKOFF_MAX_SECONDS,ge=60,le=1800)
     page_size: int = Field(default=20,ge=1,le=100)
     archive_max_pages: int = Field(default=MAX_SCAN_PAGES,ge=1,le=10000)
+
+    @property
+    def priority_count(self) -> int:
+        return sum(a.priority for a in self.accounts)
 
     @model_validator(mode="after")
     def valid(self) -> TwitterSettings:
@@ -80,7 +94,9 @@ class TwitterSettings(Config):
             raise ValueError("duplicate watched author")
         if self.min_interval_seconds>self.max_interval_seconds:
             raise ValueError("minimum polling interval exceeds maximum")
-        if sum(a.priority for a in self.accounts)>self.priority_author_limit:
+        if self.low_min_interval_seconds>self.low_max_interval_seconds:
+            raise ValueError("minimum Low polling interval exceeds maximum")
+        if self.priority_count>self.priority_author_limit:
             raise ValueError(f"at most {self.priority_author_limit} priority authors per connector")
         if self.backoff_initial_seconds>self.backoff_max_seconds:
             raise ValueError("initial provider backoff must not exceed maximum backoff")

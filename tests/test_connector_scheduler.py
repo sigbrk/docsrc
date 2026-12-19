@@ -430,6 +430,10 @@ class SchedulerTest(unittest.TestCase):
                 save(first,"Other")
             # Pure additions can activate without replacing a frozen lease.
             # Edits of existing authors still merge against the desired revision.
+            # The saved watch list predates tier settings on upgraded installations.
+            db.execute("""UPDATE connector_instances SET definition=json_remove(definition,
+                '$.settings.low_min_interval_seconds','$.settings.low_max_interval_seconds',
+                '$.settings.accounts[0].poll_tier') WHERE id='reference-twitter'""")
             db.execute("UPDATE connector_runtime SET lease_until=? WHERE instance_id=?",
                 ((self.now+timedelta(minutes=5)).isoformat(),"reference-twitter"))
             db.commit()
@@ -446,6 +450,11 @@ class SchedulerTest(unittest.TestCase):
             self.assertTrue(scheduler._apply_pending_configuration("reference-twitter"))
             self.assertEqual(inspect("mixedcase")["account"]["media"],"all")
             self.assertTrue(inspect("Second")["monitored"])
+            low=save(inspect("Second"),"Second",poll_tier="low",priority=False)
+            self.assertEqual(low["account"]["poll_tier"],"low")
+            self.assertFalse(low["account"]["priority"])
+            legacy=save(low,"Second",priority=True)
+            self.assertEqual(legacy["account"]["poll_tier"],"high")
             # Existing paused connector stays paused; capture credentials do
             # not acquire arbitrary connector management rights.
             active=scheduler.list(LOCAL_OWNER)[0]
@@ -540,6 +549,66 @@ class SchedulerTest(unittest.TestCase):
                 self.assertEqual(result["revision"],pending["revision"])
                 self.assertIsNone(result["pending_configuration"])
                 self.assertIsNone(result["error_code"])
+            finally:
+                release.set()
+                dispatch.close()
+
+    def test_poll_tier_changes_commit_while_discovery_is_stalled(self):
+        from threading import Event
+        from docsrc.connectors.scheduler import PollTierConflict
+        from docsrc.server.runtime import WriterDispatch
+
+        release=Event()
+        started=Event()
+
+        def blocked(*_):
+            started.set()
+            if not release.wait(5):
+                raise RuntimeError("test poll timed out")
+            return b'{"code":200,"results":[],"cursor":{"top":null,"bottom":null}}'
+
+        with open_installation(self.state) as (i,db):
+            scheduler=Scheduler(Library(i,db),clock=self.clock,get=blocked)
+            definition=ScheduleDefinition(kind="twitter",initial_mode="available",settings={"priority_author_limit":1,"accounts":[
+                {"author_url":"https://x.com/"+author} for author in ("first","second","third")]})
+            item=scheduler.configure(LOCAL_OWNER,definition)
+            dispatch=WriterDispatch(db)
+            try:
+                poll=dispatch.submit(lambda:scheduler.poll_steps(LOCAL_OWNER,item["id"],
+                    author_url=item["authors"][0]["author_url"],mutate=dispatch.mutate),network=True)
+                dispatch.run_one()
+                lease_until=scheduler.list(LOCAL_OWNER)[0]["lease_until"]
+                deadline=time.monotonic()+2
+                while not started.is_set() and time.monotonic()<deadline:
+                    if not dispatch.run_one():time.sleep(.01)
+                self.assertTrue(started.is_set())
+                for index,tier in enumerate(("low","high","low")):
+                    author=item["authors"][index]
+                    edit=dispatch.submit(lambda:scheduler.set_poll_tier(LOCAL_OWNER,"reference",author["author_url"],tier,
+                        generation=item["generation"],started_at=author["monitoring_started_at"],expected_tier="standard"))
+                    dispatch.run_one()
+                    self.assertTrue(edit.done())
+                    changed=edit.result()
+                    self.assertIsNone(changed["pending_configuration"])
+                    self.assertEqual(changed["authors"][index]["poll_tier"],tier)
+                    self.assertEqual(changed["lease_until"],lease_until)
+                    self.assertFalse(poll.done())
+                release.set()
+                deadline=time.monotonic()+5
+                while not poll.done() and time.monotonic()<deadline:
+                    if not dispatch.run_one():time.sleep(.01)
+                self.assertTrue(poll.done())
+                finished=poll.result()
+                self.assertIsNone(finished["error_code"])
+                self.assertIsNotNone(finished["authors"][0]["last_completed_end"])
+                self.assertEqual([a["poll_tier"] for a in finished["authors"]],["low","high","low"])
+                first=finished["authors"][0]
+                with self.assertRaisesRegex(PollTierConflict,"High tier limit of 1"):
+                    scheduler.set_poll_tier(LOCAL_OWNER,"reference",first["author_url"],"high",
+                        generation=item["generation"],started_at=first["monitoring_started_at"],expected_tier="low")
+                with self.assertRaisesRegex(PollTierConflict,"changed elsewhere"):
+                    scheduler.set_poll_tier(LOCAL_OWNER,"reference",first["author_url"],"standard",
+                        generation=item["generation"],started_at=first["monitoring_started_at"],expected_tier="high")
             finally:
                 release.set()
                 dispatch.close()

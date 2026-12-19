@@ -47,7 +47,7 @@ from . import twitter_schedule as ts
 from . import watch_schedule as ws
 from .youtube import caption_queue
 from .rss import receipt_key as rss_receipt_key, publication_date as rss_publication_date
-from .twitter import TwitterSettings
+from .twitter import PollTier, TwitterSettings
 from .substack import subscriber_revision
 from . import archive
 from .substack_archive import reconcile_live, reconcile_article_update
@@ -459,6 +459,10 @@ class LeaseLost(Conflict):
     pass
 
 
+class PollTierConflict(Conflict):
+    """A polling tier edit cannot be applied to the current watch list."""
+
+
 class BudgetExceeded(CoreError):
     pass
 
@@ -584,6 +588,8 @@ class Scheduler:
         if definition["kind"] in ws.WATCH_KINDS:
             reasons={ep.locator:values["monitoring_reason"] for ep,values in directory.endpoint_records(definition)}
             model,config,schedules,selected=self._watch_state(row)
+            archive_wait=(self.archives.wait(row["id"],definition["kind"],now)
+                          if definition["kind"] in archive.PROVIDERS and row["enabled"] else None)
             policy_revision,collection_config=classifier.settings(self.db,row["collection"])
             connector_policy=model.resolve_policy(collection_config.defaults)
             authors=[]
@@ -602,6 +608,11 @@ class Scheduler:
                 anchor=datetime.fromisoformat(state["last_completed_end"] or state["created_at"])
                 target=account.poll_interval_seconds or (ws.interval(model,config,account,state.get("rate_per_day"))
                     if account.priority else getattr(config,"max_interval_seconds",model.interval_seconds))
+                if definition["kind"]=="twitter" and not account.poll_interval_seconds:
+                    if account.tier=="low":
+                        target=config.low_max_interval_seconds
+                    elif account.tier=="high":
+                        target=state["interval_seconds"]
                 late=max(0,int((now-anchor).total_seconds())-target) if account.enabled and row["enabled"] else 0
                 author_progress=dict(progress) if selected==key and (active or ready) else None
                 author_totals=attribution.get(key,{})
@@ -623,7 +634,7 @@ class Scheduler:
                     "effective_policy":account.resolve_policy(connector_policy).model_dump(exclude={"classifier"}),
                     "priority":account.priority,"monitoring_reason":reasons[key],"initial_mode":mode,"backfill_days":days,
                     "monitoring_started_at":state["created_at"],
-                    **({"reply_mode":account.reply_mode} if definition["kind"]=="twitter" else
+                    **({"reply_mode":account.reply_mode,"poll_tier":account.tier} if definition["kind"]=="twitter" else
                        {"channel_id":account.channel_id,"gap_detected":cursor.get("gap_detected",False),
                         "pending_captions":waiting,"caption_queue":queue,"backfill_uploads":account.backfill_uploads}
                         if definition["kind"]=="youtube" else {"endpoint":account.endpoint}),
@@ -640,7 +651,7 @@ class Scheduler:
                     "discovery":state.get("discovery",{}),
                     "coverage_lag_seconds":_coverage_lag(state["last_completed_end"],now),
                     "progress":author_progress,
-                    **({"archive":self.archives.view(row["id"],key),"historical_saved":historical_saved}
+                    **({"archive":self.archives.view(row["id"],key,archive_wait),"historical_saved":historical_saved}
                        if definition["kind"] in archive.PROVIDERS else {}),
                     "pending_batch":bool(ready and selected==key),"overdue_seconds":late,
                     "coverage_target_seconds":target,"coverage_anchor":state["last_completed_end"] or state["created_at"]})
@@ -750,7 +761,8 @@ class Scheduler:
                 definition=definition.model_copy(update={"settings":settings})
         return self._configure(definition,expected_revision=expected_revision)
 
-    def _configure(self,definition: ScheduleDefinition,*,expected_revision: int | None=None) -> dict:
+    def _configure(self,definition: ScheduleDefinition,*,expected_revision: int | None=None,
+                   update_source_directory: bool=True) -> dict:
         # Only called after authorization by configure or the single-author API.
         if not self.db.execute("SELECT 1 FROM collections WHERE id=?",(definition.collection,)).fetchone():
             raise CoreError("unknown connector collection")
@@ -802,7 +814,8 @@ class Scheduler:
                 if scope!=row["scope_digest"]:
                     raise Conflict("connector identity or discovery scope changed; delete the paused connector before recreating it")
                 desired=pending["definition"] if pending else json.loads(row["definition"])
-                directory.register_definition(self.db,incoming)
+                if update_source_directory:
+                    directory.register_definition(self.db,incoming)
                 if stored!=desired:
                     # Validate author transitions now, but recompute runtime
                     # state at the checkpoint using the then-current cursors.
@@ -865,6 +878,32 @@ class Scheduler:
             self._control(self._row(result["id"]),result["revision"],enabled=True)
         return self.monitoring_author(actor,collection,kind,handle)
 
+    def set_poll_tier(self,actor: Actor,collection: str,author_url: str,tier: PollTier, *,
+                      generation: str,started_at: str,expected_tier: PollTier) -> dict:
+        self._owner(actor,collection)
+        row=self._row(f"{collection}-twitter")
+        _,_,accounts,_=self._watch_state(row)
+        key=ws.watch_key(author_url,"twitter")
+        if (row["generation"]!=generation or key not in accounts
+                or accounts[key]["created_at"]!=started_at):
+            raise PollTierConflict("This watched author changed. Refresh before editing its tier.")
+        pending=_poll_counts(row["counts"]).get("pending_configuration")
+        desired=ScheduleDefinition.model_validate(pending["definition"] if pending else json.loads(row["definition"]))
+        config=TwitterSettings.model_validate(desired.settings)
+        for account,source in zip(config.accounts,desired.settings["accounts"],strict=True):
+            if ws.member_key(account)!=key:
+                continue
+            if account.tier==tier:
+                return self._view(row)
+            if account.tier!=expected_tier:
+                raise PollTierConflict("This author's polling tier changed elsewhere. Retry to apply your choice to the current settings.")
+            if tier=="high" and config.priority_count>=config.priority_author_limit:
+                raise PollTierConflict(f"The High tier limit of {config.priority_author_limit} has been reached. Move an author out of High or raise the limit in Connector settings.")
+            source.update(poll_tier=tier,priority=tier=="high")
+            return self._configure(desired,expected_revision=pending["revision"] if pending else row["config_revision"],
+                                   update_source_directory=False)
+        raise PollTierConflict("Removal of this author is already queued.")
+
     def _configuration_state(self,row,definition: ScheduleDefinition,config,accounting: dict) -> str | None:
         """Project changed settings without resetting established discovery windows."""
         if definition.kind not in ws.WATCH_KINDS:
@@ -886,24 +925,31 @@ class Scheduler:
         batch=self.db.execute("SELECT state FROM connector_batches WHERE instance_id=?",(instance_id,)).fetchone()
         definition,_,config=validate(ScheduleDefinition.model_validate(pending["definition"]),self.registry)
         definition=ScheduleDefinition.model_validate(directory.strip_definition(definition.model_dump(mode="json")))
-        additions_only=False
+        safe_during_poll=False
         if (active or batch) and definition.kind=="twitter" and isinstance(config,TwitterSettings):
-            # An append that leaves every existing author and shared setting
-            # unchanged cannot change the leased/frozen author's inputs.
-            old,_,old_accounts,selected=self._watch_state(row)
+            old,old_config,old_accounts,selected=self._watch_state(row)
             desired=definition.model_dump(mode="json")
-            existing=[a for a in desired["settings"]["accounts"] if canonical_author(a["author_url"]) in old_accounts]
-            projected={**desired,"settings":{**desired["settings"],"accounts":existing}}
-            additions_only=len(config.accounts)>len(old_accounts) and projected==old.model_dump(mode="json")
-        if (active or batch) and not additions_only:
+            committed=directory.strip_definition({**old.model_dump(mode="json"),
+                                                   "settings":old_config.model_dump(mode="json")})
+            # Appends and polling tier changes affect scheduling only. Compare
+            # normalized discovery settings before preserving the live lease.
+            for document in (committed,desired):
+                document["settings"]["accounts"]=[{k:v for k,v in a.items() if k not in {"priority","poll_tier"}}
+                    for a in document["settings"]["accounts"] if canonical_author(a["author_url"]) in old_accounts]
+            safe_during_poll=desired==committed
+        if (active or batch) and not safe_during_poll:
             return False
         from docsrc.core.collections import require_collection_writable
         require_collection_writable(self.db,row["collection"])
         due=self._configuration_state(row,definition,config,accounting)
-        if additions_only:
-            # Preserve all existing checkpoints verbatim, including the
-            # selected author projected into the in-flight runtime columns.
-            accounting["author_schedule"].update(old_accounts)
+        if safe_during_poll:
+            # Retain unchanged authors verbatim. The schedule update changes
+            # cadence for edited authors while preserving their open windows.
+            tiers={ws.member_key(a):a.tier for a in config.accounts}
+            for author in old_config.accounts:
+                key=ws.member_key(author)
+                if author.tier==tiers[key]:
+                    accounting["author_schedule"][key]=old_accounts[key]
             due=ws.schedule_due(config,accounting["author_schedule"],self.clock(),
                                 pending=selected if batch and batch["state"]=="ready" else None)
         accounting.pop("pending_configuration")
@@ -915,9 +961,8 @@ class Scheduler:
             if definition.kind in archive.PROVIDERS:
                 self.archives.remove_missing(instance_id,config)
             if active:
-                # Keep this exact lease's original revision binding. Only
-                # additions proven compatible above can reach this branch;
-                # every control or other applied edit advances the epoch.
+                # Keep the in-flight lease's original revision binding for
+                # scheduling-only changes proven compatible above.
                 accounting.setdefault("lease_configuration_revision",row["config_revision"])
                 self.db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",
                                 (_json(accounting),instance_id))
@@ -1626,7 +1671,11 @@ class Scheduler:
             seconds=(lease.end-ws.activity_start(lease.definition,account,state)).total_seconds()
             if seconds>0:
                 state["rate_per_day"]=ws.update_rate(state.get("rate_per_day"),root["window"].get("activity_count",0),seconds)
-            state["interval_seconds"]=(ts.allocated_interval(self.db,self.clock(),definition,config,account,state.get("rate_per_day"))
+            if (definition.kind=="twitter" and not root["window"].get("initial_backfill")
+                    and (attempts:=root["window"].get("request_attempts"))):
+                previous=state.get("requests_per_poll",attempts)
+                state["requests_per_poll"]=0.75*previous+0.25*attempts
+            state["interval_seconds"]=(ts.allocated_interval(self.db,self.clock(),definition,config,account,state)
                 if definition.kind=="twitter" else ws.interval(definition,config,account,state.get("rate_per_day")))
         state.update({k:row[k] for k in ws.RUNTIME_FIELDS},counts={"page":root["page"],"window":root["window"]})
         if failure:
@@ -1661,9 +1710,7 @@ class Scheduler:
                 _,pause=ts.provider_timing(self.db,now)
                 if pause:
                     raise HTTPError("https://api.fxtwitter.com",429,"rate limited",None,None)
-                archive.live_attempt(self.db,"twitter",now)
-                with self.db:
-                    ts.note_request(self.db,lease.instance_id,self.clock())
+                archive.live_attempt(self.db,"twitter",now,lease.instance_id)
             mutate(commit)
         def failed(_url,error):
             mutate(lambda:archive.cooldown(self.db,"twitter",self.clock(),error))
@@ -1679,10 +1726,7 @@ class Scheduler:
         def reserve():
             self._fence(lease)
             if lease.definition.kind in archive.PROVIDERS:
-                archive.live_attempt(self.db,lease.definition.kind,self.clock())
-            if lease.definition.kind=="twitter":
-                with self.db:
-                    ts.note_request(self.db,lease.instance_id,self.clock())
+                archive.live_attempt(self.db,lease.definition.kind,self.clock(),lease.instance_id)
         mutate(reserve)
         started=time.monotonic()
 

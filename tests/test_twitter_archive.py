@@ -141,14 +141,19 @@ class TwitterHistoryTest(unittest.TestCase):
             at=NOW+timedelta(minutes=15)
             self.assertFalse(archive.reserve(db,"twitter",at))
             eligible=NOW+timedelta(minutes=20)
-            self.assertEqual(archive.quota_view(db,"twitter",at)["available_at"],archive.stamp(eligible))
+            wait=archive.quota_view(db,"twitter",at)
+            self.assertEqual(wait["available_at"],archive.stamp(eligible))
+            self.assertEqual(wait["wait_reason"],"live_slots_reserved")
             self.assertTrue(archive.reserve(db,"twitter",eligible))
             for _ in range(6):
                 archive.live_attempt(db,"twitter",eligible)
             self.assertFalse(archive.reserve(db,"twitter",NOW+timedelta(minutes=59)))
+            self.assertEqual(archive.quota_view(db,"twitter",eligible)["wait_reason"],"hourly_cutoff")
             self.assertTrue(archive.reserve(db,"twitter",NOW+timedelta(hours=1)))
             archive.set_quota(db,"twitter",NOW+timedelta(hours=1),12,0)
-            self.assertFalse(archive.reserve(db,"twitter",NOW+timedelta(hours=2)))
+            disabled=NOW+timedelta(hours=2)
+            self.assertFalse(archive.reserve(db,"twitter",disabled))
+            self.assertEqual(archive.quota_view(db,"twitter",disabled)["wait_reason"],"allocation_disabled")
 
     def test_archive_leaves_gap_for_next_scheduled_live_poll(self):
         with open_installation(self.root) as (i,db):
@@ -168,13 +173,89 @@ class TwitterHistoryTest(unittest.TestCase):
             self.assertGreater(deadline,self.now+timedelta(seconds=15))
             self.now=deadline-timedelta(seconds=1)
             self.action(s,item,"archive_start")
-            self.assertTrue(self.step(s)["waiting_for_quota"])
+            waiting=self.step(s)
+            self.assertTrue(waiting["waiting_for_quota"])
+            self.assertEqual(waiting["wait"]["reason"],"live_poll")
             self.assertEqual(self.calls,["live"])
             self.step(s,seconds=1)
             self.assertEqual(self.calls,["live","live"])
             self.assertEqual(archive.quota_view(db,"twitter",self.now)["archive_attempts"],0)
             self.step(s,seconds=15)
             self.assertEqual(self.calls,["live","live","archive"])
+
+    def test_wait_status_preserves_a_delayed_retry_during_live_work(self):
+        with open_installation(self.root) as (i,db):
+            s=self.scheduler(Library(i,db))
+            item=self.configure(s)
+            self.action(s,item,"archive_start")
+
+            def offline(url,*_):
+                raise HTTPError(url,503,"unavailable",None,None)
+
+            s.get=offline
+            job=self.step(s)
+            retry=archive.stamp(self.now+timedelta(seconds=30))
+            self.assertEqual(job["last_error"]["code"],"http_503")
+            self.assertEqual(job["due_at"],retry)
+            with db:
+                db.execute("UPDATE connector_runtime SET lease_until=? WHERE instance_id=?",
+                           (archive.stamp(self.now+timedelta(seconds=60)),item["id"]))
+            job=s.list(LOCAL_OWNER)[0]["authors"][0]["archive"]
+            self.assertEqual(job["wait"],{"reason":"archive_retry","until":retry})
+            with db:
+                db.execute("UPDATE connector_runtime SET lease_until=NULL WHERE instance_id=?",(item["id"],))
+            archive.cooldown(db,"twitter",self.now,HTTPError("https://api.fxtwitter.com",429,"rate limited",None,None))
+            job=s.list(LOCAL_OWNER)[0]["authors"][0]["archive"]
+            self.assertEqual(job["wait"],{"reason":"archive_retry","until":retry})
+            self.assertEqual(self.step(s,seconds=30)["wait"]["reason"],"provider_cooldown")
+
+    def test_low_tier_and_archive_both_progress_on_a_busy_watch_list(self):
+        # Start with a backlog of due live work, then continue through several
+        # ordinary poll intervals on the same paced provider.
+        with open_installation(self.root) as (i,db):
+            calls=[]
+            def get(url,*_):
+                target=urlsplit(url)
+                author=target.path.split("/")[-2].lower()
+                history=parse_qs(target.query).get("with_replies")==["true"]
+                calls.append((self.now,author,history))
+                return page(node(42,date=NOW-timedelta(days=2))) if history else page()
+
+            authors=[("fixture","low"),*((f"high{n}","high") for n in range(4)),
+                     *((f"standard{n}","standard") for n in range(19)),*((f"low{n}","low") for n in range(4))]
+            s=Scheduler(Library(i,db),clock=lambda:self.now,get=get)
+            configured=s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
+                settings={"adaptive_polling":False,"min_interval_seconds":300,"max_interval_seconds":900,
+                    "accounts":[{"author_url":"https://x.com/"+author,"poll_tier":tier,"media":"none",
+                                 "include_thread":False,"include_replies":False} for author,tier in authors]}))
+            item=s.control(LOCAL_OWNER,configured["id"],configured["revision"],enabled=True)
+            item=self.action(s,item,"archive_start")
+            self.assertEqual(item["authors"][0]["archive"]["wait"]["reason"],"live_poll_due")
+            self.assertIsNone(item["authors"][0]["archive"]["wait"]["until"])
+            self.assertEqual(item["provider_schedule"]["regular_budget_per_hour"],108)
+            s.run_due(LOCAL_OWNER)
+            self.assertEqual(calls[0],(NOW,"high0",False))
+            # An already overdue Low author gets the next live slot despite
+            # the other High authors still waiting for their first poll.
+            with db:
+                overdue=archive.stamp(NOW-timedelta(minutes=6))
+                db.execute("""UPDATE connector_runtime SET due_at=?,
+                    counts=json_set(counts,'$.author_schedule."https://x.com/fixture".due_at',?) WHERE instance_id=?""",
+                    (overdue,overdue,item["id"]))
+            self.now+=timedelta(seconds=15)
+            s.run_due(LOCAL_OWNER)
+            self.assertEqual(calls[1],(self.now,"fixture",False))
+            for _ in range(148):
+                self.now+=timedelta(seconds=15)
+                s.run_due(LOCAL_OWNER)
+            item=s.list(LOCAL_OWNER)[0]
+            self.assertTrue(all(a["last_completed_end"] for a in item["authors"]))
+            self.assertEqual(item["authors"][0]["archive"]["counts"]["saved"],1)
+            self.assertEqual(item["authors"][0]["archive"]["status"],"completed")
+            quota=archive.quota_view(db,"twitter",self.now)
+            self.assertGreater(quota["live_attempts"],50)
+            self.assertGreater(quota["archive_attempts"],0)
+            self.assertTrue(all(later[0]-earlier[0]>=timedelta(seconds=15) for earlier,later in zip(calls,calls[1:])))
 
     def test_focal_only_no_extra_requests_and_rescan(self):
         with open_installation(self.root) as (i,db):
@@ -329,7 +410,10 @@ class TwitterHistoryTest(unittest.TestCase):
             self.assertEqual(calls,["live timeline","live thread"])
             self.assertEqual(archive.quota_view(db,"twitter",self.now)["live_attempts"],2)
             self.assertEqual(archive.quota_view(db,"twitter",self.now)["archive_attempts"],0)
-            self.assertEqual(s.list(LOCAL_OWNER)[0]["authors"][0]["archive"]["pending"],0)
+            polled=s.list(LOCAL_OWNER)[0]
+            self.assertEqual(polled["authors"][0]["archive"]["pending"],0)
+            self.assertEqual(polled["provider_schedule"]["target_requests_per_hour"],
+                             2*polled["provider_schedule"]["target_polls_per_hour"])
             s.run_due(LOCAL_OWNER)
             self.assertEqual(len(calls),2)
             self.now+=timedelta(seconds=15)
