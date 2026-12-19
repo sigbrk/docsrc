@@ -51,7 +51,7 @@ function sessionDetails(session) {
   field("trusted-warning").hidden=session.authentication!=="trusted"||["127.0.0.1","localhost"].includes(location.hostname);
 }
 function requireSignIn(message="Your session is no longer valid. Sign in again to continue.") {
-  closeLibraryAction();closeSourceMenu();field("collection-split-dialog").close();field("collection-rename-dialog").close();sessionSuspended=true;cancelPendingUndo();
+  closeDashboardDialogs();closeSourceMenu();sessionSuspended=true;cancelPendingUndo();
   clearProgressNotices();
   field("dashboard").hidden=true;field("login-brand").hidden=false;
   field("reconnect-card").hidden=true;field("connect").hidden=false;
@@ -59,7 +59,7 @@ function requireSignIn(message="Your session is no longer valid. Sign in again t
   field("status").textContent=message;
 }
 function requireReconnect(message,reload=false) {
-  closeLibraryAction();closeSourceMenu();field("collection-split-dialog").close();field("collection-rename-dialog").close();sessionSuspended=true;cancelPendingUndo();
+  closeDashboardDialogs();closeSourceMenu();sessionSuspended=true;cancelPendingUndo();
   clearProgressNotices();
   field("dashboard").hidden=true;field("login-brand").hidden=false;field("connect").hidden=true;
   field("reconnect-card").hidden=false;field("reconnect-message").textContent=message;
@@ -356,6 +356,46 @@ function button(parent,label,fn,kind="") {
   const el=append(parent,"button",label);el.type="button";el.className=kind;
   if(/^(delete|discard|purge|revoke|withdraw|reject topic|reject globally|remove (author|account|example|subscription|source|tag|mapping|policy))\b/i.test(label))el.classList.add("danger");
   el.onclick=report(fn);return el;
+}
+function closeDashboardDialogs(){
+  for(const dialog of document.querySelectorAll("dialog[open]"))dialog.close();
+}
+function showDashboardDialog(dialog){
+  dialog.classList.add("dashboard-dialog");
+  function dismiss(){
+    // Use the same cancellable event as Escape when a modal is saving.
+    if(dialog.dispatchEvent(new Event("cancel",{cancelable:true})))dialog.close();
+  }
+  if(!dialog.querySelector(":scope > .dialog-close")){
+    const close=button(dialog,"×",dismiss,"dialog-close");
+    close.setAttribute("aria-label","Close");
+    dialog.prepend(close);
+  }
+  function isBackdrop(event){
+    if(event.target!==dialog)return false;
+    const rect=dialog.getBoundingClientRect();
+    return event.clientX<rect.left||event.clientX>=rect.right||event.clientY<rect.top||event.clientY>=rect.bottom;
+  }
+  let startedOutside=false;
+  dialog.onpointerdown=event=>{startedOutside=event.button===0&&isBackdrop(event);};
+  dialog.onclick=event=>{if(startedOutside&&isBackdrop(event))dismiss();};
+  dialog.showModal();
+}
+function confirmDashboardAction(title,message,accept){
+  const dialog=append(document.body,"dialog","");
+  dialog.setAttribute("aria-label",title);
+  append(dialog,"h3",title);
+  append(dialog,"p",message);
+  const actions=panelActions(dialog);
+  button(actions,"Cancel",()=>dialog.close()).setAttribute("autofocus","");
+  button(actions,accept,()=>dialog.close("confirmed"),"primary");
+  return new Promise(resolve=>{
+    dialog.addEventListener("close",()=>{
+      dialog.remove();
+      resolve(dialog.returnValue==="confirmed");
+    },{once:true});
+    showDashboardDialog(dialog);
+  });
 }
 function clearableSearch(input,onClear=null){
   if(input.parentElement.classList.contains("clearable-search"))return;
@@ -1041,7 +1081,7 @@ function archiveErrorInfo(kind,source){
   return job?.last_error?{...job.last_error,kind,scope:"archive",state:job.status,author_url:source.author_url}:null;
 }
 function connectorFailureDialog(error,record){
-  const dialog=append(document.body,"dialog","");dialog.className="classification-example-dialog";
+  const dialog=append(document.body,"dialog","");dialog.className="dashboard-dialog-wide";
   const archival=error?.scope==="archive"||record?.lane==="archive";
   const title=record?"HTTP "+record.status+" response details":archival?"Historical archival error details":"Polling error details";
   const time=record?.at||error?.at;
@@ -1077,8 +1117,7 @@ function connectorFailureDialog(error,record){
       append(body,"code",record.body_json);
     }else quietText(dialog,"No JSON response body was recorded.");
   }
-  button(panelActions(dialog),"Close",()=>dialog.close());
-  dialog.addEventListener("close",()=>dialog.remove(),{once:true});dialog.showModal();
+  dialog.addEventListener("close",()=>dialog.remove(),{once:true});showDashboardDialog(dialog);
 }
 function httpFailuresPanel(panel,records,archiveErrors){
   const group=append(panel,"section","");group.className="card operation-group";group.id="http-response-errors";
@@ -1121,7 +1160,8 @@ async function operations(data) {
   const actions=append(state,"div","");actions.className="toolbar";
   button(actions,"Refresh operations",()=>operations(),"quiet");
   button(actions,"Recover committed file operations (installation-wide)",async()=>{
-    if(!confirm("Recover interrupted file operations across this installation? No new retrieval will start."))return;
+    if(!await confirmDashboardAction("Recover interrupted file operations",
+      "Run recovery across this installation without starting new retrieval.","Recover"))return;
     await operations(await call("/api/v2/operations/recover",{}));
     field("status").textContent="Recovery executed; pending items are shown above.";
   },"primary");
@@ -1315,7 +1355,7 @@ field("tag-form").onsubmit=report(async()=>{
   await call("/api/v2/settings/tag-vocabulary",{tags,remove:field("tag-change").value==="remove"});
   field("tag-input").value="";await settings();field("status").textContent="Tag vocabulary updated.";
 });
-function switchCollection(value) {
+async function switchCollection(value) {
   if(stageClassificationBusy()){
     field("collection-select").value=selectedCollection||"";
     throw Error("Pause reclassification before switching collections.");
@@ -1329,10 +1369,13 @@ function switchCollection(value) {
     throw Error("Resolve the pending capture before switching collections.");
   }
   if(sourceDirectoryBusy){field("collection-select").value=selectedCollection||"";throw Error("Finish saving the source before switching collections.");}
-  if((sourceDirectoryEditor||sourceDirectoryRename)&&!confirm("Discard unsaved source directory edits and switch collections?")){field("collection-select").value=selectedCollection||"";return;}
-  if((connectorEditPanel?.isConnected&&connectorEditPanel.querySelector("form")||classifierEditPanel?.isConnected||authorDrafts.size)&&
-      !confirm("Discard unsaved connector edits and switch collections?")){
-    field("collection-select").value=selectedCollection||"";return;
+  const sourceEdits=sourceDirectoryEditor||sourceDirectoryRename;
+  const connectorEdits=connectorEditPanel?.querySelector("form")?.isConnected||classifierEditPanel?.isConnected||authorDrafts.size;
+  if(sourceEdits||connectorEdits){
+    const edits=sourceEdits&&connectorEdits?"source directory and connector":sourceEdits?"source directory":"connector";
+    if(!await confirmDashboardAction("Switch collections?","This discards unsaved "+edits+" edits.","Discard edits and switch")){
+      field("collection-select").value=selectedCollection||"";return;
+    }
   }
   location.hash="collection="+encodeURIComponent(value);
   location.reload();
@@ -1341,7 +1384,7 @@ field("collection-select").onchange=report(()=>switchCollection(field("collectio
 field("collection-create").onsubmit=report(async()=>{
   if(pending||captureBusy)throw Error("Resolve the pending capture before creating another collection.");
   const result=await call("/api/v2/collections",{id:field("collection-id").value});
-  switchCollection(result.id);
+  await switchCollection(result.id);
 });
 let renameCollectionDraft=null,renameCollectionEpoch=0,renameCollectionSaving=false;
 function collectionRenameControls(ready,saving=false){
@@ -1357,7 +1400,7 @@ field("collection-rename-open").onclick=async()=>{
   field("collection-rename-id").textContent=selectedCollection;
   status.textContent="Loading collection name…";
   collectionRenameControls(false);
-  dialog.showModal();
+  showDashboardDialog(dialog);
   try{
     const record=await call(path);
     if(epoch!==renameCollectionEpoch)return;
@@ -1757,7 +1800,8 @@ async function consumers() {
       const hasToken=append(connect,"p",item.credential_configured?"Consumer token configured.":browserSession?.authentication==="required"?"Consumer token required.":"Trusted access: token optional.");
       const tokenBox=append(connect,"div","");
       const issue=button(connect,item.credential_configured?"Replace consumer token":"Create consumer token",async()=>{
-        if(item.credential_configured&&!confirm("Replace this consumer token? The old token will stop working."))return;
+        if(item.credential_configured&&!await confirmDashboardAction("Replace consumer token?",
+          "The old token will stop working.","Replace token"))return;
         issue.disabled=true;
         try{
           const result=await call("/api/v2/consumers/"+item.id+"/token",{});
@@ -1907,7 +1951,7 @@ function renderConnectorSchedulerContent(status,stale=false){
 }
 function editArchiveQuota(q,label){
   const scope=undoScope();
-  const dialog=append(document.body,"dialog","");dialog.className="classification-example-dialog";
+  const dialog=append(document.body,"dialog","");dialog.className="dashboard-dialog-wide";
   dialog.setAttribute("aria-label",label+" archive quota");
   append(dialog,"h3",label+" archive quota");
   const twitter=q.provider==="twitter";
@@ -1936,7 +1980,7 @@ function editArchiveQuota(q,label){
       dialog.close();await refreshConnectors();
     }catch(e){error.textContent=e.message;save.disabled=false;}
   };
-  dialog.addEventListener("close",()=>dialog.remove(),{once:true});dialog.showModal();
+  dialog.addEventListener("close",()=>dialog.remove(),{once:true});showDashboardDialog(dialog);
 }
 async function archiveAction(item,source,action){
   const scope=undoScope(),job=source.archive;
@@ -1949,7 +1993,7 @@ async function archiveAction(item,source,action){
   }finally{connectorBusy.delete(item.generation);if(scope===undoScope())renderConnectors(connectorItems);}
 }
 function confirmArchive(item,source,desired){
-  const dialog=append(document.body,"dialog","");dialog.className="classification-example-dialog";
+  const dialog=append(document.body,"dialog","");dialog.className="dashboard-dialog-wide";
   dialog.setAttribute("aria-label","Archive history");
   append(dialog,"h3","Archive history");
   const twitter=item.definition.kind==="twitter";
@@ -1960,7 +2004,7 @@ function confirmArchive(item,source,desired){
   const footer=panelActions(dialog);
   button(footer,"Start archive",async()=>{dialog.close();await archiveAction(item,source,"archive_start");},"primary");
   button(footer,"Cancel",()=>dialog.close());
-  dialog.addEventListener("close",()=>dialog.remove(),{once:true});dialog.showModal();
+  dialog.addEventListener("close",()=>dialog.remove(),{once:true});showDashboardDialog(dialog);
 }
 function archiveStatus(parent,item,source){
   const job=source.archive;
@@ -2255,11 +2299,9 @@ function classifierControl(parent,label,value,options={}){
   return input;
 }
 function chooseClassificationExample(source,key,choose){
-  const dialog=append(document.body,"dialog","");dialog.className="classification-example-dialog";
+  const dialog=append(document.body,"dialog","");dialog.className="dashboard-dialog-wide";
   dialog.setAttribute("aria-label","Choose classification example");
-  const heading=append(dialog,"div","");heading.className="row-heading";
-  append(heading,"h3","Choose classification example");
-  button(heading,"Close",()=>dialog.close(),"quiet");
+  append(dialog,"h3","Choose classification example");
   const toolbar=append(dialog,"div","");toolbar.className="toolbar";
   const group=append(toolbar,"div","");group.className="toolbar";
   const search=append(toolbar,"form","");search.className="toolbar";
@@ -2306,13 +2348,8 @@ function chooseClassificationExample(source,key,choose){
     }catch(error){if(dialog.open&&request===epoch)status.textContent=error.message;}
     finally{if(request===epoch)more.disabled=false;}
   }
-  dialog.addEventListener("click",event=>{
-    if(event.target!==dialog)return;
-    const rect=dialog.getBoundingClientRect();
-    if(event.clientX<rect.left||event.clientX>rect.right||event.clientY<rect.top||event.clientY>rect.bottom)dialog.close();
-  });
   dialog.addEventListener("close",()=>{epoch++;dialog.remove();},{once:true});
-  dialog.showModal();void load();
+  showDashboardDialog(dialog);void load();
 }
 function classifierPolicyEditor(parent,value,parentPolicy,{baseline=false,prefix="",exampleSource=null,
   inheritanceScope=collectionInheritance,onEffectiveArchive=null}={}){
@@ -5066,7 +5103,8 @@ field("capture").onsubmit=report(async()=>{
     const binding=JSON.stringify(body);
     // Never duplicate an uncertain request when retrying the same input.
     if(pending&&(pending.binding!==binding||pending.path!==path)){
-      if(!confirm("The previous capture was not confirmed. Start a different capture? The previous request may still complete.")){
+      if(!await confirmDashboardAction("Start a different capture?",
+        "The previous capture was unconfirmed and may still complete.","Start new capture")){
         captureFeedback={label,title:"Previous capture not confirmed",detail:"Restore the original inputs to retry the same request.",tone:"danger",busy:false};
         renderCaptureFeedback(true);return;
       }
@@ -6208,7 +6246,8 @@ async function runStageAction(card,item,action,label,key,media=null,labels=null)
   if(action==="discard"){queueStageDiscard([item]);return;}
   if(stageBusy())return;
   const hosted=action==="acquire"&&!!item.input?.vision_model;
-  if(hosted&&!confirm("Authorize hosted vision for this candidate (one paid call per configured model, including fallbacks)?"))return;
+  if(hosted&&!await confirmDashboardAction("Authorize hosted vision?",
+    "This may make one paid call per configured model, including fallbacks.","Authorize"))return;
   stageActionBusy=true;syncStageSelection();
   const controls=[...card.row.querySelectorAll("button,input,select,textarea")];
   for(const c of controls)c.disabled=true;
@@ -6252,22 +6291,57 @@ async function runStageAction(card,item,action,label,key,media=null,labels=null)
     syncStageSelection();
   }
 }
+function showSourceImage(previews,selected){
+  const dialog=append(document.body,"dialog","");dialog.className="image-viewer";
+  dialog.setAttribute("aria-label","Image viewer");
+  let index=previews.indexOf(selected);
+  const frame=append(dialog,"div","");frame.className="image-viewer-frame";
+  const image=append(frame,"img",""),feedback=append(frame,"p","Image preview unavailable.");
+  feedback.hidden=true;feedback.setAttribute("role","status");
+  image.onerror=()=>{image.hidden=true;feedback.hidden=false;};
+  const navigation=append(dialog,"div","");navigation.className="image-viewer-navigation";
+  navigation.hidden=previews.length<2;
+  button(navigation,"Previous image",()=>move(-1),"quiet");
+  const position=append(navigation,"span","");position.setAttribute("role","status");
+  button(navigation,"Next image",()=>move(1),"quiet");
+  function move(offset){
+    index=(index+offset+previews.length)%previews.length;
+    const preview=previews[index];
+    image.alt=preview.alt;image.src=preview.src;
+    image.hidden=false;feedback.hidden=true;
+    position.textContent=(index+1)+" / "+previews.length;
+  }
+  if(previews.length>1)dialog.onkeydown=event=>{
+    if(event.key!=="ArrowLeft"&&event.key!=="ArrowRight")return;
+    event.preventDefault();move(event.key==="ArrowLeft"?-1:1);
+  };
+  move(0);
+  dialog.addEventListener("close",()=>dialog.remove(),{once:true});
+  showDashboardDialog(dialog);
+}
 function renderSourceImages(parent,images,label,path,load){
   if(!images.length)return;
   const gallery=append(parent,"div","");gallery.className="source-images";
+  const previews=[];
   for(const [index,image] of images.entries()){
     const slot=append(gallery,"div","");slot.className="source-image";
     const source=scopedPath(path(image));
     function show(){
       slot.replaceChildren();
-      const preview=append(slot,"img","");
-      preview.alt=label+" image "+(index+1);
+      const name=label+" image "+(index+1);
+      const open=button(slot,"",()=>showSourceImage(previews.filter(Boolean),previews[index]),"source-image-preview");
+      open.setAttribute("aria-label","Open "+name.toLowerCase());
+      open.setAttribute("aria-haspopup","dialog");
+      const preview=append(open,"img","");
+      preview.alt=name;
       preview.loading="lazy";
       preview.decoding="async";
       preview.onerror=()=>{
+        previews[index]=null;
         if(preview.isConnected)slot.textContent="Image preview unavailable.";
       };
       preview.src=source;
+      previews[index]=preview;
     }
     if(!load||image.ready){show();continue;}
     const control=button(slot,"Load image",async()=>{
@@ -6783,7 +6857,7 @@ async function openLibraryForward(items){
   const scope=undoScope(),result=await call("/api/v2/consumers");
   if(scope!==undoScope()||activePage!=="library-page")return;
   const feeds=result.items.filter(item=>item.state!=="revoked");
-  const dialog=append(document.body,"dialog","");dialog.className="classification-example-dialog";
+  const dialog=append(document.body,"dialog","");dialog.className="dashboard-dialog-wide";
   dialog.setAttribute("aria-label","Forward to consumers");
   append(dialog,"h3","Forward to consumers");
   quietText(dialog,items.length===1?(items[0].title||items[0].metadata?.title||"Selected document"):
@@ -6841,7 +6915,7 @@ async function openLibraryForward(items){
     }catch(error){message.textContent=error.message;message.classList.add("error-text");}
     finally{sending=false;submit.disabled=!selected.size;cancel.disabled=choices.disabled=false;}
   };
-  dialog.showModal();
+  showDashboardDialog(dialog);
 }
 field("library-forward-selected").onclick=report(()=>openLibraryForward([...librarySelection.values()]));
 field("library-select-page").onchange=report(()=>{
@@ -6903,7 +6977,7 @@ async function openReindex(items){
   field("library-reindex-feedback").textContent=blocked;
   field("library-reindex-start").disabled=!!blocked;
   field("library-reindex-cancel").disabled=false;
-  field("library-reindex-dialog").showModal();
+  showDashboardDialog(field("library-reindex-dialog"));
   updateModelCatalogHints();void loadCodexCatalog();
 }
 field("library-reindex-selected").onclick=report(()=>openReindex([...librarySelection.values()]));
@@ -7501,7 +7575,7 @@ function metadataForm(record){
       title:record.metadata.title,authors:record.metadata.authors,tags:record.metadata.tags,
       published_at:record.metadata.published_at||null,clear_date:!record.metadata.published_at});
   });
-  dialog.showModal();
+  showDashboardDialog(dialog);
 }
 
 // Owner-only semantic research dashboard. All model calls are prepared and
@@ -9917,10 +9991,9 @@ function queueSplitPreview(){
 
 field("collection-split-open").onclick=()=>{
   field("collection-split-source").textContent="Source collection · "+collectionLabel(selectedCollection);
-  field("collection-split-dialog").showModal();
+  showDashboardDialog(field("collection-split-dialog"));
   queueSplitPreview();
 };
-field("collection-split-close").onclick=()=>field("collection-split-dialog").close();
 field("collection-split-dialog").addEventListener("close",()=>{
   splitEpoch++;clearTimeout(splitTimer);splitPreview=null;
   field("collection-split-preview").replaceChildren();updateSplitCommand();

@@ -152,8 +152,8 @@
 <div id="library-results" class="rows"></div><div id="library-sentinel" hidden><p id="library-pagination-status" class="muted" role="status"></p></div>
 </div></div>
 </section>
-<dialog id="library-action-dialog" aria-labelledby="library-action-title"></dialog>
-<dialog id="library-reindex-dialog" aria-labelledby="library-reindex-title">
+<dialog id="library-action-dialog" class="dashboard-dialog" aria-labelledby="library-action-title"></dialog>
+<dialog id="library-reindex-dialog" class="dashboard-dialog" aria-labelledby="library-reindex-title">
 <h3 id="library-reindex-title">Reindex selected documents</h3>
 <p id="library-reindex-scope"></p>
 <p class="muted">Review the proposed replacement tags and summary before approving. Your active classification, manual metadata and accepted document remain unchanged until approval. An earlier pending proposal is replaced only when the new result succeeds.</p>
@@ -364,7 +364,7 @@
 <button type="button" id="collection-split-open" aria-haspopup="dialog">Split collection</button>
 </div></div>
 </section>
-<dialog id="collection-rename-dialog" class="classification-example-dialog" aria-labelledby="collection-rename-title">
+<dialog id="collection-rename-dialog" class="dashboard-dialog dashboard-dialog-wide" aria-labelledby="collection-rename-title">
 <h3 id="collection-rename-title">Rename collection</h3>
 <p class="muted">Collection ID <code id="collection-rename-id"></code></p>
 <form id="collection-rename-form">
@@ -376,7 +376,7 @@
 </div>
 </form>
 </dialog>
-<dialog id="collection-split-dialog" class="classification-example-dialog" aria-labelledby="collection-split-title">
+<dialog id="collection-split-dialog" class="dashboard-dialog dashboard-dialog-wide" aria-labelledby="collection-split-title">
 <h3 id="collection-split-title">Split collection</h3>
 <p id="collection-split-source" class="muted"></p>
 <div class="form-grid">
@@ -429,12 +429,7 @@
 <button type="button" id="collection-split-copy-send" class="primary" aria-describedby="collection-split-ssh-status collection-split-status" disabled>Copy SSH command</button>
 </div>
 </section>
-<div class="collection-split-footer">
-<p id="collection-split-status" class="muted" role="status"></p>
-<div class="panel-actions">
-<button type="button" id="collection-split-close">Close</button>
-</div>
-</div>
+<p id="collection-split-status" class="muted collection-split-footer" role="status"></p>
 </dialog>
 
 <div class="settings-grid"><section class="card"><h3>ChatGPT subscription</h3>

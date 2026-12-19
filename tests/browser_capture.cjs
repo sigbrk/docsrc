@@ -392,13 +392,18 @@ async function assertArchiveHttpInspector(page,publication){
     assert.equal(await response.locator("code").textContent(),body);
     assert.equal(await response.locator("script").count(),0);
     assert.ok(await response.evaluate(el=>el.scrollHeight>el.clientHeight));
-    await dialog.getByRole("button",{name:"Close",exact:true}).click();
+    await response.click();
+    assert.equal(await dialog.isVisible(),true,"Clicking the response body keeps the dialog open");
+    await page.mouse.click(3,3);
+    await dialog.waitFor({state:"hidden"});
     assert.equal(await page.getByRole("tab",{name:"Substack",exact:true}).getAttribute("aria-selected"),"true");
     assert.equal(await slots.last().getAttribute("aria-pressed"),"true");
     await page.getByRole("button",{name:"Operations",exact:true}).click();
     const errorButton=page.locator("#http-response-errors").getByRole("button",{name:"HTTP 400",exact:true});
     await errorButton.click();
-    await dialog.getByRole("button",{name:"Close",exact:true}).click();
+    await dialog.waitFor();
+    await page.keyboard.press("Escape");
+    await dialog.waitFor({state:"hidden"});
   }finally{
     await page.unroute(statusPath);await page.unroute(opsPath);await page.unroute(errorPath);
   }
@@ -3049,8 +3054,9 @@ async function assertArchiveHttpInspector(page,publication){
     const versionsPattern="**/collections/reference/library/"+savedSource+"/versions";
     const versionPreviewPattern=versionsPattern+"/"+savedVersion+"/preview";
     const earlierPreviewPattern=versionsPattern+"/"+earlierVersion+"/preview";
-    const savedImage={role:"media",name:"thread.png"},earlierImage={role:"media",name:"earlier.png"};
-    const savedPreview={...savedRow.preview,images:[savedImage]};
+    const savedImages=["thread.png","chart.png","photo.png"].map(name=>({role:"media",name}));
+    const earlierImage={role:"media",name:"earlier.png"};
+    const savedPreview={...savedRow.preview,images:savedImages};
     await page.route(librarySearchPattern,route=>{
       const query=route.request().postDataJSON();
       assert.equal(query.dashboard_previews,true);libraryOffsets.push(query.offset);libraryKinds.push(query.kind);
@@ -3070,12 +3076,18 @@ async function assertArchiveHttpInspector(page,publication){
     const imagePattern=tweetDetailPattern+"/image";
     const imageGetPattern=new RegExp("/collections/reference/staging/"+"a".repeat(32)+"/image\\?");
     const pixels=Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l/QAAAAASUVORK5CYII=","base64");
+    const largeImage=Buffer.from(await page.evaluate(()=>{
+      const canvas=document.createElement("canvas");canvas.width=800;canvas.height=600;
+      const context=canvas.getContext("2d");context.fillStyle="#8757ac";context.fillRect(0,0,800,600);
+      return canvas.toDataURL().split(",")[1];
+    }),"base64");
     const libraryImagePattern=new RegExp("/collections/reference/library/"+savedSource+"/versions/("+savedVersion+"|"+earlierVersion+")/image\\?");
     await page.route(libraryImagePattern,route=>{
       const url=new URL(route.request().url());
-      const expected=url.pathname.includes(earlierVersion)?earlierImage:savedImage;
-      assert.deepEqual(Object.fromEntries(url.searchParams),expected);
-      return route.fulfill({contentType:"image/png",body:pixels});
+      const historical=url.pathname.includes(earlierVersion);
+      const expected=historical?[earlierImage]:savedImages;
+      assert.deepEqual(Object.fromEntries(url.searchParams),expected.find(image=>image.name===url.searchParams.get("name")));
+      return route.fulfill({contentType:"image/png",body:historical?pixels:largeImage});
     });
     let imagePosts=0;
     await page.route(imagePattern,route=>{
@@ -3230,7 +3242,36 @@ async function assertArchiveHttpInspector(page,publication){
       await inline.locator(".rendered-markdown").filter({hasText:"Author's deep reply"}).waitFor();
       const savedPreviewImage=inline.getByRole("img",{name:"Saved image 1",exact:true});
       await savedPreviewImage.scrollIntoViewIfNeeded();
-      await waitUntil(()=>savedPreviewImage.evaluate(img=>img.complete&&img.naturalWidth===1),"retained Library image");
+      await waitUntil(()=>savedPreviewImage.evaluate(img=>img.complete&&img.naturalWidth===800),"retained Library image");
+      const thumbnail=await savedPreviewImage.boundingBox();
+      const second=await inline.getByRole("img",{name:"Saved image 2",exact:true}).boundingBox();
+      assert.ok(thumbnail.height<=110&&second.y===thumbnail.y&&second.x>thumbnail.x,"Large images render in one compact row");
+      const openImage=inline.getByRole("button",{name:"Open saved image 1",exact:true});
+      const viewer=page.getByRole("dialog",{name:"Image viewer",exact:true});
+      await openImage.click();
+      const enlarged=viewer.getByRole("img",{name:"Saved image 1",exact:true});
+      await waitUntil(()=>enlarged.evaluate(img=>img.complete&&img.clientHeight>200),"enlarged image");
+      await viewer.getByRole("button",{name:"Next image",exact:true}).click();
+      await viewer.getByRole("img",{name:"Saved image 2",exact:true}).waitFor();
+      await page.keyboard.press("ArrowLeft");
+      await enlarged.waitFor();
+      await page.keyboard.press("Escape");
+      await viewer.waitFor({state:"hidden"});
+      assert.ok(await openImage.evaluate(el=>el===document.activeElement),"Closing restores focus to the thumbnail");
+      const desktop=page.viewportSize();
+      await page.setViewportSize({width:390,height:740});
+      try{
+        const gallery=inline.locator(".source-images");
+        assert.ok(await gallery.evaluate(el=>el.scrollWidth>el.clientWidth),"Images scroll sideways on a narrow screen");
+        await openImage.click();
+        const viewerBox=await viewer.boundingBox();
+        assert.ok(viewerBox.x>=0&&viewerBox.x+viewerBox.width<=390&&viewerBox.height<=740);
+        await viewer.getByRole("button",{name:"Close",exact:true}).click();
+        await viewer.waitFor({state:"hidden"});
+        await openImage.click();
+        await page.mouse.click(3,3);
+        await viewer.waitFor({state:"hidden"});
+      }finally{await page.setViewportSize(desktop);}
       assert.equal(await inline.locator("blockquote").textContent(),"Original parent from another author");
       assert.equal(await inline.getByRole("button",{name:"Versions",exact:true}).count(),0);
       assert.equal(await page.locator("#library-results>section").filter({hasText:"Older versions"})

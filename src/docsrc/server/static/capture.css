@@ -548,9 +548,10 @@ button.connector-error-control:hover,button.connector-error-control:focus-visibl
 .staging-rows>.stage-card[data-candidate]>.stage-card-actions{position:sticky;bottom:env(safe-area-inset-bottom,0px);z-index:4;background:var(--surface)}
 .stage-card-actions:empty{display:none}
 .stage-card-actions button{margin:0}
-.source-images{display:flex;flex-wrap:wrap;align-items:flex-start;gap:10px;margin-block:12px}
-.source-image{max-width:100%}
-.source-image img{display:block;max-width:100%;max-height:65vh;width:auto;height:auto;border-radius:8px}
+.source-images{display:flex;align-items:flex-start;gap:8px;max-width:100%;margin-block:12px;padding:3px;overflow-x:auto;overscroll-behavior-inline:contain;scroll-snap-type:inline proximity;scroll-padding-inline:3px}
+.source-image{flex:none;max-width:100%;scroll-snap-align:start}
+.source-image-preview{display:block;width:min(164px,52vw);height:104px;padding:0;overflow:hidden;border-radius:8px;cursor:zoom-in}
+.source-image-preview img{display:block;width:100%;height:100%;object-fit:cover}
 .source-image small:not(:empty){display:block;max-width:36ch;margin-block-start:4px;color:var(--muted)}
 .audit-correction-actions{align-items:stretch}
 .audit-correction{display:flex;flex-direction:column;align-items:flex-start;justify-content:center;gap:2px;text-align:left}
@@ -661,8 +662,6 @@ button.connector-error-control:hover,button.connector-error-control:focus-visibl
 .library-tag-context{font-weight:600;overflow-wrap:anywhere;margin:0 0 12px}
 @media(max-width:900px){.library-layout[data-mode=tags]{grid-template-columns:1fr}#library-tag-browser{position:static;max-height:45vh}}
 
-#library-reindex-dialog{width:min(540px,calc(100% - 32px));max-height:calc(100dvh - 32px);overflow:auto;padding:22px;border:1px solid var(--border);border-radius:var(--radius);background:var(--surface);color:var(--text)}
-#library-reindex-dialog::backdrop{background:#15121b80}
 #library-reindex-dialog .form-grid{width:100%}
 #library-reindex-feedback:empty{display:none}
 /* Reindex review uses the same editable tag chips, with explicit diff signs. */
@@ -689,7 +688,6 @@ button.connector-error-control:hover,button.connector-error-control:focus-visibl
 #library-reindex-form>.model-catalog-help,#library-reindex-form>p{grid-column:1/-1}
 #library-reindex-form>.model-catalog-help p{margin-bottom:0}
 #library-reindex-dialog{width:min(580px,calc(100% - 32px))}
-@media(max-width:480px){#library-reindex-dialog{padding:16px}}
 
 /* One source card, with only task-specific dialogs when needed. */
 .library-card{scroll-margin-top:calc(var(--top-height) + 20px)}
@@ -697,8 +695,17 @@ button.connector-error-control:hover,button.connector-error-control:focus-visibl
 .source-card-footer{display:flex;align-items:center;flex-wrap:wrap;gap:8px 12px;width:100%;padding-top:12px;border-top:1px solid var(--border)}
 .source-card-footer button{margin:0}
 .library-card>.source-card-footer,.review-document>.source-card-footer{margin-top:12px}
-#library-action-dialog,.classification-example-dialog{width:min(640px,calc(100% - 32px));max-height:calc(100dvh - 32px);overflow:auto;padding:22px;border:1px solid var(--border);border-radius:var(--radius);background:var(--surface);color:var(--text)}
-#library-action-dialog::backdrop,.classification-example-dialog::backdrop{background:#15121b80}
+.dashboard-dialog{width:min(640px,calc(100% - 32px));max-height:calc(100dvh - 32px);overflow:auto;overscroll-behavior:contain;padding:22px;border:1px solid var(--border);border-radius:var(--radius);background:var(--surface);color:var(--text)}
+.dashboard-dialog::backdrop{background:#15121b80}
+.dashboard-dialog-wide{width:min(720px,calc(100% - 32px))}
+.dialog-close{position:sticky;inset-block-start:0;float:inline-end;z-index:2;display:grid;place-items:center;width:36px;height:36px;padding:0;margin:0 0 6px 12px;border-radius:50%;line-height:1;font-size:22px}
+.image-viewer{width:fit-content;min-width:min(320px,calc(100% - 32px));max-width:min(1120px,calc(100% - 32px));padding:16px}
+.image-viewer::backdrop{background:#0b0911cc}
+.image-viewer-frame{clear:both;text-align:center}
+.image-viewer-frame img{display:block;max-width:100%;max-height:max(40dvh,calc(100dvh - 10rem));margin:auto;object-fit:contain}
+.image-viewer-navigation{display:flex;justify-content:center;align-items:center;flex-wrap:wrap;gap:8px 12px;margin-top:12px}
+.image-viewer-navigation [role=status]{min-width:5ch;text-align:center;color:var(--muted);font-variant-numeric:tabular-nums}
+@media(max-width:480px){.dashboard-dialog{padding:16px}}
 #library-action-dialog .form-grid{width:100%}
 #library-action-dialog .library-action-feedback{grid-column:1/-1}
 #library-action-dialog .library-action-feedback:empty{display:none}
@@ -741,11 +748,9 @@ label.classifier-check{display:flex;flex-direction:row;align-items:center;justif
 .classifier-example{padding:8px 0;border-bottom:1px solid var(--border)}
 .classifier-criteria{display:grid;gap:12px;min-width:0}
 .classifier-examples-section{min-width:0;padding:8px 0}
-.classification-example-dialog{width:min(720px,calc(100% - 32px))}
 .classification-example-results{max-height:52vh;overflow:auto;min-width:0;overscroll-behavior:contain}
-.classification-example-dialog .toolbar{flex-wrap:wrap}
-.classification-example-dialog button[aria-pressed="true"]{border-color:var(--accent)}
-.classification-example-dialog form[hidden]{display:none}
+.dashboard-dialog-wide .toolbar{flex-wrap:wrap}
+.dashboard-dialog-wide button[aria-pressed="true"]{border-color:var(--accent)}
 .rubric-example-choice{padding:8px 0;border-bottom:1px solid var(--border);overflow-wrap:anywhere}
 .rubric-example-choice .staged-tweet-text{white-space:pre-wrap}
 .rubric-example-choice:last-child{border-bottom:0}
@@ -1070,7 +1075,6 @@ select option:disabled{color:var(--muted)}
 .collection-split-step>h4{margin:0 0 8px}
 .collection-split-step>p{margin:0 0 12px}
 .collection-split-footer{position:sticky;bottom:0;z-index:1;padding:8px 0;background:var(--surface)}
-.collection-split-footer .panel-actions{margin-top:0}
 #collection-split-status{margin:0 0 6px}
 #collection-split-status:empty{margin:0}
 #collection-split-dialog fieldset{display:grid;gap:6px;border:1px solid var(--border);border-radius:6px}
