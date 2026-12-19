@@ -39,7 +39,7 @@ from docsrc.core.io_steps import IO, run_inline
 from docsrc.core.library import Library, packet_fingerprint
 from docsrc.core.models import AcquisitionRequest, AdmissionPolicy, DocumentPacket, DocumentIdentity, fingerprint
 from docsrc.core.prepared import encode_packets, encode_request, decode_packet, decode_request
-from docsrc.core.retention import identity_digest
+from docsrc.core.retention import identity_digest, request_revoked, require_no_deletion
 from .base import Discovery, Fetcher, PollContext, PollLimits, PollResult, PollBudgetExceeded, ScheduleDefinition, SourceConnector, scoped_fetch
 from .http_diagnostics import current_http_reference, http_failure, http_failure_cutoff
 from .reddit import RedditSettings, retry_reset_seconds
@@ -487,6 +487,12 @@ class Lease:
     monitoring_reason: str | None = None
 
 
+def suppressed_entry(entry: dict) -> dict:
+    """Keep only the bookkeeping needed to settle a suppressed revision."""
+    fields=("item_key","binding","request_id","admission","observed_at","post_type","source_key")
+    return {"kind":"suppressed",**{key:entry[key] for key in fields if key in entry}}
+
+
 def recover_batches(library: Library) -> None:
     """Only remove scratch explicitly allocated by a durable intent.
 
@@ -581,7 +587,7 @@ class Scheduler:
                 if definition["kind"]=="youtube":
                     progress["pending_items"]=[{"title":entry["metadata"]["title"],
                         "url":"https://www.youtube.com/watch?v="+entry["identity"]["external_id"]}
-                        for entry in plan["items"] if entry["item_key"] not in settled]
+                        for entry in plan["items"] if entry["item_key"] not in settled and entry["kind"]!="suppressed"]
             progress.update(completed=sum(counts.values()),total=len(keys)+plan["replayed"],counts=dict(counts),author_key=plan.get("author"))
         classification,author_classification=classifier.source_counts(self.db,row["collection"],"connector-"+row["generation"])
         acceptance,author_acceptance,archived,author_archived=_acceptance(
@@ -1070,7 +1076,10 @@ class Scheduler:
                 raise Conflict("finish the existing save intent first")
             if stage and stage["state"] not in {"inbox","filtered","promoted","discarded"}:
                 raise Conflict("finish the existing review first")
-            disposition=request["status"] if request else ({"inbox":"staged"}.get(stage["state"],stage["state"]) if stage else "discarded")
+            if entry["kind"]=="suppressed":
+                disposition="suppressed"
+            else:
+                disposition=request["status"] if request else ({"inbox":"staged"}.get(stage["state"],stage["state"]) if stage else "discarded")
             entries.append((instance_id,entry["item_key"],entry["binding"],entry["request_id"],
                             entry["admission"],disposition,entry["observed_at"],entry.get("post_type"),entry.get("source_key")))
         accounting=None
@@ -1308,6 +1317,8 @@ class Scheduler:
 
     def _freeze(self,lease: Lease,result: PollResult,*,classification: tuple[int,ClassifierSettings]|None=None) -> dict:
         self._fence(lease)
+        collection=lease.definition.collection
+        require_no_deletion(self.db,collection)
         if (result.coverage not in {"complete_window","provider_window","continuation"}
                 or len(result.items)>lease.definition.budget.items):
             raise ValueError("invalid connector result")
@@ -1362,7 +1373,6 @@ class Scheduler:
             origin={"discovery_context":item.discovery_context} if item.discovery_context else {}
             policy_snapshot={"policy":policy.model_dump(mode="json"),"monitoring_reason":lease.monitoring_reason if lease.monitoring_reason is not None else item.monitoring_reason,**origin}
             policy_key=fingerprint(policy_snapshot)
-            policies.setdefault(policy_key,policy_snapshot)
             # Provider-derived labels are prospective intake metadata, not a
             # change to previously observed immutable provider revisions.
             value=item.input
@@ -1373,18 +1383,11 @@ class Scheduler:
                     value=replace(value,metadata=replace(value.metadata,tags=(*value.metadata.tags,*item.intake_tags)))
                 else:
                     value=replace(value,tags=(*value.tags,*item.intake_tags))
-            if isinstance(value,DocumentPacket):
-                plan,parts=encode_packets((value,))
-                payload={"kind":"packet","packet":plan[0]}
-            else:
+            if isinstance(value,AcquisitionRequest):
                 profile=validate_request(value)
-                # Automatic recurring retrieval is a bounded URL acquisition,
-                # never local files, paid vision or nested multi-output feeds.
+                # Automatic retrieval only accepts single-output URL requests.
                 if value.file is not None or value.vision_model is not None or profile in MULTI_PROFILES:
                     raise ValueError("unsupported recurring locator acquisition profile")
-                plan,parts=encode_request(value)
-                payload={"kind":"request","request":plan}
-            blobs.update(parts)
             # Keep the same item key and frozen request IDs on retries.
             # New author-scoped receipts retain attribution without another table.
             prefix="poll-"+(lease.author_key.rsplit("/",1)[-1]+"-" if lease.author_key and lease.definition.kind not in ws.FEED_KINDS else "")
@@ -1394,7 +1397,7 @@ class Scheduler:
                 from .youtube import retry_attempt
                 attempt=retry_attempt(lease.cursor,item.provider_item_id)
             request_key=[lease.generation,key] if not attempt else [lease.generation,key,"caption_retry",attempt]
-            entries.append({"item_key":key,"binding":binding,
+            entry={"item_key":key,"binding":binding,
                             "request_id":prefix+fingerprint(request_key),
                             "identity":asdict(item.identity),"admission":admission.value,
                             "author_key":item.author_key if lease.definition.kind in ws.FEED_KINDS else item.author_key or lease.author_key,"post_type":item.post_type,
@@ -1402,7 +1405,20 @@ class Scheduler:
                                lease.definition.kind=="reddit" else {}),"metadata":asdict(item.intake_metadata or item.metadata),
                             "policy_key":policy_key,"observed_at":_stamp(item.observed_at),
                             **({"reply_criteria":account.reply_criteria} if lease.definition.kind=="twitter" and item.post_type=="reply" else {}),
-                            **origin,**payload})
+                            **origin}
+            if (request_revoked(self.db,"connector-"+lease.generation,collection,entry["request_id"])
+                    or self._suppressed(collection,entry,value)):
+                entries.append(suppressed_entry(entry))
+                continue
+            if isinstance(value,DocumentPacket):
+                plan,parts=encode_packets((value,))
+                payload={"kind":"packet","packet":plan[0]}
+            else:
+                plan,parts=encode_request(value)
+                payload={"kind":"request","request":plan}
+            blobs.update(parts)
+            policies.setdefault(policy_key,policy_snapshot)
+            entries.append({**entry,**payload})
         size=sum(map(len,blobs.values()))
         plan={"items":entries,"cursor":result.next_cursor,"coverage":result.coverage,"replayed":replayed,
               "classifier":{"revision":revision,"config":classification_config.model_dump(mode="json")},
@@ -1452,10 +1468,7 @@ class Scheduler:
                             (lease.instance_id,))
         return plan
 
-    def _suppressed(self,collection: str,actor: Actor,entry: dict,value) -> bool:
-        if self.db.execute("SELECT 1 FROM revoked_requests WHERE actor=? AND collection=? AND id=?",
-                           (actor.id,collection,entry["request_id"])).fetchone():
-            return True
+    def _suppressed(self,collection: str,entry: dict,value: DocumentPacket | AcquisitionRequest) -> bool:
         identities=[DocumentIdentity(**entry["identity"])]
         if isinstance(value,AcquisitionRequest):
             hint=acquisition_identity(value)
@@ -1465,6 +1478,8 @@ class Scheduler:
             if cache and self.db.execute("SELECT 1 FROM suppressed_acquisitions WHERE collection=? AND cache_key=?",
                                          (collection,cache)).fetchone():
                 return True
+        else:
+            identities.append(value.identity)
         for identity in identities:
             if self.db.execute("SELECT 1 FROM suppressed_identities WHERE collection=? AND digest=?",
                                (collection,identity_digest(identity))).fetchone():
@@ -1490,6 +1505,8 @@ class Scheduler:
         deferred=[]
         def load(entry):
             return decode_packet(work,entry["packet"]) if entry["kind"]=="packet" else decode_request(work,entry["request"])
+        def removed(entry):
+            return entry["kind"]=="suppressed" or request_revoked(self.db,actor.id,collection,entry["request_id"])
         # Exclude replays and suppressed identities before any hosted egress.
         # Only this page's bounded exact representations are assessed.
         if "classifier" in plan:
@@ -1498,12 +1515,13 @@ class Scheduler:
                 if self.db.execute("SELECT 1 FROM connector_items WHERE instance_id=? AND item_key=?",
                                    (lease.instance_id,entry["item_key"])).fetchone():
                     continue
-                if not self._suppressed(collection,actor,entry,load(entry)):
+                if not removed(entry) and not self._suppressed(collection,entry,load(entry)):
                     eligible.append(entry)
             yield from classifier.assess_steps(self.library,collection,actor.id,plan,eligible,
                 load=load,fence=lambda:self._fence(lease),clock=self.clock)
         for entry in plan["items"]:
             self._fence(lease)
+            require_no_deletion(self.db,collection)
             prior=self.db.execute("SELECT binding,disposition FROM connector_items WHERE instance_id=? AND item_key=?",
                                   (lease.instance_id,entry["item_key"])).fetchone()
             if prior:
@@ -1511,11 +1529,10 @@ class Scheduler:
                     raise Conflict("frozen connector binding changed")
                 counts[prior["disposition"]]+=1
                 continue
-            value=load(entry)
             candidate_id=None
             ledger_request_id=entry["request_id"]
             actual_admission=AdmissionPolicy(entry["admission"])
-            if self._suppressed(collection,actor,entry,value):
+            if removed(entry) or self._suppressed(collection,entry,value:=load(entry)):
                 disposition="suppressed"
             else:
                 assessment=classifier.decision(self.db,collection,actor.id,entry,plan)
@@ -1563,7 +1580,9 @@ class Scheduler:
                                     pass
                             row=staging._row(collection,candidate_id)
                             packets=staging._packets(row) if row["retrieval"]=="ready" else ()
-                    if packets:
+                    if removed(entry):
+                        disposition="suppressed"
+                    elif packets:
                         self._fence(lease)
                         try:
                             classifier.admit_automatic_delivery(self.library,actor,collection,entry["request_id"],
@@ -1593,29 +1612,33 @@ class Scheduler:
                                 allow_staged_revisions=True,
                                 **({"tweet_transport":self._live_tweet_transport(lease,mutate)}
                                    if lease.definition.kind=="twitter" else {}))
-                        except (NoCaptionTrack, YouTubeReplayPending, YouTubeAcquisitionError) as exc:
-                            if (lease.definition.kind!="youtube" or not isinstance(value,AcquisitionRequest)
+                        except (CoreError, NoCaptionTrack) as exc:
+                            if removed(entry):
+                                receipt=None
+                            elif (not isinstance(exc,(NoCaptionTrack,YouTubeReplayPending,YouTubeAcquisitionError))
+                                    or lease.definition.kind!="youtube" or not isinstance(value,AcquisitionRequest)
                                     or isinstance(exc,YouTubeAcquisitionError) and not exc.item_unavailable):
                                 raise
-                            self._fence(lease)
-                            from .youtube import defer_acquisition, YouTubeSettings
-                            config=YouTubeSettings.model_validate(lease.definition.settings)
-                            if not isinstance(exc,YouTubeAcquisitionError) and defer_acquisition(plan["cursor"],lease.cursor,entry["identity"]["external_id"],
-                                    value,_parse(entry["observed_at"]),entry["metadata"].get("published_at"),self.clock(),
-                                    replay=isinstance(exc,YouTubeReplayPending),
-                                    caption_delay_seconds=config.caption_delay_seconds):
-                                deferred.append(entry["request_id"])
-                                counts["deferred"]+=1
-                                continue
-                            retry_id=entry["request_id"][:-64]+fingerprint([entry["request_id"],"missing_caption_retry"])
-                            receipt=Staging(self.library).retain_failed(actor,collection,entry["request_id"],value,retry_request_id=retry_id)
-                            if receipt is None:
-                                raise
-                            ledger_request_id=receipt.request_id
-                    disposition=receipt.status
+                            else:
+                                self._fence(lease)
+                                from .youtube import defer_acquisition, YouTubeSettings
+                                config=YouTubeSettings.model_validate(lease.definition.settings)
+                                if not isinstance(exc,YouTubeAcquisitionError) and defer_acquisition(plan["cursor"],lease.cursor,entry["identity"]["external_id"],
+                                        value,_parse(entry["observed_at"]),entry["metadata"].get("published_at"),self.clock(),
+                                        replay=isinstance(exc,YouTubeReplayPending),
+                                        caption_delay_seconds=config.caption_delay_seconds):
+                                    deferred.append(entry["request_id"])
+                                    counts["deferred"]+=1
+                                    continue
+                                retry_id=entry["request_id"][:-64]+fingerprint([entry["request_id"],"missing_caption_retry"])
+                                receipt=Staging(self.library).retain_failed(actor,collection,entry["request_id"],value,retry_request_id=retry_id)
+                                if receipt is None:
+                                    raise
+                                ledger_request_id=receipt.request_id
+                    disposition=receipt.status if receipt else "suppressed"
                 if disposition=="forwarded":
                     disposition="transient"
-                if disposition not in {"saved","duplicate","staged","filtered","promoted","discarded","transient"}:
+                if disposition not in {"saved","duplicate","staged","filtered","promoted","discarded","suppressed","transient"}:
                     raise CoreError("connector item has not reached a durable disposition")
             # Once a shared core receipt exists, its stable request key makes
             # this small bookkeeping transaction replayable after a crash.
@@ -1640,6 +1663,7 @@ class Scheduler:
                           else lease.definition.interval_seconds)
         with self.db:
             self._fence(lease)
+            require_no_deletion(self.db,collection)
             accounting=_poll_counts(self._row(lease.instance_id)["counts"])
             for request_id in deferred:
                 if "classifier" in plan:

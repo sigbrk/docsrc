@@ -63,6 +63,8 @@ Reuse the installed Codex CLI and its configured model/provider/authentication/e
 
 ## Library batch deletion
 
+Library delete and withdrawal must remain available during background provider I/O and while a connector page is pending. Use the existing writer and fence exact overlapping inputs. A deletion must preserve unrelated work and remove matching pending content without requiring the operator to finish a poll.
+
 Owner-approved multi-selection and a cancelable undo window use the existing exact deletion plan and durable single-source purge, not a weaker delete route. Bind the selected current versions and complete per-source plans before mutation. Preserve other owners and collections, and stop with truthful partial results on interruption. No new schema or destructive background operation. Dashboard routine deletion and discard immediately offer a 30-second Undo window before submitting the exact fenced mutation. Persist pending server-bound Undo actions in one tab session-storage queue with their installation, collection, exact mutation inputs/fences and deadlines; reload must restore their notifications, hidden rows and remaining undo windows. Closing the tab discards unsent work; unsaved local drafts remain in-memory. Show honest partial failures, continue independent batch items, and never silently revive a confirmed discard on a failed or superseded refresh.
 
 ## Dashboard button and tag-review conventions

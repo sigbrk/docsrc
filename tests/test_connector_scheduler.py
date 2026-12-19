@@ -16,11 +16,11 @@ from urllib.error import HTTPError
 from docsrc.connectors.base import Config, Discovery, PollResult, ScheduleDefinition
 from docsrc.connectors.registry import CONNECTORS
 from docsrc.connectors.scheduler import Scheduler, LeaseLost
-from docsrc.core.commands import Actor, Conflict, CoreError, LOCAL_OWNER, ReviewCommand
-from docsrc.core.deletion import delete, plan_delete
+from docsrc.core.commands import Actor, Conflict, CoreError, IntakeRequest, LOCAL_OWNER, ReviewCommand
+from docsrc.core.deletion import delete, delete_batch, plan_delete, plan_batch_delete
 from docsrc.core.installation import initialize, open_installation
 from docsrc.core.library import Library
-from docsrc.core.models import AdmissionPolicy, Artifact, DocumentMetadata, DocumentPacket, Provenance, DocumentIdentity
+from docsrc.core.models import AcquisitionRequest, AdmissionPolicy, Artifact, DocumentMetadata, DocumentPacket, Provenance, DocumentIdentity
 from docsrc.core.staging import Staging
 from test_connectors import FEED, XML
 
@@ -708,7 +708,8 @@ class SchedulerTest(unittest.TestCase):
             self.assertIsNotNone(result["last_success"])
 
     def test_recovery_between_shared_save_and_checkpoint_and_delete_suppression(self):
-        adapter=FixtureAdapter()
+        adapter=FixtureAdapter(lambda c,x:PollResult((discovery(x,"one"),discovery(x,"two")),
+                                                      {"opaque":"next"},"complete_window"))
         with open_installation(self.state) as (i,db):
             lib=Library(i,db);scheduler=self.scheduler(lib,adapter)
             definition=self.fixture(admission_default=AdmissionPolicy.AUTO_SAVE)
@@ -723,23 +724,93 @@ class SchedulerTest(unittest.TestCase):
             self.assertEqual(len(lib.list(LOCAL_OWNER)),1)
             saved=lib.list(LOCAL_OWNER)[0]
             self.assertEqual(db.execute("SELECT count(*) FROM connector_items").fetchone()[0],0)
-            self.assertFalse(plan_delete(lib,LOCAL_OWNER,saved["document_id"])["can_delete"])
+            batch=db.execute("SELECT * FROM connector_batches").fetchone()
+            directory=i.work/batch["work_id"]
+            before=json.loads(batch["plan"])
+            self.assertEqual(len(list(directory.iterdir())),1)  # Same bytes in both packets.
+            plan=plan_delete(lib,LOCAL_OWNER,saved["document_id"])
+            self.assertTrue(plan["can_delete"],plan["blockers"])
+            delete(lib,LOCAL_OWNER,saved["document_id"],plan["digest"])
+            row=db.execute("SELECT * FROM connector_batches").fetchone()
+            after=json.loads(row["plan"])
+            self.assertEqual(after["items"][0]["kind"],"suppressed")
+            self.assertNotIn("metadata",after["items"][0])
+            self.assertEqual(after["items"][1],before["items"][1])
+            self.assertEqual(row["size"],batch["size"])
+            self.assertEqual(len(list(directory.iterdir())),1)
         self.now+=timedelta(seconds=601)
         with open_installation(self.state) as (i,db):
             lib=Library(i,db);scheduler=self.scheduler(lib,FixtureAdapter(lambda *_: (_ for _ in ()).throw(AssertionError("must not fetch"))))
             result=scheduler.poll(LOCAL_OWNER,"reference-fixture")
             self.assertIsNone(result["error_code"])
             self.assertEqual(len(lib.list(LOCAL_OWNER)),1)
+            self.assertEqual(lib.list(LOCAL_OWNER)[0]["external_id"],"two")
             self.assertEqual(db.execute("SELECT count(*) FROM versions").fetchone()[0],1)
-            plan=plan_delete(lib,LOCAL_OWNER,saved["document_id"])
-            self.assertTrue(plan["can_delete"],plan["blockers"])
-            delete(lib,LOCAL_OWNER,saved["document_id"],plan["digest"])
+            self.assertEqual(result["counts"],{"replayed":0,"suppressed":1,"saved":1})
             revised=FixtureAdapter(lambda c,x:PollResult((discovery(x,revision="2",text="Updated provider content"),),
                                                         {"opaque":"next"},"complete_window"))
             result=self.scheduler(lib,revised).poll(LOCAL_OWNER,"reference-fixture")
             self.assertIsNone(result["error_code"])
             self.assertEqual(result["counts"],{"replayed":0,"suppressed":1})
-            self.assertEqual(lib.list(LOCAL_OWNER),[])
+            self.assertEqual([row["external_id"] for row in lib.list(LOCAL_OWNER)],["two"])
+
+    def test_batch_delete_during_a_blocked_poll_keeps_unrelated_inputs_and_cursor(self):
+        def discover(_,context):
+            return PollResult((discovery(context,"one",text="common"),
+                               discovery(context,"two",text="common"),
+                               discovery(context,"three",text="still pending")),
+                              {"page":1},"complete_window")
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            adapter=FixtureAdapter(discover)
+            scheduler=self.scheduler(lib,adapter)
+            scheduler.configure(LOCAL_OWNER,self.fixture())
+            Staging(lib).configure_limits(LOCAL_OWNER,"reference",max_items=1,max_bytes=1024*1024,overflow="reject")
+            waiting=scheduler.poll(LOCAL_OWNER,"reference-fixture")
+            self.assertTrue(waiting["pending_batch"])
+            context=adapter.calls[0]
+            packets=(*discover(None,context).items[:2],discovery(context,"unrelated"))
+            saved=[lib.save(LOCAL_OWNER,IntakeRequest("saved-"+item.provider_item_id,"reference",
+                AdmissionPolicy.AUTO_SAVE,item.input)) for item in packets]
+            selection=tuple((receipt.document_id,receipt.version_id) for receipt in reversed(saved))
+            preview=plan_batch_delete(lib,LOCAL_OWNER,selection)
+            self.assertTrue(preview["can_delete"],preview)
+            work_files=[entry for entry in preview["files"] if entry["path"].startswith("work/")]
+            self.assertEqual([entry["action"] for entry in work_files],["delete"])
+            deleted=delete_batch(lib,LOCAL_OWNER,selection,preview["digest"])
+            self.assertEqual(deleted["status"],"completed",deleted)
+            self.assertFalse((i.state/work_files[0]["path"]).exists())
+            self.assertIsNone(db.execute("SELECT cursor FROM connector_runtime").fetchone()[0])
+            Staging(lib).configure_limits(LOCAL_OWNER,"reference",max_items=10,max_bytes=1024*1024)
+            resumed=scheduler.poll(LOCAL_OWNER,"reference-fixture")
+            self.assertIsNone(resumed["error_code"],resumed)
+            self.assertEqual(resumed["counts"],{"replayed":0,"staged":2,"suppressed":1})
+            self.assertEqual(json.loads(db.execute("SELECT cursor FROM connector_runtime").fetchone()[0]),{"page":1})
+
+    def test_delete_during_connector_retrieval_fences_the_save(self):
+        url="https://example.org/article"
+        identity=DocumentIdentity("web",url)
+        def discover(_,context):
+            item=replace(discovery(context),identity=identity,input=AcquisitionRequest(url))
+            return PollResult((item,discovery(context,"next")),{"page":1},"complete_window")
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            scheduler=self.scheduler(lib,FixtureAdapter(discover))
+            scheduler.configure(LOCAL_OWNER,self.fixture(admission_default=AdmissionPolicy.AUTO_SAVE))
+            poll=scheduler.poll_steps(LOCAL_OWNER,"reference-fixture")
+            page=next(poll).work()
+            packet=DocumentPacket(identity,DocumentMetadata("Article",source_url=url),b"Fixture text",(),
+                                  "full_text",Provenance("fixture",self.now))
+            saved=lib.save(LOCAL_OWNER,IntakeRequest("prior-article","reference",AdmissionPolicy.AUTO_SAVE,packet))
+            poll.send(page)  # The producer is waiting off the writer.
+            plan=plan_delete(lib,LOCAL_OWNER,saved.document_id)
+            self.assertTrue(plan["can_delete"],plan["blockers"])
+            delete(lib,LOCAL_OWNER,saved.document_id,plan["digest"])
+            with self.assertRaises(StopIteration) as done:
+                poll.send(packet)
+            self.assertIsNone(done.exception.value["error_code"])
+            self.assertEqual(done.exception.value["counts"],{"replayed":0,"suppressed":1,"saved":1})
+            self.assertEqual([row["external_id"] for row in lib.list(LOCAL_OWNER)],["next"])
 
     def test_discard_pending_is_explicit_and_preserves_accepted_items(self):
         adapter=FixtureAdapter(lambda c,x:PollResult((discovery(x,"one"),discovery(x,"two")),{"page":1},"complete_window"))

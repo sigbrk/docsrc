@@ -14,6 +14,7 @@ from docsrc.core.admission_policy import (
     SourcePolicy, ResolvedSourcePolicy, Example, Thresholds, disposition, legacy_override, uncertain,
 )
 from docsrc.core.commands import LOCAL_OWNER, Actor, Conflict, CoreError, ReviewCommand, IntakeRequest
+from docsrc.core.deletion import delete_batch, plan_batch_delete
 from docsrc.core.installation import open_installation
 from docsrc.core.library import Library
 from docsrc.core.models import AdmissionPolicy
@@ -178,6 +179,32 @@ class AdmissionIntegrationTest(unittest.TestCase):
         return FixtureAdapter(lambda _,ctx:PollResult(tuple(
             replace(discovery(ctx,key,text=text+" "+key),resolved_policy=ctx.policy,author_key="fixture-author")
             for key in keys),{"opaque":[1]},"complete_window"))
+
+    def test_delete_during_inference_cannot_restore_deleted_inputs_or_audit(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            self.configured(lib,batch_size=2)
+            adapter=self.adapter()
+            scheduler=self.scheduler(lib,adapter)
+            scheduler.configure(LOCAL_OWNER,self.fixture())
+            poll=scheduler.poll_steps(LOCAL_OWNER,"reference-fixture")
+            discovery_result=next(poll).work()
+            removed=[lib.save(LOCAL_OWNER,IntakeRequest("prior-"+item.provider_item_id,
+                     "reference",AdmissionPolicy.AUTO_SAVE,item.input))
+                     for item in (discovery_result.items[0],discovery_result.items[2])]
+            inference=poll.send(discovery_result)
+            selection=tuple((receipt.document_id,receipt.version_id) for receipt in removed)
+            plan=plan_batch_delete(lib,LOCAL_OWNER,selection)
+            self.assertTrue(plan["can_delete"],plan)
+            self.assertEqual(delete_batch(lib,LOCAL_OWNER,selection,plan["digest"])["status"],"completed")
+            with patch.object(classifier,"infer",return_value=result(assessment(0),assessment(1))) as provider:
+                with self.assertRaises(StopIteration) as done:
+                    poll.send(inference.work())
+            self.assertEqual(provider.call_count,1)
+            self.assertEqual(done.exception.value["counts"],{"replayed":0,"suppressed":2,"saved":1})
+            self.assertEqual([row["external_id"] for row in lib.list(LOCAL_OWNER)],["two"])
+            self.assertEqual(db.execute("SELECT count(*) FROM admission_decisions").fetchone()[0],1)
+            self.assertEqual(db.execute("SELECT count(*) FROM admission_audit").fetchone()[0],1)
 
     def test_frozen_inference_receives_all_three_rubric_scopes(self):
         with open_installation(self.state) as (i,db):

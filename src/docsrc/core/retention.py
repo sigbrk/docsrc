@@ -38,9 +38,13 @@ def require_identity(db: sqlite3.Connection, collection: str, identity: Document
     return deleted
 
 
+def request_revoked(db: sqlite3.Connection, actor: str, collection: str, request_id: str) -> bool:
+    return db.execute("SELECT 1 FROM revoked_requests WHERE actor=? AND collection=? AND id=?",
+                      (actor,collection,request_id)).fetchone() is not None
+
+
 def require_request(db: sqlite3.Connection, actor: str, collection: str, request_id: str) -> None:
-    if db.execute("SELECT 1 FROM revoked_requests WHERE actor=? AND collection=? AND id=?",
-                  (actor,collection,request_id)).fetchone():
+    if request_revoked(db,actor,collection,request_id):
         raise Conflict("request was revoked by source deletion")
 
 

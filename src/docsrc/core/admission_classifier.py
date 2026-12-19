@@ -24,7 +24,7 @@ from .collections import require_collection_writable
 from .commands import Actor,Conflict,CoreError,IntegrityError
 from .io_steps import IO
 from .models import AcquisitionRequest,DocumentPacket,DocumentIdentity,fingerprint
-from .retention import identity_digest
+from .retention import identity_digest, request_revoked
 from .semantic_provider import Inference,ProviderError,infer
 
 MAX_SETTINGS_BYTES=65536
@@ -1118,13 +1118,15 @@ def assess_steps(library,collection: str,principal: str,plan: dict,entries: list
 
     def members(batch):
         for entry,_,_,_ in batch:
-            yield from groups[entry["request_id"]]
+            for item in groups[entry["request_id"]]:
+                if not request_revoked(db,principal,collection,item[0]["request_id"]):
+                    yield item
 
     def finish_group(item,judgment,now,*,error=None,stale=False,reused_from=None):
         representative=item[0]["request_id"]
         key=contexts[representative][3]
         original=reused_from or (principal,representative)
-        for entry,policy,reason,evidence in groups[representative]:
+        for entry,policy,reason,evidence in members([item]):
             _finish(db,collection,principal,entry,policy,config,now,judgment,error,stale=stale)
             if judgment is not None:
                 outcome=disposition(policy,judgment.effective(config.thresholds),stale=stale)
@@ -1142,6 +1144,7 @@ def assess_steps(library,collection: str,principal: str,plan: dict,entries: list
 
     while pending:
         fence()
+        pending=[item for item in pending if any(members([item]))]
         current,_=settings(db,collection)
         if current!=revision:
             for entry,policy,reason,_ in members(pending):
