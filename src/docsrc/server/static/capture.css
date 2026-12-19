@@ -9,6 +9,31 @@
   --dashboard-meta-size:.93rem;
   --dashboard-reading-size:1.125rem;
 }
+:root[data-theme="terminal"]{
+  color-scheme:dark;
+  --bg:#151412; --sidebar:#1a1815; --surface:#211e1a; --surface-2:#191714; --surface-3:#302a23;
+  --text:#eee9df; --muted:#b9afa0; --border:#51483c; --border-strong:#81725f;
+  --accent:#e9b568; --accent-hover:#f5c789; --accent-ink:#20160d; --accent-soft:#382b1d;
+  --good:#94c8a6; --good-soft:#202e24; --warn:#f0c28a; --warn-soft:#392a19;
+  --danger:#f2aaa1; --danger-soft:#392422; --info:#a2c7ed; --info-soft:#222e3c;
+  --focus-ring:2px solid var(--accent); --control-radius:5px; --radius:8px; --shadow:none;
+  --terminal-font:ui-monospace,"Cascadia Mono","SFMono-Regular",Consolas,"Liberation Mono",monospace;
+}
+:root[data-theme="terminal"] :is(h2,.panel-heading h3,.brand strong,.nav-group,#dashboard-nav button,#dashboard-shortcuts button,
+  #section-picker,.overview-periods button,.index-nav button,.stage-tabs button,.count-strip strong,.metric-value,.meter strong,
+  .nav-count,.overview-chart-axis,.overview-chart-scale,time,#installation-paths dd){
+  font-family:var(--terminal-font);
+  letter-spacing:0;
+}
+:root[data-theme="terminal"] :is(.dashboard-page>h2,.page-heading h2){color:var(--accent)}
+:root[data-theme="terminal"] .nav-group{letter-spacing:.06em;text-transform:uppercase}
+:root[data-theme="terminal"] .brand-icon{background:var(--accent-soft);color:var(--accent);border-radius:var(--control-radius)}
+:root[data-theme="terminal"] :is(#dashboard-nav button:not([aria-current]),.index-nav button,.stage-tabs button){border-color:var(--border-strong)}
+:root[data-theme="terminal"] :is(input,textarea){caret-color:var(--accent)}
+:root[data-theme="terminal"] ::selection{background:#285184;color:var(--text)}
+@media(max-width:600px){
+  :root[data-theme="terminal"] .stage-tabs button{padding-inline:6px}
+}
 #notice,#undo-actions,#operation-notices{overflow-anchor:none}
 main{min-height:100vh}
 h1,h2,h3,h4,p{margin-top:0}
