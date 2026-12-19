@@ -174,7 +174,11 @@ class RedditSchedulerTest(unittest.TestCase):
                 scheduler = Scheduler(lib, get=provider, clock=lambda: clock)
                 second = scheduler.poll(LOCAL_OWNER, cid, author_url=author)
                 self.assertEqual(second["coverage"], "provider_window", second.get("error_detail"))
-                self.assertEqual(len(Staging(lib).list(LOCAL_OWNER)["items"]), 2)
+                staged = Staging(lib).list(LOCAL_OWNER)["items"]
+                self.assertEqual(len(staged), 2)
+                self.assertTrue(all(item["preference_sources"] == [{
+                    "generation": configured["generation"], "kind": "reddit", "author_key": author,
+                }] for item in staged))
 
                 provider.posts = [post("first", score=9), post("delayed", 10)]
                 clock += timedelta(minutes=15)

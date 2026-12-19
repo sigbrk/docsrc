@@ -1559,7 +1559,7 @@ def candidate_preference_sources(db,collection: str,candidate: str) -> list[dict
         WHERE r.collection=? AND r.candidate_id=?
         ORDER BY i.generation,d.author_key""",(collection,candidate))
     return [_preference_source(row) for row in rows if row["kind"]=="pubmed" or
-            row["kind"] in {"rss", "substack"} and row["source_key"] or row["kind"]=="twitter" and row["author_key"]]
+            row["kind"] in {"rss", "substack"} and row["source_key"] or row["kind"] in {"twitter", "reddit"} and row["author_key"]]
 
 
 def audit_preference_sources(db,collection: str,actor: str,request_id: str) -> list[dict]:
@@ -1571,7 +1571,7 @@ def audit_preference_sources(db,collection: str,actor: str,request_id: str) -> l
         LEFT JOIN connector_items ci ON ci.instance_id=i.id AND ci.request_id=d.request_id
         WHERE d.collection=? AND d.actor=? AND d.request_id=?""",(collection,actor,request_id)).fetchone()
     if row:
-        return [_preference_source(row)] if row["kind"]=="pubmed" or row["kind"] in {"rss", "substack"} and row["source_key"] or row["kind"]=="twitter" and row["author_key"] else []
+        return [_preference_source(row)] if row["kind"]=="pubmed" or row["kind"] in {"rss", "substack"} and row["source_key"] or row["kind"] in {"twitter", "reddit"} and row["author_key"] else []
     original=db.execute("""SELECT candidate_id FROM stage_requests
         WHERE collection=? AND actor=? AND id=?""",(collection,actor,request_id)).fetchone()
     return candidate_preference_sources(db,collection,original["candidate_id"]) if original else []

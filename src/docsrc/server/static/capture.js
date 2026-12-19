@@ -5609,12 +5609,12 @@ function sourcePreferenceState(status,target){
   if(!defaults)throw Error("Collection policy is unavailable.");
   let parent=connectorPolicy(definition,defaults);
   let source=null,stats=null,override,label,scope;
-  if(target.kind==="twitter"){
+  if(target.kind==="twitter"||target.kind==="reddit"){
     source=settings.accounts.find(a=>a.author_url.toLowerCase()===target.author_key?.toLowerCase());
     if(!source)return null;
     stats=item.authors?.find(a=>a.author_url.toLowerCase()===source.author_url.toLowerCase());
     override=source.policy??legacySourcePolicy(source.admission);
-    label="@"+source.author_url.split("/").pop();scope="X author";
+    label=connectorHandle(source);scope=target.kind==="reddit"?"Reddit account":"X author";
   }else if(isFeedKind(target.kind)){
     source=settings.feeds.find(f=>f.endpoint===target.source_key);
     if(!source)return null;
@@ -5775,7 +5775,7 @@ function renderSourceMenu(open,states,selected=states.length===1?0:null){
   if(state.stats?.acceptance){
     const stats=append(menu,"dl","");stats.className="source-preference-stats";
     for(const [label,value] of [["Accepted",state.stats.acceptance],["Posts",state.stats.acceptance.by_post_type?.post],
-      ["Replies",state.stats.acceptance.by_post_type?.reply]])if(value){
+      [state.target.kind==="reddit"?"Comments":"Replies",state.stats.acceptance.by_post_type?.reply]])if(value){
       append(stats,"dt",label);append(stats,"dd",sourceRate(value));
     }
     stats.title="Accepted / discovered; includes items awaiting review in the denominator.";
@@ -5805,10 +5805,10 @@ function renderSourceMenu(open,states,selected=states.length===1?0:null){
   action(delivery,state.policy.delivery_enabled?"Disable automatic delivery":"Enable automatic delivery","delivery_enabled",!state.policy.delivery_enabled);
   if(state.source){
     const monitoring=group("Monitoring",state.source.enabled===false?"Paused":"Enabled");
-    action(monitoring,(state.source.enabled===false?"Resume ":"Pause ")+(isFeedKind(state.target.kind)?"feed":"author"),"enabled",state.source.enabled===false);
+    action(monitoring,(state.source.enabled===false?"Resume ":"Pause ")+(isFeedKind(state.target.kind)?"feed":watchMemberNoun(state.target.kind)),"enabled",state.source.enabled===false);
   }
   const settings=append(menu,"div","");settings.className="source-preference-group";
-  button(settings,isFeedKind(state.target.kind)?(state.target.author_key?"Feed author settings":"Feed statistics & settings"):state.source?"Author statistics & settings":"Connector statistics & settings",()=>visitSourcePreferences(state.target),"quiet");
+  button(settings,isFeedKind(state.target.kind)?(state.target.author_key?"Feed author settings":"Feed statistics & settings"):state.source?humanLabel(watchMemberNoun(state.target.kind))+" statistics & settings":"Connector statistics & settings",()=>visitSourcePreferences(state.target),"quiet");
   quietText(settings,"Changes future processing. Existing decisions are unchanged.").classList.add("source-preference-note");
   positionSourceMenu(open);
 }
