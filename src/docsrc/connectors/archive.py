@@ -314,9 +314,7 @@ class ArchiveManager:
         ) else None
         if (row["status"]=="running" and row["last_error"] and not row["waiting_for_quota"]
                 and row["due_at"]>stamp(now)):
-            retry=row["due_at"]
-            blocking=(wait if wait and wait["until"] and wait["until"]>retry
-                      else {"reason":"archive_retry","until":retry})
+            blocking={"reason":"archive_retry","until":row["due_at"]}
         return {**fields, "counts":json.loads(row["counts"]),
                 "last_error":current_http_reference(json.loads(row["last_error"]),now) if row["last_error"] else None,
                 "waiting_for_quota":bool(row["waiting_for_quota"]),

@@ -202,9 +202,12 @@ class TwitterHistoryTest(unittest.TestCase):
                            (archive.stamp(self.now+timedelta(seconds=60)),item["id"]))
             job=s.list(LOCAL_OWNER)[0]["authors"][0]["archive"]
             self.assertEqual(job["wait"],{"reason":"archive_retry","until":retry})
-            self.now+=timedelta(seconds=30)
+            with db:
+                db.execute("UPDATE connector_runtime SET lease_until=NULL WHERE instance_id=?",(item["id"],))
+            archive.cooldown(db,"twitter",self.now,HTTPError("https://api.fxtwitter.com",429,"rate limited",None,None))
             job=s.list(LOCAL_OWNER)[0]["authors"][0]["archive"]
-            self.assertEqual(job["wait"],{"reason":"live_poll_active","until":None})
+            self.assertEqual(job["wait"],{"reason":"archive_retry","until":retry})
+            self.assertEqual(self.step(s,seconds=30)["wait"]["reason"],"provider_cooldown")
 
     def test_low_tier_and_archive_both_progress_on_a_busy_watch_list(self):
         # Start with a backlog of due live work, then continue through several
