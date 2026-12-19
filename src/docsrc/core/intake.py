@@ -144,6 +144,17 @@ def acquire_steps(library: Library, actor: Actor, command: IntakeRequest, *, bef
         raise Conflict("acquisition reservation changed during retrieval")
     if hint is not None:
         require_identity(db,command.collection,hint,resave_of=command.resave_of)
+    # An overlapping replay can commit while this request is off the writer.
+    # The acquisition reservation identifies the exact input, even if the
+    # provider supplied different bytes to the two attempts.
+    completed=db.execute("SELECT status FROM requests WHERE actor=? AND collection=? AND id=?",args).fetchone()
+    if completed:
+        if completed["status"]=="pending":
+            library.recover()
+        return library.receipt(actor,command.collection,command.request_id)
+    if multiple and group_row(library,actor,command) is not None:
+        library.recover()
+        return finish_group(library,actor,command)
     if profile in {"audio", "video"} and acquisition_cache_key(request, profile) != cache_key:
         raise CoreError("configured transcription processor changed before save")
     if profile == "youtube" and request.youtube_audio_fallback:

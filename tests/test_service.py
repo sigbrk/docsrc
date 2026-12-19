@@ -1707,6 +1707,67 @@ serve(Path(sys.argv[1]),0,authentication="required")
         self.assertEqual(self.owner_call("GET",base+"/delete-plan")["digest"],plan["digest"])
         self.assertEqual(self.owner_call("POST",base+"/delete",{"digest":plan["digest"]})["status"],"completed")
 
+    def test_tweet_media_upgrade_repairs_missing_index_for_exact_saved_status(self):
+        from docsrc.core.models import DocumentIdentity, DocumentMetadata, DocumentPacket, Provenance
+
+        url="https://x.com/fixture/status/42"
+        with open_installation(self.state) as (installation,db):
+            library=Library(installation,db)
+            earlier=DocumentPacket(DocumentIdentity("tweet_status","42"),
+                DocumentMetadata("Earlier capture",source_url=url,tags=("retained",)),
+                b"An earlier saved copy.\n",(),"partial",Provenance("imported",datetime.now(timezone.utc)))
+            first=library.save(LOCAL_OWNER,IntakeRequest("earlier","reference",AdmissionPolicy.AUTO_SAVE,earlier))
+            original=library.read_markdown(LOCAL_OWNER,first.document_id,version_id=first.version_id)
+            self.assertIsNone(db.execute("SELECT 1 FROM tweet_match_index WHERE document_id=?",
+                                         (first.document_id,)).fetchone())
+            value=envelope(sensitivity="public")
+            value["items"]=[{"item_id":"1","locator":url,"profile_hint":"tweet","capture_intent":"link_only",
+                "acquisition_policy":"server_if_allowed","handling_intent":"retain","metadata":{"tweet_media":"all"}}]
+            node={"id":"42","url":url,"text":"Verified source","lang":"en","author":{"screen_name":"fixture"},
+                  "media":{"photos":[{"url":"https://pbs.twimg.com/media/fixture.png"}]}}
+            with patch("docsrc.acquisition.tweet.live_http",side_effect=lambda _,**kwargs:
+                       PNG if kwargs.get("media") else json.dumps({"code":200,"status":node,"thread":[node]}).encode()):
+                result=submit(library,LOCAL_OWNER,json.dumps(value).encode())
+            current,=library.list(LOCAL_OWNER)
+            self.assertEqual((current["document_id"],result["items"][0]["reference_state"]),
+                             (first.document_id,"saved"))
+            self.assertNotEqual(current["version_id"],first.version_id)
+            self.assertEqual(library.read_markdown(LOCAL_OWNER,first.document_id,version_id=first.version_id),original)
+            self.assertIn("retained",current["metadata"]["tags"])
+            self.assertTrue(any(asset["role"]=="media" for asset in library._artifacts(current["version_id"])))
+            self.assertEqual(db.execute("SELECT status_id FROM tweet_match_index WHERE document_id=?",
+                                        (first.document_id,)).fetchone()[0],"42")
+
+    def test_concurrent_exact_capture_replays_committed_receipt_when_provider_content_changes(self):
+        from docsrc.core.models import DocumentIdentity, DocumentMetadata, DocumentPacket, Provenance
+        from docsrc.server.capture import submit_steps
+
+        url="https://x.com/fixture/status/42"
+        value=envelope(sensitivity="public")
+        value["items"]=[{"item_id":"1","locator":url,"profile_hint":"tweet","capture_intent":"link_only",
+            "acquisition_policy":"server_if_allowed","handling_intent":"retain","metadata":{"tweet_media":"all"}}]
+        raw=json.dumps(value).encode()
+        with open_installation(self.state) as (installation,db):
+            library=Library(installation,db)
+            first=submit_steps(library,LOCAL_OWNER,raw)
+            retry=submit_steps(library,LOCAL_OWNER,raw)
+            next(first)
+            next(retry)
+            provenance=Provenance("fixture",datetime.now(timezone.utc))
+            for run,text in ((first,b"First provider response.\n"),(retry,b"Changed on overlapping retry.\n")):
+                packet=DocumentPacket(DocumentIdentity("tweet_status","42"),
+                    DocumentMetadata("Fixture",source_url=url),text,(),"partial",provenance)
+                with self.assertRaises(StopIteration) as capture:
+                    run.send(packet)
+                if run is first:
+                    result=capture.exception.value
+                else:
+                    self.assertEqual(capture.exception.value,result)
+            self.assertEqual(result["items"][0]["processing_state"],"registered")
+            self.assertEqual(db.execute("SELECT count(*) FROM versions").fetchone()[0],1)
+            self.assertEqual(db.execute("SELECT note FROM capture_requests").fetchone()[0],
+                             value["context"]["user_note"])
+
     def test_url_stage_and_explicit_bookmark_use_shared_core(self):
         # A blocked synthetic native acquisition proves that staging is
         # readable while the writer is working, then becomes ready, not saved.

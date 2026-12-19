@@ -17,7 +17,7 @@ from docsrc.acquisition.images import screenshot_match, screenshot_text, with_sc
 from docsrc.acquisition.screenshot import merge_screenshot_observations
 from docsrc.acquisition.tweet_identity import (MIN_UNDATED_TWEET_TEXT, tweet_match_score,
                                                    undated_tweet_text_match, unique_tweet_match)
-from .commands import Conflict, IntegrityError
+from .commands import IntegrityError, IntakeBlocked
 from .filesystem import verify
 from .representation import read_packet
 from .models import Artifact, DocumentMetadata, DocumentPacket, Provenance, DocumentIdentity
@@ -195,9 +195,13 @@ def _match_fields(match: dict) -> dict:
 def combine(library: Library, source, packet: DocumentPacket, incoming: dict) -> tuple[DocumentPacket, dict]:
     current, existing = _current(library, source)
     if not existing:
-        raise Conflict("tweet source is missing trusted identity evidence; explicit reconciliation required")
+        # The canonical native ID already establishes identity. A verified
+        # acquisition can supply the missing matching evidence for that same ID.
+        if source["namespace"]!="tweet_status" or incoming.get("status_id")!=source["external_id"]:
+            raise IntakeBlocked("The saved tweet lacks verified identity evidence. Review its Library record before merging it.")
+        existing={"status_id":source["external_id"]}
     if incoming.get("status_id") and existing.get("status_id") and incoming["status_id"] != existing["status_id"]:
-        raise Conflict("different verified tweet status IDs cannot be merged")
+        raise IntakeBlocked("The captured tweet and the saved item have different verified post IDs. Review the Library record.")
     tags = tuple(dict.fromkeys((*current.metadata.tags, *packet.metadata.tags)))
     # Raw screenshot evidence (including additional supplied attachments) is
     # preserved. Only generated projections and superseded live responses are

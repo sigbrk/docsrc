@@ -517,7 +517,7 @@ class AdmissionIntegrationTest(unittest.TestCase):
 
     def test_low_information_social_text_classifies_without_guessing_missing_parent(self):
         from urllib.parse import urlsplit
-        from test_twitter_timeline import NOW,node,page
+        from test_twitter_timeline import NOW,PHOTO,node,page
         self.now=NOW
         missing=node(43,text="Observe",replying_to="unknown")
         useful=node(42,text="Observe",replying_to_status="40",replying_to="parent")
@@ -525,12 +525,15 @@ class AdmissionIntegrationTest(unittest.TestCase):
         ambiguous=node(44,text="This estimate is 50 basis points higher.",replying_to="unknown")
         short=node(45,text="lol")
         bare=node(46,text="https://example.org/research")
+        media={"photos":[{"url":PHOTO}]}
+        claim=node(47,text="Trainable policies will close the speed gap.",media=media)
+        chart=node(48,text="This chart compares hardware-adjusted throughput on the three benchmark runs.",media=media)
         calls=[]
         def get(url,*_):
             path=urlsplit(url).path
             calls.append(path)
             if path.endswith("/statuses"):
-                return page(missing,useful,parent,ambiguous,short,bare)
+                return page(missing,useful,parent,ambiguous,short,bare,claim,chart)
             # No exact parent is available for these replies. Do not infer
             # one from an adjacent status or a non-matching thread record.
             focal=missing if path.endswith("/43") else ambiguous if path.endswith("/44") else None
@@ -543,11 +546,13 @@ class AdmissionIntegrationTest(unittest.TestCase):
             scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
                 settings={"accounts":[{"author_url":"https://x.com/fixture","media":"none"}]}))
             def judge(_model,system,wire,*args,**kwargs):
-                self.assertIn("Do not use uncertain as a softer rejection",system)
+                self.assertIn("If you can only explain why the observed material offers nothing useful, use irrelevant.",system)
+                self.assertIn("The mere presence of media is insufficient.",system)
+                self.assertIn("near 1 (for example, 0.98) for an unmistakable mismatch",system)
                 self.assertIn('"Observe", "Exactly" or "Interesting"',system)
                 self.assertIn("A highly useful parent",system)
                 items=wire["items"]
-                self.assertEqual(len(items),4)  # bare URL still lacks usable evidence
+                self.assertEqual(len(items),6)  # bare URL still lacks usable evidence
                 judgments=[]
                 for item in items:
                     source=item["source"]
@@ -561,6 +566,9 @@ class AdmissionIntegrationTest(unittest.TestCase):
                     elif source["text"]=="lol":
                         self.assertNotIn("reply_context_status",source)
                         label="irrelevant"
+                    elif source["text"] in (claim["text"],chart["text"]):
+                        self.assertTrue(source["unexamined_media"])
+                        label="irrelevant" if source["text"]==claim["text"] else "uncertain"
                     else:
                         self.assertEqual(source["text"],ambiguous["text"])
                         self.assertEqual(source["reply_context_status"],"unavailable")
@@ -576,12 +584,13 @@ class AdmissionIntegrationTest(unittest.TestCase):
                 infer.assert_called_once()
             stage=Staging(lib)
             rejected={x["tweet_preview"]["url"].split("/")[-1]:x for x in stage.list(LOCAL_OWNER,state="filtered")["items"]}
-            self.assertEqual(set(rejected),{"43","45"})
+            self.assertEqual(set(rejected),{"43","45","47"})
             self.assertTrue(all(x["classifications"][0]["effective"]["relevance"]["label"]=="irrelevant" for x in rejected.values()))
             inbox={x["tweet_preview"]["url"].split("/")[-1]:x for x in stage.list(LOCAL_OWNER)["items"]}
-            self.assertEqual(set(inbox),{"42","44","46"})
+            self.assertEqual(set(inbox),{"42","44","46","48"})
             self.assertEqual(inbox["42"]["classifications"][0]["effective"]["relevance"]["label"],"relevant")
             self.assertEqual(inbox["44"]["classifications"][0]["effective"]["relevance"]["label"],"uncertain")
+            self.assertEqual(inbox["48"]["classifications"][0]["effective"]["relevance"]["label"],"uncertain")
             self.assertEqual(inbox["46"]["classifications"][0]["reason"],"insufficient_evidence")
             self.assertEqual(len(lib.list(LOCAL_OWNER)),0)
             self.assertIn("/2/thread/43",calls)
