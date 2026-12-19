@@ -27,7 +27,9 @@ fieldset textarea{width:min(100%,620px)}
 #dashboard{display:grid;grid-template-columns:var(--side-width) minmax(0,1fr);min-height:100vh}
 .sidebar{background:var(--sidebar);border-right:1px solid var(--border);height:100dvh;position:sticky;top:0;display:flex;flex-direction:column;min-width:0;padding:18px 12px 14px}
 .brand,.login-brand{display:flex;align-items:center;gap:11px}
-.brand{padding:5px 8px 23px;border-bottom:1px solid var(--border)}
+.brand{display:grid;grid-template-columns:auto minmax(0,1fr);padding:5px 8px 23px;border-bottom:1px solid var(--border)}
+.brand:has(.sidebar-notice:not([hidden])){row-gap:4px;padding-bottom:4px}
+.sidebar-notice{grid-column:1/-1;margin:0;color:var(--warn);font-size:11px;line-height:1.4}
 .brand strong{display:block;font-size:19px;font-weight:700;letter-spacing:-.045em;line-height:1.15}
 .brand>div>span{display:block;color:var(--muted);font-size:11px;margin-top:4px}
 .brand-icon{display:grid;place-items:center;width:37px;height:37px;flex:none;background:var(--accent);color:var(--accent-ink);border-radius:10px}

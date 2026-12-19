@@ -4,7 +4,6 @@
 <main id="app">
 <div class="login-brand" id="login-brand"><span class="brand-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3h9l4 4v14H6z M14 3v5h5 M9 12h7 M9 16h7"/></svg></span><div><h1>Docsrc</h1><span class="muted">Personal research workspace</span></div></div>
 <p id="lan-warning" class="connection-warning" hidden>Private LAN HTTP is unencrypted. Only connect on a trusted network; do not expose this service to the internet.</p>
-<p id="trusted-warning" class="connection-warning" hidden>Authentication disabled: every reachable private-network peer has full access.</p>
 <form id="connect" class="card login-card" hidden><h2>Connect to your workspace</h2><label>Access token <input id="token" type="password" required autocomplete="off"></label><button class="primary">Connect</button></form>
 <section id="reconnect-card" class="card login-card" hidden><h2>Workspace connection</h2><p id="reconnect-message" role="status"></p><button id="reconnect" type="button" class="primary">Retry connection</button></section>
 <div id="notification-dock" role="region" aria-label="Notifications"><div id="notification-scroll" role="group" aria-label="Notification list" tabindex="-1"><div id="notification-stack"><div id="undo-actions" aria-label="Pending actions"></div>
@@ -13,7 +12,8 @@
 <div id="notification-pages" hidden><button id="notifications-earlier" type="button" class="quiet" aria-controls="notification-scroll">Earlier notifications</button><button id="notifications-later" type="button" class="quiet" aria-controls="notification-scroll">More notifications</button></div></div>
 <section id="dashboard" hidden>
 <aside class="sidebar">
-<div class="brand"><span class="brand-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3h9l4 4v14H6z M14 3v5h5 M9 12h7 M9 16h7"/></svg></span><div><strong>Docsrc</strong><span>Research workspace</span></div></div>
+<div class="brand"><span class="brand-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3h9l4 4v14H6z M14 3v5h5 M9 12h7 M9 16h7"/></svg></span><div><strong>Docsrc</strong><span>Research workspace</span></div>
+<p id="trusted-warning" class="sidebar-notice" title="Anyone who can reach this dashboard has full access." hidden>Full access without sign-in</p></div>
 <nav id="dashboard-nav" aria-label="Dashboard sections">
 <span class="nav-group">Workspace</span>
 <button type="button" data-panel="overview-page" aria-pressed="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z"/></svg><span>Overview</span></button>

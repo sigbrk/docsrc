@@ -318,6 +318,9 @@ async function assertArchiveHttpInspector(page,publication){
     }
     if(lan){await page.locator("#lan-warning").waitFor({state:"visible"});assert.equal(await page.evaluate(()=>isSecureContext),false);}
     await page.locator("#overview .overview-health").waitFor();
+    const trustedNotice=page.locator(".sidebar .brand #trusted-warning");
+    assert.equal(await trustedNotice.count(),1);
+    assert.equal(await trustedNotice.isVisible(),trusted&&Boolean(lan));
     await assertNotificationDock(page);
     assert.deepEqual(await page.evaluate(()=>{
       const now=Date.parse("2026-01-02T00:00:00Z"),day=now-86400000;
@@ -3129,7 +3132,6 @@ async function assertArchiveHttpInspector(page,publication){
       await page.getByLabel("Access token").waitFor();
     } else {
       assert.equal(await page.locator("#connect").isVisible(),false);
-      if(lan) assert.equal(await page.locator("#trusted-warning").isVisible(),true);
     }
     assert.deepEqual(errors,[]);
     console.log("Real Chromium dashboard capture/review/version/download/delete flow passed ("+(lan?"LAN HTTP":"loopback HTTP")+")");
