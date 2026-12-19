@@ -207,6 +207,8 @@ The CLI works without a persistent process. Starting the service makes the same 
 
 Docsrc manages general documents, not clinical records, domain datasets, scientific interpretation or financial analysis.
 
+The experimental Reddit connector monitors account posts and comments through Arctic Shift. See the [setup and coverage limits](docs/CONNECTORS.md#reddit-account-monitoring).
+
 ### Trusted access and remote capture destinations (U5c)
 
 - `doc serve` starts localhost without credentials. `doc serve --auth required` enables tokens even on localhost.

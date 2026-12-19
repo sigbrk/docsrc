@@ -120,7 +120,7 @@ These are possible adapters, not promises of unrestricted provider access. Start
 | YouTube channel/playlist | Channel, feed, video ID | Caption retrieval, language/coverage/provenance; no empty transcript claims | First feed extension |
 | Podcast | RSS/video feed, episode/enclosure ID | Published transcript or captions; optional bounded audio/transcription under explicit policy | Feed first; audio later |
 | X/Twitter | Public author profile URLs, per-account policies, paginated FxTwitter timeline | Available author thread or focal-only, permitted media and native identity | Implemented author connector; live commissioning pending |
-| Reddit | Account/subreddit/query and per-item policy | Focal post and separately identified comment/thread context | Later, authorized |
+| Reddit | Account watch list, posts and/or comments | Text from the Arctic Shift archive, scoped to the configured account | Experimental |
 | Paper/preprint | arXiv, journal feeds, Crossref/OpenAlex | Metadata/abstract, verified DOI/PMID, permitted PDF | Use-driven |
 | Official releases/filings | Agency/issuer/release feed | Published report, filing, transcript | Use-driven; not financial price data |
 | Other document producers | Authorized newsletter email, read-later export, watched folder, repository release feed, webhook | Supplied document/locator, bounded acquisition | Later; passive intake can use API/CLI |
@@ -306,10 +306,59 @@ Alternatively, the optional `DOCSRC_YOUTUBE_COOKIES_FILE` service environment va
 Set a watched X account's `caption_language` (e.g. `"en"`), or leave it unset to disable caption retrieval. This is independent of its video/image download policy; choose media `"none"` for caption-only attachment retrieval. For newly acquired tweets the existing yt-dlp dependency queries only identifiable focal video attachments, validates tweet and media IDs, and preserves matching WebVTT tracks and normalized text in the tweet packet. Quoted/linked videos and GIFs are excluded. No speech-to-text fallback, cookies, video download, or new dependency is introduced by the caption feature. Missing/unverified tracks are reported in retained caption provenance and never prevent the rest of the tweet from being saved. Captions are added during acquisition, after initial discovery classification; enabling captions does not retroactively reacquire saved tweets. Availability depends on public provider metadata and the installed yt-dlp version.
 
 
+## Reddit account monitoring
+
+In **Connectors → New connector**, choose **Reddit accounts**. Enter a username
+(`u/example_account` also works) or the HTTPS profile URL. Select **Posts**,
+**Comments**, or **Posts and comments**. Accounts have independent schedules,
+initial cutoffs and intake policies. From now uses the time you add the account.
+Backfill opens a bounded 1–90 day discovery window. New connectors start paused.
+Use **Poll now** to run one page or **Resume** to start recurring monitoring.
+
+The experimental provider is [Arctic Shift](https://github.com/ArthurHeitmann/arctic_shift/blob/master/api/README.md).
+The adapter sends the watched username and time bounds to that public HTTPS API.
+It uses the collection's ordinary admission workflow, which stages by default.
+Only use it where your access and retention of the monitored public content are authorized.
+
+The dashboard starts at a 15-minute polling interval. The default 48-hour overlap
+rechecks for delayed results and edits without duplicating an already processed
+revision. Page size and overlap are adjustable. Each successful page checkpoints
+through the shared scheduler. A full page defers the final timestamp to the next
+page so tied records travel together. If one timestamp fills the page, the poll
+reports an error and retains its checkpoint. Increase **Reddit page size** and
+**Max items per poll** when possible. Comments use a second request to verify the
+associated posts, so allow at least two requests per poll when monitoring comments.
+Provider rate limits pause further discovery until the reported reset or retry time.
+
+Only focal text and canonical Reddit links are stored. Known deleted, removed or
+restricted records are omitted. Comments whose posts are missing or cannot be
+verified as non-NSFW in the archive are omitted. Coverage is provider-limited.
+Archive data can lag or be incomplete and cannot verify present-day visibility on
+Reddit. This connector has no separate historical archival job or automatic
+deletion reconciliation.
+
+The same configuration can be passed to `doc connectors configure reddit.toml`.
+
+~~~toml
+kind = "reddit"
+collection = "reference"
+interval_seconds = 900
+initial_mode = "from_now"
+admission_default = "stage"
+
+[settings]
+overlap_hours = 48
+page_size = 20
+
+[[settings.accounts]]
+author_url = "u/example_account"
+content = "both"
+~~~
+
 ## Monitored source directory (registry v26)
 
-The dedicated Sources page organizes watched X accounts, YouTube channels,
-RSS/Atom feeds (including newsletters), and PubMed saved searches. Each
+The dedicated Sources page organizes watched X and Reddit accounts, YouTube
+channels, RSS/Atom feeds (including newsletters), and PubMed saved searches. Each
 collection-owned identity has an editable name, type, aliases, categories,
 monitoring reason and one or more endpoints. Multiple category memberships
 appear in their respective sections; totals count distinct source identities.

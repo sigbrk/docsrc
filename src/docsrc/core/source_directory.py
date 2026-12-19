@@ -69,6 +69,9 @@ def endpoint_records(definition: dict) -> tuple[tuple[Endpoint, dict], ...]:
                               "@" + a["author_url"].rsplit("/", 1)[-1],
                               "unknown", a.get("enabled", True)), a)
                      for a in settings["accounts"])
+    if kind == "reddit":
+        return tuple((Endpoint(kind, a["author_url"], "u/" + a["author_url"].rsplit("/", 1)[-1],
+                               "unknown", a.get("enabled", True)), a) for a in settings["accounts"])
     if kind == "youtube":
         from docsrc.connectors.youtube import channel_key
         return tuple((Endpoint(kind, channel_key(a["channel_id"]), a["channel_id"],
@@ -125,7 +128,7 @@ def endpoint_source(db: sqlite3.Connection, collection: str, platform: str, loca
 def reason_for_definition(db: sqlite3.Connection, definition: dict, locator: str | None = None) -> str | None:
     """Take the reason from the canonical identity for a prospective poll."""
     eps = endpoints(definition)
-    if locator is not None and definition["kind"] in {"twitter", "youtube", "rss", "substack"}:
+    if locator is not None and definition["kind"] in {"twitter", "youtube", "rss", "substack", "reddit"}:
         eps = tuple(ep for ep in eps if ep.locator == locator)
     if len(eps) != 1:
         return None
@@ -343,7 +346,7 @@ class MergeInput(Input):
 class SeparateInput(Input):
     id: str = Field(pattern=r"^[0-9a-f]{32}$")
     revision: int = Field(ge=1)
-    platform: Literal["twitter", "youtube", "rss", "substack", "pubmed"]
+    platform: Literal["twitter", "youtube", "rss", "substack", "pubmed", "reddit"]
     locator: str = Field(min_length=1, max_length=2048)
 
 

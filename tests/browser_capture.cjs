@@ -733,7 +733,15 @@ async function assertArchiveHttpInspector(page,publication){
     assert.deepEqual(cli("connectors","list").items,[]);
     await page.getByRole("button",{name:"New connector",exact:true}).click();
     assert.deepEqual(await page.getByLabel("Kind",{exact:true}).locator("option").evaluateAll(options=>options.map(o=>o.value)),
-      ["pubmed","rss","substack","twitter","youtube"]);
+      ["pubmed","reddit","rss","substack","twitter","youtube"]);
+    await page.getByLabel("Kind",{exact:true}).selectOption("reddit");
+    const redditEditor=page.locator("#connector-editor");
+    assert.equal(await redditEditor.getByLabel("Poll interval",{exact:true}).getAttribute("aria-valuetext"),"15 min");
+    assert.equal(await redditEditor.getByLabel("Discover",{exact:true}).inputValue(),"posts");
+    await redditEditor.getByLabel("Reddit username or profile URL",{exact:true}).fill("u/fixtureuser");
+    await redditEditor.getByLabel("Discover",{exact:true}).selectOption("both");
+    await redditEditor.locator(".provider-rows").getByLabel("Initial collection",{exact:true}).selectOption("backfill");
+    assert.equal(await redditEditor.getByLabel("Backfill days",{exact:true}).isVisible(),true);
     await page.getByLabel("Kind",{exact:true}).selectOption("youtube");
     assert.equal(await page.getByLabel("Caption delay (hours)",{exact:true}).inputValue(),"30");
     assert.equal(await page.locator("#connector-editor").getByRole("checkbox",{name:"Enabled",exact:true}).count(),0);

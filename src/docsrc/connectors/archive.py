@@ -206,7 +206,8 @@ def live_attempt(db, provider, now, instance_id=None):
 
 
 def cooldown(db, provider, now, error):
-    if provider not in PROVIDERS or not isinstance(error, HTTPError) or error.code != 429:
+    if ((provider not in PROVIDERS and provider != "reddit") or
+            not isinstance(error, HTTPError) or error.code != 429):
         return
     delay = 300  # Existing live provider cooldown fallback.
     retry = error.headers.get("Retry-After") if error.headers else None
@@ -216,6 +217,9 @@ def cooldown(db, provider, now, error):
             delay = max(delay, int(seconds))
         except (ValueError, TypeError, OverflowError):
             pass
+    if provider == "reddit":
+        from .reddit import retry_reset_seconds
+        delay = max(delay, retry_reset_seconds(error, now))
     try:
         until = stamp(now + timedelta(seconds=delay))
     except OverflowError:
@@ -227,7 +231,7 @@ def cooldown(db, provider, now, error):
 
 
 def live_gate(db, provider, now):
-    if provider not in PROVIDERS:
+    if provider not in PROVIDERS and provider != "reddit":
         return stamp(now)
     return max(stamp(now), quota(db, provider, now)["pause_until"] or stamp(now))
 

@@ -42,6 +42,7 @@ from docsrc.core.prepared import encode_packets, encode_request, decode_packet, 
 from docsrc.core.retention import identity_digest
 from .base import Discovery, Fetcher, PollContext, PollLimits, PollResult, PollBudgetExceeded, ScheduleDefinition, SourceConnector, scoped_fetch
 from .http_diagnostics import current_http_reference, http_failure, http_failure_cutoff
+from .reddit import RedditSettings, retry_reset_seconds
 from .registry import CONNECTORS, discovery_scope, validate
 from . import twitter_schedule as ts
 from . import watch_schedule as ws
@@ -637,7 +638,8 @@ class Scheduler:
                     **({"reply_mode":account.reply_mode,"poll_tier":account.tier} if definition["kind"]=="twitter" else
                        {"channel_id":account.channel_id,"gap_detected":cursor.get("gap_detected",False),
                         "pending_captions":waiting,"caption_queue":queue,"backfill_uploads":account.backfill_uploads}
-                        if definition["kind"]=="youtube" else {"endpoint":account.endpoint}),
+                        if definition["kind"]=="youtube" else {"content":account.content}
+                        if isinstance(config, RedditSettings) else {"endpoint":account.endpoint}),
                     **{k:state[k] for k in ("due_at","last_attempt","last_success","last_completed_end","failure_count",
                           "error_code","coverage","window_begin","window_end","rate_per_day","interval_seconds")},
                     "last_poll_error":current_http_reference(state.get("last_poll_error"),now),
@@ -1167,7 +1169,9 @@ class Scheduler:
         if row["window_begin"]:
             begin,end=_parse(row["window_begin"]),_parse(row["window_end"])
         elif row["last_completed_end"]:
-            begin,end=_parse(row["last_completed_end"])-(ts.TIMELINE_OVERLAP if definition.kind=="twitter" else OVERLAP),now
+            overlap = (timedelta(hours=config.overlap_hours) if isinstance(config, RedditSettings)
+                       else ts.TIMELINE_OVERLAP if definition.kind=="twitter" else OVERLAP)
+            begin,end=_parse(row["last_completed_end"])-overlap,now
         else:
             cutoff=_parse(row["created_at"])
             days=definition.backfill_days if definition.initial_mode=="backfill" else 1 if definition.initial_mode=="available" else 0
@@ -1390,7 +1394,8 @@ class Scheduler:
                             "request_id":prefix+fingerprint(request_key),
                             "identity":asdict(item.identity),"admission":admission.value,
                             "author_key":item.author_key if lease.definition.kind in ws.FEED_KINDS else item.author_key or lease.author_key,"post_type":item.post_type,
-                            **({"source_key":lease.author_key} if lease.definition.kind in ws.FEED_KINDS else {}),"metadata":asdict(item.intake_metadata or item.metadata),
+                            **({"source_key":lease.author_key} if lease.definition.kind in ws.FEED_KINDS or
+                               lease.definition.kind=="reddit" else {}),"metadata":asdict(item.intake_metadata or item.metadata),
                             "policy_key":policy_key,"observed_at":_stamp(item.observed_at),
                             **({"reply_criteria":account.reply_criteria} if lease.definition.kind=="twitter" and item.post_type=="reply" else {}),
                             **origin,**payload})
@@ -1788,6 +1793,8 @@ class Scheduler:
                     delay=min(604800 if lease.author_key else 3600,max(delay,int(seconds)))
                 except (ValueError,TypeError,OverflowError):
                     pass
+            if lease.definition.kind == "reddit" and isinstance(exc, HTTPError):
+                delay = max(delay, retry_reset_seconds(exc, self.clock()))
         if code in {"credential_required","youtube_auth_required","substack_access_unverified"}:
             delay=max(delay,1800)
         # Retain only the latest bounded, locally generated diagnostic in
