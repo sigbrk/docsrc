@@ -231,6 +231,8 @@ Use the same source-independent manifest/ownership mechanism for every document 
 4. Remove live source-bearing database content and rebuildable indexes, including staged payloads/annotations linked to that source as planned. Keep only minimal non-content IDs, immutable delivery header/digests, technical completion and suppression/ACK state needed for safe replay. Preserve the original event digest before redacting its payload. Do not claim that a changed payload is the same original event.
 5. Verify local deletion and completion; an offline consumer's withdrawal may remain pending. Repeating or restarting each step must converge. Automatic rediscovery/backfill cannot resurrect explicitly deleted sources by default; explicit re-save is a deliberate new admission with appropriate fresh identity, not reviving a revoked version.
 
+To re-admit a deleted item from the dashboard, submit it on the Capture page as the owner, then choose **Save as new**. A capture-only client receives a definite rejection with the dashboard instructions. The original receipt stays deleted.
+
 Plan and report deletion of personal files visible in Obsidian if those files are managed; no independent Obsidian subsystem. Do not promise forensic erasure of WAL, SSD remnants, old backups, external consumer/publication copies, Git history or sync peers. Those require their own retention/withdrawal process. Backup restoration must reconcile later deletions and external ACKs before resuming.
 
 ## 8. Dashboard is a first-class server function

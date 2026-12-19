@@ -144,9 +144,12 @@ function show(s: ViewState, showReceipt = false) {
     text('connectionError',s.connectionError??'');
     hide('connectionError',!s.connectionError);
     hide('profilePicker',profiles.length<=1);
-    setOptions('profileSelect',profiles.map(p=>({value:p.id,label:p.label+' · '+p.base})),s.activeProfile);
+    setOptions('profileSelect',profiles.map(p=>({value:p.id,label:p.label})),s.activeProfile);
     select('profileSelect').disabled=busy;
-    text('activeDestination',s.options?.base?((s.options.destination||'Choose collection')+' · '+s.options.base):'');
+    const dest=s.options?.destination??'',available=s.capabilities?.destinations??[];
+    const activeDestination=$('activeDestination');
+    activeDestination.textContent=s.options?.base??'';
+    activeDestination.title=dest?'Collection ID: '+dest:'';
     hide('activeDestination',!s.options?.base);
     const monitor=!!monitorProfile(target.url),draft=!showReceipt;
     hide('capturePanel',!draft||monitor);
@@ -156,7 +159,6 @@ function show(s: ViewState, showReceipt = false) {
     hide('dashboard', !s.dashboard);
     renderPending();
     renderReceipts(s);
-    const dest=s.options?.destination??'',available=s.capabilities?.destinations??[];
     setOptions('destination',[...(dest?[]:[{label:'Choose collection',value:''}]),...available.map(d=>({label:d.label,value:d.id}))],dest);
     hide('collectionPicker',!s.connected||available.length===1&&!!dest);
     select('destination').disabled=busy;

@@ -34,7 +34,7 @@ from docsrc.core.library import Library
 from docsrc.core.models import AcquisitionRequest, AdmissionPolicy, Artifact, DocumentMetadata, DocumentPacket, Provenance, DocumentIdentity, fingerprint, sha256
 from docsrc.core.filesystem import verify
 from docsrc.core.prepared import decode_packet,decode_request
-from docsrc.core.retention import identity_digest
+from docsrc.core.retention import DeletedInput, identity_digest
 from docsrc.core.staging import AlreadySavedForStaging, Staging, evicted
 from .auth import AuthorizationError
 
@@ -43,6 +43,7 @@ MAX_IMAGE=8*1024**2
 MAX_IMAGE_REQUEST=12*1024**2
 ID=Annotated[str,StringConstraints(pattern=r"^[A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127}$")]
 Confidence=Literal["unassessed","low","medium","high"]
+DeletedDocumentID=Annotated[str,StringConstraints(pattern=r"^[0-9a-f]{32}$")]
 
 
 class Strict(BaseModel):
@@ -122,6 +123,7 @@ class Capture(Strict):
     sensitivity: Literal["public","unknown","restricted"]
     submitted_at: str | None=Field(default=None,max_length=80)
     context: Context | None=None
+    resave_of: DeletedDocumentID | None=None
     items: list[Item]=Field(min_length=1,max_length=1)
 
 
@@ -135,12 +137,14 @@ class ImageCapture(Strict):
     handling_intent: Literal["retain","stage"]="stage"
     profile: Literal["image","tweet-screenshot","clipping"]="image"
     vision_model: str | None=Field(default=None,max_length=557)
+    resave_of: DeletedDocumentID | None=None
 
 
 class CaptureConflict(Conflict):
-    def __init__(self, code: str, detail: str):
+    def __init__(self, code: str, detail: str, *, resave_of: str | None=None):
         super().__init__(detail)
         self.code=code
+        self.resave_of=resave_of
 
 
 class CaptureLookup(Strict):
@@ -637,6 +641,12 @@ def submit_steps(library: Library,actor: Actor,raw: bytes,*,image: bool=False):
     if row is not None and row["binding"]!=binding:
         raise CaptureConflict("capture_id_conflict","This capture ID is already bound to a different request.")
     command,meta=_prepare_image(model,actor) if image else _prepare(model,actor,received_at=received_at)
+    if model.resave_of is not None:
+        if not actor.can_delete:
+            raise AuthorizationError("explicit re-save requires an owner session")
+        if meta["handling"]!="retain":
+            raise ValueError("explicit re-save requires a Library save")
+        command=IntakeRequest(command.request_id,collection,command.admission,command.input,model.resave_of)
     forwarding=meta["handling"]=="forward"
     if forwarding:
         actor.require(collection,save=True)
@@ -682,6 +692,10 @@ def submit_steps(library: Library,actor: Actor,raw: bytes,*,image: bool=False):
                 f"SELECT 1 FROM {table} WHERE actor=? AND collection=? AND id=?",args).fetchone()
                 for table in ("requests","stage_requests","acquisition_groups","revoked_requests"))
             code="capture_state_conflict" if has_result else "capture_rejected"
+            if not has_result and isinstance(exc,DeletedInput) and meta["handling"]=="retain":
+                if actor.can_delete:
+                    raise CaptureConflict(code,"This item was deleted from the Library.",resave_of=exc.document_id) from exc
+                raise CaptureConflict(code,"This item was deleted from the Library. To save it as a new item, open Capture in the Docsrc dashboard as the owner.") from exc
             raise CaptureConflict(code,str(exc)) from exc
         raise
     status=capture_status(library,actor,meta["capture_id"],collection)

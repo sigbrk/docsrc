@@ -157,7 +157,12 @@ async function call(path, body, authorization) {
     else throw Error("Session renewed. Retry the action.");
   }
   const result=await response.json();
-  if(!response.ok)throw new Error(typeof result.detail==="string"?result.detail:"Request failed ("+response.status+")");
+  if(!response.ok){
+    const error=new Error(typeof result.detail==="string"?result.detail:"Request failed ("+response.status+")");
+    error.code=response.headers.get("X-Docsrc-Error");
+    error.resaveOf=result.resave_of;
+    throw error;
+  }
   return result;
 }
 function report(fn) {
@@ -5044,6 +5049,10 @@ function renderCaptureFeedback(notify=false){
   panel.dataset.tone=p.tone;
   if(p.busy)meter(panel,p.title,0,null);
   if(captureFeedback.receipt){const actions=append(panel,"div","");actions.className="toolbar";captureReceiptActions(actions,captureFeedback.receipt);}
+  if(captureFeedback.resave){
+    const resave=captureFeedback.resave;
+    button(panelActions(panel),resave.retry?"Retry saving as new":"Save as new",()=>submitDashboardCapture(resave),"primary");
+  }
   const dismissed=progressNotices.get("capture")?.dismissed;
   if(p.busy)progressNotice("capture","Capture",{detail:p.title+(p.detail?" · "+p.detail:"")});
   else removeProgressNotice("capture");
@@ -5068,7 +5077,7 @@ function setCaptureReceipt(receipt,notify=true){
   renderCaptureFeedback(notify&&(!prior||prior.title!==value.title||prior.detail!==value.detail||
     (destinationChanged&&field("status").textContent.startsWith(value.title))));
 }
-field("capture").onsubmit=report(async()=>{
+async function submitDashboardCapture(resave=null){
   if(captureBusy)return;
   const input=captureInput(),kind=input.kind,value=input.value,handling=field("handling").value;
   if(kind==="image"&&value.trim())throw Error("Capture either the image or the text, not both.");
@@ -5084,7 +5093,7 @@ field("capture").onsubmit=report(async()=>{
     detail:handling==="stage"?"Destination: staging in "+selectedCollection:"Destination: library in "+selectedCollection,
     tone:"warn",busy:true};
   setCaptureBusy(true);renderCaptureFeedback(true);
-  let body,path="/api/v2/captures",reply;
+  let body,path="/api/v2/captures";
   try{
     if(kind==="image"){
       const data=await encodeImage(input.file);
@@ -5100,6 +5109,11 @@ field("capture").onsubmit=report(async()=>{
       body={schema_version:2,requested_destination:field("dest").value,source_channel:"web",
         sensitivity:field("sensitivity").value,context:{user_note:field("capture-note").value||null,tags:[]},items:[item]};
     }
+    if(resave){
+      if(resave.path!==path||resave.binding!==JSON.stringify(body))
+        throw Error("The capture inputs changed. Submit them again before saving as new.");
+      body.resave_of=resave.document;
+    }
     const binding=JSON.stringify(body);
     // Never duplicate an uncertain request when retrying the same input.
     if(pending&&(pending.binding!==binding||pending.path!==path)){
@@ -5111,22 +5125,30 @@ field("capture").onsubmit=report(async()=>{
       pending=null;
     }
     if(!pending)pending={binding,path,id:requestId()};
-    reply=await call(path,{...body,capture_id:pending.id});
+    const reply=await call(path,{...body,capture_id:pending.id});
     pending=null;
     setCaptureReceipt(reply);
     field("content").value="";field("capture-note").value="";field("image-file").value="";
     field("kind").value="auto";field("snapshot-url").value="";
   }catch(error){
+    if(error.code==="capture_rejected"||error.code==="already_saved_for_staging")pending=null;
     captureFeedback={label,title:pending?"Capture not confirmed":"Capture could not be submitted",
       detail:error.message+(pending?" Retry the same input to check the outcome without duplicating it.":""),
       tone:"danger",busy:false};
+    if(!resave&&/^[0-9a-f]{32}$/.test(error.resaveOf||"")&&body){
+      captureFeedback.title="Previously deleted";
+      captureFeedback.resave={path,binding:JSON.stringify(body),document:error.resaveOf};
+    }else if(resave&&pending&&pending.path===path&&pending.binding===JSON.stringify(body)){
+      captureFeedback.resave={...resave,retry:true};
+    }
     renderCaptureFeedback(true);
     return;
   }finally{setCaptureBusy(false);}
   // The verified submit response is already authoritative. A delayed
   // history refresh must not turn a successful save into a reported failure.
   try{await captures(0);}catch(error){quietText(field("capture-feedback"),"Receipt history could not refresh: "+error.message);}
-});
+}
+field("capture").onsubmit=report(()=>submitDashboardCapture());
 async function captures(offset=0,refresh=false) {
   if(captureListBusy){
     if(!refresh)captureRefreshQueued=true;
