@@ -41,6 +41,42 @@ For an existing v13 or v15–v28 registry, stop the service and other writers, v
 
 Use `uv tool run --isolated --from "git+https://github.com/sigbrk/docsrc.git@obsidian-legacy-migration" doc --version` to inspect a preview build without replacing your installed tool. To choose an existing interpreter, use `--python /absolute/path/to/python3.12 --no-managed-python`. Developers can install from a checkout with `uv tool install .` or use an editable installation in a separate test environment. The checkout-free GitHub installation, explicit ref switching, and tool upgrade path are exercised by CI on macOS and Linux.
 
+### Server dependencies
+
+`uv tool install` installs Docsrc and its Python dependencies. Run the [Homebrew installer](deploy/install-homebrew.sh) from a Docsrc checkout on macOS or Linux to add the external tools for captions, media, PDFs, books, OCR, and Git delivery. Add `--codex` if you use Codex for inference.
+
+```sh
+bash deploy/install-homebrew.sh --codex
+```
+
+For a manual Homebrew install, use the commands below. You can reuse an existing `mutool` from MuPDF.
+
+```sh
+brew install uv git yt-dlp ffmpeg poppler pandoc tesseract
+command -v mutool >/dev/null || brew install mupdf-tools
+brew install --cask codex  # Optional for Codex-backed inference
+```
+
+| Feature | Server setup |
+| --- | --- |
+| X monitoring, historical archival, and ordinary media | Docsrc retrieves public posts through FxTwitter. Install `yt-dlp` for optional X video captions. |
+| Substack | Public feeds and archives use the built-in client. For subscriber retrieval, provision a scoped session as the service user. The shared `.substack.com` session goes in `STATE/cookies/substack.com/substack.com.cookie`. Use mode `0700` for the directories and `0600` for the file. [Subscriber cookie setup and per-host files](docs/CONNECTORS.md#experimental-subscriber-acquisition) |
+| Semantic indexing, admission classification, and hosted screenshot extraction | For Codex, sign in as the Docsrc service user with `codex login` or `codex login --device-auth` on a headless host. Alternatively, configure `OPENAI_API_KEY` or `OPENROUTER_API_KEY` for the matching indexing or classifier provider. OpenRouter vision uses `OPENROUTER_API_KEY`. [Semantic indexing](docs/SEMANTIC-INDEXING.md) |
+| External Git consumer | Use Git and the same Python runtime as Docsrc to run the standalone [`consume.py`](clients/git-delivery/consume.py). It uses the Python standard library. Run the command from **Consumers**, with a dedicated private Git clone, Git author identity and remote credentials. Supply a consumer token if the server requires authentication. [Git consumer setup](docs/ADMISSION.md#external-git-consumer) |
+| YouTube | `yt-dlp` resolves channels and fetches captions. If you opt into YouTube cookies, provision `STATE/cookies/youtube.com/youtube.com.cookie`. [YouTube connector](docs/CONNECTORS.md#youtube-channel-monitoring) |
+| PDF, EPUB, DOCX, and OCR | Poppler provides PDF text and image tools, `mutool` reads PDF outlines, Pandoc handles EPUB and DOCX, and Tesseract provides local OCR. |
+| RSS, PubMed, public web, and Markdown/text | These use Docsrc's built-in adapters. The dashboard uses the same Python service and SQLite registry. |
+
+If you only have uv's managed Python, run the adapter from the checkout with `uv run --no-project --python 3.12 python clients/git-delivery/consume.py` followed by the arguments shown in **Consumers**.
+
+For **MOBI/AZW3**, install Calibre for `ebook-convert`. Use `brew install --cask calibre` on macOS or your distro's Calibre package on Linux, such as `sudo apt install calibre` on Debian or Ubuntu.
+
+For **local audio/video transcription** and optional **YouTube audio fallback**, Docsrc calls FFmpeg and `mlx_whisper`. On Apple Silicon macOS, run `uv tool install --python 3.12 mlx-whisper` and `doc model prepare` as the service user. On Linux the CPU package resolves with `uv tool install --python 3.12 --with 'mlx[cpu]' mlx-whisper`. Verify a sample transcription on the server before enabling fallback. [MLX CPU and CUDA requirements](https://github.com/ml-explore/mlx#installation)
+
+For **OpenRouter vision on Linux**, convert HEIC or TIFF inputs to JPEG or PNG first. Docsrc uses macOS `sips` for those conversions.
+
+Put the installed executables on the `PATH` of the account or service unit running Docsrc. Run `doc --installation /path/to/state doctor` as that user and check `dependencies`. Keep credentials on the server and provision them separately after a transfer.
+
 The unified CLI now supports a private installation, saving UTF-8 Markdown/text, PDF text layers, WebVTT, supplied HTML, public websites and explicit bookmarks, deterministic local batches, verified Markdown reads, and registry status:
 
 ```sh
