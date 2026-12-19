@@ -2790,7 +2790,7 @@ async function assertArchiveHttpInspector(page,publication){
     await leafTag.waitFor();
     assert.equal(await parentTag.locator(".library-tag-count").textContent(),"2");
     assert.equal(await leafTag.locator(".library-tag-count").textContent(),"1");
-    assert.equal(await parentTag.locator(".library-tag-count").getAttribute("title"),"2 sources including descendants");
+    assert.equal(await parentTag.locator(".library-tag-count").getAttribute("title"),"2 documents including descendants");
     assert.equal(await tagTree.getByRole("button",{name:/^Expand /}).count(),0);
     await page.locator("#library-tag-origin").selectOption("semantic");
     await tagTree.getByRole("button",{name:"Select tag batch-delete-fixture",exact:true}).waitFor({state:"detached"});
@@ -3098,7 +3098,7 @@ async function assertArchiveHttpInspector(page,publication){
       assert.ok(libraryOffsets.includes(25));
       assert.equal(await inline.count(),1);
       assert.equal(await long.count(),1);
-      assert.equal(await page.getByRole("button",{name:"Next sources",exact:true}).count(),0);
+      assert.equal(await page.getByRole("button",{name:"Next documents",exact:true}).count(),0);
       await page.locator('#library-author-options option[value="Fixture Writer"]').waitFor({state:"attached"});
       assert.equal(await page.locator('#library-author-options option[value="Fixture Writer"]').count(),1);
       assert.match(await page.locator('#library-author-options option[value="Fixture Writer"]').textContent(),/Former byline/);
