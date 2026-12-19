@@ -17,7 +17,8 @@ TWITTER_TABS = frozenset({"with_replies", "media", "likes", "highlights", "artic
 
 
 def profile_route(value: str, *, hosts: frozenset[str], tabs: frozenset[str],
-                  prefixes: frozenset[str] = frozenset()) -> tuple[str, ...]:
+                  prefixes: frozenset[str] = frozenset(),
+                  case_insensitive_routes: bool = False) -> tuple[str, ...]:
     """Return only identity path segments, dropping query, fragment and known tab."""
     if not isinstance(value, str):
         raise ValueError("expected a public profile URL")
@@ -41,8 +42,10 @@ def profile_route(value: str, *, hosts: frozenset[str], tabs: frozenset[str],
                 or unicodedata.category(c).startswith("C") for c in part)):
             raise ValueError("invalid profile path")
         parts.append(part)
-    count = 2 if parts[0] in prefixes else 1
-    if len(parts) == count + 1 and parts[-1] in tabs:
+    prefix = parts[0].lower() if case_insensitive_routes else parts[0]
+    count = 2 if prefix in prefixes else 1
+    last = parts[-1].lower() if case_insensitive_routes else parts[-1]
+    if len(parts) == count + 1 and last in tabs:
         parts.pop()
     if len(parts) != count:
         raise ValueError("expected a profile URL, not an individual post or video")

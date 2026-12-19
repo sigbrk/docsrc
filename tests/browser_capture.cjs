@@ -762,7 +762,8 @@ async function assertArchiveHttpInspector(page,publication){
     const redditEditor=page.locator("#connector-editor");
     assert.equal(await redditEditor.getByLabel("Poll interval",{exact:true}).getAttribute("aria-valuetext"),"15 min");
     assert.equal(await redditEditor.getByLabel("Discover",{exact:true}).inputValue(),"posts");
-    await redditEditor.getByLabel("Reddit username or profile URL",{exact:true}).fill("u/fixtureuser");
+    await redditEditor.getByLabel("Reddit username or profile URL",{exact:true})
+      .fill("https://www.reddit.com/user/FixtureUser/submitted/?params=values#activity");
     await redditEditor.getByLabel("Discover",{exact:true}).selectOption("both");
     await redditEditor.locator(".provider-rows").getByLabel("Initial collection",{exact:true}).selectOption("backfill");
     assert.equal(await redditEditor.getByLabel("Backfill days",{exact:true}).isVisible(),true);

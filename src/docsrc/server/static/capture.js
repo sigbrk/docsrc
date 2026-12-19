@@ -4532,8 +4532,15 @@ function connectorSourceControl(parent,value,reason,existing,locator,platform,co
     const key=value=>{
       if(platform==="twitter")return value.toLowerCase().replace(/^https?:\/\/(?:www\.)?twitter\.com\//,"https://x.com/").replace(/\/$/,"");
       if(platform==="reddit"){
-        const username=value.trim().toLowerCase().replace(/^https:\/\/(?:www\.|old\.|m\.)?reddit\.com\/(?:u|user)\//,"").replace(/^u\//,"").replace(/\/$/,"");
-        return /^[a-z0-9_-]{3,20}$/.test(username)?username:value;
+        const input=value.trim(),username=input.replace(/^u\//i,"");
+        if(/^[a-z0-9_-]{3,20}$/i.test(username))return username.toLowerCase();
+        const profile=/^(?:(https?):\/\/)?(?:www\.|old\.|m\.)?reddit\.com\.?(?::(80|443))?(\/[^?#]*)(?:[?#]|$)/i.exec(input);
+        if(profile&&(!profile[2]||profile[2]===(profile[1]?.toLowerCase()==="http"?"80":"443")))try{
+          const [prefix,handle,tab,...extra]=profile[3].slice(1).replace(/\/$/,"").split("/").map(decodeURIComponent);
+          if(/^u(?:ser)?$/i.test(prefix)&&/^[a-z0-9_-]{3,20}$/i.test(handle||"")&&!extra.length&&
+            (tab===undefined||/^(overview|submitted|posts|comments|about)$/i.test(tab)))return handle.toLowerCase();
+        }catch{}
+        return value;
       }
       if(platform==="substack"){
         try{const url=new URL(value);if(url.protocol==="https:"&&!url.search&&!url.hash&&

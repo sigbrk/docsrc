@@ -108,10 +108,38 @@ class RedditDiscoveryTest(unittest.TestCase):
         with self.assertRaises(ProviderResponseError):
             poll(ArcticShiftFixture(posts=[post(author="someoneelse")]))
         self.assertEqual(poll(ArcticShiftFixture()).coverage, "provider_window")
-        with self.assertRaises(ValueError):
-            RedditSettings(accounts=[{"author_url": "https://reddit.com/r/not_a_user"}])
-        with self.assertRaises(ValueError):
-            RedditSettings(accounts=[{"author_url": "fixtureuser"}, {"author_url": "https://old.reddit.com/u/FIXTUREuser/"}])
+
+    def test_account_links_strip_tabs_query_and_fragment(self):
+        expected = "https://www.reddit.com/user/steve_zissouu2"
+        for value in (
+            "Steve_Zissouu2",
+            "  u/Steve_Zissouu2  ",
+            "https://www.reddit.com/user/Steve_Zissouu2/submitted/",
+            "https://www.reddit.com/user/Steve_Zissouu2/submitted/?params=values&utm_name=a%2Fb#activity",
+            "https://old.reddit.com/u/Steve_Zissouu2/overview?order=asc&foo=bar&foo=baz",
+            "https://www.reddit.com:443/USER/Steve_Zissouu2/COMMENTS/?empty=&flag#recent",
+            "m.reddit.com/u/Steve%5fZissouu2/posts/?foo=bar",
+        ):
+            with self.subTest(value=value):
+                cfg = RedditSettings(accounts=[{"author_url": value}])
+                self.assertEqual(cfg.accounts[0].author_url, expected)
+        with self.assertRaisesRegex(ValueError, "duplicate watched Reddit account"):
+            RedditSettings(accounts=[{"author_url": "fixtureuser"},
+                                     {"author_url": "https://old.reddit.com/u/FIXTUREuser/comments/?foo=bar"}])
+
+    def test_rejects_non_profile_links_and_untrusted_origins(self):
+        for value in (
+            "https://reddit.com/r/not_a_user",
+            "https://www.reddit.com/user/fixtureuser/comments/someid/",
+            "https://www.reddit.com/user/fixtureuser/private/",
+            "https://www.reddit.com/user/fixtureuser%2fsubmitted/",
+            "https://www.reddit.com/user/fixtureuser/../another_user/",
+            "https://www.reddit.com.example.com/user/fixtureuser/",
+            "https://user@www.reddit.com/user/fixtureuser/",
+            "https://www.reddit.com:8443/user/fixtureuser/",
+        ):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                RedditSettings(accounts=[{"author_url": value}])
 
     def test_pages_requery_complete_boundary_second_without_id_ordering(self):
         provider = ArcticShiftFixture(posts=[post("z", 1), post("p", 2), post("a", 2), post("b", 3)])
@@ -157,11 +185,14 @@ class RedditSchedulerTest(unittest.TestCase):
                 lib = Library(installation, db)
                 scheduler = Scheduler(lib, get=provider, clock=lambda: clock)
                 configured = scheduler.configure(LOCAL_OWNER, ScheduleDefinition(kind="reddit", interval_seconds=900,
-                    settings={"accounts":[{"author_url":"fixtureuser","content":"both","monitoring_reason":"Fixture"},
+                    settings={"accounts":[{"author_url":"https://www.reddit.com/user/FixtureUser/submitted/?params=values#top",
+                                          "content":"both","monitoring_reason":"Fixture"},
                                           {"author_url":"another_user"}]}))
                 self.assertFalse(configured["enabled"])
                 self.assertFalse(provider.calls)
                 self.assertEqual(configured["authors"][0]["content"], "both")
+                self.assertEqual(configured["definition"]["settings"]["accounts"][0]["author_url"],
+                                 "https://www.reddit.com/user/fixtureuser")
                 sources = list_sources(db, LOCAL_OWNER, "reference")
                 self.assertIn("u/fixtureuser", {s["name"] for s in sources["items"]})
                 clock = END

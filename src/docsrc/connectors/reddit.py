@@ -4,14 +4,14 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import json
 from math import ceil
-from urllib.error import HTTPError
+import re
 from typing import Literal
-from urllib.parse import urlencode, urlsplit
+from urllib.error import HTTPError
+from urllib.parse import urlencode
 
 from pydantic import Field, field_validator, model_validator
-import json
-import re
 
+from docsrc.acquisition.author_urls import profile_route
 from docsrc.acquisition.network import clean_url, ProviderResponseError
 from docsrc.acquisition.render import markdown_text
 from docsrc.acquisition.providers import REDDIT_HOSTS, REDDIT_ID, canonical_reddit_url
@@ -24,6 +24,8 @@ from .base import Config, Discovery, PollBudgetExceeded, PollContext, PollResult
 HOST = "arctic-shift.photon-reddit.com"
 REDDIT = "https://www.reddit.com"
 USERNAME = re.compile(r"[A-Za-z0-9_-]{3,20}")
+PROFILE_PREFIXES = frozenset({"u", "user"})
+PROFILE_TABS = frozenset({"overview", "submitted", "posts", "comments", "about"})
 SUBREDDIT = re.compile(r"[A-Za-z0-9_]{1,64}")
 UNAVAILABLE = {"[deleted]", "[removed]", "[unavailable]"}
 POST_FIELDS = "id,author,created_utc,subreddit,title,selftext,over_18,url"
@@ -57,17 +59,21 @@ def retry_reset_seconds(error: HTTPError, now: datetime) -> int:
 
 def account_url(value: str) -> str:
     value = value.strip()
-    if "://" in value:
-        url = urlsplit(clean_url(value))
-        match = re.fullmatch(r"/(?:user|u)/([^/]+)/?", url.path, re.IGNORECASE)
-        if url.scheme != "https" or url.hostname not in REDDIT_HOSTS or url.port is not None or not match:
-            raise ValueError("enter a Reddit username or HTTPS profile URL")
-        value = match[1]
-    elif value.lower().startswith("u/"):
-        value = value[2:]
-    if not USERNAME.fullmatch(value):
-        raise ValueError("enter a Reddit username or HTTPS profile URL")
-    return f"{REDDIT}/user/{value.lower()}"
+    if len(value) > 2048 or any(ord(c) < 32 or ord(c) == 127 for c in value):
+        raise ValueError("invalid Reddit profile URL")
+    username = value[2:] if value[:2].lower() == "u/" else value
+    if not USERNAME.fullmatch(username):
+        # Profile queries and fragments are never used for lookup or storage.
+        address = re.split(r"[?#]", value, maxsplit=1)[0]
+        try:
+            address = clean_url(address if "://" in address else "https://" + address)
+            _, username = profile_route(address, hosts=REDDIT_HOSTS, tabs=PROFILE_TABS,
+                                        prefixes=PROFILE_PREFIXES, case_insensitive_routes=True)
+        except ValueError as exc:
+            raise ValueError("enter a Reddit username or profile URL") from exc
+        if not USERNAME.fullmatch(username):
+            raise ValueError("enter a Reddit username or profile URL")
+    return f"{REDDIT}/user/{username.lower()}"
 
 
 class RedditAccount(SourceMetadata):
