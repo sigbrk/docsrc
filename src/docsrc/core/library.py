@@ -17,7 +17,7 @@ from .collections import storage_key
 from .commands import Actor, Conflict, CoreError, IntegrityError, IntakeBlocked, IntakeRequest, Receipt
 from .filesystem import (
     MAX_ARTIFACT_BYTES, MAX_MANAGED_BYTES, MAX_PACKET_BYTES, checked_dir,
-    fsync_dir, managed_path, verify, write_new, check_storage_budget,
+    fsync_dir, managed_path, verify, write_new, check_storage_budget, artifact_limit,
 )
 from .installation import Installation
 from .models import AdmissionPolicy, Artifact, DocumentPacket, DocumentIdentity, artifact_storage_name, fingerprint, sha256
@@ -846,18 +846,60 @@ class Library:
         return [{**dict(row), "metadata": json.loads(row["metadata"]),
                  "is_current": bool(row["is_current"])} for row in rows]
 
-    def read_artifact(self, actor: Actor, document_id: str, version_id: str | None,
-                      role: str, name: str, collection: str = "reference") -> bytes:
+    def _artifact(self, actor: Actor, document_id: str, version_id: str | None,
+                  role: str, name: str, collection: str) -> sqlite3.Row:
         actor.require(collection)
         row = self.db.execute(
-            """SELECT a.path,a.sha256,a.size FROM documents s JOIN versions v ON v.document_id=s.id
+            """SELECT a.path,a.sha256,a.size,a.media_type FROM documents s JOIN versions v ON v.document_id=s.id
                JOIN artifacts a ON a.version_id=v.id
                WHERE s.collection=? AND s.id=? AND s.visibility='active' AND v.id=COALESCE(?,s.current_version_id)
                  AND a.role=? AND a.name=?""", (collection, document_id, version_id, role, name)
         ).fetchone()
         if row is None:
             raise CoreError("unknown source, version or artifact")
+        return row
+
+    def read_artifact(self, actor: Actor, document_id: str, version_id: str | None,
+                      role: str, name: str, collection: str = "reference") -> bytes:
+        row=self._artifact(actor,document_id,version_id,role,name,collection)
         return verify(self._path(row["path"]), row["sha256"], row["size"])
+
+    def saved_images(self, actor: Actor, collection: str,
+                     version_ids: tuple[str, ...]) -> dict[str, list[dict[str, str]]]:
+        from docsrc.acquisition.tweet import BROWSER_IMAGES
+
+        actor.require(collection)
+        if not version_ids:
+            return {}
+        images: dict[str,list[dict[str,str]]]={}
+        seen=set()
+        types=tuple(sorted(BROWSER_IMAGES))
+        versions=",".join("?" for _ in version_ids)
+        formats=",".join("?" for _ in types)
+        for row in self.db.execute(f"""SELECT a.version_id,a.role,a.name,a.sha256
+            FROM artifacts a JOIN versions v ON v.id=a.version_id JOIN documents s ON s.id=v.document_id
+            WHERE s.collection=? AND s.visibility='active' AND a.version_id IN ({versions})
+              AND a.media_type IN ({formats}) AND a.size BETWEEN 1 AND ?
+            ORDER BY a.version_id,a.role,a.name""",
+            (collection,*version_ids,*types,artifact_limit() or MAX_ARTIFACT_BYTES)):
+            key=(row["version_id"],row["sha256"])
+            if key in seen:
+                continue
+            seen.add(key)
+            images.setdefault(row["version_id"],[]).append({"role":row["role"],"name":row["name"]})
+        return images
+
+    def read_image(self, actor: Actor, document_id: str, version_id: str, role: str,
+                   name: str, collection: str = "reference") -> tuple[str, bytes]:
+        from docsrc.acquisition.tweet import BROWSER_IMAGES, browser_image_type
+
+        row=self._artifact(actor,document_id,version_id,role,name,collection)
+        if row["media_type"] not in BROWSER_IMAGES or not 0<row["size"]<=(artifact_limit() or MAX_ARTIFACT_BYTES):
+            raise ValueError("artifact is not available as a saved image preview")
+        data=verify(self._path(row["path"]),row["sha256"],row["size"])
+        # Serve the verified raster type. An artifact's declared type alone
+        # never authorizes inline rendering.
+        return browser_image_type(data),data
 
     def read_markdown(self, actor: Actor, document_id: str, collection: str = "reference",
                       *, version_id: str | None = None) -> bytes:

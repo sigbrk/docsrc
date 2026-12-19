@@ -313,7 +313,7 @@ def snapshot_route(method,path):
         return False
     if method=="GET":
         return (route in {"/","/ui.css","/capture.css","/capture.js","/api/v2/research/capabilities"} or route in _METADATA_GET
-            or bool(re.fullmatch(r"/api/v2/library/"+HEX+r"/versions(?:/"+HEX+r"/(?:preview|body-preview))?",route))
+            or bool(re.fullmatch(r"/api/v2/library/"+HEX+r"/versions(?:/"+HEX+r"/(?:preview|body-preview|image))?",route))
             or bool(re.fullmatch(r"/api/v2/staging/"+HEX+r"(?:/preview|/image)?",route))
             or bool(re.fullmatch(r"/api/v2/connectors/errors/"+HEX,route))
             or bool(re.fullmatch(r"/api/v2/index/(?:reindex-history|dossiers)/"+HEX,route)))
@@ -1280,9 +1280,15 @@ class Handler(BaseHTTPRequestHandler):
                 def preview(data: bytes, kind: str) -> dict:
                     body=body_preview(data)
                     return {"nodes":markdown_nodes(body["text"],tweet=kind=="tweet"),"truncated":body["truncated"]}
-            self._json(200,Catalog(lib).search(actor,Selection(tuple(m.author),tuple(m.tags),tuple(m.kind),m.since,m.until,tuple(m.topics)),collection,
+            result=Catalog(lib).search(actor,Selection(tuple(m.author),tuple(m.tags),tuple(m.kind),m.since,m.until,tuple(m.topics)),collection,
                                                query=m.query,limit=m.limit,offset=m.offset,dashboard_preview=preview,tag_origin=m.tag_origin,
-                                               monitored_source=m.monitored_source,bookmarked=m.bookmarked))
+                                               monitored_source=m.monitored_source,bookmarked=m.bookmarked)
+            if m.dashboard_previews:
+                rows=[row for row in result["items"] if "preview" in row]
+                images=lib.saved_images(actor,collection,tuple(row["version_id"] for row in rows))
+                for row in rows:
+                    row["preview"]["images"]=images.get(row["version_id"],[])
+            self._json(200,result)
             return
         match=re.fullmatch(r"/api/v2/library/("+HEX+r")/bookmark",path)
         if match and post:
@@ -1333,8 +1339,9 @@ class Handler(BaseHTTPRequestHandler):
                 from .semantic import body_preview
                 from .markdown_preview import markdown_nodes
                 value=body_preview(data)
+                images=lib.saved_images(actor,collection,(match[2],)).get(match[2],[])
                 self._json(200,{"text":data[:65536].decode("utf-8","ignore"),"truncated":len(data)>65536,
-                                "nodes":markdown_nodes(value["text"],tweet=tweet),"body_truncated":value["truncated"]})
+                                "nodes":markdown_nodes(value["text"],tweet=tweet),"body_truncated":value["truncated"],"images":images})
             else:
                 self._send(200,data,"text/plain; charset=utf-8",{"Content-Disposition":'attachment; filename="document.md"'})
             return
@@ -1344,11 +1351,15 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200,{"items":[{k:r[k] for k in ("role","name","media_type","sha256","size")}
                                      for r in lib._artifacts(match[2])]})
             return
-        match=re.fullmatch(r"/api/v2/library/("+HEX+r")/versions/("+HEX+r")/artifact",path)
+        match=re.fullmatch(r"/api/v2/library/("+HEX+r")/versions/("+HEX+r")/(artifact|image)",path)
         if match and not post:
             q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=2)
             if set(q)!={"role","name"} or any(len(v)!=1 for v in q.values()):
                 raise ValueError("invalid artifact selector")
+            if match[3]=="image":
+                media,data=lib.read_image(actor,match[1],match[2],q["role"][0],q["name"][0],collection)
+                self._send(200,data,media)
+                return
             data=lib.read_artifact(actor,match[1],match[2],q["role"][0],q["name"][0],collection)
             # Never execute an original HTML, SVG or document in the app origin.
             self._send(200,data,"application/octet-stream",{"Content-Disposition":'attachment; filename="artifact.bin"'})

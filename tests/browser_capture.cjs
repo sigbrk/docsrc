@@ -3032,6 +3032,7 @@ async function assertArchiveHttpInspector(page,publication){
         text:"Quoted fixture post",url:"https://x.com/other/status/41",truncated:false,has_media:false}};
     let tweetSaved=false;
     const savedSource="b".repeat(32),savedVersion="c".repeat(32);
+    const earlierVersion="7".repeat(32);
     const threadNodes=[["blockquote",[["p",["Original parent from another author"]]]],["p",["Author's deep reply"]]];
     const savedRow={source_id:savedSource,version_id:savedVersion,kind:"tweet",version_count:1,
       metadata:{title:"Saved thread",authors:["@fixture"],source_url:preview.url,tags:[]},coverage:"partial",
@@ -3047,17 +3048,21 @@ async function assertArchiveHttpInspector(page,publication){
     const libraryOffsets=[],libraryKinds=[];
     const versionsPattern="**/collections/reference/library/"+savedSource+"/versions";
     const versionPreviewPattern=versionsPattern+"/"+savedVersion+"/preview";
+    const earlierPreviewPattern=versionsPattern+"/"+earlierVersion+"/preview";
+    const savedImage={role:"media",name:"thread.png"},earlierImage={role:"media",name:"earlier.png"};
+    const savedPreview={...savedRow.preview,images:[savedImage]};
     await page.route(librarySearchPattern,route=>{
       const query=route.request().postDataJSON();
       assert.equal(query.dashboard_previews,true);libraryOffsets.push(query.offset);libraryKinds.push(query.kind);
       return route.fulfill({status:200,contentType:"application/json",body:JSON.stringify(query.offset?
         {items:[secondRow],next_offset:null,unindexed:0}:
-        {items:[savedRow,{...savedRow,source_id:"d".repeat(32),version_count:2,metadata:{...savedRow.metadata,title:"Older versions"}},{...savedRow,kind:"book",source_id:"e".repeat(32),metadata:{...savedRow.metadata,title:"Fixture book"}},longRow],next_offset:25,unindexed:0})});
+        {items:[{...savedRow,preview:savedPreview},{...savedRow,source_id:"d".repeat(32),version_count:2,metadata:{...savedRow.metadata,title:"Older versions"}},{...savedRow,kind:"book",source_id:"e".repeat(32),metadata:{...savedRow.metadata,title:"Fixture book"}},longRow],next_offset:25,unindexed:0})});
     });
     await page.route(versionsPattern,route=>route.fulfill({status:200,contentType:"application/json",
-      body:JSON.stringify({items:[{...savedRow,is_current:true}]})}));
+      body:JSON.stringify({items:[{...savedRow,is_current:true},{...savedRow,version_id:earlierVersion,is_current:false}]})}));
     await page.route(versionPreviewPattern,route=>route.fulfill({status:200,contentType:"application/json",
-      body:JSON.stringify(savedRow.preview)}));
+      body:JSON.stringify(savedPreview)}));
+    await page.route(earlierPreviewPattern,route=>route.fulfill({json:{...savedRow.preview,images:[earlierImage]}}));
     const disabledAssessment={reason:"classifier_disabled",policy:{archive:"all_relevant"},proposed:null,outcome:"review",
       effective:{relevance:{label:"uncertain",confidence:0},archival_value:{label:"uncertain",confidence:0},time_sensitivity:{label:"uncertain",confidence:0}}};
     const tweetDetailPattern="**/collections/reference/staging/"+"a".repeat(32);
@@ -3065,6 +3070,13 @@ async function assertArchiveHttpInspector(page,publication){
     const imagePattern=tweetDetailPattern+"/image";
     const imageGetPattern=new RegExp("/collections/reference/staging/"+"a".repeat(32)+"/image\\?");
     const pixels=Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l/QAAAAASUVORK5CYII=","base64");
+    const libraryImagePattern=new RegExp("/collections/reference/library/"+savedSource+"/versions/("+savedVersion+"|"+earlierVersion+")/image\\?");
+    await page.route(libraryImagePattern,route=>{
+      const url=new URL(route.request().url());
+      const expected=url.pathname.includes(earlierVersion)?earlierImage:savedImage;
+      assert.deepEqual(Object.fromEntries(url.searchParams),expected);
+      return route.fulfill({contentType:"image/png",body:pixels});
+    });
     let imagePosts=0;
     await page.route(imagePattern,route=>{
       assert.equal(route.request().method(),"POST");
@@ -3216,6 +3228,9 @@ async function assertArchiveHttpInspector(page,publication){
       await page.locator("#status").getByRole("button",{name:"Saved to library. · Open in Library",exact:true}).click();
       const inline=page.locator("#library-results>section").filter({hasText:"Saved thread"});
       await inline.locator(".rendered-markdown").filter({hasText:"Author's deep reply"}).waitFor();
+      const savedPreviewImage=inline.getByRole("img",{name:"Saved image 1",exact:true});
+      await savedPreviewImage.scrollIntoViewIfNeeded();
+      await waitUntil(()=>savedPreviewImage.evaluate(img=>img.complete&&img.naturalWidth===1),"retained Library image");
       assert.equal(await inline.locator("blockquote").textContent(),"Original parent from another author");
       assert.equal(await inline.getByRole("button",{name:"Versions",exact:true}).count(),0);
       assert.equal(await page.locator("#library-results>section").filter({hasText:"Older versions"})
@@ -3259,8 +3274,15 @@ async function assertArchiveHttpInspector(page,publication){
       await page.getByRole("button",{name:"Back to library",exact:true}).waitFor();
       await page.getByRole("button",{name:"Back to library",exact:true}).click();
       await inline.waitFor();
+      await page.evaluate(({source,version})=>openCapturedDocument(source,version),{source:savedSource,version:earlierVersion});
+      const historical=page.locator('#library-results>section[data-version-id="'+earlierVersion+'"]');
+      await historical.getByText("Historical capture",{exact:true}).waitFor();
+      const historicalImage=historical.getByRole("img",{name:"Saved image 1",exact:true});
+      await historicalImage.scrollIntoViewIfNeeded();
+      await waitUntil(()=>historicalImage.evaluate(img=>img.complete&&img.naturalWidth===1),"retained historical image");
+      assert.match(await historicalImage.getAttribute("src"),/name=earlier\.png$/);
     }finally{
-      for(const pattern of [stagingPattern,tweetDetailPattern,tweetActionPattern,parentPattern,imagePattern,imageGetPattern,librarySearchPattern,versionsPattern,versionPreviewPattern,suggestionsPattern,missingPattern,missingParentPattern,forwardPattern])
+      for(const pattern of [stagingPattern,tweetDetailPattern,tweetActionPattern,parentPattern,imagePattern,imageGetPattern,librarySearchPattern,versionsPattern,versionPreviewPattern,earlierPreviewPattern,libraryImagePattern,suggestionsPattern,missingPattern,missingParentPattern,forwardPattern])
         await page.unroute(pattern);
     }
     const pubmedFile=path.join(root,"pubmed-panels.json");

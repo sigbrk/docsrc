@@ -5159,7 +5159,7 @@ async function openCapturedDocument(source,version){
     const value=chosen.kind==="book"?null:await call("/api/v2/library/"+source+"/versions/"+chosen.version_id+"/preview");
     if(epoch!==libraryLoadEpoch||collection!==selectedCollection||activePage!=="library-page")return;
     const record={...chosen,source_id:source,bookmarked:data.bookmarked,forwarding_state:data.forwarding_state,
-      preview:value?{nodes:value.nodes,truncated:value.body_truncated??value.truncated}:null};
+      preview:value?{nodes:value.nodes,truncated:value.body_truncated??value.truncated,images:value.images}:null};
     clearLibrarySelection();results.replaceChildren();
     libraryRows=chosen.is_current?[record]:[];resetLibraryPagination();
     card=renderLibraryCard(record,"all",!chosen.is_current);
@@ -6252,18 +6252,16 @@ async function runStageAction(card,item,action,label,key,media=null,labels=null)
     syncStageSelection();
   }
 }
-function showStagedImages(parent,item,output){
-  const images=(item.images||[]).filter(image=>image.output===output);
+function renderSourceImages(parent,images,label,path,load){
   if(!images.length)return;
-  const gallery=append(parent,"div","");gallery.className="stage-images";
-  const endpoint="/api/v2/staging/"+item.candidate_id+"/image";
+  const gallery=append(parent,"div","");gallery.className="source-images";
   for(const [index,image] of images.entries()){
-    const slot=append(gallery,"div","");slot.className="stage-image";
-    const source=scopedPath(endpoint+"?"+new URLSearchParams({revision:String(item.revision),image:image.id}));
+    const slot=append(gallery,"div","");slot.className="source-image";
+    const source=scopedPath(path(image));
     function show(){
       slot.replaceChildren();
       const preview=append(slot,"img","");
-      preview.alt="Staged image "+(index+1);
+      preview.alt=label+" image "+(index+1);
       preview.loading="lazy";
       preview.decoding="async";
       preview.onerror=()=>{
@@ -6271,13 +6269,13 @@ function showStagedImages(parent,item,output){
       };
       preview.src=source;
     }
-    if(image.ready){show();continue;}
+    if(!load||image.ready){show();continue;}
     const control=button(slot,"Load image",async()=>{
       control.disabled=true;
       control.textContent="Loading image…";
       message.textContent="";
       try{
-        await call(endpoint,{revision:item.revision,image:image.id});
+        await load(image);
         if(slot.isConnected)preserveViewport(show);
       }catch(error){
         message.textContent=error.message;
@@ -6289,6 +6287,12 @@ function showStagedImages(parent,item,output){
     control.setAttribute("aria-label","Load image "+(index+1));
     const message=append(slot,"small","");message.setAttribute("role","status");
   }
+}
+function showStagedImages(parent,item,output){
+  const endpoint="/api/v2/staging/"+item.candidate_id+"/image";
+  renderSourceImages(parent,(item.images||[]).filter(image=>image.output===output),"Staged",
+    image=>endpoint+"?"+new URLSearchParams({revision:String(item.revision),image:image.id}),
+    image=>call(endpoint,{revision:item.revision,image:image.id}));
 }
 async function loadStageCard(card){
   card.state="loading";
@@ -7418,6 +7422,8 @@ function renderLibraryCard(row,origin,historical=false){
   if(row.kind!=="book"&&row.preview){
     const body=append(section,"div","");body.className="library-source-body";
     expandableSource(body,target=>{renderSourceMarkdown(target,row.preview.nodes);if(row.preview.truncated)quietText(target,"Preview limited; download the full Markdown.");});
+    renderSourceImages(body,row.preview.images||[],"Saved",
+      image=>version+"/image?"+new URLSearchParams({role:image.role,name:image.name}));
   }
   const footer=append(section,"footer","");footer.className="toolbar source-card-footer";
   if(!historical){

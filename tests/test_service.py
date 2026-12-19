@@ -1694,8 +1694,20 @@ serve(Path(sys.argv[1]),0,authentication="required")
         self.assertEqual([row["source_id"] for row in rows],[first["source_id"]])
         current=rows[0]
         self.assertNotEqual(current["version_id"],first["version_id"])
-        assets=self.owner_call("GET",base+"/versions/"+current["version_id"]+"/artifacts")["items"]
-        self.assertTrue(any(item["role"]=="media" for item in assets),assets)
+        version=base+"/versions/"+current["version_id"]
+        assets=self.owner_call("GET",version+"/artifacts")["items"]
+        media,=(item for item in assets if item["role"]=="media")
+        expected=[{"role":"media","name":media["name"]}]
+        dashboard=self.owner_call("POST","/api/v2/library/search",{"dashboard_previews":True})
+        self.assertEqual(dashboard["items"][0]["preview"]["images"],expected)
+        self.assertEqual(self.owner_call("GET",version+"/preview")["images"],expected)
+        query=urlencode(expected[0])
+        code,headers,data=self.http("GET",version+"/image?"+query,headers={"Cookie":self.cookie})
+        self.assertEqual((code,headers["Content-Type"],data),(200,"image/png",PNG))
+        self.assertEqual(headers["X-Content-Type-Options"],"nosniff")
+        old_version=base+"/versions/"+first["version_id"]
+        self.assertEqual(self.owner_call("GET",old_version+"/preview")["images"],[])
+        self.assertEqual(self.http("GET",old_version+"/image?"+query,headers={"Cookie":self.cookie})[0],422)
 
         self.assertEqual(self.capture_call(tweet_capture("none","forward"))["items"][0]["disposition"],"forwarded")
         self.assertEqual(self.owner_call("GET","/api/v2/library")["items"][0]["version_id"],current["version_id"])
@@ -1737,6 +1749,38 @@ serve(Path(sys.argv[1]),0,authentication="required")
             self.assertTrue(any(asset["role"]=="media" for asset in library._artifacts(current["version_id"])))
             self.assertEqual(db.execute("SELECT status_id FROM tweet_match_index WHERE document_id=?",
                                         (first.document_id,)).fetchone()[0],"42")
+
+    def test_library_image_previews_are_version_scoped_and_raster_only(self):
+        from docsrc.core.models import Artifact, DocumentIdentity, DocumentMetadata, DocumentPacket, Provenance
+
+        with open_installation(self.state) as (installation,db):
+            library=Library(installation,db)
+            identity=DocumentIdentity("fixture","inline-preview")
+            metadata=DocumentMetadata("Inline preview fixture")
+            provenance=Provenance("fixture",datetime.now(timezone.utc))
+            polygon=b'<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"></svg>'
+            images=(Artifact("original","photo.png","image/png",PNG),
+                    Artifact("media","drawing.svg","image/svg+xml",polygon),
+                    Artifact("media","mislabelled.png","image/png",polygon))
+            earlier=library.save(LOCAL_OWNER,IntakeRequest("earlier","reference",AdmissionPolicy.AUTO_SAVE,
+                DocumentPacket(identity,metadata,b"Earlier version\n",images,"full_text",provenance)))
+            latest=library.save(LOCAL_OWNER,IntakeRequest("latest","reference",AdmissionPolicy.AUTO_SAVE,
+                DocumentPacket(identity,metadata,b"Latest version\n",(),"full_text",provenance)))
+        self.start()
+        self.login()
+        base="/api/v2/library/"+earlier.document_id+"/versions/"
+        version=base+earlier.version_id
+        preview=self.owner_call("GET",version+"/preview")
+        self.assertEqual({entry["name"] for entry in preview["images"]},{"photo.png","mislabelled.png"})
+        headers={"Cookie":self.cookie}
+        image_route=version+"/image?"
+        code,response_headers,data=self.http("GET",image_route+urlencode({"role":"original","name":"photo.png"}),headers=headers)
+        self.assertEqual((code,response_headers["Content-Type"],data),(200,"image/png",PNG))
+        for name in ("drawing.svg","mislabelled.png"):
+            query=urlencode({"role":"media","name":name})
+            self.assertEqual(self.http("GET",image_route+query,headers=headers)[0],422)
+        self.assertEqual(self.owner_call("GET",base+latest.version_id+"/preview")["images"],[])
+        self.assertEqual(self.http("GET",image_route+urlencode({"role":"original","name":"photo.png"}),headers=self.bearer())[0],403)
 
     def test_concurrent_exact_capture_replays_committed_receipt_when_provider_content_changes(self):
         from docsrc.core.models import DocumentIdentity, DocumentMetadata, DocumentPacket, Provenance
