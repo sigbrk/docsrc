@@ -46,7 +46,8 @@ STATIC_ASSETS={
     "/ui.css": ("ui.css","text/css; charset=utf-8"),
     "/capture.css": ("capture.css","text/css; charset=utf-8"),
     "/capture.js": ("capture.js","text/javascript; charset=utf-8"),
-    "/jetbrains-mono.woff2": ("jetbrains-mono.woff2","font/woff2"),
+    "/jetbrainsmono-nerd-font-mono-regular.woff2": ("jetbrainsmono-nerd-font-mono-regular.woff2","font/woff2"),
+    "/jetbrainsmono-nerd-font-mono-bold.woff2": ("jetbrainsmono-nerd-font-mono-bold.woff2","font/woff2"),
 }
 HEX=r"[0-9a-f]{32}"
 CSP="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; connect-src 'self'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
