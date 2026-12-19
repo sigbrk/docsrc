@@ -1647,7 +1647,7 @@ field("dismiss-status").onclick=()=>preserveViewport(()=>{
   field("status").textContent="";field("notice").classList.remove("error");
 });
 function applyTheme(value) {
-  if(!["system","light","dark"].includes(value))value="system";
+  if(!["system","light","dark","terminal"].includes(value))value="system";
   document.documentElement.dataset.theme=value;field("theme-select").value=value;
   try{localStorage.setItem("docsrc-appearance",value);}catch{}
 }
