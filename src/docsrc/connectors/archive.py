@@ -485,6 +485,8 @@ class ArchiveManager:
                           if code in {"conflict","reconciliation_required","admission_blocked"} else
                           "Archive could not safely continue. Check the source and resume.")
                 instant=self.clock()
+                if code == "substack_cookie_lookup_failed":
+                    phase = "credentials"
                 failure = {"at":stamp(instant), "code":code, "phase":phase,
                            "detail":_poll_error_detail(error) or (str(error) if isinstance(error, (PollBudgetExceeded, TwitterArchiveError, TimelinePaginationStalled)) else advice)}
                 if provider_failure:

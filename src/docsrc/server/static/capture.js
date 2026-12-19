@@ -1091,7 +1091,8 @@ function connectorFailureDialog(error,record){
   const time=record?.at||error?.at;
   const source=connectorErrorSource(error)||record?.source||record?.host;
   const step=({preparation:"Preparing archive step",request:"Provider request",processing:"Processing response",
-    discovery:"Discovery",admission:"Admission"})[error?.phase];
+    credentials:"Reading the local subscriber session",discovery:"Discovery",admission:"Admission"})[error?.phase];
+  const stoppedLocally=error?.phase==="credentials"||error?.code==="substack_archive_checkpoint_incompatible";
   dialog.setAttribute("aria-label",title);
   append(dialog,"h3",title);
   detailList(dialog,[["Connector",connectorProviderName(record?.kind||error.kind)],
@@ -1101,7 +1102,7 @@ function connectorFailureDialog(error,record){
     ...(archival&&error?.state?[["Archive status",humanLabel(error.state)]]:[]),
     ...(step?[["Step",step]]:[]),
     ...(error?.code?[["Error",connectorDiagnostic(error.code,error.detail)]]:[]),
-    ...(!record?[["HTTP response","Unavailable for this failure"]]:[])]);
+    ...(!record?[["HTTP response",stoppedLocally?"No request was sent":"Unavailable for this failure"]]:[])]);
   if(record)detailList(dialog,[["Request","GET "+(record.host||"")+(record.endpoint||"")],
     ...(record.sort!==undefined?[["Sort",record.sort]]:[]),
     ...(record.continuation!==undefined?[["Page",record.continuation?"Continuation":"First page"]]:[]),
@@ -1134,7 +1135,7 @@ function httpFailuresPanel(panel,records,archiveErrors){
   entries.sort(([a,ae],[b,be])=>(b?.at||be?.at||"").localeCompare(a?.at||ae?.at||""));
   tableRows(group,["When","Connector","Source","Operation","Error"],entries.map(([record,archiveError])=>{
     const time=record?.at||archiveError?.at;
-    const message=record?"HTTP "+record.status:connectorError(archiveError.code);
+    const message=record?"HTTP "+record.status:connectorDiagnostic(archiveError.code,archiveError.detail);
     const action=connectorFailureLine(document.createDocumentFragment(),message,
       archiveError?{...archiveError,scope:"archive"}:null,record);
     return [time?dateStamp(time):null,connectorProviderName(record?.kind||archiveError.kind),
@@ -1896,6 +1897,9 @@ function connectorError(code){
     archive_storage_io:"Local archive storage I/O failed. Check disk space and access to the Docsrc state and library folders, then resume.",
     youtube_retrieval_failed:"Transcript retrieval failed; the current batch is retained.",
     youtube_auth_required:"YouTube authentication required; the current batch is retained.",
+    substack_cookie_lookup_failed:"The local Substack subscriber session could not be read.",
+    substack_session_rejected:"Substack rejected the subscriber session.",
+    substack_archive_checkpoint_incompatible:"This archive uses an older Substack checkpoint.",
     substack_access_unverified:"Substack subscriber access or article coverage could not be verified.",
     conflict:"Connector state or provider revision conflicts.",
     reconciliation_required:"Reconciliation required before retry.",
@@ -2966,7 +2970,7 @@ function connectorWindowStats(parent,source,key){
 function connectorDiagnostic(code,detail){
   const message=connectorError(code);
   if(!detail||message.toLowerCase().includes(detail.toLowerCase()))return message;
-  if(code?.startsWith("network_")||code==="invalid_or_incomplete_provider_result"||code==="substack_access_unverified")return detail;
+  if(code?.startsWith("network_")||code?.startsWith("substack_")||code==="invalid_or_incomplete_provider_result")return detail;
   return message+" "+detail;
 }
 function connectorHandle(source){

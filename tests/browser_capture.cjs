@@ -335,8 +335,10 @@ async function assertArchiveHttpInspector(page,publication){
   const record={id,at,kind:"substack",lane:"archive",status:400,host:"fixture.substack.com",
     source:"fixture.substack.com",endpoint:"/api/v1/archive",continuation:true,sort:"new",
     subscriber_request:true,content_type:"application/json",body_json:body};
-  let recorded=false,jobId;
-  const failure=()=>({code:"http_400",detail:"HTTP 400",...(recorded?{at,response_id:id,phase:"request"}:{})});
+  let recorded=false,localFailure=false,jobId;
+  const cookieDetail="The state cookies/ directory is missing in this installation.";
+  const failure=()=>localFailure?{at,code:"substack_cookie_lookup_failed",detail:cookieDetail,phase:"credentials"}:
+    {code:"http_400",detail:"HTTP 400",...(recorded?{at,response_id:id,phase:"request"}:{})};
   await page.route(statusPath,async route=>{
     const response=await route.fetch(),json=await response.json();
     const substack=json.items.find(item=>item.definition.kind==="substack"),source=substack?.authors[0];
@@ -355,7 +357,7 @@ async function assertArchiveHttpInspector(page,publication){
     const response=await route.fetch(),json=await response.json();
     json.operations.archive_failures=[{...failure(),kind:"substack",job_id:jobId,
       author_key:"https://fixture.substack.com/feed",state:"paused"}];
-    json.operations.http_failures=recorded?[record]:[];
+    json.operations.http_failures=recorded&&!localFailure?[record]:[];
     await route.fulfill({response,json});
   });
   await page.route(errorPath,route=>route.fulfill({json:record}));
@@ -404,6 +406,14 @@ async function assertArchiveHttpInspector(page,publication){
     await dialog.waitFor();
     await page.keyboard.press("Escape");
     await dialog.waitFor({state:"hidden"});
+
+    localFailure=true;
+    await page.getByRole("button",{name:"Refresh operations",exact:true}).click();
+    await page.locator("#http-response-errors").getByRole("button",{name:cookieDetail,exact:true}).click();
+    await legacy.getByText(cookieDetail,{exact:true}).waitFor();
+    await legacy.getByText("Reading the local subscriber session",{exact:true}).waitFor();
+    await legacy.getByText("No request was sent",{exact:true}).waitFor();
+    await legacy.getByRole("button",{name:"Close",exact:true}).click();
   }finally{
     await page.unroute(statusPath);await page.unroute(opsPath);await page.unroute(errorPath);
   }

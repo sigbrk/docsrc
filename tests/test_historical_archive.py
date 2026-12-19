@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
 from io import BytesIO
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -323,6 +324,8 @@ class ArchiveTest(unittest.TestCase):
             job=self.step(s,0)
             self.assertEqual((job["status"],job["counts"]["saved"]),("paused",1))
             self.assertIn("Cancel the archive and start Archive history again",job["last_error"]["detail"])
+            self.assertEqual((job["last_error"]["code"],job["last_error"]["phase"]),
+                             ("substack_archive_checkpoint_incompatible","preparation"))
             self.assertEqual(self.calls,[])
             self.assertEqual(job["job_id"],row["job_id"])
             self.action(s,s.list(LOCAL_OWNER)[0],"archive_cancel")
@@ -333,6 +336,32 @@ class ArchiveTest(unittest.TestCase):
             self.assertEqual(completed["status"],"completed")
             self.assertEqual(completed["counts"],{"saved":0,"existing":1,"skipped":0})
             self.assertEqual(self.calls,[HOME+"/api/v1/archive?sort=new"])
+
+    def test_local_subscriber_lookup_failure_is_identified_before_http(self):
+        from docsrc.acquisition.substack import COOKIES_ENV
+        from docsrc.core.status import operations
+
+        with patch.dict(os.environ), open_installation(self.state) as (i, db):
+            os.environ.pop(COOKIES_ENV, None)
+            library = Library(i, db)
+            scheduler = Scheduler(library, clock=lambda: self.now, get=self.get,
+                                  subscriber_get=self.subscriber_get)
+            item = self.configure(scheduler)
+            scheduler.poll(LOCAL_OWNER, item["id"])
+            self.action(scheduler, scheduler.list(LOCAL_OWNER)[0], "archive_start")
+            with patch("docsrc.acquisition.substack.fetch") as fetch:
+                job = self.step(scheduler, 0)
+                fetch.assert_not_called()
+            self.assertEqual(job["status"], "paused", job)
+            failure = job["last_error"]
+            self.assertEqual((failure["code"], failure["phase"]), ("substack_cookie_lookup_failed", "credentials"))
+            self.assertIn("State directory under Settings", failure["detail"])
+            self.assertNotIn(str(self.state), failure["detail"])
+            self.assertNotIn("response_id", failure)
+            diagnostics = operations(library, LOCAL_OWNER)["operations"]
+            self.assertEqual(diagnostics["http_failures"], [])
+            recorded, = diagnostics["archive_failures"]
+            self.assertEqual(recorded["detail"], failure["detail"])
 
     def test_http_errors_show_bounded_details_and_expire(self):
         from docsrc.connectors.http_diagnostics import expire_connector_diagnostics

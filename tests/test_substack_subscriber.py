@@ -8,7 +8,7 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 
 from docsrc.acquisition.substack import (
-    COOKIES_ENV, SubstackAccessError, fetch_post, parse_post, post_endpoint, probe, session_cookie, verify_body)
+    COOKIES_ENV, SubstackAccessError, SubstackCookieError, fetch_post, parse_post, post_endpoint, probe, session_cookie, verify_body)
 from docsrc.connectors.base import ScheduleDefinition
 from docsrc.connectors.rss import RSSSettings
 from docsrc.connectors.scheduler import Scheduler
@@ -116,7 +116,7 @@ class SubscriberTest(unittest.TestCase):
             shared=directory/"substack.com.cookie"
             secret="private-test-cookie"
             def check(pattern,host=HOST):
-                with self.assertRaisesRegex(SubstackAccessError,pattern) as error:
+                with self.assertRaisesRegex(SubstackCookieError,pattern) as error:
                     session_cookie(host,installation_state=state)
                 self.assertNotIn(str(state),str(error.exception))
                 self.assertNotIn(secret,str(error.exception))
@@ -173,7 +173,8 @@ class SubscriberTest(unittest.TestCase):
                 config=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="substack",initial_mode="available",
                     settings={"endpoint":HOME,"acquisition":"subscriber","admission":"auto_save"}))
                 failed=scheduler.poll(LOCAL_OWNER,config["id"])
-                self.assertEqual(failed["error_code"],"substack_access_unverified")
+                self.assertEqual(failed["error_code"],"substack_cookie_lookup_failed")
+                self.assertEqual(failed["last_poll_error"]["phase"],"credentials")
                 self.assertIn("chmod 600",failed["error_detail"])
                 self.assertNotIn(str(cookie),json.dumps(failed))
                 self.assertNotIn("private-cookie-fixture",json.dumps(failed))

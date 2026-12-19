@@ -26,7 +26,7 @@ from docsrc.acquisition.identity_hint import acquisition_identity
 from docsrc.acquisition.media_native import NoCaptionTrack, YouTubeReplayPending, YouTubeAcquisitionError
 from docsrc.acquisition.network import fetch, failure_detail, NetworkFailure, ProviderResponseError
 from docsrc.acquisition.substack import (fetch_post as substack_fetch_post, fetch_archive as substack_fetch_archive,
-    SubstackAccessError)
+    SubstackAccessError, SubstackCookieError)
 from docsrc.core import source_directory as directory
 from docsrc.core.commands import Actor, Conflict, CoreError, IntegrityError, IntakeRequest, ReviewCommand
 from docsrc.core.filesystem import MAX_PACKET_BYTES, checked_dir, fsync_dir, write_new
@@ -51,7 +51,7 @@ from .rss import receipt_key as rss_receipt_key, publication_date as rss_publica
 from .twitter import PollTier, TwitterSettings
 from .substack import subscriber_revision
 from . import archive
-from .substack_archive import reconcile_live, reconcile_article_update
+from .substack_archive import SubstackArchiveCheckpointError, reconcile_live, reconcile_article_update
 from docsrc.acquisition.tweet_timeline import canonical_author, TimelinePaginationStalled, enrich_reply_observation
 from docsrc.acquisition.tweet_fetch import check_api_retryable_status
 
@@ -439,8 +439,12 @@ def _poll_error_code(exc: Exception) -> str:
         code="reconciliation_required"
     elif isinstance(exc,YouTubeAcquisitionError):
         code="youtube_auth_required" if exc.authentication_required else "youtube_retrieval_failed"
+    elif isinstance(exc,SubstackCookieError):
+        code="substack_cookie_lookup_failed"
+    elif isinstance(exc,SubstackArchiveCheckpointError):
+        code="substack_archive_checkpoint_incompatible"
     elif isinstance(exc,SubstackAccessError):
-        code="substack_access_unverified"
+        code="substack_session_rejected" if isinstance(getattr(exc,"http_response",None),HTTPError) else "substack_access_unverified"
     elif isinstance(exc,TimelinePaginationStalled):
         code="timeline_pagination_stalled"
     elif isinstance(exc,ValueError):
@@ -1740,7 +1744,8 @@ class Scheduler:
             elapsed_ms=max(0,round((time.monotonic()-started)*1000))
             diagnostic=None if error is None else {
                 "scope":"request","author_key":(urlsplit(lease.author_key).netloc if lease.definition.kind in ws.FEED_KINDS else lease.author_key.rsplit("/",1)[-1]) if lease.author_key else None,
-                "author_url":lease.author_key,"code":_poll_error_code(error),"detail":_poll_error_detail(error),"phase":"discovery"}
+                "author_url":lease.author_key,"code":_poll_error_code(error),"detail":_poll_error_detail(error),
+                "phase":"credentials" if isinstance(error,SubstackCookieError) else "discovery"}
             def commit():
                 archive.cooldown(self.db,lease.definition.kind,self.clock(),error)
                 with self.db:
@@ -1795,7 +1800,8 @@ class Scheduler:
                     pass
             if lease.definition.kind == "reddit" and isinstance(exc, HTTPError):
                 delay = max(delay, retry_reset_seconds(exc, self.clock()))
-        if code in {"credential_required","youtube_auth_required","substack_access_unverified"}:
+        if code in {"credential_required","youtube_auth_required","substack_access_unverified",
+                    "substack_cookie_lookup_failed","substack_session_rejected"}:
             delay=max(delay,1800)
         # Retain only the latest bounded, locally generated diagnostic in
         # existing connector accounting. Success clears the active error,
@@ -1808,8 +1814,9 @@ class Scheduler:
             accounting=_poll_counts(self._row(lease.instance_id)["counts"])
             admitting=self.db.execute("SELECT 1 FROM connector_batches WHERE instance_id=? AND state='ready'",
                                       (lease.instance_id,)).fetchone() is not None
+            phase="credentials" if isinstance(exc,SubstackCookieError) else "admission" if admitting else "discovery"
             accounting["last_poll_error"]={"at":_stamp(now),"code":code,"detail":detail,
-                "author_url":lease.author_key,"phase":"admission" if admitting else "discovery"}
+                "author_url":lease.author_key,"phase":phase}
             if response_id:=getattr(exc,"response_id",None):
                 accounting["last_poll_error"]["response_id"]=response_id
             # A stale opaque cursor can fail forever. Rewind only discovery
