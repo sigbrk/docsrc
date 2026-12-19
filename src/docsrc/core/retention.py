@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import sqlite3
-from .commands import Conflict, CoreError
+from .commands import Conflict, CoreError, IntakeBlocked
 from .models import DocumentIdentity, fingerprint
 
 
@@ -25,7 +25,7 @@ def require_identity(db: sqlite3.Connection, collection: str, identity: Document
             (collection,resave_of)).fetchone():
             raise Conflict("explicit re-save does not match a completed deletion and suppressed identity")
     elif row is not None:
-        raise Conflict("source identity was explicitly deleted; automatic readmission is suppressed")
+        raise IntakeBlocked("This source was explicitly deleted from the Library. An owner must explicitly re-save it.")
 
 
 def require_request(db: sqlite3.Connection, actor: str, collection: str, request_id: str) -> None:
@@ -39,7 +39,7 @@ def require_cache(db: sqlite3.Connection, collection: str, key: str | None,
     row=db.execute("SELECT deleted_document_id FROM suppressed_acquisitions WHERE collection=? AND cache_key=?",
                    (collection,key)).fetchone() if key is not None else None
     if row is not None and row["deleted_document_id"]!=resave_of:
-        raise Conflict("acquisition was explicitly deleted; automatic readmission is suppressed")
+        raise IntakeBlocked("This acquisition was explicitly deleted from the Library. An owner must explicitly re-save it.")
 
 
 def require_active(db: sqlite3.Connection, document_id: str, collection: str) -> None:
@@ -52,4 +52,4 @@ def require_active(db: sqlite3.Connection, document_id: str, collection: str) ->
 def require_no_deletion(db: sqlite3.Connection, collection: str) -> None:
     if db.execute("SELECT 1 FROM deletion_operations WHERE collection=? AND status='pending'",
                   (collection,)).fetchone():
-        raise Conflict("collection has an unfinished deletion; resume it first")
+        raise IntakeBlocked("The collection has an unfinished deletion. Resume it before saving.")

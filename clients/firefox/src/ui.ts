@@ -16,6 +16,7 @@ export type ViewState = {
     connected: boolean;
     connectionError?: string;
     submissionError?: string;
+    statusMessage?: string;
     capabilities?: Capabilities;
     pending?: {
         id: string;

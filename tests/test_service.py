@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 from datetime import datetime, timezone
+from hashlib import sha256
 import http.client
 import json
 import os
@@ -1346,7 +1347,18 @@ serve(Path(sys.argv[1]),port=0,authentication="required")
         self.assertEqual(self.http("GET","/api/v2/captures/"+cid,headers=self.bearer(self.other))[0],404)
         changed=json.loads(json.dumps(value))
         changed["items"][0]["text"]="Changed"
-        self.assertEqual(self.http("POST","/api/v2/captures",changed,self.bearer())[0],409)
+        code,headers,raw=self.http("POST","/api/v2/captures",changed,self.bearer())
+        self.assertEqual(code,409,raw)
+        self.assertEqual(headers["X-Docsrc-Error"],"capture_id_conflict")
+        binding=sha256(json.dumps(value,separators=(",",":")).encode()).hexdigest()
+        by_request="/api/v2/captures/by-request/"+cid
+        code,headers,raw=self.http("GET",by_request,headers=self.bearer()|{"X-Docsrc-Capture-Binding":binding})
+        self.assertEqual(code,200,raw)
+        self.assertEqual(headers["X-Docsrc-Capture-Binding"],binding)
+        self.assertEqual(json.loads(raw),saved)
+        code,headers,raw=self.http("GET",by_request,headers=self.bearer()|{"X-Docsrc-Capture-Binding":"0"*64})
+        self.assertEqual(code,409,raw)
+        self.assertEqual(headers["X-Docsrc-Error"],"capture_id_conflict")
         self.login()
         row=self.owner_call("GET","/api/v2/library")["items"][0]
         self.assertEqual(str(UUID(row["version_id"])),item["source_version_id"])
@@ -1666,6 +1678,17 @@ serve(Path(sys.argv[1]),0,authentication="required")
         base="/api/v2/library/"+first["source_id"]
         old=self.owner_call("GET",base+"/versions/"+first["version_id"]+"/artifacts")["items"]
         self.assertFalse(any(item["role"]=="media" for item in old))
+        occupied=(self.notes/first["markdown_path"]).with_name(".version-"+first["version_id"]+".md")
+        occupied.write_bytes(b"An unrelated vault file occupying the history path.")
+        code,headers,raw=self.http("POST","/api/v2/captures",tweet_capture("all"),self.bearer())
+        self.assertEqual(code,409,raw)
+        self.assertEqual(headers["X-Docsrc-Error"],"capture_rejected")
+        self.assertIn("version history location is occupied",json.loads(raw)["detail"])
+        self.assertNotIn(first["markdown_path"],json.loads(raw)["detail"])
+        current_before_retry=self.owner_call("GET","/api/v2/library")["items"][0]
+        self.assertEqual(current_before_retry["version_id"],first["version_id"])
+        self.assertEqual(occupied.read_bytes(),b"An unrelated vault file occupying the history path.")
+        occupied.unlink()
         self.capture_call(tweet_capture("all"))
         rows=self.owner_call("GET","/api/v2/library")["items"]
         self.assertEqual([row["source_id"] for row in rows],[first["source_id"]])

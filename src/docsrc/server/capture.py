@@ -25,7 +25,7 @@ from docsrc.acquisition.render import markdown_text
 from docsrc.acquisition.tweet_identity import live_status_id
 from docsrc.acquisition.media_native import video_id
 from docsrc.acquisition.substack import native_host, post_endpoint, SubstackAccessError
-from docsrc.core.commands import Actor, Conflict, CoreError, IntegrityError, IntakeRequest, ReviewCommand
+from docsrc.core.commands import Actor, Conflict, CoreError, IntegrityError, IntakeBlocked, IntakeRequest, ReviewCommand
 from docsrc.core.collections import select_collection, require_collection_writable, local_installation_actor
 from docsrc.core.delivery import version_delivery_state
 from docsrc.core.intake import acquire_steps
@@ -135,6 +135,12 @@ class ImageCapture(Strict):
     handling_intent: Literal["retain","stage"]="stage"
     profile: Literal["image","tweet-screenshot","clipping"]="image"
     vision_model: str | None=Field(default=None,max_length=557)
+
+
+class CaptureConflict(Conflict):
+    def __init__(self, code: str, detail: str):
+        super().__init__(detail)
+        self.code=code
 
 
 class CaptureLookup(Strict):
@@ -411,13 +417,16 @@ def _capture_row(library: Library,actor: Actor,cid: str,collection: str):
                               (actor.id,collection,cid)).fetchone()
 
 
-def capture_status(library: Library,actor: Actor,capture_id: str,collection: str | None = None) -> dict | None:
+def capture_status(library: Library,actor: Actor,capture_id: str,collection: str | None = None,
+                   *, binding: str | None = None) -> dict | None:
     collection=select_collection(actor.collections,collection)
     actor.require(collection)
     cid=_uuid(capture_id)
     row=_capture_row(library,actor,cid,collection)
     if row is None:
         return None
+    if binding is not None and row["binding"]!=binding:
+        raise CaptureConflict("capture_id_conflict","This capture ID is already bound to a different request.")
     db=library.db
     args=(actor.id,row["collection"],row["core_id"])
     result={"item_id":str(uuid5(NAMESPACE_URL,actor.id+":"+collection+":"+cid)),"client_item_id":row["client_item_id"],
@@ -615,7 +624,10 @@ def submit_steps(library: Library,actor: Actor,raw: bytes,*,image: bool=False):
         _validate_destination(actor,model.requested_destination)
     collection=select_collection(actor.collections,model.requested_destination)
     _validate_destination(actor,collection)
-    require_collection_writable(library.db,collection)
+    try:
+        require_collection_writable(library.db,collection)
+    except Conflict as exc:
+        raise CaptureConflict("capture_state_conflict","The collection is read-only during or after transfer.") from exc
     model=model.model_copy(update={"requested_destination":collection})
     cid=_uuid(model.capture_id)
     db=library.db
@@ -623,7 +635,7 @@ def submit_steps(library: Library,actor: Actor,raw: bytes,*,image: bool=False):
     binding=sha256(raw)
     received_at=row["received_at"] if row is not None else _now()
     if row is not None and row["binding"]!=binding:
-        raise Conflict("capture ID already binds different serialized bytes")
+        raise CaptureConflict("capture_id_conflict","This capture ID is already bound to a different request.")
     command,meta=_prepare_image(model,actor) if image else _prepare(model,actor,received_at=received_at)
     forwarding=meta["handling"]=="forward"
     if forwarding:
@@ -641,11 +653,11 @@ def submit_steps(library: Library,actor: Actor,raw: bytes,*,image: bool=False):
         if item.locator and item.capture_intent not in {"selection","content_only"} and capture_lookup(
             library,actor,collection,item.locator)["saved"]:
             raise AlreadySavedForStaging()
+    args=(actor.id,command.collection,command.request_id)
     if row is None:
-        args=(actor.id,command.collection,command.request_id)
         if any(db.execute(f"SELECT 1 FROM {table} WHERE actor=? AND collection=? AND id=?",args).fetchone()
                for table in ("requests","acquisition_requests","stage_requests","review_requests","revoked_requests")):
-            raise Conflict("capture request ID already reserved")
+            raise CaptureConflict("capture_id_conflict","This capture ID is already reserved for an earlier request.")
         with db:
             db.execute("""INSERT INTO capture_requests
                 (actor,collection,capture_id,core_id,binding,client_item_id,handling,accepted_scope,retrieval,
@@ -658,12 +670,19 @@ def submit_steps(library: Library,actor: Actor,raw: bytes,*,image: bool=False):
             yield from _forward_steps(library,actor,command,cid)
         else:
             yield from acquire_steps(library,actor,command)
-    except (CoreError,ValueError,OSError):
+    except (CoreError,ValueError,OSError) as exc:
         # A rejected submission keeps only the wire binding. Exact retry
         # can restore annotations from the original submitted bytes.
         with db:
             db.execute("UPDATE capture_requests SET note=NULL,rationale=NULL WHERE actor=? AND collection=? AND capture_id=?",
                        (actor.id,command.collection,meta["capture_id"]))
+        if isinstance(exc,IntakeBlocked):
+            current=_capture_row(library,actor,cid,collection)
+            has_result=current["delivery_event_id"] or any(db.execute(
+                f"SELECT 1 FROM {table} WHERE actor=? AND collection=? AND id=?",args).fetchone()
+                for table in ("requests","stage_requests","acquisition_groups","revoked_requests"))
+            code="capture_state_conflict" if has_result else "capture_rejected"
+            raise CaptureConflict(code,str(exc)) from exc
         raise
     status=capture_status(library,actor,meta["capture_id"],collection)
     if status is None or status["items"][0]["processing_state"]=="needs_reconciliation":

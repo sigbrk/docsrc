@@ -24,7 +24,7 @@
   <p id="connectionError" class="hint warning" hidden></p>
 </section>
 <div id="notice" role="status" aria-live="polite"></div>
-<section id="pendingPanel" hidden><h2>Unconfirmed submission</h2><p class="value" id="pendingText"></p><p class="hint">The server may already have accepted this capture. Retry keeps the original ID, bytes, credential and destination.</p><div class="buttons"><button id="retry" class="primary">Retry same request</button><button id="discard" class="danger">Discard local copy</button></div></section>
+<section id="pendingPanel" hidden><h2>Unconfirmed submission</h2><p class="value" id="pendingText"></p><p class="hint">Check status looks up this exact attempt. Retry sends the original request to the same destination.</p><div class="buttons"><button id="checkPending" class="primary">Check status</button><button id="retry">Retry same request</button><button id="discard" class="danger">Discard local copy</button></div></section>
 <section id="sourcePanel" hidden>
   <div id="captureDetails">
     <details id="captureOptions" class="flat-disclosure"><summary>Capture options</summary>

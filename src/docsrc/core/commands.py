@@ -18,6 +18,10 @@ class Conflict(CoreError):
     """The request conflicts with existing durable state."""
 
 
+class IntakeBlocked(Conflict):
+    """An intake conflict with a client-safe explanation."""
+
+
 class WriterActive(Conflict):
     """The installation writer lock is held by another process."""
 

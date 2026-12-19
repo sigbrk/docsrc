@@ -226,11 +226,43 @@ async function selectCollection(id:unknown,collection:unknown) {
     await putServer({...server,lastCollection:dest});
     return state();
 }
-async function attempt(p:Pending) {
-    const {server,opts,a}=await requireConnection();
+async function pendingConnection(p:Pending) {
+    const connection=await requireConnection();
+    const {server,opts,a}=connection;
     if(p.profileId!==server.id||p.base!==opts.base||p.destination!==opts.destination||p.binding!==a.binding||
        p.requestDigest!==await sha(p.body)||byteLength(p.body)>LIMITS.request)
         fail('Pending capture binding or bytes changed. Do not replay.');
+    return connection;
+}
+async function acceptReceipt(server:Server,a:Connection,p:Pending,r:Receipt) {
+    const request=JSON.parse(p.body) as {submitted_at:string;items:Record<string,unknown>[]};
+    const submitted=request.items[0]!;
+    if(r.request_key!==p.id||r.items[0]!.handling_intent!==submitted.handling_intent)
+        fail('Receipt binding mismatch.');
+    const last:ReceiptEntry={base:p.base,binding:p.binding,clientKey:p.id,submittedAt:request.submitted_at,
+        requestDigest:p.requestDigest,receipt:r,checkedAt:Date.now(),requestedRetrieval:submitted.acquisition_policy==='server_if_allowed'};
+    const history=await recentFor(server,a);
+    await saveRecent(server,a,[last,...history.filter(e=>e.receipt.id!==r.id)]);
+    await local.remove('pending');
+    return state();
+}
+async function checkPending() {
+    const p=await pending();
+    if(!p) return state();
+    const {opts,a}=await pendingConnection(p);
+    const result=await byRequest(opts,a.token,p.id,p.destination,p.requestDigest);
+    if(!result||result.items[0]?.state==='needs_reconciliation')
+        return {...await state(),statusMessage:result?'Docsrc has the request, but it has no confirmed result yet.':
+            'Docsrc has no receipt for this attempt. Check the existing item in the Library before discarding the local request.'};
+    return locked(async()=>{
+        const current=await pending();
+        if(current?.id!==p.id||current.requestDigest!==p.requestDigest) return state();
+        const connection=await pendingConnection(current);
+        return acceptReceipt(connection.server,connection.a,current,result);
+    });
+}
+async function attempt(p:Pending) {
+    const {server,opts,a}=await pendingConnection(p);
     if(p.blocked||p.attempts>=5) fail('Retry blocked; reconcile or explicitly discard the pending capture.');
     if(Date.now()<p.nextAt) fail('Retry-After/backoff has not elapsed.');
     p.attempts++;
@@ -238,22 +270,13 @@ async function attempt(p:Pending) {
     await local.set({pending:p});
     try {
         // Reconcile the original request before replay after a crash/lost reply.
-        let r=p.attempts>1?await byRequest(opts,a.token,p.id,p.destination):undefined;
-        const request=JSON.parse(p.body) as {submitted_at:string;items:Record<string,unknown>[]};
-        const submitted=request.items[0]!;
-        if(!r||submitted.handling_intent==='forward'&&r.items[0]?.state==='needs_reconciliation')
+        let r=p.attempts>1?await byRequest(opts,a.token,p.id,p.destination,p.requestDigest):undefined;
+        if(!r||r.items[0]?.state==='needs_reconciliation')
             r=await send(opts,a.token,p.body,p.destination);
-        const item=r.items[0]!;
-        if(r.request_key!==p.id||item.handling_intent!==submitted.handling_intent) fail('Receipt binding mismatch.');
-        const last:ReceiptEntry={base:p.base,binding:p.binding,clientKey:p.id,submittedAt:request.submitted_at,
-            requestDigest:p.requestDigest,receipt:r,checkedAt:Date.now(),requestedRetrieval:submitted.acquisition_policy==='server_if_allowed'};
-        const history=await recentFor(server,a);
-        await saveRecent(server,a,[last,...history.filter(e=>e.receipt.id!==r.id)]);
-        await local.remove('pending');
-        return state();
+        return await acceptReceipt(server,a,p,r);
     } catch(error) {
         const e=error instanceof ApiError?error:new ApiError('Receipt validation failed; outcome unknown. Reconcile before discarding.');
-        if(e.code==='already_saved_for_staging'){
+        if(e.code==='already_saved_for_staging'||e.code==='capture_rejected'){
             await local.remove('pending');
             return {...await state(),submissionError:e.message};
         }
@@ -414,6 +437,7 @@ async function dispatch(message:unknown,sender:Sender) {
             return monitoringResult(result.data,profile,opts.destination);
         }
         case 'submit': return submit(m.draft,m.profileId,m.viewBinding);
+        case 'checkPending': return checkPending();
         case 'retry': {
             const p=await pending();
             if(!p) fail('No pending submission.');
@@ -462,7 +486,7 @@ async function dispatch(message:unknown,sender:Sender) {
     }
 }
 const trusted = new Set([browser.runtime.getURL('popup.html'), browser.runtime.getURL('options.html')]);
-const popupReads=new Set(['popupState','refreshConnection','target','extract','captureTags','captureLookup','inspectAuthor','refresh']);
+const popupReads=new Set(['popupState','refreshConnection','target','extract','captureTags','captureLookup','inspectAuthor','refresh','checkPending']);
 browser.runtime.onMessage.addListener((m, sender) => {
     if (sender.id !== browser.runtime.id || !sender.url || !trusted.has(sender.url.split('#')[0]!) ||
         sender.tab?.incognito || sender.frameId && sender.frameId !== 0) return undefined;

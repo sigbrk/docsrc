@@ -80,7 +80,8 @@ function show(s: ViewState, showReceipt = false) {
     hide('dashboard', !s.dashboard);
     if (s.pending) {
         text('pendingText', `Capture ${s.pending.id}\nDestination: ${s.pending.destination}${s.pending.base?' · '+s.pending.base:''}\nAttempt ${s.pending.attempts}/5\n${s.pending.message}${s.pending.nextAt > Date.now() ? '\nRetry after ' + new Date(s.pending.nextAt).toLocaleTimeString() : ''}`);
-        $<HTMLButtonElement>('retry').disabled = s.pending.blocked || !s.connected;
+        $<HTMLButtonElement>('retry').disabled = s.pending.blocked || !s.viewBinding;
+        $<HTMLButtonElement>('checkPending').disabled = !s.viewBinding;
     }
     renderReceipts(s);
     const dest=s.options?.destination??'',available=s.capabilities?.destinations??[];
@@ -287,11 +288,18 @@ function showSubmission(result:ViewState,success:string,pending?:string) {
 for(const handling of HANDLINGS)
     action(captureActions[handling],()=>submitCapture(handling),updateConstraints);
 action('settings', () => browser.runtime.openOptionsPage());
+action('checkPending', async () => {
+    stopConnectionCheck();
+    notice('Checking this attempt…');
+    const result=await call<ViewState>('checkPending');
+    show(result,!result.pending);
+    notice(result.statusMessage??'Durable receipt verified.');
+},()=>{$<HTMLButtonElement>('checkPending').disabled=!state.viewBinding;});
 action('retry', async () => {
     stopConnectionCheck();
     notice('Retrying immutable request…');
     showSubmission(await call<ViewState>('retry'),'Durable receipt received.','Receipt not confirmed.');
-});
+},()=>{$<HTMLButtonElement>('retry').disabled=!!state.pending?.blocked||!state.viewBinding;});
 action('discard', async () => { if (!confirm('Discard the unsent local copy? This does not cancel an already accepted server capture. Check the central server before recreating it.'))
     return; stopConnectionCheck(); show(await call<ViewState>('discard', { confirmed: true })); clientKey = crypto.randomUUID(); notice('Local pending copy discarded.'); });
 async function refreshRecent() {

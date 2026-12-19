@@ -92,7 +92,7 @@ with open_installation(Path(argv[1])) as (installation,db):
   s=await connect("Office",office.origin);const officeId=s.activeProfile;
   await call("remember",{profileId:officeId,destination:"history"});
   const originalFetch=globalThis.fetch;
-  let pausedDiscovery,pausedLookup;
+  let pausedDiscovery,pausedLookup,dropReceipt=false;
   const pauseDiscovery=()=>{
    const waiting=Promise.withResolvers(),release=Promise.withResolvers();
    pausedDiscovery={waiting,release};
@@ -105,7 +105,13 @@ with open_installation(Path(argv[1])) as (installation,db):
     await gate.release.promise;
    }
    if(pausedLookup&&String(input)===home.origin+"/api/v2/collections/biology/capture-lookup")await pausedLookup.promise;
-   return originalFetch(input,init);
+   const response=await originalFetch(input,init);
+   if(dropReceipt&&init?.method==="POST"&&String(input)===home.origin+"/api/v2/collections/biology/captures"&&response.status===202){
+    dropReceipt=false;
+    await response.body?.cancel();
+    throw Error("Fixture lost the save response after commit");
+   }
+   return response;
   };
   browser=await chromium.launch({headless:true,executablePath:process.env.CAPTURE_TEST_CHROMIUM||undefined,args:["--no-proxy-server"]});
   const page=await browser.newPage({viewport:{width:360,height:300}});
@@ -144,8 +150,12 @@ with open_installation(Path(argv[1])) as (installation,db):
   await page.locator("#captureOptions summary").click();
   await page.locator("#mode").selectOption("content");
   await page.locator("#content").fill("Synthetic browser content routed to biology.");
+  dropReceipt=true;
   await page.getByRole("button",{name:"Save to library",exact:true}).click();
+  await page.getByText("Unconfirmed submission",{exact:true}).waitFor();
+  await page.getByRole("button",{name:"Check status",exact:true}).click();
   await page.locator(".receipt-label").filter({hasText:"Saved"}).waitFor();
+  assert.equal(await page.locator("#pendingPanel").isHidden(),true);
   assert.equal(home.cli("--collection","biology","library","list").length,1);
   assert.equal(home.cli("--collection","finance","library","list").length,0);
   assert.equal(office.cli("--collection","history","library","list").length,0);

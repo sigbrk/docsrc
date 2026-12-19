@@ -35,7 +35,7 @@ from docsrc.connectors.scheduler import Scheduler,MAX_CONFIG_BYTES,PollTierConfl
 from docsrc.connectors.base import ScheduleDefinition
 from docsrc.connectors.twitter import PollTier
 from .auth import AuthenticationError,AuthorizationError,Credentials,SESSION_SECONDS,TRUSTED_OWNER
-from .capture import (MAX_REQUEST,MAX_IMAGE_REQUEST,CaptureLookup,capabilities,capture_lookup,capture_status,submit_steps,
+from .capture import (MAX_REQUEST,MAX_IMAGE_REQUEST,CaptureConflict,CaptureLookup,capabilities,capture_lookup,capture_status,submit_steps,
                       capture_acquisition_requested,capture_tag_suggestions)
 from .address import allowed_peer,authority,listener_address
 
@@ -691,7 +691,8 @@ class Handler(BaseHTTPRequestHandler):
                               ("X-Docsrc-Principal",actor.id)):
             values=self.headers.get_all(name)
             if values is not None and values!=[expected]:
-                raise Conflict("destination installation or principal changed")
+                raise CaptureConflict("capture_destination_changed",
+                                      "The server installation or capture credential changed. Check the server in Settings.")
         # Explicit collection paths also bind download links. Unprefixed
         # collection-specific endpoints infer only a single authorized grant.
         scoped=re.fullmatch(r"/api/v2/collections/([a-z0-9][a-z0-9_-]{0,63})(/.*)",path)
@@ -782,12 +783,15 @@ class Handler(BaseHTTPRequestHandler):
                 raise HttpError(429,str(exc)) from exc
             self._json(202,result)
             return
-        match=re.fullmatch(r"/api/v2/captures/(?:by-request/)?([0-9a-fA-F-]{36})",path)
+        match=re.fullmatch(r"/api/v2/captures/(by-request/)?([0-9a-fA-F-]{36})",path)
         if match and not post:
-            result=capture_status(lib,actor,match[1])
+            binding=self.headers.get_all("X-Docsrc-Capture-Binding")
+            if binding is not None and (not match[1] or len(binding)!=1 or not re.fullmatch(r"[0-9a-f]{64}",binding[0])):
+                raise HttpError(400,"invalid capture binding")
+            result=capture_status(lib,actor,match[2],binding=binding[0] if binding else None)
             if result is None:
                 raise HttpError(404,"unknown capture")
-            self._json(200,result)
+            self._json(200,result,{"X-Docsrc-Capture-Binding":binding[0]} if binding else None)
             return
         if principal.role!="owner":
             raise AuthorizationError("owner access required")
@@ -1576,6 +1580,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(403,{"detail":"operation not authorized"})
         except AlreadySavedForStaging as exc:
             self._json(409,{"detail":str(exc)},{"X-Docsrc-Error":"already_saved_for_staging"})
+        except CaptureConflict as exc:
+            self._json(409,{"detail":str(exc)},{"X-Docsrc-Error":exc.code})
         except Conflict:
             self._json(409,{"detail":"request or revision conflict; inspect current state"})
         except (IntegrityError,sqlite3.Error,OSError) as exc:

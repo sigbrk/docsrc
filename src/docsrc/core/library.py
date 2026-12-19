@@ -14,7 +14,7 @@ from typing import Any
 from uuid import uuid4
 
 from .collections import storage_key
-from .commands import Actor, Conflict, CoreError, IntegrityError, IntakeRequest, Receipt
+from .commands import Actor, Conflict, CoreError, IntegrityError, IntakeBlocked, IntakeRequest, Receipt
 from .filesystem import (
     MAX_ARTIFACT_BYTES, MAX_MANAGED_BYTES, MAX_PACKET_BYTES, checked_dir,
     fsync_dir, managed_path, verify, write_new, check_storage_budget,
@@ -133,7 +133,7 @@ class Library:
                 WHERE actor=? AND collection=? AND id=?""",(actor_id,collection,request_id)).fetchone()
             if child and child["parent_id"] == row["promotion_id"]:
                 return
-        raise Conflict("collection has an unfinished reviewed promotion; resume it first")
+        raise IntakeBlocked("The collection has an unfinished reviewed promotion. Resume it in Operations before saving.")
 
     def _path(self, relative: str, *, create: bool = False) -> Path:
         return managed_path(self.installation.library, relative, create_parents=create)
@@ -328,7 +328,7 @@ class Library:
                 (path, path, path),
             ).fetchone():
                 return path
-        raise Conflict("all candidate canonical note filenames are occupied")
+        raise IntakeBlocked("The Library note location is occupied. Check the vault before saving.")
 
     def _asset(self, collection: str, kind: str, document_id: str, asset: Artifact, *,
                adoption: bool = False) -> tuple[str, bool]:
@@ -372,7 +372,7 @@ class Library:
             verify(target, digest, size)
             return path, True
         if os.path.lexists(target):
-            raise Conflict("refusing to adopt an untracked asset")
+            raise IntakeBlocked("A file at the attachment location belongs to no Library record. Check the vault for a sync conflict.")
         return path, False
 
     def save(self, actor: Actor, request: IntakeRequest, *, acquisition_binding: str | None = None,
@@ -516,7 +516,7 @@ class Library:
                             "displaced": f"{base}/.replace-{op}.md"}
                 for name in ("history", "displaced"):
                     if os.path.lexists(self._path(previous[name])):
-                        raise Conflict("replacement path is already occupied")
+                        raise IntakeBlocked("The Library version history location is occupied. Check the vault for a sync conflict.")
         else:
             reserved=reserved_source(self.db,request.collection,packet.identity) if request.resave_of is None else None
             document_id = reserved[0] if reserved else uuid4().hex
@@ -581,7 +581,7 @@ class Library:
         for index, (entry, content) in enumerate(zip([*manifest, *observation_manifest], contents, strict=True)):
             target = self._path(entry["path"], create=True)
             if entry["role"] == MARKDOWN_ROLE and previous is None and os.path.lexists(target) and not entry.get("adopt_existing"):
-                raise Conflict("refusing to adopt an untracked note")
+                raise IntakeBlocked("The Library note location is occupied. Check the vault before saving.")
             if entry.get("adopt_existing"):
                 verify(target,entry["sha256"],entry["size"])
             if content is not None:

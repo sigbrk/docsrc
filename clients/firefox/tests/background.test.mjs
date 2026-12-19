@@ -132,6 +132,46 @@ test('Pending credential must be re-entered after restart; no wrong-principal fa
  await clean();
 });
 
+test('A blocked capture can verify the exact receipt without resending',async t=>{
+ await clean();
+ const m=await fixture(t,{trusted:true,collections:['biology']});
+ const s=await connect(m,'Capture status');
+ m.controls.loseNext=true;
+ const pending=await send(s);
+ local.data.pending.blocked=true;
+ const recorded=m.records.get(pending.pending.id),original=recorded.body;
+ recorded.body=original+' ';
+ await assert.rejects(msg('checkPending'),/different request/);
+ assert.equal(m.requests.length,1);
+ assert.ok(local.data.pending);
+ recorded.body=original;
+ recorded.receipt.items[0].processing_state='needs_reconciliation';
+ const unresolved=await msg('checkPending');
+ assert.match(unresolved.statusMessage,/no confirmed result/);
+ assert.ok(unresolved.pending);
+ recorded.receipt.items[0].processing_state='needs_review';
+ const settled=await msg('checkPending');
+ assert.equal(settled.pending,undefined);
+ assert.equal(settled.last.id,pending.pending.id);
+ assert.equal(settled.last.outcome.label,'Staged');
+ assert.equal(m.requests.length,1);
+ await clean();
+});
+
+test('A confirmed save rejection explains the blocker and leaves the popup usable',async t=>{
+ await clean();
+ const m=await fixture(t,{trusted:true,collections:['biology']});
+ const s=await connect(m,'Save failure');
+ m.controls.captureRejection='The Library version history location is occupied.';
+ const rejected=await send(s,draft(s,crypto.randomUUID(),{handling:'retain',sensitivity:'public'}));
+ assert.equal(rejected.submissionError,m.controls.captureRejection);
+ assert.equal(rejected.pending,undefined);
+ m.controls.captureRejection=undefined;
+ const next=await send(s,draft(s,crypto.randomUUID(),{handling:'retain',sensitivity:'public'}));
+ assert.equal(next.last.outcome.label,'Submitted');
+ await clean();
+});
+
 test('Recent receipt status remains bounded, scoped and stale-safe',async t=>{
  await clean();
  const m=await fixture(t,{collections:['biology']});

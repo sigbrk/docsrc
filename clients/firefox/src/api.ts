@@ -8,7 +8,8 @@ export async function checkPermissions(base: string) { const p = await browser.p
     fail('Required Firefox data consent is missing or revoked.'); if (!await browser.permissions.contains({ origins: [permissionPattern(base)] }))
     fail('Server host permission is missing or revoked. Reconnect in settings.'); }
 export const ROUTES = { capabilities: '/api/v2/capabilities', captures: '/api/v2/captures', captureLookup: '/api/v2/capture-lookup' } as const;
-export async function request(options: Options, token: string, path: string, body?: string): Promise<{
+const CAPTURE_ERRORS=new Set(['already_saved_for_staging','capture_rejected','capture_state_conflict','capture_id_conflict','capture_destination_changed']);
+export async function request(options: Options, token: string, path: string, body?: string, binding?: string): Promise<{
     status: number;
     data: unknown;
 }> {
@@ -18,6 +19,8 @@ export async function request(options: Options, token: string, path: string, bod
         fail('Disallowed API route.');
     if (body !== undefined && (!monitoring && !lookup && path !== ROUTES.captures || byteLength(body) > (lookup ? 8192 : monitoring ? 131072 : 2097152)))
         fail('Disallowed submission route or body limit.');
+    if(binding!==undefined&&(!path.startsWith(ROUTES.captures+'/by-request/')||!/^[0-9a-f]{64}$/.test(binding)))
+        fail('Invalid capture status binding.');
     if (path !== ROUTES.capabilities && (!options.installationId || !options.principalId || !options.destination))
         fail('Missing verified collection binding.');
     if (baseUrl(options.base,options.development)!==options.base)
@@ -33,17 +36,18 @@ export async function request(options: Options, token: string, path: string, bod
     try {
         let r: Response;
         try {
-            r = await fetch(url.href, { method: body === undefined ? 'GET' : 'POST', headers: { ...(token ? {Authorization: 'Bearer ' + token} : {'X-Docsrc-Client':'1'}), ...(options.installationId ? {'X-Docsrc-Installation': options.installationId} : {}), ...(options.principalId ? {'X-Docsrc-Principal': options.principalId} : {}), Accept: 'application/json', ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) }, body, credentials: 'omit', redirect: 'error', cache: 'no-store', referrerPolicy: 'no-referrer', signal: controller.signal });
+            r = await fetch(url.href, { method: body === undefined ? 'GET' : 'POST', headers: { ...(token ? {Authorization: 'Bearer ' + token} : {'X-Docsrc-Client':'1'}), ...(options.installationId ? {'X-Docsrc-Installation': options.installationId} : {}), ...(options.principalId ? {'X-Docsrc-Principal': options.principalId} : {}), ...(binding ? {'X-Docsrc-Capture-Binding':binding} : {}), Accept: 'application/json', ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}) }, body, credentials: 'omit', redirect: 'error', cache: 'no-store', referrerPolicy: 'no-referrer', signal: controller.signal });
         }
         catch {
             throw new ApiError('Network, TLS, redirect or timeout error. Outcome may be unknown.');
         }
-        if (!r.ok) {
-            if(path===ROUTES.captures&&r.status===409&&r.headers.get('X-Docsrc-Error')==='already_saved_for_staging')
-                throw new ApiError('This item is already saved in the Library. You can still forward it.',409,0,'already_saved_for_staging');
-            const messages: Record<number, string> = { 401: 'Credential expired or rejected. Reconnect.', 403: 'Server denied this operation.', 404: 'Route or scope unavailable.', 409: monitoring ? 'Author settings changed. Reopen the editor to load the latest settings.' : 'Capture ID conflict; reconcile on server. Do not automatically resubmit.', 413: 'Payload too large; reduce input or use an authorized CLI route.', 422: monitoring ? 'Settings rejected. Check polling bounds, priority limit and open reply-discovery windows.' : 'Server rejected the request contract.', 429: 'Server rate limit/backlog; retry later.', 503: 'Server unavailable; retry later.' };
+        const errorCode=r.status===409&&path.startsWith(ROUTES.captures)?r.headers.get('X-Docsrc-Error'):null;
+        if (!r.ok && (!errorCode || !CAPTURE_ERRORS.has(errorCode))) {
+            const messages: Record<number, string> = { 401: 'Credential expired or rejected. Reconnect.', 403: 'Server denied this operation.', 404: 'Route or scope unavailable.', 409: monitoring ? 'Author settings changed. Reopen the editor to load the latest settings.' : 'Docsrc reported a conflict. Check the status of this attempt.', 413: 'Payload too large; reduce input or use an authorized CLI route.', 422: monitoring ? 'Settings rejected. Check polling bounds, priority limit and open reply-discovery windows.' : 'Server rejected the request contract.', 429: 'Server rate limit/backlog; retry later.', 503: 'Server unavailable; retry later.' };
             throw new ApiError(messages[r.status] || `Server returned HTTP ${r.status}.`, r.status, retryDelay(r.headers.get('Retry-After')));
         }
+        if(r.ok&&binding&&r.headers.get('X-Docsrc-Capture-Binding')!==binding)
+            throw new ApiError('The server did not verify the exact request. Update Docsrc before checking again.',409);
         if (!r.headers.get('Content-Type')?.toLowerCase().includes('application/json'))
             throw new ApiError('Unexpected server response; receipt not confirmed.');
         const reader = r.body?.getReader();
@@ -52,6 +56,7 @@ export async function request(options: Options, token: string, path: string, bod
         let size = 0;
         const decoder = new TextDecoder('utf-8', { fatal: true });
         let text = '';
+        let data: unknown;
         try {
             while (true) {
                 const { value, done } = await reader.read();
@@ -65,11 +70,18 @@ export async function request(options: Options, token: string, path: string, bod
                 text += decoder.decode(value, { stream: true });
             }
             text += decoder.decode();
-            return { status: r.status, data: JSON.parse(text) };
+            data=JSON.parse(text);
         }
         catch {
             throw new ApiError('Invalid or oversized server response; receipt not confirmed.');
         }
+        if(!r.ok){
+            const detail=(data as {detail?:unknown}|null)?.detail;
+            if(typeof detail!=='string'||!detail||detail.length>512||/[\u0000-\u001f\u007f]/.test(detail))
+                throw new ApiError('Docsrc reported a conflict. Check the status of this attempt.',r.status);
+            throw new ApiError(detail,r.status,0,errorCode!);
+        }
+        return {status:r.status,data};
     }
     finally {
         clearTimeout(timer);
@@ -82,15 +94,16 @@ export async function send(options: Options, token: string, body: string, dest: 
     if (options.destination !== dest) fail('Submission collection binding conflict.');
     const r = await request(options, token, ROUTES.captures, body);
     if (r.status !== 202) throw new ApiError('No durable HTTP 202 receipt; reconcile before retry.');
-    return receipt(r.data, dest, undefined, uuid(JSON.parse(body).capture_id));
+    const id=uuid(JSON.parse(body).capture_id);
+    return receipt(r.data,dest,id,id);
 }
 export async function status(options: Options, token: string, id: string, dest: string, key: string): Promise<Receipt> {
     if (options.destination !== dest) fail('Receipt collection binding conflict.');
     const r = await request(options, token, ROUTES.captures + '/' + uuid(id));
     return receipt(r.data, dest, id, key);
 }
-export async function byRequest(options: Options, token: string, key: string, dest: string): Promise<Receipt | undefined> {
+export async function byRequest(options: Options, token: string, key: string, dest: string, binding: string): Promise<Receipt | undefined> {
     if (options.destination !== dest) fail('Receipt collection binding conflict.');
-    try { const r = await request(options, token, ROUTES.captures + '/by-request/' + uuid(key)); return receipt(r.data, dest, undefined, key); }
+    try { const r = await request(options, token, ROUTES.captures + '/by-request/' + uuid(key),undefined,binding); return receipt(r.data,dest,key,key); }
     catch (e) { if (e instanceof ApiError && e.status === 404) return undefined; throw e; }
 }
