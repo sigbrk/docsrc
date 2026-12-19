@@ -123,12 +123,9 @@ def _row_manifest(db: sqlite3.Connection, collection: str) -> dict:
 
 
 def _check_quiescent(db: sqlite3.Connection, collection: str, *, require_paused: bool = True,
-                     copy_subscriptions: bool = True) -> list[str]:
+                     copy_subscriptions: bool = True, check_connector_leases: bool = True) -> list[str]:
     # Additional blockers beyond the existing lifecycle checks.
     checks = [
-        ("""SELECT 1 FROM connector_runtime r JOIN connector_instances i ON i.id=r.instance_id
-            WHERE i.collection=? AND r.lease_until IS NOT NULL""",
-         "connector lease must be cleared"),
         ("SELECT 1 FROM semantic_jobs WHERE collection=? AND state='running'",
          "settle running semantic batch before transfer"),
         ("SELECT 1 FROM delivery_ext_reviews WHERE collection=? AND completed_at IS NULL",
@@ -143,8 +140,12 @@ def _check_quiescent(db: sqlite3.Connection, collection: str, *, require_paused:
          "unfinished source deletion"),
     ]
     if copy_subscriptions:
-        checks.insert(1, ("SELECT 1 FROM consumer_deliveries WHERE collection=? AND state='leased'",
+        checks.insert(0, ("SELECT 1 FROM consumer_deliveries WHERE collection=? AND state='leased'",
                           "clear consumer leases before transfer"))
+    if check_connector_leases:
+        checks.insert(0, ("""SELECT 1 FROM connector_runtime r JOIN connector_instances i ON i.id=r.instance_id
+                              WHERE i.collection=? AND r.lease_until IS NOT NULL""",
+                          "connector lease must be cleared"))
     if require_paused:
         checks[:0] = [
             ("SELECT 1 FROM connector_instances WHERE collection=? AND enabled=1",

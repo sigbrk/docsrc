@@ -109,8 +109,12 @@ def _inventory(library: Library, actor: Actor, collection: str,
             UNION SELECT path,size FROM semantic_note_projections WHERE document_id IN chosen
         ) SELECT coalesce(sum(size),0) FROM files""", (selected_ids,)).fetchone()[0]
     sources = db.execute("SELECT count(*) FROM sources WHERE collection=?", (collection,)).fetchone()[0]
+    # The offline copy holds the source writer lock and leaves its registry
+    # intact. A recorded worker lease is not portable. Durable batches still
+    # block both the preview and the copy via _blockers.
     blockers = _blockers(library, collection) + _check_quiescent(db, collection, require_paused=False,
-                                                               copy_subscriptions=not server_transfer)
+                                                               copy_subscriptions=not server_transfer,
+                                                               check_connector_leases=False)
     if not selected:
         blockers.append("Select at least one document.")
     if any(row[1] is None for row in selected):
@@ -465,6 +469,10 @@ def _copy_registry(source: sqlite3.Connection, target: sqlite3.Connection, colle
             target.execute("INSERT INTO collection_storage VALUES (?,?)",
                            (destination, storage_key(source, collection)))
         target.execute("UPDATE connector_instances SET enabled=0")
+        # A stopped poll can leave a lease in the archive. Preserve its window
+        # and checkpoint while releasing the lease in the independent copy.
+        target.execute("""UPDATE connector_runtime SET lease_until=NULL,lease_epoch=lease_epoch+1,
+            counts=json_remove(counts,'$.lease_configuration_revision') WHERE lease_until IS NOT NULL""")
         target.execute("UPDATE consumer_subscriptions SET state='paused' WHERE state='active'")
         target.execute("""UPDATE semantic_schedules SET enabled=0,due_at=NULL,active_job_id=NULL,
             revision=revision+1,last_status='paused' WHERE enabled=1""")

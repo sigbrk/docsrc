@@ -1,6 +1,6 @@
 """Nondestructive selection, custody and ordinary handoff with disposable state."""
 from dataclasses import asdict, replace
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -584,6 +584,51 @@ class CollectionSplitTest(unittest.TestCase):
         with open_read_snapshot(self.state) as (installation, db):
             self.assertTrue((installation.library / note.markdown_path).is_file())
             self.assertFalse(db.execute("SELECT 1 FROM collection_transfers").fetchone())
+
+    def test_offline_split_drops_connector_lease_only_from_the_copy(self):
+        with open_installation(self.state) as (installation, db):
+            library = Library(installation, db)
+            self._save(library, "settled-document")
+            scheduler = Scheduler(library, clock=lambda: datetime.now(timezone.utc))
+            endpoint = "https://x.com/fixture"
+            connector = scheduler.configure(LOCAL_OWNER, ScheduleDefinition(kind="twitter", settings={
+                "accounts": [{"author_url": endpoint}],
+            }))
+            acquired = scheduler._claim(LOCAL_OWNER, connector["id"], connector["revision"], author_key=endpoint)
+            with db:
+                db.execute("""UPDATE connector_runtime SET counts=json_set(counts,'$.lease_configuration_revision',?)
+                    WHERE instance_id=?""", (acquired.revision, connector["id"]))
+            before = dict(db.execute("SELECT * FROM connector_runtime").fetchone())
+            self.assertIsNotNone(before["lease_until"])
+            self.assertIn("connector lease must be cleared", plan_transfer(library, "reference")["blockers"])
+            with db:
+                db.execute("INSERT INTO connector_batches VALUES (?,?, 'ready','{}',0)",
+                           (connector["id"], "connector-" + "a" * 32))
+        with self.assertRaisesRegex(Conflict, "unfinished connector batch"):
+            create_split(self.state, "reference", self.output)
+        with open_installation(self.state) as (installation, db):
+            with db:
+                db.execute("DELETE FROM connector_batches WHERE instance_id=?", (connector["id"],))
+            plan = preview(Library(installation, db), LOCAL_OWNER, "reference", server_transfer=True)
+            self.assertEqual(plan["blockers"], [])
+            with self.assertRaises(WriterActive):
+                create_split(self.state, "reference", self.output)
+
+        prepared = server_transfer.prepare(self.state, "reference", confirmed=plan["digest"],
+                                           workspace_id=plan["workspace"])
+        imported = import_transfer(Path(prepared["bundle"]), self.root / "server")
+        with open_read_snapshot(Path(imported["state"])) as (_, db):
+            copied = dict(db.execute("SELECT * FROM connector_runtime").fetchone())
+            self.assertEqual(copied["instance_id"], prepared["collection"] + "-twitter")
+            self.assertIsNone(copied["lease_until"])
+            self.assertEqual(copied["lease_epoch"], acquired.epoch + 1)
+            original_counts = json.loads(before["counts"])
+            original_counts.pop("lease_configuration_revision")
+            self.assertEqual(json.loads(copied["counts"]), original_counts)
+            for key in ("cursor", "window_begin", "window_end", "last_attempt", "last_completed_end"):
+                self.assertEqual(copied[key], before[key])
+        with open_read_snapshot(self.state) as (_, db):
+            self.assertEqual(dict(db.execute("SELECT * FROM connector_runtime").fetchone()), before)
 
     def test_split_omits_mixed_forwarding_review_and_keeps_retained_accepted_event(self):
         with open_installation(self.state) as (i, db):

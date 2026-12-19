@@ -397,15 +397,17 @@ async function assertArchiveHttpInspector(page,publication){
     const split=page.getByRole("dialog",{name:"Split collection",exact:true});
     await split.getByText("Documents in split",{exact:true}).waitFor();
     assert.equal(await split.getByLabel("New folder for the split").isVisible(),false);
-    const copyTransfer=split.getByRole("button",{name:"Copy server transfer command"});
+    const copyTransfer=split.getByRole("button",{name:"Copy prepare command",exact:true});
     assert.equal(await copyTransfer.isVisible(),true);
     await split.getByLabel("Split output",{exact:true}).selectOption("standalone");
     await split.getByRole("checkbox",{name:"Acquired through Docsrc"}).uncheck();
     await split.getByText("Select at least one document.",{exact:true}).waitFor();
-    assert.equal(await split.getByLabel("Offline command").isVisible(),false);
+    assert.equal(await split.getByLabel("Prepare command").isVisible(),false);
     const copySplit=split.getByRole("button",{name:"Copy offline split command"});
     assert.equal(await copySplit.isVisible(),true);
     assert.equal(await copySplit.isDisabled(),true);
+    const copySsh=split.getByRole("button",{name:"Copy SSH command",exact:true});
+    assert.equal(await copySsh.isVisible(),false);
     const splitPath="**/collections/reference/collection-split/preview";
     await page.route(splitPath,route=>{
       const body=route.request().postDataJSON();
@@ -447,22 +449,29 @@ async function assertArchiveHttpInspector(page,publication){
       assert.equal(await copySplit.isDisabled(),true);
       await destination.fill("~/Documents/research-split");
       assert.equal(await copySplit.isEnabled(),true);
-      assert.match(await split.getByLabel("Offline command").inputValue(),/split '~\/Documents\/research-split'/);
+      assert.match(await split.getByLabel("Prepare command").inputValue(),/split '~\/Documents\/research-split'/);
       await split.getByLabel("New collection name (optional)").fill("Research Archive");
       await split.getByText("Research Archive",{exact:true}).waitFor();
-      assert.match(await split.getByLabel("Offline command").inputValue(),/--new-name 'Research Archive'/);
+      assert.match(await split.getByLabel("Prepare command").inputValue(),/--new-name 'Research Archive'/);
       await split.getByLabel("Split output",{exact:true}).selectOption("server");
       await split.getByText("Pending consumer deliveries in archive",{exact:true}).waitFor();
       assert.equal(await tally("Pending consumer deliveries in archive").textContent(),"7");
       await split.getByText("library/research-archive/",{exact:true}).waitFor();
       assert.equal(await copyTransfer.isEnabled(),true);
-      assert.doesNotMatch(await split.getByLabel("Offline command").inputValue(),/--vault-folder/);
-      assert.match(await split.locator("#collection-split-send").textContent(),/transfer send-split 'e{32}' USER@HOST/);
+      assert.doesNotMatch(await split.getByLabel("Prepare command").inputValue(),/--vault-folder/);
+      const sshCommand=split.getByLabel("SSH command",{exact:true});
+      assert.match(await sshCommand.inputValue(),/transfer send-split 'e{32}' USER@HOST/);
+      assert.equal(await copyTransfer.evaluate((prepare,sendId)=>Boolean(
+        prepare.compareDocumentPosition(document.getElementById(sendId))&Node.DOCUMENT_POSITION_FOLLOWING),
+        "collection-split-send"),true);
+      assert.equal(await copySsh.isEnabled(),true);
+      await copySsh.click();
+      await split.getByText(/^Command (copied|selected)\./).waitFor();
       await split.getByLabel("Server vault folder (optional)",{exact:true}).fill("finance");
       await split.getByText("library/finance/",{exact:true}).waitFor();
       assert.equal(await copyTransfer.isEnabled(),true);
-      assert.match(await split.getByLabel("Offline command").inputValue(),/split --server-transfer --vault-folder 'finance' --new-name 'Research Archive'/);
-      assert.match(await split.getByLabel("Offline command").inputValue(),/--workspace 'e{32}'/);
+      assert.match(await split.getByLabel("Prepare command").inputValue(),/split --server-transfer --vault-folder 'finance' --new-name 'Research Archive'/);
+      assert.match(await split.getByLabel("Prepare command").inputValue(),/--workspace 'e{32}'/);
     }finally{
       await split.getByRole("button",{name:"Close",exact:true}).click();
       await page.unroute(splitPath);

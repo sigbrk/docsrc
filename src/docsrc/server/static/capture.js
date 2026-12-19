@@ -9435,12 +9435,12 @@ function updateSplitCommand(){
   const serverTransfer=field("collection-split-mode").value==="server";
   field("collection-split-folder").hidden=serverTransfer;
   field("collection-split-vault-folder").hidden=!serverTransfer;
-  field("collection-split-server-help").hidden=!serverTransfer;
   const target=field("collection-split-output").value.trim();
   const vaultFolder=field("collection-split-vault-name").value.trim();
   const plan=splitPreview;
   field("collection-split-vault-name").placeholder=plan?.vault_folder||"";
   const command=field("collection-split-command"),copy=field("collection-split-copy");
+  const send=field("collection-split-send"),copySend=field("collection-split-copy-send");
   let reason="";
   if(!plan)reason=splitPreviewError||"Calculating selection…";
   else if(plan.blockers.length)reason=plan.blockers.join(" · ");
@@ -9450,8 +9450,11 @@ function updateSplitCommand(){
     reason="Use a full path or a path starting with ~/ and include a new folder name.";
   field("collection-split-status").textContent=reason;
   copy.disabled=Boolean(reason);
-  copy.textContent=serverTransfer?"Copy server transfer command":"Copy offline split command";
+  copy.textContent=serverTransfer?"Copy prepare command":"Copy offline split command";
+  copySend.disabled=copy.disabled||!serverTransfer;
+  field("collection-split-server-help").hidden=copySend.disabled;
   field("collection-split-offline").hidden=copy.disabled;
+  send.value="";
   if(copy.disabled){command.value="";return;}
   const quote=value=>"'"+String(value).replaceAll("'","'\\''")+"'";
   const args=["doc","--installation",quote(plan.state_directory),"--collection",quote(plan.collection),
@@ -9464,7 +9467,7 @@ function updateSplitCommand(){
   args.push("--confirm",quote(plan.digest));
   if(serverTransfer)args.push("--workspace",quote(plan.workspace));
   command.value=args.join(" ");
-  if(serverTransfer)field("collection-split-send").textContent=
+  if(serverTransfer)send.value=
     ["doc","--installation",quote(plan.state_directory),"transfer","send-split",quote(plan.workspace),"USER@HOST","/absolute/server-root"].join(" ");
 }
 
@@ -9522,8 +9525,7 @@ field("collection-split-dialog").addEventListener("close",()=>{
   splitEpoch++;clearTimeout(splitTimer);splitPreview=null;
   field("collection-split-preview").replaceChildren();updateSplitCommand();
 });
-field("collection-split-copy").onclick=async()=>{
-  const input=field("collection-split-command");
+async function copySplitCommand(input){
   try{
     if(navigator.clipboard?.writeText){
       await navigator.clipboard.writeText(input.value);
@@ -9533,7 +9535,9 @@ field("collection-split-copy").onclick=async()=>{
   }catch{}
   input.focus();input.select();
   field("collection-split-status").textContent="Command selected. Copy it using your keyboard or browser menu.";
-};
+}
+field("collection-split-copy").onclick=()=>copySplitCommand(field("collection-split-command"));
+field("collection-split-copy-send").onclick=()=>copySplitCommand(field("collection-split-send"));
 field("collection-split-output").oninput=updateSplitCommand;
 field("collection-split-vault-name").oninput=queueSplitPreview;
 field("collection-split-mode").onchange=queueSplitPreview;

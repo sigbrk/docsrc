@@ -402,15 +402,23 @@
 </div>
 <div id="collection-split-preview"></div>
 <div id="collection-split-offline" hidden>
-<p>Stop the source Docsrc service and run this command on the same computer. Keep the source offline as your archive when the server takes over.</p>
-<p id="collection-split-server-help">After preparation, copy, import, and activate over SSH from this computer. In the following command, enter your SSH login and the absolute path to a new server installation: <code id="collection-split-send"></code></p>
-<label>Offline command <textarea id="collection-split-command" rows="4" readonly></textarea></label>
+<p>Stop the source Docsrc service, then run the prepare command on this computer. Keep the source offline as your archive when the server takes over.</p>
+<label>Prepare command <textarea id="collection-split-command" rows="4" readonly></textarea></label>
+</div>
+<div class="panel-actions">
+<button type="button" id="collection-split-copy" class="primary" aria-describedby="collection-split-status" disabled>Copy prepare command</button>
+</div>
+<div id="collection-split-server-help" hidden>
+<p>Once preparation reports <code>ready</code>, replace <code>USER@HOST</code> and <code>/absolute/server-root</code> in the SSH command. Run it on this computer to copy, import, and activate the collection.</p>
+<label>SSH command <textarea id="collection-split-send" rows="3" readonly></textarea></label>
+<div class="panel-actions">
+<button type="button" id="collection-split-copy-send" class="quiet" aria-describedby="collection-split-status" disabled>Copy SSH command</button>
+</div>
 </div>
 <div class="collection-split-footer">
 <p id="collection-split-status" class="muted" role="status"></p>
 <div class="panel-actions">
 <button type="button" id="collection-split-close">Close</button>
-<button type="button" id="collection-split-copy" class="primary" aria-describedby="collection-split-status" disabled>Copy offline split command</button>
 </div>
 </div>
 </dialog>

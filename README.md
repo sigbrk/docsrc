@@ -145,7 +145,9 @@ Use **Settings → Collections → Split collection**. **Server transfer bundle*
 
 The prepared bundle contains a new UUID collection stored in `library/<folder>/`. Docsrc moves the copied registered files and updates local links to retained files when their targets change. Original files in the source vault stay intact. Selected document and version history, the complete semantic taxonomy (including unused tags), applicable indexing, configured sources, connector checkpoints, staging and admission audit travel with the copy. The old consumer subscriptions, queues and ACKs stay in the original archive. Retained delivery events let a fresh subscription backfill eligible current notes. Host credentials stay local. The original collection is never frozen by this workflow.
 
-Use the same Docsrc build with registry v30 on both machines. After preparation, run the following command **on the source computer** with the reported workspace ID. The SSH account needs `doc` on its remote PATH. Use `--remote-doc /absolute/path/to/doc` if needed. SSH uses your normal host configuration and host-key verification.
+The split clears a recorded connector lease in the copy after taking the source writer lock. If a connector has an unfinished batch, finish that poll on the source before retrying.
+
+Use the same Docsrc build with registry v30 on both machines. Once the prepare command reports `ready`, use **Copy SSH command** and fill in your SSH login and the absolute path of a new server installation. Run it **on the source computer**. The SSH account needs `doc` on its remote PATH. Use `--remote-doc /absolute/path/to/doc` if needed. SSH uses your normal host configuration and host-key verification.
 
 ```sh
 doc --installation /private/local-state transfer send-split WORKSPACE_ID user@server /private/docsrc-server

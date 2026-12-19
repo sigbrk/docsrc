@@ -1058,5 +1058,4 @@ select option:disabled{color:var(--muted)}
 #collection-split-status{margin:0 0 6px}
 #collection-split-status:empty{margin:0}
 #collection-split-dialog fieldset{display:grid;gap:6px;border:1px solid var(--border);border-radius:6px}
-#collection-split-command{width:100%;font-family:monospace}
-#collection-split-server-help code{overflow-wrap:anywhere}
+#collection-split-command,#collection-split-send{width:100%;font-family:monospace}
