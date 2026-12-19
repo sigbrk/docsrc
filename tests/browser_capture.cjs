@@ -174,6 +174,69 @@ async function assertRapidPollTiers(page,group){
   await page.evaluate(()=>document.activeElement.blur());
 }
 
+async function assertPollTierFailureFeedback(page,group){
+  const first=group.locator('[data-author="https://x.com/fixture" i]');
+  const tier=first.getByRole("combobox",{name:"Polling tier",exact:true});
+  const retry=first.getByRole("button",{name:/Retry polling tier for @fixture/i});
+  const badge=first.locator(".connector-poll-tier-badge");
+  const notice=page.locator('.operation-notice[data-state="failed"]').filter({hasText:/Polling tier save failed for @fixture/i});
+  const path="**/connectors/twitter/poll-tier";
+
+  await page.route(path,route=>route.fulfill({status:503,json:{detail:"Writer temporarily unavailable."}}));
+  try{
+    await tier.selectOption("low");
+    await notice.getByText(/Writer temporarily unavailable/).waitFor();
+    await page.evaluate(()=>{field("status").textContent="Another operation finished.";return refreshConnectors();});
+    assert.equal(await tier.inputValue(),"low");
+    assert.equal(await badge.textContent(),"Standard tier");
+    assert.equal(await notice.isVisible(),true);
+    await page.locator('[data-panel="overview-page"]').click();
+    assert.equal(await notice.isVisible(),true);
+    await page.locator('[data-panel="connectors-page"]').click();
+    await page.getByRole("tab",{name:"X / Twitter",exact:true}).click();
+    assert.equal(await tier.inputValue(),"low");
+    await retry.waitFor();
+  }finally{await page.unroute(path);}
+  const stale=await page.evaluate(()=>call("/api/v2/connectors/status"));
+  await retry.click();
+  await badge.filter({hasText:/^Low tier$/}).waitFor();
+  await notice.waitFor({state:"detached"});
+  const statusPath="**/connectors/status";
+  await page.route(statusPath,route=>route.fulfill({json:stale}));
+  try{
+    await page.evaluate(()=>refreshConnectors());
+    assert.equal(await tier.inputValue(),"low");
+    assert.equal(await badge.textContent(),"Low tier");
+  }finally{await page.unroute(statusPath);}
+
+  await page.route(path,async route=>{await route.fetch();await route.abort();});
+  try{
+    await tier.selectOption("high");
+    await badge.filter({hasText:/^High tier$/}).waitFor();
+    await retry.waitFor({state:"hidden"});
+    assert.equal(await notice.count(),0,"A lost reply is reconciled with the committed tier");
+  }finally{await page.unroute(path);}
+
+  const sessionPath="**/api/v2/session";
+  await page.route(sessionPath,async route=>{
+    const response=await route.fetch();
+    await route.fulfill({response,json:{...await response.json(),csrf:"fixture-refreshed-csrf"}});
+  });
+  await page.route(path,route=>route.fulfill({status:403,json:{detail:"invalid CSRF token"}}));
+  try{
+    await tier.selectOption("standard");
+    await notice.getByText(/Session renewed/).waitFor();
+    assert.equal(await tier.inputValue(),"standard");
+    assert.equal(await badge.textContent(),"High tier");
+    await notice.getByRole("button",{name:/Dismiss .* notification/}).click();
+    await retry.waitFor();
+  }finally{await page.unroute(path);await page.unroute(sessionPath);}
+  await page.evaluate(()=>refreshBrowserSession());
+  await retry.click();
+  await badge.filter({hasText:/^Standard tier$/}).waitFor();
+  await retry.waitFor({state:"hidden"});
+}
+
 async function assertConsumerDeliveryControls(page,cli,root,origin){
   const collection=["--collection","reference"];
   const file=path.join(root,"manual-consumer-forward.md");
@@ -1596,6 +1659,7 @@ async function assertArchiveHttpInspector(page,publication){
     assert.equal(await addBottom.isEnabled(),true);
     assert.equal(cli("connectors","list").items.find(x=>x.id==="reference-twitter").definition.settings.accounts[1].enabled,true);
     await assertRapidPollTiers(page,twitterRow);
+    await assertPollTierFailureFeedback(page,twitterRow);
     // The classifier uses the same model picker and preserves exact
     // persisted budget values across unrelated edits.
     await overviewTab.click();
@@ -2096,6 +2160,11 @@ async function assertArchiveHttpInspector(page,publication){
       await page.unroute(pollPath);
       await page.unroute(progressPath);
     }
+    // Reload when switching back to the real connector. Only the mocks had
+    // the higher revisions and the pending batch from the simulated poll.
+    await page.reload();
+    await page.getByRole("button",{name:"Connectors",exact:true}).click();
+    await twitterTab.click();
     await twitterRow.getByRole("button",{name:"Delete connector",exact:true}).click();
     await page.locator('#undo-actions .undo-action[aria-label="Deleting connector"]').getByRole("button",{name:"Undo",exact:true}).waitFor();
     await page.locator("#status").filter({hasText:"Connector deleted."}).waitFor({timeout:45000});

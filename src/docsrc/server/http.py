@@ -31,7 +31,7 @@ from docsrc.core.staging import Staging
 from docsrc.core.status import status,operations,recover_operations,navigation_counts,connector_http_failure
 from docsrc.core import delivery
 from docsrc.core.metadata_edit import MetadataEdit,correct_metadata
-from docsrc.connectors.scheduler import Scheduler,MAX_CONFIG_BYTES
+from docsrc.connectors.scheduler import Scheduler,MAX_CONFIG_BYTES,PollTierConflict
 from docsrc.connectors.base import ScheduleDefinition
 from docsrc.connectors.twitter import PollTier
 from .auth import AuthenticationError,AuthorizationError,Credentials,SESSION_SECONDS,TRUSTED_OWNER
@@ -1094,8 +1094,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path=="/api/v2/connectors/twitter/poll-tier" and post:
             m=self._model(PollTierInput)
-            self._json(200,scheduler.set_poll_tier(actor,collection,m.author_url,m.poll_tier,
-                generation=m.generation,started_at=m.started_at,expected_tier=m.expected_tier))
+            try:
+                result=scheduler.set_poll_tier(actor,collection,m.author_url,m.poll_tier,
+                    generation=m.generation,started_at=m.started_at,expected_tier=m.expected_tier)
+            except PollTierConflict as exc:
+                raise HttpError(409,str(exc)) from exc
+            self._json(200,result)
             return
         match=re.fullmatch(r"/api/v2/connectors/([A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127})/actions",path)
         if match and post:

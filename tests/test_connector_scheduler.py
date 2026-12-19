@@ -555,6 +555,7 @@ class SchedulerTest(unittest.TestCase):
 
     def test_poll_tier_changes_commit_while_discovery_is_stalled(self):
         from threading import Event
+        from docsrc.connectors.scheduler import PollTierConflict
         from docsrc.server.runtime import WriterDispatch
 
         release=Event()
@@ -568,7 +569,7 @@ class SchedulerTest(unittest.TestCase):
 
         with open_installation(self.state) as (i,db):
             scheduler=Scheduler(Library(i,db),clock=self.clock,get=blocked)
-            definition=ScheduleDefinition(kind="twitter",initial_mode="available",settings={"accounts":[
+            definition=ScheduleDefinition(kind="twitter",initial_mode="available",settings={"priority_author_limit":1,"accounts":[
                 {"author_url":"https://x.com/"+author} for author in ("first","second","third")]})
             item=scheduler.configure(LOCAL_OWNER,definition)
             dispatch=WriterDispatch(db)
@@ -601,6 +602,13 @@ class SchedulerTest(unittest.TestCase):
                 self.assertIsNone(finished["error_code"])
                 self.assertIsNotNone(finished["authors"][0]["last_completed_end"])
                 self.assertEqual([a["poll_tier"] for a in finished["authors"]],["low","high","low"])
+                first=finished["authors"][0]
+                with self.assertRaisesRegex(PollTierConflict,"High tier limit of 1"):
+                    scheduler.set_poll_tier(LOCAL_OWNER,"reference",first["author_url"],"high",
+                        generation=item["generation"],started_at=first["monitoring_started_at"],expected_tier="low")
+                with self.assertRaisesRegex(PollTierConflict,"changed elsewhere"):
+                    scheduler.set_poll_tier(LOCAL_OWNER,"reference",first["author_url"],"standard",
+                        generation=item["generation"],started_at=first["monitoring_started_at"],expected_tier="high")
             finally:
                 release.set()
                 dispatch.close()

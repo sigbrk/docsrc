@@ -33,7 +33,7 @@ class TwitterAuthorMonitoring:
                 "default_media":bounds.default_media,"min_interval_seconds":bounds.min_interval_seconds,
                 "max_interval_seconds":bounds.max_interval_seconds,
                 "priority_author_limit":bounds.priority_author_limit,
-                "priority_count":sum(a.priority for a in config.accounts) if config else 0,
+                "priority_count":config.priority_count if config else 0,
                 "initial_mode":definition.initial_mode if definition else "from_now",
                 "backfill_days":definition.backfill_days if definition else None}
 

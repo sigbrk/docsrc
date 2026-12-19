@@ -1403,6 +1403,8 @@ async function connected(session) {
   field("token").value="";field("connect").hidden=true;field("dashboard").hidden=false;
   if(resume){
     field("status").textContent="Signed in. Your unsaved edits are unchanged.";
+    for(const [key,edit] of pollTierEdits)if(edit.error)notifyPollTierFailure(key,edit);
+    if(activePage==="connectors-page")syncPollingTierControls(field("connector-list"),connectorItems);
     for(const p of reviewPreviews)if(p.state==="error")queueReviewPreview(p);
     for(const card of stageCards.values())if(card.state==="error")card.state="queued";
     restorePendingActions();void pumpReviewPreviews();void pumpStageCards();
@@ -2070,22 +2072,23 @@ async function refreshConnectors(){
     const data=await call("/api/v2/connectors/status");
     if(generation!==connectorLoad||request!==connectorStatusLoad)return;
     if(!Array.isArray(data.items))throw Error("Invalid connector status.");
+    const items=data.items.map(next=>newestConnectorSnapshot(connectorItems.find(item=>item.generation===next.generation),next));
     const configurationChanged=data.classifier?.revision!==connectorClassifier?.revision||
-      data.items.some(next=>{
+      items.some(next=>{
         const previous=connectorItems.find(item=>item.generation===next.generation);
         return !previous||previous.revision!==next.revision||editableConnectorRevision(previous)!==editableConnectorRevision(next);
       });
-    connectorItems=data.items;
+    connectorItems=items;
     connectorArchiveQuotas=data.archive_quotas||[];
     connectorSourceChoices=data.source_choices||[];
-    syncConnectorProgressNotices(data.items);
+    syncConnectorProgressNotices(items);
     if(activePage!=="connectors-page")return;
     preserveViewport(()=>{
     renderConnectorScheduler(data.scheduler);
     renderConnectorClassifier(data.classifier);
     // Parent edits must refresh every card and inherited field even when
     // another author has an unsaved draft. Reattach those live forms.
-    renderConnectors(data.items,configurationChanged&&authorDrafts.size>0);
+    renderConnectors(items,configurationChanged&&authorDrafts.size>0);
     });
     ensureConnectorProfiles();
   }catch(error){
@@ -2126,13 +2129,14 @@ async function connectors() {
   }
   if(generation!==connectorLoad)return;
   connectorKinds=data.kinds;
-  connectorItems=data.items;connectorArchiveQuotas=data.archive_quotas||[];
+  connectorItems=data.items.map(next=>newestConnectorSnapshot(connectorItems.find(item=>item.generation===next.generation),next));
+  connectorArchiveQuotas=data.archive_quotas||[];
   connectorSourceChoices=data.source_choices||[];
-  syncConnectorProgressNotices(data.items);
+  syncConnectorProgressNotices(connectorItems);
   connectorSignature="";
   renderConnectorScheduler(data.scheduler);
   renderConnectorClassifier(data.classifier);
-  renderConnectors(data.items);
+  renderConnectors(connectorItems);
   ensureConnectorProfiles();
 }
 const archiveChoices=[
@@ -2172,6 +2176,11 @@ function resolveSourcePolicy(parent,override){
 }
 function editableConnectorDefinition(item){return item.pending_configuration?.definition||item.definition;}
 function editableConnectorRevision(item){return item.pending_configuration?.revision??item.revision;}
+function newestConnectorSnapshot(current,next){
+  if(!current)return next;
+  const before=editableConnectorRevision(current),after=editableConnectorRevision(next);
+  return after>before||after===before&&next.revision>=current.revision?next:current;
+}
 function twitterSettingSpec(key){
   const spec=connectorKinds.find(model=>model.kind==="twitter")?.settings_schema?.properties?.[key];
   if(!spec)throw Error("Twitter settings schema is unavailable. Refresh Connectors.");
@@ -3316,9 +3325,8 @@ function closeConnectorEditor(){
 }
 function renderConnectors(items,force=false){
   const panel=field("connector-list");
-  const interacting=CSS.supports("selector(select:open)")?".connector-poll-tier:open":".connector-poll-tier:focus";
-  if(!force&&activeConnectorTab==="twitter"&&(panel.querySelector(interacting)||
-      [...pollTierWrites.values()].some(edit=>edit.scope===undoScope()))){
+  if(activeConnectorTab==="twitter"&&(panel.querySelector(".connector-poll-tier"+pollTierInteraction)||
+      !force&&[...pollTierEdits.values()].some(edit=>!edit.error&&edit.scope===undoScope()))){
     // Keep the open native control and optimistic selections in place.
     connectorItems=items;syncPollingTierControls(panel,items);return;
   }
@@ -3467,8 +3475,20 @@ function filterConnectorSources(panel,item,sources,noun){
 }
 const xPollTiers=[["high","High"],["standard","Standard"],["low","Low"]];
 function xPollTier(author){return author?.poll_tier??(author?.priority?"high":"standard");}
-const pollTierWrites=new Map();
+const pollTierInteraction=CSS.supports("selector(select:open)")?":open":":focus";
+const pollTierEdits=new Map();
 let pollTierQueue=Promise.resolve();
+function pollTierKey(item,author){return authorDraftKey(item,author.author_url)+":"+author.monitoring_started_at;}
+function desiredPollTier(item,author){
+  const current=item?.authors.find(a=>sameWatchMember("twitter",a,author));
+  const account=current&&current.monitoring_started_at===author.monitoring_started_at&&
+    editableConnectorDefinition(item).settings.accounts.find(a=>sameWatchMember("twitter",a,author));
+  return account?xPollTier(account):null;
+}
+function notifyPollTierFailure(key,edit){
+  progressNotice("poll-tier:"+key,"Polling tier save failed for "+edit.handle,
+    {detail:edit.error+" Use Retry on the author card.",state:"failed",scope:edit.scope});
+}
 function syncPollingTierControls(panel,items){
   const item=items.find(entry=>entry.definition.kind==="twitter"),group=panel.querySelector('[data-connector-kind="twitter"]');
   if(!item||group?.dataset.generation!==item.generation)return;
@@ -3476,19 +3496,34 @@ function syncPollingTierControls(panel,items){
   const desired=new Map(accounts.map(a=>[a.author_url.toLowerCase(),a]));
   const authors=new Map(item.authors.map(a=>[a.author_url.toLowerCase(),a]));
   const limit=twitterSetting(definition.settings,"priority_author_limit");
-  const atLimit=accounts.filter(a=>(pollTierWrites.get(authorDraftKey(item,a.author_url))?.target??xPollTier(a))==="high").length>=limit;
+  const tierEdit=author=>author&&pollTierEdits.get(pollTierKey(item,author));
+  for(const author of authors.values()){
+    const key=pollTierKey(item,author),edit=pollTierEdits.get(key);
+    const account=desired.get(author.author_url.toLowerCase());
+    if(edit?.error&&account&&edit.target===xPollTier(account)){
+      pollTierEdits.delete(key);removeProgressNotice("poll-tier:"+key);
+    }
+  }
+  const atLimit=accounts.filter(a=>{
+    const edit=tierEdit(authors.get(a.author_url.toLowerCase()));
+    return (edit&&!edit.error?edit.target:xPollTier(a))==="high";
+  }).length>=limit;
   for(const select of group.querySelectorAll(".connector-poll-tier")){
     const key=select.dataset.author,account=desired.get(key),author=authors.get(key);
-    const edit=pollTierWrites.get(authorDraftKey(item,key));
+    const edit=tierEdit(author);
     const value=edit?.target??xPollTier(account);
-    if(select.value!==value)select.value=value;
-    select.disabled=!account||!author||authorDrafts.has(authorDraftKey(item,key));
-    select.options[0].disabled=atLimit&&xPollTier(account)!=="high"&&value!=="high";
-    select.title=select.options[0].disabled?"High tier limit reached ("+limit+"). Change it in Connector settings.":"Polling tier";
-    const status=edit?"Saving tier…":account&&author&&value!==xPollTier(author)?"Tier change queued":"";
+    if(!select.matches(pollTierInteraction)){
+      if(select.value!==value)select.value=value;
+      select.disabled=!account||!author||authorDrafts.has(authorDraftKey(item,key));
+      select.options[0].disabled=atLimit&&xPollTier(account)!=="high"&&value!=="high";
+      select.title=select.options[0].disabled?"High tier limit reached ("+limit+"). Change it in Connector settings.":"Polling tier";
+    }
+    const status=edit?.error?"Tier not saved":edit?"Saving tier…":account&&author&&value!==xPollTier(author)?"Tier change queued":"";
     const note=select.nextElementSibling;
     if(note.textContent!==status)note.textContent=status;
     note.hidden=!status;
+    note.classList.toggle("warning-text",!!edit?.error);
+    note.nextElementSibling.hidden=!edit?.error;
     const badge=select.closest(".watched-author").querySelector(".connector-poll-tier-badge");
     const label=xPollTiers.find(([tier])=>tier===xPollTier(author))[1]+" tier";
     if(badge&&badge.textContent!==label)badge.textContent=label;
@@ -3505,46 +3540,72 @@ function syncPollingTierControls(panel,items){
     button.setAttribute("aria-description",button.title);
   }
 }
-async function savePollingTier(item,author,target){
-  const key=authorDraftKey(item,author.author_url),scope=undoScope(),installation=browserSession?.installation,session=csrf;
+async function savePollingTier(item,author,target,retry=false){
+  const key=pollTierKey(item,author),scope=undoScope(),installation=browserSession?.installation,session=csrf;
   const sameSession=()=>!sessionSuspended&&installation===browserSession?.installation&&session===csrf;
-  const ongoing=pollTierWrites.get(key);
-  if(ongoing){ongoing.target=target;renderConnectors(connectorItems);return;}
+  const ongoing=pollTierEdits.get(key);
+  if(ongoing&&!ongoing.error){
+    if(ongoing.target!==target){ongoing.target=target;renderConnectors(connectorItems);}
+    return;
+  }
   const current=connectorItems.find(x=>x.generation===item.generation);
-  const account=current&&editableConnectorDefinition(current).settings.accounts.find(a=>sameWatchMember("twitter",a,author));
-  if(!account)throw Error("This author changed. Refresh before editing its tier.");
-  const edit={target,scope};pollTierWrites.set(key,edit);
+  const edit={target,scope,handle:connectorHandle(author)};
+  pollTierEdits.set(key,edit);
+  removeProgressNotice("poll-tier:"+key);
   const path=scopedPath("/api/v2/connectors/twitter/poll-tier");
-  let expected=xPollTier(account);
+  const statusPath=scopedPath("/api/v2/connectors/status");
+  let expected=desiredPollTier(current,author);
+  const latest=async()=>{
+    const data=await call(statusPath);
+    return data.items.find(x=>x.generation===item.generation);
+  };
+  const accept=saved=>{
+    if(!saved||sessionSuspended||scope!==undoScope())return;
+    ++connectorStatusLoad;
+    connectorItems=connectorItems.map(x=>x.generation===saved.generation?newestConnectorSnapshot(x,saved):x);
+    if(activePage==="connectors-page")renderConnectors(connectorItems);
+  };
   renderConnectors(connectorItems);
   // Serial delivery keeps rapid edits below the writer's queue limit, while
   // every card stays editable and shows its latest selection immediately.
   const save=pollTierQueue.then(async()=>{
-    while(sameSession()&&edit.target!==expected){
+    if(sameSession()&&(sessionRenewal||sessionCheckDue()))await refreshBrowserSession();
+    if(retry&&sameSession()){
+      const saved=await latest();
+      expected=desiredPollTier(saved,author);accept(saved);
+    }
+    if(!expected)throw Error("This author changed. Refresh before editing its tier.");
+    while(edit.target!==expected){
+      if(!sameSession())throw Error("The workspace session changed. Retry the tier edit after reconnecting.");
       const sent=edit.target;
-      const saved=await call(path,{generation:item.generation,author_url:author.author_url,
-        started_at:author.monitoring_started_at,expected_tier:expected,poll_tier:sent});
-      expected=sent;
-      if(!sameSession()||scope!==undoScope())continue;
-      ++connectorStatusLoad;
-      connectorItems=connectorItems.map(x=>{
-        if(x.generation!==saved.generation)return x;
-        const currentRevision=editableConnectorRevision(x),savedRevision=editableConnectorRevision(saved);
-        return savedRevision>currentRevision||savedRevision===currentRevision&&saved.revision>=x.revision?saved:x;
-      });
-      if(activePage==="connectors-page")renderConnectors(connectorItems);
+      try{
+        const saved=await call(path,{generation:item.generation,author_url:author.author_url,
+          started_at:author.monitoring_started_at,expected_tier:expected,poll_tier:sent});
+        if(desiredPollTier(saved,author)!==sent)throw Error("The server did not confirm the requested tier.");
+        expected=sent;accept(saved);
+      }catch(error){
+        // A missing reply can follow a durable save. Verify before reporting
+        // a failure or using the previous tier as the next edit's baseline.
+        const saved=sameSession()?await latest().catch(()=>null):null;
+        const actual=desiredPollTier(saved,author);
+        accept(saved);
+        if(actual!==sent&&actual!==edit.target)throw error;
+        expected=actual;
+      }
     }
   });
   pollTierQueue=save.catch(()=>{});
   try{
     await save;
+    pollTierEdits.delete(key);
   }catch(error){
-    if(!sameSession()||scope!==undoScope())return;
-    void refreshConnectors().catch(()=>{});
-    throw Error("Could not set the polling tier for "+connectorHandle(author)+". "+error.message);
+    edit.error=error.message||"Could not confirm the tier change. Retry to check the current settings.";
+    notifyPollTierFailure(key,edit);
   }finally{
-    pollTierWrites.delete(key);
-    if(sameSession()&&scope===undoScope()&&activePage==="connectors-page")renderConnectors(connectorItems);
+    if(scope===undoScope()&&activePage==="connectors-page"&&!sessionSuspended){
+      syncPollingTierControls(field("connector-list"),connectorItems);
+      renderConnectors(connectorItems);
+    }
   }
 }
 function authorSignal(a,preferences=authorSignalSettings()){
@@ -3753,7 +3814,7 @@ function renderConnectorsContent(items,force=false){
               // status response may still describe the previous page.
               ++connectorStatusLoad;
               connectorItems=connectorItems.map(current=>current.generation===result.generation&&
-                (!current.status_at||current.status_at<=result.status_at)?result:current);
+                (!current.status_at||current.status_at<=result.status_at)?newestConnectorSnapshot(current,result):current);
               if(activePage==="connectors-page")renderConnectors(connectorItems,authorDrafts.size>0);
             }else await refreshConnectors();
             if(!sameWorkspace())return;
@@ -3957,8 +4018,12 @@ function renderConnectorsContent(items,force=false){
         tier.dataset.author=author.author_url.toLowerCase();
         tier.setAttribute("aria-label","Polling tier");
         tier.replaceChildren(...xPollTiers.map(([key,label])=>new Option(label+" tier",key)));
-        tier.onchange=report(()=>savePollingTier(item,author,tier.value));
+        tier.oninput=tier.onchange=()=>{void savePollingTier(item,author,tier.value);};
         append(tools,"small","").setAttribute("role","status");
+        const retryTier=button(tools,"Retry",()=>savePollingTier(item,author,
+          pollTierEdits.get(pollTierKey(item,author))?.target??tier.value,true),"quiet");
+        retryTier.setAttribute("aria-label","Retry polling tier for "+connectorHandle(author));
+        retryTier.hidden=true;
         const pause=button(tools,desiredAuthor?.enabled?"Pause author":"Resume author",()=>changeAuthor(author));
         const poll=button(tools,"Poll now",()=>act("poll",null,author.author_url));
         archiveControls(tools,item,author,desiredAuthor,localBusy);

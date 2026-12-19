@@ -459,6 +459,10 @@ class LeaseLost(Conflict):
     pass
 
 
+class PollTierConflict(Conflict):
+    """A polling tier edit cannot be applied to the current watch list."""
+
+
 class BudgetExceeded(CoreError):
     pass
 
@@ -882,7 +886,7 @@ class Scheduler:
         key=ws.watch_key(author_url,"twitter")
         if (row["generation"]!=generation or key not in accounts
                 or accounts[key]["created_at"]!=started_at):
-            raise Conflict("This watched author changed. Refresh before editing its tier.")
+            raise PollTierConflict("This watched author changed. Refresh before editing its tier.")
         pending=_poll_counts(row["counts"]).get("pending_configuration")
         desired=ScheduleDefinition.model_validate(pending["definition"] if pending else json.loads(row["definition"]))
         config=TwitterSettings.model_validate(desired.settings)
@@ -892,11 +896,13 @@ class Scheduler:
             if account.tier==tier:
                 return self._view(row)
             if account.tier!=expected_tier:
-                raise Conflict("This author's polling tier changed. Refresh before editing it again.")
+                raise PollTierConflict("This author's polling tier changed elsewhere. Retry to apply your choice to the current settings.")
+            if tier=="high" and config.priority_count>=config.priority_author_limit:
+                raise PollTierConflict(f"The High tier limit of {config.priority_author_limit} has been reached. Move an author out of High or raise the limit in Connector settings.")
             source.update(poll_tier=tier,priority=tier=="high")
             return self._configure(desired,expected_revision=pending["revision"] if pending else row["config_revision"],
                                    update_source_directory=False)
-        raise Conflict("Removal of this author is already queued.")
+        raise PollTierConflict("Removal of this author is already queued.")
 
     def _configuration_state(self,row,definition: ScheduleDefinition,config,accounting: dict) -> str | None:
         """Project changed settings without resetting established discovery windows."""

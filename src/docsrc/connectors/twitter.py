@@ -84,6 +84,10 @@ class TwitterSettings(Config):
     page_size: int = Field(default=20,ge=1,le=100)
     archive_max_pages: int = Field(default=MAX_SCAN_PAGES,ge=1,le=10000)
 
+    @property
+    def priority_count(self) -> int:
+        return sum(a.priority for a in self.accounts)
+
     @model_validator(mode="after")
     def valid(self) -> TwitterSettings:
         if len({canonical_author(a.author_url) for a in self.accounts})!=len(self.accounts):
@@ -92,7 +96,7 @@ class TwitterSettings(Config):
             raise ValueError("minimum polling interval exceeds maximum")
         if self.low_min_interval_seconds>self.low_max_interval_seconds:
             raise ValueError("minimum Low polling interval exceeds maximum")
-        if sum(a.priority for a in self.accounts)>self.priority_author_limit:
+        if self.priority_count>self.priority_author_limit:
             raise ValueError(f"at most {self.priority_author_limit} priority authors per connector")
         if self.backoff_initial_seconds>self.backoff_max_seconds:
             raise ValueError("initial provider backoff must not exceed maximum backoff")
