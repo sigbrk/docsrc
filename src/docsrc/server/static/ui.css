@@ -2,7 +2,7 @@
 :root {
   color-scheme:light; font:14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;
   --bg:#f5f4f6; --sidebar:#fff; --surface:#fff; --surface-2:#f9f8fa; --surface-3:#eeedf0;
-  --text:#242129; --muted:#706c77; --border:#cbc7d0; --border-strong:#bcb6c3;
+  --text:#242129; --muted:#65616d; --border:#cbc7d0; --border-strong:#bcb6c3;
   --accent:#6745a1; --accent-hover:#573587; --accent-ink:#fff; --accent-soft:#eee8f6;
   --good:#147a56; --good-soft:#e2f3e9; --warn:#925c0b; --warn-soft:#fff1d9;
   --danger:#b12d3c; --danger-soft:#fce9eb; --info:#245e9e; --info-soft:#e3eefb;
