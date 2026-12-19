@@ -17,10 +17,21 @@ from .filesystem import fsync_dir
 from .installation import Installation, normalized_root, require_migration_ready, writer_lock
 from .schema import SCHEMA, SCHEMA_VERSION
 
-SOURCE_VERSIONS = (13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31)
-TARGET_VERSION = 32
-BOOKMARK_AND_FORWARD_OBJECTS = {"capture_forwards", "library_bookmarks", "library_bookmarks_recent",
-                                "consumer_deliveries_event_state"}
+SOURCE_VERSIONS = (13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32)
+TARGET_VERSION = 33
+CAPTURE_LOOKUP_INDEXES = {"versions_capture_url", "delivery_assessments_capture_url"}
+BOOKMARK_OBJECTS = {"library_bookmarks", "library_bookmarks_recent", "consumer_deliveries_event_state"}
+CAPTURE_FORWARD_LINKS_V32 = """CREATE TABLE capture_forwards (
+    actor TEXT NOT NULL,
+    collection TEXT NOT NULL,
+    capture_id TEXT NOT NULL,
+    event_id TEXT,
+    coverage TEXT,
+    PRIMARY KEY (actor,collection,capture_id),
+    FOREIGN KEY (actor,collection,capture_id) REFERENCES capture_requests(actor,collection,capture_id) ON DELETE CASCADE,
+    FOREIGN KEY (collection,event_id) REFERENCES delivery_events(collection,id),
+    CHECK ((event_id IS NULL)=(coverage IS NULL))
+)"""
 ARCHIVE_OBJECTS = {"connector_archives", "connector_archives_due", "archive_provider_quota"}
 REINDEX_OBJECTS = ("semantic_reindex_results", "semantic_one_pending_reindex",
                    "semantic_reindex_review_removed", "semantic_reindex_job_failed")
@@ -66,7 +77,12 @@ def _schemas() -> tuple[dict[int, dict], dict]:
         target = _objects(fresh)
     # Reconstruct the exact previous subscription DDL solely for offline
     # upgrades. The ordinary runtime has one subscription table and contract.
-    v31 = {name: obj for name, obj in target.items() if name not in BOOKMARK_AND_FORWARD_OBJECTS}
+    v32 = {name: obj for name, obj in target.items() if name not in CAPTURE_LOOKUP_INDEXES}
+    kind, table, sql = v32["capture_requests"]
+    v32["capture_requests"] = kind, table, sql.replace("'retain','stage','forward'","'retain','stage'").replace(
+        "    delivery_event_id TEXT,\n    delivery_coverage TEXT,\n","").split(",\n    FOREIGN KEY (collection,delivery_event_id)")[0]+"\n)"
+    v32["capture_forwards"] = "table", "capture_forwards", CAPTURE_FORWARD_LINKS_V32
+    v31 = {name: obj for name, obj in v32.items() if name not in BOOKMARK_OBJECTS | {"capture_forwards"}}
     v30 = {name: obj for name, obj in v31.items() if not name.startswith("delivery_waiting")}
     v29 = {name: obj for name, obj in v30.items() if name != "collection_storage"}
     v28 = {name: obj for name, obj in v29.items() if name != "collection_names"}
@@ -125,7 +141,7 @@ def _schemas() -> tuple[dict[int, dict], dict]:
     sql = sql.replace("role IN ('capture','reader') AND collection IS NOT NULL",
                       "role='capture' AND collection IS NOT NULL")
     old["service_credentials"] = kind, table, sql
-    return {13: old, 15: v15, 16: v16, 17: v17, 18: v18, 19: v19, 20: v20, 21: v21, 22: v22, 23: v23, 24: v24, 25: v25, 26: v26, 27: v27, 28: v28, 29: v29, 30: v30, 31: v31}, target
+    return {13: old, 15: v15, 16: v16, 17: v17, 18: v18, 19: v19, 20: v20, 21: v21, 22: v22, 23: v23, 24: v24, 25: v25, 26: v26, 27: v27, 28: v28, 29: v29, 30: v30, 31: v31, 32: v32}, target
 
 
 def _check(db: sqlite3.Connection) -> None:
@@ -528,6 +544,33 @@ def _upgrade_rss_watches(db: sqlite3.Connection, target: dict) -> None:
     if _data_digest(db,preserved)!=digest:
         raise IntegrityError("RSS upgrade changed unrelated registry data")
 
+def _merge_capture_delivery_links(db: sqlite3.Connection, version: int, target: dict) -> None:
+    """Preserve capture identity, rowids and the link to shared delivery history."""
+    handling="c.handling"
+    event=coverage="NULL"
+    links=""
+    if version==32:
+        handling="CASE WHEN f.actor IS NOT NULL THEN 'forward' ELSE c.handling END"
+        event,coverage="f.event_id","f.coverage"
+        links="LEFT JOIN capture_forwards f USING (actor,collection,capture_id)"
+    db.execute(f"""CREATE TEMP TABLE capture_upgrade AS
+        SELECT c.rowid AS original_rowid,c.actor,c.collection,c.capture_id,c.core_id,c.binding,c.client_item_id,
+            {handling} AS handling,c.accepted_scope,c.retrieval,c.confidence,c.note,c.rationale,c.received_at,
+            {event} AS delivery_event_id,{coverage} AS delivery_coverage
+        FROM capture_requests c {links}""")
+    if version==32:
+        db.execute("DROP TABLE capture_forwards")
+    db.execute("DROP TABLE capture_requests")
+    db.execute(target["capture_requests"][2])
+    db.execute("INSERT INTO capture_requests(rowid,actor,collection,capture_id,core_id,binding,client_item_id,handling,"
+               "accepted_scope,retrieval,confidence,note,rationale,received_at,delivery_event_id,delivery_coverage) "
+               "SELECT * FROM capture_upgrade")
+    if (db.execute("SELECT count(*) FROM capture_requests").fetchone()!=db.execute("SELECT count(*) FROM capture_upgrade").fetchone()
+            or db.execute("SELECT * FROM capture_upgrade EXCEPT SELECT rowid,* FROM capture_requests LIMIT 1").fetchone()):
+        raise IntegrityError("capture upgrade changed request or delivery bindings")
+    db.execute("DROP TABLE capture_upgrade")
+
+
 def migrate(state: Path, *, apply: bool = False) -> dict:
     state = normalized_root(state)
     try:
@@ -623,7 +666,9 @@ def _migrate(db: sqlite3.Connection, state: Path, path: Path, *,
         report["changes"].append("separate collection storage keys from identities without moving files")
     if version < 31:
         report["changes"].append("protect approved forwards waiting for a matching consumer")
-    report["changes"].append("store private Library bookmarks and direct capture forwarding receipts")
+    if version < 32:
+        report["changes"].append("store private Library bookmarks and direct capture forwarding receipts")
+    report["changes"].append("index document URLs for capture lookup and keep delivery links with capture requests")
     outstanding=db.execute("SELECT count(*) FROM consumer_deliveries WHERE state='leased'").fetchone()[0] if version<23 else 0
     if outstanding:
         report["changes"].append("return outstanding consumer leases to the pending queue without changing subscriptions")
@@ -673,10 +718,12 @@ def _migrate(db: sqlite3.Connection, state: Path, path: Path, *,
         if version < 30:
             db.execute(old[30]["collection_storage"][2])
         for name, (_, _, sql) in target.items():
-            if name in BOOKMARK_AND_FORWARD_OBJECTS or version < 31 and name.startswith("delivery_waiting"):
+            if (name in CAPTURE_LOOKUP_INDEXES or version < 32 and name in BOOKMARK_OBJECTS
+                    or version < 31 and name.startswith("delivery_waiting")):
                 db.execute(sql)
         if _data_digest(db, preserved_tables) != preserved_digest:
             raise IntegrityError("additive registry migration changed existing records")
+        _merge_capture_delivery_links(db,version,target)
         # A retained transient was already explicitly approved for delivery.
         # The audit excerpt alone never creates a hold or reconstructs payloads.
         if version < 31:

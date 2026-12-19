@@ -12,16 +12,19 @@ import re
 import shutil
 from subprocess import TimeoutExpired
 from typing import Annotated, Literal
+from urllib.parse import unquote_plus, urlsplit
 from uuid import UUID, uuid5, NAMESPACE_URL
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, field_validator
 
 from docsrc.acquisition.dispatch import produce, resolve_profile, validate_request
 from docsrc.acquisition.images import validate_image
+from docsrc.acquisition.identity_hint import reference_identity
 from docsrc.acquisition.network import clean_url, failure_detail
 from docsrc.acquisition.render import markdown_text
 from docsrc.acquisition.tweet_identity import live_status_id
 from docsrc.acquisition.media_native import video_id
+from docsrc.acquisition.substack import native_host, post_endpoint, SubstackAccessError
 from docsrc.core.commands import Actor, Conflict, CoreError, IntegrityError, IntakeRequest, ReviewCommand
 from docsrc.core.collections import select_collection, require_collection_writable, local_installation_actor
 from docsrc.core.delivery import version_delivery_state
@@ -31,6 +34,7 @@ from docsrc.core.library import Library
 from docsrc.core.models import AcquisitionRequest, AdmissionPolicy, Artifact, DocumentMetadata, DocumentPacket, Provenance, DocumentIdentity, fingerprint, sha256
 from docsrc.core.filesystem import verify
 from docsrc.core.prepared import decode_packet,decode_request
+from docsrc.core.retention import identity_digest
 from docsrc.core.staging import Staging, evicted
 from .auth import AuthorizationError
 
@@ -133,6 +137,78 @@ class ImageCapture(Strict):
     vision_model: str | None=Field(default=None,max_length=557)
 
 
+class CaptureLookup(Strict):
+    locator: str=Field(min_length=1,max_length=2048)
+
+
+def capture_lookup(library: Library, actor: Actor, collection: str, locator: str) -> dict:
+    """Find a matching reference or delivery without fetching or admitting it."""
+    _validate_destination(actor,collection)
+    locator=clean_url(locator)
+    parts=urlsplit(locator)
+    urls={locator}
+    lookup=parts if parts.fragment.startswith(("/", "!")) else parts._replace(fragment="")
+    urls.add(lookup.geturl())
+    query=[]
+    for field in lookup.query.split("&"):
+        name=unquote_plus(field.partition("=")[0]).lower()
+        if not name.startswith("utm_") and name not in {"fbclid","gclid","msclkid"}:
+            query.append(field)
+    urls.add(lookup._replace(query="&".join(query)).geturl())
+    identities=set()
+    if native_host(parts.hostname or ""):
+        try:
+            canonical,_=post_endpoint(locator,parts.hostname)
+        except SubstackAccessError:
+            pass
+        else:
+            urls.add(canonical)
+            identities.add(DocumentIdentity("substack_post_url",canonical))
+    for url in urls:
+        try:
+            identity=reference_identity(url,"auto",None,None)
+        except ValueError:
+            identity=None
+        if identity:
+            identities.add(identity)
+        identities.add(DocumentIdentity("bookmark",url))
+
+    row=library.db.execute("""WITH keys AS MATERIALIZED (
+            SELECT json_extract(value,'$[0]') AS namespace,json_extract(value,'$[1]') AS external_id
+            FROM json_each(:identities)
+        ), saved AS MATERIALIZED (
+            SELECT d.id FROM keys k JOIN documents d USING (namespace,external_id)
+            WHERE d.collection=:collection AND d.visibility='active' AND d.current_version_id IS NOT NULL
+            UNION SELECT d.id FROM keys k JOIN document_aliases a USING (namespace,external_id)
+            JOIN documents d ON (d.collection,d.id)=(a.collection,a.document_id)
+            WHERE a.collection=:collection AND d.visibility='active' AND d.current_version_id IS NOT NULL
+            UNION SELECT d.id FROM versions v CROSS JOIN documents d ON d.id=v.document_id
+            WHERE d.collection=:collection AND d.visibility='active' AND d.current_version_id IS NOT NULL
+              AND json_valid(v.metadata) AND json_extract(v.metadata,'$.source_url') IN (SELECT value FROM json_each(:urls))
+        ), matching AS (
+            SELECT e.id FROM saved s CROSS JOIN delivery_events e ON e.document_id=s.id
+            WHERE e.collection=:collection AND e.kind='accepted'
+            UNION SELECT event_id FROM delivery_ext_transients
+            WHERE collection=:collection AND identity_digest IN (SELECT value FROM json_each(:digests))
+            UNION SELECT event_id FROM delivery_ext_assessments
+            WHERE collection=:collection AND json_valid(assessment)
+              AND json_extract(assessment,'$.document.source_url') IN (SELECT value FROM json_each(:urls))
+        )
+        SELECT EXISTS (SELECT 1 FROM saved) AS saved,
+            coalesce((SELECT max(CASE WHEN d.state='acked' THEN 3 WHEN d.state IN ('pending','leased') THEN 2
+                WHEN w.event_id IS NOT NULL THEN 1 ELSE 0 END)
+              FROM matching m CROSS JOIN delivery_events e ON e.id=m.id AND e.collection=:collection
+              LEFT JOIN consumer_deliveries d ON (d.collection,d.event_id)=(e.collection,e.id)
+              LEFT JOIN delivery_waiting w ON w.event_id=e.id
+              WHERE NOT EXISTS (SELECT 1 FROM delivery_events r WHERE (r.collection,r.version_id)=(e.collection,e.version_id)
+                  AND r.kind IN ('withdraw','delete'))),0) AS delivery""",
+        {"collection":collection,"urls":json.dumps(sorted(urls)),
+         "identities":json.dumps([(i.namespace,i.external_id) for i in identities]),
+         "digests":json.dumps([identity_digest(i) for i in identities])}).fetchone()
+    return {"collection":collection,"saved":bool(row["saved"]),
+            "forwarding":("none","waiting","queued","forwarded")[row["delivery"]]}
+
+
 def _uuid(value: str) -> str:
     try:
         result=str(UUID(value))
@@ -182,7 +258,7 @@ def capabilities(actor: Actor, *, capture_only: bool) -> dict:
             "inputs":["text","explicit_bookmark","browser_snapshot"],
             "acquisition_policies":["none","server_if_allowed"],"retrieval_profiles":profiles[2:],
             "processing_states":["queued","leased","registered","needs_review","needs_reconciliation","failed","dismissed","blocked_clinical"],
-            "stage":True,"forward":actor.can_save,"tweet_preview":True,"tweet_captions":caption_tool_available,
+            "stage":True,"forward":actor.can_save,"capture_lookup":True,"tweet_preview":True,"tweet_captions":caption_tool_available,
             "assessment":"SourceAssessment/v1","dashboard_path":"/",
             "limits":{"selection_bytes":65536,"snapshot_bytes":1048576,"request_bytes":MAX_REQUEST,
                       "metadata_fields":20,"image_bytes":MAX_IMAGE}}
@@ -340,12 +416,6 @@ def capture_status(library: Library,actor: Actor,capture_id: str,collection: str
         return None
     db=library.db
     args=(actor.id,row["collection"],row["core_id"])
-    forward=db.execute("""SELECT f.event_id,f.coverage,e.version_id,e.occurred_at,
-            EXISTS(SELECT 1 FROM delivery_waiting w WHERE (w.collection,w.event_id)=(f.collection,f.event_id)) AS waiting,
-            EXISTS(SELECT 1 FROM delivery_events r WHERE (r.collection,r.accepted_event_id)=(f.collection,f.event_id)) AS revoked,
-            EXISTS(SELECT 1 FROM delivery_ext_transients t WHERE (t.collection,t.event_id)=(f.collection,f.event_id) AND t.state='owned') AS in_custody
-        FROM capture_forwards f LEFT JOIN delivery_events e ON (e.collection,e.id)=(f.collection,f.event_id)
-        WHERE (f.actor,f.collection,f.capture_id)=(?,?,?)""",(actor.id,collection,cid)).fetchone()
     result={"item_id":str(uuid5(NAMESPACE_URL,actor.id+":"+collection+":"+cid)),"client_item_id":row["client_item_id"],
             "processing_state":"needs_reconciliation","handling_intent":row["handling"],
             "disposition":"staged" if row["handling"]=="stage" else "retained","reference_state":"unknown",
@@ -354,12 +424,18 @@ def capture_status(library: Library,actor: Actor,capture_id: str,collection: str
             "coverage":None,"reason_code":"not_finalized","native_commit_verified":False,"retryable":False,
             "source_version_id":None,"delivery_state":"not_released","updated_at":row["received_at"],
             "payload_available":False,"retention":"unavailable","revision":None}
-    if forward is not None:
-        result.update(handling_intent="forward",disposition="forwarded",reference_state="vault_not_applicable")
-        if forward["event_id"]:
+    if row["handling"]=="forward":
+        result.update(disposition="forwarded",reference_state="vault_not_applicable")
+        if event_id:=row["delivery_event_id"]:
+            forward=db.execute("""SELECT e.version_id,e.occurred_at,
+                    EXISTS(SELECT 1 FROM delivery_waiting w WHERE (w.collection,w.event_id)=(e.collection,e.id)) AS waiting,
+                    EXISTS(SELECT 1 FROM delivery_events r WHERE (r.collection,r.accepted_event_id)=(e.collection,e.id)) AS revoked,
+                    EXISTS(SELECT 1 FROM delivery_ext_transients t WHERE (t.collection,t.event_id)=(e.collection,e.id)
+                           AND t.state='owned') AS in_custody
+                FROM delivery_events e WHERE (e.collection,e.id)=(?,?)""",(collection,event_id)).fetchone()
             state=("revoked" if forward["revoked"] else "waiting" if forward["waiting"] else
                    version_delivery_state(db,collection,(forward["version_id"],)))
-            result.update(processing_state="registered",coverage=forward["coverage"],delivery_state=state,
+            result.update(processing_state="registered",coverage=row["delivery_coverage"],delivery_state=state,
                           source_version_id=str(UUID(forward["version_id"])),updated_at=forward["occurred_at"],
                           retrieval_state="complete" if row["retrieval"] else "not_requested",reason_code=None,
                           payload_available=bool(forward["in_custody"]),
@@ -513,15 +589,14 @@ def _forward_steps(library: Library, actor: Actor, command: IntakeRequest, captu
     if not isinstance(packet,DocumentPacket):
         raise IntegrityError("capture forwarding requires one document")
     # A parallel retry can finish while the current attempt is acquiring.
-    if db.execute("""SELECT event_id FROM capture_forwards
-        WHERE (actor,collection,capture_id)=(?,?,?)""",binding).fetchone()["event_id"]:
+    if _capture_row(library,actor,capture_id,collection)["delivery_event_id"]:
         return
     require_request(db,actor.id,collection,command.request_id)
     assessment={"published_at":packet.metadata.published_at,
                 "observed_at":packet.provenance.observed_at.isoformat(),"assessed_at":_now()}
 
     def record(event_id: str) -> None:
-        db.execute("""UPDATE capture_forwards SET event_id=?,coverage=?
+        db.execute("""UPDATE capture_requests SET delivery_event_id=?,delivery_coverage=?
             WHERE (actor,collection,capture_id)=(?,?,?)""",(event_id,packet.coverage,*binding))
 
     admit(library,actor,collection,packet,assessment,record_forward=record)
@@ -555,13 +630,12 @@ def submit_steps(library: Library,actor: Actor,raw: bytes,*,image: bool=False):
                for table in ("requests","acquisition_requests","stage_requests","review_requests","revoked_requests")):
             raise Conflict("capture request ID already reserved")
         with db:
-            db.execute("INSERT INTO capture_requests VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            db.execute("""INSERT INTO capture_requests
+                (actor,collection,capture_id,core_id,binding,client_item_id,handling,accepted_scope,retrieval,
+                 confidence,note,rationale,received_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                        (actor.id,command.collection,meta["capture_id"],command.request_id,binding,
-                        meta["client_item_id"],"retain" if forwarding else meta["handling"],meta["scope"],int(meta["retrieval"]),
+                        meta["client_item_id"],meta["handling"],meta["scope"],int(meta["retrieval"]),
                         meta["confidence"],meta["note"],meta["rationale"],received_at))
-            if forwarding:
-                db.execute("INSERT INTO capture_forwards (actor,collection,capture_id) VALUES (?,?,?)",
-                           (actor.id,collection,cid))
     else:
         status=capture_status(library,actor,meta["capture_id"],collection)
         if status["items"][0]["processing_state"] in {"registered","needs_review","dismissed"}:

@@ -35,7 +35,8 @@ from docsrc.connectors.scheduler import Scheduler,MAX_CONFIG_BYTES,PollTierConfl
 from docsrc.connectors.base import ScheduleDefinition
 from docsrc.connectors.twitter import PollTier
 from .auth import AuthenticationError,AuthorizationError,Credentials,SESSION_SECONDS,TRUSTED_OWNER
-from .capture import MAX_REQUEST,MAX_IMAGE_REQUEST,capabilities,capture_status,submit_steps,capture_acquisition_requested,capture_tag_suggestions
+from .capture import (MAX_REQUEST,MAX_IMAGE_REQUEST,CaptureLookup,capabilities,capture_lookup,capture_status,submit_steps,
+                      capture_acquisition_requested,capture_tag_suggestions)
 from .address import allowed_peer,authority,listener_address
 
 SESSION_COOKIE="docsrc_session"
@@ -316,7 +317,7 @@ def snapshot_route(method,path):
             or bool(re.fullmatch(r"/api/v2/staging/"+HEX+r"(?:/preview|/image)?",route))
             or bool(re.fullmatch(r"/api/v2/connectors/errors/"+HEX,route))
             or bool(re.fullmatch(r"/api/v2/index/(?:reindex-history|dossiers)/"+HEX,route)))
-    return method=="POST" and route in {"/api/v2/library/search","/api/v2/research/search",
+    return method=="POST" and route in {"/api/v2/capture-lookup","/api/v2/library/search","/api/v2/research/search",
         "/api/v2/index/scope","/api/v2/session","/api/v2/session/logout","/api/v2/navigation-counts",
         "/api/v2/collection-split/preview"}
 
@@ -738,6 +739,12 @@ class Handler(BaseHTTPRequestHandler):
             collection=select_collection(actor.collections)
             self._json(200,capture_tag_suggestions(lib,actor,collection,
                 vocabulary_only=principal.credential_id!=TRUSTED_CAPTURE and principal.role!="owner"))
+            return
+        if path=="/api/v2/capture-lookup" and post:
+            if not scoped or parsed.query or self.headers.get_all("X-Docsrc-Installation")!=[lib.installation.id] or self.headers.get_all("X-Docsrc-Principal")!=[actor.id]:
+                raise AuthorizationError("capture lookup requires pinned collection and identity")
+            model=CaptureLookup.model_validate_json(self._body(8192))
+            self._json(200,capture_lookup(lib,actor,select_collection(actor.collections),model.locator))
             return
         monitoring=re.fullmatch(r"/api/v2/monitoring/([a-z][a-z0-9_]{0,62})/([A-Za-z0-9_][A-Za-z0-9_.-]{0,127})",path)
         if monitoring:

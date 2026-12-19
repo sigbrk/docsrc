@@ -1,4 +1,4 @@
-import { type Draft, type Mode, type Observation, type Sensitivity, type Target, type Handling, HANDLINGS, locator, recognize, retrievalAvailable } from './contracts.js';
+import { type CaptureMatch, type Draft, type Mode, type Observation, type Sensitivity, type Target, type Handling, HANDLINGS, locator, recognize, retrievalAvailable } from './contracts.js';
 import { syncTagPicker } from './tag-picker.js';
 import { syncMonitoring } from './monitor-editor.js';
 import { monitorProfile, profileTitle } from './monitoring.js';
@@ -10,6 +10,9 @@ let clientKey = crypto.randomUUID();
 let busy = false;
 let receiptOnly = false;
 let refreshing = false;
+type Lookup = {key:string; tweet:boolean; match?:CaptureMatch; failed?:boolean};
+let lookup: Lookup | undefined;
+let lookupTimer: ReturnType<typeof setTimeout> | undefined;
 const captureActions = {retain: ['submit','Save to library'], forward: ['forwardSubmit','Forward'], stage: ['stageSubmit','Send to staging']} as const;
 const field = (id: string) => $<HTMLInputElement>(id);
 const select = (id: string) => $<HTMLSelectElement>(id);
@@ -130,11 +133,53 @@ function updateConstraints() {
     text('pageTitle', profile?profileTitle(pageTitle,profile):pageTitle);
     text('sourceLabel', mode === 'content' && !profile ? 'Pasted text' : profile?.url || val('url'));
     text('sourceKind', profile?'Author monitoring':(mode==='selection'||mode==='auto'&&target.selectionAvailable)?'Selected text':mode==='content'?'Pasted text':mode==='bookmark'?'Bookmark only':mode==='url'?'Retrieve this URL':mode==='paired'?'URL and supplied text':mode==='page'?'Visible page text':target.observation?.profile_hint==='tweet'?'Individual post and available context':'Current document');
-
+    syncCaptureLookup(mode);
 }
 field('url').addEventListener('input',()=>{field('tweetCaptionLanguage').value='';});
 for (const id of ['mode', 'url', 'sensitivity'])
     $(id).addEventListener('input', updateConstraints);
+
+function renderCaptureLookup() {
+    const match=lookup?.match;
+    const forwarding=match?.forwarding;
+    const forwarded=!!forwarding&&forwarding!=='none';
+    const detail=[match?.saved?'Already saved':'',forwarding==='forwarded'?'Already forwarded':
+        forwarding==='queued'?'Forward queued':forwarding==='waiting'?'Waiting for consumer':
+        forwarding==='none'&&(lookup?.tweet||match?.saved)?'No forward recorded':''].filter(Boolean).join(' · ');
+    text('captureLookup',detail||(lookup?.failed?'Could not check saved or forwarding status.':''));
+    hide('captureLookup',!detail&&!lookup?.failed);
+    if(!busy){
+        text('submit',match?.saved?'Save again':'Save to library');
+        text('forwardSubmit',forwarded?'Forward again':'Forward');
+        $('submit').classList.toggle('primary',!match?.saved);
+    }
+}
+
+function syncCaptureLookup(mode:Mode) {
+    const {activeProfile,viewBinding}=state;
+    let url='';
+    if(state.capabilities?.captureLookup&&viewBinding&&!state.pending&&!receiptOnly&&
+        activeProfile===val('profileSelect')&&state.options?.destination===val('destination')&&
+        val('sensitivity')==='public'&&!target.observation?.privateSignals&&!monitorProfile(target.url)&&
+        mode!=='content'&&mode!=='paired'&&mode!=='selection'&&(mode!=='auto'||!target.selectionAvailable)){
+        try { url=locator(val('url')); } catch { /* An invalid locator cannot be looked up. */ }
+    }
+    const key=url?JSON.stringify([activeProfile,viewBinding,url]):'';
+    if(key!==lookup?.key){
+        clearTimeout(lookupTimer);
+        lookup=undefined;
+        if(key&&!busy){
+            const pending:Lookup={key,tweet:recognize(url).profile==='tweet'};
+            lookup=pending;
+            lookupTimer=setTimeout(async()=>{
+                try { pending.match=await call<CaptureMatch>('captureLookup',{profileId:activeProfile,viewBinding,locator:url}); }
+                catch { pending.failed=true; }
+                if(lookup===pending)renderCaptureLookup();
+            },150);
+        }
+    }
+    renderCaptureLookup();
+}
 
 async function submitCapture(handling:Handling) {
     if (busy) return;

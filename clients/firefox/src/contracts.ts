@@ -84,6 +84,7 @@ export type Bounds = {
 };
 export type Capabilities = {
     captureTags?: boolean;
+    captureLookup?: boolean;
     version: 2;
     destinations: Destination[];
     limits: Bounds;
@@ -94,6 +95,7 @@ export type Capabilities = {
     authorMonitoring?: boolean;
     tweetCaptions?: boolean;
 };
+export type CaptureMatch = { saved: boolean; forwarding: 'none' | 'waiting' | 'queued' | 'forwarded' };
 export type Draft = {
     destination: string;
     mode: Mode;
@@ -337,7 +339,7 @@ export function richCapabilities(v: unknown): Capabilities {
     const installationId = installationIdentity(o.installation_id);
     const principalId = safeId(o.principal_id);
     const authentication = enumValue(o.authentication,['trusted','required'] as const);
-    return { version: 2, destinations, limits, dashboardPath, installationId, principalId, authentication, captureTags: o.capture_tags === true, authorMonitoring: o.author_monitoring === true && authentication === 'trusted', tweetCaptions: o.tweet_captions === true };
+    return { version: 2, destinations, limits, dashboardPath, installationId, principalId, authentication, captureTags: o.capture_tags === true, captureLookup: o.capture_lookup === true, authorMonitoring: o.author_monitoring === true && authentication === 'trusted', tweetCaptions: o.tweet_captions === true };
 }
 export function retrievalAvailable(target: Destination, raw?: string): boolean {
     if (!target.acquisition.includes('server_if_allowed') || !raw || monitorProfile(raw)) return false;

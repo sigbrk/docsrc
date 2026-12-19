@@ -29,6 +29,31 @@ async function service(name,collections){
  }
  cli("--collection",collections[0],"init","--library",path.join(root,name+"-library"));
  for(const collection of collections.slice(1))cli("collections","create",collection);
+ if(name==="home"){
+  const seed=spawnSync(python,["-c",`
+from pathlib import Path
+from sys import argv
+from datetime import datetime, timezone
+from docsrc.core import delivery, transient
+from docsrc.core.collections import local_collection_actor
+from docsrc.core.installation import open_installation
+from docsrc.core.library import Library
+from docsrc.core.models import DocumentIdentity, DocumentMetadata, DocumentPacket, Provenance
+with open_installation(Path(argv[1])) as (installation,db):
+    lib=Library(installation,db)
+    actor=local_collection_actor(db,"finance")
+    subscription=delivery.create_subscription(lib,actor,"finance","fixture-tweets","from_now")["id"]
+    packet=DocumentPacket(DocumentIdentity("tweet_status","12345"),
+        DocumentMetadata("Synthetic reference","https://x.com/fixture/status/12345"),
+        b"Fixture tweet",(),"full_text",Provenance("fixture",datetime.now(timezone.utc)))
+    transient.admit(lib,actor,"finance",packet,{})
+    leased=delivery.pull(lib,subscription)
+    event=leased["event"]
+    delivery.acknowledge(lib,subscription,event["id"],leased["lease_id"],"b"*32,
+        event["event_digest"],event["manifest_digest"])
+`,state],{encoding:"utf8",timeout:20000});
+  assert.equal(seed.status,0,seed.stderr);
+ }
  const process=spawn(python,[...prefix,"serve","--port","0"],{stdio:"ignore"});
  children.push(process);
  for(let deadline=Date.now()+20000;Date.now()<deadline;){
@@ -48,10 +73,11 @@ async function service(name,collections){
   const {DATA_TYPES}=await import(pathToFileURL(path.join(dist,"js/contracts.js")).href);
   const local=area(),session=area();
   let listener;
+  let tabUrl="https://example.org/article";
   const ext="moz-extension://fixture/",noop={addListener(){}};
   global.browser={storage:{local,session},runtime:{id:"fixture",getURL:p=>ext+p,onMessage:{addListener:f=>listener=f},onInstalled:noop},
    permissions:{getAll:async()=>({data_collection:DATA_TYPES}),contains:async()=>true,remove:async()=>true,onRemoved:noop},
-   menus:{onClicked:noop},tabs:{query:async()=>[{id:1,url:"https://example.org/article",title:"Synthetic reference"}]}};
+   menus:{onClicked:noop},tabs:{query:async()=>[{id:1,url:tabUrl,title:"Synthetic reference"}]}};
   await import(pathToFileURL(path.join(dist,"js/background.js")).href);
   const sender={id:"fixture",url:ext+"popup.html"};
   const call=async(type,args={})=>{
@@ -105,6 +131,23 @@ async function service(name,collections){
   await page.locator(".receipt-label").filter({hasText:/^Forward queued$/}).waitFor();
   assert.equal(home.cli("--collection","biology","library","list").length,1);
   assert.equal(home.cli("--collection","biology","consumers","list").items.find(s=>s.id===feed.id).counts.pending,1);
+  home.cli("--collection","biology","add","--bookmark","https://example.org/article");
+  await page.reload();
+  await page.getByRole("button",{name:"Save again",exact:true}).waitFor();
+  await page.getByRole("button",{name:"Forward again",exact:true}).waitFor();
+  assert.match(await page.locator("#captureLookup").textContent(),/Already saved · Forward queued/);
+  await collection.selectOption("finance");
+  await page.locator("#captureLookup").waitFor({state:"hidden"});
+  assert.equal(await page.getByRole("button",{name:"Save to library",exact:true}).isEnabled(),true);
+  tabUrl="https://mobile.twitter.com/renamed/status/12345?s=20";
+  await page.reload();
+  await page.locator("#captureLookup").filter({hasText:/^Already forwarded$/}).waitFor();
+  assert.equal(await page.getByRole("button",{name:"Save to library",exact:true}).isEnabled(),true);
+  await collection.selectOption("biology");
+  await page.locator("#captureLookup").filter({hasText:/^No forward recorded$/}).waitFor();
+  tabUrl="https://example.org/article";
+  await page.reload();
+  await page.getByRole("button",{name:"Save again",exact:true}).waitFor();
   await server.selectOption(officeId);
   await page.waitForFunction(()=>document.getElementById("destination").value==="history");
   assert.deepEqual(await values(),["history","physics"]);

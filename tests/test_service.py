@@ -1530,6 +1530,32 @@ serve(Path(sys.argv[1]),port=0,authentication="required")
         self.assertEqual(self.owner_call("GET","/api/v2/library")["items"],[])
         self.assertEqual(self.owner_call("GET","/api/v2/operations")["pending_independent_reviews"],0)
 
+    def test_capture_lookup_pins_destination_and_finds_saved_page(self):
+        locator="https://example.org/story?id=1"
+        value=envelope()
+        item=value["items"][0]
+        item.pop("text")
+        item.update(locator=locator,capture_intent="page",snapshot={"scope":"article_extract","format":"text",
+            "content":"A page already saved by the owner.", "extractor":"fixture","extractor_version":"1"})
+        with open_installation(self.state) as (installed,db):
+            submit(Library(installed,db),LOCAL_OWNER,json.dumps(value).encode())
+        self.start()
+        code,_,data=self.http("GET","/api/v2/capabilities",headers=self.bearer())
+        self.assertEqual(code,200,data)
+        caps=json.loads(data)
+        self.assertTrue(caps["capture_lookup"])
+        headers=self.bearer()|{"X-Docsrc-Installation":caps["installation_id"],"X-Docsrc-Principal":caps["principal_id"]}
+        path="/api/v2/collections/reference/capture-lookup"
+        body={"locator":locator+"&utm_source=fixture#section"}
+        code,_,data=self.http("POST",path,body,headers)
+        self.assertEqual(code,200,data)
+        self.assertEqual(json.loads(data),{"collection":"reference","saved":True,"forwarding":"none"})
+        self.assertEqual(self.http("POST",path,body,self.bearer())[0],403)
+        self.assertEqual(self.http("POST",path.replace("/reference/","/another/"),body,headers)[0],403)
+        code,_,data=self.http("POST",path,{"locator":"https://example.org/story?id=2"},headers)
+        self.assertEqual(code,200,data)
+        self.assertFalse(json.loads(data)["saved"])
+
     def test_capture_forward_only_replays_and_preserves_library(self):
         from docsrc.core import delivery
         with open_installation(self.state) as (installed,db):

@@ -7,15 +7,16 @@ export function retryDelay(header: string | null, now = Date.now()): number { if
 export async function checkPermissions(base: string) { const p = await browser.permissions.getAll(); if (!Array.isArray(p.data_collection) || DATA_TYPES.some(d => !p.data_collection!.includes(d)))
     fail('Required Firefox data consent is missing or revoked.'); if (!await browser.permissions.contains({ origins: [permissionPattern(base)] }))
     fail('Server host permission is missing or revoked. Reconnect in settings.'); }
-export const ROUTES = { capabilities: '/api/v2/capabilities', captures: '/api/v2/captures' } as const;
+export const ROUTES = { capabilities: '/api/v2/capabilities', captures: '/api/v2/captures', captureLookup: '/api/v2/capture-lookup' } as const;
 export async function request(options: Options, token: string, path: string, body?: string): Promise<{
     status: number;
     data: unknown;
 }> {
     const monitoring = /^\/api\/v2\/monitoring\/twitter\/[A-Za-z0-9_]{1,15}$/.test(path);
-    if (!monitoring && path !== ROUTES.capabilities && path !== ROUTES.captures && path !== '/api/v2/capture-tags' && !/^\/api\/v2\/captures\/(?:by-request\/)?[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(path))
+    const lookup = path === ROUTES.captureLookup;
+    if (!monitoring && !lookup && path !== ROUTES.capabilities && path !== ROUTES.captures && path !== '/api/v2/capture-tags' && !/^\/api\/v2\/captures\/(?:by-request\/)?[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(path))
         fail('Disallowed API route.');
-    if (body !== undefined && (!monitoring && path !== ROUTES.captures || byteLength(body) > (monitoring ? 131072 : 2097152)))
+    if (body !== undefined && (!monitoring && !lookup && path !== ROUTES.captures || byteLength(body) > (lookup ? 8192 : monitoring ? 131072 : 2097152)))
         fail('Disallowed submission route or body limit.');
     if (path !== ROUTES.capabilities && (!options.installationId || !options.principalId || !options.destination))
         fail('Missing verified collection binding.');
@@ -28,7 +29,7 @@ export async function request(options: Options, token: string, path: string, bod
     const url = new URL(options.base + boundPath);
     if (url.origin !== base.origin || url.href !== options.base + boundPath)
         fail('API origin or base path mismatch.');
-    const controller = new AbortController(), timer = setTimeout(() => controller.abort(), 20000);
+    const controller = new AbortController(), timer = setTimeout(() => controller.abort(), lookup ? 4000 : 20000);
     try {
         let r: Response;
         try {

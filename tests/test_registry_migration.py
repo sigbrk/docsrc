@@ -61,7 +61,7 @@ class RegistryMigrationTest(unittest.TestCase):
         self.assertEqual(code, 0, err)
         result = json.loads(out)
         self.assertEqual(result["status"], "migrated")
-        self.assertEqual(self.version(), 32)
+        self.assertEqual(self.version(), 33)
         self.assertEqual(self.cli("doctor", "--deep")[0], 0)
         self.assertEqual(migration.migrate(self.state)["status"], "up_to_date")
         self.assertEqual(len(list(self.state.glob("registry-v13-backup-*"))), 1)
@@ -130,7 +130,7 @@ class RegistryMigrationTest(unittest.TestCase):
                 migration.migrate(self.state, apply=True)
         result = migration.migrate(self.state, apply=True)
         self.assertNotEqual(result["plan_digest"], plan["plan_digest"])
-        self.assertEqual(self.version(), 32)
+        self.assertEqual(self.version(), 33)
         with sqlite3.connect(self.path) as db:
             self.assertEqual(db.execute("SELECT tag FROM path_tag_vocabulary WHERE collection='reference'").fetchone()[0], "changed")
 
@@ -192,7 +192,7 @@ class RegistryMigrationTest(unittest.TestCase):
         plan=migration.migrate(state)
         self.assertEqual(plan["from_version"],15)
         result=migration.migrate(state,apply=True)
-        self.assertEqual(result["to_version"],32)
+        self.assertEqual(result["to_version"],33)
         self.assertIn("registry-v15-backup-",result["backup"])
         with open_installation(state) as (_,db):
             self.assertEqual(migration._data_digest(db,tables,renamed=True),before)
@@ -296,7 +296,7 @@ class RegistryMigrationTest(unittest.TestCase):
             tables=migration._tables(db)
             before=migration._data_digest(db,tables)
         result=migration.migrate(state,apply=True)
-        self.assertEqual((result["from_version"],result["to_version"]),(20,32))
+        self.assertEqual((result["from_version"],result["to_version"]),(20,33))
         with open_installation(state) as (_,db):
             self.assertEqual(migration._data_digest(db,tables,renamed=True),before)
             self.assertEqual(db.execute("SELECT count(*) FROM stage_rejected_examples").fetchone()[0],0)
@@ -311,7 +311,7 @@ class RegistryMigrationTest(unittest.TestCase):
             tables=migration._tables(db)
             before=migration._data_digest(db,tables)
         result=migration.migrate(state,apply=True)
-        self.assertEqual((result["from_version"],result["to_version"]),(21,32))
+        self.assertEqual((result["from_version"],result["to_version"]),(21,33))
         with open_installation(state) as (_,db):
             self.assertEqual(migration._data_digest(db,tables,renamed=True),before)
             self.assertEqual(db.execute("SELECT count(*) FROM admission_audit").fetchone()[0],0)
@@ -418,7 +418,7 @@ class RegistryMigrationTest(unittest.TestCase):
             logical_before=migration._data_digest(db,logical)
         plan=migration.migrate(state)
         self.assertEqual(plan["from_version"],23)
-        self.assertEqual(plan["to_version"],32)
+        self.assertEqual(plan["to_version"],33)
         self.assertEqual(plan["leases_requeued"],0)
         result=migration.migrate(state,apply=True)
         with sqlite3.connect(result["backup"]) as backup:
@@ -562,7 +562,7 @@ class RegistryMigrationTest(unittest.TestCase):
             tables=migration._tables(db)
             before=migration._data_digest(db,tables)
         result=migration.migrate(self.state,apply=True)
-        self.assertEqual((result["from_version"],result["to_version"]),(27,32))
+        self.assertEqual((result["from_version"],result["to_version"]),(27,33))
         with sqlite3.connect(self.path) as db:
             self.assertEqual(migration._data_digest(db,tables),before)
             self.assertEqual(db.execute("SELECT count(*) FROM connector_archives").fetchone()[0],0)
@@ -585,7 +585,7 @@ class RegistryMigrationTest(unittest.TestCase):
             tables = migration._tables(db)
             digest = migration._data_digest(db, tables)
         result = migration.migrate(self.state, apply=True)
-        self.assertEqual((result["from_version"], result["to_version"]), (28, 32))
+        self.assertEqual((result["from_version"], result["to_version"]), (28, 33))
         with open_installation(self.state) as (_, db):
             self.assertEqual(migration._data_digest(db, tables), digest)
             self.assertFalse(db.execute("SELECT 1 FROM collection_names").fetchone())
@@ -606,7 +606,7 @@ class RegistryMigrationTest(unittest.TestCase):
             tables = migration._tables(db)
             digest = migration._data_digest(db, tables)
         result = migration.migrate(self.state, apply=True)
-        self.assertEqual((result["from_version"], result["to_version"]), (29, 32))
+        self.assertEqual((result["from_version"], result["to_version"]), (29, 33))
         with open_installation(self.state) as (_, db):
             from docsrc.core.collections import storage_keys
             self.assertEqual(migration._data_digest(db, tables), digest)
@@ -614,7 +614,23 @@ class RegistryMigrationTest(unittest.TestCase):
         self.assertTrue((self.library / "reference").is_dir())
 
     @staticmethod
-    def remove_bookmark_forward_objects(db):
+    def capture_requests_v32(db):
+        for name in migration.CAPTURE_LOOKUP_INDEXES:
+            db.execute(f"DROP INDEX {name}")
+        db.execute("ALTER TABLE capture_requests RENAME TO capture_requests_v33")
+        old,_=migration._schemas()
+        db.execute(old[32]["capture_requests"][2])
+        db.execute(old[32]["capture_forwards"][2])
+        db.execute("""INSERT INTO capture_requests SELECT actor,collection,capture_id,core_id,binding,client_item_id,
+            CASE WHEN handling='forward' THEN 'retain' ELSE handling END,accepted_scope,retrieval,confidence,note,rationale,received_at
+            FROM capture_requests_v33""")
+        db.execute("""INSERT INTO capture_forwards SELECT actor,collection,capture_id,delivery_event_id,delivery_coverage
+            FROM capture_requests_v33 WHERE handling='forward'""")
+        db.execute("DROP TABLE capture_requests_v33")
+
+    @classmethod
+    def remove_bookmark_forward_objects(cls,db):
+        cls.capture_requests_v32(db)
         db.execute("DROP TABLE capture_forwards")
         db.execute("DROP TABLE library_bookmarks")
         db.execute("DROP INDEX consumer_deliveries_event_state")
@@ -635,11 +651,38 @@ class RegistryMigrationTest(unittest.TestCase):
             tables=migration._tables(db)
             before=migration._data_digest(db,tables)
         result=migration.migrate(self.state,apply=True)
-        self.assertEqual((result["from_version"],result["to_version"]),(31,32))
+        self.assertEqual((result["from_version"],result["to_version"]),(31,33))
         with sqlite3.connect(self.path) as db:
             self.assertEqual(migration._data_digest(db,tables),before)
-            for name in ("capture_forwards","library_bookmarks"):
-                self.assertEqual(db.execute(f"SELECT count(*) FROM {name}").fetchone()[0],0)
+            self.assertEqual(db.execute("SELECT count(*) FROM library_bookmarks").fetchone()[0],0)
+
+    def test_v32_moves_capture_event_link_without_changing_delivery(self):
+        from docsrc.core.commands import LOCAL_OWNER
+        from docsrc.core.library import Library
+        from docsrc.server.capture import capture_status,submit
+        from test_service import envelope
+
+        migration.migrate(self.state,apply=True)
+        request=envelope("Migration forwarding evidence",handling="forward")
+        with open_installation(self.state) as (installed,db):
+            before=submit(Library(installed,db),LOCAL_OWNER,json.dumps(request).encode())
+            pending=envelope("Unsent evidence",handling="forward")["capture_id"]
+            with db:
+                db.execute("""INSERT INTO capture_requests
+                    (actor,collection,capture_id,core_id,binding,client_item_id,handling,accepted_scope,retrieval,confidence,received_at)
+                    VALUES ('local-owner','reference',?,?,'pending-binding','1','forward','supplied_text',0,'unassessed',?)""",
+                    (pending,"capture-"+pending,NOW))
+        with sqlite3.connect(self.path) as db:
+            self.capture_requests_v32(db)
+            db.execute("PRAGMA user_version=32")
+            self.assertEqual(migration._objects(db),migration._schemas()[0][32])
+        report=migration.migrate(self.state,apply=True)
+        self.assertEqual((report["from_version"],report["to_version"]),(32,33))
+        with open_installation(self.state) as (installed,db):
+            lib=Library(installed,db)
+            self.assertEqual(capture_status(lib,LOCAL_OWNER,request["capture_id"]),before)
+            self.assertEqual(capture_status(lib,LOCAL_OWNER,pending)["items"][0]["processing_state"],"needs_reconciliation")
+            self.assertIsNone(db.execute("SELECT 1 FROM sqlite_schema WHERE name='capture_forwards'").fetchone())
 
     def test_v30_recovers_still_retained_unoffered_approvals(self):
         from docsrc.core import delivery, transient
@@ -662,7 +705,7 @@ class RegistryMigrationTest(unittest.TestCase):
             db.execute("PRAGMA user_version=30")
             self.assertEqual(migration._objects(db),migration._schemas()[0][30])
         report=migration.migrate(self.state,apply=True)
-        self.assertEqual((report["from_version"],report["to_version"]),(30,32))
+        self.assertEqual((report["from_version"],report["to_version"]),(30,33))
         with open_installation(self.state) as (installed,db):
             library=Library(installed,db)
             actor=local_collection_actor(db,"reference")

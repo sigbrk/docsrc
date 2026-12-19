@@ -1,5 +1,5 @@
-import { type Options, type Capabilities, type Receipt, type Target, type Mode, type Observation, validateOptions, validateToken, permissionPattern, dashboardUrl, uuid, obj, envelope, safeId, safeCaptureTag, fail, LIMITS, byteLength } from './contracts.js';
-import { discover, send, status, byRequest, ApiError, checkPermissions, request } from './api.js';
+import { type Options, type Capabilities, type CaptureMatch, type Receipt, type Target, type Mode, type Observation, validateOptions, validateToken, permissionPattern, dashboardUrl, uuid, obj, envelope, safeId, safeCaptureTag, fail, LIMITS, byteLength, locator } from './contracts.js';
+import { discover, send, status, byRequest, ApiError, checkPermissions, request, ROUTES } from './api.js';
 import { inspectTab, extract, locatorObservation } from './extraction.js';
 import { monitorProfile, monitoringPath, monitoringResult } from './monitoring.js';
 import { RECENT_LIMIT, outcome, redactReceipt, type ReceiptEntry } from './receipt-status.js';
@@ -361,6 +361,17 @@ async function dispatch(message:unknown,sender:Sender) {
                 fail('Invalid or mismatched tag suggestions.');
             return {tags:r.tags.map(safeCaptureTag),truncated:r.truncated};
         }
+        case 'captureLookup': {
+            const {server,opts,a}=await requireConnection();
+            if(m.profileId!==server.id||m.viewBinding!==a.binding||!a.capabilities.captureLookup)
+                fail('Capture lookup requires the selected destination.');
+            const r=obj((await request(opts,a.token,ROUTES.captureLookup,JSON.stringify({locator:locator(m.locator)}))).data);
+            const forwarding=r.forwarding;
+            if(r.collection!==opts.destination||typeof r.saved!=='boolean'||
+                (forwarding!=='none'&&forwarding!=='waiting'&&forwarding!=='queued'&&forwarding!=='forwarded'))
+                fail('Invalid or mismatched capture status.');
+            return {saved:r.saved,forwarding} satisfies CaptureMatch;
+        }
         case 'inspectAuthor':
         case 'saveAuthor': {
             const {server,opts,a}=await requireConnection();
@@ -410,13 +421,17 @@ async function dispatch(message:unknown,sender:Sender) {
     }
 }
 const trusted = new Set([browser.runtime.getURL('popup.html'), browser.runtime.getURL('options.html')]);
-browser.runtime.onMessage.addListener((m, sender) => { if (sender.id !== browser.runtime.id || !sender.url || !trusted.has(sender.url.split('#')[0]!) || sender.tab?.incognito || sender.frameId && sender.frameId !== 0)
-    return undefined; return locked(async () => { try {
-    return { ok: true, value: await dispatch(m, sender) };
-}
-catch (e) {
-    return { ok: false, error: e instanceof Error ? e.message : 'Extension operation failed.' };
-} }); });
+browser.runtime.onMessage.addListener((m, sender) => {
+    if (sender.id !== browser.runtime.id || !sender.url || !trusted.has(sender.url.split('#')[0]!) ||
+        sender.tab?.incognito || sender.frameId && sender.frameId !== 0) return undefined;
+    const run=async()=>{
+        try { return {ok:true,value:await dispatch(m,sender)}; }
+        catch(e) { return {ok:false,error:e instanceof Error ? e.message : 'Extension operation failed.'}; }
+    };
+    // The status check only reads the already pinned connection and never
+    // delays a submit, retry, or destination change.
+    return (m as {type?:unknown}|null)?.type==='captureLookup' ? run() : locked(run);
+});
 browser.runtime.onInstalled.addListener(() => { void browser.menus.removeAll().then(() => { browser.menus.create({ id: 'capture-page', title: 'Capture page', contexts: ['page'] }); browser.menus.create({ id: 'capture-selection', title: 'Capture selected text', contexts: ['selection'] }); browser.menus.create({ id: 'capture-link', title: 'Capture this link', contexts: ['link'] }); }); });
 browser.menus.onClicked.addListener((i, t) => { void locked(async () => { await init; await contextAction(i, t); }).catch(() => { }); });
 browser.permissions.onRemoved.addListener(()=>{void locked(async()=>{

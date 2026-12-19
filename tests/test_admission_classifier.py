@@ -325,6 +325,47 @@ class AdmissionIntegrationTest(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM admission_runs").fetchone()[0],1)
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
 
+    def test_popup_lookup_finds_classifier_forwarded_tweet_after_payload_cleanup(self):
+        from docsrc.core.models import DocumentIdentity
+        from docsrc.server.capture import capture_lookup
+
+        self.now=datetime.now(timezone.utc)
+        url="https://x.com/fixture/status/12345"
+        alias="https://mobile.twitter.com/other_handle/status/12345/photo/1?s=20"
+
+        def discover(_,ctx):
+            item=discovery(ctx,"tweet",text="Synthetic substantive evidence about trade.")
+            identity=DocumentIdentity("tweet_status","12345")
+            metadata=replace(item.metadata,source_url=url)
+            packet=replace(item.input,identity=identity,metadata=metadata)
+            return PollResult((replace(item,identity=identity,metadata=metadata,input=packet,
+                resolved_policy=ctx.policy,author_key="fixture"),),{},"complete_window")
+
+        with open_installation(self.state) as (installed,db):
+            lib=Library(installed,db)
+            self.configured(lib)
+            scheduler=self.scheduler(lib,FixtureAdapter(discover))
+            scheduler.configure(LOCAL_OWNER,self.fixture())
+            feed=delivery.create_subscription(lib,LOCAL_OWNER,"reference","test-relevant","from_now",filter="relevant")
+            with patch.object(classifier,"infer",return_value=result(assessment(archival="ephemeral"))):
+                polled=scheduler.poll(LOCAL_OWNER,"reference-fixture")
+            self.assertIsNone(polled["error_code"],polled)
+            self.assertEqual(polled["counts"]["transient"],1)
+            self.assertEqual(lib.list(LOCAL_OWNER),[])
+            self.assertEqual(capture_lookup(lib,LOCAL_OWNER,"reference",alias),
+                             {"collection":"reference","saved":False,"forwarding":"queued"})
+            now=datetime.now(timezone.utc)
+            lease=delivery.pull(lib,feed["id"],now=now)
+            event=lease["event"]
+            delivery.acknowledge(lib,feed["id"],event["id"],lease["lease_id"],"b"*32,
+                                 event["event_digest"],event["manifest_digest"],now=now)
+            transient.configure(lib,LOCAL_OWNER,"reference",0,0,None)
+            transient.maintain(lib,"reference",now=now+timedelta(minutes=1))
+            self.assertEqual(db.execute("SELECT state FROM delivery_ext_transients").fetchone()[0],"purged")
+            self.assertEqual(capture_lookup(lib,LOCAL_OWNER,"reference",alias),
+                             {"collection":"reference","saved":False,"forwarding":"forwarded"})
+            self.assertEqual(capture_lookup(lib,LOCAL_OWNER,"reference",alias.replace("12345","12346"))["forwarding"],"none")
+
     def test_sort_staging_and_audit_by_displayed_assessment(self):
         from test_staging import packet
         self.now=datetime.now(timezone.utc)

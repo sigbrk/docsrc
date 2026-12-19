@@ -1,5 +1,5 @@
 """Initial unified registry schema; no legacy database is opened."""
-SCHEMA_VERSION = 32
+SCHEMA_VERSION = 33
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS installation (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -58,6 +58,8 @@ CREATE TABLE IF NOT EXISTS versions (
     UNIQUE (document_id, fingerprint),
     UNIQUE (document_id, id)
 );
+CREATE INDEX IF NOT EXISTS versions_capture_url ON versions(json_extract(metadata,'$.source_url'))
+    WHERE json_valid(metadata);
 CREATE TABLE IF NOT EXISTS artifacts (
     version_id TEXT NOT NULL REFERENCES versions(id),
     role TEXT NOT NULL,
@@ -625,15 +627,20 @@ CREATE TABLE IF NOT EXISTS capture_requests (
     core_id TEXT NOT NULL,
     binding TEXT NOT NULL,
     client_item_id TEXT NOT NULL,
-    handling TEXT NOT NULL CHECK (handling IN ('retain','stage')),
+    handling TEXT NOT NULL CHECK (handling IN ('retain','stage','forward')),
     accepted_scope TEXT NOT NULL,
     retrieval INTEGER NOT NULL CHECK (retrieval IN (0,1)),
     confidence TEXT NOT NULL,
     note TEXT,
     rationale TEXT,
     received_at TEXT NOT NULL,
+    delivery_event_id TEXT,
+    delivery_coverage TEXT,
     PRIMARY KEY (actor,collection,capture_id),
-    UNIQUE (actor,collection,core_id)
+    UNIQUE (actor,collection,core_id),
+    FOREIGN KEY (collection,delivery_event_id) REFERENCES delivery_events(collection,id),
+    CHECK ((delivery_event_id IS NULL)=(delivery_coverage IS NULL)),
+    CHECK (handling='forward' OR delivery_event_id IS NULL)
 );
 -- Directory metadata is independent of document identity and scheduling.
 CREATE TABLE IF NOT EXISTS sources (
@@ -750,17 +757,6 @@ CREATE TABLE IF NOT EXISTS delivery_events (
     CHECK ((kind='accepted')=(accepted_event_id IS NULL))
 );
 CREATE INDEX IF NOT EXISTS delivery_events_document ON delivery_events(collection,document_id);
-CREATE TABLE IF NOT EXISTS capture_forwards (
-    actor TEXT NOT NULL,
-    collection TEXT NOT NULL,
-    capture_id TEXT NOT NULL,
-    event_id TEXT,
-    coverage TEXT,
-    PRIMARY KEY (actor,collection,capture_id),
-    FOREIGN KEY (actor,collection,capture_id) REFERENCES capture_requests(actor,collection,capture_id) ON DELETE CASCADE,
-    FOREIGN KEY (collection,event_id) REFERENCES delivery_events(collection,id),
-    CHECK ((event_id IS NULL)=(coverage IS NULL))
-);
 CREATE TABLE IF NOT EXISTS library_bookmarks (
     collection TEXT NOT NULL,
     document_id TEXT NOT NULL,
@@ -949,6 +945,8 @@ CREATE TABLE IF NOT EXISTS delivery_ext_assessments (
     assessment TEXT NOT NULL,
     FOREIGN KEY (collection,event_id) REFERENCES delivery_events(collection,id)
 );
+CREATE INDEX IF NOT EXISTS delivery_assessments_capture_url ON delivery_ext_assessments
+    (collection,json_extract(assessment,'$.document.source_url')) WHERE json_valid(assessment);
 CREATE TABLE IF NOT EXISTS delivery_ext_offers (
     collection TEXT NOT NULL,
     subscription_id TEXT NOT NULL,
