@@ -100,7 +100,10 @@ class CollectionCliTest(unittest.TestCase):
         self.assertEqual(len(self.data("search", "cashflow", collection="finance")["items"]), 1)
         self.cli("library", "show", bio[0]["source_id"], collection="finance", ok=False)
         self.cli("delete", bio[0]["source_id"], "--plan", collection="finance", ok=False)
-        self.cli("stage", str(report), collection="finance")
+        self.cli("stage", str(report), collection="finance", ok=False)
+        draft = self.root / "draft.md"
+        draft.write_text("# Draft\n\nFinance review fixture.\n", encoding="utf-8")
+        self.cli("stage", str(draft), collection="finance")
         self.assertEqual(self.data("review", "list", collection="biology")["items"], [])
         self.assertEqual(len(self.data("review", "list", collection="finance")["items"]), 1)
         self.assertNotIn("cashflow", self.cli("get", collection="biology").stdout)

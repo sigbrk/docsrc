@@ -27,7 +27,8 @@ button{overflow-wrap:anywhere}
 .two{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 10px}
 .destination-fields{display:flex;gap:10px}
 .destination-fields>div{flex:1;min-width:0}
-#activeDestination{margin:0 0 12px}
+.destination-heading{display:flex;align-items:center;justify-content:space-between;gap:10px}
+#activeDestination{margin-bottom:0}
 .value{overflow-wrap:anywhere;white-space:pre-wrap}
 .status-title{display:flex;align-items:center;flex-wrap:wrap;gap:7px}
 .status-title h2{margin:0;flex:0 1 auto;min-width:0}
@@ -40,9 +41,9 @@ button{overflow-wrap:anywhere}
 .flat-disclosure>summary:hover,.flat-disclosure[open]>summary{background:var(--surface-3)}
 .flat-disclosure[open]>summary{margin-bottom:6px}
 .submit-action{width:100%;margin-top:14px;min-height:40px}
-.capture-actions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-top:14px}
-.capture-actions button{min-height:40px}
-.capture-actions #stageSubmit{grid-column:1/-1}
+.capture-actions{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px}
+.capture-actions button{min-height:40px;padding-inline:8px}
+#captureDetails .flat-disclosure:first-child{margin-top:0;border:0;padding-top:0}
 #monitorStatus:empty,#receiptFeedback:empty{display:none}
 .preview{white-space:pre-wrap;overflow-wrap:anywhere;max-height:165px;overflow:auto;border-left:2px solid var(--border-strong);padding:8px 12px;background:var(--surface-2);font-size:13px;margin:8px 0}
 .receipt-list{list-style:none;margin:6px 0 0;padding:0}
@@ -65,6 +66,6 @@ button{overflow-wrap:anywhere}
 #monitorForm .hint{margin:4px 0}
 #dashboard{width:100%}
 #removeProfile{margin-top:8px}
-@media(max-width:340px){.two,.capture-actions{grid-template-columns:minmax(0,1fr)}}
-#sourceKind{margin:0 0 10px;font-weight:650}
+@media(max-width:340px){.two{grid-template-columns:minmax(0,1fr)}}
+#sourceKind{font-weight:650}
 #tagSuggestions{position:static;max-height:190px;margin-top:4px}

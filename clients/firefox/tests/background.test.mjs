@@ -166,3 +166,29 @@ test('A changed installation at the same address fails closed',async t=>{
  s=await connect(m,'Home','',true);assert.equal(s.options.destination,'biology');assert.notEqual(s.options.installationId,old.options.installationId);
  await clean();
 });
+
+test('Slow popup searches leave state and submission available and preserve newer captures', {timeout:5000},async t=>{
+ await clean();
+ const m=await fixture(t,{trusted:true,collections:['biology','finance']});
+ let view=await connect(m,'Home');
+ view=await select(view,'biology');
+ view=await send(view);
+ const first=view.last.id;
+ const capabilities=Promise.withResolvers(),capabilityStarted=Promise.withResolvers();
+ const status=Promise.withResolvers(),statusStarted=Promise.withResolvers();
+ m.controls.beforeCapabilities=()=>{capabilityStarted.resolve();return capabilities.promise;};
+ m.controls.beforeStatus=()=>{statusStarted.resolve();return status.promise;};
+ t.after(()=>{capabilities.resolve();status.resolve();});
+ const checking=msg('refreshConnection',{profileId:view.activeProfile});
+ const checkingReceipt=refresh(view);
+ await Promise.all([capabilityStarted.promise,statusStarted.promise]);
+ assert.equal((await msg('popupState')).viewBinding,view.viewBinding);
+ view=await send(view);
+ const second=view.last.id;
+ status.resolve();
+ assert.deepEqual((await checkingReceipt).recent.map(r=>r.id),[second,first]);
+ await select(view,'finance');
+ capabilities.resolve();
+ assert.equal((await checking).options.destination,'finance');
+ await clean();
+});

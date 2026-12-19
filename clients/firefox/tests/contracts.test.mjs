@@ -19,6 +19,13 @@ test('Captions bind an explicit language to a public X post on a capable server'
     assert.throws(()=>build({...captioned,mode:'bookmark',acquisition:'none'}),/individual public X post/);
     assert.throws(()=>build({...captioned,observation:locatorObservation('https://youtu.be/abcdefghijk')}),/individual public X post/);
 });
+test('Explicit X media selection uses the provider acquisition option',()=>{
+    const post=draft({mode:'auto',sensitivity:'public',observation:locatorObservation('https://x.com/test/status/42')});
+    for(const tweetMedia of ['all','none'])
+        assert.equal(build({...post,tweetMedia}).items[0].metadata.tweet_media,tweetMedia);
+    assert.equal(build(post).items[0].metadata.tweet_media,undefined);
+    assert.throws(()=>build({...post,tweetMedia:'none',mode:'bookmark',acquisition:'none'}),/individual public X post/);
+});
 test('Exact content-only and paired input with one logical item',()=>{const content='  exact\n日本語\n',o=contentObservation(content);const d=draft({mode:'content',acquisition:'none',observation:o});const r=build(d);assert.equal(r.items.length,1);assert.equal(r.items[0].text,content);assert.ok(!('locator' in r.items[0]));const pair=draft({mode:'paired',acquisition:'none',observation:contentObservation(content,'https://example.org/article')});assert.equal(build(pair).items[0].locator,'https://example.org/article');assert.equal(build(pair).items[0].text,content);});
 test('Assessment, rationale and stage retained; unsupported server rejects',()=>{const d=draft({mode:'bookmark',acquisition:'none',confidence:'low',rationale:'Not checked',handling:'stage'});const r=build(d);assert.deepEqual(r.items[0].user_assessment,{confidence:'low',rationale:'Not checked'});assert.equal(r.items[0].handling_intent,'stage');assert.throws(()=>build({...d,destination:'unauthorized.reference'}));assert.equal(build(draft()).items[0].user_assessment,undefined);});
 test('Clinical, private auto, denied destination, and unsupported profile blocked',()=>{assert.throws(()=>build(draft({sensitivity:'clinical'})));assert.throws(()=>build(draft({destination:'clinical'})));assert.throws(()=>build(draft({mode:'auto'})));assert.throws(()=>build(draft({observation:{...draft().observation,privateSignals:true}})));assert.throws(()=>build(draft({destination:'unauthorized.reference'})));assert.throws(()=>build(draft({confirmed:false})));assert.equal(build(draft({observation:locatorObservation('https://x.com/home')})).items[0].acquisition_policy,'server_if_allowed');});

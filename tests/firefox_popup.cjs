@@ -91,25 +91,51 @@ with open_installation(Path(argv[1])) as (installation,db):
   s=await call("remember",{profileId:homeId,destination:"finance"});
   s=await connect("Office",office.origin);const officeId=s.activeProfile;
   await call("remember",{profileId:officeId,destination:"history"});
+  const originalFetch=globalThis.fetch;
+  let pausedDiscovery,pausedLookup;
+  const pauseDiscovery=()=>{
+   const waiting=Promise.withResolvers(),release=Promise.withResolvers();
+   pausedDiscovery={waiting,release};
+   return pausedDiscovery;
+  };
+  globalThis.fetch=async(input,init)=>{
+   if(pausedDiscovery&&String(input)===office.origin+"/api/v2/capabilities"){
+    const gate=pausedDiscovery;
+    gate.waiting.resolve();
+    await gate.release.promise;
+   }
+   if(pausedLookup&&String(input)===home.origin+"/api/v2/collections/biology/capture-lookup")await pausedLookup.promise;
+   return originalFetch(input,init);
+  };
   browser=await chromium.launch({headless:true,executablePath:process.env.CAPTURE_TEST_CHROMIUM||undefined,args:["--no-proxy-server"]});
-  const page=await browser.newPage();
+  const page=await browser.newPage({viewport:{width:360,height:300}});
   const errors=[];
   page.on("pageerror",error=>errors.push(error.message));
   await page.exposeFunction("fixtureMessage",message=>listener(message,sender));
   await page.addInitScript(()=>{globalThis.browser={runtime:{sendMessage:message=>globalThis.fixtureMessage(message)}};});
   await page.route("https://extension.fixture/**",route=>{
    const name=new URL(route.request().url()).pathname.slice(1);
-   if(!/^(popup\.html|style\.css|icon\.svg|js\/[a-z-]+\.js)$/.test(name))return route.abort();
+   if(!/^(popup\.html|style\.css|ui\.css|icon\.svg|js\/[a-z-]+\.js)$/.test(name))return route.abort();
    const mime=name.endsWith(".js")?"application/javascript":name.endsWith(".css")?"text/css":name.endsWith(".svg")?"image/svg+xml":"text/html";
    return route.fulfill({status:200,contentType:mime,body:fs.readFileSync(path.join(dist,name))});
   });
+  const warm=pauseDiscovery();
   await page.goto("https://extension.fixture/popup.html");
   const server=page.getByLabel("Server",{exact:true}),collection=page.getByLabel("Collection",{exact:true});
+  await warm.waiting.promise;
+  await page.getByRole("button",{name:"Save to library",exact:true}).and(page.locator(":enabled")).waitFor({timeout:5000});
+  const positions=await page.evaluate(()=>["submit","tags","note","destinationPanel","captureOptions","sourcePreview"]
+   .map(id=>document.getElementById(id).getBoundingClientRect().top));
+  assert.equal(positions[0]<60,true);
+  assert.deepEqual(positions,[...positions].sort((a,b)=>a-b));
+  assert.equal(await page.locator("#note").isVisible(),true);
+  await page.locator("#note").fill("Draft while the server is slow");
   await collection.waitFor({state:"visible"});
   const values=()=>collection.locator("option").evaluateAll(opts=>opts.map(o=>o.value));
   assert.deepEqual(await values(),["history","physics"]);
   assert.equal(await collection.inputValue(),"history");
   assert.equal(await server.inputValue(),officeId);
+  pausedDiscovery=undefined;warm.release.resolve();
   await server.selectOption(homeId);
   await page.waitForFunction(()=>document.getElementById("destination").value==="finance");
   assert.deepEqual(await values(),["biology","finance"]);
@@ -132,10 +158,18 @@ with open_installation(Path(argv[1])) as (installation,db):
   assert.equal(home.cli("--collection","biology","library","list").length,1);
   assert.equal(home.cli("--collection","biology","consumers","list").items.find(s=>s.id===feed.id).counts.pending,1);
   home.cli("--collection","biology","add","--bookmark","https://example.org/article");
+  pausedLookup=Promise.withResolvers();
   await page.reload();
+  await page.locator("#captureOptions summary").click();
+  await page.locator("#mode").selectOption("bookmark");
+  await page.getByRole("button",{name:"Send to staging",exact:true}).click();
+  await page.getByText("This item is already saved in the Library. You can still forward it.",{exact:true}).waitFor();
+  assert.equal(await page.locator("#pendingPanel").isHidden(),true);
+  const lookupGate=pausedLookup;pausedLookup=undefined;lookupGate.resolve();
   await page.getByRole("button",{name:"Save again",exact:true}).waitFor();
   await page.getByRole("button",{name:"Forward again",exact:true}).waitFor();
   assert.match(await page.locator("#captureLookup").textContent(),/Already saved · Forward queued/);
+  assert.equal(await page.getByRole("button",{name:"Send to staging",exact:true}).isDisabled(),true);
   await collection.selectOption("finance");
   await page.locator("#captureLookup").waitFor({state:"hidden"});
   assert.equal(await page.getByRole("button",{name:"Save to library",exact:true}).isEnabled(),true);
@@ -143,6 +177,10 @@ with open_installation(Path(argv[1])) as (installation,db):
   await page.reload();
   await page.locator("#captureLookup").filter({hasText:/^Already forwarded$/}).waitFor();
   assert.equal(await page.getByRole("button",{name:"Save to library",exact:true}).isEnabled(),true);
+  await page.locator("#captureOptions summary").click();
+  const media=page.getByLabel("Include images and videos",{exact:true});
+  assert.equal(await media.isChecked(),true);
+  await media.uncheck();
   await collection.selectOption("biology");
   await page.locator("#captureLookup").filter({hasText:/^No forward recorded$/}).waitFor();
   tabUrl="https://example.org/article";
@@ -152,12 +190,20 @@ with open_installation(Path(argv[1])) as (installation,db):
   await page.waitForFunction(()=>document.getElementById("destination").value==="history");
   assert.deepEqual(await values(),["history","physics"]);
   // Firefox session storage cleared; non-secret server defaults remain.
+  const cold=pauseDiscovery();
   await session.clear();
   await page.reload();
+  await cold.waiting.promise;
+  assert.equal(await page.getByRole("button",{name:"Save to library",exact:true}).isVisible(),true);
+  assert.equal(await page.getByRole("button",{name:"Save to library",exact:true}).isDisabled(),true);
+  await page.locator("#note").fill("Draft during first connection");
+  pausedDiscovery=undefined;cold.release.resolve();
   await page.waitForFunction(()=>document.getElementById("destination").value==="history");
+  assert.equal(await page.locator("#note").inputValue(),"Draft during first connection");
   await server.selectOption(homeId);
   await page.waitForFunction(()=>document.getElementById("destination").value==="biology");
   assert.deepEqual(errors,[]);
+  globalThis.fetch=originalFetch;
   console.log("Built capture popup: two real servers, saved and forward-only routing, and remembered collection selection passed.");
  }finally{
   if(browser)await browser.close();

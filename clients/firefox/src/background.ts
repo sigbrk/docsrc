@@ -21,6 +21,7 @@ const session = browser.storage.session, local = browser.storage.local;
 let serial: Promise<unknown> = Promise.resolve();
 function locked<T>(f: () => Promise<T>): Promise<T> { const next=serial.then(f,f); serial=next.catch(()=>{}); return next; }
 const init=session.setAccessLevel ? session.setAccessLevel({accessLevel:'TRUSTED_CONTEXTS'}) : Promise.resolve();
+let connectionRevision=0, popupDiscovery=0;
 async function get<T>(area: StorageArea,key: string): Promise<T|undefined> { return (await area.get(key))[key] as T|undefined; }
 async function servers(): Promise<Server[]> { return await get<Server[]>(local,'servers')??[]; }
 async function activeId(): Promise<string|undefined> { return get<string>(local,'activeServer'); }
@@ -36,6 +37,7 @@ async function connections(server:Server): Promise<Connection[]> {
     return server.locked?[]:await get<Connection[]>(session,liveKey(server.id))??[];
 }
 async function clearConnection(id: string) {
+    connectionRevision++;
     const server=(await servers()).find(s=>s.id===id);
     if(server) await putServer({...server,locked:true});
     const keys=Object.keys(await session.get(null)).filter(k=>k===tokenKey(id)||k===liveKey(id)||k.startsWith('recent:'+id+':'));
@@ -66,8 +68,7 @@ function verifyGrant(server:Server,grant:Grant,caps:Capabilities) {
         fail('Token must grant exactly one collection.');
     }
 }
-async function refreshServer(server:Server):Promise<string|undefined> {
-    if(server.locked) return 'Server locked. Reconnect in Settings.';
+async function discoverConnections(server:Server) {
     const grants=server.access==='trusted'?[{principalId:'trusted-capture',token:''}]:
         await get<Grant[]>(session,tokenKey(server.id))??[];
     const results=await Promise.allSettled(grants.map(async grant=>{
@@ -84,17 +85,37 @@ async function refreshServer(server:Server):Promise<string|undefined> {
     if(new Set(live.map(x=>x.opts.destination)).size!==live.length)
         fail('Conflicting collection grants.');
     live.sort((a,b)=>a.opts.destination.localeCompare(b.opts.destination));
+    const failure=results.find(x=>x.status==='rejected');
+    const error=live.length?undefined:failure?.status==='rejected'&&failure.reason instanceof Error
+        ?failure.reason.message:'Reconnect this server with its capture token in Settings.';
+    return {live,error};
+}
+async function publishConnections(server:Server,live:Connection[]) {
+    connectionRevision++;
     await session.set({[liveKey(server.id)]:live});
     // Implicit singleton is only for first selection. If a previously chosen
     // collection becomes unavailable, require an explicit new choice.
     if(!server.lastCollection&&live.length===1)
         await putServer({...server,lastCollection:live[0]!.opts.destination});
-    if(!live.length) {
-        const failure=results.find(x=>x.status==='rejected');
-        return failure?.status==='rejected'&&failure.reason instanceof Error?failure.reason.message:
-            'Reconnect this server with its capture token in Settings.';
-    }
-    return undefined;
+}
+async function refreshServer(server:Server):Promise<string|undefined> {
+    if(server.locked) return 'Server locked. Reconnect in Settings.';
+    const {live,error}=await discoverConnections(server);
+    await publishConnections(server,live);
+    return error;
+}
+async function refreshPopupConnection(profileId:unknown) {
+    const server=await active();
+    if(!server||server.id!==profileId) return state();
+    if(server.locked) return state('Server locked. Reconnect in Settings.');
+    const mark=++popupDiscovery, revision=connectionRevision;
+    const {live,error}=await discoverConnections(server);
+    return locked(async()=>{
+        const current=await active();
+        if(mark!==popupDiscovery||revision!==connectionRevision||current?.id!==server.id||current.locked) return state();
+        await publishConnections(current,live);
+        return state(error);
+    });
 }
 async function reconnectActive() {
     const server=await active();
@@ -189,13 +210,13 @@ async function connect(raw:unknown,rawToken:unknown,rawName:unknown,replaceExist
         await browser.permissions.remove({origins:[permissionPattern(existing.options.base)]}).catch(()=>false);
     return state(error);
 }
-async function switchServer(id:string) {
+async function switchServer(id:string,deferDiscovery=false) {
     const p=await pending();
     if(p&&p.profileId!==id) fail('Resolve the pending capture before switching servers.');
     const server=(await servers()).find(s=>s.id===id);
     if(!server) fail('Unknown server.');
     await local.set({activeServer:id});
-    return state(await refreshServer(server));
+    return state(deferDiscovery?undefined:await refreshServer(server));
 }
 async function selectCollection(id:unknown,collection:unknown) {
     const server=await active(),dest=safeId(collection),p=await pending();
@@ -232,6 +253,10 @@ async function attempt(p:Pending) {
         return state();
     } catch(error) {
         const e=error instanceof ApiError?error:new ApiError('Receipt validation failed; outcome unknown. Reconcile before discarding.');
+        if(e.code==='already_saved_for_staging'){
+            await local.remove('pending');
+            return {...await state(),submissionError:e.message};
+        }
         if([401,403,422].includes(e.status)) await clearConnection(server.id);
         p.blocked=![0,401,403,429,500,502,503,504].includes(e.status)||p.attempts>=5;
         p.nextAt=Date.now()+Math.max(e.retryAfter,Math.min(60000,1000*2**p.attempts)+Math.floor(Math.random()*1000));
@@ -301,8 +326,10 @@ async function dispatch(message:unknown,sender:Sender) {
     const m=obj(message);
     switch(m.type) {
         case 'state': return reconnectActive();
+        case 'popupState': return state();
+        case 'refreshConnection': return refreshPopupConnection(m.profileId);
         case 'connect': return connect(m.options,m.token,m.profile,m.replace===true);
-        case 'switchProfile': return switchServer(String(m.id));
+        case 'switchProfile': return switchServer(String(m.id),m.deferDiscovery===true);
         case 'remember': return selectCollection(m.profileId,m.destination);
         case 'removeProfile': {
             const id=String(m.id),all=await servers(),selected=all.find(s=>s.id===id),p=await pending();
@@ -336,13 +363,13 @@ async function dispatch(message:unknown,sender:Sender) {
             return state();
         }
         case 'target': {
-            if(m.context) {
+            if(m.context) return locked(async()=>{
                 const id=uuid(m.context);
                 const c=await get<{id:string;target:Target;expires:number}>(session,'context');
                 if(!c||c.id!==id||Date.now()>c.expires) fail('Context capture expired. Reinvoke the context menu.');
                 await session.remove('context');
                 return c.target;
-            }
+            });
             return targetForPopup();
         }
         case 'extract': {
@@ -410,17 +437,32 @@ async function dispatch(message:unknown,sender:Sender) {
                     fail('Receipt item binding mismatch.');
                 return {...e,receipt:r,checkedAt:Date.now(),stale:false};
             }));
-            if(refreshed.some(r=>r.status==='rejected'&&r.reason instanceof ApiError&&r.reason.status===401)) {
-                await clearConnection(server.id);
+            return locked(async()=>{
+                const current=await active();
+                const connection=current?.id===server.id
+                    ?(await connections(current)).find(c=>c.opts.destination===current.lastCollection):undefined;
+                if(connection?.binding!==a.binding||connection.token!==a.token) return state();
+                if(refreshed.some(r=>r.status==='rejected'&&r.reason instanceof ApiError&&r.reason.status===401)) {
+                    await clearConnection(server.id);
+                    return state();
+                }
+                // Keep captures added by a submit while the status reads were in flight.
+                const recent=await recentFor(server,connection);
+                const byId=new Map(history.map((entry,i)=>[entry.receipt.id,i]));
+                await saveRecent(server,connection,recent.map(entry=>{
+                    const i=byId.get(entry.receipt.id);
+                    if(i===undefined||entry.checkedAt!==history[i]!.checkedAt) return entry;
+                    const reply=refreshed[i]!;
+                    return reply.status==='fulfilled'?reply.value:{...entry,stale:true};
+                }));
                 return state();
-            }
-            await saveRecent(server,a,refreshed.map((r,i)=>r.status==='fulfilled'?r.value:{...history[i]!,stale:true}));
-            return state();
+            });
         }
         default: fail('Unsupported extension message.');
     }
 }
 const trusted = new Set([browser.runtime.getURL('popup.html'), browser.runtime.getURL('options.html')]);
+const popupReads=new Set(['popupState','refreshConnection','target','extract','captureTags','captureLookup','inspectAuthor','refresh']);
 browser.runtime.onMessage.addListener((m, sender) => {
     if (sender.id !== browser.runtime.id || !sender.url || !trusted.has(sender.url.split('#')[0]!) ||
         sender.tab?.incognito || sender.frameId && sender.frameId !== 0) return undefined;
@@ -428,9 +470,10 @@ browser.runtime.onMessage.addListener((m, sender) => {
         try { return {ok:true,value:await dispatch(m,sender)}; }
         catch(e) { return {ok:false,error:e instanceof Error ? e.message : 'Extension operation failed.'}; }
     };
-    // The status check only reads the already pinned connection and never
-    // delays a submit, retry, or destination change.
-    return (m as {type?:unknown}|null)?.type==='captureLookup' ? run() : locked(run);
+    // Popup reads and network checks run independently. Refreshes take the
+    // mutation lock only when publishing data back to the verified destination.
+    const type=(m as {type?:unknown}|null)?.type;
+    return typeof type==='string'&&popupReads.has(type) ? run() : locked(run);
 });
 browser.runtime.onInstalled.addListener(() => { void browser.menus.removeAll().then(() => { browser.menus.create({ id: 'capture-page', title: 'Capture page', contexts: ['page'] }); browser.menus.create({ id: 'capture-selection', title: 'Capture selected text', contexts: ['selection'] }); browser.menus.create({ id: 'capture-link', title: 'Capture this link', contexts: ['link'] }); }); });
 browser.menus.onClicked.addListener((i, t) => { void locked(async () => { await init; await contextAction(i, t); }).catch(() => { }); });

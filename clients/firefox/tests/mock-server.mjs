@@ -23,6 +23,7 @@ export function makeMock({trusted=false,collections=['fixture.reference','other.
   let path=req.url,collection;
   if(path==='/api/v2/capabilities'&&req.method==='GET'){
     discoveries.push({principal});
+    await controls.beforeCapabilities?.();
     if(controls.capabilityStatus)return reply(controls.capabilityStatus,{detail:'fixture_unavailable'});
     return reply(200,{...caps,destinations:allowed,destination_profiles:allowed.map(id=>({...caps.destination_profiles[0],id})),
       dashboard_path:'/',installation_id:controls.installationId,principal_id:principal,authentication:trusted?'trusted':'required'});
@@ -35,6 +36,7 @@ export function makeMock({trusted=false,collections=['fixture.reference','other.
   path='/api/v2'+match[2];
   if(req.method==='GET'&&/^\/api\/v2\/captures\/(?:by-request\/)?[0-9a-f-]+$/.test(path)){
     statusRequests.push(path);
+    await controls.beforeStatus?.();
     if(controls.statusError)return reply(controls.statusError,{detail:'synthetic_status_error'});
     const id=path.split('/').at(-1);
     const r=records.get(id);

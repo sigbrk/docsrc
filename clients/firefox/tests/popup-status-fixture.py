@@ -58,15 +58,16 @@ with sync_playwright() as pw:
     page.evaluate('url => import(url)', module_url('popup.js'))
     expect(page.locator('.receipt-label')).to_have_text('Saved')
     expect(page.locator('#capturePanel')).to_be_visible()
-    assert messages == ['state','target','refresh'], messages
-    page.locator('#annotations summary').click()
+    assert messages.count('popupState') == messages.count('target') == messages.count('refreshConnection') == messages.count('refresh') == 1, messages
+    expect(page.locator('#tags')).to_be_visible()
+    expect(page.locator('#note')).to_be_visible()
     page.locator('#note').fill('Draft survives refresh')
     entry['stale'] = True
     page.locator('#refresh').click()
     expect(page.locator('.receipt-label')).to_have_text('Status unavailable')
     expect(page.locator('.receipt-detail')).to_contain_text('Last known: Saved')
     expect(page.locator('#note')).to_have_value('Draft survives refresh')
-    assert messages == ['state','target','refresh','refresh'], messages
+    assert messages.count('refresh') == 2, messages
     page.locator('#tags').fill('research/a')
     expect(page.locator('#tagSuggestions')).to_be_visible()
     page.locator('#tags').press('ArrowDown')

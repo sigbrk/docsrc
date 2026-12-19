@@ -107,6 +107,7 @@ export type Draft = {
     rationale: string;
     handling: Handling;
     observation: Observation;
+    tweetMedia?: 'all' | 'none';
     tweetCaptionLanguage?: string;
     confirmed: boolean;
 };
@@ -440,6 +441,11 @@ export function envelope(input: unknown, caps: Capabilities, captureId: string, 
     const wireMetadata: Record<string,string> = { ...metadata };
     if (source_id && obs.profile_hint === 'tweet') wireMetadata.status_id = source_id;
     if (source_id && obs.profile_hint === 'youtube') wireMetadata.video_id = source_id;
+    if (d.tweetMedia !== undefined) {
+        if (obs.profile_hint !== 'tweet' || sensitivity !== 'public' || acquisition !== 'server_if_allowed' || !['auto','url'].includes(mode))
+            fail('The media choice requires retrieval of an individual public X post.');
+        wireMetadata.tweet_media = enumValue(d.tweetMedia, ['all','none'] as const);
+    }
     if (Object.keys(wireMetadata).length > (caps.limits.metadataFields ?? 20) || Object.values(wireMetadata).some(v => byteLength(v) > 512)) fail('Metadata exceeds server limit.');
     const supplied = mode === 'content' || mode === 'paired';
     const content = supplied ? { text: str(obs.snapshot?.content, caps.limits.text) } : obs.snapshot ? { snapshot: { ...obs.snapshot, extractor: safeId(obs.snapshot.extractor), warnings: [...new Set([...obs.snapshot.warnings, ...obs.warnings])].slice(0,20) } } : {};

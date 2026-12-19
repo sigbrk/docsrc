@@ -35,7 +35,7 @@ from docsrc.core.models import AcquisitionRequest, AdmissionPolicy, Artifact, Do
 from docsrc.core.filesystem import verify
 from docsrc.core.prepared import decode_packet,decode_request
 from docsrc.core.retention import identity_digest
-from docsrc.core.staging import Staging, evicted
+from docsrc.core.staging import AlreadySavedForStaging, Staging, evicted
 from .auth import AuthorizationError
 
 MAX_REQUEST=2*1024**2
@@ -359,8 +359,12 @@ def _prepare(capture: Capture,actor: Actor, *, received_at: str) -> tuple[Intake
         tweet_media=item.metadata.get("tweet_media","all")
         if "tweet_media" in item.metadata and (item.profile_hint!="tweet" or tweet_media not in {"none","images","all"}):
             raise ValueError("invalid tweet media policy")
+        # An explicit media-enabled Save may fill in attachments that were
+        # skipped or unavailable in a previously cached rendition.
+        media_save=item.handling_intent=="retain" and item.metadata.get("tweet_media")=="all"
         value=AcquisitionRequest(locator,profile="auto",tags=tags,observation_assets=tuple(extras),
-                                 tweet_media=tweet_media,tweet_caption_language=item.tweet_caption_language)
+                                 reprocess=media_save,tweet_media=tweet_media,
+                                 tweet_caption_language=item.tweet_caption_language)
         # Do not grant hosted model access or arbitrary provider profiles
         # through a browser capture. Shared URL dispatch owns retrieval.
         if resolve_profile(value) not in {"website","tweet","youtube"}:
@@ -624,6 +628,19 @@ def submit_steps(library: Library,actor: Actor,raw: bytes,*,image: bool=False):
     forwarding=meta["handling"]=="forward"
     if forwarding:
         actor.require(collection,save=True)
+    if row is not None:
+        status=capture_status(library,actor,meta["capture_id"],collection)
+        if status["items"][0]["processing_state"] in {"registered","needs_review","dismissed"}:
+            if status["items"][0]["retention"]=="available":
+                with db:
+                    db.execute("UPDATE capture_requests SET note=?,rationale=? WHERE actor=? AND collection=? AND capture_id=?",
+                               (meta["note"],meta["rationale"],actor.id,command.collection,cid))
+            return status
+    if isinstance(model,Capture) and meta["handling"]=="stage":
+        item=model.items[0]
+        if item.locator and item.capture_intent not in {"selection","content_only"} and capture_lookup(
+            library,actor,collection,item.locator)["saved"]:
+            raise AlreadySavedForStaging()
     if row is None:
         args=(actor.id,command.collection,command.request_id)
         if any(db.execute(f"SELECT 1 FROM {table} WHERE actor=? AND collection=? AND id=?",args).fetchone()
@@ -636,14 +653,6 @@ def submit_steps(library: Library,actor: Actor,raw: bytes,*,image: bool=False):
                        (actor.id,command.collection,meta["capture_id"],command.request_id,binding,
                         meta["client_item_id"],meta["handling"],meta["scope"],int(meta["retrieval"]),
                         meta["confidence"],meta["note"],meta["rationale"],received_at))
-    else:
-        status=capture_status(library,actor,meta["capture_id"],collection)
-        if status["items"][0]["processing_state"] in {"registered","needs_review","dismissed"}:
-            if status["items"][0]["retention"]=="available":
-                with db:
-                    db.execute("UPDATE capture_requests SET note=?,rationale=? WHERE actor=? AND collection=? AND capture_id=?",
-                               (meta["note"],meta["rationale"],actor.id,command.collection,cid))
-            return status
     try:
         if forwarding:
             yield from _forward_steps(library,actor,command,cid)

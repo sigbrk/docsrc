@@ -667,8 +667,10 @@ def _migrate(db: sqlite3.Connection, state: Path, path: Path, *,
     if version < 31:
         report["changes"].append("protect approved forwards waiting for a matching consumer")
     if version < 32:
-        report["changes"].append("store private Library bookmarks and direct capture forwarding receipts")
-    report["changes"].append("index document URLs for capture lookup and keep delivery links with capture requests")
+        report["changes"].append("store private Library bookmarks")
+    if version == 32:
+        report["changes"].append("move delivery links into capture requests and remove the capture_forwards table")
+    report["changes"].append("index document URLs for capture status lookup")
     outstanding=db.execute("SELECT count(*) FROM consumer_deliveries WHERE state='leased'").fetchone()[0] if version<23 else 0
     if outstanding:
         report["changes"].append("return outstanding consumer leases to the pending queue without changing subscriptions")

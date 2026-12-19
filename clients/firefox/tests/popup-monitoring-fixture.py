@@ -15,6 +15,7 @@ view={"schema":"AuthorMonitoring/v1","kind":"twitter","collection":"reference","
       "account":{"author_url":"https://x.com/Example","enabled":True,"priority":False,"monitoring_reason":"Original reason","reply_criteria":"selective",
                  "discovery_context":{"note":"Initial endorsement","url":"","post":None,"excerpt":"Useful observation","include_excerpt":True},
                  "policy":{"admission":None,"archive":"all","delivery_enabled":None,"classifier":{"relevance_boundaries":"Ignore jokes"}},
+                 "poll_tier":None,
                  "media":None,"include_thread":True,"include_replies":True,"initial_mode":"from_now","backfill_days":None,
                  "poll_interval_seconds":None,"image_max_bytes":8388608,"video_max_bytes":26214400},
       "parent_policy":{"admission":"automatic","archive":"relevant_and_durable","delivery_enabled":True},
@@ -29,6 +30,11 @@ def send(message):
     elif kind=="inspectAuthor":
         value=view
     elif kind=="saveAuthor":
+        if not view["monitored"]:
+            assert message["revision"] is None and message["generation"] is None
+            assert message["account"]["poll_tier"]=="low" and message["account"]["priority"] is False
+            assert message["account"]["initial_mode"]=="backfill"
+            return {"ok":True,"value":{**view,"monitored":True,"generation":"0"*32,"revision":1,"account":message["account"]}}
         assert message["revision"]==3 and message["viewBinding"]=="binding"
         assert message["account"]["monitoring_reason"]=="New reason"
         assert message["account"]["reply_criteria"]=="normal"
@@ -72,7 +78,7 @@ with sync_playwright() as pw:
     assert page.locator("#sourcePaths,#confidence,#rationale").count()==0
     assert page.locator("#sourcePanel").inner_text().count("@Example")==1
     assert page.locator("#sourcePanel").inner_text().count("https://x.com/Example")==1
-    assert [m["type"] for m in messages]==["state","target","inspectAuthor"]
+    assert sorted(m["type"] for m in messages)==["inspectAuthor","popupState","refreshConnection","target"]
     if os.environ.get("DOCSRC_POPUP_SCREENSHOT"):
         page.screenshot(path=os.environ["DOCSRC_POPUP_SCREENSHOT"],full_page=True)
     expect(page.locator(".monitor-criteria")).to_be_hidden()
@@ -103,6 +109,10 @@ with sync_playwright() as pw:
     expect(fresh.locator("#capturePanel")).to_be_hidden()
     fresh.get_by_label("Start collecting").select_option("backfill")
     expect(fresh.get_by_label("Backfill days")).to_be_visible()
+    expect(fresh.get_by_label("Polling tier",exact=True)).to_be_visible()
+    fresh.get_by_label("Polling tier",exact=True).select_option("low")
+    fresh.get_by_role("button",name="Monitor author",exact=True).click()
+    expect(fresh.get_by_role("button",name="Save changes",exact=True)).to_be_visible()
     # Existing capture tokens must not fall back to capture on author pages.
     state["capabilities"]["authorMonitoring"]=False
     state["options"]["authentication"]="required"

@@ -25,9 +25,14 @@ async function assertNotificationDock(page) {
   assert.equal(await dock.isHidden(),true);
   for(const size of [{width:1280,height:900},{width:390,height:740}]){
     await page.setViewportSize(size);
+    const undo=dock.getByRole("button",{name:"Undo",exact:true});
+    await page.evaluate(()=>offerUndo("Deleting Tweet by "+("long-handle-".repeat(12)),()=>{}));
+    assert.ok(await undo.evaluate(el=>getComputedStyle(el).whiteSpace==="nowrap"&&
+      el.scrollWidth<=el.clientWidth&&el.previousElementSibling.getBoundingClientRect().right<=el.getBoundingClientRect().left));
+    await undo.click();
     await page.evaluate(()=>{
       field("status").textContent="Fixture notification";
-      offerUndo("Fixture change",()=>{});
+      offerUndo("Fixture deletion",()=>{});
       for(let i=0;i<4;i++)progressNotice("dock-"+i,"Fixture operation "+i,{value:2,total:3,detail:"Processing the retained sources."});
     });
     const cards=dock.locator(".operation-notice:not([hidden])");
@@ -38,7 +43,7 @@ async function assertNotificationDock(page) {
       return headerClear&&rect.height>innerHeight*.45&&rect.bottom<=innerHeight-11&&scroll.scrollHeight<=scroll.clientHeight+1;
     }),"A stack that fits should stay visible past the middle of the viewport");
     assert.equal(await scroll.getAttribute("tabindex"),"-1");
-    await dock.getByRole("button",{name:"Undo",exact:true}).click();
+    await undo.click();
 
     await page.evaluate(()=>{
       for(let i=4;i<18;i++)progressNotice("dock-"+i,"Fixture operation "+i,{value:2,total:3,detail:"Processing the retained sources."});

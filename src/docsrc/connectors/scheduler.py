@@ -1581,6 +1581,7 @@ class Scheduler:
                     else:
                         try:
                             receipt=yield from acquire_steps(self.library,actor,command,before_commit=lambda:self._fence(lease),
+                                allow_staged_revisions=True,
                                 **({"tweet_transport":self._live_tweet_transport(lease,mutate)}
                                    if lease.definition.kind=="twitter" else {}))
                         except (NoCaptionTrack, YouTubeReplayPending, YouTubeAcquisitionError) as exc:

@@ -15,6 +15,7 @@ export type ViewState = {
     options?: Options;
     connected: boolean;
     connectionError?: string;
+    submissionError?: string;
     capabilities?: Capabilities;
     pending?: {
         id: string;
@@ -42,7 +43,7 @@ export async function call<T>(type: string, args: Record<string, unknown> = {}):
 }; if (!r?.ok)
     throw Error(r?.error || 'Extension background unavailable.'); return r.value; }
 export function notice(s: string, error = false) { text('notice', s); $('notice').classList.toggle('error', error); }
-export function action(id: string, fn: () => Promise<void> | void) { const b = $<HTMLButtonElement>(id); b.addEventListener('click', async (e) => { e.preventDefault(); if (b.disabled)
+export function action(id: string, fn: () => Promise<void> | void, settled?: () => void) { const b = $<HTMLButtonElement>(id); b.addEventListener('click', async (e) => { e.preventDefault(); if (b.disabled)
     return; b.disabled = true; try {
     await fn();
 }
@@ -51,9 +52,14 @@ catch (e) {
 }
 finally {
     b.disabled = false;
+    settled?.();
 } }); }
 export function setOptions(id: string, options: {
     value: string;
     label: string;
-}[], selected?: string) { const e = $<HTMLSelectElement>(id); e.replaceChildren(...options.map(o => new Option(o.label, o.value))); if (selected && options.some(o => o.value === selected))
-    e.value = selected; }
+}[], selected?: string) {
+    const e=$<HTMLSelectElement>(id);
+    if(e.options.length!==options.length||options.some((o,i)=>e.options[i]?.value!==o.value||e.options[i]?.text!==o.label))
+        e.replaceChildren(...options.map(o=>new Option(o.label,o.value)));
+    if(selected!==undefined&&e.value!==selected&&options.some(o=>o.value===selected))e.value=selected;
+}

@@ -104,7 +104,8 @@ class RetentionTest(unittest.TestCase):
             alias=DocumentIdentity("fixture","alternate")
             lib.add_alias(LOCAL_OWNER,a.document_id,alias,"verified alias")
             stage=Staging(lib)
-            staged=acquire(lib,LOCAL_OWNER,IntakeRequest("stage","reference",AdmissionPolicy.STAGE,
+            # Existing registries can contain a staged revision of a saved item.
+            staged=stage.stage(LOCAL_OWNER,IntakeRequest("stage","reference",AdmissionPolicy.STAGE,
                     replace(packet("a","Private staged replacement"),identity=alias)))
             extra=(self.notes/updated.markdown_path).parent/"personal.md"
             extra.write_bytes(b"untracked personal note")
@@ -278,7 +279,7 @@ class RetentionTest(unittest.TestCase):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db)
             a=save(lib,"a",packet("a","Saved"))
-            candidate=acquire(lib,LOCAL_OWNER,IntakeRequest("stage","reference",AdmissionPolicy.STAGE,
+            candidate=Staging(lib).stage(LOCAL_OWNER,IntakeRequest("stage","reference",AdmissionPolicy.STAGE,
                                   packet("a","Staged replacement")))
             plan=plan_delete(lib,LOCAL_OWNER,a.document_id)
             self.assertTrue(plan["can_delete"],plan["blockers"])

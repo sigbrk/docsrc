@@ -4,16 +4,20 @@ import { syncMonitoring } from './monitor-editor.js';
 import { monitorProfile, profileTitle } from './monitoring.js';
 import { contentObservation, locatorObservation } from './extraction.js';
 import { $, val, notice, action, call, setOptions, text, hide, type ViewState } from './ui.js';
-let state: ViewState;
+let state: ViewState = {connected:false};
 let target: Target = { mode: 'auto' };
+let targetReady = false;
+let checkingConnection = true;
+let connectionCheck = 0;
 let clientKey = crypto.randomUUID();
 let busy = false;
 let receiptOnly = false;
 let refreshing = false;
+let lastAutoRefresh: string | undefined;
 type Lookup = {key:string; tweet:boolean; match?:CaptureMatch; failed?:boolean};
 let lookup: Lookup | undefined;
 let lookupTimer: ReturnType<typeof setTimeout> | undefined;
-const captureActions = {retain: ['submit','Save to library'], forward: ['forwardSubmit','Forward'], stage: ['stageSubmit','Send to staging']} as const;
+const captureActions = {retain: 'submit', forward: 'forwardSubmit', stage: 'stageSubmit'} as const;
 const field = (id: string) => $<HTMLInputElement>(id);
 const select = (id: string) => $<HTMLSelectElement>(id);
 function renderReceipts(s: ViewState) {
@@ -58,15 +62,21 @@ function show(s: ViewState, showReceipt = false) {
     state = s;
     receiptOnly = showReceipt;
     const profiles=s.profiles??[], selected=profiles.find(p=>p.id===s.activeProfile);
-    text('connection',s.connected?'Connected · '+(selected?.label??'Docsrc'):'Disconnected');
+    text('connection',s.connected?'Connected · '+(selected?.label??'Docsrc'):
+        checkingConnection?'Checking connection…':selected?'Disconnected · '+selected.label:'Choose a server in Settings');
+    text('connectionError',s.connectionError??'');
+    hide('connectionError',!s.connectionError);
     hide('profilePicker',profiles.length<=1);
     setOptions('profileSelect',profiles.map(p=>({value:p.id,label:p.label+' · '+p.base})),s.activeProfile);
     select('profileSelect').disabled=!!s.pending||busy;
     text('activeDestination',s.options?.base?((s.options.destination||'Choose collection')+' · '+s.options.base):'');
     hide('activeDestination',!s.options?.base);
-    hide('offlinePanel', s.connected);
     hide('pendingPanel', !s.pending);
-    hide('sourcePanel', !s.connected || !!s.pending || showReceipt);
+    const monitor=!!monitorProfile(target.url),draft=!s.pending&&!showReceipt;
+    hide('capturePanel',!draft||monitor);
+    hide('sourcePanel',!draft||!targetReady);
+    hide('captureDetails',monitor);
+    hide('monitorPanel',!monitor);
     hide('dashboard', !s.dashboard);
     if (s.pending) {
         text('pendingText', `Capture ${s.pending.id}\nDestination: ${s.pending.destination}${s.pending.base?' · '+s.pending.base:''}\nAttempt ${s.pending.attempts}/5\n${s.pending.message}${s.pending.nextAt > Date.now() ? '\nRetry after ' + new Date(s.pending.nextAt).toLocaleTimeString() : ''}`);
@@ -77,27 +87,50 @@ function show(s: ViewState, showReceipt = false) {
     setOptions('destination',[...(dest?[]:[{label:'Choose collection',value:''}]),...available.map(d=>({label:d.label,value:d.id}))],dest);
     hide('collectionPicker',!s.connected||available.length===1&&!!dest);
     select('destination').disabled=!!s.pending||busy;
-    if(s.connectionError) notice(s.connectionError,true);
     updateConstraints();
-    syncMonitoring(s,target,showReceipt);
+    if(targetReady)syncMonitoring(s,target,showReceipt);
     syncTagPicker(s);
+}
+function stopConnectionCheck() {
+    connectionCheck++;
+    checkingConnection=false;
+}
+async function refreshConnection() {
+    const profileId=state.activeProfile,mark=++connectionCheck;
+    checkingConnection=!!profileId;
+    if(!profileId){show(state,receiptOnly);return;}
+    show(state,receiptOnly);
+    try {
+        const result=await call<ViewState>('refreshConnection',{profileId});
+        if(mark!==connectionCheck)return;
+        checkingConnection=false;
+        if(!busy&&profileId===state.activeProfile)show(result,receiptOnly);
+    } catch(e) {
+        if(mark!==connectionCheck)return;
+        checkingConnection=false;
+        if(!busy)show({...state,connectionError:(e as Error).message},receiptOnly);
+    }
+    refreshRecentOnOpen();
 }
 select('profileSelect').addEventListener('change',async()=>{
     if(busy||state.pending) return;
+    stopConnectionCheck();
     busy=true;
+    const profileId=val('profileSelect');
     select('profileSelect').disabled=true;
     select('destination').disabled=true;
     updateConstraints();
     try {
-        const s=await call<ViewState>('switchProfile',{id:val('profileSelect')});
+        const s=await call<ViewState>('switchProfile',{id:profileId,deferDiscovery:true});
         clientKey=crypto.randomUUID();
         show(s,false);
-        notice(s.connected?'Server selected.':s.connectionError??'Reconnect this server in Settings.');
+        notice('');
     } catch(e) { show(state,receiptOnly); notice((e as Error).message,true); }
-    finally {busy=false;select('profileSelect').disabled=!!state.pending;select('destination').disabled=!!state.pending;updateConstraints();}
+    finally {busy=false;void refreshConnection();}
 });
 select('destination').addEventListener('change',async()=>{
     if(busy||state.pending||!val('destination')) return;
+    stopConnectionCheck();
     const previous=state;
     busy=true;
     select('profileSelect').disabled=true;
@@ -118,20 +151,25 @@ function updateConstraints() {
     field('url').readOnly = ['auto', 'page', 'selection'].includes(mode) || !!target.linkTarget;
     hide('urlPanel', mode === 'content' || field('url').readOnly);
     for(const handling of HANDLINGS)
-        $<HTMLButtonElement>(captureActions[handling][0]).disabled=busy||!state.viewBinding||!cap?.handling.includes(handling);
+        $<HTMLButtonElement>(captureActions[handling]).disabled=busy||!targetReady||!state.viewBinding||!cap?.handling.includes(handling);
     $('forwardSubmit').title=cap?.handling.includes('forward')
         ? 'Forward to consumers in this collection without saving to the Library'
         : 'Update the Docsrc server to enable forwarding';
     const profile=monitorProfile(target.url);
     const url=val('url');
-    const canRequestCaptions=!!(state.capabilities?.tweetCaptions && cap?.mechanisms?.includes('public_focal_post') &&
+    const canRetrieveTweet=!!(cap?.mechanisms?.includes('public_focal_post') &&
         (mode==='url'||mode==='auto'&&!target.selectionAvailable) && val('sensitivity')==='public' &&
         retrievalAvailable(cap,url) && recognize(locator(url)).profile==='tweet');
+    hide('tweetMediaOption',!canRetrieveTweet);
+    field('tweetMedia').disabled=!canRetrieveTweet;
+    const canRequestCaptions=canRetrieveTweet&&!!state.capabilities?.tweetCaptions;
     hide('tweetCaptions', !canRequestCaptions);
     field('tweetCaptionLanguage').disabled = !canRequestCaptions;
     const pageTitle=target.title || (profile ? '@'+profile.handle : target.linkTarget ? 'Selected link' : 'Capture input');
-    text('pageTitle', profile?profileTitle(pageTitle,profile):pageTitle);
-    text('sourceLabel', mode === 'content' && !profile ? 'Pasted text' : profile?.url || val('url'));
+    text('pageTitle',profile?profileTitle(pageTitle,profile):'');
+    text('sourceLabel',profile?.url||'');
+    text('previewTitle',mode==='content'?'':pageTitle);
+    text('previewUrl',mode==='content'?'':val('url'));
     text('sourceKind', profile?'Author monitoring':(mode==='selection'||mode==='auto'&&target.selectionAvailable)?'Selected text':mode==='content'?'Pasted text':mode==='bookmark'?'Bookmark only':mode==='url'?'Retrieve this URL':mode==='paired'?'URL and supplied text':mode==='page'?'Visible page text':target.observation?.profile_hint==='tweet'?'Individual post and available context':'Current document');
     syncCaptureLookup(mode);
 }
@@ -149,8 +187,12 @@ function renderCaptureLookup() {
     text('captureLookup',detail||(lookup?.failed?'Could not check saved or forwarding status.':''));
     hide('captureLookup',!detail&&!lookup?.failed);
     if(!busy){
+        $<HTMLButtonElement>('stageSubmit').disabled=!targetReady||!!match?.saved||!state.viewBinding||
+            !state.capabilities?.destinations.find(d=>d.id===val('destination'))?.handling.includes('stage');
+        $('stageSubmit').title=match?.saved?'This item is already in the Library.':'';
         text('submit',match?.saved?'Save again':'Save to library');
         text('forwardSubmit',forwarded?'Forward again':'Forward');
+        text('stageSubmit','Send to staging');
         $('submit').classList.toggle('primary',!match?.saved);
     }
 }
@@ -185,13 +227,16 @@ async function submitCapture(handling:Handling) {
     if (busy) return;
     if (monitorProfile(target.url)) throw Error('Author profiles are monitoring-only.');
     if (!state.capabilities || !state.connected || !state.viewBinding) throw Error('Select a server and collection first.');
+    stopConnectionCheck();
     busy = true;
+    $('capturePanel').inert = true;
     $('sourcePanel').inert = true;
     select('profileSelect').disabled=true;
     select('destination').disabled=true;
     const binding=state.viewBinding,profileId=state.activeProfile,destination=val('destination');
     const captionLanguage = field('tweetCaptionLanguage').disabled ? '' : val('tweetCaptionLanguage').trim();
-    const [chosen,label]=captureActions[handling];
+    const tweetMedia = field('tweetMedia').disabled ? undefined : field('tweetMedia').checked ? 'all' : 'none';
+    const chosen=captureActions[handling];
     const progress=handling==='forward'?'Forwarding…':'Capturing…';
     text(chosen, progress);
     notice(progress);
@@ -218,36 +263,45 @@ async function submitCapture(handling:Handling) {
             destination, mode, sensitivity, acquisition: fetch ? 'server_if_allowed' : 'none',
             note: val('note'), tags: val('tags').split(/[\s,]+/).filter(Boolean),
             confidence: 'unassessed', rationale: '', handling,
-            observation: obs, confirmed: true, ...(captionLanguage ? {tweetCaptionLanguage: captionLanguage} : {}),
+            observation: obs, confirmed: true, ...(tweetMedia ? {tweetMedia} : {}),
+            ...(captionLanguage ? {tweetCaptionLanguage: captionLanguage} : {}),
         };
         const result = await call<ViewState>('submit', { draft: { ...draft, clientKey },profileId,viewBinding:binding });
-        show(result, true);
-        notice(result.pending ? result.pending.message : handling==='forward' ? 'Forwarding receipt received.' : 'Capture submitted.');
+        showSubmission(result,handling==='forward' ? 'Forwarding receipt received.' : 'Capture submitted.');
     } finally {
+        $('capturePanel').inert = false;
         $('sourcePanel').inert = false;
         busy = false;
-        text(chosen,label);
-        updateConstraints();
         select('profileSelect').disabled=!!state.pending;
         select('destination').disabled=!!state.pending;
     }
 }
-action('submit',()=>submitCapture('retain'));
-action('forwardSubmit',()=>submitCapture('forward'));
-action('stageSubmit',()=>submitCapture('stage'));
-for (const id of ['settings', 'openSettings'])
-    action(id, () => browser.runtime.openOptionsPage());
-action('retry', async () => { notice('Retrying immutable request…'); const s = await call<ViewState>('retry'); show(s, true); notice(s.pending ? 'Receipt not confirmed.' : 'Durable receipt received.'); });
+function showSubmission(result:ViewState,success:string,pending?:string) {
+    if(result.submissionError){
+        clientKey=crypto.randomUUID();
+        lookup=undefined;
+    }
+    show(result,!result.submissionError);
+    notice(result.submissionError ?? (result.pending ? pending??result.pending.message : success),!!result.submissionError);
+}
+for(const handling of HANDLINGS)
+    action(captureActions[handling],()=>submitCapture(handling),updateConstraints);
+action('settings', () => browser.runtime.openOptionsPage());
+action('retry', async () => {
+    stopConnectionCheck();
+    notice('Retrying immutable request…');
+    showSubmission(await call<ViewState>('retry'),'Durable receipt received.','Receipt not confirmed.');
+});
 action('discard', async () => { if (!confirm('Discard the unsent local copy? This does not cancel an already accepted server capture. Check the central server before recreating it.'))
-    return; show(await call<ViewState>('discard', { confirmed: true })); clientKey = crypto.randomUUID(); notice('Local pending copy discarded.'); });
+    return; stopConnectionCheck(); show(await call<ViewState>('discard', { confirmed: true })); clientKey = crypto.randomUUID(); notice('Local pending copy discarded.'); });
 async function refreshRecent() {
     if (refreshing || !state.connected || !state.recent?.length || (monitorProfile(target.url) && !state.pending && !receiptOnly)) return;
     refreshing = true;
     renderReceipts(state);
+    const profileId=state.activeProfile,binding=state.viewBinding,mark=connectionCheck;
     try {
-        const profileId=state.activeProfile,binding=state.viewBinding;
         const s = await call<ViewState>('refresh',{profileId,viewBinding:binding});
-        if(state.activeProfile!==profileId||state.viewBinding!==binding) return;
+        if(busy||mark!==connectionCheck||state.activeProfile!==profileId||state.viewBinding!==binding) return;
         if(s.activeProfile!==profileId||s.viewBinding!==binding) show(s,receiptOnly);
         else if (!s.connected) show(s, receiptOnly);
         else {
@@ -256,12 +310,20 @@ async function refreshRecent() {
             renderReceipts(state);
         }
     } catch {
-        const recent = state.recent?.map(r => ({ ...r, stale: true }));
-        state = { ...state, recent, last: recent?.[0] };
+        if(mark===connectionCheck&&state.activeProfile===profileId&&state.viewBinding===binding){
+            const recent=state.recent?.map(entry=>({...entry,stale:true}));
+            state={...state,recent,last:recent?.[0]};
+        }
     } finally {
         refreshing = false;
         renderReceipts(state);
     }
+}
+function refreshRecentOnOpen() {
+    const binding=state.viewBinding;
+    if(!targetReady||!binding||!state.recent?.length||refreshing||binding===lastAutoRefresh)return;
+    lastAutoRefresh=binding;
+    void refreshRecent();
 }
 action('refresh', refreshRecent);
 action('newCapture', () => { clientKey = crypto.randomUUID(); for (const id of ['content', 'note', 'tags', 'tweetCaptionLanguage'])
@@ -269,7 +331,13 @@ action('newCapture', () => { clientKey = crypto.randomUUID(); for (const id of [
 action('dashboard', async () => { if (!state.dashboard)
     throw Error('Dashboard not configured.'); await browser.tabs.create({ url: state.dashboard }); });
 async function init() {
-    state = await call<ViewState>('state');
+    const connection=call<ViewState>('popupState').then(s=>{
+        show(s);
+        void refreshConnection();
+    }).catch(e=>{
+        checkingConnection=false;
+        show({...state,connectionError:(e as Error).message});
+    });
     const context = location.hash.slice(1);
     try {
         target = await call<Target>('target', context ? { context } : {});
@@ -278,14 +346,13 @@ async function init() {
         target = { mode: 'auto', error: (e as Error).message };
     }
     field('url').value = target.observation?.locator || target.url || '';
-    text('pageTitle', target.title || (target.linkTarget ? 'Selected link' : 'Capture input'));
     select('mode').value = target.mode;
     select('sensitivity').value = target.observation?.privateSignals ? 'restricted' : 'public';
-    show(state);
-    updateConstraints();
+    targetReady=true;
+    show(state,receiptOnly);
     if (target.error)
         notice(target.error, true);
-     // One refresh on each opening; no timer, alarms or background polling.
-    void refreshRecent();
+    await connection;
+    refreshRecentOnOpen();
 }
 void init().catch(e => notice((e as Error).message, true));

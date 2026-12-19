@@ -306,8 +306,12 @@ class StagingTest(unittest.TestCase):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db)
             stage=Staging(lib)
-            original=acquire(lib,LOCAL_OWNER,command("base",packet("a","Base"),AdmissionPolicy.AUTO_SAVE))
+            # A candidate that already existed when the source was saved
+            # still needs an explicit baseline refresh before promotion.
             staged=acquire(lib,LOCAL_OWNER,command("candidate",packet("a","Reviewed replacement")))
+            original=acquire(lib,LOCAL_OWNER,command("base",packet("a","Base"),AdmissionPolicy.AUTO_SAVE))
+            with self.assertRaisesRegex(Conflict,"already saved in the Library"):
+                acquire(lib,LOCAL_OWNER,command("duplicate",packet("a","Base")))
             concurrent=acquire(lib,LOCAL_OWNER,command("other",packet("a","Changed since review"),AdmissionPolicy.AUTO_SAVE))
             self.assertNotEqual(original.version_id,concurrent.version_id)
             with self.assertRaisesRegex(Conflict,"refresh"):

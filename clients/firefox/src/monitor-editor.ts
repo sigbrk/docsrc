@@ -135,7 +135,8 @@ function renderForm(m:Monitoring,form:HTMLFormElement,onSave:(account:Account)=>
     const enabled=box(checks,'Monitor this author',a.enabled);
     const thread=box(checks,'Include author thread',a.include_thread);
     const timing=el('div','','two');discovery.append(timing);
-    const tier=optionField(timing,'Polling tier',[['high','High'],['standard','Standard'],['low','Low']],a.poll_tier??(a.priority?'high':'standard'));
+    const tier=optionField(m.monitored?timing:initialFields,'Polling tier',
+        [['high','High'],['standard','Standard'],['low','Low']],a.poll_tier??(a.priority?'high':'standard'));
     const atHighLimit=tier.value!=='high'&&m.priority_count>=m.priority_author_limit;
     for(const option of tier.options){
         option.disabled=(option.value==='high'&&atHighLimit)||(option.value==='low'&&a.poll_tier===undefined);
@@ -239,8 +240,8 @@ async function load(mark:number){
 }
 export function syncMonitoring(s:ViewState,target:Target,receiptOnly:boolean){
     const p=monitorProfile(target.url);
-    hide('capturePanel',!!p);hide('monitorPanel',!p);
-    const next=p?[s.viewBinding,s.connected,s.pending?.id,receiptOnly,p.url,target.tabId,!!target.linkTarget,location.hash].join('|'):'';
+    const next=p?[s.viewBinding,s.connected,s.capabilities?.authorMonitoring,s.options?.authentication,s.pending?.id,receiptOnly,
+        p.url,target.tabId,!!target.linkTarget,location.hash].join('|'):'';
     if(next===key)return;
     key=next;epoch++;form().replaceChildren();form().inert=false;
     hide('monitorForm',true);hide('monitorRetry',true);setStatus('');showBadge();

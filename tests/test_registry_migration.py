@@ -678,6 +678,7 @@ class RegistryMigrationTest(unittest.TestCase):
             self.assertEqual(migration._objects(db),migration._schemas()[0][32])
         report=migration.migrate(self.state,apply=True)
         self.assertEqual((report["from_version"],report["to_version"]),(32,33))
+        self.assertIn("move delivery links into capture requests and remove the capture_forwards table",report["changes"])
         with open_installation(self.state) as (installed,db):
             lib=Library(installed,db)
             self.assertEqual(capture_status(lib,LOCAL_OWNER,request["capture_id"]),before)

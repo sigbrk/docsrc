@@ -1633,6 +1633,57 @@ serve(Path(sys.argv[1]),port=0,authentication="required")
         self.assertEqual(exact["nodes"],nodes)
         self.assertNotIn("docsrc_source_id",json.dumps(nodes))
 
+    def test_tweet_media_upgrade_and_duplicate_stage_leave_one_library_document(self):
+        launcher = f"""
+import base64,json,sys
+from pathlib import Path
+from docsrc.acquisition import tweet
+from docsrc.server.runtime import serve
+
+def live_http(url,*args,**kwargs):
+    if kwargs.get("media"):
+        return base64.b64decode({base64.b64encode(PNG).decode()!r})
+    node={{"id":"42","url":"https://x.com/fixture/status/42","text":"Synthetic media update",
+          "author":{{"screen_name":"fixture"}},"lang":"en",
+          "media":{{"photos":[{{"url":"https://pbs.twimg.com/media/fixture.png"}}]}}}}
+    return json.dumps({{"code":200,"status":node,"thread":[node]}}).encode()
+
+tweet.live_http=live_http
+serve(Path(sys.argv[1]),0,authentication="required")
+"""
+        self.start(launcher=launcher)
+        self.login()
+
+        def tweet_capture(media,handling="retain"):
+            value=envelope(sensitivity="public")
+            value["items"]=[{"item_id":"1","locator":"https://twitter.com/fixture/status/42?s=20",
+                             "profile_hint":"tweet","capture_intent":"link_only","acquisition_policy":"server_if_allowed",
+                             "handling_intent":handling,"metadata":{"status_id":"42","tweet_media":media}}]
+            return value
+
+        self.capture_call(tweet_capture("none"))
+        first=self.owner_call("GET","/api/v2/library")["items"][0]
+        base="/api/v2/library/"+first["source_id"]
+        old=self.owner_call("GET",base+"/versions/"+first["version_id"]+"/artifacts")["items"]
+        self.assertFalse(any(item["role"]=="media" for item in old))
+        self.capture_call(tweet_capture("all"))
+        rows=self.owner_call("GET","/api/v2/library")["items"]
+        self.assertEqual([row["source_id"] for row in rows],[first["source_id"]])
+        current=rows[0]
+        self.assertNotEqual(current["version_id"],first["version_id"])
+        assets=self.owner_call("GET",base+"/versions/"+current["version_id"]+"/artifacts")["items"]
+        self.assertTrue(any(item["role"]=="media" for item in assets),assets)
+
+        self.assertEqual(self.capture_call(tweet_capture("none","forward"))["items"][0]["disposition"],"forwarded")
+        self.assertEqual(self.owner_call("GET","/api/v2/library")["items"][0]["version_id"],current["version_id"])
+        plan=self.owner_call("GET",base+"/delete-plan")
+        code,headers,raw=self.http("POST","/api/v2/captures",tweet_capture("none","stage"),self.bearer())
+        self.assertEqual(code,409,raw)
+        self.assertEqual(headers["X-Docsrc-Error"],"already_saved_for_staging")
+        self.assertEqual(self.owner_call("GET","/api/v2/staging")["items"],[])
+        self.assertEqual(self.owner_call("GET",base+"/delete-plan")["digest"],plan["digest"])
+        self.assertEqual(self.owner_call("POST",base+"/delete",{"digest":plan["digest"]})["status"],"completed")
+
     def test_url_stage_and_explicit_bookmark_use_shared_core(self):
         # A blocked synthetic native acquisition proves that staging is
         # readable while the writer is working, then becomes ready, not saved.

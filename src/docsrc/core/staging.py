@@ -44,6 +44,11 @@ OVERFLOW_POLICIES = ("reject", "oldest-first")
 EVICTION_ACTOR = "system-stage-eviction"
 
 
+class AlreadySavedForStaging(Conflict):
+    def __init__(self):
+        super().__init__("This item is already saved in the Library. You can still forward it.")
+
+
 @dataclass(frozen=True)
 class StagedImage:
     output: int | None
@@ -562,7 +567,8 @@ class Staging:
         return any(self.db.execute(f"SELECT 1 FROM {table} WHERE actor=? AND collection=? AND id=?", args).fetchone()
                    for table in tables)
 
-    def stage(self, actor: Actor, command: IntakeRequest,*,initial_filtered: bool=False) -> StageReceipt:
+    def stage(self, actor: Actor, command: IntakeRequest,*,initial_filtered: bool=False,
+              reject_saved: bool=False) -> StageReceipt:
         actor.require(command.collection)
         require_collection_writable(self.db,command.collection)
         if not (actor.can_stage or actor.can_save):
@@ -573,6 +579,7 @@ class Staging:
         if not self.db.execute("SELECT 1 FROM collections WHERE id=?", (command.collection,)).fetchone():
             raise CoreError("unknown collection")
         request = command.input
+        existing_source=None
         if isinstance(request, AcquisitionRequest):
             profile=validate_request(request)
             if profile not in {"audio","video"}:
@@ -619,6 +626,8 @@ class Staging:
             return self._receipt(self._row(command.collection, prior["candidate_id"]), command.request_id)
         if self._other_request(args, review=False):
             raise Conflict("request ID belongs to another intake or review action")
+        if reject_saved and (existing_source is not None or baseline and any(baseline)):
+            raise AlreadySavedForStaging()
         existing = self.db.execute("SELECT * FROM stage_candidates WHERE collection=? AND fingerprint=?",
                                    (command.collection, key)).fetchone()
         if existing:

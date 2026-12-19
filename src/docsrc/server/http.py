@@ -27,7 +27,7 @@ from docsrc.core.collections import (
     COLLECTION_NAME_LIMIT, collection_name, collection_names, create_collection, rename_collection, select_collection,
 )
 from docsrc.core.deletion import plan_delete,delete,withdraw,withdrawn,plan_batch_delete,delete_batch,MAX_BATCH_SOURCES
-from docsrc.core.staging import Staging
+from docsrc.core.staging import AlreadySavedForStaging, Staging
 from docsrc.core.status import status,operations,recover_operations,navigation_counts,connector_http_failure
 from docsrc.core import delivery
 from docsrc.core.metadata_edit import MetadataEdit,correct_metadata
@@ -1574,6 +1574,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(401,{"detail":"authentication required"})
         except AuthorizationError:
             self._json(403,{"detail":"operation not authorized"})
+        except AlreadySavedForStaging as exc:
+            self._json(409,{"detail":str(exc)},{"X-Docsrc-Error":"already_saved_for_staging"})
         except Conflict:
             self._json(409,{"detail":"request or revision conflict; inspect current state"})
         except (IntegrityError,sqlite3.Error,OSError) as exc:

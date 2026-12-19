@@ -1,6 +1,6 @@
 import { type Capabilities, type Options, type Receipt, baseUrl, richCapabilities, receipt, permissionPattern, DATA_TYPES, fail, uuid, byteLength } from './contracts.js';
 export class ApiError extends Error {
-    constructor(message: string, public status = 0, public retryAfter = 0) { super(message); }
+    constructor(message: string, public status = 0, public retryAfter = 0, public code?: string) { super(message); }
 }
 export function retryDelay(header: string | null, now = Date.now()): number { if (!header)
     return 0; const t = /^\d+$/.test(header) ? Number(header) * 1000 : Date.parse(header) - now; return Number.isFinite(t) ? Math.max(0, t) : 0; }
@@ -39,6 +39,8 @@ export async function request(options: Options, token: string, path: string, bod
             throw new ApiError('Network, TLS, redirect or timeout error. Outcome may be unknown.');
         }
         if (!r.ok) {
+            if(path===ROUTES.captures&&r.status===409&&r.headers.get('X-Docsrc-Error')==='already_saved_for_staging')
+                throw new ApiError('This item is already saved in the Library. You can still forward it.',409,0,'already_saved_for_staging');
             const messages: Record<number, string> = { 401: 'Credential expired or rejected. Reconnect.', 403: 'Server denied this operation.', 404: 'Route or scope unavailable.', 409: monitoring ? 'Author settings changed. Reopen the editor to load the latest settings.' : 'Capture ID conflict; reconcile on server. Do not automatically resubmit.', 413: 'Payload too large; reduce input or use an authorized CLI route.', 422: monitoring ? 'Settings rejected. Check polling bounds, priority limit and open reply-discovery windows.' : 'Server rejected the request contract.', 429: 'Server rate limit/backlog; retry later.', 503: 'Server unavailable; retry later.' };
             throw new ApiError(messages[r.status] || `Server returned HTTP ${r.status}.`, r.status, retryDelay(r.headers.get('Retry-After')));
         }

@@ -781,6 +781,8 @@ label.classifier-check{display:flex;flex-direction:row;align-items:center;justif
 #undo-actions{grid-row:2;display:flex;flex-direction:column-reverse;gap:8px}
 #undo-actions:empty{display:none}
 .undo-action{display:flex;align-items:center;justify-content:space-between;gap:14px;background:var(--surface);border:1px solid var(--border-strong);border-radius:9px;padding:9px 12px;box-shadow:0 6px 25px #0002}
+.undo-action>span{min-width:0;overflow-wrap:anywhere}
+.undo-action>button{flex:none;white-space:nowrap}
 [data-undo-pending]{display:none!important}
 
 :is(.source-title,.status-title){display:flex;align-items:center;justify-content:flex-start;flex-wrap:wrap;gap:8px;min-width:0}
