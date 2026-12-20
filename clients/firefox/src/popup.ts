@@ -342,6 +342,7 @@ async function submitCapture(handling:Handling) {
         const article=obs.snapshot?.extractor==='x_article_dom';
         if(article) mode='page';
         const fetch = !!obs.locator && mode !== 'bookmark' && sensitivity === 'public';
+        if(article&&fetch) notice(handling==='retain'?'Saving X Article and its images…':'Archiving X Article images…');
         const draft: Draft = {
             destination, mode, sensitivity, acquisition: fetch ? 'server_if_allowed' : 'none',
             note: val('note'), tags: val('tags').split(/[\s,]+/).filter(Boolean),
@@ -351,10 +352,13 @@ async function submitCapture(handling:Handling) {
         };
         const result = await call<ViewState>('submit', { draft: { ...draft, clientKey },profileId,viewBinding:binding });
         const completed=result.completedCapture===clientKey;
+        const receipt=completed&&result.last?.id===clientKey?result.last:undefined;
         clientKey=crypto.randomUUID();
         lookup=undefined;
-        show(result,completed&&result.last?.id===result.completedCapture);
-        const feedback=completed?(handling==='forward'?'Forwarding receipt received.':'Capture submitted.'):
+        show(result,!!receipt);
+        const item=receipt?.items[0];
+        const savedArticle=article&&item?.accepted_scope==='article_extract'&&item.reference_state==='saved'&&item.native_commit_verified;
+        const feedback=completed?(savedArticle?'X Article saved to the Library.':handling==='forward'?'Forwarding receipt received.':'Capture submitted.'):
             (result.statusMessage?result.statusMessage+' ':'')+'Check this capture under Pending submissions.';
         notice(result.submissionError??feedback,!completed);
     } finally {

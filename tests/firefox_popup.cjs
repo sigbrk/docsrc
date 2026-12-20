@@ -304,8 +304,9 @@ serve(state, 0)
   await page.locator("#captureOptions summary").click();
   assert.equal(await page.locator("#tweetMediaOption").isHidden(),true);
   await page.getByRole("button",{name:"Save to library",exact:true}).click();
-  await page.locator("#notice").filter({hasText:"Capture submitted."}).waitFor()
+  await page.locator("#notice").filter({hasText:"X Article saved to the Library."}).waitFor()
    .catch(async error=>{throw Error(await page.locator("#notice").innerText(),{cause:error});});
+  assert.equal(await page.locator(".receipt-label").first().innerText(),"Saved");
   assert.equal(article.url(),tabUrl);
   const fullArticle=home.cli("--collection","biology","library","list").find(item=>item.metadata.title==="A long-form article");
   assert.ok(fullArticle);
