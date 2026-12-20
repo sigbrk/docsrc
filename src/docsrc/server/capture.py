@@ -6,6 +6,7 @@ capture row binds wire bytes and keeps human notes outside portable Markdown.
 from __future__ import annotations
 
 import base64
+from dataclasses import replace
 from datetime import datetime, timezone
 import json
 import re
@@ -23,6 +24,7 @@ from docsrc.acquisition.identity_hint import reference_identity
 from docsrc.acquisition.network import clean_url, failure_detail
 from docsrc.acquisition.render import markdown_text
 from docsrc.acquisition.tweet_identity import live_status_id
+from docsrc.acquisition.x_article import EXTRACTOR as X_ARTICLE_EXTRACTOR, render as render_x_article
 from docsrc.acquisition.media_native import video_id
 from docsrc.acquisition.substack import native_host, post_endpoint, SubstackAccessError
 from docsrc.core.commands import Actor, Conflict, CoreError, IntegrityError, IntakeBlocked, IntakeRequest, ReviewCommand
@@ -266,6 +268,7 @@ def capabilities(actor: Actor, *, capture_only: bool) -> dict:
             "acquisition_policies":["none","server_if_allowed"],"retrieval_profiles":profiles[2:],
             "processing_states":["queued","leased","registered","needs_review","needs_reconciliation","failed","dismissed","blocked_clinical"],
             "stage":True,"forward":actor.can_save,"capture_lookup":True,"tweet_preview":True,"tweet_captions":caption_tool_available,
+            "x_article_capture":True,
             "assessment":"SourceAssessment/v1","dashboard_path":"/",
             "limits":{"selection_bytes":65536,"snapshot_bytes":1048576,"request_bytes":MAX_REQUEST,
                       "metadata_fields":20,"image_bytes":MAX_IMAGE}}
@@ -309,6 +312,7 @@ def _prepare(capture: Capture,actor: Actor, *, received_at: str) -> tuple[Intake
            for k,v in item.metadata.items()):
         raise ValueError("invalid capture metadata")
     locator=clean_url(item.locator) if item.locator else None
+    x_article=item.snapshot is not None and item.snapshot.extractor==X_ARTICLE_EXTRACTOR
     if "canonical_url" in item.metadata:
         clean_url(item.metadata["canonical_url"])
     if item.profile_hint=="tweet":
@@ -317,6 +321,9 @@ def _prepare(capture: Capture,actor: Actor, *, received_at: str) -> tuple[Intake
     if item.profile_hint=="youtube":
         if not locator or item.metadata.get("video_id",video_id(locator))!=video_id(locator):
             raise ValueError("video observation identity mismatch")
+    if x_article and (item.profile_hint!="tweet" or item.snapshot.scope!="article_extract"
+                      or item.snapshot.format!="markdown" or not item.metadata.get("status_id")):
+        raise ValueError("X Article capture requires a matched post and article snapshot")
     if item.text is not None and item.snapshot is not None:
         raise ValueError("select one supplied representation")
     has_content=item.text is not None or item.snapshot is not None
@@ -342,7 +349,7 @@ def _prepare(capture: Capture,actor: Actor, *, received_at: str) -> tuple[Intake
         raise ValueError("selection requires explicit selection intent")
     if retrieval and (not locator or (has_content and capture.sensitivity!="public")):
         raise ValueError("restricted/unknown snapshots cannot authorize server retrieval")
-    if item.tweet_caption_language is not None and (not retrieval or item.profile_hint!="tweet"
+    if item.tweet_caption_language is not None and (x_article or not retrieval or item.profile_hint!="tweet"
             or intent not in {"auto","link_only","url_only"} or capture.sensitivity!="public"):
         raise ValueError("video captions require retrieval of an individual public X post")
     if intent=="auto" and capture.sensitivity!="public":
@@ -357,7 +364,10 @@ def _prepare(capture: Capture,actor: Actor, *, received_at: str) -> tuple[Intake
         evidence["snapshot"]={k:v for k,v in item.snapshot.model_dump().items() if k!="content"}
     artifact=Artifact("capture_observation","capture.json","application/json",json.dumps(evidence,ensure_ascii=True,sort_keys=True).encode())
     admission=AdmissionPolicy.STAGE if item.handling_intent=="stage" else AdmissionPolicy.AUTO_SAVE
-    if retrieval:
+    if x_article:
+        packet=_packet(item,locator,scope,tags,observed,artifact)
+        value=render_x_article(replace(packet,provenance=replace(packet.provenance,producer="browser-x-article")))
+    elif retrieval:
         extras=[artifact]
         if has_content:
             p=_packet(item,locator,scope,tags,observed,artifact)
@@ -383,7 +393,8 @@ def _prepare(capture: Capture,actor: Actor, *, received_at: str) -> tuple[Intake
         validate_request(value)
     request=IntakeRequest("capture-"+capture_id,collection,admission,value)
     return request,{"capture_id":capture_id,"client_item_id":item.item_id,"handling":item.handling_intent,
-                    "scope":scope,"retrieval":retrieval,"confidence":assessment.confidence,
+                    "scope":scope,"retrieval":retrieval and not x_article,"confidence":assessment.confidence,
+                    "x_article":x_article,"archive_article_images":x_article and retrieval,
                     "note":context.user_note,"rationale":assessment.rationale}
 
 
@@ -653,7 +664,7 @@ def submit_steps(library: Library,actor: Actor,raw: bytes,*,image: bool=False):
                     db.execute("UPDATE capture_requests SET note=?,rationale=? WHERE actor=? AND collection=? AND capture_id=?",
                                (meta["note"],meta["rationale"],actor.id,command.collection,cid))
             return status
-    if isinstance(model,Capture) and meta["handling"]=="stage":
+    if isinstance(model,Capture) and meta["handling"]=="stage" and not meta["x_article"]:
         item=model.items[0]
         if item.locator and item.capture_intent not in {"selection","content_only"} and capture_lookup(
             library,actor,collection,item.locator)["saved"]:
@@ -671,6 +682,10 @@ def submit_steps(library: Library,actor: Actor,raw: bytes,*,image: bool=False):
                         meta["client_item_id"],meta["handling"],meta["scope"],int(meta["retrieval"]),
                         meta["confidence"],meta["note"],meta["rationale"],received_at))
     try:
+        if meta.get("archive_article_images") and isinstance(command.input,DocumentPacket):
+            packet=command.input
+            packet=yield IO(lambda:render_x_article(packet,archive_images=True))
+            command=replace(command,input=packet)
         if forwarding:
             yield from _forward_steps(library,actor,command,cid)
         else:

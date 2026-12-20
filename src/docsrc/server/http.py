@@ -584,6 +584,11 @@ class Handler(BaseHTTPRequestHandler):
             if route!="/api/v2/tweet-preview":
                 try:
                     model=json.loads(self._buffered_body)
+                    if route=="/api/v2/captures":
+                        item=model["items"][0]
+                        if ((item.get("snapshot") or {}).get("extractor")=="x_article_dom"
+                                and item.get("acquisition_policy")=="server_if_allowed"):
+                            return True
                     stage=(model.get("handling_intent")=="stage" if route.endswith("/images") else
                            model["items"][0].get("handling_intent")=="stage")
                     if stage:

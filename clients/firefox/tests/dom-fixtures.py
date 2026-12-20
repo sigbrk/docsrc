@@ -40,6 +40,31 @@ with sync_playwright() as pw:
     count += 1
     page.set_content((fixtures/'tweet.html').read_text());r=run('page','tweet','42');assert r['scope']=='visible_post' and r['text']=='Correct focal post 42.';assert 'quoted_posts_replies_thread_media_omitted' in r['warnings'];count+=1
     assert 'error' in run('page','tweet','100');count+=1
+    page.set_content('''<article data-testid="tweet">
+      <a href="https://x.com/example/status/42"><time>Nov 1</time></a>
+      <div data-testid="tweetText"><div data-testid="longformRichTextComponent">
+        A long regular post with an <a href="https://x.com/i/article/99">article link</a>.
+      </div></div></article>''')
+    assert run('page','tweet','42')['scope']=='visible_post';count+=1
+    page.set_content((fixtures/'x-article.html').read_text())
+    meta=run('metadata','tweet','42')
+    assert meta['xArticle']=='ready' and meta['title']=='A long-form article' and meta['author']=='@alex'
+    result=run('page','tweet','42')
+    body=result['text']
+    assert result['scope']=='article_extract' and result['format']=='markdown' and result['published']=='2026-11-01T10:00:00Z'
+    assert body.index('FIXTUREcover')<body.index('First visible article paragraph.')<body.index('FIXTUREbody')<body.index('Last visible article paragraph.')
+    assert 'Visible caption.' in body and 'format=jpg&name=large' in body
+    assert not any(value in body for value in ('Short preview','Another reader','Unrelated article','Unsent draft',
+                                                'Quoted post','Hidden body','secret','unapproved.png'))
+    count+=1
+    page.evaluate("""() => {
+        const reader = document.querySelector('[data-testid="twitterArticleReadView"]');
+        reader.replaceChildren();
+        reader.dataset.testid = 'twitterArticlePreview';
+    }""")
+    result=run('page','tweet','42')
+    assert result['xArticle']=='open_required' and 'error' in result and 'text' not in result
+    count+=1
     page.set_content((fixtures/'video.html').read_text());r=run('metadata','youtube','abcdefghijk');assert 'text' not in r and r['author']=='Example channel';assert 'error' in run('page','youtube','abcdefghijk');count+=1
     browser.close()
 print(f'{count} offline DOM fixture checks passed in Chromium (not Firefox).')

@@ -994,6 +994,68 @@ serve(state,0,authentication="required")
         self.assertNotIn("label",created["definition"])
         self.assertEqual(self.owner_call("GET","/api/v2/connectors")["items"][0]["last_attempt"],None)
 
+    def test_x_article_capture_saves_visible_body_and_images_instead_of_native_teaser(self):
+        from docsrc.core.models import DocumentIdentity, DocumentMetadata, DocumentPacket, Provenance
+        url="https://x.com/fixture/status/42"
+        image="https://pbs.twimg.com/media/fixture.png"
+        with open_installation(self.state) as (installation,db):
+            lib=Library(installation,db)
+            teaser=DocumentPacket(DocumentIdentity("tweet_status","42"),DocumentMetadata("Tweet teaser",source_url=url),
+                b"Teaser only",(),"partial",Provenance("fixture",datetime.now(timezone.utc)))
+            lib.save(LOCAL_OWNER,IntakeRequest("prior-teaser","reference",AdmissionPolicy.AUTO_SAVE,teaser))
+        launcher=f"""
+import sys
+from pathlib import Path
+from docsrc.acquisition import x_article
+from docsrc.core import intake
+from docsrc.server.runtime import serve
+PNG={PNG!r}
+state=Path(sys.argv[1])
+def media(url, limit, *, transport):
+    assert url == "https://pbs.twimg.com/media/fixture.png"
+    with (state/"fixture-image-requests").open("a") as f:
+        f.write("image\\n")
+    return url,"image/png",PNG
+def unrequested(*args, **kwargs):
+    raise AssertionError("Article capture must not retrieve the native tweet")
+x_article.fetch_staged_tweet_image=media
+intake.produce=unrequested
+serve(state,0,authentication="required")
+"""
+        self.start(launcher=launcher)
+        self.login()
+        item={"item_id":"1","kind":"web_capture","locator":url,"capture_intent":"page",
+              "acquisition_policy":"server_if_allowed","profile_hint":"tweet",
+              "metadata":{"title":"Fixture X Article","author":"@fixture","status_id":"42"},
+              "snapshot":{"scope":"article_extract","format":"markdown","extractor":"x_article_dom",
+                          "extractor_version":"1","content":f"First paragraph\n\n![Article image](<{image}>)\n\n"
+                          "Last paragraph\n<script>literal text</script>\n"
+                          "![Article image](<https://pbs.twimg.com/media/untrusted?token=fixture>)"}}
+        value=envelope(items=[item],sensitivity="public")
+        saved=self.capture_call(value)
+        self.assertEqual(self.capture_call(value),saved)
+        self.assertEqual(saved["items"][0]["accepted_scope"],"article_extract")
+        row=next(r for r in self.owner_call("GET","/api/v2/library")["items"]
+                 if r["metadata"]["title"]=="Fixture X Article")
+        base=f"/api/v2/library/{row['source_id']}/versions/{row['version_id']}"
+        markdown=self.owner_call("GET",base+"/markdown").decode()
+        self.assertIn("First paragraph",markdown)
+        self.assertIn("Last paragraph",markdown)
+        self.assertIn("![Article image](",markdown)
+        self.assertNotIn("<script>",markdown)
+        self.assertNotIn("Teaser only",markdown)
+        assets=self.owner_call("GET",base+"/artifacts")["items"]
+        media=next(asset for asset in assets if asset["role"]=="media")
+        self.assertEqual(self.owner_call("GET",base+"/image?"+urlencode(dict(role="media",name=media["name"]))),PNG)
+        stage={**item,"handling_intent":"stage","snapshot":{**item["snapshot"],
+               "content":item["snapshot"]["content"]+"\nMore article text."}}
+        staged=self.capture_call(envelope(items=[stage],sensitivity="public"))
+        self.assertEqual(staged["items"][0]["reference_state"],"staged")
+        restricted={**item,"acquisition_policy":"none","metadata":{**item["metadata"],"title":"Restricted article"},
+                    "snapshot":{**item["snapshot"],"content":item["snapshot"]["content"]+"\nRestricted copy."}}
+        self.capture_call(envelope(items=[restricted],sensitivity="restricted"))
+        self.assertEqual((self.state/"fixture-image-requests").read_text(),"image\nimage\n")
+
     def test_archive_control_and_quota_are_owner_only(self):
         self.start()
         response_route="/api/v2/connectors/errors/"+"1"*32

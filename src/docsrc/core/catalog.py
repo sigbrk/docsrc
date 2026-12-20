@@ -41,7 +41,7 @@ def classify_metadata(namespace: str, coverage: str, producer: str) -> str:
     legacy_kind=producer.removeprefix("legacy-ingest-")
     if producer.startswith("legacy-ingest-") and legacy_kind in {"website","document","book","clipping","image","transcript"}:
         return legacy_kind
-    if namespace in {"web", "reddit_post", "reddit_comment"}:
+    if namespace in {"web", "reddit_post", "reddit_comment"} or producer=="browser-x-article":
         return "website"
     if namespace in {"pubmed", "doi"}:
         return "publication"

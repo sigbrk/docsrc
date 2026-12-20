@@ -47,10 +47,10 @@ def browser_image_type(data: bytes) -> str:
     return media_type
 
 
-def fetch_staged_tweet_image(url: str, limit: int) -> tuple[str, str, bytes]:
+def fetch_staged_tweet_image(url: str, limit: int, *, transport=None) -> tuple[str, str, bytes]:
     if not staged_tweet_image_url(url):
         raise ValueError("invalid X attachment URL")
-    transport=_bounded_transport()
+    transport=transport if transport is not None else _bounded_transport()
     for attempt in dict.fromkeys((image_request_url(url,LIVE_TWEET_SETTINGS["imageSize"]),url)):
         try:
             data=transport(attempt,media=True,limit=limit)

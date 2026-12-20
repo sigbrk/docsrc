@@ -7,9 +7,9 @@ export function readPage(expectedUrl: string, mode: 'metadata' | 'selection' | '
         return { error: 'The selected page navigated or is not a top-level frame.' };
     const title = document.title.slice(0, 512);
     const language = document.documentElement.lang.slice(0, 32);
-    const skip = 'script,style,noscript,template,iframe,frame,object,embed,canvas,svg,video,audio,source,track,img,picture,form,input,textarea,select,button,[contenteditable],[hidden],[inert],[aria-hidden="true"],nav,aside,footer,header,[role="navigation"],[role="banner"],[role="dialog"],[role="complementary"],[role="menu"],[role="toolbar"],dialog';
+    const skip = 'script,style,noscript,template,iframe,frame,object,embed,canvas,svg,video,audio,source,track,form,input,textarea,select,button,[contenteditable]:not([contenteditable="false"]),[hidden],[inert],[aria-hidden="true"],nav,aside,footer,header,[role="navigation"],[role="banner"],[role="dialog"],[role="complementary"],[role="menu"],[role="toolbar"],dialog';
     function visible(el: Element): boolean { for (let node: Element | null = el; node; node = node.parentElement) {
-        if (node.matches(skip))
+        if (node.matches(skip) || mode === 'selection' && node.matches('img,picture'))
             return false;
         const s = getComputedStyle(node);
         if (s.display === 'none' || s.visibility === 'hidden' || s.visibility === 'collapse' || s.opacity === '0' || s.contentVisibility === 'hidden')
@@ -17,16 +17,71 @@ export function readPage(expectedUrl: string, mode: 'metadata' | 'selection' | '
     } return true; }
     // A subscription dialog and a comment editor can coexist with a readable article.
     const articleBodies = Array.from(document.querySelectorAll('[itemprop="articleBody"], .available-content .body.markup, article .body.markup')).filter(visible);
+    const tweet = 'article[data-testid="tweet"]';
+    const embedded = '[role="link"], [data-testid="quoteTweet"]';
+    const xHosts = ['x.com', 'www.x.com', 'twitter.com', 'www.twitter.com', 'mobile.twitter.com'];
+    function statusId(href: string): string | undefined {
+        try {
+            const url = new URL(href);
+            return xHosts.includes(url.hostname) ? url.pathname.match(/\/(?:status|statuses)\/(\d+)(?:\/|$)/)?.[1] : undefined;
+        } catch { return undefined; }
+    }
+    function focalLink(post: Element): HTMLAnchorElement | undefined {
+        const timestamps = Array.from(post.querySelectorAll('a[href] > time')).slice(0, 40);
+        for (const time of timestamps) {
+            const link = time.parentElement as HTMLAnchorElement;
+            if (!visible(time) || time.closest(tweet) !== post || link.parentElement?.closest(embedded)) continue;
+            if (statusId(link.href) === sourceId) return link;
+        }
+    }
+    const matches = profile === 'tweet' && mode !== 'selection'
+        ? Array.from(document.querySelectorAll(tweet)).slice(0, 100).filter(post => focalLink(post))
+        : [];
+    const focal = matches.length === 1 ? matches[0] : undefined;
+    const focalRegion = focal?.closest('[data-testid="cellInnerDiv"]') || focal;
+    const readerSelector = '[data-testid="twitterArticleReadView"]';
+    const articleBodySelector = '[data-testid="twitterArticleRichTextView"]';
+    const richTextSelector = '[data-testid="longformRichTextComponent"]';
+    const articleTitleSelector = '[data-testid="twitter-article-title"], [data-testid="twitterArticleTitle"]';
+    const articleCard = '[data-testid="twitterArticlePreview"], [data-testid="article-cover-image"], a[href*="/i/article/"]';
+    function ownVisible(region: Element, selector: string, excluded = embedded): Element[] {
+        return Array.from(region.querySelectorAll(selector)).filter(node =>
+            (!node.closest(tweet) || node.closest(tweet) === focal) && !node.closest(excluded) && visible(node));
+    }
+    const readers = focalRegion ? ownVisible(focalRegion,readerSelector) : [];
+    const standaloneReaders = profile === 'tweet' && mode !== 'selection' ? Array.from(document.querySelectorAll(
+        '[data-testid="primaryColumn"] '+readerSelector)).filter(node => !node.closest(tweet+','+embedded) && visible(node)) : [];
+    const canonical = document.querySelector<HTMLLinkElement>('link[rel~="canonical"]');
+    const reader = readers.length === 1 ? readers[0] : !readers.length && standaloneReaders.length === 1 && canonical &&
+        statusId(canonical.href) === sourceId ? standaloneReaders[0] : undefined;
+    const bodyCandidates = reader ? ownVisible(reader,articleBodySelector+','+richTextSelector) :
+        focalRegion ? ownVisible(focalRegion,ownVisible(focalRegion,articleTitleSelector).length
+            ? articleBodySelector+','+richTextSelector : articleBodySelector) : [];
+    const bodies = bodyCandidates.filter(node => !bodyCandidates.some(other => other !== node && other.contains(node)));
+    const xBody = readers.length <= 1 && bodies.length === 1 ? bodies[0] : undefined;
+    const xArticle = xBody ? 'ready' as const : (readers.length || bodies.length || standaloneReaders.length ||
+        focalRegion && ownVisible(focalRegion,articleCard,'[data-testid="quoteTweet"]').some(
+            node => !node.closest('[data-testid="tweetText"]'))) ? 'open_required' as const : undefined;
+    const articleRegion = reader || focalRegion;
+    const articleTitle = xBody && articleRegion
+        ? ownVisible(articleRegion,articleTitleSelector+', h1')[0]?.textContent?.trim() : undefined;
+    const postLink = focal && focalLink(focal);
+    const byline = postLink?.pathname.match(/^\/([A-Za-z0-9_]{1,15})\/status\//)?.[1];
+    const published = postLink?.querySelector('time')?.dateTime;
     const privateSignals = !!document.querySelector('input[type="password"]') &&
         !articleBodies.length && !Array.from(document.querySelectorAll('article')).some(visible);
-    const meta = { url: location.href, title, language, privateSignals, observed_at: new Date().toISOString() };
+    const meta = { url: location.href, title: articleTitle?.slice(0,512) || title, language, privateSignals,
+        xArticle, observed_at: new Date().toISOString(),
+        ...(xBody && byline ? { author: '@'+byline } : {}),
+        ...(xBody && published && Number.isFinite(Date.parse(published)) ? { published } : {}) };
     if (mode === 'page' && privateSignals && !allowPrivate)
         return { ...meta, error: 'Potentially private page. Auto extraction is disabled; choose Restricted under Capture options.' };
     const enc = new TextEncoder();
     if (mode === 'metadata') {
         const selection = getSelection();
         const channel = profile === 'youtube' ? document.querySelector('#owner ytd-channel-name a, #upload-info ytd-channel-name a') : null;
-        return { ...meta, selectionAvailable: !!selection && !selection.isCollapsed, author: channel && visible(channel) ? (channel.textContent || '').slice(0, 128) : '' };
+        return { ...meta, selectionAvailable: !!selection && !selection.isCollapsed,
+            author: channel && visible(channel) ? (channel.textContent || '').slice(0, 128) : meta.author || '' };
     }
     if (mode === 'selection') {
         const sel = getSelection();
@@ -60,25 +115,21 @@ export function readPage(expectedUrl: string, mode: 'metadata' | 'selection' | '
     let scope = 'article_extract';
     const warnings = ['partial_extract', 'images_figures_supplements_not_archived', 'formatting_links_equations_may_be_lost'];
     if (profile === 'tweet') {
-        // Only an article with its own focal timestamp/permalink, not a quote or feed's first post.
-        const articles = Array.prototype.slice.call(document.querySelectorAll('article[data-testid="tweet"]'), 0, 100) as Element[];
-        const matches = articles.filter(a => (Array.prototype.slice.call(a.querySelectorAll('a[href] > time'), 0, 40) as Element[]).some(time => { const link = time.parentElement; if (!link || !visible(time) || time.closest('article') !== a || link.parentElement?.closest('[role="link"], [data-testid="quoteTweet"]'))
-            return false; try {
-            const url = new URL((link as HTMLAnchorElement).href, location.href);
-            return ['x.com', 'www.x.com', 'twitter.com', 'www.twitter.com', 'mobile.twitter.com'].includes(url.hostname) && url.pathname.match(/\/(?:status|statuses)\/(\d+)(?:\/|$)/)?.[1] === sourceId;
-        }
-        catch {
-            return false;
-        } }));
-        if (matches.length !== 1)
+        if (xArticle === 'open_required')
+            return { ...meta, error: 'Open the full X Article, then capture it from the article view.' };
+        if (!focal && !xBody)
             return { ...meta, error: 'Focal post could not be uniquely matched. Select the exact post text or use URL-only.' };
-        const a = matches[0]!;
-        const texts = (Array.prototype.slice.call(a.querySelectorAll('[data-testid="tweetText"]'), 0, 40) as Element[]).filter(e => e.closest('article') === a && !e.closest('[role="link"], [data-testid="quoteTweet"]') && visible(e));
-        if (texts.length !== 1)
-            return { ...meta, error: 'Focal post text is ambiguous. Select the exact text or use URL-only.' };
-        root = texts[0]!;
-        scope = 'visible_post';
-        warnings.push('quoted_posts_replies_thread_media_omitted');
+        if (xBody) {
+            root = xBody;
+            warnings.splice(1, 1, 'replies_not_captured');
+        } else {
+            const texts = ownVisible(focal!,'[data-testid="tweetText"]').slice(0,40);
+            if (texts.length !== 1)
+                return { ...meta, error: 'Focal post text is ambiguous. Select the exact text or use URL-only.' };
+            root = texts[0]!;
+            scope = 'visible_post';
+            warnings.push('quoted_posts_replies_thread_media_omitted');
+        }
     }
     else {
         const nodes = document.querySelectorAll('article, main, [role="main"]');
@@ -99,7 +150,7 @@ export function readPage(expectedUrl: string, mode: 'metadata' | 'selection' | '
         if (!root)
             return { ...meta, error: 'No unique readable article region. Use selection or explicit URL-only.' };
     }
-    let bytes = 0, truncated = false, visited = 0;
+    let bytes = 0, truncated = false, visited = 0, bodyText = false;
     const parts: string[] = [];
     function append(text: string) { if (!text || truncated)
         return; const len = enc.encode(text).length; if (bytes + len <= limit) {
@@ -114,6 +165,26 @@ export function readPage(expectedUrl: string, mode: 'metadata' | 'selection' | '
         bytes += b;
     } parts.push(text.slice(0, end)); truncated = true; }
     const blocks = new Set(['P', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'LI', 'BLOCKQUOTE', 'PRE', 'TR', 'TD', 'TH', 'DIV', 'SECTION', 'BR']);
+    function articleImage(element: HTMLImageElement) {
+        try {
+            const url = new URL(element.currentSrc || element.src);
+            if (url.origin !== 'https://pbs.twimg.com' || url.username || url.password ||
+                !/^\/media\/[A-Za-z0-9_-]+(?:\.(?:jpg|jpeg|png|webp|gif|avif))?$/.test(url.pathname))
+                throw Error();
+            const query = new URLSearchParams();
+            const format = url.searchParams.get('format'), name = url.searchParams.get('name');
+            if (format && /^(jpg|jpeg|png|webp|gif|avif)$/.test(format)) query.set('format',format);
+            if (name && /^(orig|large|medium|small|thumb|\d{2,4}x\d{2,4})$/.test(name)) query.set('name',name);
+            const link = url.origin+url.pathname+(query.size?'?'+query.toString():'');
+            append('\n\n![Article image](<'+link+'>)\n\n');
+        } catch {
+            if (!warnings.includes('external_or_unavailable_images_omitted')) warnings.push('external_or_unavailable_images_omitted');
+        }
+    }
+    if (xBody && articleRegion) {
+        for (const cover of ownVisible(articleRegion,'[data-testid="twitterArticleCoverMedia"] img, [data-testid="twitterArticleCoverImage"] img'))
+            if (!xBody.contains(cover)) articleImage(cover as HTMLImageElement);
+    }
     // Skip excluded subtrees entirely; don't read values/attributes or hidden node text.
     const stack: Array<{
         node: Node;
@@ -136,7 +207,9 @@ export function readPage(expectedUrl: string, mode: 'metadata' | 'selection' | '
             const parent = node.parentElement;
             if (parent && visible(parent)) {
                 const raw = node.nodeValue || '';
-                append(raw.slice(0, limit + 1));
+                const part = raw.slice(0, limit + 1);
+                bodyText ||= !!part.trim();
+                append(xBody ? part.replaceAll('![Article image](', '\\![Article image](') : part);
                 if (raw.length > limit + 1)
                     truncated = true;
             }
@@ -145,6 +218,12 @@ export function readPage(expectedUrl: string, mode: 'metadata' | 'selection' | '
         if (node.nodeType !== Node.ELEMENT_NODE || !visible(node as Element))
             continue;
         const e = node as Element;
+        if (e.tagName === 'IMG' || e.tagName === 'PICTURE' && !xBody) {
+            if (e.tagName === 'IMG' && xBody) articleImage(e as HTMLImageElement);
+            continue;
+        }
+        if (xBody && e !== root && e.matches(tweet+', [data-testid="quoteTweet"]'))
+            continue;
         if (blocks.has(e.tagName))
             append('\n');
         stack.push({ node, exit: true });
@@ -159,13 +238,13 @@ export function readPage(expectedUrl: string, mode: 'metadata' | 'selection' | '
         }
     }
     const text = parts.join('').replace(/\n{3,}/g, '\n\n').trim();
-    if (!text)
+    if (!text || xBody && !bodyText)
         return { ...meta, error: 'No visible text extracted.' };
     if (truncated)
         warnings.push('snapshot_truncated');
     if (location.href !== expectedUrl)
         return { ...meta, error: 'Page changed during extraction.' };
-    return { ...meta, text, scope, warnings, truncated };
+    return { ...meta, text, scope, warnings, truncated, format: xBody ? 'markdown' as const : 'text' as const };
 }
 export function locatorObservation(raw: string, title = '', privateSignals = false): Observation { const url = locator(raw), r = recognize(url); return { locator: url, observed_at: new Date().toISOString(), profile_hint: r.profile, metadata: { ...(title ? { title: utf8Cut(title, LIMITS.title) } : {}), ...(r.id ? { source_id: r.id } : {}) }, warnings: [], privateSignals }; }
 export function contentObservation(content: string, raw?: string, title = ''): Observation { const o = raw ? locatorObservation(raw, title) : { observed_at: new Date().toISOString(), profile_hint: 'content' as const, metadata: {}, warnings: [], privateSignals: false }; return validateObservation({ ...o, snapshot: { scope: 'content_only', format: 'text', content, extractor: 'user_supplied', extractor_version: '1', truncated: false, warnings: [] } }, LIMITS); }
@@ -204,6 +283,8 @@ export async function inspectTab(tab: Tab, mode: Mode, frame = 0): Promise<Targe
             t.privateSignals = r.privateSignals;
             if ('selectionAvailable' in r)
                 t.selectionAvailable = r.selectionAvailable;
+            t.xArticle = r.xArticle;
+            if (r.xArticle === 'ready' && r.title) t.title = o.metadata.title = utf8Cut(r.title,LIMITS.title);
         }
     }
     catch { /* Firefox viewers/restricted tabs can still expose a safe locator. */ }
@@ -233,24 +314,27 @@ export async function extract(target: Target, mode: Mode, sensitivity: string, l
         r = results[0].result;
     }
     catch {
-        if (mode === 'auto') {
+        if (mode === 'auto' && !target.xArticle) {
             const current = await browser.tabs.get(target.tabId);
             if (current.url === tab.url && !current.incognito)
                 return { ...base, warnings: ['viewer_dom_unavailable'] };
         }
         throw Error('Page injection unavailable. Select a safe locator or enter permitted content.');
     }
-    if ('error' in r && r.error && (mode !== 'auto' || !('url' in r) || r.privateSignals))
+    if ('error' in r && r.error && (mode !== 'auto' || !('url' in r) || r.privateSignals || r.xArticle || target.xArticle))
         throw Error(r.error);
     if (!('url' in r) || r.url !== tab.url || !('observed_at' in r))
         throw Error('Page observation mismatch.');
     const current = await browser.tabs.get(target.tabId);
     if (current.url !== tab.url || current.incognito)
         throw Error('Selected page changed.');
-    const meta = { ...base.metadata, ...(r.title ? { title: utf8Cut(r.title, limits.title) } : {}), ...(r.language ? { language: r.language } : {}), ...('author' in r && r.author ? { author: utf8Cut(r.author, 128) } : {}) };
+    const meta = { ...base.metadata, ...(r.title ? { title: utf8Cut(r.title, limits.title) } : {}), ...(r.language ? { language: r.language } : {}), ...('author' in r && r.author ? { author: utf8Cut(r.author, 128) } : {}), ...(r.published ? {published_at: r.published} : {}) };
     const obs: Observation = { ...base, metadata: meta, observed_at: r.observed_at, privateSignals: r.privateSignals, warnings: [] };
     if ('text' in r && typeof r.text === 'string') {
-        obs.snapshot = { scope: r.scope as Snapshot['scope'], format: 'text', content: r.text, extractor: selected ? 'firefox_selection' : 'bounded_semantic_dom', extractor_version: '0.1.0', truncated: !!r.truncated, warnings: r.warnings || [] };
+        const article = !selected && r.xArticle === 'ready';
+        obs.snapshot = { scope: r.scope as Snapshot['scope'], format: article ? 'markdown' : 'text', content: r.text,
+            extractor: article ? 'x_article_dom' : selected ? 'firefox_selection' : 'bounded_semantic_dom',
+            extractor_version: article ? '1' : '0.1.0', truncated: !!r.truncated, warnings: r.warnings || [] };
         if (profile === 'generic' && !selected)
             obs.profile_hint = 'article';
     }

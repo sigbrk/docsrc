@@ -49,6 +49,7 @@ export type Target = {
     observation?: Observation;
     linkTarget?: boolean;
     selectionAvailable?: boolean;
+    xArticle?: 'ready' | 'open_required';
 };
 export type Options = {
     base: string;
@@ -94,6 +95,7 @@ export type Capabilities = {
     authentication: 'trusted' | 'required';
     authorMonitoring?: boolean;
     tweetCaptions?: boolean;
+    xArticleCapture?: boolean;
 };
 export type CaptureMatch = { saved: boolean; forwarding: 'none' | 'waiting' | 'queued' | 'forwarded' };
 export type Draft = {
@@ -340,7 +342,7 @@ export function richCapabilities(v: unknown): Capabilities {
     const installationId = installationIdentity(o.installation_id);
     const principalId = safeId(o.principal_id);
     const authentication = enumValue(o.authentication,['trusted','required'] as const);
-    return { version: 2, destinations, limits, dashboardPath, installationId, principalId, authentication, captureTags: o.capture_tags === true, captureLookup: o.capture_lookup === true, authorMonitoring: o.author_monitoring === true && authentication === 'trusted', tweetCaptions: o.tweet_captions === true };
+    return { version: 2, destinations, limits, dashboardPath, installationId, principalId, authentication, captureTags: o.capture_tags === true, captureLookup: o.capture_lookup === true, authorMonitoring: o.author_monitoring === true && authentication === 'trusted', tweetCaptions: o.tweet_captions === true, xArticleCapture: o.x_article_capture === true };
 }
 export function retrievalAvailable(target: Destination, raw?: string): boolean {
     if (!target.acquisition.includes('server_if_allowed') || !raw || monitorProfile(raw)) return false;
@@ -396,6 +398,8 @@ export function envelope(input: unknown, caps: Capabilities, captureId: string, 
         fail('Use at most 20 valid tags.');
     const tags = [...new Set(d.tags.map(safeCaptureTag))];
     const obs = validateObservation(d.observation, caps.limits);
+    if (obs.snapshot?.extractor === 'x_article_dom' && !caps.xArticleCapture)
+        fail('Update the Docsrc server to capture X Articles.');
     if (monitorProfile(obs.locator) && mode !== 'bookmark' && mode !== 'paired')
         fail('Author profiles are monitored, not captured. Open an individual post to capture it.');
     const hasSnapshot = !!obs.snapshot;
