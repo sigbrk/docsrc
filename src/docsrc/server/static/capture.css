@@ -50,9 +50,20 @@
   --dashboard-card-title-size:1.08rem;
   --dashboard-reading-size:1.075rem;
   --terminal-font:"JetBrainsMono Nerd Font Mono",ui-monospace,"Cascadia Mono",Consolas,monospace;
+  --terminal-line-height:1.43;
   font-family:var(--terminal-font);
-  line-height:1.43;
+  line-height:var(--terminal-line-height);
   scrollbar-color:var(--border-strong) var(--bg);
+}
+:root[data-theme="terminal"]:not([data-terminal-palette="bloomberg"]){
+  --dashboard-title-size:clamp(1.6rem,2.3vw,2.15rem);
+  --dashboard-section-size:1.12rem;
+  --dashboard-card-title-size:1rem;
+  --terminal-label-tracking:.015em;
+}
+:root[data-theme="terminal"]:not([data-terminal-palette="bloomberg"]) body,
+:where(:root[data-theme="terminal"]:not([data-terminal-palette="bloomberg"])) label :is(input,select,textarea){
+  font-size:var(--dashboard-meta-size);
 }
 /* Adapted from Tokyo Night Night, Everforest Dark Hard, and Rosé Pine Moon. */
 :root[data-theme="terminal"][data-terminal-palette="tokyo-night"]{
@@ -128,19 +139,30 @@
   .panel-stat-section>h4, .connector-poll-status>.status-title>h4,
   .connector-activity>h5, .connector-archive-errors>h5, .overview-chart-heading>h4,
   .consumer-form>h3, .index-field-section>legend
-){text-transform:uppercase;letter-spacing:.045em;font-weight:700}
+){text-transform:uppercase;letter-spacing:var(--terminal-label-tracking,.045em);font-weight:700}
 :root[data-theme="terminal"] :is(.connector-facts dt,.count-strip>div>span:first-child,.metric-label,.table-scroll thead th){
-  text-transform:uppercase;letter-spacing:.055em;font-size:.82rem;font-weight:400;line-height:1.35;overflow-wrap:anywhere;
+  text-transform:uppercase;letter-spacing:var(--terminal-label-tracking,.055em);font-size:.82rem;font-weight:400;line-height:1.35;overflow-wrap:anywhere;
 }
-:root[data-theme="terminal"] :is(.connector-facts dt,.count-strip>div>span:first-child,.table-scroll thead th){letter-spacing:.025em}
+:root[data-theme="terminal"] :is(.connector-facts dt,.count-strip>div>span:first-child,.table-scroll thead th){letter-spacing:var(--terminal-label-tracking,.025em)}
 :root[data-theme="terminal"] .connector-facts dd{font-size:1rem;font-weight:400;line-height:1.38}
+:root[data-theme="terminal"]:not([data-terminal-palette="bloomberg"]) .connector-facts dd{font-size:var(--dashboard-meta-size);line-height:var(--terminal-line-height)}
 :root[data-theme="terminal"] .connector-facts dd:is(.warning-text,.good-text){font-weight:700}
 :root[data-theme="terminal"] .rendered-markdown{line-height:1.45}
-:root[data-theme="terminal"][data-terminal-reading-font="jetbrains-mono"] :is(.rendered-markdown,.staged-tweet-text){font-family:var(--terminal-font)}
+:root[data-theme="terminal"]:is(
+  [data-terminal-reading-font="jetbrains-mono"],
+  [data-terminal-reading-font="theme"]:not([data-terminal-palette="bloomberg"])
+) :is(.rendered-markdown,.staged-tweet-text){
+  --markdown-measure:78ch;
+  --markdown-paragraph-gap:.5rem;
+  font-family:var(--terminal-font);
+  font-size:var(--dashboard-meta-size);
+  line-height:var(--terminal-line-height);
+}
 :root[data-theme="terminal"][data-terminal-reading-font="plex-sans"] :is(.rendered-markdown,.staged-tweet-text){
   font-family:"IBM Plex Sans",system-ui,sans-serif;
   line-height:1.55;
 }
+:root[data-theme="terminal"][data-terminal-reading-font="plex-sans"] .staged-tweet-text{font-size:14px}
 :root[data-theme="terminal"] .connector-poll-status>.status-title{margin-bottom:12px}
 :root[data-theme="terminal"] :is(.connector-activity,.connector-archive-errors)>h5{color:var(--text)}
 :root[data-theme="terminal"] :is(.page-heading,.dashboard-page>h2){border-bottom:1px dashed var(--border-strong);padding-bottom:.75rem}
@@ -151,7 +173,7 @@
 :root[data-theme="terminal"] .breadcrumb{gap:.65ch}
 :root[data-theme="terminal"] .breadcrumb::before{content:"$" / "";color:var(--accent);font-weight:700}
 :root[data-theme="terminal"] .breadcrumb strong{color:var(--info)}
-:root[data-theme="terminal"] .nav-group{display:flex;align-items:center;gap:.75rem;font-size:.79rem;letter-spacing:.06em}
+:root[data-theme="terminal"] .nav-group{display:flex;align-items:center;gap:.75rem;font-size:.79rem;letter-spacing:var(--terminal-label-tracking,.06em)}
 :root[data-theme="terminal"] .nav-group::after{content:"";flex:1;border-top:1px dashed var(--border)}
 :root[data-theme="terminal"] .connection-dot{border-radius:1px}
 :root[data-theme="terminal"] .brand-icon{background:var(--accent-soft);color:var(--accent);border-radius:var(--control-radius)}
@@ -276,7 +298,7 @@ fieldset textarea{width:min(100%,620px)}
 .card>p:last-child,.rows>section>p:last-child{margin-bottom:0}
 .rows{display:grid;gap:12px;margin:14px 0}
 .rows>section{padding:16px 18px}
-.rows>section p{margin:6px 0 10px}
+.rows>section p{margin:6px 0 var(--markdown-paragraph-gap,10px)}
 .rows>section button,.detail button{margin:4px 6px 4px 0}
 .detail{margin:14px 0}
 .detail>section{margin:10px 0}
@@ -647,8 +669,9 @@ button.connector-error-control:hover,button.connector-error-control:focus-visibl
 .review-document .source-actions a{font-size:12px}
 .review-source-preview{width:100%;min-width:0;margin:4px 0 11px;border-top:1px solid var(--border);padding-top:12px}
 .rendered-markdown{font-size:var(--dashboard-reading-size);line-height:1.65;color:var(--text);overflow-wrap:anywhere;min-width:0;max-width:100%;white-space:normal}
-.rendered-markdown :is(p,ul,ol,blockquote){max-inline-size:70ch;text-wrap:pretty}
-.rendered-markdown p,.rendered-markdown ul,.rendered-markdown ol,.rendered-markdown blockquote,.rendered-markdown pre,.rendered-markdown table{margin:0 0 12px}
+.rendered-markdown :is(p,ul,ol,blockquote){max-inline-size:var(--markdown-measure,70ch);text-wrap:pretty}
+.rendered-markdown :is(p,ul,ol,blockquote){margin:0 0 var(--markdown-paragraph-gap,12px)}
+.rendered-markdown :is(pre,table){margin:0 0 12px}
 .rendered-markdown h1,.rendered-markdown h2{font-size:18px;line-height:1.35;margin:16px 0 8px}
 .rendered-markdown h3,.rendered-markdown h4,.rendered-markdown h5,.rendered-markdown h6{font-size:15px;line-height:1.4;margin:14px 0 7px}
 .rendered-markdown ul,.rendered-markdown ol{padding-left:24px}
