@@ -897,17 +897,6 @@ select option:disabled{color:var(--muted)}
 
 /* Shared provider tables, badges and period controls. */
 .overview-periods{flex-wrap:wrap}
-.overview-provider-button{display:inline-flex;align-items:center;gap:6px}
-.overview-provider-button .source-platform-icon{width:16px;height:16px;flex:none}
-.overview-connector-table .overview-provider-button{min-inline-size:max-content;white-space:nowrap}
-@media(max-width:480px){
-  .overview-connector-table .overview-provider-button{
-    inline-size:44px;block-size:44px;min-inline-size:44px;
-    padding:0;justify-content:center
-  }
-  .overview-connector-table .overview-provider-button .source-platform-icon{width:18px;height:18px}
-  .overview-connector-table .connector-provider-label{display:none}
-}
 #connector-collection-status .overview-intake-strip{margin-bottom:18px}
 #connector-collection-status .overview-chart-heading p{margin:0}
 #connector-collection-status .connector-activity-updated{font-size:11px;margin:0 0 6px;color:var(--muted)}
