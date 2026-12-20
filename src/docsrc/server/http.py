@@ -642,7 +642,7 @@ class Handler(BaseHTTPRequestHandler):
         if route=="/api/v2/staging/classify-unclassified":
             return "classification"
         if route.startswith("/api/v2/staging/") and route.endswith("/reply-context"):
-            return "recurring"
+            return "reply"
         if route.startswith("/api/v2/connectors/") and route.endswith("/actions"):
             return "poll"
         return "interactive"

@@ -2127,6 +2127,10 @@ function connectorError(code){
     invalid_or_incomplete_provider_result:"Provider returned an invalid or incomplete page.",
     timeline_pagination_stalled:"Timeline pagination stalled; collection window incomplete.",
     budget_exceeded:"Safety budget reached; the current cursor has not advanced.",
+    scheduler_configuration:"Could not apply the queued settings. Review and save the connector configuration.",
+    scheduler_storage:"Could not prepare the poll. Check installation storage and permissions.",
+    scheduler_validation:"The connector failed validation. Check its configuration and recovery status.",
+    scheduler_preparation:"Could not start the poll. Check installation recovery status.",
     admission_blocked:"A discovered item could not be admitted; the current batch is retained.",
     archive_storage_io:"Local archive storage I/O failed. Check disk space and access to the Docsrc state and library folders, then resume.",
     youtube_retrieval_failed:"Transcript retrieval failed; the current batch is retained.",
@@ -3389,12 +3393,11 @@ function connectorDue(item,source,inProgress=false){
   const label=source.error_code?"Retry":source.window_begin?"Next page":"Next poll";
   if(inProgress)return [label,"In progress","warn"];
   if(!item.enabled||(source.enabled===false&&!source.pending_batch))return [label,"Paused"];
-  if(item.pending_batch&&source.author_url&&!source.pending_batch)
-    return [label,"Waiting for pending batch","warn"];
+  if(item.scheduler_error)return ["Scheduler retry",shortDate(item.scheduler_error.retry_at),"warn"];
   const now=connectorNow(item),due=Date.parse(source.due_at),gate=Date.parse(item.provider_next_at);
   const cooldown=Date.parse(item.provider_pause_until||item.provider_backoff_until);
   if(!Number.isFinite(due))return [label,"Not scheduled"];
-  if(!source.pending_batch&&cooldown>now&&cooldown>=due)
+  if((!source.pending_batch||item.provider_pause_until)&&cooldown>now&&cooldown>=due)
     return [label,"Cooldown until "+shortDate(item.provider_pause_until||item.provider_backoff_until),"warn"];
   if(due>now)return [label,shortDate(source.due_at)];
   if(source.author_url&&["discovering","admitting"].includes(item.progress?.phase))
@@ -3464,7 +3467,7 @@ function connectorPollStatus(parent,item,running,focusedStamp=null){
   section.setAttribute("aria-label","Network and polling status");
   const heading=append(section,"div","");heading.className="status-title";
   append(heading,"h4","Network / polling status");
-  const [state,tone]=item.provider_pause_until?["Provider rate limited","danger"]:
+  const [state,tone]=item.scheduler_error?["Scheduler error","danger"]:item.provider_pause_until?["Provider rate limited","danger"]:
     item.provider_backoff_until?["Provider backoff","warn"]:errors.length?["Polling errors","danger"]:item.pending_batch?["Pending batch","warn"]:
     overdue.length?["Polling overdue","warn"]:running?["Polling","warn"]:
     !active.length?["Paused","neutral"]:awaiting.length?["Awaiting first success","neutral"]:
@@ -3504,6 +3507,8 @@ function connectorPollStatus(parent,item,running,focusedStamp=null){
     quietText(section,"Provider cooldown until "+shortDate(item.provider_pause_until)).classList.add("warning-text");
   else if(item.provider_backoff_until)
     quietText(section,"Retrying after "+shortDate(item.provider_backoff_until)).classList.add("warning-text");
+  if(item.scheduler_error)quietText(section,connectorError(item.scheduler_error.code)+
+    (item.enabled?" Retrying "+shortDate(item.scheduler_error.retry_at)+".":"")).classList.add("warning-text");
   const unresolved=errors.slice().sort((a,b)=>(b.last_attempt||"").localeCompare(a.last_attempt||""))[0];
   const last=item.last_poll_error;
   if(!authors&&(last||unresolved)){
@@ -4063,10 +4068,11 @@ function renderConnectorsContent(items,force=false){
     if(running||localBusy)badge(states,"running","warn");
     else if(!watchList&&item.error_code)badge(states,"poll failed","danger");
     else if(!watchList&&item.coverage)badge(states,item.coverage==="provider_window"?"Window finished (provider-limited)":item.coverage);
-    if(item.pending_batch&&!running)badge(states,"Pending batch","warn");
+    const batches=watchList?item.authors.filter(a=>a.pending_batch):item.pending_batch?[item]:[];
+    if(item.pending_batch&&!running)badge(states,batches.length>1?batches.length+" pending batches":"Pending batch","warn");
     const blockingAuthor=progress.account?" ("+connectorHandle({author_url:progress.account})+")":"";
     if(item.pending_configuration)quietText(header,"Configuration queued · "+(item.pending_batch?
-      "Waiting for the pending batch"+blockingAuthor+" to settle.":running?
+      "Waiting for retained items to settle.":running?
       "Waiting for the current poll"+blockingAuthor+" to finish.":"Waiting for the scheduler to apply changes."));
     const act=async(action,digest=null,authorUrl=null)=>{
       const busy=action==="poll"?connectorBusy:connectorControlsBusy;
@@ -4075,11 +4081,9 @@ function renderConnectorsContent(items,force=false){
       const collection=selectedCollection,load=connectorLoad,installation=browserSession?.installation;
       const sameWorkspace=()=>selectedCollection===collection&&!sessionSuspended&&browserSession?.installation===installation;
       const stillHere=()=>sameWorkspace()&&connectorLoad===load&&activePage==="connectors-page";
-      const pending=watchList&&item.pending_batch?item.authors.find(a=>a.pending_batch||progress.account===a.author_url):null;
       const order=a=>twitter?xPollTiers.findIndex(([tier])=>tier===xPollTier(a)):Number(!a.priority);
-      const targets=sweep?[...(pending?[pending]:[]),...item.authors.filter(a=>a.enabled&&a!==pending).sort((a,b)=>order(a)-order(b))]:
+      const targets=sweep?[...batches,...item.authors.filter(a=>a.enabled&&!a.pending_batch).sort((a,b)=>order(a)-order(b))]:
         [{author_url:authorUrl,enabled:item.authors?.find(a=>a.author_url===authorUrl)?.enabled??true}];
-      if(sweep&&item.pending_batch&&!pending)throw Error("Cannot identify the pending author. Refresh connector status first.");
       if(!targets.length)return;
       const queue=[...targets],outcomes=new Map();
       const operationId="poll:"+item.generation;
@@ -4158,9 +4162,7 @@ function renderConnectorsContent(items,force=false){
             break;
           }
           if(sweep){
-            // A local discovery failure does not hide or stop other authors.
-            // The shared frozen batch and provider cooldown still fence work.
-            if(result.pending_batch){stop="Pending batch must be settled before polling other authors.";break;}
+            // Only a provider-wide cooldown stops the remaining sources.
             if((result.provider_pause_until||result.provider_backoff_until)&&queue.length){
               stop="Provider cooldown until "+shortDate(result.provider_pause_until||result.provider_backoff_until)+".";break;
             }
@@ -4285,7 +4287,7 @@ function renderConnectorsContent(items,force=false){
         const authorProgress=author.progress||(progress.account===author.author_url&&(running||item.pending_batch)?progress:null);
         const localAuthor=connectorPollAuthor.get(item.generation)===author.author_url;
         const authorRunning=authorProgress&&["discovering","admitting"].includes(authorProgress.phase);
-        const pending=!!author.pending_batch||!!(item.pending_batch&&progress.account===author.author_url);
+        const pending=!!author.pending_batch;
         const inProgress=!!authorRunning||localAuthor;
         const backfill=author.initial_mode==="backfill"&&!author.last_completed_end;
         const paused=!item.enabled||!author.enabled;
@@ -4353,8 +4355,8 @@ function renderConnectorsContent(items,force=false){
           const queuedStatus=quietText(a,queuedMessages.join(" "));
           queuedStatus.classList.add("warning-text");a.insertBefore(queuedStatus,tools);
         }
-        poll.disabled=running||localBusy||(item.pending_batch&&!pending);
-        if(poll.disabled)poll.title=item.pending_batch&&!pending?"Settle the other author's pending batch first.":"A poll or connector action is already in progress.";
+        poll.disabled=running||localBusy;
+        if(poll.disabled)poll.title="A poll or connector action is already in progress.";
         remove.disabled=!desiredAuthor||desired.settings.accounts.length<=1;
         remove.title=desired.settings.accounts.length<=1?"Keep at least one watched author.":"";
         reattachWatchEditor(item,author,a,authorHeader);
@@ -4373,7 +4375,7 @@ function renderConnectorsContent(items,force=false){
         const channelProgress=channel.progress||(progress.account===channel.author_url&&(running||item.pending_batch)?progress:null);
         const localChannel=connectorPollAuthor.get(item.generation)===channel.author_url;
         const inProgress=!!(channelProgress&&["discovering","admitting"].includes(channelProgress.phase))||localChannel;
-        const pending=!!channel.pending_batch||!!(item.pending_batch&&progress.account===channel.author_url);
+        const pending=!!channel.pending_batch;
         const [status,tone]=channel.queued_addition?["Addition queued","warn"]:inProgress?["Running","warn"]:pending?["Pending batch","warn"]:
           channel.error_code?["Poll failed","danger"]:!item.enabled||!channel.enabled?["Paused","neutral"]:
           (["backfill","available"].includes(channel.initial_mode)&&!channel.last_completed_end)?["Backfilling","neutral"]:
@@ -4405,7 +4407,7 @@ function renderConnectorsContent(items,force=false){
           const pause=button(tools,desiredChannel?.enabled?"Pause "+memberNoun:"Resume "+memberNoun,()=>changeAuthor(channel));
           pause.disabled=!desiredChannel;
           const poll=button(tools,"Poll now",()=>act("poll",null,channel.author_url));
-          poll.disabled=running||localBusy||item.pending_batch&&!pending;
+          poll.disabled=running||localBusy;
           archiveControls(tools,item,channel,desiredChannel);
         }
         const remove=button(tools,"Remove "+memberNoun,()=>queuePendingAction("Removing "+(rss?channel.endpoint:name),[section.dataset.undoKey],"author_remove",
@@ -4440,11 +4442,13 @@ function renderConnectorsContent(items,force=false){
     if(watchList)run.title="Poll all enabled sources once; settle any pending batch first";
     run.disabled=running||localBusy||(item.authors?.every(a=>!a.enabled)&&!item.pending_batch);
     if(run.disabled)run.title=running||localBusy?"A poll or connector action is already in progress.":"No enabled authors.";
-    if(!item.enabled&&item.pending_batch){
-      const discard=button(controls,"Discard pending batch",async()=>{
+    if(!item.enabled)for(const batch of batches){
+      const name=watchList?(rss?batch.endpoint:connectorHandle(batch)):"";
+      const label="Discard pending batch"+(name?" · "+name:"");
+      const discard=button(controls,label,async()=>{
         const path=scopedPath("/api/v2/connectors/"+item.id+"/actions");
-        queueRequest("Discarding pending batch",["batch:"+item.generation],path,
-          {revision:item.revision,action:"discard_pending",generation:item.generation,digest:item.batch_digest},"connectors-page","Pending batch discarded.");
+        queueRequest(label,["batch:"+item.generation],path,
+          {revision:item.revision,action:"discard_pending",generation:item.generation,digest:batch.batch_digest},"connectors-page","Pending batch discarded.");
       });
       discard.disabled=running||localBusy;
       if(discard.disabled)discard.title="Wait for the current action to finish.";

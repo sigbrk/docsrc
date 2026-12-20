@@ -9,6 +9,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 import json
+import time
 from math import ceil
 from urllib.error import HTTPError
 from uuid import uuid4
@@ -282,10 +283,10 @@ class ArchiveManager:
 
     def live_busy(self, instance_id: str, source_key: str, now: datetime) -> bool:
         return self.db.execute("""SELECT 1 FROM connector_runtime r WHERE r.instance_id=?
-            AND coalesce(json_extract(r.counts,'$.selected_author'),?)=?
-            AND (r.lease_until>? OR EXISTS (SELECT 1 FROM connector_batches b
-                 WHERE b.instance_id=r.instance_id AND b.state IN ('writing','ready')))""",
-            (instance_id,source_key,source_key,stamp(now))).fetchone() is not None
+            AND ((coalesce(json_extract(r.counts,'$.selected_author'),?)=? AND r.lease_until>?)
+                 OR EXISTS (SELECT 1 FROM connector_batches b WHERE b.instance_id=r.instance_id
+                    AND b.state IN ('writing','ready') AND json_extract(b.plan,'$.author')=?))""",
+            (instance_id,source_key,source_key,stamp(now),source_key)).fetchone() is not None
 
     def view(self, instance_id, source_key, wait=None):
         # Status polling must not load or serialize the private checkpoint's
@@ -450,7 +451,8 @@ class ArchiveManager:
                     # run off the writer; subscriber credentials stay local.
                     try:
                         phase="request"
-                        result = yield IO(task.work)
+                        deadline=time.monotonic()+definition.budget.seconds if task.provider_request else None
+                        result = yield IO(task.work,deadline=deadline)
                     except Exception as error:
                         provider_failure=task.provider_request
                         if provider_failure:

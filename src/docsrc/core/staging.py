@@ -44,6 +44,10 @@ OVERFLOW_POLICIES = ("reject", "oldest-first")
 EVICTION_ACTOR = "system-stage-eviction"
 
 
+class StagingCapacityExceeded(CoreError):
+    """Local capacity prevented intake, with an operator-safe explanation."""
+
+
 class AlreadySavedForStaging(Conflict):
     def __init__(self):
         super().__init__("This item is already saved in the Library. You can still forward it.")
@@ -382,14 +386,14 @@ class Staging:
         message="staging capacity exceeded; review or discard existing candidates"
         # The new scratch bytes must fit before we discard anything.
         if usage["free_bytes"] < size+FREE_RESERVE:
-            raise CoreError(message)
+            raise StagingCapacityExceeded("staging capacity exceeded; free disk space on the installation volume")
         count_needed=max(0,usage["items"]+int(new_candidate)-usage["max_items"]) if new_candidate else 0
         bytes_needed=max(0,usage["bytes"]+size-usage["max_bytes"],
                          usage["installation_bytes"]+size-INSTALLATION_BYTES)
         if not count_needed and not bytes_needed:
             return []
         if not allow_eviction or usage["overflow_policy"]!="oldest-first" or size>usage["max_bytes"]:
-            raise CoreError(message)
+            raise StagingCapacityExceeded(message)
         # Plan the complete eviction before deleting anything. Protect
         # set-aside, acquiring, uncertain, promoting and pending review items.
         victims=[]
@@ -407,7 +411,7 @@ class Staging:
             released+=row["reclaim_bytes"]
             if len(victims)>=count_needed and released>=bytes_needed:
                 return victims
-        raise CoreError(message+"; protected candidates cannot be automatically evicted")
+        raise StagingCapacityExceeded(message+"; protected candidates cannot be automatically evicted")
 
     def _evict(self, collection: str, victims: list) -> None:
         """Caller commits eviction intents together with the verified admission."""

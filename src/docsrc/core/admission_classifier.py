@@ -862,14 +862,19 @@ def _check_binding(row,entry,policy,reason,revision):
         raise Conflict("frozen classifier decision binding changed")
 
 
-def cancel_pending(db,collection: str,principal: str,now: datetime,*,reason: str="operator_discarded") -> None:
-    """Called when the owner explicitly discards a frozen connector batch."""
-    db.execute("DELETE FROM admission_audit WHERE collection=? AND actor=? AND acted_at IS NULL",(collection,principal))
+def cancel_pending(db,collection: str,principal: str,now: datetime,*,reason: str="operator_discarded",
+                   request_ids: list[str]|None=None) -> None:
+    """A connector principal can own several independently retained pages."""
+    scope="" if request_ids is None else " AND request_id IN (SELECT value FROM json_each(?))"
+    args=(collection,principal) if request_ids is None else (collection,principal,_json(request_ids))
+    db.execute("DELETE FROM admission_audit WHERE collection=? AND actor=? AND acted_at IS NULL"+scope,args)
+    runs="" if request_ids is None else " AND id IN (SELECT run_id FROM admission_decisions WHERE collection=? AND actor=?"+scope+")"
     db.execute("""UPDATE admission_runs SET state='uncertain',finished_at=?,error_code=?
-        WHERE collection=? AND actor=? AND state='running'""",(_stamp(now),reason,collection,principal))
+        WHERE collection=? AND actor=? AND state='running'"""+runs,
+        (_stamp(now),reason,collection,principal,*(args if runs else ())))
     db.execute("""UPDATE admission_decisions SET finished_at=?,effective=?,outcome='review',reason=?
-        WHERE collection=? AND actor=? AND outcome IS NULL""",
-        (_stamp(now),_json(uncertain()),reason,collection,principal))
+        WHERE collection=? AND actor=? AND outcome IS NULL"""+scope,
+        (_stamp(now),_json(uncertain()),reason,*args))
 
 
 def _recent_feedback(db,collection: str,principal: str,author: str,config: ClassifierSettings,now: datetime,source_key: str|None=None) -> list[dict]:

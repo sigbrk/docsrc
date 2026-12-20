@@ -121,7 +121,7 @@ class RSSWatchlistTest(unittest.TestCase):
             self.assertEqual(self.calls,[A,B,C])
             self.assertEqual(db.execute("SELECT count(*) FROM connector_items").fetchone()[0],6)
 
-    def test_pending_batch_fences_other_feed_and_queued_edit(self):
+    def test_independent_pending_batches_fence_queued_edit_until_both_settle(self):
         initialize(self.state,self.notes)
         definition=self.definition({"endpoint":A},{"endpoint":B},initial_mode="available")
         with open_installation(self.state) as (i,db):
@@ -130,20 +130,57 @@ class RSSWatchlistTest(unittest.TestCase):
             Staging(lib).configure_limits(LOCAL_OWNER,"reference",max_items=1,max_bytes=1024*1024,overflow="reject")
             result=scheduler.poll(LOCAL_OWNER,cfg["id"],author_url=A)
             self.assertTrue(result["pending_batch"])
-            with self.assertRaises(Conflict):
-                scheduler.poll(LOCAL_OWNER,cfg["id"],author_url=B)
+            second=scheduler.poll(LOCAL_OWNER,cfg["id"],author_url=B)
+            self.assertTrue(all(a["pending_batch"] for a in second["authors"]))
+            self.assertEqual(second["intake_progress"]["pending"],sum(a["intake_progress"]["pending"] for a in second["authors"]))
+            self.assertEqual(second["authors"][0]["batch_digest"],result["batch_digest"])
             queued=scheduler.configure(LOCAL_OWNER,self.definition({"endpoint":A},{"endpoint":B},{"endpoint":C},initial_mode="available"),
                                        expected_revision=result["revision"])
             self.assertTrue(queued["pending_configuration"])
         with open_installation(self.state) as (i,db):
             lib=Library(i,db);scheduler=self.scheduler(lib)
             Staging(lib).configure_limits(LOCAL_OWNER,"reference",max_items=10,max_bytes=1024*1024,overflow="reject")
+            partial=scheduler.poll(LOCAL_OWNER,cfg["id"],author_url=B)
+            self.assertEqual([a["pending_batch"] for a in partial["authors"]],[True,False])
+            self.assertTrue(partial["pending_configuration"])
+            self.assertEqual(partial["batch_digest"],result["batch_digest"])
             settled=scheduler.poll(LOCAL_OWNER,cfg["id"])
             self.assertFalse(settled["pending_batch"])
             self.assertEqual(settled["revision"],queued["pending_configuration"]["revision"])
-            self.assertEqual(self.calls,[A])
+            self.assertEqual(self.calls,[A,B])
             self.assertEqual(len(settled["authors"]),3)
-            self.assertTrue(all(a["last_success"] is None for a in settled["authors"][1:]))
+            self.assertTrue(all(a["last_success"] for a in settled["authors"][:2]))
+            self.assertIsNone(settled["authors"][2]["last_success"])
+
+    def test_discard_targets_only_the_inspected_page(self):
+        initialize(self.state,self.notes)
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            scheduler=self.scheduler(lib)
+            cfg=scheduler.configure(LOCAL_OWNER,self.definition({"endpoint":A},{"endpoint":B},initial_mode="available"))
+            Staging(lib).configure_limits(LOCAL_OWNER,"reference",max_items=1,max_bytes=1024*1024,overflow="reject")
+            for url in [A,B]:
+                blocked=scheduler.poll(LOCAL_OWNER,cfg["id"],author_url=url)
+            first,second=blocked["authors"]
+            self.assertTrue(first["batch_digest"] and second["batch_digest"])
+            self.assertNotEqual(first["batch_digest"],second["batch_digest"])
+            result=scheduler.discard_pending(LOCAL_OWNER,cfg["id"],blocked["revision"],first["batch_digest"])
+            self.assertEqual(result["authors"][0]["error_code"],"operator_discarded_pending")
+            self.assertEqual(result["authors"][1]["batch_digest"],second["batch_digest"])
+            self.assertEqual(len(list(i.work.iterdir())),1)
+            # Checkpoints and transfers omit connector scratch files.
+            from docsrc.core.checkpoint import create
+            from docsrc.core.collection_transfer import plan_transfer
+            with self.assertRaisesRegex(Conflict,"unfinished connector batch"):
+                create(lib)
+            self.assertFalse(plan_transfer(lib,"reference")["can_export"])
+            with self.assertRaises(Conflict):
+                scheduler.discard_pending(LOCAL_OWNER,cfg["id"],result["revision"],first["batch_digest"])
+            Staging(lib).configure_limits(LOCAL_OWNER,"reference",max_items=10,max_bytes=1024*1024)
+            resumed=scheduler.poll(LOCAL_OWNER,cfg["id"],author_url=B)
+            self.assertFalse(resumed["pending_batch"])
+            self.assertTrue(resumed["authors"][1]["last_completed_end"])
+            self.assertEqual(self.calls,[A,B])
 
     def test_research_priority_is_frozen_on_new_archive_and_review_deliveries(self):
         initialize(self.state,self.notes)

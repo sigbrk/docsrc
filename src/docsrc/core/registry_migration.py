@@ -17,8 +17,8 @@ from .filesystem import fsync_dir
 from .installation import Installation, normalized_root, require_migration_ready, writer_lock
 from .schema import SCHEMA, SCHEMA_VERSION, SOURCE_RESEARCH_PRIORITY_COLUMN
 
-SOURCE_VERSIONS = (13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33)
-TARGET_VERSION = 34
+SOURCE_VERSIONS = (13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34)
+TARGET_VERSION = 35
 CAPTURE_LOOKUP_INDEXES = {"versions_capture_url", "delivery_assessments_capture_url"}
 BOOKMARK_OBJECTS = {"library_bookmarks", "library_bookmarks_recent", "consumer_deliveries_event_state"}
 CAPTURE_FORWARD_LINKS_V32 = """CREATE TABLE capture_forwards (
@@ -77,7 +77,12 @@ def _schemas() -> tuple[dict[int, dict], dict]:
         target = _objects(fresh)
     # Reconstruct the exact previous subscription DDL solely for offline
     # upgrades. The ordinary runtime has one subscription table and contract.
-    v33 = dict(target)
+    v34 = dict(target)
+    del v34["connector_ready_source"]
+    kind,table,sql = v34["connector_batches"]
+    v34["connector_batches"] = kind,table,sql.replace("instance_id TEXT NOT NULL","instance_id TEXT PRIMARY KEY").replace(
+        "work_id TEXT NOT NULL PRIMARY KEY","work_id TEXT NOT NULL UNIQUE")
+    v33 = dict(v34)
     kind, table, sql = target["sources"]
     v33["sources"] = kind, table, sql.replace(", "+SOURCE_RESEARCH_PRIORITY_COLUMN,"")
     v32 = {name: obj for name, obj in v33.items() if name not in CAPTURE_LOOKUP_INDEXES}
@@ -144,7 +149,7 @@ def _schemas() -> tuple[dict[int, dict], dict]:
     sql = sql.replace("role IN ('capture','reader') AND collection IS NOT NULL",
                       "role='capture' AND collection IS NOT NULL")
     old["service_credentials"] = kind, table, sql
-    return {13: old, 15: v15, 16: v16, 17: v17, 18: v18, 19: v19, 20: v20, 21: v21, 22: v22, 23: v23, 24: v24, 25: v25, 26: v26, 27: v27, 28: v28, 29: v29, 30: v30, 31: v31, 32: v32, 33: v33}, target
+    return {13: old, 15: v15, 16: v16, 17: v17, 18: v18, 19: v19, 20: v20, 21: v21, 22: v22, 23: v23, 24: v24, 25: v25, 26: v26, 27: v27, 28: v28, 29: v29, 30: v30, 31: v31, 32: v32, 33: v33, 34: v34}, target
 
 
 def _check(db: sqlite3.Connection) -> None:
@@ -197,7 +202,7 @@ def _quiescent(db: sqlite3.Connection, version: int) -> None:
          "unfinished review action"),
         ("review_requests WHERE status='pending'", "unfinished review request"),
         ("deletion_operations WHERE status='pending'", "unfinished deletion"),
-        ("connector_batches", "unfinished connector batch"),
+        ("connector_batches WHERE state<>'ready'" if version>=33 else "connector_batches", "unfinished connector batch"),
         ("collection_transfers WHERE state IN ('frozen','incoming')", "unfinished collection transfer"),
     )
     if version >= 15:
@@ -574,6 +579,28 @@ def _merge_capture_delivery_links(db: sqlite3.Connection, version: int, target: 
     db.execute("DROP TABLE capture_upgrade")
 
 
+def _ready_schedules(db: sqlite3.Connection) -> list[tuple[str,str]]:
+    """Single-batch registries used only the retained source's retry time as the connector due time."""
+    from datetime import datetime
+    from docsrc.connectors.base import ScheduleDefinition
+    from docsrc.connectors import watch_schedule as ws
+
+    updates=[]
+    for instance,raw,due,counts,source in db.execute("""SELECT b.instance_id,i.definition,r.due_at,r.counts,
+            json_extract(b.plan,'$.author') FROM connector_batches b
+            JOIN connector_instances i ON i.id=b.instance_id JOIN connector_runtime r ON r.instance_id=b.instance_id"""):
+        definition=ScheduleDefinition.model_validate_json(raw)
+        if definition.kind in ws.WATCH_KINDS:
+            config=ws.settings(definition)
+            accounts,selected=ws.states({"counts":counts},config)
+            if not source or source!=selected:
+                raise IntegrityError("retained connector page does not match the selected source")
+            earliest=ws.schedule_due(config,accounts,datetime.fromisoformat(due),pending={source})
+            if earliest<due:
+                updates.append((earliest,instance))
+    return updates
+
+
 def migrate(state: Path, *, apply: bool = False) -> dict:
     state = normalized_root(state)
     try:
@@ -607,7 +634,11 @@ def _migrate(db: sqlite3.Connection, state: Path, path: Path, *,
     version = db.execute("PRAGMA user_version").fetchone()[0]
     if version not in (*SOURCE_VERSIONS, TARGET_VERSION):
         raise CoreError(f"unsupported registry migration: v{version} to v{TARGET_VERSION}; supported versions: {SOURCE_VERSIONS}")
-    if _objects(db) != (target if version == TARGET_VERSION else old[version]):
+    # Main and the polling branch both shipped a v34, with different
+    # changes to v33. Only the two exact historical schemas are accepted.
+    actual=_objects(db)
+    polling_v34=version==34 and actual=={**target,"sources":old[33]["sources"]}
+    if not polling_v34 and actual != (target if version == TARGET_VERSION else old[version]):
         raise IntegrityError("registry schema does not match the expected version; refusing migration")
     row = db.execute("SELECT id,library,bound FROM installation WHERE singleton=1").fetchone()
     if row is None or not row[2]:
@@ -621,6 +652,9 @@ def _migrate(db: sqlite3.Connection, state: Path, path: Path, *,
         return {**report, "status": "up_to_date"}
     _check(db)
     _quiescent(db, version)
+    add_priority=version<34 or polling_v34
+    upgrade_batches=not polling_v34
+    ready_schedules=_ready_schedules(db) if version>=33 and upgrade_batches else []
     tables = _tables(db)
     data_digest = _data_digest(db, tables)
     unaffected={name:info for name,info in tables.items() if name not in DELIVERY_RESHAPED|{"connector_items"}}
@@ -675,7 +709,10 @@ def _migrate(db: sqlite3.Connection, state: Path, path: Path, *,
         report["changes"].append("move delivery links into capture requests and remove the capture_forwards table")
     if version < 33:
         report["changes"].append("index document URLs for capture status lookup")
-    report["changes"].append("add Standard research priority to monitored sources without rewriting delivery events")
+    if add_priority:
+        report["changes"].append("add Standard research priority to monitored sources without rewriting delivery events")
+    if upgrade_batches:
+        report["changes"].append("isolate retained connector batches by watched source")
     outstanding=db.execute("SELECT count(*) FROM consumer_deliveries WHERE state='leased'").fetchone()[0] if version<23 else 0
     if outstanding:
         report["changes"].append("return outstanding consumer leases to the pending queue without changing subscriptions")
@@ -728,11 +765,21 @@ def _migrate(db: sqlite3.Connection, state: Path, path: Path, *,
             if (version < 33 and name in CAPTURE_LOOKUP_INDEXES or version < 32 and name in BOOKMARK_OBJECTS
                     or version < 31 and name.startswith("delivery_waiting")):
                 db.execute(sql)
+        if upgrade_batches:
+            # Ready batches already bind their source in the frozen plan.
+            # Keep the exact rowids, inputs, scratch identities and digests.
+            db.execute("ALTER TABLE connector_batches RENAME TO connector_batches_v33")
+            db.execute(target["connector_batches"][2])
+            db.execute("INSERT INTO connector_batches(rowid,instance_id,work_id,state,plan,size) SELECT rowid,* FROM connector_batches_v33")
+            db.execute("DROP TABLE connector_batches_v33")
+            db.execute(target["connector_ready_source"][2])
         if _data_digest(db, preserved_tables) != preserved_digest:
             raise IntegrityError("additive registry migration changed existing records")
+        db.executemany("UPDATE connector_runtime SET due_at=? WHERE instance_id=?",ready_schedules)
         if version < 33:
             _merge_capture_delivery_links(db,version,target)
-        db.execute("ALTER TABLE sources ADD COLUMN "+SOURCE_RESEARCH_PRIORITY_COLUMN)
+        if add_priority:
+            db.execute("ALTER TABLE sources ADD COLUMN "+SOURCE_RESEARCH_PRIORITY_COLUMN)
         # A retained transient was already explicitly approved for delivery.
         # The audit excerpt alone never creates a hold or reconstructs payloads.
         if version < 31:

@@ -12,6 +12,9 @@ from typing import Callable, Any
 @dataclass(frozen=True)
 class IO:
     work: Callable[[],Any]
+    # Only pure, discardable reads can opt into a writer-side timeout.
+    # A timed-out thread may still be running after its result is fenced.
+    deadline: float | None = None
 
 
 def run_inline(steps):

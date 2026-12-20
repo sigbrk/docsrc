@@ -533,6 +533,21 @@ class TimelineTest(unittest.TestCase):
             self.assertEqual(scheduler.due(),[])
             self.assertTrue(all(a["last_completed_end"] for a in result[0]["authors"]))
 
+    def test_discovery_reserves_shared_spacing_before_transport_starts(self):
+        with open_installation(self.state) as (i,db):
+            create_collection(db,"finance",library=i.library)
+            owner=local_installation_actor(db)
+            scheduler=Scheduler(Library(i,db),get=lambda *_:page(),clock=lambda:NOW)
+            definition=ScheduleDefinition(kind="twitter",settings={"accounts":[{"author_url":"https://x.com/fixture"}]})
+            for collection in ("reference","finance"):
+                scheduler.configure(owner,definition.model_copy(update={"collection":collection}))
+            steps=scheduler.poll_steps(owner,"reference-twitter")
+            work=next(steps)
+            self.assertEqual(scheduler.poll(owner,"finance-twitter")["deferred_reason"],"provider_pacing")
+            with self.assertRaises(StopIteration) as finished:
+                steps.send(work.work())
+            self.assertIsNone(finished.exception.value["error_code"])
+
     def test_scheduler_multi_account_per_collection_and_restart(self):
         current=[NOW]
         recent=NOW-timedelta(minutes=1)
@@ -668,6 +683,50 @@ class TimelineTest(unittest.TestCase):
             self.assertIsNotNone(next(a for a in completed["authors"] if a["author_url"]=="https://x.com/fixture")["last_completed_end"])
             self.assertEqual(completed["revision"],status["revision"])
 
+    def test_retained_page_does_not_block_healthy_author_or_advance_failed_window(self):
+        now=NOW
+        calls=[]
+        def fetch(url,*_):
+            name=urlsplit(url).path.split("/")[-2]
+            calls.append(name)
+            return page(node(41 if name=="first" else 42,name))
+        with open_installation(self.state) as (i,db):
+            scheduler=Scheduler(Library(i,db),clock=lambda:now,get=fetch)
+            item=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
+                settings={"default_media":"none","accounts":[{"author_url":"https://x.com/"+name,
+                    "include_thread":False} for name in ("first","second")]}))
+            scheduler.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+            now+=timedelta(minutes=10)
+            with patch.object(Staging,"stage",side_effect=CoreError("sensitive failure")):
+                blocked=scheduler.run_due(LOCAL_OWNER)[0]
+            self.assertEqual(blocked["error_code"],"admission_blocked")
+            self.assertNotIn("sensitive failure",json.dumps(blocked))
+            self.assertFalse(scheduler.due())
+            now+=timedelta(seconds=DEFAULT_PAGE_GAP_SECONDS)
+            healthy=scheduler.run_due(LOCAL_OWNER)[0]
+            self.assertEqual(calls,["first","second"])
+            self.assertIsNone(healthy["error_code"])
+            self.assertEqual(healthy["batch_digest"],blocked["batch_digest"])
+            first,second=healthy["authors"]
+            self.assertTrue(first["pending_batch"])
+            self.assertIsNone(first["last_completed_end"])
+            self.assertEqual(first["window_end"],blocked["authors"][0]["window_end"])
+            self.assertFalse(second["pending_batch"])
+            self.assertTrue(second["last_completed_end"])
+            self.assertEqual(healthy["intake_progress"],{"discovered":2,"settled":1,"pending":1})
+            self.assertTrue(scheduler.archives.live_busy(item["id"],first["author_url"],now))
+            self.assertFalse(scheduler.archives.live_busy(item["id"],second["author_url"],now))
+        with open_installation(self.state) as (i,db):
+            scheduler=Scheduler(Library(i,db),clock=lambda:now,get=fetch)
+            now=datetime.fromisoformat(first["due_at"])
+            resumed=scheduler.run_due(LOCAL_OWNER)[0]
+            self.assertFalse(resumed["pending_batch"])
+            self.assertEqual(resumed["authors"][0]["last_completed_end"],first["window_end"])
+            self.assertEqual(resumed["intake_progress"]["settled"],2)
+            self.assertEqual(resumed["provider_next_at"],now.isoformat(timespec="microseconds"))
+            self.assertEqual(calls,["first","second"])
+            self.assertEqual(list(i.work.iterdir()),[])
+
     def test_append_author_with_retained_batch_preserves_frozen_retry(self):
         from unittest.mock import patch
         current=[NOW]
@@ -692,7 +751,7 @@ class TimelineTest(unittest.TestCase):
                 (original["id"],)).fetchone()),tuple(frozen))
             row=scheduler._row(original["id"])
             self.assertEqual(json.loads(row["counts"])["author_schedule"]["https://x.com/fixture"],old_state)
-            self.assertEqual(row["due_at"],old_state["due_at"])
+            self.assertEqual(row["due_at"],added["authors"][1]["due_at"])
             # Simulate a crash after a pure addition was durably queued,
             # before the scheduler applied it, even while paused.
             definition=added["definition"]

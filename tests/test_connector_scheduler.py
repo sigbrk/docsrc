@@ -276,6 +276,7 @@ class SchedulerTest(unittest.TestCase):
             Staging(lib).configure_limits(LOCAL_OWNER,"reference",max_items=1,max_bytes=1024*1024,overflow="reject")
             result=scheduler.poll(LOCAL_OWNER,"reference-fixture")
             self.assertEqual(result["error_code"],"admission_blocked")
+            self.assertIn("staging capacity exceeded",result["last_poll_error"]["detail"])
             self.assertTrue(result["pending_batch"])
             from docsrc.core.overview import connector_activity
             lifetime=connector_activity(lib,LOCAL_OWNER,"reference",days="lifetime",now=self.now)
@@ -508,6 +509,73 @@ class SchedulerTest(unittest.TestCase):
             following=scheduler.poll(LOCAL_OWNER,original["id"])
             self.assertEqual(following["counts"],{"replayed":0,"saved":1})
 
+    def test_busy_dashboard_queue_cannot_starve_recurring_work(self):
+        from docsrc.server.runtime import WriterDispatch
+        dispatch=WriterDispatch()
+        try:
+            for _ in range(8):
+                dispatch.submit(lambda:None)
+            poll=dispatch.submit(lambda:True,network=True,lane="recurring")
+            for _ in range(2):
+                dispatch.run_one()
+            self.assertTrue(poll.result(timeout=0))
+        finally:
+            dispatch.close()
+
+    def test_overdue_provider_read_releases_lane_and_fences_late_result(self):
+        from threading import Event
+        from docsrc.server.runtime import WriterDispatch
+        from docsrc.core.io_steps import IO
+        started=Event()
+        release=Event()
+        def blocked(config,context):
+            started.set()
+            release.wait(10)
+            return PollResult((discovery(context),),{"late":True},"complete_window")
+        def blocked_capture():
+            yield IO(lambda:release.wait(10))
+        with open_installation(self.state) as (i,db):
+            scheduler=self.scheduler(Library(i,db),FixtureAdapter(blocked),get=lambda *_:FEED)
+            for definition in (self.fixture(),ScheduleDefinition(kind="rss",initial_mode="available",
+                    settings={"endpoint":"https://example.org/feed"})):
+                item=scheduler.configure(LOCAL_OWNER,definition)
+                scheduler.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+            dispatch=WriterDispatch(db)
+            def automatic():
+                return dispatch.submit(lambda:scheduler.run_due_steps(LOCAL_OWNER,mutate=dispatch.mutate),
+                                       network=True,lane="recurring")
+            try:
+                capture=dispatch.submit(blocked_capture,network=True,lane="capture")
+                dispatch.run_one()
+                poll=automatic()
+                dispatch.run_one()
+                self.assertTrue(started.wait(2))
+                self.now+=timedelta(seconds=601)
+                with patch("docsrc.server.runtime.time.monotonic",return_value=time.monotonic()+601):
+                    dispatch.run_one()
+                self.assertEqual(poll.result(timeout=0)[0]["error_code"],"network_timeout")
+                healthy=automatic()
+                deadline=time.monotonic()+5
+                while not healthy.done() and time.monotonic()<deadline:
+                    if not dispatch.run_one():
+                        time.sleep(.01)
+                result=healthy.result(timeout=0)[0]
+                self.assertEqual(result["id"],"reference-rss")
+                self.assertIsNone(result["error_code"])
+                self.assertFalse(capture.done())
+                release.set()
+                dispatch.draining.result(timeout=2)
+                dispatch.run_one()
+                self.assertIsNone(dispatch.draining)
+                row=scheduler._row("reference-fixture")
+                self.assertIsNone(row["cursor"])
+                self.assertIsNone(row["lease_until"])
+                self.assertEqual(row["failure_count"],1)
+                self.assertEqual(row["error_code"],"network_timeout")
+            finally:
+                release.set()
+                dispatch.close()
+
     def test_writer_accepts_configuration_while_poll_io_is_stalled(self):
         from threading import Event
         from docsrc.server.http import Handler
@@ -680,6 +748,29 @@ class SchedulerTest(unittest.TestCase):
             self.assertIsNone(result["lease_until"])
             self.assertFalse(result["enabled"])
             self.assertEqual(result["definition"]["interval_seconds"],900)
+
+    def test_invalid_queued_edit_is_isolated_and_retried(self):
+        with open_installation(self.state) as (i,db):
+            scheduler=self.scheduler(Library(i,db),FixtureAdapter(),get=lambda *_:FEED)
+            item=scheduler.configure(LOCAL_OWNER,self.fixture())
+            lease=scheduler._claim(LOCAL_OWNER,item["id"],item["revision"])
+            scheduler.configure(LOCAL_OWNER,self.fixture(interval_seconds=900),expected_revision=item["revision"])
+            healthy=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="rss",initial_mode="available",
+                settings={"endpoint":"https://example.org/feed"}))
+            scheduler.control(LOCAL_OWNER,healthy["id"],healthy["revision"],enabled=True)
+            self.now=lease.deadline+timedelta(seconds=1)
+            with patch.dict(scheduler.registry,{"fixture":None}):
+                failed,success=scheduler.run_due(LOCAL_OWNER)
+                self.assertEqual(failed["error_code"],"scheduler_configuration")
+                self.assertEqual(success["id"],healthy["id"])
+                self.assertIsNone(success["error_code"])
+                self.assertEqual(scheduler.run_due(LOCAL_OWNER),[])
+            self.now+=timedelta(seconds=30)
+            self.assertEqual(scheduler.run_due(LOCAL_OWNER),[])
+            recovered=scheduler.list(LOCAL_OWNER)[0]
+            self.assertIsNone(recovered["pending_configuration"])
+            self.assertIsNone(recovered["scheduler_error"])
+            self.assertEqual(recovered["definition"]["interval_seconds"],900)
 
     def test_changed_immutable_revision_rejected_and_retry_delay(self):
         adapter=FixtureAdapter()
@@ -929,6 +1020,48 @@ class SchedulerTest(unittest.TestCase):
             core.configure(LOCAL_OWNER,self.fixture())
             self.assertEqual(core.poll(LOCAL_OWNER,"reference-fixture")["counts"],{"replayed":0,"staged":1})
             self.assertEqual(len(lib.list(LOCAL_OWNER)),1)
+
+    def test_preclaim_failure_backs_off_without_starving_another_connector(self):
+        adapter=FixtureAdapter()
+        with open_installation(self.state) as (i,db):
+            scheduler=self.scheduler(Library(i,db),adapter,get=lambda *_:FEED)
+            for definition in (self.fixture(),ScheduleDefinition(kind="rss",initial_mode="available",
+                    settings={"endpoint":"https://example.org/feed"})):
+                item=scheduler.configure(LOCAL_OWNER,definition)
+                scheduler.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+            self.assertEqual(scheduler.due(limit=2),["reference-fixture","reference-rss"])
+            with patch.object(adapter,"identity_scope",return_value="different"):
+                failure=scheduler.run_due(LOCAL_OWNER)[0]
+            self.assertEqual(failure["error_code"],"scheduler_validation")
+            self.assertEqual(failure["scheduler_error"]["phase"],"preparation")
+            self.assertEqual(scheduler.due(),["reference-rss"])
+        with open_installation(self.state) as (i,db):
+            scheduler=self.scheduler(Library(i,db),adapter,get=lambda *_:FEED)
+            first=scheduler.list(LOCAL_OWNER)[0]
+            self.assertEqual(first["scheduler_error"],failure["scheduler_error"])
+            self.assertIsNone(first["last_attempt"])
+            self.assertIsNone(first["window_begin"])
+            healthy=scheduler.run_due(LOCAL_OWNER)[0]
+            self.assertEqual(healthy["id"],"reference-rss")
+            self.assertIsNone(healthy["error_code"])
+            self.now+=timedelta(seconds=30)
+            recovered=scheduler.run_due(LOCAL_OWNER)[0]
+            self.assertIsNone(recovered["scheduler_error"])
+            self.assertEqual(recovered["last_poll_error"]["code"],"scheduler_validation")
+            self.assertEqual(len(adapter.calls),1)
+
+    def test_selection_error_does_not_abort_scan_or_leak_details(self):
+        with open_installation(self.state) as (i,db):
+            scheduler=self.scheduler(Library(i,db),FixtureAdapter())
+            for definition in (self.fixture(),ScheduleDefinition(kind="rss",settings={"endpoint":"https://example.org/feed"})):
+                item=scheduler.configure(LOCAL_OWNER,definition)
+                scheduler.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+            with patch.object(scheduler,"_watch_state",side_effect=ValueError("secret-input")):
+                results=scheduler.run_due(LOCAL_OWNER)
+            self.assertEqual([r["id"] for r in results],["reference-rss","reference-fixture"])
+            self.assertEqual(results[0]["scheduler_error"]["phase"],"selection")
+            self.assertNotIn("secret-input",scheduler._row("reference-rss")["counts"])
+            self.assertEqual(scheduler.due(),[])
 
     def test_cli_run_once_and_service_timer_share_scheduler(self):
         # Inject a reviewed in-process fixture adapter into the static registry

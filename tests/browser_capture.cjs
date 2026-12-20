@@ -2536,24 +2536,22 @@ async function assertArchiveHttpInspector(page,publication){
         assert.equal(input.generation,corrected.generation);
         swept.push(input.author_url);
         const first=input.author_url==="https://x.com/Fixture";
-        const error=!first||blockSweep?"http_503":null;
+        const error=blockSweep?(first?"admission_blocked":null):!first?"http_503":null;
         const continuation=first&&swept.length===1&&!blockSweep;
         health={...health,error_code:error,pending_batch:blockSweep,
           coverage:continuation?"continuation":"provider_window",
           authors:health.authors.map(a=>a.author_url===input.author_url?
-            {...a,error_code:error,pending_batch:blockSweep}:a)};
+            {...a,error_code:error,pending_batch:blockSweep&&first}:a)};
         await route.fulfill({status:200,contentType:"application/json",body:JSON.stringify(health)});
       });
       await twitterRow.getByRole("button",{name:"Run once",exact:true}).click();
       await page.locator("#status").filter({hasText:"Watch-list poll: 2/2 authors attempted · 1 completed · 1 failed · 0 with more pages"}).waitFor();
       assert.deepEqual(swept,["https://x.com/Fixture","https://x.com/second","https://x.com/Fixture"]);
-      // A frozen pending batch blocks further discovery, never a false
-      // success report for the remaining authors.
+      // Retained pages do not block the remaining authors.
       swept.length=0;blockSweep=true;
       await twitterRow.getByRole("button",{name:"Run once",exact:true}).click();
-      await page.locator("#status").filter({hasText:"1/2 authors attempted · 0 completed · 1 failed"}).waitFor();
-      assert.deepEqual(swept,["https://x.com/Fixture"]);
-      assert.ok((await page.locator("#status").textContent()).includes("Pending batch must be settled"));
+      await page.locator("#status").filter({hasText:"2/2 authors attempted · 1 completed · 1 failed"}).waitFor();
+      assert.deepEqual(swept,["https://x.com/Fixture","https://x.com/second"]);
       await twitterRow.getByRole("button",{name:"Run once",exact:true}).and(page.locator(":enabled")).waitFor();
     }finally{
       finishFirstPoll();

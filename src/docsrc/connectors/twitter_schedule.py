@@ -91,7 +91,7 @@ def provider_timing(db,now: datetime) -> tuple[str,str|None]:
     result=current
     pause=None
     gap=provider_pacing(db).page_gap_seconds
-    for row in db.execute("""SELECT r.counts,r.last_attempt FROM connector_runtime r
+    for row in db.execute("""SELECT r.counts FROM connector_runtime r
         JOIN connector_instances i ON i.id=r.instance_id WHERE json_extract(i.definition,'$.kind')='twitter'"""):
         root=json.loads(row["counts"])
         for value in (root.get("provider_next_at"),root.get("provider_pause_until")):
@@ -100,8 +100,10 @@ def provider_timing(db,now: datetime) -> tuple[str,str|None]:
         until=root.get("provider_pause_until")
         if until and until>current:
             pause=max(pause or until,until)
-        if row["last_attempt"]:
-            result=max(result,stamp(datetime.fromisoformat(row["last_attempt"])+timedelta(seconds=gap)))
+        # Reapply a changed gap to the last real request. Claiming a
+        # retained page for local admission must not consume another slot.
+        if root.get("provider_request_at"):
+            result=max(result,stamp(datetime.fromisoformat(root["provider_request_at"])+timedelta(seconds=gap)))
     shared=db.execute("SELECT pause_until FROM archive_provider_quota WHERE provider='twitter'").fetchone()
     if shared and shared[0] and shared[0]>current:
         pause=max(pause or shared[0],shared[0])
@@ -114,6 +116,7 @@ def note_request(db, instance_id: str, now: datetime, *, live: bool=False) -> No
     """Persist a shared provider pacing reservation in the caller's transaction."""
     row=db.execute("SELECT counts FROM connector_runtime WHERE instance_id=?",(instance_id,)).fetchone()
     root=json.loads(row["counts"])
+    root["provider_request_at"]=stamp(now)
     root["provider_next_at"]=stamp(now+timedelta(seconds=provider_pacing(db).page_gap_seconds))
     if live:
         window=root["window"]

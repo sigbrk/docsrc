@@ -228,7 +228,7 @@ def _linked_connector_inputs(library: Library, collection: str, identities: set[
     matches=[]
     for row in library.db.execute("""SELECT b.*,i.generation FROM connector_batches b
             JOIN connector_instances i ON i.id=b.instance_id
-            WHERE i.collection=? AND b.state='ready' ORDER BY b.instance_id""",(collection,)):
+            WHERE i.collection=? AND b.state='ready' ORDER BY b.instance_id,b.work_id""",(collection,)):
         entries=json.loads(row["plan"])["items"]
         principal="connector-"+row["generation"]
         linked=[]
@@ -532,8 +532,8 @@ def _prune_connector_inputs(db, collection: str, plan: dict) -> None:
         path="work/"+batch["work_id"]+"/"
         removed_bytes=sum(e["size"] for e in plan["files"] if e["root"]=="state"
                           and e["action"]=="delete" and e["path"].startswith(path))
-        db.execute("UPDATE connector_batches SET plan=?,size=size-? WHERE instance_id=?",
-                   (_json(page),removed_bytes,batch["instance_id"]))
+        db.execute("UPDATE connector_batches SET plan=?,size=size-? WHERE work_id=?",
+                   (_json(page),removed_bytes,batch["work_id"]))
 
 
 def _batch_plans(library: Library, actor: Actor, selection: tuple[tuple[str,str],...],
