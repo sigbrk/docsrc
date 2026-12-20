@@ -80,7 +80,7 @@ def parser() -> argparse.ArgumentParser:
     source_separate = source_actions.add_parser("separate", help="move an endpoint into a new source")
     source_separate.add_argument("id")
     source_separate.add_argument("--revision", required=True, type=int)
-    source_separate.add_argument("platform", choices=("twitter","youtube","rss","substack","pubmed"))
+    source_separate.add_argument("platform", choices=("twitter","youtube","rss","substack","pubmed","reddit"))
     source_separate.add_argument("locator")
     from . import semantic_cli
     semantic_cli.configure(commands.add_parser("index", help="semantic indexing and native Obsidian tags"), filters)

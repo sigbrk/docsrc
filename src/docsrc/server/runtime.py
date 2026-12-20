@@ -37,38 +37,39 @@ from .source_profiles import SourceProfileCache
 
 
 class WriterDispatch:
-    """One bounded I/O lane, one mutation thread, no shared SQLite connection.
+    """Bounded I/O lanes sharing one mutation thread.
 
-    A workflow runs on the writer until it yields an IO callable. Only that
-    callable runs on the worker; the continuation resumes on the writer.
-    Local HTTP mutations that do not need the I/O lane remain responsive.
+    Polls and classifier batches reserve their own slots so a slow provider
+    cannot exhaust dashboard request capacity. Only an IO callable runs off
+    the writer; reservations and continuations use the same SQLite connection.
     """
     def __init__(self,db=None):
         self.queue=Queue()
-        self.network_queue=Queue()
+        self.network_queues={lane:Queue() for lane in ("interactive","poll","classification","recurring")}
         self.bookkeeping=Queue()
         self.guard=Lock()
         self.closed=False
         self.owner=get_ident()
         self.db=db
-        self.active=None
-        self.executor=ThreadPoolExecutor(max_workers=1,thread_name_prefix="docsrc-io")
+        self.active={}
+        self.executor=ThreadPoolExecutor(max_workers=len(self.network_queues),thread_name_prefix="docsrc-io")
 
-    def submit(self,work,*,network=False):
+    def submit(self,work,*,network=False,lane="interactive"):
         future=Future()
+        queue=self.network_queues[lane] if network else self.queue
         with self.guard:
             if self.closed:
                 raise Conflict("service stopping")
-            if self.queue.qsize()+self.network_queue.qsize()>=8:
+            if queue.qsize()>=8:
                 raise Conflict("writer queue busy")
-            (self.network_queue if network else self.queue).put_nowait((work,future))
+            queue.put_nowait((work,future))
         return future
 
-    def call(self,work,*,network=False):
-        return self.submit(work,network=network).result()
+    def call(self,work,*,network=False,lane="interactive"):
+        return self.submit(work,network=network,lane=lane).result()
 
     def mutate(self,work):
-        """Short, fenced bookkeeping requested by the single discovery worker."""
+        """Short, fenced bookkeeping requested by an I/O worker."""
         if get_ident()==self.owner:
             return work()
         future=Future()
@@ -78,7 +79,7 @@ class WriterDispatch:
             self.bookkeeping.put_nowait((work,future))
         return future.result()
 
-    def _advance(self,steps,reply,*,network,completed=None):
+    def _advance(self,steps,reply,*,lane,completed=None):
         try:
             if completed is None:
                 pending=next(steps)
@@ -89,22 +90,22 @@ class WriterDispatch:
                     pending=steps.throw(exc)
                 else:
                     pending=steps.send(value)
-            if not network or self.active is not None or not isinstance(pending,IO):
+            if lane is None or lane in self.active or not isinstance(pending,IO):
                 raise RuntimeError("unexpected I/O suspension")
             if self.db is not None and self.db.in_transaction:
                 raise RuntimeError("cannot suspend an open mutation transaction")
-            self.active=(steps,reply,self.executor.submit(copy_context().run,pending.work))
+            self.active[lane]=(steps,reply,self.executor.submit(copy_context().run,pending.work))
         except StopIteration as done:
             reply.set_result(done.value)
         except BaseException as exc:
             steps.close()
             reply.set_exception(exc)
 
-    def _start(self,work,reply,*,network):
+    def _start(self,work,reply,*,lane=None):
         try:
             value=work()
             if isinstance(value,GeneratorType):
-                self._advance(value,reply,network=network)
+                self._advance(value,reply,lane=lane)
             else:
                 reply.set_result(value)
         except BaseException as exc:
@@ -116,42 +117,46 @@ class WriterDispatch:
         except Empty:
             pass
         else:
-            self._start(work,reply,network=False)
-            return True
-        if self.active is not None and self.active[2].done():
-            steps,reply,completed=self.active
-            self.active=None
-            self._advance(steps,reply,network=True,completed=completed)
+            self._start(work,reply)
             return True
         try:
             work,reply=self.queue.get_nowait()
         except Empty:
-            if self.active is not None:
-                return False
-            try:
-                work,reply=self.network_queue.get_nowait()
-            except Empty:
-                return False
-            self._start(work,reply,network=True)
+            pass
         else:
-            self._start(work,reply,network=False)
-        return True
+            self._start(work,reply)
+            return True
+        for lane,queue in self.network_queues.items():
+            active=self.active.get(lane)
+            if active is not None:
+                steps,reply,completed=active
+                if completed.done():
+                    del self.active[lane]
+                    self._advance(steps,reply,lane=lane,completed=completed)
+                    return True
+                continue
+            try:
+                work,reply=queue.get_nowait()
+            except Empty:
+                continue
+            self._start(work,reply,lane=lane)
+            return True
+        return False
 
     def close(self):
         with self.guard:
             self.closed=True
-            for queue in (self.queue,self.network_queue,self.bookkeeping):
+            for queue in (self.queue,self.bookkeeping,*self.network_queues.values()):
                 while True:
                     try:
                         _,future=queue.get_nowait()
                     except Empty:
                         break
                     future.set_exception(Conflict("service stopping"))
-        if self.active is not None:
-            steps,reply,_=self.active
-            self.active=None
+        for steps,reply,_ in self.active.values():
             steps.close()
             reply.set_exception(Conflict("service stopping; inspect interrupted operation"))
+        self.active.clear()
         # Do not release the installation lock while a producer is still
         # running. Workers cannot commit after the writer closes its queue.
         self.executor.shutdown(wait=True,cancel_futures=True)
@@ -306,7 +311,7 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
                     # cwd and output redirection. Do not run it concurrently
                     # with a producer; its committed metadata reads still use
                     # the independent read-snapshot path.
-                    if dispatch.active is None:
+                    if not dispatch.active:
                         for key,_ in selector.select(0 if worked else 0.05):
                             if stop:
                                 break
@@ -325,7 +330,7 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
                         next_poll=now+1
                     if recurring_job is None and now>=next_poll:
                         try:
-                            recurring_job=dispatch.submit(recurring,network=True)
+                            recurring_job=dispatch.submit(recurring,network=True,lane="recurring")
                         except Conflict:
                             next_poll=now+1
                     if now>=next_semantic:

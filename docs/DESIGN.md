@@ -233,6 +233,8 @@ Use the same source-independent manifest/ownership mechanism for every document 
 
 A new Save in the Firefox popup or dashboard Capture page can re-admit the same item once its deletion has completed. The capture's collection and original submit and receipt times fence retries. The previous document and capture receipt stay deleted.
 
+Library deletion can proceed during provider I/O or with a saved connector page pending. The deletion plan includes exact matching inputs in ready connector pages and verifies exclusive or shared ownership of their files. Confirmation removes matching content, revokes its request IDs, and preserves the page cursor and unrelated inputs. A resumed poll records the removed revisions as suppressed.
+
 Plan and report deletion of personal files visible in Obsidian if those files are managed; no independent Obsidian subsystem. Do not promise forensic erasure of WAL, SSD remnants, old backups, external consumer/publication copies, Git history or sync peers. Those require their own retention/withdrawal process. Backup restoration must reconcile later deletions and external ACKs before resuming.
 
 ## 8. Dashboard is a first-class server function

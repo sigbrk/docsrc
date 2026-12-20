@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from urllib.error import HTTPError
 from unittest.mock import patch
 from uuid import UUID
 
@@ -610,6 +611,78 @@ class CollectionSplitTest(unittest.TestCase):
         with open_read_snapshot(self.state) as (installation, db):
             self.assertTrue((installation.library / note.markdown_path).is_file())
             self.assertFalse(db.execute("SELECT 1 FROM collection_transfers").fetchone())
+
+    def test_uuid_server_split_substack_reads_the_activated_installations_cookie(self):
+        from docsrc.acquisition.substack import COOKIES_ENV
+        from docsrc.core.status import operations
+
+        endpoint = "https://fixture.substack.com"
+        def install_cookie(state, session):
+            cookies = state / "cookies"
+            cookies.mkdir(mode=0o700)
+            site = cookies / "substack.com"
+            site.mkdir(mode=0o700)
+            path = site / "substack.com.cookie"
+            path.write_text(f"substack.sid={session}")
+            path.chmod(0o600)
+
+        install_cookie(self.state, "source-session-fixture")
+        with open_installation(self.state) as (installation, db):
+            library = Library(installation, db)
+            self._save(library, "fixture")
+            scheduler = Scheduler(library, clock=lambda: NOW)
+            view = scheduler.configure(LOCAL_OWNER, ScheduleDefinition(kind="substack", settings={"feeds": [
+                {"endpoint": endpoint, "acquisition": "subscriber", "enabled": False},
+            ]}))
+            original = scheduler.archives.control(LOCAL_OWNER, view["id"], endpoint, "archive_start",
+                view["revision"], view["generation"], None, None)["authors"][0]["archive"]
+            plan = preview(library, LOCAL_OWNER, "reference", new_name="Newsletter Server", server_transfer=True)
+        prepared = server_transfer.prepare(self.state, "reference", confirmed=plan["digest"],
+                                           workspace_id=plan["workspace"], new_name="Newsletter Server")
+        target = self.root / "server" / "docsrc"
+        target.parent.mkdir()
+        received = import_transfer(Path(prepared["bundle"]), target)
+        target_state = Path(received["state"])
+        self.assertFalse((target_state / "cookies").exists())
+        install_cookie(target_state, "server-session-fixture")
+        approval = server_transfer.commit(self.state, prepared["workspace"], received["handoff"])
+        collection = prepared["collection"]
+        listing = endpoint + "/api/v1/archive?sort=new"
+
+        # Deliberately point the environment at a different installation with
+        # valid credentials. The archive must use the selected imported state.
+        with patch.dict(os.environ, {"DOCSRC_INSTALLATION": str(self.state)}), open_installation(target_state) as (i, db):
+            os.environ.pop(COOKIES_ENV, None)
+            library = Library(i, db)
+            activate_transfer(library, collection, approval)
+            actor = local_collection_actor(db, collection)
+            now = datetime.now(timezone.utc)
+            scheduler = Scheduler(library, clock=lambda: now)
+            view = scheduler.list(actor)[0]
+            self.assertEqual(view["authors"][0]["archive"]["job_id"], original["job_id"])
+            view = scheduler.control(actor, view["id"], view["revision"], enabled=True)
+            rejection = HTTPError(listing, 403, "Forbidden", {}, None)
+            with patch("docsrc.acquisition.substack.fetch", side_effect=rejection) as fetch:
+                view = run_inline(scheduler.archives.run_step(actor))
+                fetch.assert_called_once()
+                self.assertEqual(fetch.call_args.args[0], listing)
+                self.assertEqual(fetch.call_args.kwargs["cookie_header"], "substack.sid=server-session-fixture")
+            failed = view["authors"][0]["archive"]
+            self.assertEqual((failed["status"], failed["last_error"]["code"], failed["last_error"]["phase"]),
+                             ("paused", "substack_session_rejected", "request"))
+            responses = operations(library, actor, collection)["operations"]["http_failures"]
+            self.assertEqual([record["status"] for record in responses], [403])
+            view = scheduler.archives.control(actor, view["id"], endpoint, "archive_resume",
+                view["revision"], view["generation"], failed["revision"], failed["job_id"])
+            now += timedelta(minutes=10)
+            with patch("docsrc.acquisition.substack.fetch",return_value=b'{"posts":[],"nextCursor":null}') as fetch:
+                view = run_inline(scheduler.archives.run_step(actor))
+                fetch.assert_called_once()
+                self.assertEqual(fetch.call_args.kwargs["cookie_header"], "substack.sid=server-session-fixture")
+            completed = view["authors"][0]["archive"]
+            self.assertEqual((completed["job_id"], completed["status"]), (original["job_id"], "completed"))
+            self.assertIsNone(completed["last_error"])
+            self.assertNotIn("server-session-fixture", json.dumps(view))
 
     def test_offline_split_drops_connector_lease_only_from_the_copy(self):
         with open_installation(self.state) as (installation, db):

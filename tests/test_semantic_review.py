@@ -62,6 +62,36 @@ class SemanticReviewTest(unittest.TestCase):
         return review.save_documents(lib,LOCAL_OWNER,C,self.revision(lib) if revision is None else revision,[
             {**{key:item[key] for key in ("document_id","version_id","job_id")},"tags":tags}])
 
+    def test_unrelated_tag_and_document_edits_leave_running_index_batch_valid(self):
+        from docsrc.core.tag_edit import edit_branches
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            self.mode(lib,"automatic")
+            review.seed_topics(lib,LOCAL_OWNER,C,self.revision(lib),["finance","elsewhere"])
+            a=self.save(lib,"a",tags=("manual/old",))
+            self.classify(lib,["finance"])
+            b=self.save(lib,"b",tags=("busy/old",))
+            pending=pipeline.prepare(lib,LOCAL_OWNER,C,Selection(),"codex",max_input_tokens=40000)
+            batch=pending["batch"]
+            self.assertEqual(batch["version_ids"],(b.version_id,))
+            change=edit_branches(lib,LOCAL_OWNER,C,["manual/old"],destination="manual/new",tag_origin="manual")
+            self.assertTrue(change["can_apply"],change)
+            self.assertEqual(edit_branches(lib,LOCAL_OWNER,C,["manual/old"],destination="manual/new",
+                tag_origin="manual",confirm=change["digest"])["status"],"completed")
+            overlap=edit_branches(lib,LOCAL_OWNER,C,["busy/old"],destination="busy/new",tag_origin="manual")
+            self.assertFalse(overlap["can_apply"])
+            row=review.documents(lib,LOCAL_OWNER,C,pending=False)["items"][0]
+            self.assertEqual(row["document_id"],a.document_id)
+            self.edit(lib,row,["elsewhere"])
+            with self.assertRaisesRegex(Conflict,"running taxonomy job"):
+                self.edit(lib,row,["new-topic"])
+            response={"new_topics":[],"documents":[{"version_id":b.version_id,"topics":["finance"],
+                                                     "summary":"Synthetic summary."}]}
+            self.assertEqual(pipeline.complete(lib,LOCAL_OWNER,C,batch["id"],
+                asdict(Inference(response,10,10,None)))["state"],"succeeded")
+            self.assertEqual([r["document_id"] for r in Catalog(lib).rows(
+                LOCAL_OWNER,Selection(tags=("manual/new",)),C)],[a.document_id])
+
     def test_tag_branch_update_and_delete_preserve_other_assignments(self):
         from docsrc.core.tag_edit import edit_branches
         with open_installation(self.state) as (i,db):

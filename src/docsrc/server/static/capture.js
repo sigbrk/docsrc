@@ -1091,7 +1091,8 @@ function connectorFailureDialog(error,record){
   const time=record?.at||error?.at;
   const source=connectorErrorSource(error)||record?.source||record?.host;
   const step=({preparation:"Preparing archive step",request:"Provider request",processing:"Processing response",
-    discovery:"Discovery",admission:"Admission"})[error?.phase];
+    credentials:"Reading the local subscriber session",discovery:"Discovery",admission:"Admission"})[error?.phase];
+  const stoppedLocally=error?.phase==="credentials"||error?.code==="substack_archive_checkpoint_incompatible";
   dialog.setAttribute("aria-label",title);
   append(dialog,"h3",title);
   detailList(dialog,[["Connector",connectorProviderName(record?.kind||error.kind)],
@@ -1101,7 +1102,7 @@ function connectorFailureDialog(error,record){
     ...(archival&&error?.state?[["Archive status",humanLabel(error.state)]]:[]),
     ...(step?[["Step",step]]:[]),
     ...(error?.code?[["Error",connectorDiagnostic(error.code,error.detail)]]:[]),
-    ...(!record?[["HTTP response","Unavailable for this failure"]]:[])]);
+    ...(!record?[["HTTP response",stoppedLocally?"No request was sent":"Unavailable for this failure"]]:[])]);
   if(record)detailList(dialog,[["Request","GET "+(record.host||"")+(record.endpoint||"")],
     ...(record.sort!==undefined?[["Sort",record.sort]]:[]),
     ...(record.continuation!==undefined?[["Page",record.continuation?"Continuation":"First page"]]:[]),
@@ -1134,7 +1135,7 @@ function httpFailuresPanel(panel,records,archiveErrors){
   entries.sort(([a,ae],[b,be])=>(b?.at||be?.at||"").localeCompare(a?.at||ae?.at||""));
   tableRows(group,["When","Connector","Source","Operation","Error"],entries.map(([record,archiveError])=>{
     const time=record?.at||archiveError?.at;
-    const message=record?"HTTP "+record.status:connectorError(archiveError.code);
+    const message=record?"HTTP "+record.status:connectorDiagnostic(archiveError.code,archiveError.detail);
     const action=connectorFailureLine(document.createDocumentFragment(),message,
       archiveError?{...archiveError,scope:"archive"}:null,record);
     return [time?dateStamp(time):null,connectorProviderName(record?.kind||archiveError.kind),
@@ -1364,7 +1365,7 @@ async function switchCollection(value) {
     field("collection-select").value=selectedCollection||"";
     throw Error("Pause reclassification before switching collections.");
   }
-  if(libraryBatchBusy||stageActionBusy){
+  if(libraryBatchBusy||stageBatchCount){
     field("collection-select").value=selectedCollection||"";
     throw Error("Finish the batch operation before switching collections.");
   }
@@ -1531,7 +1532,6 @@ function rememberNavigation() {
 }
 async function showPage(page) {
   if(!selectedCollection)return;
-  if(libraryBatchBusy||stageActionBusy)throw Error("Finish the batch operation before navigating.");
   closeSourceMenu();
   if(activePage==="staging-page"&&page!=="staging-page"){
     ++stageGeneration;stageListBusy=false;resetStagePagination();
@@ -1870,12 +1870,14 @@ let authorSaveBusy=null;
 // X handles are case-insensitive; native YouTube channel IDs are not.
 const authorDraftKey=(item,url)=>item.generation+":"+(item.definition.kind!=="twitter"?(url||""):(url||"").toLowerCase());
 const isFeedKind=kind=>kind==="rss"||kind==="substack";
+const isWatchKind=kind=>["twitter","youtube","reddit","rss","substack"].includes(kind);
 const watchMemberField=kind=>kind==="youtube"?"channels":isFeedKind(kind)?"feeds":"accounts";
-const watchMemberNoun=kind=>kind==="youtube"?"channel":kind==="substack"?"publication":isFeedKind(kind)?"feed":"author";
+const watchMemberNoun=kind=>kind==="youtube"?"channel":kind==="substack"?"publication":isFeedKind(kind)?"feed":kind==="reddit"?"account":"author";
 function sameWatchMember(kind,a,b){
   return !!a&&!!b&&(kind==="youtube"?a.channel_id===b.channel_id:isFeedKind(kind)?a.endpoint===b.endpoint:a.author_url.toLowerCase()===b.author_url.toLowerCase());
 }
 const connectorBusy=new Set(),connectorPollAuthor=new Map(),connectorActivitySelection=new Map();
+const connectorControlsBusy=new Set(),archiveControlsBusy=new Set();
 const connectorCountLabels={replayed:"Already processed",staged:"Sent to staging",duplicate:"Library duplicates",
   saved:"Saved",transient:"Admitted for delivery",discarded:"Discarded",suppressed:"Suppressed"};
 function connectorError(code){
@@ -1895,6 +1897,9 @@ function connectorError(code){
     archive_storage_io:"Local archive storage I/O failed. Check disk space and access to the Docsrc state and library folders, then resume.",
     youtube_retrieval_failed:"Transcript retrieval failed; the current batch is retained.",
     youtube_auth_required:"YouTube authentication required; the current batch is retained.",
+    substack_cookie_lookup_failed:"The local Substack subscriber session could not be read.",
+    substack_session_rejected:"Substack rejected the subscriber session.",
+    substack_archive_checkpoint_incompatible:"This archive uses an older Substack checkpoint.",
     substack_access_unverified:"Substack subscriber access or article coverage could not be verified.",
     conflict:"Connector state or provider revision conflicts.",
     reconciliation_required:"Reconciliation required before retry.",
@@ -1987,14 +1992,14 @@ function editArchiveQuota(q,label){
   dialog.addEventListener("close",()=>dialog.remove(),{once:true});showDashboardDialog(dialog);
 }
 async function archiveAction(item,source,action){
-  const scope=undoScope(),job=source.archive;
-  if(connectorBusy.has(item.generation))return;
-  connectorBusy.add(item.generation);renderConnectors(connectorItems);
+  const scope=undoScope(),job=source.archive,key=item.generation+":"+source.author_url;
+  if(archiveControlsBusy.has(key))return;
+  archiveControlsBusy.add(key);renderConnectors(connectorItems);
   try{
     await call("/api/v2/connectors/"+item.id+"/actions",{action,revision:item.revision,generation:item.generation,
       author_url:source.author_url,...(job?{archive_job_id:job.job_id,archive_revision:job.revision}:{})});
     if(scope===undoScope())await refreshConnectors();
-  }finally{connectorBusy.delete(item.generation);if(scope===undoScope())renderConnectors(connectorItems);}
+  }finally{archiveControlsBusy.delete(key);if(scope===undoScope())renderConnectors(connectorItems);}
 }
 function confirmArchive(item,source,desired){
   const dialog=append(document.body,"dialog","");dialog.className="dashboard-dialog-wide";
@@ -2085,10 +2090,11 @@ function syncConnectorProgressNotices(items){
       value:phase.completed,total:phase.total,detail:phase.total==null?"Retrieving provider page…":"Processing discovered items"});
   }else removeProgressNotice("scheduled-poll");
 }
-function archiveControls(tools,item,source,desired,localBusy){
+function archiveControls(tools,item,source,desired){
   if(!Object.prototype.hasOwnProperty.call(source,"archive"))return;
   const job=source.archive;
-  const action=(label,name)=>{const b=button(tools,label,()=>archiveAction(item,source,name));b.disabled=!desired||localBusy;return b;};
+  const busy=archiveControlsBusy.has(item.generation+":"+source.author_url);
+  const action=(label,name)=>{const b=button(tools,label,()=>archiveAction(item,source,name));b.disabled=!desired||busy;return b;};
   if(!job||["completed","cancelled"].includes(job.status)){
     const start=action(job?"Archive again":"Archive history","archive_start");
     start.title=item.definition.kind==="twitter"?"Save available historical posts and replies locally without classification or delivery.":"Save available historical articles locally without classification or delivery. Subscriber posts require subscriber acquisition.";
@@ -2748,13 +2754,13 @@ function closeClassifierEditor(){
   },{closing:panel,returnTo:'[data-scroll-key="classifier-settings"]'});
 }
 function connectorProviderName(kind){
-  return ({twitter:"X / Twitter",youtube:"YouTube",rss:"RSS",substack:"Substack",pubmed:"PubMed"})[kind]||humanLabel(kind);
+  return ({twitter:"X / Twitter",youtube:"YouTube",rss:"RSS",substack:"Substack",pubmed:"PubMed",reddit:"Reddit"})[kind]||humanLabel(kind);
 }
 // Tabs are a presentation-only projection over the same live connector cards.
 function connectorTabKey(){return "docsrc-connector-tab:"+undoScope();}
 function configuredConnectorTabs(){
   const configured=new Set(connectorItems.map(item=>item.definition.kind));
-  const kinds=["twitter","youtube","rss","substack","pubmed"].filter(kind=>configured.delete(kind));
+  const kinds=["twitter","youtube","rss","substack","pubmed","reddit"].filter(kind=>configured.delete(kind));
   return ["overview",...kinds,...[...configured].sort()];
 }
 function applyConnectorTab({refreshActivity=false}={}){
@@ -2965,10 +2971,11 @@ function connectorWindowStats(parent,source,key){
 function connectorDiagnostic(code,detail){
   const message=connectorError(code);
   if(!detail||message.toLowerCase().includes(detail.toLowerCase()))return message;
-  if(code?.startsWith("network_")||code==="invalid_or_incomplete_provider_result"||code==="substack_access_unverified")return detail;
+  if(code?.startsWith("network_")||code?.startsWith("substack_")||code==="invalid_or_incomplete_provider_result")return detail;
   return message+" "+detail;
 }
 function connectorHandle(source){
+  if(source?.author_url?.startsWith("https://www.reddit.com/user/"))return "u/"+source.author_url.split("/").pop();
   return source?.author_url?source.author_url.startsWith("https://www.youtube.com/channel/")?
     youtubeChannelName(source):source.author_url.startsWith("https://x.com/")?"@"+source.author_url.split("/").pop():source.author_url:null;
 }
@@ -3354,7 +3361,8 @@ function connectorDisplaySignature(items){
         caption_ready:a.caption_queue?.map(upload=>Date.parse(upload.eligible_at)<=connectorNow(item))})),
       youtube_profiles:item.definition.kind==="youtube"?editableConnectorDefinition(item).settings.channels.map(a=>sourceProfile(youtubeEndpoint(a))):null};
   });
-  return JSON.stringify([view,connectorClassifier?.revision,[...connectorBusy],[...connectorPollAuthor]],(key,value)=>
+  return JSON.stringify([view,connectorClassifier?.revision,[...connectorBusy],[...connectorControlsBusy],
+    [...archiveControlsBusy],[...connectorPollAuthor]],(key,value)=>
     key==="coverage_lag_seconds"&&value!=null?Math.floor(value/60):
       key==="overdue_seconds"&&value!=null?Math.ceil(value/60):value);
 }
@@ -3798,7 +3806,8 @@ function renderConnectorsContent(items,force=false){
     const progress=item.progress||{},localBusy=connectorBusy.has(item.generation);
     const running=["discovering","admitting"].includes(progress.phase);
     const definition=item.definition,twitter=definition.kind==="twitter"&&Array.isArray(item.authors);
-    const rss=isFeedKind(definition.kind),watchList=twitter||["youtube","rss","substack"].includes(definition.kind)&&Array.isArray(item.authors);
+    const rss=isFeedKind(definition.kind),reddit=definition.kind==="reddit";
+    const watchList=isWatchKind(definition.kind)&&Array.isArray(item.authors);
     const desired=editableConnectorDefinition(item);
     const focusedStamp=focusedChart?.generation===item.generation?focusedChart.stamp:null;
     badge(states,item.enabled?"enabled":"paused");
@@ -3811,7 +3820,8 @@ function renderConnectorsContent(items,force=false){
       "Waiting for the pending batch"+blockingAuthor+" to settle.":running?
       "Waiting for the current poll"+blockingAuthor+" to finish.":"Waiting for the scheduler to apply changes."));
     const act=async(action,digest=null,authorUrl=null)=>{
-      if(connectorBusy.has(item.generation)||connectorEditPanel)return;
+      const busy=action==="poll"?connectorBusy:connectorControlsBusy;
+      if(busy.has(item.generation)||action==="poll"&&connectorControlsBusy.has(item.generation))return;
       const sweep=action==="poll"&&watchList&&!authorUrl;
       const collection=selectedCollection,load=connectorLoad,installation=browserSession?.installation;
       const sameWorkspace=()=>selectedCollection===collection&&!sessionSuspended&&browserSession?.installation===installation;
@@ -3832,7 +3842,7 @@ function renderConnectorsContent(items,force=false){
           values.filter(x=>x==="failed").length+" failed · "+
           values.filter(x=>x==="continuation").length+" with more pages";
       };
-      connectorBusy.add(item.generation);
+      busy.add(item.generation);
       if(action==="poll"){
         removeProgressNotice(operationId);
         progressNotice(operationId,operationTitle,{total:sweep?targets.length:null,detail:"Starting poll…"});
@@ -3933,7 +3943,8 @@ function renderConnectorsContent(items,force=false){
         if(stillHere())throw Error(sweep?summary()+" · Stopped: "+error.message:error.message);
         if(action==="poll"&&sameWorkspace())progressNotice(operationId,operationTitle,{state:"failed",detail:error.message});
       }finally{
-        connectorBusy.delete(item.generation);connectorPollAuthor.delete(item.generation);
+        busy.delete(item.generation);
+        if(action==="poll")connectorPollAuthor.delete(item.generation);
         if(stillHere()){
           if(action==="poll")removeProgressNotice(operationId);
           renderConnectors(connectorItems);
@@ -3950,7 +3961,7 @@ function renderConnectorsContent(items,force=false){
     header.insertBefore(policyText,controls);
     const changeAuthor=async(author,changes=null)=>{
       if(connectorEditPanel||authorSaveBusy)throw Error("Finish saving the current edit first.");
-      const key=watchMemberField(definition.kind),subject=twitter?"Author":definition.kind==="substack"?"Publication":rss?"Feed":"Channel";
+      const key=watchMemberField(definition.kind),subject=humanLabel(watchMemberNoun(definition.kind));
       const matching=a=>sameWatchMember(definition.kind,a,author);
       const account=desired.settings[key].find(matching);
       if(!account)throw Error(subject+" removal is already queued.");
@@ -4000,7 +4011,7 @@ function renderConnectorsContent(items,force=false){
     const memberNoun=watchMemberNoun(definition.kind),memberField=watchMemberField(definition.kind);
     const queued=watchList?desired.settings[memberField]
       .filter(member=>!item.authors.some(a=>sameWatchMember(definition.kind,a,member)))
-      .map(member=>({...member,author_url:twitter?member.author_url:rss?member.endpoint:youtubeEndpoint(member).locator,queued_addition:true})):[];
+      .map(member=>({...member,author_url:rss?member.endpoint:definition.kind==="youtube"?youtubeEndpoint(member).locator:member.author_url,queued_addition:true})):[];
     const filtered=watchList?filterConnectorSources(members,item,[...item.authors,...queued],memberNoun):null;
     if(twitter){
       const {group,pausedSection,pausedTitle,pausedGroup}=watchListGroups(members,item,"authors");
@@ -4081,7 +4092,7 @@ function renderConnectorsContent(items,force=false){
         retryTier.hidden=true;
         const pause=button(tools,desiredAuthor?.enabled?"Pause author":"Resume author",()=>changeAuthor(author));
         const poll=button(tools,"Poll now",()=>act("poll",null,author.author_url));
-        archiveControls(tools,item,author,desiredAuthor,localBusy);
+        archiveControls(tools,item,author,desiredAuthor);
         const remove=button(tools,"Remove author",()=>queuePendingAction("Removing @"+author.author_url.split("/").pop(),[a.dataset.undoKey],"author_remove",{generation:item.generation,revision:editableConnectorRevision(item),author_url:author.author_url}),"danger");
         authorEdit.dataset.unavailable=String(!desiredAuthor);pause.disabled=!desiredAuthor;
         const queuedMessages=[];
@@ -4108,7 +4119,8 @@ function renderConnectorsContent(items,force=false){
       for(const channel of orderWatchMembers(filtered.visible,memberOrder)){
         const section=append(channel.enabled?group:pausedGroup,"section","");section.className="watched-author";
         section.dataset.author=channel.author_url;section.dataset.undoKey="author:"+item.generation+":"+channel.author_url;
-        const {header,identity:heading}=panelHeading(section,rss?rssFeedName(channel.endpoint):youtubeChannelName(channel));
+        const name=rss?rssFeedName(channel.endpoint):reddit?connectorHandle(channel):youtubeChannelName(channel);
+        const {header,identity:heading}=panelHeading(section,name);
         const channelProgress=channel.progress||(progress.account===channel.author_url&&(running||item.pending_batch)?progress:null);
         const localChannel=connectorPollAuthor.get(item.generation)===channel.author_url;
         const inProgress=!!(channelProgress&&["discovering","admitting"].includes(channelProgress.phase))||localChannel;
@@ -4122,11 +4134,14 @@ function renderConnectorsContent(items,force=false){
         if(channel.gap_detected)badge(heading,"Possible missed uploads","warn");
         const desiredChannel=desired.settings[memberField].find(a=>sameWatchMember(definition.kind,a,channel));
         watchEditControl(item,channel,section,header,!!desiredChannel);
-        const endpoint=rss?{platform:definition.kind,locator:channel.endpoint,label:channel.endpoint}:youtubeEndpoint(channel),url=sourceEndpointUrl(endpoint);
+        const endpoint=rss?{platform:definition.kind,locator:channel.endpoint,label:channel.endpoint}:
+          reddit?{platform:"reddit",locator:channel.author_url,label:name}:youtubeEndpoint(channel);
+        const url=sourceEndpointUrl(endpoint);
         link(section,url,url);
         if(channel.monitoring_reason)append(section,"p",channel.monitoring_reason).className="monitoring-reason";
         if(!channel.queued_addition){
           quietText(section,[(channel.initial_mode==="backfill"?"Backfill "+channel.backfill_days+" days":channel.initial_mode==="available"?(rss?"All available feed items":channel.backfill_uploads?"Backfill "+channel.backfill_uploads+" uploads":"Backfill all available uploads"):humanLabel(channel.initial_mode)),
+            ...(reddit?[redditContentLabels[channel.content]]:[]),
             "Every "+Math.round(channel.interval_seconds/3600*100)/100+" h",
             (mixedRouting?"Feed default: ":"")+policyLine(effectiveWatchPolicy(channel,item),{routing:mixedRouting})].join(" · ")).classList.add("connector-author-policy");
           connectorFacts(section,[connectorDue(item,channel,inProgress),["Last successful page",channel.last_success?dateStamp(channel.last_success):"Never"]]);
@@ -4136,15 +4151,15 @@ function renderConnectorsContent(items,force=false){
         else if(desiredChannel.enabled!==channel.enabled)quietText(section,desiredChannel.enabled?"Resume queued.":"Pause queued.").classList.add("warning-text");
         const tools=panelActions(section);
         if(!channel.queued_addition){
-          if(!rss){const prioritize=button(tools,desiredChannel?.priority?"Remove priority":"Prioritize",()=>changeAuthor(channel,{priority:!desiredChannel?.priority}));
+          if(!rss&&!reddit){const prioritize=button(tools,desiredChannel?.priority?"Remove priority":"Prioritize",()=>changeAuthor(channel,{priority:!desiredChannel?.priority}));
           prioritize.disabled=!desiredChannel;}
           const pause=button(tools,desiredChannel?.enabled?"Pause "+memberNoun:"Resume "+memberNoun,()=>changeAuthor(channel));
           pause.disabled=!desiredChannel;
           const poll=button(tools,"Poll now",()=>act("poll",null,channel.author_url));
           poll.disabled=running||localBusy||item.pending_batch&&!pending;
-          archiveControls(tools,item,channel,desiredChannel,localBusy);
+          archiveControls(tools,item,channel,desiredChannel);
         }
-        const remove=button(tools,"Remove "+memberNoun,()=>queuePendingAction("Removing "+(rss?channel.endpoint:youtubeChannelName(channel)),[section.dataset.undoKey],"author_remove",
+        const remove=button(tools,"Remove "+memberNoun,()=>queuePendingAction("Removing "+(rss?channel.endpoint:name),[section.dataset.undoKey],"author_remove",
           {generation:item.generation,revision:editableConnectorRevision(item),author_url:channel.author_url}),"danger");
         remove.disabled=!desiredChannel||desired.settings[memberField].length<=1;
         if(remove.disabled&&desiredChannel)remove.title="To remove the last "+memberNoun+", pause and delete the connector.";
@@ -4167,10 +4182,9 @@ function renderConnectorsContent(items,force=false){
       }
     }
     const control=button(controls,item.enabled?"Pause":"Resume",()=>act(item.enabled?"pause":"resume"));
-    // An automatic poll is not a browser-owned action. Pause must remain
-    // available: the central writer fences the old lease and retains any
-    // frozen batch. Continue to serialize overlapping browser actions.
-    control.disabled=localBusy||(!item.enabled&&running);
+    // A pause fences the old lease and retains frozen inputs, including
+    // when the current poll was started from this tab.
+    control.disabled=connectorControlsBusy.has(item.generation);
     control.title=item.enabled?"Stop recurring polling; retain frozen inputs and completed work.":
       control.disabled?"Wait for the current action to finish.":"Resume recurring polling.";
     const run=button(controls,"Run once",()=>act("poll"));
@@ -4229,7 +4243,7 @@ function connectorEditor(item,host=null,before=null) {
     return;
   }
   if(authorDrafts.size)throw Error("Close the open author editors first.");
-  const launch=document.querySelector(returnTo),openLabel=item?(["twitter","youtube","rss","substack"].includes(item.definition.kind)?"Connector settings":"Edit"):"New connector";
+  const launch=document.querySelector(returnTo),openLabel=item?(isWatchKind(item.definition.kind)?"Connector settings":"Edit"):"New connector";
   const panel=host?append(host,"div",""):field("connector-editor");
   if(host){panel.className="connector-inline-editor";if(before)host.insertBefore(panel,before);}
   panel.dataset.returnTo=returnTo;
@@ -4260,6 +4274,9 @@ function connectorEditor(item,host=null,before=null) {
   const interval=labeled("Interval (seconds)","input",definition.interval_seconds||3600);interval.type="number";interval.min="300";interval.max="604800";interval.required=true;
   const pollBytes=byteSlider(form,"Max poll size",definition.budget?.bytes??16*connectorMiB,{
     description:"Maximum total provider response bytes across all requests in one poll. Independent of per-response and storage limits."});
+  const redditInterval=choiceSlider(form,"Poll interval",powersOfTwo(300,604800),definition.interval_seconds||900,pollDuration);
+  const redditItems=choiceSlider(form,"Max items per poll",powersOfTwo(1,100),definition.budget?.items??100,formatNumber);
+  const redditRequests=choiceSlider(form,"Max requests per poll",powersOfTwo(1,24),definition.budget?.requests??24,formatNumber);
   const mode=labeled("Initial collection","select");
   const days=labeled("Backfill days","input",definition.backfill_days||7);days.type="number";days.min="1";days.max="90";
   form.className="form-grid";
@@ -4293,7 +4310,10 @@ function connectorEditor(item,host=null,before=null) {
     mode.replaceChildren(...model.start_modes.map(v=>new Option(humanLabel(v),v)));
     mode.value=definition.initial_mode||"from_now";mode.disabled=!!item;
     updateMode();
-    const twitter=kind.value==="twitter",rss=isFeedKind(kind.value),watchList=twitter||kind.value==="youtube"||rss;
+    const rss=isFeedKind(kind.value),watchList=isWatchKind(kind.value);
+    for(const slider of [redditInterval,redditItems,redditRequests]){
+      slider.input.parentElement.hidden=kind.value!=="reddit";slider.input.disabled=kind.value!=="reddit";
+    }
     for(const input of [interval,mode,days]){
       if(watchList&&!(rss&&input===interval)){input.parentElement.hidden=true;input.disabled=true;input.required=false;}
       else if(input===interval){input.parentElement.hidden=false;input.disabled=false;input.required=true;}
@@ -4309,6 +4329,7 @@ function connectorEditor(item,host=null,before=null) {
   if(item)quietText(form,definition.kind==="twitter"?
     "These defaults apply to the watch list. Edit individual authors in their cards; author checkpoints are retained.":
     definition.kind==="youtube"?"These defaults apply to the watch list. Edit individual channels in their cards; channel checkpoints are retained.":
+    definition.kind==="reddit"?"Edit individual Reddit accounts in their cards. Their checkpoints are retained.":
     isFeedKind(definition.kind)?"Edit individual feeds in their cards; feed checkpoints are retained.":
     "Locked fields define this connector's discovery scope. Delete the paused connector and recreate it to change them.");
   const actions=append(form,"div","");actions.className="toolbar";
@@ -4316,12 +4337,13 @@ function connectorEditor(item,host=null,before=null) {
   const cancel=button(actions,"Cancel",closeConnectorEditor);
   form.onsubmit=report(async()=>{
     if(save.disabled)return;
-    const watchList=["twitter","youtube","rss","substack"].includes(kind.value);
+    const watchList=isWatchKind(kind.value),reddit=kind.value==="reddit";
     const updated={...definition,collection:selectedCollection,kind:kind.value,
-      interval_seconds:watchList&&!isFeedKind(kind.value)?(definition.interval_seconds||3600):Number(interval.value),
+      interval_seconds:reddit?redditInterval.read():watchList&&!isFeedKind(kind.value)?(definition.interval_seconds||3600):Number(interval.value),
       initial_mode:watchList?(definition.initial_mode||"from_now"):mode.value,
       backfill_days:watchList?(definition.backfill_days??null):mode.value==="backfill"?Number(days.value):null,
-      admission_default:null,policy:readPolicy(),budget:{...definition.budget,bytes:pollBytes.read()},settings:readSettings()};
+      admission_default:null,policy:readPolicy(),budget:{...definition.budget,bytes:pollBytes.read(),
+        ...(reddit?{items:redditItems.read(),requests:redditRequests.read()}:{})},settings:readSettings()};
     // Cancelling unsaved edits must never submit the form. Once a save
     // has begun, neither button may initiate a competing action.
     save.disabled=cancel.disabled=launch.disabled=true;form.setAttribute("aria-busy","true");
@@ -4516,6 +4538,17 @@ function connectorSourceControl(parent,value,reason,existing,locator,platform,co
     const entered=locator.value.trim();
     const key=value=>{
       if(platform==="twitter")return value.toLowerCase().replace(/^https?:\/\/(?:www\.)?twitter\.com\//,"https://x.com/").replace(/\/$/,"");
+      if(platform==="reddit"){
+        const input=value.trim(),username=input.replace(/^u\//i,"");
+        if(/^[a-z0-9_-]{3,20}$/i.test(username))return username.toLowerCase();
+        const profile=/^(?:(https?):\/\/)?(?:www\.|old\.|m\.)?reddit\.com\.?(?::(80|443))?(\/[^?#]*)(?:[?#]|$)/i.exec(input);
+        if(profile&&(!profile[2]||profile[2]===(profile[1]?.toLowerCase()==="http"?"80":"443")))try{
+          const [prefix,handle,tab,...extra]=profile[3].slice(1).replace(/\/$/,"").split("/").map(decodeURIComponent);
+          if(/^u(?:ser)?$/i.test(prefix)&&/^[a-z0-9_-]{3,20}$/i.test(handle||"")&&!extra.length&&
+            (tab===undefined||/^(overview|submitted|posts|comments|about)$/i.test(tab)))return handle.toLowerCase();
+        }catch{}
+        return value;
+      }
       if(platform==="substack"){
         try{const url=new URL(value);if(url.protocol==="https:"&&!url.search&&!url.hash&&
           (["/","/feed","/feed/"].includes(url.pathname)))return url.origin+"/feed";}
@@ -4533,26 +4566,52 @@ function addMemberDraftControls(panel,entries,noun,addSource){
   const add=button(panel,"Add "+noun,()=>{
     addSource();
     const entry=entries.at(-1);
-    addCancel(entry);
-    updateCancelButtons();
-    entry.row.querySelector("input").focus();
+    setup(entry);
+    refresh();
+    entry.address.focus();
   });
-  function updateCancelButtons(){
-    for(const entry of entries)entry.cancel.hidden=entries.length===1;
+  const hasDraft=entry=>entry.address.value.trim()||entry.edited;
+  function refresh(){
+    const anyDraft=entries.some(hasDraft);
+    entries.forEach((entry,index)=>{
+      entry.cancel.hidden=entries.length===1;
+      // Keep either a source address or an explicit cancellation required
+      // for a row whose settings the operator has changed.
+      entry.address.required=!!entry.edited||(!anyDraft&&index===0);
+    });
   }
-  function addCancel(entry){
-    entry.cancel=button(entry.row,"Cancel adding "+noun,()=>{
+  function setup(entry){
+    const legend=entry.row.firstElementChild;
+    legend.classList.add("member-draft-heading");
+    entry.cancel=button(legend,"Cancel adding "+noun,()=>{
       const index=entries.indexOf(entry);
       entries.splice(index,1);entry.row.remove();
-      updateCancelButtons();
-      (entries[index]?.row.querySelector("input")||add).focus();
+      refresh();
+      (entries[index]?.address||add).focus();
     },"quiet");
-    entry.row.firstElementChild.after(entry.cancel);
+    function onEdit(event){
+      if(event.target!==entry.address)entry.edited=true;
+      refresh();
+    }
+    entry.row.addEventListener("input",onEdit);
+    entry.row.addEventListener("change",onEdit);
   }
-  entries.forEach(addCancel);
-  updateCancelButtons();
+  entries.forEach(setup);
+  refresh();
+  return ()=>{
+    const drafts=entries.filter(hasDraft);
+    if(!drafts.length)throw Error("Add at least one "+noun+".");
+    return drafts;
+  };
 }
 
+const redditContentLabels={posts:"Posts",comments:"Comments",both:"Posts and comments"};
+function pollDuration(seconds){
+  if(seconds==null)return "Inherit";
+  if(seconds%3600===0)return (seconds/3600)+" h";
+  if(seconds%60===0)return (seconds/60)+" min";
+  return seconds+" s";
+}
 function providerSettings(panel,kind,values,{editing=false,definition={},authorStates=[],authorMode=undefined,sharedOnly=false,effectivePacing=null,
   policyParent=()=>connectorPolicy(definition,collectionPolicyForEditor()),
   inheritanceScope=key=>authorInheritance(connectorOverrides(definition),key),settingsParent=()=>values}={}) {
@@ -4640,7 +4699,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       const overrides={...Object.fromEntries(Object.entries(value.author_policies||{}).map(([k,v])=>[k,legacySourcePolicy(v)])),...value.author_overrides};
       for(const [name,override] of Object.entries(overrides))addPolicy(name,override);
       button(authorRows,"Add author policy",()=>{if(authors.length>=100)throw Error("Maximum 100 author policies.");addPolicy();});
-      const entry={row,read:()=>{
+      const entry={row,address:endpoint,read:()=>{
         const names=new Set(),pairs=[];
         for(const a of authors){
           const name=a.author.value.trim(),key=name.toLowerCase();
@@ -4664,11 +4723,62 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       addFeed(value,authorMode!==null);
     }else if(values.feeds?.length)for(const value of values.feeds)addFeed(value,editing);
     else addFeed();
-    if(!focused)addMemberDraftControls(panel,entries,noun,addFeed);
+    const readDrafts=focused?()=>entries:addMemberDraftControls(panel,entries,noun,addFeed);
     return ()=>{
-      const feeds=entries.map(e=>e.read());
+      const feeds=readDrafts().map(e=>e.read());
       return {feeds:focused?(authorMode===null?[...values.feeds,...feeds]:
         values.feeds.map(f=>f.endpoint===authorMode?feeds[0]:f)):feeds};
+    };
+  }
+  if(kind==="reddit"){
+    const focused=authorMode!==undefined,entries=[];
+    if(!focused)quietText(panel,"Experimental Arctic Shift archive. Public records can arrive late or be missing. Enable only for accounts you are authorized to monitor.");
+    const overlap=choiceSlider(panel,"Discovery overlap",powersOfTwo(1,168),values.overlap_hours??48,v=>v+" h");
+    const page=choiceSlider(panel,"Reddit page size",powersOfTwo(2,100),values.page_size??20,formatNumber);
+    help(overlap.input,"Recheck this much recent activity each poll for delayed records and edits.");
+    help(page.input,"Maximum records requested from one search page. Raise this and the poll item limit if a single timestamp fills a page.");
+    if(focused)for(const slider of [overlap,page]){slider.input.parentElement.hidden=true;slider.input.disabled=true;}
+    const rows=append(panel,"div","");rows.className="provider-rows";
+    function addAccount(value={},existing=false){
+      if(entries.length>=100)throw Error("Maximum 100 Reddit accounts.");
+      const row=append(rows,"fieldset","");
+      if(focused)row.className="focused-author-fields";else append(row,"legend","Watched account");
+      const url=control(row,"Reddit username or profile URL",value.author_url,{required:true,maxLength:2048});
+      url.disabled=existing;url.placeholder="u/username";
+      const content=control(row,"Discover",value.content??"posts",{choices:Object.entries(redditContentLabels)});
+      const mode=value.initial_mode||(existing?definition.initial_mode:"from_now")||"from_now";
+      const initial=control(row,"Initial collection",mode,{choices:[["from_now","From now"],["backfill","Backfill"]]});
+      initial.disabled=existing;
+      const days=choiceSlider(row,"Backfill days",powersOfTwo(1,90),value.backfill_days??definition.backfill_days??7,formatNumber);
+      function updateInitial(){
+        days.input.parentElement.hidden=initial.value!=="backfill";
+        days.input.disabled=existing||initial.value!=="backfill";
+      }
+      initial.onchange=updateInitial;updateInitial();
+      const interval=choiceSlider(row,"Poll interval override",[null,...powersOfTwo(300,604800)],value.poll_interval_seconds??null,pollDuration);
+      const reason=control(row,"Monitoring reason",value.monitoring_reason??"",{area:true,maxLength:2048});
+      reason.parentElement.classList.add("monitoring-reason-field");
+      const source=connectorSourceControl(row,value,reason,existing,url,"reddit",control);
+      const policy=classifierPolicyEditor(row,value.policy??legacySourcePolicy(value.admission),policyParent,{prefix:"Account",inheritanceScope});
+      entries.push({row,address:url,read:()=>({...value,author_url:url.value,content:content.value,
+        initial_mode:existing?(value.initial_mode??null):initial.value,
+        backfill_days:existing?(value.backfill_days??null):initial.value==="backfill"?days.read():null,
+        poll_interval_seconds:interval.read(),monitoring_reason:reason.value,source_identity:source(),
+        admission:null,policy:policy()})});
+    }
+    if(sharedOnly)rows.hidden=true;
+    else if(focused){
+      const account=authorMode===null?{}:values.accounts.find(a=>a.author_url===authorMode);
+      if(!account)throw Error("Watched Reddit account changed. Refresh before editing.");
+      addAccount(account,authorMode!==null);
+    }else if(values.accounts?.length)for(const account of values.accounts)addAccount(account,editing);
+    else addAccount();
+    const readDrafts=focused||sharedOnly?()=>entries:addMemberDraftControls(panel,entries,"account",addAccount);
+    return ()=>{
+      const accounts=sharedOnly?values.accounts:readDrafts().map(entry=>entry.read());
+      if(focused)return {...values,accounts:authorMode===null?[...values.accounts,...accounts]:
+        values.accounts.map(a=>a.author_url===authorMode?accounts[0]:a)};
+      return {accounts,overlap_hours:overlap.read(),page_size:page.read()};
     };
   }
   if(kind==="youtube"){
@@ -4720,7 +4830,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       reason.parentElement.classList.add("monitoring-reason-field");
       const source=connectorSourceControl(row,value,reason,existing,id,"youtube",control);
       const policy=classifierPolicyEditor(row,value.policy??legacySourcePolicy(value.admission),policyParent,{prefix:"Channel",inheritanceScope});
-      const entry={row,id,initial,uploads,interval,lang,existing,value,priority,reason,source,policy};entries.push(entry);
+      const entry={row,address:id,initial,uploads,interval,lang,existing,value,priority,reason,source,policy};entries.push(entry);
     }
     if(sharedOnly)rows.hidden=true;
     else if(focused){
@@ -4729,12 +4839,11 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       addChannel(channel,authorMode!==null);
     }else if(values.channels?.length)for(const channel of values.channels)addChannel(channel,editing);
     else addChannel();
-    if(!focused&&!sharedOnly)addMemberDraftControls(panel,entries,"channel",addChannel);
+    const readDrafts=focused||sharedOnly?()=>entries:addMemberDraftControls(panel,entries,"channel",addChannel);
     const seconds=input=>Math.round(Number(input.value)*3600);
     return ()=>{
-      if(!sharedOnly&&!entries.length)throw Error("Add at least one channel.");
-      const channels=sharedOnly?values.channels:entries.map(e=>({
-        channel_id:e.existing?e.value.channel_id:e.id.value,
+      const channels=sharedOnly?values.channels:readDrafts().map(e=>({
+        channel_id:e.existing?e.value.channel_id:e.address.value,
         initial_mode:e.existing?(e.value.initial_mode??null):e.initial.value,
         backfill_days:e.existing?(e.value.backfill_days??null):null,
         backfill_uploads:e.existing?(e.value.backfill_uploads??null):e.initial.value==="available"?Number(e.uploads.value):null,
@@ -4881,7 +4990,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       const readCriteria=()=>archiveAll||replies.value==="disabled"?preferredCriteria:replies.value;
       const policy=classifierPolicyEditor(row,value.policy??legacySourcePolicy(value.admission),policyParent,
         {prefix:"Account",inheritanceScope,exampleSource:()=>({kind:"twitter",author:url.value}),onEffectiveArchive:syncReplies});
-      const entry={row,url,media,captionLanguage,image,video,thread,replies,readCriteria,policy,reason,source,readOrigin,initial,days,interval,tier,updateMedia,existing,value};entries.push(entry);
+      const entry={row,address:url,media,captionLanguage,image,video,thread,replies,readCriteria,policy,reason,source,readOrigin,initial,days,interval,tier,updateMedia,existing,value};entries.push(entry);
       if(existing){
         // FxTwitter lookup can be case-sensitive. Permit spelling-case
         // corrections inline, without a separate unlock button or identity change.
@@ -4900,18 +5009,17 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
     else addAccount();
     defaultMedia.onchange=()=>entries.forEach(e=>e.updateMedia());
     panel.addEventListener("policyrefresh",()=>entries.forEach(e=>e.updateMedia()));
-    if(!focused&&!sharedOnly)addMemberDraftControls(panel,entries,"account",addAccount);
+    const readDrafts=focused||sharedOnly?()=>entries:addMemberDraftControls(panel,entries,"account",addAccount);
     return ()=>{
-      if(!sharedOnly&&!entries.length)throw Error("Add at least one watched account, or delete the connector.");
       const low=readMin(),high=readMax();
       if(low>high)throw Error("Minimum polling interval must not exceed maximum.");
       if(lowMinimum()>lowMaximum())throw Error("Low tier minimum polling interval must not exceed its maximum.");
       if(readInitialBackoff()>readMaxBackoff())throw Error("Initial backoff must not exceed maximum backoff.");
-      for(const e of entries)if(e.existing&&e.url.value.toLowerCase()!==e.value.author_url.toLowerCase())
+      for(const e of entries)if(e.existing&&e.address.value.toLowerCase()!==e.value.author_url.toLowerCase())
         throw Error("Remove and add the author to change its handle.");
-      const accounts=sharedOnly?values.accounts:entries.map(e=>({
+      const accounts=sharedOnly?values.accounts:readDrafts().map(e=>({
         // Monitoring state is controlled by the author card's Pause/Resume action.
-        author_url:e.url.value,monitoring_reason:e.reason.value,source_identity:e.source(),discovery_context:e.readOrigin(),poll_tier:e.tier.value,priority:e.tier.value==="high",enabled:e.existing?(e.value.enabled??true):true,initial_mode:e.initial.value,
+        author_url:e.address.value,monitoring_reason:e.reason.value,source_identity:e.source(),discovery_context:e.readOrigin(),poll_tier:e.tier.value,priority:e.tier.value==="high",enabled:e.existing?(e.value.enabled??true):true,initial_mode:e.initial.value,
         backfill_days:e.initial.value==="backfill"?Number(e.days.value):null,
         poll_interval_seconds:e.interval.value?Math.round(Number(e.interval.value)*60):null,
         media:e.media.value||null,caption_language:e.captionLanguage.value.trim()||null,image_max_bytes:e.image.read(),video_max_bytes:e.video.read(),
@@ -5228,10 +5336,12 @@ async function openCapturedCandidate(id,state){
   card.row.scrollIntoView({block:"start"});
 }
 
-let stageOffset=0,stagePending=false,stageGeneration=0,stageListBusy=false,stageActionBusy=false;
+let stageOffset=0,stagePending=false,stageGeneration=0,stageListBusy=false,stageSelecting=false,stageBatchCount=0;
+const stageActions=new Set();
+const stageBatchProgress=new Map();
 let stageClassification=null;
 const stageClassificationBusy=()=>!!stageClassification&&stageClassification.phase!=="paused";
-const stageBusy=()=>stageActionBusy||stageClassificationBusy();
+const stageItemBusy=id=>stageActions.has(id)||!!stageClassification?.active?.has(id);
 let stageView="inbox",stageReadBusy=false;
 let stageApplied={query:"",author:"",kind:""},stageSort="newest";
 let stageNext=null,stagePaginationFailed=false,stageLoaded=0,stageTotal=null,stageUnclassified=null;
@@ -5256,7 +5366,7 @@ function syncStagePagination(){
   }
 }
 async function loadMoreStage(){
-  if(activePage!=="staging-page"||stageActionBusy||stageListBusy||stageNext===null||stagePaginationFailed||sessionSuspended)return;
+  if(activePage!=="staging-page"||stageListBusy||stageNext===null||stagePaginationFailed||sessionSuspended)return;
   try{await list(stageNext);}
   catch{stagePaginationFailed=true;syncStagePagination();}
 }
@@ -5273,23 +5383,23 @@ function stageQuery(params={}){
 }
 function selectableStage(item){
   const card=stageCards.get(item.candidate_id);
-  return ["inbox","filtered"].includes(item.state)&&!awaitingAcquisition(item)&&!undoPending("stage:"+item.candidate_id)
+  return ["inbox","filtered"].includes(item.state)&&!awaitingAcquisition(item)&&!stageItemBusy(item.candidate_id)&&!undoPending("stage:"+item.candidate_id)
     &&!card?.row.querySelector(".stage-action-feedback[role=alert]");
 }
 function syncStageSelection(){
   if(stageClassification?.phase==="paused"&&stageClassification.scope!==undoScope())stageClassification=null;
   for(const [id,card] of stageCards){
     const check=card.row.querySelector(".stage-select input");
-    if(check){check.checked=selectedStage.has(id);check.disabled=stageBusy()||!selectableStage(card.item);}
+    if(check){check.checked=selectedStage.has(id);check.disabled=!selectableStage(card.item);}
+    card.footer.inert=stageItemBusy(id);
   }
   field("stage-selection").hidden=stageView==="audit";
-  for(const id of ["stage-select-all","stage-clear-selection","stage-refresh"])
-    field(id).disabled=(id==="stage-refresh"?stageActionBusy:stageBusy())||stageListBusy||id==="stage-clear-selection"&&!selectedStage.size;
-  field("stage-sort").disabled=stageActionBusy;
-  field("stage-source-clear").disabled=stageBusy();
+  field("stage-select-all").disabled=stageSelecting||stageListBusy;
+  field("stage-clear-selection").disabled=!selectedStage.size;
+  field("stage-refresh").disabled=stageListBusy;
   syncStageClassification();
   updateBulk();
-  if(!stageActionBusy&&!stageListBusy)requestAnimationFrame(maybeLoadMoreStage);
+  if(!stageListBusy)requestAnimationFrame(maybeLoadMoreStage);
 }
 function clearStageSelection(){selectedStage.clear();syncStageSelection();}
 async function allMatchingStage(background=false){
@@ -5300,13 +5410,13 @@ async function allMatchingStage(background=false){
   return data.items.filter(selectableStage);
 }
 async function selectAllStage(){
-  if(stageBusy()||stageListBusy)return;
-  stageActionBusy=true;syncStageSelection();
+  if(stageSelecting||stageListBusy)return;
+  stageSelecting=true;syncStageSelection();
   try{
     const items=await allMatchingStage();
     selectedStage.clear();
     for(const item of items)selectedStage.set(item.candidate_id,item);
-  }finally{stageActionBusy=false;syncStageSelection();}
+  }finally{stageSelecting=false;syncStageSelection();}
 }
 const stageCards=new Map();
 const stageFooterResize=new ResizeObserver(entries=>{
@@ -5531,12 +5641,12 @@ function sourcePreferenceState(status,target){
   if(!defaults)throw Error("Collection policy is unavailable.");
   let parent=connectorPolicy(definition,defaults);
   let source=null,stats=null,override,label,scope;
-  if(target.kind==="twitter"){
+  if(target.kind==="twitter"||target.kind==="reddit"){
     source=settings.accounts.find(a=>a.author_url.toLowerCase()===target.author_key?.toLowerCase());
     if(!source)return null;
     stats=item.authors?.find(a=>a.author_url.toLowerCase()===source.author_url.toLowerCase());
     override=source.policy??legacySourcePolicy(source.admission);
-    label="@"+source.author_url.split("/").pop();scope="X author";
+    label=connectorHandle(source);scope=target.kind==="reddit"?"Reddit account":"X author";
   }else if(isFeedKind(target.kind)){
     source=settings.feeds.find(f=>f.endpoint===target.source_key);
     if(!source)return null;
@@ -5622,7 +5732,7 @@ function focusConnectorSource(target){
   if(!item)throw Error("The monitored source is no longer configured.");
   selectConnectorTab(target.kind,{scroll:false});
   const locator=isFeedKind(target.kind)?(target.source_key||target.author_key):target.author_key;
-  const watchMember=["twitter","youtube","rss","substack"].includes(target.kind)&&locator;
+  const watchMember=isWatchKind(target.kind)&&locator;
   const connector=()=>[...field("connector-list").querySelectorAll("[data-generation]")].find(r=>r.dataset.generation===target.generation);
   const findRow=()=>watchMember?[...connector()?.querySelectorAll("[data-author]")||[]].find(r=>
     target.kind!=="twitter"?r.dataset.author===locator:r.dataset.author.toLowerCase()===locator.toLowerCase()):connector();
@@ -5697,7 +5807,7 @@ function renderSourceMenu(open,states,selected=states.length===1?0:null){
   if(state.stats?.acceptance){
     const stats=append(menu,"dl","");stats.className="source-preference-stats";
     for(const [label,value] of [["Accepted",state.stats.acceptance],["Posts",state.stats.acceptance.by_post_type?.post],
-      ["Replies",state.stats.acceptance.by_post_type?.reply]])if(value){
+      [state.target.kind==="reddit"?"Comments":"Replies",state.stats.acceptance.by_post_type?.reply]])if(value){
       append(stats,"dt",label);append(stats,"dd",sourceRate(value));
     }
     stats.title="Accepted / discovered; includes items awaiting review in the denominator.";
@@ -5727,10 +5837,10 @@ function renderSourceMenu(open,states,selected=states.length===1?0:null){
   action(delivery,state.policy.delivery_enabled?"Disable automatic delivery":"Enable automatic delivery","delivery_enabled",!state.policy.delivery_enabled);
   if(state.source){
     const monitoring=group("Monitoring",state.source.enabled===false?"Paused":"Enabled");
-    action(monitoring,(state.source.enabled===false?"Resume ":"Pause ")+(isFeedKind(state.target.kind)?"feed":"author"),"enabled",state.source.enabled===false);
+    action(monitoring,(state.source.enabled===false?"Resume ":"Pause ")+(isFeedKind(state.target.kind)?"feed":watchMemberNoun(state.target.kind)),"enabled",state.source.enabled===false);
   }
   const settings=append(menu,"div","");settings.className="source-preference-group";
-  button(settings,isFeedKind(state.target.kind)?(state.target.author_key?"Feed author settings":"Feed statistics & settings"):state.source?"Author statistics & settings":"Connector statistics & settings",()=>visitSourcePreferences(state.target),"quiet");
+  button(settings,isFeedKind(state.target.kind)?(state.target.author_key?"Feed author settings":"Feed statistics & settings"):state.source?humanLabel(watchMemberNoun(state.target.kind))+" statistics & settings":"Connector statistics & settings",()=>visitSourcePreferences(state.target),"quiet");
   quietText(settings,"Changes future processing. Existing decisions are unchanged.").classList.add("source-preference-note");
   positionSourceMenu(open);
 }
@@ -6128,7 +6238,7 @@ async function executePendingAction(job){
     if(!current||editableConnectorRevision(current)!==data.revision)throw Error("Connector changed. Refresh before removing the monitored source.");
     const definition=editableConnectorDefinition(current);
     const key=watchMemberField(definition.kind),subject=humanLabel(watchMemberNoun(definition.kind));
-    if(!["youtube","twitter","rss","substack"].includes(definition.kind))throw Error("Watch list changed.");
+    if(!isWatchKind(definition.kind))throw Error("Watch list changed.");
     const accounts=definition.settings[key].filter(a=>isFeedKind(definition.kind)?a.endpoint!==data.author_url:definition.kind==="youtube"?youtubeEndpoint(a).locator!==data.author_url:a.author_url.toLowerCase()!==data.author_url.toLowerCase());
     if(!accounts.length||accounts.length===definition.settings[key].length)throw Error(subject+" removal target changed.");
     const saved=await call("/api/v2/connectors/configure",{definition:{...definition,settings:{...definition.settings,[key]:accounts}},revision:data.revision});
@@ -6247,14 +6357,15 @@ async function showStageActionFailure(card,item,action,label,error,feedback,mess
   button(actions,"Inspect operations",()=>showPage("operations-page"),"quiet");
 }
 async function runStageAction(card,item,action,label,key,media=null,labels=null){
-  if(!contextAllowsAction(action,[item]))return;
+  const id=item.candidate_id;
+  if(stageItemBusy(id)||!contextAllowsAction(action,[item]))return;
   const draftKey=contextDraftKey(item),userContext=forwardingAction(action,item)?stageUserContext(item):null;
   if(action==="discard"){queueStageDiscard([item]);return;}
-  if(stageBusy())return;
   const hosted=action==="acquire"&&!!item.input?.vision_model;
   if(hosted&&!await confirmDashboardAction("Authorize hosted vision?",
     "This may make one paid call per configured model, including fallbacks.","Authorize"))return;
-  stageActionBusy=true;syncStageSelection();
+  if(stageItemBusy(id))return;
+  stageActions.add(id);syncStageSelection();
   const controls=[...card.row.querySelectorAll("button,input,select,textarea")];
   for(const c of controls)c.disabled=true;
   card.row.querySelector(".stage-action-feedback")?.remove();
@@ -6262,7 +6373,7 @@ async function runStageAction(card,item,action,label,key,media=null,labels=null)
   const progress=meter(feedback,label+" in progress",0,null);
   const detail=action==="promote"?"Saving to library…":action==="acquire"?"Acquiring content…":label+" in progress…";
   const message=quietText(feedback,detail);
-  progressNotice("stage-action",label,{detail});
+  progressNotice("stage-action-"+id,label,{detail});
   let failed=false;
   try{
     const receipt=await reviewAction(item,action,hosted,key,media,labels,userContext);
@@ -6290,8 +6401,8 @@ async function runStageAction(card,item,action,label,key,media=null,labels=null)
     progress.remove();
     await showStageActionFailure(card,item,action,label,error,feedback,message,controls);
   }finally{
-    stageActionBusy=false;
-    removeProgressNotice("stage-action");
+    stageActions.delete(id);
+    removeProgressNotice("stage-action-"+id);
     progress.remove();
     if(!failed)for(const c of controls)c.disabled=false;
     syncStageSelection();
@@ -6480,6 +6591,7 @@ async function loadStageCard(card){
       for(const a of raw)link(links,a.label,a.url,true);
     }
     const actions=card.footer;
+    actions.inert=stageItemBusy(item.candidate_id);
     const ready=canForwardStage(item);
     const contextEligible=ready&&!item.forwarding_approved&&(item.output_count===1||item.outputs?.length===1||canSaveTweet(item));
     if(contextEligible||stageUserContext(item))stageContextEditor(panel,item,contextEligible);
@@ -6530,7 +6642,8 @@ async function loadStageCard(card){
 }
 function updateBulk(){return preserveViewport(()=>updateBulkContent());}
 function updateBulkContent(){
-  const box=field("bulk");box.replaceChildren();box.hidden=!selectedStage.size;
+  const box=field("bulk");box.replaceChildren(...stageBatchProgress.values());
+  box.hidden=!selectedStage.size&&!stageBatchProgress.size;
   if(!selectedStage.size)return;
   append(box,"strong",selectedStage.size+" selected");
   const items=[...selectedStage.values()];
@@ -6546,16 +6659,19 @@ function updateBulkContent(){
     ["Discard selected","discard",true]]){
     if(!eligible)continue;
     button(box,label,async()=>{
-      if(stageBusy()||!contextAllowsAction(action,items))return;
+      if(items.some(i=>stageItemBusy(i.candidate_id))||!contextAllowsAction(action,items))return;
       if(action==="discard"){queueStageDiscard(items);return;}
       const contextNotes=new Map(items.map(item=>[contextDraftKey(item),forwardingAction(action,item)?stageUserContext(item):null]));
-      const contextControls=[...field("results").querySelectorAll(".stage-user-context button,.stage-user-context textarea")];
+      const contextControls=items.flatMap(item=>[...(stageCards.get(item.candidate_id)?.row.querySelectorAll(
+        ".stage-user-context button,.stage-user-context textarea")||[])]);
       for(const control of contextControls)control.disabled=true;
-      stageActionBusy=true;
-      field("stage-select-all").disabled=field("stage-clear-selection").disabled=field("stage-classify").disabled=true;
-      for(const c of box.querySelectorAll("button"))c.disabled=true;
+      stageBatchCount++;
+      for(const item of items){stageActions.add(item.candidate_id);selectedStage.delete(item.candidate_id);}
       const progress=meter(box,label,0,items.length);
-      progressNotice("stage-batch",label,{total:items.length});
+      const progressId="stage-batch-"+requestId();
+      stageBatchProgress.set(progressId,progress);
+      syncStageSelection();
+      progressNotice(progressId,label,{total:items.length});
       let errors=0,completed=0,firstError="";
       const saved=[];
       try{
@@ -6575,10 +6691,9 @@ function updateBulkContent(){
             completed++;
           }catch(error){errors++;if(!firstError)firstError=error.message;}
           updateMeter(progress,completed+errors,items.length);
-          progressNotice("stage-batch",label,{value:completed+errors,total:items.length,
+          progressNotice(progressId,label,{value:completed+errors,total:items.length,
             detail:errors?formatNumber(errors)+" require review":""});
         }
-        selectedStage.clear();
         if(activePage==="staging-page")await list();
         const message=completed+(action==="filter"?" moved to Set aside. Restore from the Set aside tab.":action==="restore"?" restored to Inbox.":action==="deliver"?items.every(i=>i.forwarding_approved)?" archival reviews closed. Forwarding unchanged.":
           items.some(i=>i.forwarding_approved)?" completed (forwarded or archival review closed).":" approved for forwarding.":action==="archive_only"?" saved to library.":action==="save_and_forward"?" saved and approved for forwarding.":" completed")+(errors?" · "+errors+" require review":"");
@@ -6588,20 +6703,26 @@ function updateBulkContent(){
           append(field("status"),"span"," · "+firstError+" ");
           button(field("status"),"Inspect operations",()=>showPage("operations-page"),"quiet");
         }
-      }finally{stageActionBusy=false;progress.remove();removeProgressNotice("stage-batch");for(const control of contextControls)control.disabled=false;syncStageSelection();}
-    },action==="archive_only"?"primary":action==="discard"?"danger":action==="filter"?"":"quiet").disabled=stageBusy();
+      }finally{
+        stageBatchCount--;
+        for(const item of items)stageActions.delete(item.candidate_id);
+        stageBatchProgress.delete(progressId);
+        progress.remove();removeProgressNotice(progressId);
+        for(const control of contextControls)control.disabled=false;
+        syncStageSelection();
+      }
+    },action==="archive_only"?"primary":action==="discard"?"danger":action==="filter"?"":"quiet")
+      .disabled=items.some(i=>stageItemBusy(i.candidate_id));
   }
 }
 field("filters").onsubmit=report(async()=>{
-  if(stageActionBusy)return;
   stageApplied={query:field("stage-keyword").value.trim(),author:searchAuthor("stage-author"),kind:field("stage-kind").value};
   clearStageSelection();rememberNavigation();await list();
 });
 field("stage-sort").onchange=report(async()=>{
-  if(stageActionBusy){field("stage-sort").value=stageSort;return;}
   stageSort=field("stage-sort").value;rememberNavigation();await list();
 });
-field("stage-refresh").onclick=report(()=>{if(!stageActionBusy){void refreshSearchSuggestions("stage",selectedCollection);return list(stageOffset,true);}});
+field("stage-refresh").onclick=report(()=>{void refreshSearchSuggestions("stage",selectedCollection);return list(stageOffset,true);});
 field("stage-select-all").onclick=report(selectAllStage);
 field("stage-clear-selection").onclick=clearStageSelection;
 field("stage-classify").onclick=report(classifyUnclassified);
@@ -6617,7 +6738,7 @@ function syncStageClassification(){
   const phase=matching?run.phase:null;
   const available=Number.isSafeInteger(stageUnclassified)&&stageUnclassified>0;
   const hidden=stageView!=="inbox"||!matching&&!available;
-  action.disabled=phase==="pausing"||(!phase||phase==="paused")&&(stageActionBusy||stageListBusy)||
+  action.disabled=phase==="pausing"||(!phase||phase==="paused")&&stageListBusy||
     !matching&&(!available||stageClassificationBusy());
   const label=phase==="paused"?"Resume reclassification":phase==="pausing"?"Pausing…":
     phase?"Pause reclassification":"Classify unclassified";
@@ -6665,14 +6786,14 @@ async function classifyUnclassified(){
     }
     return;
   }
-  if(stageActionBusy||stageListBusy||stageView!=="inbox")return;
+  if(stageListBusy||stageView!=="inbox")return;
   let run=stageClassification;
   if(!(run?.scope===undoScope()&&run.phase==="paused")&&!(stageUnclassified>0))return;
   if(run?.scope!==undoScope()||run.phase!=="paused"){
     run={scope:undoScope(),key:stageClassificationKey(),phase:"running",items:null,processed:0,classified:0,skipped:0,reasons:{},dispositions:{}};
     stageClassification=run;
   }else run.phase="running";
-  selectedStage.clear();syncStageSelection();
+  syncStageSelection();
   let reconciled=false,summary=null;
   try{
     if(!run.items)run.items=(await allMatchingStage(true)).filter(i=>i.unclassified);
@@ -6687,16 +6808,25 @@ async function classifyUnclassified(){
     while(run.processed<run.items.length&&run.phase!=="pausing"){
       if(run.scope!==undoScope()||sessionSuspended)throw Error("Workspace changed or disconnected; retry explicitly.");
       const items=run.items.slice(run.processed,run.processed+batchSize);
-      const result=await call("/api/v2/staging/classify-unclassified",{
-        items:items.map(({candidate_id,revision})=>({candidate_id,revision}))});
+      const eligible=items.filter(i=>!stageActions.has(i.candidate_id)&&!undoPending("stage:"+i.candidate_id));
+      run.active=new Set(eligible.map(i=>i.candidate_id));
+      syncStageSelection();
+      let result;
+      try{
+        result=eligible.length?await call("/api/v2/staging/classify-unclassified",{
+          items:eligible.map(({candidate_id,revision})=>({candidate_id,revision}))}):
+          {classified:0,skipped:0};
+      }finally{
+        run.active=null;
+      }
       if(!Number.isSafeInteger(result.classified)||!Number.isSafeInteger(result.skipped)||
-        result.classified<0||result.skipped<0||result.classified+result.skipped!==items.length)
+        result.classified<0||result.skipped<0||result.classified+result.skipped!==eligible.length)
         throw Error("The classifier did not confirm every candidate in the batch.");
-      run.classified+=result.classified;run.skipped+=result.skipped;
+      run.classified+=result.classified;run.skipped+=result.skipped+items.length-eligible.length;
       run.processed+=items.length;
       for(const [reason,count] of Object.entries(result.reasons||{}))run.reasons[reason]=(run.reasons[reason]||0)+count;
       for(const [state,count] of Object.entries(result.dispositions||{}))run.dispositions[state]=(run.dispositions[state]||0)+count;
-      syncStageClassification();
+      syncStageSelection();
       // Invalidate stale sidebar reads and reconcile the loaded Inbox
       // range after each committed batch, without resetting scroll/filters.
       void refreshNavigationCounts(true);
@@ -6727,13 +6857,12 @@ async function classifyUnclassified(){
   }
 }
 for(const tab of document.querySelectorAll("[data-stage-view]"))tab.onclick=report(async()=>{
-  if(stageActionBusy)return;
   setStageView(tab.dataset.stageView);await list();
 });
 field("classifier-audit-days").onchange=report(()=>{rememberNavigation();return list();});
 field("classifier-audit-outcome").onchange=report(()=>{rememberNavigation();return list();});
 setInterval(async()=>{
-  if(activePage!=="staging-page"||!stagePending||stageListBusy||stageBusy()||document.hidden||sessionSuspended)return;
+  if(activePage!=="staging-page"||!stagePending||stageListBusy||document.hidden||sessionSuspended)return;
   try{await list(stageOffset,true);}catch{/* Keep the last committed view; Refresh remains available. */}
 },1500);
 
@@ -8497,7 +8626,6 @@ async function dossierDetail(job) {
 function updateReviewStatus(s) {
   const approveAll=field("semantic-review-approve-reindex");
   approveAll.hidden=!s.pending_reindex_documents;
-  approveAll.disabled=!!(s.running_job||["running","stopping"].includes(s.manual_run?.state));
   field("semantic-review-status").textContent=s.pending_review_documents+" documents awaiting review"+
     (s.pending_reindex_documents?" · "+s.pending_reindex_documents+" reindex proposals":"")+" · "+
     s.provisional_topics+" provisional topics"+(reviewRevision!==null&&reviewRevision!==s.taxonomy_revision?
@@ -9274,7 +9402,7 @@ void startDashboard();
 // Source identities belong to the collection; connector settings are shown
 // from committed definitions, and never edited by these directory commands.
 let sourceDirectoryItems=[],sourceCategoryRevisions={},sourceDirectoryEditor=null,sourceDirectoryRename=null,sourceDirectoryBusy=false,sourceDirectoryEpoch=0;
-const sourcePlatforms={twitter:"X / Twitter",youtube:"YouTube",rss:"RSS / Atom",substack:"Substack",pubmed:"PubMed"};
+const sourcePlatforms={twitter:"X / Twitter",youtube:"YouTube",rss:"RSS / Atom",substack:"Substack",pubmed:"PubMed",reddit:"Reddit"};
 let sourceProfileTimer=null;
 const sourceProfileCaches=new Map();
 const SOURCE_PROFILE_SUCCESS_MS=24*60*60*1000,SOURCE_PROFILE_FAILURE_MS=15*60*1000;
@@ -9345,6 +9473,7 @@ function sourcePlatformIcon(brand){
     twitter:["M18.901 1.153h3.68l-8.04 9.19L24 22.846h-7.406l-5.8-7.584-6.64 7.584H.47l8.6-9.835L0 1.154h7.594l5.243 6.932ZM17.61 20.644h2.039L6.488 3.24H4.3Z","currentColor"],
     youtube:["M23.5 6.2a3 3 0 0 0-2.1-2.1C19.5 3.6 12 3.6 12 3.6S4.5 3.6 2.6 4.1A3 3 0 0 0 .5 6.2C0 8.1 0 12 0 12s0 3.9.5 5.8a3 3 0 0 0 2.1 2.1c1.9.5 9.4.5 9.4.5s7.5 0 9.4-.5a3 3 0 0 0 2.1-2.1c.5-1.9.5-5.8.5-5.8s0-3.9-.5-5.8ZM9.6 15.6V8.4L15.8 12Z","#ff0033"],
     substack:["M1.46 0h21.08v2.84H1.46zM1.46 5.41h21.08v2.83H1.46zM1.46 10.81h21.08V24L12 18.11 1.46 24z","#ff6719"],
+    reddit:["M12 1a11 11 0 1 0 0 22 11 11 0 0 0 0-22Zm1.1 5.2 4.1.9a1.5 1.5 0 1 1-.2 1l-3.2-.7-.6 2.7c1.3.1 2.4.5 3.4 1.1a1.7 1.7 0 1 1 1.5 2.8v.4c0 2.3-2.7 4.2-6.1 4.2s-6.1-1.9-6.1-4.2v-.4a1.7 1.7 0 1 1 1.5-2.8 8.4 8.4 0 0 1 4.7-1.1l.7-3.5.3-.4Zm-3.5 6.7a1 1 0 1 0 0 2 1 1 0 0 0 0-2Zm4.8 0a1 1 0 1 0 0 2 1 1 0 0 0 0-2ZM9.8 16a.4.4 0 0 0 0 .6c1 .9 3.4.9 4.4 0a.4.4 0 0 0-.5-.6c-.7.6-2.7.6-3.4 0a.4.4 0 0 0-.5 0Z","#ff4500"],
     rss:["M3 2v3c8.84 0 16 7.16 16 16h3C22 10.51 13.49 2 3 2Zm0 6v3c5.52 0 10 4.48 10 10h3C16 13.82 10.18 8 3 8Zm2.5 8a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5Z","currentColor"],
     pubmed:["M10 2a8 8 0 1 0 4.9 14.32L21 22l2-2-6.1-5.68A8 8 0 0 0 10 2Zm0 3a5 5 0 1 1 0 10 5 5 0 0 1 0-10Z","currentColor"]
   };
@@ -9397,10 +9526,10 @@ function connectorFinderEntries(){
     const kind=item.definition.kind,provider=connectorProviderName(kind);
     if(undoPending("connector:"+item.generation))continue;
     for(const definition of [item.definition,editableConnectorDefinition(item)]){
-      const settings=definition.settings,watch=["twitter","youtube","rss","substack"].includes(kind);
+      const settings=definition.settings,watch=isWatchKind(kind);
       const members=watch?settings[watchMemberField(kind)]:[settings];
       for(const member of members){
-        const locator=kind==="twitter"?member.author_url:kind==="youtube"?youtubeEndpoint(member).locator:
+        const locator=kind==="twitter"||kind==="reddit"?member.author_url:kind==="youtube"?youtubeEndpoint(member).locator:
           isFeedKind(kind)?member.endpoint:member.query;
         if(!locator)continue;
         const key=kind==="twitter"?locator.toLowerCase():locator;
@@ -9408,7 +9537,7 @@ function connectorFinderEntries(){
         if(seen.has(identity)||watch&&undoPending("author:"+item.generation+":"+locator))continue;
         seen.add(identity);
         const source=byId.get(member.source_identity?.id)||byLocator.get(key);
-        const endpoint={platform:kind,locator:kind==="twitter"?key:locator,label:kind==="twitter"?"@"+locator.split("/").pop():locator};
+        const endpoint={platform:kind,locator:kind==="twitter"?key:locator,label:kind==="twitter"?"@"+locator.split("/").pop():kind==="reddit"?"u/"+locator.split("/").pop():locator};
         const name=kind==="pubmed"?(source?.name||locator):isFeedKind(kind)?(source?.name||sourceEndpointName(endpoint)):sourceEndpointName(endpoint);
         const profileUrl=sourceEndpointUrl(endpoint);
         const secondary=[provider,...(source?.name&&source.name!==name?[source.name]:[]),profileUrl].filter((x,i,a)=>x&&x!==name&&a.indexOf(x)===i).join(" · ");
@@ -9596,11 +9725,9 @@ field("library-source-clear").onclick=report(()=>{
   setMonitoredScope("library",null);rememberNavigation();return library();
 });
 field("stage-source-clear").onclick=report(()=>{
-  if(stageBusy())return;
   setMonitoredScope("stage",null);clearStageSelection();rememberNavigation();return list();
 });
 async function visitSourceDocuments(item,page){
-  if(libraryBatchBusy||stageActionBusy)throw Error("Finish the batch operation before navigating.");
   if(page==="library-page"){
     activeLibraryTab="sources";libraryWithdrawn=false;
     for(const id of ["library-keyword","library-author","library-kind","library-tag","library-since","library-until"])field(id).value="";
@@ -9655,7 +9782,7 @@ function sourceCard(parent,item,groupKey,visibleEndpoints){
     const actions=append(row,"div","");actions.className="toolbar source-endpoint-actions";
     if(endpoint.generation){
       button(actions,"Connector settings",()=>visitSourcePreferences({
-        kind:endpoint.platform,generation:endpoint.generation,author_key:["twitter","youtube","rss","substack"].includes(endpoint.platform)?endpoint.locator:null
+        kind:endpoint.platform,generation:endpoint.generation,author_key:isWatchKind(endpoint.platform)?endpoint.locator:null
       }),"quiet");
     }
     if(item.endpoints.length>1){

@@ -9,7 +9,7 @@ from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 
 from docsrc.connectors import archive, twitter_schedule as ts
-from docsrc.connectors.base import ScheduleDefinition
+from docsrc.connectors.base import PollResult, ScheduleDefinition
 from docsrc.connectors.scheduler import Scheduler
 from docsrc.core import delivery
 from docsrc.core.commands import LOCAL_OWNER
@@ -78,6 +78,30 @@ class TwitterHistoryTest(unittest.TestCase):
         self.now+=timedelta(minutes=minutes,seconds=seconds)
         s.run_due(LOCAL_OWNER)
         return s.list(LOCAL_OWNER)[0]["authors"][0]["archive"]
+
+    def test_pending_live_page_only_holds_archival_for_its_own_author(self):
+        with open_installation(self.root) as (i,db):
+            s=self.scheduler(Library(i,db))
+            item=self.configure(s,accounts=[{"author_url":"https://x.com/"+name,"enabled":False}
+                                             for name in ("Other","Fixture")])
+            other,fixture=[a["author_url"] for a in item["authors"]]
+            for url in (other,fixture):
+                item=s.archives.control(LOCAL_OWNER,item["id"],url,"archive_start",item["revision"],
+                                        item["generation"],None,None)
+            lease=s._claim(LOCAL_OWNER,item["id"],item["revision"],author_key=other.lower())
+            s._freeze(lease,PollResult((),{"page":"retained"},"complete_window"))
+            with db:
+                db.execute("UPDATE connector_runtime SET lease_until=NULL,due_at=? WHERE instance_id=?",
+                           (archive.stamp(self.now+timedelta(minutes=5)),item["id"]))
+            self.now+=timedelta(seconds=30)  # Let the shared provider request gap elapse.
+            results=s.run_due(LOCAL_OWNER)
+            self.assertEqual(len(results),1)
+            result=results[0]
+            jobs={a["author_url"]:a["archive"] for a in result["authors"]}
+            self.assertEqual(jobs[other]["wait"]["reason"],"live_batch")
+            self.assertEqual(jobs[other]["pages"],0)
+            self.assertEqual(jobs[fixture]["pages"],1)
+            self.assertTrue(result["pending_batch"])
 
     def test_resumable_thread_budget_and_independent_cursor(self):
         with open_installation(self.root) as (i,db):

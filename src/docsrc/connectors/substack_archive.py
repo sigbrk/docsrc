@@ -142,6 +142,10 @@ def parse_page(raw, host):
                                   "Check the publication URL; the archive checkpoint has not advanced.") from None
 
 
+class SubstackArchiveCheckpointError(SubstackAccessError):
+    """The saved job predates the supported cursor format."""
+
+
 class SubstackHistory:
     def __init__(self, scheduler, publication, definition, actor):
         self.scheduler = scheduler
@@ -234,7 +238,7 @@ class SubstackHistory:
 
     def prepare(self, state):
         if "cursor" not in state or state.get("resume_after") is not None:
-            raise SubstackAccessError("This archive uses an older Substack checkpoint. Cancel the archive and start Archive history again to reuse already saved articles.")
+            raise SubstackArchiveCheckpointError("This archive uses an older Substack checkpoint. Cancel the archive and start Archive history again to reuse already saved articles.")
         if not state["pending"]:
             if state.get("buffered") or state.get("exhausted"):
                 self.queue_batch(state)

@@ -5,13 +5,14 @@ from typing import Any
 from docsrc.core.models import fingerprint
 from .base import Config, ScheduleDefinition, SourceConnector
 from .pubmed import PubMedConnector
+from .reddit import RedditConnector
 from .rss import RSSConnector
 from .substack import SubstackConnector
 from .twitter import TwitterConnector
 from .youtube import YouTubeConnector
 from .watch_schedule import WATCH_KINDS
 
-CONNECTORS: dict[str, SourceConnector[Any]] = {"rss": RSSConnector(), "substack": SubstackConnector(), "pubmed": PubMedConnector(), "twitter": TwitterConnector(), "youtube": YouTubeConnector()}
+CONNECTORS: dict[str, SourceConnector[Any]] = {"rss": RSSConnector(), "substack": SubstackConnector(), "pubmed": PubMedConnector(), "twitter": TwitterConnector(), "youtube": YouTubeConnector(), "reddit": RedditConnector()}
 
 
 def discovery_scope(definition: ScheduleDefinition, adapter: SourceConnector[Any], config: Config) -> str:

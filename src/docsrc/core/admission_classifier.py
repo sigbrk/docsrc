@@ -24,7 +24,7 @@ from .collections import require_collection_writable
 from .commands import Actor,Conflict,CoreError,IntegrityError
 from .io_steps import IO
 from .models import AcquisitionRequest,DocumentPacket,DocumentIdentity,fingerprint
-from .retention import identity_digest
+from .retention import identity_digest, request_revoked
 from .semantic_provider import Inference,ProviderError,infer
 
 MAX_SETTINGS_BYTES=65536
@@ -954,7 +954,8 @@ def _feedback_for_source(examples: list[dict],source: dict) -> list[dict]:
 
 
 def assess_steps(library,collection: str,principal: str,plan: dict,entries: list[dict],*,
-                 load: Callable,fence: Callable,clock: Callable,provider=None):
+                 load: Callable,fence: Callable,clock: Callable,provider=None,
+                 still_current: Callable[[dict],bool] | None=None):
     """Assess a bounded page in sub-batches, replaying durable decisions.
 
     A previously attempted but uncommitted inference is never retried
@@ -982,6 +983,8 @@ def assess_steps(library,collection: str,principal: str,plan: dict,entries: list
             _finish(db,collection,principal,entry,policy,config,now,reason=code,stale=stale)
 
     for entry in entries:
+        if still_current is not None and not still_current(entry):
+            continue
         policy,reason=_policy(plan,entry)
         prior=_read(db,collection,principal,entry["request_id"])
         if prior is not None:
@@ -1118,13 +1121,16 @@ def assess_steps(library,collection: str,principal: str,plan: dict,entries: list
 
     def members(batch):
         for entry,_,_,_ in batch:
-            yield from groups[entry["request_id"]]
+            for item in groups[entry["request_id"]]:
+                if ((still_current is None or still_current(item[0]))
+                        and not request_revoked(db,principal,collection,item[0]["request_id"])):
+                    yield item
 
     def finish_group(item,judgment,now,*,error=None,stale=False,reused_from=None):
         representative=item[0]["request_id"]
         key=contexts[representative][3]
         original=reused_from or (principal,representative)
-        for entry,policy,reason,evidence in groups[representative]:
+        for entry,policy,reason,evidence in members([item]):
             _finish(db,collection,principal,entry,policy,config,now,judgment,error,stale=stale)
             if judgment is not None:
                 outcome=disposition(policy,judgment.effective(config.thresholds),stale=stale)
@@ -1142,6 +1148,7 @@ def assess_steps(library,collection: str,principal: str,plan: dict,entries: list
 
     while pending:
         fence()
+        pending=[item for item in pending if any(members([item]))]
         current,_=settings(db,collection)
         if current!=revision:
             for entry,policy,reason,_ in members(pending):
@@ -1451,26 +1458,31 @@ def classify_staged_steps(library,actor: Actor,collection: str,items: list[tuple
                     continue
             def fence():
                 require_collection_writable(db,collection)
-                for candidate,version in expected.items():
-                    row=staging._row(collection,candidate)
-                    if row["revision"]!=version or row["state"]!="inbox":
-                        raise Conflict("candidate changed during classification")
+            def current(entry: dict) -> bool:
+                candidate=entry["candidate_id"]
+                row=db.execute("SELECT state,revision FROM stage_candidates WHERE collection=? AND id=?",
+                               (collection,candidate)).fetchone()
+                return row is not None and row["revision"]==expected[candidate] and row["state"]=="inbox"
             plan={"classifier":{"revision":revision,"config":config.model_dump(mode="json")},"policies":policies}
             try:
                 yield from assess_steps(library,collection,principal,plan,entries,
                     load=lambda entry:values[entry["request_id"]],fence=fence,
-                    clock=lambda:datetime.now(timezone.utc),provider=provider)
+                    clock=lambda:datetime.now(timezone.utc),provider=provider,still_current=current)
             except Conflict:
                 with db:
                     cancel_pending(db,collection,principal,datetime.now(timezone.utc),reason="candidate_changed")
             for entry in entries:
                 request=entry["request_id"];candidate=entry["candidate_id"]
+                if not current(entry):
+                    with db:
+                        db.execute("""UPDATE admission_decisions SET finished_at=?,effective=?,outcome='review',
+                            reason='candidate_changed' WHERE collection=? AND actor=? AND request_id=? AND outcome IS NULL""",
+                            (_stamp(datetime.now(timezone.utc)),_json(uncertain()),collection,principal,request))
+                    reasons["candidate_changed"]+=1
+                    continue
                 decision=_read(db,collection,principal,request)
                 if decision is None:continue
                 row=staging._row(collection,candidate)
-                if row["revision"]!=expected[candidate] or row["state"]!="inbox":
-                    reasons["candidate_changed"]+=1
-                    continue
                 if decision["reason"]:reasons[decision["reason"]]+=1
                 if not decision["proposed"]:
                     with db:
@@ -1482,8 +1494,8 @@ def classify_staged_steps(library,actor: Actor,collection: str,items: list[tuple
                 actual="staged"
                 try:
                     require_collection_writable(db,collection)
-                    current,_=settings(db,collection)
-                    if current!=revision:
+                    current_revision,_=settings(db,collection)
+                    if current_revision!=revision:
                         raise Conflict("classifier settings changed")
                     outcome=decision["outcome"]
                     if outcome=="filter":
@@ -1559,7 +1571,7 @@ def candidate_preference_sources(db,collection: str,candidate: str) -> list[dict
         WHERE r.collection=? AND r.candidate_id=?
         ORDER BY i.generation,d.author_key""",(collection,candidate))
     return [_preference_source(row) for row in rows if row["kind"]=="pubmed" or
-            row["kind"] in {"rss", "substack"} and row["source_key"] or row["kind"]=="twitter" and row["author_key"]]
+            row["kind"] in {"rss", "substack"} and row["source_key"] or row["kind"] in {"twitter", "reddit"} and row["author_key"]]
 
 
 def audit_preference_sources(db,collection: str,actor: str,request_id: str) -> list[dict]:
@@ -1571,7 +1583,7 @@ def audit_preference_sources(db,collection: str,actor: str,request_id: str) -> l
         LEFT JOIN connector_items ci ON ci.instance_id=i.id AND ci.request_id=d.request_id
         WHERE d.collection=? AND d.actor=? AND d.request_id=?""",(collection,actor,request_id)).fetchone()
     if row:
-        return [_preference_source(row)] if row["kind"]=="pubmed" or row["kind"] in {"rss", "substack"} and row["source_key"] or row["kind"]=="twitter" and row["author_key"] else []
+        return [_preference_source(row)] if row["kind"]=="pubmed" or row["kind"] in {"rss", "substack"} and row["source_key"] or row["kind"] in {"twitter", "reddit"} and row["author_key"] else []
     original=db.execute("""SELECT candidate_id FROM stage_requests
         WHERE collection=? AND actor=? AND id=?""",(collection,actor,request_id)).fetchone()
     return candidate_preference_sources(db,collection,original["candidate_id"]) if original else []

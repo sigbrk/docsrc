@@ -6,21 +6,24 @@ import json
 
 from docsrc.acquisition.tweet_timeline import canonical_author
 from .base import ScheduleDefinition
+from .reddit import RedditAccount, RedditSettings, account_url
 from .twitter import POLL_TIERS, TwitterAccount, TwitterSettings
 from .youtube import YouTubeChannel, YouTubeSettings, channel_key
 
 from .rss import FEED_KINDS, RSSFeed, RSSSettings, feed_endpoint
 from .substack import SubstackSettings, publication_feed
 
-WatchAccount = TwitterAccount | YouTubeChannel | RSSFeed
-WatchSettings = TwitterSettings | YouTubeSettings | RSSSettings
-WATCH_KINDS = frozenset({"twitter", "youtube"}) | FEED_KINDS
+WatchAccount = TwitterAccount | YouTubeChannel | RSSFeed | RedditAccount
+WatchSettings = TwitterSettings | YouTubeSettings | RSSSettings | RedditSettings
+WATCH_KINDS = frozenset({"twitter", "youtube", "reddit"}) | FEED_KINDS
 X_TIMELINE_RETRY_ERRORS = frozenset({
     "timeline_pagination_stalled", "invalid_or_incomplete_provider_result", "http_404",
 })
 
 
 def watch_key(url: str, kind: str) -> str:
+    if kind == "reddit":
+        return account_url(url)
     if kind == "substack":
         return publication_feed(url)
     if kind == "rss":
@@ -29,17 +32,19 @@ def watch_key(url: str, kind: str) -> str:
 
 
 def member_key(account: WatchAccount) -> str:
+    if isinstance(account, RedditAccount):
+        return account.author_url
     return watch_key(account.author_url, "rss" if isinstance(account, RSSFeed) else
                      "youtube" if isinstance(account, YouTubeChannel) else "twitter")
 
 
 def settings(definition: ScheduleDefinition) -> WatchSettings:
-    model = {"twitter": TwitterSettings, "youtube": YouTubeSettings, "rss": RSSSettings, "substack": SubstackSettings}[definition.kind]
+    model = {"twitter": TwitterSettings, "youtube": YouTubeSettings, "rss": RSSSettings, "substack": SubstackSettings, "reddit": RedditSettings}[definition.kind]
     return model.model_validate(definition.settings)
 
 
 def selected_settings(config: WatchSettings, account: WatchAccount) -> dict:
-    field = "accounts" if isinstance(config, TwitterSettings) else "feeds" if isinstance(config, RSSSettings) else "channels"
+    field = "accounts" if isinstance(config, (TwitterSettings, RedditSettings)) else "feeds" if isinstance(config, RSSSettings) else "channels"
     return config.model_copy(update={field:[account]}).model_dump(mode="json")
 
 
@@ -71,7 +76,7 @@ def interval(definition: ScheduleDefinition,config: WatchSettings,account: Watch
              rate: float|None) -> int:
     if account.poll_interval_seconds is not None:
         return account.poll_interval_seconds
-    if isinstance(config, RSSSettings):
+    if isinstance(config, (RSSSettings, RedditSettings)):
         return definition.interval_seconds
     if account.priority:
         return min(config.min_interval_seconds,config.priority_interval_seconds)
@@ -94,7 +99,7 @@ def new_state(definition: ScheduleDefinition,config: WatchSettings,account: Watc
 def initial_states(definition: ScheduleDefinition,config: WatchSettings,now: datetime) -> dict:
     return {
         member_key(account):new_state(definition,config,account,stamp(now),
-            stamp(now+timedelta(seconds=0 if isinstance(config, RSSSettings) or account.priority else index*config.min_interval_seconds/max(1,len(config.accounts)))))
+            stamp(now+timedelta(seconds=0 if isinstance(config, (RSSSettings, RedditSettings)) or account.priority else index*config.min_interval_seconds/max(1,len(config.accounts)))))
         for index,account in enumerate(config.accounts)
     }
 
@@ -134,7 +139,7 @@ def choose(config: WatchSettings,accounts: dict,now: datetime,*,manual: bool=Fal
 
 
 def priority(config: WatchSettings,state: dict,now: datetime,key: str) -> tuple:
-    if isinstance(config, RSSSettings):
+    if isinstance(config, (RSSSettings, RedditSettings)):
         return (0, state["due_at"], key)
     # A malformed page, stale cursor or missing timeline can be author-local.
     # Give other due authors a chance after the shared provider backoff.
@@ -177,6 +182,8 @@ def update_configuration(old_definition: ScheduleDefinition,old_config: WatchSet
             raise ValueError("initial collection is fixed for an existing author; remove and re-add to start a new backfill")
         if getattr(previous, "include_replies", None)!=getattr(account, "include_replies", None) and state["window_begin"]:
             raise ValueError("finish the author's open window before changing reply discovery")
+        if isinstance(account, RedditAccount) and previous.content != account.content and state["window_begin"]:
+            raise ValueError("finish the Reddit account’s open window before changing which items it polls")
         old_interval=interval(old_definition,old_config,previous,state.get("rate_per_day"))
         new_interval=interval(definition,config,account,state.get("rate_per_day"))
         # Do not reset capacity-allocated pacing on unrelated policy edits.
@@ -186,7 +193,7 @@ def update_configuration(old_definition: ScheduleDefinition,old_config: WatchSet
             minimum,maximum=interval_bounds(config,account)
             if account.tier=="high":
                 minimum=new_interval
-        elif not isinstance(config,RSSSettings) and account.poll_interval_seconds is None and not account.priority:
+        elif not isinstance(config,(RSSSettings,RedditSettings)) and account.poll_interval_seconds is None and not account.priority:
             minimum,maximum=interval_bounds(config,account)
         if old_interval!=new_interval or tier_changed or previous.priority!=account.priority or not minimum<=state["interval_seconds"]<=maximum:
             state["interval_seconds"]=new_interval

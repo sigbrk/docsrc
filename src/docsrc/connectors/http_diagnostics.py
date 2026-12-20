@@ -50,6 +50,10 @@ def http_failure(error, provider, source_key, lane, at, *, request_url=None, aut
               "host":request.hostname, "source":source.hostname}
     if provider == "twitter" and re.fullmatch(r"/[A-Za-z0-9_]{1,15}", source.path):
         result["source"] = "@" + source.path[1:]
+    if provider == "reddit" and re.fullmatch(r"/user/[a-z0-9_-]{3,20}", source.path):
+        result["source"] = "u/" + source.path.rsplit("/", 1)[-1]
+        if request.path in {"/api/posts/search", "/api/comments/search", "/api/posts/ids"}:
+            result["endpoint"] = request.path
     if authenticated is not None:
         result["subscriber_request"] = authenticated
     if body_json := getattr(response, "body_json", None):

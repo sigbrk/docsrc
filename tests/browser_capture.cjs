@@ -17,6 +17,54 @@ async function waitUntil(check, description, timeout=30000) {
   throw Error("Timed out: "+description);
 }
 
+async function assertIndependentStagingActions(page) {
+  const first="a".repeat(32),second="b".repeat(32);
+  const staging="**/collections/reference/staging";
+  const paths=[staging+"?*",staging+"/"+first,staging+"/"+second,staging+"/"+second+"/actions",
+    staging+"/classify-unclassified","**/collections/reference/connectors/classifier"];
+  let release,started=false,settled=false,acquired=false;
+  const gate=new Promise(resolve=>{release=resolve;});
+  const item=(id,ready=false)=>({candidate_id:id,revision:ready?2:1,state:"inbox",
+    retrieval:ready?"ready":"unacquired",unclassified:id===first&&!settled,
+    input:{locator:"https://example.org/"+(id===first?"classifying":"unrelated"),profile:"website"}});
+  try {
+    await page.route(paths[0],route=>route.fulfill({json:{items:[item(first),item(second,acquired)],
+      total:2,unclassified_total:settled?0:1,next_offset:null,
+      capacity:{items:2,max_items:100,bytes:100,max_bytes:10000,overflow_policy:"oldest-first"}}}));
+    await page.route(paths[1],route=>route.fulfill({json:item(first)}));
+    await page.route(paths[2],route=>route.fulfill({json:item(second,acquired)}));
+    await page.route(paths[3],route=>{
+      assert.equal(route.request().postDataJSON().action,"acquire");
+      acquired=true;
+      return route.fulfill({json:{status:"staged",revision:2,retrieval:"ready"}});
+    });
+    await page.route(paths[4],async route=>{
+      assert.deepEqual(route.request().postDataJSON().items,[{candidate_id:first,revision:1}]);
+      started=true;
+      await gate;
+      settled=true;
+      await route.fulfill({json:{classified:1,skipped:0}});
+    });
+    await page.route(paths[5],route=>route.fulfill({json:{config:{enabled:true,batch_size:1}}}));
+    await page.getByRole("button",{name:"Staging",exact:true}).click();
+    const row=id=>page.locator('.stage-card[data-candidate="'+id+'"]');
+    await row(second).getByRole("button",{name:"Acquire content",exact:true}).waitFor();
+    await page.locator("#stage-classify").click();
+    await waitUntil(()=>started,"classifier request is in flight");
+    assert.equal(await row(first).locator("footer").evaluate(el=>el.inert),true);
+    await row(second).getByRole("checkbox").check();
+    await row(second).getByRole("button",{name:"Acquire content",exact:true}).click();
+    await waitUntil(()=>acquired,"independent acquisition reaches the server");
+    assert.equal(settled,false);
+    release();
+    await waitUntil(()=>row(first).locator("footer").evaluate(el=>!el.inert),"classifier row is unlocked on settlement");
+  } finally {
+    release();
+    for(const path of paths)await page.unroute(path);
+    await page.getByRole("button",{name:"Overview",exact:true}).click();
+  }
+}
+
 async function assertNotificationDock(page) {
   const viewport=page.viewportSize(),dock=page.getByRole("region",{name:"Notifications",exact:true});
   const scroll=dock.getByRole("group",{name:"Notification list",exact:true});
@@ -335,8 +383,10 @@ async function assertArchiveHttpInspector(page,publication){
   const record={id,at,kind:"substack",lane:"archive",status:400,host:"fixture.substack.com",
     source:"fixture.substack.com",endpoint:"/api/v1/archive",continuation:true,sort:"new",
     subscriber_request:true,content_type:"application/json",body_json:body};
-  let recorded=false,jobId;
-  const failure=()=>({code:"http_400",detail:"HTTP 400",...(recorded?{at,response_id:id,phase:"request"}:{})});
+  let recorded=false,localFailure=false,jobId;
+  const cookieDetail="The state cookies/ directory is missing in this installation.";
+  const failure=()=>localFailure?{at,code:"substack_cookie_lookup_failed",detail:cookieDetail,phase:"credentials"}:
+    {code:"http_400",detail:"HTTP 400",...(recorded?{at,response_id:id,phase:"request"}:{})};
   await page.route(statusPath,async route=>{
     const response=await route.fetch(),json=await response.json();
     const substack=json.items.find(item=>item.definition.kind==="substack"),source=substack?.authors[0];
@@ -355,7 +405,7 @@ async function assertArchiveHttpInspector(page,publication){
     const response=await route.fetch(),json=await response.json();
     json.operations.archive_failures=[{...failure(),kind:"substack",job_id:jobId,
       author_key:"https://fixture.substack.com/feed",state:"paused"}];
-    json.operations.http_failures=recorded?[record]:[];
+    json.operations.http_failures=recorded&&!localFailure?[record]:[];
     await route.fulfill({response,json});
   });
   await page.route(errorPath,route=>route.fulfill({json:record}));
@@ -404,6 +454,14 @@ async function assertArchiveHttpInspector(page,publication){
     await dialog.waitFor();
     await page.keyboard.press("Escape");
     await dialog.waitFor({state:"hidden"});
+
+    localFailure=true;
+    await page.getByRole("button",{name:"Refresh operations",exact:true}).click();
+    await page.locator("#http-response-errors").getByRole("button",{name:cookieDetail,exact:true}).click();
+    await legacy.getByText(cookieDetail,{exact:true}).waitFor();
+    await legacy.getByText("Reading the local subscriber session",{exact:true}).waitFor();
+    await legacy.getByText("No request was sent",{exact:true}).waitFor();
+    await legacy.getByRole("button",{name:"Close",exact:true}).click();
   }finally{
     await page.unroute(statusPath);await page.unroute(opsPath);await page.unroute(errorPath);
   }
@@ -460,6 +518,12 @@ async function assertArchiveHttpInspector(page,publication){
     const trustedNotice=page.locator(".sidebar .brand #trusted-warning");
     assert.equal(await trustedNotice.count(),1);
     assert.equal(await trustedNotice.isVisible(),trusted&&Boolean(lan));
+    await assertIndependentStagingActions(page);
+    if(process.argv.includes("--background-actions")){
+      assert.deepEqual(errors,[]);
+      console.log("Chromium background action isolation passed");
+      return;
+    }
     await assertNotificationDock(page);
     assert.deepEqual(await page.evaluate(()=>{
       const now=Date.parse("2026-01-02T00:00:00Z"),day=now-86400000;
@@ -733,7 +797,40 @@ async function assertArchiveHttpInspector(page,publication){
     assert.deepEqual(cli("connectors","list").items,[]);
     await page.getByRole("button",{name:"New connector",exact:true}).click();
     assert.deepEqual(await page.getByLabel("Kind",{exact:true}).locator("option").evaluateAll(options=>options.map(o=>o.value)),
-      ["pubmed","rss","substack","twitter","youtube"]);
+      ["pubmed","reddit","rss","substack","twitter","youtube"]);
+    const watchDraft=page.locator("#connector-editor");
+    const draftForm=watchDraft.locator("form");
+    for(const [kind,noun,address,value] of [
+      ["reddit","account","Reddit username or profile URL","u/fixtureuser"],
+      ["twitter","account","Author profile URL","https://x.com/fixture"],
+      ["youtube","channel","Channel URL or ID","UC"+"a".repeat(22)],
+      ["rss","feed","Feed URL","https://example.org/feed"],
+      ["substack","publication","Publication URL","https://draft.substack.com"]
+    ]){
+      await watchDraft.getByLabel("Kind",{exact:true}).selectOption(kind);
+      const addresses=watchDraft.getByLabel(address,{exact:true});
+      assert.equal(await draftForm.evaluate(form=>form.checkValidity()),false,kind+" needs at least one source");
+      await addresses.fill(value);
+      await watchDraft.getByRole("button",{name:"Add "+noun,exact:true}).click();
+      assert.equal(await addresses.nth(1).inputValue(),"");
+      assert.equal(await draftForm.evaluate(form=>form.checkValidity()),true,kind+" unused extra row is optional");
+      const extra=watchDraft.locator(".provider-rows > fieldset").nth(1);
+      await extra.getByLabel(/Monitoring reason/).fill("A draft with unsaved settings");
+      assert.equal(await draftForm.evaluate(form=>form.checkValidity()),false,kind+" edited extra row still needs an address");
+      await extra.locator("legend").getByRole("button",{name:"Cancel adding "+noun,exact:true}).click();
+      assert.equal(await addresses.count(),1);
+      assert.equal(await addresses.inputValue(),value);
+    }
+    // Reopen the Reddit form after checking the shared row behavior.
+    await page.getByLabel("Kind",{exact:true}).selectOption("reddit");
+    const redditEditor=page.locator("#connector-editor");
+    assert.equal(await redditEditor.getByLabel("Poll interval",{exact:true}).getAttribute("aria-valuetext"),"15 min");
+    assert.equal(await redditEditor.getByLabel("Discover",{exact:true}).inputValue(),"posts");
+    await redditEditor.getByLabel("Reddit username or profile URL",{exact:true})
+      .fill("https://www.reddit.com/user/FixtureUser/submitted/?params=values#activity");
+    await redditEditor.getByLabel("Discover",{exact:true}).selectOption("both");
+    await redditEditor.locator(".provider-rows").getByLabel("Initial collection",{exact:true}).selectOption("backfill");
+    assert.equal(await redditEditor.getByRole("slider",{name:"Backfill days",exact:true}).isVisible(),true);
     await page.getByLabel("Kind",{exact:true}).selectOption("youtube");
     assert.equal(await page.getByLabel("Caption delay (hours)",{exact:true}).inputValue(),"30");
     assert.equal(await page.locator("#connector-editor").getByRole("checkbox",{name:"Enabled",exact:true}).count(),0);
@@ -754,6 +851,8 @@ async function assertArchiveHttpInspector(page,publication){
     assert.equal(await backfillUploads.inputValue(),"15");
     await backfillUploads.fill("7");
     await page.locator("#connector-editor").getByLabel("Monitoring reason",{exact:true}).nth(0).fill("Fixture video research");
+    await page.getByRole("button",{name:"Add channel",exact:true}).click();
+    assert.equal(await channelInputs.nth(2).inputValue(),"");
     await page.getByRole("button",{name:"Save connector",exact:true}).click();
     const ytConnector=page.locator('#connector-list > [data-connector-kind="youtube"]');
     await ytConnector.waitFor();

@@ -33,6 +33,10 @@ class SubstackAccessError(ProviderResponseError):
     """Only fixed, non-sensitive explanations may be emitted."""
 
 
+class SubstackCookieError(SubstackAccessError):
+    """Local subscriber-session lookup failed before making an HTTP request."""
+
+
 def default_post_bytes() -> int:
     return configured_mib("DOCSRC_SUBSTACK_MAX_POST_MIB", DEFAULT_POST_BYTES)
 
@@ -64,7 +68,7 @@ def session_cookie(host: str, *, installation_state: Path | None = None) -> str:
         raise SubstackAccessError("Invalid Substack publication hostname.")
     configured = os.environ.get(COOKIES_ENV)
     if configured == "":
-        raise SubstackAccessError(
+        raise SubstackCookieError(
             "Substack cookie lookup is disabled by an empty DOCSRC_SUBSTACK_COOKIES_DIR override. "
             "Unset it or set an absolute directory in the Docsrc service environment, then restart.")
     location = ("the directory selected by DOCSRC_SUBSTACK_COOKIES_DIR" if configured is not None
@@ -85,13 +89,15 @@ def session_cookie(host: str, *, installation_state: Path | None = None) -> str:
                 filename = SHARED_COOKIE
                 raw = read_private_cookie(filename, 8192, directory=parent)
     except CookieMissingError as exc:
-        raise SubstackAccessError(
-            f"{exc} Create {expected} under {location} on the Docsrc server "
-            "(directories 0700, cookie file 0600), then retry. Check the selected installation and any path override.") from None
+        help_location = ("Check the override in the Docsrc service environment."
+                         if configured is not None else
+                         "Check the running service's State directory under Settings → Installation.")
+        raise SubstackCookieError(f"{exc} The running service looked for {expected} under {location}. "
+                                  f"{help_location} No request was sent to Substack.") from None
     except CookieAccessError as exc:
-        raise SubstackAccessError(f"{exc} Check {filename} under {location}, then retry.") from None
+        raise SubstackCookieError(f"{exc} Check {filename} under {location}, then retry.") from None
     except OSError:
-        raise SubstackAccessError(f"Cannot read {filename} under {location}. Check the server's file permissions and retry.") from None
+        raise SubstackCookieError(f"Cannot read {filename} under {location}. Check the server's file permissions and retry.") from None
 
     values = {}
     try:
@@ -105,7 +111,7 @@ def session_cookie(host: str, *, installation_state: Path | None = None) -> str:
         if not values:
             raise ValueError
     except ValueError:
-        raise SubstackAccessError(
+        raise SubstackCookieError(
             f"Invalid format in {filename} under {location}. Paste the actual cookie name and value as "
             "substack.sid=VALUE or connect.sid=VALUE (separate both with a semicolon). "
             "Use a local editor, not JSON, a browser export or only the value. Then retry.") from None

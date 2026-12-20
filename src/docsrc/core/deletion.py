@@ -15,13 +15,12 @@ import re
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
-from docsrc.acquisition.identity_hint import acquisition_identity
+from docsrc.acquisition.identity_hint import reference_identity
 from .catalog import clear_projection
 from .collections import storage_key
 from .commands import read_document_fields, wire_document_fields, Actor, Conflict, CoreError, IntegrityError
 from .deletion_io import directory, exists, inspect_file, path_parts, quarantine, remove_empty, verify_at
 from .models import DocumentIdentity, fingerprint
-from .prepared import decode_request
 from .retention import identity_digest
 
 if TYPE_CHECKING:
@@ -62,9 +61,8 @@ def _blockers(library: Library, collection: str) -> list[str]:
         ("SELECT 1 FROM stage_payloads WHERE collection=? AND status<>'owned'", "unfinished private payload cleanup"),
         ("SELECT 1 FROM delivery_ext_transients WHERE collection=? AND state IN ('writing','cleanup')", "unfinished transient payload cleanup"),
         ("SELECT 1 FROM delivery_ext_reviews WHERE collection=? AND completed_at IS NULL", "unfinished independent review"),
-        ("SELECT 1 FROM stage_candidates WHERE collection=? AND (state IN ('promoting','promoted_cleanup','discarding') OR retrieval='acquiring')", "unfinished review action"),
+        ("SELECT 1 FROM stage_candidates WHERE collection=? AND state IN ('promoting','promoted_cleanup','discarding')", "unfinished review write or cleanup"),
         ("SELECT 1 FROM deletion_operations WHERE collection=? AND status='pending'", "unfinished source deletion"),
-        ("SELECT 1 FROM connector_batches b JOIN connector_instances i ON i.id=b.instance_id WHERE i.collection=?", "unfinished connector batch. Finish the pending poll before retrying."),
     ]
     return [message for sql,message in checks if db.execute(sql,(collection,)).fetchone()]
 
@@ -193,10 +191,12 @@ def _linked_staging(library: Library, collection: str, document_id: str, identit
                         linked=True
                         mixed |= not all(matches)
                 elif plan["kind"]=="request":
-                    request=decode_request(library.installation.staging/payload["id"],plan["request"])
-                    hint=acquisition_identity(request)
+                    request=plan["request"]
+                    file=request["file"]
+                    hint=reference_identity(request["locator"],request["profile"],
+                                            file["name"] if file else None,file["sha256"] if file else None)
                     linked |= hint in identities
-                    if (hint is None and request.file is not None and request.file.digest in originals
+                    if (hint is None and file is not None and file["sha256"] in originals
                             and row["prepared_payload"] is None):
                         blockers.append("unacquired candidate "+row["id"]+" shares exact source evidence; review or discard explicitly")
             if not linked:
@@ -220,6 +220,58 @@ def _linked_staging(library: Library, collection: str, document_id: str, identit
         except (CoreError,ValueError,KeyError,OSError) as exc:
             blockers.append("cannot verify staged candidate "+row["id"]+": "+str(exc))
     return candidates,directories
+
+
+def _linked_connector_inputs(library: Library, collection: str, identities: set[DocumentIdentity],
+                             requests: set[tuple[str,str]], files: list[dict]) -> list[dict]:
+    """Find exact matching entries and their file owners inside each ready page."""
+    matches=[]
+    for row in library.db.execute("""SELECT b.*,i.generation FROM connector_batches b
+            JOIN connector_instances i ON i.id=b.instance_id
+            WHERE i.collection=? AND b.state='ready' ORDER BY b.instance_id""",(collection,)):
+        entries=json.loads(row["plan"])["items"]
+        principal="connector-"+row["generation"]
+        linked=[]
+        for entry in entries:
+            if entry["kind"]=="suppressed":
+                continue
+            observed=DocumentIdentity(**entry["identity"])
+            if entry["kind"]=="packet":
+                hint=DocumentIdentity(**entry["packet"]["identity"])
+            else:
+                request=entry["request"]
+                hint=reference_identity(request["locator"],request["profile"],None,None)
+            if (observed in identities or hint in identities or
+                    (principal,entry["request_id"]) in requests):
+                linked.append(entry)
+        if not linked:
+            continue
+        if not re.fullmatch(r"connector-[0-9a-f]{32}",row["work_id"]):
+            raise IntegrityError("invalid connector work identity")
+        owners={}
+        for entry in entries:
+            if entry["kind"]=="suppressed":
+                continue
+            payload=({"kind":"packets","packets":[entry["packet"]]} if entry["kind"]=="packet"
+                     else {"kind":"request","request":entry["request"]})
+            for digest,size in _stage_entries(payload).items():
+                prior,keys=owners.setdefault(digest,(size,[]))
+                if prior!=size:
+                    raise IntegrityError("inconsistent connector payload size")
+                keys.append(entry["item_key"])
+        relative="work/"+row["work_id"]
+        with directory(library.installation.state,path_parts(relative)) as fd:
+            if set(os.listdir(fd))!=set(owners):
+                raise IntegrityError("connector payload has missing or untracked files")
+        keys={entry["item_key"] for entry in linked}
+        for digest,(size,refs) in sorted(owners.items()):
+            if keys.intersection(refs):
+                files.append({"root":"state","path":relative+"/"+digest,"sha256":digest,"size":size,
+                              "owners":[["connector",row["work_id"],key] for key in refs],
+                              "action":"delete" if keys.issuperset(refs) else "preserve"})
+        matches.append({"instance_id":row["instance_id"],"work_id":row["work_id"],"actor":principal,
+                        "entries":[[e["item_key"],e["request_id"],fingerprint(e)] for e in linked]})
+    return matches
 
 
 def plan_delete(library: Library, actor: Actor, document_id: str, collection: str="reference") -> dict:
@@ -327,6 +379,14 @@ def plan_delete(library: Library, actor: Actor, document_id: str, collection: st
         groups.append({"actor":actor_id,"id":parent,"cache_key":parent_row["cache_key"],
                        "plan_digest":fingerprint(json.loads(group["plan"])),"children":siblings})
     candidates,dirs=_linked_staging(library,collection,document_id,identities,files,blockers)
+    linked_requests={(r["actor"],r["id"]) for r in requests}
+    linked_requests.update((actor_id,request_id) for candidate in candidates
+                           for actor_id,request_id,_ in candidate["submissions"])
+    try:
+        connector_inputs=_linked_connector_inputs(library,collection,identities,linked_requests,files)
+    except (CoreError,ValueError,KeyError,OSError) as exc:
+        connector_inputs=[]
+        blockers.append("cannot verify pending connector inputs: "+str(exc))
     # Transient custody is an independently verified state directory, not
     # a vault representation. Include its exact ownership in the plan.
     transients=[]
@@ -376,6 +436,7 @@ def plan_delete(library: Library, actor: Actor, document_id: str, collection: st
           "consumer_deliveries":deletion_inventory(db,collection,document_id),
           "visibility":source["visibility"],"current_version_id":source["current_version_id"],
           "versions":versions,"requests":requests,"groups":groups,"candidates":candidates,
+          "connector_inputs":connector_inputs,
           "staging_directories":dirs,"transients":transients,"identity_digests":digests,"rejected_examples":rejected_examples,
           "files":files,"generated_views_to_invalidate":generated_views,"blockers":sorted(set(blockers))}
     return {**plan,"digest":fingerprint(wire_document_fields(plan)),"can_delete":not blockers}
@@ -441,6 +502,7 @@ def delete(library: Library, actor: Actor, document_id: str, digest: str, collec
                     (_json(state),focal_removed,state["last_step_at"],row["instance_id"],row["source_key"]))
         for key in sorted({r["cache_key"] for r in [*plan["requests"],*plan["groups"]] if r["cache_key"]}):
             db.execute("INSERT OR IGNORE INTO suppressed_acquisitions VALUES (?,?,?)",(collection,key,document_id))
+        _prune_connector_inputs(db,collection,plan)
         for candidate in plan["candidates"]:
             db.execute("UPDATE stage_candidates SET state='discarding',revision=revision+1,updated_at=? WHERE id=?",
                        (_now(),candidate["id"]))
@@ -451,6 +513,27 @@ def delete(library: Library, actor: Actor, document_id: str, digest: str, collec
     row=db.execute("SELECT * FROM deletion_operations WHERE id=?",(operation,)).fetchone()
     _finish(library,row)
     return {"operation_id":operation,"status":"completed",**_summary(plan)}
+
+
+def _prune_connector_inputs(db, collection: str, plan: dict) -> None:
+    from docsrc.connectors.scheduler import suppressed_entry
+    for batch in plan["connector_inputs"]:
+        row=db.execute("SELECT plan FROM connector_batches WHERE instance_id=? AND work_id=? AND state='ready'",
+                       (batch["instance_id"],batch["work_id"])).fetchone()
+        page=json.loads(row["plan"])
+        keys={item[0] for item in batch["entries"]}
+        page["items"]=[suppressed_entry(e) if e["item_key"] in keys else e for e in page["items"]]
+        policies={e["policy_key"] for e in page["items"] if "policy_key" in e}
+        page["policies"]={key:value for key,value in page.get("policies",{}).items() if key in policies}
+        for _,request_id,_ in batch["entries"]:
+            _revoke(db,batch["actor"],collection,request_id)
+            db.execute("DELETE FROM admission_decisions WHERE actor=? AND collection=? AND request_id=?",
+                       (batch["actor"],collection,request_id))
+        path="work/"+batch["work_id"]+"/"
+        removed_bytes=sum(e["size"] for e in plan["files"] if e["root"]=="state"
+                          and e["action"]=="delete" and e["path"].startswith(path))
+        db.execute("UPDATE connector_batches SET plan=?,size=size-? WHERE instance_id=?",
+                   (_json(page),removed_bytes,batch["instance_id"]))
 
 
 def _batch_plans(library: Library, actor: Actor, selection: tuple[tuple[str,str],...],
@@ -481,18 +564,24 @@ def _batch_plans(library: Library, actor: Actor, selection: tuple[tuple[str,str]
             issues.append("Source or current version changed since selection; refresh Library.")
         items.append({**_summary(plan),"version_id":version,"blockers":issues,"can_delete":not issues})
         plans.append(plan)
+    connector_owners={(batch["work_id"],entry[0]) for plan in plans for batch in plan["connector_inputs"]
+                      for entry in batch["entries"]}
+    for plan in plans:
         for entry in plan["files"]:
             key=(entry["root"],entry["path"])
             if key not in files:
                 # A file shared only by selected sources is exclusive to the
                 # batch. The last of its owners will delete it, not the first.
                 exclusive=entry["action"]=="delete" or (
-                    entry["root"]=="library" and all(o["document_id"] in selected for o in entry["owners"]))
+                    entry["root"]=="library" and all(o["document_id"] in selected for o in entry["owners"])) or (
+                    entry["root"]=="state" and entry["path"].startswith("work/") and
+                    all((owner[1],owner[2]) in connector_owners for owner in entry["owners"]))
                 files[key]={k:entry[k] for k in ("root","path","sha256","size")}
                 files[key]["action"]="delete" if exclusive else "preserve"
                 if exclusive and entry["action"]=="preserve":
                     try:
-                        inspect_file(library.installation.library,entry,exclusive=True)
+                        root=library.installation.library if entry["root"]=="library" else library.installation.state
+                        inspect_file(root,entry,exclusive=True)
                     except (CoreError,OSError) as exc:
                         blockers.append("cannot delete shared batch file "+entry["path"]+": "+str(exc))
     manifest=list(files.values())
@@ -513,7 +602,7 @@ def plan_batch_delete(library: Library, actor: Actor, selection: tuple[tuple[str
     return _batch_plans(library,actor,selection,collection)[0]
 
 
-def _within_batch_plan(approved: dict, current: dict, selected: set[str]) -> bool:
+def _within_batch_plan(approved: dict, current: dict, exclusive_files: set[tuple[str,str]]) -> bool:
     """Only permit changes caused by earlier deletions in this same command.
 
     The installation writer lock excludes other registry mutations. Shared
@@ -526,7 +615,7 @@ def _within_batch_plan(approved: dict, current: dict, selected: set[str]) -> boo
                 "identity_digests","consumer_deliveries"):
         if current[key]!=approved[key]:
             return False
-    for key in ("groups","candidates","staging_directories","rejected_examples"):
+    for key in ("groups","candidates","staging_directories","rejected_examples","connector_inputs"):
         if any(value not in approved[key] for value in current[key]):
             return False
     def request_key(request: dict) -> dict:
@@ -540,8 +629,7 @@ def _within_batch_plan(approved: dict, current: dict, selected: set[str]) -> boo
         if (old is None or (entry["sha256"],entry["size"])!=(old["sha256"],old["size"])
                 or any(owner not in old["owners"] for owner in entry["owners"])):
             return False
-        if entry["action"]=="delete" and old["action"]!="delete" and (
-                entry["root"]!="library" or any(owner["document_id"] not in selected for owner in old["owners"])):
+        if entry["action"]=="delete" and (entry["root"],entry["path"]) not in exclusive_files:
             return False
     return True
 
@@ -559,7 +647,7 @@ def delete_batch(library: Library, actor: Actor, selection: tuple[tuple[str,str]
         raise Conflict("batch deletion plan is stale; inspect a new plan")
     if not preview["can_delete"]:
         raise Conflict("batch deletion has blockers; resolve them and inspect a new plan")
-    selected={source for source,_ in selection}
+    exclusive_files={(entry["root"],entry["path"]) for entry in preview["files"] if entry["action"]=="delete"}
     results=[]
     error=None
     for approved in plans:
@@ -569,7 +657,7 @@ def delete_batch(library: Library, actor: Actor, selection: tuple[tuple[str,str]
             continue
         try:
             current=plan_delete(library,actor,source,collection) if results else approved
-            if not current["can_delete"] or not _within_batch_plan(approved,current,selected):
+            if not current["can_delete"] or not _within_batch_plan(approved,current,exclusive_files):
                 raise Conflict("deletion target changed or became blocked; inspect a new plan")
             results.append(delete(library,actor,source,current["digest"],collection))
         except (CoreError,OSError,ValueError) as exc:
@@ -677,6 +765,8 @@ def _purge_registry(library: Library, operation, plan: dict) -> None:
         for candidate in plan["candidates"]:
             cid=candidate["id"]
             db.execute("DELETE FROM delivery_waiting_staged WHERE candidate_id=?",(cid,))
+            db.execute("UPDATE review_requests SET status='failed' WHERE candidate_id=? AND status='pending' AND action='acquire'",
+                       (cid,))
             db.execute("""UPDATE stage_candidates SET state='discarded',retrieval='none',
                 input_payload=NULL,prepared_payload=NULL,baseline=NULL,updated_at=? WHERE id=?""",(_now(),cid))
             db.execute("DELETE FROM stage_payloads WHERE candidate_id=?",(cid,))

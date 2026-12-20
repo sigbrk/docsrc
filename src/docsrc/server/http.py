@@ -617,6 +617,16 @@ class Handler(BaseHTTPRequestHandler):
             return action in ("poll","acquire","save_tweet","deliver","archive_only","save_and_forward")
         return False
 
+    def _network_lane(self) -> str:
+        route=unscoped_route(self.path) or ""
+        if route=="/api/v2/staging/classify-unclassified":
+            return "classification"
+        if route.startswith("/api/v2/staging/") and route.endswith("/reply-context"):
+            return "recurring"
+        if route.startswith("/api/v2/connectors/") and route.endswith("/actions"):
+            return "poll"
+        return "interactive"
+
     def _route(self):
         hosts=self.headers.get_all("Host") or []
         if len(hosts)!=1 or hosts[0] not in self.server.authorities:
@@ -1579,7 +1589,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self._route()
                 self._defer_response=True
                 try:
-                    dispatch.call(begin,network=network)
+                    dispatch.call(begin,network=network,lane=self._network_lane() if network else "interactive")
                 finally:
                     self._defer_response=False
                 self._send(*self._prepared_response)

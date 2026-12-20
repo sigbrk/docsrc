@@ -39,8 +39,8 @@ class MetadataEdit:
 
 def _check_tag_sections(library: Library, collection: str, edit: MetadataEdit, markdown: bytes) -> None:
     db=library.db
-    if db.execute("SELECT 1 FROM semantic_jobs WHERE collection=? AND state='running'",(collection,)).fetchone():
-        raise Conflict("settle the running semantic job before changing tags")
+    from .semantic_registry import require_unclaimed_sources
+    require_unclaimed_sources(db,collection,{edit.document_id})
     ranges=db.execute("""SELECT DISTINCT body_sha256,total_chars FROM semantic_sections
         WHERE collection=? AND document_id=? AND version_id=?""",
         (collection,edit.document_id,edit.expected_version)).fetchall()

@@ -258,6 +258,7 @@ class Scheduler:
         self.clock = clock
         self.elapsed_clock = elapsed_clock
         self.flight: Flight | None = None
+        self.manual_flight: Flight | None = None
         self.manual_run: ManualRun | None = None
         # Replace whole public snapshots under the writer. HTTP snapshot
         # readers may copy these dictionaries, but never touch the writer DB.
@@ -374,10 +375,15 @@ class Scheduler:
 
     def _launch(self, collection: str, revision: int|None, job_id: str, kind: str,
                 model: str, payload: dict, system: str, max_output_tokens: int, max_documents: int) -> None:
-        if self.flight is not None:
+        manual=revision is None
+        if (self.manual_flight if manual else self.flight) is not None:
             raise Conflict("semantic service worker is busy")
         future=Future()
-        self.flight=Flight(collection,revision,job_id,future,kind,max_documents)
+        flight=Flight(collection,revision,job_id,future,kind,max_documents)
+        if manual:
+            self.manual_flight=flight
+        else:
+            self.flight=flight
         try:
             provider=self.provider if self.provider is not None else (
                 pipeline.infer_classification if kind=="classify" else infer)
@@ -391,13 +397,13 @@ class Scheduler:
                      selection: Selection=Selection(),topic: str|None=None,author: str|None=None,
                      max_batches: int|None=1,max_sources: int|None=None,
                      selected_versions: tuple[tuple[str,str],...] | None=None) -> dict:
-        """Explicit owner-triggered job; shares the one service inference worker."""
+        """Explicit owner-triggered job with its own bounded inference slot."""
         from . import semantic_consolidation as consolidation,semantic_dossiers as dossiers
         actor.require(collection,save=True)
         if not actor.can_manage_identity:
             raise CoreError("manual semantic jobs require owner access")
         require_collection_writable(self.db,collection)
-        if self.flight is not None or self.manual_run is not None:
+        if self.manual_flight is not None or self.manual_run is not None:
             raise Conflict("semantic service worker is busy; inspect indexing status")
         if not 1024<=max_output_tokens<=16384:
             raise ValueError("invalid output budget")
@@ -498,7 +504,7 @@ class Scheduler:
         if run is not None and (run.collection,run.job_id)!=(flight.collection,flight.job_id):
             raise Conflict("manual run and active flight disagree")
         if row is None or row["state"]!="running":
-            self.flight=None
+            self.manual_flight=None
             if run is not None:
                 run.job_id=None
                 self._report_manual(run,"stopped" if row and row["state"]=="cancelled" else "failed",
@@ -536,7 +542,7 @@ class Scheduler:
                 (code,_stamp(self.clock()),flight.collection,flight.job_id)).rowcount
         if failed:
             diagnostics.record(self.library,flight.collection,flight.job_id,detail)
-        self.flight=None
+        self.manual_flight=None
         if run is None:
             return
         run.job_id=None
@@ -603,9 +609,6 @@ class Scheduler:
         flight = self.flight
         if flight is None or not flight.result.done():
             return
-        if flight.revision is None:
-            self._finish_manual(flight)
-            return
         # Keep the completed future available until the writer settles it;
         # transient DB failures do not trigger another provider request.
         row = self.db.execute("SELECT * FROM semantic_schedules WHERE collection=?",
@@ -654,18 +657,24 @@ class Scheduler:
 
     def tick(self) -> bool:
         """Run one bounded writer step. Never wait for network inference."""
-        if self.flight is not None:
+        if self.manual_flight is not None and self.manual_flight.result.done():
+            self._finish_manual(self.manual_flight)
+            return True
+        if self.flight is not None and self.flight.result.done():
             self._finish()
             return True
-        if self.manual_run is not None:
+        if self.manual_run is not None and self.manual_flight is None:
             run=self.manual_run
             actor=local_collection_actor(self.db,run.collection)
             self._next_manual(run,actor)
             return True
+        if self.flight is not None:
+            return True
         now=self.clock().astimezone(timezone.utc)
         row=self.db.execute("""SELECT * FROM semantic_schedules
             WHERE enabled=1 AND due_at<=? AND collection NOT IN (SELECT collection FROM collection_transfers)
-            ORDER BY due_at,collection LIMIT 1""",(_stamp(now),)).fetchone()
+            AND collection<>? ORDER BY due_at,collection LIMIT 1""",
+            (_stamp(now),self.manual_run.collection if self.manual_run else "")).fetchone()
         if row is None:
             return False
         collection=row["collection"]

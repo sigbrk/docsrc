@@ -32,7 +32,7 @@ class SourceFilter:
              OR EXISTS (SELECT 1 FROM connector_instances i JOIN connector_items ci ON ci.instance_id=i.id
                 WHERE i.collection={alias}.collection AND {alias}.actor='connector-'||i.generation
                 AND ci.request_id={request} AND ci.source_key IN (SELECT value FROM json_each(?))))))"""
-        return clause, [json.dumps(x) for x in (self.connector_actors,self.receipt_prefixes,self.watch_locators,self.feed_locators)]
+        return clause, [json.dumps(x) for x in (self.connector_actors,self.receipt_prefixes,self.watch_locators,(*self.feed_locators,*self.watch_locators))]
 
     def urls(self, expression: str) -> tuple[str, list]:
         prefixes = [f"https://{host}/{handle}/status/" for handle in self.handles
@@ -100,7 +100,7 @@ def load_source_filter(db, actor, collection: str, ident: str) -> SourceFilter:
     linked = {(r["platform"],r["locator"]) for r in db.execute(
         "SELECT platform,locator FROM source_endpoints WHERE collection=? AND source_id=?", (collection,ident))}
     handles = sorted(locator.rsplit("/",1)[-1] for platform,locator in linked if platform=="twitter")
-    watches = sorted(locator for platform,locator in linked if platform in {"twitter","youtube"})
+    watches = sorted(locator for platform,locator in linked if platform in {"twitter","youtube","reddit"})
     feeds = sorted(locator for platform,locator in linked if platform in {"rss", "substack"})
     names = {sx_key(value) for value in [row["name"],*json.loads(row["aliases"])] if sx_key(value)}
     # A known duplicate directory name is ambiguous unless endpoints supply

@@ -1,4 +1,4 @@
-"""Automatic semantic scheduling: explicit consent, durable attempts, one worker."""
+"""Semantic scheduling: explicit consent, durable attempts and collection fences."""
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
@@ -33,12 +33,12 @@ class SchedulerTest(unittest.TestCase):
         self.addCleanup(credentials.stop)
         self.calls=[]
 
-    def save(self,lib,key,author="HF",body=None,request=None,tags=()):
+    def save(self,lib,key,author="HF",body=None,request=None,tags=(),*,actor=LOCAL_OWNER,collection="reference"):
         body=body or "Funding analysis "+key
         packet=DocumentPacket(DocumentIdentity("file",key),DocumentMetadata(key,authors=(author,),tags=tags),
             body.encode(),(Artifact("original",key+".txt","text/plain",body.encode()),),
             "full_text",Provenance("supplied-document",datetime.now(timezone.utc)))
-        return lib.save(LOCAL_OWNER,IntakeRequest(request or key,"reference",AdmissionPolicy.AUTO_SAVE,packet))
+        return lib.save(actor,IntakeRequest(request or key,collection,AdmissionPolicy.AUTO_SAVE,packet))
 
     def configure(self,db,*,daily=1,revision=0):
         return schedules.configure(db,LOCAL_OWNER,"reference",revision,Selection(author=("HF",)),
@@ -60,9 +60,43 @@ class SchedulerTest(unittest.TestCase):
                                    elapsed_clock=lambda:self.now.timestamp())
 
     def finish(self,worker):
-        worker.flight.result.result(timeout=5)
+        flight=worker.manual_flight or worker.flight
+        flight.result.result(timeout=5)
         self.assertTrue(worker.tick())
-        self.assertIsNone(worker.flight)
+        self.assertIsNot(flight,worker.manual_flight)
+        self.assertIsNot(flight,worker.flight)
+
+    def test_manual_run_for_another_collection_while_automatic_inference_waits(self):
+        from docsrc.core.collections import create_collection, local_collection_actor
+        release=Event()
+        self.addCleanup(release.set)
+        def provider(model,system,payload,*,max_output_tokens):
+            if payload["documents"][0]["title"]=="scheduled":
+                if not release.wait(5):
+                    raise RuntimeError("fixture provider gate timed out")
+            return self.provider(model,system,payload,max_output_tokens=max_output_tokens)
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            create_collection(db,"separate",library=i.library)
+            owner=local_collection_actor(db,"separate")
+            self.save(lib,"scheduled")
+            self.save(lib,"explicit",actor=owner,collection="separate")
+            worker=self.worker(lib,provider)
+            self.configure(db)
+            self.resume(db,1)
+            self.assertTrue(worker.tick())
+            automatic=worker.flight
+            try:
+                result=worker.start_manual(owner,"separate","classify","openai:fixture",
+                    max_input_tokens=40000,max_output_tokens=1024)
+                self.assertEqual(result["state"],"running",result)
+                self.finish(worker)
+                self.assertFalse(automatic.result.done())
+                self.assertEqual(SemanticRegistry(db).status(owner,"separate")["indexed"],1)
+            finally:
+                release.set()
+            self.finish(worker)
+            self.assertEqual(SemanticRegistry(db).status(LOCAL_OWNER,"reference")["indexed"],1)
 
     def test_daily_attempt_budget_and_author_scope(self):
         with open_installation(self.state) as (i,db):

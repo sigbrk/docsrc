@@ -12,7 +12,7 @@ from uuid import uuid4
 
 from .commands import wire_document_fields, Actor, Conflict, CoreError
 from .semantic import Classification, Topic, Taxonomy
-from .semantic_registry import SemanticRegistry
+from .semantic_registry import SemanticRegistry, require_unclaimed_sources
 
 MODES = ("automatic", "review-new", "review-all")
 
@@ -132,7 +132,7 @@ def documents(library, actor: Actor, collection: str, *, pending: bool=True,
             **review_status(library.db,collection)}
 
 
-def _begin(library, actor: Actor, collection: str, revision: int) -> Taxonomy:
+def _begin(library, actor: Actor, collection: str, revision: int, *, scoped: bool=False) -> Taxonomy:
     actor.require(collection,save=True)
     if not actor.can_manage_identity:
         raise CoreError("semantic review requires owner access")
@@ -143,12 +143,13 @@ def _begin(library, actor: Actor, collection: str, revision: int) -> Taxonomy:
     current,taxonomy=reg.taxonomy(actor,collection,include_provisional=True)
     if type(revision) is not int or revision!=current:
         raise Conflict("taxonomy or review state changed; reload before editing")
-    if library.db.execute("SELECT 1 FROM semantic_jobs WHERE collection=? AND state='running'",(collection,)).fetchone():
+    if not scoped and library.db.execute(
+            "SELECT 1 FROM semantic_jobs WHERE collection=? AND state='running'",(collection,)).fetchone():
         raise Conflict("settle the running semantic job before editing; pause automatic indexing if necessary")
     return taxonomy
 
 
-def _bump(db, collection: str, revision: int, changed_sources: set[str]) -> int:
+def _bump(db, collection: str, revision: int, changed_sources: set[str], *, same_taxonomy: bool=False) -> int:
     """Advance the edit fence; keep byte-identical projections current."""
     new=revision+1
     db.execute("""INSERT INTO semantic_taxonomies(collection,revision) VALUES (?,?)
@@ -157,7 +158,21 @@ def _bump(db, collection: str, revision: int, changed_sources: set[str]) -> int:
         WHERE collection=? AND taxonomy_revision=?
         AND document_id NOT IN (SELECT value FROM json_each(?))""",
         (new,collection,revision,json.dumps(sorted(changed_sources))))
+    if same_taxonomy:
+        # A document-only edit advances the review fence. The taxonomy
+        # supplied to the model is identical. Exact source and dossier
+        # membership checks still run before any result is accepted.
+        db.execute("""UPDATE semantic_jobs SET taxonomy_revision=?
+            WHERE collection=? AND taxonomy_revision=? AND state='running' AND kind IN ('classify','dossier')""",
+            (new,collection,revision))
     return new
+
+
+def _check_document_scope(db, collection: str, documents: set[str], *, changes_taxonomy: bool=False) -> None:
+    if db.execute("""SELECT 1 FROM semantic_jobs WHERE collection=? AND state='running'
+        AND (? OR kind='consolidate')""",(collection,changes_taxonomy)).fetchone():
+        raise Conflict("this edit changes input to a running taxonomy job")
+    require_unclaimed_sources(db,collection,documents)
 
 
 def configure(library, actor: Actor, collection: str, revision: int, mode: str) -> dict:
@@ -396,7 +411,7 @@ def save_documents(library,actor: Actor,collection: str,revision: int,edits: lis
     ancestors) globally; review-all memberships on other documents stay pending.
     Unselected proposals are dropped only from the edited documents.
     """
-    taxonomy=_begin(library,actor,collection,revision)
+    taxonomy=_begin(library,actor,collection,revision,scoped=True)
     db=library.db
     if not isinstance(edits,list) or not 1<=len(edits)<=128:
         raise ValueError("invalid document review batch")
@@ -449,6 +464,8 @@ def save_documents(library,actor: Actor,collection: str,revision: int,edits: lis
         library.read_markdown(actor,sid,collection,version_id=row["version_id"])
         selected.append((sid,ids,row,False,summary))
     Taxonomy(tuple(by_path.values()))
+    changes_taxonomy=bool(added or (approve & provisional_ids(db,collection)))
+    _check_document_scope(db,collection,seen,changes_taxonomy=changes_taxonomy)
     # A removed membership must not remain visible in old generated topic pages.
     if removed:
         from .author_views import invalidate_topic_memberships
@@ -488,7 +505,7 @@ def save_documents(library,actor: Actor,collection: str,revision: int,edits: lis
                 (collection,collection,sid,json.dumps(sorted(ids))))
             db.execute("DELETE FROM semantic_review_documents WHERE collection=? AND document_id=?",(collection,sid))
             changed.add(sid)
-        revision=_bump(db,collection,revision,changed)
+        revision=_bump(db,collection,revision,changed,same_taxonomy=not changes_taxonomy)
     return _published(library,actor,collection,revision,changed)
 
 
@@ -515,9 +532,9 @@ def reset_indexing(library, actor: Actor, collection: str, selection, *,
         raise ValueError("select source IDs, source filters or explicit --all; limit 1–1000")
     reg=SemanticRegistry(library.db)
     revision,_=reg.taxonomy(actor,collection,include_provisional=True)
-    _begin(library,actor,collection,revision)
+    _begin(library,actor,collection,revision,scoped=not all_sources)
     schedule=schedule_status(library.db,actor,collection)
-    if schedule and schedule["enabled"]:
+    if all_sources and schedule and schedule["enabled"]:
         raise Conflict("pause recurring indexing before resetting classifications")
     catalog=Catalog(library)
     if catalog.missing_count(actor,collection):
@@ -558,6 +575,7 @@ def reset_indexing(library, actor: Actor, collection: str, selection, *,
     if not items:
         return {**plan,"count":0,"digest":digest,"applied":True}
     ids={r["document_id"] for r in items}
+    _check_document_scope(db,collection,ids)
     # Verify all visible and accepted representations before any invalidation.
     for row in items:
         library.read_markdown(actor,row["document_id"],collection,version_id=row["version_id"])
@@ -590,7 +608,7 @@ def reset_indexing(library, actor: Actor, collection: str, selection, *,
                    (collection,encoded))
         db.execute("DELETE FROM semantic_classifications WHERE collection=? AND document_id IN (SELECT value FROM json_each(?))",
                    (collection,encoded))
-        revision=_bump(db,collection,revision,ids)
+        revision=_bump(db,collection,revision,ids,same_taxonomy=True)
     # Rebuild verified deterministic presentation without creating a
     # classification or job. Explicit library views can retry failures.
     presentation_failures=[]

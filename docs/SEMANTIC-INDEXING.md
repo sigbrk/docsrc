@@ -91,8 +91,9 @@ the corresponding provider credential in its own environment.
     doc --collection finance index resume --revision 1 --allow-hosted
     doc --collection finance index pause --revision 2
 
-Only doc serve runs automatic indexing; a single daemon worker performs model
-inference without the SQLite writer connection. The writer atomically reserves
+Only doc serve runs automatic indexing. Automatic and owner-started model
+requests have separate bounded worker slots and use a single SQLite writer.
+The writer admits at most one active semantic job per collection and atomically reserves
 a batch and its daily attempt before launching the request. Completed sources
 are skipped; unfinished sections resume at their next range. Failure pauses the
 schedule. Resume explicitly to retry; no automatic retry of a failed or uncertain
@@ -101,6 +102,10 @@ already sent to the provider. Interrupted scheduled requests pause on restart.
 The daily limit bounds attempted batches, not dollars or exact model tokens.
 Collection transfer requires a paused schedule; checkpoint restoration pauses
 all automatic indexing. Credentials are never stored in the registry.
+
+Manual tag changes, author grouping and document review can proceed during
+indexing of unrelated documents. Edits that affect the running job's exact
+document versions or taxonomy retain their input fences.
 
 ## Low-cost taxonomy qualification
 
