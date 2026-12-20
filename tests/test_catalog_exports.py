@@ -546,6 +546,7 @@ class CatalogExportTest(unittest.TestCase):
         self.assertEqual(found.returncode,0,found.stderr)
         item=json.loads(found.stdout)["items"][0]
         self.assertEqual(item["metadata"]["tags"],["research","history/ww1"])
+        self.assertEqual(item["metadata"]["automated_tags"],["history/ww1"])
         with open_installation(self.state) as (i,db):
             row=db.execute("SELECT relative_path FROM acquisition_requests WHERE parent_id IS NULL").fetchone()
             self.assertEqual(row["relative_path"],"History/WW1/Unapproved Folder/paper.txt")
@@ -554,6 +555,47 @@ class CatalogExportTest(unittest.TestCase):
         exported=self.cli("get","--tag","history","--timeline")
         self.assertEqual(exported.returncode,0,exported.stderr)
         self.assertIn(b"Vocabulary fixture",exported.stdout)
+
+    def test_remap_legacy_tag_origins_keeps_current_content_and_scope(self):
+        from docsrc.core.collections import create_collection, local_collection_actor
+        from docsrc.core.tag_edit import edit_branches
+
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            create_collection(db,"other",library=i.library)
+            actor=local_collection_actor(db,"other")
+            shared=("provider/example","owner-note")
+            old=self.save(lib,"old",packet("same","Old","Old text",tags=shared))
+            current=self.save(lib,"new",packet("same","Current","Current text",tags=shared))
+            other=self.save(lib,"other",packet("another","Other","Other text",tags=shared),actor,"other")
+            body=lib.read_markdown(LOCAL_OWNER,current.document_id)
+            events=list(map(tuple,db.execute("SELECT * FROM delivery_events ORDER BY collection,sequence")))
+
+        command=[sys.executable,str(Path(__file__).resolve().parents[1]/"tools/remap_tag_origins.py"),
+                 "--installation",str(self.state),"--collection","reference","--tag","provider/example"]
+        for flags,mode,documents in [((), "preview",1),(("--apply",), "applied",1),(("--apply",), "applied",0)]:
+            run=subprocess.run([*command,*flags],capture_output=True,check=True)
+            report=json.loads(run.stdout)
+            self.assertEqual((report["mode"],report["documents"]),(mode,documents))
+
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            c=Catalog(lib)
+            self.assertEqual(lib.read_markdown(LOCAL_OWNER,current.document_id),body)
+            self.assertEqual(list(map(tuple,db.execute("SELECT * FROM delivery_events ORDER BY collection,sequence"))),events)
+            for version in (old.version_id,other.version_id):
+                self.assertNotIn("automated_tags",json.loads(db.execute(
+                    "SELECT metadata FROM versions WHERE id=?",(version,)).fetchone()[0]))
+            self.assertEqual(c.tags(LOCAL_OWNER,tag_origin="automated")["items"],[{"tag":"provider/example","sources":1}])
+            self.assertEqual(c.tags(LOCAL_OWNER,tag_origin="manual")["items"],[{"tag":"owner-note","sources":1}])
+            self.assertEqual(c.search(LOCAL_OWNER,Selection(tags=("provider",)),tag_origin="manual")["total"],0)
+            self.assertEqual(c.search(LOCAL_OWNER,Selection(tags=("provider",)),tag_origin="automated")["total"],1)
+            move={"destination":"automatic","tag_origin":"automated"}
+            plan=edit_branches(lib,LOCAL_OWNER,"reference",["provider"],**move)
+            self.assertTrue(plan["can_apply"],plan)
+            result=edit_branches(lib,LOCAL_OWNER,"reference",["provider"],confirm=plan["digest"],**move)
+            self.assertEqual(result["status"],"completed",result)
+            self.assertEqual(c.tags(LOCAL_OWNER,tag_origin="automated")["items"],[{"tag":"automatic/example","sources":1}])
 
 
 if __name__=="__main__":

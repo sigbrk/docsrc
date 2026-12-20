@@ -324,6 +324,7 @@ class SubstackHistory:
         source = self.find(entry)
         assets = ()
         tags = ()
+        automated_tags = ()
         if source is not None:
             if source["visibility"] != "active":
                 self.settle(state, "skipped")
@@ -333,7 +334,9 @@ class SubstackHistory:
                 self.settle(state, "existing")
                 return
             old = self.db.execute("SELECT metadata FROM versions WHERE id=?", (source["current_version_id"],)).fetchone()
-            tags = tuple(t for t in json.loads(old["metadata"])["tags"] if t != LIKELY_PAID_PREVIEW)
+            previous = json.loads(old["metadata"])
+            tags = tuple(t for t in previous["tags"] if t != LIKELY_PAID_PREVIEW)
+            automated_tags = tuple(previous.get("automated_tags", ()))
             for a in self.db.execute("SELECT role,name,media_type FROM artifacts WHERE version_id=? AND role='provider_record'",
                                      (source["current_version_id"],)).fetchall():
                 assets += (Artifact(a["role"], a["name"], a["media_type"], self.lib.read_artifact(
@@ -345,7 +348,8 @@ class SubstackHistory:
                                        ensure_ascii=True, sort_keys=True).encode())
         packet, article_tags = article_packet(ids[2], metadata, post, self.scheduler.clock(),
                                                (*assets, evidence), producer="substack-archive")
-        packet = replace(packet, metadata=replace(metadata, tags=(*tags, *article_tags)))
+        packet = replace(packet, metadata=replace(metadata, tags=(*tags, *article_tags),
+                                                  automated_tags=(*automated_tags, *article_tags)))
         receipt = self.lib.save(self.actor, IntakeRequest(history_request_id(entry),
             self.collection, AdmissionPolicy.AUTO_SAVE, packet), delivery_enabled=False)
         self.bind({"id": receipt.document_id}, entry)

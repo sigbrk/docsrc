@@ -1,7 +1,7 @@
 """Explicit metadata-only corrections using the normal version lifecycle."""
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 import posixpath
@@ -27,6 +27,7 @@ class MetadataEdit:
     tags: tuple[str, ...] | None = None
     published_at: str | None = None
     clear_date: bool = False
+    automated_tags: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         if self.clear_date and self.published_at is not None:
@@ -73,7 +74,7 @@ def preview_tag_revision(library: Library, actor: Actor, edit: MetadataEdit, col
         raise Conflict("current source version changed; preview again")
     row,entries,_,metadata,body=read_representation(library,edit.document_id,edit.expected_version)
     updated=replace(metadata,tags=edit.tags)
-    digest=revision_fingerprint(asdict(updated),row["coverage"],body,
+    digest=revision_fingerprint(updated.record(include_origins=False),row["coverage"],body,
         [{**{key:a[key] for key in ("role","name","media_type","sha256")},"bytes":a["size"]}
          for a in entries if a["role"]!="markdown"])
     match=library.db.execute("SELECT id FROM versions WHERE document_id=? AND fingerprint=?",
@@ -103,8 +104,11 @@ def prepare_metadata_edit(library: Library, actor: Actor, edit: MetadataEdit,
                ("published_at",edit.published_at)) if value is not None}
     if edit.clear_date:
         changes["published_at"]=None
+    if edit.automated_tags is not None:
+        changes["automated_tags"]=edit.automated_tags
     updated=replace(packet.metadata,**changes)
-    tag_only=edit.tags is not None and replace(updated,tags=packet.metadata.tags)==packet.metadata
+    tag_only=edit.tags is not None and replace(updated,tags=packet.metadata.tags,
+        automated_tags=packet.metadata.automated_tags)==packet.metadata
     packet = replace(packet,metadata=updated,
                      provenance=Provenance("metadata-reconcile",datetime.now(timezone.utc),
                                            "explicit correction of "+edit.expected_version))

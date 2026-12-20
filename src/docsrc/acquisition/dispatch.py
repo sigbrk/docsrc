@@ -262,13 +262,18 @@ def produce(request: AcquisitionRequest, *, installation_state: Path | None = No
             tweet_transport=None, tweet_replay: bool = False,
             tweet_media_cache=None) -> DocumentPacket | tuple[DocumentPacket, ...]:
     profile = validate_request(request)
+    def tagged(packet: DocumentPacket):
+        metadata = packet.metadata
+        return replace(metadata, tags=(*metadata.tags,*request.tags),
+                       automated_tags=(*metadata.automated_tags,*request.automated_tags))
+
     if profile in {"feed", "podcast"}:
         packets = feed(request, podcast=profile == "podcast")
         extras = tuple(a for a in request.evidence if a.role not in {"feed_response", "transcript"})
-        return tuple(replace(p, metadata=replace(p.metadata, tags=tuple(dict.fromkeys((*p.metadata.tags,*request.tags)))), assets=(*p.assets, *extras),
+        return tuple(replace(p, metadata=tagged(p), assets=(*p.assets, *extras),
                              observation_assets=(*p.observation_assets, *request.observation_assets)) for p in packets)
     if profile in VISION_PROFILES:
-        return tuple(replace(p, metadata=replace(p.metadata, tags=tuple(dict.fromkeys((*p.metadata.tags,*request.tags)))), assets=(*p.assets, *request.evidence),
+        return tuple(replace(p, metadata=tagged(p), assets=(*p.assets, *request.evidence),
                              observation_assets=(*p.observation_assets, *request.observation_assets))
                      for p in screenshot(request, profile))
     if profile == "bookmark":
@@ -320,7 +325,7 @@ def produce(request: AcquisitionRequest, *, installation_state: Path | None = No
                               page_markers=request.page_markers, sections=request.sections)
     consumed = {"youtube": {"caption"}, "publication": {"provider_record"}, "reddit": {"provider_record"}, "tweet": {"tweet_record"}}.get(profile, set())
     evidence = tuple(a for a in request.evidence if a.role not in consumed)
-    return replace(packet, metadata=replace(packet.metadata, tags=tuple(dict.fromkeys((*packet.metadata.tags,*request.tags)))),
+    return replace(packet, metadata=tagged(packet),
                    assets=(*packet.assets, *evidence),
                    observation_assets=(*packet.observation_assets, *request.observation_assets,
                        *(a for a in request.evidence if profile=="tweet" and a.role=="tweet_record")))

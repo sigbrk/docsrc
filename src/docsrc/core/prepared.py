@@ -23,7 +23,7 @@ def encode_packets(packets: tuple[DocumentPacket, ...]) -> tuple[list[dict], dic
             blobs.setdefault(digest, data)
             return {"sha256": digest, "size": len(data)}
         plan.append({
-            "identity": asdict(packet.identity), "metadata": asdict(packet.metadata),
+            "identity": asdict(packet.identity), "metadata": packet.metadata.record(),
             "coverage": packet.coverage, "markdown": store(packet.markdown),
             "provenance": {**asdict(packet.provenance), "observed_at": packet.provenance.observed_at.isoformat()},
             "assets": [{"role": a.role, "name": a.name, "media_type": a.media_type, **store(a.data)}
@@ -70,6 +70,8 @@ def encode_request(request: AcquisitionRequest) -> tuple[dict, dict[str, bytes]]
         plan.pop("youtube_completed_only")
     if request.tweet_caption_language is None:
         plan.pop("tweet_caption_language")
+    if not request.automated_tags:
+        plan.pop("automated_tags")
     plan["file"] = artifact(request.file) if request.file else None
     plan["evidence"] = [artifact(a) for a in request.evidence]
     plan["observation_assets"] = [artifact(a) for a in request.observation_assets]

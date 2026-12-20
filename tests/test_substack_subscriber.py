@@ -324,6 +324,7 @@ class SubscriberTest(unittest.TestCase):
                 before=Catalog(lib).search(LOCAL_OWNER)
                 self.assertEqual(before["total"],1)
                 self.assertEqual(before["items"][0]["metadata"]["tags"],["substack/likely-paid-preview"])
+                self.assertEqual(before["items"][0]["metadata"]["automated_tags"],["substack/likely-paid-preview"])
                 self.assertFalse(calls)
                 new=definition.model_copy(update={"settings":{"endpoint":HOME,"admission":"auto_save","acquisition":"subscriber"}})
                 scheduler.configure(LOCAL_OWNER,new,expected_revision=config["revision"])
@@ -332,6 +333,9 @@ class SubscriberTest(unittest.TestCase):
                 after=Catalog(lib).search(LOCAL_OWNER)
                 self.assertEqual(after["total"],1)
                 self.assertEqual(after["items"][0]["metadata"]["tags"],["substack/paid","substack/subscriber-acquired"])
+                self.assertEqual(Catalog(lib).tags(LOCAL_OWNER,tag_origin="automated")["items"],
+                                 [{"tag":"substack/paid","sources":1},{"tag":"substack/subscriber-acquired","sources":1}])
+                self.assertEqual(Catalog(lib).tags(LOCAL_OWNER,tag_origin="manual")["items"],[])
                 self.assertEqual(db.execute("SELECT count(*) FROM versions").fetchone()[0],2)
                 self.assertEqual(db.execute("SELECT count(*) FROM documents").fetchone()[0],1)
                 self.assertEqual(calls,[API])

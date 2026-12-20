@@ -70,25 +70,33 @@ def edit_branches(library, actor: Actor, collection: str, paths: list[str], *,
     reg=SemanticRegistry(db)
     revision,taxonomy=reg.taxonomy(actor,collection,include_provisional=True)
     provisional=provisional_ids(db,collection)
-    topics=[t for t in taxonomy.by_id.values() if matches(t.path)] if tag_origin!="manual" else []
+    semantic = tag_origin in {"all", "semantic"}
+    topics=[t for t in taxonomy.by_id.values() if matches(t.path)] if semantic else []
     ids=sorted(t.id for t in topics)
     encoded=json.dumps(ids)
-    all_tags=set(taxonomy.by_path) if tag_origin!="manual" else set()
+    all_tags=set(taxonomy.by_path) if semantic else set()
+    affected_tags={t.path for t in topics}
     manual=[]
     for row in db.execute("""SELECT s.id AS document_id,v.id AS version_id,v.metadata
         FROM documents s JOIN versions v ON v.id=s.current_version_id
         WHERE s.collection=? AND s.visibility='active' AND ?<>'semantic' ORDER BY s.id""",(collection,tag_origin)):
-        tags=json.loads(row["metadata"])["tags"]
+        metadata=json.loads(row["metadata"])
+        tags=metadata["tags"]
+        automated=set(metadata.get("automated_tags", ()))
         all_tags.update(tags)
-        if any(matches(tag) for tag in tags):
-            changed=tuple(dict.fromkeys(remap(tag) for tag in tags if target is not None or not matches(tag)))
+        selected={tag for tag in tags if matches(tag) and
+                  (tag_origin=="all" or (tag in automated)==(tag_origin=="automated"))}
+        if selected:
+            affected_tags.update(selected)
+            changes={tag:remap(tag) if tag in selected else tag for tag in tags if target is not None or tag not in selected}
+            changed=tuple(dict.fromkeys(changes.values()))
             if any(len(tag.encode())>512 for tag in changed):
-                raise ValueError("updated manual tag exceeds metadata limit")
+                raise ValueError("updated tag exceeds metadata limit")
             manual.append({"document_id":row["document_id"],"version_id":row["version_id"],
-                           "before":tags,"tags":list(changed)})
-    vocabulary=[r[0] for r in db.execute("SELECT tag FROM path_tag_vocabulary WHERE collection=? ORDER BY tag",(collection,))] if tag_origin!="semantic" else []
+                           "before":tags,"tags":list(changed),"automated_tags":[changes[t] for t in changes if t in automated]})
+    vocabulary=[r[0] for r in db.execute("SELECT tag FROM path_tag_vocabulary WHERE collection=? ORDER BY tag",(collection,))] if tag_origin in {"all","manual"} else []
     all_tags.update(vocabulary)
-    affected=sorted(tag for tag in all_tags if matches(tag))
+    affected=sorted(affected_tags | {tag for tag in vocabulary if matches(tag)})
     if not all(any(_inside(tag,root) for tag in affected) for root in roots):
         raise Conflict("selected tag branch no longer exists; refresh tags")
     if target is not None and any(_inside(tag,target) and not matches(tag) for tag in all_tags):
@@ -148,7 +156,8 @@ def edit_branches(library, actor: Actor, collection: str, paths: list[str], *,
           "vocabulary":old_vocab,"affected":affected}
     digest=fingerprint(wire_document_fields(plan))
     edits={item["document_id"]:MetadataEdit(item["document_id"],item["version_id"],
-        "tag-tree-"+fingerprint({"plan":digest,"source":item["document_id"]}),tags=tuple(item["tags"]))
+        "tag-tree-"+fingerprint({"plan":digest,"source":item["document_id"]}),tags=tuple(item["tags"]),
+        automated_tags=tuple(item["automated_tags"]))
         for item in manual}
     summary={"tag_paths":len(affected),"sources":len(affected_sources),"manual_sources":len(manual),
              "semantic_topics":len(ids),"semantic_assignments":sum(r["plane"]=="approved" for r in membership),

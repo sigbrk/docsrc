@@ -1,7 +1,6 @@
 """Keyless discovery of public YouTube channel uploads (not full history)."""
 from __future__ import annotations
 
-from dataclasses import asdict
 from datetime import datetime, timedelta
 import json
 import re
@@ -279,7 +278,7 @@ class YouTubeConnector:
             evidence = Artifact("provider_record", "youtube-entry.xml", "application/xml", entry["xml"].encode())
             request = AcquisitionRequest(locator=url, profile="youtube", language=language,
                                          observation_assets=(evidence,), youtube_completed_only=True)
-            revision = fingerprint([asdict(metadata), language])
+            revision = fingerprint([metadata.record(include_origins=False), language])
             discoveries.append(Discovery(sid, revision, context.started_at, DocumentIdentity("youtube_video", sid),
                 metadata, channel.admission or context.admission_default, request, resolved_policy=policy,
                 monitoring_reason=channel.monitoring_reason, author_key=channel.author_url))

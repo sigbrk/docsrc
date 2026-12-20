@@ -579,7 +579,8 @@ def save_inputs(library: Library, args: argparse.Namespace, actor: Actor) -> int
                             preserve_layout=args.preserve_layout,page_markers=args.page_markers,sections=args.sections,
                             vision_model=args.vision_model,language=args.language,
                             transcription_model=args.transcription_model,continuous_context=args.continuous_context,
-                            relative_path=relative.as_posix() if relative else None)
+                            relative_path=relative.as_posix() if relative else None,
+                            automated_tags=tuple(tag for tag,origin in specs if origin=="path"))
 
     outcomes = []
     supplied: tuple[Artifact, ...] = ()
@@ -1389,7 +1390,7 @@ def main(argv: list[str] | None = None) -> int:
             if isinstance(packet, tuple):
                 raise CoreError("inspect is for single local document or image representations")
             structure = next((json.loads(a.data) for a in packet.assets if a.role == "structure"), None)
-            emit({"identity": asdict(packet.identity), "metadata": asdict(packet.metadata),
+            emit({"identity": asdict(packet.identity), "metadata": packet.metadata.record(),
                   "coverage": packet.coverage, "structure": structure,
                   "artifacts": [a.manifest() for a in packet.assets]})
             return 0

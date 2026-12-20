@@ -203,6 +203,7 @@ def combine(library: Library, source, packet: DocumentPacket, incoming: dict) ->
     if incoming.get("status_id") and existing.get("status_id") and incoming["status_id"] != existing["status_id"]:
         raise IntakeBlocked("The captured tweet and the saved item have different verified post IDs. Review the Library record.")
     tags = tuple(dict.fromkeys((*current.metadata.tags, *packet.metadata.tags)))
+    automated_tags = (*current.metadata.automated_tags,*packet.metadata.automated_tags)
     # Raw screenshot evidence (including additional supplied attachments) is
     # preserved. Only generated projections and superseded live responses are
     # omitted from a newly accepted version; history retains them exactly.
@@ -217,18 +218,18 @@ def combine(library: Library, source, packet: DocumentPacket, incoming: dict) ->
         # them on the current native version, not only in history.
         retained = _union(retained,tuple(a for a in current.assets if a.role.startswith("legacy_")))
         assets = _union(packet.assets, retained)
-        return replace(packet, metadata=replace(packet.metadata, tags=tags), assets=assets,
+        return replace(packet, metadata=replace(packet.metadata, tags=tags, automated_tags=automated_tags), assets=assets,
                        markdown=with_screenshot_links(packet.markdown.decode(), assets).encode()), incoming
     if existing.get("status_id"):
         assets = _union(current.assets, screenshot_evidence(packet.assets))
-        return replace(packet, metadata=replace(current.metadata, tags=tags), assets=assets,
+        return replace(packet, metadata=replace(current.metadata, tags=tags, automated_tags=automated_tags), assets=assets,
                        markdown=with_screenshot_links(current.markdown.decode(), assets).encode()), _match_fields(existing)
     # An old screenshot without a usable structured projection cannot be
     # reparsed into a different source by guessing. Preserve the existing
     # canonical representation and attach the new verified observation.
     if not any(a.role=="screenshot_projection" for a in current.assets):
         assets=_union(current.assets,screenshot_evidence(packet.assets))
-        return replace(packet,metadata=replace(current.metadata,tags=tags),assets=assets,
+        return replace(packet,metadata=replace(current.metadata,tags=tags,automated_tags=automated_tags),assets=assets,
                        markdown=with_screenshot_links(current.markdown.decode(),assets).encode()),_match_fields(existing)
     # Screenshot/screenshot: retain original preference for longer focal text
     # and richer conversation context, with exact observations kept separately.

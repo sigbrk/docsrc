@@ -27,7 +27,7 @@ def public_preview(locator: str, *, media: str = "all") -> dict:
     if packet.identity.external_id!=sid or len(packet.markdown)>MAX_PREVIEW:
         raise CoreError("unexpected or oversized tweet preview")
     return {"schema":"DocsrcTweetEmbed/v1","status":"preview","status_id":sid,
-            "metadata":asdict(packet.metadata),"coverage":packet.coverage,
+            "metadata":packet.metadata.record(),"coverage":packet.coverage,
             "markdown":packet.markdown.decode("utf-8")}
 
 

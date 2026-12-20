@@ -111,7 +111,8 @@ def file_request(path: Path, profile: str, tags: tuple[str, ...], reprocess: boo
                  preserve_layout: bool = False, page_markers: bool = False,
                  sections: bool = False, vision_model: str | None = None,
                  language: str | None = None, transcription_model: str | None = None,
-                 continuous_context: bool = False, relative_path: str | None = None) -> AcquisitionRequest:
+                 continuous_context: bool = False, relative_path: str | None = None,
+                 automated_tags: tuple[str, ...] = ()) -> AcquisitionRequest:
     suffix = path.suffix.lower()
     if suffix not in FILE_PROFILES:
         raise UnsupportedProfile("unsupported file format")
@@ -126,4 +127,4 @@ def file_request(path: Path, profile: str, tags: tuple[str, ...], reprocess: boo
                               preserve_layout=preserve_layout, page_markers=page_markers, sections=sections,
                               vision_model=vision_model, language=language,
                               transcription_model=transcription_model, continuous_context=continuous_context,
-                              relative_path=relative_path)
+                              relative_path=relative_path, automated_tags=automated_tags)

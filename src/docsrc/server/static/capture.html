@@ -130,7 +130,7 @@
 <div id="library-layout" class="library-layout" data-mode="sources">
 <aside id="library-tag-browser" class="card" aria-label="Tag browser" hidden>
 <fieldset id="library-tag-controls">
-<label>Tag origin <select id="library-tag-origin"><option value="all">All tags</option><option value="manual">Manual</option><option value="semantic">Semantic</option></select></label>
+<label>Tag origin <select id="library-tag-origin"><option value="all">All tags</option><option value="manual">Manual</option><option value="automated">Automated</option><option value="semantic">Semantic</option></select></label>
 <label>Find a tag <input id="library-tag-search" type="search" placeholder="Search tag paths…" maxlength="200" autocomplete="off"></label>
 <div class="toolbar library-tag-toolbar"><button id="library-select-tags" type="button" class="quiet" aria-pressed="false">Select tags</button><button id="library-refresh-tags" type="button" class="quiet">Refresh</button></div>
 <div id="library-tag-actions" hidden>
@@ -162,7 +162,7 @@
 <div class="search-suggestions-field"><label for="library-website">Website</label>
 <input id="library-website" type="search" maxlength="253" aria-label="Website" placeholder="All websites" autocomplete="off">
 <ul id="library-website-suggestions" class="search-suggestions" aria-label="Website suggestions" hidden></ul></div>
-<label>Tag origin <select id="library-source-tag-origin"><option value="all">All documents</option><option value="manual">Manually tagged</option><option value="semantic">Semantically tagged</option></select></label>
+<label>Tag origin <select id="library-source-tag-origin"><option value="all">All documents</option><option value="manual">Manually tagged</option><option value="automated">Automatically tagged</option><option value="semantic">Semantically tagged</option></select></label>
 <label>Since <input id="library-since" placeholder="YYYY-MM-DD" maxlength="10"></label>
 <label>Until <input id="library-until" placeholder="YYYY-MM-DD" maxlength="10"></label>
 <button class="quiet" type="submit">Apply filters</button>
@@ -520,10 +520,11 @@
 <label class="settings-wide">When staging is full <select id="staging-overflow" disabled><option value="oldest-first">Set aside first, then Inbox</option><option value="reject">Reject new candidates</option></select></label>
 <p class="muted capture-wide">Eviction permanently removes automatically filtered items first, then eligible Inbox items, oldest first in each group. New filtered items never replace Inbox items. Items you set aside manually, retained delivery copies, unfinished operations and saved documents stay protected.</p>
 <button class="primary" disabled>Save limits</button></form></section>
-<section class="card settings-wide"><h4>Approved path tags</h4><div id="tag-vocabulary"></div>
-<form id="tag-form"><label>Tags (one per line) <textarea id="tag-input" rows="3"></textarea></label>
-<label>Change <select id="tag-change"><option value="add">Add</option><option value="remove">Remove</option></select></label>
-<button>Update vocabulary</button></form></section>
+<section class="card settings-wide"><h4>Approved path tags</h4>
+<p class="muted">Folder imports with <code>--tags-from-path</code> can apply these tags when folder names match. Capture-only Firefox connections also use this list for tag suggestions.</p>
+<div id="tag-vocabulary" class="tag-list"></div>
+<form id="tag-form"><label>Tags (one per line) <textarea id="tag-input" rows="3" required></textarea></label>
+<button id="tag-add">Add tags</button></form></section>
 </div></section>
 <section class="settings-group" aria-labelledby="settings-installation">
 <h3 id="settings-installation">Installation and access</h3>

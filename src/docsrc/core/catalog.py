@@ -28,7 +28,8 @@ if TYPE_CHECKING:
 KINDS = SX_KINDS
 FILE_TYPES = tuple(sorted(FILE_PROFILES))
 FILTER_KINDS = (*KINDS, *(f"file:{suffix}" for suffix in FILE_TYPES))
-TAG_ORIGINS = frozenset({"all", "manual", "semantic"})
+TAG_ORIGINS = frozenset({"all", "manual", "automated", "semantic"})
+_AUTOMATED_TAG = "EXISTS (SELECT 1 FROM json_each(v.metadata,'$.automated_tags') WHERE value=t.tag)"
 WEBSITE_LABELS = {"youtube.com": "YouTube", "substack.com": "Substack", "x.com": "X / Twitter", "reddit.com": "Reddit"}
 WEBSITE_ALIASES = {"youtu.be": "youtube.com", "youtube-nocookie.com": "youtube.com",
                    "twitter.com": "x.com", "redd.it": "reddit.com"}
@@ -307,12 +308,14 @@ class Catalog:
                 continue
             alternatives=[]
             if tag_origin!="semantic":
-                manual="EXISTS (SELECT 1 FROM library_tags t WHERE t.document_id=s.id"
+                assigned="EXISTS (SELECT 1 FROM library_tags t WHERE t.document_id=s.id"
+                if tag_origin in {"manual", "automated"}:
+                    assigned+=" AND "+("NOT " if tag_origin=="manual" else "")+_AUTOMATED_TAG
                 if tag is not None:
-                    manual+=" AND (t.tag=? OR substr(t.tag,1,?)=?)"
+                    assigned+=" AND (t.tag=? OR substr(t.tag,1,?)=?)"
                     args.extend((tag,len(tag)+1,tag+"/"))
-                alternatives.append(manual+")")
-            if tag_origin!="manual":
+                alternatives.append(assigned+")")
+            if tag_origin in {"all", "semantic"}:
                 semantic="""EXISTS (SELECT 1 FROM semantic_topic_assignments a
                     JOIN semantic_topics t ON (t.collection,t.id)=(a.collection,a.topic_id)
                     WHERE a.collection=s.collection AND a.document_id=s.id AND sc.version_id=v.id"""
@@ -637,16 +640,18 @@ class Catalog:
         actor.require(collection)
         if tag_origin not in TAG_ORIGINS:
             raise ValueError("invalid tag origin")
+        assigned_filter = {"manual":" AND NOT "+_AUTOMATED_TAG, "automated":" AND "+_AUTOMATED_TAG}.get(tag_origin,"")
         sql="""WITH RECURSIVE tags AS (
             SELECT t.document_id,t.tag FROM library_tags t JOIN library_catalog c ON c.document_id=t.document_id
                 JOIN documents s ON s.id=c.document_id AND s.current_version_id=c.version_id
-                WHERE s.collection=? AND s.visibility='active' AND ?<>'semantic'
+                JOIN versions v ON v.id=c.version_id
+                WHERE s.collection=? AND s.visibility='active' AND ?<>'semantic'"""+assigned_filter+"""
             UNION SELECT a.document_id,t.path FROM semantic_topic_assignments a
                 JOIN semantic_topics t ON (t.collection,t.id)=(a.collection,a.topic_id)
                 JOIN semantic_classifications sc ON (sc.collection,sc.document_id)=(a.collection,a.document_id)
                 JOIN documents s ON (s.collection,s.id,s.current_version_id)=(sc.collection,sc.document_id,sc.version_id)
                 JOIN library_catalog c ON c.document_id=s.id AND c.version_id=s.current_version_id
-                WHERE s.collection=? AND s.visibility='active' AND ?<>'manual'
+                WHERE s.collection=? AND s.visibility='active' AND ? IN ('all','semantic')
         )"""
         if include_descendants:
             # Expand each membership into its path prefixes in one query.

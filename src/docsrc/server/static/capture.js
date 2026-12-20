@@ -1529,6 +1529,14 @@ field("scheduled-poll-notifications").onchange=report(async()=>{
   else removeProgressNotice("scheduled-poll");
 });
 async function settings() {
+  const scope=undoScope(), vocabularyEpoch=pathTagEpoch;
+  const vocabulary=field("tag-vocabulary");
+  if(vocabulary.dataset.scope!==scope){
+    vocabulary.dataset.scope=scope;
+    vocabulary.replaceChildren();
+    field("tag-input").value="";
+  }
+  syncPathTagControls();
   const controls=field("staging-limits").querySelectorAll("input,select,button");
   for(const control of controls)control.disabled=true;
   const [data,index]=await Promise.all([call("/api/v2/settings"),call(indexEndpoint("status"))]);
@@ -1542,7 +1550,7 @@ async function settings() {
   field("max-bytes").value=String(data.staging.max_bytes);
   field("staging-overflow").value=data.staging.overflow_policy||"oldest-first";
   for(const control of controls)control.disabled=false;
-  field("tag-vocabulary").replaceChildren();tagList(field("tag-vocabulary"),data.tag_vocabulary);
+  if(scope===undoScope()&&vocabularyEpoch===pathTagEpoch){renderPathTags(data.tag_vocabulary);syncPathTagControls();}
   const panel=field("credentials");panel.replaceChildren();
   for(const credential of data.credentials) {
     const row=append(panel,"section","");
@@ -1565,10 +1573,48 @@ field("staging-limits").onsubmit=report(async()=>{
     max_bytes:Number(field("max-bytes").value),overflow_policy:field("staging-overflow").value});
   await settings();field("status").textContent="Staging limits saved.";
 });
-field("tag-form").onsubmit=report(async()=>{
+let pathTagEpoch=0;
+const pathTagWrites=new Set();
+function renderPathTags(tags,focusIndex=null){
+  const panel=field("tag-vocabulary"),scope=undoScope();
+  preserveViewport(()=>{
+    panel.replaceChildren();
+    tags.forEach((tag,index)=>{
+      const chip=append(panel,"span","");chip.className="tag";
+      append(chip,"span",tag);
+      const remove=button(chip,"×",()=>{if(scope===undoScope())return updatePathTags([tag],true,index);},
+        "danger tag-chip-action");
+      remove.setAttribute("aria-label","Remove "+tag+" from approved path tags");
+      remove.title="Remove "+tag;
+      remove.disabled=pathTagWrites.has(scope);
+    });
+    if(focusIndex!==null)
+      (panel.querySelectorAll("button")[Math.min(focusIndex,tags.length-1)]||field("tag-input")).focus({preventScroll:true});
+  });
+}
+function syncPathTagControls(){
+  const busy=pathTagWrites.has(undoScope());
+  field("tag-add").disabled=busy;
+  for(const control of field("tag-vocabulary").querySelectorAll("button"))control.disabled=busy;
+}
+async function updatePathTags(tags,remove,focusIndex=null){
+  const scope=undoScope();
+  if(!tags.length||field("tag-vocabulary").dataset.scope!==scope||pathTagWrites.has(scope))return;
+  const draft=field("tag-input").value;
+  pathTagWrites.add(scope);pathTagEpoch++;syncPathTagControls();
+  try{
+    const data=await call("/api/v2/settings/tag-vocabulary",{tags,remove});
+    pathTagWrites.delete(scope);
+    if(scope!==undoScope())return;
+    pathTagEpoch++;
+    renderPathTags(data.tags,focusIndex);
+    if(!remove&&field("tag-input").value===draft)field("tag-input").value="";
+    field("status").textContent=remove?"Approved path tag removed.":"Approved path tags updated.";
+  }finally{pathTagWrites.delete(scope);syncPathTagControls();}
+}
+field("tag-form").onsubmit=report(()=>{
   const tags=field("tag-input").value.split(/\r?\n/).map(v=>v.trim()).filter(Boolean);
-  await call("/api/v2/settings/tag-vocabulary",{tags,remove:field("tag-change").value==="remove"});
-  field("tag-input").value="";await settings();field("status").textContent="Tag vocabulary updated.";
+  return updatePathTags(tags,false);
 });
 async function switchCollection(value,{traversal=false}={}) {
   if(stageClassificationBusy()){
@@ -1707,7 +1753,7 @@ async function connected(session) {
 field("connect").onsubmit=report(async()=>connected(await call("/api/v2/session",{},field("token").value)));
 field("logout").onclick=report(async()=>{await call("/api/v2/session/logout",{});location.reload();});
 let navigationHash=null,navigationInProgress=null;
-const dashboardTagOrigins=["all","manual","semantic"];
+const dashboardTagOrigins=["all","manual","automated","semantic"];
 const searchRouteLimits={query:200,author:200,kind:32,tag:512};
 function readSearchRoute(route,prefix){
   return Object.fromEntries(Object.entries(searchRouteLimits).map(([name,length])=>[name,(route.get(prefix+"-"+name)||"").slice(0,length)]));
@@ -8079,8 +8125,8 @@ function syncTagBranchSelection(){
   field("library-select-tags").setAttribute("aria-pressed",String(libraryTagSelecting));
   field("library-tag-actions").hidden=!libraryTagSelecting;
   field("library-all-tags").hidden=libraryTagSelecting;
-  const all=field("library-all-tags"),label=libraryTagOrigin()==="all"?"All documents":
-    libraryTagOrigin()==="manual"?"All manually tagged documents":"All semantically tagged documents";
+  const all=field("library-all-tags"),label={all:"All documents",manual:"All manually tagged documents",
+    automated:"All automatically tagged documents",semantic:"All semantically tagged documents"}[libraryTagOrigin()];
   all.replaceChildren();
   append(all,"span",label).className="library-tag-label";
   all.setAttribute("aria-label",label);
@@ -8222,7 +8268,7 @@ async function applyTagEdit(input,plan,route,scope){
   if(error){
     message="Tag operation or refresh not confirmed. Inspect current tags and Operations before retrying. "+error.message;warning=true;
   }else if(result.status!=="completed"){
-    message="Tag edit stopped after "+result.manual_completed+" manual revisions. Semantic branch changes were not applied. "+
+    message="Tag edit stopped after "+result.manual_completed+" document tag revisions. Semantic branch changes were not applied. "+
       (result.error||"Inspect Operations and preview again.")+" Refresh note publication and views after recovery.";warning=true;
   }else{
     const publication=result.publication||{};
@@ -8464,7 +8510,7 @@ async function library(offset=0,keepSelection=false,refreshTags=true) {
     since:librarySearch.since||null,until:librarySearch.until||null,tag_origin:origin};
   const signature=JSON.stringify([mode,filters]),epoch=++libraryLoadEpoch,collection=selectedCollection;
   if(appendPage&&(signature!==libraryFilterSignature||libraryApplied.collection!==collection))return;
-  const scope=origin==="all"?"":origin==="manual"?"Manual tags · ":"Semantic tags · ";
+  const scope={all:"",manual:"Manual tags · ",automated:"Automated tags · ",semantic:"Semantic tags · "}[origin];
   field("library-tag-context").textContent=scope+(librarySelectedTag?librarySelectedTag+" · includes child tags":origin==="all"?"All saved documents":"All documents with these tags");
   if(!appendPage){
     if(!keepSelection||signature!==libraryFilterSignature)librarySelection.clear();
@@ -8580,8 +8626,10 @@ function renderLibraryCard(row,origin,historical=false){
   if(row.kind!=="book")quietText(section,[row.date_key||row.metadata.published_at,
     ...row.metadata.authors].filter(Boolean).join(" · "));
   if(row.semantic_summary&&row.kind!=="book")append(section,"p",row.semantic_summary).className="source-summary";
-  const tags=[...new Set([...(origin==="semantic"?[]:row.metadata.tags||[]),
-    ...(origin==="manual"?[]:row.semantic_tags||[])])];
+  const automated=new Set(row.metadata.automated_tags||[]);
+  const assigned=(row.metadata.tags||[]).filter(tag=>origin==="all"||
+    (origin==="automated"&&automated.has(tag))||(origin==="manual"&&!automated.has(tag)));
+  const tags=[...new Set([...assigned,...(["all","semantic"].includes(origin)?row.semantic_tags||[]:[])])];
   if(tags.length&&row.kind!=="book")tagList(section,tags);
   if(row.kind!=="book"&&row.preview){
     const body=append(section,"div","");body.className="library-source-body";

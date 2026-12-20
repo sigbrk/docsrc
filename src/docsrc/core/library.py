@@ -56,6 +56,8 @@ def _json(value: object) -> str:
 
 def revision_fingerprint(metadata: dict, coverage: str, markdown: bytes, assets: list[dict]) -> str:
     """The content fingerprint uses the same logical manifest for previews and Save."""
+    if "automated_tags" in metadata:
+        metadata = {key:value for key,value in metadata.items() if key != "automated_tags"}
     return fingerprint({"metadata":metadata,"coverage":coverage,"markdown":sha256(markdown),
                         "assets":sorted(assets,key=lambda a:(a["role"],a["name"]))})
 
@@ -73,7 +75,7 @@ def packet_fingerprint(packet: DocumentPacket) -> str:
         raise ValueError("markdown and delivery user context artifact roles are reserved")
     if len(packet.provenance.producer) > 128 or len(packet.provenance.detail.encode()) > 4096:
         raise ValueError("provenance exceeds limit")
-    return revision_fingerprint(asdict(packet.metadata),packet.coverage,packet.markdown,
+    return revision_fingerprint(packet.metadata.record(include_origins=False),packet.coverage,packet.markdown,
                                 [a.manifest() for a in packet.assets])
 
 
@@ -84,7 +86,7 @@ def _note(packet: DocumentPacket, identity: DocumentIdentity, document_id: str, 
         "docsrc_version_id": version_id,
         "source_namespace": identity.namespace,
         "source_external_id": identity.external_id,
-        **asdict(packet.metadata),
+        **packet.metadata.record(include_origins=False),
         "coverage": packet.coverage,
         "producer": packet.provenance.producer,
         "observed_at": packet.provenance.observed_at.isoformat(),
@@ -455,7 +457,7 @@ class Library:
             from .representation import read_representation
             old,_,identity,metadata,body=read_representation(self,source["id"],source["current_version_id"])
             if (packet.identity!=identity or packet.markdown!=body or packet.coverage!=old["coverage"]
-                    or replace(packet.metadata,tags=metadata.tags)!=metadata):
+                    or replace(packet.metadata,tags=metadata.tags,automated_tags=metadata.automated_tags)!=metadata):
                 raise Conflict("tag correction may not change source content or unrelated metadata")
             from .semantic_registry import require_unclaimed_sources
             require_unclaimed_sources(self.db,request.collection,{source["id"]})
@@ -590,7 +592,7 @@ class Library:
             "actor": actor.id, "collection": request.collection, "request_id": request.request_id,
             "document_id": document_id, "version_id": version_id, "identity": asdict(canonical),
             "observed_identity": observed_identity, "previous": previous,
-            "fingerprint": content_key, "metadata": asdict(packet.metadata), "coverage": packet.coverage, "kind": kind,
+            "fingerprint": content_key, "metadata": packet.metadata.record(), "coverage": packet.coverage, "kind": kind,
             "provenance": provenance, "accepted_at": datetime.now(timezone.utc).isoformat(),
             "manifest": manifest, "observation_manifest": observation_manifest, "duplicate": duplicate,
             "tweet_match": tweet_match, "promote_from": promote_from,

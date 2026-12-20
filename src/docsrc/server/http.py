@@ -13,6 +13,7 @@ import secrets
 import sqlite3
 import sys
 import time
+from typing import Literal
 from urllib.parse import parse_qs,urlsplit
 
 from pydantic import BaseModel,ConfigDict,Field,ValidationError
@@ -112,7 +113,7 @@ class BatchDeleteInput(BatchDeletePlanInput):
 class TagEditPlanInput(Strict):
     paths: list[str]=Field(min_length=1,max_length=128)
     destination: str | None=Field(default=None,max_length=512)
-    tag_origin: str=Field(default="all",pattern=r"^(all|manual|semantic)$")
+    tag_origin: Literal["all","manual","automated","semantic"]="all"
 
 
 class TagEditInput(TagEditPlanInput):
@@ -296,7 +297,7 @@ class SearchInput(Strict):
     limit: int=Field(default=25,ge=1,le=100)
     offset: int=Field(default=0,ge=0,le=1000000)
     dashboard_previews: bool=False
-    tag_origin: str=Field(default="all",pattern=r"^(all|manual|semantic)$")
+    tag_origin: Literal["all","manual","automated","semantic"]="all"
 
 
 class BookmarkInput(Strict):

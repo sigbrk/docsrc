@@ -1,7 +1,7 @@
 """Document producers share these values; no persistence or transport dependency."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from enum import StrEnum
 import hashlib
@@ -58,6 +58,7 @@ class DocumentMetadata:
     authors: tuple[str, ...] = ()
     published_at: str | None = None
     tags: tuple[str, ...] = ()
+    automated_tags: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.title.strip() or len(self.title.encode()) > 4096:
@@ -67,10 +68,18 @@ class DocumentMetadata:
         if any(not isinstance(t, str) or any(ord(c) < 32 or ord(c) == 127 for c in t) for t in self.tags):
             raise ValueError("invalid metadata tag")
         object.__setattr__(self, "tags", tuple(dict.fromkeys(t for value in self.tags if (t := normalize_user_tag(value)))))
+        automated = {normalize_user_tag(value) for value in self.automated_tags}
+        object.__setattr__(self, "automated_tags", tuple(tag for tag in self.tags if tag in automated))
         if len(self.authors) > 256 or len(self.tags) > 100:
             raise ValueError("metadata count exceeds limit")
         if any(len(s.encode()) > 512 for s in (*self.authors, *self.tags)):
             raise ValueError("metadata exceeds limit")
+
+    def record(self, *, include_origins: bool = True) -> dict:
+        result = asdict(self)
+        if not include_origins or not self.automated_tags:
+            result.pop("automated_tags")
+        return result
 
 
 @dataclass(frozen=True)
@@ -184,6 +193,7 @@ class AcquisitionRequest:
     youtube_audio_fallback: bool = False
     youtube_completed_only: bool = False
     tweet_caption_language: str | None = None
+    automated_tags: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if (self.locator is None) == (self.file is None):
@@ -204,6 +214,10 @@ class AcquisitionRequest:
         if len(self.tags) > 100 or any(not isinstance(t, str) or not t.strip() or len(t.encode()) > 512 or any(ord(c) < 32 or ord(c) == 127 for c in t) for t in self.tags):
             raise ValueError("invalid acquisition tags")
         object.__setattr__(self, "tags", tuple(dict.fromkeys(t for value in self.tags if (t := normalize_user_tag(value)))))
+        automated = tuple(dict.fromkeys(normalize_user_tag(value) for value in self.automated_tags))
+        if any(tag not in self.tags for tag in automated):
+            raise ValueError("automated tags must be included in acquisition tags")
+        object.__setattr__(self, "automated_tags", automated)
         if len(self.evidence) + len(self.observation_assets) > 63 or not all(isinstance(a, Artifact) for a in (*self.evidence, *self.observation_assets)):
             raise ValueError("invalid acquisition evidence")
         if self.vision_model is not None:

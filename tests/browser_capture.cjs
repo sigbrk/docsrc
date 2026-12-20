@@ -1011,9 +1011,19 @@ async function assertArchiveHttpInspector(page,publication){
     await page.locator("#installation-access dt").filter({hasText:"Authentication"}).waitFor();
     const tagForm=await page.locator("#tag-form").boundingBox();
     const tagInputBox=await page.locator("#tag-input").boundingBox();
-    const tagChangeBox=await page.locator("#tag-change").boundingBox();
     assert.ok(Math.abs(tagInputBox.width-tagForm.width)<=1,"Tag textarea fills the form width");
-    assert.ok(tagChangeBox.y>=tagInputBox.y+tagInputBox.height,"Change selector is below the textarea");
+    await page.getByText(/Folder imports with.*--tags-from-path/).waitFor();
+    await page.locator("#tag-input").fill("fixture/folder\nfixture/remove");
+    await page.getByRole("button",{name:"Add tags",exact:true}).click();
+    const removeTag=page.getByRole("button",{name:"Remove fixture/remove from approved path tags",exact:true});
+    const retainedTag=page.getByRole("button",{name:"Remove fixture/folder from approved path tags",exact:true});
+    await retainedTag.waitFor();
+    assert.equal(await removeTag.evaluate(el=>getComputedStyle(el).borderRadius),"50%");
+    await removeTag.press("Enter");
+    await removeTag.waitFor({state:"detached"});
+    assert.deepEqual(cli("library","tag-vocabulary").tags,["fixture/folder"]);
+    await retainedTag.click();
+    await retainedTag.waitFor({state:"detached"});
     // Opening the editor before the asynchronous catalogue loads used to
     // create an empty Kind selector and leave a broken form.
     const connectorPattern="**/collections/reference/connectors";

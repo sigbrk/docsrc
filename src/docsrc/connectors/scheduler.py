@@ -1346,7 +1346,7 @@ class Scheduler:
             body,_=encode_request(item.input)
             body.pop("observation_assets")
             content=fingerprint(body)
-        return fingerprint({"identity":asdict(item.identity),"metadata":asdict(item.metadata),
+        return fingerprint({"identity":asdict(item.identity),"metadata":item.metadata.record(include_origins=False),
                             "change":item.change,"content":content})
 
     def _discovery_io(self,lease: Lease,work: Callable) -> IO:
@@ -1485,9 +1485,11 @@ class Scheduler:
                 value=replace(value,metadata=item.intake_metadata)
             if item.intake_tags:
                 if isinstance(value,DocumentPacket):
-                    value=replace(value,metadata=replace(value.metadata,tags=(*value.metadata.tags,*item.intake_tags)))
+                    value=replace(value,metadata=replace(value.metadata,tags=(*value.metadata.tags,*item.intake_tags),
+                                  automated_tags=(*value.metadata.automated_tags,*item.intake_tags)))
                 else:
-                    value=replace(value,tags=(*value.tags,*item.intake_tags))
+                    value=replace(value,tags=(*value.tags,*item.intake_tags),
+                                  automated_tags=(*value.automated_tags,*item.intake_tags))
             if isinstance(value,AcquisitionRequest):
                 profile=validate_request(value)
                 # Automatic retrieval only accepts single-output URL requests.
@@ -1507,7 +1509,7 @@ class Scheduler:
                             "identity":asdict(item.identity),"admission":admission.value,
                             "author_key":item.author_key if lease.definition.kind in ws.FEED_KINDS else item.author_key or lease.author_key,"post_type":item.post_type,
                             **({"source_key":lease.author_key} if lease.definition.kind in ws.FEED_KINDS or
-                               lease.definition.kind=="reddit" else {}),"metadata":asdict(item.intake_metadata or item.metadata),
+                               lease.definition.kind=="reddit" else {}),"metadata":(item.intake_metadata or item.metadata).record(),
                             "policy_key":policy_key,"observed_at":_stamp(item.observed_at),
                             **({"reply_criteria":account.reply_criteria} if lease.definition.kind=="twitter" and item.post_type=="reply" else {}),
                             **origin}
