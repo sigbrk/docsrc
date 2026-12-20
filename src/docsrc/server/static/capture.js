@@ -362,13 +362,106 @@ function button(parent,label,fn,kind="") {
   if(/^(delete|discard|purge|revoke|withdraw|reject topic|reject globally|remove (author|account|example|subscription|source|tag|mapping|policy))\b/i.test(label))el.classList.add("danger");
   el.onclick=report(fn);return el;
 }
+function withoutDocumentImages(markdown){
+  if(!/!\[|\[View image on X\]|<img\b/i.test(markdown))return markdown;
+  const imageFile=/\.(?:avif|bmp|gif|hei[cf]|jpe?g|png|svg|tiff?|webp)(?:[?#].*)?$/i;
+  const referenceName=value=>value.trim().replace(/\s+/g," ").toLowerCase();
+  const definition=/^ {0,3}\[([^\]\r\n]+)\]:/;
+  const source=markdown.split("\n");
+  const definitions=new Set(), fenced=new Set();
+  let fence="";
+  for(const [index,line] of source.entries()){
+    const marks=line.match(/^(?: {0,3}>[ \t]?)* {0,3}(`{3,}|~{3,})([^\r]*)/);
+    if(marks||fence){
+      fenced.add(index);
+      if(!fence)fence=marks[1];
+      else if(marks&&marks[1][0]===fence[0]&&marks[1].length>=fence.length&&!marks[2].trim())fence="";
+    }else{
+      const match=line.match(definition);
+      if(match)definitions.add(referenceName(match[1]));
+    }
+  }
+  const removedReferences=new Set();
+  function closing(line,at,open,close){
+    let depth=1;
+    for(let i=at+1;i<line.length;i++){
+      if(line[i]==="\\")i++;
+      else if(open==="("&&depth===1&&line[i]==="<"&&/^\s*$/.test(line.slice(at+1,i))){
+        i=line.indexOf(">",i+1);
+        if(i<0)return -1;
+      }
+      else if(open==="("&&depth===1&&/["']/.test(line[i])&&/\s/.test(line[i-1])){
+        const quote=line[i];
+        for(i++;i<line.length&&line[i]!==quote;i++)if(line[i]==="\\")i++;
+      }
+      else if(line[i]===open)depth++;
+      else if(line[i]===close&&!--depth)return i+1;
+    }
+    return -1;
+  }
+  const lines=[],protectedLines=new Set();
+  for(const [index,line] of source.entries()){
+    if(fenced.has(index)){
+      protectedLines.add(lines.length);
+      lines.push(line);continue;
+    }
+    const markers=/\\.|`+|!\[\[|!\[|\[View image on X\]|<img\b/gi;
+    let next, cursor=0, text="";
+    while((next=markers.exec(line))){
+      const start=next.index,token=next[0],tail=markers.lastIndex;
+      let end=-1;
+      if(token[0]==="\\")continue;
+      if(token[0]==="`"){
+        const close=line.indexOf(token,tail);
+        if(close!==-1)markers.lastIndex=close+token.length;
+        continue;
+      }
+      if(token==="![["){
+        const close=line.indexOf("]]",tail);
+        const target=line.slice(tail,close).split("|",1)[0].trim();
+        if(close>=0&&(imageFile.test(target)||/^docsrc-asset:[a-f0-9]{64}$/i.test(target)))end=close+2;
+      }else if(token[0]==="<"){
+        const tag=line.slice(start).match(/^<img\b(?:[^>"']|"[^"]*"|'[^']*')*>/i);
+        if(tag)end=start+tag[0].length;
+      }else{
+        const label=token==="!["?closing(line,start+1,"[","]"):tail;
+        if(label>=0&&line[label]==="(")end=closing(line,label,"(",")");
+        else if(token==="!["&&label>=0){
+          const explicit=line[label]==="["?closing(line,label,"[","]"):label;
+          const reference=referenceName((explicit>label?line.slice(label+1,explicit-1):"")||line.slice(tail,label-1));
+          if(explicit>=0&&definitions.has(reference)){
+            end=explicit;
+            removedReferences.add(reference);
+          }
+        }
+      }
+      if(end<0)continue;
+      text+=line.slice(cursor,start);
+      cursor=markers.lastIndex=end;
+    }
+    text+=line.slice(cursor);
+    if(!cursor||text.trim())lines.push(text);
+  }
+  if(!removedReferences.size)return lines.join("\n");
+  // A reference can be shared by an image and an ordinary link. Keep that
+  // definition if anything in the copied body still uses it.
+  const remainingReferences=new Set(lines.flatMap((line,index)=>protectedLines.has(index)?[]:
+    [...line.matchAll(/\[([^\]\r\n]+)\](?![:(])/g)].map(match=>referenceName(match[1]))));
+  return lines.filter((line,index)=>{
+    if(protectedLines.has(index))return true;
+    const match=line.match(definition);
+    const label=match&&referenceName(match[1]);
+    return !removedReferences.has(label)||remainingReferences.has(label);
+  }).join("\n");
+}
 function documentCopyControl(parent,title,read){
   const control=button(parent,"",async()=>{
     const scope=undoScope();
     const content=Promise.resolve(read()).then(value=>{
       if(scope!==undoScope())throw Error("Collection changed. Open the document and retry.");
-      if(!value.trim())throw Error("This document has no text to copy.");
-      return value;
+      const text=withoutDocumentImages(value);
+      if(!text.trim())throw Error("This document has no text to copy.");
+      return text;
     });
     control.disabled=true;
     try{

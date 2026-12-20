@@ -357,6 +357,14 @@ serve(state, 0)
   }
   assert.equal(await images.count(),2);
   assert.equal(await card.locator(".rendered-markdown .markdown-media").count(),0);
+  await libraryPage.context().grantPermissions(["clipboard-read","clipboard-write"],{origin:home.origin});
+  await card.getByRole("button",{name:"Copy text for A long-form article"}).click();
+  await libraryPage.locator("#status").getByText("Text copied.",{exact:true}).waitFor();
+  const copied=await libraryPage.evaluate(()=>navigator.clipboard.readText());
+  assert.match(copied,/First visible article paragraph/);
+  assert.match(copied,/Visible caption/);
+  assert.match(copied,/Last visible article paragraph/);
+  assert.doesNotMatch(copied,/!\[|\/media\/|raw\//);
   await libraryPage.close();
   await article.close();
   assert.deepEqual(errors,[]);
