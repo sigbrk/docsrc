@@ -1063,7 +1063,14 @@ async function assertArchiveHttpInspector(page,publication){
     assert.equal(await youtubeHealth.getByText("YouTube",{exact:true}).isVisible(),true);
     await page.setViewportSize({width:390,height:844});
     assert.equal(await youtubeHealth.getByText("YouTube",{exact:true}).isVisible(),false);
-    assert.ok(await youtubeHealth.evaluate(button=>button.offsetWidth>=44&&button.offsetHeight>=44));
+    const {width,height,offsetX,offsetY}=await youtubeHealth.evaluate(button=>{
+      const {x,y,width,height}=button.getBoundingClientRect();
+      const icon=button.querySelector("svg").getBoundingClientRect();
+      return {width,height,offsetX:icon.x+icon.width/2-x-width/2,offsetY:icon.y+icon.height/2-y-height/2};
+    });
+    assert.equal(width,44);
+    assert.equal(height,44);
+    assert.ok(Math.abs(offsetX)<0.25&&Math.abs(offsetY)<0.25,"Provider logo is centered in its square button");
     await youtubeHealth.click();
     await page.setViewportSize(connectorViewport);
     assert.equal(await youtubeTab.getAttribute("aria-selected"),"true");
