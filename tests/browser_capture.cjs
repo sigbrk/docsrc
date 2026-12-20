@@ -412,6 +412,22 @@ async function assertDocumentCopy(page,card,expected){
   assert.doesNotMatch(text,/^---\n|docsrc_source_id:/);
 }
 
+async function assertSettingsCardStack(page){
+  const notifications=page.locator(".card").filter({has:page.locator("#scheduled-poll-notifications")});
+  const sources=page.locator(".card").filter({has:page.locator("#settings-source-grouping")});
+  const terminal=page.locator("#terminal-reading-preferences");
+  const [n,s,t]=await Promise.all([notifications.boundingBox(),sources.boundingBox(),terminal.boundingBox()]);
+  assert.ok(Math.abs(s.x-n.x)<1 && Math.abs(s.width-n.width)<1);
+  assert.ok(Math.abs(s.y-(n.y+n.height)-16)<1,"Sources sits one card gap below Notifications");
+  assert.ok(t.x>n.x+n.width && Math.abs(t.y-n.y)<1,"Terminal appearance sits beside the stack");
+  const desktop=page.viewportSize();
+  try{
+    await page.setViewportSize({width:390,height:844});
+    const [n,s,t]=await Promise.all([notifications.boundingBox(),sources.boundingBox(),terminal.boundingBox()]);
+    assert.ok(Math.abs(s.x-n.x)<1 && Math.abs(t.x-s.x)<1 && t.y>=s.y+s.height);
+  }finally{await page.setViewportSize(desktop);}
+}
+
 async function assertConsumerDeliveryControls(page,cli,root,origin){
   const collection=["--collection","reference"];
   const file=path.join(root,"manual-consumer-forward.md");
@@ -432,7 +448,18 @@ async function assertConsumerDeliveryControls(page,cli,root,origin){
   assert.equal((await pull()).event,null);
   await page.evaluate(({source_id,version_id})=>openCapturedDocument(source_id,version_id),saved);
   const card=page.locator('#library-results .library-card[data-source-id="'+saved.source_id+'"]');
-  await card.getByText("Not delivered",{exact:true}).waitFor();
+  await card.waitFor();
+  const deliveryStatus=card.locator(".library-forward-status");
+  assert.equal(await deliveryStatus.isHidden(),true);
+  assert.equal(await deliveryStatus.textContent(),"");
+  assert.deepEqual(await page.evaluate(()=>{
+    const badges=(expired=0,cancelled=0)=>{
+      const title=document.createElement("div");
+      deliveryBadges(title,{delivered:0,pending:0,expired,cancelled},true);
+      return [...title.children].map(badge=>badge.textContent);
+    };
+    return [badges(),badges(1),badges(0,1)];
+  }),[[],["Delivery expired"],["Delivery cancelled"]]);
   await assertDocumentCopy(page,card,/Saved before this subscription exists/);
   assert.equal(await card.locator(".document-copy + .library-bookmark").count(),1);
   await card.getByRole("button",{name:"Forward",exact:true}).click();
@@ -807,6 +834,7 @@ async function assertArchiveHttpInspector(page,publication){
     await appearance.selectOption("tokyo-night");
     assert.equal(await page.locator("html").getAttribute("data-terminal-reading-font"),"bloomberg");
     assert.equal(await bloombergFontHelp.isVisible(),true);
+    await assertSettingsCardStack(page);
     await appearance.selectOption("dark");
     assert.equal(await readingFont.isVisible(),false);
     assert.equal(await page.locator("html").getAttribute("data-terminal-palette"),null);

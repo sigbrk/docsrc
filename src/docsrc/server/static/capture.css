@@ -44,7 +44,7 @@
 .source-priority-badge{font-size:.82rem;min-height:24px;padding:2px 8px}
 :root[data-theme="terminal"] .connector-activity-totals{font-weight:400}
 :root[data-theme="terminal"] :is(
-  .settings-group>h3, .settings-grid>.card>h4, :is(.connector-poll-status,.connector-live-polls)>.status-title>h4,
+  .settings-group>h3, :is(.settings-grid,.settings-card-stack)>.card>h4, :is(.connector-poll-status,.connector-live-polls)>.status-title>h4,
   .connector-activity>h5, .connector-archive-errors>h5, .overview-chart-heading>h4,
   .consumer-form>h3, .index-field-section>legend
 ){text-transform:uppercase;letter-spacing:var(--terminal-label-tracking,.045em);font-weight:700}
@@ -106,7 +106,9 @@
 .overview-grid,.research-grid,.review-layout{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;margin:16px 0;align-items:start}
 .overview-grid>.card,.research-grid>.card,.review-layout>.card{margin:0;height:100%}
 .settings-grid{margin:10px 0 0}
-.settings-wide,.settings-grid:not(:has(#terminal-reading-preferences:not([hidden])))>.settings-notifications{grid-column:1/-1}
+.settings-wide,.settings-card-stack:not(:has(+ #terminal-reading-preferences:not([hidden]))){grid-column:1/-1}
+.settings-card-stack{display:grid;gap:16px;min-width:0}
+.settings-card-stack>.card{margin-top:0}
 .settings-grid .form-grid{gap:12px 14px}
 .settings-grid .form-grid>:is(p,.toolbar){margin:0}
 .settings-grid .form-grid>button,#tag-form>button{justify-self:start}

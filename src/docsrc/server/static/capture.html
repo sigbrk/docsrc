@@ -486,19 +486,23 @@
 <label>Minimum resolved items <input id="author-min-resolved" type="number" min="1" max="1000000" step="1" required></label>
 <p class="muted capture-wide">Author filters count accepted, discarded, and set-aside items as resolved.</p>
 <div class="toolbar capture-wide"><button type="submit">Save thresholds</button></div>
-</form></section><section class="card settings-notifications"><h4>Notifications</h4>
+</form></section>
+<div class="settings-card-stack">
+<section class="card"><h4>Notifications</h4>
 <label><input id="scheduled-poll-notifications" type="checkbox"> Show scheduled connector poll notifications</label>
 <p class="muted">Poll progress is also available on connector pages.</p>
-</section><section id="terminal-reading-preferences" class="card" hidden>
+</section>
+<section class="card"><h4>Sources</h4>
+<label>Default grouping <select id="settings-source-grouping" aria-label="Default grouping"><option value="priority">Research priority</option><option value="category">Category</option></select></label>
+</section>
+</div>
+<section id="terminal-reading-preferences" class="card" hidden>
 <h4>Terminal appearance</h4>
 <label>Interface font <select id="terminal-ui-font" aria-label="Interface font"></select></label>
 <label>Interface font size <select id="terminal-ui-size" aria-label="Interface font size"></select></label>
 <label>Reading font <select id="terminal-reading-font" aria-label="Reading font" aria-describedby="terminal-reading-font-help"></select></label>
 <label>Reading font size <select id="terminal-reading-size" aria-label="Reading font size"></select></label>
 <p id="terminal-reading-font-help" class="muted">Reading settings apply to document previews, explanations, and hints. <span id="terminal-bloomberg-font-help" data-bloomberg-font-help>Uses IBM Plex Sans if the Bloomberg font is unavailable on this device.</span></p>
-</section>
-<section class="card"><h4>Sources</h4>
-<label>Default grouping <select id="settings-source-grouping" aria-label="Default grouping"><option value="priority">Research priority</option><option value="category">Category</option></select></label>
 </section>
 <section class="card settings-wide"><h4>Open notes in Obsidian</h4>
 <p class="muted">Copy the vault ID from Obsidian’s vault switcher. Enter the library folder relative to that vault, or leave it blank if the library is the vault root.</p>

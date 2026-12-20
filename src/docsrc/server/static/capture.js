@@ -6435,7 +6435,7 @@ function forwardingMessage(receipt){
   const count=receipt.matched_subscriptions;
   if(receipt.waiting_for_consumer)return "Waiting for consumer. "+receipt.waiting_for_consumer+" retained for routing in Consumers."+
     (count?" Other items queued for "+count+" matching subscriptions.":"");
-  return count===undefined?"Delivery status unavailable.":count===0?"Not delivered · No matching subscriptions.":
+  return count===undefined?"Delivery status unavailable.":count===0?"No matching subscriptions.":
     "Queued for "+count+" matching "+(count===1?"subscription.":"subscriptions.");
 }
 function tweetHasMedia(item){
@@ -6451,7 +6451,7 @@ function deliveryStatuses(delivery,expected=false){
   if(acked)states.push(["Delivered"+(total>acked?" ("+acked+"/"+total+")":""),"info",detail]);
   if(pending)states.push(["Delivery pending"+(total>1?" ("+pending+")":""),"warn",detail]);
   if(waiting)states.push(["Waiting for consumer","warn","Approved and retained for routing in Consumers."]);
-  if(!acked&&!pending&&!waiting)states.push([total?(expired&&cancelled?"Expired / cancelled":expired?"Delivery expired":"Delivery cancelled"):"Not delivered","neutral",total?detail:"No delivery offers were created."]);
+  if(!acked&&!pending&&!waiting&&total)states.push([expired&&cancelled?"Expired / cancelled":expired?"Delivery expired":"Delivery cancelled","neutral",detail]);
   return states;
 }
 function deliveryBadges(parent,delivery,expected=false){
@@ -8599,12 +8599,13 @@ async function library(offset=0,keepSelection=false,refreshTags=true) {
 function libraryForwardingLabels(state){
   return {
     forwarded:["Delivered","info"],queued:["Delivery pending","warn"],waiting:["Waiting for consumer","warn"],
-    unforwarded:["Not delivered","neutral"],unavailable:["Delivery status unavailable","neutral"]
-  }[state]||["Not delivered","neutral"];
+    unavailable:["Delivery status unavailable","neutral"]
+  }[state]||["","neutral"];
 }
 function showLibraryForwardStatus(status,state){
   const [label,tone]=libraryForwardingLabels(state);
   status.textContent=label;
+  status.hidden=!label;
   status.className="state-pill library-forward-status";
   status.dataset.tone=tone;
 }
