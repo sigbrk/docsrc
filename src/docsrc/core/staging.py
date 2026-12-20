@@ -754,6 +754,10 @@ class Staging:
         sources=candidate_preference_sources(self.db,row["collection"],row["id"])
         if sources:
             result["preference_sources"]=sources
+        from .source_directory import delivery_source_profile
+        profile=delivery_source_profile(self.db,row["collection"],candidate_id=row["id"])
+        if profile:
+            result["research_priority"]=profile["research_priority"]
         if row["state"] in ("inbox","filtered"):
             if self.db.execute("SELECT 1 FROM delivery_waiting_staged WHERE candidate_id=?", (row["id"],)).fetchone():
                 result["waiting_capacity_blocked"]=True

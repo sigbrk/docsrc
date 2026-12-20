@@ -475,11 +475,18 @@ async function assertConsumerDeliveryControls(page,cli,root,origin){
   await unmark.and(page.locator(":enabled")).waitFor();
   await page.getByRole("link",{name:"Docsrc Research workspace overview",exact:true}).click();
   const overviewBookmarks=page.locator('[data-scroll-key="overview-bookmarks"]');
+  await overviewBookmarks.locator(".state-pill").filter({hasText:/^1$/}).waitFor();
   await overviewBookmarks.getByRole("button",{name:title,exact:true}).click();
   await card.getByRole("heading",{name:title,exact:true}).waitFor();
   await page.getByRole("link",{name:"Docsrc Research workspace overview",exact:true}).click();
   await overviewBookmarks.getByRole("button",{name:"View bookmarks",exact:true}).click();
   await page.getByRole("button",{name:"Bookmarks",exact:true}).and(page.locator('[aria-pressed="true"]')).waitFor();
+  const bookmarkSearch=page.locator("#library-keyword");
+  await bookmarkSearch.fill("zzmissingbookmarkfixture");
+  await bookmarkSearch.press("Enter");
+  await page.locator("#library-results").getByText("No matching bookmarks.",{exact:true}).waitFor();
+  await bookmarkSearch.fill("");
+  await bookmarkSearch.press("Enter");
   await page.reload();
   await unmark.click();
   await page.locator("#library-results").getByText("No bookmarks yet.",{exact:true}).waitFor();
@@ -760,12 +767,26 @@ async function assertArchiveHttpInspector(page,publication){
     assert.equal(await page.locator("html").getAttribute("data-theme"),"terminal");
     assert.equal(await page.locator("html").getAttribute("data-terminal-palette"),"ethereal");
     await page.getByRole("button",{name:"Settings",exact:true}).click();
+    const interfaceFont=page.getByLabel("Interface font",{exact:true});
+    const interfaceSize=page.getByLabel("Interface font size",{exact:true});
+    await interfaceFont.selectOption("plex-mono");
+    await interfaceSize.selectOption("18");
+    await page.getByLabel("Reading font size",{exact:true}).selectOption("16");
+    assert.match(await page.locator("#settings-page h2").evaluate(el=>getComputedStyle(el).fontFamily),/IBM Plex Mono/);
+    assert.equal(await page.locator("html").evaluate(el=>getComputedStyle(el).fontSize),"18px");
     const readingFont=page.getByRole("combobox",{name:"Reading font",exact:true});
     assert.equal(await readingFont.inputValue(),"theme");
     await readingFont.selectOption("plex-sans");
     await page.reload();
     await readingFont.waitFor();
+    assert.equal(await interfaceSize.inputValue(),"18");
+    assert.equal(await page.getByLabel("Reading font size",{exact:true}).inputValue(),"16");
     assert.equal(await readingFont.inputValue(),"plex-sans");
+    assert.match(await page.locator("#terminal-reading-font-help").evaluate(el=>getComputedStyle(el).fontFamily),/IBM Plex Sans/);
+    assert.equal(await page.locator("#terminal-reading-font-help").evaluate(el=>getComputedStyle(el).fontSize),"16px");
+    await interfaceFont.selectOption("theme");
+    await interfaceSize.selectOption("");
+    await page.getByLabel("Reading font size",{exact:true}).selectOption("");
     assert.equal(await page.locator("html").getAttribute("data-terminal-reading-font"),"plex-sans");
     assert.ok(await page.evaluate(async()=>{
       const faces=await document.fonts.load('14px "IBM Plex Sans"');
@@ -1703,11 +1724,8 @@ async function assertArchiveHttpInspector(page,publication){
     // Let a mistakenly started background profile request reach the route.
     await page.waitForTimeout(150);
     assert.equal(profileRequests,confirmedProfileRequests,"Reopening Sources reuses cached profile metadata");
-    const manualProfileRefresh=page.waitForResponse("**/sources/profiles");
-    await page.locator("#source-directory-refresh").click();
-    await manualProfileRefresh;
-    assert.equal(profileRequests,confirmedProfileRequests+1,"Explicit Refresh checks the server cache");
-    await profileRow.getByText("Fixture Public Name",{exact:true}).waitFor();
+    assert.equal(await sourcePage.getByRole("button",{name:"Refresh",exact:true}).count(),0);
+    assert.equal(await sourcePage.getByLabel("Group by",{exact:true}).inputValue(),"priority");
     assert.deepEqual(await page.evaluate(()=>{
       const cache=new Map(),otherCache=new Map(),now=1000000;
       const ep={platform:"twitter",locator:"https://x.com/cache-test",status:"monitoring"},
@@ -1740,8 +1758,14 @@ async function assertArchiveHttpInspector(page,publication){
     await sourceEdit.getByLabel("Categories (one per line)",{exact:true}).fill("Macro\nCrypto");
     await sourceEdit.getByRole("button",{name:"Save",exact:true}).click();
     await sourceEdit.waitFor({state:"detached"});
-    assert.equal(await sourceCard("Fixture analyst").count(),2);
+    assert.equal(await sourceCard("Fixture analyst").count(),1);
     assert.equal(await sourceCard("Fixture analyst").first().getByText("High research priority",{exact:true}).count(),1);
+    await sourceCard("Fixture analyst").getByRole("button",{name:"High research priority",exact:true}).click();
+    assert.equal(await sourcePage.getByLabel("Research priority",{exact:true}).inputValue(),"high");
+    assert.equal(await sourceCard("example.org").count(),0);
+    await sourcePage.getByLabel("Research priority",{exact:true}).selectOption("");
+    await sourcePage.getByLabel("Group by",{exact:true}).selectOption("category");
+    assert.equal(await sourceCard("Fixture analyst").count(),2);
     assert.equal(await sourceCard("Fixture analyst").first().locator(".status-title > .source-category-badge").count(),2);
     assert.equal(await sourcePage.locator('#source-directory-options option[value="Alt Fixture"]').count(),1);
     // Enter inline renaming through its documented keyboard action; double
@@ -2865,11 +2889,15 @@ async function assertArchiveHttpInspector(page,publication){
     assert.equal(buildRequest.model,"codex:fixture-sol@high");
     assert.equal(runDialog,false,"Starting a run must not open a browser dialog");
     page.off("dialog",unexpectedRunDialog);await page.unroute(buildPattern);
-    await page.getByRole("button",{name:"Save paused schedule",exact:true}).click();
-    await page.locator("#status").filter({hasText:"Paused indexing schedule saved."}).waitFor();
+    assert.equal(await page.locator("#index-run-card + #index-schedule-card").count(),1);
+    await page.locator("#index-interval-unit").selectOption("3600");
+    await page.locator("#index-interval").fill("6");
+    await page.getByRole("button",{name:"Save schedule from run settings",exact:true}).click();
+    await page.locator("#status").filter({hasText:"Schedule saved and paused."}).waitFor();
     const configured=cli("index","status").schedule;
     assert.equal(configured.enabled,false);
     assert.equal(configured.model,"codex:fixture-sol@high");
+    assert.equal(configured.interval_seconds,21600);
     // Exercise the actual server-side manual configuration without inference.
     // An empty matching scope still records the explicitly requested settings.
     await page.locator("#index-all").uncheck();

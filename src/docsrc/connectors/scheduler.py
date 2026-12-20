@@ -667,7 +667,7 @@ class Scheduler:
             self.db,row,accounting,totals,pages)
         if archived:
             totals["saved"]=totals.get("saved",0)+archived
-        extra={}
+        extra={"research_priorities":directory.endpoint_priorities(self.db,row["collection"],definition["kind"])}
         waiting_total=0
         if definition["kind"] in ws.WATCH_KINDS:
             reasons={ep.locator:values["monitoring_reason"] for ep,values in directory.endpoint_records(definition)}
@@ -745,8 +745,8 @@ class Scheduler:
                        if definition["kind"] in archive.PROVIDERS else {}),
                     "pending_batch":key in pages,"batch_digest":digests.get(key),"overdue_seconds":late,
                     "coverage_target_seconds":target,"coverage_anchor":state["last_completed_end"] or state["created_at"]})
-            extra={"authors":authors,"classifier_revision":policy_revision,
-                   "removed_author_intake":{k:v for k,v in removed.items() if v>0}}
+            extra.update(authors=authors,classifier_revision=policy_revision,
+                         removed_author_intake={k:v for k,v in removed.items() if v>0})
             if definition["kind"]=="twitter":
                 gate,pause=ts.provider_timing(self.db,now)
                 health=twitter_health.coverage(authors,now,enabled=bool(row["enabled"]),

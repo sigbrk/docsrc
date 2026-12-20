@@ -221,15 +221,6 @@
 </section>
 </section>
 <section id="index-activity" class="card index-panel" data-scroll-key="index-activity"><h3>Indexing activity</h3><p class="muted">Loading activity…</p></section>
-<section id="index-schedule-card" class="card index-panel" data-scroll-key="index-schedule">
-<div class="panel-heading"><div id="index-schedule-heading" class="status-title"><h3>Recurring indexing</h3></div><div id="index-schedule-actions" class="toolbar"></div></div>
-<div id="index-schedule"></div>
-<form id="index-schedule-config" class="index-field-section index-form-fields">
-<label>Interval (seconds) <input id="index-interval" type="number" min="10" max="86400" value="60" required></label>
-<label>Daily scheduled batches <input id="index-daily" type="number" min="1" max="100" value="10" required></label>
-<p class="muted">Uses the document selection and model settings in Run indexing below. Saving does not authorize inference.</p>
-<div class="toolbar"><button type="submit">Save paused schedule</button><button id="index-load-config" type="button" class="quiet">Load recurring schedule settings</button></div>
-</form></section>
 <section id="index-run-card" class="card index-panel" data-scroll-key="index-run-config"><div class="panel-heading"><div class="status-title"><h3>Run indexing</h3></div></div>
 <p id="index-run-availability" class="muted" hidden></p>
 <form id="index-config">
@@ -259,6 +250,16 @@
 <p class="muted index-run-help">Run limited uses your total document limit; Run all selects every currently unindexed matching version. Both respect the optional call limit.</p>
 </form>
 </section>
+<section id="index-schedule-card" class="card index-panel" data-scroll-key="index-schedule">
+<div class="panel-heading"><div id="index-schedule-heading" class="status-title"><h3>Recurring indexing</h3></div><div id="index-schedule-actions" class="toolbar"></div></div>
+<div id="index-schedule"></div>
+<form id="index-schedule-config" class="index-field-section index-form-fields">
+<div class="index-schedule-interval"><label>Run every <input id="index-interval" type="number" min="1" max="24" value="4" required></label>
+<label>Unit <select id="index-interval-unit"><option value="3600">Hours</option><option value="60">Minutes</option><option value="86400">Days</option><option value="1">Seconds</option></select></label></div>
+<label>Daily scheduled batches <input id="index-daily" type="number" min="1" max="100" value="10" required></label>
+<p class="muted">Save copies the current document selection, model and batch limits from Run indexing. The schedule keeps that copy until you save it again.</p>
+<div class="toolbar"><button type="submit">Save schedule from run settings</button><button id="index-load-config" type="button" class="quiet">Load saved settings into Run indexing</button></div>
+</form></section>
 <section id="index-throughput" class="card index-panel" data-scroll-key="index-throughput" hidden></section>
 <section class="card index-panel" data-scroll-key="index-recent"><div class="panel-heading"><div class="status-title"><h3>Recent indexing activity</h3></div><button id="index-open-history" type="button" class="quiet">Job history</button></div><div id="index-recent" class="table-scroll"></div></section>
 <section class="card index-panel" data-scroll-key="index-author-coverage"><div class="panel-heading"><div class="status-title"><h3>Author coverage</h3></div><button id="open-author-review" type="button" class="quiet">Review author identities</button></div><div id="index-author-coverage" class="table-scroll"></div><button id="index-authors-next" type="button" hidden>Next authors</button></section>
@@ -331,9 +332,11 @@
 <section id="index-history-view" data-index-view role="tabpanel" aria-labelledby="index-tab-history" hidden class="card"><h3>Recent semantic jobs</h3><div id="index-history" class="table-scroll"></div><section id="reindex-history-detail" hidden></section></section>
 </section>
 <section id="sources-page" class="dashboard-page" hidden>
-<div class="page-heading"><div><h2>Sources</h2><p class="muted">Organize monitored people, publications and other discovery origins. Connector settings and saved documents are unchanged.</p></div><button type="button" id="source-directory-refresh">Refresh</button></div>
+<div class="page-heading"><h2>Sources</h2></div>
 <div id="source-directory-filters" class="card toolbar filter-form">
 <label>Find a source <input id="source-directory-query" type="search" list="source-directory-options" maxlength="256" placeholder="Name, alias, account, or category…" autocomplete="off"></label><datalist id="source-directory-options"></datalist>
+<label>Group by <select id="source-directory-grouping" aria-label="Group by"><option value="priority">Research priority</option><option value="category">Category</option></select></label>
+<label>Research priority <select id="source-directory-priority" aria-label="Research priority"><option value="">All priorities</option><option value="high">High</option><option value="standard">Standard</option><option value="experimental">Experimental</option></select></label>
 <label>Category <select id="source-directory-category" aria-label="Category"><option value="">All categories</option><option value="uncategorized">Uncategorized</option></select></label>
 <label>Platform <select id="source-directory-platform" aria-label="Platform"><option value="">All platforms</option><option value="twitter">X / Twitter</option><option value="youtube">YouTube</option><option value="rss">RSS / Atom</option><option value="substack">Substack</option><option value="pubmed">PubMed</option><option value="reddit">Reddit</option></select></label>
 <label>Status <select id="source-directory-status" aria-label="Status"><option value="tracked">Configured</option><option value="monitoring">Monitoring enabled</option><option value="paused">Paused</option><option value="pending">Pending configuration</option><option value="removed">No longer monitored</option><option value="all">All sources</option></select></label>
@@ -488,8 +491,14 @@
 <p class="muted">Poll progress is also available on connector pages.</p>
 </section><section id="terminal-reading-preferences" class="card" hidden>
 <h4>Terminal appearance</h4>
-<label>Reading font <select id="terminal-reading-font" aria-describedby="terminal-reading-font-help"></select></label>
-<p id="terminal-reading-font-help" class="muted">Applies to document previews across Terminal palettes. <span id="terminal-bloomberg-font-help" data-bloomberg-font-help>Uses IBM Plex Sans if the Bloomberg font is unavailable on this device.</span></p>
+<label>Interface font <select id="terminal-ui-font" aria-label="Interface font"></select></label>
+<label>Interface font size <select id="terminal-ui-size" aria-label="Interface font size"></select></label>
+<label>Reading font <select id="terminal-reading-font" aria-label="Reading font" aria-describedby="terminal-reading-font-help"></select></label>
+<label>Reading font size <select id="terminal-reading-size" aria-label="Reading font size"></select></label>
+<p id="terminal-reading-font-help" class="muted">Reading settings apply to document previews, explanations, and hints. <span id="terminal-bloomberg-font-help" data-bloomberg-font-help>Uses IBM Plex Sans if the Bloomberg font is unavailable on this device.</span></p>
+</section>
+<section class="card"><h4>Sources</h4>
+<label>Default grouping <select id="settings-source-grouping" aria-label="Default grouping"><option value="priority">Research priority</option><option value="category">Category</option></select></label>
 </section>
 <section class="card settings-wide"><h4>Open notes in Obsidian</h4>
 <p class="muted">Copy the vault ID from Obsidian’s vault switcher. Enter the library folder relative to that vault, or leave it blank if the library is the vault root.</p>

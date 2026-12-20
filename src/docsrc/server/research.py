@@ -51,7 +51,7 @@ def response(library, actor: Actor, collection: str, model: ResearchSearch | Res
     actor.require(collection)
     if isinstance(model,ResearchSearch):
         result=Catalog(library).search(actor,model.selection(),collection,query=model.query,
-                                       limit=model.limit,offset=model.offset)
+                                       limit=model.limit,offset=model.offset,include_source_priority=actor.can_manage_identity)
     else:
         # Remote callers cannot establish/advance checkpoints, request
         # server-side output paths, or perform any other registry writes.

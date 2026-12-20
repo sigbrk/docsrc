@@ -1215,6 +1215,7 @@ class Handler(BaseHTTPRequestHandler):
                             "scheduler_status":app.connector_heartbeat.view(),
                             "activity":activity(lib,actor,collection,days=days,lifetime_intake="intake" in q),
                             "bookmarks":catalog.recent_bookmarks(actor,collection,5),
+                            "bookmark_count":catalog.bookmark_count(actor,collection),
                             "index":index})
             return
         if path=="/api/v2/operations" and not post:
@@ -1335,7 +1336,10 @@ class Handler(BaseHTTPRequestHandler):
         match=re.fullmatch(r"/api/v2/library/("+HEX+r")/versions",path)
         if match and not post:
             items=lib.versions(actor,match[1],collection)
-            self._json(200,{"items":items,**Catalog(lib).dashboard_state(collection,match[1])})
+            from docsrc.core.source_directory import document_research_priorities
+            priorities=document_research_priorities(lib.db,collection,(match[1],))
+            self._json(200,{"items":items,"research_priority":priorities.get(match[1]),
+                            **Catalog(lib).dashboard_state(collection,match[1])})
             return
         match=re.fullmatch(r"/api/v2/library/("+HEX+r")/versions/("+HEX+r")/(markdown|preview|body-preview)",path)
         if match and not post:

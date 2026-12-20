@@ -125,8 +125,42 @@ def endpoint_source(db: sqlite3.Connection, collection: str, platform: str, loca
         WHERE e.collection=? AND e.platform=? AND e.locator=?""", (collection, platform, locator)).fetchone()
 
 
-def delivery_source_profile(db: sqlite3.Connection, collection: str, actor: str,
-                            request_id: str | None, *, candidate_id: str | None = None) -> dict[str, str] | None:
+def endpoint_priorities(db: sqlite3.Connection, collection: str, platform: str) -> dict[str, str]:
+    return dict(db.execute("""SELECT e.locator,s.research_priority FROM source_endpoints e
+        JOIN sources s ON (s.collection,s.id)=(e.collection,e.source_id)
+        WHERE e.collection=? AND e.platform=?""",(collection,platform)))
+
+
+def document_research_priorities(db: sqlite3.Connection, collection: str, documents: tuple[str, ...]) -> dict[str, str]:
+    """Project current priority using exact known source bindings for a page."""
+    if not documents:
+        return {}
+    return dict(db.execute("""WITH selected(id) AS (SELECT value FROM json_each(?)),
+        verified(document_id,source_id) AS (
+            SELECT t.document_id,e.source_id FROM selected p JOIN tweet_match_index t ON t.document_id=p.id
+                JOIN source_endpoints e ON e.platform='twitter' AND e.locator='https://x.com/'||t.author_key
+                WHERE e.collection=? AND t.status_id IS NOT NULL
+            UNION ALL
+            SELECT a.document_id,e.source_id FROM source_endpoints e
+                JOIN document_aliases a ON a.collection=e.collection AND a.namespace='substack_post_url'
+                JOIN selected p ON p.id=a.document_id
+                WHERE e.collection=? AND e.platform='substack' AND substr(e.locator,-5)='/feed'
+                    AND instr(a.external_id,substr(e.locator,1,length(e.locator)-5)||'/p/')=1
+        ), bindings(document_id,source_id) AS (
+            SELECT document_id,source_id FROM verified
+            UNION ALL
+            SELECT d.document_id,json_extract(a.assessment,'$.extensions."source_profile/v1".monitored_source_id')
+                FROM selected p JOIN delivery_events d ON d.document_id=p.id AND d.collection=?
+                JOIN delivery_ext_assessments a ON (a.collection,a.event_id)=(d.collection,d.id)
+                WHERE d.kind='accepted' AND NOT EXISTS (SELECT 1 FROM verified WHERE document_id=d.document_id)
+        ) SELECT b.document_id,min(s.research_priority)
+            FROM bindings b JOIN sources s ON s.id=b.source_id AND s.collection=?
+            GROUP BY b.document_id HAVING count(DISTINCT s.id)=1""",
+        (json.dumps(documents),collection,collection,collection,collection)))
+
+
+def delivery_source_profile(db: sqlite3.Connection, collection: str, actor: str | None = None,
+                            request_id: str | None = None, *, candidate_id: str | None = None) -> dict[str, str] | None:
     """Resolve exact discovery bindings at publication, keeping directory details private."""
     if candidate_id is None and request_id is not None:
         promotion = db.execute("""SELECT c.id FROM acquisition_requests a JOIN stage_candidates c
@@ -134,9 +168,14 @@ def delivery_source_profile(db: sqlite3.Connection, collection: str, actor: str,
             WHERE (a.collection,a.actor,a.id)=(?,?,?)""",(collection,actor,request_id)).fetchone()
         if promotion:
             candidate_id=promotion["id"]
+        elif actor and actor.startswith("stage-classifier-"):
+            candidate=db.execute("SELECT candidate_id FROM stage_requests WHERE collection=? AND actor=? AND id=?",
+                                 (collection,actor,request_id)).fetchone()
+            if candidate:
+                candidate_id=candidate["candidate_id"]
     bindings=([(row["actor"],row["id"]) for row in db.execute("""SELECT actor,id FROM stage_requests
         WHERE collection=? AND candidate_id=? AND actor GLOB 'connector-*'""",(collection,candidate_id))]
-        if candidate_id else [(actor,request_id)])
+        if candidate_id else [(actor,request_id)] if actor else [])
     profiles={}
     for principal,request in bindings:
         if principal.startswith("connector-"):

@@ -350,6 +350,9 @@ def audit(library,actor: Actor,collection: str,*,days: int|None=None,
             item["archival_review_resolved"]=row["review_state"] in ("promoted","discarded")
         sources=audit_preference_sources(library.db,collection,row["actor"],row["request_id"])
         if sources:item["preference_sources"]=sources
+        from .source_directory import delivery_source_profile
+        profile=delivery_source_profile(library.db,collection,row["actor"],row["request_id"])
+        if profile:item["research_priority"]=profile["research_priority"]
         items.append({**item,"effective":json.loads(row["effective"]),
                       "proposed":json.loads(row["proposed"]) if row["proposed"] else None,
                       "classified":row["proposed"] is not None,"reason":row["reason"],

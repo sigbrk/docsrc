@@ -224,6 +224,13 @@ class Catalog:
             WHERE b.collection=? AND s.visibility='active'
             ORDER BY b.marked_at DESC,b.document_id LIMIT ?""",(collection,limit))]
 
+    def bookmark_count(self, actor: Actor, collection: str) -> int:
+        actor.require(collection)
+        return self.db.execute("""SELECT count(*) FROM library_bookmarks b
+            JOIN documents d ON (d.collection,d.id)=(b.collection,b.document_id)
+            WHERE b.collection=? AND d.visibility='active' AND d.current_version_id IS NOT NULL""",
+            (collection,)).fetchone()[0]
+
     def dashboard_state(self, collection: str, document: str) -> dict:
         row=self.db.execute("""SELECT EXISTS(SELECT 1 FROM library_bookmarks b
             WHERE (b.collection,b.document_id)=(:collection,:document)) AS bookmarked,
@@ -508,7 +515,7 @@ class Catalog:
                *, query: str | None = None, limit: int = 50, offset: int = 0,
                dashboard_preview: Callable[[bytes,str,list[dict[str,str]]],dict] | None = None,
                tag_origin: str = "all", monitored_source: str = "",
-               bookmarked: bool = False, website: str = "") -> dict:
+               bookmarked: bool = False, website: str = "", include_source_priority: bool = False) -> dict:
         if not 1<=limit<=100:
             raise ValueError("search limit must be 1–100")
         from .source_filter import load_source_filter
@@ -521,7 +528,13 @@ class Catalog:
         if dashboard_preview is not None:
             preview_versions=tuple(row["version_id"] for row in rows[:limit] if row["kind"]!="book")
             images=self.library.saved_images(actor,collection,preview_versions)
+        priorities={}
+        if dashboard_preview is not None or include_source_priority:
+            from .source_directory import document_research_priorities
+            priorities=document_research_priorities(self.db,collection,tuple(row["document_id"] for row in rows[:limit]))
         for row in rows[:limit]:
+            if row["document_id"] in priorities:
+                row["research_priority"]=priorities[row["document_id"]]
             if dashboard_preview is not None:
                 row.update(self.dashboard_state(collection,row["document_id"]))
                 row["version_count"]=self.db.execute(

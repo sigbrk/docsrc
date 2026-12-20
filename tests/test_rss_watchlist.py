@@ -202,7 +202,9 @@ class RSSWatchlistTest(unittest.TestCase):
                     aliases=source["aliases"],categories=source["categories"],research_priority=priority))
 
             set_priority("high",source["revision"])
-            self.assertEqual(scheduler.list(LOCAL_OWNER)[0]["authors"],cfg["authors"])
+            view=scheduler.list(LOCAL_OWNER)[0]
+            self.assertEqual(view["authors"],cfg["authors"])
+            self.assertEqual(view["research_priorities"],{A:"high",B:"standard"})
             self.assertEqual(scheduler.poll(LOCAL_OWNER,cfg["id"],author_url=A)["counts"],{"saved":2,"replayed":0})
             first=delivery.pull(lib,feed)
             extension="source_profile/v1"
@@ -211,6 +213,8 @@ class RSSWatchlistTest(unittest.TestCase):
             self.assertNotIn("Private research reason",json.dumps(first))
             set_priority("experimental",source["revision"]+1)
             self.assertEqual(delivery.pull(lib,feed),first)
+            visible=Catalog(lib).search(LOCAL_OWNER,include_source_priority=True)["items"]
+            self.assertEqual({row["research_priority"] for row in visible},{"experimental"})
             for _ in range(2):
                 lease=delivery.pull(lib,feed)
                 event=lease["event"]
@@ -228,6 +232,7 @@ class RSSWatchlistTest(unittest.TestCase):
                                  event["event_digest"],event["manifest_digest"])
             scheduler.poll(LOCAL_OWNER,cfg["id"],author_url=B)
             item=Staging(lib).list(LOCAL_OWNER,monitored_source=other["id"])["items"][0]
+            self.assertEqual(item["research_priority"],"standard")
             transient.review(lib,LOCAL_OWNER,"reference",item["candidate_id"],item["revision"],"forward-reviewed")
             forwarded=delivery.pull(lib,feed)
             self.assertEqual(forwarded["event"]["assessment"]["extensions"][extension],

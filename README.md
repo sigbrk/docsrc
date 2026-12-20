@@ -205,7 +205,9 @@ doc serve
 
 The CLI works without a persistent process. Starting the service makes the same library available through the authenticated local API and dashboard; recurring connectors are integrated in U5. No external database or container runtime is required.
 
-With a Terminal palette selected, use **Settings → Terminal appearance → Reading font** to choose the typeface for document previews. IBM Plex Mono is bundled. Bloomberg Prop Unicode N uses the copy installed on the device running your browser and falls back to IBM Plex Sans when that font is unavailable.
+With a Terminal palette selected, use **Settings → Terminal appearance** to set the interface and reading fonts and sizes separately. Reading settings cover document previews, explanations, and hints. IBM Plex Mono is bundled. Bloomberg Prop Unicode N uses the copy installed on the device running your browser and falls back to IBM Plex Sans when that font is unavailable.
+
+Overview shows the total number of bookmarked documents and the most recent bookmarks. **Library → Bookmarks** uses the same search and filters as Documents.
 
 Docsrc manages general documents, not clinical records, domain datasets, scientific interpretation or financial analysis.
 

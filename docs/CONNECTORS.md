@@ -414,6 +414,11 @@ monitoring reason and one or more endpoints. Multiple category memberships
 appear in their respective sections; totals count distinct source identities.
 Use **Sources → Edit → Research priority** to set **High**, **Standard**
 (default) or **Experimental** for the canonical source and all its endpoints.
+Sources opens grouped by research priority. **Settings → Sources** can make
+Category the default grouping. Click a priority label to show sources with
+that priority, or a category label to open that category. Connectors and
+document queues show the current priority when Docsrc has a verified source
+binding.
 Research priority is downstream metadata. Polling tiers, archival policy and
 classifier thresholds are configured separately. New delivery events with a
 verified binding include the source ID and research priority as documented in

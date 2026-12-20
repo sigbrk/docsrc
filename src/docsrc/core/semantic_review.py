@@ -115,12 +115,16 @@ def documents(library, actor: Actor, collection: str, *, pending: bool=True,
     args=(collection,int(pending),int(reindex_only),query,query,query,query)
     rows=library.db.execute(sql+" ORDER BY v.accepted_at DESC,s.id LIMIT ? OFFSET ?",(*args,limit+1,offset)).fetchall()
     total=len(rows) if not offset and len(rows)<=limit else library.db.execute("SELECT count(*) FROM ("+sql+")",args).fetchone()[0]
+    from .source_directory import document_research_priorities
+    priorities=document_research_priorities(library.db,collection,tuple(row["document_id"] for row in rows[:limit]))
     items=[]
     for row in rows[:limit]:
         meta=json.loads(row["metadata"])
         item={**{k:row[k] for k in ("document_id","version_id","job_id","summary","date_key","mode","model")},
               "title":meta["title"],"authors":meta["authors"],"source_url":meta.get("source_url"),
               "approved":json.loads(row["approved"]),"pending":json.loads(row["pending"])}
+        if row["document_id"] in priorities:
+            item["research_priority"]=priorities[row["document_id"]]
         if row["reindex_job_id"]:
             proposal=library.db.execute("""SELECT p.*,j.model FROM semantic_reindex_results p
                 JOIN semantic_jobs j ON (j.collection,j.id)=(p.collection,p.job_id)

@@ -43,6 +43,20 @@ class CatalogExportTest(unittest.TestCase):
         return subprocess.run([sys.executable,"-m","docsrc","--installation",str(self.state),*args],
                               capture_output=True,check=False)
 
+    def test_bookmark_count_is_independent_of_preview_and_bookmark_search(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            catalog=Catalog(lib)
+            for index in range(6):
+                body="Neutrino fixture" if index==5 else "Ordinary fixture"
+                saved=self.save(lib,str(index),packet(str(index),f"Fixture {index}",body))
+                catalog.set_bookmark(LOCAL_OWNER,"reference",saved.document_id,True)
+            self.save(lib,"other",packet("other","Other fixture","Neutrino fixture"))
+            self.assertEqual(catalog.bookmark_count(LOCAL_OWNER,"reference"),6)
+            self.assertEqual(len(catalog.recent_bookmarks(LOCAL_OWNER,"reference",5)),5)
+            result=catalog.search(LOCAL_OWNER,query="neutrino",bookmarked=True)
+            self.assertEqual([row["metadata"]["title"] for row in result["items"]],["Fixture 5"])
+
     def test_dashboard_book_list_omits_body_without_reading_markdown(self):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db)
