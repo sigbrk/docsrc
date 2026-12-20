@@ -5322,7 +5322,12 @@ function connectorSourceControl(parent,value,reason,existing,locator,platform,co
   // Existing endpoint mappings are explicit; changing them requires a merge.
   const binding=value.source_identity||null;
   help(reason,"Shared by every platform connected to this source. Changes apply to future classification.");
-  if(existing)return ()=>binding;
+  const priority=control(parent,"Research priority",value.research_priority||"standard",{choices:Object.entries(sourcePriorities)});
+  help(priority,"Shared across this source’s connectors and included in new delivery events.");
+  parent.insertBefore(priority.parentElement,reason.parentElement);
+  let selection=binding;
+  const read=()=>({monitoring_reason:reason.value,source_identity:selection,research_priority:priority.value});
+  if(existing)return read;
   const choices=connectorSourceChoices;
   const choice=control(parent,"Source identity",binding?.id||"",{choices:[["","New source"],...choices.map(s=>{
     const endpoints=s.endpoints.map(locator=>({locator,platform:locator.startsWith("https://www.youtube.com/channel/")?"youtube":null}));
@@ -5330,12 +5335,12 @@ function connectorSourceControl(parent,value,reason,existing,locator,platform,co
   })]});
   if(binding&&!choices.some(s=>s.id===binding.id))choice.append(new Option("Existing source",binding.id));
   choice.value=binding?.id||"";
-  parent.insertBefore(choice.parentElement,reason.parentElement);
-  let selection=binding;
+  parent.insertBefore(choice.parentElement,priority.parentElement);
   choice.onchange=()=>{
     const source=choices.find(s=>s.id===choice.value);
     selection=source?{id:source.id,revision:source.revision}:null;
     reason.value=source?source.monitoring_reason:"";
+    priority.value=source?.research_priority||"standard";
     reason.dispatchEvent(new Event("input",{bubbles:true}));
   };
   // A previously removed endpoint is still assigned to its source.
@@ -5365,7 +5370,7 @@ function connectorSourceControl(parent,value,reason,existing,locator,platform,co
       ||platform==="youtube"&&ep.endsWith("/channel/"+entered)));
     if(known&&choice.value!==known.id){choice.value=known.id;choice.onchange();}
   });
-  return ()=>selection;
+  return read;
 }
 function addMemberDraftControls(panel,entries,noun,addSource){
   const add=button(panel,"Add "+noun,()=>{
@@ -5439,7 +5444,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
     query.disabled=editing;
     const reason=control(panel,"Monitoring reason",values.monitoring_reason??"",{area:true,maxLength:2048});
     const source=connectorSourceControl(panel,values,reason,editing,query,"pubmed",control);
-    return ()=>({query:query.value,monitoring_reason:reason.value,source_identity:source()});
+    return ()=>({query:query.value,...source()});
   }
   if(isFeedKind(kind)){
     if(sharedOnly)return ()=>values;
@@ -5517,7 +5522,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
           acquisition:acquisition.value,max_feed_bytes:maxFeed.read()??undefined,
           max_item_bytes:maxItem.read()??undefined,
           ...(substack?{skip_paid_previews:skipPreviews.checked,max_article_bytes:maxArticle.input.disabled?value.max_article_bytes:maxArticle.read()??undefined,archive_max_pages:archivePages.read()}:{}),
-          monitoring_reason:reason.value,source_identity:source(),
+          ...source(),
           admission:null,policy:policy(),author_policies:{},author_overrides:Object.fromEntries(pairs)};
       }};
       entries.push(entry);
@@ -5568,7 +5573,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       entries.push({row,address:url,read:()=>({...value,author_url:url.value,content:content.value,
         initial_mode:existing?(value.initial_mode??null):initial.value,
         backfill_days:existing?(value.backfill_days??null):initial.value==="backfill"?days.read():null,
-        poll_interval_seconds:interval.read(),monitoring_reason:reason.value,source_identity:source(),
+        poll_interval_seconds:interval.read(),...source(),
         admission:null,policy:policy()})});
     }
     if(sharedOnly)rows.hidden=true;
@@ -5635,7 +5640,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       reason.parentElement.classList.add("monitoring-reason-field");
       const source=connectorSourceControl(row,value,reason,existing,id,"youtube",control);
       const policy=classifierPolicyEditor(row,value.policy??legacySourcePolicy(value.admission),policyParent,{prefix:"Channel",inheritanceScope});
-      const entry={row,address:id,initial,uploads,interval,lang,existing,value,priority,reason,source,policy};entries.push(entry);
+      const entry={row,address:id,initial,uploads,interval,lang,existing,value,priority,source,policy};entries.push(entry);
     }
     if(sharedOnly)rows.hidden=true;
     else if(focused){
@@ -5654,7 +5659,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
         backfill_uploads:e.existing?(e.value.backfill_uploads??null):e.initial.value==="available"?Number(e.uploads.value):null,
         poll_interval_seconds:e.interval.value?seconds(e.interval):null,
         language:e.lang.value.trim()||null,enabled:e.existing?(e.value.enabled??true):true,priority:e.priority.checked,
-        monitoring_reason:e.reason.value,source_identity:e.source(),policy:e.policy()
+        ...e.source(),policy:e.policy()
       }));
       if(focused)return {...values,channels:authorMode===null?[...values.channels,...channels]:
         values.channels.map(a=>a.channel_id===authorMode?channels[0]:a)};
@@ -5795,7 +5800,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
       const readCriteria=()=>archiveAll||replies.value==="disabled"?preferredCriteria:replies.value;
       const policy=classifierPolicyEditor(row,value.policy??legacySourcePolicy(value.admission),policyParent,
         {prefix:"Account",inheritanceScope,exampleSource:()=>({kind:"twitter",author:url.value}),onEffectiveArchive:syncReplies});
-      const entry={row,address:url,media,captionLanguage,image,video,thread,replies,readCriteria,policy,reason,source,readOrigin,initial,days,interval,tier,updateMedia,existing,value};entries.push(entry);
+      const entry={row,address:url,media,captionLanguage,image,video,thread,replies,readCriteria,policy,source,readOrigin,initial,days,interval,tier,updateMedia,existing,value};entries.push(entry);
       if(existing){
         // FxTwitter lookup can be case-sensitive. Permit spelling-case
         // corrections inline, without a separate unlock button or identity change.
@@ -5824,7 +5829,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
         throw Error("Remove and add the author to change its handle.");
       const accounts=sharedOnly?values.accounts:readDrafts().map(e=>({
         // Monitoring state is controlled by the author card's Pause/Resume action.
-        author_url:e.address.value,monitoring_reason:e.reason.value,source_identity:e.source(),discovery_context:e.readOrigin(),poll_tier:e.tier.value,priority:e.tier.value==="high",enabled:e.existing?(e.value.enabled??true):true,initial_mode:e.initial.value,
+        author_url:e.address.value,...e.source(),discovery_context:e.readOrigin(),poll_tier:e.tier.value,priority:e.tier.value==="high",enabled:e.existing?(e.value.enabled??true):true,initial_mode:e.initial.value,
         backfill_days:e.initial.value==="backfill"?Number(e.days.value):null,
         poll_interval_seconds:e.interval.value?Math.round(Number(e.interval.value)*60):null,
         media:e.media.value||null,caption_language:e.captionLanguage.value.trim()||null,image_max_bytes:e.image.read(),video_max_bytes:e.video.read(),

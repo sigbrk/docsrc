@@ -1,7 +1,7 @@
 """Collection-owned identity directory for configured discovery endpoints.
 
 Connector definitions remain the authority for scheduling and admission policy.
-The directory owns the shared monitoring reason and endpoint identity.
+The directory owns the shared monitoring reason, research priority and endpoint identity.
 """
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from .collections import require_collection_writable
 from .commands import Actor, Conflict, CoreError, IntegrityError
-from .models import fingerprint
+from .models import ResearchPriority, fingerprint
 
 SourceKind = Literal["unknown", "person", "publication", "organization", "search"]
 MAX_LABEL = 256
@@ -228,6 +228,7 @@ def project_definition(db: sqlite3.Connection, definition: dict) -> dict:
         row = endpoint_source(db, definition["collection"], ep.platform, ep.locator)
         if row is not None:
             values["monitoring_reason"] = row["monitoring_reason"]
+            values["research_priority"] = row["research_priority"]
             values["source_identity"] = {"id": row["id"], "revision": row["revision"]}
     return definition
 
@@ -238,25 +239,27 @@ def strip_definition(definition: dict, *, selection_only: bool = False) -> dict:
     definition = json.loads(json.dumps(definition))
     for _, values in endpoint_records(definition):
         values.pop("source_identity", None)
+        values.pop("research_priority", None)
         if not selection_only:
             values.pop("monitoring_reason", None)
     return definition
 
 
 def register_definition(db: sqlite3.Connection, definition: dict) -> None:
-    """Reserve directory associations and canonical reason edits transactionally.
+    """Reserve directory associations and canonical metadata edits transactionally.
 
     A pending watch-list addition gets an explicitly pending directory entry.
     Existing endpoint bindings can only be regrouped through merge/separate.
-    The connector request's source revision fences any shared reason change.
+    The connector request's source revision fences shared metadata changes.
     """
     collection = definition["collection"]
-    changes: dict[str, str] = {}
+    changes: dict[str, dict[str, str]] = {}
     linked: set[str] = set()
     for ep, values in endpoint_records(definition):
         row = endpoint_source(db, collection, ep.platform, ep.locator)
         selection = values.get("source_identity")
         reason = _reason(values.get("monitoring_reason", ""))
+        priority = values.get("research_priority")
         if row is not None and selection and selection["id"] != row["id"]:
             raise Conflict("endpoint already belongs to another source; merge the source identities instead")
         added = row is None
@@ -270,22 +273,32 @@ def register_definition(db: sqlite3.Connection, definition: dict) -> None:
                 linked.add(ident)
             else:
                 ident = _new_source(db, collection, ep.label, ep.kind, reason=reason)
+                if priority not in (None, "standard"):
+                    db.execute("UPDATE sources SET research_priority=? WHERE collection=? AND id=?",
+                               (priority, collection, ident))
             db.execute("INSERT INTO source_endpoints VALUES (?,?,?,?)",
                        (collection,ep.platform,ep.locator,ident))
-        if row is not None and selection and (reason or not added) and reason != row["monitoring_reason"]:
+        if row is None:
+            continue
+        for field, label, value in (
+            ("monitoring_reason", "monitoring reason", reason if reason or (selection and not added) else None),
+            ("research_priority", "research priority", priority),
+        ):
+            if value is None or value == row[field]:
+                continue
+            if not selection:
+                raise Conflict(f"select the existing source and its revision before changing its {label}")
             if row["revision"] != selection["revision"]:
-                raise Conflict("shared monitoring reason changed; refresh the source before saving")
-            if row["id"] in changes and changes[row["id"]] != reason:
-                raise Conflict("linked endpoints specify different monitoring reasons; edit the shared source once")
-            changes[row["id"]] = reason
-        elif row is not None and not selection and reason and reason != row["monitoring_reason"]:
-            raise Conflict("select the existing source and its revision before changing its monitoring reason")
+                raise Conflict(f"shared {label} changed; refresh the source before saving")
+            update = changes.setdefault(row["id"], {})
+            if field in update and update[field] != value:
+                raise Conflict(f"linked endpoints specify different values for {label}; edit the shared source once")
+            update[field] = value
     for ident in sorted(linked|changes.keys()):
-        if ident in changes:
-            db.execute("UPDATE sources SET monitoring_reason=?,revision=revision+1 WHERE collection=? AND id=?",
-                       (changes[ident],collection,ident))
-        else:
-            db.execute("UPDATE sources SET revision=revision+1 WHERE collection=? AND id=?",(collection,ident))
+        update = changes.get(ident, {})
+        db.execute("""UPDATE sources SET monitoring_reason=coalesce(?,monitoring_reason),
+                      research_priority=coalesce(?,research_priority),revision=revision+1 WHERE collection=? AND id=?""",
+                   (update.get("monitoring_reason"), update.get("research_priority"), collection, ident))
 
 
 def register_legacy_definition(db: sqlite3.Connection, definition: dict, reasons: dict[str,list[str]]) -> None:
@@ -393,7 +406,8 @@ def list_sources(db: sqlite3.Connection, actor: Actor, collection: str) -> dict:
 
 def source_choices(db: sqlite3.Connection, collection: str) -> list[dict]:
     choices = {r["id"]:{"id":r["id"],"name":r["name"],"revision":r["revision"],
-        "monitoring_reason":r["monitoring_reason"],"aliases":json.loads(r["aliases"]),"endpoints":[]}
+        "monitoring_reason":r["monitoring_reason"],"research_priority":r["research_priority"],
+        "aliases":json.loads(r["aliases"]),"endpoints":[]}
         for r in db.execute("SELECT * FROM sources WHERE collection=? ORDER BY name COLLATE NOCASE,id",(collection,))}
     for row in db.execute("SELECT source_id,locator FROM source_endpoints WHERE collection=? ORDER BY platform,locator",(collection,)):
         choices[row["source_id"]]["endpoints"].append(row["locator"])
@@ -412,7 +426,7 @@ class EditInput(Input):
     aliases: list[str] = Field(max_length=MAX_LABELS)
     categories: list[str] = Field(max_length=MAX_LABELS)
     monitoring_reason: str | None = Field(default=None,max_length=2048)
-    research_priority: Literal["high","standard","experimental"] | None = None
+    research_priority: ResearchPriority | None = None
 
 
 class RenameCategoryInput(Input):

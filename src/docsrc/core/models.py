@@ -33,6 +33,9 @@ def vision_models(value: str) -> tuple[str, ...]:
     return models
 
 
+ResearchPriority = Literal["high", "standard", "experimental"]
+
+
 class AdmissionPolicy(StrEnum):
     STAGE = "stage"
     AUTO_SAVE = "auto_save"

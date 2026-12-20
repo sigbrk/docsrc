@@ -368,6 +368,45 @@ class SourceDirectoryTest(unittest.TestCase):
         self.assertEqual(registry_migration.migrate(state)["status"], "up_to_date")
 
 
+    def test_connector_research_priority_updates_shared_source_without_rescheduling(self):
+        with open_installation(self.state) as (i, db):
+            scheduler = Scheduler(Library(i, db))
+            x_definition = X.model_copy(deep=True)
+            x_definition.settings["accounts"][0]["research_priority"] = "high"
+            x = scheduler.configure(LOCAL_OWNER, x_definition)
+            account = x["definition"]["settings"]["accounts"][0]
+            self.assertEqual(account["research_priority"], "high")
+            self.assertEqual(x["definition"]["settings"]["accounts"][1]["research_priority"], "standard")
+            rss_definition = RSS.model_copy(update={"settings": {
+                **RSS.settings, "source_identity": account["source_identity"],
+            }})
+            rss = scheduler.configure(LOCAL_OWNER, rss_definition)
+            feed = rss["definition"]["settings"]["feeds"][0]
+            self.assertEqual(feed["research_priority"], "high")
+            self.assertEqual(feed["source_identity"]["id"], account["source_identity"]["id"])
+            before = list(db.execute("SELECT * FROM connector_runtime ORDER BY instance_id"))
+            rss_revision = rss["revision"]
+            feed["research_priority"] = "experimental"
+            rss = scheduler.configure(LOCAL_OWNER, ScheduleDefinition.model_validate(rss["definition"]),
+                                      expected_revision=rss_revision)
+            updated_x = next(view for view in scheduler.list(LOCAL_OWNER) if view["id"] == x["id"])
+            updated_account = updated_x["definition"]["settings"]["accounts"][0]
+            self.assertEqual(updated_account["research_priority"], "experimental")
+            self.assertEqual(updated_account["source_identity"]["revision"], feed["source_identity"]["revision"] + 1)
+            self.assertEqual(updated_x["revision"], x["revision"])
+            self.assertEqual(rss["revision"], rss_revision)
+            self.assertEqual(list(db.execute("SELECT * FROM connector_runtime ORDER BY instance_id")), before)
+            exported = directory.strip_definition(rss["definition"], selection_only=True)
+            self.assertNotIn("research_priority", exported["settings"]["feeds"][0])
+            for row in db.execute("SELECT definition FROM connector_instances"):
+                self.assertNotIn("research_priority", row["definition"])
+            with self.assertRaisesRegex(Conflict, "shared research priority changed"):
+                scheduler.configure(LOCAL_OWNER, ScheduleDefinition.model_validate(x["definition"]),
+                                    expected_revision=x["revision"])
+            sources = directory.list_sources(db, LOCAL_OWNER, "reference")["items"]
+            source = next(item for item in sources if item["id"] == account["source_identity"]["id"])
+            self.assertEqual(source["research_priority"], "experimental")
+
     def test_shared_reason_selection_category_rename_and_fence(self):
         with open_installation(self.state) as (i,db):
             scheduler=Scheduler(Library(i,db))

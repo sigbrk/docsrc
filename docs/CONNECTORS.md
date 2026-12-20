@@ -412,8 +412,9 @@ channels, RSS/Atom feeds (including newsletters), and PubMed saved searches. Eac
 collection-owned identity has an editable name, type, aliases, categories,
 monitoring reason and one or more endpoints. Multiple category memberships
 appear in their respective sections; totals count distinct source identities.
-Use **Sources → Edit → Research priority** to set **High**, **Standard**
-(default) or **Experimental** for the canonical source and all its endpoints.
+Set **Research priority** in **Sources → Edit** or in the connector’s source
+settings. **High**, **Standard** (default) and **Experimental** apply to the
+canonical source and all its endpoints.
 Sources opens grouped by research priority. **Settings → Sources** can make
 Category the default grouping. Click a priority label to show sources with
 that priority, or a category label to open that category. Connectors and

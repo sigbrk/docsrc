@@ -1402,6 +1402,9 @@ async function assertArchiveHttpInspector(page,publication){
     assert.equal(await editChannel.getByLabel("Backfill uploads",{exact:true}).isDisabled(),true);
     assert.equal(await editChannel.getByLabel("Caption delay (hours)",{exact:true}).isVisible(),false);
     await editChannel.getByLabel("Caption language override",{exact:true}).fill("de");
+    const channelPriority=editChannel.getByRole("combobox",{name:"Research priority",exact:true});
+    assert.equal(await channelPriority.inputValue(),"standard");
+    await channelPriority.selectOption("experimental");
     // The shared watch-list editor retains another live draft during a save.
     await secondChannel.getByRole("button",{name:"Edit",exact:true}).click();
     const secondDraft=secondChannel.locator(":scope > .connector-inline-editor");
@@ -1411,6 +1414,7 @@ async function assertArchiveHttpInspector(page,publication){
     assert.equal(await secondDraft.getByLabel("Caption language override",{exact:true}).inputValue(),"fr");
     await secondDraft.getByRole("button",{name:"Cancel",exact:true}).click();
     assert.equal(ytConfig().definition.settings.channels[0].language,"de");
+    await firstChannel.getByText("Experimental research priority",{exact:true}).waitFor();
     assert.deepEqual(ytConfig().definition.settings.channels[1],beforeShared[1]);
 
     const topChannelAdd=ytConnector.locator('button[data-author-add="top"]');
@@ -1436,12 +1440,14 @@ async function assertArchiveHttpInspector(page,publication){
     const videoSource=cli("sources","list").items.find(s=>s.name===channelIds[0]);
     await addChannelEditor.getByLabel("Source identity",{exact:true}).selectOption(videoSource.id);
     assert.equal(await addChannelEditor.getByLabel("Monitoring reason",{exact:true}).inputValue(),"Fixture video research");
+    assert.equal(await addChannelEditor.getByRole("combobox",{name:"Research priority",exact:true}).inputValue(),"experimental");
     await addChannelEditor.getByRole("button",{name:"Add channel",exact:true}).click();
     await addChannelEditor.waitFor({state:"detached"});
     assert.deepEqual(ytConfig().definition.settings.channels.map(c=>c.enabled),[false,true,true],
       "Preserve paused existing channels and always enable new ones");
     assert.equal(ytConfig().definition.settings.channels[2].source_identity.id,videoSource.id);
     assert.equal(ytConfig().definition.settings.channels[2].monitoring_reason,"Fixture video research");
+    assert.equal(ytConfig().definition.settings.channels[2].research_priority,"experimental");
     assert.equal(ytConfig().definition.settings.channels[2].backfill_uploads,15);
     await firstChannel.getByRole("button",{name:"Resume channel",exact:true}).click();
     await firstChannel.getByRole("button",{name:"Pause channel",exact:true}).waitFor();
@@ -1846,8 +1852,11 @@ async function assertArchiveHttpInspector(page,publication){
     await page.setViewportSize({width:390,height:844});
     assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth+1));
     await page.setViewportSize({width:1280,height:900});
-    const withoutDirectory=definition=>({...definition,settings:{...definition.settings,accounts:definition.settings.accounts.map(({source_identity,monitoring_reason,...account})=>account)}});
-    assert.deepEqual(withoutDirectory(cli("connectors","list").items.find(x=>x.id===twitter.id).definition),withoutDirectory(twitter.definition));
+    const withoutDirectory=definition=>({...definition,settings:{...definition.settings,
+      accounts:definition.settings.accounts.map(({source_identity,monitoring_reason,research_priority,...account})=>account)}});
+    const sourceEditedTwitter=cli("connectors","list").items.find(x=>x.id===twitter.id).definition;
+    assert.equal(sourceEditedTwitter.settings.accounts[0].research_priority,"high");
+    assert.deepEqual(withoutDirectory(sourceEditedTwitter),withoutDirectory(twitter.definition));
     await page.getByRole("button",{name:"Connectors",exact:true}).click();
     const twitterRow=page.locator('#connector-list > [data-connector-kind="twitter"]');
     const twitterTab=connectorTabs.getByRole("tab",{name:"X / Twitter",exact:true});

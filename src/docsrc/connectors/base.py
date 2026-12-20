@@ -13,7 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
 from docsrc.acquisition.network import clean_url, MAX_EXACT_JSON_INTEGER
 from docsrc.core.admission_policy import PolicyOverride,SourcePolicy,legacy_override
 from docsrc.core.models import (
-    AcquisitionRequest, AdmissionPolicy, DocumentMetadata, DocumentPacket, DocumentIdentity, fingerprint,
+    AcquisitionRequest, AdmissionPolicy, DocumentMetadata, DocumentPacket, DocumentIdentity, ResearchPriority, fingerprint,
 )
 
 Fetcher = Callable[[str, int, str], bytes]
@@ -54,6 +54,7 @@ class SourceMetadata(Config):
     # persisted solely in the directory, never in committed definitions.
     monitoring_reason: str = Field(default="", max_length=2048)
     source_identity: SourceSelection | None = None
+    research_priority: ResearchPriority | None = None
 
     @model_validator(mode="after")
     def valid_source_metadata(self):
