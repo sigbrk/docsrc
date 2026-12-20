@@ -782,7 +782,7 @@ with sync_playwright() as pw:
           stagePageRequests.push(path);
           const ordered=p.get("sort")==="relevance_desc"?[...entries].reverse():entries;
           return {items:ordered.slice(offset,offset+limit),total:entries.length,unclassified_total:0,
-            capacity:{items:51,max_items:100,bytes:0,max_bytes:1000,inbox_items:31,set_aside_items:13,transient_items:7,other_candidate_items:0},
+            capacity:{items:51,max_items:100,bytes:0,max_bytes:1000,inbox_items:31,set_aside_items:13,transient_items:7,other_candidate_items:0,overflow_policy:"oldest-first"},
             next_offset:offset+limit<entries.length?offset+limit:null};
         }
         return entries.find(x=>x.candidate_id===path.split("/").at(-1));
@@ -793,6 +793,7 @@ with sync_playwright() as pw:
     assert page.locator("#results .stage-card").count()==25
     assert page.locator("#stage-match-count").inner_text()=="31 matching results"
     assert "51 / 100 retained items (31 Inbox · 13 set aside · 7 delivery copies)" in page.locator("#staging-capacity").inner_text()
+    assert "Evict Set aside first, then Inbox" in page.locator("#staging-capacity").inner_text()
     assert "sort=confidence_asc" in page.evaluate("stagePageRequests.at(-1)")
     if page.locator("#stage-filter-toggle[aria-expanded=false]").count():
         page.locator("#stage-filter-toggle").click()

@@ -380,7 +380,8 @@ class Staging:
         return self.capacity(actor, collection)
 
     def _capacity_plan(self, collection: str, candidate_id: str, size: int,
-                       new_candidate: bool, *, allow_eviction: bool = True) -> list:
+                       new_candidate: bool, *, allow_eviction: bool = True,
+                       initial_filtered: bool = False) -> list:
         require_collection_writable(self.db,collection)
         usage=self._usage(collection)
         # The new scratch bytes must fit before we discard anything.
@@ -400,32 +401,54 @@ class Staging:
         message=f"Private staging capacity exceeded ({reason}). Review staged items and retained forwards."
         if not allow_eviction or usage["overflow_policy"]!="oldest-first" or size>usage["max_bytes"]:
             raise StagingCapacityExceeded(message)
-        # Plan the complete eviction before deleting anything. Protect
-        # set-aside, acquiring, uncertain, promoting and pending review items.
+        victims=self._eviction_plan(collection,candidate_id,count_needed,bytes_needed,
+                                    allow_inbox=not initial_filtered)
+        if victims:
+            return victims
+        if initial_filtered and count_needed<=1 and bytes_needed<=size:
+            # Even the newest filter ranks below the Inbox. Give it a normal
+            # replayable eviction receipt in the same transaction as admission.
+            return [{"id":candidate_id,"state":"filtered","revision":1}]
+        raise StagingCapacityExceeded(message+" Protected candidates cannot be automatically evicted.")
+
+    def _eviction_plan(self, collection: str, candidate_id: str, count_needed: int,
+                       bytes_needed: int, *, allow_inbox: bool) -> list:
+        """Plan automatic filters first, then eligible Inbox items if allowed. Never return a partial plan."""
         victims=[]
         released=0
-        for row in self.db.execute("""SELECT c.*,
+        active=set().union(*self.library.active_stage_classifications.values())
+        for row in self.db.execute("""SELECT c.id,c.revision,c.state,
             (SELECT coalesce(sum(p.byte_size),0) FROM stage_payloads p
              WHERE p.candidate_id=c.id AND p.collection=c.collection AND p.status='owned') AS reclaim_bytes
-            FROM stage_candidates c WHERE c.collection=? AND c.id<>? AND c.state='inbox'
+            FROM stage_candidates c WHERE c.collection=:collection AND c.id<>:candidate
             AND c.retrieval IN ('unacquired','ready','failed')
-            AND NOT EXISTS (SELECT 1 FROM review_requests r WHERE r.collection=c.collection
-                AND r.candidate_id=c.id AND r.status='pending')
+            AND c.id NOT IN (SELECT candidate_id FROM review_requests
+                WHERE collection=:collection AND status='pending')
             AND NOT EXISTS (SELECT 1 FROM delivery_waiting_staged w WHERE w.candidate_id=c.id)
-            ORDER BY c.created_at,c.id""",(collection,candidate_id)):
+            AND ((:allow_inbox AND c.state='inbox') OR (c.state='filtered'
+                AND c.id NOT IN (SELECT candidate_id FROM stage_requests WHERE collection=:collection
+                    AND actor NOT LIKE 'connector-%' AND actor NOT LIKE 'stage-classifier-%')
+                AND c.id NOT IN (SELECT candidate_id FROM review_requests WHERE collection=:collection
+                    AND actor NOT LIKE 'connector-%' AND actor NOT LIKE 'stage-classifier-%')
+                AND NOT EXISTS (SELECT 1 FROM delivery_ext_reviews r
+                    WHERE r.collection=c.collection AND r.candidate_id=c.id)))
+            ORDER BY c.state='inbox',c.created_at,c.id""",
+            {"collection":collection,"candidate":candidate_id,"allow_inbox":allow_inbox}):
+            if row["id"] in active:
+                continue
             victims.append(row)
             released+=row["reclaim_bytes"]
             if len(victims)>=count_needed and released>=bytes_needed:
                 return victims
-        raise StagingCapacityExceeded(message+" Protected candidates cannot be automatically evicted.")
+        return []
 
     def _evict(self, collection: str, victims: list) -> None:
         """Caller commits eviction intents together with the verified admission."""
         require_collection_writable(self.db,collection)
         for row in victims:
             changed=self.db.execute("""UPDATE stage_candidates SET revision=revision+1
-                WHERE collection=? AND id=? AND state='inbox' AND revision=?""",
-                (collection,row["id"],row["revision"])).rowcount
+                WHERE collection=? AND id=? AND state=? AND revision=?""",
+                (collection,row["id"],row["state"],row["revision"])).rowcount
             if changed!=1:
                 raise Conflict("staging eviction plan changed")
             command=ReviewCommand("evict-"+uuid4().hex,row["id"],row["revision"],"discard")
@@ -435,9 +458,10 @@ class Staging:
 
     def _write_payload(self, collection: str, candidate_id: str, plan: dict,
                        blobs: dict[str, bytes], *, new_candidate: bool = False,
-                       allow_eviction: bool = True) -> tuple[str,list]:
+                       allow_eviction: bool = True, initial_filtered: bool = False) -> tuple[str,list]:
         size = sum(map(len, blobs.values()))
-        victims=self._capacity_plan(collection,candidate_id,size,new_candidate,allow_eviction=allow_eviction)
+        victims=self._capacity_plan(collection,candidate_id,size,new_candidate,
+                                    allow_eviction=allow_eviction,initial_filtered=initial_filtered)
         payload_id = uuid4().hex
         directory = self.root / payload_id
         if os.path.lexists(directory):
@@ -675,7 +699,8 @@ class Staging:
                                 (*args, binding, command.admission.value, candidate_id))
             return self._receipt(existing, command.request_id)
         candidate_id = uuid4().hex
-        payload_id,victims = self._write_payload(command.collection, candidate_id, plan, blobs, new_candidate=True)
+        payload_id,victims = self._write_payload(command.collection, candidate_id, plan, blobs,
+                                                 new_candidate=True,initial_filtered=initial_filtered)
         now = _now()
         with self.db:
             self.db.execute("UPDATE stage_payloads SET status='owned' WHERE id=? AND status='writing'", (payload_id,))

@@ -5795,7 +5795,7 @@ function receiptPresentation(receipt){
   }
   if(item.reference_state==="withdrawn")return {title:"Withdrawn",detail:"Normal library access was withdrawn.",tone:"neutral",busy:false};
   if(item.processing_state==="dismissed")return item.reason_code==="capacity_evicted"?
-    {title:"Evicted from staging",detail:"Old inbox content was discarded to make room for a newer capture.",tone:"warn",busy:false}:
+    {title:"Evicted from staging",detail:"This item was discarded because private staging reached its limit.",tone:"warn",busy:false}:
     {title:"Not saved",detail:humanLabel(item.reason_code||"unavailable"),tone:"neutral",busy:false};
   return {title:"Capture not confirmed",detail:item.reason_code?humanLabel(item.reason_code):"Inspect the receipt before retrying.",tone:"danger",busy:false};
 }
@@ -6808,7 +6808,7 @@ async function list(offset=0,refresh=false){
         const breakdown=retainedCapacityBreakdown(data.capacity);
         field("staging-capacity").textContent=formatNumber(data.capacity.items)+" / "+formatNumber(data.capacity.max_items)+" retained items"+
           (breakdown?" ("+breakdown+")":"")+" · "+formatBytes(data.capacity.bytes)+" / "+formatBytes(data.capacity.max_bytes)+
-          (data.capacity.overflow_policy==="oldest-first"?" · Oldest-first eviction":" · Reject overflow")+
+          (data.capacity.overflow_policy==="oldest-first"?" · Evict Set aside first, then Inbox":" · Reject overflow")+
           (data.capacity.evicted_count?" · "+formatNumber(data.capacity.evicted_count)+" evicted":"")+
           (data.capacity.backpressure?" · Capacity limit reached":"");
         const previous=new Map(stageCards),rows=[];

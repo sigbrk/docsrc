@@ -376,6 +376,56 @@ class AdmissionIntegrationTest(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM admission_runs").fetchone()[0],1)
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
 
+    def test_capacity_prefers_oldest_automatic_filter_before_older_inbox(self):
+        from test_staging import action,command,packet
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            stage=Staging(lib)
+            manual=stage.stage(LOCAL_OWNER,command("manual",packet("manual")))
+            stage.review(LOCAL_OWNER,action("keep",manual,"filter"))
+            inbox=stage.stage(LOCAL_OWNER,command("inbox",packet("inbox")))
+            self.configured(lib)
+            scheduler=self.scheduler(lib,self.adapter(("first","second")))
+            scheduler.configure(LOCAL_OWNER,self.fixture())
+            with patch.object(classifier,"infer",return_value=result(
+                    assessment(0,relevance="irrelevant"),assessment(1,relevance="irrelevant"))):
+                poll=scheduler.poll(LOCAL_OWNER,"reference-fixture")
+            self.assertEqual(poll["acceptance"]["set_aside"],2)
+            first,second=[r[0] for r in db.execute(
+                "SELECT id FROM stage_candidates WHERE state='filtered' AND id<>? ORDER BY created_at,id",
+                (manual.candidate_id,))]
+            stage.configure_limits(LOCAL_OWNER,"reference",max_items=4,max_bytes=1048576)
+            stage.stage(LOCAL_OWNER,command("more",packet("more")))
+            self.assertEqual(stage.show(LOCAL_OWNER,first)["reason_code"],"capacity_evicted")
+            self.assertEqual(stage.show(LOCAL_OWNER,second)["state"],"filtered")
+            # Repeat with only the byte limit binding, after restart.
+            stage.configure_limits(LOCAL_OWNER,"reference",max_items=10,max_bytes=stage.capacity(LOCAL_OWNER)["bytes"])
+        with open_installation(self.state) as (i,db):
+            stage=Staging(Library(i,db))
+            stage.stage(LOCAL_OWNER,command("tiny",packet("tiny","X")))
+            self.assertEqual(stage.show(LOCAL_OWNER,second)["reason_code"],"capacity_evicted")
+            self.assertEqual(stage.show(LOCAL_OWNER,manual.candidate_id)["state"],"filtered")
+            self.assertEqual(stage.show(LOCAL_OWNER,inbox.candidate_id)["state"],"inbox")
+            self.assertEqual(stage.capacity(LOCAL_OWNER)["evicted_count"],2)
+
+    def test_incoming_filter_cannot_displace_inbox_or_block_poll(self):
+        from test_staging import command,packet
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            stage=Staging(lib)
+            stage.configure_limits(LOCAL_OWNER,"reference",max_items=1,max_bytes=1048576)
+            inbox=stage.stage(LOCAL_OWNER,command("inbox",packet("inbox")))
+            self.configured(lib)
+            scheduler=self.scheduler(lib,self.adapter(("irrelevant",)))
+            scheduler.configure(LOCAL_OWNER,self.fixture())
+            with patch.object(classifier,"infer",return_value=result(assessment(0,relevance="irrelevant"))):
+                poll=scheduler.poll(LOCAL_OWNER,"reference-fixture")
+            self.assertIsNone(poll["error_code"])
+            self.assertEqual(stage.show(LOCAL_OWNER,inbox.candidate_id)["state"],"inbox")
+            self.assertEqual(poll["acceptance"]["evicted"],1)
+            self.assertEqual(scheduler.poll(LOCAL_OWNER,"reference-fixture")["counts"],{"replayed":1})
+            self.assertEqual(stage.capacity(LOCAL_OWNER)["evicted_count"],1)
+
     def _full_twitter_batch(self,lib):
         from test_twitter_timeline import NOW,node,page
         self.now=NOW
@@ -474,6 +524,51 @@ class AdmissionIntegrationTest(unittest.TestCase):
             done=scheduler.poll(LOCAL_OWNER,item["id"])
             self.assertEqual(done["intake_totals"],{"filtered":1,"transient":1})
             self.assertEqual(infer.call_count,1)
+
+    def test_forward_with_review_reclaims_an_automatic_filter_at_capacity(self):
+        partial=assessment(1)
+        partial["archival_value"]={"label":"durable","confidence":.2}
+        decisions=result(assessment(0,relevance="irrelevant"),partial)
+        with open_installation(self.state) as (i,db),patch.object(classifier,"infer",return_value=decisions):
+            lib=Library(i,db)
+            scheduler,item=self._full_twitter_batch(lib)
+            stage=Staging(lib)
+            stage.configure_limits(LOCAL_OWNER,"reference",max_items=2,max_bytes=1048576,overflow="oldest-first")
+            poll=scheduler.poll(LOCAL_OWNER,item["id"])
+            self.assertIsNone(poll["error_code"])
+            self.assertEqual(poll["acceptance"]["evicted"],1)
+            usage=stage.capacity(LOCAL_OWNER)
+            self.assertEqual((usage["items"],usage["inbox_items"],usage["transient_items"]),(2,1,1))
+            retained,=stage.list(LOCAL_OWNER)["items"]
+            self.assertTrue(retained["archival_review_requested"])
+
+    def test_delivery_eviction_rolls_back_with_failed_forward(self):
+        partial=assessment(1)
+        partial["archival_value"]={"label":"durable","confidence":.2}
+        decisions=result(assessment(0,relevance="irrelevant"),partial)
+        with open_installation(self.state) as (i,db),patch.object(classifier,"infer",return_value=decisions) as infer:
+            lib=Library(i,db)
+            scheduler,item=self._full_twitter_batch(lib)
+            stage=Staging(lib)
+            stage.configure_limits(LOCAL_OWNER,"reference",max_items=2,max_bytes=1048576,overflow="oldest-first")
+            evict=Staging._evict
+            def interrupt(staging,collection,victims):
+                evict(staging,collection,victims)
+                if victims:
+                    raise OSError("interrupted before commit")
+            with patch.object(Staging,"_evict",interrupt):
+                failed=scheduler.poll(LOCAL_OWNER,item["id"])
+            self.assertTrue(failed["pending_batch"])
+            transient.recover(lib,"reference")
+            usage=stage.capacity(LOCAL_OWNER)
+            self.assertEqual((usage["set_aside_items"],usage["inbox_items"],usage["evicted_count"]),(1,1,0))
+            self.assertEqual(db.execute("SELECT count(*) FROM delivery_events").fetchone()[0],0)
+            self.now+=timedelta(minutes=5)
+            retry=scheduler.poll(LOCAL_OWNER,item["id"])
+            self.assertIsNone(retry["error_code"])
+            self.assertEqual(infer.call_count,1)
+            self.assertEqual(stage.capacity(LOCAL_OWNER)["evicted_count"],1)
+            self.assertEqual(db.execute("SELECT count(*) FROM delivery_events").fetchone()[0],1)
 
     def test_forward_with_review_requires_a_separate_slot_and_explains_the_limit(self):
         partial=assessment(1)

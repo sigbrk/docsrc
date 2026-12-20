@@ -362,7 +362,7 @@ def parser() -> argparse.ArgumentParser:
     limits.add_argument("--max-items",type=int,required=True)
     limits.add_argument("--max-bytes",type=int,required=True)
     limits.add_argument("--overflow-policy",choices=("reject","oldest-first"),
-                        help="reject new items or evict oldest eligible inbox candidates; omitted preserves the policy")
+                        help="reject new items or evict automatic filters before eligible Inbox items, oldest first in each group")
     for action in ("acquire","refresh","promote","filter","restore","discard"):
         operation = review_actions.add_parser(action)
         operation.add_argument("candidates",nargs="+",help="one candidate ID with --revision, or explicit ID:REVISION pairs")

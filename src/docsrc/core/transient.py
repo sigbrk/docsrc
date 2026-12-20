@@ -202,14 +202,23 @@ def admit(library, actor: Actor, collection: str, packet: DocumentPacket, assess
     added=size if staged is None else 0
     if usage["free_bytes"]<size+FREE_RESERVE:
         raise StagingCapacityExceeded("Forwarding needs more free disk space on the installation volume.")
-    if usage["items"]+int(staged is None)>usage["max_items"]:
-        raise StagingCapacityExceeded(f"Forwarding would exceed the shared staging limit ({usage['items']} of {usage['max_items']} items). "
-                                      "Review staged items or increase Private staging limits in Settings.")
-    if usage["bytes"]+added>usage["max_bytes"]:
-        raise StagingCapacityExceeded("Forwarding would exceed the collection's storage limit. "
-                                      "Review staged items or increase Private staging limits in Settings.")
-    if usage["installation_bytes"]+added>usage["installation_max_bytes"]:
-        raise StagingCapacityExceeded("Forwarding would exceed the installation's private storage limit. Review staged items and retained forwards across collections.")
+    count_needed=max(0,usage["items"]+int(staged is None)-usage["max_items"])
+    bytes_needed=max(0,usage["bytes"]+added-usage["max_bytes"],
+                     usage["installation_bytes"]+added-usage["installation_max_bytes"])
+    victims=[]
+    if count_needed or bytes_needed:
+        # A separate connector delivery copy shares the quota, but can never
+        # displace Inbox evidence (including its own pending review).
+        if staged is None and actor.id.startswith("connector-") and usage["overflow_policy"]=="oldest-first":
+            victims=staging._eviction_plan(collection,candidate_id or "",count_needed,bytes_needed,allow_inbox=False)
+        if not victims:
+            if count_needed:
+                raise StagingCapacityExceeded(f"Forwarding would exceed the shared staging limit ({usage['items']} of {usage['max_items']} items). "
+                                              "Review staged items or increase Private staging limits in Settings.")
+            if usage["bytes"]+added>usage["max_bytes"]:
+                raise StagingCapacityExceeded("Forwarding would exceed the collection's storage limit. "
+                                              "Review staged items or increase Private staging limits in Settings.")
+            raise StagingCapacityExceeded("Forwarding would exceed the installation's private storage limit. Review staged items and retained forwards across collections.")
     directory=_directory(library,version,create=True)
     if os.path.lexists(directory):
         raise IntegrityError("transient path already occupied")
@@ -246,7 +255,9 @@ def admit(library, actor: Actor, collection: str, packet: DocumentPacket, assess
             staging._release_forwarded(staged,actor,transfer_request)
         if record_forward is not None:
             record_forward(event["id"])
-    if staged is not None:
+        if victims:
+            staging._evict(collection,victims)
+    if staged is not None or victims:
         staging._cleanup()
     return {"document_id":document_id,"version_id":version,"event_id":event["id"],"status":"admitted",
             **({"transferred":True} if staged is not None else {})}
