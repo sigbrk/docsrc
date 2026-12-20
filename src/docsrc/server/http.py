@@ -41,19 +41,19 @@ from .address import allowed_peer,authority,listener_address
 
 SESSION_COOKIE="docsrc_session"
 STATIC=Path(__file__).parent/"static"
+DASHBOARD_UI=STATIC/"vendor"/"dardatech-ui"
 STATIC_ASSETS={
-    "/": ("capture.html","text/html; charset=utf-8"),
-    "/ui.css": ("ui.css","text/css; charset=utf-8"),
-    "/capture.css": ("capture.css","text/css; charset=utf-8"),
-    "/capture.js": ("capture.js","text/javascript; charset=utf-8"),
-    "/jetbrainsmono-nerd-font-mono-regular.woff2": ("jetbrainsmono-nerd-font-mono-regular.woff2","font/woff2"),
-    "/jetbrainsmono-nerd-font-mono-bold.woff2": ("jetbrainsmono-nerd-font-mono-bold.woff2","font/woff2"),
-    "/ibm-plex-sans-roman.woff2": ("ibm-plex-sans-roman.woff2","font/woff2"),
-    "/ibm-plex-sans-italic.woff2": ("ibm-plex-sans-italic.woff2","font/woff2"),
-    "/ibm-plex-mono-regular.woff2": ("ibm-plex-mono-regular.woff2","font/woff2"),
-    "/ibm-plex-mono-italic.woff2": ("ibm-plex-mono-italic.woff2","font/woff2"),
-    "/ibm-plex-mono-bold.woff2": ("ibm-plex-mono-bold.woff2","font/woff2"),
-    "/ibm-plex-mono-bold-italic.woff2": ("ibm-plex-mono-bold-italic.woff2","font/woff2"),
+    "/": (STATIC/"capture.html","text/html; charset=utf-8"),
+    "/capture.css": (STATIC/"capture.css","text/css; charset=utf-8"),
+    "/capture.js": (STATIC/"capture.js","text/javascript; charset=utf-8"),
+    "/ui.css": (DASHBOARD_UI/"ui.css","text/css; charset=utf-8"),
+    "/dashboard.css": (DASHBOARD_UI/"dashboard.css","text/css; charset=utf-8"),
+    "/dashboard.js": (DASHBOARD_UI/"dashboard.js","text/javascript; charset=utf-8"),
+    **{f"/{font}": (DASHBOARD_UI/font,"font/woff2") for font in (
+        "jetbrainsmono-nerd-font-mono-regular.woff2", "jetbrainsmono-nerd-font-mono-bold.woff2",
+        "ibm-plex-sans-roman.woff2", "ibm-plex-sans-italic.woff2", "ibm-plex-mono-regular.woff2",
+        "ibm-plex-mono-italic.woff2", "ibm-plex-mono-bold.woff2", "ibm-plex-mono-bold-italic.woff2",
+    )},
 }
 HEX=r"[0-9a-f]{32}"
 CSP="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; connect-src 'self'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
@@ -660,8 +660,8 @@ class Handler(BaseHTTPRequestHandler):
         if not post and path in STATIC_ASSETS:
             if parsed.query:
                 raise HttpError(404,"unknown resource")
-            name,media=STATIC_ASSETS[path]
-            self._send(200,(STATIC/name).read_bytes(),media)
+            asset,media=STATIC_ASSETS[path]
+            self._send(200,asset.read_bytes(),media)
             return
         if path=="/api/v2/access" and not post:
             # Public discovery discloses only listener policy, not collections,

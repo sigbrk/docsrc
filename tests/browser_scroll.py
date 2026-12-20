@@ -20,6 +20,8 @@ from docsrc.core.admission_classifier import status
 from docsrc.core.overview import connector_activity
 
 STATIC=Path(__file__).resolve().parents[1]/"src/docsrc/server/static"
+UI=STATIC/"vendor"/"dardatech-ui"
+DASHBOARD_CSS="\n".join(path.read_text() for path in (UI/"ui.css", UI/"dashboard.css", STATIC/"capture.css"))
 with tempfile.TemporaryDirectory() as root:
     state=Path(root)/"state"
     initialize(state,Path(root)/"notes")
@@ -64,14 +66,15 @@ with sync_playwright() as pw:
     page.route("**/*",lambda route:route.abort())
     page.route("**/api/v2/collections/reference/connectors/activity?days=*",
                lambda route:route.fulfill(json=activities[route.request.url.rsplit("=",1)[-1]]))
-    html=re.sub(r'<script[^>]*src="/capture.js"[^>]*></script>',"", (STATIC/"capture.html").read_text())
+    html=re.sub(r'<script[^>]*src="/(?:dashboard|capture).js"[^>]*></script>',"", (STATIC/"capture.html").read_text())
     page.route("http://fixture.test/dashboard",lambda route:route.fulfill(status=200,content_type="text/html",body=html))
     page.goto("http://fixture.test/dashboard")
-    page.add_style_tag(content=(STATIC/"ui.css").read_text()+"\n"+(STATIC/"capture.css").read_text())
+    page.add_style_tag(content=DASHBOARD_CSS)
     # Suppress periodic service requests; use exact scheduler-generated
     # snapshots and real render/close/undo paths.
     page.evaluate("window.setInterval=()=>0")
-    js=(STATIC/"capture.js").read_text().removesuffix("void startDashboard();\n")
+    app_js=(STATIC/"capture.js").read_text().replace("\nvoid startDashboard();\n","\n",1)
+    js=(UI/"dashboard.js").read_text()+"\n"+app_js
     page.add_script_tag(content=js)
     page.evaluate("""()=>{
       const host=document.createElement('div');host.id='clear-fixture';document.body.append(host);
@@ -111,7 +114,7 @@ with sync_playwright() as pw:
     assert "700,000 / 1,000,000" in facts.inner_text()
     assert facts.locator("dt").count()==4
     assert facts.locator("dt").all_text_contents()==["Model","Last run","Requests today","Input / output tokens today"]
-    collection_strip=page.locator("#connector-collection-status .overview-intake-strip")
+    collection_strip=page.locator("#connector-collection-status .intake-strip")
     collection_strip.wait_for()
     assert collection_strip.is_visible()
     assert page.locator("#connector-collection-status").bounding_box()["y"] < page.locator("#connector-scheduler-status").bounding_box()["y"]
@@ -629,7 +632,7 @@ with sync_playwright() as pw:
     staging.route("http://fixture.test/dashboard",lambda route:route.fulfill(status=200,content_type="text/html",body=html))
     staging.goto("http://fixture.test/dashboard")
     def prepare_staging():
-        staging.add_style_tag(content=(STATIC/"ui.css").read_text()+"\n"+(STATIC/"capture.css").read_text())
+        staging.add_style_tag(content=DASHBOARD_CSS)
         staging.evaluate("window.setInterval=()=>0")
         staging.add_script_tag(content=js)
         staging.evaluate("""()=>{
@@ -1031,7 +1034,7 @@ with sync_playwright() as pw:
     page.route("**/*",lambda route:route.abort())
     page.route("http://fixture.test/dashboard",lambda route:route.fulfill(status=200,content_type="text/html",body=html))
     page.goto("http://fixture.test/dashboard")
-    page.add_style_tag(content=(STATIC/"ui.css").read_text()+"\n"+(STATIC/"capture.css").read_text())
+    page.add_style_tag(content=DASHBOARD_CSS)
     page.evaluate("window.setInterval=()=>0")
     page.add_script_tag(content=js)
     page.evaluate("""([rss,fixture])=>{

@@ -32,7 +32,7 @@ button,input,select,textarea{font:inherit;min-width:0;max-width:100%;border:1px 
 button{font-weight:550;cursor:pointer;line-height:1.35;min-height:35px;white-space:normal;text-align:center;transition:background .12s,border-color .12s}
 button:hover{background:var(--surface-3);border-color:var(--accent)}
 button:disabled{opacity:.46;cursor:not-allowed}
-button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,summary:focus-visible,.review-summary-option:has(.review-summary-choice:focus-visible){outline:var(--focus-ring);outline-offset:var(--focus-offset)}
+button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,summary:focus-visible{outline:var(--focus-ring);outline-offset:var(--focus-offset)}
 button.primary{background:var(--accent);border-color:var(--accent);color:var(--accent-ink)}
 button.primary:hover{background:var(--accent-hover);border-color:var(--accent-hover)}
 /* Secondary actions remain visibly bordered, including in the dark theme. */

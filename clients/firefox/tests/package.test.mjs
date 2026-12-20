@@ -19,7 +19,7 @@ test('XPI contains all and only built extension files at the archive root',()=>{
   assert.deepEqual(names,files('dist'));
   for(const name of names)
     assert.deepEqual(execFileSync('unzip',['-p',xpi,name]),readFileSync(join('dist',name)),name);
-  assert.deepEqual(readFileSync('dist/ui.css'),readFileSync('../../src/docsrc/server/static/ui.css'));
+  assert.deepEqual(readFileSync('dist/ui.css'),readFileSync('../../src/docsrc/server/static/vendor/dardatech-ui/ui.css'));
   const manifest=JSON.parse(execFileSync('unzip',['-p',xpi,'manifest.json'],{encoding:'utf8'}));
   assert.equal(manifest.browser_specific_settings.gecko.id,'capture@docsrc.local');
   for(const path of [manifest.background.page,manifest.action.default_popup,manifest.options_ui.page,

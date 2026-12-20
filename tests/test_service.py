@@ -478,23 +478,29 @@ serve(state,0,authentication="required")
         self.assertEqual(self.http("GET",base1+"/capabilities",headers=native|{"Origin":"https://evil.example"})[0],403)
         self.assertEqual(self.http("GET",base1+"/capabilities",headers=native|{"Authorization":"Bearer invalid"})[0],401)
 
-    def test_shared_dashboard_ui_stylesheet_served_without_socket(self):
+    def test_shared_dashboard_ui_assets_served_without_socket(self):
         from types import SimpleNamespace
         from email.message import Message
-        from docsrc.server.http import Handler,STATIC,snapshot_route
+        from docsrc.server.http import DASHBOARD_UI,Handler,STATIC,snapshot_route
         from docsrc.core.io_steps import run_inline
         handler=object.__new__(Handler)
         handler.server=SimpleNamespace(app=SimpleNamespace(library=None),authorities={"127.0.0.1:8765"})
         handler.command="GET"
-        handler.path="/ui.css"
         handler.headers=Message()
         handler.headers["Host"]="127.0.0.1:8765"
         response=[]
         handler._send=lambda status,body,media:response.append((status,body,media))
-        self.assertTrue(snapshot_route(handler.command,handler.path))
-        run_inline(handler._route())
-        self.assertEqual(response,[(200,(STATIC/"ui.css").read_bytes(),"text/css; charset=utf-8")])
-        self.assertIn(b'link rel="stylesheet" href="/ui.css"',(STATIC/"capture.html").read_bytes())
+        for name,media in (("ui.css","text/css; charset=utf-8"),("dashboard.css","text/css; charset=utf-8"),
+                           ("dashboard.js","text/javascript; charset=utf-8"),("ibm-plex-mono-regular.woff2","font/woff2")):
+            with self.subTest(asset=name):
+                handler.path="/"+name
+                self.assertTrue(snapshot_route(handler.command,handler.path))
+                run_inline(handler._route())
+                self.assertEqual(response.pop(),(200,(DASHBOARD_UI/name).read_bytes(),media))
+        html=(STATIC/"capture.html").read_bytes()
+        self.assertLess(html.index(b'href="/ui.css"'),html.index(b'href="/dashboard.css"'))
+        self.assertLess(html.index(b'href="/dashboard.css"'),html.index(b'href="/capture.css"'))
+        self.assertLess(html.index(b'src="/dashboard.js"'),html.index(b'src="/capture.js"'))
 
     def test_extension_tag_suggestions_are_collection_scoped(self):
         from types import SimpleNamespace
