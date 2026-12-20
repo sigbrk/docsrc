@@ -608,6 +608,9 @@ async function assertArchiveHttpInspector(page,publication){
     await appearance.waitFor();
     assert.equal(await appearance.inputValue(),"terminal");
     assert.equal(await page.locator("html").getAttribute("data-theme"),"terminal");
+    await appearance.selectOption("bloomberg");
+    assert.equal(await page.locator("html").getAttribute("data-terminal-palette"),"bloomberg");
+    assert.match(await overviewHeading.evaluate(heading=>getComputedStyle(heading).fontFamily),/^"Bloomberg Prop Unicode N", "IBM Plex Sans"/);
     for(const [value,background] of [["solitude","#101315"],["hackerman","#0b0c16"],["ethereal","#060b1e"]]){
       await appearance.selectOption(value);
       assert.equal(await page.locator("html").getAttribute("data-theme"),"terminal");
@@ -623,7 +626,7 @@ async function assertArchiveHttpInspector(page,publication){
     assert.equal(await page.locator("html").getAttribute("data-terminal-palette"),"ethereal");
     await page.getByRole("button",{name:"Settings",exact:true}).click();
     const readingFont=page.getByRole("combobox",{name:"Reading font",exact:true});
-    assert.equal(await readingFont.inputValue(),"jetbrains-mono");
+    assert.equal(await readingFont.inputValue(),"theme");
     await readingFont.selectOption("plex-sans");
     await page.reload();
     await readingFont.waitFor();

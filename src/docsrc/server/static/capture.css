@@ -105,6 +105,18 @@
   --danger:#ff9998; --danger-soft:#41283a; --info:#a3bfd1; --info-soft:#203449;
   --terminal-selection:#ffcead; --terminal-selection-text:#060b1e;
 }
+/* Colors and local typeface reference adapted from jx22/berg (MIT). */
+:root[data-theme="terminal"][data-terminal-palette="bloomberg"]{
+  --bg:#000000; --sidebar:#202020; --surface:#171717; --surface-2:#0d0d0d; --surface-3:#282828;
+  --text:#d7d7d7; --muted:#acacae; --border:#464646; --border-strong:#777777;
+  --accent:#f49f31; --accent-hover:#ffb658; --accent-ink:#000000; --accent-soft:#382818;
+  --good:#5dc453; --good-soft:#1d2b1c; --warn:#f7d57a; --warn-soft:#352b17;
+  --danger:#ff8776; --danger-soft:#3c2220; --info:#4dc7f9; --info-soft:#172b36;
+  --terminal-selection:#223d58;
+  font-family:"Bloomberg Prop Unicode N","IBM Plex Sans",system-ui,sans-serif;
+  font-variant-numeric:tabular-nums;
+}
+:root[data-theme="terminal"][data-terminal-palette="bloomberg"] .workspace-content a{color:var(--info)}
 :root[data-theme="terminal"] :is(pre,code,.job-identifier,.consumer-copy-value,#collection-split-command,#collection-split-send){font-family:var(--terminal-font)}
 :root[data-theme="terminal"] :is(h1,h2,h3,h4,.brand strong,.count-strip strong,.metric-value){letter-spacing:-.025em}
 :root[data-theme="terminal"] :is(button,summary,label,.state-pill,.connector-activity-totals){font-weight:400}
@@ -124,6 +136,7 @@
 :root[data-theme="terminal"] .connector-facts dd{font-size:1rem;font-weight:400;line-height:1.38}
 :root[data-theme="terminal"] .connector-facts dd:is(.warning-text,.good-text){font-weight:700}
 :root[data-theme="terminal"] .rendered-markdown{line-height:1.45}
+:root[data-theme="terminal"][data-terminal-reading-font="jetbrains-mono"] :is(.rendered-markdown,.staged-tweet-text){font-family:var(--terminal-font)}
 :root[data-theme="terminal"][data-terminal-reading-font="plex-sans"] :is(.rendered-markdown,.staged-tweet-text){
   font-family:"IBM Plex Sans",system-ui,sans-serif;
   line-height:1.55;
@@ -133,7 +146,7 @@
 :root[data-theme="terminal"] :is(.page-heading,.dashboard-page>h2){border-bottom:1px dashed var(--border-strong);padding-bottom:.75rem}
 :root[data-theme="terminal"] :is(.dashboard-page>h2,.page-heading h2){color:var(--accent);line-height:1.16}
 :root[data-theme="terminal"] :is(.dashboard-page>h2,.page-heading h2)::before{
-  content:"\e0b1" / "";margin-inline-end:.55em;font-size:.58em;font-weight:400;vertical-align:.28em;
+  content:"\e0b1" / "";margin-inline-end:.55em;font-family:var(--terminal-font);font-size:.58em;font-weight:400;vertical-align:.28em;
 }
 :root[data-theme="terminal"] .breadcrumb{gap:.65ch}
 :root[data-theme="terminal"] .breadcrumb::before{content:"$" / "";color:var(--accent);font-weight:700}

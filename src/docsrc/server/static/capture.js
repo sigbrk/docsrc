@@ -1649,7 +1649,8 @@ function applyTheme(value) {
 try{applyTheme(localStorage.getItem("docsrc-appearance")||"system");}catch{applyTheme("system");}
 field("theme-select").onchange=()=>applyTheme(field("theme-select").value);
 const terminalReadingFont=field("terminal-reading-font"),terminalReadingFontKey="docsrc-terminal-reading-font";
-try{if(localStorage.getItem(terminalReadingFontKey)==="plex-sans")terminalReadingFont.value="plex-sans";}catch{}
+try{terminalReadingFont.value=localStorage.getItem(terminalReadingFontKey)||"theme";}catch{}
+if(terminalReadingFont.selectedIndex===-1)terminalReadingFont.value="theme";
 document.documentElement.dataset.terminalReadingFont=terminalReadingFont.value;
 terminalReadingFont.onchange=()=>{
   document.documentElement.dataset.terminalReadingFont=terminalReadingFont.value;
