@@ -50,6 +50,7 @@ export type Target = {
     linkTarget?: boolean;
     selectionAvailable?: boolean;
     xArticle?: 'ready' | 'open_required';
+    xArticleUrl?: string;
 };
 export type Options = {
     base: string;
@@ -274,12 +275,24 @@ export const ACQUISITIONS = ['none', 'server_if_allowed'] as const;
 export const SENSITIVITIES = ['unknown', 'restricted', 'public'] as const;
 export const CONFIDENCES = ['unassessed', 'low', 'medium', 'high'] as const;
 export const HANDLINGS = ['retain', 'stage', 'forward'] as const;
+const X_HOSTS = ['x.com', 'www.x.com', 'twitter.com', 'www.twitter.com', 'mobile.twitter.com'];
+export function xArticleId(raw: string): string | undefined {
+    const url = new URL(raw);
+    if (url.protocol === 'https:' && !url.port && !url.username && !url.password && X_HOSTS.includes(url.hostname))
+        return url.pathname.match(/^\/i\/article\/([0-9]{1,25})\/?$/)?.[1];
+}
+export function captureLocator(raw: unknown): string {
+    const url = locator(raw), id = xArticleId(url);
+    return id ? `https://x.com/i/article/${id}` : url;
+}
 export function recognize(url: string): {
     profile: Profile;
     id?: string;
 } {
     const u = new URL(url), host = u.hostname.toLowerCase();
-    if (['x.com', 'www.x.com', 'twitter.com', 'www.twitter.com', 'mobile.twitter.com'].includes(host)) {
+    if (X_HOSTS.includes(host)) {
+        const articleId = xArticleId(url);
+        if (articleId) return { profile: 'article', id: articleId };
         const m = u.pathname.match(/^\/(?:[A-Za-z0-9_]{1,15}|i\/web)\/status\/([0-9]{1,25})(?:\/.*)?$/);
         return m?.[1] ? { profile: 'tweet', id: m[1] } : { profile: 'community' };
     }
@@ -362,7 +375,7 @@ export function validateObservation(value: unknown, limits: Bounds): Observation
         if (byteLength(u) > limits.url)
             fail('URL exceeds server limit.');
         const recognized = recognize(u);
-        if (['tweet', 'youtube'].includes(recognized.profile) && (profile !== recognized.profile || metadata.source_id !== recognized.id))
+        if (recognized.id && (profile !== recognized.profile || metadata.source_id !== recognized.id))
             fail('Focal source identity mismatch.');
         if ((profile === 'tweet' || profile === 'youtube') && recognized.profile !== profile)
             fail('Invalid profile hint.');
@@ -426,6 +439,8 @@ export function envelope(input: unknown, caps: Capabilities, captureId: string, 
         fail('Bookmark never retrieves.');
     if (mode === 'url' && acquisition !== 'server_if_allowed')
         fail('URL-only requests retrieval; use Bookmark to save just a locator.');
+    if (mode === 'url' && obs.locator && xArticleId(obs.locator))
+        fail('Open the X Article and use the page capture to save its full body.');
     if (mode === 'auto' && sensitivity !== 'public')
         fail('Unknown or restricted page: choose explicit previewed snapshot, selection or URL-only.');
     if (mode === 'auto' && !hasSnapshot && acquisition === 'none')
@@ -445,6 +460,7 @@ export function envelope(input: unknown, caps: Capabilities, captureId: string, 
     const wireMetadata: Record<string,string> = { ...metadata };
     if (source_id && obs.profile_hint === 'tweet') wireMetadata.status_id = source_id;
     if (source_id && obs.profile_hint === 'youtube') wireMetadata.video_id = source_id;
+    if (source_id && obs.locator && xArticleId(obs.locator)) wireMetadata.article_id = source_id;
     if (d.tweetMedia !== undefined) {
         if (obs.profile_hint !== 'tweet' || sensitivity !== 'public' || acquisition !== 'server_if_allowed' || !['auto','url'].includes(mode))
             fail('The media choice requires retrieval of an individual public X post.');

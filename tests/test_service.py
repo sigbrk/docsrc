@@ -1055,6 +1055,12 @@ serve(state,0,authentication="required")
                     "snapshot":{**item["snapshot"],"content":item["snapshot"]["content"]+"\nRestricted copy."}}
         self.capture_call(envelope(items=[restricted],sensitivity="restricted"))
         self.assertEqual((self.state/"fixture-image-requests").read_text(),"image\nimage\n")
+        direct={**restricted,"locator":"https://x.com/i/article/137","profile_hint":"article",
+                "metadata":{"title":"Direct X Article","article_id":"137"}}
+        self.assertEqual(self.capture_call(envelope(items=[direct],sensitivity="restricted"))["items"][0]["accepted_scope"],
+                         "article_extract")
+        bad={**direct,"metadata":{**direct["metadata"],"article_id":"138"}}
+        self.assertEqual(self.http("POST","/api/v2/captures",envelope(items=[bad],sensitivity="restricted"),self.bearer())[0],422)
 
     def test_archive_control_and_quota_are_owner_only(self):
         self.start()

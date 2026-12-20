@@ -12,6 +12,17 @@ from .tweet import MEDIA_TYPES, _archive_media, _bounded_transport, fetch_staged
 EXTRACTOR = "x_article_dom"
 IMAGE = re.compile(r"!\[Article image\]\(<(https://pbs\.twimg\.com/media/[^<>\s]{1,512})>\)")
 IMAGE_OPTIONS = {"format": r"jpe?g|png|webp|gif|avif", "name": r"orig|large|medium|small|thumb|\d{2,4}x\d{2,4}"}
+ARTICLE_HOSTS = {"x.com", "www.x.com", "twitter.com", "www.twitter.com", "mobile.twitter.com"}
+
+
+def article_id(locator: str | None) -> str | None:
+    if locator is None:
+        return None
+    parts = urlsplit(locator)
+    if parts.scheme != "https" or parts.hostname not in ARTICLE_HOSTS or parts.username is not None or parts.port not in (None, 443):
+        return None
+    match = re.fullmatch(r"/i/article/([0-9]{1,25})/?", parts.path)
+    return match[1] if match else None
 
 
 def image_url(line: str) -> str | None:

@@ -13,6 +13,7 @@ with sync_playwright() as pw:
     mapping={
         'https://example.org/article':'article.html',
         'https://x.com/example/status/42':'tweet.html',
+        'https://x.com/i/article/2134088750091386880':'x-article.html',
         'https://www.youtube.com/watch?v=abcdefghijk':'video.html',
     }
     requests=[]
@@ -38,14 +39,35 @@ with sync_playwright() as pw:
     result = run('page', allow_private=False)
     assert result['text'] == 'Newsletter first paragraph.\n\nSecond paragraph.' and not result['privateSignals'], result
     count += 1
-    page.set_content((fixtures/'tweet.html').read_text());r=run('page','tweet','42');assert r['scope']=='visible_post' and r['text']=='Correct focal post 42.';assert 'quoted_posts_replies_thread_media_omitted' in r['warnings'];count+=1
+    page.goto('https://x.com/example/status/42');r=run('page','tweet','42');assert r['scope']=='visible_post' and r['text']=='Correct focal post 42.';assert 'quoted_posts_replies_thread_media_omitted' in r['warnings'];count+=1
     assert 'error' in run('page','tweet','100');count+=1
     page.set_content('''<article data-testid="tweet">
       <a href="https://x.com/example/status/42"><time>Nov 1</time></a>
       <div data-testid="tweetText"><div data-testid="longformRichTextComponent">
-        A long regular post with an <a href="https://x.com/i/article/99">article link</a>.
-      </div></div></article>''')
+        A long regular post with <a href="https://x.com/example/status/99">another post</a>,
+        <a href="https://x.com.evil.example/i/article/123">a lookalike</a>,
+        <a href="https://x.com/i/article/123/status/99">a longer path</a>,
+        <a href="http://x.com/i/article/123">an HTTP link</a> and
+        <a href="https://t.co/link" title="https://x.com/example/status/123">a shortened post link</a>.
+        <span hidden>https://x.com/i/article/11</span>
+        <div data-testid="quoteTweet"><a href="https://x.com/i/article/22">quoted article</a></div>
+      </div></div></article>
+      <article data-testid="tweet"><a href="https://x.com/other/status/99"><time>Nov 1</time></a>
+        <div data-testid="tweetText"><a href="https://x.com/i/article/33">replied article</a></div></article>''')
     assert run('page','tweet','42')['scope']=='visible_post';count+=1
+    article_url='https://x.com/i/article/2134088750091386880'
+    for link in (f'<a href="{article_url}?s=20">Read the article</a>',
+                 f'<a href="https://t.co/fixture" title="{article_url}">x.com/i/article/…</a>',
+                 f'<span>{article_url}?s=20</span>'):
+        page.set_content(f'''<article data-testid="tweet"><a href="https://x.com/example/status/42"><time>Nov 1</time></a>
+          <div data-testid="tweetText">Short teaser. {link}</div></article>''')
+        assert run('metadata','tweet','42')['xArticleUrl']==article_url
+        result=run('page','tweet','42')
+        assert result['xArticle']=='open_required' and result['xArticleUrl']==article_url and 'text' not in result
+        count+=1
+    page.evaluate('''() => document.querySelector('[data-testid="tweetText"]').append(' https://x.com/i/article/19')''')
+    result=run('page','tweet','42')
+    assert 'multiple X Articles' in result['error'] and not result.get('xArticleUrl') and 'text' not in result;count+=1
     page.set_content((fixtures/'x-article.html').read_text())
     meta=run('metadata','tweet','42')
     assert meta['xArticle']=='ready' and meta['title']=='A long-form article' and meta['author']=='@alex'
@@ -65,6 +87,16 @@ with sync_playwright() as pw:
     result=run('page','tweet','42')
     assert result['xArticle']=='open_required' and 'error' in result and 'text' not in result
     count+=1
+    page.goto(article_url)
+    page.evaluate('''() => {
+        const primary = document.querySelector('[data-testid="primaryColumn"]');
+        primary.prepend(primary.querySelector('[data-testid="twitterArticleReadView"]'));
+    }''')
+    result=run('page','article','2134088750091386880')
+    assert result['xArticle']=='ready' and 'Last visible article paragraph.' in result['text'] and 'Unrelated article' not in result['text']
+    page.evaluate('''() => document.querySelector('[data-testid="primaryColumn"]').replaceChildren('Sign in to continue')''')
+    result=run('page','article','2134088750091386880')
+    assert result['xArticle']=='open_required' and 'error' in result and 'text' not in result;count+=1
     page.set_content((fixtures/'video.html').read_text());r=run('metadata','youtube','abcdefghijk');assert 'text' not in r and r['author']=='Example channel';assert 'error' in run('page','youtube','abcdefghijk');count+=1
     browser.close()
 print(f'{count} offline DOM fixture checks passed in Chromium (not Firefox).')

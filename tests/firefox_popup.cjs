@@ -269,15 +269,48 @@ with open_installation(Path(argv[1])) as (installation,db):
   const saved=home.cli("--collection","biology","library","list").find(item=>item.coverage!=="bookmark");
   assert.notEqual(saved.source_id,restored.source_id);
   const article=await browser.newPage();
-  tabUrl="https://x.com/alex/status/42";
+  const articlePost="https://x.com/alex/status/42", readerUrl="https://x.com/i/article/2134088750091386880";
+  tabUrl=articlePost;
   const fixture=fs.readFileSync(path.resolve(__dirname,"../clients/firefox/tests/fixtures/x-article.html"),"utf8");
-  await article.route("**/*",route=>route.request().url()===tabUrl?route.fulfill({contentType:"text/html",body:fixture}):route.abort());
+  const teaser=`<article data-testid="tweet"><a href="${articlePost}"><time>Nov 1</time></a>
+   <div data-testid="tweetText">Short preview. <a href="https://t.co/fixture" title="${readerUrl}?s=20">x.com/i/article/…</a></div></article>`;
+  await article.route("**/*",route=>{
+   const url=route.request().url();
+   return url===articlePost||url===readerUrl?route.fulfill({contentType:"text/html",body:url===articlePost?teaser:fixture}):route.abort();
+  });
   await article.goto(tabUrl);
   global.browser.tabs.get=async()=>({id:1,url:tabUrl,title:"Alex on X"});
+  let navigations=0,articleAccess=true;
+  global.browser.tabs.update=async(id,{url,active})=>{
+   assert.equal(id,1);assert.equal(url,readerUrl);assert.equal(active,true);
+   navigations++;
+   articleAccess=false;
+   await article.goto(url);
+   await article.evaluate(()=>{
+    const primary=document.querySelector('[data-testid="primaryColumn"]');
+    primary.prepend(primary.querySelector('[data-testid="twitterArticleReadView"]'));
+   });
+   tabUrl=url;
+   return {id,url};
+  };
   global.browser.scripting={executeScript:async({func,args,world})=>{
    assert.equal(world,"ISOLATED");
+   if(!articleAccess)throw Error("Firefox revoked activeTab on document navigation");
    return [{frameId:0,result:await article.evaluate(`(${func.toString()})(...${JSON.stringify(args)})`)}];
   }};
+  await page.reload();
+  await page.getByRole("button",{name:"Open X Article",exact:true}).waitFor();
+  assert.equal(await page.getByRole("button",{name:"Save to library",exact:true}).count(),0);
+  for(const url of ["https://x.com/alex/status/99","https://x.com/i/article/99","https://x.com.evil.example/i/article/2134088750091386880"])
+   await assert.rejects(call("openArticle",{tabId:1,page:articlePost,article:url}),/linked X Article changed/);
+  assert.equal(navigations,0);
+  await page.evaluate(()=>{window.close=()=>{};});
+  await page.getByRole("button",{name:"Open X Article",exact:true}).click();
+  await article.waitForURL(readerUrl);
+  await page.waitForFunction(()=>!document.querySelector("#openArticle").disabled);
+  assert.equal(navigations,1);
+  assert.ok(!home.cli("--collection","biology","library","list").some(item=>item.metadata.title==="A long-form article"));
+  articleAccess=true; // Opening the toolbar popup again on the reader grants access to the new document.
   await page.reload();
   await page.locator("#sourcePreview summary").click();
   await page.locator("#sourceKind").filter({hasText:/^X Article$/}).waitFor();
@@ -286,8 +319,10 @@ with open_installation(Path(argv[1])) as (installation,db):
   await page.getByLabel("Sensitivity",{exact:true}).selectOption("restricted");
   await page.getByRole("button",{name:"Save to library",exact:true}).click();
   await page.locator("#notice").filter({hasText:"Capture submitted."}).waitFor();
+  assert.equal(navigations,1);
   const fullArticle=home.cli("--collection","biology","library","list").find(item=>item.metadata.title==="A long-form article");
   assert.ok(fullArticle);
+  assert.equal(fullArticle.metadata.source_url,readerUrl);
   const note=fs.readFileSync(path.join(root,"home-library",fullArticle.markdown_path),"utf8");
   assert.match(note,/First visible article paragraph[\\]?\./);
   assert.match(note,/Last visible article paragraph[\\]?\./);

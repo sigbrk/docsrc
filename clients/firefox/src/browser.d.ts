@@ -63,6 +63,7 @@ declare const browser: {
             currentWindow: boolean;
         }): Promise<Tab[]>;
         get(id: number): Promise<Tab>;
+        update(id: number, changes: {url: string; active: boolean}): Promise<Tab>;
         create(p: {
             url: string;
         }): Promise<Tab>;

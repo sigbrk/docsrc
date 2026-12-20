@@ -24,7 +24,7 @@ from docsrc.acquisition.identity_hint import reference_identity
 from docsrc.acquisition.network import clean_url, failure_detail
 from docsrc.acquisition.render import markdown_text
 from docsrc.acquisition.tweet_identity import live_status_id
-from docsrc.acquisition.x_article import EXTRACTOR as X_ARTICLE_EXTRACTOR, render as render_x_article
+from docsrc.acquisition.x_article import EXTRACTOR as X_ARTICLE_EXTRACTOR, article_id as x_article_id, render as render_x_article
 from docsrc.acquisition.media_native import video_id
 from docsrc.acquisition.substack import native_host, post_endpoint, SubstackAccessError
 from docsrc.core.commands import Actor, Conflict, CoreError, IntegrityError, IntakeBlocked, IntakeRequest, ReviewCommand
@@ -313,6 +313,7 @@ def _prepare(capture: Capture,actor: Actor, *, received_at: str) -> tuple[Intake
         raise ValueError("invalid capture metadata")
     locator=clean_url(item.locator) if item.locator else None
     x_article=item.snapshot is not None and item.snapshot.extractor==X_ARTICLE_EXTRACTOR
+    article_id=x_article_id(locator)
     if "canonical_url" in item.metadata:
         clean_url(item.metadata["canonical_url"])
     if item.profile_hint=="tweet":
@@ -321,9 +322,14 @@ def _prepare(capture: Capture,actor: Actor, *, received_at: str) -> tuple[Intake
     if item.profile_hint=="youtube":
         if not locator or item.metadata.get("video_id",video_id(locator))!=video_id(locator):
             raise ValueError("video observation identity mismatch")
-    if x_article and (item.profile_hint!="tweet" or item.snapshot.scope!="article_extract"
-                      or item.snapshot.format!="markdown" or not item.metadata.get("status_id")):
-        raise ValueError("X Article capture requires a matched post and article snapshot")
+    if x_article:
+        if article_id:
+            matched=item.profile_hint=="article" and item.metadata.get("article_id")==article_id
+        else:
+            status_id=live_status_id(locator) if locator else None
+            matched=item.profile_hint=="tweet" and status_id is not None and item.metadata.get("status_id")==status_id
+        if not matched or item.snapshot.scope!="article_extract" or item.snapshot.format!="markdown":
+            raise ValueError("X Article capture requires a matched X locator and article snapshot")
     if item.text is not None and item.snapshot is not None:
         raise ValueError("select one supplied representation")
     has_content=item.text is not None or item.snapshot is not None
@@ -331,6 +337,8 @@ def _prepare(capture: Capture,actor: Actor, *, received_at: str) -> tuple[Intake
     retrieval=item.acquisition_policy=="server_if_allowed"
     if item.acquisition_policy is None and intent=="url_only":
         retrieval=True
+    if article_id and retrieval and not x_article:
+        raise ValueError("capture X Articles from the full article reader in Firefox")
     if intent=="bookmark" and (retrieval or has_content):
         raise ValueError("bookmark never retrieves or accepts a snapshot")
     if intent in {"link_only","url_only","bookmark"} and (not locator or has_content):

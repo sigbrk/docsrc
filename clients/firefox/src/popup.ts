@@ -233,6 +233,13 @@ function updateConstraints() {
     const profile=monitorProfile(target.url);
     const url=val('url');
     const articlePage=!!target.xArticle && (mode==='page' || mode==='auto' && !target.selectionAvailable);
+    const needsReader=articlePage&&target.xArticle==='open_required';
+    hide('captureActions',needsReader);
+    hide('articlePrompt',!needsReader);
+    hide('openArticle',!target.xArticleUrl);
+    hide('annotations',needsReader);
+    text('articleHint',target.xArticleUrl?'Reopen Docsrc in the article to save it.':
+        'Open the full article and reopen Docsrc once the article text is visible.');
     const canRetrieveTweet=!!(cap?.mechanisms?.includes('public_focal_post') &&
         !articlePage && (mode==='url'||mode==='auto'&&!target.selectionAvailable) && val('sensitivity')==='public' &&
         retrievalAvailable(cap,url) && recognize(locator(url)).profile==='tweet');
@@ -246,7 +253,7 @@ function updateConstraints() {
     text('sourceLabel',profile?.url||'');
     text('previewTitle',mode==='content'?'':pageTitle);
     text('previewUrl',mode==='content'?'':val('url'));
-    text('sourceKind', articlePage?(target.xArticle==='ready'?'X Article':'Open the full X Article to capture it'):
+    text('sourceKind', articlePage?(target.xArticle==='ready'?'X Article':'X Article reader required'):
         profile?'Author monitoring':(mode==='selection'||mode==='auto'&&target.selectionAvailable)?'Selected text':mode==='content'?'Pasted text':mode==='bookmark'?'Bookmark only':mode==='url'?'Retrieve this URL':mode==='paired'?'URL and supplied text':mode==='page'?'Visible page text':target.observation?.profile_hint==='tweet'?'Individual post and available context':'Current document');
     syncCaptureLookup(mode);
 }
@@ -367,6 +374,10 @@ async function submitCapture(handling:Handling) {
 }
 for(const handling of HANDLINGS)
     action(captureActions[handling],()=>submitCapture(handling),updateConstraints);
+action('openArticle',async()=>{
+    await call('openArticle',{tabId:target.tabId,page:target.url,article:target.xArticleUrl});
+    window.close();
+});
 action('settings', () => browser.runtime.openOptionsPage());
 async function refreshRecent() {
     if (refreshing || !state.connected || !state.recent?.length || (monitorProfile(target.url) && !receiptOnly)) return;

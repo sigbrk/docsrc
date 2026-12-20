@@ -1,6 +1,6 @@
 import { type Options, type Capabilities, type CaptureMatch, type Receipt, type Target, type Mode, type Observation, validateOptions, validateToken, permissionPattern, dashboardUrl, uuid, obj, envelope, safeId, safeCaptureTag, fail, LIMITS, byteLength, locator } from './contracts.js';
 import { discover, send, status, byRequest, ApiError, checkPermissions, request, ROUTES } from './api.js';
-import { inspectTab, extract, locatorObservation } from './extraction.js';
+import { inspectTab, extract, locatorObservation, openLinkedArticle } from './extraction.js';
 import { monitorProfile, monitoringPath, monitoringResult } from './monitoring.js';
 import { RECENT_LIMIT, outcome, redactReceipt, type ReceiptEntry } from './receipt-status.js';
 
@@ -465,6 +465,12 @@ async function dispatch(message:unknown,sender:Sender) {
             if(s!=='public'&&s!=='restricted'&&s!=='unknown') fail('Invalid sensitivity.');
             return extract(target as unknown as Target,mode,s,a.capabilities.limits);
         }
+        case 'openArticle': {
+            if(typeof m.tabId!=='number'||!Number.isInteger(m.tabId)||typeof m.page!=='string'||typeof m.article!=='string')
+                fail('Invalid X Article target.');
+            await openLinkedArticle(m.tabId,m.page,m.article);
+            return true;
+        }
         case 'captureTags': {
             const {server,opts,a}=await requireConnection();
             if(m.profileId!==server.id||m.viewBinding!==a.binding) fail('Destination changed. Reopen tag suggestions.');
@@ -547,7 +553,7 @@ async function dispatch(message:unknown,sender:Sender) {
     }
 }
 const trusted = new Set([browser.runtime.getURL('popup.html'), browser.runtime.getURL('options.html')]);
-const independentMessages=new Set(['popupState','refreshConnection','target','extract','captureTags','captureLookup','inspectAuthor','refresh',
+const independentMessages=new Set(['popupState','refreshConnection','target','extract','openArticle','captureTags','captureLookup','inspectAuthor','refresh',
     'submit','retry','checkPending','pendingCaptures']);
 browser.runtime.onMessage.addListener((m, sender) => {
     if (sender.id !== browser.runtime.id || !sender.url || !trusted.has(sender.url.split('#')[0]!) ||

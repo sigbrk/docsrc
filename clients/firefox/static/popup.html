@@ -2,10 +2,14 @@
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Docsrc Capture</title><link rel="stylesheet" href="ui.css"><link rel="stylesheet" href="style.css"></head>
 <body class="popup"><main>
 <section id="capturePanel" aria-label="Capture">
-  <div class="capture-actions">
+  <div id="captureActions" class="capture-actions">
     <button id="submit" class="primary" type="button" disabled>Save to library</button>
     <button id="forwardSubmit" type="button" disabled>Forward</button>
     <button id="stageSubmit" type="button" disabled>Send to staging</button>
+  </div>
+  <div id="articlePrompt" hidden>
+    <button id="openArticle" class="primary" type="button">Open X Article</button>
+    <p id="articleHint" class="hint"></p>
   </div>
   <p id="captureLookup" class="hint" role="status" hidden></p>
   <div id="annotations">
