@@ -1443,12 +1443,12 @@ class Handler(BaseHTTPRequestHandler):
                 profile_names=app.source_profiles.author_names(collection)))
             return
         if path=="/api/v2/staging" and not post:
-            q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=9)
-            if set(q)-{"state","limit","offset","query","author","kind","selection","sort","monitored_source"} or any(len(v)!=1 for v in q.values()):
+            q=parse_qs(parsed.query,keep_blank_values=True,max_num_fields=10)
+            if set(q)-{"state","limit","offset","query","author","kind","tag","selection","sort","monitored_source"} or any(len(v)!=1 for v in q.values()):
                 raise ValueError("invalid staging query")
             result=staging.list(actor,collection,state=q.get("state",["inbox"])[0],
                                 limit=int(q.get("limit",["25"])[0]),offset=int(q.get("offset",["0"])[0]),
-                                query=q.get("query",[""])[0],author=q.get("author",[""])[0],kind=q.get("kind",[""])[0],
+                                query=q.get("query",[""])[0],author=q.get("author",[""])[0],kind=q.get("kind",[""])[0],tag=q.get("tag",[""])[0],
                                 selection=q.get("selection",["0"])[0]=="1",sort=q.get("sort",["newest"])[0],monitored_source=q.get("monitored_source",[""])[0])
             for item in result["items"]:
                 item["auto_acquire"]=capture_acquisition_requested(lib,collection,item["candidate_id"])

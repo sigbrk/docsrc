@@ -194,6 +194,8 @@ class StagingTest(unittest.TestCase):
             matches=[]
             for n in range(31):
                 value=packet("match-"+str(n),title="Research "+str(n))
+                tags=("field-notes",) if n%2 else ("field-notes/archived",)
+                value=replace(value,metadata=replace(value.metadata,tags=tags))
                 matches.append(stage.stage(LOCAL_OWNER,command("match-"+str(n),value)))
             other=packet("other",title="Unrelated")
             stage.stage(LOCAL_OWNER,command("other",replace(other,metadata=replace(other.metadata,authors=("Other Author",)))))
@@ -206,6 +208,12 @@ class StagingTest(unittest.TestCase):
             self.assertEqual(stage.list(LOCAL_OWNER,kind="other")["total"],31)
             self.assertEqual(stage.list(LOCAL_OWNER,kind="file:.txt",author="fixture")["total"],30)
             self.assertEqual(stage.list(LOCAL_OWNER,kind="tweet")["total"],0)
+            self.assertEqual(stage.suggestions(LOCAL_OWNER,state="inbox")["tags"],["field-notes","field-notes/archived"])
+            self.assertEqual(stage.suggestions(LOCAL_OWNER,state="filtered")["tags"],["field-notes/archived"])
+            tagged=stage.list(LOCAL_OWNER,query="research",author="fixture",tag="field-notes",limit=5,offset=5)
+            self.assertEqual((tagged["total"],len(tagged["items"]),tagged["next_offset"]),(15,5,10))
+            exact=stage.list(LOCAL_OWNER,tag="field-notes",selection=True)
+            self.assertEqual({item["candidate_id"] for item in exact["items"]},{r.candidate_id for r in matches[1::2]})
             self.assertEqual(stage.suggestions(LOCAL_OWNER)["authors"],["Fixture Author","Other Author"])
             Scheduler(stage.library).configure(LOCAL_OWNER,ScheduleDefinition(
                 kind="substack",settings={"feeds":[{"endpoint":"https://fixture-news.substack.com/feed"}]}))
@@ -225,6 +233,7 @@ class StagingTest(unittest.TestCase):
             stage.stage(owner,command("other-match",packet("other-match"),collection="other"))
             self.assertEqual(len(stage.list(owner,"other",author="fixture",selection=True)["items"]),1)
             self.assertEqual(stage.suggestions(owner,"other")["authors"],["Fixture Author"])
+            self.assertNotIn("field-notes",stage.suggestions(owner,"other")["tags"])
             self.assertEqual(stage.suggestions(owner,"other")["author_aliases"],{})
             self.assertEqual(len(stage.list(LOCAL_OWNER,author="fixture",selection=True)["items"]),30)
 

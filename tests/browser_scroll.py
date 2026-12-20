@@ -744,17 +744,17 @@ with sync_playwright() as pw:
     }""")
     staging.locator("#results .stage-card").first.get_by_role("button",name="Forward",exact=True).wait_for()
     staging.locator("#stage-filter-toggle[aria-expanded=false]").click()
-    assert staging.locator("#stage-author").get_attribute("list")=="stage-author-options"
-    assert staging.locator("#stage-author-options option").count()==3
-    staging.locator("#stage-author").fill("@fixturea")
-    assert staging.locator("#stage-kind option[value=publication]").evaluate("(option)=>option.disabled")
-    assert staging.locator("#stage-kind option[value='file:.pdf']").evaluate("(option)=>option.disabled")
-    staging.locator("#stage-kind").select_option("tweet")
-    staging.get_by_role("button",name="Search",exact=True).click()
+    search=staging.get_by_role("combobox",name="Search staging")
+    search.fill("@fixturea")
+    staging.get_by_role("option",name="@fixturea Author").click()
+    search.fill("pdf")
+    assert not staging.get_by_role("listbox",name="Staging search suggestions").is_visible()
+    search.fill("tweet")
+    staging.get_by_role("option",name="Tweets Document type").click()
     assert staging.locator("#stage-match-count").inner_text()=="3 matching results"
-    staging.get_by_role("button",name="Clear author",exact=True).click()
+    staging.get_by_role("button",name="Remove author filter: @fixturea",exact=True).click()
     staging.wait_for_function("stageApplied.author===''")
-    assert staging.locator("#stage-author").input_value()==""
+    assert search.input_value()==""
     staging.get_by_role("button",name="Select all matching").click()
     staging.wait_for_function("selectedStage.size===3")
     assert staging.locator("#bulk").get_by_text("3 selected",exact=True).is_visible()

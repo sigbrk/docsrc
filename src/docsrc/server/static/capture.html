@@ -85,14 +85,14 @@
 <span id="staging-capacity" class="muted"></span>
 </div>
 <div class="queue-search">
-<label>Keyword <input id="stage-keyword" type="search" maxlength="200" placeholder="Title, URL, tag or post text"></label>
+<div class="search-suggestions-field"><label for="stage-keyword">Search staging</label>
+<input id="stage-keyword" type="search" maxlength="200" placeholder="Keyword, author, tag or type" autocomplete="off">
+<ul id="stage-suggestions" class="search-suggestions" aria-label="Staging search suggestions" hidden></ul></div>
 <button class="primary" type="submit">Search</button>
 <button type="button" class="disclosure-trigger queue-filter-toggle" id="stage-filter-toggle" aria-expanded="false" aria-controls="stage-filter-options">Filters</button>
 </div>
+<div id="stage-facets" class="search-facets" role="group" aria-label="Staging search filters" hidden></div>
 <div class="toolbar filter-form queue-filter-options" id="stage-filter-options" hidden>
-<label>Author <input id="stage-author" maxlength="200" list="stage-author-options" placeholder="Name or @handle" autocomplete="off"></label>
-<datalist id="stage-author-options"></datalist>
-<label>Document type <select id="stage-kind"><option value="">All types</option></select></label>
 <label>Sort by <select id="stage-sort" title="Relevance uses the percentage shown on the card. Confidence uses the lowest confidence across relevance, archival value and time sensitivity. Unclassified items come last when sorting by either.">
 <option value="newest">Newest first</option>
 <option value="relevance_desc">Relevance ↓</option>
@@ -151,16 +151,14 @@
 <p id="library-tag-context" class="library-tag-context" role="status" hidden></p>
 <form id="library-filters" class="queue-toolbar">
 <div class="queue-search">
-<label>Keyword <input id="library-keyword" type="search" maxlength="200"></label>
+<div class="search-suggestions-field"><label for="library-keyword">Search library</label>
+<input id="library-keyword" type="search" maxlength="200" placeholder="Keyword, author, tag or type" autocomplete="off">
+<ul id="library-suggestions" class="search-suggestions" aria-label="Library search suggestions" hidden></ul></div>
 <button class="primary" type="submit">Search</button>
 <button type="button" class="disclosure-trigger queue-filter-toggle" id="library-filter-toggle" aria-expanded="false" aria-controls="library-filter-options">Filters</button>
 </div>
+<div id="library-facets" class="search-facets" role="group" aria-label="Library search filters" hidden></div>
 <div class="toolbar filter-form queue-filter-options" id="library-filter-options" hidden>
-<label>Author <input id="library-author" maxlength="200" list="library-author-options" autocomplete="off"></label>
-<datalist id="library-author-options"></datalist>
-<label>Tag <input id="library-tag" maxlength="200" list="library-tag-options" autocomplete="off"></label>
-<datalist id="library-tag-options"></datalist>
-<label>Document type <select id="library-kind"><option value="">All types</option></select></label>
 <label>Tag origin <select id="library-source-tag-origin"><option value="all">All documents</option><option value="manual">Manually tagged</option><option value="semantic">Semantically tagged</option></select></label>
 <label>Since <input id="library-since" placeholder="YYYY-MM-DD" maxlength="10"></label>
 <label>Until <input id="library-until" placeholder="YYYY-MM-DD" maxlength="10"></label>

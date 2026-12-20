@@ -832,7 +832,7 @@ class Staging:
         from docsrc.export.corpus import sx_key
         from .author_aliases import search_aliases
 
-        authors={};labels={};variants={};handles=set()
+        authors={};labels={};variants={};handles=set();tags=set()
         def add(value,label=None):
             if isinstance(value,str) and value.strip():
                 value=self._handle(value) or value.strip()
@@ -857,12 +857,14 @@ class Staging:
         # retained record per distinct handle. Autocomplete values stay exact
         # handles, as duplicate names can belong to different accounts.
         inspected=set()
-        for r in self.db.execute("""SELECT p.id AS payload_id,p.plan FROM stage_candidates c JOIN stage_payloads p
+        for r in self.db.execute("""SELECT p.id AS payload_id,p.plan,c.state FROM stage_candidates c JOIN stage_payloads p
             ON p.id IN (c.input_payload,c.prepared_payload) AND p.collection=c.collection
             AND p.candidate_id=c.id AND p.status='owned' WHERE c.collection=? ORDER BY c.updated_at DESC""",(collection,)):
             plan=json.loads(r["plan"])
+            include_tags=state=="all" or r["state"]==state
             if plan["kind"]=="request":
                 request=plan["request"];handle=self._handle(request.get("locator"))
+                if include_tags:tags.update(request.get("tags",[]))
                 add(handle)
                 if handle and handle.casefold() not in inspected:
                     inspected.add(handle.casefold())
@@ -876,6 +878,7 @@ class Staging:
             else:
                 for packet in plan["packets"]:
                     meta=packet["metadata"]
+                    if include_tags:tags.update(meta.get("tags",[]))
                     handle=self._handle(meta.get("source_url"))
                     if handle:add(handle,", ".join(meta["authors"]))
                     else:
@@ -898,16 +901,17 @@ class Staging:
         choices={sx_key(value):value for value in sorted(authors.values(),key=lambda name:name.startswith("@"))}
         aliases=search_aliases(self.library,actor,collection,choices,variants,handles,profile_names)
         return {"authors":sorted(authors.values(),key=str.casefold),"author_labels":labels,"author_aliases":aliases,
+                "tags":sorted(tags,key=str.casefold),
                 "kinds":list(KINDS),"file_types":list(FILE_TYPES),
                 "available_kinds":sorted(available.intersection(KINDS)),
                 "available_file_types":sorted(ext for ext in FILE_TYPES if "file:"+ext in available)}
 
     def _matching_rows(self, collection: str, state: str, query: str, author: str,
-                       *, selectable: bool = False, sort: str = "newest", source_filter=None):
+                       *, tag: str = "", selectable: bool = False, sort: str = "newest", source_filter=None):
         """Filter private retained metadata before pagination, without reading payload bytes."""
         if state not in {"inbox","filtered","promoting","promoted","discarded","forwarded","all"}:
             raise ValueError("invalid staging view")
-        if len(query)>200 or len(author)>200:
+        if len(query)>200 or len(author)>200 or len(tag)>512:
             raise ValueError("invalid staging search")
         clauses=["c.collection=?", """(?='all' OR CASE WHEN c.state IN ('discarding','discarded') AND EXISTS (
             SELECT 1 FROM delivery_ext_reviews r WHERE r.collection=c.collection AND r.candidate_id=c.id
@@ -920,6 +924,14 @@ class Staging:
             clauses.append(clause);args.extend(params)
         if selectable:
             clauses.append("c.state IN ('inbox','filtered') AND c.retrieval!='acquiring'")
+        if tag:
+            clauses.append("""EXISTS (
+                SELECT 1 FROM stage_payloads p,json_each(p.plan,'$.request.tags') t
+                WHERE p.id=c.input_payload AND t.value=?
+                UNION ALL
+                SELECT 1 FROM stage_payloads p,json_each(p.plan,'$.packets') j,json_each(j.value,'$.metadata.tags') t
+                WHERE p.id=c.prepared_payload AND t.value=?)""")
+            args.extend((tag,tag))
         # Retained plan metadata is private, collection-scoped and already
         # registered. Terminal rows with released payloads can only match
         # retained author attribution; never reconstruct deleted content.
@@ -991,7 +1003,7 @@ class Staging:
             args[0:0]=sort_args
         return "SELECT c.* FROM "+source+" WHERE "+" AND ".join(clauses)+" ORDER BY "+order,args
 
-    def _search_rows(self, collection: str,state: str,query: str,author: str,kind: str="",*,selection: bool=False,sort: str="newest",source_filter=None):
+    def _search_rows(self, collection: str,state: str,query: str,author: str,kind: str="",*,tag: str="",selection: bool=False,sort: str="newest",source_filter=None):
         """Search retained focal tweet text/display names in addition to metadata.
 
         No index or additional copy of private content. An explicit search
@@ -1000,7 +1012,7 @@ class Staging:
         """
         query=query.strip()
         author=author.strip()
-        sql,args=self._matching_rows(collection,state,"","",selectable=selection,sort=sort,source_filter=source_filter)
+        sql,args=self._matching_rows(collection,state,"","",tag=tag,selectable=selection,sort=sort,source_filter=source_filter)
         if not query and not author:
             yield from (row for row in self.db.execute(sql,args) if self._matches_kind(row,kind))
             return
@@ -1034,21 +1046,21 @@ class Staging:
 
     def list(self, actor: Actor, collection: str = "reference", *, state: str = "inbox",
              limit: int = 50, offset: int = 0, query: str = "", author: str = "",
-             kind: str = "", selection: bool = False, sort: str = "newest", monitored_source: str = "") -> dict:
+             kind: str = "", tag: str = "", selection: bool = False, sort: str = "newest", monitored_source: str = "") -> dict:
         self._review_permission(actor, collection)
         if not 1 <= limit <= 100 or offset < 0 or kind and kind not in FILTER_KINDS:
             raise ValueError("invalid staging page")
         from .source_filter import load_source_filter
         source_filter=load_source_filter(self.db,actor,collection,monitored_source) if monitored_source else None
-        sql,args=self._matching_rows(collection,state,query,author,selectable=selection,sort=sort,source_filter=source_filter)
-        filtered=bool(query.strip() or author.strip() or kind or source_filter)
+        sql,args=self._matching_rows(collection,state,query,author,tag=tag,selectable=selection,sort=sort,source_filter=source_filter)
+        filtered=bool(query.strip() or author.strip() or kind or tag or source_filter)
         from .admission_classifier import unclassified_candidates
         retry_ids=unclassified_candidates(self.db,collection) if state=="inbox" else set()
         if selection:
             # One read snapshot across all matching pages. Return only fields
             # needed for eligibility and fenced batch actions, not excerpts.
             items=[]
-            for row in self._search_rows(collection,state,query,author,kind,selection=True,sort=sort,source_filter=source_filter):
+            for row in self._search_rows(collection,state,query,author,kind,tag=tag,selection=True,sort=sort,source_filter=source_filter):
                 item=self._summary(row,include_delivery=False)
                 item["classified"]=any(a["proposed"] is not None for a in item.pop("classifications",[]))
                 item["unclassified"]=row["id"] in retry_ids
@@ -1061,7 +1073,7 @@ class Staging:
             return {"items":items,"total":len(items),"unclassified_total":sum(item["unclassified"] for item in items)}
         if filtered:
             rows=[];total=0;unclassified_total=0
-            for row in self._search_rows(collection,state,query,author,kind,sort=sort,source_filter=source_filter):
+            for row in self._search_rows(collection,state,query,author,kind,tag=tag,sort=sort,source_filter=source_filter):
                 if offset<=total<offset+limit:rows.append(row)
                 total+=1
                 unclassified_total+=row["id"] in retry_ids
