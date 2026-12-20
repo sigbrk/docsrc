@@ -319,6 +319,19 @@ serve(state, 0)
    "https://pbs.twimg.com/media/FIXTUREcover?format=jpg&name=large","https://pbs.twimg.com/media/FIXTUREbody.png",
   ]);
   assert.doesNotMatch(note,/Short preview|An unrelated reply|Quoted post/);
+  const libraryPage=await browser.newPage();
+  await libraryPage.goto(home.origin+"/#collection=biology&page=library-page");
+  const card=libraryPage.locator("#library-results .library-card").filter({hasText:"A long-form article"});
+  const images=card.locator(".rendered-markdown img");
+  await images.nth(1).waitFor();
+  for(const image of await images.all()){
+   await image.scrollIntoViewIfNeeded();
+   await image.evaluate(img=>img.decode());
+   assert.equal(await image.evaluate(img=>img.naturalWidth),1);
+  }
+  assert.equal(await images.count(),2);
+  assert.equal(await card.locator(".rendered-markdown .markdown-media").count(),0);
+  await libraryPage.close();
   await article.close();
   assert.deepEqual(errors,[]);
   globalThis.fetch=originalFetch;

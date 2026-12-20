@@ -80,7 +80,16 @@ def _tweet_preview_text(text: str) -> str:
     return "".join(out)
 
 
-def markdown_nodes(text: str, *, tweet: bool = False) -> list:
+def library_preview(data: bytes, kind: str, images: list[dict[str, str]]) -> dict:
+    from .semantic import body_preview
+
+    body=body_preview(data)
+    inline_images={image["inline_src"]:i for i,image in enumerate(images) if "inline_src" in image}
+    return {"nodes":markdown_nodes(body["text"],tweet=kind=="tweet",inline_images=inline_images),
+            "truncated":body["truncated"],"images":[{"role":image["role"],"name":image["name"]} for image in images]}
+
+
+def markdown_nodes(text: str, *, tweet: bool = False, inline_images: dict[str,int] | None = None) -> list:
     """Return compact nodes [tag, children, optional attributes] and text.
 
     The caller bounds source bytes before parsing. Large token trees fall back
@@ -119,9 +128,12 @@ def markdown_nodes(text: str, *, tweet: bool = False) -> list:
             elif kind in {"fence", "code_block"}:
                 add(["pre", [["code", [token.content]]]])
             elif kind == "image":
-                # Alt text is retained; the URL is intentionally not used.
-                add(["span", ["[Image" + (": " + token.content if token.content else "") + "]"],
-                     {"class": "markdown-media"}])
+                src=token.attrGet("src")
+                if inline_images is not None and src is not None and src in inline_images:
+                    add(["img", [], {"image":inline_images[src],"alt":token.content}])
+                else:
+                    add(["span", ["[Image" + (": " + token.content if token.content else "") + "]"],
+                         {"class": "markdown-media"}])
             elif token.nesting == 1:
                 tag = token.tag if token.tag in _TAGS else "span"
                 attrs: dict = {}

@@ -465,7 +465,8 @@ class Catalog:
 
     def search(self, actor: Actor, selection: Selection = Selection(), collection: str = "reference",
                *, query: str | None = None, limit: int = 50, offset: int = 0,
-               dashboard_preview: Callable[[bytes,str],dict] | None = None, tag_origin: str = "all", monitored_source: str = "",
+               dashboard_preview: Callable[[bytes,str,list[dict[str,str]]],dict] | None = None,
+               tag_origin: str = "all", monitored_source: str = "",
                bookmarked: bool = False) -> dict:
         if not 1<=limit<=100:
             raise ValueError("search limit must be 1–100")
@@ -475,6 +476,10 @@ class Catalog:
             limit=limit+1,offset=offset,tag_origin=tag_origin,source_filter=source_filter,bookmarked=bookmarked)
         rows=self._page_rows(sql,args)
         total=len(rows) if not offset and len(rows)<=limit else self.db.execute(count_sql,count_args).fetchone()[0]
+        images={}
+        if dashboard_preview is not None:
+            preview_versions=tuple(row["version_id"] for row in rows[:limit] if row["kind"]!="book")
+            images=self.library.saved_images(actor,collection,preview_versions)
         for row in rows[:limit]:
             if dashboard_preview is not None:
                 row.update(self.dashboard_state(collection,row["document_id"]))
@@ -486,7 +491,7 @@ class Catalog:
                     continue
             verified=self.library.read_markdown(actor,row["document_id"],collection,version_id=row["version_id"])
             if dashboard_preview is not None:
-                row["preview"]=dashboard_preview(verified,row["kind"])
+                row["preview"]=dashboard_preview(verified,row["kind"],images.get(row["version_id"],[]))
         return {"items":rows[:limit],"next_offset":offset+limit if len(rows)>limit else None,
                 "total":total,"unindexed":0 if bookmarked else self.missing_count(actor,collection),
                 "semantic_coverage":None if bookmarked else self.semantic_coverage(actor,selection,collection,tag_origin=tag_origin,source_filter=source_filter)}

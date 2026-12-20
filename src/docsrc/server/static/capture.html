@@ -11,9 +11,16 @@
 <div id="operation-notices" aria-label="Operation notifications"></div></div></div>
 <div id="notification-pages" hidden><button id="notifications-earlier" type="button" class="quiet" aria-controls="notification-scroll">Earlier notifications</button><button id="notifications-later" type="button" class="quiet" aria-controls="notification-scroll">More notifications</button></div></div>
 <section id="dashboard" hidden>
+<a id="skip-dashboard" href="#dashboard-content">Skip to content</a>
 <aside class="sidebar">
 <div class="brand"><a id="brand-home" href="#page=overview-page" aria-label="Docsrc overview"><span class="brand-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3h9l4 4v14H6z M14 3v5h5 M9 12h7 M9 16h7"/></svg></span><span class="brand-name"><strong>Docsrc</strong><span>Research workspace</span></span></a>
+<button id="section-picker" type="button" class="quiet" aria-expanded="false" aria-controls="dashboard-nav">All sections</button>
 <p id="trusted-warning" class="sidebar-notice" title="Anyone who can reach this dashboard has full access." hidden>Full access without sign-in</p></div>
+<nav id="dashboard-shortcuts" aria-label="Quick navigation">
+<button type="button" data-shortcut="capture-page">Capture</button>
+<button type="button" data-shortcut="staging-page">Staging <span id="staging-shortcut-count" class="nav-count" aria-hidden="true" hidden></span></button>
+<button type="button" data-shortcut="library-page">Library <span id="library-shortcut-count" class="nav-count library-count" aria-hidden="true" hidden></span></button>
+</nav>
 <nav id="dashboard-nav" aria-label="Dashboard sections">
 <span class="nav-group">Workspace</span>
 <button type="button" data-panel="overview-page" aria-pressed="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z"/></svg><span>Overview</span></button>
@@ -39,12 +46,24 @@
 <details id="collection-menu" class="collection-menu"><summary>Manage collections</summary>
 <form id="collection-create"><label>New collection <input id="collection-id" pattern="[a-z0-9][a-z0-9_-]{0,63}" maxlength="64" required></label><button class="primary">Create</button></form>
 </details>
-<label class="theme-label">Theme <select id="theme-select" aria-label="Appearance"><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select></label>
+<label class="theme-label">Theme <select id="theme-select" aria-label="Appearance">
+<option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option>
+<optgroup label="Terminal palettes">
+<option value="terminal">Terminal</option>
+<option value="tokyo-night" data-terminal-palette>Tokyo Night</option>
+<option value="everforest" data-terminal-palette>Everforest</option>
+<option value="rose-pine-moon" data-terminal-palette>Rosé Pine Moon</option>
+<option value="solitude" data-terminal-palette>Solitude</option>
+<option value="hackerman" data-terminal-palette>Hackerman</option>
+<option value="ethereal" data-terminal-palette>Ethereal</option>
+<option value="bloomberg" data-terminal-palette>Bloomberg</option>
+</optgroup>
+</select></label>
 </div></header>
-<div class="workspace-content">
-<section id="overview-page" class="dashboard-page"><div class="page-heading"><div><p class="eyebrow">Workspace</p><h2>Overview</h2><p id="overview-updated" class="muted" role="status">Loading status…</p></div><button class="primary" type="button" id="overview-capture">New capture</button></div><div id="overview"></div></section>
+<div class="workspace-content" id="dashboard-content" tabindex="-1">
+<section id="overview-page" class="dashboard-page"><div class="page-heading"><div><h2>Overview</h2><p id="overview-updated" class="muted" role="status">Loading status…</p></div><button class="primary" type="button" id="overview-capture">New capture</button></div><div id="overview"></div></section>
 <section id="capture-page" class="dashboard-page" hidden>
-<div class="page-heading"><div><p class="eyebrow">Workspace</p><h2>Capture</h2><p class="muted">Paste a link or text, or attach an image. Save directly or review it first.</p></div></div>
+<div class="page-heading"><h2>Capture</h2></div>
 <form id="capture" class="card capture-form" hidden>
 <label hidden>Destination <select id="dest"></select></label>
 <div id="capture-content"><label for="content">Link or text</label><textarea id="content" rows="5" placeholder="Paste a URL or enter text…" aria-describedby="input-detection"></textarea><p id="input-detection" class="muted" role="status"></p></div>
@@ -65,19 +84,25 @@
 <div id="capture-results" class="rows"></div><button id="capture-next" hidden>Next captures</button>
 </section>
 <section id="staging-page" class="dashboard-page" hidden>
-<div class="page-heading"><div><p class="eyebrow">Workspace</p><h2>Private staging</h2><p class="muted">Approve content to save it in the library, set it aside for later, or discard it permanently.</p></div></div>
+<div class="page-heading"><h2>Private staging</h2></div>
 <form id="filters" class="staging-toolbar">
-<div class="stage-tabs" role="group" aria-label="Staging views">
+<div class="stage-view-toolbar">
+<div class="dashboard-tabs" role="group" aria-label="Staging views">
 <button type="button" data-stage-view="inbox" aria-pressed="true">Inbox</button>
 <button type="button" data-stage-view="filtered" aria-pressed="false">Set aside</button>
 <button type="button" data-stage-view="all" aria-pressed="false">All</button>
 <button type="button" data-stage-view="audit" aria-pressed="false">Classifier audit</button>
-</div><label id="classifier-audit-window" hidden>Period <select id="classifier-audit-days"><option value="1">Last 24 hours</option><option value="7">Last 7 days</option><option value="14">Last 14 days</option><option value="30">Last 30 days</option><option value="">All retained</option></select></label><label id="classifier-audit-outcome-field" hidden>Outcome <select id="classifier-audit-outcome"><option value="all">All outcomes</option><option value="saved_only">Saved only</option><option value="delivered_only">Delivered only</option><option value="saved_and_delivered">Saved &amp; delivered</option><option value="pending">Delivery pending</option><option value="waiting">Waiting for consumer</option><option value="rejected">Set aside / discarded</option><option value="archival_review">Archival review requested</option><option value="undelivered">Expired / cancelled delivery</option><option value="no_offers">No delivery offers</option><option value="corrected">Corrected</option></select></label><button type="button" id="stage-refresh" class="quiet">Refresh</button><span id="staging-capacity" class="muted"></span>
-<div class="staging-search toolbar filter-form">
-<label>Keyword <input id="stage-keyword" maxlength="200" placeholder="Title, URL, tag or post text"></label>
+</div>
+<span id="staging-capacity" class="muted"></span>
+</div>
+<div class="queue-search">
+<label>Keyword <input id="stage-keyword" type="search" maxlength="200" placeholder="Title, URL, tag or post text"></label>
+<button class="primary" type="submit">Search</button>
+<details id="stage-filter-options" class="queue-filter-options">
+<summary>Filters</summary>
+<div class="toolbar filter-form">
 <label>Author <input id="stage-author" maxlength="200" list="stage-author-options" placeholder="Name or @handle" autocomplete="off"></label>
 <datalist id="stage-author-options"></datalist>
-<div id="stage-source-scope" class="toolbar source-scope" hidden><span id="stage-source-label" class="muted"></span><button type="button" id="stage-source-clear" class="quiet">Clear source</button></div>
 <label>Document type <select id="stage-kind"><option value="">All types</option></select></label>
 <label>Sort by <select id="stage-sort" title="Relevance uses the percentage shown on the card. Confidence uses the lowest confidence across relevance, archival value and time sensitivity. Unclassified items come last when sorting by either.">
 <option value="newest">Newest first</option>
@@ -86,9 +111,18 @@
 <option value="confidence_asc">Confidence ↑ (lowest first)</option>
 <option value="confidence_desc">Confidence ↓ (highest first)</option>
 </select></label>
-<button class="primary" type="submit">Search</button>
+<label id="classifier-audit-window" hidden>Period <select id="classifier-audit-days"><option value="1">Last 24 hours</option><option value="7">Last 7 days</option><option value="14">Last 14 days</option><option value="30">Last 30 days</option><option value="">All retained</option></select></label>
+<label id="classifier-audit-outcome-field" hidden>Outcome <select id="classifier-audit-outcome"><option value="all">All outcomes</option><option value="saved_only">Saved only</option><option value="delivered_only">Delivered only</option><option value="saved_and_delivered">Saved &amp; delivered</option><option value="pending">Delivery pending</option><option value="waiting">Waiting for consumer</option><option value="rejected">Set aside / discarded</option><option value="archival_review">Archival review requested</option><option value="undelivered">Expired / cancelled delivery</option><option value="no_offers">No delivery offers</option><option value="corrected">Corrected</option></select></label>
+<button type="submit" class="quiet">Apply filters</button>
+</div>
+</details>
+</div>
+<div class="queue-summary">
 <span id="stage-match-count" class="muted search-result-count" role="status"></span>
-</div></form><p id="stage-view-description" class="muted">Review incoming documents. Items you set aside are kept privately in the Set aside tab.</p>
+</div>
+<div id="stage-applied" class="queue-applied" hidden><span class="muted"></span><button type="button" id="stage-clear-filters" class="quiet">Clear filters</button></div>
+<div id="stage-source-scope" class="toolbar source-scope" hidden><span id="stage-source-label" class="muted"></span><button type="button" id="stage-source-clear" class="quiet">Clear source</button></div>
+</form><p id="stage-view-description" class="muted"></p>
 <div id="stage-selection" class="toolbar" role="group" aria-label="Staging batch selection">
 <button type="button" id="stage-select-all">Select all matching</button>
 <button type="button" id="stage-clear-selection" class="quiet">Clear selection</button>
@@ -99,8 +133,8 @@
 <div id="results" class="rows staging-rows"></div><div id="stage-sentinel" hidden><p id="stage-pagination-status" class="muted" role="status"></p></div>
 </section>
 <section id="library-page" class="dashboard-page" hidden>
-<p class="eyebrow">Workspace</p><h2>Library</h2><p class="muted">Browse accepted documents, versions, metadata and original evidence.</p>
-<div class="index-nav" role="group" aria-label="Library views">
+<h2>Library</h2>
+<div class="dashboard-tabs" role="group" aria-label="Library views">
 <button type="button" data-library-tab="sources" aria-pressed="true">Documents</button>
 <button type="button" data-library-tab="tags" aria-pressed="false">Tags</button>
 <button type="button" data-library-tab="bookmarks" aria-pressed="false">Bookmarks</button>
@@ -127,20 +161,32 @@
 </aside>
 <div class="library-main">
 <p id="library-tag-context" class="library-tag-context" role="status" hidden></p>
-<form id="library-filters" class="card toolbar filter-form">
-<label>Keyword <input id="library-keyword" maxlength="200"></label>
+<form id="library-filters" class="queue-toolbar">
+<div class="queue-search">
+<label>Keyword <input id="library-keyword" type="search" maxlength="200"></label>
+<button class="primary" type="submit">Search</button>
+<details id="library-filter-options" class="queue-filter-options">
+<summary>Filters</summary>
+<div class="toolbar filter-form">
 <label>Author <input id="library-author" maxlength="200" list="library-author-options" autocomplete="off"></label>
 <datalist id="library-author-options"></datalist>
-<div id="library-source-scope" class="toolbar source-scope" hidden><span id="library-source-label" class="muted"></span><button type="button" id="library-source-clear" class="quiet">Clear source</button></div>
 <label>Tag <input id="library-tag" maxlength="200" list="library-tag-options" autocomplete="off"></label>
 <datalist id="library-tag-options"></datalist>
 <label>Document type <select id="library-kind"><option value="">All types</option></select></label>
 <label>Tag origin <select id="library-source-tag-origin"><option value="all">All documents</option><option value="manual">Manually tagged</option><option value="semantic">Semantically tagged</option></select></label>
 <label>Since <input id="library-since" placeholder="YYYY-MM-DD" maxlength="10"></label>
 <label>Until <input id="library-until" placeholder="YYYY-MM-DD" maxlength="10"></label>
-<button class="primary">Search</button></form>
-<p id="library-match-count" class="muted search-result-count" role="status"></p>
+<button class="quiet" type="submit">Apply filters</button>
+</div>
+</details>
+</div>
+<div id="library-applied" class="queue-applied" hidden><span class="muted"></span><button type="button" id="library-clear-filters" class="quiet">Clear filters</button></div>
+<div id="library-source-scope" class="toolbar source-scope" hidden><span id="library-source-label" class="muted"></span><button type="button" id="library-source-clear" class="quiet">Clear source</button></div>
+</form>
+<div class="queue-summary">
+<span id="library-match-count" class="muted search-result-count" role="status"></span>
 <button id="show-withdrawn" type="button" class="quiet">Withdrawn documents</button>
+</div>
 <div id="library-bulk" class="toolbar library-bulk" role="group" aria-label="Library batch selection" hidden>
 <label><input type="checkbox" id="library-select-page">Select loaded documents</label>
 <span id="library-selected-count" class="muted" aria-live="polite">0 selected</span>
@@ -171,7 +217,7 @@
 <div class="page-heading"><div><h2>Indexing &amp; research</h2><p id="index-updated" class="muted" role="status">Loading status…</p></div><button id="index-refresh" type="button" class="quiet">Refresh indexing</button></div>
 <div id="index-run-status" data-scroll-key="index-run-status" class="card manual-run-status" hidden></div>
 <section id="index-confirmation" class="inline-confirmation" aria-live="polite" hidden></section>
-<div id="index-navigation" class="index-nav stage-tabs" role="tablist" aria-label="Indexing sections">
+<div id="index-navigation" class="dashboard-tabs" role="tablist" aria-label="Indexing sections">
 <button type="button" id="index-tab-build" data-index-tab="index-build-view" role="tab" aria-controls="index-build-view" aria-selected="true" tabindex="0">Indexing</button>
 <button type="button" id="index-tab-review" data-index-tab="index-review-view" role="tab" aria-controls="index-review-view" aria-selected="false" tabindex="-1">Semantic review<span id="review-nav-count" class="nav-count" aria-hidden="true" hidden></span></button>
 <button type="button" id="index-tab-search" data-index-tab="index-search-view" role="tab" aria-controls="index-search-view" aria-selected="false" tabindex="-1">Research</button>
@@ -309,9 +355,9 @@
 <p id="source-directory-count" role="status" class="muted"></p>
 <div id="source-directory-list"></div>
 </section>
-<section id="connectors-page" class="dashboard-page" hidden><div class="page-heading"><div><p class="eyebrow">Automation</p><h2>Source connectors</h2><p class="muted">Configure recurring monitoring and document ingestion.</p></div><button id="connector-new" class="primary" type="button" disabled>New connector</button></div>
+<section id="connectors-page" class="dashboard-page" hidden><div class="page-heading"><div><h2>Source connectors</h2><p class="muted">Configure recurring monitoring and document ingestion.</p></div><button id="connector-new" class="primary" type="button" disabled>New connector</button></div>
 <div id="connector-navigation" hidden>
-<div id="connector-tabs" class="stage-tabs" role="tablist" aria-label="Connector providers"></div>
+<div id="connector-tabs" class="dashboard-tabs" role="tablist" aria-label="Connector providers"></div>
 <div class="connector-finder">
 <input id="connector-source-finder" type="search" maxlength="1024" aria-label="Find monitored source" placeholder="Find monitored source…" autocomplete="off" spellcheck="false" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="connector-source-options">
 <div id="connector-source-options" class="model-options" role="listbox" aria-label="Matching monitored sources" hidden></div>
@@ -326,14 +372,15 @@
 </div>
 <div id="connector-list" role="tabpanel"></div>
 </section>
-<section id="consumers-page" class="dashboard-page" hidden><p class="eyebrow">Automation</p><h2>Consumers</h2>
-<p class="muted">Source policies authorize delivery. Each consumer receives that stream unless you choose a narrower filter. Git and other external consumers pull and acknowledge documents independently of the archive.</p>
-<form id="consumer-create" class="card form-grid consumer-form">
-<h3 class="form-wide">Add subscription</h3>
+<section id="consumers-page" class="dashboard-page" hidden>
+<div class="page-heading"><h2>Consumers</h2></div>
+<form id="consumer-create" class="card form-grid consumer-form" aria-labelledby="consumer-create-title">
+<h3 id="consumer-create-title" class="form-wide">Add subscription</h3>
+<p class="muted form-wide consumer-form-note">Source policies decide what can be forwarded. The subscription filter can narrow that stream.</p>
 <label>Name <input id="consumer-name" required maxlength="64" pattern="[a-z0-9][a-z0-9_-]{0,63}" placeholder="finance-feed"></label>
 <label>Start with <select id="consumer-backfill" aria-label="Start with"><option value="from_now">New documents only</option><option value="current">Include current archived documents</option></select></label>
 <label>Receive <select id="consumer-filter" aria-label="Receive"><option value="all_admitted">All forwarded documents</option><option value="relevant">Relevant documents</option><option value="time_sensitive">Relevant and time-sensitive</option><option value="archived">Archived documents only</option></select></label>
-<label>Maximum queue age (days, optional) <input id="consumer-ttl" type="number" min="0.000011574074074074073" max="365" step="any" placeholder="No expiry"></label>
+<label>Maximum queue age (days) <input id="consumer-ttl" type="number" min="0.000011574074074074073" max="365" step="any" placeholder="No expiry"></label>
 <label class="consumer-check"><input id="consumer-horizon" type="checkbox"> Expire stale time-sensitive posts only</label>
 <div class="toolbar"><button class="primary" type="submit">Create subscription</button></div>
 </form>
@@ -352,11 +399,13 @@
 </form>
 <div id="consumer-audit-results"></div>
 </section>
-<form id="delivery-retention" class="card form-grid consumer-form"><h3 class="form-wide">Private operational retention</h3>
-<label>Transient recovery grace (hours) <input id="transient-grace" type="number" min="0" max="8760" required></label>
-<label>Keep automatically filtered/uncertain posts (days; blank disables expiry) <input id="recovery-ttl" type="number" min="1" max="365"></label>
-<div class="toolbar"><button type="submit">Save retention settings</button></div></form></section>
-<section id="settings-page" class="dashboard-page" hidden><p class="eyebrow">Administration</p><h2>Settings</h2><div id="settings" class="card"></div>
+<form id="delivery-retention" class="card form-grid consumer-form">
+<h3 class="form-wide">Retention settings</h3>
+<label>Keep temporary copies after delivery settles (hours) <input id="transient-grace" type="number" min="0" max="8760" required></label>
+<label>Keep automatically filtered or uncertain posts (days) <input id="recovery-ttl" type="number" min="1" max="365" placeholder="No expiry"></label>
+<div class="toolbar"><button type="submit">Save retention settings</button></div>
+</form></section>
+<section id="settings-page" class="dashboard-page" hidden><h2>Settings</h2>
 <section class="card" aria-labelledby="settings-collections-title">
 <div class="panel-heading"><h3 id="settings-collections-title">Collections</h3>
 <div class="toolbar">
@@ -432,32 +481,49 @@
 <p id="collection-split-status" class="muted collection-split-footer" role="status"></p>
 </dialog>
 
-<div class="settings-grid"><section class="card"><h3>ChatGPT subscription</h3>
+<section class="settings-group" aria-labelledby="settings-browser-preferences">
+<h3 id="settings-browser-preferences">Browser preferences</h3>
+<div class="settings-grid"><section class="card"><h4>ChatGPT subscription</h4>
 <form id="gpt-subscription-form" class="form-grid">
 <label>Plan <select id="gpt-subscription"><option value="plus">Plus</option><option value="pro100">Pro 100</option><option value="pro200">Pro 200</option><option value="pro500">Pro 500</option><option value="other">Other / unknown</option></select></label>
 <label>Estimated weekly credits <input id="gpt-weekly-credits" type="number" min="1" max="1000000000" step="1" placeholder="Unknown"></label>
 <p id="gpt-subscription-hint" class="muted capture-wide"></p>
-<p class="muted capture-wide">Used for token-cost previews across collections in this browser. Estimates only; other ChatGPT and Codex usage also draws on the allowance.</p>
+<p class="muted capture-wide">This estimate sets the allowance used in cost previews. Your ChatGPT and Codex usage draws from the same allowance.</p>
 <div class="toolbar capture-wide"><button type="submit">Save subscription</button></div>
-</form></section><section class="card"><h3>Author signal thresholds</h3>
+</form></section><section class="card"><h4>Author signal thresholds</h4>
 <form id="author-signal-form" class="form-grid">
 <label>High signal (%) <input id="author-high-signal" type="number" min="1" max="100" step="1" required></label>
 <label>High noise (%) <input id="author-high-noise" type="number" min="0" max="99" step="1" required></label>
 <label>Minimum resolved items <input id="author-min-resolved" type="number" min="1" max="1000000" step="1" required></label>
-<p class="muted capture-wide">Applies to author filters across connectors and collections in this browser. Only accepted, discarded and set-aside items count as resolved.</p>
+<p class="muted capture-wide">Author filters count accepted, discarded, and set-aside items as resolved.</p>
 <div class="toolbar capture-wide"><button type="submit">Save thresholds</button></div>
-</form></section><section class="card"><h3>Notifications</h3>
+</form></section><section class="card"><h4>Notifications</h4>
 <label><input id="scheduled-poll-notifications" type="checkbox"> Show scheduled connector poll notifications</label>
-<p class="muted">For debugging in this browser. Poll progress is also available on connector pages.</p>
-</section><section class="card"><h3>Open notes in Obsidian</h3>
-<p class="muted">Optional mapping for this browser and installation. In Obsidian's vault switcher, copy the exact vault ID. If the Docsrc library is inside the vault, enter its path relative to the vault root. Leave the path empty only if the library itself is the vault root.</p>
+<p class="muted">Poll progress is also available on connector pages.</p>
+</section><section class="card"><h4>Open notes in Obsidian</h4>
+<p class="muted">Copy the vault ID from Obsidian’s vault switcher. Enter the library folder relative to that vault, or leave it blank if the library is the vault root.</p>
 <form id="obsidian-routing" class="form-grid">
 <label>Obsidian vault ID <input id="obsidian-vault" maxlength="16" pattern="[0-9a-fA-F]{16}" required placeholder="16-character vault ID" autocomplete="off"></label>
 <label>Library folder within vault <input id="obsidian-prefix" maxlength="1024" placeholder="e.g. Research/Docsrc" autocomplete="off"></label>
-<button class="primary" type="submit">Save Obsidian routing</button>
-<button id="obsidian-clear" type="button" class="quiet">Clear Obsidian routing</button>
+<div class="toolbar"><button class="primary" type="submit">Save Obsidian routing</button>
+<button id="obsidian-clear" type="button" class="quiet">Clear Obsidian routing</button></div>
 </form><p id="obsidian-routing-status" class="muted" role="status"></p></section>
-<section class="card"><h3>Semantic indexing</h3>
+<section id="terminal-reading-preferences" class="card" hidden>
+<h4>Terminal appearance</h4>
+<label>Reading font <select id="terminal-reading-font" aria-describedby="terminal-reading-font-help">
+<option value="theme">Theme default</option>
+<option value="jetbrains-mono">JetBrainsMono</option>
+<option value="plex-sans">IBM Plex Sans</option>
+<option value="plex-mono">IBM Plex Mono</option>
+<option value="bloomberg">Bloomberg Prop Unicode N (local)</option>
+</select></label>
+<p id="terminal-reading-font-help" class="muted">Applies to document previews across Terminal palettes. <span id="terminal-bloomberg-font-help">Uses IBM Plex Sans if the Bloomberg font is unavailable on this device.</span></p>
+</section>
+</div></section>
+<section class="settings-group" aria-labelledby="settings-collection-preferences">
+<h3 id="settings-collection-preferences">Collection preferences</h3>
+<div class="settings-grid">
+<section class="card"><h4>Semantic indexing</h4>
 <form id="semantic-review-mode-form" class="toolbar">
 <label>Review mode <select id="semantic-review-mode">
 <option value="review-new" selected>Review new topics</option>
@@ -465,17 +531,26 @@
 <option value="review-all">Review all assignments</option>
 </select></label><button type="submit">Save review mode</button>
 </form><p class="muted">Applies to future indexing batches.</p></section>
-<section class="card"><h3>Private staging limits</h3><form id="staging-limits" class="form-grid">
+<section class="card"><h4>Private staging limits</h4><form id="staging-limits" class="form-grid">
 <label title="Includes Inbox, Set aside, in-progress candidates and retained delivery copies (not classifier audit entries).">Maximum retained items <input id="max-items" type="number" min="1" max="10000" required disabled></label>
 <label>Maximum bytes <input id="max-bytes" type="number" min="1" max="2147483648" required disabled></label>
 <label>When staging is full <select id="staging-overflow" disabled><option value="oldest-first">Evict oldest inbox candidates (default)</option><option value="reject">Reject new candidates</option></select></label>
-<p class="muted capture-wide">Eviction permanently discards eligible old inbox content when new content needs room. Set-aside items and unfinished operations are protected. Accepted library documents are never affected.</p>
+<p class="muted capture-wide">Eviction permanently discards eligible old inbox items. The library, set-aside items, and unfinished operations are protected.</p>
 <button class="primary" disabled>Save limits</button></form></section>
-<section class="card"><h3>Approved path tags</h3><div id="tag-vocabulary"></div>
+<section class="card"><h4>Approved path tags</h4><div id="tag-vocabulary"></div>
 <form id="tag-form"><label>Tags (one per line) <textarea id="tag-input" rows="3"></textarea></label>
 <label>Change <select id="tag-change"><option value="add">Add</option><option value="remove">Remove</option></select></label>
-<button>Update vocabulary</button></form></section></div>
-<h3>Credentials</h3><p>Issue tokens with the trusted local CLI. Tokens are never displayed here.</p><div id="credentials" class="rows"></div>
+<button>Update vocabulary</button></form></section>
+</div></section>
+<section class="settings-group" aria-labelledby="settings-installation">
+<h3 id="settings-installation">Installation and access</h3>
+<div id="settings" class="card">
+<h4>Installation</h4>
+<div id="installation-access"></div>
+<details class="disclosure installation-details"><summary>Paths and installation ID</summary><div id="installation-paths"></div></details>
+</div>
+<h4>Credentials</h4><p class="muted">Issue tokens with the trusted local CLI.</p><div id="credentials" class="rows"></div>
 </section>
-<section id="operations-page" class="dashboard-page" hidden><p class="eyebrow">Administration</p><h2>Operations</h2><p class="muted">Inspect durable work and recover interrupted operations without acquiring new documents.</p><div id="ops"></div></section>
+</section>
+<section id="operations-page" class="dashboard-page" hidden><h2>Operations</h2><p class="muted">Inspect durable work and recover interrupted operations without acquiring new documents.</p><div id="ops"></div></section>
 </div></div></section></main><script src="/capture.js" defer></script></html>

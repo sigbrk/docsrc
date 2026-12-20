@@ -11,6 +11,7 @@ import re
 import shutil
 import sqlite3
 from typing import Any
+from urllib.parse import quote
 from uuid import uuid4
 
 from .collections import storage_key
@@ -875,8 +876,10 @@ class Library:
         types=tuple(sorted(BROWSER_IMAGES))
         versions=",".join("?" for _ in version_ids)
         formats=",".join("?" for _ in types)
-        for row in self.db.execute(f"""SELECT a.version_id,a.role,a.name,a.sha256
+        for row in self.db.execute(f"""SELECT a.version_id,a.role,a.name,a.sha256,a.path,md.path AS note_path,
+                   s.namespace,v.kind
             FROM artifacts a JOIN versions v ON v.id=a.version_id JOIN documents s ON s.id=v.document_id
+            JOIN artifacts md ON md.version_id=v.id AND md.role='markdown'
             WHERE s.collection=? AND s.visibility='active' AND a.version_id IN ({versions})
               AND a.media_type IN ({formats}) AND a.size BETWEEN 1 AND ?
             ORDER BY a.version_id,a.role,a.name""",
@@ -885,7 +888,12 @@ class Library:
             if key in seen:
                 continue
             seen.add(key)
-            images.setdefault(row["version_id"],[]).append({"role":row["role"],"name":row["name"]})
+            image={"role":row["role"],"name":row["name"]}
+            # Browser X Articles use standard Markdown embeds in the note. Bind
+            # each embed to an owned artifact from this exact accepted version.
+            if row["namespace"]=="browser_snapshot" and row["kind"]=="website" and row["role"]=="media":
+                image["inline_src"]=quote(posixpath.relpath(row["path"],posixpath.dirname(row["note_path"])),safe="/.-_~")
+            images.setdefault(row["version_id"],[]).append(image)
         return images
 
     def read_image(self, actor: Actor, document_id: str, version_id: str, role: str,

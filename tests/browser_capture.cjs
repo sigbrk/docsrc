@@ -310,7 +310,7 @@ async function assertConsumerDeliveryControls(page,cli,root,origin){
   assert.equal((await pull()).event,null);
   await page.evaluate(({source_id,version_id})=>openCapturedDocument(source_id,version_id),saved);
   const card=page.locator('#library-results .library-card[data-source-id="'+saved.source_id+'"]');
-  await card.getByText("Not forwarded",{exact:true}).waitFor();
+  await card.getByText("Not delivered",{exact:true}).waitFor();
   await card.getByRole("button",{name:"Forward",exact:true}).click();
   const dialog=page.getByRole("dialog",{name:"Forward to consumers",exact:true});
   const forward=dialog.getByRole("button",{name:"Forward",exact:true});
@@ -325,7 +325,7 @@ async function assertConsumerDeliveryControls(page,cli,root,origin){
   await dialog.getByRole("checkbox",{name:/Include documents that don’t match/}).check();
   await forward.click();
   await page.locator("#status").getByText("1 queued for delivery.",{exact:true}).waitFor();
-  await card.getByText("Forward queued",{exact:true}).waitFor();
+  await card.getByText("Delivery pending",{exact:true}).waitFor();
   await page.getByRole("button",{name:"Consumers",exact:true}).click();
   const feed=page.locator('#consumer-list>section[data-subscription-id="'+sub.id+'"]');
   const audit=page.getByRole("region",{name:"Consumer audit",exact:true});
@@ -343,7 +343,7 @@ async function assertConsumerDeliveryControls(page,cli,root,origin){
 
   // The earlier search fixture can leave an active Library filter.
   await page.evaluate(({source_id})=>openCapturedDocument(source_id,null),saved);
-  await card.getByText("Forwarded",{exact:true}).waitFor();
+  await card.getByText("Delivered",{exact:true}).waitFor();
   const title=await card.locator(".source-title h3").textContent();
   const mark=card.getByRole("button",{name:"Bookmark "+title,exact:true});
   const unmark=card.getByRole("button",{name:"Remove bookmark "+title,exact:true});
@@ -535,11 +535,22 @@ async function assertArchiveHttpInspector(page,publication){
     assert.ok(await updatedOverview.getAttribute("title"));
     await waitUntil(()=>updatedOverview.textContent().then(text=>/sec ago/.test(text)),"relative timestamp ticks without refreshing the page");
     assert.equal(await page.locator("#overview pre").count(),0);
-    assert.equal(await page.locator("#overview .overview-intake-strip [data-metric]").count(),6);
     assert.equal(await page.locator("#overview .overview-chart").count(),3);
     assert.match(await page.locator("#overview .overview-health").innerText(),/No operational alerts/);
     const intake=page.locator("#overview .overview-chart").first();
+    assert.equal(await intake.locator(".overview-chart-column").count(),0);
+    assert.match(await intake.innerText(),/No activity in the last 24 hours/);
+    assert.equal(await page.locator("#overview .overview-key-metrics").count(),0);
+    const overviewActivityPath="**/collections/reference/overview*";
+    await page.route(overviewActivityPath,async route=>{
+      const response=await route.fetch();
+      const data=await response.json();
+      Object.assign(data.activity.buckets[0],{discovered:1,accepted:1,acknowledged:1,indexed:1});
+      await route.fulfill({response,json:data});
+    });
+    await page.evaluate(()=>overview());
     assert.equal(await intake.locator(".overview-chart-column").count(),24);
+    assert.equal(await page.locator("#overview .overview-key-metrics [data-metric]").count(),4);
     // Changing the period updates all activity series, not current backlog.
     for(const [label,slots] of [["7d",7],["30d",30],["24h",24]]){
       await page.locator("#overview").getByRole("button",{name:label,exact:true}).click();
@@ -549,6 +560,11 @@ async function assertArchiveHttpInspector(page,publication){
     }
     const overviewReliability=page.locator('[data-scroll-key="overview-intake"]');
     await overviewReliability.getByRole("heading",{name:"Collection reliability",exact:true}).waitFor();
+    const breakdown=overviewReliability.locator(".overview-breakdown");
+    assert.equal(await breakdown.locator('[data-metric="classified"]').isHidden(),true);
+    await breakdown.locator("summary").click();
+    await page.evaluate(()=>overview());
+    assert.equal(await breakdown.locator('[data-metric="classified"]').isVisible(),true);
     await overviewReliability.getByRole("button",{name:"7d",exact:true}).click();
     await waitUntil(()=>intake.locator(".overview-chart-column").count().then(n=>n===7),"overview weekly activity");
     await overviewReliability.getByRole("button",{name:"Lifetime",exact:true}).click();
@@ -569,10 +585,89 @@ async function assertArchiveHttpInspector(page,publication){
     assert.equal(await recovery.getAttribute("open"),"");
     assert.equal(await intake.locator('.overview-chart-column[aria-pressed="true"]').getAttribute("data-bucket"),"22");
     await recovery.locator("summary").click();
-    await page.getByLabel("Appearance",{exact:true}).selectOption("dark");
+    await page.unroute(overviewActivityPath);
+    await page.locator("#overview-capture").press("Enter");
+    assert.equal(await page.evaluate(()=>document.activeElement.id),"content");
+    await page.getByRole("link",{name:"Docsrc overview",exact:true}).click();
+    const appearance=page.getByLabel("Appearance",{exact:true});
+    await appearance.selectOption("dark");
     assert.equal(await page.locator("html").getAttribute("data-theme"),"dark");
+    const overviewHeading=page.locator("#overview-page h2");
+    const defaultTypeface=await overviewHeading.evaluate(heading=>getComputedStyle(heading).fontFamily);
+    await appearance.selectOption("terminal");
+    assert.equal(await page.locator("html").getAttribute("data-theme"),"terminal");
+    assert.ok(await page.evaluate(async()=>{
+      const regular=await document.fonts.load('400 14px "JetBrainsMono Nerd Font Mono"',"\uE0B1");
+      const bold=await document.fonts.load('700 14px "JetBrainsMono Nerd Font Mono"');
+      return [...regular,...bold].filter(face=>face.status==="loaded").length===2;
+    }));
+    for(const selector of ["#overview-page h2",".brand-name>span","#overview-capture"]){
+      assert.match(await page.locator(selector).evaluate(element=>getComputedStyle(element).fontFamily),/^"JetBrainsMono Nerd Font Mono"/);
+    }
+    await page.reload();
+    await appearance.waitFor();
+    assert.equal(await appearance.inputValue(),"terminal");
+    assert.equal(await page.locator("html").getAttribute("data-theme"),"terminal");
+    await appearance.selectOption("bloomberg");
+    assert.equal(await page.locator("html").getAttribute("data-terminal-palette"),"bloomberg");
+    assert.match(await overviewHeading.evaluate(heading=>getComputedStyle(heading).fontFamily),/^"Bloomberg Prop Unicode N", "IBM Plex Sans"/);
+    for(const [value,background] of [["solitude","#101315"],["hackerman","#0b0c16"],["ethereal","#060b1e"]]){
+      await appearance.selectOption(value);
+      assert.equal(await page.locator("html").getAttribute("data-theme"),"terminal");
+      assert.equal(await page.locator("html").getAttribute("data-terminal-palette"),value);
+      assert.equal(await page.evaluate(()=>getComputedStyle(document.documentElement).getPropertyValue("--bg").trim()),background);
+    }
+    const reliabilityHeading=page.locator(".overview-reliability .panel-heading h3");
+    assert.equal(await reliabilityHeading.evaluate(heading=>getComputedStyle(heading).textTransform),"uppercase");
+    await page.reload();
+    await appearance.waitFor();
+    assert.equal(await appearance.inputValue(),"ethereal");
+    assert.equal(await page.locator("html").getAttribute("data-theme"),"terminal");
+    assert.equal(await page.locator("html").getAttribute("data-terminal-palette"),"ethereal");
+    await page.getByRole("button",{name:"Settings",exact:true}).click();
+    const readingFont=page.getByRole("combobox",{name:"Reading font",exact:true});
+    assert.equal(await readingFont.inputValue(),"theme");
+    await readingFont.selectOption("plex-sans");
+    await page.reload();
+    await readingFont.waitFor();
+    assert.equal(await readingFont.inputValue(),"plex-sans");
+    assert.equal(await page.locator("html").getAttribute("data-terminal-reading-font"),"plex-sans");
+    assert.ok(await page.evaluate(async()=>{
+      const faces=await document.fonts.load('14px "IBM Plex Sans"');
+      return faces.some(face=>face.status==="loaded");
+    }));
+    await readingFont.selectOption("plex-mono");
+    await page.reload();
+    await readingFont.waitFor();
+    assert.equal(await readingFont.inputValue(),"plex-mono");
+    assert.ok(await page.evaluate(async()=>{
+      const styles=["400","700","italic 400","italic 700"];
+      const faces=await Promise.all(styles.map(style=>document.fonts.load(`${style} 14px "IBM Plex Mono"`)));
+      return faces.every(([face])=>face?.status==="loaded");
+    }));
+    const bloombergFontHelp=page.locator("#terminal-bloomberg-font-help");
+    assert.equal(await bloombergFontHelp.isVisible(),false);
+    await readingFont.selectOption("bloomberg");
+    await appearance.selectOption("tokyo-night");
+    assert.equal(await page.locator("html").getAttribute("data-terminal-reading-font"),"bloomberg");
+    assert.equal(await bloombergFontHelp.isVisible(),true);
+    await appearance.selectOption("dark");
+    assert.equal(await readingFont.isVisible(),false);
+    assert.equal(await page.locator("html").getAttribute("data-terminal-palette"),null);
+    await page.getByRole("link",{name:"Docsrc overview",exact:true}).click();
+    assert.equal(await reliabilityHeading.evaluate(heading=>getComputedStyle(heading).textTransform),"none");
+    assert.equal(await overviewHeading.evaluate(heading=>getComputedStyle(heading).fontFamily),defaultTypeface);
     await page.setViewportSize({width:390,height:844});
     assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth+1));
+    await page.getByRole("button",{name:"All sections",exact:true}).click();
+    await page.locator('#dashboard-nav [data-panel="connectors-page"]').click();
+    assert.equal(await page.locator("#page-label").textContent(),"Connectors");
+    assert.equal(await page.locator("#dashboard-nav").isHidden(),true);
+    assert.equal(await page.evaluate(()=>document.activeElement.textContent),"Source connectors");
+    await page.getByRole("button",{name:"All sections",exact:true}).click();
+    assert.equal(await page.locator('#dashboard-nav [aria-current="page"]').textContent(),"Connectors");
+    await page.keyboard.press("Escape");
+    assert.equal(await page.locator("#dashboard-nav").isHidden(),true);
     await page.setViewportSize({width:1280,height:900});
     assert.equal(await page.locator("#collection-picker").isVisible(),false);
     // Force the client past its renewal deadline, then check renewal with
@@ -580,8 +675,11 @@ async function assertArchiveHttpInspector(page,publication){
     const csrfBefore=await page.evaluate(()=>csrf);
     await page.evaluate(()=>{browserSession.expiresAt=Date.now()-1;});
     await page.getByRole("button",{name:"Settings",exact:true}).click();
-    await page.locator("#settings h3").filter({hasText:"Installation"}).waitFor();
-    assert.equal(await page.locator("#settings dt").filter({hasText:"State directory"}).count(),1);
+    await page.locator("#installation-access dt").filter({hasText:"Authentication"}).waitFor();
+    const stateDirectory=page.locator("#installation-paths dt").filter({hasText:"State directory"});
+    assert.equal(await stateDirectory.isHidden(),true);
+    await page.getByText("Paths and installation ID",{exact:true}).click();
+    await stateDirectory.waitFor();
     assert.equal(await page.evaluate(()=>csrf),csrfBefore);
     assert.equal(await page.locator("#connect").isVisible(),false);
     assert.equal(await page.locator("#reconnect-card").isVisible(),false);
@@ -725,7 +823,7 @@ async function assertArchiveHttpInspector(page,publication){
       assert.equal(await page.locator("#reconnect-card").isVisible(),false);
     }
     await page.getByRole("button",{name:"Settings",exact:true}).click();
-    await page.locator("#settings h3").filter({hasText:"Installation"}).waitFor();
+    await page.locator("#installation-access dt").filter({hasText:"Authentication"}).waitFor();
     await page.locator("#max-items").fill("23");
     await page.locator("#max-bytes").fill("1048576");
     await page.locator("#staging-overflow").selectOption("oldest-first");
@@ -738,6 +836,7 @@ async function assertArchiveHttpInspector(page,publication){
     // not require leaving the dashboard or invoking the local CLI.
     await page.getByRole("button",{name:"Consumers",exact:true}).click();
     const consumerForm=page.locator("#consumer-create");
+    await consumerForm.waitFor({state:"visible"});
     assert.equal(await consumerForm.getByLabel("Receive",{exact:true}).inputValue(),"all_admitted");
     assert.equal(await consumerForm.locator("option").filter({hasText:/\(v[12]\)/}).count(),0);
     await consumerForm.getByLabel("Name",{exact:true}).fill("fixture-feed");
@@ -748,6 +847,7 @@ async function assertArchiveHttpInspector(page,publication){
     await consumerForm.getByRole("button",{name:"Create subscription",exact:true}).click();
     const consumer=page.locator("#consumer-list>section").filter({hasText:"fixture-feed"});
     await consumer.getByRole("button",{name:"Pause",exact:true}).waitFor();
+    assert.equal(await consumerForm.isVisible(),true);
     await consumer.getByText("Delivery settings",{exact:true}).click();
     await consumer.getByLabel("Receive",{exact:true}).selectOption("relevant");
     await consumer.getByRole("button",{name:"Save future delivery settings",exact:true}).click();
@@ -766,7 +866,7 @@ async function assertArchiveHttpInspector(page,publication){
     await consumer.getByRole("button",{name:"Activate",exact:true}).waitFor();
     assert.equal(cli("consumers","list").items.find(x=>x.name==="fixture-feed").state,"paused");
     await page.getByRole("button",{name:"Settings",exact:true}).click();
-    await page.locator("#settings h3").filter({hasText:"Installation"}).waitFor();
+    await page.locator("#installation-access dt").filter({hasText:"Authentication"}).waitFor();
     const tagForm=await page.locator("#tag-form").boundingBox();
     const tagInputBox=await page.locator("#tag-input").boundingBox();
     const tagChangeBox=await page.locator("#tag-change").boundingBox();
@@ -2349,6 +2449,7 @@ async function assertArchiveHttpInspector(page,publication){
     await page.locator("#capture-feedback").getByRole("button",{name:"Open staging",exact:true}).click();
     const staged=page.locator("#results .stage-card").first();
     await staged.locator(".rendered-markdown").filter({hasText:"A staged browser input"}).waitFor();
+    assert.match(await staged.locator(".stage-card-heading h3").textContent(),/A staged browser input/);
     await page.locator("#staging-nav-count").filter({hasText:/^1$/}).waitFor();
     assert.equal(await staged.locator(".rendered-markdown").count(),1);
     assert.equal(await staged.getByRole("button",{name:/Read acquired content/}).count(),0);
@@ -3045,6 +3146,7 @@ async function assertArchiveHttpInspector(page,publication){
     await tagTree.getByRole("button",{name:"Select tag batch-delete-fixture",exact:true}).waitFor({state:"detached"});
     await page.locator("#library-all-tags .library-tag-count").filter({hasText:/^0$/}).waitFor();
     await page.locator('[data-library-tab="sources"]').click();
+    await page.locator("#library-filter-options summary").click();
     await page.locator("#library-source-tag-origin").selectOption("semantic");
     await page.locator("#library-results").filter({hasText:"No matching saved documents."}).waitFor();
     await page.locator("#library-source-tag-origin").selectOption("all");
@@ -3090,6 +3192,8 @@ async function assertArchiveHttpInspector(page,publication){
     assert.equal(await tagTree.getByRole("button",{name:"Select tag updated-batch-fixture",exact:true}).locator(".library-tag-count").textContent(),"1");
     assert.equal(cli("--collection","biology","library","list").length,4);
     await page.locator('[data-library-tab="sources"]').click();
+    const libraryFilters=page.locator("#library-filter-options");
+    if(await libraryFilters.getAttribute("open")===null)await libraryFilters.locator("summary").click();
     await page.locator("#library-tag").fill("");
     await page.locator("#library-keyword").fill("batch");
     await page.locator("#library-filters").getByRole("button",{name:"Search",exact:true}).click();
@@ -3327,7 +3431,9 @@ async function assertArchiveHttpInspector(page,publication){
       await missing.locator("footer").getByRole("button",{name:"Forward",exact:true}).click();
       await missing.waitFor({state:"detached"});
       assert.equal(forwarded,true);
-      assert.equal(await tweet.locator("footer").getByRole("button",{name:"Save & forward",exact:true}).count(),1);
+      await tweet.locator("footer").getByRole("button",{name:"Save & forward",exact:true}).waitFor({state:"visible"});
+      assert.deepEqual((await tweet.locator("footer button").allTextContents()).map(label=>label.trim()),
+        ["Save","Save + media","Forward","Save & forward","Set aside","Discard"]);
       assert.ok(!(await tweet.getByRole("button",{name:"Set aside",exact:true}).getAttribute("class")||"").includes("quiet"));
       assert.equal(await tweet.getByRole("button",{name:"Review "+"a".repeat(32),exact:true}).count(),0);
       await tweet.getByRole("checkbox").check();
@@ -3402,10 +3508,13 @@ async function assertArchiveHttpInspector(page,publication){
       await page.locator('#library-author-options option[value="Fixture Writer"]').waitFor({state:"attached"});
       assert.equal(await page.locator('#library-author-options option[value="Fixture Writer"]').count(),1);
       assert.match(await page.locator('#library-author-options option[value="Fixture Writer"]').textContent(),/Former byline/);
+      await page.locator("#library-filter-options summary").click();
       await page.locator("#library-author").fill("Former byline");
       const aliasRequest=page.waitForRequest(request=>request.url().endsWith("/library/search"));
       await page.locator("#library-filters").getByRole("button",{name:"Search",exact:true}).click();
       assert.deepEqual((await aliasRequest).postDataJSON().author,["Fixture Writer"]);
+      await page.locator("#library-filter-options[open]").waitFor({state:"detached"});
+      await page.locator("#library-filter-options summary").click();
       await page.locator("#library-kind").selectOption("file:.pdf");
       await page.locator("#library-filters").getByRole("button",{name:"Search",exact:true}).click();
       await waitUntil(()=>libraryKinds.some(k=>k?.includes("file:.pdf")),"original file type filter");

@@ -41,8 +41,22 @@ from .address import allowed_peer,authority,listener_address
 
 SESSION_COOKIE="docsrc_session"
 STATIC=Path(__file__).parent/"static"
+STATIC_ASSETS={
+    "/": ("capture.html","text/html; charset=utf-8"),
+    "/ui.css": ("ui.css","text/css; charset=utf-8"),
+    "/capture.css": ("capture.css","text/css; charset=utf-8"),
+    "/capture.js": ("capture.js","text/javascript; charset=utf-8"),
+    "/jetbrainsmono-nerd-font-mono-regular.woff2": ("jetbrainsmono-nerd-font-mono-regular.woff2","font/woff2"),
+    "/jetbrainsmono-nerd-font-mono-bold.woff2": ("jetbrainsmono-nerd-font-mono-bold.woff2","font/woff2"),
+    "/ibm-plex-sans-roman.woff2": ("ibm-plex-sans-roman.woff2","font/woff2"),
+    "/ibm-plex-sans-italic.woff2": ("ibm-plex-sans-italic.woff2","font/woff2"),
+    "/ibm-plex-mono-regular.woff2": ("ibm-plex-mono-regular.woff2","font/woff2"),
+    "/ibm-plex-mono-italic.woff2": ("ibm-plex-mono-italic.woff2","font/woff2"),
+    "/ibm-plex-mono-bold.woff2": ("ibm-plex-mono-bold.woff2","font/woff2"),
+    "/ibm-plex-mono-bold-italic.woff2": ("ibm-plex-mono-bold-italic.woff2","font/woff2"),
+}
 HEX=r"[0-9a-f]{32}"
-CSP="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+CSP="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; connect-src 'self'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
 
 
 class HttpError(Exception):
@@ -312,7 +326,7 @@ def snapshot_route(method,path):
     if route is None:
         return False
     if method=="GET":
-        return (route in {"/","/ui.css","/capture.css","/capture.js","/api/v2/research/capabilities"} or route in _METADATA_GET
+        return (route in STATIC_ASSETS or route=="/api/v2/research/capabilities" or route in _METADATA_GET
             or bool(re.fullmatch(r"/api/v2/library/"+HEX+r"/versions(?:/"+HEX+r"/(?:preview|body-preview|image))?",route))
             or bool(re.fullmatch(r"/api/v2/staging/"+HEX+r"(?:/preview|/image)?",route))
             or bool(re.fullmatch(r"/api/v2/connectors/errors/"+HEX,route))
@@ -648,12 +662,10 @@ class Handler(BaseHTTPRequestHandler):
         post=self.command=="POST"
         app=self.app
         lib=app.library
-        if not post and path in {"/","/ui.css","/capture.css","/capture.js"}:
+        if not post and path in STATIC_ASSETS:
             if parsed.query:
                 raise HttpError(404,"unknown resource")
-            name="capture.html" if path=="/" else path[1:]
-            media={"capture.html":"text/html; charset=utf-8","capture.css":"text/css; charset=utf-8","ui.css":"text/css; charset=utf-8",
-                   "capture.js":"text/javascript; charset=utf-8"}[name]
+            name,media=STATIC_ASSETS[path]
             self._send(200,(STATIC/name).read_bytes(),media)
             return
         if path=="/api/v2/access" and not post:
@@ -1290,19 +1302,11 @@ class Handler(BaseHTTPRequestHandler):
             if m.dashboard_previews:
                 if m.limit>25:
                     raise ValueError("dashboard preview page exceeds budget")
-                from .semantic import body_preview
-                from .markdown_preview import markdown_nodes
-                def preview(data: bytes, kind: str) -> dict:
-                    body=body_preview(data)
-                    return {"nodes":markdown_nodes(body["text"],tweet=kind=="tweet"),"truncated":body["truncated"]}
+                from .markdown_preview import library_preview
+                preview=library_preview
             result=Catalog(lib).search(actor,Selection(tuple(m.author),tuple(m.tags),tuple(m.kind),m.since,m.until,tuple(m.topics)),collection,
                                                query=m.query,limit=m.limit,offset=m.offset,dashboard_preview=preview,tag_origin=m.tag_origin,
                                                monitored_source=m.monitored_source,bookmarked=m.bookmarked)
-            if m.dashboard_previews:
-                rows=[row for row in result["items"] if "preview" in row]
-                images=lib.saved_images(actor,collection,tuple(row["version_id"] for row in rows))
-                for row in rows:
-                    row["preview"]["images"]=images.get(row["version_id"],[])
             self._json(200,result)
             return
         match=re.fullmatch(r"/api/v2/library/("+HEX+r")/bookmark",path)
@@ -1351,12 +1355,11 @@ class Handler(BaseHTTPRequestHandler):
             elif match[3]=="preview":
                 # Preserve the existing raw-text API; render the verified
                 # note body for current and historical Library disclosures.
-                from .semantic import body_preview
-                from .markdown_preview import markdown_nodes
-                value=body_preview(data)
+                from .markdown_preview import library_preview
                 images=lib.saved_images(actor,collection,(match[2],)).get(match[2],[])
+                value=library_preview(data,"tweet" if tweet else "",images)
                 self._json(200,{"text":data[:65536].decode("utf-8","ignore"),"truncated":len(data)>65536,
-                                "nodes":markdown_nodes(value["text"],tweet=tweet),"body_truncated":value["truncated"],"images":images})
+                                "nodes":value["nodes"],"body_truncated":value["truncated"],"images":value["images"]})
             else:
                 self._send(200,data,"text/plain; charset=utf-8",{"Content-Disposition":'attachment; filename="document.md"'})
             return

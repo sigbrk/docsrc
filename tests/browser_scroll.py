@@ -466,6 +466,7 @@ with sync_playwright() as pw:
     assert "The model itself returned uncertain" in page.locator("#results .stage-card").nth(1).locator(".assessment-dimension").nth(1).get_attribute("title")
     assert page.locator("#staging-capacity").inner_text()=="Retained for 14 days"
     assert page.locator("#bulk").is_hidden()
+    page.locator("#stage-filter-options:not([open]) summary").click()
     page.locator("#classifier-audit-days").select_option("1")
     page.wait_for_function("auditRequests.at(-1).includes('days=1')")
     page.locator("#classifier-audit-outcome").select_option("saved_and_delivered")
@@ -605,6 +606,8 @@ with sync_playwright() as pw:
     assert page.locator("#stage-match-count").inner_text()=="31 matching results"
     assert "51 / 100 retained items (31 Inbox · 13 set aside · 7 delivery copies)" in page.locator("#staging-capacity").inner_text()
     assert "sort=confidence_asc" in page.evaluate("stagePageRequests.at(-1)")
+    if page.locator("#stage-filter-options:not([open])").count():
+        page.locator("#stage-filter-options summary").click()
     page.locator("#stage-sort").select_option("relevance_desc")
     page.wait_for_function("stagePageRequests.at(-1).includes('sort=relevance_desc') && !stageListBusy")
     assert page.locator("#results .stage-card").first.get_attribute("data-candidate")==format(30,"032x")
@@ -737,6 +740,7 @@ with sync_playwright() as pw:
       await list(0,true);
     }""")
     staging.locator("#results .stage-card").first.get_by_role("button",name="Forward",exact=True).wait_for()
+    staging.locator("#stage-filter-options:not([open]) summary").click()
     assert staging.locator("#stage-author").get_attribute("list")=="stage-author-options"
     assert staging.locator("#stage-author-options option").count()==3
     staging.locator("#stage-author").fill("@fixturea")

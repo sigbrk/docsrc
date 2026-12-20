@@ -1047,6 +1047,13 @@ serve(state,0,authentication="required")
         assets=self.owner_call("GET",base+"/artifacts")["items"]
         media=next(asset for asset in assets if asset["role"]=="media")
         self.assertEqual(self.owner_call("GET",base+"/image?"+urlencode(dict(role="media",name=media["name"]))),PNG)
+        preview=self.owner_call("GET",base+"/preview")
+        self.assertEqual(preview["images"],[{"role":"media","name":media["name"]}])
+        inline_image=["p",[["img",[],{"image":0,"alt":"Article image"}]]]
+        self.assertIn(inline_image,preview["nodes"])
+        cards=self.owner_call("POST","/api/v2/library/search",{"dashboard_previews":True})["items"]
+        article_card=next(card for card in cards if card["version_id"]==row["version_id"])
+        self.assertIn(inline_image,article_card["preview"]["nodes"])
         stage={**item,"handling_intent":"stage","snapshot":{**item["snapshot"],
                "content":item["snapshot"]["content"]+"\nMore article text."}}
         staged=self.capture_call(envelope(items=[stage],sensitivity="public"))
@@ -1054,6 +1061,10 @@ serve(state,0,authentication="required")
         restricted={**item,"acquisition_policy":"none","metadata":{**item["metadata"],"title":"Restricted article"},
                     "snapshot":{**item["snapshot"],"content":item["snapshot"]["content"]+"\nRestricted copy."}}
         self.capture_call(envelope(items=[restricted],sensitivity="restricted"))
+        linked=next(r for r in self.owner_call("GET","/api/v2/library")["items"] if r["metadata"]["title"]=="Restricted article")
+        linked_preview=self.owner_call("GET",f"/api/v2/library/{linked['source_id']}/versions/{linked['version_id']}/preview")
+        self.assertEqual(linked_preview["images"],[])
+        self.assertIn("View image on X",json.dumps(linked_preview["nodes"]))
         self.assertEqual((self.state/"fixture-image-requests").read_text(),"image\nimage\n")
         direct={**restricted,"locator":"https://x.com/i/article/137","profile_hint":"article",
                 "metadata":{"title":"Direct X Article","article_id":"137"}}
