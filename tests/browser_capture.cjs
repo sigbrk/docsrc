@@ -17,6 +17,24 @@ async function waitUntil(check, description, timeout=30000) {
   throw Error("Timed out: "+description);
 }
 
+async function openQueueFilters(page,prefix) {
+  const trigger=page.locator(`#${prefix}-filter-toggle`);
+  const layout=()=>trigger.evaluate(button=>{
+    const row=button.parentElement, origin=row.getBoundingClientRect();
+    return [...row.querySelectorAll("input, :scope > button")].map(control=>{
+      const {x,y,width,height}=control.getBoundingClientRect();
+      return [x-origin.x,y-origin.y,width,height];
+    });
+  });
+  const closed=await layout();
+  await trigger.click();
+  await page.locator(`#${prefix}-filter-options`).waitFor({state:"visible"});
+  assert.deepEqual(await layout(),closed);
+  assert.equal(closed[0][1],closed[2][1]);
+  assert.equal(closed[0][3],closed[2][3]);
+  return trigger;
+}
+
 async function assertIndependentStagingActions(page) {
   const first="a".repeat(32),second="b".repeat(32);
   const staging="**/collections/reference/staging";
@@ -49,6 +67,7 @@ async function assertIndependentStagingActions(page) {
     await page.getByRole("button",{name:"Staging",exact:true}).click();
     const row=id=>page.locator('.stage-card[data-candidate="'+id+'"]');
     await row(second).getByRole("button",{name:"Acquire content",exact:true}).waitFor();
+    await (await openQueueFilters(page,"stage")).click();
     await page.locator("#stage-classify").click();
     await waitUntil(()=>started,"classifier request is in flight");
     assert.equal(await row(first).locator("footer").evaluate(el=>el.inert),true);
@@ -673,8 +692,15 @@ async function assertArchiveHttpInspector(page,publication){
     assert.equal(await reliabilityHeading.evaluate(heading=>getComputedStyle(heading).textTransform),"none");
     assert.equal(await overviewHeading.evaluate(heading=>getComputedStyle(heading).fontFamily),defaultTypeface);
     await page.setViewportSize({width:390,height:844});
+    const mobileControls=page.locator("#mobile-workspace-controls #workspace-controls");
+    await mobileControls.waitFor({state:"attached"});
+    assert.equal(await page.locator("#page-label").isHidden(),true);
+    assert.equal(await mobileControls.isHidden(),true);
     assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth+1));
     await page.getByRole("button",{name:"All sections",exact:true}).click();
+    assert.equal(await mobileControls.getByText("Manage collections",{exact:true}).isVisible(),true);
+    assert.equal(await mobileControls.locator("#current-collection").isVisible(),true);
+    assert.equal(await appearance.isVisible(),true);
     await page.locator('#dashboard-nav [data-panel="connectors-page"]').click();
     assert.equal(await page.locator("#page-label").textContent(),"Connectors");
     assert.equal(await page.locator("#dashboard-nav").isHidden(),true);
@@ -3174,7 +3200,7 @@ async function assertArchiveHttpInspector(page,publication){
     await tagTree.getByRole("button",{name:"Select tag batch-delete-fixture",exact:true}).waitFor({state:"detached"});
     await page.locator("#library-all-tags .library-tag-count").filter({hasText:/^0$/}).waitFor();
     await page.locator('[data-library-tab="sources"]').click();
-    await page.locator("#library-filter-options summary").click();
+    await page.locator("#library-filter-toggle").click();
     await page.locator("#library-source-tag-origin").selectOption("semantic");
     await page.locator("#library-results").filter({hasText:"No matching saved documents."}).waitFor();
     await page.locator("#library-source-tag-origin").selectOption("all");
@@ -3221,7 +3247,7 @@ async function assertArchiveHttpInspector(page,publication){
     assert.equal(cli("--collection","biology","library","list").length,4);
     await page.locator('[data-library-tab="sources"]').click();
     const libraryFilters=page.locator("#library-filter-options");
-    if(await libraryFilters.getAttribute("open")===null)await libraryFilters.locator("summary").click();
+    if(await libraryFilters.isHidden())await page.locator("#library-filter-toggle").click();
     await page.locator("#library-tag").fill("");
     await page.locator("#library-keyword").fill("batch");
     await page.locator("#library-filters").getByRole("button",{name:"Search",exact:true}).click();
@@ -3536,20 +3562,23 @@ async function assertArchiveHttpInspector(page,publication){
       await page.locator('#library-author-options option[value="Fixture Writer"]').waitFor({state:"attached"});
       assert.equal(await page.locator('#library-author-options option[value="Fixture Writer"]').count(),1);
       assert.match(await page.locator('#library-author-options option[value="Fixture Writer"]').textContent(),/Former byline/);
-      await page.locator("#library-filter-options summary").click();
+      await openQueueFilters(page,"library");
       await page.locator("#library-author").fill("Former byline");
       const aliasRequest=page.waitForRequest(request=>request.url().endsWith("/library/search"));
       await page.locator("#library-filters").getByRole("button",{name:"Search",exact:true}).click();
       assert.deepEqual((await aliasRequest).postDataJSON().author,["Fixture Writer"]);
-      await page.locator("#library-filter-options[open]").waitFor({state:"detached"});
-      await page.locator("#library-filter-options summary").click();
+      await page.locator("#library-filter-options").waitFor({state:"hidden"});
+      await page.locator("#library-filter-toggle").click();
       await page.locator("#library-kind").selectOption("file:.pdf");
       await page.locator("#library-filters").getByRole("button",{name:"Search",exact:true}).click();
       await waitUntil(()=>libraryKinds.some(k=>k?.includes("file:.pdf")),"original file type filter");
       await page.locator('#library-tag-options option[value="economics/credit"]').waitFor({state:"attached"});
-      await page.getByRole("button",{name:"Withdrawn documents",exact:true}).click();
-      await page.getByRole("button",{name:"Back to library",exact:true}).waitFor();
-      await page.getByRole("button",{name:"Back to library",exact:true}).click();
+      const withdrawn=page.getByRole("group",{name:"Library views"}).getByRole("button",{name:"Withdrawn",exact:true});
+      await withdrawn.click();
+      assert.equal(await withdrawn.getAttribute("aria-pressed"),"true");
+      assert.equal(await page.locator("#library-filters").isHidden(),true);
+      assert.equal(new URLSearchParams(new URL(page.url()).hash.slice(1)).get("library"),"withdrawn");
+      await page.getByRole("button",{name:"Documents",exact:true}).click();
       await inline.waitFor();
       await page.evaluate(({source,version})=>openCapturedDocument(source,version),{source:savedSource,version:earlierVersion});
       const historical=page.locator('#library-results>section[data-version-id="'+earlierVersion+'"]');

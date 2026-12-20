@@ -1608,7 +1608,10 @@ async function connected(session) {
     const requestedPage=route.get("page"),requestedTab=route.get("index");
     if(document.querySelectorAll(".dashboard-page").length&&[...document.querySelectorAll(".dashboard-page")].some(p=>p.id===requestedPage))activePage=requestedPage;
     if([...document.querySelectorAll("[data-index-view]")].some(p=>p.id===requestedTab))activeIndexTab=requestedTab;
-    if(["tags","bookmarks"].includes(route.get("library")))activeLibraryTab=route.get("library");
+    if(activePage==="library-page"){
+      const view=route.get("library");
+      activeLibraryTab=["tags","bookmarks","withdrawn"].includes(view)?view:"sources";
+    }
     if(activePage==="library-page"&&activeLibraryTab==="sources")setMonitoredScope("library",readMonitoredScope(route));
     if(activePage==="staging-page")setMonitoredScope("stage",readMonitoredScope(route));
     if(activePage==="staging-page"){
@@ -1627,6 +1630,7 @@ async function connected(session) {
   }
   else {
     for(const p of document.querySelectorAll(".dashboard-page"))p.hidden=true;
+    field("section-picker").setAttribute("aria-expanded","true");
     field("status").textContent="Choose a collection to continue.";
   }
 }
@@ -1700,7 +1704,9 @@ async function showPage(page,{focus=true,captureInput=false}={}) {
 }
 for(const b of document.querySelectorAll("[data-panel]"))b.onclick=report(()=>showPage(b.dataset.panel));
 for(const b of document.querySelectorAll("[data-shortcut]"))b.onclick=report(()=>showPage(b.dataset.shortcut));
-DardaUI.bindSectionPicker(field("section-picker"));
+DardaUI.bindSectionPicker(field("section-picker"),{
+  controls:field("workspace-controls"),mobileHost:field("mobile-workspace-controls"),
+});
 field("skip-dashboard").onclick=event=>{
   event.preventDefault();field("dashboard-content").focus();
 };
@@ -5507,11 +5513,11 @@ function appliedQueueFilters(prefix,values){
 function selectedOption(id,value=field(id).value){
   return [...field(id).options].find(option=>option.value===value)?.textContent||humanLabel(value.replace(/^file:/,""));
 }
-function closeQueueFilters(prefix){
-  const details=field(prefix+"-filter-options");
-  if(details.contains(document.activeElement))details.querySelector("summary").focus({preventScroll:true});
-  details.open=false;
-}
+const queueFilterDisclosure={
+  stage:DardaUI.bindDisclosure(field("stage-filter-toggle"),field("stage-filter-options")),
+  library:DardaUI.bindDisclosure(field("library-filter-toggle"),field("library-filter-options")),
+};
+function closeQueueFilters(prefix){queueFilterDisclosure[prefix](false);}
 function syncStagePagination(){
   const sentinel=field("stage-sentinel"),status=field("stage-pagination-status");
   sentinel.hidden=stageNext===null;
@@ -7116,7 +7122,7 @@ function contentDisclosure(parent,label,path,initial=null){
 }
 const MAX_LIBRARY_SELECTION=100;
 const librarySelection=new Map();
-let libraryRows=[],libraryLoadEpoch=0,libraryLoading=false,libraryBatchBusy=false,libraryFilterSignature="",libraryWithdrawn=false;
+let libraryRows=[],libraryLoadEpoch=0,libraryLoading=false,libraryBatchBusy=false,libraryFilterSignature="";
 let libraryApplied=null,libraryPaginationFailed=false;
 function closeLibraryAction(){
   const dialog=field("library-action-dialog");
@@ -7164,7 +7170,7 @@ function syncLibrarySelectionContent(){
   const visible=libraryRows.filter(row=>!undoPending("library:"+row.source_id));
   const selectedHere=visible.filter(row=>librarySelection.has(row.source_id)).length;
   const all=visible.length>0&&selectedHere===visible.length;
-  field("library-bulk").hidden=libraryTagSelecting||libraryWithdrawn||(!libraryRows.length&&!n);
+  field("library-bulk").hidden=libraryTagSelecting||activeLibraryTab==="withdrawn"||(!libraryRows.length&&!n);
   const master=field("library-select-page");
   master.checked=all;master.indeterminate=selectedHere>0&&!all;
   master.disabled=locked||!visible.length;
@@ -7179,8 +7185,6 @@ function syncLibrarySelectionContent(){
     box.closest("section").classList.toggle("library-selected",box.checked);
   }
   for(const control of field("library-results").querySelectorAll(".library-card-action"))control.disabled=locked;
-  field("show-withdrawn").disabled=libraryBatchBusy;
-  field("show-withdrawn").textContent=libraryWithdrawn?"Back to library":"Withdrawn documents";
   for(const el of field("library-filters").querySelectorAll("input,select,button"))el.disabled=libraryBatchBusy;
   const tagLocked=libraryBatchBusy;
   field("library-tag-controls").disabled=tagLocked;
@@ -7436,8 +7440,7 @@ function syncLibraryTabs(){
   field("library-layout").dataset.selecting=String(libraryTagSelecting);
   field("library-tag-browser").hidden=!tags;
   field("library-tag-context").hidden=!tags;
-  field("library-filters").hidden=!documents||libraryWithdrawn;
-  field("show-withdrawn").hidden=!documents;
+  field("library-filters").hidden=!documents;
   for(const b of document.querySelectorAll("[data-library-tab]"))
     b.setAttribute("aria-pressed",String(b.dataset.libraryTab===activeLibraryTab));
 }
@@ -7545,6 +7548,7 @@ async function showLibraryTab(tab){
   if(tab===activeLibraryTab)return;
   if(libraryBatchBusy)throw Error("Finish the library operation first.");
   resetTagSelection();activeLibraryTab=tab;setMonitoredScope("library",null);rememberNavigation();syncLibraryTabs();clearLibraryRowsForTagNavigation();
+  field("library-match-count").textContent="";
   await library();
 }
 for(const b of document.querySelectorAll("[data-library-tab]"))b.onclick=report(()=>showLibraryTab(b.dataset.libraryTab));
@@ -7639,7 +7643,7 @@ function resetLibraryPagination(){
 function syncLibraryPagination(){return preserveViewport(()=>syncLibraryPaginationContent());}
 function syncLibraryPaginationContent(){
   const sentinel=field("library-sentinel"),status=field("library-pagination-status");
-  sentinel.hidden=activePage!=="library-page"||libraryWithdrawn||libraryNext===null;
+  sentinel.hidden=activePage!=="library-page"||libraryNext===null;
   if(sentinel.hidden)return;
   status.replaceChildren();
   if(libraryLoading)status.textContent="Loading more documents…";
@@ -7649,7 +7653,7 @@ function syncLibraryPaginationContent(){
   }
 }
 async function loadMoreLibrary(){
-  if(activePage!=="library-page"||libraryWithdrawn||libraryLoading||libraryBatchBusy||libraryTagSelecting||
+  if(activePage!=="library-page"||libraryLoading||libraryBatchBusy||libraryTagSelecting||
       libraryNext===null||!libraryApplied||libraryPaginationFailed||sessionSuspended)return;
   try{await library(libraryNext,true,false);}
   catch{libraryPaginationFailed=true;syncLibraryPagination();}
@@ -7722,8 +7726,12 @@ async function refreshSearchSuggestions(prefix,collection){
 }
 async function library(offset=0,keepSelection=false,refreshTags=true) {
   if(libraryBatchBusy)throw Error("Finish the library operation first.");
+  if(activeLibraryTab==="withdrawn"){
+    if(!offset)await loadWithdrawnLibrary();
+    return;
+  }
   const appendPage=offset>0;
-  if(appendPage&&(libraryLoading||libraryWithdrawn||offset!==libraryNext||!libraryApplied))return;
+  if(appendPage&&(libraryLoading||offset!==libraryNext||!libraryApplied))return;
   const mode=activeLibraryTab,tagMode=mode==="tags",bookmarkMode=mode==="bookmarks",
     origin=appendPage?libraryApplied.origin:tagMode?libraryTagOrigin():bookmarkMode?"all":field("library-source-tag-origin").value;
   const author=appendPage||tagMode||bookmarkMode?"":searchAuthor("library-author");
@@ -7740,8 +7748,8 @@ async function library(offset=0,keepSelection=false,refreshTags=true) {
   const scope=origin==="all"?"":origin==="manual"?"Manual tags · ":"Semantic tags · ";
   field("library-tag-context").textContent=scope+(librarySelectedTag?librarySelectedTag+" · includes child tags":origin==="all"?"All saved documents":"All documents with these tags");
   if(!appendPage){
-    if(!keepSelection||signature!==libraryFilterSignature||libraryWithdrawn)librarySelection.clear();
-    resetLibraryPagination();libraryFilterSignature=signature;libraryWithdrawn=false;
+    if(!keepSelection||signature!==libraryFilterSignature)librarySelection.clear();
+    resetLibraryPagination();libraryFilterSignature=signature;
   }
   syncLibraryTabs();
   libraryLoading=true;syncLibrarySelection();syncLibraryPagination();
@@ -7888,15 +7896,14 @@ field("library-clear-filters").onclick=report(()=>{
   resetLibraryFilters();closeQueueFilters("library");rememberNavigation();
   return library();
 });
-field("show-withdrawn").onclick=report(async()=>{
-  if(libraryBatchBusy)return;
-  if(libraryWithdrawn){await library();return;}
+async function loadWithdrawnLibrary(){
   const epoch=++libraryLoadEpoch,collection=selectedCollection;
+  syncLibraryTabs();
+  libraryRows=[];librarySelection.clear();
   libraryLoading=true;resetLibraryPagination();syncLibrarySelection();
   try{
     const data=await call("/api/v2/library/withdrawn");
     if(epoch!==libraryLoadEpoch||collection!==selectedCollection||activePage!=="library-page")return;
-    libraryWithdrawn=true;libraryRows=[];librarySelection.clear();syncLibraryTabs();
     const panel=field("library-results");closeLibraryAction();panel.replaceChildren();matchCount("library-match-count",data.items.length);
     for(const item of data.items){
       const row=append(panel,"section",item.source_id+" · withdrawn");row.dataset.sourceId=item.source_id;
@@ -7907,7 +7914,7 @@ field("show-withdrawn").onclick=report(async()=>{
   }finally{
     if(epoch===libraryLoadEpoch){libraryLoading=false;syncLibrarySelection();syncLibraryPagination();}
   }
-});
+}
 async function deletionPlan(record){
   if(librarySelectionLocked()||activePage!=="library-page")return;
   const base="/api/v2/library/"+record.source_id,collection=selectedCollection;
@@ -9993,7 +10000,7 @@ field("stage-source-clear").onclick=report(()=>{
 });
 async function visitSourceDocuments(item,page){
   if(page==="library-page"){
-    activeLibraryTab="sources";libraryWithdrawn=false;
+    activeLibraryTab="sources";
     resetLibraryFilters();
     setMonitoredScope("library",{id:item.id,name:sourceDisplayName(item)});
   }else{

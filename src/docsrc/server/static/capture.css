@@ -62,10 +62,17 @@
 #status .notice-link{min-height:0;padding:3px 6px;border:1px solid var(--border-strong);background:transparent;color:var(--accent);font:inherit;text-align:left;text-decoration:underline;text-underline-offset:3px}
 #status .notice-link:hover{color:var(--accent-hover)}
 #dismiss-status,.operation-notice>button{background:transparent;border:1px solid var(--border-strong);color:var(--muted);padding:0 5px;min-height:24px;font-size:20px}
-.overview-grid,.research-grid,.review-layout,.settings-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;margin:16px 0;align-items:start}
+.overview-grid,.research-grid,.review-layout{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;margin:16px 0;align-items:start}
 .overview-grid>.card,.research-grid>.card,.review-layout>.card{margin:0;height:100%}
 .settings-grid{margin:10px 0 0}
-.settings-group{margin-top:24px}
+.settings-wide,.settings-grid:not(:has(#terminal-reading-preferences:not([hidden])))>.settings-notifications{grid-column:1/-1}
+.settings-grid .form-grid{gap:12px 14px}
+.settings-grid .form-grid>:is(p,.toolbar){margin:0}
+.settings-grid .form-grid>button,#tag-form>button{justify-self:start}
+.settings-grid .form-grid>label :is(input,select){width:100%;min-block-size:2.875rem}
+.settings-grid form+p{margin-top:8px}
+.settings-group{margin-top:24px;container-type:inline-size}
+@container(max-width:600px){.settings-grid{grid-template-columns:minmax(0,1fr)}}
 .settings-group>h3{margin-bottom:10px}
 .settings-group>h4{margin-top:16px}
 .settings-grid p,.consumer-form-note{max-inline-size:68ch;text-wrap:pretty}
@@ -236,21 +243,19 @@ button.connector-error-control:hover,button.connector-error-control:focus-visibl
 @media(max-width:1100px){.build-grid,.review-layout{grid-template-columns:1fr}}
 @media(max-width:780px){
   #content{scroll-margin-top:12px}
-  .workspace-controls :is(.collection-chip,#collection-picker){max-width:min(46vw,260px);justify-self:end}
-  .overview-grid,.research-grid,.review-layout,.settings-grid{grid-template-columns:1fr}
-  .collection-menu form{right:auto;left:0}
+  .mobile-workspace-controls :is(.collection-chip,#collection-picker){max-width:100%}
+  .mobile-workspace-controls .collection-menu[open]{flex-basis:100%}
+  .mobile-workspace-controls .collection-menu form{position:static;width:100%;margin-top:8px;box-shadow:none}
+  .overview-grid,.research-grid,.review-layout{grid-template-columns:1fr}
 }
 @media(max-width:480px){
   #index-config,#research-form,.capture-form,#tag-form{grid-template-columns:1fr}
-  .collection-menu form{position:static;width:100%;box-shadow:none}
   .review-list .review-document{padding:15px}
   #settings .detail-list{grid-template-columns:minmax(0,1fr)}
 }
 
 #capture label:has(#capture-note){grid-column:1/-1}
 #capture label:has(#capture-note) textarea{min-height:72px}
-#semantic-review-mode-form{align-items:end}
-#semantic-review-mode-form label{flex:1;flex-direction:column;align-items:stretch}
 .review-tag-group{min-width:0;padding:12px 14px;border:1px solid var(--border);border-radius:9px;background:var(--surface-2)}
 .review-tag-heading{display:flex;align-items:center;gap:8px}
 .review-tag-heading h5{margin:0;font-size:13px;font-weight:650}
@@ -488,7 +493,7 @@ button.connector-error-control:hover,button.connector-error-control:focus-visibl
 
 /* Active library selection uses the same compact controls as staging. */
 .library-bulk{position:sticky;top:65px;z-index:2;background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:10px 12px;margin:12px 0}
-.library-bulk #library-selected-count{flex:1}
+.library-bulk #library-selected-count{flex:1 0 auto;max-inline-size:100%}
 .library-card-heading{display:grid;grid-template-columns:24px minmax(0,1fr) auto;align-items:start;gap:10px}
 .library-card-heading h3{margin:0 0 8px;min-width:0}
 .document-quick-actions{display:flex;align-items:center;gap:6px}

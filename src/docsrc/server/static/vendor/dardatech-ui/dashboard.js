@@ -72,7 +72,18 @@
     applyTheme();
   }
 
-  function bindSectionPicker(picker) {
+  function bindSectionPicker(picker, {controls, mobileHost} = {}) {
+    if (controls && mobileHost) {
+      const placeholder = controls.ownerDocument.createComment("desktop workspace controls");
+      controls.before(placeholder);
+      const compact = picker.ownerDocument.defaultView.matchMedia("(max-width:780px)");
+      function placeControls() {
+        if (compact.matches) mobileHost.append(controls);
+        else placeholder.after(controls);
+      }
+      compact.addEventListener("change", placeControls);
+      placeControls();
+    }
     const expanded = () => picker.getAttribute("aria-expanded") === "true";
     picker.addEventListener("click", () => picker.setAttribute("aria-expanded", String(!expanded())));
     picker.closest(".sidebar").addEventListener("keydown", event => {
@@ -82,6 +93,16 @@
         picker.focus();
       }
     });
+  }
+
+  function bindDisclosure(button, panel) {
+    function setExpanded(expanded) {
+      if (!expanded && panel.contains(panel.ownerDocument.activeElement)) button.focus({preventScroll:true});
+      button.setAttribute("aria-expanded", String(expanded));
+      panel.hidden = !expanded;
+    }
+    button.addEventListener("click", () => setExpanded(panel.hidden));
+    return setExpanded;
   }
 
   function closeDialogs(scope = document) {
@@ -151,5 +172,5 @@
     return row;
   }
 
-  window.DardaUI = Object.freeze({mountAppearance, bindSectionPicker, openDialog, closeDialogs, createMeter, updateMeter});
+  window.DardaUI = Object.freeze({mountAppearance, bindSectionPicker, bindDisclosure, openDialog, closeDialogs, createMeter, updateMeter});
 })();
