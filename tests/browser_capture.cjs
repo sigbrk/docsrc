@@ -544,14 +544,22 @@ async function assertArchiveHttpInspector(page,publication){
     await appearance.waitFor();
     assert.equal(await appearance.inputValue(),"terminal");
     assert.equal(await page.locator("html").getAttribute("data-theme"),"terminal");
-    await appearance.selectOption("everforest");
+    for(const [value,background] of [["solitude","#101315"],["hackerman","#0b0c16"],["ethereal","#060b1e"]]){
+      await appearance.selectOption(value);
+      assert.equal(await page.locator("html").getAttribute("data-theme"),"terminal");
+      assert.equal(await page.locator("html").getAttribute("data-terminal-palette"),value);
+      assert.equal(await page.evaluate(()=>getComputedStyle(document.documentElement).getPropertyValue("--bg").trim()),background);
+    }
+    const reliabilityHeading=page.locator(".overview-reliability .panel-heading h3");
+    assert.equal(await reliabilityHeading.evaluate(heading=>getComputedStyle(heading).textTransform),"uppercase");
     await page.reload();
     await appearance.waitFor();
-    assert.equal(await appearance.inputValue(),"everforest");
+    assert.equal(await appearance.inputValue(),"ethereal");
     assert.equal(await page.locator("html").getAttribute("data-theme"),"terminal");
-    assert.equal(await page.locator("html").getAttribute("data-terminal-palette"),"everforest");
+    assert.equal(await page.locator("html").getAttribute("data-terminal-palette"),"ethereal");
     await appearance.selectOption("dark");
     assert.equal(await page.locator("html").getAttribute("data-terminal-palette"),null);
+    assert.equal(await reliabilityHeading.evaluate(heading=>getComputedStyle(heading).textTransform),"none");
     assert.equal(await overviewHeading.evaluate(heading=>getComputedStyle(heading).fontFamily),defaultTypeface);
     await page.setViewportSize({width:390,height:844});
     assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth+1));
