@@ -8,6 +8,16 @@ const build=(d,c=rich)=>envelope(d,c,id,now);
 test('HTTPS, exact port/path and explicit local HTTP consent',()=>{assert.equal(baseUrl('https://example.org:8443/sink/',false),'https://example.org:8443/sink');assert.equal(permissionPattern('https://example.org:8443/sink'),'https://example.org/*');assert.equal(baseUrl('http://127.0.0.1:8765',true),'http://127.0.0.1:8765');for(const u of ['http://example.org','http://127.0.0.1','https://u:p@example.org','https://example.org?x=y','https://example.org/#x','https://example.org/a/../b','https://example.org/a/%2f'])assert.throws(()=>baseUrl(u,false));assert.throws(()=>dashboardUrl('https://example.org','//evil.org'));assert.throws(()=>dashboardUrl('https://example.org','/capture?token=x'));assert.equal(dashboardUrl('https://example.org:8443/sink','/capture'),'https://example.org:8443/capture');});
 test('Unsafe source URL refused; known valid identity retained',()=>{for(const u of ['file:///tmp/foo','about:config','blob:https://example.org/id','https://user:pw@example.org','http://127.0.0.1/x','https://10.0.0.2/x','https://server.local','https://example.org/private/a','https://example.org/?access_token=x','https://example.org/?X-Amz-Signature=x','https://example.org/#token=x','https://example.org/?%74oken=x','https://example.org/patients/123'])assert.throws(()=>locator(u),u);assert.equal(locator('https://www.youtube.com/watch?v=abcdefghijk'),'https://www.youtube.com/watch?v=abcdefghijk');assert.deepEqual(recognize('https://x.com/a/status/42'),{profile:'tweet',id:'42'});assert.equal(recognize('https://x.com/home').profile,'community');assert.deepEqual(recognize('https://youtu.be/abcdefghijk'),{profile:'youtube',id:'abcdefghijk'});assert.equal(recognize('https://example.org/doc.pdf').profile,'pdf');});
 test('URL-only retrieval and explicit bookmark are different',()=>{const u=build(draft());assert.equal(u.items[0].acquisition_policy,'server_if_allowed');assert.equal(u.items[0].capture_intent,'link_only');assert.ok(!('snapshot' in u.items[0]));const b=build(draft({mode:'bookmark',acquisition:'none'}));assert.equal(b.items[0].acquisition_policy,'none');assert.throws(()=>build(draft({mode:'url',acquisition:'none'})));});
+test('YouTube audio fallback attaches only to a supported public video retrieval',()=>{
+    const video=draft({sensitivity:'public',observation:locatorObservation('https://youtu.be/abcdefghijk')});
+    const caps={...rich,youtubeAudioFallback:true};
+    const fallback={...video,youtubeAudioFallback:true};
+    assert.equal(build(fallback,caps).items[0].youtube_audio_fallback,true);
+    assert.equal(build(video,caps).items[0].youtube_audio_fallback,undefined);
+    assert.throws(()=>build(fallback),/public YouTube URL capture/);
+    assert.throws(()=>build({...fallback,sensitivity:'restricted'},caps),/public YouTube URL capture/);
+    assert.throws(()=>build({...fallback,observation:draft().observation},caps),/public YouTube URL capture/);
+});
 test('Captions bind an explicit language to a public X post on a capable server',()=>{
     const post=draft({mode:'auto',sensitivity:'public',observation:locatorObservation('https://x.com/test/status/42')});
     const captioned={...post,tweetCaptionLanguage:'pt-BR'};

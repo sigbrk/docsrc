@@ -9,8 +9,8 @@ export async function checkPermissions(base: string) { const p = await browser.p
     fail('Server host permission is missing or revoked. Reconnect in settings.'); }
 export const ROUTES = { capabilities: '/api/v2/capabilities', captures: '/api/v2/captures', captureLookup: '/api/v2/capture-lookup' } as const;
 const CAPTURE_ERRORS=new Set(['already_saved_for_staging','capture_rejected','capture_state_conflict','capture_id_conflict','capture_destination_changed']);
-// Allow the existing server-side X media batch window before asking for reconciliation.
-const X_ARTICLE_MEDIA_WAIT_MS = 120_000;
+// Give media acquisition time to settle before offering receipt reconciliation.
+const MEDIA_CAPTURE_WAIT_MS = 120_000;
 export async function request(options: Options, token: string, path: string, body?: string, binding?: string,
                               timeout = path === ROUTES.captureLookup ? 4000 : 20000): Promise<{
     status: number;
@@ -99,8 +99,9 @@ export async function send(options: Options, token: string, body: string, dest: 
     const id = uuid(capture.capture_id);
     const item = capture.items?.[0];
     const archivesArticleImages = item?.snapshot?.extractor === 'x_article_dom' && item.acquisition_policy === 'server_if_allowed';
+    const retrievesYoutube = item?.profile_hint === 'youtube' && item.acquisition_policy === 'server_if_allowed';
     const r = await request(options, token, ROUTES.captures, body, undefined,
-        archivesArticleImages ? X_ARTICLE_MEDIA_WAIT_MS : undefined);
+        archivesArticleImages || retrievesYoutube ? MEDIA_CAPTURE_WAIT_MS : undefined);
     if (r.status !== 202) throw new ApiError('No durable HTTP 202 receipt; reconcile before retry.');
     return receipt(r.data,dest,id,id);
 }

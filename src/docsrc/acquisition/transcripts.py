@@ -301,9 +301,12 @@ def _youtube_audio(request: AcquisitionRequest, metadata: dict) -> DocumentPacke
     duration = metadata.get("duration")
     if isinstance(duration, (int, float)) and duration > MAX_AUDIO_SECONDS:
         raise CoreError("YouTube audio exceeds the decoded duration budget")
-    require("mlx_whisper", "Install mlx-whisper for local YouTube audio fallback.")
-    require("ffmpeg", "Install FFmpeg for local YouTube audio fallback.")
-    require("ffprobe", "Install FFmpeg for local YouTube audio fallback.")
+    try:
+        require("mlx_whisper", "Install mlx-whisper for local YouTube audio fallback.")
+        require("ffmpeg", "Install FFmpeg for local YouTube audio fallback.")
+        require("ffprobe", "Install FFmpeg for local YouTube audio fallback.")
+    except CoreError as exc:
+        raise YouTubeAcquisitionError(str(exc)) from exc
     # Provision only after the absence of a matching track is established.
     local_model(request.transcription_model)
     with tempfile.TemporaryDirectory(prefix="docsrc-youtube-audio-") as folder, conversion_budget(900):

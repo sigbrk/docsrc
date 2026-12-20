@@ -2,7 +2,7 @@ import { monitorProfile } from './author-profile.js';
 import { captureLocator, recognize, xArticleId, utf8Cut, validateObservation, LIMITS, type Observation, type Target, type Mode, type Snapshot, type Bounds } from './contracts.js';
 /* Self-contained function: Firefox serializes it into an isolated content world.
    No imports, network access, HTML serialization, cloned DOM, or remote libraries. */
-export function readPage(expectedUrl: string, mode: 'metadata' | 'selection' | 'page', profile: string, sourceId: string, limit: number, allowPrivate = true) {
+export function readPage(expectedUrl: string, mode: 'metadata' | 'selection' | 'page' | 'auto', profile: string, sourceId: string, limit: number, allowPrivate = true) {
     if (location.href !== expectedUrl || window.top !== window)
         return { error: 'The selected page navigated or is not a top-level frame.' };
     const title = document.title.slice(0, 512);
@@ -112,16 +112,20 @@ export function readPage(expectedUrl: string, mode: 'metadata' | 'selection' | '
     const postLink = focal && focalLink(focal);
     const byline = (postLink?.pathname || location.pathname).match(/^\/([A-Za-z0-9_]{1,15})\/(?:status|article)\//)?.[1];
     const published = postLink?.querySelector('time')?.dateTime;
-    const privateSignals = !!document.querySelector('input[type="password"]') &&
-        !articleBodies.length && !Array.from(document.querySelectorAll('article')).some(visible);
+    const protectedPost = !!focal && Array.from(focal.querySelectorAll('[data-testid="User-Name"] [data-testid="icon-lock"]'))
+        .some(lock => lock.closest(tweet) === focal && !lock.closest(embedded) && !!lock.parentElement && visible(lock.parentElement));
+    const privateSignals = protectedPost || (!!document.querySelector('input[type="password"]') &&
+        !articleBodies.length && !Array.from(document.querySelectorAll('article')).some(visible));
     const meta = { url: location.href, title: articleTitle?.slice(0,512) || title, language, privateSignals,
         xArticle, observed_at: new Date().toISOString(),
-        ...(xBody && byline && byline !== 'i' ? { author: '@'+byline } : {}),
-        ...(xBody && published && Number.isFinite(Date.parse(published)) ? { published } : {}) };
-    if (mode === 'page' && privateSignals && !allowPrivate)
+        ...((postLink || xBody) && byline && byline !== 'i' ? { author: '@'+byline } : {}),
+        ...(published && Number.isFinite(Date.parse(published)) ? { published } : {}) };
+    if ((mode === 'page' || mode === 'auto') && privateSignals && !allowPrivate)
         return { ...meta, error: 'Potentially private page. Auto extraction is disabled; choose Restricted under Capture options.' };
     const enc = new TextEncoder();
-    if (mode === 'metadata') {
+    // Recheck the live reader at save time. An X Article can open on the same
+    // status URL. For an ordinary post, collect only the matched focal text for fallback.
+    if (mode === 'metadata' || mode === 'auto' && !xArticle && ['youtube', 'pdf'].includes(profile)) {
         const selection = getSelection();
         const channel = profile === 'youtube' ? document.querySelector('#owner ytd-channel-name a, #upload-info ytd-channel-name a') : null;
         return { ...meta, selectionAvailable: !!selection && !selection.isCollapsed,
@@ -390,16 +394,16 @@ export async function extract(target: Target, mode: Mode, sensitivity: string, l
     if (tab.incognito || !tab.url || await tabLocator(tab) !== target.url)
         throw Error('Selected tab navigated or closed. Reopen capture.');
     if (monitorProfile(target.url)) throw Error('Open Docsrc on the author profile to monitor it, or open an individual post to capture it.');
-    const base = locatorObservation(target.url, target.title);
+    const base = locatorObservation(target.url, target.title, target.privateSignals === true);
     const selected = mode === 'selection';
     const profile = base.profile_hint;
     const directArticle = !!xArticleId(target.url);
-    const metadataOnly = mode === 'auto' && (profile === 'youtube' || profile === 'pdf');
     if (mode === 'auto' && sensitivity !== 'public')
         throw Error('Unknown/restricted auto capture is disabled. Choose explicit preview or URL mode.');
     let r;
     try {
-        const results = await browser.scripting.executeScript({ target: { tabId: target.tabId, frameIds: [0] }, func: readPage, args: [tab.url, metadataOnly ? 'metadata' : selected ? 'selection' : 'page', profile, base.metadata.source_id || '', selected ? limits.selection : limits.snapshot, mode !== 'auto'], world: 'ISOLATED' });
+        const readMode = mode === 'auto' ? 'auto' : selected ? 'selection' : 'page';
+        const results = await browser.scripting.executeScript({ target: { tabId: target.tabId, frameIds: [0] }, func: readPage, args: [tab.url, readMode, profile, base.metadata.source_id || '', selected ? limits.selection : limits.snapshot, mode !== 'auto'], world: 'ISOLATED' });
         if (results.length !== 1 || results[0]?.frameId !== 0 || !results[0].result)
             throw Error();
         r = results[0].result;
@@ -422,7 +426,7 @@ export async function extract(target: Target, mode: Mode, sensitivity: string, l
     if (!selected && (directArticle || target.xArticle) && r.xArticle !== 'ready')
         throw Error('The X Article body is unavailable. Open the full article before capturing it.');
     const meta = { ...base.metadata, ...(r.title ? { title: utf8Cut(r.title, limits.title) } : {}), ...(r.language ? { language: r.language } : {}), ...('author' in r && r.author ? { author: utf8Cut(r.author, 128) } : {}), ...(r.published ? {published_at: r.published} : {}) };
-    const obs: Observation = { ...base, metadata: meta, observed_at: r.observed_at, privateSignals: r.privateSignals, warnings: [] };
+    const obs: Observation = { ...base, metadata: meta, observed_at: r.observed_at, privateSignals: base.privateSignals || r.privateSignals, warnings: [] };
     if ('text' in r && typeof r.text === 'string') {
         const article = !selected && r.xArticle === 'ready';
         obs.snapshot = { scope: r.scope as Snapshot['scope'], format: article ? 'markdown' : 'text', content: r.text,

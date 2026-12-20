@@ -1003,6 +1003,30 @@ serve(state,0,authentication="required")
         self.assertNotIn("label",created["definition"])
         self.assertEqual(self.owner_call("GET","/api/v2/connectors")["items"][0]["last_attempt"],None)
 
+    def test_browser_youtube_audio_fallback_is_scoped_to_public_video_lookup(self):
+        from docsrc.server.capture import Capture, _prepare
+
+        url="https://youtu.be/abcdefghijk"
+        item={"item_id":"1","kind":"web_capture","locator":url,"capture_intent":"link_only",
+              "acquisition_policy":"server_if_allowed","profile_hint":"youtube","youtube_audio_fallback":True}
+        received=datetime.now(timezone.utc).isoformat()
+
+        def prepare(value, sensitivity="public"):
+            model=Capture.model_validate(envelope(items=[value],sensitivity=sensitivity))
+            return _prepare(model,LOCAL_OWNER,received_at=received)[0].input
+
+        request=prepare(item)
+        self.assertTrue(request.youtube_audio_fallback)
+        self.assertEqual(request.locator,url)
+        self.assertEqual(json.loads(request.observation_assets[0].data)["locator"],url)
+        self.assertFalse(prepare({k:v for k,v in item.items() if k!="youtube_audio_fallback"}).youtube_audio_fallback)
+        with self.assertRaisesRegex(ValueError,"public YouTube video"):
+            prepare(item,"restricted")
+        with self.assertRaisesRegex(ValueError,"public YouTube video"):
+            prepare({**item,"locator":"https://example.org/article","profile_hint":"article"})
+        with self.assertRaisesRegex(ValueError,"public YouTube video"):
+            prepare({**item,"capture_intent":"bookmark","acquisition_policy":"none"})
+
     def test_x_article_capture_saves_visible_body_and_images_instead_of_native_teaser(self):
         from docsrc.core.models import DocumentIdentity, DocumentMetadata, DocumentPacket, Provenance
         url="https://x.com/fixture/status/42"
@@ -2183,6 +2207,82 @@ serve(state,0,authentication="required")
                 self.assertEqual(submit(lib,actor,raw)["items"][0]["retrieval_state"],"failed")
             self.assertEqual(Staging(lib).show(LOCAL_OWNER,manual.candidate_id)["retrieval"],"unacquired")
             self.assertEqual(lib.list(LOCAL_OWNER),[])
+
+    def test_x_post_capture_falls_back_without_replacing_or_caching_as_native(self):
+        from docsrc.acquisition.tweet_fetch import LiveTweetFetcher
+        from docsrc.server.capture import acquire_pending_capture, capture_status
+
+        def value(status_id, handling="retain"):
+            return envelope(sensitivity="public",items=[{
+                "item_id":"1","locator":f"https://x.com/example/status/{status_id}","profile_hint":"tweet",
+                "capture_intent":"auto","acquisition_policy":"server_if_allowed","tweet_snapshot_fallback":True,
+                "handling_intent":handling,"metadata":{"status_id":status_id,"title":"Visible fixture post"},
+                "snapshot":{"scope":"visible_post","format":"text","extractor":"bounded_semantic_dom",
+                            "extractor_version":"1","content":"Browser focal text"},
+            }])
+
+        def native(status_id, *texts):
+            return {"url":f"https://x.com/example/status/{status_id}","author_screen_name":"example",
+                    "tweet_text":texts[0],"thread_texts":texts}
+
+        with open_installation(self.state) as (installation,db):
+            lib=Library(installation,db)
+            actor=Credentials(db).authenticate(self.capture["token"]).actor
+
+            def capture(body):
+                return submit(lib,actor,json.dumps(body).encode())["items"][0]
+
+            first=value("42")
+            with patch.object(LiveTweetFetcher,"fx_data",side_effect=ValueError("fixture unavailable")) as fx, \
+                 patch.object(LiveTweetFetcher,"oembed_data",side_effect=ValueError("fixture unavailable")) as oembed:
+                visible=capture(first)
+                self.assertEqual((visible["reference_state"],visible["accepted_scope"],visible["coverage"],
+                                  visible["retrieval_state"]),("partially_saved","visible_post_fallback","partial","failed"))
+                self.assertEqual(capture(first),visible)
+                fx.assert_called_once()
+                oembed.assert_called_once()
+                row=lib.list(actor)[0]
+                self.assertEqual(row["namespace"],"browser_snapshot")
+                self.assertEqual(row["metadata"]["source_url"],first["items"][0]["locator"])
+                self.assertIn("Browser focal text",lib._path(row["markdown_path"]).read_text())
+                stage=value("43","stage")
+                self.assertEqual(capture(stage)["retrieval_state"],"requested")
+                self.assertTrue(acquire_pending_capture(lib))
+                staged=capture_status(lib,actor,stage["capture_id"],"reference")["items"][0]
+                self.assertEqual((staged["reference_state"],staged["accepted_scope"]),("staged","visible_post_fallback"))
+                forward=capture(value("44","forward"))
+                self.assertEqual((forward["delivery_state"],forward["accepted_scope"]),("waiting","visible_post_fallback"))
+                self.assertEqual(len(lib.list(actor)),1)
+
+            with patch.object(LiveTweetFetcher,"fx_data",return_value=native("42","Native focal text","Native author reply")) as fx:
+                def url_only():
+                    body=value("42")
+                    item=body["items"][0]
+                    item["capture_intent"]="link_only"
+                    del item["tweet_snapshot_fallback"],item["snapshot"]
+                    return body
+
+                thread=capture(url_only())
+                self.assertEqual((thread["reference_state"],thread["accepted_scope"]),("saved","retrieved"))
+                self.assertNotEqual(thread["source_version_id"],visible["source_version_id"])
+                self.assertEqual(capture(url_only())["source_version_id"],thread["source_version_id"])
+                fx.assert_called_once()
+                row=next(r for r in lib.list(actor) if r["namespace"]=="tweet_status")
+                markdown=lib._path(row["markdown_path"]).read_text()
+                self.assertIn("Native author reply",markdown)
+                self.assertNotIn("Browser focal text",markdown)
+
+            with patch.object(LiveTweetFetcher,"fx_data",side_effect=ValueError("fixture unavailable")), \
+                 patch.object(LiveTweetFetcher,"oembed_data",return_value=native("45","Native oEmbed result")):
+                self.assertEqual(capture(value("45"))["accepted_scope"],"retrieved")
+
+            with patch("docsrc.acquisition.dispatch.tweet",side_effect=CoreError("fixture processing failure")):
+                with self.assertRaisesRegex(CoreError,"fixture processing failure"):
+                    capture(value("46"))
+            invalid=value("47")
+            invalid["items"][0]["snapshot"]["scope"]="article_extract"
+            with self.assertRaisesRegex(ValueError,"matched visible post"):
+                capture(invalid)
 
     def test_restart_stale_descriptor_and_session_expiry(self):
         self.start()

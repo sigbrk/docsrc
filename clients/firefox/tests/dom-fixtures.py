@@ -38,11 +38,16 @@ with sync_playwright() as pw:
     r=run('page',expected='https://example.org/wrong');assert 'error' in r;count+=1
     page.evaluate("""() => {const f=document.createElement('input');f.type='password';document.body.appendChild(f)}""");assert 'visible' in run('page',allow_private=False)['text'];assert not run('page')['privateSignals'];count+=1
     page.set_content('<article><div class="available-content"><div class="body markup"><p>Newsletter first paragraph.</p><p>Second paragraph.</p></div></div></article><article>Recommendation</article><div role="dialog"><input type="password"></div><div data-testid="paywall">Subscribe</div><div contenteditable="true">Unsent comment</div>')
-    result = run('page', allow_private=False)
+    result = run('auto', allow_private=False)
     assert result['text'] == 'Newsletter first paragraph.\n\nSecond paragraph.' and not result['privateSignals'], result
     count += 1
     page.goto('https://x.com/example/status/42');r=run('page','tweet','42');assert r['scope']=='visible_post' and r['text']=='Correct focal post 42.';assert 'quoted_posts_replies_thread_media_omitted' in r['warnings'];count+=1
+    result=run('auto','tweet','42');assert result['scope']=='visible_post' and result['text']=='Correct focal post 42.';count+=1
     assert 'error' in run('page','tweet','100');count+=1
+    page.set_content('''<article data-testid="tweet"><a href="/example/status/42"><time>Now</time></a>
+      <div data-testid="User-Name">Example <svg data-testid="icon-lock"></svg></div>
+      <div data-testid="tweetText">Text from a protected account.</div></article>''')
+    result=run('auto','tweet','42',allow_private=False);assert result['privateSignals'] and 'text' not in result;count+=1
     page.set_content('''<article data-testid="tweet">
       <a href="https://x.com/example/status/42"><time>Nov 1</time></a>
       <div data-testid="tweetText"><div data-testid="longformRichTextComponent">
@@ -103,7 +108,7 @@ with sync_playwright() as pw:
     for url, profile in (('https://x.com/alex/status/42', 'tweet'), ('https://x.com/alex/article/42', 'article')):
         page.goto(url)
         meta=run('metadata',profile,'42')
-        result=run('page',profile,'42')
+        result=run('auto',profile,'42')
         assert meta['xArticle']=='ready' and meta['title']=='A visible X Article' and meta['author']=='@alex', meta
         body=result['text']
         assert result['scope']=='article_extract' and result['format']=='markdown'
@@ -132,6 +137,7 @@ with sync_playwright() as pw:
     page.evaluate("""() => document.querySelector('[data-article-part="body"]').remove()""")
     result=run('page','tweet','42')
     assert result['xArticle']=='open_required' and 'error' in result and 'text' not in result;count+=1
-    page.set_content((fixtures/'video.html').read_text());r=run('metadata','youtube','abcdefghijk');assert 'text' not in r and r['author']=='Example channel';assert 'error' in run('page','youtube','abcdefghijk');count+=1
+    page.set_content((fixtures/'video.html').read_text());r=run('auto','youtube','abcdefghijk');assert 'text' not in r and r['author']=='Example channel';assert 'error' in run('page','youtube','abcdefghijk');count+=1
+    page.set_content('<main><input type="password"></main>');r=run('auto',allow_private=False);assert 'error' in r and r['privateSignals'] and 'text' not in r;count+=1
     browser.close()
 print(f'{count} offline DOM fixture checks passed in Chromium (not Firefox).')

@@ -98,7 +98,9 @@ export type Capabilities = {
     tweetCaptions?: boolean;
     xArticleCapture?: boolean;
     xArticleImages?: boolean;
+    tweetSnapshotFallback?: boolean;
     captureUserContext?: boolean;
+    youtubeAudioFallback?: boolean;
 };
 export type CaptureMatch = { saved: boolean; forwarding: 'none' | 'waiting' | 'queued' | 'forwarded' };
 export type Draft = {
@@ -115,6 +117,8 @@ export type Draft = {
     tweetMedia?: 'all' | 'none';
     tweetCaptionLanguage?: string;
     articleImages?: Record<string, string>;
+    tweetSnapshotFallback?: boolean;
+    youtubeAudioFallback?: boolean;
     confirmed: boolean;
 };
 export type Envelope = {
@@ -364,7 +368,8 @@ export function richCapabilities(v: unknown): Capabilities {
         captureTags: o.capture_tags === true, captureLookup: o.capture_lookup === true,
         authorMonitoring: o.author_monitoring === true && authentication === 'trusted', tweetCaptions: o.tweet_captions === true,
         xArticleCapture: o.x_article_capture === true, xArticleImages: o.x_article_images === true,
-        captureUserContext: o.capture_user_context === true };
+        captureUserContext: o.capture_user_context === true, youtubeAudioFallback: o.youtube_audio_fallback === true,
+        tweetSnapshotFallback: o.tweet_snapshot_fallback === true };
 }
 export function retrievalAvailable(target: Destination, raw?: string): boolean {
     if (!target.acquisition.includes('server_if_allowed') || !raw || monitorProfile(raw)) return false;
@@ -490,6 +495,13 @@ export function envelope(input: unknown, caps: Capabilities, captureId: string, 
             !/^[A-Za-z0-9+/]+={0,2}$/.test(data))) fail('Invalid X Article image data.');
         if (images.length) item.x_article_images = Object.fromEntries(images);
     }
+    if (d.tweetSnapshotFallback !== undefined) {
+        if (d.tweetSnapshotFallback !== true || !caps.tweetSnapshotFallback || mode !== 'auto' ||
+            sensitivity !== 'public' || acquisition !== 'server_if_allowed' || obs.profile_hint !== 'tweet' ||
+            !source_id || obs.snapshot?.scope !== 'visible_post' || obs.snapshot.format !== 'text' ||
+            obs.snapshot.extractor !== 'bounded_semantic_dom') fail('Fallback requires a matched visible post and public X retrieval.');
+        item.tweet_snapshot_fallback = true;
+    }
     if (d.tweetCaptionLanguage !== undefined) {
         if (!caps.tweetCaptions || !target.mechanisms?.includes('public_focal_post'))
             fail('Video captions are unavailable on this server.');
@@ -499,6 +511,12 @@ export function envelope(input: unknown, caps: Capabilities, captureId: string, 
         if (!/^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$/.test(language))
             fail('Enter a caption language code such as en or pt-BR.');
         item.tweet_caption_language = language;
+    }
+    if (d.youtubeAudioFallback !== undefined) {
+        if (d.youtubeAudioFallback !== true || !caps.youtubeAudioFallback || obs.profile_hint !== 'youtube' ||
+            mode !== 'url' || sensitivity !== 'public' || acquisition !== 'server_if_allowed')
+            fail('Audio fallback requires a supported public YouTube URL capture.');
+        item.youtube_audio_fallback = true;
     }
     if (!target.assessment || (confidence === 'unassessed' && !rationale))
         delete item.user_assessment;
