@@ -1,5 +1,6 @@
 /* Docsrc controls scroll restoration across asynchronous dashboard updates. */
 :root{overflow-anchor:none}
+#app{--dashboard-inset-top:max(var(--dashboard-header-height,0px),env(safe-area-inset-top,0px))}
 :root[data-theme="terminal"] :is(.job-identifier,.consumer-copy-value,#collection-split-command,#collection-split-send){font-family:var(--terminal-font)}
 :root[data-theme="terminal"] .connector-activity-totals{font-weight:400}
 :root[data-theme="terminal"] :is(
@@ -33,7 +34,7 @@
 .collection-menu form{position:absolute;right:0;top:calc(100% + 8px);width:300px;max-width:calc(100vw - 32px);background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:16px;box-shadow:0 8px 30px #0002;z-index:30}
 .collection-menu label{display:flex;flex-direction:column;align-items:stretch;width:100%}
 #notification-dock{
-  --notification-top:calc(max(var(--top-height),var(--notification-header-bottom,0px)) + 12px);
+  --notification-top:calc(max(var(--dashboard-inset-top),var(--notification-header-bottom,0px)) + 12px);
   position:fixed;top:var(--notification-top);right:12px;width:max-content;max-width:min(360px,calc(100vw - 24px));
   max-height:calc(100dvh - var(--notification-top) - max(12px,env(safe-area-inset-bottom,0px)));
   z-index:51;display:flex;flex-direction:column;gap:8px;pointer-events:none;overflow-wrap:anywhere;
@@ -492,7 +493,7 @@ button.connector-error-control:hover,button.connector-error-control:focus-visibl
 .model-option-empty{margin:0;padding:9px;color:var(--muted);font-size:13px}
 
 /* Active library selection uses the same compact controls as staging. */
-.library-bulk{position:sticky;top:65px;z-index:2;background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:10px 12px;margin:12px 0}
+.library-bulk{position:sticky;top:var(--dashboard-inset-top);z-index:2;background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:10px 12px;margin:12px 0}
 .library-bulk #library-selected-count{flex:1 0 auto;max-inline-size:100%}
 .library-card-heading{display:grid;grid-template-columns:24px minmax(0,1fr) auto;align-items:start;gap:10px}
 .library-card-heading h3{margin:0 0 8px;min-width:0}
@@ -570,7 +571,7 @@ button.connector-error-control:hover,button.connector-error-control:focus-visibl
 #library-reindex-dialog{width:min(580px,calc(100% - 32px))}
 
 /* One source card, with only task-specific dialogs when needed. */
-.library-card{scroll-margin-top:calc(var(--top-height) + 20px)}
+.library-card{scroll-margin-top:calc(var(--dashboard-inset-top) + var(--library-bulk-height,0px) + 12px)}
 .library-source-body{min-width:0;margin:14px 0}
 .source-card-footer{display:flex;align-items:center;flex-wrap:wrap;gap:8px 12px;width:100%;padding-top:12px;border-top:1px solid var(--border)}
 .source-card-footer button{margin:0}

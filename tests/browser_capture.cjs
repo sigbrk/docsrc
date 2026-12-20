@@ -103,6 +103,8 @@ async function assertNotificationDock(page) {
       for(let i=0;i<4;i++)progressNotice("dock-"+i,"Fixture operation "+i,{value:2,total:3,detail:"Processing the retained sources."});
     });
     const cards=dock.locator(".operation-notice:not([hidden])");
+    if(size.width<780)assert.ok(await dock.evaluate(el=>Math.abs(el.getBoundingClientRect().top-12)<1),
+      "Mobile notifications sit at the top of the viewport");
     assert.ok(await dock.evaluate(el=>{
       const rect=el.getBoundingClientRect(),header=document.querySelector(".topbar");
       const headerClear=getComputedStyle(header).position!=="sticky"||rect.top>=header.getBoundingClientRect().bottom;
@@ -118,6 +120,8 @@ async function assertNotificationDock(page) {
     });
     const more=dock.getByRole("button",{name:"More notifications",exact:true});
     await more.waitFor();
+    if(size.width<780)assert.ok(await dock.evaluate(el=>Math.abs(el.getBoundingClientRect().top-12)<1),
+      "Mobile notifications stay at the top when the document scrolls");
     assert.equal(await scroll.getAttribute("tabindex"),"0");
     const pageScroll=await page.evaluate(()=>window.scrollY);
     const message=cards.first().getByText("Processing the retained sources.",{exact:true});
@@ -3545,6 +3549,15 @@ async function assertArchiveHttpInspector(page,publication){
       const beforeHeight=await long.boundingBox();
       await long.getByRole("button",{name:"Expand",exact:true}).click();
       assert.ok((await long.boundingBox()).height>beforeHeight.height*2);
+      await page.setViewportSize({width:390,height:740});
+      try{
+        const bulk=page.getByRole("group",{name:"Library batch selection"});
+        for(const offset of [240,640]){
+          await long.evaluate((el,offset)=>window.scrollTo(0,el.getBoundingClientRect().top+window.scrollY+offset),offset);
+          assert.ok(await bulk.evaluate(el=>Math.abs(el.getBoundingClientRect().top)<1),
+            "The Library batch toolbar stays at the top on mobile");
+        }
+      }finally{await page.setViewportSize(desktop);}
       await long.evaluate(el=>window.scrollTo(0,el.getBoundingClientRect().top+window.scrollY+900));
       const collapse=long.getByRole("button",{name:"Collapse",exact:true});
       const box=await collapse.boundingBox();

@@ -188,10 +188,12 @@ function viewportKey(el){
 function visibleViewportTop(){
   const bar=document.querySelector(".topbar");
   let top=Math.max(0,bar?.getBoundingClientRect().bottom||0);
-  if(activePage==="connectors-page"||activePage==="index-page"){
-    const navigation=field(activePage==="connectors-page"?"connector-navigation":"index-navigation");
+  const navigationId={"connectors-page":"connector-navigation","index-page":"index-navigation","library-page":"library-bulk"}[activePage];
+  if(navigationId){
+    const navigation=field(navigationId);
     const rect=navigation.getBoundingClientRect();
-    if(!navigation.hidden&&rect.height>0&&rect.top<=top+1)top=Math.max(top,rect.bottom);
+    const inset=Math.max(top,parseFloat(getComputedStyle(navigation).top)||0);
+    if(!navigation.hidden&&rect.height>0&&rect.top<=inset+1)top=Math.max(top,rect.bottom);
   }
   return top+8;
 }
@@ -2977,10 +2979,11 @@ field("connector-tabs").onkeydown=event=>{
     field("connector-tab-"+kinds[next]).focus({preventScroll:true});
   })(event);
 };
-// Keep jump targets and viewport anchoring below the actual sticky navigation,
-// including a wrapped tab row on narrow screens.
-const connectorNavigationResize=new ResizeObserver(()=>{
+// Account for sticky controls that wrap or disappear as the viewport changes.
+const dashboardNavigationResize=new ResizeObserver(()=>{
   const top=getComputedStyle(dashboardTopbar).position==="sticky"?dashboardTopbar.offsetHeight:0;
+  field("app").style.setProperty("--dashboard-header-height",top+"px");
+  field("library-page").style.setProperty("--library-bulk-height",field("library-bulk").offsetHeight+"px");
   alignNotificationDock();
   for(const [pageId,navId] of [["connectors-page","connector-navigation"],["index-page","index-navigation"]]){
     const page=field(pageId),nav=field(navId);
@@ -2988,10 +2991,8 @@ const connectorNavigationResize=new ResizeObserver(()=>{
     page.style.setProperty("--connector-nav-height",nav.offsetHeight+"px");
   }
 });
-connectorNavigationResize.observe(field("connector-navigation"));
-connectorNavigationResize.observe(field("index-navigation"));
-connectorNavigationResize.observe(dashboardTopbar);
-connectorNavigationResize.observe(field("lan-warning"));
+for(const node of [dashboardTopbar,field("connector-navigation"),field("index-navigation"),field("library-bulk"),field("lan-warning")])
+  dashboardNavigationResize.observe(node);
 
 function updateConnectorCreate(){
   const create=field("connector-new");
