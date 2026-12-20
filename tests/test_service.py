@@ -1003,6 +1003,30 @@ serve(state,0,authentication="required")
         self.assertNotIn("label",created["definition"])
         self.assertEqual(self.owner_call("GET","/api/v2/connectors")["items"][0]["last_attempt"],None)
 
+    def test_browser_youtube_audio_fallback_is_scoped_to_public_video_lookup(self):
+        from docsrc.server.capture import Capture, _prepare
+
+        url="https://youtu.be/abcdefghijk"
+        item={"item_id":"1","kind":"web_capture","locator":url,"capture_intent":"link_only",
+              "acquisition_policy":"server_if_allowed","profile_hint":"youtube","youtube_audio_fallback":True}
+        received=datetime.now(timezone.utc).isoformat()
+
+        def prepare(value, sensitivity="public"):
+            model=Capture.model_validate(envelope(items=[value],sensitivity=sensitivity))
+            return _prepare(model,LOCAL_OWNER,received_at=received)[0].input
+
+        request=prepare(item)
+        self.assertTrue(request.youtube_audio_fallback)
+        self.assertEqual(request.locator,url)
+        self.assertEqual(json.loads(request.observation_assets[0].data)["locator"],url)
+        self.assertFalse(prepare({k:v for k,v in item.items() if k!="youtube_audio_fallback"}).youtube_audio_fallback)
+        with self.assertRaisesRegex(ValueError,"public YouTube video"):
+            prepare(item,"restricted")
+        with self.assertRaisesRegex(ValueError,"public YouTube video"):
+            prepare({**item,"locator":"https://example.org/article","profile_hint":"article"})
+        with self.assertRaisesRegex(ValueError,"public YouTube video"):
+            prepare({**item,"capture_intent":"bookmark","acquisition_policy":"none"})
+
     def test_x_article_capture_saves_visible_body_and_images_instead_of_native_teaser(self):
         from docsrc.core.models import DocumentIdentity, DocumentMetadata, DocumentPacket, Provenance
         url="https://x.com/fixture/status/42"

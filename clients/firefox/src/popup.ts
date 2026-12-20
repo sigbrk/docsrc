@@ -234,6 +234,7 @@ function updateConstraints() {
     const profile=monitorProfile(target.url);
     const url=val('url');
     const articlePage=!!target.xArticle && (mode==='page' || mode==='auto' && !target.selectionAvailable);
+    const automaticProfile=mode==='auto'&&!target.selectionAvailable&&val('sensitivity')==='public'?target.observation?.profile_hint:undefined;
     const canRetrieveTweet=!!(cap?.mechanisms?.includes('public_focal_post') &&
         !articlePage && (mode==='url'||mode==='auto'&&!target.selectionAvailable) && val('sensitivity')==='public' &&
         retrievalAvailable(cap,url) && recognize(locator(url)).profile==='tweet');
@@ -248,7 +249,10 @@ function updateConstraints() {
     text('previewTitle',mode==='content'?'':pageTitle);
     text('previewUrl',mode==='content'?'':val('url'));
     text('sourceKind', articlePage?(target.xArticle==='ready'?'X Article':'X Article reader required'):
-        profile?'Author monitoring':(mode==='selection'||mode==='auto'&&target.selectionAvailable)?'Selected text':mode==='content'?'Pasted text':mode==='bookmark'?'Bookmark only':mode==='url'?'Retrieve this URL':mode==='paired'?'URL and supplied text':mode==='page'?'Visible page text':target.observation?.profile_hint==='tweet'?'Individual post and available context':'Current document');
+        profile?'Author monitoring':(mode==='selection'||mode==='auto'&&target.selectionAvailable)?'Selected text':
+        mode==='content'?'Pasted text':mode==='bookmark'?'Bookmark only':mode==='url'?'Retrieve this URL':mode==='paired'?'URL and supplied text':
+        automaticProfile==='tweet'?'X post and available thread':automaticProfile==='youtube'?'YouTube transcript':
+        automaticProfile==='pdf'?'Retrieve PDF':'Visible page text');
     syncCaptureLookup(mode);
 }
 field('url').addEventListener('input',()=>{
@@ -324,7 +328,8 @@ async function submitCapture(handling:Handling) {
     text(chosen, progress);
     notice(progress);
     try {
-        let mode = val('mode') as Mode;
+        const requestedMode = val('mode') as Mode;
+        let mode = requestedMode;
         const sensitivity = val('sensitivity') as Sensitivity;
         let obs: Observation;
         if (mode === 'content' || mode === 'paired') {
@@ -339,18 +344,24 @@ async function submitCapture(handling:Handling) {
             if (mode === 'auto' && target.selectionAvailable) mode = 'selection';
             if (mode === 'auto' && sensitivity !== 'public') mode = 'page';
             obs = target.mode === mode && target.observation?.snapshot ? target.observation
-                : await call<Observation>('extract', { target: { tabId: target.tabId, url: target.url, title: target.title, xArticle: target.xArticle }, mode, sensitivity });
+                : await call<Observation>('extract', { target: { tabId: target.tabId, url: target.url, title: target.title,
+                    xArticle: target.xArticle, privateSignals: target.privateSignals }, mode, sensitivity });
         }
         const article=obs.snapshot?.extractor==='x_article_dom';
         if(article) mode='page';
-        const fetch = !!obs.locator && mode !== 'bookmark' && sensitivity === 'public';
+        else if(mode==='auto') mode=obs.snapshot?'page':'url';
+        const fetch = !!obs.locator && sensitivity === 'public' && (mode==='url' || mode==='paired' || article);
+        const youtubeAudioFallback=requestedMode==='auto' && mode==='url' && fetch &&
+            obs.profile_hint==='youtube' && caps.youtubeAudioFallback;
         if(article&&fetch) notice(handling==='retain'?'Saving X Article and its images…':'Archiving X Article images…');
+        if(youtubeAudioFallback) notice('Retrieving YouTube captions or transcribing audio…');
         const draft: Draft = {
             destination, mode, sensitivity, acquisition: fetch ? 'server_if_allowed' : 'none',
             note: val('note'), tags: val('tags').split(/[\s,]+/).filter(Boolean),
             confidence: 'unassessed', rationale: '', handling,
             observation: obs, confirmed: true, ...(!article && tweetMedia ? {tweetMedia} : {}),
             ...(!article && captionLanguage ? {tweetCaptionLanguage: captionLanguage} : {}),
+            ...(youtubeAudioFallback ? {youtubeAudioFallback} : {}),
         };
         if (article && fetch && caps.xArticleImages && obs.snapshot) {
             const base = envelope(draft, caps, clientKey, new Date().toISOString());

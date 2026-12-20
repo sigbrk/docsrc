@@ -99,6 +99,7 @@ export type Capabilities = {
     xArticleCapture?: boolean;
     xArticleImages?: boolean;
     captureUserContext?: boolean;
+    youtubeAudioFallback?: boolean;
 };
 export type CaptureMatch = { saved: boolean; forwarding: 'none' | 'waiting' | 'queued' | 'forwarded' };
 export type Draft = {
@@ -115,6 +116,7 @@ export type Draft = {
     tweetMedia?: 'all' | 'none';
     tweetCaptionLanguage?: string;
     articleImages?: Record<string, string>;
+    youtubeAudioFallback?: boolean;
     confirmed: boolean;
 };
 export type Envelope = {
@@ -364,7 +366,7 @@ export function richCapabilities(v: unknown): Capabilities {
         captureTags: o.capture_tags === true, captureLookup: o.capture_lookup === true,
         authorMonitoring: o.author_monitoring === true && authentication === 'trusted', tweetCaptions: o.tweet_captions === true,
         xArticleCapture: o.x_article_capture === true, xArticleImages: o.x_article_images === true,
-        captureUserContext: o.capture_user_context === true };
+        captureUserContext: o.capture_user_context === true, youtubeAudioFallback: o.youtube_audio_fallback === true };
 }
 export function retrievalAvailable(target: Destination, raw?: string): boolean {
     if (!target.acquisition.includes('server_if_allowed') || !raw || monitorProfile(raw)) return false;
@@ -499,6 +501,12 @@ export function envelope(input: unknown, caps: Capabilities, captureId: string, 
         if (!/^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})*$/.test(language))
             fail('Enter a caption language code such as en or pt-BR.');
         item.tweet_caption_language = language;
+    }
+    if (d.youtubeAudioFallback !== undefined) {
+        if (d.youtubeAudioFallback !== true || !caps.youtubeAudioFallback || obs.profile_hint !== 'youtube' ||
+            mode !== 'url' || sensitivity !== 'public' || acquisition !== 'server_if_allowed')
+            fail('Audio fallback requires a supported public YouTube URL capture.');
+        item.youtube_audio_fallback = true;
     }
     if (!target.assessment || (confidence === 'unassessed' && !rationale))
         delete item.user_assessment;

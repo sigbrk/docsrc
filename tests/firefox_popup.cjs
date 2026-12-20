@@ -56,10 +56,13 @@ with open_installation(Path(argv[1])) as (installation,db):
  }
  const serverArgs=name==="home"?["-c",`
 from base64 import b64decode
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 from sys import argv
 from docsrc.acquisition import x_article
+from docsrc.core import intake
+from docsrc.core.models import DocumentIdentity, DocumentMetadata, DocumentPacket, Provenance
 from docsrc.server.runtime import serve
 
 state = Path(argv[1])
@@ -83,6 +86,22 @@ def fixture_media(url, limit, *, transport):
 
 x_article.fetch_staged_tweet_image = fixture_media
 x_article._bounded_transport = lambda budget: bounded_transport(budget,request_transport=fixture_status)
+produce = intake.produce
+def fixture_produce(request, **options):
+    assert request.locator != "https://newsletter-fixture.substack.com/p/browser-first"
+    if request.locator == "https://x.com/example/status/44":
+        assert request.tweet_thread
+        identity, title, text = DocumentIdentity("tweet_status","44"), "Fixture thread", b"A later author reply from the server."
+    elif request.locator == "https://youtu.be/abcdefghijk":
+        assert request.youtube_audio_fallback
+        identity, title, text = DocumentIdentity("youtube_video","abcdefghijk"), "Fixture transcript", b"Synthetic YouTube transcript."
+    elif request.locator == "https://example.org/browser-fallback":
+        identity, title, text = DocumentIdentity("web",request.locator), "Fixture URL fallback", b"Fallback text from the server."
+    else:
+        return produce(request, **options)
+    return DocumentPacket(identity,DocumentMetadata(title,source_url=request.locator),text,(),"partial",
+                          Provenance("fixture",datetime.now(timezone.utc)))
+intake.produce = fixture_produce
 serve(state, 0)
 `,state]:[...prefix,"serve","--port","0"];
  const process=spawn(python,serverArgs,{stdio:"ignore"});
@@ -308,7 +327,7 @@ serve(state, 0)
   assert.notEqual(saved.source_id,restored.source_id);
   const article=await browser.newPage();
   tabUrl="https://x.com/alex/status/42";
-  const fixture=fs.readFileSync(path.resolve(__dirname,"../clients/firefox/tests/fixtures/x-article.html"),"utf8");
+  let fixture=fs.readFileSync(path.resolve(__dirname,"../clients/firefox/tests/fixtures/x-article.html"),"utf8");
   await article.route("**/*",route=>route.request().url()===tabUrl?route.fulfill({contentType:"text/html",body:fixture}):route.abort());
   await article.goto(tabUrl);
   await article.locator('article[data-testid="tweet"] time').first().evaluate(node=>node.remove());
@@ -373,6 +392,43 @@ serve(state, 0)
   assert.match(copied,/Last visible article paragraph/);
   assert.doesNotMatch(copied,/!\[|\/media\/|raw\//);
   await libraryPage.close();
+  async function captureAutomatic(url,html,{select=false}={}){
+   tabUrl=url;
+   fixture=html;
+   await article.goto(url);
+   if(select)await article.locator("p").evaluate(element=>getSelection().selectAllChildren(element));
+   await page.reload();
+   const count=biologyCaptures.length;
+   await page.locator("#submit").click();
+   await page.locator("#notice").filter({hasText:"Capture submitted."}).waitFor()
+    .catch(async error=>{throw Error(await page.locator("#notice").innerText(),{cause:error});});
+   assert.equal(biologyCaptures.length,count+1);
+   const [item]=biologyCaptures.at(-1).items;
+   assert.equal(item.locator,url);
+   return item;
+  }
+  const newsletterUrl="https://newsletter-fixture.substack.com/p/browser-first";
+  const newsletter=await captureAutomatic(newsletterUrl,"<article><p>Full newsletter visible to Firefox.</p></article>");
+  assert.equal(newsletter.capture_intent,"page");
+  assert.equal(newsletter.acquisition_policy,"none");
+  assert.equal(newsletter.snapshot.content,"Full newsletter visible to Firefox.");
+  const selection=await captureAutomatic(newsletterUrl,"<article><p>Explicit selection.</p><div>Outside selection.</div></article>",{select:true});
+  assert.equal(selection.capture_intent,"selection");
+  assert.equal(selection.acquisition_policy,"none");
+  assert.equal(selection.snapshot.content,"Explicit selection.");
+  const thread=await captureAutomatic("https://x.com/example/status/44",`<article data-testid="tweet">
+   <a href="/example/status/44"><time>Dec 1</time></a><div data-testid="tweetText">Only the focal post is visible.</div></article>`);
+  assert.equal(thread.capture_intent,"link_only");
+  assert.equal(thread.acquisition_policy,"server_if_allowed");
+  assert.equal(thread.snapshot,undefined);
+  const video=await captureAutomatic("https://youtu.be/abcdefghijk","<main><h1>Video fixture</h1><p>Visible player text</p></main>");
+  assert.equal(video.capture_intent,"link_only");
+  assert.equal(video.acquisition_policy,"server_if_allowed");
+  assert.equal(video.youtube_audio_fallback,true);
+  assert.equal(video.snapshot,undefined);
+  const fallback=await captureAutomatic("https://example.org/browser-fallback","<main></main>");
+  assert.equal(fallback.acquisition_policy,"server_if_allowed");
+  assert.equal(fallback.snapshot,undefined);
   await article.close();
   assert.deepEqual(errors,[]);
   globalThis.fetch=originalFetch;

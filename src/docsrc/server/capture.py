@@ -26,7 +26,7 @@ from docsrc.acquisition.render import markdown_text
 from docsrc.acquisition.tweet_identity import live_status_id
 from docsrc.acquisition.x_article import (EXTRACTOR as X_ARTICLE_EXTRACTOR, MAX_BROWSER_IMAGES,
     article_id as x_article_id, render as render_x_article)
-from docsrc.acquisition.media_native import video_id
+from docsrc.acquisition.media_native import YouTubeAcquisitionError, video_id
 from docsrc.acquisition.substack import native_host, post_endpoint, SubstackAccessError
 from docsrc.core.commands import Actor, Conflict, CoreError, IntegrityError, IntakeBlocked, IntakeRequest, ReviewCommand
 from docsrc.core.collections import select_collection, require_collection_writable, local_installation_actor
@@ -114,6 +114,7 @@ class Item(Strict):
     acquisition_policy: Literal["none","server_if_allowed"] | None=None
     profile_hint: Literal["article","tweet","youtube","pdf","generic"] | None=None
     tweet_caption_language: str | None=Field(default=None,max_length=32)
+    youtube_audio_fallback: bool=False
     metadata: dict[str,str]=Field(default_factory=dict,max_length=20)
     handling_intent: Literal["retain","stage","forward"]="retain"
     user_assessment: Assessment | None=None
@@ -274,6 +275,7 @@ def capabilities(actor: Actor, *, capture_only: bool) -> dict:
             "stage":True,"forward":actor.can_save,"capture_user_context":actor.can_save,
             "capture_lookup":True,"tweet_preview":True,"tweet_captions":caption_tool_available,
             "x_article_capture":True,"x_article_images":True,
+            "youtube_audio_fallback":True,
             "assessment":"SourceAssessment/v1","dashboard_path":"/",
             "limits":{"selection_bytes":65536,"snapshot_bytes":1048576,"request_bytes":MAX_REQUEST,
                       "metadata_fields":20,"image_bytes":MAX_IMAGE}}
@@ -370,6 +372,9 @@ def _prepare(capture: Capture,actor: Actor, *, received_at: str) -> tuple[Intake
     if item.tweet_caption_language is not None and (x_article or not retrieval or item.profile_hint!="tweet"
             or intent not in {"auto","link_only","url_only"} or capture.sensitivity!="public"):
         raise ValueError("video captions require retrieval of an individual public X post")
+    if item.youtube_audio_fallback and (not retrieval or item.profile_hint!="youtube" or has_content
+            or intent not in {"link_only","url_only"} or capture.sensitivity!="public"):
+        raise ValueError("audio fallback requires retrieval of an individual public YouTube video")
     if intent=="auto" and capture.sensitivity!="public":
         raise ValueError("unknown or restricted capture requires an explicit intent")
     if intent=="auto" and not has_content and not retrieval:
@@ -378,6 +383,8 @@ def _prepare(capture: Capture,actor: Actor, *, received_at: str) -> tuple[Intake
     tags=tuple(context.tags)
     evidence={"source_channel":capture.source_channel,"observed_at":observed.isoformat(),
               "scope":scope,"metadata":item.metadata,"sensitivity":capture.sensitivity}
+    if locator:
+        evidence["locator"]=locator
     if item.snapshot:
         evidence["snapshot"]={k:v for k,v in item.snapshot.model_dump().items() if k!="content"}
     artifact=Artifact("capture_observation","capture.json","application/json",json.dumps(evidence,ensure_ascii=True,sort_keys=True).encode())
@@ -398,7 +405,8 @@ def _prepare(capture: Capture,actor: Actor, *, received_at: str) -> tuple[Intake
         media_save=item.handling_intent=="retain" and item.metadata.get("tweet_media")=="all"
         value=AcquisitionRequest(locator,profile="auto",tags=tags,observation_assets=tuple(extras),
                                  reprocess=media_save,tweet_media=tweet_media,
-                                 tweet_caption_language=item.tweet_caption_language)
+                                 tweet_caption_language=item.tweet_caption_language,
+                                 youtube_audio_fallback=item.youtube_audio_fallback)
         # Do not grant hosted model access or arbitrary provider profiles
         # through a browser capture. Shared URL dispatch owns retrieval.
         if resolve_profile(value) not in {"website","tweet","youtube"}:
@@ -717,7 +725,7 @@ def submit_steps(library: Library,actor: Actor,raw: bytes,*,image: bool=False):
         with db:
             db.execute("UPDATE capture_requests SET note=NULL,rationale=NULL WHERE actor=? AND collection=? AND capture_id=?",
                        (actor.id,command.collection,meta["capture_id"]))
-        if isinstance(exc,IntakeBlocked):
+        if isinstance(exc,(IntakeBlocked,YouTubeAcquisitionError)):
             current=_capture_row(library,actor,cid,collection)
             has_result=current["delivery_event_id"] or any(db.execute(
                 f"SELECT 1 FROM {table} WHERE actor=? AND collection=? AND id=?",args).fetchone()
