@@ -102,6 +102,76 @@
     return setExpanded;
   }
 
+  function bindSearchSuggestions(input, list, {suggest, choose}) {
+    let matches = [], active = -1;
+    input.setAttribute("role", "combobox");
+    input.setAttribute("aria-autocomplete", "list");
+    input.setAttribute("aria-controls", list.id);
+    list.setAttribute("role", "listbox");
+
+    function close() {
+      matches = [];
+      active = -1;
+      list.hidden = true;
+      list.replaceChildren();
+      input.setAttribute("aria-expanded", "false");
+      input.removeAttribute("aria-activedescendant");
+    }
+
+    function refresh() {
+      close();
+      if (input.ownerDocument.activeElement !== input || !input.value.trim()) return;
+      matches = suggest(input.value.trim());
+      matches.forEach(({label, detail}, index) => {
+        const row = append(list, "li");
+        row.id = `${list.id}-${index}`;
+        row.setAttribute("role", "option");
+        row.setAttribute("aria-selected", "false");
+        append(row, "span", label);
+        if (detail) append(row, "span", detail).className = "search-suggestion-detail";
+        row.addEventListener("mousedown", event => event.preventDefault());
+        row.addEventListener("click", () => select(index));
+      });
+      list.hidden = !matches.length;
+      input.setAttribute("aria-expanded", String(!list.hidden));
+    }
+
+    function select(index) {
+      const match = matches[index];
+      close();
+      choose(match);
+      input.focus({preventScroll:true});
+    }
+
+    input.addEventListener("focus", refresh);
+    input.addEventListener("input", refresh);
+    input.addEventListener("blur", close);
+    input.addEventListener("keydown", event => {
+      if (event.isComposing) return;
+      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        if (list.hidden) refresh();
+        if (!matches.length) return;
+        event.preventDefault();
+        const offset = event.key === "ArrowDown" ? 1 : -1;
+        active = active < 0 && offset < 0 ? matches.length - 1 : (active + offset + matches.length) % matches.length;
+        for (const [index, option] of [...list.children].entries()) {
+          option.setAttribute("aria-selected", String(index === active));
+        }
+        const option = list.children[active];
+        input.setAttribute("aria-activedescendant", option.id);
+        option.scrollIntoView({block:"nearest", inline:"nearest"});
+      } else if (event.key === "Enter" && active >= 0) {
+        event.preventDefault();
+        select(active);
+      } else if (event.key === "Escape" && !list.hidden) {
+        event.preventDefault();
+        close();
+      }
+    });
+    close();
+    return {refresh, close};
+  }
+
   function closeDialogs(scope = document) {
     for (const dialog of scope.querySelectorAll("dialog[open]")) dialog.close();
   }
@@ -169,5 +239,5 @@
     return row;
   }
 
-  window.DardaUI = Object.freeze({mountAppearance, bindSectionPicker, bindDisclosure, openDialog, closeDialogs, createMeter, updateMeter});
+  window.DardaUI = Object.freeze({mountAppearance, bindSectionPicker, bindDisclosure, bindSearchSuggestions, openDialog, closeDialogs, createMeter, updateMeter});
 })();
