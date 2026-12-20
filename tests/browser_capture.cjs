@@ -621,8 +621,22 @@ async function assertArchiveHttpInspector(page,publication){
     assert.equal(await appearance.inputValue(),"ethereal");
     assert.equal(await page.locator("html").getAttribute("data-theme"),"terminal");
     assert.equal(await page.locator("html").getAttribute("data-terminal-palette"),"ethereal");
+    await page.getByRole("button",{name:"Settings",exact:true}).click();
+    const readingFont=page.getByRole("combobox",{name:"Reading font",exact:true});
+    assert.equal(await readingFont.inputValue(),"jetbrains-mono");
+    await readingFont.selectOption("plex-sans");
+    await page.reload();
+    await readingFont.waitFor();
+    assert.equal(await readingFont.inputValue(),"plex-sans");
+    assert.equal(await page.locator("html").getAttribute("data-terminal-reading-font"),"plex-sans");
+    assert.ok(await page.evaluate(async()=>{
+      const faces=await document.fonts.load('14px "IBM Plex Sans"');
+      return faces.some(face=>face.status==="loaded");
+    }));
     await appearance.selectOption("dark");
+    assert.equal(await readingFont.isVisible(),false);
     assert.equal(await page.locator("html").getAttribute("data-terminal-palette"),null);
+    await page.getByRole("link",{name:"Docsrc overview",exact:true}).click();
     assert.equal(await reliabilityHeading.evaluate(heading=>getComputedStyle(heading).textTransform),"none");
     assert.equal(await overviewHeading.evaluate(heading=>getComputedStyle(heading).fontFamily),defaultTypeface);
     await page.setViewportSize({width:390,height:844});
