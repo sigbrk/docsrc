@@ -25,6 +25,7 @@ from docsrc.acquisition.model_download import model_download_consent
 from docsrc.acquisition.provider_read import ProviderReads
 from docsrc.core.collections import local_installation_actor
 from docsrc.connectors.scheduler import Scheduler,LeaseLost
+from docsrc.connectors.live import LivePolls
 from docsrc.connectors.http_diagnostics import expire_connector_diagnostics
 from docsrc.core.filesystem import fsync_dir,write_new
 from docsrc.core.installation import open_installation, require_migration_ready
@@ -220,6 +221,7 @@ class Application:
     semantic_scheduler: object | None = None
     connector_heartbeat: SchedulerHeartbeat=field(default_factory=SchedulerHeartbeat)
     source_profiles: SourceProfileCache=field(default_factory=SourceProfileCache)
+    live_polls: LivePolls=field(default_factory=LivePolls)
 
 
 def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: str | None=None,
@@ -259,7 +261,7 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
         semantic_scheduler=SemanticScheduler(lib)
         credentials=Credentials(db)
         app=Application(lib,credentials,Sessions(credentials,trusted=authentication=="trusted"),
-                        uuid4().hex,secrets.token_urlsafe(32),authentication,semantic_scheduler)
+                        uuid4().hex,secrets.token_urlsafe(32),authentication,semantic_scheduler,live_polls=scheduler.live_polls)
         descriptor=installation.state/DESCRIPTOR
         socket_path=installation.state/SOCKET
         for path,is_socket in ((descriptor,False),(socket_path,True)):

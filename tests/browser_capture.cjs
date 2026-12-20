@@ -258,7 +258,7 @@ async function assertConnectorPanels(group){
   await group.waitFor();
   assert.ok(await group.evaluate(el=>{
     const panels=[...el.children];
-    const required=["connector-header-card","connector-poll-status","connector-collection-metrics","connector-members-card"];
+    const required=["connector-header-card","connector-poll-status","connector-live-polls","connector-collection-metrics","connector-members-card"];
     const groupStyle=getComputedStyle(el);
     if(groupStyle.borderTopWidth!=="0px"||groupStyle.backgroundColor!=="rgba(0, 0, 0, 0)")return false;
     if(panels.length!==required.length||!panels.every((panel,i)=>{
@@ -268,7 +268,7 @@ async function assertConnectorPanels(group){
         Math.abs(rect.width-groupRect.width)<1&&(!i||rect.top>panels[i-1].getBoundingClientRect().bottom);
     }))return false;
     const members=[...el.querySelectorAll(".watched-author")];
-    return members.length>0&&members.every(member=>panels[3].contains(member));
+    return members.length>0&&members.every(member=>panels[4].contains(member));
   }),"Provider panels must be full-width sibling cards, with source cards nested inside the monitored panel");
 }
 
@@ -2462,11 +2462,16 @@ async function assertArchiveHttpInspector(page,publication){
       await page.unroute(pollPath);
       const healthyIdle=health;
       health={...health,enabled:true,lease_until:new Date(Date.now()+600000).toISOString(),
-        progress:{phase:"discovering",account:"https://x.com/Fixture"}};
+        progress:{phase:"discovering",account:"https://x.com/Fixture"},
+        live_polls:[{id:"scheduled-test",origin:"scheduled",source:"https://x.com/fixture",page:1,started_at:stamp,
+          steps:[{phase:"timeline",at:stamp,host:"api.fxtwitter.com",number:1,seconds:60}]}]};
       await twitterRow.getByText("Running",{exact:true}).first().waitFor();
-      const inlinePoll=networkStatus.getByRole("progressbar",{name:"Polling @Fixture",exact:true});
+      const livePoll=twitterRow.locator(":scope > .connector-poll-status + .connector-live-polls");
+      const inlinePoll=livePoll.getByText("Fetching timeline",{exact:true});
       await inlinePoll.waitFor();
-      assert.equal(await inlinePoll.getAttribute("value"),null);
+      await livePoll.getByText("@Fixture",{exact:true}).waitFor();
+      assert.ok((await livePoll.textContent()).includes("GET api.fxtwitter.com"));
+      assert.equal(await networkStatus.getByRole("progressbar").count(),0);
       const scheduledNotice=page.locator("#operation-notices .operation-notice > div > strong").filter({hasText:/^X \/ Twitter polling$/});
       assert.equal(await scheduledNotice.isVisible(),false);
       await page.getByRole("button",{name:"Settings",exact:true}).click();
@@ -2494,6 +2499,12 @@ async function assertArchiveHttpInspector(page,publication){
       try{
         await twitterRow.locator('button[data-author-add="bottom"]').click();
         await authorAddInline.getByLabel("Author profile URL",{exact:true}).fill("https://x.com/duringpoll");
+        const [active]=health.live_polls;
+        health={...health,live_polls:[{...active,steps:[{...active.steps[0],ended_at:stamp,status:200,duration_ms:218},
+          {phase:"page",at:stamp,total:3,replayed:0},{phase:"intake",at:stamp,action:"save",index:2,counts:{saved:1}}]}]};
+        await livePoll.getByText("Saving item 2",{exact:true}).waitFor();
+        assert.equal(await livePoll.getByRole("progressbar").getAttribute("value"),"1");
+        assert.equal(await authorAddInline.getByLabel("Author profile URL",{exact:true}).inputValue(),"https://x.com/duringpoll");
         await authorAddInline.getByRole("button",{name:"Add author",exact:true}).click();
         const added=twitterRow.locator(".watched-author").filter({hasText:"@duringpoll"});
         await added.getByText("Awaiting first poll",{exact:true}).waitFor();
@@ -2510,7 +2521,7 @@ async function assertArchiveHttpInspector(page,publication){
         assert.equal(input.action,"pause");
         assert.equal(input.revision,health.revision);
         pausedDuringPoll=true;
-        health={...health,enabled:false,revision:health.revision+1,lease_until:null,progress:{phase:"idle"}};
+        health={...health,enabled:false,revision:health.revision+1,lease_until:null,progress:{phase:"idle"},live_polls:[]};
         return route.fulfill({status:200,contentType:"application/json",body:JSON.stringify(health)});
       });
       await twitterRow.getByRole("button",{name:"Pause",exact:true}).click();

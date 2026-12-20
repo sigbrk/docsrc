@@ -960,7 +960,7 @@ def _feedback_for_source(examples: list[dict],source: dict) -> list[dict]:
 
 def assess_steps(library,collection: str,principal: str,plan: dict,entries: list[dict],*,
                  load: Callable,fence: Callable,clock: Callable,provider=None,
-                 still_current: Callable[[dict],bool] | None=None):
+                 still_current: Callable[[dict],bool] | None=None,progress: Callable | None=None):
     """Assess a bounded page in sub-batches, replaying durable decisions.
 
     A previously attempted but uncommitted inference is never retried
@@ -1208,6 +1208,8 @@ def assess_steps(library,collection: str,principal: str,plan: dict,entries: list
             for entry,policy,reason,_ in members(batch):
                 _claim(db,collection,principal,entry,policy,reason,revision,config,now,run)
         result=None; judgments=None; error=None
+        if progress:
+            progress(len(batch))
         try:
             result=yield IO(lambda:(provider or infer)(config.model,SYSTEM,wire,
                 max_output_tokens=config.max_output_tokens,output_schema=schema))
@@ -1256,6 +1258,8 @@ def assess_steps(library,collection: str,principal: str,plan: dict,entries: list
             for i,item in enumerate(batch):
                 judgment=judgments[i] if judgments is not None else None
                 finish_group(item,judgment,now,error=error,stale=stale)
+        if progress:
+            progress(len(batch),failed=bool(error))
 
 
 def automatic_delivery(assessment: dict|None) -> bool:

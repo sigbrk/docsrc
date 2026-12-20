@@ -250,6 +250,9 @@ class AdmissionIntegrationTest(unittest.TestCase):
             with patch.object(classifier,"infer",return_value=result(assessment())) as infer:
                 poll=scheduler.poll(LOCAL_OWNER,"reference-fixture")
                 self.assertIsNone(poll["error_code"],poll)
+                run,=scheduler.live_polls.view("reference",poll["generation"])
+                step=next(s for s in run["steps"] if s["phase"]=="classifier")
+                self.assertEqual((step["assessed"],step["pending"],step["failed"]),(1,0,0))
                 wire=infer.call_args.args[2]
                 rubric=next(iter(wire["operator_rubrics"].values()))
                 prompt=rubric["rubric"]

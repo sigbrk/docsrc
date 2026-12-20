@@ -2143,7 +2143,15 @@ function connectorError(code){
     reconciliation_required:"Reconciliation required before retry.",
     operator_discarded_pending:"Pending inputs explicitly discarded."})[code]||humanLabel(code);
 }
-function renderConnectorScheduler(status,stale=false){return preserveViewport(()=>renderConnectorSchedulerContent(status,stale));}
+let connectorStatusStale=false,lastConnectorRefresh=0;
+function renderConnectorScheduler(status,stale=false){
+  return preserveViewport(()=>{
+    connectorStatusStale=stale;
+    if(!stale)lastConnectorRefresh=performance.now();
+    renderConnectorSchedulerContent(status,stale);
+    if(stale)syncLivePolls(connectorItems);
+  });
+}
 function renderConnectorSchedulerContent(status,stale=false){
   const panel=field("connector-scheduler-status");
   const focus=panel.contains(document.activeElement)?document.activeElement.dataset.overviewFocus:null;
@@ -3232,6 +3240,11 @@ function connectorHandle(source){
     youtubeChannelName(source):source.author_url.startsWith("https://x.com/")?"@"+source.author_url.split("/").pop():source.author_url:null;
 }
 const connectorErrorScroll=new Map();
+function rememberErrorScroll(list){
+  connectorErrorScroll.set(list.dataset.slot,list.scrollTop);
+  if(connectorErrorScroll.size>100)connectorErrorScroll.delete(connectorErrorScroll.keys().next().value);
+}
+const plural=(n,word)=>formatNumber(n)+" "+word+(n===1?"":"s");
 function connectorActivity(parent,activity,generation,focusedStamp=null,lastError=null,kind=null,sources=[]){
   if(!activity||!Array.isArray(activity.buckets)||activity.buckets.length!==24)return;
   const buckets=activity.buckets;
@@ -3241,7 +3254,7 @@ function connectorActivity(parent,activity,generation,focusedStamp=null,lastErro
   const chart=append(parent,"div","");chart.className="connector-activity";
   append(chart,"h5","Connector activity · last 24h");
   const totals=append(chart,"div","");totals.className="connector-activity-totals";
-  const plural=(n,word)=>formatNumber(n)+" "+word+(n===1?"":"s");
+
   const requestOK=n=>formatNumber(n)+" "+(n===1?"request":"requests")+" OK";
   const requestFailed=n=>formatNumber(n)+" failed "+(n===1?"request":"requests");
   const archiveCount=bucket=>bucket.archive_errors?" · "+plural(bucket.archive_errors,"archive error"):"";
@@ -3350,17 +3363,13 @@ function connectorActivity(parent,activity,generation,focusedStamp=null,lastErro
         list.classList.add("connector-slot-errors");
         list.tabIndex=0;list.setAttribute("aria-label","Slot errors; scroll for older errors");
         const key=generation+":"+bucket.start;
+        list.dataset.slot=key;
         // Measure during the viewport-preserving render, not afterwards:
         // a deferred height change would shift the author being reviewed.
         const last=list.children[2].getBoundingClientRect();
         list.style.maxHeight=Math.ceil(last.bottom-list.getBoundingClientRect().top+5)+"px";
         list.scrollTop=connectorErrorScroll.get(key)||0;
-        list.onscroll=()=>{
-          if(!list.isConnected)return;
-          connectorErrorScroll.set(key,list.scrollTop);
-          // Bound ephemeral slot positions to the recent views.
-          if(connectorErrorScroll.size>100)connectorErrorScroll.delete(connectorErrorScroll.keys().next().value);
-        };
+        list.onscroll=()=>{if(list.isConnected)rememberErrorScroll(list);};
       }
     }
     const unlisted=Math.max(0,bucket.failed+bucket.poll_errors+(bucket.archive_errors||0)-errors.reduce((n,e)=>n+e.count,0));
@@ -3448,13 +3457,273 @@ function connectorMemberDetails(parent,item,source,progress,inProgress,pending){
 }
 // The provider group is structural only: each operational panel is a sibling
 // card, sharing its connector identity, tab selection and pending-removal fence.
-function connectorPanel(parent,item,name){
+function connectorPanel(parent,item,name,before=null){
   const panel=append(parent,"section","");
+  if(before)parent.insertBefore(panel,before);
   panel.className="card connector-"+name;
   panel.dataset.scrollKey="connector-"+name+":"+item.generation;
   return panel;
 }
-function connectorPollStatus(parent,item,running,focusedStamp=null){
+// A status reply may contain a poll that both began and ended between two
+// refreshes. Reconcile its recorded milestones in one paint, without a replay
+// timer or a temporary empty state.
+const pollTimeFormat=new Intl.DateTimeFormat(undefined,{timeStyle:"medium"});
+const pollTime=value=>pollTimeFormat.format(new Date(value));
+function pollDelay(ms){
+  const seconds=Math.max(0,Math.ceil(ms/1000));
+  return seconds<60?seconds+" s":seconds<3600?Math.floor(seconds/60)+" min "+seconds%60+" s":
+    Math.floor(seconds/3600)+" h "+Math.floor(seconds%3600/60)+" min";
+}
+function pollDue(at,now){
+  const ms=Date.parse(at)-now;
+  if(!Number.isFinite(ms))return "";
+  return ms<=0?"Due now":ms>=86400000?shortDate(at):"in "+pollDelay(ms)+" · "+pollTime(at);
+}
+function livePollDuration(ms){
+  return ms<1000?Math.round(ms)+" ms":ms<60000?(ms/1000).toFixed(1)+" s":pollDelay(ms);
+}
+function pollCounts(counts){
+  const names={saved:"saved",staged:"in Inbox",filtered:"filtered",duplicate:"duplicates",transient:"for delivery",
+    deferred:"deferred",promoted:"promoted",suppressed:"suppressed",discarded:"discarded",existing:"existing",skipped:"skipped"};
+  return Object.entries(counts||{}).filter(([key,n])=>key!=="replayed"&&n)
+    .map(([key,n])=>formatNumber(n)+" "+(names[key]||key)).join(" · ");
+}
+function livePollView(item,run,history=false){
+  const now=connectorNow(item),kind=item.definition.kind,archive=run.origin==="archive";
+  const member=item.authors?.find(a=>sameConnectorSource(kind,a.author_url,run.source));
+  const source=connectorErrorSource({kind,author_url:member?.author_url||run.source})||connectorProviderName(kind);
+  const enabled=item.enabled&&(archive||run.retained||member?.enabled!==false);
+  const steps=run.steps,find=key=>steps.find(step=>step.phase===key);
+  const page=find("page"),intake=find("intake"),classifier=find("classifier");
+  const counts=run.counts||intake?.counts||{};
+  const completed=Object.entries(counts).reduce((n,[k,v])=>n+(k==="replayed"||k==="deferred"&&run.outcome!=="complete"?0:v),0);
+  const rows=[];
+  function row(key,at,label,detail,tone="good",progress=null){rows.push({key,at,label,detail,tone,progress});}
+  const origin=archive?"Archive":run.origin==="manual"?"Manual":"Scheduled";
+  const context=[origin,run.page?"Page "+run.page:""].filter(Boolean).join(" · ");
+  let state=archive?"Preparing archive":"Discovering",tone="info";
+  const checking=run.code?.startsWith("scheduler_");
+  const duration=run.finished_at?livePollDuration(Math.max(0,Date.parse(run.finished_at)-Date.parse(run.started_at)))+" total":
+    pollDelay(Math.max(0,now-Date.parse(run.started_at)))+" elapsed";
+  row("start",run.started_at,archive?"Archive step":checking?"Scheduler check":run.outcome==="deferred"?"Poll requested":"Poll started",
+      [history?context:"",page?.resumed?"Resuming a retained batch":"",duration].filter(Boolean).join(" · "));
+  for(const step of steps){
+    if(step.host){
+      const operation=({timeline:"Timeline",thread:"Thread",media:"Media",article:"Article",listing:"Archive listing",
+        feed:"Feed",records:"Records",search:"Search",posts:"Posts",comments:"Comments",parents:"Parent post"})[step.phase]||"Provider";
+      const suffix=step.number>1?" · Request "+step.number+
+        (step.failed?" · "+step.failed+" earlier failed"+(step.last_failure?" ("+step.last_failure+")":""):""):"";
+      const pending=!step.ended_at&&!run.outcome;
+      const elapsed=Math.max(0,now-Date.parse(step.at));
+      const remaining=step.seconds*1000-elapsed;
+      let detail="GET "+step.host+suffix;
+      if(pending){
+        state="Fetching "+operation.toLowerCase();
+        detail+=" · "+pollDelay(elapsed)+" elapsed · "+(remaining>0?"Timeout in "+pollDelay(remaining):"Awaiting timeout result");
+      }
+      row(step.phase,step.at,operation+" request",detail,pending?"info":step.ended_at&&!step.failed?"good":"warn");
+      if(step.ended_at){
+        row(step.phase+"-result",step.ended_at,step.status?"HTTP "+step.status:step.redirected?"Redirect":"Request failed",
+            [step.error,livePollDuration(step.duration_ms)].filter(Boolean).join(" · "),step.status===200||step.redirected?"good":"danger");
+        if(!page&&!archive)state="Reading response";
+      }
+    }else if(step===page){
+      row("page",step.at,step.resumed?"Batch resumed":"Page checked",
+        step.resumed?plural(step.total,"item")+" in retained batch":
+          plural(step.total+step.replayed,"item")+" · "+step.replayed+" already seen · "+step.total+" new");
+      state="Preparing intake";
+    }else if(step===classifier){
+      const busy=step.pending&&!run.outcome;
+      row("classifier",step.at,busy?"Classifying":"Classifier",
+        [busy?step.pending+" in progress":"",step.assessed?step.assessed+" assessed":"",
+          step.failed?step.failed+" failed":"",step.pending&&run.outcome?"Interrupted":""].filter(Boolean).join(" · "),
+        busy?"info":step.failed||step.pending?"warn":"good");
+      if(busy)state="Classifying";
+    }else if(step===intake){
+      const active=!run.outcome;
+      state=step.action?(({save:"Saving",stage:"Staging",delivery:"Forwarding",filter:"Filtering"})[step.action]||"Processing")+
+        " item "+step.index:"Processing";
+      row("intake",step.at,active?"Processing":"Intake",pollCounts(counts),active?"info":run.retained?"warn":"good",
+        {count:completed,total:page.total});
+    }else if(step.phase==="archive_render"){
+      state="Preparing document";
+      row(step.phase,step.at,"Acquisition","Preparing archive document",!run.outcome?"info":run.outcome==="complete"?"good":"warn");
+    }else if(step.phase==="archive_process"&&!run.outcome){
+      state="Updating archive";
+    }
+  }
+  const ended=run.finished_at;
+  if(run.outcome==="complete"){
+    tone="good";
+    if(archive){
+      state=run.archive_status==="completed"?"Archive complete":"Step complete";
+      row("end",ended,state,[plural(run.pages,"page"),pollCounts(counts),run.pending+" pending"].filter(Boolean).join(" · "));
+    }else{
+      state=run.coverage==="continuation"?"More pages":"Complete";
+      row("end",ended,state==="Complete"?"Poll complete":"Page complete",
+        [!page?.total?"No new items":"",state==="More pages"?"More pages to fetch":
+          run.coverage==="provider_window"?"Provider window finished":"Coverage updated",
+          run.due_at&&enabled&&!history?"Next for this source "+pollDue(run.due_at,now):""].filter(Boolean).join(" · "));
+    }
+  }else if(run.outcome==="failed"){
+    state=run.retained?"Intake blocked":archive?"Archive error":checking?"Scheduler error":"Poll failed";tone="danger";
+    const reason=run.detail&&run.code==="admission_blocked"?run.detail:connectorDiagnostic(run.code,run.detail);
+    row("error",ended,intake?.index?"Item "+intake.index+" blocked":state,reason,"danger");
+    const pending=page?Math.max(0,page.total-completed):null;
+    const retained=run.retained?(pending==null?"Batch retained":pending+" pending · Batch retained"):"";
+    const retry=run.due_at&&enabled;
+    const when=retry?(history?shortDate(run.due_at):pollDue(run.due_at,now)):"";
+    row("next",ended,retry?"Retry eligible":run.archive_status==="paused"?"Archive paused":"Paused",
+        [retained,when||"No automatic retry"].filter(Boolean).join(" · "),"warn");
+  }else if(run.outcome==="deferred"){
+    const waiting=connectorBusy.has(item.generation)&&!history&&!archive;
+    state=waiting?"Waiting":archive?"Archive waiting":"Deferred";tone="warn";
+    row("end",ended,run.code==="archive_quota"?"Archive quota":run.code==="provider_pacing"?"Provider pacing":"No source due",
+        [waiting?"Manual poll waiting":archive?"Waiting for quota":"No request sent",
+         Date.parse(run.due_at)>now?"Eligible "+pollDue(run.due_at,now):""].filter(Boolean).join(" · "),"warn");
+  }else if(run.outcome==="interrupted"){
+    state="Interrupted";tone="warn";
+    row("end",ended,state,"The operation ended without a confirmed result.","warn");
+  }
+  return {source,context,state,tone,rows};
+}
+
+function liveSchedulerText(item,active,stale){
+  if(stale)return "Updates unavailable · Showing the last confirmed status";
+  const now=connectorNow(item),health=connectorScheduler;
+  if(health?.error_code)return "Scheduler check failed · "+connectorError(health.error_code);
+  if(health?.delayed&&!health.checking)return "Scheduler check delayed"+(health.last_check?" · Last check "+pollTime(health.last_check):"");
+  const check=health?.checking?(health.delayed?"Long-running check":"Checking"):
+    health?.last_completed_check?"Checked "+pollTime(health.last_completed_check):"Starting";
+  if(active)return check;
+  if(!item.enabled)return "Automatic polling paused";
+  const wait=(label,at)=>label+" · "+pollDue(at,now);
+  if(item.scheduler_error)return wait(connectorError(item.scheduler_error.code)+" Scheduler retry",item.scheduler_error.retry_at);
+  if(Date.parse(item.provider_pause_until)>now)return wait("Provider rate limit ends",item.provider_pause_until);
+  if(Date.parse(item.provider_backoff_until)>now)return wait("Provider backoff ends",item.provider_backoff_until);
+  const job=item.authors?.find(a=>a.archive?.status==="running")?.archive;
+  const noPoll=!item.due_at||item.authors&&!item.authors.some(a=>a.enabled||a.pending_batch);
+  if(noPoll&&job)return archiveProgressStatus(item,job)+(job.wait?.until?" · "+pollDue(job.wait.until,now):"");
+  if(noPoll)return check+" · No poll scheduled";
+  if(!item.pending_batch&&Date.parse(item.provider_next_at)>Math.max(now,Date.parse(item.due_at)))
+    return wait("Provider pacing ends",item.provider_next_at);
+  if(Date.parse(item.due_at)>now)return check+" · Next poll "+pollDue(item.due_at,now);
+  return check+" · Poll due";
+}
+
+function pollText(el,value){
+  if(el.textContent!==value)el.textContent=value;
+}
+function renderPollSteps(list,rows){
+  const existing=new Map([...list.children].map(node=>[node.dataset.step,node]));
+  for(const step of rows){
+    let line=existing.get(step.key);
+    if(!line){
+      line=append(list,"li","");line.dataset.step=step.key;
+      append(line,"span","").setAttribute("aria-hidden","true");
+      append(line,"time","");append(line,"strong","");
+      const body=append(line,"div","");append(body,"span","");
+    }
+    existing.delete(step.key);
+    const [mark,time,label,body]=line.children;
+    if(line.dataset.tone!==step.tone)line.dataset.tone=step.tone;
+    pollText(mark,({good:"✓",info:"●",warn:"◷",danger:"!"})[step.tone]);
+    if(time.dateTime!==step.at){time.dateTime=step.at;pollText(time,pollTime(step.at));}
+    pollText(label,step.label);
+    pollText(body.lastElementChild,step.detail);
+    const bar=body.querySelector(".meter");
+    if(step.progress){
+      const {count,total}=step.progress;
+      const text=count+" of "+total+" processed";
+      if(!bar)body.prepend(meter(body,"Items",count,total,text));
+      else if(bar.querySelector("strong").textContent!==text)updateMeter(bar,count,total,text);
+    }else bar?.remove();
+  }
+  for(const line of existing.values())line.remove();
+}
+function createLivePollCard(parent,item){
+  const card=connectorPanel(parent,item,"live-polls");
+  card.setAttribute("aria-label","Live polling");
+  const header=append(card,"div","");header.className="status-title";
+  append(header,"h4","Live polling");
+  badge(header,"Idle","neutral");
+  append(header,"time","").className="poll-freshness";
+  append(card,"div","").className="poll-runs";
+  const health=append(card,"div","");health.className="poll-health";
+  append(health,"span","Scheduler");append(health,"span","");
+  const recent=append(card,"details","");recent.className="poll-history";
+  const summary=append(recent,"summary","");
+  append(summary,"strong","Recent polls");append(summary,"span","");
+  append(recent,"div","");
+  return card;
+}
+function syncLivePollCard(card,item){
+  const all=item.live_polls||[],active=all.filter(run=>!run.outcome);
+  const current=active.length?active:all.slice(0,1);
+  const stale=connectorStatusStale;
+  const [header,body,health,recent]=card.children;
+  const time=header.querySelector("time");
+  if(item.status_at&&time.dateTime!==item.status_at){
+    time.dateTime=item.status_at;
+    pollText(time,"Updated "+pollTime(item.status_at));
+  }
+  const problem=stale?"Status unavailable":connectorScheduler?.error_code?"Check failed":
+    connectorScheduler?.delayed&&!connectorScheduler.checking?"Check delayed":null;
+  const state=problem|| (active.length?plural(active.length,"active poll"):item.enabled?"Idle":"Paused");
+  const pill=header.querySelector(".state-pill");
+  pollText(pill,state);pill.dataset.tone=problem?"warn":active.length?"info":"neutral";
+  const entries=new Map([...body.children].map(el=>[el.dataset.run,el]));
+  for(const run of current){
+    const view=livePollView(item,run);
+    let entry=entries.get(run.id);
+    if(!entry){
+      entry=append(body,"div","");entry.dataset.run=run.id;
+      const title=append(entry,"div","");title.className="poll-run-heading";
+      append(title,"span","");append(title,"strong","");append(title,"span","");
+      badge(title,"","neutral").setAttribute("role","status");
+      append(entry,"ol","").className="poll-steps";
+    }
+    entries.delete(run.id);
+    const title=entry.firstElementChild.children;
+    pollText(title[0],stale?"Last seen":run.outcome?"Latest":"Now");
+    pollText(title[1],view.source);pollText(title[2],view.context);
+    pollText(title[3],stale&&!run.outcome?"Unconfirmed":view.state);
+    title[3].dataset.tone=stale?"neutral":view.tone;
+    renderPollSteps(entry.lastElementChild,view.rows);
+  }
+  for(const entry of entries.values())entry.remove();
+  const warning=stale||connectorScheduler?.delayed||connectorScheduler?.error_code;
+  health.classList.toggle("warning-text",!!warning);
+  pollText(health.lastElementChild,liveSchedulerText(item,active.length,stale));
+  const history=all.slice(current.length);
+  recent.hidden=!history.length;
+  const list=recent.lastElementChild;
+  const previous=new Map([...list.children].map(el=>[el.dataset.run,el]));
+  history.forEach((run,index)=>{
+    const view=livePollView(item,run,true);
+    const text=pollTime(run.started_at)+" · "+view.source+" · "+view.state;
+    if(!index)pollText(recent.firstElementChild.lastElementChild,text);
+    let record=previous.get(run.id);
+    if(!record){
+      record=append(list,"details","");record.dataset.run=run.id;
+      append(record,"summary",text);
+      renderPollSteps(append(record,"ol",""),view.rows);
+      record.lastElementChild.className="poll-steps";
+      list.insertBefore(record,list.children[index]);
+    }
+    previous.delete(run.id);
+  });
+  for(const record of previous.values())record.remove();
+}
+function syncLivePolls(items){
+  const byGeneration=new Map(items.map(item=>[item.generation,item]));
+  for(const card of field("connector-list").querySelectorAll(".connector-live-polls")){
+    const item=byGeneration.get(card.parentElement.dataset.generation);
+    if(item)syncLivePollCard(card,item);
+  }
+}
+
+function connectorPollStatus(parent,item,running,focusedStamp=null,before=null){
   const authors=Array.isArray(item.authors)?item.authors:null;
   const noun=watchMemberNoun(item.definition.kind)+"s";
   const sources=authors||[item];
@@ -3463,7 +3732,7 @@ function connectorPollStatus(parent,item,running,focusedStamp=null){
   const overdue=active.filter(s=>s.overdue_seconds>0);
   const awaiting=active.filter(s=>!s.last_success);
   const latest=key=>sources.map(s=>s[key]).filter(Boolean).sort().at(-1);
-  const section=connectorPanel(parent,item,"poll-status");
+  const section=connectorPanel(parent,item,"poll-status",before);
   section.setAttribute("aria-label","Network and polling status");
   const heading=append(section,"div","");heading.className="status-title";
   append(heading,"h4","Network / polling status");
@@ -3476,13 +3745,6 @@ function connectorPollStatus(parent,item,running,focusedStamp=null){
   // the badge; reserve the card border for repeated unresolved active failures.
   section.dataset.persistentError=String(active.some(source=>source.error_code&&source.failure_count>=3));
   badge(heading,state,tone);
-  const progress=item.progress;
-  if(authors&&["discovering","admitting"].includes(progress?.phase)){
-    const source=authors.find(author=>author.author_url===progress.account);
-    const name=source&&(isFeedKind(item.definition.kind)?rssFeedName(source.endpoint):connectorHandle(source));
-    meter(section,name?"Polling "+name:"Polling",progress.completed,progress.total,
-      progress.total==null?"Retrieving provider page…":undefined);
-  }
   const facts=connectorPollTimes({last_success:latest("last_success"),last_attempt:latest("last_attempt")},running);
   if(!authors)facts.push(connectorDue(item,item,running));
   const lags=active.filter(s=>s.coverage_lag_seconds!=null);
@@ -3607,7 +3869,7 @@ function connectorDisplaySignature(items){
   // change every refresh even when nothing displayed changes. Avoid
   // replacing the interactive DOM for those invisible changes.
   const view=items.map(item=>{
-    const {status_at,provider_next_at,...stable}=item;
+    const {status_at,provider_next_at,live_polls,...stable}=item;
     const dueState=source=>connectorDue(item,source);
     return {...stable,provider_next_at:Date.parse(provider_next_at)>connectorNow(item)?provider_next_at:null,
       due_state:dueState(item),authors:item.authors?.map(a=>({...a,due_state:dueState(a),
@@ -3644,9 +3906,13 @@ function renderConnectors(items,force=false){
   if(activeConnectorTab==="twitter"&&(panel.querySelector(".connector-poll-tier"+pollTierInteraction)||
       !force&&[...pollTierEdits.values()].some(edit=>!edit.error&&edit.scope===undoScope()))){
     // Keep the open native control and optimistic selections in place.
-    connectorItems=items;syncPollingTierControls(panel,items);return;
+    connectorItems=items;syncPollingTierControls(panel,items);preserveViewport(()=>syncLivePolls(items));return;
   }
-  return preserveViewport(()=>renderConnectorsContent(items,force));
+  return preserveViewport(()=>{
+    renderConnectorsContent(items,force);
+    // Live state keeps updating while an editor holds the rest of the view.
+    syncLivePolls(items);
+  });
 }
 const openPausedAuthors=new Set();
 function watchListGroups(parent,item,noun){
@@ -4049,12 +4315,25 @@ function renderConnectorsContent(items,force=false){
     if(details.open)openConnectorWindows.add(details.dataset.scrollKey);
     else openConnectorWindows.delete(details.dataset.scrollKey);
   }
-  panel.replaceChildren();
+  // Keep the live card attached across changes to the rest of a connector.
+  // Its timeline, open history, text selection and keyboard focus survive.
+  const groups=new Map();
+  // A refresh may beat the browser's queued scroll event.
+  for(const list of panel.querySelectorAll(".connector-slot-errors[data-slot]"))
+    if(list.clientHeight)rememberErrorScroll(list);
+  for(const child of [...panel.children]){
+    if(child.dataset.generation&&items.some(item=>item.generation===child.dataset.generation))
+      groups.set(child.dataset.generation,child);
+    else child.remove();
+  }
   for(const item of items) {
-    const row=append(panel,"section","");row.dataset.undoKey="connector:"+item.generation;row.dataset.generation=item.generation;
+    const row=groups.get(item.generation)||append(panel,"section","");
+    const live=row.querySelector(":scope > .connector-live-polls");
+    for(const child of [...row.children])if(child!==live)child.remove();
+    row.dataset.undoKey="connector:"+item.generation;row.dataset.generation=item.generation;
     row.classList.add("connector-group");row.dataset.connectorKind=item.definition.kind;
     row.hidden=activeConnectorTab!==item.definition.kind;
-    const header=connectorPanel(row,item,"header-card");
+    const header=connectorPanel(row,item,"header-card",live);
     const {header:connectorHeader,identity:states}=panelHeading(header,connectorProviderName(item.definition.kind));
     states.prepend(connectorProviderIcon(item.definition.kind));
     const progress=item.progress||{},localBusy=connectorBusy.has(item.generation);
@@ -4250,7 +4529,8 @@ function renderConnectorsContent(items,force=false){
       header.insertBefore(initial,controls);
       if(running||localBusy||item.pending_batch)connectorProgress(header,progress,running||localBusy,item.pending_batch);
     }
-    connectorPollStatus(row,item,running||localBusy,focusedStamp);
+    connectorPollStatus(row,item,running||localBusy,focusedStamp,live);
+    if(!live)createLivePollCard(row,item);
     const reliability=connectorCollectionMetrics(row,item,{flat:true});
     if(watchList&&Object.keys(item.removed_author_intake||{}).length){
       const removed=statSection(reliability,"Intake from previous "+watchMemberNoun(definition.kind)+" memberships",{secondary:true});
@@ -4465,15 +4745,19 @@ function renderConnectorsContent(items,force=false){
   if(focusedTier&&document.activeElement===document.body)
     panel.querySelector(`.connector-poll-tier[data-author=${JSON.stringify(focusedTier)}]`)?.focus({preventScroll:true});
 }
+const connectorRefreshMs=1500;
 let connectorRefreshBusy=false;
 setInterval(async()=>{
+  if(activePage==="connectors-page"&&!document.hidden&&!sessionSuspended&&connectorKinds.length&&
+     !connectorStatusStale&&lastConnectorRefresh&&performance.now()-lastConnectorRefresh>3*connectorRefreshMs)
+    renderConnectorScheduler(null,true);
   if(!selectedCollection||document.hidden||sessionSuspended||connectorRefreshBusy)return;
   if(activePage==="connectors-page"? !connectorKinds.length :
       !scheduledPollNotificationsEnabled()&&!progressIsActive("poll:")&&!progressIsActive("archive:")&&!progressIsActive("scheduled-poll"))return;
   connectorRefreshBusy=true;
   try{await refreshConnectors();}catch{/* retain confirmed status; explicit reload shows service errors */}
   finally{connectorRefreshBusy=false;}
-},1500);
+},connectorRefreshMs);
 field("connector-new").onclick=report(()=>connectorEditor(null));
 const connectorMiB=1024*1024;
 function connectorEditor(item,host=null,before=null) {

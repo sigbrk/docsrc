@@ -1,6 +1,7 @@
 """Cancellable connector GETs. Only the transport runs in a fresh interpreter."""
 from __future__ import annotations
 
+from contextvars import ContextVar
 import json
 import signal
 import sys
@@ -10,6 +11,8 @@ from typing import Any, Callable
 from urllib.error import HTTPError
 
 from . import network
+
+request_observer: ContextVar[Callable | None] = ContextVar("connector_request_observer", default=None)
 
 _WORKER = [sys.executable, "-P", "-m", "docsrc.acquisition.provider_read"]
 # One ASCII JSON line (including escaped, redacted error JSON and the
@@ -45,14 +48,20 @@ class ProviderReads:
             network.isolated_read.reset(token)
 
     def fetch(self, **request: Any) -> bytes | tuple[str, bytes]:
-        from docsrc.core.commands import CoreError
-        from .native_io import bounded_stdout
-
         seconds = _transport_seconds(request)
         if self.deadline is not None:
             seconds = min(seconds, self.deadline - time.monotonic())
         if seconds <= 0 or self.cancelled.is_set():
             raise TimeoutError("provider read cancelled")
+        if observe := request_observer.get():
+            with observe(request["url"], request["allowed_host"], seconds):
+                return self._read(request, seconds)
+        return self._read(request, seconds)
+
+    def _read(self, request: dict, seconds: float) -> bytes | tuple[str, bytes]:
+        from docsrc.core.commands import CoreError
+        from .native_io import bounded_stdout
+
         self.in_transport.set()
         try:
             output = bounded_stdout(_WORKER, input_bytes=json.dumps(request).encode("ascii"),

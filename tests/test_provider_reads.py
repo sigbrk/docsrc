@@ -40,6 +40,12 @@ def hang(*args, **kwargs):
 def connect(*args, **kwargs):
     global peer
     client, peer = socket.socketpair()
+    if sys.argv[3] == "hold":
+        root=Path(sys.argv[1])
+        (root/"waiting").touch()
+        end=time.monotonic()+8
+        while not (root/"release").exists() and time.monotonic()<end:
+            time.sleep(.01)
     peer.sendall(bytes.fromhex(sys.argv[2]))
     if sys.argv[3] == "hang":
         mark()
@@ -124,6 +130,10 @@ class ProviderReadTest(unittest.TestCase):
                         drive(dispatch, failed.done)
                     result, = failed.result()
                     self.assertEqual(result["error_code"], "network_timeout")
+                    runs = scheduler.live_polls.view("reference", item["generation"])
+                    self.assertEqual(len(runs), attempt)
+                    self.assertEqual((runs[0]["origin"], runs[0]["outcome"], runs[0]["code"]),
+                                     ("scheduled", "failed", "network_timeout"))
                     self.assertEqual(sum(b["failed"] for b in result["poll_activity"]["buckets"]), attempt)
                     row = scheduler._row(item["id"])
                     self.assertIsNone(row["cursor"])
@@ -140,6 +150,8 @@ class ProviderReadTest(unittest.TestCase):
                 result, = healthy.result()
                 self.assertIsNone(result["error_code"])
                 self.assertEqual(result["counts"], {"replayed": 0, "staged": 2})
+                runs = scheduler.live_polls.view("reference", item["generation"])
+                self.assertEqual([run["outcome"] for run in runs], ["complete"] + ["failed"]*4)
                 self.assertFalse(dispatch.draining.done())
             finally:
                 release.set()

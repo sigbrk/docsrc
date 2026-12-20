@@ -212,17 +212,23 @@ class TwitterHistoryTest(unittest.TestCase):
         from test_provider_reads import transport
         with open_installation(self.root) as (i,db):
             s=self.scheduler(Library(i,db))
-            self.action(s,self.configure(s),"archive_start")
+            item=self.configure(s)
+            self.action(s,item,"archive_start")
             s.get=lambda url,size,host:fetch(url,size,host,timeout=.25,read_seconds=.25)
             with transport(), patch("socket.getaddrinfo",side_effect=AssertionError("unisolated read")):
                 job=self.step(s)
             self.assertEqual((job["status"],job["pages"]),("running",0))
             self.assertEqual(job["last_error"]["code"],"network_timeout")
+            failed,=s.live_polls.view("reference",item["generation"])
+            self.assertEqual((failed["origin"],failed["code"],failed["due_at"]),("archive","network_timeout",job["due_at"]))
             self.assertEqual(job["wait"]["reason"],"archive_retry")
             s.get=self.get
             self.assertEqual(self.step(s,seconds=29)["pages"],0)
             job=self.step(s,seconds=1)
             self.assertEqual((job["pages"],job["pending"]),(1,1))
+            latest,prior=s.live_polls.view("reference",item["generation"])
+            self.assertEqual(prior,failed)
+            self.assertEqual((latest["outcome"],latest["pages"],latest["pending"]),("complete",1,1))
             self.assertIsNone(job["last_error"])
 
     def test_wait_status_preserves_a_delayed_retry_during_live_work(self):

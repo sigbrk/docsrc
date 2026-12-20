@@ -55,10 +55,13 @@ with tempfile.TemporaryDirectory() as root:
         rss=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="rss",settings={"feeds":[
             {"endpoint":"https://first.example.org/feed"},{"endpoint":"https://second.example.org/feed","enabled":False}
         ]}))
+        reddit=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="reddit",settings={"accounts":[
+            {"author_url":"https://www.reddit.com/user/FixtureUser"}]}))
+        pubmed=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="pubmed",settings={"query":"fixture"}))
 
 with sync_playwright() as pw:
     browser=pw.chromium.launch(executable_path=os.environ.get("CAPTURE_TEST_CHROMIUM","/usr/bin/chromium"),
-                              headless=True,args=["--no-sandbox","--no-zygote","--single-process","--disable-gpu"])
+                              headless=True,args=["--no-sandbox","--disable-gpu"])
     page=browser.new_page(viewport={"width":1280,"height":820})
     errors=[]
     page.on("pageerror",lambda e:errors.append(str(e)))
@@ -225,12 +228,12 @@ with sync_playwright() as pw:
     empty_card=page.locator('[data-author="https://x.com/Fixture1"]')
     assert empty_card.is_visible()
     assert empty_card.locator(":scope > .connector-facts dd").first.inner_text()=="No posts discovered"
-    assert "Completed poll window" in empty_card.locator(":scope > .connector-facts > div").first.get_attribute("title")
+    assert "last completed poll window" in empty_card.locator(":scope > .connector-facts > div").first.get_attribute("title")
     assert not empty_card.locator(":scope > .connector-facts dd").first.evaluate("el=>el.classList.contains('good-text')")
     assert page.locator('[data-author="https://x.com/Fixture2"]').is_visible() # never polled
     assert not page.locator('[data-author="https://x.com/Fixture0"]').count() # real post coverage
     assert page.locator(".paused-authors summary").inner_text()=="Paused authors (2)"
-    filter_bar.get_by_role("button",name="Priority",exact=True).click()
+    filter_bar.get_by_role("button",name="High tier",exact=True).click()
     assert page.locator(".watched-authors > .watched-author:visible").count()==1
     assert empty_card.is_visible()
     assert page.locator(".paused-authors summary").inner_text()=="Paused authors (1)"
@@ -246,7 +249,7 @@ with sync_playwright() as pw:
     assert page.locator(".watched-authors > .watched-author").evaluate_all("els=>els.map(e=>e.dataset.author)")==[
         "https://x.com/Fixture3","https://x.com/Fixture11"]
     filter_bar.get_by_role("button",name="All authors",exact=True).click()
-    order=filter_bar.get_by_role("combobox",name="Sort monitored authors")
+    order=connector.get_by_role("combobox",name="Sort monitored authors")
     order.select_option("added-asc")
     assert page.locator(".watched-authors > .watched-author").first.get_attribute("data-author")=="https://x.com/Fixture1"
     assert page.locator(".watched-authors > .watched-author").nth(2).get_attribute("data-author")=="https://x.com/Fixture0"
@@ -278,7 +281,7 @@ with sync_playwright() as pw:
       authors[2].acceptance={...authors[2].acceptance,accepted:0,discovered:3};
       renderConnectors(connectorItems,true);
     }""")
-    order=filter_bar.get_by_role("combobox",name="Sort monitored authors")
+    order=connector.get_by_role("combobox",name="Sort monitored authors")
     order.select_option("acceptance-desc")
     assert page.locator(".watched-authors > .watched-author").first.get_attribute("data-author")=="https://x.com/Fixture1"
     order.select_option("acceptance-asc")
@@ -290,6 +293,64 @@ with sync_playwright() as pw:
       localStorage.removeItem(authorSignalKey());renderConnectors(connectorItems,true);
     }""")
     assert page.locator(".connector-group > .connector-collection-metrics.card").count()==1
+    # A status response can include multiple fast phases. Keep active nodes,
+    # focus, open history and progress intact through an unrelated full render.
+    live=connector.locator(".connector-poll-status + .connector-live-polls.card")
+    assert live.count()==1
+    page.evaluate("""()=>{
+      const item=connectorItems[0],at=item.status_at;
+      const run={id:"active",source:"https://x.com/Fixture1",origin:"scheduled",page:1,started_at:at,
+        steps:[{phase:"discovery",at},{phase:"timeline",host:"api.fxtwitter.com",seconds:90,at,number:1}]};
+      item.live_polls=[run,{...run,id:"previous",origin:"manual",steps:[],outcome:"failed",
+        code:"http_500",phase:"discovery",finished_at:at,due_at:at}];
+      renderConnectors(connectorItems);
+    }""")
+    assert "GET api.fxtwitter.com" in live.inner_text()
+    assert "Timeout in 1 min 30 s" in live.inner_text()
+    live.locator(".poll-history > summary").click()
+    live.locator(".poll-history details > summary").click()
+    assert "Provider HTTP 500" in live.inner_text()
+    live.evaluate("""card=>{
+      window.liveNodes={card,request:card.querySelector('[data-step=timeline]'),focus:document.activeElement};
+      const run=connectorItems[0].live_polls[0],at=run.started_at;
+      Object.assign(run.steps[1],{ended_at:at,status:200,duration_ms:178});
+      run.steps.push({phase:"page",total:8,replayed:4,at},
+        {phase:"classifier",assessed:8,pending:0,failed:0,at},
+        {phase:"intake",counts:{saved:3,staged:1,filtered:1},at,index:6,action:"stage"});
+      renderConnectors(connectorItems);
+      liveNodes.progress=card.querySelector("progress");
+    }""")
+    for text in ("HTTP 200","178 ms","4 already seen","8 assessed","Staging item 6","5 of 8 processed","3 saved"):
+        assert text in live.inner_text(),live.inner_text()
+    assert live.locator("progress").evaluate("el=>el.value===5&&el.max===8")
+    page.evaluate("""()=>{
+      const run=connectorItems[0].live_polls[0],at=run.started_at;
+      Object.assign(run,{outcome:"failed",code:"admission_blocked",phase:"admission",detail:"Inbox full.",
+        retained:true,finished_at:at,due_at:new Date(Date.parse(at)+30000).toISOString()});
+      renderConnectors(connectorItems,true);
+    }""")
+    assert live.evaluate("""card=>card===liveNodes.card && card.querySelector('[data-step=timeline]')===liveNodes.request &&
+      card.querySelector("progress")===liveNodes.progress && document.activeElement===liveNodes.focus""")
+    assert live.locator("details[open]").count()==2
+    for text in ("Inbox full.","Item 6 blocked","3 pending","Batch retained","in 30 s"):
+        assert text in live.inner_text(),live.inner_text()
+    page.evaluate("renderConnectorScheduler(null,true)")
+    assert "Updates unavailable" in live.inner_text() and "Inbox full." in live.inner_text()
+    page.evaluate("""()=>{
+      renderConnectorScheduler({last_completed_check:connectorItems[0].status_at});
+      renderConnectors(connectorItems);
+    }""")
+    live.locator(".poll-history > summary").click()
+    for width in (1280,360):
+        page.set_viewport_size({"width":width,"height":820})
+        assert live.evaluate("el=>el.scrollWidth<=el.clientWidth+1")
+        if os.environ.get("CAPTURE_TEST_SCREENSHOTS"):
+            live.screenshot(path=os.path.join(os.environ["CAPTURE_TEST_SCREENSHOTS"],f"live-poll-{width}.png"))
+    page.set_viewport_size({"width":1280,"height":820})
+    page.evaluate("""()=>{
+      window.pollFixture=connectorItems[0].live_polls;
+      connectorItems[0].live_polls=[];renderConnectors(connectorItems);
+    }""")
     # Current slot displays three newest distinct errors without growing
     # to fit older entries, and retains a reachable scroll region.
     page.evaluate("""()=>{
@@ -317,10 +378,10 @@ with sync_playwright() as pw:
     author_card=page.locator(".watched-author").first
     assert author_card.locator(".connector-accepted-metric strong").inner_text()=="4 / 15 (27%)"
     assert author_card.locator(".acceptance-by-type b").all_text_contents()==["3 / 5 (60%)","1 / 10 (10%)"]
-    assert collection_strip.locator(".connector-accepted-metric strong").inner_text()=="4 / 15 (27%)"
+    assert connector.locator(":scope > .connector-collection-metrics .connector-accepted-metric strong").inner_text()=="4 / 15 (27%)"
     assert author_card.locator(".panel-heading button").inner_text()=="Edit"
     assert author_card.locator(":scope > .connector-facts dt").all_text_contents()==["Coverage","Next poll","Last successful page","Latest discovered post"]
-    assert author_card.locator(":scope > .connector-facts dd").first.inner_text()=="4 min behind"
+    assert author_card.locator(":scope > .connector-facts dd").first.inner_text().endswith("4 min behind")
     assert author_card.locator(".panel-stat-section>h4").all_text_contents()==["Collection reliability","Classification decisions"]
     window=author_card.locator(".connector-window-summary")
     assert window.locator("summary").inner_text().startswith("Last window")
@@ -374,6 +435,10 @@ with sync_playwright() as pw:
     assert initial>=100
     def unchanged():
         assert abs(target.evaluate("el=>el.getBoundingClientRect().top")-initial)<=2
+    page.evaluate("()=>{connectorItems[0].live_polls=pollFixture;renderConnectors(connectorItems);}")
+    unchanged()
+    page.evaluate("()=>{connectorItems[0].live_polls=[];renderConnectors(connectorItems);}")
+    unchanged()
     # Dismissal, expiry, and dismiss via Undo must not move the viewport.
     page.evaluate("field('status').textContent='Notification'")
     page.locator("#dismiss-status").click()
@@ -430,7 +495,7 @@ with sync_playwright() as pw:
     editor.wait_for(state="detached")
     button=target.get_by_role("button",name="Edit",exact=True)
     rect=button.bounding_box()
-    assert rect and 65<=rect["y"]<150,rect
+    assert rect and abs(rect["y"]-page.evaluate("visibleViewportTop()"))<2,rect
     # Audit uses the same real dashboard, read-only endpoint and compact
     # source/assessment presentation. Appending a page preserves reading position.
     page.evaluate("""()=>{
@@ -714,7 +779,7 @@ with sync_playwright() as pw:
     review.get_by_role("button",name="Save",exact=True).click()
     assert staging.evaluate("discardCalls.length===0 && contextCalls.length===0")
     review.get_by_role("button",name="Forward",exact=True).click()
-    staging.wait_for_function("contextCalls.length===1 && !stageActionBusy")
+    staging.wait_for_function("contextCalls.length===1 && !stageActions.size")
     assert staging.evaluate("contextCalls[0].user_context")=="Test downstream notes"
     assert staging.evaluate("contextCalls[0].action")=="deliver"
     staging.evaluate("""async()=>{
@@ -867,11 +932,11 @@ with sync_playwright() as pw:
     assert staging.evaluate("readPendingActions()[0]")==queued
     staging.wait_for_function("field('staging-nav-count').textContent==='2'")
     # Another operation must not silently swallow the Discard click.
-    staging.evaluate("stageActionBusy=true")
+    staging.evaluate("stageActions.add('c'.repeat(32))")
     second.get_by_role("button",name="Discard",exact=True).click()
     assert second.is_hidden()
     assert badge.inner_text()=="1"
-    staging.evaluate("stageActionBusy=false")
+    staging.evaluate("stageActions.delete('c'.repeat(32))")
     # Verify the notifications sit above the main action row, not across it.
     rect=staging.locator("#notification-dock").bounding_box()
     assert rect and rect["y"]<160 and rect["x"]>850,rect
@@ -1037,14 +1102,18 @@ with sync_playwright() as pw:
     page.add_style_tag(content=DASHBOARD_CSS)
     page.evaluate("window.setInterval=()=>0")
     page.add_script_tag(content=js)
-    page.evaluate("""([rss,fixture])=>{
+    page.evaluate("""([items,fixture])=>{
       selectedCollection='reference';browserSession={installation:'fixture'};
       field('login-brand').hidden=true;field('dashboard').hidden=false;
       activePage='connectors-page';
       for(const p of document.querySelectorAll('.dashboard-page'))p.hidden=p.id!==activePage;
       connectorKinds=fixture.kinds;connectorClassifier=fixture.classifier;
-      activeConnectorTab="rss";renderConnectors([rss],true);
-    }""",[rss,fixture])
+      renderConnectors(items,true);
+    }""",[[rss,reddit,pubmed],fixture])
+    assert page.locator(".connector-poll-status + .connector-live-polls.card").count()==3
+    for tab in ("Reddit","PubMed","RSS"):
+        page.get_by_role("tab",name=tab,exact=True).click()
+        assert page.locator(".connector-live-polls:visible").count()==1
     first=page.locator('[data-author="https://first.example.org/feed"]')
     second=page.locator('[data-author="https://second.example.org/feed"]')
     assert first.get_by_role("link",name="https://first.example.org/feed").is_visible()

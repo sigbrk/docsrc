@@ -45,6 +45,7 @@ from .base import Discovery, Fetcher, PollContext, PollLimits, PollResult, PollB
 from .http_diagnostics import current_http_reference, http_failure, http_failure_cutoff
 from .reddit import RedditSettings, retry_reset_seconds
 from .registry import CONNECTORS, discovery_scope, validate
+from .live import LivePoll, LivePolls, MAX_INSTANCES
 from . import twitter_schedule as ts
 from . import watch_schedule as ws
 from .youtube import caption_queue
@@ -59,7 +60,6 @@ from docsrc.acquisition.tweet_fetch import check_api_retryable_status
 MAX_CONFIG_BYTES=512*1024
 MAX_CURSOR_BYTES=65536
 MAX_BATCH_BYTES=MAX_PACKET_BYTES
-MAX_INSTANCES=100
 OVERLAP=timedelta(days=1)
 # Sparse five-minute counters keep the rolling day bounded even during
 # a busy backfill; aggregate into 24 hourly columns for display.
@@ -494,6 +494,8 @@ class Lease:
     definition: ScheduleDefinition
     author_key: str | None = None
     monitoring_reason: str | None = None
+    page: int = 1
+    live: LivePoll | None = None
 
 
 def suppressed_entry(entry: dict) -> dict:
@@ -524,8 +526,10 @@ def recover_batches(library: Library) -> None:
 class Scheduler:
     def __init__(self, library: Library, *, registry: Mapping[str,SourceConnector[Any]]=CONNECTORS,
                  get: Fetcher=_fetch, clock: Callable[[],datetime]=lambda: datetime.now(timezone.utc),
-                 subscriber_get: Fetcher | None=None, subscriber_archive_get: Fetcher | None=None):
+                 subscriber_get: Fetcher | None=None, subscriber_archive_get: Fetcher | None=None,
+                 live_polls: LivePolls | None=None):
         self.library=library
+        self.live_polls=live_polls or LivePolls()
         self.db=library.db
         self.registry=registry
         self.get=get
@@ -1263,7 +1267,8 @@ class Scheduler:
             if changed!=1:
                 raise LeaseLost("connector lease changed")
         return Lease(instance_id,row["generation"],row["config_revision"],epoch,deadline,begin,end,
-                     json.loads(row["cursor"]) if row["cursor"] is not None else None,definition,author_key,reason)
+                     json.loads(row["cursor"]) if row["cursor"] is not None else None,definition,author_key,reason,
+                     page=accounting["window"]["pages"]+1)
 
     @staticmethod
     def _lease_revision_matches(row,lease: Lease) -> bool:
@@ -1295,7 +1300,7 @@ class Scheduler:
 
     def _discovery_io(self,lease: Lease,work: Callable) -> IO:
         self._fence(lease)
-        return IO(work,deadline=time.monotonic()+(lease.deadline-self.clock()).total_seconds())
+        return IO(lease.live.wrap(work),deadline=time.monotonic()+(lease.deadline-self.clock()).total_seconds())
 
     def _reply_observations(self,lease: Lease,result: PollResult,get: Fetcher):
         # Known revisions receive no extra context requests during overlap.
@@ -1538,7 +1543,7 @@ class Scheduler:
                 return True
         return False
 
-    def _admit_steps(self,lease: Lease,mutate: Callable):
+    def _admit_steps(self,lease: Lease,mutate: Callable,*,resumed: bool):
         batch=self._batch(lease)
         if batch is None:
             raise IntegrityError("missing frozen connector batch")
@@ -1550,6 +1555,8 @@ class Scheduler:
         collection=lease.definition.collection
         actor=Actor("connector-"+lease.generation,frozenset({collection}),can_save=True,can_stage=True)
         counts=Counter(replayed=plan["replayed"])
+        live=lease.live
+        live.step("page",total=len(plan["items"]),replayed=plan["replayed"],resumed=resumed)
         deferred=[]
         def load(entry):
             return decode_packet(work,entry["packet"]) if entry["kind"]=="packet" else decode_request(work,entry["request"])
@@ -1566,8 +1573,8 @@ class Scheduler:
                 if not removed(entry) and not self._suppressed(collection,entry,load(entry)):
                     eligible.append(entry)
             yield from classifier.assess_steps(self.library,collection,actor.id,plan,eligible,
-                load=load,fence=lambda:self._fence(lease),clock=self.clock)
-        for entry in plan["items"]:
+                load=load,fence=lambda:self._fence(lease),clock=self.clock,progress=live.classification)
+        for index,entry in enumerate(plan["items"],1):
             self._fence(lease)
             require_no_deletion(self.db,collection)
             prior=self.db.execute("SELECT binding,disposition FROM connector_items WHERE instance_id=? AND item_key=?",
@@ -1576,7 +1583,9 @@ class Scheduler:
                 if prior["binding"]!=entry["binding"]:
                     raise Conflict("frozen connector binding changed")
                 counts[prior["disposition"]]+=1
+                live.step("intake",counts=dict(counts))
                 continue
+            live.step("intake",index=index,action="processing",counts=dict(counts))
             candidate_id=None
             ledger_request_id=entry["request_id"]
             actual_admission=AdmissionPolicy(entry["admission"])
@@ -1589,6 +1598,9 @@ class Scheduler:
                         AdmissionPolicy.CLASSIFY if actual_admission==AdmissionPolicy.CLASSIFY else AdmissionPolicy.STAGE)
                 command=IntakeRequest(entry["request_id"],collection,actual_admission,value)
                 auto_delivery=classifier.automatic_delivery(assessment)
+                action=("delivery" if auto_delivery else "filter" if assessment and assessment["outcome"]=="filter"
+                        else "save" if actual_admission==AdmissionPolicy.AUTO_SAVE else "stage")
+                live.step("intake",index=index,action=action,counts=dict(counts))
                 delivered=self.db.execute("""SELECT * FROM delivery_ext_intakes
                     WHERE collection=? AND actor=? AND request_id=?""",(collection,actor.id,entry["request_id"])).fetchone()
                 if delivered:
@@ -1704,6 +1716,7 @@ class Scheduler:
                     self.db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",
                                     (_json(root),lease.instance_id))
             counts[disposition]+=1
+            live.step("intake",counts=dict(counts))
         now=self.clock()
         continuation=plan["coverage"]=="continuation"
         catchup=lease.end<now-timedelta(seconds=lease.definition.interval_seconds)
@@ -1733,14 +1746,16 @@ class Scheduler:
                  continuation,continuation,continuation,lease.instance_id))
             self.db.execute("UPDATE connector_batches SET state='cleanup',plan='{}' WHERE work_id=?",
                             (batch["work_id"],))
+            next_at=_stamp(due)
             if lease.author_key is not None:
-                self._checkpoint_author(lease,completed=not continuation)
+                next_at=self._checkpoint_author(lease,completed=not continuation)
+        live.finish("complete",counts=dict(counts),coverage=plan["coverage"],due_at=next_at)
         recover_batches(self.library)
         self._apply_pending_configuration(lease.instance_id)
         return self._view(self._row(lease.instance_id))
 
     def _checkpoint_author(self,lease: Lease,*,completed: bool=False,provider_pause: str | None=None,
-                           failure: dict | None=None) -> None:
+                           failure: dict | None=None) -> str:
         """Commit selected-author state in the same transaction as the page."""
         row=self._row(lease.instance_id)
         root=_poll_counts(row["counts"])
@@ -1772,6 +1787,7 @@ class Scheduler:
         pending=self._pending_sources(lease.instance_id)
         self.db.execute("UPDATE connector_runtime SET counts=?,due_at=? WHERE instance_id=?",
                         (_json(root),ws.schedule_due(config,accounts,self.clock(),pending=pending),lease.instance_id))
+        return state["due_at"]
 
     def _record_timeline_outcome(self,lease: Lease,*,success: bool) -> None:
         with self.db:
@@ -1798,7 +1814,7 @@ class Scheduler:
         def transport(url,*,media=False,retries=2,limit=None):
             return live_http(url,media=media,retries=retries,limit=limit,
                              **({} if media else {"on_attempt":attempt,"on_error":failed}))
-        return transport
+        return lease.live.wrap(transport)
 
     def _provider_get(self,lease: Lease,url: str,size: int,host: str,mutate: Callable,
                       *, subscriber: bool=False) -> bytes:
@@ -1915,6 +1931,8 @@ class Scheduler:
             if lease.author_key is not None:
                 self._checkpoint_author(lease,failure=failure,
                     provider_pause=retry_at if lease.definition.kind=="twitter" and code=="rate_limited" else None)
+        if lease.live:
+            lease.live.finish("failed",code=code,detail=detail,phase=phase,retained=admitting,due_at=retry_at)
         self._apply_pending_configuration(lease.instance_id)
         result=self._view(self._row(lease.instance_id))
         result["error_detail"]=detail
@@ -1960,16 +1978,24 @@ class Scheduler:
             gate,pause=(ts.provider_timing(self.db,instant) if kind=="twitter" else (archive.live_gate(self.db,kind,instant),None))
             paced=gate>_stamp(instant)
             author_key=requested or ws.choose(config,accounts,instant,manual=manual,pending=pending,paced=paced)
-            if paced and (author_key not in pending or pause):
-                return {**self._view(row),"deferred_until":gate,"deferred_reason":"provider_pacing"}
-            if author_key is None:
-                return {**self._view(row),"deferred_until":ws.schedule_due(config,accounts,instant),"deferred_reason":"no_author_due"}
+            if (paced and (author_key not in pending or pause)) or author_key is None:
+                reason="provider_pacing" if paced else "no_author_due"
+                due=gate if paced else ws.schedule_due(config,accounts,instant)
+                if manual:
+                    self.live_polls.start(row["collection"],row["generation"],kind,author_key,"manual").finish(
+                        "deferred",code=reason,due_at=due)
+                return {**self._view(row),"deferred_until":due,"deferred_reason":reason}
         elif author_url is not None:
             raise ValueError("source selection requires a watch-list connector")
         lease=self._claim(actor,instance_id,expected_revision,expected_generation,author_key=author_key)
+        live=self.live_polls.start(lease.definition.collection,lease.generation,lease.definition.kind,
+            author_key,"manual" if manual else "scheduled",lease.page)
+        lease=replace(lease,live=live)
         try:
             self.library.require_promotion_fence(lease.definition.collection)
-            if self._batch(lease) is None:
+            resumed=self._batch(lease) is not None
+            if not resumed:
+                live.step("discovery")
                 _,adapter,config=validate(lease.definition,self.registry)
                 limits=PollLimits(**lease.definition.budget.model_dump())
                 queried=False
@@ -2019,7 +2045,7 @@ class Scheduler:
                                 fingerprint([item.provider_item_id,subscriber_revision(item.revision_key)])))).fetchone()
                         else item for item in result.items))
                 self._freeze(lease,result,classification=classification)
-            return (yield from self._admit_steps(lease,mutate))
+            return (yield from self._admit_steps(lease,mutate,resumed=resumed))
         except LeaseLost:
             raise
         except Exception as exc:
@@ -2029,6 +2055,9 @@ class Scheduler:
             if row["lease_until"] is None and row["lease_epoch"]==lease.epoch and self._lease_revision_matches(row,lease):
                 return self._view(row)
             return self._fail(lease,exc)
+        finally:
+            # Also retire a lost lease or a generator closed on shutdown.
+            live.finish("interrupted")
 
     def run_due(self,actor: Actor,*,limit: int=1) -> list[dict]:
         return run_inline(self.run_due_steps(actor,limit=limit),provider_reads=True)
@@ -2056,6 +2085,8 @@ class Scheduler:
         with self.db:
             self.db.execute("UPDATE connector_runtime SET due_at=?,counts=? WHERE instance_id=?",
                             (retry,_json(counts),row["id"]))
+        self.live_polls.start(row["collection"],row["generation"],"scheduler",None,"scheduled").finish(
+            "failed",code=code,phase=phase,due_at=retry)
         # Avoid rebuilding a view that may itself require the failed configuration.
         return {"id":row["id"],"error_code":code,"scheduler_error":error,"due_at":retry}
 

@@ -1205,6 +1205,54 @@ serve(state,0,authentication="required")
         self.assertEqual(paused["status"],"paused")
         self.assertEqual(self.owner_call("GET","/api/v2/connectors/status")["archive_quotas"][0]["share_percent"],15)
 
+    def test_live_poll_visible_during_request_then_preserves_fast_steps(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from test_connectors import FEED
+        from test_provider_reads import CHILD
+        # Block the real worker after receiving the GET, before sending
+        # headers. Both status endpoints must remain readable throughout.
+        wire=b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"+FEED
+        self.start(launcher=f"""import sys
+from pathlib import Path
+from docsrc.acquisition import provider_read
+from docsrc.server.runtime import serve
+provider_read._WORKER=[sys.executable,"-P","-c",{CHILD!r},sys.argv[1],{wire.hex()!r},"hold"]
+serve(Path(sys.argv[1]),0,authentication="required")
+""")
+        self.login()
+        base="/api/v2/collections/reference/connectors"
+        item=self.owner_call("POST",base+"/configure",{"definition":{"kind":"rss","initial_mode":"available",
+            "settings":{"endpoint":"https://example.org/feed"}}})
+        with ThreadPoolExecutor(max_workers=1) as workers:
+            poll=workers.submit(self.owner_call,"POST",base+"/"+item["id"]+"/actions",
+                {"action":"poll","revision":item["revision"],"generation":item["generation"]})
+            try:
+                until=time.monotonic()+5
+                while not (self.state/"waiting").exists() and not poll.done() and time.monotonic()<until:
+                    time.sleep(.01)
+                self.assertTrue((self.state/"waiting").exists())
+                for path in (base,base+"/status"):
+                    current,=self.owner_call("GET",path)["items"][0]["live_polls"]
+                    self.assertEqual(current["origin"],"manual")
+                    self.assertNotIn("outcome",current)
+                    request=current["steps"][-1]
+                    self.assertEqual(request["host"],"example.org")
+                    self.assertGreater(request["seconds"],0)
+                    self.assertNotIn("ended_at",request)
+                self.assertFalse(poll.done())
+            finally:
+                (self.state/"release").touch()
+            finished,=poll.result(timeout=5)["live_polls"]
+        self.assertEqual(finished["id"],current["id"])
+        self.assertEqual(finished["outcome"],"complete")
+        self.assertEqual(finished["counts"]["staged"],2)
+        steps={s["phase"]:s for s in finished["steps"]}
+        self.assertEqual(steps["feed"]["status"],200)
+        self.assertEqual(steps["page"]["total"],2)
+        self.assertEqual(steps["intake"]["counts"]["staged"],2)
+        self.assertEqual(self.owner_call("GET",base+"/status")["items"][0]["live_polls"],[finished])
+        self.assertNotIn("/feed",json.dumps(finished))
+
     def test_connector_channel_url_resolution_runs_on_io_worker(self):
         launcher="""import sys, threading
 from pathlib import Path

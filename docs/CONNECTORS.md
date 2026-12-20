@@ -106,6 +106,14 @@ Collection ownership is immutable for an existing connector instance/generation.
 - Typed safe errors: temporary/unavailable, rate-limited with bounded retry-after, credential required, invalid configuration, unsupported, budget exceeded and incomplete. Retry/backoff and visible operator-action status; persistent auth/config failures pause/throttle as appropriate. Coalesce notifications. No secret-bearing errors or fabricated successful coverage.
 - Use scoped fetchers and explicit approved hosts/schemes with DNS/public-address checks at connection time, bounded redirect and byte/request/time policies, TLS and credential isolation. No private-address SSRF, arbitrary shell commands, unrestricted host paths or source text execution. Authenticated adapters use authorized APIs/feeds with scoped secret references. Native extraction tools have their own limits and egress restrictions.
 
+### Following a poll
+
+Open a provider tab and look for **Live polling** just below the 24-hour activity chart. The card follows scheduled polls, manual polls and historical archive work. It shows the source, page, request host, elapsed time and transport deadline when available. A successful HTTP response can still lead to an intake failure. Check the subsequent rows for new and previously seen items, classification, confirmed outcomes and any retained work. **Retry eligible** gives the earliest retry time. Provider pacing, cooldowns and other due sources can delay the next attempt.
+
+The dashboard refreshes about every 1.5 seconds while visible. Short steps appear together in order. Repeated requests of the same type share a row with the attempt count and latest result. The latest poll stays visible between runs. Expand **Recent polls** to inspect earlier outcomes. A stale connection leaves the last confirmed timeline visible with a warning.
+
+The service keeps eight finished runs per connector in memory by default. Set `DOCSRC_LIVE_POLL_HISTORY` to an integer from 1 to 100 to change that limit. Restarting the service clears these timelines. Durable checkpoints, retries and the 24-hour activity chart are independent of this history.
+
 ### Recovering a stalled poll
 
 - **Network timeout** during discovery means the service could not finish reading the provider in time. It stops the request, keeps the last committed cursor and schedules a retry. Repeated stalls during DNS lookup or response headers release the worker each time. Check **Network / polling status** for the affected source, recent errors and retry time.
