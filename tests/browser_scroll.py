@@ -315,8 +315,70 @@ with sync_playwright() as pw:
     failure_id="d"*32
     page.route("**/connectors/errors/"+failure_id,lambda route:route.fulfill(json={
         "kind":"twitter","host":"api.fxtwitter.com","endpoint":"/2/profile/{handle}/statuses",
-        "status":500,"http_status":200,"api_status":500,"continuation":True,
+        "status":500,"http_status":200,"api_status":500,"continuation":True,"page_size":17,"with_replies":True,
         "body_json":json.dumps({"code":500,"message":"Failed to load timeline <strong>upstream</strong>"})}))
+    # Brief provider failures remain inspectable. The countdown uses the later
+    # of the author's retry time and the shared provider gate.
+    page.evaluate("""()=>{
+      window.beforeRetry=structuredClone(connectorItems[0]);
+      const item=connectorItems[0],author=item.authors[1],at=item.status_at;
+      const after=seconds=>new Date(Date.parse(at)+seconds*1000).toISOString();
+      const response_id="d".repeat(32),due_at=after(30);
+      const error={code:"http_500",phase:"discovery",detail:"FxTwitter API 500 inside HTTP 200.",response_id};
+      Object.assign(author,{failure_count:1,due_at,error_code:error.code,last_poll_error:{...error,at,author_url:author.author_url}});
+      item.provider_next_at=after(15);
+      item.live_polls=[{...error,id:"retry",source:author.author_url,origin:"scheduled",page:1,
+        started_at:at,finished_at:at,outcome:"failed",failure_count:1,due_at,
+        steps:[{phase:"timeline",host:"api.fxtwitter.com",seconds:90,at,number:1,status:200,
+          api_status:500,duration_ms:509,ended_at:at,response_id}]}];
+      renderConnectors(connectorItems,true);
+    }""")
+    network=connector.locator(".connector-poll-status")
+    assert network.locator(".status-title .state-pill").inner_text()=="Retry pending"
+    assert network.get_attribute("data-persistent-error")=="false"
+    headline=live.locator(".poll-run-heading .state-pill")
+    assert headline.inner_text()=="Retry in 30 s" and headline.get_attribute("data-tone")=="warn"
+    assert "No new posts" not in live.inner_text()
+    warning=live.locator("[data-run=retry] button")
+    assert warning.count()==1 and warning.get_attribute("data-tone")=="warn"
+    warning.evaluate("el=>window.retryButton=el")
+    page.evaluate("""()=>{
+      const item=connectorItems[0];
+      item.status_at=new Date(Date.parse(item.status_at)+10000).toISOString();
+      renderConnectors(connectorItems);
+    }""")
+    assert headline.inner_text()=="Retry in 20 s" and warning.evaluate("el=>el===retryButton")
+    warning.click()
+    dialog=page.get_by_role("dialog",name="FxTwitter API 500 response details")
+    assert "Requested posts" in dialog.inner_text() and "Include replies" in dialog.inner_text()
+    dialog.get_by_role("button",name="Close",exact=True).click()
+    page.evaluate("""()=>{
+      const item=connectorItems[0];
+      item.provider_backoff_until=new Date(Date.parse(item.status_at)+90000).toISOString();
+      item.live_polls[0].failure_count=item.authors[1].failure_count=2;
+      renderConnectors(connectorItems,true);
+    }""")
+    assert headline.inner_text()=="Retry in 1 min 30 s"
+    assert "Provider backoff" in network.inner_text()
+    page.evaluate("""()=>{
+      const item=connectorItems[0];
+      item.live_polls[0].failure_count=item.authors[1].failure_count=3;
+      renderConnectors(connectorItems,true);
+    }""")
+    assert headline.inner_text()=="Poll failed" and headline.get_attribute("data-tone")=="danger"
+    assert network.get_attribute("data-persistent-error")=="true"
+    assert "Polling errors" in network.inner_text()
+    assert page.evaluate("""()=>{
+      const item=connectorItems[0],run=item.live_polls[0];
+      const summary={enabled:true,active:2,failed_sources:2,error_code:"http_500",failure_count:2};
+      const tone=codes=>overviewConnectorState({...summary,error_codes:codes},Date.now())[1];
+      item.authors[1].enabled=false;
+      const paused=livePollView(item,{...run,failure_count:1});
+      return tone(["http_500"])==="warn"&&tone(["http_500","credential_required"])==="danger"&&
+        paused.state==="Temporary failure"&&paused.rows.at(-1).detail==="No automatic retry"&&
+        livePollView(item,{...run,failure_count:1,code:"credential_required"}).tone==="danger";
+    }""")
+    page.evaluate("()=>{connectorItems[0]=window.beforeRetry;renderConnectors(connectorItems,true);}")
     page.evaluate("""()=>{
       const item=connectorItems[0],at=item.status_at;
       const run={id:"active",source:"https://x.com/Fixture1",origin:"scheduled",page:1,started_at:at,

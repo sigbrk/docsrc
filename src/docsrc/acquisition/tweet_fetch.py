@@ -9,7 +9,7 @@ import urllib.error
 from typing import Callable
 from urllib.parse import urlparse, urlsplit, urljoin
 
-from .network import Redirect, clean_url, fetch, failure_detail, error_json_preview, MAX_ERROR_JSON_BYTES, ProviderResponseError
+from .network import Redirect, clean_url, fetch, failure_detail, error_json_preview, MAX_ERROR_JSON_BYTES, ProviderBody
 from .provider_read import request_observer
 
 from .tweet_identity import live_status_id, live_node_id, live_date_fields, normalize_twitter_author_key, twitter_key_from_url
@@ -45,7 +45,8 @@ def check_api_retryable_status(url: str, data: bytes) -> None:
     code=obj.get("code") if isinstance(obj,dict) else None
     if type(code) is not int or not 400 <= code <= 599:
         return
-    error=urllib.error.HTTPError(url,code,"FxTwitter API error",None,None)
+    headers=data.headers if isinstance(data,ProviderBody) else None
+    error=urllib.error.HTTPError(url,code,"FxTwitter API error",headers,None)
     error.api_status=code
     # Keep only error fields from a successful HTTP envelope. Never retain
     # tweets, profile data or the paging cursor as diagnostics.
@@ -56,13 +57,10 @@ def check_api_retryable_status(url: str, data: bytes) -> None:
         error.body_note="FxTwitter response exceeds the error preview limit."
     if observer:=request_observer.get():
         observer.api_error(error)
-    if code in (408,429) or code>=500:
+    # The timeline uses the same retry, credential and cooldown rules for an
+    # error envelope as for an HTTP failure. Other routes have local fallbacks.
+    if code in (408,429) or code>=500 or urlsplit(url).path.endswith("/statuses"):
         raise error
-    if urlsplit(url).path.endswith("/statuses"):
-        # Keep the existing non-transient timeline failure classification.
-        failure=ProviderResponseError(f"timeline provider did not return a successful page (API code {code})")
-        failure.http_response=error
-        raise failure
 
 
 def live_http(url: str, *, media: bool = False, retries: int = 2,
@@ -78,7 +76,7 @@ def live_http(url: str, *, media: bool = False, retries: int = 2,
     timeout = 60 if media else 15
     for attempt in range(retries):
         try:
-            current = clean_url(url)
+            current = clean_url(url,provider_request=True)
             for _ in range(4):
                 live_check_http_url(current, media)
                 if on_attempt is not None:

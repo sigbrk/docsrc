@@ -82,7 +82,12 @@ def http_failure(error, provider, source_key, lane, at, *, request_url=None, aut
             result["body_text"] = text
         if re.fullmatch(r"/2/profile/[A-Za-z0-9_]{1,15}/statuses", request.path):
             result["endpoint"] = "/2/profile/{handle}/statuses"
-            result["continuation"] = any(pair.startswith("cursor=") for pair in request.query.split("&"))
+            params = request.query.split("&")
+            result["continuation"] = any(pair.startswith("cursor=") for pair in params)
+            result["with_replies"] = "with_replies=true" in params
+            for param in params:
+                if re.fullmatch(r"count=(?:[1-9][0-9]?|100)", param):
+                    result["page_size"] = int(param[6:])
         elif re.fullmatch(r"/2/thread/[0-9]+", request.path):
             result["endpoint"] = "/2/thread/{id}"
         elif re.fullmatch(r"/[A-Za-z0-9_]{1,15}/status/[0-9]+", request.path):

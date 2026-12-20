@@ -10,7 +10,6 @@ from collections import Counter
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta, timezone
-from email.utils import parsedate_to_datetime
 import json
 import os
 import re
@@ -769,6 +768,7 @@ class Scheduler:
                 "last_attempt":latest("last_attempt"),
                 "due_at":scheduler_error["retry_at"] if scheduler_error else min((s["due_at"] for s in active if s.get("due_at")),default=None),
                 "failed_sources":len(errors),"failure_count":max((s.get("failure_count",0) for s in errors),default=0),
+                "error_codes":sorted({s["error_code"] for s in errors}),
                 "error_code":(scheduler_error or {}).get("code") or batch_error or next((s["error_code"] for s in errors),None),
                 "overdue_sources":len(late),"worst_overdue_seconds":max(map(overdue,late),default=0),
                 "persistent_overdue_sources":sum(overdue(s)>=max(900,s.get("coverage_target_seconds") or 0) for s in late),
@@ -1857,14 +1857,8 @@ class Scheduler:
                         error.response_id=response["id"]
                         diagnostic["response_id"]=response["id"]
                     if lease.definition.kind=="twitter" and isinstance(error,HTTPError) and error.code==429:
-                        delay=300
-                        retry=error.headers.get("Retry-After") if error.headers else None
-                        if retry and len(retry)<=128:
-                            try:
-                                seconds=int(retry) if retry.isdecimal() else (parsedate_to_datetime(retry)-self.clock()).total_seconds()
-                                delay=min(604800,max(delay,int(seconds)))
-                            except (ValueError,TypeError,OverflowError):pass
-                        pause=_stamp(self.clock()+timedelta(seconds=delay))
+                        delay=min(ts.MAX_RETRY_AFTER_SECONDS,max(300,archive.retry_after_seconds(error,now)))
+                        pause=_stamp(now+timedelta(seconds=delay))
                         root["provider_pause_until"]=max(pause,root.get("provider_pause_until") or pause)
                     _record_activity(root,self.clock(),ok=int(error is None),failed=int(error is not None),
                                      error=diagnostic,elapsed_ms=elapsed_ms)
@@ -1888,16 +1882,13 @@ class Scheduler:
         failures=row["failure_count"]+1
         delay=_retry_delay(failures)
         if code=="rate_limited":
-            delay=max(delay,300)
-            retry=exc.headers.get("Retry-After") if isinstance(exc,HTTPError) and exc.headers else None
-            if retry and len(retry)<=128:
-                try:
-                    seconds=int(retry) if retry.isdecimal() else (parsedate_to_datetime(retry)-self.clock()).total_seconds()
-                    delay=min(604800 if lease.author_key else 3600,max(delay,int(seconds)))
-                except (ValueError,TypeError,OverflowError):
-                    pass
+            limit=ts.MAX_RETRY_AFTER_SECONDS if lease.author_key else 3600
+            delay=min(limit,max(delay,300,archive.retry_after_seconds(exc,self.clock())))
             if lease.definition.kind == "reddit" and isinstance(exc, HTTPError):
                 delay = max(delay, retry_reset_seconds(exc, self.clock()))
+        elif lease.definition.kind=="twitter" and isinstance(exc,HTTPError) and 500<=exc.code<=599:
+            # A timeline-specific outage must not quarantine every other author.
+            delay=max(delay,min(ts.MAX_RETRY_AFTER_SECONDS,archive.retry_after_seconds(exc,self.clock())))
         if code in {"credential_required","youtube_auth_required","substack_access_unverified",
                     "substack_cookie_lookup_failed","substack_session_rejected"}:
             delay=max(delay,1800)
@@ -1934,7 +1925,7 @@ class Scheduler:
                 detail=(detail or "Provider page unavailable.")[:440]+" Pagination restarted; incomplete window retained."
                 accounting["last_poll_error"]["detail"]=detail
             failure=accounting["last_poll_error"]
-            _record_activity(accounting,now,poll_errors=1,error={**failure,
+            _record_activity(accounting,now,poll_errors=1,error={**failure,"failure_count":failures,
                 "scope":"poll","author_key":(urlsplit(lease.author_key).netloc if lease.definition.kind in ws.FEED_KINDS else lease.author_key.rsplit("/",1)[-1]) if lease.author_key else None,
                 })
             self.db.execute("""UPDATE connector_runtime SET failure_count=?,error_code=?,due_at=?,lease_until=NULL,counts=?
@@ -1944,6 +1935,7 @@ class Scheduler:
                     provider_pause=retry_at if lease.definition.kind=="twitter" and code=="rate_limited" else None)
         if lease.live:
             lease.live.finish("failed",code=code,detail=detail,phase=phase,retained=admitting,due_at=retry_at,
+                              failure_count=failures,
                               response_id=getattr(exc,"response_id",None))
         self._apply_pending_configuration(lease.instance_id)
         result=self._view(self._row(lease.instance_id))

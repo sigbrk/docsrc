@@ -25,6 +25,9 @@ from .watch_schedule import (
 )
 
 
+MAX_RETRY_AFTER_SECONDS = 7 * 86400
+
+
 @dataclass(frozen=True)
 class ProviderPacing:
     page_gap_seconds: int

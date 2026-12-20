@@ -24,7 +24,6 @@ _WORKER = [sys.executable, "-P", "-m", "docsrc.acquisition.provider_read"]
 # One ASCII JSON line (including escaped, redacted error JSON and the
 # headers consumed by cooldown/diagnostics), then the unencoded body.
 _METADATA_BYTES = 8 * network.MAX_ERROR_JSON_BYTES
-_HEADERS = ("Retry-After", "X-RateLimit-Reset", "X-RateLimit-Reset-At", "Content-Type", "Content-Length", "CF-Ray")
 
 
 def _transport_seconds(request: dict) -> float:
@@ -95,6 +94,8 @@ def _response(output: bytes, url: str, limit: int) -> bytes | tuple[str, bytes]:
     kind = meta.get("kind")
     if kind == "ok":
         body = output[end + 1:]
+        if "headers" in meta:
+            return network.ProviderBody(body, meta["headers"])
         return (meta["media"], body) if "media" in meta else body
     if kind == "http":
         error = HTTPError(url, meta["code"], "provider HTTP error", meta["headers"], None)
@@ -131,7 +132,7 @@ def main() -> None:
         headers = error.headers or {}
         meta = {"kind": "http", "code": error.code, "body_json": getattr(error, "body_json", None),
                 "body_text": getattr(error, "body_text", None), "body_note": getattr(error, "body_note", None),
-                "headers": {key: headers[key] for key in _HEADERS if key in headers}}
+                "headers": network.provider_headers(headers)}
     except network.Redirect as error:
         meta = {"kind": "redirect", "location": error.location}
     except network.UnsupportedMedia:
@@ -148,6 +149,8 @@ def main() -> None:
             meta["media"], body = result
         else:
             body = result
+            if isinstance(result, network.ProviderBody):
+                meta["headers"] = result.headers
     line = json.dumps({**meta, "length": len(body)}).encode("ascii") + b"\n"
     if len(line) > _METADATA_BYTES:
         raise ValueError("invalid provider metadata")

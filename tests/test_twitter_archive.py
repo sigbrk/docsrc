@@ -231,6 +231,19 @@ class TwitterHistoryTest(unittest.TestCase):
             self.assertEqual((latest["outcome"],latest["pages"],latest["pending"]),("complete",1,1))
             self.assertIsNone(job["last_error"])
 
+    def test_archive_honors_service_unavailable_retry_date(self):
+        from email.utils import format_datetime
+        retry=self.now+timedelta(minutes=12)
+        def offline(url,*_):
+            raise HTTPError(url,503,"unavailable",{"Retry-After":format_datetime(retry,usegmt=True)},None)
+        with open_installation(self.root) as (i,db):
+            s=self.scheduler(Library(i,db))
+            self.action(s,self.configure(s),"archive_start")
+            s.get=offline
+            job=self.step(s)
+            self.assertEqual(job["last_error"]["code"],"http_503")
+            self.assertEqual(job["due_at"],archive.stamp(retry))
+
     def test_wait_status_preserves_a_delayed_retry_during_live_work(self):
         with open_installation(self.root) as (i,db):
             s=self.scheduler(Library(i,db))

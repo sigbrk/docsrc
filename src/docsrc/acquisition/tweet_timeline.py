@@ -18,13 +18,13 @@ from urllib.parse import urlencode
 from docsrc.core.models import AcquisitionRequest, Artifact, DocumentMetadata, DocumentIdentity, fingerprint, sha256
 from .tweet_fetch import live_http,LiveTweetFetcher
 from .author_urls import TWITTER_HOSTS, TWITTER_TABS, profile_route
-from .network import ProviderResponseError
+from .network import MAX_TIMELINE_CURSOR_BYTES, ProviderResponseError
 from .tweet_identity import live_status_id, live_node_id, live_date_fields, normalize_twitter_author_key
 
 HOST = "api.fxtwitter.com"
 MAX_PAGE_BYTES = 4*1024*1024
 MAX_RECORD_BYTES = 1024*1024
-MAX_CURSOR_BYTES = 4096
+MAX_CURSOR_BYTES = MAX_TIMELINE_CURSOR_BYTES
 MAX_PAGE_SIZE = 100
 HANDLE = re.compile(r"[A-Za-z0-9_]{1,15}")
 RESERVED = {"home","explore","search","settings","messages","notifications","compose","intent","i","login","logout","signup","tos","privacy","share"}
@@ -328,7 +328,7 @@ def fetch_page(author_url: str, *, begin: datetime, end: datetime,
                media: str="images", image_max_bytes: int=8*1024**2,
                video_max_bytes: int=25*1024**2, caption_language: str | None=None, get: Fetcher | None=None,
                max_page_bytes: int=MAX_PAGE_BYTES, max_results: int=MAX_PAGE_SIZE,
-               retry_not_found: bool=True) -> TimelinePage:
+               retry_not_found: bool=True, retry_deadline: float|None=None) -> TimelinePage:
     provider_handle=_profile_handle(author_url)
     handle=provider_handle.lower()
     if type(include_thread) is not bool or media not in {"none","images","videos","all"} or any(
@@ -358,13 +358,15 @@ def fetch_page(author_url: str, *, begin: datetime, end: datetime,
     try:
         raw=request()
     except HTTPError as exc:
-        if exc.code!=404 or not retry_not_found:
+        delay=5 if get is not None else 1
+        if (exc.code!=404 or not retry_not_found or
+                (retry_deadline is not None and time.monotonic()+delay>=retry_deadline)):
             raise
         # FxTwitter also returns 404 for missing upstream timeline
         # instructions, and invalidates its cached handle mapping in that
         # case. Retry exactly this page once; a second 404 remains a failure,
         # never an empty successful window. Scoped fetch counts both calls.
-        time.sleep(5 if get is not None else 1)
+        time.sleep(delay)
         raw=request()
     if not isinstance(raw,bytes) or not raw or len(raw)>max_page_bytes:
         raise ProviderResponseError("timeline response exceeds byte budget or is empty")

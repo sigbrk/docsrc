@@ -206,18 +206,27 @@ def live_attempt(db, provider, now, instance_id=None):
             ts.note_request(db,instance_id,now,live=True)
 
 
+def retry_after_seconds(error: Exception, now: datetime) -> int:
+    retry = error.headers.get("Retry-After") if isinstance(error, HTTPError) and error.headers else None
+    if not isinstance(retry, str) or not retry or len(retry) > 128:
+        return 0
+    retry = retry.strip()
+    try:
+        if retry.isascii() and retry.isdecimal():
+            return int(retry)
+        return max(0, ceil((parsedate_to_datetime(retry) - now).total_seconds()))
+    except (ValueError, TypeError, OverflowError):
+        return 0
+
+
 def cooldown(db, provider, now, error):
     if ((provider not in PROVIDERS and provider != "reddit") or
             not isinstance(error, HTTPError) or error.code != 429):
         return
-    delay = 300  # Existing live provider cooldown fallback.
-    retry = error.headers.get("Retry-After") if error.headers else None
-    if retry and len(retry) <= 128:
-        try:
-            seconds = int(retry) if retry.isdecimal() else (parsedate_to_datetime(retry) - now).total_seconds()
-            delay = max(delay, int(seconds))
-        except (ValueError, TypeError, OverflowError):
-            pass
+    delay = max(300, retry_after_seconds(error, now))
+    # This quota is also consulted by live discovery after a restart.
+    if provider == "twitter":
+        delay = min(ts.MAX_RETRY_AFTER_SECONDS, delay)
     if provider == "reddit":
         from .reddit import retry_reset_seconds
         delay = max(delay, retry_reset_seconds(error, now))
@@ -518,6 +527,8 @@ class ArchiveManager:
                         if definition.kind=="twitter":
                             pacing=ts.provider_pacing(self.db)
                             delay=min(pacing.backoff_max_seconds,pacing.backoff_initial_seconds*2**(failures-1))
+                            if isinstance(error,HTTPError) and 500<=error.code<=599:
+                                delay=max(delay,min(ts.MAX_RETRY_AFTER_SECONDS,retry_after_seconds(error,instant)))
                         else:
                             # Reuse the existing live retry base and the
                             # configured polling interval as the retry ceiling.

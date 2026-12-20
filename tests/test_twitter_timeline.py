@@ -281,6 +281,39 @@ class TimelineTest(unittest.TestCase):
             self.assertEqual(final["intake_totals"],{"staged":3})
             self.assertEqual(calls,[None,"stale","stale","stale",None,"fresh"])
 
+    def test_rejected_cursor_resumes_from_first_page_in_same_window(self):
+        from urllib.error import HTTPError
+        now=NOW
+        calls=[]
+        def get(url,*_):
+            cursor=parse_qs(urlsplit(url).query).get("cursor",[None])[0]
+            calls.append(cursor)
+            if len(calls)==1:
+                return page(node(1),bottom="rejected")
+            if cursor:
+                if len(calls)==3:
+                    raise HTTPError(url,400,"bad request",None,None)
+                return b'{"code":400,"message":"Invalid cursor"}'
+            return page(node(1),node(2))
+        with open_installation(self.state) as (i,db):
+            s=Scheduler(Library(i,db),get=get,clock=lambda:now)
+            item=s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
+                settings={"accounts":[{"author_url":"https://x.com/fixture","media":"none"}]}))
+            first=s.poll(LOCAL_OWNER,item["id"])
+            for n in range(3):
+                now+=timedelta(minutes=10)
+                failed=s.poll(LOCAL_OWNER,item["id"])
+                author=failed["authors"][0]
+                self.assertEqual(author["error_code"],"http_400")
+                self.assertEqual(author["page"],2 if n<2 else 1)
+                self.assertIsNone(author["last_completed_end"])
+            now+=timedelta(minutes=10)
+            recovered=s.poll(LOCAL_OWNER,item["id"])
+            self.assertEqual(calls,[None,"rejected","rejected","rejected",None])
+            self.assertEqual(recovered["last_completed_end"],first["window_end"])
+            self.assertEqual(recovered["intake_totals"],{"staged":2})
+            self.assertEqual(recovered["counts"]["replayed"],1)
+
     def test_manual_mixed_case_timeline_preserves_spelling_and_deduplicates(self):
         from urllib.error import HTTPError
         def timeline(url, **kwargs):
@@ -344,6 +377,19 @@ class TimelineTest(unittest.TestCase):
                 after=db.execute("SELECT cursor,window_begin,window_end FROM connector_runtime WHERE instance_id='reference-twitter'").fetchone()
                 self.assertEqual(tuple(before),tuple(after))
                 self.assertEqual(len(Staging(lib).list(owner)["items"]),1)
+
+    def test_404_is_preserved_if_retry_cannot_fit_poll_budget(self):
+        for budget in ({"requests":1},{"seconds":5}):
+            with self.subTest(budget=budget),open_installation(self.state) as (i,db):
+                s=Scheduler(Library(i,db),get=lambda *_:b'{"code":404}',clock=lambda:NOW)
+                item=s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",budget=budget,
+                    settings={"accounts":[{"author_url":"https://x.com/Fixture"}]}))
+                with patch("docsrc.acquisition.tweet_timeline.time.sleep") as sleep:
+                    failed=s.poll(LOCAL_OWNER,item["id"])
+                sleep.assert_not_called()
+                self.assertEqual(failed["error_code"],"http_404")
+                self.assertEqual(sum(b["failed"] for b in failed["poll_activity"]["buckets"]),1)
+                s.delete(LOCAL_OWNER,item["id"],item["revision"],item["generation"])
 
     def test_connector_spelling_correction_preserves_identity(self):
         from docsrc.connectors.twitter import TwitterConnector,TwitterSettings

@@ -27,6 +27,24 @@ PRIVATE_URL_PARAMETERS = frozenset({
 # representation boundary, not a resource-policy ceiling.
 MAX_EXACT_JSON_INTEGER = (1 << 53) - 1
 MAX_ERROR_JSON_BYTES = 16 * 1024
+MAX_TIMELINE_CURSOR_BYTES = 4096
+_PROVIDER_HEADERS = ("Retry-After", "X-RateLimit-Reset", "X-RateLimit-Reset-At", "Content-Type", "Content-Length", "CF-Ray")
+
+
+def provider_headers(headers) -> dict[str, str]:
+    """Only bounded cooldown and diagnostic fields may cross the worker pipe."""
+    return {key: value for key in _PROVIDER_HEADERS if (value := headers.get(key)) and len(value) <= 256}
+
+
+class ProviderBody(bytes):
+    """Keep HTTP metadata until an adapter checks the API status inside a 200."""
+    headers: dict[str, str]
+
+    def __new__(cls, body: bytes, headers: dict[str, str]):
+        data = super().__new__(cls, body)
+        data.headers = headers
+        return data
+
 
 # Set only inside a connector I/O step. The child and ordinary callers
 # use the same public-address checks, TLS and HTTP parser below.
@@ -46,8 +64,18 @@ def configured_mib(variable: str, default_bytes: int) -> int:
     return value
 
 
-def clean_url(value: str) -> str:
-    if len(value) > 2048 or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in value) or "\\" in value:
+def clean_url(value: str, *, provider_request: bool = False) -> str:
+    if len(value) > 2048:
+        # Only the generated FxTwitter continuation can exceed the reference
+        # URL limit. Each byte of its opaque cursor may take three characters.
+        if not provider_request or len(value) > 128 + 3 * MAX_TIMELINE_CURSOR_BYTES:
+            raise ValueError("invalid reference URL")
+        continuation = re.fullmatch(
+            r"https://api\.fxtwitter\.com/2/profile/[A-Za-z0-9_]{1,15}/statuses\?count=(?:[1-9][0-9]?|100)"
+            r"(?:&with_replies=true)?&cursor=((?:[A-Za-z0-9_.~+\-]|%[A-Fa-f0-9]{2})+)", value)
+        if not continuation or len(unquote_plus(continuation[1],errors="strict").encode()) > MAX_TIMELINE_CURSOR_BYTES:
+            raise ValueError("invalid reference URL")
+    if any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in value) or "\\" in value:
         raise ValueError("invalid reference URL")
     url = urlsplit(value)
     if url.scheme.lower() not in {"https", "http"} or not url.hostname or url.username is not None:
@@ -351,6 +379,8 @@ def fetch(url: str, limit: int, allowed_host: str, *, content_type: str | tuple[
             if content_type and media not in allowed:
                 raise UnsupportedMedia("unsupported provider media type")
             body = _read_body(res, secured, allowed_host, limit, timeout, read_seconds)
+            if capture_error_json and allowed_host == "api.fxtwitter.com" and not typed:
+                return ProviderBody(body, provider_headers(res.headers))
             return (media, body) if typed else body
         except HTTPError:
             raise
