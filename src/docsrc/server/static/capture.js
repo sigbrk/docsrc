@@ -700,8 +700,13 @@ function openConnectorProvider(kind){
   field("connector-tab-"+kind)?.focus({preventScroll:true});
 }
 function connectorProviderButton(parent,kind,run){
-  const control=button(parent,connectorProviderName(kind),run,"quiet");
-  control.classList.add("overview-provider-button");control.prepend(connectorProviderIcon(kind));
+  const label=connectorProviderName(kind);
+  const control=button(parent,label,run,"quiet");
+  control.classList.add("overview-provider-button");
+  control.setAttribute("aria-label",label);
+  control.title=label;
+  control.replaceChildren(connectorProviderIcon(kind));
+  append(control,"span",label).className="connector-provider-label";
   return control;
 }
 function overviewConsumerDelayed(item,now){
