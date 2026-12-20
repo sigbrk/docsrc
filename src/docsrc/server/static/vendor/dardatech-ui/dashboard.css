@@ -235,7 +235,7 @@ fieldset textarea{width:min(100%,620px)}
 .dashboard-shell{display:grid;grid-template-columns:var(--side-width) minmax(0,1fr);min-height:100vh}
 .skip-dashboard{position:fixed;top:12px;left:12px;z-index:60;background:var(--surface);border:1px solid var(--accent);border-radius:var(--control-radius);padding:8px 12px}
 .skip-dashboard:not(:focus){clip-path:inset(50%)}
-.section-picker,.dashboard-shortcuts{display:none}
+.section-picker,.dashboard-shortcuts,.mobile-workspace-controls{display:none}
 .sidebar{background:var(--sidebar);border-right:1px solid var(--border);height:100dvh;position:sticky;top:0;display:flex;flex-direction:column;min-width:0;padding:18px 12px 14px}
 .brand>a,.login-brand{display:flex;align-items:center;gap:11px}
 .brand{display:grid;grid-template-columns:minmax(0,1fr);padding:5px 8px 23px;border-bottom:1px solid var(--border)}
@@ -288,6 +288,8 @@ fieldset textarea{width:min(100%,620px)}
 .detail>section{margin:10px 0}
 .detail:not(:empty){border-left:3px solid var(--accent)}
 .card+.card{margin-top:16px}
+.card-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;align-items:start}
+.card-grid>.card{margin-top:0}
 .metric-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;margin:16px 0}
 .metric-card{position:relative;padding:18px 17px;min-height:146px;display:flex;flex-direction:column;align-items:flex-start;border-top:2px solid var(--border-strong)}
 .metric-card[data-tone=accent]{border-top-color:var(--accent)}
@@ -393,12 +395,12 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:480px;overflow-y:auto
 .queue-toolbar{display:grid;gap:9px;margin:0 0 10px}
 
 .queue-search,.queue-summary,.queue-applied{display:flex;flex-wrap:wrap;gap:8px;align-items:center;min-width:0}
-.queue-search{align-items:end}
+.queue-search{align-items:end;flex-wrap:nowrap}
 .queue-search>label{flex:1 1 130px;display:flex;flex-direction:column;align-items:stretch;max-width:520px}
-.queue-filter-options[open]{flex:1 1 100%}
-.queue-filter-options>summary{width:max-content;max-width:100%;border:1px solid var(--border-strong);font-size:13px}
-.queue-search>label input,.queue-search>button,.queue-filter-options>summary{min-block-size:2.875rem}
-.queue-filter-options>.filter-form{gap:8px;margin:8px 0 0}
+.queue-search>button{flex:none}
+.queue-search>.queue-filter-toggle{width:max-content;border:1px solid var(--border-strong);font-size:13px}
+.queue-search>label input,.queue-search>button{min-block-size:2.875rem}
+.queue-filter-options.filter-form{gap:8px;margin:0}
 .queue-summary .search-result-count{align-self:center;margin-right:auto;padding:0}
 .queue-applied{overflow-wrap:anywhere}
 
@@ -424,15 +426,19 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:480px;overflow-y:auto
   .dashboard-shortcuts{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px}
   .dashboard-shortcuts button{display:flex;gap:5px;align-items:center;justify-content:center;min-height:40px;padding:5px;flex-wrap:wrap}
   .dashboard-shortcuts button[aria-current=page]{background:var(--accent-soft);border-color:var(--accent);color:var(--accent)}
-  .sidebar:has(.section-picker[aria-expanded=false]) :is(.dashboard-nav,.sidebar-footer){display:none}
+  .sidebar:has(.section-picker[aria-expanded=false]) :is(.dashboard-nav,.sidebar-footer,.mobile-workspace-controls){display:none}
   .dashboard-nav{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));padding:0;gap:5px;overflow:visible}
   .nav-group{grid-column:1/-1;padding:6px 0 0}
   .dashboard-nav :is(button,a){padding:6px 8px}
   .sidebar-footer{padding:6px 0 0}
   .topbar{position:static;min-height:0;padding:8px 14px;gap:6px 12px;display:grid;grid-template-columns:minmax(0,1fr) auto}
+  .topbar.compact-topbar{display:none}
   .breadcrumb>span{display:none}
   .workspace-controls{display:contents}
   .workspace-controls .theme-label{justify-self:end}
+  .mobile-workspace-controls:not(:empty){display:block;padding-block:8px;border-block-start:1px solid var(--border)}
+  .mobile-workspace-controls .workspace-controls{display:flex}
+  .card-grid{grid-template-columns:minmax(0,1fr)}
   .workspace-content{padding:16px 14px 88px}
   .workspace-content,.dashboard-page h2{scroll-margin-top:12px}
   .page-heading{margin-bottom:16px}
