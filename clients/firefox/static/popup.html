@@ -11,7 +11,8 @@
   <div id="annotations">
     <label for="tags">Tags</label><input id="tags" placeholder="Comma-separated tags" role="combobox" aria-autocomplete="list" aria-controls="tagSuggestions" aria-expanded="false" autocomplete="off" spellcheck="false">
     <div id="tagSuggestions" class="topic-suggestions" role="listbox" hidden></div><p id="tagFeedback" class="hint" role="status" hidden></p>
-    <label for="note">Private note</label><textarea id="note" rows="2" maxlength="2000"></textarea>
+    <label for="note">User context</label><textarea id="note" rows="2" maxlength="2000" aria-describedby="userContextHelp"></textarea>
+    <p id="userContextHelp" class="hint">Save and Stage keep this private. Forward includes it for matching feeds in the selected collection, including Git consumers.</p>
   </div>
 </section>
 <section id="destinationPanel" aria-label="Destination">

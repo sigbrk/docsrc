@@ -355,13 +355,20 @@ author_url = "u/example_account"
 content = "both"
 ~~~
 
-## Monitored source directory (registry v26)
+## Monitored source directory
 
 The dedicated Sources page organizes watched X and Reddit accounts, YouTube
 channels, RSS/Atom feeds (including newsletters), and PubMed saved searches. Each
 collection-owned identity has an editable name, type, aliases, categories,
 monitoring reason and one or more endpoints. Multiple category memberships
 appear in their respective sections; totals count distinct source identities.
+Use **Sources → Edit → Research priority** to set **High**, **Standard**
+(default) or **Experimental** for the canonical source and all its endpoints.
+Research priority is downstream metadata. Polling tiers, archival policy and
+classifier thresholds are configured separately. New delivery events with a
+verified binding include the source ID and research priority as documented in
+[Consumer delivery](DELIVERY.md#wire-contract). A merge retains the
+target's priority. A newly separated source starts at Standard.
 Search offers existing name, alias, account and category autocomplete. The default Configured status hides removed connector endpoints even on sources with other active platforms. Historical mappings remain available under No longer monitored or All sources and preserve document attribution and re-addition.
 The endpoint row uses its platform icon and verified X profile display name
 and optional public description, queried through FxTwitter v2. Profile data
@@ -375,8 +382,8 @@ websites, Docsrc tries a same-site HTTPS favicon (raster only), falling
 back to the RSS icon. Opening Sources schedules these best-effort lookups
 in a bounded presentation-only service cache (24-hour success, 15-minute
 failure retry); they never delay or alter connector polling. Names and icons
-fall back to the existing labels when unavailable. No registry migration
-or browser-side third-party requests are needed.
+fall back to the existing labels when unavailable. The server makes the
+third-party presentation requests independently of the browser.
 Double-click a category heading (or press F2) to rename it across all members,
 including removed or filtered sources; existing category-name collisions are
 rejected rather than silently merging categories. Source tags are separate

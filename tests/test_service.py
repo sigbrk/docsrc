@@ -421,6 +421,8 @@ serve(state,0,authentication="required")
         self.assertEqual(caps["subscription_id"],one["id"])
         pin={"X-Docsrc-Installation":caps["installation_id"]}
         self.assertEqual(self.http("POST",base1+"/pull",{},auth1)[0],409)
+        unauthorized=envelope(context={"user_context":"This would disclose private context"})
+        self.assertEqual(self.http("POST","/api/v2/captures",unauthorized,self.bearer())[0],422)
         capture=envelope("Synthetic consumer reference")
         received=self.capture_call(capture)
         self.assertEqual(received["items"][0]["reference_state"],"saved")
@@ -441,6 +443,7 @@ serve(state,0,authentication="required")
         code,_,raw=self.http("POST",base1+"/pull",{},auth1|pin)
         self.assertEqual(code,200,raw)
         lease=json.loads(raw)
+        self.assertNotIn("user_context",{artifact["role"] for artifact in lease["artifacts"]})
         code,_,raw=self.http("POST",base2+"/pull",{},auth2|pin)
         self.assertEqual(code,200,raw)
         other=json.loads(raw)
@@ -1620,12 +1623,16 @@ serve(Path(sys.argv[1]),port=0,authentication="required")
         with open_installation(self.state) as (installed,db):
             lib=Library(installed,db)
             sub=delivery.create_subscription(lib,LOCAL_OWNER,"reference","capture-forward","from_now")
-            delivery.create_subscription(lib,LOCAL_OWNER,"reference","archive-feed","from_now",filter="archived")
+            archive=delivery.create_subscription(lib,LOCAL_OWNER,"reference","archive-feed","from_now",filter="archived")
             token=delivery.issue_token(lib,LOCAL_OWNER,"reference",sub["id"])["token"]
+            other_token=delivery.issue_token(lib,LOCAL_OWNER,"reference",archive["id"])["token"]
         self.start()
         self.login()
         value=envelope("Forwarded browser text",handling="forward")
+        note="Please analyze this company."
+        value["context"]["user_context"]=note
         sent=self.capture_call(value)
+        self.assertNotIn(note,json.dumps(sent))
         item=sent["items"][0]
         self.assertEqual((item["handling_intent"],item["disposition"],item["delivery_state"]),("forward","forwarded","pending"))
         self.assertFalse(item["native_commit_verified"])
@@ -1640,6 +1647,22 @@ serve(Path(sys.argv[1]),port=0,authentication="required")
         event=leased["event"]
         self.assertEqual(event["version_id"],item["source_version_id"].replace("-",""))
         self.assertNotIn("Private review note",json.dumps(leased))
+        self.assertNotIn(note,json.dumps(leased))
+        context_index=next(index for index,a in enumerate(leased["artifacts"]) if a["role"]=="user_context")
+        self.assertEqual(leased["artifacts"][context_index]["name"],"user-context.md")
+        route=f"/events/{event['id']}/artifacts/{context_index}"
+        lease_header={"X-Docsrc-Lease":leased["lease_id"]}
+        code,_,artifact=self.http("GET",base+route,headers=headers|lease_header)
+        self.assertEqual((code,artifact),(200,delivery.context_bytes(note)))
+        code,_,forbidden=self.http("GET","/api/v2/delivery/"+archive["id"]+route,
+                                    headers=headers|lease_header|{"Authorization":"Bearer "+other_token})
+        self.assertEqual(code,422,forbidden)
+        self.assertNotIn(note.encode(),forbidden)
+        changed={**value,"capture_id":str(uuid4()),"context":{**value["context"],"user_context":"Different note"}}
+        code,_,raw=self.http("POST","/api/v2/captures",changed,self.bearer())
+        self.assertEqual(code,409,raw)
+        self.assertIn(b"Existing events keep their original context",raw)
+        self.assertEqual(json.loads(self.http("POST",base+"/pull",{},headers)[2]),leased)
         ack={"ack_id":"b"*32,"lease_id":leased["lease_id"],"event_digest":event["event_digest"],
              "manifest_digest":event["manifest_digest"]}
         self.assertEqual(self.http("POST",base+"/events/"+event["id"]+"/ack",ack,headers)[0],200)

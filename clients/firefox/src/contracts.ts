@@ -94,6 +94,7 @@ export type Capabilities = {
     authentication: 'trusted' | 'required';
     authorMonitoring?: boolean;
     tweetCaptions?: boolean;
+    captureUserContext?: boolean;
 };
 export type CaptureMatch = { saved: boolean; forwarding: 'none' | 'waiting' | 'queued' | 'forwarded' };
 export type Draft = {
@@ -120,6 +121,7 @@ export type Envelope = {
     sensitivity: Sensitivity;
     context: {
         user_note?: string;
+        user_context?: string;
         tags: string[];
     };
     items: Record<string, unknown>[];
@@ -340,7 +342,7 @@ export function richCapabilities(v: unknown): Capabilities {
     const installationId = installationIdentity(o.installation_id);
     const principalId = safeId(o.principal_id);
     const authentication = enumValue(o.authentication,['trusted','required'] as const);
-    return { version: 2, destinations, limits, dashboardPath, installationId, principalId, authentication, captureTags: o.capture_tags === true, captureLookup: o.capture_lookup === true, authorMonitoring: o.author_monitoring === true && authentication === 'trusted', tweetCaptions: o.tweet_captions === true };
+    return { version: 2, destinations, limits, dashboardPath, installationId, principalId, authentication, captureTags: o.capture_tags === true, captureLookup: o.capture_lookup === true, authorMonitoring: o.author_monitoring === true && authentication === 'trusted', tweetCaptions: o.tweet_captions === true, captureUserContext: o.capture_user_context === true };
 }
 export function retrievalAvailable(target: Destination, raw?: string): boolean {
     if (!target.acquisition.includes('server_if_allowed') || !raw || monitorProfile(raw)) return false;
@@ -464,7 +466,16 @@ export function envelope(input: unknown, caps: Capabilities, captureId: string, 
     if (!target.assessment || (confidence === 'unassessed' && !rationale))
         delete item.user_assessment;
 
-    const result: Envelope = { schema_version: caps.version, capture_id: uuid(captureId), source_channel: 'firefox', submitted_at: iso(now), requested_destination: destination, sensitivity, context: { ...(note.trim() ? { user_note: note } : {}), tags }, items: [item] };
+    const context: Envelope['context'] = {tags};
+    if (note.trim()) {
+        if (handling === 'forward') {
+            if (!caps.captureUserContext) fail('Update Docsrc to forward User context, or clear the note to forward the capture.');
+            context.user_context = note;
+        } else {
+            context.user_note = note;
+        }
+    }
+    const result: Envelope = { schema_version: caps.version, capture_id: uuid(captureId), source_channel: 'firefox', submitted_at: iso(now), requested_destination: destination, sensitivity, context, items: [item] };
     if (byteLength(JSON.stringify(result)) > caps.limits.request)
         fail('Serialized request exceeds server limit.');
     return result;

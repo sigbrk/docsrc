@@ -1272,7 +1272,7 @@ def admit_automatic_delivery(library,actor: Actor,collection: str,request_id: st
     versions=[]
     for packet in packets:
         public=public_assessment(assessment,asdict(packet.metadata),packet.provenance.observed_at.isoformat())
-        admitted=transient.admit(library,actor,collection,packet,public,candidate_id=candidate_id)
+        admitted=transient.admit(library,actor,collection,packet,public,candidate_id=candidate_id,request_id=request_id)
         versions.append(admitted["version_id"])
     with library.db:
         bind_delivery_versions(library.db,collection,actor.id,request_id,versions)

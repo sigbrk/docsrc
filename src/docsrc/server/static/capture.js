@@ -5135,8 +5135,14 @@ function captureInput(){
 let captureBusy=false,captureFeedback=null,captureHistoryPending=false,captureListBusy=false,captureRefreshQueued=false,captureOffset=0,captureSignature="";
 function chooseInput(){
   const input=captureInput(),image=input.kind==="image";
+  const handling=field("handling"),forward=handling.querySelector('option[value="forward"]');
+  forward.disabled=image;
+  if(image&&handling.value==="forward")handling.value="stage";
   field("snapshot-locator").hidden=input.kind!=="snapshot";
+  field("capture-context-field").hidden=image;
   field("capture-note").disabled=image||captureBusy;
+  field("capture-context-help").textContent=handling.value==="forward"?
+    "Matching feeds in this collection receive this note, including Git consumers.":"Kept privately with this capture.";
   field("kind").disabled=image||captureBusy;
   field("snapshot-url").disabled=captureBusy||input.kind!=="snapshot";
   field("input-detection").textContent={
@@ -5146,7 +5152,7 @@ function chooseInput(){
     snapshot:"Pasted page text · store your supplied content with its original URL"
   }[input.kind];
   field("capture-submit").textContent=captureBusy?"Submitting…":
-    field("handling").value==="stage"?"Send to staging":"Save to library";
+    handling.value==="stage"?"Send to staging":handling.value==="forward"?"Forward":"Save to library";
 }
 field("kind").onchange=chooseInput;
 field("content").oninput=chooseInput;
@@ -5270,7 +5276,8 @@ field("capture").onsubmit=report(async()=>{
     kind==="snapshot"?input.locator:value.trim().slice(0,160);
   removeProgressNotice("capture");
   captureFeedback={label,title:kind==="url"?"Retrieving source…":kind==="image"?"Submitting image…":"Submitting capture…",
-    detail:handling==="stage"?"Destination: staging in "+selectedCollection:"Destination: library in "+selectedCollection,
+    detail:handling==="forward"?"Matching feeds in "+collectionLabel(selectedCollection):
+      handling==="stage"?"Destination: staging in "+selectedCollection:"Destination: library in "+selectedCollection,
     tone:"warn",busy:true};
   setCaptureBusy(true);renderCaptureFeedback(true);
   let body,path="/api/v2/captures";
@@ -5287,7 +5294,8 @@ field("capture").onsubmit=report(async()=>{
         snapshot:{scope:"article_extract",format:"text",content:value,extractor:"dashboard",extractor_version:"1",truncated:false,warnings:[]}});
       else Object.assign(item,{locator:input.locator,capture_intent:"url_only",acquisition_policy:"server_if_allowed"});
       body={schema_version:2,requested_destination:field("dest").value,source_channel:"web",
-        sensitivity:field("sensitivity").value,context:{user_note:field("capture-note").value||null,tags:[]},items:[item]};
+        sensitivity:field("sensitivity").value,
+        context:{[handling==="forward"?"user_context":"user_note"]:field("capture-note").value||null,tags:[]},items:[item]};
     }
     const binding=JSON.stringify(body);
     // Never duplicate an uncertain request when retrying the same input.
@@ -6252,7 +6260,15 @@ function stageContextEditor(panel,item,eligible=true){
   const input=append(label,"textarea","");input.rows=4;input.maxLength=16000;
   input.placeholder="Notes, research, or links for downstream consumers…";
   input.value=draft.text;
-  quietText(editor,eligible?"Attached to Forward or Save & forward only. Not saved in the library.":
+  const captureNotes=[...new Set((item.capture_annotations||[]).map(note=>note.note).filter(text=>text?.trim()))];
+  if(eligible&&captureNotes.length===1){
+    const copy=button(editor,"Use capture note",()=>{
+      input.value=captureNotes[0];input.dispatchEvent(new Event("input"));input.focus();
+    },"quiet");
+    copy.disabled=!!draft.text;
+    input.addEventListener("input",()=>{copy.disabled=!!input.value;});
+  }
+  quietText(editor,eligible?"Forward and Save & forward include this note for matching feeds, including Git consumers.":
     "This item is no longer eligible for a new forwarding approval. Copy or clear your draft before closing the review.");
   const sync=()=>{
     editor.hidden=!draft.open;
@@ -7127,6 +7143,7 @@ async function openLibraryForward(items){
   const form=append(dialog,"form",""),choices=append(form,"fieldset","");
   choices.className="forward-feed-list";
   append(choices,"legend","Choose feeds");
+  quietText(choices,"Selected feeds can publish the admitted document and its existing delivery attachments to Git.");
   const selected=new Set();
   for(const item of feeds){
     const label=append(choices,"label","");label.className="consumer-check";
@@ -9785,6 +9802,7 @@ connectorFinder.onkeydown=event=>{
   }
 };
 const sourceKinds={unknown:"Unspecified",person:"Person",publication:"Publication",organization:"Organization",search:"Saved search"};
+const sourcePriorities={high:"High",standard:"Standard",experimental:"Experimental"};
 const sourceEndpointStatus={monitoring:"Monitoring enabled",paused:"Paused",pending:"Pending configuration",removed:"No longer monitored"};
 const sourceLabelKey=value=>value.normalize("NFKC").trim().toLowerCase();
 function sourceCategoryOptions(){
@@ -9905,6 +9923,8 @@ function sourceCard(parent,item,groupKey,visibleEndpoints){
   const title=append(heading,"div","");title.className="status-title";
   append(title,"h3",sourceDisplayName(item));
   if(item.kind!=="unknown")badge(title,sourceKinds[item.kind],"neutral");
+  if(item.research_priority&&item.research_priority!=="standard")
+    badge(title,sourcePriorities[item.research_priority]+" research priority","neutral");
   for(const [i,label] of item.categories.entries()){
     const tag=button(title,label,()=>visitSourceCategory(item.category_keys[i]),"quiet");
     tag.classList.add("source-category-badge");
@@ -10099,6 +10119,11 @@ function openSourceDirectoryEditor(card,item,mode,trigger,endpoint=null){
     const kind=document.createElement("select");
     kind.replaceChildren(...Object.entries(sourceKinds).map(([value,name])=>new Option(name,value)));kind.value=item.kind;
     sourceEditorField(form,"Type",kind);
+    const priority=document.createElement("select");
+    priority.replaceChildren(...Object.entries(sourcePriorities).map(([value,name])=>new Option(name,value)));
+    priority.value=item.research_priority||"standard";
+    sourceEditorField(form,"Research priority",priority);
+    help(priority,"Included in new delivery events for this source. Polling and classification have separate settings.");
     const reason=document.createElement("textarea");reason.rows=4;reason.maxLength=2048;reason.value=item.monitoring_reason||"";
     sourceEditorField(form,"Monitoring reason (shared by all platforms)",reason).parentElement.classList.add("form-wide");
     const aliases=document.createElement("textarea");aliases.rows=4;aliases.value=item.aliases.join("\n");
@@ -10112,7 +10137,7 @@ function openSourceDirectoryEditor(card,item,mode,trigger,endpoint=null){
       categories.value=[categories.value.trim(),existing.value].filter(Boolean).join("\n");existing.value="";};
     const lines=value=>value.split(/\r?\n/).map(v=>v.trim()).filter(Boolean);
     submit=()=>saveSourceDirectory("edit",{id:item.id,revision:item.revision,name:name.value,kind:kind.value,
-      aliases:lines(aliases.value),categories:lines(categories.value),monitoring_reason:reason.value});
+      aliases:lines(aliases.value),categories:lines(categories.value),monitoring_reason:reason.value,research_priority:priority.value});
   }else if(mode==="merge"){
     const select=document.createElement("select");select.required=true;
     select.replaceChildren(new Option("Choose a source…",""),...sourceDirectoryItems.filter(s=>s.id!==item.id)

@@ -93,7 +93,7 @@ with open_installation(Path(argv[1])) as (installation,db):
   await call("remember",{profileId:officeId,destination:"history"});
   const originalFetch=globalThis.fetch;
   let pausedDiscovery,pausedLookup,dropReceipt=false,recordTweetDrafts=false;
-  const tweetDrafts=[];
+  const tweetDrafts=[],biologyCaptures=[];
   const pauseDiscovery=()=>{
    const waiting=Promise.withResolvers(),release=Promise.withResolvers();
    pausedDiscovery={waiting,release};
@@ -106,6 +106,8 @@ with open_installation(Path(argv[1])) as (installation,db):
     await gate.release.promise;
    }
    if(pausedLookup&&String(input)===home.origin+"/api/v2/collections/biology/capture-lookup")await pausedLookup.promise;
+   if(init?.method==="POST"&&String(input)===home.origin+"/api/v2/collections/biology/captures")
+    biologyCaptures.push(JSON.parse(init.body));
    const response=await originalFetch(input,init);
    if(String(input)===home.origin+"/api/v2/capabilities"&&response.ok){
     return Response.json({...await response.json(),tweet_captions:true});
@@ -161,6 +163,7 @@ with open_installation(Path(argv[1])) as (installation,db):
   await page.locator("#captureOptions summary").click();
   await page.locator("#mode").selectOption("content");
   await page.locator("#content").fill("Synthetic browser content routed to biology.");
+  await page.locator("#note").fill("Private note from Save");
   dropReceipt=true;
   await page.getByRole("button",{name:"Save to library",exact:true}).click();
   await page.locator("#notice").filter({hasText:"Check this capture under Pending submissions."}).waitFor();
@@ -174,8 +177,12 @@ with open_installation(Path(argv[1])) as (installation,db):
   await page.locator("#captureOptions summary").click();
   await page.locator("#mode").selectOption("content");
   await page.locator("#content").fill("Forward only from the browser popup.");
+  await page.locator("#note").fill("Please analyze this company.");
   await page.getByRole("button",{name:"Forward",exact:true}).click();
   await page.locator(".receipt-label").filter({hasText:/^Forward queued$/}).waitFor();
+  assert.deepEqual(biologyCaptures.map(capture=>capture.context),[
+   {tags:[],user_note:"Private note from Save"},{tags:[],user_context:"Please analyze this company."},
+  ]);
   await page.locator("#pendingDisclosure summary").click();
   await page.getByRole("button",{name:"Check status",exact:true}).click();
   await page.locator(".receipt-label").filter({hasText:"Saved"}).waitFor();

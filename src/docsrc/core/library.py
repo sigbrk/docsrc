@@ -747,11 +747,17 @@ class Library:
                         "SELECT 1 FROM admission_delivery_blocks WHERE collection=? AND version_id=?",
                         (plan["collection"],previous["version_id"])).fetchone():
                     allowed=False
+                from .source_directory import delivery_source_profile
+                assessment=accepted_assessment(self.db,plan["collection"],plan["actor"],plan["request_id"],
+                                               plan["metadata"],plan["provenance"]["observed_at"])
+                profile=delivery_source_profile(self.db,plan["collection"],plan["actor"],plan["request_id"],
+                    verified_tweet_url=plan["metadata"]["source_url"] if plan["provenance"]["producer"]=="native-tweet-fetch" else None)
+                if profile:
+                    assessment.setdefault("extensions",{})["source_profile/v1"]=profile
                 register_accepted(self,plan["collection"],plan["document_id"],plan["version_id"],
                                   previous["version_id"] if previous else None,plan["accepted_at"],delivery_enabled=allowed,
                                   wait=wait and not plan.get("tag_only",False),
-                                  assessment=accepted_assessment(self.db,plan["collection"],plan["actor"],plan["request_id"],
-                                                                 plan["metadata"],plan["provenance"]["observed_at"]))
+                                  assessment=assessment)
                 if plan["resave_of"] is not None:
                     digest=identity_digest(DocumentIdentity(**plan["identity"]))
                     changed=self.db.execute("""DELETE FROM suppressed_identities

@@ -8,7 +8,7 @@ import shutil
 from uuid import uuid4
 
 from .collections import require_collection_writable
-from .commands import Actor, Conflict, CoreError, IntegrityError
+from .commands import Actor, Conflict, CoreError, IntegrityError, IntakeBlocked
 from .filesystem import checked_dir, fsync_dir, verify, write_new
 from .library import packet_fingerprint
 from .models import DocumentPacket, fingerprint
@@ -123,13 +123,14 @@ def recover(library,collection):
 
 
 def admit(library, actor: Actor, collection: str, packet: DocumentPacket, assessment: dict,
-          *, now=None, candidate_id=None, record_forward=None) -> dict:
+          *, now=None, candidate_id=None, request_id: str | None=None, record_forward=None) -> dict:
     """Admission is invoked only by authorized automatic policy or owner review.
 
     Persist intent before creating files; publish immutable event and queue
     entries in the same transaction as marking verified custody owned.
     """
     from . import delivery
+    from .source_directory import delivery_source_profile
     from .staging import Staging, FREE_RESERVE
     actor.require(collection,save=True)
     require_collection_writable(library.db,collection)
@@ -139,10 +140,16 @@ def admit(library, actor: Actor, collection: str, packet: DocumentPacket, assess
     require_identity(library.db,collection,packet.identity)
     recover(library,collection)
     db=library.db
+    def require_forward_context(event_id):
+        context=delivery.context_for(db,collection,event_id)
+        if delivery.normalize_context(assessment.get("_user_context"))!=(context or {}).get("text"):
+            raise IntakeBlocked("This version already has a delivery event with different user context. Existing events keep their original context.")
+
     key=packet_fingerprint(packet)
     prior=find(db,collection,packet)
     if prior:
         if record_forward is not None:
+            require_forward_context(prior["event_id"])
             with db:
                 record_forward(prior["event_id"])
         return {"document_id":prior["document_id"],"version_id":prior["version_id"],
@@ -159,6 +166,7 @@ def admit(library, actor: Actor, collection: str, packet: DocumentPacket, assess
                     WHERE collection=? AND version_id=? AND kind='accepted'""",(collection,existing["id"])).fetchone()
                 if event is None:
                     raise IntegrityError("saved version has no delivery event")
+                require_forward_context(event["id"])
                 with db:
                     delivery.offer_matching(db,collection,event["id"],_stamp(now or _now()),archived=True,wait=True)
                     record_forward(event["id"])
@@ -202,6 +210,10 @@ def admit(library, actor: Actor, collection: str, packet: DocumentPacket, assess
         # Include the admitted document attribution, not private classifier context.
         assessment={**assessment,"document":{"title":packet.metadata.title,"authors":list(packet.metadata.authors),
                     "source_url":packet.metadata.source_url,"coverage":packet.coverage}}
+        profile=delivery_source_profile(db,collection,actor.id,request_id,candidate_id=candidate_id,
+            verified_tweet_url=packet.metadata.source_url if packet.provenance.producer=="native-tweet-fetch" else None)
+        if profile:
+            assessment["extensions"]={**assessment.get("extensions",{}),"source_profile/v1":profile}
         delivery.store_assessment(db,collection,event["id"],assessment,manifest=manifest(row),variant="transient")
         db.execute("UPDATE delivery_ext_transients SET state='owned',event_id=? WHERE version_id=?",(event["id"],version))
         delivery.offer_matching(db,collection,event["id"],stamp,archived=False,wait=True)

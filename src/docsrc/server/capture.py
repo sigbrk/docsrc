@@ -27,7 +27,7 @@ from docsrc.acquisition.media_native import video_id
 from docsrc.acquisition.substack import native_host, post_endpoint, SubstackAccessError
 from docsrc.core.commands import Actor, Conflict, CoreError, IntegrityError, IntakeBlocked, IntakeRequest, ReviewCommand
 from docsrc.core.collections import select_collection, require_collection_writable, local_installation_actor
-from docsrc.core.delivery import version_delivery_state
+from docsrc.core.delivery import MAX_USER_CONTEXT, normalize_context, version_delivery_state
 from docsrc.core.intake import acquire_steps
 from docsrc.core.io_steps import IO, run_inline
 from docsrc.core.library import Library
@@ -78,6 +78,7 @@ def capture_tag_suggestions(lib: Library, actor: Actor, collection: str, *, voca
 
 class Context(Strict):
     user_note: str | None=Field(default=None,max_length=2000)
+    user_context: str | None=Field(default=None,max_length=MAX_USER_CONTEXT)
     tags: list[str]=Field(default_factory=list,max_length=20)
 
     @field_validator("tags")
@@ -265,7 +266,8 @@ def capabilities(actor: Actor, *, capture_only: bool) -> dict:
             "inputs":["text","explicit_bookmark","browser_snapshot"],
             "acquisition_policies":["none","server_if_allowed"],"retrieval_profiles":profiles[2:],
             "processing_states":["queued","leased","registered","needs_review","needs_reconciliation","failed","dismissed","blocked_clinical"],
-            "stage":True,"forward":actor.can_save,"capture_lookup":True,"tweet_preview":True,"tweet_captions":caption_tool_available,
+            "stage":True,"forward":actor.can_save,"capture_user_context":actor.can_save,
+            "capture_lookup":True,"tweet_preview":True,"tweet_captions":caption_tool_available,
             "assessment":"SourceAssessment/v1","dashboard_path":"/",
             "limits":{"selection_bytes":65536,"snapshot_bytes":1048576,"request_bytes":MAX_REQUEST,
                       "metadata_fields":20,"image_bytes":MAX_IMAGE}}
@@ -301,6 +303,9 @@ def _prepare(capture: Capture,actor: Actor, *, received_at: str) -> tuple[Intake
     capture_id=_uuid(capture.capture_id)
     item=capture.items[0]
     context=capture.context or Context()
+    user_context=normalize_context(context.user_context)
+    if user_context and item.handling_intent!="forward":
+        raise ValueError("Shared user context requires Forward")
     assessment=item.user_assessment or Assessment()
     _bounded(context.user_note,2000)
     _bounded(assessment.rationale,2000)
@@ -384,7 +389,7 @@ def _prepare(capture: Capture,actor: Actor, *, received_at: str) -> tuple[Intake
     request=IntakeRequest("capture-"+capture_id,collection,admission,value)
     return request,{"capture_id":capture_id,"client_item_id":item.item_id,"handling":item.handling_intent,
                     "scope":scope,"retrieval":retrieval,"confidence":assessment.confidence,
-                    "note":context.user_note,"rationale":assessment.rationale}
+                    "note":context.user_note,"rationale":assessment.rationale,"user_context":user_context}
 
 
 def _prepare_image(capture: ImageCapture,actor: Actor) -> tuple[IntakeRequest,dict]:
@@ -583,7 +588,7 @@ def submit(library: Library,actor: Actor,raw: bytes,*,image: bool=False) -> dict
     return run_inline(submit_steps(library,actor,raw,image=image))
 
 
-def _forward_steps(library: Library, actor: Actor, command: IntakeRequest, capture_id: str):
+def _forward_steps(library: Library, actor: Actor, command: IntakeRequest, capture_id: str, user_context: str | None):
     from docsrc.core.retention import require_request
     from docsrc.core.transient import admit
 
@@ -607,6 +612,8 @@ def _forward_steps(library: Library, actor: Actor, command: IntakeRequest, captu
     require_request(db,actor.id,collection,command.request_id)
     assessment={"published_at":packet.metadata.published_at,
                 "observed_at":packet.provenance.observed_at.isoformat(),"assessed_at":_now()}
+    if user_context:
+        assessment["_user_context"]=user_context
 
     def record(event_id: str) -> None:
         db.execute("""UPDATE capture_requests SET delivery_event_id=?,delivery_coverage=?
@@ -672,7 +679,7 @@ def submit_steps(library: Library,actor: Actor,raw: bytes,*,image: bool=False):
                         meta["confidence"],meta["note"],meta["rationale"],received_at))
     try:
         if forwarding:
-            yield from _forward_steps(library,actor,command,cid)
+            yield from _forward_steps(library,actor,command,cid,meta["user_context"])
         else:
             yield from acquire_steps(library,actor,command,capture_at=capture_at if meta["handling"]=="retain" else None)
     except (CoreError,ValueError,OSError) as exc:

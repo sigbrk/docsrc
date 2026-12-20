@@ -148,7 +148,7 @@ def _with_context(manifest,entry):
 
 
 def store_assessment(db,collection,event,assessment,*,manifest=None,variant=None):
-    # Only owner review can supply this internal key. Keep the note out of
+    # Explicit forwarding supplies this internal key. Keep the note out of
     # public assessment/status headers; it is a registered, leased artifact.
     assessment=dict(assessment)
     text=normalize_context(assessment.pop("_user_context",None))
