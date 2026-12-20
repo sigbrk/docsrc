@@ -152,13 +152,16 @@
 <form id="library-filters" class="queue-toolbar">
 <div class="queue-search">
 <div class="search-suggestions-field"><label for="library-keyword">Search library</label>
-<input id="library-keyword" type="search" maxlength="200" placeholder="Keyword, author, tag or type" autocomplete="off">
+<input id="library-keyword" type="search" maxlength="200" placeholder="Keyword, author, tag, type or website" autocomplete="off">
 <ul id="library-suggestions" class="search-suggestions" aria-label="Library search suggestions" hidden></ul></div>
 <button class="primary" type="submit">Search</button>
 <button type="button" class="disclosure-trigger queue-filter-toggle" id="library-filter-toggle" aria-expanded="false" aria-controls="library-filter-options">Filters</button>
 </div>
 <div id="library-facets" class="search-facets" role="group" aria-label="Library search filters" hidden></div>
 <div class="toolbar filter-form queue-filter-options" id="library-filter-options" hidden>
+<div class="search-suggestions-field"><label for="library-website">Website</label>
+<input id="library-website" type="search" maxlength="253" aria-label="Website" placeholder="All websites" autocomplete="off">
+<ul id="library-website-suggestions" class="search-suggestions" aria-label="Website suggestions" hidden></ul></div>
 <label>Tag origin <select id="library-source-tag-origin"><option value="all">All documents</option><option value="manual">Manually tagged</option><option value="semantic">Semantically tagged</option></select></label>
 <label>Since <input id="library-since" placeholder="YYYY-MM-DD" maxlength="10"></label>
 <label>Until <input id="library-until" placeholder="YYYY-MM-DD" maxlength="10"></label>

@@ -1855,6 +1855,50 @@ serve(Path(sys.argv[1]),port=0,authentication="required")
         feeds=self.owner_call("GET","/api/v2/consumers")["items"]
         self.assertEqual(next(row for row in feeds if row["name"]=="archive-feed")["counts"].get("pending",0),0)
 
+    def test_library_website_filter_uses_existing_collection_evidence(self):
+        from docsrc.core.collections import create_collection, local_collection_actor
+        from docsrc.core.models import DocumentIdentity, DocumentMetadata, DocumentPacket, Provenance
+
+        with open_installation(self.state) as (installation,db):
+            lib=Library(installation,db)
+            other=create_collection(db,"other",library=self.notes)
+            def save(key, namespace, url, coverage, producer, collection="reference"):
+                packet=DocumentPacket(DocumentIdentity(namespace,key),
+                    DocumentMetadata(key,source_url=url,authors=("Fixture Writer",),tags=("economics/credit",)),
+                    b"A rates fixture.\n",(),coverage,Provenance(producer,datetime.now(timezone.utc)))
+                return lib.save(local_collection_actor(db,collection),IntakeRequest(key,collection,AdmissionPolicy.AUTO_SAVE,packet))
+
+            save("native-video","youtube_video","https://www.youtube.com/watch?v=abcdefghijk","transcript","native-youtube-captions")
+            save("browser-bookmark","bookmark","https://youtu.be/bbbbbbbbbbb","bookmark","bookmark")
+            save("feed-entry","feed_item","https://fixture.substack.com/p/entry","feed_item_only","rss_atom")
+            save("custom-article","feed_item","https://letters.example.net/p/article","partial","substack-subscriber")
+            alias=save("archived-entry","feed_item","https://archive.example.net/p/old","feed_item_only","rss_atom")
+            lib.add_alias(LOCAL_OWNER,alias.document_id,DocumentIdentity("substack_post_url","https://archive.example.net/p/old"),
+                          "Verified Substack canonical post URL")
+            save("generic-article","web","https://www.youtube.com.example.org/article","full_text","browser-supplied")
+            save("other-collection","web","https://separate.example.org/article","full_text","browser-supplied",other)
+
+        self.start()
+        self.login()
+        suggestions=self.owner_call("GET","/api/v2/collections/reference/library/suggestions")
+        sites={website["value"]:website for website in suggestions["websites"]}
+        self.assertEqual(set(sites),{"youtube.com","substack.com","youtube.com.example.org"})
+        self.assertIn("youtu.be",sites["youtube.com"]["aliases"])
+        self.assertEqual(sites["substack.com"]["aliases"],["archive.example.net","fixture.substack.com","letters.example.net"])
+        other_suggestions=self.owner_call("GET","/api/v2/collections/other/library/suggestions")
+        self.assertEqual([site["value"] for site in other_suggestions["websites"]],["separate.example.org"])
+
+        endpoint="/api/v2/collections/reference/library/search"
+        page=self.owner_call("POST",endpoint,{"website":"youtube.com","limit":1})
+        self.assertEqual((page["total"],page["next_offset"],page["semantic_coverage"]["sources"]),(2,1,2))
+        later=self.owner_call("POST",endpoint,{"website":"youtube.com","limit":1,"offset":1})
+        self.assertEqual({r["metadata"]["title"] for r in page["items"]+later["items"]},{"native-video","browser-bookmark"})
+        narrowed=self.owner_call("POST",endpoint,{"website":"youtube.com","kind":["transcript"],
+            "author":["Fixture Writer"],"tags":["economics"],"query":"rates"})
+        self.assertEqual([r["metadata"]["title"] for r in narrowed["items"]],["native-video"])
+        substack=self.owner_call("POST",endpoint,{"website":"substack.com"})
+        self.assertEqual({r["metadata"]["title"] for r in substack["items"]},{"feed-entry","custom-article","archived-entry"})
+
     def test_library_inline_preview_retains_deep_reply_chain(self):
         from datetime import timedelta
         from docsrc.acquisition.tweet_timeline import fetch_page

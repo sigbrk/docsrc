@@ -1664,6 +1664,7 @@ async function restoreDashboardRoute(route){
     if(activeLibraryTab==="sources"){
       const origin=route.get("library-origin");
       librarySearch={...readSearchRoute(route,"library"),origin:dashboardTagOrigins.includes(origin)?origin:"all",
+        website:(route.get("library-website")||"").slice(0,253),
         since:(route.get("library-since")||"").slice(0,10),until:(route.get("library-until")||"").slice(0,10)};
       restoreLibrarySearch();
     }
@@ -5610,9 +5611,9 @@ function matchCount(id,total){
   const label=Number.isSafeInteger(total)?formatNumber(total)+" matching "+(total===1?"result":"results"):"";
   if(field(id).textContent!==label)field(id).textContent=label;
 }
-function appliedQueueFilters(prefix,values){
+function appliedQueueFilters(prefix,values,hasActiveChip=false){
   const row=field(prefix+"-applied"),text=values.filter(Boolean).join(" · ");
-  row.hidden=!text;
+  row.hidden=!text&&!hasActiveChip;
   if(row.firstElementChild.textContent!==text)row.firstElementChild.textContent=text;
 }
 function selectedOption(id,value=field(id).value){
@@ -7237,7 +7238,7 @@ const MAX_LIBRARY_SELECTION=100;
 const librarySelection=new Map();
 let libraryRows=[],libraryLoadEpoch=0,libraryLoading=false,libraryBatchBusy=false,libraryFilterSignature="";
 let libraryApplied=null,libraryPaginationFailed=false;
-let librarySearch={query:"",author:"",tag:"",kind:"",since:"",until:"",origin:"all"};
+let librarySearch={query:"",author:"",tag:"",kind:"",website:"",since:"",until:"",origin:"all"};
 function closeLibraryAction(){
   const dialog=field("library-action-dialog");
   if(dialog?.open)dialog.close();
@@ -7825,14 +7826,15 @@ function searchAuthor(id,value=field(id).value,{knownOnly=false}={}){
   return knownOnly?"":term;
 }
 
-const queueFacetNames={author:"Author",tag:"Tag",kind:"Type"};
+const queueFacetNames={author:"Author",tag:"Tag",kind:"Type",website:"Website"};
 const queueSearches={};
 const queueSearchKey=value=>value.normalize("NFKC").trim().toLowerCase().replace(/^[@#]/,"");
-function queueSearchMatches(prefix,term){
+function queueSearchMatches(prefix,term,facet=null){
   const key=queueSearchKey(term);
   const choices=queueSearches[prefix].choices;
   const ranked=[];
   for(const choice of choices){
+    if(facet&&choice.facet!==facet)continue;
     const position=Math.min(...[choice.label,choice.value,...choice.aliases].map(value=>{
       const i=queueSearchKey(value).indexOf(key);
       return i<0?Infinity:i;
@@ -7853,6 +7855,7 @@ function renderQueueFacets(prefix){
     const label=choices.find(option=>option.facet===key&&option.value===value)?.label||(key==="kind"?searchTypeLabel(value):value);
     const control=button(container,detail+": "+label+" ×",()=>{
       delete facets[key];renderQueueFacets(prefix);
+      if(key==="website")syncLibraryWebsite();
       const input=field(prefix+"-keyword");
       input.focus({preventScroll:true});
       input.form.requestSubmit();
@@ -7868,11 +7871,37 @@ for(const prefix of ["stage","library"]){
     suggest:term=>queueSearchMatches(prefix,term),
     choose:choice=>{
       state.facets[choice.facet]=choice.value;
+      if(choice.facet==="website")syncLibraryWebsite();
       input.value=(prefix==="stage"?stageApplied:librarySearch).query;
       renderQueueFacets(prefix);
       input.form.requestSubmit();
     },
   });
+}
+const libraryWebsiteInput=field("library-website");
+const libraryWebsiteSuggestions=DardaUI.bindSearchSuggestions(libraryWebsiteInput,field("library-website-suggestions"),{
+  suggest:term=>queueSearchMatches("library",term,"website"),
+  choose:choice=>{
+    queueSearches.library.facets.website=choice.value;
+    syncLibraryWebsite();
+    libraryWebsiteInput.form.requestSubmit();
+  },
+});
+function libraryWebsiteLabel(value=queueSearches.library.facets.website||""){
+  return queueSearches.library.choices.find(choice=>choice.facet==="website"&&choice.value===value)?.label||value;
+}
+function syncLibraryWebsite(){
+  libraryWebsiteInput.value=libraryWebsiteLabel();
+}
+function readLibraryWebsite(){
+  const current=queueSearches.library.facets.website||"",term=queueSearchKey(libraryWebsiteInput.value);
+  if(field("library-filter-options").hidden||term===queueSearchKey(libraryWebsiteLabel(current)))return current;
+  if(!term)return "";
+  const matches=queueSearches.library.choices.filter(choice=>choice.facet==="website"&&
+    [choice.label,choice.value,...choice.aliases].some(value=>queueSearchKey(value)===term));
+  const selected=matches.find(choice=>choice.value===term)||(matches.length===1?matches[0]:null);
+  if(!selected)throw Error("Choose a website from the suggestions or clear the Website field.");
+  return selected.value;
 }
 function readQueueSearch(prefix){
   const {author="",tag="",kind=""}=queueSearches[prefix].facets;
@@ -7881,12 +7910,18 @@ function readQueueSearch(prefix){
 function restoreQueueSearch(prefix,filters){
   const state=queueSearches[prefix];
   state.facets={author:filters.author,tag:filters.tag,kind:filters.kind};
+  if(prefix==="library"){
+    state.facets.website=filters.website;
+    libraryWebsiteSuggestions.close();
+    syncLibraryWebsite();
+  }
   field(prefix+"-keyword").value=filters.query;
   state.suggestions.close();
   renderQueueFacets(prefix);
 }
 function updateQueueSuggestions(prefix,data){
   const state=queueSearches[prefix],choices=[];
+  const syncWebsite=prefix==="library"&&libraryWebsiteInput.value===libraryWebsiteLabel();
   for(const {value,aliases,search} of authorChoices(data))
     choices.push({facet:"author",detail:"Author",value:search,label:data.author_labels?.[value]||value,aliases:[value,...aliases]});
   for(const tag of new Set(data.tags||[]))
@@ -7894,7 +7929,13 @@ function updateQueueSuggestions(prefix,data){
   const types=[...(data.available_kinds||data.kinds||[]),...(data.available_file_types||data.file_types||[]).map(ext=>"file:"+ext)];
   for(const type of new Set(types))
     choices.push({facet:"kind",detail:type.startsWith("file:")?"File format":"Document type",value:type,label:searchTypeLabel(type),aliases:[]});
+  if(prefix==="library")for(const {value,label,aliases} of data.websites||[])
+    choices.push({facet:"website",detail:"Website",value,label,aliases});
   state.choices=choices;
+  if(prefix==="library"){
+    if(syncWebsite)syncLibraryWebsite();
+    libraryWebsiteSuggestions.refresh();
+  }
   renderQueueFacets(prefix);
   state.suggestions.refresh();
 }
@@ -7904,7 +7945,10 @@ async function refreshSearchSuggestions(prefix,collection){
   if(authors&&authors.dataset.scope!==scope){authors.replaceChildren();authors.dataset.scope=scope;}
   const state=queueSearches[prefix];
   const key=staging?JSON.stringify([scope,stageView,field("classifier-audit-days").value,field("classifier-audit-outcome").value]):scope;
-  if(state&&state.key!==key){state.key=key;state.choices=[];state.suggestions.close();}
+  if(state&&state.key!==key){
+    state.key=key;state.choices=[];state.suggestions.close();
+    if(prefix==="library"){libraryWebsiteSuggestions.close();syncLibraryWebsite();}
+  }
   try{
     const params=staging?new URLSearchParams({state:stageView,...(stageView==="audit"?{
       days:field("classifier-audit-days").value,outcome:field("classifier-audit-outcome").value}:{})}):null;
@@ -7932,6 +7976,7 @@ async function library(offset=0,keepSelection=false,refreshTags=true) {
     ...(librarySourceScope?{monitored_source:librarySourceScope.id}:{}),
     author:librarySearch.author?[librarySearch.author]:[],
     kind:librarySearch.kind?[librarySearch.kind]:[],
+    website:librarySearch.website,
     tags:librarySearch.tag?[librarySearch.tag]:[],
     since:librarySearch.since||null,until:librarySearch.until||null,tag_origin:origin};
   const signature=JSON.stringify([mode,filters]),epoch=++libraryLoadEpoch,collection=selectedCollection;
@@ -7963,7 +8008,7 @@ async function library(offset=0,keepSelection=false,refreshTags=true) {
       filters.kind[0]&&"Type: "+searchTypeLabel(filters.kind[0]),
       origin!=="all"&&selectedOption("library-source-tag-origin"),
       filters.since&&"Since "+filters.since,filters.until&&"Until "+filters.until
-    ]);
+    ],Boolean(filters.website));
     if(!appendPage){
       closeLibraryAction();panel.replaceChildren();libraryRows=[];
     }
@@ -8078,14 +8123,21 @@ function renderLibraryCard(row,origin,historical=false){
 }
 function submitLibrarySearch(){
   if(libraryBatchBusy)return;
-  librarySearch={...readQueueSearch("library"),since:field("library-since").value.trim(),
+  const website=readLibraryWebsite();
+  queueSearches.library.facets.website=website;
+  syncLibraryWebsite();renderQueueFacets("library");
+  librarySearch={...readQueueSearch("library"),website,since:field("library-since").value.trim(),
     until:field("library-until").value.trim(),origin:field("library-source-tag-origin").value};
   rememberNavigation();
   return library();
 }
 field("library-filters").onsubmit=report(async()=>{
   await submitLibrarySearch();
-  if(activePage==="library-page")closeQueueFilters("library");
+  if(activePage==="library-page"){
+    const advancedFocused=field("library-filter-options").contains(document.activeElement);
+    closeQueueFilters("library");
+    if(advancedFocused)field("library-keyword").focus({preventScroll:true});
+  }
 });
 field("library-source-tag-origin").onchange=report(submitLibrarySearch);
 field("library-clear-filters").onclick=report(()=>{
@@ -9855,7 +9907,7 @@ window.addEventListener("focus",()=>{
 });
 window.addEventListener("online",()=>{void checkBrowserSession(true);});
 // Search clears submit the existing search form or reapply the live filter.
-for(const id of ["stage-keyword","library-keyword","library-since","library-until",
+for(const id of ["stage-keyword","library-keyword","library-website","library-since","library-until",
   "research-query","research-author","research-topic","research-since","research-until","author-review-query","semantic-review-query"])
   clearableSearch(field(id));
 for(const id of ["library-tag-search","index-topic-filter"])clearableSearch(field(id),()=>{});
@@ -10191,7 +10243,7 @@ function restoreLibrarySearch(){
   field("library-source-tag-origin").value=librarySearch.origin;
 }
 function resetLibraryFilters(){
-  librarySearch={query:"",author:"",tag:"",kind:"",since:"",until:"",origin:"all"};
+  librarySearch={query:"",author:"",tag:"",kind:"",website:"",since:"",until:"",origin:"all"};
   restoreLibrarySearch();
   setMonitoredScope("library",null);
 }

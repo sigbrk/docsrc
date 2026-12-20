@@ -60,6 +60,67 @@ async function assertDashboardHistory(page) {
   await choose("Overview");
 }
 
+async function assertLibraryWebsiteFilters(page) {
+  const suggestions="**/collections/reference/library/suggestions";
+  await page.route(suggestions,route=>route.fulfill({json:{authors:["Fixture Writer"],tags:["economics/credit"],
+    websites:[{value:"youtube.com",label:"YouTube",aliases:["youtu.be"]},
+      {value:"substack.com",label:"Substack",aliases:["letters.example.net"]}]}}));
+  const search=page.getByRole("combobox",{name:"Search library",exact:true});
+  const options=page.getByRole("listbox",{name:"Library search suggestions"});
+  const advanced=page.getByRole("combobox",{name:"Website",exact:true});
+  const chip=(name)=>page.getByRole("button",{name:"Remove website filter: "+name,exact:true});
+  const requestFor=website=>page.waitForRequest(request=>request.url().endsWith("/library/search")&&request.postDataJSON()?.website===website);
+  try{
+    await page.getByRole("button",{name:"Library",exact:true}).click();
+    await page.getByRole("button",{name:"Documents",exact:true}).click();
+    await search.fill("Fixture Writer");
+    await options.getByRole("option",{name:"Fixture Writer Author",exact:true}).click();
+    await page.getByRole("button",{name:"Remove author filter: Fixture Writer",exact:true}).waitFor();
+    await search.fill("credit");
+    await options.getByRole("option",{name:"economics/credit Tag",exact:true}).click();
+    await page.getByRole("button",{name:"Remove tag filter: economics/credit",exact:true}).waitFor();
+    await search.fill("youtu.be");
+    await options.getByRole("option",{name:/YouTube.*youtu\.be.*Website/}).waitFor();
+    let request=requestFor("youtube.com");
+    await search.press("ArrowDown");
+    await search.press("Enter");
+    const combined=(await request).postDataJSON();
+    assert.deepEqual(combined.author,["Fixture Writer"]);
+    assert.deepEqual(combined.tags,["economics/credit"]);
+    await chip("YouTube").waitFor();
+    await openQueueFilters(page,"library");
+    assert.equal(await advanced.inputValue(),"YouTube");
+
+    await advanced.fill("letters.example.net");
+    await page.getByRole("listbox",{name:"Website suggestions"}).getByRole("option",{name:/Substack/}).waitFor();
+    request=requestFor("substack.com");
+    await advanced.press("ArrowDown");
+    await advanced.press("Enter");
+    await request;
+    await chip("Substack").waitFor();
+    await advanced.waitFor({state:"hidden"});
+    await openQueueFilters(page,"library");
+    assert.equal(await advanced.inputValue(),"Substack");
+    request=requestFor("");
+    await chip("Substack").click();
+    await request;
+    assert.equal(await advanced.inputValue(),"");
+    await advanced.waitFor({state:"hidden"});
+    await page.goBack();
+    await chip("Substack").waitFor();
+    await openQueueFilters(page,"library");
+    assert.equal(await advanced.inputValue(),"Substack");
+    request=requestFor("");
+    await page.getByRole("button",{name:"Clear website",exact:true}).click();
+    await request;
+    await chip("Substack").waitFor({state:"hidden"});
+    await page.getByRole("button",{name:"Clear filters",exact:true}).click();
+  }finally{
+    await page.unroute(suggestions);
+    await page.getByRole("button",{name:"Overview",exact:true}).click();
+  }
+}
+
 async function assertIndependentStagingActions(page) {
   const first="a".repeat(32),second="b".repeat(32);
   const staging="**/collections/reference/staging";
@@ -586,6 +647,12 @@ async function assertArchiveHttpInspector(page,publication){
     assert.equal(await trustedNotice.count(),1);
     assert.equal(await trustedNotice.isVisible(),trusted&&Boolean(lan));
     await assertDashboardHistory(page);
+    await assertLibraryWebsiteFilters(page);
+    if(process.argv.includes("--library-website")){
+      assert.deepEqual(errors,[]);
+      console.log("Chromium Library website filters passed");
+      return;
+    }
     await assertIndependentStagingActions(page);
     if(process.argv.includes("--background-actions")){
       assert.deepEqual(errors,[]);
