@@ -114,7 +114,9 @@ The dashboard refreshes about every 1.5 seconds while visible. Short steps appea
 
 The service saves the latest eight finished runs per connector in the existing connector runtime record. Set `DOCSRC_LIVE_POLL_HISTORY` to an integer from 1 to 100 and restart the service to change that limit. Entries expire after 24 hours, even on a paused connector. The service removes expired records at startup and during maintenance. Active runs keep their own space.
 
-If the service stops mid-poll, **Interrupted** shows the last recorded step and time. A request with no recorded response has an unknown outcome. The time shown is the last checkpoint, so it may precede the actual outage. After polling resumes, **Recent polls** flags the interruption and reserves one slot within the limit for the latest such run until it expires (when the limit is at least two). These diagnostics never advance the source cursor or trigger a retry. The scheduler uses the existing lease, batch and retry rules.
+If the service stops mid-poll, **Interrupted** shows the last recorded step and time. A request with no recorded response has an unknown outcome. The time shown is the last checkpoint, so it may precede the actual outage. After polling resumes, **Recent polls** flags the interruption and reserves one slot within the limit for the latest such run until it expires (when the limit is at least two). These diagnostics never advance the source cursor or trigger a retry.
+
+On startup the service acquires the exclusive installation lock and releases poll reservations left by the previous process. Due work on enabled connectors resumes automatically from the saved window, cursor or retained batch. You do not need to pause and resume a connector. Paused connectors stay paused. Scheduled intervals, retry deadlines and provider limits still apply. The **Scheduler** line in **Live polling** shows the next wait. An offline `doc poll --once` also releases abandoned reservations before polling.
 
 ### Recovering a stalled poll
 

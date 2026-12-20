@@ -24,7 +24,7 @@ from docsrc.core.commands import CoreError,Conflict
 from docsrc.acquisition.model_download import model_download_consent
 from docsrc.acquisition.provider_read import ProviderReads
 from docsrc.core.collections import local_installation_actor
-from docsrc.connectors.scheduler import Scheduler,LeaseLost
+from docsrc.connectors.scheduler import Scheduler,LeaseLost,recover_interrupted_polls
 from docsrc.connectors.live import LivePolls
 from docsrc.connectors.http_diagnostics import expire_connector_diagnostics
 from docsrc.core.filesystem import fsync_dir,write_new
@@ -248,6 +248,7 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
             Staging(lib).recover()
         # Only explicitly enabled connectors are due. No new provider work
         # occurs merely because an installation exists.
+        recover_interrupted_polls(db)
         scheduler=Scheduler(lib)
         scheduler.live_polls.restore()
         # Publish the first connector view after adopting any settled queued

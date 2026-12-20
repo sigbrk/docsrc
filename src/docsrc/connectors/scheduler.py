@@ -499,6 +499,22 @@ def suppressed_entry(entry: dict) -> dict:
     return {"kind":"suppressed",**{key:entry[key] for key in fields if key in entry}}
 
 
+def recover_interrupted_polls(db: sqlite3.Connection) -> None:
+    """Fence the previous writer's polls once, before starting any new work.
+
+    The installation lock proves the old writer is gone. Normal recovery and
+    Scheduler construction can also happen during a live poll, so neither may
+    release leases. Leave due times, provider limits and batch state intact.
+    """
+    with db:
+        db.execute("""UPDATE connector_runtime SET lease_until=NULL,lease_epoch=lease_epoch+1,
+            counts=CASE WHEN json_valid(counts) THEN json_remove(counts,'$.lease_configuration_revision')
+                        ELSE counts END
+            WHERE lease_until IS NOT NULL AND instance_id IN (
+                SELECT i.id FROM connector_instances i WHERE NOT EXISTS (
+                    SELECT 1 FROM collection_transfers t WHERE t.collection=i.collection))""")
+
+
 def recover_batches(library: Library) -> None:
     """Only remove scratch explicitly allocated by a durable intent.
 

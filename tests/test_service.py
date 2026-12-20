@@ -1216,6 +1216,57 @@ serve(Path(sys.argv[1]),0,authentication="required")
 """)
         self.login()
 
+    def test_restart_automatically_resumes_due_poll_before_abandoned_deadline(self):
+        from docsrc.connectors.base import ScheduleDefinition
+        from docsrc.connectors.scheduler import Scheduler
+        from test_connectors import FEED
+        with open_installation(self.state) as (i,db):
+            scheduler=Scheduler(Library(i,db))
+            item=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="rss",initial_mode="available",
+                settings={"endpoint":"https://example.org/feed"}))
+            enabled=scheduler.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+        path="/api/v2/collections/reference/connectors/status"
+        wire=b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"+FEED
+        # Stop normally mid-request, then kill the replacement service while
+        # it is retrying that same window. Neither attempt sees a response.
+        attempts=[]
+        for kill in (False,True):
+            (self.state/"waiting").unlink(missing_ok=True)
+            (self.state/"release").unlink(missing_ok=True)
+            self.start_poll_fixture(wire,"hold")
+            try:
+                until=time.monotonic()+5
+                while not (self.state/"waiting").exists() and time.monotonic()<until:
+                    time.sleep(.02)
+                self.assertTrue((self.state/"waiting").exists())
+                before,=self.owner_call("GET",path)["items"]
+                self.assertEqual(before["live_polls"][0]["origin"],"scheduled")
+                self.assertGreater(before["lease_until"],before["status_at"])
+                attempts.append(before)
+                self.stop(kill=kill)
+            finally:
+                (self.state/"release").touch()
+        # The new service receives only status reads. No resume or manual poll.
+        self.start_poll_fixture(wire)
+        until=time.monotonic()+5
+        while True:
+            after,=self.owner_call("GET",path)["items"]
+            if after["last_success"] or time.monotonic()>=until:
+                break
+            time.sleep(.05)
+        self.assertIsNotNone(after["last_success"],after["lease_until"])
+        for attempt in attempts:
+            self.assertLess(after["last_success"],attempt["lease_until"])
+            self.assertEqual(after["last_completed_end"],attempt["window_end"])
+        self.assertEqual(after["revision"],enabled["revision"])
+        self.assertEqual(after["intake_totals"],{"staged":2})
+        complete,interrupted,stopped=after["live_polls"]
+        self.assertEqual((complete["origin"],complete["outcome"]),("scheduled","complete"))
+        self.assertEqual(stopped["id"],attempts[0]["live_polls"][0]["id"])
+        self.assertEqual(stopped["outcome"],"interrupted")
+        self.assertEqual(interrupted["id"],attempts[1]["live_polls"][0]["id"])
+        self.assertTrue(interrupted["restart"])
+
     def test_live_poll_visible_during_request_then_preserves_fast_steps(self):
         from concurrent.futures import ThreadPoolExecutor
         from test_connectors import FEED
@@ -1274,7 +1325,10 @@ serve(Path(sys.argv[1]),0,authentication="required")
             self.assertIsNotNone(interrupted.exception(timeout=5))
         self.start()
         self.login()
-        recovered,prior=self.owner_call("GET",base+"/status")["items"][0]["live_polls"]
+        paused,=self.owner_call("GET",base+"/status")["items"]
+        self.assertFalse(paused["enabled"])
+        self.assertIsNone(paused["lease_until"])
+        recovered,prior=paused["live_polls"]
         self.assertEqual(prior,finished)
         self.assertEqual(recovered,{**pending,"outcome":"interrupted","restart":True,"finished_at":pending["updated_at"]})
         self.assertEqual(recovered["steps"][-1]["host"],"example.org")

@@ -16,7 +16,7 @@ from urllib.error import HTTPError
 from docsrc.connectors.base import Config, Discovery, PollResult, ScheduleDefinition
 from docsrc.connectors.registry import CONNECTORS
 from docsrc.connectors.live import LivePolls
-from docsrc.connectors.scheduler import Scheduler, LeaseLost
+from docsrc.connectors.scheduler import Scheduler, LeaseLost, recover_interrupted_polls
 from docsrc.core.commands import Actor, Conflict, CoreError, IntakeRequest, LOCAL_OWNER, ReviewCommand
 from docsrc.core.deletion import delete, delete_batch, plan_delete, plan_batch_delete
 from docsrc.core.installation import initialize, open_installation
@@ -823,6 +823,45 @@ class SchedulerTest(unittest.TestCase):
             self.assertEqual(resumed["counts"]["staged"],2)
             self.assertEqual(len(adapter.calls),1)
 
+    def test_restart_fences_only_abandoned_leases_and_preserves_x_cooldown(self):
+        endpoint="https://x.com/fixture"
+        def limited(url,*_):
+            raise HTTPError(url,429,"limited",{"Retry-After":"360"},None)
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            scheduler=Scheduler(lib,clock=self.clock,get=limited)
+            definition=ScheduleDefinition(kind="twitter",settings={"accounts":[{"author_url":endpoint}]})
+            item=scheduler.configure(LOCAL_OWNER,definition)
+            enabled=scheduler.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+            lease=scheduler._claim(LOCAL_OWNER,item["id"],enabled["revision"],author_key=endpoint)
+            # A compatible scheduling edit keeps the original worker authorized.
+            updated=definition.model_copy(update={"settings":{"accounts":[{"author_url":endpoint,"priority":True}]}})
+            scheduler.configure(LOCAL_OWNER,updated,expected_revision=enabled["revision"])
+            lib.recover()
+            other=Scheduler(lib,clock=self.clock)
+            self.assertEqual(other.due(),[])
+            other._fence(lease)
+            # Stop after durable request accounting but before poll completion.
+            with self.assertRaises(HTTPError):
+                scheduler._provider_get(lease,"https://api.fxtwitter.com/2/profile/fixture/statuses",
+                                        4096,"api.fxtwitter.com",lambda work:work())
+            before=dict(scheduler._row(item["id"]))
+            counts=json.loads(before.pop("counts"))
+            self.assertEqual(counts.pop("lease_configuration_revision"),lease.revision)
+        with open_installation(self.state) as (i,db):
+            recover_interrupted_polls(db)
+            recover_interrupted_polls(db)
+            scheduler=Scheduler(Library(i,db),clock=self.clock)
+            after=dict(scheduler._row(item["id"]))
+            self.assertEqual(json.loads(after.pop("counts")),counts)
+            self.assertEqual(after,{**before,"lease_epoch":lease.epoch+1,"lease_until":None})
+            with self.assertRaises(LeaseLost):
+                scheduler._fence(lease)
+            self.now+=timedelta(seconds=359)
+            self.assertEqual(scheduler.due(),[])
+            self.now+=timedelta(seconds=1)
+            self.assertEqual(scheduler.due(),[item["id"]])
+
     def test_queued_configuration_applies_after_abandoned_lease_expires(self):
         with open_installation(self.state) as (i,db):
             scheduler=self.scheduler(Library(i,db),FixtureAdapter())
@@ -943,8 +982,8 @@ class SchedulerTest(unittest.TestCase):
             self.assertEqual(after["items"][1],before["items"][1])
             self.assertEqual(row["size"],batch["size"])
             self.assertEqual(len(list(directory.iterdir())),1)
-        self.now+=timedelta(seconds=601)
         with open_installation(self.state) as (i,db):
+            recover_interrupted_polls(db)
             lib=Library(i,db);scheduler=self.scheduler(lib,FixtureAdapter(lambda *_: (_ for _ in ()).throw(AssertionError("must not fetch"))))
             result=scheduler.poll(LOCAL_OWNER,"reference-fixture")
             self.assertIsNone(result["error_code"])
@@ -1174,6 +1213,10 @@ class SchedulerTest(unittest.TestCase):
         config.write_text(self.fixture(admission_default=AdmissionPolicy.AUTO_SAVE).model_dump_json())
         created=cli("connectors","configure",str(config))
         self.assertFalse(created["enabled"])
+        with open_installation(self.state) as (i,db):
+            scheduler=Scheduler(Library(i,db),registry={**CONNECTORS,"fixture":FixtureAdapter()})
+            lease=scheduler._claim(LOCAL_OWNER,created["id"],created["revision"])
+        self.assertEqual(cli("connectors","list")["items"][0]["lease_until"],lease.deadline.isoformat(timespec="microseconds"))
         self.assertEqual(cli("poll","--once","reference-fixture")["items"][0]["counts"],{"replayed":0,"saved":1})
         self.assertEqual(len(cli("library","list")),1)
         service=subprocess.Popen([*prefix,"serve","--port","0"],stdout=subprocess.PIPE,stderr=subprocess.PIPE)

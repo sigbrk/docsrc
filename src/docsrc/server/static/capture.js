@@ -3642,8 +3642,6 @@ function liveSchedulerText(item,active,stale){
     health?.last_completed_check?"Checked "+pollTime(health.last_completed_check):"Starting";
   if(active)return check;
   if(!item.enabled)return "Automatic polling paused";
-  if(Date.parse(item.lease_until)>now&&item.live_polls?.some(run=>run.restart))
-    return "Waiting for the previous poll lease to expire "+pollDue(item.lease_until,now);
   const wait=(label,at)=>label+" · "+pollDue(at,now);
   if(item.scheduler_error)return wait(connectorError(item.scheduler_error.code)+" Scheduler retry",item.scheduler_error.retry_at);
   if(Date.parse(item.provider_pause_until)>now)return wait("Provider rate limit ends",item.provider_pause_until);

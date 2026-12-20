@@ -1427,6 +1427,13 @@ def main(argv: list[str] | None = None) -> int:
                 return execute_metadata_read(Library(installation,db),args)
         try:
             with open_installation(args.installation) as (installation, db):
+                # Only a new offline writer owns abandoned polls. Commands
+                # routed to the running service must leave live leases alone.
+                if args.command=="poll":
+                    from .core.installation import require_migration_ready
+                    from .connectors.scheduler import recover_interrupted_polls
+                    require_migration_ready(installation)
+                    recover_interrupted_polls(db)
                 with model_download_consent(lambda: _approve_model_download(getattr(args, "download_model", False))):
                     return execute(Library(installation,db),args)
         except WriterActive:
