@@ -155,7 +155,8 @@ class TwitterConnector:
             include_replies=account.include_replies,include_thread=account.include_thread,media=account.media or config.default_media,
             image_max_bytes=account.image_max_bytes,video_max_bytes=account.video_max_bytes,caption_language=account.caption_language,
             get=context.fetch,max_page_bytes=min(MAX_PAGE_BYTES,context.limits.bytes),
-            max_results=min(100,context.limits.items),retry_not_found=context.limits.requests>1,
+            max_results=min(100,context.limits.items),
+            retry_not_found=context.previous_error!="http_404" and context.limits.requests>1,
             retry_deadline=time.monotonic()+context.limits.seconds)
         policy=account.resolve_policy(context.policy) if context.policy else None
         discoveries=tuple(Discovery(

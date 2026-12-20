@@ -191,6 +191,7 @@ pre.source-preview{font:14px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",sys
 button.connector-error-control{min-height:26px;padding:3px 8px;border-color:color-mix(in srgb,var(--danger) 55%,var(--border));background:transparent;text-align:left}
 button.connector-error-control:hover,button.connector-error-control:focus-visible{border-color:var(--danger);background:var(--danger-soft)}
 button.connector-error-control[data-tone=warn]{--danger:var(--warn);--danger-soft:var(--warn-soft)}
+button.connector-error-control[data-tone=neutral]{--danger:var(--muted);--danger-soft:var(--accent-soft)}
 .good-text{color:var(--good)}
 .connector-window-summary{margin:14px 0 0;padding:10px 0 0;border-top:1px solid var(--border);font-size:13px}
 .connector-window-summary>summary{justify-content:flex-start;gap:8px 12px;flex-wrap:wrap}
@@ -243,6 +244,7 @@ button.connector-error-control[data-tone=warn]{--danger:var(--warn);--danger-sof
 .poll-steps>li:last-child{padding-bottom:0}
 .poll-steps>li:not(:last-child)::before{content:"";position:absolute;left:7px;top:17px;bottom:-3px;border-left:1px solid var(--border)}
 .poll-steps>li[data-tone=info]{--step:var(--info)}
+.poll-steps>li[data-tone=neutral]{--step:var(--muted)}
 .poll-steps>li[data-tone=danger]{--step:var(--danger)}
 .poll-steps>li[data-tone=warn]{--step:var(--warn)}
 .poll-steps>li>span{display:grid;place-items:center;margin-top:2px;width:16px;height:16px;font-size:11px;line-height:1;color:var(--step);background:color-mix(in srgb,var(--step) 13%,var(--surface));border:1px solid color-mix(in srgb,var(--step) 60%,var(--surface));border-radius:50%}
@@ -275,6 +277,13 @@ button.connector-error-control[data-tone=warn]{--danger:var(--warn);--danger-sof
 .connector-last-error strong{font-size:12px}
 .connector-last-error>p{font-size:13px;overflow-wrap:anywhere}
 .connector-activity{margin-top:10px;padding-top:9px;border-top:1px solid var(--border)}
+.timeline-reliability{margin-top:10px;padding-top:9px;border-top:1px solid var(--border);font-variant-numeric:tabular-nums}
+.timeline-reliability h5{margin:0}
+.timeline-reliability .status-title{margin-bottom:5px}
+.timeline-reliability span:not(.state-pill),.timeline-reliability p{color:var(--muted);font-size:12px}
+.timeline-activity .connector-activity-totals>.connector-activity-failed{color:var(--muted)}
+.timeline-activity .connector-activity-column>.connector-activity-failed{background:var(--muted)}
+.timeline-activity .connector-activity-column[data-poll-errors]:not([data-archive-errors]){border-bottom-color:var(--muted)}
 .connector-activity h5{font-size:12px;font-weight:650;margin:0 0 4px;color:var(--muted)}
 .connector-activity-totals{display:flex;flex-wrap:wrap;gap:4px 14px;font-size:12px;font-weight:600;font-variant-numeric:tabular-nums}
 .connector-activity-totals>.connector-activity-ok{color:var(--good)}

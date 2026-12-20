@@ -1846,7 +1846,8 @@ async function assertArchiveHttpInspector(page,publication){
     await page.route(overviewPath,async route=>{
       const response=await route.fetch(),data=await response.json();
       data.activity.connectors=data.activity.connectors.map(item=>item.kind==="twitter"?{
-        ...item,enabled:true,failed_sources:2,failure_count:3}:item);
+        ...item,enabled:true,active:2,failed_sources:2,failure_count:3,
+        poll_health:{state:"degraded",active:2,on_schedule:0,persistent_overdue:2,retrying:2}}:item);
       await route.fulfill({response,json:data});
     });
     try{
@@ -2329,6 +2330,8 @@ async function assertArchiveHttpInspector(page,publication){
             {at:stamp,scope:"request",author_key:"second",code:"http_503",detail:"HTTP 503",count:3}]:[],
           unlisted_errors:0}))};
       const healthFixture={...pollResult(3),status_at:stamp,enabled:true,last_poll_error:diagnostic,poll_activity:activity,
+        poll_health:{state:"stalled",on_schedule:1,active:2,persistent_overdue:1,retrying:0,last_success:stamp},
+        timeline_reliability:{trend:"normal",requests:100,ok:70,http_404:20,http_500:9,other:1,baseline_requests:500,baseline_ok:340},
         intake_progress:{discovered:6,settled:5,pending:1},intake_totals:{saved:3,staged:1,duplicate:1},
         acceptance:{accepted:4,discovered:6,unattributed:0,saved_only:1,saved_and_forwarded:2,forwarded_only:1,discarded:0,pending_review:0,set_aside:0,evicted:0},
         authors:corrected.authors.map((a,index)=>({...a,enabled:true,last_attempt:stamp,
@@ -2341,20 +2344,23 @@ async function assertArchiveHttpInspector(page,publication){
           overdue_seconds:index?0:36420,failure_count:index?0:3}))};
       // Replace the status fixture alone; no manual poll should be needed.
       await page.unroute(progressPath);
-      let health={...healthFixture,authors:healthFixture.authors.map(a=>({...a,failure_count:a.error_code?1:0}))};
+      let health={...healthFixture,poll_health:{...healthFixture.poll_health,state:"recovering",persistent_overdue:0},
+        authors:healthFixture.authors.map(a=>({...a,failure_count:a.error_code?1:0}))};
       await page.route(progressPath,async route=>{
         const response=await route.fetch(),data=await response.json();
         data.items=data.items.map(item=>item.id==="reference-twitter"?health:item);
         await route.fulfill({response,json:data});
       });
-      await networkStatus.getByText("Polling errors",{exact:true}).waitFor();
+      await networkStatus.getByText("Recovering",{exact:true}).waitFor();
+      assert.match(await networkStatus.locator(".timeline-reliability").innerText(),/70.0% successful · 68.0% previous 7 days/);
+      assert.match(await networkStatus.innerText(),/20 HTTP 404 · 9 HTTP 500 · 1 other failure/);
       const hasErrorBorder=()=>networkStatus.evaluate(el=>
         getComputedStyle(el).borderTopColor!==getComputedStyle(el.previousElementSibling).borderTopColor);
       assert.equal(await networkStatus.getAttribute("data-persistent-error"),"false");
       assert.equal(await hasErrorBorder(),false,"An isolated failure changes the badge, not the card border");
       health=healthFixture;
       await networkStatus.and(page.locator('[data-persistent-error="true"]')).waitFor();
-      assert.equal(await hasErrorBorder(),true,"Three consecutive unresolved failures accent the card");
+      assert.equal(await hasErrorBorder(),true,"A stalled connector accents the card");
       const watchSort=twitterRow.getByRole("combobox",{name:"Sort monitored authors",exact:true});
       health={...healthFixture,authors:healthFixture.authors.map((author,index)=>({...author,overdue_seconds:index?72000:36420}))};
       await page.evaluate(()=>refreshConnectors());
@@ -2439,20 +2445,23 @@ async function assertArchiveHttpInspector(page,publication){
       assert.equal(await networkStatus.locator(".connector-last-error").count(),0);
       assert.equal(await networkStatus.locator('.connector-facts time[datetime="'+stamp+'"]').count(),1);
       health={...health,provider_backoff_until:new Date(Date.now()+120000).toISOString(),
+        poll_health:{...health.poll_health,state:"healthy",persistent_overdue:0,active:1},
         authors:health.authors.map(a=>({...a,enabled:a.error_code?false:a.enabled}))};
-      await networkStatus.getByText("Provider backoff",{exact:true}).waitFor();
+      await networkStatus.getByText("Healthy",{exact:true}).waitFor();
       assert.ok((await networkStatus.textContent()).includes("Retrying after"));
       assert.equal(await networkStatus.getAttribute("data-persistent-error"),"false",
         "A paused failing author does not accent the connector");
       assert.equal(await hasErrorBorder(),false);
       health={...health,provider_backoff_until:null,provider_pause_until:new Date(Date.now()+600000).toISOString(),
+        poll_health:{...health.poll_health,state:"recovering",active:2},
         authors:health.authors.map(a=>({...a,enabled:true,failure_count:a.error_code?1:0}))};
       await networkStatus.getByText("Provider rate limited",{exact:true}).waitFor();
       assert.ok((await networkStatus.textContent()).includes("Provider cooldown until"));
       assert.equal(await hasErrorBorder(),false,"A transient provider cooldown only changes the badge");
-      health={...health,provider_pause_until:null,authors:health.authors.map(a=>({...a,error_code:null,
+      health={...health,provider_pause_until:null,poll_health:{...health.poll_health,state:"healthy",on_schedule:2},
+        authors:health.authors.map(a=>({...a,error_code:null,
         failure_count:0,last_success:stamp,overdue_seconds:0}))};
-      await networkStatus.getByText("OK",{exact:true}).waitFor();
+      await networkStatus.getByText("Healthy",{exact:true}).waitFor();
       assert.equal(await hasErrorBorder(),false,"Successful recovery clears the card accent despite recorded errors");
       assert.equal(await busyAuthor.locator(".connector-author-error").count(),0);
       await failedColumn.click();
@@ -2533,7 +2542,7 @@ async function assertArchiveHttpInspector(page,publication){
       const sweepRevision=health.revision;
       health={...healthyIdle,revision:sweepRevision};
       const swept=[];
-      health={...health,enabled:false,error_code:null,pending_batch:false,
+      health={...health,enabled:false,error_code:null,pending_batch:false,poll_health:{state:"paused",active:0,retrying:0},
         authors:health.authors.map(a=>({...a,enabled:true,pending_batch:false}))};
       // The previous paused snapshot still contains the author added during the poll.
       await waitUntil(()=>page.evaluate(()=>connectorItems.find(item=>item.id==="reference-twitter")?.authors.length===2),

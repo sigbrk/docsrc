@@ -392,8 +392,13 @@ class TimelineTest(unittest.TestCase):
                                        "include_thread":False,"media":"none"}]}))
             failure=HTTPError("https://example.org/private-token",503,"secret body",{},None)
             failure.response_id="a"*32
+            s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
             with patch("docsrc.core.intake.produce",side_effect=failure):
-                blocked=s.poll(LOCAL_OWNER,item["id"])
+                for expected in ("recovering","recovering","blocked"):
+                    blocked=s.poll(LOCAL_OWNER,item["id"])
+                    self.assertEqual(blocked["poll_health"]["state"],expected)
+                    self.assertEqual(blocked["poll_health"]["retrying"],0)
+                    now+=timedelta(minutes=5)
             error=blocked["last_poll_error"]
             self.assertEqual((error["phase"],error["intake_action"],error["detail"]),("admission","save","HTTP 503"))
             self.assertEqual(error["response_id"],failure.response_id)
@@ -404,7 +409,11 @@ class TimelineTest(unittest.TestCase):
             for secret in ("private-token","secret body"):
                 self.assertNotIn(secret,s._row(item["id"])["counts"])
             now+=timedelta(minutes=1)
-            self.assertEqual(s.poll(LOCAL_OWNER,item["id"])["intake_totals"],{"saved":1})
+            recovered=s.poll(LOCAL_OWNER,item["id"])
+            self.assertEqual(recovered["intake_totals"],{"saved":1})
+            self.assertEqual(recovered["poll_health"]["state"],"healthy")
+            self.assertEqual(recovered["poll_health"]["last_success"],blocked["poll_health"]["last_success"])
+            self.assertIsNotNone(recovered["poll_health"]["last_success"])
             self.assertEqual(len(calls),1)
 
     def test_404_is_preserved_if_retry_cannot_fit_poll_budget(self):
@@ -1084,15 +1093,16 @@ class TimelineTest(unittest.TestCase):
             for collection,handle in [("reference","bad"),("finance","healthy")]:
                 scheduler.configure(owner,ScheduleDefinition(collection=collection,kind="twitter",
                     initial_mode="available",settings={"accounts":[{"author_url":"https://x.com/"+handle}]}))
-            for index,seconds in enumerate([30,60,120,240,300,300]):
+            for index,seconds in enumerate([DEFAULT_PAGE_GAP_SECONDS,30,60,120,240,300]):
                 instance="reference-twitter" if index%2==0 else "finance-twitter"
                 other="finance-twitter" if index%2==0 else "reference-twitter"
                 result=scheduler.poll(owner,instance)
                 self.assertIsNotNone(result["error_code"])
-                self.assertEqual(result["provider_backoff_until"],stamp(current[0]+timedelta(seconds=seconds)))
+                deadline=stamp(current[0]+timedelta(seconds=seconds))
+                self.assertEqual(result["provider_backoff_until"],deadline if index else None)
                 before=len(calls)
                 deferred=scheduler.poll(owner,other)
-                self.assertEqual(deferred["deferred_until"],result["provider_backoff_until"])
+                self.assertEqual(deferred["deferred_until"],deadline)
                 self.assertEqual(len(calls),before)
                 current[0]+=timedelta(seconds=seconds)
             self.assertEqual(provider_health(db)["failures"],6)
@@ -1106,7 +1116,7 @@ class TimelineTest(unittest.TestCase):
             self.assertEqual(provider_health(db)["failures"],0)
             current[0]+=timedelta(seconds=DEFAULT_PAGE_GAP_SECONDS)
             failed=scheduler.poll(owner,"reference-twitter")
-            self.assertEqual(failed["provider_backoff_until"],stamp(current[0]+timedelta(seconds=30)))
+            self.assertIsNone(failed["provider_backoff_until"])
             self.assertGreater(failed["authors"][0]["failure_count"],1)
 
     def test_provider_pacing_configuration_bounds(self):
@@ -1169,12 +1179,12 @@ class TimelineTest(unittest.TestCase):
             self.assertEqual(scheduler.poll(owner,second["id"])["deferred_until"],stamp(NOW+timedelta(seconds=30)))
             current[0]+=timedelta(seconds=30)
             fail[0]=True
-            for index,delay in enumerate([45,90,120,120]):
+            for index,delay in enumerate([30,45,90,120]):
                 instance=second["id"] if index%2 else created["id"]
                 result=scheduler.poll(owner,instance)
                 self.assertEqual(result["error_code"],"http_500")
                 deadline=stamp(current[0]+timedelta(seconds=delay))
-                self.assertEqual(result["provider_backoff_until"],deadline)
+                self.assertEqual(result["provider_backoff_until"],deadline if index else None)
                 self.assertEqual(scheduler.poll(owner,created["id"])["deferred_until"],deadline)
                 current[0]+=timedelta(seconds=delay)
             fail[0]=False
@@ -1250,8 +1260,12 @@ class TimelineTest(unittest.TestCase):
                                  {("request","bad","http_404",2),("poll","bad","http_404",1)})
                 current[0]+=timedelta(seconds=150)
                 repeated=scheduler.poll(owner,"reference-twitter",author_url="https://x.com/bad")
-                self.assertIsNotNone(repeated["provider_backoff_until"])
-                current[0]+=timedelta(seconds=60)
+                self.assertIsNone(repeated["provider_backoff_until"])
+                self.assertEqual(calls,["bad","bad","bad"])
+                self.assertEqual(repeated["timeline_reliability"]["http_404"],3)
+                retry=(datetime.fromisoformat(repeated["authors"][0]["due_at"])-current[0]).total_seconds()
+                self.assertTrue(240<=retry<=288)
+                current[0]+=timedelta(seconds=DEFAULT_PAGE_GAP_SECONDS)
                 healthy=scheduler.poll(owner,"reference-twitter",author_url="https://x.com/good")
                 self.assertIsNone(healthy["provider_backoff_until"])
             self.assertEqual(healthy["authors"][0]["error_code"],"http_404")
@@ -1341,9 +1355,9 @@ class TimelineTest(unittest.TestCase):
             failed=run_at(315)[0]
             self.assertEqual(failed["authors"][1]["error_code"],"invalid_or_incomplete_provider_result")
             self.assertEqual(failed["last_poll_error"]["detail"],"timeline results are not an array")
-            self.assertEqual(failed["provider_backoff_until"],stamp(NOW+timedelta(seconds=345)))
-            self.assertEqual(run_at(344),[])
-            healthy=run_at(345)[0]
+            self.assertIsNone(failed["provider_backoff_until"])
+            self.assertEqual(run_at(329),[])
+            healthy=run_at(330)[0]
             self.assertEqual(calls[-1],("good",None))
             self.assertEqual(healthy["authors"][0]["intake_totals"],{"staged":2})
             self.assertIsNone(healthy["provider_backoff_until"])

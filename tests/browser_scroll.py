@@ -113,7 +113,7 @@ with sync_playwright() as pw:
     assert classifier_panel.locator(".status-title").get_by_text("Enabled",exact=True).is_visible()
     facts=classifier_panel.locator(".connector-facts")
     assert facts.get_by_text("Input / output tokens today",exact=True).is_visible()
-    assert facts.get_by_text("664,311 / 13,514",exact=True).is_visible()
+    assert facts.locator("dd").filter(has_text=re.compile(r"^664,311 / 13,514(?:Budget|$)")).is_visible()
     assert "700,000 / 1,000,000" in facts.inner_text()
     assert facts.locator("dt").count()==4
     assert facts.locator("dt").all_text_contents()==["Model","Last run","Requests today","Input / output tokens today"]
@@ -325,7 +325,9 @@ with sync_playwright() as pw:
       const after=seconds=>new Date(Date.parse(at)+seconds*1000).toISOString();
       const response_id="d".repeat(32),due_at=after(30);
       const error={code:"http_500",phase:"discovery",detail:"FxTwitter API 500 inside HTTP 200.",response_id};
-      Object.assign(author,{failure_count:1,due_at,error_code:error.code,last_poll_error:{...error,at,author_url:author.author_url}});
+      item.poll_health={state:"healthy",active:10,on_schedule:10,retrying:1,persistent_overdue:0,last_success:at};
+      Object.assign(author,{failure_count:1,due_at,provider_retry:true,last_completed_end:at,overdue_seconds:0,
+        error_code:error.code,last_poll_error:{...error,at,author_url:author.author_url}});
       item.provider_next_at=after(15);
       item.live_polls=[{...error,id:"retry",source:author.author_url,origin:"scheduled",page:1,
         started_at:at,finished_at:at,outcome:"failed",failure_count:1,due_at,
@@ -334,13 +336,14 @@ with sync_playwright() as pw:
       renderConnectors(connectorItems,true);
     }""")
     network=connector.locator(".connector-poll-status")
-    assert network.locator(".status-title .state-pill").inner_text()=="Retry pending"
+    assert network.locator(":scope > .status-title .state-pill").inner_text()=="Healthy"
     assert network.get_attribute("data-persistent-error")=="false"
     headline=live.locator(".poll-run-heading .state-pill")
-    assert headline.inner_text()=="Retry in 30 s" and headline.get_attribute("data-tone")=="warn"
+    assert headline.inner_text()=="Retry in 30 s" and headline.get_attribute("data-tone")=="neutral"
+    assert "Coverage on schedule" in live.inner_text()
     assert "No new posts" not in live.inner_text()
     warning=live.locator("[data-run=retry] button")
-    assert warning.count()==1 and warning.get_attribute("data-tone")=="warn"
+    assert warning.count()==1 and warning.get_attribute("data-tone")=="neutral"
     warning.evaluate("el=>window.retryButton=el")
     page.evaluate("""()=>{
       const item=connectorItems[0];
@@ -359,22 +362,24 @@ with sync_playwright() as pw:
       renderConnectors(connectorItems,true);
     }""")
     assert headline.inner_text()=="Retry in 1 min 30 s"
-    assert "Provider backoff" in network.inner_text()
+    assert "Retrying after" in network.inner_text()
     page.evaluate("""()=>{
       const item=connectorItems[0];
       item.live_polls[0].failure_count=item.authors[1].failure_count=3;
       renderConnectors(connectorItems,true);
     }""")
-    assert headline.inner_text()=="Poll failed" and headline.get_attribute("data-tone")=="danger"
-    assert network.get_attribute("data-persistent-error")=="true"
-    assert "Polling errors" in network.inner_text()
+    assert headline.inner_text()=="Retry in 1 min 30 s" and headline.get_attribute("data-tone")=="neutral"
+    assert network.get_attribute("data-persistent-error")=="false"
+    assert "Healthy" in network.inner_text()
     assert page.evaluate("""()=>{
       const item=connectorItems[0],run=item.live_polls[0];
       const summary={enabled:true,active:2,failed_sources:2,error_code:"http_500",failure_count:2};
       const tone=codes=>overviewConnectorState({...summary,error_codes:codes},Date.now())[1];
       item.authors[1].enabled=false;
       const paused=livePollView(item,{...run,failure_count:1});
-      return tone(["http_500"])==="warn"&&tone(["http_500","credential_required"])==="danger"&&
+      return overviewConnectorState({...summary,poll_health:item.poll_health},Date.now())[1]==="good"&&
+        livePollView(item,{...run,code:"http_404"}).tone==="neutral"&&
+        tone(["http_500"])==="warn"&&tone(["http_500","credential_required"])==="danger"&&
         paused.state==="Temporary failure"&&paused.rows.at(-1).detail==="No automatic retry"&&
         livePollView(item,{...run,failure_count:1,code:"credential_required"}).tone==="danger";
     }""")
@@ -393,17 +398,18 @@ with sync_playwright() as pw:
     assert "Timeout in 1 min 30 s" in live.inner_text()
     live.locator(".poll-history > summary").click()
     live.locator(".poll-history details > summary").click()
-    for step in ("timeline-result","error"):
-        problem=live.locator(f".poll-history [data-step={step}] button")
-        assert "FxTwitter API 500" in problem.inner_text()
-        problem.click()
-        dialog=page.get_by_role("dialog",name="FxTwitter API 500 response details")
-        dialog.wait_for()
-        assert "Failed to load timeline <strong>upstream</strong>" in dialog.locator(".connector-provider-message").inner_text()
-        assert not dialog.locator(".connector-provider-message strong").count()
-        assert "Continuation" in dialog.inner_text()
-        assert "GET api.fxtwitter.com/2/profile/{handle}/statuses" in dialog.inner_text()
-        dialog.get_by_role("button",name="Close",exact=True).click()
+    # The request already explains this failure, so history needs just one link.
+    problem=live.locator(".poll-history [data-step=timeline-result] button")
+    assert live.locator(".poll-history [data-step=error]").count()==0
+    assert "FxTwitter API 500" in problem.inner_text()
+    problem.click()
+    dialog=page.get_by_role("dialog",name="FxTwitter API 500 response details")
+    dialog.wait_for()
+    assert "Failed to load timeline <strong>upstream</strong>" in dialog.locator(".connector-provider-message").inner_text()
+    assert not dialog.locator(".connector-provider-message strong").count()
+    assert "Continuation" in dialog.inner_text()
+    assert "GET api.fxtwitter.com/2/profile/{handle}/statuses" in dialog.inner_text()
+    dialog.get_by_role("button",name="Close",exact=True).click()
     live.evaluate("""card=>{
       window.liveNodes={card,request:card.querySelector('[data-step=timeline]'),focus:document.activeElement};
       const run=connectorItems[0].live_polls[0],at=run.started_at;
@@ -517,7 +523,7 @@ with sync_playwright() as pw:
     # strip remain visible, and the monitoring and action layout stays within its card.
     page.set_viewport_size({"width":980,"height":780})
     overview_tab.click()
-    assert facts.get_by_text("664,311 / 13,514",exact=True).is_visible()
+    assert facts.locator("dd").filter(has_text=re.compile(r"^664,311 / 13,514(?:Budget|$)")).is_visible()
     assert facts.locator("dt").count()==4
     assert facts.evaluate("(el)=>new Set([...el.children].map(child=>Math.round(child.getBoundingClientRect().top))).size===1")
     for selector in ("#connector-collection-status","#connector-classifier"):

@@ -270,7 +270,9 @@ class ProviderReadTest(unittest.TestCase):
                 attempted=now
                 failed=poll(response)
                 self.assertEqual(failed["error_code"],"http_500")
-                self.assertEqual(now-attempted,timedelta(seconds=(30,60,900)[n-1]))
+                minimum,maximum=((30,36),(60,72),(900,900))[n-1]
+                self.assertTrue(minimum<=(now-attempted).total_seconds()<=maximum)
+                self.assertIsNone(failed["provider_backoff_until"])
                 self.assertIsNone(failed["provider_pause_until"])
                 self.assertIsNone(failed["last_completed_end"])
                 self.assertEqual(failed["window_end"],first["window_end"])

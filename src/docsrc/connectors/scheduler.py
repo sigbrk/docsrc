@@ -12,6 +12,7 @@ from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta, timezone
 import json
 import os
+import random
 import re
 import shutil
 import sqlite3
@@ -46,6 +47,7 @@ from .reddit import RedditSettings, retry_reset_seconds
 from .registry import CONNECTORS, discovery_scope, validate
 from .live import LivePoll, LivePolls, MAX_INSTANCES
 from . import twitter_schedule as ts
+from . import twitter_health
 from . import watch_schedule as ws
 from .youtube import caption_queue
 from .rss import receipt_key as rss_receipt_key, publication_date as rss_publication_date
@@ -719,7 +721,9 @@ class Scheduler:
                     "effective_policy":account.resolve_policy(connector_policy).model_dump(exclude={"classifier"}),
                     "priority":account.priority,"monitoring_reason":reasons[key],"initial_mode":mode,"backfill_days":days,
                     "monitoring_started_at":state["created_at"],
-                    **({"reply_mode":account.reply_mode,"poll_tier":account.tier} if definition["kind"]=="twitter" else
+                    **({"reply_mode":account.reply_mode,"poll_tier":account.tier,
+                        "timeline_success":state.get("timeline_success",state["last_success"]),
+                        "intake_failures":state.get("intake_failures",0)} if definition["kind"]=="twitter" else
                        {"channel_id":account.channel_id,"gap_detected":cursor.get("gap_detected",False),
                         "pending_captions":waiting,"caption_queue":queue,"backfill_uploads":account.backfill_uploads}
                         if definition["kind"]=="youtube" else {"content":account.content}
@@ -745,6 +749,9 @@ class Scheduler:
                    "removed_author_intake":{k:v for k,v in removed.items() if v>0}}
             if definition["kind"]=="twitter":
                 gate,pause=ts.provider_timing(self.db,now)
+                health=twitter_health.coverage(authors,now,enabled=bool(row["enabled"]),
+                    scheduler_error=bool(accounting.get("scheduler_error")),rate_limited=bool(pause))
+                extra.update(poll_health=health,timeline_reliability=twitter_health.reliability(accounting,now))
                 extra.update(provider_schedule=ts.provider_capacity(self.db,now), provider_next_at=gate,
                              provider_pause_until=pause,provider_backoff_until=ts.provider_backoff(self.db,now))
         intake_progress=_intake_progress(totals,_pending_total(pages),waiting_total)
@@ -795,6 +802,7 @@ class Scheduler:
             latest=lambda key:max((source[key] for source in watched if source.get(key)),default=None)
             summaries.append({
                 "kind":item["definition"]["kind"],"enabled":item["enabled"],
+                **({"poll_health":item["poll_health"]} if "poll_health" in item else {}),
                 "monitored":len(watched),"active":len(active),"last_success":latest("last_success"),
                 "last_attempt":latest("last_attempt"),
                 "due_at":scheduler_error["retry_at"] if scheduler_error else min((s["due_at"] for s in active if s.get("due_at")),default=None),
@@ -802,7 +810,8 @@ class Scheduler:
                 "error_codes":sorted({s["error_code"] for s in errors}),
                 "error_code":(scheduler_error or {}).get("code") or batch_error or next((s["error_code"] for s in errors),None),
                 "overdue_sources":len(late),"worst_overdue_seconds":max(map(overdue,late),default=0),
-                "persistent_overdue_sources":sum(overdue(s)>=max(900,s.get("coverage_target_seconds") or 0) for s in late),
+                "persistent_overdue_sources":(item["poll_health"]["persistent_overdue"] if "poll_health" in item
+                    else sum(overdue(s)>=max(900,s.get("coverage_target_seconds") or 0) for s in late)),
                 "pending_batch":item["pending_batch"],"phase":item["progress"]["phase"],
                 "provider_pause_until":item.get("provider_pause_until"),
                 "provider_backoff_until":item.get("provider_backoff_until"),
@@ -1816,6 +1825,14 @@ class Scheduler:
                 state["requests_per_poll"]=0.75*previous+0.25*attempts
             state["interval_seconds"]=(ts.allocated_interval(self.db,self.clock(),definition,config,account,state)
                 if definition.kind=="twitter" else ws.interval(definition,config,account,state.get("rate_per_day")))
+        if definition.kind=="twitter":
+            # On upgrade, preserve the last known page time before a local
+            # retained-batch replay can replace the ordinary success timestamp.
+            state.setdefault("timeline_success",state["last_success"])
+            if failure and failure["phase"]=="admission":
+                state["intake_failures"]=state.get("intake_failures",0)+1
+            else:
+                state.pop("intake_failures",None)
         state.update({k:row[k] for k in ws.RUNTIME_FIELDS},counts={"page":root["page"],"window":root["window"]})
         if failure:
             state["last_poll_error"]=failure
@@ -1835,7 +1852,12 @@ class Scheduler:
         with self.db:
             self._fence(lease,deadline=False)
             root=_poll_counts(self._row(lease.instance_id)["counts"])
-            root["provider_health"]=ts.discovery_outcome(self.db,self.clock(),success)
+            now=self.clock()
+            root["provider_health"]=ts.discovery_outcome(self.db,now,success,lease.author_key)
+            if success:
+                # A verified page counts even while intake is blocked. Replaying
+                # a retained batch later cannot establish network progress.
+                root["author_schedule"][lease.author_key]["timeline_success"]=_stamp(now)
             self.db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",(_json(root),lease.instance_id))
 
     def _live_tweet_transport(self,lease: Lease,mutate: Callable):
@@ -1891,7 +1913,9 @@ class Scheduler:
                         delay=min(ts.MAX_RETRY_AFTER_SECONDS,max(300,archive.retry_after_seconds(error,now)))
                         pause=_stamp(now+timedelta(seconds=delay))
                         root["provider_pause_until"]=max(pause,root.get("provider_pause_until") or pause)
-                    _record_activity(root,self.clock(),ok=int(error is None),failed=int(error is not None),
+                    if lease.definition.kind=="twitter" and urlsplit(url).path.endswith("/statuses"):
+                        twitter_health.record_request(root,now,diagnostic["code"] if diagnostic else None)
+                    _record_activity(root,now,ok=int(error is None),failed=int(error is not None),
                                      error=diagnostic,elapsed_ms=elapsed_ms)
                     self.db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",(_json(root),lease.instance_id))
             mutate(commit)
@@ -1912,6 +1936,13 @@ class Scheduler:
         row=self._row(lease.instance_id)
         failures=row["failure_count"]+1
         delay=_retry_delay(failures)
+        admitting=self._batch(lease) is not None
+        if lease.definition.kind=="twitter" and not admitting and twitter_health.routine_error(code):
+            # Give missing timelines a longer rest. Desynchronize retries
+            # without ever shortening a provider-specified Retry-After.
+            if code=="http_404":
+                delay=min(3600,4*delay)
+            delay=min(3600,delay+random.randint(0,delay//5))
         if code=="rate_limited":
             limit=ts.MAX_RETRY_AFTER_SECONDS if lease.author_key else 3600
             delay=min(limit,max(delay,300,archive.retry_after_seconds(exc,self.clock())))
@@ -1932,7 +1963,6 @@ class Scheduler:
         with self.db:
             self._fence(lease,deadline=False)
             accounting=_poll_counts(self._row(lease.instance_id)["counts"])
-            admitting=self._batch(lease) is not None
             phase="credentials" if isinstance(exc,SubstackCookieError) else "admission" if admitting else "discovery"
             context=_admission_context(lease.live,exc) if admitting else {}
             response_id=getattr(exc,"response_id",None)
@@ -2054,11 +2084,16 @@ class Scheduler:
                 classification=classifier.settings(self.db,lease.definition.collection)
                 policy=lease.definition.resolve_policy(classification[1].defaults)
                 context=PollContext(instance_id,lease.cursor,self.clock(),lease.deadline,lease.begin,lease.end,
-                                    lease.definition.initial_mode,lease.definition.admission_default or AdmissionPolicy.STAGE,limits,get,policy)
+                                    lease.definition.initial_mode,lease.definition.admission_default or AdmissionPolicy.STAGE,
+                                    limits,get,policy,previous_error=accounts[author_key]["error_code"]
+                                    if lease.definition.kind=="twitter" else None)
                 try:
                     result=yield self._discovery_io(lease,lambda: adapter.poll(config,context))
-                except (OSError,ValueError):
-                    if lease.definition.kind=="twitter" and queried:
+                except (OSError,ValueError) as error:
+                    # Missing timelines and rejected cursors stay local. HTTP
+                    # 429 has its own installation-wide Retry-After gate.
+                    if (lease.definition.kind=="twitter" and queried and
+                            not (isinstance(error,HTTPError) and 400<=error.code<500 and error.code!=408)):
                         self._record_timeline_outcome(lease,success=False)
                     raise
                 if lease.definition.kind=="twitter":

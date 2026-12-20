@@ -120,6 +120,7 @@ class PollContext:
     limits: PollLimits
     fetch: Fetcher
     policy: SourcePolicy | None = None
+    previous_error: str | None = None
 
 
 @dataclass(frozen=True)
