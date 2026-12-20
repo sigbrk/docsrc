@@ -205,6 +205,8 @@ doc serve
 
 The CLI works without a persistent process. Starting the service makes the same library available through the authenticated local API and dashboard; recurring connectors are integrated in U5. No external database or container runtime is required.
 
+With a Terminal palette selected, use **Settings → Terminal appearance → Reading font** to choose the typeface for document previews. IBM Plex Mono is bundled. Bloomberg Prop Unicode N uses the copy installed on the device running your browser and falls back to IBM Plex Sans when that font is unavailable.
+
 Docsrc manages general documents, not clinical records, domain datasets, scientific interpretation or financial analysis.
 
 The experimental Reddit connector monitors account posts and comments through Arctic Shift. See the [setup and coverage limits](docs/CONNECTORS.md#reddit-account-monitoring).
