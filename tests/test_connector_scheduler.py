@@ -564,7 +564,7 @@ class SchedulerTest(unittest.TestCase):
                 self.assertIsNone(result["error_code"])
                 self.assertFalse(capture.done())
                 release.set()
-                dispatch.draining.result(timeout=2)
+                self.assertIsInstance(dispatch.draining.exception(timeout=2),TimeoutError)
                 dispatch.run_one()
                 self.assertIsNone(dispatch.draining)
                 row=scheduler._row("reference-fixture")

@@ -1,6 +1,7 @@
 """Bounded public-origin retrieval shared by acquisition and connectors."""
 from __future__ import annotations
 
+from contextvars import ContextVar
 from http.client import HTTPConnection, HTTPSConnection, HTTPException, HTTPResponse
 import ipaddress
 import json
@@ -10,6 +11,7 @@ import re
 import socket
 import ssl
 import time
+from typing import Callable
 from urllib.parse import unquote_plus, urlsplit, urlunsplit
 from urllib.error import HTTPError, URLError
 
@@ -25,6 +27,10 @@ PRIVATE_URL_PARAMETERS = frozenset({
 # representation boundary, not a resource-policy ceiling.
 MAX_EXACT_JSON_INTEGER = (1 << 53) - 1
 MAX_ERROR_JSON_BYTES = 16 * 1024
+
+# Set only inside a connector I/O step. The child and ordinary callers
+# use the same public-address checks, TLS and HTTP parser below.
+isolated_read: ContextVar[Callable | None] = ContextVar("isolated_read", default=None)
 
 
 def configured_mib(variable: str, default_bytes: int) -> int:
@@ -264,6 +270,11 @@ def fetch(url: str, limit: int, allowed_host: str, *, content_type: str | tuple[
     if cookie_header is not None and (target.scheme != "https" or allow_redirects
             or isinstance(content_type, tuple) or not re.fullmatch(r"[ -~]{1,8192}", cookie_header)):
         raise ValueError("invalid credentialed request")
+    if read := isolated_read.get():
+        return read(url=url, limit=limit, allowed_host=allowed_host, content_type=content_type,
+                    allow_redirects=allow_redirects, http_errors=http_errors, capture_error_json=capture_error_json,
+                    user_agent=user_agent, accept=accept, timeout=timeout, read_seconds=read_seconds,
+                    cookie_header=cookie_header)
     with connect_public(allowed_host, port=80 if plain_http else 443, timeout=timeout, tls=not plain_http) as secured:
         conn = (HTTPConnection if plain_http else HTTPSConnection)(allowed_host, timeout=timeout)
         conn.sock = secured

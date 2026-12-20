@@ -12,6 +12,7 @@ import shutil
 import signal
 import stat
 import subprocess
+from threading import Event
 import time
 from typing import Iterator, Mapping
 
@@ -74,9 +75,20 @@ class NativeProcessError(CoreError):
 def bounded_stdout(argv: list[str], *, timeout: float = 45, limit: int = MAX_ARTIFACT_BYTES,
                    env: Mapping[str, str] | None = None, cwd: Path | None = None,
                    watch_directory: Path | None = None, file_budget: int = MAX_ARTIFACT_BYTES,
-                   input_path: Path | None = None, stderr_path: Path | None = None) -> bytes:
+                   input_path: Path | None = None, stderr_path: Path | None = None,
+                   input_bytes: bytes | None = None, cancelled: Event | None = None) -> bytes:
     """Read at most limit bytes, enforce a wall-clock deadline, never invoke a shell."""
     deadline = min(time.monotonic() + timeout, _deadline.get())
+    if input_bytes is not None and input_path is not None:
+        raise ValueError("expected a single input source")
+
+    def wait_interval() -> float:
+        if cancelled is not None and cancelled.is_set():
+            raise TimeoutError("worker cancelled")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("extraction tool timed out")
+        return min(remaining, 0.25) if watch_directory is not None or cancelled is not None else remaining
 
     def check_files() -> None:
         if watch_directory is None:
@@ -98,7 +110,8 @@ def bounded_stdout(argv: list[str], *, timeout: float = 45, limit: int = MAX_ART
                     raise CoreError("native conversion scratch output exceeds byte budget")
 
     check_files()
-    with (input_path.open("rb") if input_path is not None else nullcontext(subprocess.DEVNULL)) as stdin, \
+    pipe = subprocess.PIPE if input_bytes is not None else subprocess.DEVNULL
+    with (input_path.open("rb") if input_path is not None else nullcontext(pipe)) as stdin, \
             (stderr_path.open("xb") if stderr_path is not None else nullcontext(subprocess.DEVNULL)) as stderr, \
             subprocess.Popen(argv, stdin=stdin, stdout=subprocess.PIPE,
                              stderr=stderr, start_new_session=True, env=env, cwd=cwd) as process:
@@ -107,24 +120,40 @@ def bounded_stdout(argv: list[str], *, timeout: float = 45, limit: int = MAX_ART
             output = bytearray()
             with selectors.DefaultSelector() as selector:
                 selector.register(process.stdout, selectors.EVENT_READ)
-                while True:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise TimeoutError("extraction tool timed out")
-                    ready = selector.select(min(remaining, 0.25) if watch_directory is not None else remaining)
+                if process.stdin is not None:
+                    # Even a child stuck before reading its request must be
+                    # interruptible. Never block writing a pipe full of input.
+                    assert input_bytes is not None
+                    pending = memoryview(input_bytes)
+                    os.set_blocking(process.stdin.fileno(), False)
+                    selector.register(process.stdin, selectors.EVENT_WRITE)
+                reading = True
+                while reading:
+                    ready = selector.select(wait_interval())
                     check_files()
-                    if not ready:
-                        continue
-                    part = process.stdout.read1(min(65536, limit + 1 - len(output)))
-                    if not part:
-                        break
-                    output.extend(part)
-                    if len(output) > limit:
-                        raise CoreError("extraction output exceeds byte budget")
-            try:
-                status = process.wait(timeout=max(0.01, deadline - time.monotonic()))
-            except subprocess.TimeoutExpired as exc:
-                raise TimeoutError("extraction tool timed out") from exc
+                    for key, _ in ready:
+                        if key.fileobj is process.stdin:
+                            try:
+                                pending = pending[os.write(process.stdin.fileno(), pending):]
+                            except BlockingIOError:
+                                continue
+                            if not pending:
+                                selector.unregister(process.stdin)
+                                process.stdin.close()
+                            continue
+                        part = process.stdout.read1(min(65536, limit + 1 - len(output)))
+                        if not part:
+                            reading = False
+                            break
+                        output.extend(part)
+                        if len(output) > limit:
+                            raise CoreError("extraction output exceeds byte budget")
+            while True:
+                try:
+                    status = process.wait(timeout=wait_interval())
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
             if status != 0:
                 raise NativeProcessError(Path(argv[0]).name,status,bytes(output) if stderr_path is not None else b"")
             check_files()

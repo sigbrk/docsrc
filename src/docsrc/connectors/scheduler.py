@@ -769,7 +769,7 @@ class Scheduler:
         return summaries
 
     def configure(self,actor: Actor,definition: ScheduleDefinition,*,expected_revision: int | None=None) -> dict:
-        return run_inline(self.configure_steps(actor,definition,expected_revision=expected_revision))
+        return run_inline(self.configure_steps(actor,definition,expected_revision=expected_revision),provider_reads=True)
 
     def configure_steps(self,actor: Actor,definition: ScheduleDefinition,*,expected_revision: int | None=None):
         self._owner(actor,definition.collection)
@@ -1931,7 +1931,7 @@ class Scheduler:
     def poll(self,actor: Actor,instance_id: str,*,expected_revision: int | None=None,
              expected_generation: str | None=None,manual: bool=True,author_url: str | None=None) -> dict:
         return run_inline(self.poll_steps(actor,instance_id,expected_revision=expected_revision,
-            expected_generation=expected_generation,manual=manual,author_url=author_url))
+            expected_generation=expected_generation,manual=manual,author_url=author_url),provider_reads=True)
 
     def poll_steps(self,actor: Actor,instance_id: str,*,expected_revision: int | None=None,
                    expected_generation: str | None=None,manual: bool=True,author_url: str | None=None,
@@ -2031,7 +2031,7 @@ class Scheduler:
             return self._fail(lease,exc)
 
     def run_due(self,actor: Actor,*,limit: int=1) -> list[dict]:
-        return run_inline(self.run_due_steps(actor,limit=limit))
+        return run_inline(self.run_due_steps(actor,limit=limit),provider_reads=True)
 
     def _scheduler_failure(self,actor: Actor,row,phase: str,exc: Exception) -> dict:
         """Back off one connector without claiming or advancing a source window."""

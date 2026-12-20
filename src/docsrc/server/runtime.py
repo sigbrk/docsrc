@@ -22,6 +22,7 @@ from uuid import uuid4
 
 from docsrc.core.commands import CoreError,Conflict
 from docsrc.acquisition.model_download import model_download_consent
+from docsrc.acquisition.provider_read import ProviderReads
 from docsrc.core.collections import local_installation_actor
 from docsrc.connectors.scheduler import Scheduler,LeaseLost
 from docsrc.connectors.http_diagnostics import expire_connector_diagnostics
@@ -56,8 +57,8 @@ class WriterDispatch:
         self.owner=get_ident()
         self.db=db
         self.active={}
-        # Reserve one replacement for an overdue provider read. Never grow
-        # a backlog of abandoned threads, even if the OS cannot cancel I/O.
+        # One spare for an adapter stalled outside the HTTP transport.
+        # Provider GETs are killed and reaped in their own lane.
         self.draining=None
         self.executor=ThreadPoolExecutor(max_workers=len(self.network_queues)+1,thread_name_prefix="docsrc-io")
 
@@ -101,7 +102,14 @@ class WriterDispatch:
                 raise RuntimeError("unexpected I/O suspension")
             if self.db is not None and self.db.in_transaction:
                 raise RuntimeError("cannot suspend an open mutation transaction")
-            self.active[lane]=(steps,reply,self.executor.submit(copy_context().run,pending.work),pending.deadline)
+            reads=None
+            context=copy_context()
+            if pending.deadline is not None or lane in ("poll","recurring"):
+                reads=ProviderReads(pending.deadline)
+                future=self.executor.submit(context.run,reads.run,pending.work)
+            else:
+                future=self.executor.submit(context.run,pending.work)
+            self.active[lane]=(steps,reply,future,reads)
         except StopIteration as done:
             reply.set_result(done.value)
         except BaseException as exc:
@@ -133,14 +141,19 @@ class WriterDispatch:
             self.turns.rotate(-1)
             active=self.active.get(lane)
             if active is not None:
-                steps,reply,completed,deadline=active
-                if (deadline is not None and time.monotonic()>=deadline
-                        and self.draining is None and not completed.done()):
-                    # Resume the writer exactly once through normal failure
-                    # handling. Late callbacks must still pass the lease fence.
-                    self.draining=completed
-                    completed=Future()
-                    completed.set_exception(TimeoutError("provider read exceeded poll budget"))
+                steps,reply,completed,reads=active
+                if (reads is not None and reads.deadline is not None
+                        and time.monotonic()>=reads.deadline and not completed.done()):
+                    # Always cancel the GET, even while another adapter is
+                    # draining. Let the worker record the failed request and
+                    # reap its child before resuming the writer.
+                    if reads.in_transport.is_set():
+                        reads.cancelled.set()
+                    elif not reads.cancelled.is_set() and self.draining is None:
+                        reads.cancelled.set()
+                        self.draining=completed
+                        completed=Future()
+                        completed.set_exception(TimeoutError("provider read exceeded poll budget"))
                 if completed.done():
                     del self.active[lane]
                     self._advance(steps,reply,lane=lane,completed=completed)
@@ -164,7 +177,9 @@ class WriterDispatch:
                     except Empty:
                         break
                     future.set_exception(Conflict("service stopping"))
-        for steps,reply,_,_ in self.active.values():
+        for steps,reply,_,reads in self.active.values():
+            if reads is not None:
+                reads.cancelled.set()
             steps.close()
             reply.set_exception(Conflict("service stopping; inspect interrupted operation"))
         self.active.clear()
