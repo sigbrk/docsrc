@@ -330,12 +330,15 @@ reports an error and retains its checkpoint. Increase **Reddit page size** and
 associated posts, so allow at least two requests per poll when monitoring comments.
 Provider rate limits pause further discovery until the reported reset or retry time.
 
-Only focal text and canonical Reddit links are stored. Known deleted, removed or
-restricted records are omitted. Comments whose posts are missing or cannot be
-verified as non-NSFW in the archive are omitted. Coverage is provider-limited.
-Archive data can lag or be incomplete and cannot verify present-day visibility on
-Reddit. This connector has no separate historical archival job or automatic
-deletion reconciliation.
+Only focal text and canonical Reddit links are stored. Searches and parent post
+lookups request unprojected records to preserve any restriction markers supplied
+by the archive. Known deleted, removed or restricted records are omitted. These
+responses may be larger; if a poll exceeds its byte budget, reduce **Reddit page
+size** or increase **Max poll size**. Comments whose posts are missing or
+cannot be verified as non-NSFW in the archive are omitted. Coverage is
+provider-limited: archive data can lag or lack restriction markers, and cannot
+verify present-day visibility on Reddit. This connector has no separate
+historical archival job or automatic deletion reconciliation.
 
 The same configuration can be passed to `doc connectors configure reddit.toml`.
 
