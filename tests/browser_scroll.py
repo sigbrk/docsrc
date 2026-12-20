@@ -297,6 +297,21 @@ with sync_playwright() as pw:
     # focus, open history and progress intact through an unrelated full render.
     live=connector.locator(".connector-poll-status + .connector-live-polls.card")
     assert live.count()==1
+    # The headline reports discoveries on this page, independently of pagination.
+    page.evaluate("""()=>{
+      const item=connectorItems[0],at=item.status_at;
+      const result=(id,total,replayed)=>({id,source:"https://x.com/Fixture1",origin:"scheduled",page:1,
+        started_at:at,finished_at:at,outcome:"complete",coverage:"continuation",
+        steps:[{phase:"page",at,total,replayed}]});
+      item.live_polls=[result("empty",0,0),result("seen",0,3),result("one",1,0),result("two",2,1)];
+      renderConnectors(connectorItems);
+    }""")
+    assert live.locator(".poll-run-heading .state-pill").inner_text()=="No new posts"
+    assert "More pages to fetch" in live.locator("[data-run=empty] [data-step=end]").inner_text()
+    live.locator(".poll-history > summary").click()
+    for run,label in (("seen","No new posts"),("one","1 new post"),("two","2 new posts")):
+        assert live.locator(f"[data-run={run}] > summary").inner_text().endswith(label)
+    live.locator(".poll-history > summary").click()
     failure_id="d"*32
     page.route("**/connectors/errors/"+failure_id,lambda route:route.fulfill(json={
         "kind":"twitter","host":"api.fxtwitter.com","endpoint":"/2/profile/{handle}/statuses",

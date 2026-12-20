@@ -3596,9 +3596,12 @@ function livePollView(item,run,history=false){
       state=run.archive_status==="completed"?"Archive complete":"Step complete";
       row("end",ended,state,[plural(run.pages,"page"),pollCounts(counts),run.pending+" pending"].filter(Boolean).join(" · "));
     }else{
-      state=run.coverage==="continuation"?"More pages":"Complete";
-      row("end",ended,state==="Complete"?"Poll complete":"Page complete",
-        [!page?.total?"No new items":"",state==="More pages"?"More pages to fetch":
+      const more=run.coverage==="continuation";
+      const noun=kind==="twitter"?"post":"item";
+      state=more?"Page complete":"Complete";
+      if(page&&!page.resumed)state=page.total===0?"No new "+noun+"s":plural(page.total,"new "+noun);
+      row("end",ended,more?"Page complete":"Poll complete",
+        [more?"More pages to fetch":
           run.coverage==="provider_window"?"Provider window finished":"Coverage updated",
           run.due_at&&enabled&&!history?"Next for this source "+pollDue(run.due_at,now):""].filter(Boolean).join(" · "));
     }
