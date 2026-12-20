@@ -31,8 +31,12 @@
   --danger:#f2aaa1; --danger-soft:#382423; --info:#a4c8f1; --info-soft:#212e43;
   --focus-ring:2px solid var(--accent); --control-radius:4px; --radius:6px; --shadow:none;
   --terminal-selection:#20578f; --terminal-selection-text:#ffffff;
-  --dashboard-title-size:clamp(1.8rem,3vw,2.65rem);
+  --dashboard-title-size:clamp(1.7rem,2.5vw,2.35rem);
+  --dashboard-section-size:1.2rem;
+  --dashboard-card-title-size:1.08rem;
+  --dashboard-reading-size:1.075rem;
   font-family:"JetBrainsMono Nerd Font Mono",ui-monospace,"Cascadia Mono",Consolas,monospace;
+  line-height:1.43;
   scrollbar-color:var(--border-strong) var(--bg);
 }
 /* Adapted from Tokyo Night Night, Everforest Dark Hard, and Rosé Pine Moon. */
@@ -88,6 +92,8 @@
 }
 :root[data-theme="terminal"] :is(pre,code,.job-identifier,.consumer-copy-value,#collection-split-command,#collection-split-send){font-family:inherit}
 :root[data-theme="terminal"] :is(h1,h2,h3,h4,.brand strong,.count-strip strong,.metric-value){letter-spacing:-.025em}
+:root[data-theme="terminal"] :is(button,summary,label,.state-pill,.connector-activity-totals){font-weight:400}
+:root[data-theme="terminal"] :is(button.primary,.dashboard-tabs button:is([aria-selected=true],[aria-pressed=true])){font-weight:700}
 /* Use case and weight to separate UI headings, data labels, and values. */
 :root[data-theme="terminal"] :is(
   .panel-heading:not(.watched-author>.panel-heading,.consumer-card>.panel-heading) :is(h3,h4),
@@ -99,7 +105,10 @@
 :root[data-theme="terminal"] :is(.connector-facts dt,.count-strip>div>span:first-child,.metric-label,.table-scroll thead th){
   text-transform:uppercase;letter-spacing:.055em;font-size:.82rem;font-weight:400;line-height:1.35;overflow-wrap:anywhere;
 }
-:root[data-theme="terminal"] .connector-facts dd{font-size:1rem;font-weight:700}
+:root[data-theme="terminal"] :is(.connector-facts dt,.count-strip>div>span:first-child,.table-scroll thead th){letter-spacing:.025em}
+:root[data-theme="terminal"] .connector-facts dd{font-size:1rem;font-weight:400;line-height:1.38}
+:root[data-theme="terminal"] .connector-facts dd:is(.warning-text,.good-text){font-weight:700}
+:root[data-theme="terminal"] .rendered-markdown{line-height:1.45}
 :root[data-theme="terminal"] .connector-poll-status>.status-title{margin-bottom:12px}
 :root[data-theme="terminal"] :is(.connector-activity,.connector-archive-errors)>h5{color:var(--text)}
 :root[data-theme="terminal"] :is(.page-heading,.dashboard-page>h2){border-bottom:1px dashed var(--border-strong);padding-bottom:.75rem}
@@ -110,11 +119,11 @@
 :root[data-theme="terminal"] .breadcrumb{gap:.65ch}
 :root[data-theme="terminal"] .breadcrumb::before{content:"$" / "";color:var(--accent);font-weight:700}
 :root[data-theme="terminal"] .breadcrumb strong{color:var(--info)}
-:root[data-theme="terminal"] .nav-group{display:flex;align-items:center;gap:.75rem;font-size:.79rem}
+:root[data-theme="terminal"] .nav-group{display:flex;align-items:center;gap:.75rem;font-size:.79rem;letter-spacing:.06em}
 :root[data-theme="terminal"] .nav-group::after{content:"";flex:1;border-top:1px dashed var(--border)}
 :root[data-theme="terminal"] .connection-dot{border-radius:1px}
 :root[data-theme="terminal"] .brand-icon{background:var(--accent-soft);color:var(--accent);border-radius:var(--control-radius)}
-:root[data-theme="terminal"] #dashboard-nav button:not([aria-current]){border-color:var(--border-strong)}
+:root[data-theme="terminal"] #dashboard-nav button:not([aria-current]){border-color:var(--border-strong);font-weight:400}
 :root[data-theme="terminal"] :is(.state-pill,.collection-chip){border:1px solid color-mix(in srgb,currentColor 45%,transparent);border-radius:var(--control-radius)}
 :root[data-theme="terminal"] #overview:not([data-stale=true])>.overview-health[data-tone=good]{background:transparent;border:0;padding:0}
 :root[data-theme="terminal"] #overview:not([data-stale=true])>.overview-health[data-tone=good] h3{color:var(--good)}
