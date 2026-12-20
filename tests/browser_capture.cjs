@@ -544,7 +544,14 @@ async function assertArchiveHttpInspector(page,publication){
     await appearance.waitFor();
     assert.equal(await appearance.inputValue(),"terminal");
     assert.equal(await page.locator("html").getAttribute("data-theme"),"terminal");
+    await appearance.selectOption("everforest");
+    await page.reload();
+    await appearance.waitFor();
+    assert.equal(await appearance.inputValue(),"everforest");
+    assert.equal(await page.locator("html").getAttribute("data-theme"),"terminal");
+    assert.equal(await page.locator("html").getAttribute("data-terminal-palette"),"everforest");
     await appearance.selectOption("dark");
+    assert.equal(await page.locator("html").getAttribute("data-terminal-palette"),null);
     assert.equal(await overviewHeading.evaluate(heading=>getComputedStyle(heading).fontFamily),defaultTypeface);
     await page.setViewportSize({width:390,height:844});
     assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth+1));
@@ -725,9 +732,7 @@ async function assertArchiveHttpInspector(page,publication){
     // not require leaving the dashboard or invoking the local CLI.
     await page.getByRole("button",{name:"Consumers",exact:true}).click();
     const consumerForm=page.locator("#consumer-create");
-    assert.equal(await consumerForm.isHidden(),true);
-    await page.getByRole("button",{name:"Add subscription",exact:true}).click();
-    assert.equal(await page.evaluate(()=>document.activeElement.id),"consumer-name");
+    await consumerForm.waitFor({state:"visible"});
     assert.equal(await consumerForm.getByLabel("Receive",{exact:true}).inputValue(),"all_admitted");
     assert.equal(await consumerForm.locator("option").filter({hasText:/\(v[12]\)/}).count(),0);
     await consumerForm.getByLabel("Name",{exact:true}).fill("fixture-feed");
@@ -738,7 +743,7 @@ async function assertArchiveHttpInspector(page,publication){
     await consumerForm.getByRole("button",{name:"Create subscription",exact:true}).click();
     const consumer=page.locator("#consumer-list>section").filter({hasText:"fixture-feed"});
     await consumer.getByRole("button",{name:"Pause",exact:true}).waitFor();
-    assert.equal(await consumerForm.isHidden(),true);
+    assert.equal(await consumerForm.isVisible(),true);
     await consumer.getByText("Delivery settings",{exact:true}).click();
     await consumer.getByLabel("Receive",{exact:true}).selectOption("relevant");
     await consumer.getByRole("button",{name:"Save future delivery settings",exact:true}).click();
@@ -3277,7 +3282,6 @@ async function assertArchiveHttpInspector(page,publication){
       assert.equal(imagePosts,1);
       assert.equal(await tweet.getByRole("button",{name:"Save + media",exact:true}).count(),1);
       assert.equal(await missing.getByRole("button",{name:"Save + media",exact:true}).count(),0);
-      await missing.locator(".stage-forwarding summary").click();
       await missing.locator("footer").getByRole("button",{name:"Forward",exact:true}).click();
       const failure=missing.locator(".stage-action-feedback");
       await failure.getByText(/Acquisition was interrupted/).waitFor();
@@ -3285,12 +3289,12 @@ async function assertArchiveHttpInspector(page,publication){
       assert.equal(await missing.locator("footer").getByRole("button",{name:"Forward",exact:true}).isDisabled(),true);
       assert.equal(await missing.getByRole("checkbox").isDisabled(),true);
       await failure.getByRole("button",{name:"Refresh item",exact:true}).click();
-      await missing.locator(".stage-forwarding:not([open]) summary").click();
       await missing.locator("footer").getByRole("button",{name:"Forward",exact:true}).click();
       await missing.waitFor({state:"detached"});
       assert.equal(forwarded,true);
-      await tweet.locator(".stage-forwarding summary").click();
-      assert.equal(await tweet.locator("footer").getByRole("button",{name:"Save & forward",exact:true}).count(),1);
+      await tweet.locator("footer").getByRole("button",{name:"Save & forward",exact:true}).waitFor({state:"visible"});
+      assert.deepEqual((await tweet.locator("footer button").allTextContents()).map(label=>label.trim()),
+        ["Save","Save + media","Forward","Save & forward","Set aside","Discard"]);
       assert.ok(!(await tweet.getByRole("button",{name:"Set aside",exact:true}).getAttribute("class")||"").includes("quiet"));
       assert.equal(await tweet.getByRole("button",{name:"Review "+"a".repeat(32),exact:true}).count(),0);
       await tweet.getByRole("checkbox").check();

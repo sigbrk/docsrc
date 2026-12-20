@@ -701,7 +701,7 @@ with sync_playwright() as pw:
           restorePendingActions();return Promise.all([refreshSearchSuggestions("stage",selectedCollection),list()]);
         }""")
     prepare_staging()
-    staging.locator("#results .stage-card").first.locator(".stage-forwarding summary").wait_for()
+    staging.locator("#results .stage-card").first.get_by_role("button",name="Forward",exact=True).wait_for()
     review=staging.locator("#results .stage-card").first
     review.get_by_role("button",name="Add user context",exact=True).click()
     review.get_by_role("textbox",name="User context").fill("Test downstream notes")
@@ -710,7 +710,6 @@ with sync_playwright() as pw:
     assert review.get_by_role("textbox",name="User context").input_value()=="Test downstream notes"
     review.get_by_role("button",name="Save",exact=True).click()
     assert staging.evaluate("discardCalls.length===0 && contextCalls.length===0")
-    review.locator(".stage-forwarding summary").click()
     review.get_by_role("button",name="Forward",exact=True).click()
     staging.wait_for_function("contextCalls.length===1 && !stageActionBusy")
     assert staging.evaluate("contextCalls[0].user_context")=="Test downstream notes"
@@ -740,7 +739,7 @@ with sync_playwright() as pw:
       fixtureItems[0]={...fixtureItems[0],forwarding_approved:false,revision:3,archival_review_requested:false,delivery:null};
       await list(0,true);
     }""")
-    staging.locator("#results .stage-card").first.locator(".stage-forwarding summary").wait_for()
+    staging.locator("#results .stage-card").first.get_by_role("button",name="Forward",exact=True).wait_for()
     staging.locator("#stage-filter-options:not([open]) summary").click()
     assert staging.locator("#stage-author").get_attribute("list")=="stage-author-options"
     assert staging.locator("#stage-author-options option").count()==3

@@ -1043,17 +1043,6 @@ function renderOverview(data){
   const breakdownOpen=root.querySelector('[data-scroll-key="overview-activity-breakdown"]')?.open||false;
   preserveViewport(()=>{
     root.replaceChildren();renderOverviewHealth(root,data,now);
-    if(data.staging.inbox_items){
-      const inbox=append(root,"section","");inbox.className="card overview-review";
-      const count=data.staging.inbox_items;
-      append(inbox,"h3",formatNumber(count)+(count===1?" item":" items")+" in the staging inbox");
-      const review=button(inbox,"Review staging",()=>{
-        setStageView("inbox");
-        resetStageFilters();
-        return showPage("staging-page");
-      },"quiet");
-      review.dataset.overviewFocus="review-inbox";
-    }
     renderOverviewIntake(root,pulse,breakdownOpen);
     if(data.bookmarks?.length){
       const {panel:bookmarks}=overviewPanel(root,"bookmarks","Bookmarks",["View bookmarks",()=>{
@@ -1069,7 +1058,7 @@ function renderOverview(data){
     const automation=append(root,"div","");automation.className="overview-grid";
     renderOverviewConsumers(automation,pulse,now);renderOverviewIndex(automation,index,pulse,now);
     const workspace=append(root,"div","");workspace.className="overview-grid";
-    const {panel:capacity,identity}=overviewPanel(workspace,"staging","Private staging");
+    const {panel:capacity,identity}=overviewPanel(workspace,"staging","Private staging",["Review staging",()=>showPage("staging-page")]);
     badge(identity,formatNumber(data.staging.inbox_items)+" inbox",data.staging.backpressure?"warn":"neutral");
     meter(capacity,"Retained items",data.staging.items,data.staging.max_items);
     const breakdown=retainedCapacityBreakdown(data.staging);if(breakdown)quietText(capacity,breakdown);
@@ -1647,9 +1636,14 @@ field("dismiss-status").onclick=()=>preserveViewport(()=>{
   field("status").textContent="";field("notice").classList.remove("error");
 });
 function applyTheme(value) {
-  if(!["system","light","dark","terminal"].includes(value))value="system";
-  document.documentElement.dataset.theme=value;field("theme-select").value=value;
-  try{localStorage.setItem("docsrc-appearance",value);}catch{}
+  const select=field("theme-select"),root=document.documentElement;
+  select.value=value;
+  if(select.selectedIndex===-1)select.value="system";
+  const palette=select.selectedOptions[0].hasAttribute("data-terminal-palette");
+  root.dataset.theme=palette?"terminal":select.value;
+  if(palette)root.dataset.terminalPalette=select.value;
+  else delete root.dataset.terminalPalette;
+  try{localStorage.setItem("docsrc-appearance",select.value);}catch{}
 }
 try{applyTheme(localStorage.getItem("docsrc-appearance")||"system");}catch{applyTheme("system");}
 field("theme-select").onchange=()=>applyTheme(field("theme-select").value);
@@ -1916,22 +1910,12 @@ async function consumers() {
   field("transient-grace").value=retention.grace_seconds/3600;
   field("recovery-ttl").value=retention.recovery_seconds===null?"":retention.recovery_seconds/86400;
 }
-function showConsumerCreate(open){
-  const form=field("consumer-create"),toggle=field("consumer-create-toggle");
-  panelToggleState(toggle,open,"Add subscription","Close form");
-  form.hidden=!open;
-  if(open)field("consumer-name").focus();
-  else toggle.focus({preventScroll:true});
-}
-field("consumer-create-toggle").onclick=()=>showConsumerCreate(field("consumer-create").hidden);
-field("consumer-ttl").addEventListener("invalid",()=>{field("consumer-expiry").open=true;});
 field("consumer-create").onsubmit=report(async()=>{
   const result=await call("/api/v2/consumers",{name:field("consumer-name").value,backfill:field("consumer-backfill").value,
     filter:field("consumer-filter").value,
     max_age_seconds:field("consumer-ttl").value?Math.round(Number(field("consumer-ttl").value)*86400):null,
     horizon_seconds:field("consumer-horizon").checked?deliveryHorizons:null});
   field("consumer-name").value="";
-  showConsumerCreate(false);
   await consumers();
   field("status").textContent=result.state==="active"?"Subscription active.":"Existing subscription is paused. Resume it to start delivery.";
 });
@@ -5381,7 +5365,6 @@ function syncStageSelection(){
   field("stage-selection").hidden=stageView==="audit";
   for(const id of ["stage-select-all","stage-clear-selection","stage-refresh"])
     field(id).disabled=(id==="stage-refresh"?stageActionBusy:stageBusy())||stageListBusy||id==="stage-clear-selection"&&!selectedStage.size;
-  field("stage-clear-selection").hidden=!selectedStage.size;
   field("stage-sort").disabled=stageActionBusy;
   field("stage-source-clear").disabled=stageBusy();
   field("stage-clear-filters").disabled=stageBusy();
@@ -6071,7 +6054,6 @@ async function list(offset=0,refresh=false){
         audit&&field("classifier-audit-days").selectedIndex>0&&selectedOption("classifier-audit-days"),
         audit&&field("classifier-audit-outcome").selectedIndex>0&&selectedOption("classifier-audit-outcome")
       ]);
-      field("staging-capacity-label").textContent=audit?"Audit retention":"Staging capacity";
       if(audit){
         if(!appendPage)panel.replaceChildren();
         const existing=new Set([...panel.children].map(row=>row.dataset.scrollKey));
@@ -6116,10 +6098,7 @@ async function list(offset=0,refresh=false){
     });
     if(!audit){void pumpStageCards();void pumpReplyContexts();}
   }catch(error){
-    if(current()&&!appendPage){
-      field("staging-capacity-label").textContent="Results unavailable";
-      field("staging-capacity").textContent="Could not load results. Refresh to retry.";
-    }
+    if(current()&&!appendPage)field("staging-capacity").textContent="Could not load results. Refresh to retry.";
     throw error;
   }finally{
     if(current()){
@@ -6619,9 +6598,13 @@ async function loadStageCard(card){
         const media=button(primary,"Save + media",()=>runStageAction(card,item,"archive_only","Save + media",requestId(),"all",null));
         media.title="Save to the library with attachments, without initiating delivery.";
       }
-      if(item.forwarding_approved){
-        const skip=button(primary,"Don't save",()=>runStageAction(card,item,"deliver","Don't save",requestId(),null,null));
-        skip.title="Close this review without sending again or saving to the library.";
+      const forwardLabel=item.forwarding_approved?"Don't save":"Forward";
+      const forward=button(primary,forwardLabel,()=>runStageAction(card,item,"deliver",forwardLabel,requestId(),null,null));
+      forward.title=item.forwarding_approved?"Close this review without sending again or saving to the library.":
+        "Queue for matching consumers without archiving and complete the review. Subscription filters and expiry apply.";
+      if(!item.forwarding_approved){
+        const both=button(primary,"Save & forward",()=>runStageAction(card,item,"save_and_forward","Save & forward",requestId(),null,null));
+        both.title="Save to the library and queue for matching consumers using the source's configured acquisition settings.";
       }
       if(item.retrieval==="ready"){
         const recheck=button(metadata,"Recheck version",()=>runStageAction(card,item,"refresh","Recheck version",requestId()),"quiet");
@@ -6640,15 +6623,6 @@ async function loadStageCard(card){
         aside.title="Keep privately in Staging → Set aside; restore to Inbox later.";
       }
       button(secondary,"Discard",()=>runStageAction(card,item,"discard","Discard",requestId()),"danger");
-    }
-    if(ready&&!item.forwarding_approved){
-      const forwarding=append(actions,"details","");forwarding.className="stage-forwarding";
-      append(forwarding,"summary","Forwarding");
-      const choices=append(forwarding,"div","");choices.className="stage-action-group";
-      const forward=button(choices,"Forward",()=>runStageAction(card,item,"deliver","Forward",requestId(),null,null));
-      forward.title="Queue for matching consumers without archiving and complete the review. Subscription filters and expiry apply.";
-      const both=button(choices,"Save & forward",()=>runStageAction(card,item,"save_and_forward","Save & forward",requestId(),null,null));
-      both.title="Save to the library and queue for matching consumers using the source's configured acquisition settings.";
     }
     card.state="loaded";
     });
@@ -6968,8 +6942,7 @@ function syncLibrarySelectionContent(){
   const visible=libraryRows.filter(row=>!undoPending("library:"+row.source_id));
   const selectedHere=visible.filter(row=>librarySelection.has(row.source_id)).length;
   const all=visible.length>0&&selectedHere===visible.length;
-  field("library-bulk").hidden=libraryTagSelecting||libraryWithdrawn||!n;
-  field("library-select-loaded").hidden=libraryTagSelecting||libraryWithdrawn||!visible.length;
+  field("library-bulk").hidden=libraryTagSelecting||libraryWithdrawn||(!libraryRows.length&&!n);
   const master=field("library-select-page");
   master.checked=all;master.indeterminate=selectedHere>0&&!all;
   master.disabled=locked||!visible.length;
