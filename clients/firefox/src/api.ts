@@ -9,7 +9,10 @@ export async function checkPermissions(base: string) { const p = await browser.p
     fail('Server host permission is missing or revoked. Reconnect in settings.'); }
 export const ROUTES = { capabilities: '/api/v2/capabilities', captures: '/api/v2/captures', captureLookup: '/api/v2/capture-lookup' } as const;
 const CAPTURE_ERRORS=new Set(['already_saved_for_staging','capture_rejected','capture_state_conflict','capture_id_conflict','capture_destination_changed']);
-export async function request(options: Options, token: string, path: string, body?: string, binding?: string): Promise<{
+// Allow the existing server-side X media batch window before asking for reconciliation.
+const X_ARTICLE_MEDIA_WAIT_MS = 120_000;
+export async function request(options: Options, token: string, path: string, body?: string, binding?: string,
+                              timeout = path === ROUTES.captureLookup ? 4000 : 20000): Promise<{
     status: number;
     data: unknown;
 }> {
@@ -32,7 +35,7 @@ export async function request(options: Options, token: string, path: string, bod
     const url = new URL(options.base + boundPath);
     if (url.origin !== base.origin || url.href !== options.base + boundPath)
         fail('API origin or base path mismatch.');
-    const controller = new AbortController(), timer = setTimeout(() => controller.abort(), lookup ? 4000 : 20000);
+    const controller = new AbortController(), timer = setTimeout(() => controller.abort(), timeout);
     try {
         let r: Response;
         try {
@@ -92,9 +95,13 @@ export async function discover(options: Options, token: string): Promise<Capabil
 }
 export async function send(options: Options, token: string, body: string, dest: string): Promise<Receipt> {
     if (options.destination !== dest) fail('Submission collection binding conflict.');
-    const r = await request(options, token, ROUTES.captures, body);
+    const capture = JSON.parse(body);
+    const id = uuid(capture.capture_id);
+    const item = capture.items?.[0];
+    const archivesArticleImages = item?.snapshot?.extractor === 'x_article_dom' && item.acquisition_policy === 'server_if_allowed';
+    const r = await request(options, token, ROUTES.captures, body, undefined,
+        archivesArticleImages ? X_ARTICLE_MEDIA_WAIT_MS : undefined);
     if (r.status !== 202) throw new ApiError('No durable HTTP 202 receipt; reconcile before retry.');
-    const id=uuid(JSON.parse(body).capture_id);
     return receipt(r.data,dest,id,id);
 }
 export async function status(options: Options, token: string, id: string, dest: string, key: string): Promise<Receipt> {

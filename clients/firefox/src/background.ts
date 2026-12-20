@@ -274,12 +274,13 @@ async function pendingConnection(p:Pending) {
     return {server,opts:a.opts,a};
 }
 async function acceptReceipt(server:Server,a:Connection,p:Pending,r:Receipt) {
-    const request=JSON.parse(p.body) as {submitted_at:string;items:Record<string,unknown>[]};
+    const request=JSON.parse(p.body) as {submitted_at:string;items:{handling_intent:string;acquisition_policy:string;snapshot?:{extractor:string}}[]};
     const submitted=request.items[0]!;
     if(r.request_key!==p.id||r.items[0]!.handling_intent!==submitted.handling_intent)
         fail('Receipt binding mismatch.');
     const last:ReceiptEntry={base:p.base,binding:p.binding,clientKey:p.id,submittedAt:request.submitted_at,
-        requestDigest:p.requestDigest,receipt:r,checkedAt:Date.now(),requestedRetrieval:submitted.acquisition_policy==='server_if_allowed'};
+        requestDigest:p.requestDigest,receipt:r,checkedAt:Date.now(),
+        requestedRetrieval:submitted.acquisition_policy==='server_if_allowed'&&submitted.snapshot?.extractor!=='x_article_dom'};
     const history=await recentFor(server,a);
     await saveRecent(server,a,[last,...history.filter(e=>e.receipt.id!==r.id)]);
     await removePending(p.id);

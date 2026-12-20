@@ -997,6 +997,160 @@ serve(state,0,authentication="required")
         self.assertNotIn("label",created["definition"])
         self.assertEqual(self.owner_call("GET","/api/v2/connectors")["items"][0]["last_attempt"],None)
 
+    def test_x_article_capture_saves_visible_body_and_images_instead_of_native_teaser(self):
+        from docsrc.core.models import DocumentIdentity, DocumentMetadata, DocumentPacket, Provenance
+        url="https://x.com/fixture/status/42"
+        image="https://pbs.twimg.com/media/fixture.png"
+        with open_installation(self.state) as (installation,db):
+            lib=Library(installation,db)
+            teaser=DocumentPacket(DocumentIdentity("tweet_status","42"),DocumentMetadata("Tweet teaser",source_url=url),
+                b"Teaser only",(),"partial",Provenance("fixture",datetime.now(timezone.utc)))
+            lib.save(LOCAL_OWNER,IntakeRequest("prior-teaser","reference",AdmissionPolicy.AUTO_SAVE,teaser))
+        launcher=f"""
+import sys
+from pathlib import Path
+from docsrc.acquisition import x_article
+from docsrc.core import intake
+from docsrc.server.runtime import serve
+PNG={PNG!r}
+state=Path(sys.argv[1])
+def media(url, limit, *, transport):
+    assert url == "https://pbs.twimg.com/media/fixture.png"
+    with (state/"fixture-image-requests").open("a") as f:
+        f.write("image\\n")
+    return url,"image/png",PNG
+def unrequested(*args, **kwargs):
+    raise AssertionError("Article capture must not retrieve the native tweet")
+x_article.fetch_staged_tweet_image=media
+intake.produce=unrequested
+serve(state,0,authentication="required")
+"""
+        self.start(launcher=launcher)
+        self.login()
+        item={"item_id":"1","kind":"web_capture","locator":url,"capture_intent":"page",
+              "acquisition_policy":"server_if_allowed","profile_hint":"tweet",
+              "metadata":{"title":"Fixture X Article","author":"@fixture","status_id":"42"},
+              "snapshot":{"scope":"article_extract","format":"markdown","extractor":"x_article_dom",
+                          "extractor_version":"1","content":f"First paragraph\n\n![Article image](<{image}>)\n\n"
+                          "Last paragraph\n<script>literal text</script>\n"
+                          "![Article image](<https://pbs.twimg.com/media/untrusted?token=fixture>)"}}
+        text_only={**item,"acquisition_policy":"none",
+                   "snapshot":{**item["snapshot"],"content":"First paragraph\n\nLast paragraph"}}
+        prior=self.capture_call(envelope(items=[text_only],sensitivity="public"))["items"][0]
+        value=envelope(items=[item],sensitivity="public")
+        saved=self.capture_call(value)
+        self.assertEqual(self.capture_call(value),saved)
+        self.assertEqual(saved["items"][0]["accepted_scope"],"article_extract")
+        rows={str(UUID(r["version_id"])):r for r in self.owner_call("GET","/api/v2/library")["items"]}
+        self.assertIn(prior["source_version_id"],rows)
+        self.assertNotEqual(prior["source_version_id"],saved["items"][0]["source_version_id"])
+        row=rows[saved["items"][0]["source_version_id"]]
+        base=f"/api/v2/library/{row['source_id']}/versions/{row['version_id']}"
+        markdown=self.owner_call("GET",base+"/markdown").decode()
+        self.assertIn("First paragraph",markdown)
+        self.assertIn("Last paragraph",markdown)
+        self.assertIn("![Article image](",markdown)
+        self.assertNotIn("<script>",markdown)
+        self.assertNotIn("Teaser only",markdown)
+        assets=self.owner_call("GET",base+"/artifacts")["items"]
+        media=next(asset for asset in assets if asset["role"]=="media")
+        self.assertEqual(self.owner_call("GET",base+"/image?"+urlencode(dict(role="media",name=media["name"]))),PNG)
+        preview=self.owner_call("GET",base+"/preview")
+        self.assertEqual(preview["images"],[{"role":"media","name":media["name"]}])
+        inline_image=["p",[["img",[],{"image":0,"alt":"Article image"}]]]
+        self.assertIn(inline_image,preview["nodes"])
+        cards=self.owner_call("POST","/api/v2/library/search",{"dashboard_previews":True})["items"]
+        article_card=next(card for card in cards if card["version_id"]==row["version_id"])
+        self.assertIn(inline_image,article_card["preview"]["nodes"])
+        stage={**item,"handling_intent":"stage","snapshot":{**item["snapshot"],
+               "content":item["snapshot"]["content"]+"\nMore article text."}}
+        staged=self.capture_call(envelope(items=[stage],sensitivity="public"))
+        self.assertEqual(staged["items"][0]["reference_state"],"staged")
+        restricted={**item,"acquisition_policy":"none","metadata":{**item["metadata"],"title":"Restricted article"},
+                    "snapshot":{**item["snapshot"],"content":item["snapshot"]["content"]+"\nRestricted copy.\n\n"
+                                "![Article image](<https://x.com/fixture/article/42/media/101>)"}}
+        self.capture_call(envelope(items=[restricted],sensitivity="restricted"))
+        linked=next(r for r in self.owner_call("GET","/api/v2/library")["items"] if r["metadata"]["title"]=="Restricted article")
+        linked_preview=self.owner_call("GET",f"/api/v2/library/{linked['source_id']}/versions/{linked['version_id']}/preview")
+        self.assertEqual(linked_preview["images"],[])
+        self.assertIn("View image on X",json.dumps(linked_preview["nodes"]))
+        self.assertIn("https://x.com/fixture/article/42/media/101",json.dumps(linked_preview["nodes"]))
+        self.assertEqual((self.state/"fixture-image-requests").read_text(),"image\nimage\n")
+        direct={**restricted,"locator":"https://x.com/i/article/137","profile_hint":"article",
+                "metadata":{"title":"Direct X Article","article_id":"137"}}
+        self.assertEqual(self.capture_call(envelope(items=[direct],sensitivity="restricted"))["items"][0]["accepted_scope"],
+                         "article_extract")
+        bad={**direct,"metadata":{**direct["metadata"],"article_id":"138"}}
+        self.assertEqual(self.http("POST","/api/v2/captures",envelope(items=[bad],sensitivity="restricted"),self.bearer())[0],422)
+        named={**direct,"locator":"https://x.com/fixture/article/137"}
+        self.assertEqual(self.capture_call(envelope(items=[named],sensitivity="restricted"))["items"][0]["accepted_scope"],
+                         "article_extract")
+
+    def test_public_x_article_recovery_upgrades_an_existing_text_only_capture(self):
+        url="https://x.com/fixture/status/42"
+        text="Opening paragraph.\n\nChart caption.\n\nClosing paragraph."
+        launcher=f"""
+import json
+from pathlib import Path
+from sys import argv
+from docsrc.acquisition import x_article
+from docsrc.server.runtime import serve
+
+state=Path(argv[1])
+png={PNG!r}
+def entry(media_id, slug):
+    return {{"media_id":media_id,"media_info":{{"__typename":"ApiImage",
+            "original_img_url":f"https://pbs.twimg.com/media/{{slug}}.png"}}}}
+article={{"cover_media":entry("100","cover"),"media_entities":[entry("102","extra"),entry("101","chart")],
+         "content":{{"blocks":[{{"type":"unstyled","text":"Opening paragraph."}},
+                    {{"type":"atomic","text":" ","entityRanges":[{{"key":0}}]}},
+                    {{"type":"unstyled","text":"Chart caption."}}],
+                    "entityMap":[{{"key":"0","value":{{"type":"MEDIA","data":{{"mediaItems":[{{"mediaId":"101"}}]}}}}}}]}}}}
+bounded_transport=x_article._bounded_transport
+def response(url, *, media, retries, limit):
+    with (state/"article-recovery-requests").open("a") as out:
+        out.write(url.split("?",1)[0]+"\\n")
+    if media:
+        assert url.startswith("https://pbs.twimg.com/media/")
+        return png
+    assert url=="https://api.fxtwitter.com/i/status/42"
+    return json.dumps({{"code":200,"tweet":{{"id":"42","url":{url!r},"text":"Provider teaser",
+        "author":{{"screen_name":"fixture"}},"created_at":"2026-11-01T10:00:00Z","article":article}}}}).encode()
+x_article._bounded_transport=lambda budget: bounded_transport(budget,request_transport=response)
+serve(state,0,authentication="required")
+"""
+        self.start(launcher=launcher)
+        self.login()
+        item={"item_id":"1","kind":"web_capture","locator":url,"capture_intent":"page",
+              "acquisition_policy":"none","profile_hint":"tweet","metadata":{"status_id":"42","title":"Article"},
+              "snapshot":{"scope":"article_extract","format":"markdown","extractor":"x_article_dom",
+                          "extractor_version":"1","content":text}}
+        prior=self.capture_call(envelope(items=[item],sensitivity="public"))["items"][0]
+        row=self.owner_call("GET","/api/v2/library")["items"][0]
+        requests=self.state/"article-recovery-requests"
+        self.assertFalse(requests.exists())
+        value=envelope(items=[{**item,"acquisition_policy":"server_if_allowed"}],sensitivity="public")
+        result=self.capture_call(value)
+        self.assertEqual(self.capture_call(value),result)
+        rows=self.owner_call("GET","/api/v2/library")["items"]
+        self.assertEqual([r["source_id"] for r in rows],[row["source_id"]])
+        self.assertNotEqual(result["items"][0]["source_version_id"],prior["source_version_id"])
+        base=f"/api/v2/library/{rows[0]['source_id']}/versions/{rows[0]['version_id']}"
+        markdown=self.owner_call("GET",base+"/markdown").decode()
+        before,between,after,_=markdown.split("![Article image]")
+        self.assertNotIn("Opening paragraph",before)
+        self.assertIn("Opening paragraph",between)
+        self.assertIn("Chart caption",after)
+        self.assertIn("Closing paragraph",after)
+        self.assertNotIn("Provider teaser",markdown)
+        self.assertEqual(len(self.owner_call("GET",base+"/preview")["images"]),1)
+        self.assertEqual(requests.read_text().splitlines(),[
+            "https://api.fxtwitter.com/i/status/42",
+            "https://pbs.twimg.com/media/cover.png",
+            "https://pbs.twimg.com/media/chart.png",
+            "https://pbs.twimg.com/media/extra.png",
+        ])
+
     def test_archive_control_and_quota_are_owner_only(self):
         self.start()
         response_route="/api/v2/connectors/errors/"+"1"*32

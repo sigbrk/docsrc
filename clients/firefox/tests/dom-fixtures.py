@@ -13,6 +13,9 @@ with sync_playwright() as pw:
     mapping={
         'https://example.org/article':'article.html',
         'https://x.com/example/status/42':'tweet.html',
+        'https://x.com/alex/status/42':'x-article-reader.html',
+        'https://x.com/alex/article/42':'x-article-reader.html',
+        'https://x.com/i/article/2134088750091386880':'x-article.html',
         'https://www.youtube.com/watch?v=abcdefghijk':'video.html',
     }
     requests=[]
@@ -38,8 +41,97 @@ with sync_playwright() as pw:
     result = run('page', allow_private=False)
     assert result['text'] == 'Newsletter first paragraph.\n\nSecond paragraph.' and not result['privateSignals'], result
     count += 1
-    page.set_content((fixtures/'tweet.html').read_text());r=run('page','tweet','42');assert r['scope']=='visible_post' and r['text']=='Correct focal post 42.';assert 'quoted_posts_replies_thread_media_omitted' in r['warnings'];count+=1
+    page.goto('https://x.com/example/status/42');r=run('page','tweet','42');assert r['scope']=='visible_post' and r['text']=='Correct focal post 42.';assert 'quoted_posts_replies_thread_media_omitted' in r['warnings'];count+=1
     assert 'error' in run('page','tweet','100');count+=1
+    page.set_content('''<article data-testid="tweet">
+      <a href="https://x.com/example/status/42"><time>Nov 1</time></a>
+      <div data-testid="tweetText"><div data-testid="longformRichTextComponent">
+        A long regular post with <a href="https://x.com/example/status/99">another post</a>,
+        <a href="https://x.com.evil.example/i/article/123">a lookalike</a>,
+        <a href="https://x.com/i/article/123/status/99">a longer path</a>,
+        <a href="http://x.com/i/article/123">an HTTP link</a> and
+        <a href="https://t.co/link" title="https://x.com/example/status/123">a shortened post link</a>.
+        <span hidden>https://x.com/i/article/11</span>
+        <div data-testid="quoteTweet"><a href="https://x.com/i/article/22">quoted article</a></div>
+      </div></div></article>
+      <article data-testid="tweet"><a href="https://x.com/other/status/99"><time>Nov 1</time></a>
+        <div data-testid="tweetText"><a href="https://x.com/i/article/33">replied article</a></div></article>''')
+    assert run('page','tweet','42')['scope']=='visible_post';count+=1
+    article_url='https://x.com/i/article/2134088750091386880'
+    for link in (f'<a href="{article_url}?s=20">Read the article</a>',
+                 f'<a href="https://t.co/fixture" title="{article_url}">x.com/i/article/…</a>',
+                 f'<span>{article_url}?s=20</span>'):
+        page.set_content(f'''<article data-testid="tweet"><a href="https://x.com/example/status/42"><time>Nov 1</time></a>
+          <div data-testid="tweetText">Short teaser. {link}</div></article>''')
+        result=run('page','tweet','42')
+        assert result['scope']=='visible_post' and not result.get('xArticle') and 'Short teaser' in result['text']
+        count+=1
+    page.set_content((fixtures/'x-article.html').read_text())
+    meta=run('metadata','tweet','42')
+    assert meta['xArticle']=='ready' and meta['title']=='A long-form article' and meta['author']=='@alex'
+    result=run('page','tweet','42')
+    body=result['text']
+    assert result['scope']=='article_extract' and result['format']=='markdown' and result['published']=='2026-11-01T10:00:00Z'
+    assert body.index('FIXTUREcover')<body.index('First visible article paragraph.')<body.index('FIXTUREbody')<body.index('Last visible article paragraph.')
+    assert 'Visible caption.' in body and 'format=jpg&name=large' in body
+    assert not any(value in body for value in ('Short preview','Another reader','Unrelated article','Unsent draft',
+                                                'Quoted post','Hidden body','secret','unapproved.png'))
+    count+=1
+    page.evaluate('''() => document.querySelector('[data-testid="tweet"] time').remove()''')
+    result=run('page','tweet','42')
+    assert result['xArticle']=='ready' and result['text']==body
+    count+=1
+    page.set_content((fixtures/'x-article.html').read_text())
+    page.evaluate("""() => {
+        const reader = document.querySelector('[data-testid="twitterArticleReadView"]');
+        reader.replaceChildren();
+        reader.dataset.testid = 'twitterArticlePreview';
+    }""")
+    result=run('page','tweet','42')
+    assert result['xArticle']=='open_required' and 'error' in result and 'text' not in result
+    count+=1
+    page.goto(article_url)
+    page.evaluate('''() => {
+        const primary = document.querySelector('[data-testid="primaryColumn"]');
+        primary.prepend(primary.querySelector('[data-testid="twitterArticleReadView"]'));
+    }''')
+    result=run('page','article','2134088750091386880')
+    assert result['xArticle']=='ready' and 'Last visible article paragraph.' in result['text'] and 'An unrelated reply' not in result['text']
+    page.evaluate('''() => document.querySelector('[data-testid="primaryColumn"]').replaceChildren('Sign in to continue')''')
+    result=run('page','article','2134088750091386880')
+    assert result['xArticle']=='open_required' and 'error' in result and 'text' not in result;count+=1
+    for url, profile in (('https://x.com/alex/status/42', 'tweet'), ('https://x.com/alex/article/42', 'article')):
+        page.goto(url)
+        meta=run('metadata',profile,'42')
+        result=run('page',profile,'42')
+        assert meta['xArticle']=='ready' and meta['title']=='A visible X Article' and meta['author']=='@alex', meta
+        body=result['text']
+        assert result['scope']=='article_extract' and result['format']=='markdown'
+        assert body.index('FIXTUREcover')<body.index('First visible article paragraph.')<body.index('FIXTUREbody')<body.index('Last visible article paragraph.')
+        assert not any(x in body for x in ('45 likes', 'An unrelated reply', 'Embedded post', 'Hidden article draft'))
+        count+=1
+    page.goto('https://x.com/alex/status/42')
+    page.evaluate('''() => {
+        const img = document.querySelector('[data-article-part="body"] figure img');
+        const link = document.createElement('a');
+        link.href = '/alex/article/42/media/101?s=20';
+        link.setAttribute('role','link');
+        img.setAttribute('aria-hidden','true');
+        img.src = 'data:,placeholder';
+        img.replaceWith(link);
+        link.append(img);
+    }''')
+    result=run('page','tweet','42')
+    assert '![Article image](<https://x.com/alex/article/42/media/101>)' in result['text']
+    page.evaluate('''() => {document.querySelector('figure a').href='/other/article/77/media/101';}''')
+    result=run('page','tweet','42')
+    assert '/article/77/media/' not in result['text']
+    count+=1
+    page.evaluate("""() => document.querySelector('article > a[href="/alex/status/42"]')?.remove()""")
+    assert run('page','tweet','42')['xArticle']=='ready';count+=1
+    page.evaluate("""() => document.querySelector('[data-article-part="body"]').remove()""")
+    result=run('page','tweet','42')
+    assert result['xArticle']=='open_required' and 'error' in result and 'text' not in result;count+=1
     page.set_content((fixtures/'video.html').read_text());r=run('metadata','youtube','abcdefghijk');assert 'text' not in r and r['author']=='Example channel';assert 'error' in run('page','youtube','abcdefghijk');count+=1
     browser.close()
 print(f'{count} offline DOM fixture checks passed in Chromium (not Firefox).')

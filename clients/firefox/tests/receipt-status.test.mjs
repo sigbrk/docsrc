@@ -23,6 +23,13 @@ test('Saved and partial depend on explicit native commit proof and retrieval sta
  const saved={reference_state:'saved',coverage:'server_page_text',retrieval_state:'complete'};
  assert.equal(label(saved),'Saved');assert.equal(label({...saved,already_saved:true}),'Already saved');assert.equal(label({...saved,native_commit_verified:false}),'Status unknown');assert.equal(label({...saved,version_id:null}),'Status unknown');assert.equal(label({...saved,state:'leased'}),'Status unknown');assert.equal(label({...saved,coverage:'metadata_only'}),'Status unknown');assert.equal(label({...saved,coverage:'link_only'}),'Status unknown');assert.equal(label({...saved,retrieval_state:'not_requested'}),'Status unknown');assert.equal(label({...saved,retrieval_state:'not_requested',coverage:'link_only'},false),'Saved');assert.equal(label({retrieval_state:'complete',coverage:'response_only'}),'Partially saved');assert.equal(label({native_commit_verified:false}),'Status unknown');
 });
+test('Archiving X Article images does not require remote retrieval of the saved body',()=>{
+ const article={reference_state:'saved',accepted_scope:'article_extract',coverage:'partial',retrieval_state:'not_requested'};
+ assert.equal(label(article,false),'Saved');
+ assert.equal(label(article,true),'Saved'); // Receipts retained before the wait fix.
+ assert.equal(label({...article,native_commit_verified:false},false),'Status unknown');
+ assert.equal(label({...article,accepted_scope:'visible_post'},true),'Status unknown');
+});
 test('Terminal dispositions override historical registration',()=>{
  assert.equal(label({reference_state:'withdrawn'}),'Withdrawn');assert.equal(label({reference_state:'unavailable'}),'Unavailable');assert.equal(label({retention:'deleted'}),'Deleted');assert.equal(label({disposition:'filtered'}),'Filtered');assert.equal(label({state:'dismissed'}),'Dismissed');assert.equal(label({reference_state:'vault_not_applicable',native_commit_verified:false}),'Registered');
 });

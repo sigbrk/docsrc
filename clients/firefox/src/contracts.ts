@@ -1,4 +1,5 @@
 import { monitorProfile } from './author-profile.js';
+import { ARTICLE_IMAGES_MAX, articleImageUrls } from './article-media.js';
 /* Browser-facing contract boundary. v1 is the inspected API; v2 follows Unisink CaptureRequest/v2 and CaptureStatus/v2. */
 export const LIMITS = { url: 2048, title: 512, note: 2000, selection: 65536, snapshot: 1048576, request: 2097152, text: 16384 } as const;
 export const DATA_TYPES = ['authenticationInfo', 'browsingActivity', 'websiteContent', 'personallyIdentifyingInfo', 'personalCommunications', 'financialAndPaymentInfo', 'healthInfo', 'locationInfo', 'searchTerms'];
@@ -49,6 +50,7 @@ export type Target = {
     observation?: Observation;
     linkTarget?: boolean;
     selectionAvailable?: boolean;
+    xArticle?: 'ready' | 'open_required';
 };
 export type Options = {
     base: string;
@@ -94,6 +96,8 @@ export type Capabilities = {
     authentication: 'trusted' | 'required';
     authorMonitoring?: boolean;
     tweetCaptions?: boolean;
+    xArticleCapture?: boolean;
+    xArticleImages?: boolean;
     captureUserContext?: boolean;
 };
 export type CaptureMatch = { saved: boolean; forwarding: 'none' | 'waiting' | 'queued' | 'forwarded' };
@@ -110,6 +114,7 @@ export type Draft = {
     observation: Observation;
     tweetMedia?: 'all' | 'none';
     tweetCaptionLanguage?: string;
+    articleImages?: Record<string, string>;
     confirmed: boolean;
 };
 export type Envelope = {
@@ -274,12 +279,25 @@ export const ACQUISITIONS = ['none', 'server_if_allowed'] as const;
 export const SENSITIVITIES = ['unknown', 'restricted', 'public'] as const;
 export const CONFIDENCES = ['unassessed', 'low', 'medium', 'high'] as const;
 export const HANDLINGS = ['retain', 'stage', 'forward'] as const;
+const X_HOSTS = ['x.com', 'www.x.com', 'twitter.com', 'www.twitter.com', 'mobile.twitter.com'];
+export function xArticleId(raw: string): string | undefined {
+    const url = new URL(raw);
+    if (url.protocol === 'https:' && !url.port && !url.username && !url.password && X_HOSTS.includes(url.hostname))
+        return url.pathname.match(/^\/[A-Za-z0-9_]{1,15}\/article\/([0-9]{1,25})\/?$/)?.[1];
+}
+export function captureLocator(raw: unknown): string {
+    const url = locator(raw), id = xArticleId(url);
+    // The named route can use a different ID namespace than /i/article/.
+    return id ? `https://x.com${new URL(url).pathname.replace(/\/$/, '')}` : url;
+}
 export function recognize(url: string): {
     profile: Profile;
     id?: string;
 } {
     const u = new URL(url), host = u.hostname.toLowerCase();
-    if (['x.com', 'www.x.com', 'twitter.com', 'www.twitter.com', 'mobile.twitter.com'].includes(host)) {
+    if (X_HOSTS.includes(host)) {
+        const articleId = xArticleId(url);
+        if (articleId) return { profile: 'article', id: articleId };
         const m = u.pathname.match(/^\/(?:[A-Za-z0-9_]{1,15}|i\/web)\/status\/([0-9]{1,25})(?:\/.*)?$/);
         return m?.[1] ? { profile: 'tweet', id: m[1] } : { profile: 'community' };
     }
@@ -342,7 +360,11 @@ export function richCapabilities(v: unknown): Capabilities {
     const installationId = installationIdentity(o.installation_id);
     const principalId = safeId(o.principal_id);
     const authentication = enumValue(o.authentication,['trusted','required'] as const);
-    return { version: 2, destinations, limits, dashboardPath, installationId, principalId, authentication, captureTags: o.capture_tags === true, captureLookup: o.capture_lookup === true, authorMonitoring: o.author_monitoring === true && authentication === 'trusted', tweetCaptions: o.tweet_captions === true, captureUserContext: o.capture_user_context === true };
+    return { version: 2, destinations, limits, dashboardPath, installationId, principalId, authentication,
+        captureTags: o.capture_tags === true, captureLookup: o.capture_lookup === true,
+        authorMonitoring: o.author_monitoring === true && authentication === 'trusted', tweetCaptions: o.tweet_captions === true,
+        xArticleCapture: o.x_article_capture === true, xArticleImages: o.x_article_images === true,
+        captureUserContext: o.capture_user_context === true };
 }
 export function retrievalAvailable(target: Destination, raw?: string): boolean {
     if (!target.acquisition.includes('server_if_allowed') || !raw || monitorProfile(raw)) return false;
@@ -362,7 +384,7 @@ export function validateObservation(value: unknown, limits: Bounds): Observation
         if (byteLength(u) > limits.url)
             fail('URL exceeds server limit.');
         const recognized = recognize(u);
-        if (['tweet', 'youtube'].includes(recognized.profile) && (profile !== recognized.profile || metadata.source_id !== recognized.id))
+        if (recognized.id && (profile !== recognized.profile || metadata.source_id !== recognized.id))
             fail('Focal source identity mismatch.');
         if ((profile === 'tweet' || profile === 'youtube') && recognized.profile !== profile)
             fail('Invalid profile hint.');
@@ -398,6 +420,8 @@ export function envelope(input: unknown, caps: Capabilities, captureId: string, 
         fail('Use at most 20 valid tags.');
     const tags = [...new Set(d.tags.map(safeCaptureTag))];
     const obs = validateObservation(d.observation, caps.limits);
+    if (obs.snapshot?.extractor === 'x_article_dom' && !caps.xArticleCapture)
+        fail('Update the Docsrc server to capture X Articles.');
     if (monitorProfile(obs.locator) && mode !== 'bookmark' && mode !== 'paired')
         fail('Author profiles are monitored, not captured. Open an individual post to capture it.');
     const hasSnapshot = !!obs.snapshot;
@@ -424,6 +448,8 @@ export function envelope(input: unknown, caps: Capabilities, captureId: string, 
         fail('Bookmark never retrieves.');
     if (mode === 'url' && acquisition !== 'server_if_allowed')
         fail('URL-only requests retrieval; use Bookmark to save just a locator.');
+    if (mode === 'url' && obs.locator && xArticleId(obs.locator))
+        fail('Open the X Article and use the page capture to save its full body.');
     if (mode === 'auto' && sensitivity !== 'public')
         fail('Unknown or restricted page: choose explicit previewed snapshot, selection or URL-only.');
     if (mode === 'auto' && !hasSnapshot && acquisition === 'none')
@@ -443,6 +469,7 @@ export function envelope(input: unknown, caps: Capabilities, captureId: string, 
     const wireMetadata: Record<string,string> = { ...metadata };
     if (source_id && obs.profile_hint === 'tweet') wireMetadata.status_id = source_id;
     if (source_id && obs.profile_hint === 'youtube') wireMetadata.video_id = source_id;
+    if (source_id && obs.locator && xArticleId(obs.locator)) wireMetadata.article_id = source_id;
     if (d.tweetMedia !== undefined) {
         if (obs.profile_hint !== 'tweet' || sensitivity !== 'public' || acquisition !== 'server_if_allowed' || !['auto','url'].includes(mode))
             fail('The media choice requires retrieval of an individual public X post.');
@@ -453,6 +480,16 @@ export function envelope(input: unknown, caps: Capabilities, captureId: string, 
     const content = supplied ? { text: str(obs.snapshot?.content, caps.limits.text) } : obs.snapshot ? { snapshot: { ...obs.snapshot, extractor: safeId(obs.snapshot.extractor), warnings: [...new Set([...obs.snapshot.warnings, ...obs.warnings])].slice(0,20) } } : {};
     if (!supplied && obs.snapshot && new Set([...obs.snapshot.warnings,...obs.warnings]).size > 20) fail('Too many provenance warnings.');
     const item: Record<string, unknown> = { item_id: '1', kind: 'web_capture', capture_intent: intent, acquisition_policy: acquisition, profile_hint: ['community','content'].includes(obs.profile_hint) ? 'generic' : obs.profile_hint, user_assessment: { confidence, ...(rationale ? { rationale } : {}) }, handling_intent: handling, ...(obs.locator ? { locator: obs.locator } : {}), observed_at: obs.observed_at, metadata: wireMetadata, ...content };
+    if (d.articleImages !== undefined) {
+        if (!caps.xArticleImages || obs.snapshot?.extractor !== 'x_article_dom' || mode !== 'page' ||
+            sensitivity !== 'public' || acquisition !== 'server_if_allowed') fail('Browser images require a public X Article capture.');
+        const urls = articleImageUrls(obs.snapshot.content);
+        const images = Object.entries(obj(d.articleImages));
+        if (images.length > ARTICLE_IMAGES_MAX || images.some(([url, data]) => !urls.has(url) ||
+            typeof data !== 'string' || !data.length || data.length > caps.limits.request || data.length % 4 ||
+            !/^[A-Za-z0-9+/]+={0,2}$/.test(data))) fail('Invalid X Article image data.');
+        if (images.length) item.x_article_images = Object.fromEntries(images);
+    }
     if (d.tweetCaptionLanguage !== undefined) {
         if (!caps.tweetCaptions || !target.mechanisms?.includes('public_focal_post'))
             fail('Video captions are unavailable on this server.');

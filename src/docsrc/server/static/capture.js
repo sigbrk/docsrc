@@ -138,7 +138,7 @@ async function checkBrowserSession(force=false){
     if(!sessionSuspended)field("status").textContent=error.message;
   }
 }
-async function call(path, body, authorization) {
+async function call(path, body, authorization, asText=false) {
   const sessionRoute=path.startsWith("/api/v2/session")||path==="/api/v2/access";
   const target=scopedPath(path);
   if(!sessionRoute&&sessionSuspended)throw Error("Reconnect to your workspace first.");
@@ -156,6 +156,7 @@ async function call(path, body, authorization) {
     if(body===undefined)response=await request(target);
     else throw Error("Session renewed. Retry the action.");
   }
+  if(response.ok&&asText)return response.text();
   const result=await response.json();
   if(!response.ok){
     const error=new Error(typeof result.detail==="string"?result.detail:"Request failed ("+response.status+")");
@@ -360,6 +361,135 @@ function button(parent,label,fn,kind="") {
   const el=append(parent,"button",label);el.type="button";el.className=kind;
   if(/^(delete|discard|purge|revoke|withdraw|reject topic|reject globally|remove (author|account|example|subscription|source|tag|mapping|policy))\b/i.test(label))el.classList.add("danger");
   el.onclick=report(fn);return el;
+}
+function withoutDocumentImages(markdown){
+  if(!/!\[|\[View image on X\]|<img\b/i.test(markdown))return markdown;
+  const imageFile=/\.(?:avif|bmp|gif|hei[cf]|jpe?g|png|svg|tiff?|webp)(?:[?#].*)?$/i;
+  const referenceName=value=>value.trim().replace(/\s+/g," ").toLowerCase();
+  const definition=/^ {0,3}\[([^\]\r\n]+)\]:/;
+  const source=markdown.split("\n");
+  const definitions=new Set(), fenced=new Set();
+  let fence="";
+  for(const [index,line] of source.entries()){
+    const marks=line.match(/^(?: {0,3}>[ \t]?)* {0,3}(`{3,}|~{3,})([^\r]*)/);
+    if(marks||fence){
+      fenced.add(index);
+      if(!fence)fence=marks[1];
+      else if(marks&&marks[1][0]===fence[0]&&marks[1].length>=fence.length&&!marks[2].trim())fence="";
+    }else{
+      const match=line.match(definition);
+      if(match)definitions.add(referenceName(match[1]));
+    }
+  }
+  const removedReferences=new Set();
+  function closing(line,at,open,close){
+    let depth=1;
+    for(let i=at+1;i<line.length;i++){
+      if(line[i]==="\\")i++;
+      else if(open==="("&&depth===1&&line[i]==="<"&&/^\s*$/.test(line.slice(at+1,i))){
+        i=line.indexOf(">",i+1);
+        if(i<0)return -1;
+      }
+      else if(open==="("&&depth===1&&/["']/.test(line[i])&&/\s/.test(line[i-1])){
+        const quote=line[i];
+        for(i++;i<line.length&&line[i]!==quote;i++)if(line[i]==="\\")i++;
+      }
+      else if(line[i]===open)depth++;
+      else if(line[i]===close&&!--depth)return i+1;
+    }
+    return -1;
+  }
+  const lines=[],protectedLines=new Set();
+  for(const [index,line] of source.entries()){
+    if(fenced.has(index)){
+      protectedLines.add(lines.length);
+      lines.push(line);continue;
+    }
+    const markers=/\\.|`+|!\[\[|!\[|\[View image on X\]|<img\b/gi;
+    let next, cursor=0, text="";
+    while((next=markers.exec(line))){
+      const start=next.index,token=next[0],tail=markers.lastIndex;
+      let end=-1;
+      if(token[0]==="\\")continue;
+      if(token[0]==="`"){
+        const close=line.indexOf(token,tail);
+        if(close!==-1)markers.lastIndex=close+token.length;
+        continue;
+      }
+      if(token==="![["){
+        const close=line.indexOf("]]",tail);
+        const target=line.slice(tail,close).split("|",1)[0].trim();
+        if(close>=0&&(imageFile.test(target)||/^docsrc-asset:[a-f0-9]{64}$/i.test(target)))end=close+2;
+      }else if(token[0]==="<"){
+        const tag=line.slice(start).match(/^<img\b(?:[^>"']|"[^"]*"|'[^']*')*>/i);
+        if(tag)end=start+tag[0].length;
+      }else{
+        const label=token==="!["?closing(line,start+1,"[","]"):tail;
+        if(label>=0&&line[label]==="(")end=closing(line,label,"(",")");
+        else if(token==="!["&&label>=0){
+          const explicit=line[label]==="["?closing(line,label,"[","]"):label;
+          const reference=referenceName((explicit>label?line.slice(label+1,explicit-1):"")||line.slice(tail,label-1));
+          if(explicit>=0&&definitions.has(reference)){
+            end=explicit;
+            removedReferences.add(reference);
+          }
+        }
+      }
+      if(end<0)continue;
+      text+=line.slice(cursor,start);
+      cursor=markers.lastIndex=end;
+    }
+    text+=line.slice(cursor);
+    if(!cursor||text.trim())lines.push(text);
+  }
+  if(!removedReferences.size)return lines.join("\n");
+  // A reference can be shared by an image and an ordinary link. Keep that
+  // definition if anything in the copied body still uses it.
+  const remainingReferences=new Set(lines.flatMap((line,index)=>protectedLines.has(index)?[]:
+    [...line.matchAll(/\[([^\]\r\n]+)\](?![:(])/g)].map(match=>referenceName(match[1]))));
+  return lines.filter((line,index)=>{
+    if(protectedLines.has(index))return true;
+    const match=line.match(definition);
+    const label=match&&referenceName(match[1]);
+    return !removedReferences.has(label)||remainingReferences.has(label);
+  }).join("\n");
+}
+function documentCopyControl(parent,title,read){
+  const control=button(parent,"",async()=>{
+    const scope=undoScope();
+    const content=Promise.resolve(read()).then(value=>{
+      if(scope!==undoScope())throw Error("Collection changed. Open the document and retry.");
+      const text=withoutDocumentImages(value);
+      if(!text.trim())throw Error("This document has no text to copy.");
+      return text;
+    });
+    control.disabled=true;
+    try{
+      if(navigator.clipboard?.write&&typeof ClipboardItem==="function"){
+        const data=content.then(value=>new Blob([value],{type:"text/plain"}));
+        await Promise.all([data,navigator.clipboard.write([new ClipboardItem({"text/plain":data})])]);
+      }else{
+        const value=await content;
+        if(navigator.clipboard?.writeText)await navigator.clipboard.writeText(value);
+        else{
+          const input=append(document.body,"textarea","");input.value=value;input.readOnly=true;
+          input.className="clipboard-copy-buffer";
+          try{input.select();if(!document.execCommand("copy"))throw Error("Clipboard access is unavailable.");}
+          finally{input.remove();}
+        }
+      }
+      field("status").textContent="Text copied.";
+    }finally{control.disabled=false;}
+  },"document-copy");
+  control.title="Copy text";control.setAttribute("aria-label","Copy text for "+title);
+  const svg=document.createElementNS("http://www.w3.org/2000/svg","svg");
+  svg.setAttribute("viewBox","0 0 20 20");svg.setAttribute("aria-hidden","true");
+  const path=document.createElementNS(svg.namespaceURI,"path");
+  path.setAttribute("d","M7 7h10v10H7zM13 7V3H3v10h4");svg.append(path);control.append(svg);
+}
+async function savedDocumentText(version){
+  const value=await call(version+"/markdown",undefined,undefined,true);
+  return value.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n(?:\r?\n)?/,"");
 }
 function closeDashboardDialogs(){
   for(const dialog of document.querySelectorAll("dialog[open]"))dialog.close();
@@ -5965,10 +6095,10 @@ async function openSourceMenu(trigger,targets){
     positionSourceMenu(open);
   }
 }
-function addSourcePreferences(head,item){
+function addSourcePreferences(head,item,controls=head){
   if(!item.preference_sources?.length)return;
   head.classList.add("has-source-preferences");
-  const trigger=button(head,"⋯",()=>openSourceMenu(trigger,item.preference_sources),"source-preference-trigger");
+  const trigger=button(controls,"⋯",()=>openSourceMenu(trigger,item.preference_sources),"source-preference-trigger");
   trigger.setAttribute("aria-label","Source preferences");trigger.setAttribute("aria-expanded","false");
   trigger.title="Source preferences";
 }
@@ -6000,7 +6130,18 @@ function stageCard(item){
   if(item.archival_review_requested||item.forwarding_approved)archivalReviewBadge(titleRow,item.archival_review_resolved);
   const count=item.output_count>1?item.output_count+" documents":null;
   if(count)quietText(main,count);
-  addSourcePreferences(head,item);
+  if(item.output_count||tweet?.text||item.preference_sources?.length){
+    head.classList.add("has-source-preferences");
+    const controls=append(head,"div","");controls.className="document-quick-actions";
+    if(item.output_count||tweet?.text)documentCopyControl(controls,title,async()=>{
+      if(!item.output_count)return tweet.text;
+      const base="/api/v2/staging/"+item.candidate_id+"/artifact?";
+      const documents=Array.from({length:item.output_count},(_,i)=>
+        call(base+new URLSearchParams({revision:String(item.revision),output:String(i+1),role:"markdown",name:"document.md"}),undefined,undefined,true));
+      return (await Promise.all(documents)).join("\n\n");
+    });
+    addSourcePreferences(head,item,controls);
+  }
   const body=append(row,"div","");body.className="stage-card-body";
   if(tweet)showTweetPreview(body,tweet);
   showAdmissionAssessment(row,item);
@@ -7771,9 +7912,12 @@ function renderLibraryCard(row,origin,historical=false){
   }
   if(historical)heading.classList.add("no-selection");
   const title=sourceTitle(heading,row.metadata.title,[...(row.kind==="book"?["Book"]:[]),...(historical?["Historical capture"]:[])]);
+  const base="/api/v2/library/"+row.source_id,version=base+"/versions/"+row.version_id;
+  const controls=append(heading,"div","");controls.className="document-quick-actions";
+  documentCopyControl(controls,row.metadata.title,()=>savedDocumentText(version));
   if(!historical){
     showLibraryForwardStatus(append(title,"span",""),row.forwarding_state);
-    libraryBookmarkControl(heading,row);
+    libraryBookmarkControl(controls,row);
   }
   if(row.kind!=="book")quietText(section,[row.date_key||row.metadata.published_at,
     ...row.metadata.authors].filter(Boolean).join(" · "));
@@ -7781,15 +7925,15 @@ function renderLibraryCard(row,origin,historical=false){
   const tags=[...new Set([...(origin==="semantic"?[]:row.metadata.tags||[]),
     ...(origin==="manual"?[]:row.semantic_tags||[])])];
   if(tags.length&&row.kind!=="book")tagList(section,tags);
-  const base="/api/v2/library/"+row.source_id,version=base+"/versions/"+row.version_id;
   if(row.kind!=="book"&&row.preview){
     const body=append(section,"div","");body.className="library-source-body";
+    const images=row.preview.images||[];
+    const imagePath=image=>version+"/image?"+new URLSearchParams({role:image.role,name:image.name});
     expandableSource(body,target=>{
-      renderSourceMarkdown(target,row.preview.nodes,row.metadata.title);
+      renderSourceMarkdown(target,row.preview.nodes,row.metadata.title,index=>images[index]&&imagePath(images[index]));
       if(row.preview.truncated)quietText(target,"Preview limited; download the full Markdown.");
     });
-    renderSourceImages(body,row.preview.images||[],"Saved",
-      image=>version+"/image?"+new URLSearchParams({role:image.role,name:image.name}));
+    renderSourceImages(body,images,"Saved",imagePath);
   }
   const footer=append(section,"footer","");footer.className="toolbar source-card-footer";
   if(!historical){
@@ -9141,12 +9285,22 @@ function expandableSource(parent,render){
   },"quiet");
   toggle.setAttribute("aria-expanded","false");
 }
-function renderSourceMarkdown(parent,nodes,cardTitle){
+function renderSourceMarkdown(parent,nodes,cardTitle,inlineImagePath){
   const body=document.createElement("div");body.className="rendered-markdown";
   function addChildren(target,children,depth=0){
     if(!Array.isArray(children)||depth>48)throw Error("Invalid document preview.");
     for(const node of children){
       if(typeof node==="string"){target.append(document.createTextNode(node));continue;}
+      if(Array.isArray(node)&&node[0]==="img"){
+        const {image,alt}=node[2]||{};
+        const path=Number.isSafeInteger(image)&&image>=0&&inlineImagePath?.(image);
+        if(path){
+          const img=append(target,"img","");img.className="article-inline-image";
+          img.alt=typeof alt==="string"?alt:"Article image";
+          img.loading="lazy";img.decoding="async";img.src=scopedPath(path);
+        }
+        continue;
+      }
       if(!Array.isArray(node)||!markdownTags.has(node[0])||!Array.isArray(node[1]))
         throw Error("Invalid document preview.");
       const el=document.createElement(node[0]),attrs=node[2]||{};
@@ -9248,7 +9402,10 @@ async function reviewPanel(offset=0) {
     const heading=append(row,"div","");heading.className="row-heading";
     const title=append(heading,"div","");title.className="status-title";
     append(title,"h4",item.title);
-    const selectLabel=append(heading,"label","Select document "),check=append(selectLabel,"input","");check.type="checkbox";
+    const version="/api/v2/library/"+item.source_id+"/versions/"+item.version_id;
+    const controls=append(heading,"div","");controls.className="document-quick-actions";
+    documentCopyControl(controls,item.title,()=>savedDocumentText(version));
+    const selectLabel=append(controls,"label","Select document "),check=append(selectLabel,"input","");check.type="checkbox";
     check.onchange=()=>{if(check.checked)reviewSelected.set(item.source_id,{item,tags,summaryDraft});
       else reviewSelected.delete(item.source_id);updateReviewBulk();};
     if(!item.reindex&&item.mode==="review-all")badge(title,"Review all assignments","warn");
@@ -9263,7 +9420,6 @@ async function reviewPanel(offset=0) {
     if(item.reindex)renderReindexSummaries(split,item.reindex,summaryDraft,item.source_id);
     const reading=append(split,"div","");reading.className="review-reading-pane";
     const editing=append(split,"div","");editing.className="review-tags-pane";
-    const version="/api/v2/library/"+item.source_id+"/versions/"+item.version_id;
     const preview=append(reading,"div","");preview.className="review-source-preview";
     const p={version,preview,state:"queued"};reviewPreviews.push(p);queueReviewPreview(p);
     const chosen=append(editing,"div","");chosen.className="review-tag-groups";

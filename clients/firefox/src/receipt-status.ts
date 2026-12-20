@@ -36,12 +36,17 @@ export function outcome(i: Receipt['items'][number], requested?: boolean): Outco
         if (i.disposition !== 'retained') return unknown('Inconsistent disposition and reference state.');
         if (i.reference_state === 'saved' || i.reference_state === 'partially_saved') {
             if (i.state !== 'registered' || i.native_commit_verified !== true || !i.version_id || !i.coverage || i.retention !== 'available') return unknown('Missing verified reference commit or inconsistent status.');
-            if (requested === false && i.retrieval_state !== 'not_requested' || requested === true && i.retrieval_state === 'not_requested') return unknown('Server outcome contradicts the submitted acquisition policy.');
+            // Older history recorded X Article image downloads as body retrieval.
+            const savedArticleSnapshot = i.accepted_scope === 'article_extract' && i.retrieval_state === 'not_requested' &&
+                ['partial','full_text'].includes(i.coverage);
+            const requestedBody = savedArticleSnapshot ? false : requested;
+            if (requestedBody === false && i.retrieval_state !== 'not_requested' || requestedBody === true && i.retrieval_state === 'not_requested') return unknown('Server outcome contradicts the submitted acquisition policy.');
             if (i.reference_state === 'partially_saved' && i.retrieval_state === 'requested') return unknown('Partial commit has no final retrieval outcome.');
             if (i.reference_state === 'partially_saved') return result('Partially saved',`Reference committed at ${scope}; acquisition or extraction incomplete${reason}.`);
-            if (requested && (i.retrieval_state !== 'complete' || ['locator_only','link_only','metadata_only','response_only','browser_snapshot','supplied_text'].includes(scope))) return unknown('Requested retrieval not confirmed at a content-bearing scope.');
+            if (requestedBody && (i.retrieval_state !== 'complete' || ['locator_only','link_only','metadata_only','response_only','browser_snapshot','supplied_text'].includes(scope))) return unknown('Requested retrieval not confirmed at a content-bearing scope.');
             if (i.retrieval_state !== 'complete' && i.retrieval_state !== 'not_requested') return unknown('Saved result has inconsistent retrieval state.');
-            return result(i.already_saved ? 'Already saved' : 'Saved', `Reference committed at ${scope}${reason}.`);
+            return result(i.already_saved ? 'Already saved' : 'Saved', savedArticleSnapshot
+                ? 'Article text from the browser is in the Library.' : `Reference committed at ${scope}${reason}.`);
         }
         if (i.reference_state === 'vault_not_applicable' && i.state === 'registered' && i.version_id) return result('Registered','Registered without a vault note.');
         if (i.reference_state !== 'not_saved' || i.native_commit_verified) return unknown('Inconsistent processing and reference state.');

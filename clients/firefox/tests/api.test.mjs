@@ -45,3 +45,19 @@ test('Malformed 202 does not count as durable receipt',async t=>{
  await assert.rejects(send(m.opts,TOKEN,b,dest));assert.equal(m.records.size,1);
  assert.equal((await send(m.opts,TOKEN,b,dest)).id,[...m.records.values()][0].receipt.capture_id);
 });
+test('Public X Article image archival gets time to finish before pending reconciliation',async t=>{
+ const m=await fixture(t);
+ const delays=[],originalSetTimeout=globalThis.setTimeout;
+ t.mock.method(globalThis,'setTimeout',(handler,delay,...args)=>{
+  if(String(handler).includes('controller.abort()'))delays.push(delay);
+  return originalSetTimeout(handler,delay,...args);
+ });
+ await send(m.opts,TOKEN,body(m.caps),dest);
+ const article=JSON.parse(body(m.caps));
+ article.capture_id='12345678-1234-4123-8123-123456789abd';
+ article.sensitivity='public';
+ Object.assign(article.items[0],{locator:'https://x.com/fixture/status/42',capture_intent:'page',profile_hint:'tweet',metadata:{status_id:'42'},
+  snapshot:{scope:'article_extract',format:'markdown',extractor:'x_article_dom',extractor_version:'1',content:'Visible article.',truncated:false,warnings:[]}});
+ await send(m.opts,TOKEN,JSON.stringify(article),dest);
+ assert.deepEqual(delays,[20000,120000]);
+});

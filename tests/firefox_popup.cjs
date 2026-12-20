@@ -54,7 +54,38 @@ with open_installation(Path(argv[1])) as (installation,db):
 `,state],{encoding:"utf8",timeout:20000});
   assert.equal(seed.status,0,seed.stderr);
  }
- const process=spawn(python,[...prefix,"serve","--port","0"],{stdio:"ignore"});
+ const serverArgs=name==="home"?["-c",`
+from base64 import b64decode
+import json
+from pathlib import Path
+from sys import argv
+from docsrc.acquisition import x_article
+from docsrc.server.runtime import serve
+
+state = Path(argv[1])
+png = b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aA3sAAAAASUVORK5CYII=")
+bounded_transport = x_article._bounded_transport
+def fixture_status(url, *, media, retries, limit):
+    assert url == "https://api.fxtwitter.com/i/status/42" and not media
+    with (state / "article-status-requests").open("a") as f:
+        f.write("lookup\\n")
+    return json.dumps({"code":200,"tweet":{
+        "id":"42","url":"https://x.com/alex/status/42","author":{"screen_name":"alex"},
+        "created_at":"2026-11-01T10:00:00Z","text":"Short teaser","article":{"media_entities":[{
+            "media_id":"101","media_info":{"__typename":"ApiImage","original_img_url":"https://pbs.twimg.com/media/FIXTUREbody.png"}
+        }]}}}).encode()
+def fixture_media(url, limit, *, transport):
+    assert url in {"https://pbs.twimg.com/media/FIXTUREcover?format=jpg&name=large",
+                   "https://pbs.twimg.com/media/FIXTUREbody.png"}
+    with (state / "article-image-requests").open("a") as f:
+        f.write(url + "\\n")
+    return url, "image/png", png
+
+x_article.fetch_staged_tweet_image = fixture_media
+x_article._bounded_transport = lambda budget: bounded_transport(budget,request_transport=fixture_status)
+serve(state, 0)
+`,state]:[...prefix,"serve","--port","0"];
+ const process=spawn(python,serverArgs,{stdio:"ignore"});
  children.push(process);
  for(let deadline=Date.now()+20000;Date.now()<deadline;){
   if(process.exitCode!==null)throw Error("Synthetic service exited");
@@ -275,6 +306,74 @@ with open_installation(Path(argv[1])) as (installation,db):
   await feedback.getByRole("button",{name:"Open in Library",exact:true}).waitFor();
   const saved=home.cli("--collection","biology","library","list").find(item=>item.coverage!=="bookmark");
   assert.notEqual(saved.source_id,restored.source_id);
+  const article=await browser.newPage();
+  tabUrl="https://x.com/alex/status/42";
+  const fixture=fs.readFileSync(path.resolve(__dirname,"../clients/firefox/tests/fixtures/x-article.html"),"utf8");
+  await article.route("**/*",route=>route.request().url()===tabUrl?route.fulfill({contentType:"text/html",body:fixture}):route.abort());
+  await article.goto(tabUrl);
+  await article.locator('article[data-testid="tweet"] time').first().evaluate(node=>node.remove());
+  const chartUrl="https://pbs.twimg.com/media/FIXTUREbody.png";
+  const chartBytes=Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aA3sAAAAASUVORK5CYII=","base64");
+  await page.route("https://pbs.twimg.com/media/**",route=>route.request().url()===chartUrl?
+   route.fulfill({contentType:"image/png",headers:{"Access-Control-Allow-Origin":"*"},body:chartBytes}):route.abort());
+  await article.locator("figure img").evaluate((img,src)=>{
+   const link=document.createElement("a");
+   link.href="/alex/article/42/media/101?s=20";
+   link.setAttribute("role","link");
+   img.src=src;
+   img.setAttribute("aria-hidden","true");
+   img.replaceWith(link);
+   link.append(img);
+  },chartUrl);
+  global.browser.tabs.get=async()=>({id:1,url:tabUrl,title:"Alex on X"});
+  global.browser.scripting={executeScript:async({func,args,world})=>{
+   assert.equal(world,"ISOLATED");
+   return [{frameId:0,result:await article.evaluate(`(${func.toString()})(...${JSON.stringify(args)})`)}];
+  }};
+  await page.reload();
+  await page.locator("#sourcePreview summary").click();
+  await page.locator("#sourceKind").filter({hasText:/^X Article$/}).waitFor();
+  await page.locator("#captureOptions summary").click();
+  assert.equal(await page.locator("#tweetMediaOption").isHidden(),true);
+  await page.getByRole("button",{name:"Save to library",exact:true}).click();
+  await page.locator("#notice").filter({hasText:"X Article saved to the Library."}).waitFor()
+   .catch(async error=>{throw Error(await page.locator("#notice").innerText(),{cause:error});});
+  assert.equal(await page.locator(".receipt-label").first().innerText(),"Saved");
+  assert.equal(article.url(),tabUrl);
+  const fullArticle=home.cli("--collection","biology","library","list").find(item=>item.metadata.title==="A long-form article");
+  assert.ok(fullArticle);
+  assert.equal(fullArticle.metadata.source_url,tabUrl);
+  const note=fs.readFileSync(path.join(root,"home-library",fullArticle.markdown_path),"utf8");
+  assert.match(note,/First visible article paragraph[\\]?\./);
+  assert.match(note,/Last visible article paragraph[\\]?\./);
+  assert.equal(note.match(/!\[Article image\]\(/g)?.length,2);
+  assert.deepEqual(fs.readFileSync(path.join(root,"home-state","article-image-requests"),"utf8").trim().split("\n"),[
+   "https://pbs.twimg.com/media/FIXTUREcover?format=jpg&name=large",
+  ]);
+  assert.equal(fs.existsSync(path.join(root,"home-state","article-status-requests")),false);
+  assert.doesNotMatch(note,/Short preview|An unrelated reply|Quoted post/);
+  const libraryPage=await browser.newPage();
+  await libraryPage.goto(home.origin+"/#collection=biology&page=library-page");
+  const card=libraryPage.locator("#library-results .library-card").filter({hasText:"A long-form article"});
+  const images=card.locator(".rendered-markdown img");
+  await images.nth(1).waitFor();
+  for(const image of await images.all()){
+   await image.scrollIntoViewIfNeeded();
+   await image.evaluate(img=>img.decode());
+   assert.equal(await image.evaluate(img=>img.naturalWidth),1);
+  }
+  assert.equal(await images.count(),2);
+  assert.equal(await card.locator(".rendered-markdown .markdown-media").count(),0);
+  await libraryPage.context().grantPermissions(["clipboard-read","clipboard-write"],{origin:home.origin});
+  await card.getByRole("button",{name:"Copy text for A long-form article"}).click();
+  await libraryPage.locator("#status").getByText("Text copied.",{exact:true}).waitFor();
+  const copied=await libraryPage.evaluate(()=>navigator.clipboard.readText());
+  assert.match(copied,/First visible article paragraph/);
+  assert.match(copied,/Visible caption/);
+  assert.match(copied,/Last visible article paragraph/);
+  assert.doesNotMatch(copied,/!\[|\/media\/|raw\//);
+  await libraryPage.close();
+  await article.close();
   assert.deepEqual(errors,[]);
   globalThis.fetch=originalFetch;
   console.log("Built capture popup: two real servers, saved and forward-only routing, and remembered collection selection passed.");

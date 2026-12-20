@@ -598,6 +598,11 @@ class Handler(BaseHTTPRequestHandler):
             if route!="/api/v2/tweet-preview":
                 try:
                     model=json.loads(self._buffered_body)
+                    if route=="/api/v2/captures":
+                        item=model["items"][0]
+                        if ((item.get("snapshot") or {}).get("extractor")=="x_article_dom"
+                                and item.get("acquisition_policy")=="server_if_allowed"):
+                            return True
                     stage=(model.get("handling_intent")=="stage" if route.endswith("/images") else
                            model["items"][0].get("handling_intent")=="stage")
                     if stage:
@@ -1297,19 +1302,11 @@ class Handler(BaseHTTPRequestHandler):
             if m.dashboard_previews:
                 if m.limit>25:
                     raise ValueError("dashboard preview page exceeds budget")
-                from .semantic import body_preview
-                from .markdown_preview import markdown_nodes
-                def preview(data: bytes, kind: str) -> dict:
-                    body=body_preview(data)
-                    return {"nodes":markdown_nodes(body["text"],tweet=kind=="tweet"),"truncated":body["truncated"]}
+                from .markdown_preview import library_preview
+                preview=library_preview
             result=Catalog(lib).search(actor,Selection(tuple(m.author),tuple(m.tags),tuple(m.kind),m.since,m.until,tuple(m.topics)),collection,
                                                query=m.query,limit=m.limit,offset=m.offset,dashboard_preview=preview,tag_origin=m.tag_origin,
                                                monitored_source=m.monitored_source,bookmarked=m.bookmarked)
-            if m.dashboard_previews:
-                rows=[row for row in result["items"] if "preview" in row]
-                images=lib.saved_images(actor,collection,tuple(row["version_id"] for row in rows))
-                for row in rows:
-                    row["preview"]["images"]=images.get(row["version_id"],[])
             self._json(200,result)
             return
         match=re.fullmatch(r"/api/v2/library/("+HEX+r")/bookmark",path)
@@ -1358,12 +1355,11 @@ class Handler(BaseHTTPRequestHandler):
             elif match[3]=="preview":
                 # Preserve the existing raw-text API; render the verified
                 # note body for current and historical Library disclosures.
-                from .semantic import body_preview
-                from .markdown_preview import markdown_nodes
-                value=body_preview(data)
+                from .markdown_preview import library_preview
                 images=lib.saved_images(actor,collection,(match[2],)).get(match[2],[])
+                value=library_preview(data,"tweet" if tweet else "",images)
                 self._json(200,{"text":data[:65536].decode("utf-8","ignore"),"truncated":len(data)>65536,
-                                "nodes":markdown_nodes(value["text"],tweet=tweet),"body_truncated":value["truncated"],"images":images})
+                                "nodes":value["nodes"],"body_truncated":value["truncated"],"images":value["images"]})
             else:
                 self._send(200,data,"text/plain; charset=utf-8",{"Content-Disposition":'attachment; filename="document.md"'})
             return
