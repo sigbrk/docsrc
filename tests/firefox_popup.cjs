@@ -289,9 +289,10 @@ serve(state, 0)
   assert.notEqual(saved.source_id,restored.source_id);
   const article=await browser.newPage();
   tabUrl="https://x.com/alex/status/42";
-  const fixture=fs.readFileSync(path.resolve(__dirname,"../clients/firefox/tests/fixtures/x-article-reader.html"),"utf8");
+  const fixture=fs.readFileSync(path.resolve(__dirname,"../clients/firefox/tests/fixtures/x-article.html"),"utf8");
   await article.route("**/*",route=>route.request().url()===tabUrl?route.fulfill({contentType:"text/html",body:fixture}):route.abort());
   await article.goto(tabUrl);
+  await article.locator('article[data-testid="tweet"] time').first().evaluate(node=>node.remove());
   global.browser.tabs.get=async()=>({id:1,url:tabUrl,title:"Alex on X"});
   global.browser.scripting={executeScript:async({func,args,world})=>{
    assert.equal(world,"ISOLATED");
@@ -306,7 +307,7 @@ serve(state, 0)
   await page.locator("#notice").filter({hasText:"Capture submitted."}).waitFor()
    .catch(async error=>{throw Error(await page.locator("#notice").innerText(),{cause:error});});
   assert.equal(article.url(),tabUrl);
-  const fullArticle=home.cli("--collection","biology","library","list").find(item=>item.metadata.title==="A visible X Article");
+  const fullArticle=home.cli("--collection","biology","library","list").find(item=>item.metadata.title==="A long-form article");
   assert.ok(fullArticle);
   assert.equal(fullArticle.metadata.source_url,tabUrl);
   const note=fs.readFileSync(path.join(root,"home-library",fullArticle.markdown_path),"utf8");
@@ -316,7 +317,7 @@ serve(state, 0)
   assert.deepEqual(fs.readFileSync(path.join(root,"home-state","article-image-requests"),"utf8").trim().split("\n"),[
    "https://pbs.twimg.com/media/FIXTUREcover?format=jpg&name=large","https://pbs.twimg.com/media/FIXTUREbody.png",
   ]);
-  assert.doesNotMatch(note,/45 likes|Unrelated article|Embedded post/);
+  assert.doesNotMatch(note,/Short preview|An unrelated reply|Quoted post/);
   await article.close();
   assert.deepEqual(errors,[]);
   globalThis.fetch=originalFetch;

@@ -77,6 +77,11 @@ with sync_playwright() as pw:
     assert not any(value in body for value in ('Short preview','Another reader','Unrelated article','Unsent draft',
                                                 'Quoted post','Hidden body','secret','unapproved.png'))
     count+=1
+    page.evaluate('''() => document.querySelector('[data-testid="tweet"] time').remove()''')
+    result=run('page','tweet','42')
+    assert result['xArticle']=='ready' and result['text']==body
+    count+=1
+    page.set_content((fixtures/'x-article.html').read_text())
     page.evaluate("""() => {
         const reader = document.querySelector('[data-testid="twitterArticleReadView"]');
         reader.replaceChildren();
@@ -91,7 +96,7 @@ with sync_playwright() as pw:
         primary.prepend(primary.querySelector('[data-testid="twitterArticleReadView"]'));
     }''')
     result=run('page','article','2134088750091386880')
-    assert result['xArticle']=='ready' and 'Last visible article paragraph.' in result['text'] and 'Unrelated article' not in result['text']
+    assert result['xArticle']=='ready' and 'Last visible article paragraph.' in result['text'] and 'An unrelated reply' not in result['text']
     page.evaluate('''() => document.querySelector('[data-testid="primaryColumn"]').replaceChildren('Sign in to continue')''')
     result=run('page','article','2134088750091386880')
     assert result['xArticle']=='open_required' and 'error' in result and 'text' not in result;count+=1

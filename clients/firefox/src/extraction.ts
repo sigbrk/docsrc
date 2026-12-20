@@ -52,6 +52,12 @@ export function readPage(expectedUrl: string, mode: 'metadata' | 'selection' | '
     const articleTitleSelector = '[data-testid="twitter-article-title"], [data-testid="twitterArticleTitle"], [data-article-part="title"]';
     const articleCard = '[data-testid="twitterArticlePreview"], [data-testid="article-cover-image"]';
     const directArticle = profile === 'article' && !!sourceId && articleId(location.href) === sourceId;
+    function articleOwner(node: Element): Element | null {
+        const nearest = node.closest('article');
+        // X can render the full reader as an <article> inside the owning post.
+        // Other nested articles can be quotes and keep their own boundaries.
+        return nearest?.matches(readerSelector) ? nearest.parentElement?.closest('article') || null : nearest;
+    }
     function ownVisible(region: Element, selector: string, excluded = embedded, owner = focal): Element[] {
         return Array.from(region.querySelectorAll(selector)).filter(node =>
             (!node.closest(tweet) || node.closest(tweet) === owner) && !node.closest(excluded) && visible(node));
@@ -65,7 +71,7 @@ export function readPage(expectedUrl: string, mode: 'metadata' | 'selection' | '
     const focalScope = focalReaders.length === 1 ? focalReaders[0] : focalRegion;
     const focalBodies = focalScope && focalReaders.length <= 1
         ? ownVisible(focalScope,articleBodySelector+','+richTextSelector).filter(node =>
-            (!node.closest('article') || node.closest('article') === focal) &&
+            (!articleOwner(node) || articleOwner(node) === focal) &&
             !node.closest('[data-testid="tweetText"]') && (node.matches(articleBodySelector) ||
                 focalReaders.length === 1 || ownVisible(focalScope,articleTitleSelector).length > 0)) : [];
     const focalBody = onlyBody(focalBodies);
@@ -79,15 +85,15 @@ export function readPage(expectedUrl: string, mode: 'metadata' | 'selection' | '
         const statusLinks = Array.from(primary.querySelectorAll<HTMLAnchorElement>('a[href*="/status/"]')).filter(link =>
             /^\/(?:[A-Za-z0-9_]{1,15}|i\/web)\/status\/[0-9]{1,25}\/?$/.test(link.pathname) &&
             !link.closest(readerInterior) && !link.parentElement?.closest(embedded) && visible(link));
-        const focalOwners = statusLinks.filter(link => statusId(link.href) === sourceId).map(link => link.closest('article'));
+        const focalOwners = statusLinks.filter(link => statusId(link.href) === sourceId).map(articleOwner);
         for (const heading of headings) {
-            const owner = heading.closest('article');
+            const owner = articleOwner(heading);
             if (!visible(heading) || heading.closest(embedded) || owner?.parentElement?.closest('article')) continue;
             const region = heading.closest(readerSelector) || owner || heading.closest(readerInterior)?.parentElement || heading.parentElement;
             if (!region || !primary.contains(region)) continue;
             const ownNodes = Array.from(region.querySelectorAll(readerInterior)).filter(node =>
-                node.closest('article') === owner && !node.closest(embedded) && !node.closest('[data-testid="tweetText"]') && visible(node));
-            const links = statusLinks.filter(link => owner ? link.closest('article') === owner : region.contains(link));
+                articleOwner(node) === owner && !node.closest(embedded) && !node.closest('[data-testid="tweetText"]') && visible(node));
+            const links = statusLinks.filter(link => owner ? articleOwner(link) === owner : region.contains(link));
             const matchesPage = links.some(link => statusId(link.href) === sourceId);
             if (!directArticle && !matchesPage && (links.length || focal || focalOwners.length)) continue;
             primaryReaders.push({region,heading,body:onlyBody(ownNodes),owner,matchesPage});

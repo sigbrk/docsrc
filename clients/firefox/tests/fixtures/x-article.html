@@ -7,27 +7,33 @@
       <article data-testid="tweet">
         <a href="https://x.com/alex/status/42"><time datetime="2026-11-01T10:00:00Z">Nov 1</time></a>
         <div data-testid="tweetText">Short preview that must not replace the article.</div>
-        <div data-testid="twitterArticleReadView">
+        <article role="article" data-testid="twitterArticleReadView">
           <div data-testid="twitterArticleCoverMedia">
             <img src="https://pbs.twimg.com/media/FIXTUREcover?format=jpg&amp;name=large&amp;ignored=secret">
           </div>
           <div data-testid="twitter-article-title">A long-form article</div>
           <div data-testid="twitterArticleRichTextView" contenteditable="false">
-            <p>First visible article paragraph.</p>
-            <figure><img src="https://pbs.twimg.com/media/FIXTUREbody.png"><figcaption>Visible caption.</figcaption></figure>
-            <p hidden>Hidden body text.</p>
-            <div data-testid="quoteTweet">Quoted post text.</div>
-            <div contenteditable="true">Unsent draft.</div>
-            <img src="https://www.example.org/unapproved.png">
-            <p>Last visible article paragraph.</p>
+            <div data-testid="longformRichTextComponent" class="public-DraftEditor-content">
+              <h1>First section</h1>
+              <p>First visible article paragraph.</p>
+              <figure><img src="https://pbs.twimg.com/media/FIXTUREbody.png"><figcaption>Visible caption.</figcaption></figure>
+              <p hidden>Hidden body text.</p>
+              <article data-testid="quoteTweet">Quoted post text.</article>
+              <div contenteditable="true">Unsent draft.</div>
+              <img src="https://www.example.org/unapproved.png">
+              <p>Last visible article paragraph.</p>
+            </div>
           </div>
-        </div>
+        </article>
       </article>
     </div>
     <article data-testid="tweet">
       <a href="https://x.com/other/status/99"><time>Nov 1</time></a>
       <div data-testid="tweetText">Another reader's comment.</div>
-      <div data-testid="twitterArticleReadView"><div data-testid="twitterArticleRichTextView">Unrelated article.</div></div>
+      <article data-testid="twitterArticleReadView">
+        <div data-testid="twitter-article-title">Unrelated article.</div>
+        <div data-testid="twitterArticleRichTextView">An unrelated reply.</div>
+      </article>
     </article>
   </main>
 </body>
