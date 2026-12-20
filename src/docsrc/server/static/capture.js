@@ -5476,7 +5476,6 @@ function syncStageSelection(){
   field("stage-selection").hidden=stageView==="audit";
   field("stage-select-all").disabled=stageSelecting||stageListBusy;
   field("stage-clear-selection").disabled=!selectedStage.size;
-  field("stage-refresh").disabled=stageListBusy;
   syncStageClassification();
   updateBulk();
   if(!stageListBusy)requestAnimationFrame(maybeLoadMoreStage);
@@ -6207,7 +6206,7 @@ async function list(offset=0,refresh=false){
     });
     if(!audit){void pumpStageCards();void pumpReplyContexts();}
   }catch(error){
-    if(current()&&!appendPage)field("staging-capacity").textContent="Could not load results. Refresh to retry.";
+    if(current()&&!appendPage)field("staging-capacity").textContent="Could not load results. Choose Search to try again.";
     throw error;
   }finally{
     if(current()){
@@ -6840,7 +6839,6 @@ field("stage-clear-filters").onclick=report(async()=>{
 field("stage-sort").onchange=report(async()=>{
   stageSort=field("stage-sort").value;rememberNavigation();await list();
 });
-field("stage-refresh").onclick=report(()=>{void refreshSearchSuggestions("stage",selectedCollection);return list(stageOffset,true);});
 field("stage-select-all").onclick=report(selectAllStage);
 field("stage-clear-selection").onclick=()=>{
   clearStageSelection();field("stage-select-all").focus({preventScroll:true});
