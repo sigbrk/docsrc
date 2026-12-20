@@ -234,6 +234,58 @@ class ProviderReadTest(unittest.TestCase):
         self.assertIn("[redacted] [redacted]", error.body_json)
         self.assertNotIn("secret", error.body_json)
 
+    def test_fxtwitter_plain_text_failure_is_redacted_and_linked_once(self):
+        from docsrc.core.status import connector_http_failure, operations
+        state=self.root/"state"
+        initialize(state,self.root/"notes")
+        response=(b"HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain; charset=utf-8\r\n"
+                  b"CF-Ray: 0123456789abcdef-IAD\r\nConnection: close\r\n\r\n"
+                  b"Timeline failed upstream. Bearer private-token https://example.org/private?cursor=secret\n"
+                  b"access_token=private-key\nCookie: session=secret; more=private")
+        with open_installation(state) as (i,db), transport(response):
+            lib=Library(i,db)
+            scheduler=Scheduler(lib)
+            item=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",
+                settings={"accounts":[{"author_url":"https://x.com/Fixture"}]}))
+            result=scheduler.poll(LOCAL_OWNER,item["id"])
+            run,=scheduler.live_polls.view("reference",item["generation"])
+            rid=run["steps"][-1]["response_id"]
+            self.assertEqual(run["response_id"],rid)
+            self.assertEqual(result["last_poll_error"]["response_id"],rid)
+            record=connector_http_failure(lib,LOCAL_OWNER,"reference",rid)
+            self.assertEqual(record["status"],500)
+            self.assertEqual(record["cloudflare_ray"],"0123456789abcdef-IAD")
+            self.assertIn("Timeline failed upstream",record["body_text"])
+            self.assertEqual(operations(lib,LOCAL_OWNER)["operations"]["http_failures"],[record])
+            self.assertNotIn("upstream",str(run))
+            raw=db.execute("SELECT counts FROM connector_runtime").fetchone()[0]
+            self.assertNotIn("secret",raw)
+            self.assertNotIn("private",raw)
+
+    def test_fxtwitter_404_retry_keeps_each_response_link(self):
+        from docsrc.core.status import connector_http_failure, operations
+        state=self.root/"state"
+        initialize(state,self.root/"notes")
+        response=(b"HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n"
+                  b'{"code":404,"message":"Missing timeline instructions","cursor":"private-page"}')
+        with open_installation(state) as (i,db), transport(response), patch("docsrc.acquisition.tweet_timeline.time.sleep"):
+            lib=Library(i,db)
+            scheduler=Scheduler(lib)
+            item=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",
+                settings={"accounts":[{"author_url":"https://x.com/Fixture"}]}))
+            scheduler.poll(LOCAL_OWNER,item["id"])
+            run,=scheduler.live_polls.view("reference",item["generation"])
+            step=run["steps"][-1]
+            self.assertEqual(step["number"],2)
+            self.assertEqual(run["response_id"],step["response_id"])
+            self.assertNotEqual(step["last_response_id"],step["response_id"])
+            self.assertEqual(len(operations(lib,LOCAL_OWNER)["operations"]["http_failures"]),2)
+            for rid in (step["last_response_id"],step["response_id"]):
+                record=connector_http_failure(lib,LOCAL_OWNER,"reference",rid)
+                self.assertEqual(record["status"],404)
+                self.assertIn("Missing timeline instructions",record["body_json"])
+                self.assertNotIn("private-page",record["body_json"])
+
     def test_body_bytes_type_redirect_and_response_limits(self):
         read = provider_read.ProviderReads(None).run
         with transport(b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 3\r\n\r\n\x00\n\xff"):

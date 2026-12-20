@@ -297,19 +297,36 @@ with sync_playwright() as pw:
     # focus, open history and progress intact through an unrelated full render.
     live=connector.locator(".connector-poll-status + .connector-live-polls.card")
     assert live.count()==1
+    failure_id="d"*32
+    page.route("**/connectors/errors/"+failure_id,lambda route:route.fulfill(json={
+        "kind":"twitter","host":"api.fxtwitter.com","endpoint":"/2/profile/{handle}/statuses",
+        "status":500,"http_status":200,"api_status":500,"continuation":True,
+        "body_json":json.dumps({"code":500,"message":"Failed to load timeline <strong>upstream</strong>"})}))
     page.evaluate("""()=>{
       const item=connectorItems[0],at=item.status_at;
       const run={id:"active",source:"https://x.com/Fixture1",origin:"scheduled",page:1,started_at:at,
         steps:[{phase:"discovery",at},{phase:"timeline",host:"api.fxtwitter.com",seconds:90,at,number:1}]};
-      item.live_polls=[run,{...run,id:"previous",origin:"manual",steps:[],outcome:"failed",
-        code:"http_500",phase:"discovery",finished_at:at,due_at:at}];
+      const response_id="d".repeat(32);
+      item.live_polls=[run,{...run,id:"previous",origin:"manual",steps:[{...run.steps[1],status:200,
+        api_status:500,duration_ms:509,ended_at:at,response_id}],outcome:"failed",response_id,
+        code:"http_500",detail:"FxTwitter API 500 inside HTTP 200.",phase:"discovery",finished_at:at,due_at:at}];
       renderConnectors(connectorItems);
     }""")
     assert "GET api.fxtwitter.com" in live.inner_text()
     assert "Timeout in 1 min 30 s" in live.inner_text()
     live.locator(".poll-history > summary").click()
     live.locator(".poll-history details > summary").click()
-    assert "Provider HTTP 500" in live.inner_text()
+    for step in ("timeline-result","error"):
+        problem=live.locator(f".poll-history [data-step={step}] button")
+        assert "FxTwitter API 500" in problem.inner_text()
+        problem.click()
+        dialog=page.get_by_role("dialog",name="FxTwitter API 500 response details")
+        dialog.wait_for()
+        assert "Failed to load timeline <strong>upstream</strong>" in dialog.locator(".connector-provider-message").inner_text()
+        assert not dialog.locator(".connector-provider-message strong").count()
+        assert "Continuation" in dialog.inner_text()
+        assert "GET api.fxtwitter.com/2/profile/{handle}/statuses" in dialog.inner_text()
+        dialog.get_by_role("button",name="Close",exact=True).click()
     live.evaluate("""card=>{
       window.liveNodes={card,request:card.querySelector('[data-step=timeline]'),focus:document.activeElement};
       const run=connectorItems[0].live_polls[0],at=run.started_at;
@@ -334,6 +351,28 @@ with sync_playwright() as pw:
     assert live.locator("details[open]").count()==2
     for text in ("Inbox full.","Item 6 blocked","3 pending","Batch retained","in 30 s"):
         assert text in live.inner_text(),live.inner_text()
+    live.get_by_role("button",name="Inbox full.",exact=True).click()
+    dialog=page.get_by_role("dialog",name="Polling error details")
+    assert "Inbox full." in dialog.inner_text() and "Retry eligible" in dialog.inner_text()
+    dialog.get_by_role("button",name="Close",exact=True).click()
+    page.evaluate("""()=>{
+      const item=connectorItems[0],at=item.status_at;
+      item.live_polls.push({id:"interrupted",source:"https://x.com/Fixture1",origin:"scheduled",
+        started_at:at,updated_at:at,finished_at:at,restart:true,outcome:"interrupted",
+        steps:[{phase:"timeline",host:"api.fxtwitter.com",number:1,seconds:90,at}]});
+      renderConnectorScheduler({last_check:at,error_code:"scheduler_check_failed"});
+      renderConnectors(connectorItems);
+    }""")
+    history_summary=live.locator(".poll-history > summary")
+    history_summary.click()
+    assert "Interrupted before restart" in history_summary.inner_text()
+    history_summary.click()
+    interrupted=live.locator("[data-run=interrupted]")
+    interrupted.locator("summary").click()
+    assert "No response recorded" in interrupted.inner_text() and "0 ms total" not in interrupted.inner_text()
+    live.locator(".poll-health button").click()
+    assert "Scheduler check" in dialog.inner_text()
+    dialog.get_by_role("button",name="Close",exact=True).click()
     page.evaluate("renderConnectorScheduler(null,true)")
     assert "Updates unavailable" in live.inner_text() and "Inbox full." in live.inner_text()
     page.evaluate("""()=>{

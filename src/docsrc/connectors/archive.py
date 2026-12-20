@@ -390,7 +390,7 @@ class ArchiveManager:
                     WHERE instance_id=? AND source_key=?""", (after, now, encoded(state), instance_id, source_key))
         return self.scheduler._view(self.scheduler._row(instance_id))
 
-    def run_step(self, actor):
+    def run_step(self, actor, *, mutate=lambda work:work()):
         if not actor.can_manage_identity or not actor.can_review:
             return None
         # Round robin by oldest last attempted slice, across all collections.
@@ -429,12 +429,13 @@ class ArchiveManager:
             state = json.loads(row["state"])
             scope = row["collection"]
             worker = Actor("archive-" + row["job_id"], frozenset({scope}), can_save=True, can_manage_identity=True)
-            live=self.scheduler.live_polls.start(scope,row["generation"],definition.kind,row["source_key"],"archive")
+            live=self.scheduler.live_polls.start(scope,row["generation"],definition.kind,row["source_key"],"archive",mutate=mutate)
             try:
                 provider_failure=False
                 response=failure=None
                 phase="preparation"
                 try:
+                    live.step("archive_prepare")
                     self.scheduler._owner(actor, scope)
                     self.library.recover()
                     self.library.require_promotion_fence(scope)
@@ -537,7 +538,7 @@ class ArchiveManager:
                     live.finish("failed" if failure else "complete",archive_status=status,
                                 counts=dict(state["counts"]),pending=len(state["pending"]),pages=state["pages"],
                                 due_at=due if status=="running" else None,
-                                **({k:failure[k] for k in ("code","phase","detail")} if failure else {}))
+                                **({k:failure.get(k) for k in ("code","phase","detail","response_id")} if failure else {}))
                     return self.scheduler._view(self.scheduler._row(row["instance_id"]))
             finally:
                 live.finish("interrupted")

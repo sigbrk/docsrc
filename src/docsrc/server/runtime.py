@@ -249,6 +249,7 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
         # Only explicitly enabled connectors are due. No new provider work
         # occurs merely because an installation exists.
         scheduler=Scheduler(lib)
+        scheduler.live_polls.restore()
         # Publish the first connector view after adopting any settled queued
         # edits. A user can act on the revision shown as soon as the UI opens.
         try:
@@ -302,6 +303,7 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
                     from docsrc.core.transient import maintain
                     try:
                         expire_connector_diagnostics(db,scheduler.clock())
+                        scheduler.live_polls.expire()
                     except sqlite3.Error:
                         pass  # Reads enforce expiry even if maintenance must retry.
                     for row in db.execute("SELECT id FROM collections").fetchall():

@@ -127,6 +127,43 @@ class SchedulerTest(unittest.TestCase):
                 self.assertNotIn("secret",json.dumps(record))
                 self.assertNotIn("private",json.dumps(record))
 
+    def test_live_history_restart_cap_and_expiry_preserve_runtime(self):
+        with open_installation(self.state) as (i,db),patch.dict("os.environ",{"DOCSRC_LIVE_POLL_HISTORY":"3"}):
+            scheduler=Scheduler(Library(i,db),clock=self.clock)
+            item=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="rss",settings={"endpoint":"https://example.org/feed"}))
+            key=("reference",item["generation"])
+            def stored():
+                return json.loads(db.execute("SELECT counts FROM connector_runtime").fetchone()[0])
+            original=stored()
+            interrupted=scheduler.live_polls.start(*key,"rss","https://example.org/private","scheduled")
+            interrupted.step("discovery")
+            with db:
+                db.execute("""UPDATE connector_runtime SET counts=json_insert(counts,'$.live_polls[#]',json('{}'))""")
+            self.now+=timedelta(hours=1)
+            history=LivePolls(db,self.clock)
+            history.restore()
+            for n in range(10):
+                history.start(*key,"rss",None,"scheduled",page=n+1).finish("complete")
+            snapshot=stored()["live_polls"]
+            self.assertEqual([run["page"] for run in snapshot],[10,9,None])
+            self.assertEqual(snapshot[-1]["id"],interrupted.id)
+            self.assertTrue(snapshot[-1]["restart"])
+            self.assertNotIn("private",json.dumps(snapshot))
+            self.assertEqual(history.view(*key),snapshot)
+            with patch.dict("os.environ",{"DOCSRC_LIVE_POLL_HISTORY":"2"}):
+                history=LivePolls(db,self.clock)
+                history.restore()
+                self.assertEqual(stored()["live_polls"],[snapshot[0],snapshot[-1]])
+            self.now+=timedelta(hours=23)
+            self.assertEqual(history.view(*key),[snapshot[0]])
+            history.expire()
+            self.assertEqual(stored()["live_polls"],[snapshot[0]])
+            self.now+=timedelta(hours=1)
+            LivePolls(db,self.clock).restore()
+            after=stored()
+            self.assertEqual(after.pop("live_polls"),[])
+            self.assertEqual(after,original)
+
     def test_rss_per_item_admission_replay_and_cross_connector_dedup(self):
         raw=FEED
         definition=ScheduleDefinition(kind="rss",settings={"endpoint":"https://example.org/feed",
@@ -768,7 +805,7 @@ class SchedulerTest(unittest.TestCase):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db);scheduler=self.scheduler(lib,adapter)
             self.assertEqual(scheduler.list(LOCAL_OWNER)[0]["pending_configuration"],pending)
-            self.assertFalse(scheduler.live_polls.view("reference",original["generation"]))
+            self.assertEqual(scheduler.live_polls.view("reference",original["generation"]),[blocked])
             scheduler.run_due(LOCAL_OWNER)
             self.assertEqual(scheduler.list(LOCAL_OWNER)[0]["pending_configuration"],pending)
             Staging(lib).configure_limits(LOCAL_OWNER,"reference",max_items=10,max_bytes=1024*1024,overflow="reject")
@@ -779,7 +816,8 @@ class SchedulerTest(unittest.TestCase):
             self.assertEqual(settled["revision"],pending["revision"])
             self.assertEqual(settled["definition"]["interval_seconds"],900)
             self.assertEqual(settled["intake_totals"],{"staged":2})
-            resumed,=scheduler.live_polls.view("reference",original["generation"])
+            resumed,previous=scheduler.live_polls.view("reference",original["generation"])
+            self.assertEqual(previous,blocked)
             self.assertEqual([step["phase"] for step in resumed["steps"]],["page","intake"])
             self.assertTrue(resumed["steps"][0]["resumed"])
             self.assertEqual(resumed["counts"]["staged"],2)

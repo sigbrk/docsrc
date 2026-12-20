@@ -212,40 +212,81 @@ def _redact_error_json(value: object, secrets: tuple[str, ...]) -> object:
     if isinstance(value, str):
         for secret in secrets:
             value = value.replace(secret, "[redacted]")
-        return value
+        # Errors sometimes echo a complete request or an authorization value
+        # in the message itself, not just in structured fields.
+        value = re.sub(r"(?i)https?://[^\s<>]+|(?<!\w)/(?:[^\s/]+/)+[^\s]*", "[redacted]", value)
+        value = re.sub(r"(?i)\b(?:bearer|basic)\s+\S+", "[redacted]", value)
+        value = re.sub(r"(?i)\b(?:cookie|authorization)\s*:\s*[^\r\n]+", "[redacted]", value)
+        return re.sub(r"(?i)\b(?:cursor|cookie|(?:access[_-]?|refresh[_-]?)?token|secret|password|api[_-]?key|authorization)\s*[:=]\s*\S+",
+                      "[redacted]", value)
     if isinstance(value, list):
         return [_redact_error_json(item, secrets) for item in value]
     if isinstance(value, dict):
         result = {}
         for key, item in value.items():
             name = re.sub(r"[^a-z0-9]", "", key.lower())
-            sensitive = (name in PRIVATE_URL_PARAMETERS or
-                         name.endswith(("token", "signature", "credential", "secret", "password", "apikey", "cookie")))
+            sensitive = (name in PRIVATE_URL_PARAMETERS or name in {"headers","cookies","request","url","path"} or
+                         name.endswith(("token","signature","credential","secret","password","apikey","cookie","cursor")))
+            if name == "code" and type(item) is int and 100 <= item <= 599:
+                sensitive = False
             result[_redact_error_json(key, secrets)] = "[redacted]" if sensitive else _redact_error_json(item, secrets)
         return result
     return value
 
 
-def _error_json(response: HTTPResponse, connection: socket.socket, host: str, limit: int,
-                timeout: float, read_seconds: float, cookie_header: str | None, query: str) -> str | None:
-    media = response.getheader("Content-Type", "").split(";", 1)[0].strip().lower()
-    if (not (media == "application/json" or media.endswith("+json")) or
-            response.getheader("Content-Encoding", "identity").lower() != "identity"):
+def _error_secrets(query: str, cookie_header: str | None) -> tuple[str, ...]:
+    secrets = {value.strip() for part in (cookie_header or "").split(";")
+               if (value := part.partition("=")[2]).strip()}
+    for part in query.split("&"):
+        key, _, value = part.partition("=")
+        name = re.sub(r"[^a-z0-9]", "", unquote_plus(key).lower())
+        if value and (name in PRIVATE_URL_PARAMETERS or name.endswith(("cursor","token","signature"))):
+            secrets.update((value, unquote_plus(value)))
+    return tuple(sorted(secrets, key=len, reverse=True))
+
+
+def error_json_preview(value: object, query: str, cookie_header: str | None = None) -> str | None:
+    try:
+        clean = _redact_error_json(value, _error_secrets(query, cookie_header))
+        pretty = json.dumps(clean, indent=2, allow_nan=False)
+        return pretty if len(pretty) <= MAX_ERROR_JSON_BYTES else None
+    except (ValueError, RecursionError):
         return None
+
+
+def _capture_error(error: HTTPError, response: HTTPResponse, connection: socket.socket, host: str, limit: int,
+                   timeout: float, read_seconds: float, cookie_header: str | None, query: str) -> None:
+    error.body_json = None
+    media = response.getheader("Content-Type", "").split(";", 1)[0].strip().lower()
+    plain = host == "api.fxtwitter.com" and media in {"", "text/plain"}
+    if response.getheader("Content-Encoding", "identity").lower() != "identity":
+        error.body_note = "Encoded error response."
+        return
+    if not (media == "application/json" or media.endswith("+json") or plain):
+        error.body_note = "Response type excluded from error previews."
+        return
     try:
         body = _read_body(response, connection, host, min(limit, MAX_ERROR_JSON_BYTES),
                           timeout, min(timeout, read_seconds))
-        secrets = {value.strip() for part in (cookie_header or "").split(";")
-                   if (value := part.partition("=")[2]).strip()}
-        for part in query.split("&"):
-            key, _, value = part.partition("=")
-            if key == "cursor" and value:
-                secrets.update((value, unquote_plus(value)))
-        pretty = json.dumps(_redact_error_json(json.loads(body), tuple(sorted(secrets, key=len, reverse=True))),
-                            indent=2, allow_nan=False)
-        return pretty if len(pretty) <= MAX_ERROR_JSON_BYTES else None
-    except (OSError, HTTPException, ValueError, RecursionError):
-        return None
+        if not body.strip():
+            error.body_note = "Provider sent an empty error response."
+            return
+        if plain and not body.lstrip().startswith((b"{", b"[", b'"')):
+            text = body.decode("utf-8").strip()
+            if "<" not in text and all(c.isprintable() or c.isspace() for c in text):
+                safe = _redact_error_json(text, _error_secrets(query, cookie_header))
+                if len(json.dumps(safe)) <= MAX_ERROR_JSON_BYTES:
+                    error.body_text = safe
+                    return
+            error.body_note = "No safe plain-text preview."
+            return
+        error.body_json = error_json_preview(json.loads(body), query, cookie_header)
+        if not error.body_json:
+            error.body_note = "Invalid or oversized JSON preview."
+    except (ValueError, RecursionError):
+        error.body_note = "Invalid or oversized error response."
+    except (OSError, HTTPException):
+        error.body_note = "Could not finish reading the error response."
 
 
 def fetch(url: str, limit: int, allowed_host: str, *, content_type: str | tuple[str, ...] | None = None,
@@ -298,7 +339,7 @@ def fetch(url: str, limit: int, allowed_host: str, *, content_type: str | tuple[
             if http_errors and res.status != 200:
                 error = HTTPError(url, res.status, "provider HTTP error", res.headers, None)
                 if capture_error_json and 400 <= res.status <= 599:
-                    error.body_json = _error_json(res, secured, allowed_host, limit, timeout, read_seconds, cookie_header, target.query)
+                    _capture_error(error, res, secured, allowed_host, limit, timeout, read_seconds, cookie_header, target.query)
                 raise error
             if res.status != 200:
                 raise ProviderResponseError(f"{allowed_host}: HTTP {res.status}")

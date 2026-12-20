@@ -7,12 +7,18 @@ import signal
 import sys
 from threading import Event
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Protocol
 from urllib.error import HTTPError
 
 from . import network
 
-request_observer: ContextVar[Callable | None] = ContextVar("connector_request_observer", default=None)
+
+class RequestObserver(Protocol):
+    def request(self, url: str, host: str, seconds: float): ...
+    def api_error(self, error: HTTPError): ...
+
+
+request_observer: ContextVar[RequestObserver | None] = ContextVar("connector_request_observer", default=None)
 
 _WORKER = [sys.executable, "-P", "-m", "docsrc.acquisition.provider_read"]
 # One ASCII JSON line (including escaped, redacted error JSON and the
@@ -54,7 +60,7 @@ class ProviderReads:
         if seconds <= 0 or self.cancelled.is_set():
             raise TimeoutError("provider read cancelled")
         if observe := request_observer.get():
-            with observe(request["url"], request["allowed_host"], seconds):
+            with observe.request(request["url"], request["allowed_host"], seconds):
                 return self._read(request, seconds)
         return self._read(request, seconds)
 
@@ -93,6 +99,8 @@ def _response(output: bytes, url: str, limit: int) -> bytes | tuple[str, bytes]:
     if kind == "http":
         error = HTTPError(url, meta["code"], "provider HTTP error", meta["headers"], None)
         error.body_json = meta["body_json"]
+        error.body_text = meta.get("body_text")
+        error.body_note = meta.get("body_note")
         raise error
     if kind == "redirect":
         raise network.Redirect(meta["location"])
@@ -122,6 +130,7 @@ def main() -> None:
     except HTTPError as error:
         headers = error.headers or {}
         meta = {"kind": "http", "code": error.code, "body_json": getattr(error, "body_json", None),
+                "body_text": getattr(error, "body_text", None), "body_note": getattr(error, "body_note", None),
                 "headers": {key: headers[key] for key in _HEADERS if key in headers}}
     except network.Redirect as error:
         meta = {"kind": "redirect", "location": error.location}

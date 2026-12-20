@@ -1219,13 +1219,23 @@ function archiveErrorInfo(kind,source){
   const job=source.archive;
   return job?.last_error?{...job.last_error,kind,scope:"archive",state:job.status,author_url:source.author_url}:null;
 }
+function providerErrorMessage(record){
+  if(record.body_text)return record.body_text;
+  if(!record.body_json)return "";
+  let data;
+  try{data=JSON.parse(record.body_json);}catch{return "";}
+  const candidates=[data?.message,data?.error?.message,data?.detail,data?.error?.detail,data?.reason,
+    data?.description,data?.errors?.[0]?.message,data?.error,data?.errors?.[0],data];
+  return candidates.find(value=>typeof value==="string"&&value.trim()&&value!=="[redacted]")||"";
+}
 function connectorFailureDialog(error,record){
   const dialog=append(document.body,"dialog","");dialog.className="dashboard-dialog-wide";
   const archival=error?.scope==="archive"||record?.lane==="archive";
-  const title=record?"HTTP "+record.status+" response details":archival?"Historical archival error details":"Polling error details";
+  const title=record?.api_status?"FxTwitter API "+record.api_status+" response details":
+    record?"HTTP "+record.status+" response details":archival?"Historical archival error details":"Polling error details";
   const time=record?.at||error?.at;
   const source=connectorErrorSource(error)||record?.source||record?.host;
-  const step=({preparation:"Preparing archive step",request:"Provider request",processing:"Processing response",
+  const step=error?.step||({preparation:archival?"Preparing archive step":"Preparing poll",request:"Provider request",processing:"Processing response",
     credentials:"Reading the local subscriber session",discovery:"Discovery",admission:"Admission"})[error?.phase];
   const stoppedLocally=error?.phase==="credentials"||error?.code==="substack_archive_checkpoint_incompatible";
   dialog.setAttribute("aria-label",title);
@@ -1236,9 +1246,13 @@ function connectorFailureDialog(error,record){
     ...(time?[["Time",dateStamp(time)]]:[]),
     ...(archival&&error?.state?[["Archive status",humanLabel(error.state)]]:[]),
     ...(step?[["Step",step]]:[]),
-    ...(error?.code?[["Error",connectorDiagnostic(error.code,error.detail)]]:[]),
-    ...(!record?[["HTTP response",stoppedLocally?"No request was sent":"Unavailable for this failure"]]:[])]);
+    ...(error?.page?[["Poll page",String(error.page)]]:[]),
+    ...(error?.code||error?.detail?[["Error",error.code?connectorDiagnostic(error.code,error.detail):error.detail]]:[]),
+    ...(error?.retry_at?[["Retry eligible",dateStamp(error.retry_at)]]:[]),
+    ...(!record?[["HTTP response",stoppedLocally?"No request was sent":error?.response_id?
+      "Details expired or unavailable.":"Unavailable for this failure"]]:[])]);
   if(record)detailList(dialog,[["Request","GET "+(record.host||"")+(record.endpoint||"")],
+    ...(record.api_status?[["HTTP status",String(record.http_status)],["FxTwitter API status",String(record.api_status)]]:[]),
     ...(record.sort!==undefined?[["Sort",record.sort]]:[]),
     ...(record.continuation!==undefined?[["Page",record.continuation?"Continuation":"First page"]]:[]),
     ...(record.offset!==undefined?[["Offset",record.offset]]:[]),
@@ -1250,12 +1264,17 @@ function connectorFailureDialog(error,record){
     ...(record.retry_after_at?[["Retry after",dateStamp(record.retry_after_at)]]:[]),
     ...(record.cloudflare_ray?[["Cloudflare Ray ID",record.cloudflare_ray]]:[])]);
   if(record){
-    append(dialog,"h4","Response body");
+    const message=providerErrorMessage(record);
+    if(message){
+      append(dialog,"h4","Provider message");
+      append(dialog,"p",message).className="connector-provider-message";
+    }
     if(record.body_json){
+      append(dialog,"h4","Response body");
       const body=append(dialog,"pre","");body.className="connector-response-body";body.tabIndex=0;
       body.setAttribute("aria-label","JSON response body");
       append(body,"code",record.body_json);
-    }else quietText(dialog,"No JSON response body was recorded.");
+    }else if(!message)quietText(dialog,record.body_note||"No error message was recorded for this response.");
   }
   dialog.addEventListener("close",()=>dialog.remove(),{once:true});showDashboardDialog(dialog);
 }
@@ -1270,7 +1289,8 @@ function httpFailuresPanel(panel,records,archiveErrors){
   entries.sort(([a,ae],[b,be])=>(b?.at||be?.at||"").localeCompare(a?.at||ae?.at||""));
   tableRows(group,"Connector errors",["When","Connector","Source","Operation","Error"],entries.map(([record,archiveError])=>{
     const time=record?.at||archiveError?.at;
-    const message=record?"HTTP "+record.status:connectorDiagnostic(archiveError.code,archiveError.detail);
+    const message=record?.api_status?"FxTwitter API "+record.api_status:
+      record?"HTTP "+record.status:connectorDiagnostic(archiveError.code,archiveError.detail);
     const action=connectorFailureLine(document.createDocumentFragment(),message,
       archiveError?{...archiveError,scope:"archive"}:null,record);
     return [time?dateStamp(time):null,connectorProviderName(record?.kind||archiveError.kind),
@@ -3229,6 +3249,7 @@ function connectorWindowStats(parent,source,key){
   if(pollDetails.length)connectorFacts(content,pollDetails);
 }
 function connectorDiagnostic(code,detail){
+  if(detail?.startsWith("FxTwitter API "))return detail;
   const message=connectorError(code);
   if(!detail||message.toLowerCase().includes(detail.toLowerCase()))return message;
   if(code?.startsWith("network_")||code?.startsWith("substack_")||code==="invalid_or_incomplete_provider_result")return detail;
@@ -3498,12 +3519,16 @@ function livePollView(item,run,history=false){
   const counts=run.counts||intake?.counts||{};
   const completed=Object.entries(counts).reduce((n,[k,v])=>n+(k==="replayed"||k==="deferred"&&run.outcome!=="complete"?0:v),0);
   const rows=[];
-  function row(key,at,label,detail,tone="good",progress=null){rows.push({key,at,label,detail,tone,progress});}
+  function row(key,at,label,detail,tone="good",progress=null,error=null){
+    rows.push({key,at,label,detail,tone,progress,error:error&&{kind,author_url:run.source,at,page:run.page,
+      scope:archive?"archive":"poll",state:run.archive_status,...error}});
+  }
   const origin=archive?"Archive":run.origin==="manual"?"Manual":"Scheduled";
   const context=[origin,run.page?"Page "+run.page:""].filter(Boolean).join(" · ");
   let state=archive?"Preparing archive":"Discovering",tone="info";
   const checking=run.code?.startsWith("scheduler_");
-  const duration=run.finished_at?livePollDuration(Math.max(0,Date.parse(run.finished_at)-Date.parse(run.started_at)))+" total":
+  const duration=run.restart?"Last update "+shortDate(run.updated_at):
+    run.finished_at?livePollDuration(Math.max(0,Date.parse(run.finished_at)-Date.parse(run.started_at)))+" total":
     pollDelay(Math.max(0,now-Date.parse(run.started_at)))+" elapsed";
   row("start",run.started_at,archive?"Archive step":checking?"Scheduler check":run.outcome==="deferred"?"Poll requested":"Poll started",
       [history?context:"",page?.resumed?"Resuming a retained batch":"",duration].filter(Boolean).join(" · "));
@@ -3511,8 +3536,13 @@ function livePollView(item,run,history=false){
     if(step.host){
       const operation=({timeline:"Timeline",thread:"Thread",media:"Media",article:"Article",listing:"Archive listing",
         feed:"Feed",records:"Records",search:"Search",posts:"Posts",comments:"Comments",parents:"Parent post"})[step.phase]||"Provider";
-      const suffix=step.number>1?" · Request "+step.number+
-        (step.failed?" · "+step.failed+" earlier failed"+(step.last_failure?" ("+step.last_failure+")":""):""):"";
+      const suffix=step.number>1?" · Request "+step.number:"";
+      if(step.failed){
+        const previous=step.last_failure||"Request failed";
+        row(step.phase+"-previous",step.last_failed_at||step.at,"Earlier attempts",
+          step.failed+" failed · Latest "+previous,"warn",null,
+          {step:operation+" request",detail:previous,response_id:step.last_response_id});
+      }
       const pending=!step.ended_at&&!run.outcome;
       const elapsed=Math.max(0,now-Date.parse(step.at));
       const remaining=step.seconds*1000-elapsed;
@@ -3521,10 +3551,15 @@ function livePollView(item,run,history=false){
         state="Fetching "+operation.toLowerCase();
         detail+=" · "+pollDelay(elapsed)+" elapsed · "+(remaining>0?"Timeout in "+pollDelay(remaining):"Awaiting timeout result");
       }
-      row(step.phase,step.at,operation+" request",detail,pending?"info":step.ended_at&&!step.failed?"good":"warn");
+      if(!step.ended_at&&run.restart)detail+=" · No response recorded";
+      row(step.phase,step.at,operation+" request",detail,pending?"info":step.ended_at?"good":"warn");
       if(step.ended_at){
-        row(step.phase+"-result",step.ended_at,step.status?"HTTP "+step.status:step.redirected?"Redirect":"Request failed",
-            [step.error,livePollDuration(step.duration_ms)].filter(Boolean).join(" · "),step.status===200||step.redirected?"good":"danger");
+        const failed=step.api_status||(!step.redirected&&step.status!==200);
+        const reason=step.api_status?"FxTwitter API "+step.api_status+" inside HTTP 200":
+          step.status?"HTTP "+step.status:step.error||"Request failed";
+        row(step.phase+"-result",step.ended_at,failed?"Request failed":step.redirected?"Redirect":"HTTP 200",
+            (failed?reason+" · ":"")+livePollDuration(step.duration_ms),failed?"danger":"good",null,
+            failed?{step:operation+" request",detail:reason,response_id:step.response_id}:null);
         if(!page&&!archive)state="Reading response";
       }
     }else if(step===page){
@@ -3537,13 +3572,15 @@ function livePollView(item,run,history=false){
       row("classifier",step.at,busy?"Classifying":"Classifier",
         [busy?step.pending+" in progress":"",step.assessed?step.assessed+" assessed":"",
           step.failed?step.failed+" failed":"",step.pending&&run.outcome?"Interrupted":""].filter(Boolean).join(" · "),
-        busy?"info":step.failed||step.pending?"warn":"good");
+        busy?"info":step.failed||step.pending?"warn":"good",null,
+        step.failed?{step:"Classification",detail:step.failed+" failed during classification."}:null);
       if(busy)state="Classifying";
     }else if(step===intake){
       const active=!run.outcome;
       state=step.action?(({save:"Saving",stage:"Staging",delivery:"Forwarding",filter:"Filtering"})[step.action]||"Processing")+
         " item "+step.index:"Processing";
-      row("intake",step.at,active?"Processing":"Intake",pollCounts(counts),active?"info":run.retained?"warn":"good",
+      row("intake",step.at,active?"Processing":"Intake",run.restart?[pollCounts(counts),state].filter(Boolean).join(" · "):
+        pollCounts(counts),active?"info":run.retained||run.restart?"warn":"good",
         {count:completed,total:page.total});
     }else if(step.phase==="archive_render"){
       state="Preparing document";
@@ -3568,7 +3605,8 @@ function livePollView(item,run,history=false){
   }else if(run.outcome==="failed"){
     state=run.retained?"Intake blocked":archive?"Archive error":checking?"Scheduler error":"Poll failed";tone="danger";
     const reason=run.detail&&run.code==="admission_blocked"?run.detail:connectorDiagnostic(run.code,run.detail);
-    row("error",ended,intake?.index?"Item "+intake.index+" blocked":state,reason,"danger");
+    row("error",ended,intake?.index?"Item "+intake.index+" blocked":state,reason,"danger",null,
+      {phase:run.phase,code:run.code,detail:run.detail,response_id:run.response_id,retry_at:enabled&&run.due_at});
     const pending=page?Math.max(0,page.total-completed):null;
     const retained=run.retained?(pending==null?"Batch retained":pending+" pending · Batch retained"):"";
     const retry=run.due_at&&enabled;
@@ -3583,7 +3621,11 @@ function livePollView(item,run,history=false){
          Date.parse(run.due_at)>now?"Eligible "+pollDue(run.due_at,now):""].filter(Boolean).join(" · "),"warn");
   }else if(run.outcome==="interrupted"){
     state="Interrupted";tone="warn";
-    row("end",ended,state,"The operation ended without a confirmed result.","warn");
+    const checkpoint=({discovery:"During discovery",archive_prepare:"Preparing archive",archive_process:"Updating archive",
+      archive_request:"Preparing archive request"})[steps.at(-1)?.phase];
+    const detail=run.restart?[checkpoint,"No final result was recorded before restart."].filter(Boolean).join(" · "):
+      "The operation ended without a confirmed result.";
+    row("end",ended,state,detail,"warn",null,{detail,step:"Last checkpoint"});
   }
   return {source,context,state,tone,rows};
 }
@@ -3597,6 +3639,8 @@ function liveSchedulerText(item,active,stale){
     health?.last_completed_check?"Checked "+pollTime(health.last_completed_check):"Starting";
   if(active)return check;
   if(!item.enabled)return "Automatic polling paused";
+  if(Date.parse(item.lease_until)>now&&item.live_polls?.some(run=>run.restart))
+    return "Waiting for the previous poll lease to expire "+pollDue(item.lease_until,now);
   const wait=(label,at)=>label+" · "+pollDue(at,now);
   if(item.scheduler_error)return wait(connectorError(item.scheduler_error.code)+" Scheduler retry",item.scheduler_error.retry_at);
   if(Date.parse(item.provider_pause_until)>now)return wait("Provider rate limit ends",item.provider_pause_until);
@@ -3614,8 +3658,22 @@ function liveSchedulerText(item,active,stale){
 function pollText(el,value){
   if(el.textContent!==value)el.textContent=value;
 }
+function pollDetail(element,text,error){
+  if(!error){
+    if(element.dataset.failure){delete element.dataset.failure;element.replaceChildren();}
+    pollText(element,text);
+    return;
+  }
+  const key=JSON.stringify(error);
+  if(element.dataset.failure!==key){
+    element.replaceChildren();
+    connectorFailureLine(element,text,error);
+    element.dataset.failure=key;
+  }else pollText(element.firstElementChild,text);
+}
 function renderPollSteps(list,rows){
   const existing=new Map([...list.children].map(node=>[node.dataset.step,node]));
+  let index=0;
   for(const step of rows){
     let line=existing.get(step.key);
     if(!line){
@@ -3625,12 +3683,14 @@ function renderPollSteps(list,rows){
       const body=append(line,"div","");append(body,"span","");
     }
     existing.delete(step.key);
+    if(list.children[index]!==line)list.insertBefore(line,list.children[index]);
+    index++;
     const [mark,time,label,body]=line.children;
     if(line.dataset.tone!==step.tone)line.dataset.tone=step.tone;
     pollText(mark,({good:"✓",info:"●",warn:"◷",danger:"!"})[step.tone]);
     if(time.dateTime!==step.at){time.dateTime=step.at;pollText(time,pollTime(step.at));}
     pollText(label,step.label);
-    pollText(body.lastElementChild,step.detail);
+    pollDetail(body.lastElementChild,step.detail,step.error);
     const bar=body.querySelector(".meter");
     if(step.progress){
       const {count,total}=step.progress;
@@ -3694,7 +3754,11 @@ function syncLivePollCard(card,item){
   for(const entry of entries.values())entry.remove();
   const warning=stale||connectorScheduler?.delayed||connectorScheduler?.error_code;
   health.classList.toggle("warning-text",!!warning);
-  pollText(health.lastElementChild,liveSchedulerText(item,active.length,stale));
+  const schedulerError=connectorScheduler?.error_code?
+    {code:connectorScheduler.error_code,at:connectorScheduler.last_check}:
+    !active.length&&item.enabled&&!connectorScheduler?.delayed?item.scheduler_error:null;
+  pollDetail(health.lastElementChild,liveSchedulerText(item,active.length,stale),
+    !stale&&schedulerError&&{kind:item.definition.kind,step:"Scheduler check",...schedulerError});
   const history=all.slice(current.length);
   recent.hidden=!history.length;
   const list=recent.lastElementChild;
@@ -3702,7 +3766,11 @@ function syncLivePollCard(card,item){
   history.forEach((run,index)=>{
     const view=livePollView(item,run,true);
     const text=pollTime(run.started_at)+" · "+view.source+" · "+view.state;
-    if(!index)pollText(recent.firstElementChild.lastElementChild,text);
+    if(!index){
+      const interrupted=history.find(entry=>entry.restart);
+      pollText(recent.firstElementChild.lastElementChild,interrupted?
+        "Interrupted before restart · "+shortDate(interrupted.updated_at):text);
+    }
     let record=previous.get(run.id);
     if(!record){
       record=append(list,"details","");record.dataset.run=run.id;

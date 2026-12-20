@@ -1205,21 +1205,23 @@ serve(state,0,authentication="required")
         self.assertEqual(paused["status"],"paused")
         self.assertEqual(self.owner_call("GET","/api/v2/connectors/status")["archive_quotas"][0]["share_percent"],15)
 
-    def test_live_poll_visible_during_request_then_preserves_fast_steps(self):
-        from concurrent.futures import ThreadPoolExecutor
-        from test_connectors import FEED
+    def start_poll_fixture(self, wire, mode=""):
         from test_provider_reads import CHILD
-        # Block the real worker after receiving the GET, before sending
-        # headers. Both status endpoints must remain readable throughout.
-        wire=b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"+FEED
         self.start(launcher=f"""import sys
 from pathlib import Path
 from docsrc.acquisition import provider_read
 from docsrc.server.runtime import serve
-provider_read._WORKER=[sys.executable,"-P","-c",{CHILD!r},sys.argv[1],{wire.hex()!r},"hold"]
+provider_read._WORKER=[sys.executable,"-P","-c",{CHILD!r},sys.argv[1],{wire.hex()!r},{mode!r}]
 serve(Path(sys.argv[1]),0,authentication="required")
 """)
         self.login()
+
+    def test_live_poll_visible_during_request_then_preserves_fast_steps(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from test_connectors import FEED
+        # Block the real worker before sending headers. Both status
+        # endpoints must remain readable throughout.
+        self.start_poll_fixture(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"+FEED,"hold")
         base="/api/v2/collections/reference/connectors"
         item=self.owner_call("POST",base+"/configure",{"definition":{"kind":"rss","initial_mode":"available",
             "settings":{"endpoint":"https://example.org/feed"}}})
@@ -1252,6 +1254,58 @@ serve(Path(sys.argv[1]),0,authentication="required")
         self.assertEqual(steps["intake"]["counts"]["staged"],2)
         self.assertEqual(self.owner_call("GET",base+"/status")["items"][0]["live_polls"],[finished])
         self.assertNotIn("/feed",json.dumps(finished))
+
+        # Kill the entire writer mid-GET. There is no shutdown callback.
+        (self.state/"waiting").unlink()
+        (self.state/"release").unlink()
+        with ThreadPoolExecutor(max_workers=1) as workers:
+            interrupted=workers.submit(self.owner_call,"POST",base+"/"+item["id"]+"/actions",
+                {"action":"poll","revision":item["revision"],"generation":item["generation"]})
+            try:
+                until=time.monotonic()+5
+                while not (self.state/"waiting").exists() and not interrupted.done() and time.monotonic()<until:
+                    time.sleep(.01)
+                self.assertTrue((self.state/"waiting").exists())
+                pending,previous=self.owner_call("GET",base+"/status")["items"][0]["live_polls"]
+                self.assertEqual(previous,finished)
+                self.stop(kill=True)
+            finally:
+                (self.state/"release").touch()
+            self.assertIsNotNone(interrupted.exception(timeout=5))
+        self.start()
+        self.login()
+        recovered,prior=self.owner_call("GET",base+"/status")["items"][0]["live_polls"]
+        self.assertEqual(prior,finished)
+        self.assertEqual(recovered,{**pending,"outcome":"interrupted","restart":True,"finished_at":pending["updated_at"]})
+        self.assertEqual(recovered["steps"][-1]["host"],"example.org")
+        self.assertNotIn("ended_at",recovered["steps"][-1])
+
+    def test_fxtwitter_api_failure_has_one_redacted_record_across_restart(self):
+        self.start_poll_fixture(b'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n'
+            b'{"code":500,"message":"Upstream timeline lookup failed","error":{"token":"private-token"},'
+            b'"results":[{"text":"private post"}],"cursor":"private-cursor"}')
+        base="/api/v2/collections/reference/connectors"
+        item=self.owner_call("POST",base+"/configure",{"definition":{"kind":"twitter",
+            "settings":{"accounts":[{"author_url":"https://x.com/Fixture"}]}}})
+        result=self.owner_call("POST",base+"/"+item["id"]+"/actions",
+            {"action":"poll","revision":item["revision"],"generation":item["generation"]})
+        failed,=result["live_polls"]
+        self.assertEqual(failed["code"],"http_500")
+        response_id=failed["response_id"]
+        self.assertEqual(response_id,result["last_poll_error"]["response_id"])
+        step=failed["steps"][-1]
+        self.assertEqual((step["status"],step["api_status"],step["response_id"]),(200,500,response_id))
+        self.assertNotIn("Upstream timeline",json.dumps(result))
+        self.stop()
+        self.start()
+        self.login()
+        self.assertEqual(self.owner_call("GET",base+"/status")["items"][0]["live_polls"],[failed])
+        record=self.owner_call("GET",base+"/errors/"+response_id)
+        self.assertEqual((record["http_status"],record["api_status"]),(200,500))
+        self.assertEqual(record["endpoint"],"/2/profile/{handle}/statuses")
+        self.assertIn("Upstream timeline lookup failed",record["body_json"])
+        self.assertNotIn("private",json.dumps(record))
+        self.assertEqual(self.owner_call("GET","/api/v2/operations")["operations"]["http_failures"],[record])
 
     def test_connector_channel_url_resolution_runs_on_io_worker(self):
         launcher="""import sys, threading

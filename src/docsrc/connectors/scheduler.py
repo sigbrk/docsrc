@@ -42,7 +42,7 @@ from docsrc.core.models import AcquisitionRequest, AdmissionPolicy, DocumentPack
 from docsrc.core.prepared import encode_packets, encode_request, decode_packet, decode_request
 from docsrc.core.retention import identity_digest, request_revoked, require_no_deletion
 from .base import Discovery, Fetcher, PollContext, PollLimits, PollResult, PollBudgetExceeded, ScheduleDefinition, SourceConnector, scoped_fetch
-from .http_diagnostics import current_http_reference, http_failure, http_failure_cutoff
+from .http_diagnostics import current_http_reference, http_failure, record_http_failure, MAX_ACTIVITY_ERRORS
 from .reddit import RedditSettings, retry_reset_seconds
 from .registry import CONNECTORS, discovery_scope, validate
 from .live import LivePoll, LivePolls, MAX_INSTANCES
@@ -66,7 +66,6 @@ OVERLAP=timedelta(days=1)
 ACTIVITY_SECONDS=300
 ACTIVITY_BUCKETS=86400//ACTIVITY_SECONDS
 ACTIVITY_PER_HOUR=3600//ACTIVITY_SECONDS
-MAX_ACTIVITY_ERRORS=256
 
 
 def _json(value: object) -> str:
@@ -79,12 +78,6 @@ def _poll_counts(value: str) -> dict:
     if not isinstance(stored.get("page"),dict) or "window" not in stored:
         raise IntegrityError("invalid connector accounting")
     return stored
-
-
-def _record_http_failure(accounting, response, now):
-    cutoff=http_failure_cutoff(now)
-    recent=[event for event in accounting.get("http_failures",[]) if event["at"]>cutoff]
-    accounting["http_failures"]=[*recent,response][-MAX_ACTIVITY_ERRORS:]
 
 
 def _stamp(value: datetime) -> str:
@@ -460,6 +453,8 @@ def _poll_error_code(exc: Exception) -> str:
 
 
 def _poll_error_detail(exc: Exception) -> str|None:
+    if getattr(exc,"api_status",None):
+        return f"FxTwitter API {exc.api_status} inside HTTP 200."
     if isinstance(exc,(YouTubeAcquisitionError,SubstackAccessError,StagingCapacityExceeded)):
         return str(exc)  # Fixed locally generated diagnostics, never raw downloader output.
     return failure_detail(exc)[:512] if isinstance(exc,(HTTPError,NetworkFailure,ProviderResponseError,OSError)) else None
@@ -529,7 +524,7 @@ class Scheduler:
                  subscriber_get: Fetcher | None=None, subscriber_archive_get: Fetcher | None=None,
                  live_polls: LivePolls | None=None):
         self.library=library
-        self.live_polls=live_polls or LivePolls()
+        self.live_polls=live_polls or LivePolls(library.db,clock)
         self.db=library.db
         self.registry=registry
         self.get=get
@@ -1842,7 +1837,7 @@ class Scheduler:
                     response=http_failure(error,lease.definition.kind,lease.author_key,"poll",_stamp(now),
                         request_url=url,authenticated=subscriber if lease.definition.kind=="substack" else None)
                     if response:
-                        _record_http_failure(root,response,now)
+                        record_http_failure(root,response,now)
                         error.response_id=response["id"]
                         diagnostic["response_id"]=response["id"]
                     if lease.definition.kind=="twitter" and isinstance(error,HTTPError) and error.code==429:
@@ -1932,7 +1927,8 @@ class Scheduler:
                 self._checkpoint_author(lease,failure=failure,
                     provider_pause=retry_at if lease.definition.kind=="twitter" and code=="rate_limited" else None)
         if lease.live:
-            lease.live.finish("failed",code=code,detail=detail,phase=phase,retained=admitting,due_at=retry_at)
+            lease.live.finish("failed",code=code,detail=detail,phase=phase,retained=admitting,due_at=retry_at,
+                              response_id=getattr(exc,"response_id",None))
         self._apply_pending_configuration(lease.instance_id)
         result=self._view(self._row(lease.instance_id))
         result["error_detail"]=detail
@@ -1941,7 +1937,7 @@ class Scheduler:
     def record_archive_failure(self,instance_id,source_key,job_id,error,response,now):
         accounting=_poll_counts(self._row(instance_id)["counts"])
         if response:
-            _record_http_failure(accounting,response,now)
+            record_http_failure(accounting,response,now)
         _record_activity(accounting,now,archive_errors=1,
                          error={**error,"scope":"archive","author_key":source_key,"job_id":job_id})
         self.db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",(_json(accounting),instance_id))
@@ -1989,7 +1985,7 @@ class Scheduler:
             raise ValueError("source selection requires a watch-list connector")
         lease=self._claim(actor,instance_id,expected_revision,expected_generation,author_key=author_key)
         live=self.live_polls.start(lease.definition.collection,lease.generation,lease.definition.kind,
-            author_key,"manual" if manual else "scheduled",lease.page)
+            author_key,"manual" if manual else "scheduled",lease.page,mutate=mutate)
         lease=replace(lease,live=live)
         try:
             self.library.require_promotion_fence(lease.definition.collection)
@@ -2127,7 +2123,7 @@ class Scheduler:
             else:
                 results.append(result)
         if len(results)<limit and not self.due(limit=1,collections=actor.collections,on_error=failed):
-            historical=yield from self.archives.run_step(actor)
+            historical=yield from self.archives.run_step(actor,mutate=mutate)
             if historical is not None:
                 results.append(historical)
         return failures+results

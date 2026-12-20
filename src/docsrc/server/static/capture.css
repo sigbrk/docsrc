@@ -252,6 +252,8 @@ button.connector-error-control:hover,button.connector-error-control:focus-visibl
 .poll-steps .meter{margin:0 0 5px}
 .poll-steps .meter-heading{margin-bottom:5px}
 .poll-steps .meter-track{height:5px}
+.poll-steps .connector-error-control{max-width:100%;font-size:inherit;line-height:inherit;overflow-wrap:anywhere}
+.connector-provider-message{white-space:pre-wrap;overflow-wrap:anywhere;max-height:10em;overflow:auto}
 .poll-health{margin-top:10px}
 .poll-history{margin-top:12px;font-size:13px}
 .poll-history>summary{border:1px solid var(--border);justify-content:flex-start}
