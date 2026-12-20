@@ -1,5 +1,5 @@
 """Initial unified registry schema; no legacy database is opened."""
-SCHEMA_VERSION = 34
+SCHEMA_VERSION = 35
 SOURCE_RESEARCH_PRIORITY_COLUMN = "research_priority TEXT NOT NULL DEFAULT 'standard' CHECK (research_priority IN ('high','standard','experimental'))"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS installation (
@@ -706,12 +706,15 @@ CREATE TABLE IF NOT EXISTS connector_items (
     UNIQUE(instance_id,request_id)
 );
 CREATE TABLE IF NOT EXISTS connector_batches (
-    instance_id TEXT PRIMARY KEY REFERENCES connector_instances(id),
-    work_id TEXT NOT NULL UNIQUE,
+    instance_id TEXT NOT NULL REFERENCES connector_instances(id),
+    work_id TEXT NOT NULL PRIMARY KEY,
     state TEXT NOT NULL CHECK (state IN ('writing','ready','cleanup')),
     plan TEXT NOT NULL,
     size INTEGER NOT NULL CHECK (size>=0)
 );
+CREATE UNIQUE INDEX IF NOT EXISTS connector_ready_source ON connector_batches(
+    instance_id,coalesce(json_extract(plan,'$.author'),'')
+) WHERE state='ready';
 -- Historical discovery has an independent durable checkpoint per watched
 -- endpoint. The ordinary monitoring lease/batch is never repurposed.
 CREATE TABLE IF NOT EXISTS connector_archives (

@@ -207,6 +207,43 @@ class TwitterHistoryTest(unittest.TestCase):
             self.step(s,seconds=15)
             self.assertEqual(self.calls,["live","live","archive"])
 
+    def test_hung_archive_read_retries_the_same_x_page(self):
+        from docsrc.acquisition.network import fetch
+        from test_provider_reads import transport
+        with open_installation(self.root) as (i,db):
+            s=self.scheduler(Library(i,db))
+            item=self.configure(s)
+            self.action(s,item,"archive_start")
+            s.get=lambda url,size,host:fetch(url,size,host,timeout=.25,read_seconds=.25)
+            with transport(), patch("socket.getaddrinfo",side_effect=AssertionError("unisolated read")):
+                job=self.step(s)
+            self.assertEqual((job["status"],job["pages"]),("running",0))
+            self.assertEqual(job["last_error"]["code"],"network_timeout")
+            failed,=s.live_polls.view("reference",item["generation"])
+            self.assertEqual((failed["origin"],failed["code"],failed["due_at"]),("archive","network_timeout",job["due_at"]))
+            self.assertEqual(job["wait"]["reason"],"archive_retry")
+            s.get=self.get
+            self.assertEqual(self.step(s,seconds=29)["pages"],0)
+            job=self.step(s,seconds=1)
+            self.assertEqual((job["pages"],job["pending"]),(1,1))
+            latest,prior=s.live_polls.view("reference",item["generation"])
+            self.assertEqual(prior,failed)
+            self.assertEqual((latest["outcome"],latest["pages"],latest["pending"]),("complete",1,1))
+            self.assertIsNone(job["last_error"])
+
+    def test_archive_honors_service_unavailable_retry_date(self):
+        from email.utils import format_datetime
+        retry=self.now+timedelta(minutes=12)
+        def offline(url,*_):
+            raise HTTPError(url,503,"unavailable",{"Retry-After":format_datetime(retry,usegmt=True)},None)
+        with open_installation(self.root) as (i,db):
+            s=self.scheduler(Library(i,db))
+            self.action(s,self.configure(s),"archive_start")
+            s.get=offline
+            job=self.step(s)
+            self.assertEqual(job["last_error"]["code"],"http_503")
+            self.assertEqual(job["due_at"],archive.stamp(retry))
+
     def test_wait_status_preserves_a_delayed_retry_during_live_work(self):
         with open_installation(self.root) as (i,db):
             s=self.scheduler(Library(i,db))

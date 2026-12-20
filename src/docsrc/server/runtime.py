@@ -1,6 +1,7 @@
 """One foreground local service holds the installation lock for its lifetime."""
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass,field
 from datetime import datetime,timezone
 from concurrent.futures import Future,ThreadPoolExecutor
@@ -21,8 +22,10 @@ from uuid import uuid4
 
 from docsrc.core.commands import CoreError,Conflict
 from docsrc.acquisition.model_download import model_download_consent
+from docsrc.acquisition.provider_read import ProviderReads
 from docsrc.core.collections import local_installation_actor
-from docsrc.connectors.scheduler import Scheduler,LeaseLost
+from docsrc.connectors.scheduler import Scheduler,LeaseLost,recover_interrupted_polls
+from docsrc.connectors.live import LivePolls
 from docsrc.connectors.http_diagnostics import expire_connector_diagnostics
 from docsrc.core.filesystem import fsync_dir,write_new
 from docsrc.core.installation import open_installation, require_migration_ready
@@ -45,14 +48,20 @@ class WriterDispatch:
     """
     def __init__(self,db=None):
         self.queue=Queue()
-        self.network_queues={lane:Queue() for lane in ("interactive","poll","classification","recurring")}
+        self.network_queues={lane:Queue() for lane in ("interactive","poll","classification","recurring","capture","reply")}
         self.bookkeeping=Queue()
+        # Give every ready continuation a turn even under continuous
+        # dashboard traffic. Short worker bookkeeping still goes first.
+        self.turns=deque([(None,self.queue),*self.network_queues.items()])
         self.guard=Lock()
         self.closed=False
         self.owner=get_ident()
         self.db=db
         self.active={}
-        self.executor=ThreadPoolExecutor(max_workers=len(self.network_queues),thread_name_prefix="docsrc-io")
+        # One spare for an adapter stalled outside the HTTP transport.
+        # Provider GETs are killed and reaped in their own lane.
+        self.draining=None
+        self.executor=ThreadPoolExecutor(max_workers=len(self.network_queues)+1,thread_name_prefix="docsrc-io")
 
     def submit(self,work,*,network=False,lane="interactive"):
         future=Future()
@@ -94,7 +103,14 @@ class WriterDispatch:
                 raise RuntimeError("unexpected I/O suspension")
             if self.db is not None and self.db.in_transaction:
                 raise RuntimeError("cannot suspend an open mutation transaction")
-            self.active[lane]=(steps,reply,self.executor.submit(copy_context().run,pending.work))
+            reads=None
+            context=copy_context()
+            if pending.deadline is not None or lane in ("poll","recurring"):
+                reads=ProviderReads(pending.deadline)
+                future=self.executor.submit(context.run,reads.run,pending.work)
+            else:
+                future=self.executor.submit(context.run,pending.work)
+            self.active[lane]=(steps,reply,future,reads)
         except StopIteration as done:
             reply.set_result(done.value)
         except BaseException as exc:
@@ -112,6 +128,8 @@ class WriterDispatch:
             reply.set_exception(exc)
 
     def run_one(self):
+        if self.draining is not None and self.draining.done():
+            self.draining=None
         try:
             work,reply=self.bookkeeping.get_nowait()
         except Empty:
@@ -119,17 +137,24 @@ class WriterDispatch:
         else:
             self._start(work,reply)
             return True
-        try:
-            work,reply=self.queue.get_nowait()
-        except Empty:
-            pass
-        else:
-            self._start(work,reply)
-            return True
-        for lane,queue in self.network_queues.items():
+        for _ in range(len(self.turns)):
+            lane,queue=self.turns[0]
+            self.turns.rotate(-1)
             active=self.active.get(lane)
             if active is not None:
-                steps,reply,completed=active
+                steps,reply,completed,reads=active
+                if (reads is not None and reads.deadline is not None
+                        and time.monotonic()>=reads.deadline and not completed.done()):
+                    # Always cancel the GET, even while another adapter is
+                    # draining. Let the worker record the failed request and
+                    # reap its child before resuming the writer.
+                    if reads.in_transport.is_set():
+                        reads.cancelled.set()
+                    elif not reads.cancelled.is_set() and self.draining is None:
+                        reads.cancelled.set()
+                        self.draining=completed
+                        completed=Future()
+                        completed.set_exception(TimeoutError("provider read exceeded poll budget"))
                 if completed.done():
                     del self.active[lane]
                     self._advance(steps,reply,lane=lane,completed=completed)
@@ -153,7 +178,9 @@ class WriterDispatch:
                     except Empty:
                         break
                     future.set_exception(Conflict("service stopping"))
-        for steps,reply,_ in self.active.values():
+        for steps,reply,_,reads in self.active.values():
+            if reads is not None:
+                reads.cancelled.set()
             steps.close()
             reply.set_exception(Conflict("service stopping; inspect interrupted operation"))
         self.active.clear()
@@ -194,6 +221,7 @@ class Application:
     semantic_scheduler: object | None = None
     connector_heartbeat: SchedulerHeartbeat=field(default_factory=SchedulerHeartbeat)
     source_profiles: SourceProfileCache=field(default_factory=SourceProfileCache)
+    live_polls: LivePolls=field(default_factory=LivePolls)
 
 
 def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: str | None=None,
@@ -220,7 +248,9 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
             Staging(lib).recover()
         # Only explicitly enabled connectors are due. No new provider work
         # occurs merely because an installation exists.
+        recover_interrupted_polls(db)
         scheduler=Scheduler(lib)
+        scheduler.live_polls.restore()
         # Publish the first connector view after adopting any settled queued
         # edits. A user can act on the revision shown as soon as the UI opens.
         try:
@@ -233,7 +263,7 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
         semantic_scheduler=SemanticScheduler(lib)
         credentials=Credentials(db)
         app=Application(lib,credentials,Sessions(credentials,trusted=authentication=="trusted"),
-                        uuid4().hex,secrets.token_urlsafe(32),authentication,semantic_scheduler)
+                        uuid4().hex,secrets.token_urlsafe(32),authentication,semantic_scheduler,live_polls=scheduler.live_polls)
         descriptor=installation.state/DESCRIPTOR
         socket_path=installation.state/SOCKET
         for path,is_socket in ((descriptor,False),(socket_path,True)):
@@ -274,6 +304,7 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
                     from docsrc.core.transient import maintain
                     try:
                         expire_connector_diagnostics(db,scheduler.clock())
+                        scheduler.live_polls.expire()
                     except sqlite3.Error:
                         pass  # Reads enforce expiry even if maintenance must retry.
                     for row in db.execute("SELECT id FROM collections").fetchall():
@@ -296,22 +327,22 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
                     pass
                 finally:
                     app.connector_heartbeat.finish(failed)
-                try:
-                    yield from acquire_pending_capture_steps(lib)
-                except (CoreError,OSError,ValueError,sqlite3.Error):
-                    pass
 
             with selectors.DefaultSelector() as selector:
                 selector.register(local,selectors.EVENT_READ)
-                next_poll=next_semantic=0.0
-                recurring_job=None
+                next_semantic=0.0
+                # One outstanding job per lane. Browser retrieval can wait
+                # on an unrelated provider without delaying the next poll.
+                jobs={"recurring":recurring,"capture":lambda:acquire_pending_capture_steps(lib)}
+                next_run=dict.fromkeys(jobs,0.0)
+                running={}
                 while not stop:
                     worked=dispatch.run_one()
                     # The existing local CLI command adapter uses process-wide
                     # cwd and output redirection. Do not run it concurrently
                     # with a producer; its committed metadata reads still use
                     # the independent read-snapshot path.
-                    if not dispatch.active:
+                    if not dispatch.active and dispatch.draining is None:
                         for key,_ in selector.select(0 if worked else 0.05):
                             if stop:
                                 break
@@ -321,18 +352,19 @@ def serve(state: Path,port: int=8765, *, lan: str | None=None, authentication: s
                     if stop:
                         break
                     now=time.monotonic()
-                    if recurring_job is not None and recurring_job.done():
-                        try:
-                            recurring_job.result()
-                        except Exception:
-                            app.connector_heartbeat.finish(True)
-                        recurring_job=None
-                        next_poll=now+1
-                    if recurring_job is None and now>=next_poll:
-                        try:
-                            recurring_job=dispatch.submit(recurring,network=True,lane="recurring")
-                        except Conflict:
-                            next_poll=now+1
+                    for lane,work in jobs.items():
+                        job=running.get(lane)
+                        if job is not None:
+                            if job.done():
+                                del running[lane]
+                                if job.exception() is not None and lane=="recurring":
+                                    app.connector_heartbeat.finish(True)
+                                next_run[lane]=now+1
+                        elif now>=next_run[lane]:
+                            try:
+                                running[lane]=dispatch.submit(work,network=True,lane=lane)
+                            except Conflict:
+                                next_run[lane]=now+1
                     if now>=next_semantic:
                         try:
                             semantic_scheduler.tick()

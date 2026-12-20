@@ -120,6 +120,7 @@ class PollContext:
     limits: PollLimits
     fetch: Fetcher
     policy: SourcePolicy | None = None
+    previous_error: str | None = None
 
 
 @dataclass(frozen=True)
@@ -208,7 +209,7 @@ def scoped_fetch(hosts: frozenset[str], get: Fetcher, limit: PollLimits,
 
     def request(url: str, size: int, host: str) -> bytes:
         nonlocal requests, total
-        if host not in hosts or urlsplit(clean_url(url)).hostname != host:
+        if host not in hosts or urlsplit(clean_url(url,provider_request=True)).hostname != host:
             raise ValueError("connector origin not authorized")
         if (time.monotonic() > until or requests >= limit.requests or size <= 0
                 or size > limit.bytes - total):

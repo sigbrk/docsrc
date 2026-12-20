@@ -1205,6 +1205,162 @@ serve(state,0,authentication="required")
         self.assertEqual(paused["status"],"paused")
         self.assertEqual(self.owner_call("GET","/api/v2/connectors/status")["archive_quotas"][0]["share_percent"],15)
 
+    def start_poll_fixture(self, wire, mode=""):
+        from test_provider_reads import CHILD
+        self.start(launcher=f"""import sys
+from pathlib import Path
+from docsrc.acquisition import provider_read
+from docsrc.server.runtime import serve
+provider_read._WORKER=[sys.executable,"-P","-c",{CHILD!r},sys.argv[1],{wire.hex()!r},{mode!r}]
+serve(Path(sys.argv[1]),0,authentication="required")
+""")
+        self.login()
+
+    def test_restart_automatically_resumes_due_poll_before_abandoned_deadline(self):
+        from docsrc.connectors.base import ScheduleDefinition
+        from docsrc.connectors.scheduler import Scheduler
+        from test_connectors import FEED
+        with open_installation(self.state) as (i,db):
+            scheduler=Scheduler(Library(i,db))
+            item=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="rss",initial_mode="available",
+                settings={"endpoint":"https://example.org/feed"}))
+            enabled=scheduler.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+        path="/api/v2/collections/reference/connectors/status"
+        wire=b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"+FEED
+        # Stop normally mid-request, then kill the replacement service while
+        # it is retrying that same window. Neither attempt sees a response.
+        attempts=[]
+        for kill in (False,True):
+            (self.state/"waiting").unlink(missing_ok=True)
+            (self.state/"release").unlink(missing_ok=True)
+            self.start_poll_fixture(wire,"hold")
+            try:
+                until=time.monotonic()+5
+                while not (self.state/"waiting").exists() and time.monotonic()<until:
+                    time.sleep(.02)
+                self.assertTrue((self.state/"waiting").exists())
+                before,=self.owner_call("GET",path)["items"]
+                self.assertEqual(before["live_polls"][0]["origin"],"scheduled")
+                self.assertGreater(before["lease_until"],before["status_at"])
+                attempts.append(before)
+                self.stop(kill=kill)
+            finally:
+                (self.state/"release").touch()
+        # The new service receives only status reads. No resume or manual poll.
+        self.start_poll_fixture(wire)
+        until=time.monotonic()+5
+        while True:
+            after,=self.owner_call("GET",path)["items"]
+            if after["last_success"] or time.monotonic()>=until:
+                break
+            time.sleep(.05)
+        self.assertIsNotNone(after["last_success"],after["lease_until"])
+        for attempt in attempts:
+            self.assertLess(after["last_success"],attempt["lease_until"])
+            self.assertEqual(after["last_completed_end"],attempt["window_end"])
+        self.assertEqual(after["revision"],enabled["revision"])
+        self.assertEqual(after["intake_totals"],{"staged":2})
+        complete,interrupted,stopped=after["live_polls"]
+        self.assertEqual((complete["origin"],complete["outcome"]),("scheduled","complete"))
+        self.assertEqual(stopped["id"],attempts[0]["live_polls"][0]["id"])
+        self.assertEqual(stopped["outcome"],"interrupted")
+        self.assertEqual(interrupted["id"],attempts[1]["live_polls"][0]["id"])
+        self.assertTrue(interrupted["restart"])
+
+    def test_live_poll_visible_during_request_then_preserves_fast_steps(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from test_connectors import FEED
+        # Block the real worker before sending headers. Both status
+        # endpoints must remain readable throughout.
+        self.start_poll_fixture(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"+FEED,"hold")
+        base="/api/v2/collections/reference/connectors"
+        item=self.owner_call("POST",base+"/configure",{"definition":{"kind":"rss","initial_mode":"available",
+            "settings":{"endpoint":"https://example.org/feed"}}})
+        with ThreadPoolExecutor(max_workers=1) as workers:
+            poll=workers.submit(self.owner_call,"POST",base+"/"+item["id"]+"/actions",
+                {"action":"poll","revision":item["revision"],"generation":item["generation"]})
+            try:
+                until=time.monotonic()+5
+                while not (self.state/"waiting").exists() and not poll.done() and time.monotonic()<until:
+                    time.sleep(.01)
+                self.assertTrue((self.state/"waiting").exists())
+                for path in (base,base+"/status"):
+                    current,=self.owner_call("GET",path)["items"][0]["live_polls"]
+                    self.assertEqual(current["origin"],"manual")
+                    self.assertNotIn("outcome",current)
+                    request=current["steps"][-1]
+                    self.assertEqual(request["host"],"example.org")
+                    self.assertGreater(request["seconds"],0)
+                    self.assertNotIn("ended_at",request)
+                self.assertFalse(poll.done())
+            finally:
+                (self.state/"release").touch()
+            finished,=poll.result(timeout=5)["live_polls"]
+        self.assertEqual(finished["id"],current["id"])
+        self.assertEqual(finished["outcome"],"complete")
+        self.assertEqual(finished["counts"]["staged"],2)
+        steps={s["phase"]:s for s in finished["steps"]}
+        self.assertEqual(steps["feed"]["status"],200)
+        self.assertEqual(steps["page"]["total"],2)
+        self.assertEqual(steps["intake"]["counts"]["staged"],2)
+        self.assertEqual(self.owner_call("GET",base+"/status")["items"][0]["live_polls"],[finished])
+        self.assertNotIn("/feed",json.dumps(finished))
+
+        # Kill the entire writer mid-GET. There is no shutdown callback.
+        (self.state/"waiting").unlink()
+        (self.state/"release").unlink()
+        with ThreadPoolExecutor(max_workers=1) as workers:
+            interrupted=workers.submit(self.owner_call,"POST",base+"/"+item["id"]+"/actions",
+                {"action":"poll","revision":item["revision"],"generation":item["generation"]})
+            try:
+                until=time.monotonic()+5
+                while not (self.state/"waiting").exists() and not interrupted.done() and time.monotonic()<until:
+                    time.sleep(.01)
+                self.assertTrue((self.state/"waiting").exists())
+                pending,previous=self.owner_call("GET",base+"/status")["items"][0]["live_polls"]
+                self.assertEqual(previous,finished)
+                self.stop(kill=True)
+            finally:
+                (self.state/"release").touch()
+            self.assertIsNotNone(interrupted.exception(timeout=5))
+        self.start()
+        self.login()
+        paused,=self.owner_call("GET",base+"/status")["items"]
+        self.assertFalse(paused["enabled"])
+        self.assertIsNone(paused["lease_until"])
+        recovered,prior=paused["live_polls"]
+        self.assertEqual(prior,finished)
+        self.assertEqual(recovered,{**pending,"outcome":"interrupted","restart":True,"finished_at":pending["updated_at"]})
+        self.assertEqual(recovered["steps"][-1]["host"],"example.org")
+        self.assertNotIn("ended_at",recovered["steps"][-1])
+
+    def test_fxtwitter_api_failure_has_one_redacted_record_across_restart(self):
+        self.start_poll_fixture(b'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n'
+            b'{"code":500,"message":"Upstream timeline lookup failed","error":{"token":"private-token"},'
+            b'"results":[{"text":"private post"}],"cursor":"private-cursor"}')
+        base="/api/v2/collections/reference/connectors"
+        item=self.owner_call("POST",base+"/configure",{"definition":{"kind":"twitter",
+            "settings":{"accounts":[{"author_url":"https://x.com/Fixture"}]}}})
+        result=self.owner_call("POST",base+"/"+item["id"]+"/actions",
+            {"action":"poll","revision":item["revision"],"generation":item["generation"]})
+        failed,=result["live_polls"]
+        self.assertEqual(failed["code"],"http_500")
+        response_id=failed["response_id"]
+        self.assertEqual(response_id,result["last_poll_error"]["response_id"])
+        step=failed["steps"][-1]
+        self.assertEqual((step["status"],step["api_status"],step["response_id"]),(200,500,response_id))
+        self.assertNotIn("Upstream timeline",json.dumps(result))
+        self.stop()
+        self.start()
+        self.login()
+        self.assertEqual(self.owner_call("GET",base+"/status")["items"][0]["live_polls"],[failed])
+        record=self.owner_call("GET",base+"/errors/"+response_id)
+        self.assertEqual((record["http_status"],record["api_status"]),(200,500))
+        self.assertEqual(record["endpoint"],"/2/profile/{handle}/statuses")
+        self.assertIn("Upstream timeline lookup failed",record["body_json"])
+        self.assertNotIn("private",json.dumps(record))
+        self.assertEqual(self.owner_call("GET","/api/v2/operations")["operations"]["http_failures"],[record])
+
     def test_connector_channel_url_resolution_runs_on_io_worker(self):
         launcher="""import sys, threading
 from pathlib import Path

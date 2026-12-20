@@ -226,6 +226,7 @@ def _quiescent(library: Library, collections: list[str]) -> None:
         ("SELECT 1 FROM semantic_schedules WHERE active_job_id IS NOT NULL", "settle automatic semantic publication before checkpoint"),
         ("SELECT 1 FROM documents WHERE visibility='deleting'", "unfinished source deletion"),
         ("SELECT 1 FROM collection_transfers", "collection transfer state cannot be cloned into a checkpoint"),
+        ("SELECT 1 FROM connector_batches", "unfinished connector batch"),
         ("SELECT 1 FROM connector_runtime WHERE lease_until IS NOT NULL", "unfinished connector lease"),
         ("SELECT 1 FROM consumer_deliveries WHERE state='leased'", "finish or release outstanding consumer leases"),
     ):
@@ -343,6 +344,8 @@ def _registry_check(path: Path, value: dict):
         if any(db.execute("SELECT 1 FROM "+t).fetchone() for t in
                ("service_credentials","consumer_credentials","collection_transfers")):
             raise IntegrityError("checkpoint database contains credentials or active transfer state")
+        if db.execute("SELECT 1 FROM connector_batches").fetchone():
+            raise IntegrityError("checkpoint cannot restore unfinished connector batch inputs")
         owned,private,dirs=_owned(db,value["collections"])
         _validate_private_manifest(value["private_files"],private,value["collections"])
         if dirs!=value["stage_directories"]:

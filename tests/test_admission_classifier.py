@@ -250,6 +250,9 @@ class AdmissionIntegrationTest(unittest.TestCase):
             with patch.object(classifier,"infer",return_value=result(assessment())) as infer:
                 poll=scheduler.poll(LOCAL_OWNER,"reference-fixture")
                 self.assertIsNone(poll["error_code"],poll)
+                run,=scheduler.live_polls.view("reference",poll["generation"])
+                step=next(s for s in run["steps"] if s["phase"]=="classifier")
+                self.assertEqual((step["assessed"],step["pending"],step["failed"]),(1,0,0))
                 wire=infer.call_args.args[2]
                 rubric=next(iter(wire["operator_rubrics"].values()))
                 prompt=rubric["rubric"]
@@ -372,6 +375,228 @@ class AdmissionIntegrationTest(unittest.TestCase):
             self.assertTrue(all(len(d["input_digest"])==64 and len(d["rubric_digest"])==64 for d in decisions))
             self.assertEqual(db.execute("SELECT count(*) FROM admission_runs").fetchone()[0],1)
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
+
+    def test_capacity_prefers_oldest_automatic_filter_before_older_inbox(self):
+        from test_staging import action,command,packet
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            stage=Staging(lib)
+            manual=stage.stage(LOCAL_OWNER,command("manual",packet("manual")))
+            stage.review(LOCAL_OWNER,action("keep",manual,"filter"))
+            inbox=stage.stage(LOCAL_OWNER,command("inbox",packet("inbox")))
+            self.configured(lib)
+            scheduler=self.scheduler(lib,self.adapter(("first","second")))
+            scheduler.configure(LOCAL_OWNER,self.fixture())
+            with patch.object(classifier,"infer",return_value=result(
+                    assessment(0,relevance="irrelevant"),assessment(1,relevance="irrelevant"))):
+                poll=scheduler.poll(LOCAL_OWNER,"reference-fixture")
+            self.assertEqual(poll["acceptance"]["set_aside"],2)
+            first,second=[r[0] for r in db.execute(
+                "SELECT id FROM stage_candidates WHERE state='filtered' AND id<>? ORDER BY created_at,id",
+                (manual.candidate_id,))]
+            stage.configure_limits(LOCAL_OWNER,"reference",max_items=4,max_bytes=1048576)
+            stage.stage(LOCAL_OWNER,command("more",packet("more")))
+            self.assertEqual(stage.show(LOCAL_OWNER,first)["reason_code"],"capacity_evicted")
+            self.assertEqual(stage.show(LOCAL_OWNER,second)["state"],"filtered")
+            # Repeat with only the byte limit binding, after restart.
+            stage.configure_limits(LOCAL_OWNER,"reference",max_items=10,max_bytes=stage.capacity(LOCAL_OWNER)["bytes"])
+        with open_installation(self.state) as (i,db):
+            stage=Staging(Library(i,db))
+            stage.stage(LOCAL_OWNER,command("tiny",packet("tiny","X")))
+            self.assertEqual(stage.show(LOCAL_OWNER,second)["reason_code"],"capacity_evicted")
+            self.assertEqual(stage.show(LOCAL_OWNER,manual.candidate_id)["state"],"filtered")
+            self.assertEqual(stage.show(LOCAL_OWNER,inbox.candidate_id)["state"],"inbox")
+            self.assertEqual(stage.capacity(LOCAL_OWNER)["evicted_count"],2)
+
+    def test_incoming_filter_cannot_displace_inbox_or_block_poll(self):
+        from test_staging import command,packet
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            stage=Staging(lib)
+            stage.configure_limits(LOCAL_OWNER,"reference",max_items=1,max_bytes=1048576)
+            inbox=stage.stage(LOCAL_OWNER,command("inbox",packet("inbox")))
+            self.configured(lib)
+            scheduler=self.scheduler(lib,self.adapter(("irrelevant",)))
+            scheduler.configure(LOCAL_OWNER,self.fixture())
+            with patch.object(classifier,"infer",return_value=result(assessment(0,relevance="irrelevant"))):
+                poll=scheduler.poll(LOCAL_OWNER,"reference-fixture")
+            self.assertIsNone(poll["error_code"])
+            self.assertEqual(stage.show(LOCAL_OWNER,inbox.candidate_id)["state"],"inbox")
+            self.assertEqual(poll["acceptance"]["evicted"],1)
+            self.assertEqual(scheduler.poll(LOCAL_OWNER,"reference-fixture")["counts"],{"replayed":1})
+            self.assertEqual(stage.capacity(LOCAL_OWNER)["evicted_count"],1)
+
+    def _full_twitter_batch(self,lib):
+        from test_twitter_timeline import NOW,node,page
+        self.now=NOW
+        self.configured(lib,batch_size=2)
+        Staging(lib).configure_limits(LOCAL_OWNER,"reference",max_items=2,max_bytes=1048576,overflow="reject")
+        def timeline(*_):
+            return page(node(42,text="New market trends in consumer products."),
+                        node(43,text="Different economic indicators."))
+        scheduler=Scheduler(lib,get=timeline,clock=self.clock)
+        item=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
+            settings={"accounts":[{"author_url":"https://x.com/fixture","include_thread":False,"media":"none"}]}))
+        return scheduler,item
+
+    def test_forward_only_reuses_staged_slot_and_recovers_on_both_sides_of_commit(self):
+        decisions=result(assessment(0,relevance="irrelevant"),assessment(1,archival="ephemeral"))
+        def unavailable(*_):
+            self.fail("a retained batch must not repeat discovery")
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            scheduler,item=self._full_twitter_batch(lib)
+            release=Staging._release_forwarded
+            def interrupt(stage,*args):
+                release(stage,*args)
+                raise CoreError("secret input https://example.org/private")
+            with patch.object(classifier,"infer",return_value=decisions) as infer,patch.object(Staging,"_release_forwarded",interrupt):
+                blocked=scheduler.poll(LOCAL_OWNER,item["id"])
+            self.assertEqual(infer.call_count,1)
+            self.assertEqual(blocked["error_code"],"admission_blocked")
+            self.assertTrue(blocked["pending_batch"])
+            self.assertIsNone(blocked["last_completed_end"])
+            error=blocked["last_poll_error"]
+            self.assertEqual((error["intake_action"],error["item_index"],error["item_total"]),("delivery",2,2))
+            self.assertIn("docsrc.core.transient.admit",error["failure_site"])
+            self.assertNotIn("secret input",scheduler._row(item["id"])["counts"])
+            self.assertEqual(db.execute("SELECT count(*) FROM delivery_events").fetchone()[0],0)
+            self.assertEqual(db.execute("SELECT count(*) FROM delivery_ext_intakes").fetchone()[0],0)
+            self.assertEqual(db.execute("SELECT count(*) FROM stage_candidates WHERE state='inbox' AND retrieval='ready'").fetchone()[0],1)
+            transient.recover(lib,"reference")
+            stage=Staging(lib)
+            usage=stage.capacity(LOCAL_OWNER)
+            self.assertEqual((usage["items"],usage["set_aside_items"]),(2,1))
+            stage.configure_limits(LOCAL_OWNER,"reference",max_items=2,max_bytes=usage["bytes"])
+        self.now+=timedelta(minutes=10)
+        with open_installation(self.state) as (i,db),patch.object(classifier,"infer",side_effect=AssertionError("repeat inference")):
+            lib=Library(i,db)
+            scheduler=Scheduler(lib,get=unavailable,clock=self.clock)
+            previous,=scheduler.live_polls.view("reference",item["generation"])
+            self.assertEqual(previous["failure_site"],error["failure_site"])
+            cleanup=Staging._cleanup
+            def stop_after_commit(stage):
+                if db.execute("SELECT 1 FROM delivery_ext_intakes").fetchone():
+                    raise OSError("interrupted after commit")
+                cleanup(stage)
+            with patch.object(Staging,"_cleanup",stop_after_commit):
+                failed=scheduler.poll(LOCAL_OWNER,item["id"])
+            self.assertTrue(failed["pending_batch"])
+            self.assertEqual(db.execute("SELECT count(*) FROM delivery_waiting").fetchone()[0],1)
+            self.assertEqual(db.execute("SELECT count(*) FROM delivery_ext_intakes").fetchone()[0],1)
+        self.now+=timedelta(minutes=10)
+        with open_installation(self.state) as (i,db),patch.object(classifier,"infer",side_effect=AssertionError("repeat inference")):
+            lib=Library(i,db)
+            scheduler=Scheduler(lib,get=unavailable,clock=self.clock)
+            settled=scheduler.poll(LOCAL_OWNER,item["id"])
+            self.assertIsNone(settled["error_code"])
+            self.assertFalse(settled["pending_batch"])
+            self.assertEqual(settled["last_completed_end"],blocked["window_end"])
+            self.assertEqual(settled["intake_totals"],{"filtered":1,"transient":1})
+            self.assertEqual(db.execute("SELECT count(*) FROM delivery_events").fetchone()[0],1)
+            self.assertEqual(db.execute("SELECT count(*) FROM delivery_waiting").fetchone()[0],1)
+            self.assertEqual(db.execute("SELECT count(*) FROM delivery_ext_intakes").fetchone()[0],1)
+            usage=Staging(lib).capacity(LOCAL_OWNER)
+            self.assertEqual((usage["items"],usage["set_aside_items"],usage["transient_items"]),(2,1,1))
+            self.assertLessEqual(usage["bytes"],usage["max_bytes"])
+            self.assertEqual(usage["evicted_count"],0)
+
+    def test_forward_only_still_requires_physical_space_for_the_copy(self):
+        from docsrc.core.staging import FREE_RESERVE
+        decisions=result(assessment(0,relevance="irrelevant"),assessment(1,archival="ephemeral"))
+        with open_installation(self.state) as (i,db),patch.object(classifier,"infer",return_value=decisions) as infer:
+            lib=Library(i,db)
+            scheduler,item=self._full_twitter_batch(lib)
+            usage=Staging._usage
+            def low_space(stage,collection):
+                data=usage(stage,collection)
+                if db.execute("SELECT 1 FROM stage_candidates WHERE state='inbox' AND retrieval='ready'").fetchone():
+                    data["free_bytes"]=FREE_RESERVE
+                return data
+            with patch.object(Staging,"_usage",low_space):
+                first=scheduler.poll(LOCAL_OWNER,item["id"])
+            self.assertIn("free disk space",first["last_poll_error"]["detail"])
+            self.assertTrue(first["pending_batch"])
+            self.assertIsNone(first["last_completed_end"])
+            self.assertEqual(db.execute("SELECT count(*) FROM delivery_events").fetchone()[0],0)
+            self.assertEqual(len(Staging(lib).list(LOCAL_OWNER)["items"]),1)
+            self.now+=timedelta(minutes=5)
+            done=scheduler.poll(LOCAL_OWNER,item["id"])
+            self.assertEqual(done["intake_totals"],{"filtered":1,"transient":1})
+            self.assertEqual(infer.call_count,1)
+
+    def test_forward_with_review_reclaims_an_automatic_filter_at_capacity(self):
+        partial=assessment(1)
+        partial["archival_value"]={"label":"durable","confidence":.2}
+        decisions=result(assessment(0,relevance="irrelevant"),partial)
+        with open_installation(self.state) as (i,db),patch.object(classifier,"infer",return_value=decisions):
+            lib=Library(i,db)
+            scheduler,item=self._full_twitter_batch(lib)
+            stage=Staging(lib)
+            stage.configure_limits(LOCAL_OWNER,"reference",max_items=2,max_bytes=1048576,overflow="oldest-first")
+            poll=scheduler.poll(LOCAL_OWNER,item["id"])
+            self.assertIsNone(poll["error_code"])
+            self.assertEqual(poll["acceptance"]["evicted"],1)
+            usage=stage.capacity(LOCAL_OWNER)
+            self.assertEqual((usage["items"],usage["inbox_items"],usage["transient_items"]),(2,1,1))
+            retained,=stage.list(LOCAL_OWNER)["items"]
+            self.assertTrue(retained["archival_review_requested"])
+
+    def test_delivery_eviction_rolls_back_with_failed_forward(self):
+        partial=assessment(1)
+        partial["archival_value"]={"label":"durable","confidence":.2}
+        decisions=result(assessment(0,relevance="irrelevant"),partial)
+        with open_installation(self.state) as (i,db),patch.object(classifier,"infer",return_value=decisions) as infer:
+            lib=Library(i,db)
+            scheduler,item=self._full_twitter_batch(lib)
+            stage=Staging(lib)
+            stage.configure_limits(LOCAL_OWNER,"reference",max_items=2,max_bytes=1048576,overflow="oldest-first")
+            evict=Staging._evict
+            def interrupt(staging,collection,victims):
+                evict(staging,collection,victims)
+                if victims:
+                    raise OSError("interrupted before commit")
+            with patch.object(Staging,"_evict",interrupt):
+                failed=scheduler.poll(LOCAL_OWNER,item["id"])
+            self.assertTrue(failed["pending_batch"])
+            transient.recover(lib,"reference")
+            usage=stage.capacity(LOCAL_OWNER)
+            self.assertEqual((usage["set_aside_items"],usage["inbox_items"],usage["evicted_count"]),(1,1,0))
+            self.assertEqual(db.execute("SELECT count(*) FROM delivery_events").fetchone()[0],0)
+            self.now+=timedelta(minutes=5)
+            retry=scheduler.poll(LOCAL_OWNER,item["id"])
+            self.assertIsNone(retry["error_code"])
+            self.assertEqual(infer.call_count,1)
+            self.assertEqual(stage.capacity(LOCAL_OWNER)["evicted_count"],1)
+            self.assertEqual(db.execute("SELECT count(*) FROM delivery_events").fetchone()[0],1)
+
+    def test_forward_with_review_requires_a_separate_slot_and_explains_the_limit(self):
+        partial=assessment(1)
+        partial["archival_value"]={"label":"durable","confidence":.2}
+        decisions=result(assessment(0,relevance="irrelevant"),partial)
+        with open_installation(self.state) as (i,db),patch.object(classifier,"infer",return_value=decisions) as infer:
+            lib=Library(i,db)
+            scheduler,item=self._full_twitter_batch(lib)
+            first=scheduler.poll(LOCAL_OWNER,item["id"])
+            error=first["last_poll_error"]
+            self.assertEqual(error["phase"],"admission")
+            self.assertIn("2 of 2 items",error["detail"])
+            self.assertEqual(first["authors"][0]["last_poll_error"],error)
+            self.assertEqual(first["poll_activity"]["buckets"][-1]["errors"][0]["detail"],error["detail"])
+            latest,=scheduler.live_polls.view("reference",item["generation"])
+            self.assertEqual(latest["detail"],error["detail"])
+            self.assertTrue(latest["retained"])
+            self.assertEqual(db.execute("SELECT count(*) FROM delivery_events").fetchone()[0],0)
+            stage=Staging(lib)
+            stage.configure_limits(LOCAL_OWNER,"reference",max_items=3,max_bytes=1048576)
+            self.now+=timedelta(minutes=5)
+            done=scheduler.poll(LOCAL_OWNER,item["id"])
+            self.assertIsNone(done["error_code"])
+            self.assertEqual(infer.call_count,1)
+            self.assertEqual(stage.capacity(LOCAL_OWNER)["items"],3)
+            retained,=stage.list(LOCAL_OWNER)["items"]
+            self.assertTrue(retained["archival_review_requested"])
+            self.assertTrue(retained["forwarding_approved"])
 
     def test_popup_lookup_finds_classifier_forwarded_tweet_after_payload_cleanup(self):
         from docsrc.core.models import DocumentIdentity

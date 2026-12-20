@@ -8,21 +8,28 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Callable, Any
 
+from docsrc.acquisition.provider_read import ProviderReads
+
 
 @dataclass(frozen=True)
 class IO:
     work: Callable[[],Any]
+    # Only pure, discardable reads can opt into a writer-side timeout.
+    # Timed-out HTTP reads are reaped before reusing the worker.
+    deadline: float | None = None
 
 
-def run_inline(steps):
-    """Drive the same workflow synchronously under offline writer ownership."""
+def run_inline(steps, *, provider_reads: bool = False):
+    """Drive the same workflow for offline or service-routed CLI commands."""
     try:
         pending=next(steps)
         while True:
             if not isinstance(pending,IO):
                 raise TypeError("expected an I/O step")
             try:
-                result=pending.work()
+                # A connected CLI poll owns the service writer for the
+                # command. Its reads must also expire without writer ticks.
+                result=ProviderReads(pending.deadline).run(pending.work) if provider_reads else pending.work()
             except Exception as exc:
                 pending=steps.throw(exc)
             else:

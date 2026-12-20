@@ -11,10 +11,20 @@ from uuid import uuid4
 from docsrc.acquisition.substack import ARCHIVE_QUERY
 
 HTTP_FAILURE_RETENTION = timedelta(hours=24)
+MAX_ACTIVITY_ERRORS = 256
 
 
 def http_failure_cutoff(now):
     return (now - HTTP_FAILURE_RETENTION).astimezone(timezone.utc).isoformat(timespec="microseconds")
+
+
+def record_http_failure(accounting, response, now):
+    # A transport error may also become the poll/archival error. Keep a
+    # single copy of its preview even if the adapter retries or wraps it.
+    cutoff = http_failure_cutoff(now)
+    recent = [event for event in accounting.get("http_failures", [])
+              if event["at"] > cutoff and event["id"] != response["id"]]
+    accounting["http_failures"] = [*recent, response][-MAX_ACTIVITY_ERRORS:]
 
 
 def current_http_reference(error, now):
@@ -46,7 +56,9 @@ def http_failure(error, provider, source_key, lane, at, *, request_url=None, aut
     except ValueError:
         request = urlsplit("")
     source = urlsplit(source_key or "")
-    result = {"id":uuid4().hex, "at":at, "lane":lane, "status":response.code,
+    if not getattr(response, "response_id", None):
+        response.response_id = uuid4().hex
+    result = {"id":response.response_id, "at":at, "lane":lane, "status":response.code,
               "host":request.hostname, "source":source.hostname}
     if provider == "twitter" and re.fullmatch(r"/[A-Za-z0-9_]{1,15}", source.path):
         result["source"] = "@" + source.path[1:]
@@ -58,10 +70,29 @@ def http_failure(error, provider, source_key, lane, at, *, request_url=None, aut
         result["subscriber_request"] = authenticated
     if body_json := getattr(response, "body_json", None):
         result["body_json"] = body_json
+    if note := getattr(response, "body_note", None):
+        result["body_note"] = note
 
     # Paths may contain private article slugs, tokens or opaque cursors.
     # Retain only known route templates and whether a continuation was requested.
-    if provider == "substack":
+    if provider == "twitter" and request.hostname == "api.fxtwitter.com":
+        if getattr(response, "api_status", None):
+            result.update(http_status=200, api_status=response.code)
+        if text := getattr(response, "body_text", None):
+            result["body_text"] = text
+        if re.fullmatch(r"/2/profile/[A-Za-z0-9_]{1,15}/statuses", request.path):
+            result["endpoint"] = "/2/profile/{handle}/statuses"
+            params = request.query.split("&")
+            result["continuation"] = any(pair.startswith("cursor=") for pair in params)
+            result["with_replies"] = "with_replies=true" in params
+            for param in params:
+                if re.fullmatch(r"count=(?:[1-9][0-9]?|100)", param):
+                    result["page_size"] = int(param[6:])
+        elif re.fullmatch(r"/2/thread/[0-9]+", request.path):
+            result["endpoint"] = "/2/thread/{id}"
+        elif re.fullmatch(r"/[A-Za-z0-9_]{1,15}/status/[0-9]+", request.path):
+            result["endpoint"] = "/{handle}/status/{id}"
+    elif provider == "substack":
         if request.path == "/api/v1/archive":
             result["endpoint"] = request.path
             query = ARCHIVE_QUERY.fullmatch(request.query)

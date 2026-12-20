@@ -17,7 +17,7 @@ WatchAccount = TwitterAccount | YouTubeChannel | RSSFeed | RedditAccount
 WatchSettings = TwitterSettings | YouTubeSettings | RSSSettings | RedditSettings
 WATCH_KINDS = frozenset({"twitter", "youtube", "reddit"}) | FEED_KINDS
 X_TIMELINE_RETRY_ERRORS = frozenset({
-    "timeline_pagination_stalled", "invalid_or_incomplete_provider_result", "http_404",
+    "timeline_pagination_stalled", "invalid_or_incomplete_provider_result", "http_400", "http_404",
 })
 
 
@@ -116,20 +116,19 @@ def states(row,config: WatchSettings) -> tuple[dict,str|None]:
     return schedules,selected
 
 
-def schedule_due(config: WatchSettings,accounts: dict,now: datetime,*,pending: str|None=None) -> str:
-    if pending is not None:
-        return accounts[pending]["due_at"]
+def schedule_due(config: WatchSettings,accounts: dict,now: datetime,*,pending: set[str]|frozenset[str]=frozenset()) -> str:
     due=[accounts[member_key(a)]["due_at"] for a in config.accounts if a.enabled]
-    # A paused author has no eligible due date. The scheduler also checks
-    # eligibility rather than allowing this sentinel to trigger work.
+    due.extend(accounts[key]["due_at"] for key in pending)
     return min(due,default=stamp(now+timedelta(days=365)))
 
 
 def choose(config: WatchSettings,accounts: dict,now: datetime,*,manual: bool=False,
-           pending: str|None=None) -> str|None:
-    if pending is not None:
-        return pending
-    candidates=[member_key(a) for a in config.accounts if a.enabled]
+           pending: set[str]|frozenset[str]=frozenset(),paced: bool=False) -> str|None:
+    # Only an explicit, untargeted Run once prefers a retained page
+    # regardless of its retry deadline. Automatic retries compete by due time.
+    if manual and pending:
+        return min(pending,key=lambda key:(accounts[key]["due_at"],key))
+    candidates=pending.union(member_key(a) for a in config.accounts if a.enabled and not paced)
     due=[key for key in candidates if accounts[key]["due_at"]<=stamp(now)]
     if not due:
         return min(candidates,key=lambda k:(accounts[k]["due_at"],k),default=None) if manual else None

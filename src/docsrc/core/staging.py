@@ -44,6 +44,10 @@ OVERFLOW_POLICIES = ("reject", "oldest-first")
 EVICTION_ACTOR = "system-stage-eviction"
 
 
+class StagingCapacityExceeded(CoreError):
+    """Local capacity prevented intake, with an operator-safe explanation."""
+
+
 class AlreadySavedForStaging(Conflict):
     def __init__(self):
         super().__init__("This item is already saved in the Library. You can still forward it.")
@@ -376,46 +380,75 @@ class Staging:
         return self.capacity(actor, collection)
 
     def _capacity_plan(self, collection: str, candidate_id: str, size: int,
-                       new_candidate: bool, *, allow_eviction: bool = True) -> list:
+                       new_candidate: bool, *, allow_eviction: bool = True,
+                       initial_filtered: bool = False) -> list:
         require_collection_writable(self.db,collection)
         usage=self._usage(collection)
-        message="staging capacity exceeded; review or discard existing candidates"
         # The new scratch bytes must fit before we discard anything.
         if usage["free_bytes"] < size+FREE_RESERVE:
-            raise CoreError(message)
+            raise StagingCapacityExceeded("Private staging capacity exceeded. Free disk space on the installation volume.")
         count_needed=max(0,usage["items"]+int(new_candidate)-usage["max_items"]) if new_candidate else 0
         bytes_needed=max(0,usage["bytes"]+size-usage["max_bytes"],
                          usage["installation_bytes"]+size-INSTALLATION_BYTES)
         if not count_needed and not bytes_needed:
             return []
+        if count_needed:
+            reason=f"{usage['items']} of {usage['max_items']} items in use"
+        elif usage["installation_bytes"]+size>INSTALLATION_BYTES:
+            reason="installation storage limit reached"
+        else:
+            reason="collection storage limit reached"
+        message=f"Private staging capacity exceeded ({reason}). Review staged items and retained forwards."
         if not allow_eviction or usage["overflow_policy"]!="oldest-first" or size>usage["max_bytes"]:
-            raise CoreError(message)
-        # Plan the complete eviction before deleting anything. Protect
-        # set-aside, acquiring, uncertain, promoting and pending review items.
+            raise StagingCapacityExceeded(message)
+        victims=self._eviction_plan(collection,candidate_id,count_needed,bytes_needed,
+                                    allow_inbox=not initial_filtered)
+        if victims:
+            return victims
+        if initial_filtered and count_needed<=1 and bytes_needed<=size:
+            # Even the newest filter ranks below the Inbox. Give it a normal
+            # replayable eviction receipt in the same transaction as admission.
+            return [{"id":candidate_id,"state":"filtered","revision":1}]
+        raise StagingCapacityExceeded(message+" Protected candidates cannot be automatically evicted.")
+
+    def _eviction_plan(self, collection: str, candidate_id: str, count_needed: int,
+                       bytes_needed: int, *, allow_inbox: bool) -> list:
+        """Plan automatic filters first, then eligible Inbox items if allowed. Never return a partial plan."""
         victims=[]
         released=0
-        for row in self.db.execute("""SELECT c.*,
+        active=set().union(*self.library.active_stage_classifications.values())
+        for row in self.db.execute("""SELECT c.id,c.revision,c.state,
             (SELECT coalesce(sum(p.byte_size),0) FROM stage_payloads p
              WHERE p.candidate_id=c.id AND p.collection=c.collection AND p.status='owned') AS reclaim_bytes
-            FROM stage_candidates c WHERE c.collection=? AND c.id<>? AND c.state='inbox'
+            FROM stage_candidates c WHERE c.collection=:collection AND c.id<>:candidate
             AND c.retrieval IN ('unacquired','ready','failed')
-            AND NOT EXISTS (SELECT 1 FROM review_requests r WHERE r.collection=c.collection
-                AND r.candidate_id=c.id AND r.status='pending')
+            AND c.id NOT IN (SELECT candidate_id FROM review_requests
+                WHERE collection=:collection AND status='pending')
             AND NOT EXISTS (SELECT 1 FROM delivery_waiting_staged w WHERE w.candidate_id=c.id)
-            ORDER BY c.created_at,c.id""",(collection,candidate_id)):
+            AND ((:allow_inbox AND c.state='inbox') OR (c.state='filtered'
+                AND c.id NOT IN (SELECT candidate_id FROM stage_requests WHERE collection=:collection
+                    AND actor NOT LIKE 'connector-%' AND actor NOT LIKE 'stage-classifier-%')
+                AND c.id NOT IN (SELECT candidate_id FROM review_requests WHERE collection=:collection
+                    AND actor NOT LIKE 'connector-%' AND actor NOT LIKE 'stage-classifier-%')
+                AND NOT EXISTS (SELECT 1 FROM delivery_ext_reviews r
+                    WHERE r.collection=c.collection AND r.candidate_id=c.id)))
+            ORDER BY c.state='inbox',c.created_at,c.id""",
+            {"collection":collection,"candidate":candidate_id,"allow_inbox":allow_inbox}):
+            if row["id"] in active:
+                continue
             victims.append(row)
             released+=row["reclaim_bytes"]
             if len(victims)>=count_needed and released>=bytes_needed:
                 return victims
-        raise CoreError(message+"; protected candidates cannot be automatically evicted")
+        return []
 
     def _evict(self, collection: str, victims: list) -> None:
         """Caller commits eviction intents together with the verified admission."""
         require_collection_writable(self.db,collection)
         for row in victims:
             changed=self.db.execute("""UPDATE stage_candidates SET revision=revision+1
-                WHERE collection=? AND id=? AND state='inbox' AND revision=?""",
-                (collection,row["id"],row["revision"])).rowcount
+                WHERE collection=? AND id=? AND state=? AND revision=?""",
+                (collection,row["id"],row["state"],row["revision"])).rowcount
             if changed!=1:
                 raise Conflict("staging eviction plan changed")
             command=ReviewCommand("evict-"+uuid4().hex,row["id"],row["revision"],"discard")
@@ -425,9 +458,10 @@ class Staging:
 
     def _write_payload(self, collection: str, candidate_id: str, plan: dict,
                        blobs: dict[str, bytes], *, new_candidate: bool = False,
-                       allow_eviction: bool = True) -> tuple[str,list]:
+                       allow_eviction: bool = True, initial_filtered: bool = False) -> tuple[str,list]:
         size = sum(map(len, blobs.values()))
-        victims=self._capacity_plan(collection,candidate_id,size,new_candidate,allow_eviction=allow_eviction)
+        victims=self._capacity_plan(collection,candidate_id,size,new_candidate,
+                                    allow_eviction=allow_eviction,initial_filtered=initial_filtered)
         payload_id = uuid4().hex
         directory = self.root / payload_id
         if os.path.lexists(directory):
@@ -458,6 +492,34 @@ class Staging:
     def _packets(self, row) -> tuple[DocumentPacket, ...]:
         directory, plan = self._payload(row, "prepared_payload")
         return tuple(decode_packet(directory, item) for item in plan["packets"])
+
+    def connector_owned(self, row) -> bool:
+        """An overlapping submission or owner review prevents automatic release."""
+        return row["state"]=="inbox" and not self.db.execute("""SELECT 1 FROM stage_requests WHERE candidate_id=?
+            AND actor NOT LIKE 'connector-%' AND actor NOT LIKE 'stage-classifier-%' UNION ALL SELECT 1 FROM review_requests
+            WHERE candidate_id=? AND actor NOT LIKE 'connector-%' AND actor NOT LIKE 'stage-classifier-%'""",
+            (row["id"],row["id"])).fetchone()
+
+    def _release_forwarded(self, row, actor: Actor, request_id: str) -> None:
+        """Queue cleanup in the transaction publishing a connector's forwarding receipt."""
+        actor.require(row["collection"],save=True)
+        if not self.db.in_transaction or not self.db.execute("""SELECT 1 FROM delivery_ext_intakes
+            WHERE collection=? AND actor=? AND request_id=? AND candidate_id=? AND keep_review=0""",
+            (row["collection"],actor.id,request_id,row["id"])).fetchone():
+            raise IntegrityError("missing forwarding receipt for staged release")
+        command=ReviewCommand("transient-release-"+fingerprint(request_id),row["id"],row["revision"],"discard")
+        args=(actor.id,row["collection"],command.request_id)
+        require_request(self.db,*args)
+        if self._other_request(args,review=True) or not self.connector_owned(row):
+            raise Conflict("candidate changed before forwarding")
+        self.db.execute("INSERT INTO review_requests VALUES (?,?,?,?,?,?,'pending')",
+                        (*args,fingerprint(asdict(command)),row["id"],command.action))
+        changed=self.db.execute("""UPDATE stage_candidates SET revision=revision+1
+            WHERE collection=? AND id=? AND state='inbox' AND retrieval='ready' AND revision=?""",
+            (row["collection"],row["id"],row["revision"])).rowcount
+        if changed!=1:
+            raise Conflict("candidate changed before forwarding")
+        self._release(row,"discarding")
 
     def _cached_images(self, row):
         for payload in self.db.execute("""SELECT id,plan FROM stage_payloads WHERE collection=? AND candidate_id=?
@@ -637,7 +699,8 @@ class Staging:
                                 (*args, binding, command.admission.value, candidate_id))
             return self._receipt(existing, command.request_id)
         candidate_id = uuid4().hex
-        payload_id,victims = self._write_payload(command.collection, candidate_id, plan, blobs, new_candidate=True)
+        payload_id,victims = self._write_payload(command.collection, candidate_id, plan, blobs,
+                                                 new_candidate=True,initial_filtered=initial_filtered)
         now = _now()
         with self.db:
             self.db.execute("UPDATE stage_payloads SET status='owned' WHERE id=? AND status='writing'", (payload_id,))

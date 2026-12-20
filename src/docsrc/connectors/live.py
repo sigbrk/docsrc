@@ -1,0 +1,271 @@
+"""Installation-local poll timelines, independent of durable scheduler state."""
+from __future__ import annotations
+
+from collections import OrderedDict, deque
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import json
+import os
+import sqlite3
+from threading import Lock
+import time
+from typing import Callable
+from urllib.error import HTTPError
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+from docsrc.acquisition.network import Redirect, failure_detail
+from docsrc.acquisition.provider_read import request_observer
+from .http_diagnostics import http_failure, http_failure_cutoff, record_http_failure
+
+MAX_INSTANCES = 100
+
+
+class LivePolls:
+    """A reader can take a snapshot even while the writer is blocked in a save.
+
+    Live and manual work can overlap. Finished runs never evict active ones.
+    Values published under the lock are replaced, never mutated in place.
+    """
+    def __init__(self, db=None, clock=lambda: datetime.now(timezone.utc)):
+        raw = os.getenv("DOCSRC_LIVE_POLL_HISTORY", "8")
+        if not raw.isascii() or not raw.isdecimal() or len(raw) > 3 or not 1 <= int(raw) <= 100:
+            raise ValueError("DOCSRC_LIVE_POLL_HISTORY requires an integer from 1 to 100")
+        self.limit = int(raw)
+        self.db = db
+        self.clock = clock
+        self.loaded = db is None
+        self.lock = Lock()
+        self.active: dict[str, LivePoll] = {}
+        self.history: OrderedDict[tuple[str, str], deque] = OrderedDict()
+
+    def now(self):
+        return self.clock().astimezone(timezone.utc).isoformat(timespec="microseconds")
+
+    def _bounded(self, runs):
+        # A busy backfill can fill the history seconds after a restart. Keep
+        # the newest interrupted run within the cap until it ages out.
+        kept = list(runs[:self.limit])
+        if self.limit > 1 and not any(run.get("restart") for run in kept):
+            interrupted = next((run for run in runs[self.limit:] if run.get("restart")), None)
+            if interrupted:
+                kept[-1] = interrupted
+        return deque(kept, maxlen=self.limit)
+
+    def restore(self):
+        """Run on the installation writer, before accepting requests."""
+        if self.loaded:
+            return
+        cutoff = http_failure_cutoff(self.clock())
+        rows = self.db.execute("""SELECT i.collection,i.generation,json_extract(r.counts,'$.live_polls')
+            FROM connector_instances i JOIN connector_runtime r ON i.id=r.instance_id
+            WHERE json_valid(r.counts) AND json_type(r.counts,'$.live_polls')='array'""").fetchall()
+        for collection, generation, data in rows:
+            key = (collection, generation)
+            saved = json.loads(data)
+            recent = []
+            for run in saved:
+                # An incomplete diagnostic must not block service startup.
+                if not (isinstance(run, dict) and isinstance(run.get("steps"), list)
+                        and all(isinstance(run.get(field), str) for field in ("id", "started_at", "updated_at"))):
+                    continue
+                if "outcome" not in run:
+                    # Never claim the poll ran until the time of the restart.
+                    run = dict(run, outcome="interrupted", restart=True, finished_at=run["updated_at"])
+                if isinstance(run.get("finished_at"), str) and run["finished_at"] > cutoff:
+                    recent.append(run)
+            self.history[key] = self._bounded(recent)
+            if list(self.history[key]) != saved:
+                self.persist(key)
+        self.loaded = True
+
+    def expire(self):
+        cutoff = http_failure_cutoff(self.clock())
+        for key in list(self.history):
+            with self.lock:
+                runs = self.history[key]
+                if not any(run["finished_at"] <= cutoff for run in runs):
+                    continue
+                self.history[key] = deque((run for run in runs if run["finished_at"] > cutoff), maxlen=self.limit)
+            self.persist(key)
+
+    def persist(self, key, response=None):
+        # Only the writer touches SQLite. Never wait for it holding the reader
+        # lock, or commit unrelated work if a caller already has a transaction.
+        if self.db is None or self.db.in_transaction:
+            return
+        runs = self._snapshot(key)
+        where = " WHERE instance_id=(SELECT id FROM connector_instances WHERE collection=? AND generation=?)"
+        try:
+            with self.db:
+                if response:
+                    # Include failed lookups that the adapter handled internally
+                    # (e.g. a recovered thread request or archive fallback).
+                    row = self.db.execute("SELECT counts FROM connector_runtime" + where, key).fetchone()
+                    if row:
+                        accounting = json.loads(row[0])
+                        record_http_failure(accounting, response, self.clock())
+                        accounting["live_polls"] = runs
+                        self.db.execute("UPDATE connector_runtime SET counts=?" + where,
+                                        (json.dumps(accounting, separators=(",", ":")), *key))
+                else:
+                    self.db.execute("UPDATE connector_runtime SET counts=json_set(counts,'$.live_polls',json(?))" + where,
+                                    (json.dumps(runs, separators=(",", ":")), *key))
+        except sqlite3.Error:
+            # Diagnostics must not turn an already committed save into a retry.
+            # The next checkpoint includes the entire bounded snapshot.
+            pass
+
+    def start(self, collection: str, generation: str, kind: str, source: str | None,
+              origin: str, page: int | None = None, *, mutate=lambda work:work()) -> LivePoll:
+        self.restore()
+        run = LivePoll(self, (collection, generation), kind, source, origin, page, mutate)
+        with self.lock:
+            self.active[run.id] = run
+        return run
+
+    def view(self, collection: str, generation: str) -> list[dict]:
+        self.restore()
+        return self._snapshot((collection, generation))
+
+    def _snapshot(self, key):
+        cutoff = http_failure_cutoff(self.clock())
+        with self.lock:
+            return [run.snapshot() for run in self.active.values() if run.key == key] + [
+                run for run in self.history.get(key, ()) if run["finished_at"] > cutoff]
+
+
+class LivePoll:
+    def __init__(self, owner: LivePolls, key: tuple[str, str], kind: str, source: str | None,
+                 origin: str, page: int | None, mutate: Callable):
+        self.owner = owner
+        self.key = key
+        self.id = uuid4().hex
+        self.kind = kind
+        self.mutate = mutate
+        # Never retain a feed path, cursor, query, provider body or request headers.
+        if source and kind in {"rss", "substack"}:
+            source = urlsplit(source).hostname
+        self.info = dict(id=self.id, source=source, origin=origin, page=page, started_at=owner.now())
+        self.steps: dict[str, dict] = {}
+
+    def snapshot(self) -> dict:
+        updated = max((s.get("ended_at", s["at"]) for s in self.steps.values()), default=self.info["started_at"])
+        return {**self.info, "steps": list(self.steps.values()), "updated_at": updated}
+
+    def step(self, name: str, **fields) -> None:
+        # Coalesce item progress and repeated requests of the same kind.
+        # One bounded slot per phase, regardless of the number of items.
+        with self.owner.lock:
+            if self.id not in self.owner.active:
+                return
+            self.steps[name] = dict(phase=name, at=self.owner.now(), **fields)
+        if name != "intake" or fields.get("action") not in (None, "processing"):
+            self.owner.persist(self.key)
+
+    def finish(self, outcome: str, **fields) -> None:
+        with self.owner.lock:
+            if self.owner.active.pop(self.id, None) is None:
+                return
+            history = self.owner.history
+            if self.key not in history:
+                if len(history) >= MAX_INSTANCES:
+                    history.popitem(last=False)
+                history[self.key] = deque(maxlen=self.owner.limit)
+            history.move_to_end(self.key)
+            finished = dict(self.snapshot(), outcome=outcome, finished_at=self.owner.now(), **fields)
+            history[self.key] = self.owner._bounded([finished, *history[self.key]])
+        self.owner.persist(self.key)
+
+    def classification(self, size: int, *, failed: bool | None = None) -> None:
+        last = self.steps.get("classifier", {})
+        self.step("classifier", pending=size if failed is None else 0,
+                  assessed=last.get("assessed", 0)+(size if failed is False else 0),
+                  failed=last.get("failed", 0)+(size if failed else 0))
+
+    def wrap(self, work: Callable) -> Callable:
+        # Install the observer only on the worker for this specific step.
+        # A suspended generator must never leak context to another poll.
+        def observed(*args, **kwargs):
+            token = request_observer.set(self)
+            try:
+                return work(*args, **kwargs)
+            finally:
+                request_observer.reset(token)
+        return observed
+
+    @contextmanager
+    def request(self, url: str, host: str, seconds: float):
+        path = urlsplit(url).path
+        phase = "request"
+        if self.kind == "twitter":
+            phase = ("timeline" if path.endswith("/statuses") else
+                     "media" if host.endswith(".twimg.com") else "thread")
+        elif self.kind == "substack":
+            phase = "article" if path.startswith("/api/v1/posts/") else "listing" if path.endswith("/archive") else "feed"
+        elif self.kind == "rss" or self.kind == "youtube" and path.endswith("/videos.xml"):
+            phase = "feed"
+        elif self.kind == "reddit":
+            phase = {"/api/posts/search": "posts", "/api/comments/search": "comments",
+                     "/api/posts/ids": "parents"}.get(path, "request")
+        elif self.kind == "pubmed":
+            phase = "search" if path.endswith("/esearch.fcgi") else "records"
+        started = time.monotonic()
+        with self.owner.lock:
+            previous = self.steps.get(phase, {})
+            entry = dict(phase=phase, at=self.owner.now(), host=host, seconds=seconds, number=previous.get("number", 0)+1)
+            if previous:
+                failed = previous.get("status", 0) >= 400 or "api_status" in previous or "error" in previous
+                entry["failed"] = previous.get("failed", 0) + int(failed)
+                if entry["failed"]:
+                    entry["last_response_id"] = previous.get("response_id" if failed else "last_response_id")
+                    entry["last_failed_at"] = previous.get("ended_at" if failed else "last_failed_at")
+                if last := previous.get("error") or previous.get("last_failure"):
+                    entry["last_failure"] = last
+                if previous.get("status", 0) >= 400:
+                    entry["last_failure"] = f'HTTP {previous["status"]}'
+                if "api_status" in previous:
+                    entry["last_failure"] = f'FxTwitter API {previous["api_status"]}'
+            if self.id in self.owner.active:
+                self.steps[phase] = entry
+        self.mutate(lambda: self.owner.persist(self.key))
+        try:
+            yield
+        except HTTPError as exc:
+            response = self._diagnostic(exc)
+            self._response(entry, started, response=response, status=exc.code,
+                           response_id=response["id"] if response else None)
+            raise
+        except Redirect:
+            self._response(entry, started, redirected=True)
+            raise
+        except Exception as exc:
+            detail = failure_detail(exc) if isinstance(exc, (OSError, ValueError)) else "Request failed"
+            self._response(entry, started, error=detail)
+            raise
+        else:
+            self._response(entry, started, status=200)
+
+    def _diagnostic(self, error):
+        return http_failure(error, self.kind, self.info["source"],
+                            "archive" if self.info["origin"] == "archive" else "poll", self.owner.now())
+
+    def api_error(self, error: HTTPError):
+        # The transport succeeded. Annotate that exact request with the
+        # provider's embedded status without inventing a second HTTP call.
+        response = self._diagnostic(error)
+        with self.owner.lock:
+            if self.id not in self.owner.active:
+                return
+            phase = "timeline" if urlsplit(error.url).path.endswith("/statuses") else "thread"
+            if step := self.steps.get(phase):
+                self.steps[phase] = dict(step, api_status=error.code, response_id=response["id"])
+        self.mutate(lambda: self.owner.persist(self.key, response))
+
+    def _response(self, entry: dict, started: float, response=None, **fields) -> None:
+        with self.owner.lock:
+            if self.id not in self.owner.active or self.steps.get(entry["phase"]) is not entry:
+                return
+            self.steps[entry["phase"]] = dict(entry, ended_at=self.owner.now(),
+                duration_ms=round((time.monotonic()-started)*1000), **fields)
+        self.mutate(lambda: self.owner.persist(self.key, response))

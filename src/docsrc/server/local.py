@@ -130,7 +130,7 @@ class LocalHandler(socketserver.BaseRequestHandler):
                     args.inputs.extend(validate_url_list(request["listed_urls"]))
                 elif args.command in {"add", "stage"} and args.from_file:
                     raise CoreError("URL-list inputs must be expanded by the invoking CLI")
-                status=execute(app.library,args)
+                status=execute(app.library,args,live_polls=app.live_polls)
             except SystemExit:
                 status=2
             except (CoreError,ValueError,OSError) as exc:

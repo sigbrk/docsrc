@@ -362,7 +362,7 @@ def parser() -> argparse.ArgumentParser:
     limits.add_argument("--max-items",type=int,required=True)
     limits.add_argument("--max-bytes",type=int,required=True)
     limits.add_argument("--overflow-policy",choices=("reject","oldest-first"),
-                        help="reject new items or evict oldest eligible inbox candidates; omitted preserves the policy")
+                        help="reject new items or evict automatic filters before eligible Inbox items, oldest first in each group")
     for action in ("acquire","refresh","promote","filter","restore","discard"):
         operation = review_actions.add_parser(action)
         operation.add_argument("candidates",nargs="+",help="one candidate ID with --revision, or explicit ID:REVISION pairs")
@@ -829,7 +829,7 @@ def execute_metadata_read(library: Library, args: argparse.Namespace) -> int:
     return 0
 
 
-def execute(library: Library, args: argparse.Namespace) -> int:
+def execute(library: Library, args: argparse.Namespace, *, live_polls=None) -> int:
     installation, db = library.installation,library.db
     if args.command not in {"migrate-legacy", "status", "doctor"}:
         from .core.installation import require_migration_ready
@@ -901,7 +901,7 @@ def execute(library: Library, args: argparse.Namespace) -> int:
         actor = local_collection_actor(db,contextual) if contextual is not None else owner
         from .connectors.scheduler import Scheduler,MAX_CONFIG_BYTES
         from .connectors.base import ScheduleDefinition
-        scheduler=Scheduler(library)
+        scheduler=Scheduler(library,live_polls=live_polls)
         if args.command=="poll":
             items=[scheduler.poll(actor,args.connector_id)] if args.connector_id else scheduler.run_due(actor,limit=10)
             emit({"items":items})
@@ -1427,6 +1427,13 @@ def main(argv: list[str] | None = None) -> int:
                 return execute_metadata_read(Library(installation,db),args)
         try:
             with open_installation(args.installation) as (installation, db):
+                # Only a new offline writer owns abandoned polls. Commands
+                # routed to the running service must leave live leases alone.
+                if args.command=="poll":
+                    from .core.installation import require_migration_ready
+                    from .connectors.scheduler import recover_interrupted_polls
+                    require_migration_ready(installation)
+                    recover_interrupted_polls(db)
                 with model_download_consent(lambda: _approve_model_download(getattr(args, "download_model", False))):
                     return execute(Library(installation,db),args)
         except WriterActive:

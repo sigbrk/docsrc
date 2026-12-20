@@ -862,14 +862,19 @@ def _check_binding(row,entry,policy,reason,revision):
         raise Conflict("frozen classifier decision binding changed")
 
 
-def cancel_pending(db,collection: str,principal: str,now: datetime,*,reason: str="operator_discarded") -> None:
-    """Called when the owner explicitly discards a frozen connector batch."""
-    db.execute("DELETE FROM admission_audit WHERE collection=? AND actor=? AND acted_at IS NULL",(collection,principal))
+def cancel_pending(db,collection: str,principal: str,now: datetime,*,reason: str="operator_discarded",
+                   request_ids: list[str]|None=None) -> None:
+    """A connector principal can own several independently retained pages."""
+    scope="" if request_ids is None else " AND request_id IN (SELECT value FROM json_each(?))"
+    args=(collection,principal) if request_ids is None else (collection,principal,_json(request_ids))
+    db.execute("DELETE FROM admission_audit WHERE collection=? AND actor=? AND acted_at IS NULL"+scope,args)
+    runs="" if request_ids is None else " AND id IN (SELECT run_id FROM admission_decisions WHERE collection=? AND actor=?"+scope+")"
     db.execute("""UPDATE admission_runs SET state='uncertain',finished_at=?,error_code=?
-        WHERE collection=? AND actor=? AND state='running'""",(_stamp(now),reason,collection,principal))
+        WHERE collection=? AND actor=? AND state='running'"""+runs,
+        (_stamp(now),reason,collection,principal,*(args if runs else ())))
     db.execute("""UPDATE admission_decisions SET finished_at=?,effective=?,outcome='review',reason=?
-        WHERE collection=? AND actor=? AND outcome IS NULL""",
-        (_stamp(now),_json(uncertain()),reason,collection,principal))
+        WHERE collection=? AND actor=? AND outcome IS NULL"""+scope,
+        (_stamp(now),_json(uncertain()),reason,*args))
 
 
 def _recent_feedback(db,collection: str,principal: str,author: str,config: ClassifierSettings,now: datetime,source_key: str|None=None) -> list[dict]:
@@ -955,7 +960,7 @@ def _feedback_for_source(examples: list[dict],source: dict) -> list[dict]:
 
 def assess_steps(library,collection: str,principal: str,plan: dict,entries: list[dict],*,
                  load: Callable,fence: Callable,clock: Callable,provider=None,
-                 still_current: Callable[[dict],bool] | None=None):
+                 still_current: Callable[[dict],bool] | None=None,progress: Callable | None=None):
     """Assess a bounded page in sub-batches, replaying durable decisions.
 
     A previously attempted but uncommitted inference is never retried
@@ -1203,6 +1208,8 @@ def assess_steps(library,collection: str,principal: str,plan: dict,entries: list
             for entry,policy,reason,_ in members(batch):
                 _claim(db,collection,principal,entry,policy,reason,revision,config,now,run)
         result=None; judgments=None; error=None
+        if progress:
+            progress(len(batch))
         try:
             result=yield IO(lambda:(provider or infer)(config.model,SYSTEM,wire,
                 max_output_tokens=config.max_output_tokens,output_schema=schema))
@@ -1251,6 +1258,8 @@ def assess_steps(library,collection: str,principal: str,plan: dict,entries: list
             for i,item in enumerate(batch):
                 judgment=judgments[i] if judgments is not None else None
                 finish_group(item,judgment,now,error=error,stale=stale)
+        if progress:
+            progress(len(batch),failed=bool(error))
 
 
 def automatic_delivery(assessment: dict|None) -> bool:
@@ -1263,21 +1272,31 @@ def automatic_delivery(assessment: dict|None) -> bool:
         and effective["relevance"]["label"]=="relevant" and assessment["outcome"] in {"delivery_pending","review"})
 
 
+def record_automatic_delivery(db,actor: Actor,collection: str,request_id: str,versions: list[str],
+                              candidate_id: str|None,keep_review: bool) -> None:
+    bind_delivery_versions(db,collection,actor.id,request_id,versions)
+    db.execute("INSERT INTO delivery_ext_intakes VALUES (?,?,?,?,?)",
+        (collection,actor.id,request_id,candidate_id,int(keep_review)))
+
+
 def admit_automatic_delivery(library,actor: Actor,collection: str,request_id: str,
                             assessment: dict,packets: tuple[DocumentPacket,...],candidate_id: str|None) -> list[str]:
     """Canonical automatic transient intake, with exact audit and custody receipts."""
     from dataclasses import asdict
     from . import transient
     keep_review=assessment["outcome"]=="review"
+    transfer=(candidate_id and actor.id.startswith("connector-") and
+              assessment["outcome"]=="delivery_pending" and len(packets)==1)
     versions=[]
     for packet in packets:
         public=public_assessment(assessment,asdict(packet.metadata),packet.provenance.observed_at.isoformat())
-        admitted=transient.admit(library,actor,collection,packet,public,candidate_id=candidate_id,request_id=request_id)
+        admitted=transient.admit(library,actor,collection,packet,public,candidate_id=candidate_id,
+                                 request_id=request_id,transfer_request=request_id if transfer else None)
         versions.append(admitted["version_id"])
+        if admitted.get("transferred"):
+            return versions
     with library.db:
-        bind_delivery_versions(library.db,collection,actor.id,request_id,versions)
-        library.db.execute("INSERT INTO delivery_ext_intakes VALUES (?,?,?,?,?)",
-            (collection,actor.id,request_id,candidate_id,int(keep_review)))
+        record_automatic_delivery(library.db,actor,collection,request_id,versions,candidate_id,keep_review)
     return versions
 
 

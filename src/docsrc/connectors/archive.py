@@ -9,6 +9,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 import json
+import time
 from math import ceil
 from urllib.error import HTTPError
 from uuid import uuid4
@@ -205,18 +206,27 @@ def live_attempt(db, provider, now, instance_id=None):
             ts.note_request(db,instance_id,now,live=True)
 
 
+def retry_after_seconds(error: Exception, now: datetime) -> int:
+    retry = error.headers.get("Retry-After") if isinstance(error, HTTPError) and error.headers else None
+    if not isinstance(retry, str) or not retry or len(retry) > 128:
+        return 0
+    retry = retry.strip()
+    try:
+        if retry.isascii() and retry.isdecimal():
+            return int(retry)
+        return max(0, ceil((parsedate_to_datetime(retry) - now).total_seconds()))
+    except (ValueError, TypeError, OverflowError):
+        return 0
+
+
 def cooldown(db, provider, now, error):
     if ((provider not in PROVIDERS and provider != "reddit") or
             not isinstance(error, HTTPError) or error.code != 429):
         return
-    delay = 300  # Existing live provider cooldown fallback.
-    retry = error.headers.get("Retry-After") if error.headers else None
-    if retry and len(retry) <= 128:
-        try:
-            seconds = int(retry) if retry.isdecimal() else (parsedate_to_datetime(retry) - now).total_seconds()
-            delay = max(delay, int(seconds))
-        except (ValueError, TypeError, OverflowError):
-            pass
+    delay = max(300, retry_after_seconds(error, now))
+    # This quota is also consulted by live discovery after a restart.
+    if provider == "twitter":
+        delay = min(ts.MAX_RETRY_AFTER_SECONDS, delay)
     if provider == "reddit":
         from .reddit import retry_reset_seconds
         delay = max(delay, retry_reset_seconds(error, now))
@@ -282,10 +292,10 @@ class ArchiveManager:
 
     def live_busy(self, instance_id: str, source_key: str, now: datetime) -> bool:
         return self.db.execute("""SELECT 1 FROM connector_runtime r WHERE r.instance_id=?
-            AND coalesce(json_extract(r.counts,'$.selected_author'),?)=?
-            AND (r.lease_until>? OR EXISTS (SELECT 1 FROM connector_batches b
-                 WHERE b.instance_id=r.instance_id AND b.state IN ('writing','ready')))""",
-            (instance_id,source_key,source_key,stamp(now))).fetchone() is not None
+            AND ((coalesce(json_extract(r.counts,'$.selected_author'),?)=? AND r.lease_until>?)
+                 OR EXISTS (SELECT 1 FROM connector_batches b WHERE b.instance_id=r.instance_id
+                    AND b.state IN ('writing','ready') AND json_extract(b.plan,'$.author')=?))""",
+            (instance_id,source_key,source_key,stamp(now),source_key)).fetchone() is not None
 
     def view(self, instance_id, source_key, wait=None):
         # Status polling must not load or serialize the private checkpoint's
@@ -389,7 +399,7 @@ class ArchiveManager:
                     WHERE instance_id=? AND source_key=?""", (after, now, encoded(state), instance_id, source_key))
         return self.scheduler._view(self.scheduler._row(instance_id))
 
-    def run_step(self, actor):
+    def run_step(self, actor, *, mutate=lambda work:work()):
         if not actor.can_manage_identity or not actor.can_review:
             return None
         # Round robin by oldest last attempted slice, across all collections.
@@ -428,106 +438,121 @@ class ArchiveManager:
             state = json.loads(row["state"])
             scope = row["collection"]
             worker = Actor("archive-" + row["job_id"], frozenset({scope}), can_save=True, can_manage_identity=True)
-            provider_failure=False
-            response=failure=None
-            phase="preparation"
+            live=self.scheduler.live_polls.start(scope,row["generation"],definition.kind,row["source_key"],"archive",mutate=mutate)
             try:
-                self.scheduler._owner(actor, scope)
-                self.library.recover()
-                self.library.require_promotion_fence(scope)
-                adapter = HISTORY_ADAPTERS[definition.kind](self.scheduler, publication, definition, worker)
-                task = adapter.prepare(state)
-                if task is not None:
-                    at=self.clock()
-                    if task.provider_request and not reserve(self.db, definition.kind, at, row["instance_id"]):
-                        state["waiting_for_quota"]=True
-                        with self.db:
-                            self.db.execute("UPDATE connector_archives SET due_at=?,state=? WHERE instance_id=? AND source_key=?",
-                                (quota_view(self.db,definition.kind,at)["available_at"],encoded(state),
-                                 row["instance_id"],row["source_key"]))
-                        continue
-                    # Bounded provider requests or shared producer rendering
-                    # run off the writer; subscriber credentials stay local.
-                    try:
-                        phase="request"
-                        result = yield IO(task.work)
-                    except Exception as error:
-                        provider_failure=task.provider_request
-                        if provider_failure:
-                            cooldown(self.db, definition.kind, self.clock(), error)
-                        raise
+                provider_failure=False
+                response=failure=None
+                phase="preparation"
+                try:
+                    live.step("archive_prepare")
+                    self.scheduler._owner(actor, scope)
+                    self.library.recover()
+                    self.library.require_promotion_fence(scope)
+                    adapter = HISTORY_ADAPTERS[definition.kind](self.scheduler, publication, definition, worker)
+                    task = adapter.prepare(state)
+                    if task is not None:
+                        at=self.clock()
+                        if task.provider_request and not reserve(self.db, definition.kind, at, row["instance_id"]):
+                            state["waiting_for_quota"]=True
+                            available=quota_view(self.db,definition.kind,at)["available_at"]
+                            with self.db:
+                                self.db.execute("UPDATE connector_archives SET due_at=?,state=? WHERE instance_id=? AND source_key=?",
+                                    (available,encoded(state),row["instance_id"],row["source_key"]))
+                            live.finish("deferred",code="archive_quota",due_at=available)
+                            continue
+                        # Bounded provider requests or shared producer rendering
+                        # run off the writer; subscriber credentials stay local.
+                        try:
+                            phase="request"
+                            deadline=time.monotonic()+definition.budget.seconds if task.provider_request else None
+                            live.step("archive_request" if task.provider_request else "archive_render")
+                            result = yield IO(live.wrap(task.work),deadline=deadline)
+                        except Exception as error:
+                            provider_failure=task.provider_request
+                            if provider_failure:
+                                cooldown(self.db, definition.kind, self.clock(), error)
+                            raise
+                        if not self.matches(row):
+                            return None
+                        self.scheduler._owner(actor, scope)
+                        self.library.require_promotion_fence(scope)
+                        phase="processing"
+                        live.step("archive_process")
+                        adapter.accept(state, result)
                     if not self.matches(row):
                         return None
-                    self.scheduler._owner(actor, scope)
-                    self.library.require_promotion_fence(scope)
-                    phase="processing"
-                    adapter.accept(state, result)
-                if not self.matches(row):
-                    return None
-                state.pop("last_error", None)
-                state.pop("waiting_for_quota", None)
-                state.pop("retry_failures",None)
-                status = "completed" if state.get("finished") else "running"
-                due = stamp(self.clock())
-            except Exception as error:
-                if not self.matches(row):
-                    return None
-                from .scheduler import _poll_error_code, _poll_error_detail
-                from docsrc.acquisition.network import NetworkFailure
-                # Local corpus/registry I/O problems require operator repair,
-                # not endless network retries. Never include private paths.
-                local_io=isinstance(error,OSError) and not isinstance(error,(NetworkFailure,HTTPError)) and not provider_failure
-                code = "archive_storage_io" if local_io else _poll_error_code(error)
-                advice = ("Increase the relevant item, response-size or time budget in connector/publication settings, then resume."
-                          if code=="budget_exceeded" else
-                          "Resolve any pending save, deletion, promotion or identity conflict, then resume."
-                          if code in {"conflict","reconciliation_required","admission_blocked"} else
-                          "Archive could not safely continue. Check the source and resume.")
-                instant=self.clock()
-                if code == "substack_cookie_lookup_failed":
-                    phase = "credentials"
-                failure = {"at":stamp(instant), "code":code, "phase":phase,
-                           "detail":_poll_error_detail(error) or (str(error) if isinstance(error, (PollBudgetExceeded, TwitterArchiveError, TimelinePaginationStalled)) else advice)}
-                if provider_failure:
-                    response=http_failure(error,definition.kind,row["source_key"],"archive",stamp(instant))
-                    if response:
-                        failure["response_id"]=response["id"]
-                state["last_error"]=failure
-                state.pop("waiting_for_quota",None)
-                transient = isinstance(error, (NetworkFailure, OSError)) and not isinstance(error, HTTPError) and not local_io
-                transient = transient or isinstance(error, HTTPError) and (error.code in (408,429) or 500 <= error.code <= 599)
-                status = "running" if transient else "paused"
-                # A 429 already supplied a shared retry time. Mark it as
-                # quota-dependent so a later allocation edit wakes the job.
-                # Other transient errors use bounded backoff, not a possibly
-                # week-long live monitoring interval.
-                if provider_failure and isinstance(error,HTTPError) and error.code==429:
-                    state["waiting_for_quota"]=True
-                    due=quota_view(self.db,definition.kind,instant)["available_at"]
-                elif transient:
-                    failures=min(16,state.get("retry_failures",0)+1)
-                    state["retry_failures"]=failures
-                    if definition.kind=="twitter":
-                        pacing=ts.provider_pacing(self.db)
-                        delay=min(pacing.backoff_max_seconds,pacing.backoff_initial_seconds*2**(failures-1))
+                    state.pop("last_error", None)
+                    state.pop("waiting_for_quota", None)
+                    state.pop("retry_failures",None)
+                    status = "completed" if state.get("finished") else "running"
+                    due = stamp(self.clock())
+                except Exception as error:
+                    if not self.matches(row):
+                        return None
+                    from .scheduler import _poll_error_code, _poll_error_detail
+                    from docsrc.acquisition.network import NetworkFailure
+                    # Local corpus/registry I/O problems require operator repair,
+                    # not endless network retries. Never include private paths.
+                    local_io=isinstance(error,OSError) and not isinstance(error,(NetworkFailure,HTTPError)) and not provider_failure
+                    code = "archive_storage_io" if local_io else _poll_error_code(error)
+                    advice = ("Increase the relevant item, response-size or time budget in connector/publication settings, then resume."
+                              if code=="budget_exceeded" else
+                              "Resolve any pending save, deletion, promotion or identity conflict, then resume."
+                              if code in {"conflict","reconciliation_required","admission_blocked"} else
+                              "Archive could not safely continue. Check the source and resume.")
+                    instant=self.clock()
+                    if code == "substack_cookie_lookup_failed":
+                        phase = "credentials"
+                    failure = {"at":stamp(instant), "code":code, "phase":phase,
+                               "detail":_poll_error_detail(error) or (str(error) if isinstance(error, (PollBudgetExceeded, TwitterArchiveError, TimelinePaginationStalled)) else advice)}
+                    if provider_failure:
+                        response=http_failure(error,definition.kind,row["source_key"],"archive",stamp(instant))
+                        if response:
+                            failure["response_id"]=response["id"]
+                    state["last_error"]=failure
+                    state.pop("waiting_for_quota",None)
+                    transient = isinstance(error, (NetworkFailure, OSError)) and not isinstance(error, HTTPError) and not local_io
+                    transient = transient or isinstance(error, HTTPError) and (error.code in (408,429) or 500 <= error.code <= 599)
+                    status = "running" if transient else "paused"
+                    # A 429 already supplied a shared retry time. Mark it as
+                    # quota-dependent so a later allocation edit wakes the job.
+                    # Other transient errors use bounded backoff, not a possibly
+                    # week-long live monitoring interval.
+                    if provider_failure and isinstance(error,HTTPError) and error.code==429:
+                        state["waiting_for_quota"]=True
+                        due=quota_view(self.db,definition.kind,instant)["available_at"]
+                    elif transient:
+                        failures=min(16,state.get("retry_failures",0)+1)
+                        state["retry_failures"]=failures
+                        if definition.kind=="twitter":
+                            pacing=ts.provider_pacing(self.db)
+                            delay=min(pacing.backoff_max_seconds,pacing.backoff_initial_seconds*2**(failures-1))
+                            if isinstance(error,HTTPError) and 500<=error.code<=599:
+                                delay=max(delay,min(ts.MAX_RETRY_AFTER_SECONDS,retry_after_seconds(error,instant)))
+                        else:
+                            # Reuse the existing live retry base and the
+                            # configured polling interval as the retry ceiling.
+                            delay=min(definition.interval_seconds,30*2**(failures-1))
+                        due=stamp(instant+timedelta(seconds=delay))
                     else:
-                        # Reuse the existing live retry base and the
-                        # configured polling interval as the retry ceiling.
-                        delay=min(definition.interval_seconds,30*2**(failures-1))
-                    due=stamp(instant+timedelta(seconds=delay))
-                else:
-                    due=stamp(instant)
-            # A control/configuration change invalidates the entire old step.
-            # Quota reservations remain charged even when results are discarded.
-            if self.matches(row):
-                state["last_step_at"]=stamp(self.clock())
-                with self.db:
-                    if failure:
-                        self.scheduler.record_archive_failure(row["instance_id"],row["source_key"],row["job_id"],failure,response,instant)
-                    self.db.execute("""UPDATE connector_archives SET status=?,due_at=?,state=?
-                        WHERE instance_id=? AND source_key=? AND job_id=? AND revision=?""",
-                        (status, due, encoded(state), row["instance_id"], row["source_key"], row["job_id"], row["revision"]))
-                return self.scheduler._view(self.scheduler._row(row["instance_id"]))
+                        due=stamp(instant)
+                # A control/configuration change invalidates the entire old step.
+                # Quota reservations remain charged even when results are discarded.
+                if self.matches(row):
+                    state["last_step_at"]=stamp(self.clock())
+                    with self.db:
+                        if failure:
+                            self.scheduler.record_archive_failure(row["instance_id"],row["source_key"],row["job_id"],failure,response,instant)
+                        self.db.execute("""UPDATE connector_archives SET status=?,due_at=?,state=?
+                            WHERE instance_id=? AND source_key=? AND job_id=? AND revision=?""",
+                            (status, due, encoded(state), row["instance_id"], row["source_key"], row["job_id"], row["revision"]))
+                    live.finish("failed" if failure else "complete",archive_status=status,
+                                counts=dict(state["counts"]),pending=len(state["pending"]),pages=state["pages"],
+                                due_at=due if status=="running" else None,
+                                **({k:failure.get(k) for k in ("code","phase","detail","response_id")} if failure else {}))
+                    return self.scheduler._view(self.scheduler._row(row["instance_id"]))
+            finally:
+                live.finish("interrupted")
         return None
 
     def matches(self, row):

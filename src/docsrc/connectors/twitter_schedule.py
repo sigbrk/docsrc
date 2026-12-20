@@ -13,6 +13,7 @@ import json
 from math import ceil
 
 from docsrc.acquisition.tweet_timeline import canonical_author
+from docsrc.core.models import fingerprint
 from .base import ScheduleDefinition
 from .twitter import (TwitterAccount,TwitterSettings,DEFAULT_PAGE_GAP_SECONDS,
                       DEFAULT_BACKOFF_INITIAL_SECONDS,DEFAULT_BACKOFF_MAX_SECONDS,POLL_TIERS,PollTier)
@@ -23,6 +24,9 @@ from .watch_schedule import (
     initial_states, states, schedule_due, choose, priority, update_configuration,
     activity_start, update_rate, interval_bounds,
 )
+
+
+MAX_RETRY_AFTER_SECONDS = 7 * 86400
 
 
 @dataclass(frozen=True)
@@ -71,12 +75,21 @@ def provider_health(db) -> dict:
     return json.loads(row["health"]) if row else {"failures":0,"until":None,"sequence":0}
 
 
-def discovery_outcome(db,now: datetime,success: bool) -> dict:
+def discovery_outcome(db,now: datetime,success: bool,author: str) -> dict:
     health=provider_health(db)
-    failures=0 if success else min(16,health["failures"]+1)
     pacing=provider_pacing(db)
-    delay=min(pacing.backoff_max_seconds,pacing.backoff_initial_seconds*2**(failures-1)) if failures else 0
-    return {"at":stamp(now),"sequence":health["sequence"]+1,"failures":failures,
+    # Keep the shared gate independent of one broken account, even when the
+    # same handle is watched in more than one collection. Old observations
+    # cannot corroborate a fresh outage after a long idle period.
+    key=fingerprint(canonical_author(author))
+    failures=0
+    if not success:
+        failures=1
+        if (health.get("last_source") and health["last_source"]!=key
+                and now-datetime.fromisoformat(health["at"])<=timedelta(seconds=max(600,2*pacing.backoff_max_seconds))):
+            failures=min(16,health["failures"]+1)
+    delay=min(pacing.backoff_max_seconds,pacing.backoff_initial_seconds*2**(failures-2)) if failures>=2 else 0
+    return {"at":stamp(now),"sequence":health["sequence"]+1,"failures":failures,"last_source":None if success else key,
             "until":stamp(now+timedelta(seconds=delay)) if delay else None}
 
 
@@ -91,7 +104,7 @@ def provider_timing(db,now: datetime) -> tuple[str,str|None]:
     result=current
     pause=None
     gap=provider_pacing(db).page_gap_seconds
-    for row in db.execute("""SELECT r.counts,r.last_attempt FROM connector_runtime r
+    for row in db.execute("""SELECT r.counts FROM connector_runtime r
         JOIN connector_instances i ON i.id=r.instance_id WHERE json_extract(i.definition,'$.kind')='twitter'"""):
         root=json.loads(row["counts"])
         for value in (root.get("provider_next_at"),root.get("provider_pause_until")):
@@ -100,8 +113,10 @@ def provider_timing(db,now: datetime) -> tuple[str,str|None]:
         until=root.get("provider_pause_until")
         if until and until>current:
             pause=max(pause or until,until)
-        if row["last_attempt"]:
-            result=max(result,stamp(datetime.fromisoformat(row["last_attempt"])+timedelta(seconds=gap)))
+        # Reapply a changed gap to the last real request. Claiming a
+        # retained page for local admission must not consume another slot.
+        if root.get("provider_request_at"):
+            result=max(result,stamp(datetime.fromisoformat(root["provider_request_at"])+timedelta(seconds=gap)))
     shared=db.execute("SELECT pause_until FROM archive_provider_quota WHERE provider='twitter'").fetchone()
     if shared and shared[0] and shared[0]>current:
         pause=max(pause or shared[0],shared[0])
@@ -114,6 +129,7 @@ def note_request(db, instance_id: str, now: datetime, *, live: bool=False) -> No
     """Persist a shared provider pacing reservation in the caller's transaction."""
     row=db.execute("SELECT counts FROM connector_runtime WHERE instance_id=?",(instance_id,)).fetchone()
     root=json.loads(row["counts"])
+    root["provider_request_at"]=stamp(now)
     root["provider_next_at"]=stamp(now+timedelta(seconds=provider_pacing(db).page_gap_seconds))
     if live:
         window=root["window"]

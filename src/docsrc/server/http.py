@@ -642,7 +642,7 @@ class Handler(BaseHTTPRequestHandler):
         if route=="/api/v2/staging/classify-unclassified":
             return "classification"
         if route.startswith("/api/v2/staging/") and route.endswith("/reply-context"):
-            return "recurring"
+            return "reply"
         if route.startswith("/api/v2/connectors/") and route.endswith("/actions"):
             return "poll"
         return "interactive"
@@ -1093,7 +1093,12 @@ class Handler(BaseHTTPRequestHandler):
             value=yield IO(lambda:fetch_followed_post(model.locator))
             self._json(200,value.model_dump(mode="json"))
             return
-        scheduler=Scheduler(lib)
+        scheduler=Scheduler(lib,live_polls=getattr(app,"live_polls",None))
+        def with_live_polls(item):
+            return {**item,"live_polls":scheduler.live_polls.view(collection,item["generation"])}
+
+        def connector_items():
+            return [with_live_polls(item) for item in scheduler.list(actor)]
         if path=="/api/v2/connectors/classifier":
             if post:
                 m=self._model(ClassifierConfigInput)
@@ -1111,7 +1116,7 @@ class Handler(BaseHTTPRequestHandler):
             from docsrc.core.source_directory import source_choices
             from docsrc.connectors import archive
             self._json(200,{"archive_quotas":[archive.quota_view(lib.db,p,scheduler.clock()) for p in sorted(archive.PROVIDERS)],
-                            "items":scheduler.list(actor),"kinds":scheduler.catalogue(),"source_choices":source_choices(lib.db,collection),
+                            "items":connector_items(),"kinds":scheduler.catalogue(),"source_choices":source_choices(lib.db,collection),
                             "classifier":admission_classifier.status(lib,actor,collection),
                             "scheduler":self.app.connector_heartbeat.view()})
             return
@@ -1128,7 +1133,7 @@ class Handler(BaseHTTPRequestHandler):
             from docsrc.core.source_directory import source_choices
             from docsrc.connectors import archive
             self._json(200,{"archive_quotas":[archive.quota_view(lib.db,p,scheduler.clock()) for p in sorted(archive.PROVIDERS)],
-                            "items":scheduler.list(actor),"source_choices":source_choices(lib.db,collection),"scheduler":self.app.connector_heartbeat.view(),
+                            "items":connector_items(),"source_choices":source_choices(lib.db,collection),"scheduler":self.app.connector_heartbeat.view(),
                             "classifier":admission_classifier.status(lib,actor,collection)})
             return
         if path=="/api/v2/connectors/configure" and post:
@@ -1137,7 +1142,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise AuthorizationError("connector destination conflicts with scope")
             definition=m.definition.model_copy(update={"collection":collection})
             result=yield from scheduler.configure_steps(actor,definition,expected_revision=m.revision)
-            self._json(200,result)
+            self._json(200,with_live_polls(result))
             return
         if path=="/api/v2/connectors/twitter/poll-tier" and post:
             m=self._model(PollTierInput)
@@ -1146,7 +1151,7 @@ class Handler(BaseHTTPRequestHandler):
                     generation=m.generation,started_at=m.started_at,expected_tier=m.expected_tier)
             except PollTierConflict as exc:
                 raise HttpError(409,str(exc)) from exc
-            self._json(200,result)
+            self._json(200,with_live_polls(result))
             return
         match=re.fullmatch(r"/api/v2/connectors/([A-Za-z0-9_-][A-Za-z0-9_.:-]{0,127})/actions",path)
         if match and post:
@@ -1156,7 +1161,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("Archive actions require a source and connector generation.")
                 result=scheduler.archives.control(actor,match[1],m.author_url,m.action,m.revision,m.generation,
                                                   m.archive_revision,m.archive_job_id)
-                self._json(200,result)
+                self._json(200,with_live_polls(result))
                 return
             if m.author_url is not None and m.action!="poll":
                 raise ValueError("author selector applies only to poll")
@@ -1186,7 +1191,7 @@ class Handler(BaseHTTPRequestHandler):
                     else:
                         detail="Connector state changed. The connector status will refresh. Try the action again."
                     raise HttpError(409, detail) from exc
-            self._json(200,result)
+            self._json(200,result if m.action=="delete" else with_live_polls(result))
             return
         if path=="/api/v2/navigation-counts":
             pending=self._model(NavigationCountsInput).pending_discards if post else None

@@ -1,0 +1,440 @@
+"""Exercise disposable provider reads with real children and no live network."""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import os
+from pathlib import Path
+import sys
+import tempfile
+from threading import Event
+import time
+import unittest
+from unittest.mock import patch
+from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlsplit
+
+from docsrc.acquisition import network, provider_read
+from docsrc.connectors.base import ScheduleDefinition
+from docsrc.connectors.scheduler import Scheduler
+from docsrc.core.commands import Conflict, LOCAL_OWNER
+from docsrc.core.installation import initialize, open_installation
+from docsrc.core.io_steps import IO
+from docsrc.core.library import Library
+from docsrc.server.runtime import WriterDispatch
+from test_connectors import FEED
+
+HOST = "example.org"
+URL = f"https://{HOST}/feed"
+# Stand in for DNS or a validated public socket inside the worker. Use the
+# real HTTP parser, request/response protocol and process cleanup.
+CHILD = """
+import os, socket, sys, time
+from pathlib import Path
+from docsrc.acquisition import network, provider_read
+def mark():
+    if sys.argv[1]:
+        Path(sys.argv[1], str(os.getpid())).touch()
+def hang(*args, **kwargs):
+    mark()
+    time.sleep(20)
+    raise AssertionError("DNS stub survived the test")
+def connect(*args, **kwargs):
+    global peer
+    client, peer = socket.socketpair()
+    if sys.argv[3] == "hold":
+        root=Path(sys.argv[1])
+        (root/"waiting").touch()
+        end=time.monotonic()+8
+        while not (root/"release").exists() and time.monotonic()<end:
+            time.sleep(.01)
+    peer.sendall(bytes.fromhex(sys.argv[2]))
+    if sys.argv[3] == "hang":
+        mark()
+    else:
+        peer.shutdown(socket.SHUT_WR)
+    return client
+if sys.argv[2]:
+    network.connect_public = connect
+else:
+    socket.getaddrinfo = hang
+provider_read.main()
+if sys.argv[3] == "wire":
+    with Path(sys.argv[1]).open("ab") as output:
+        output.write(peer.recv(65536))
+"""
+
+
+def transport(response=b"", *, markers="", hang=False, wire=None):
+    mode="wire" if wire is not None else "hang" if hang else ""
+    return patch.object(provider_read, "_WORKER", [sys.executable, "-P", "-c", CHILD,
+                                                  str(wire or markers), response.hex(), mode])
+
+
+def drive(dispatch, done):
+    stop = time.monotonic() + 5
+    while not done():
+        if time.monotonic() >= stop:
+            raise AssertionError("writer did not make progress")
+        if not dispatch.run_one():
+            time.sleep(.005)
+
+
+class ProviderReadTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.markers = self.root / "pids"
+        self.markers.mkdir()
+
+    def assert_reaped(self, count):
+        children = list(self.markers.iterdir())
+        self.assertEqual(len(children), count)
+        for child in children:
+            with self.assertRaises(ChildProcessError):
+                os.waitpid(int(child.name), os.WNOHANG)
+
+    def test_recurring_reaps_repeated_stalls_even_with_spare_occupied(self):
+        state = self.root / "state"
+        initialize(state, self.root / "notes")
+        with open_installation(state) as (installation, db):
+            scheduler = Scheduler(Library(installation, db))
+            item = scheduler.configure(LOCAL_OWNER, ScheduleDefinition(
+                kind="rss", initial_mode="available", settings={"endpoint": URL}))
+            scheduler.control(LOCAL_OWNER, item["id"], item["revision"], enabled=True)
+            dispatch = WriterDispatch(db)
+            release = Event()
+
+            def adapter():
+                yield IO(lambda: release.wait(20), deadline=time.monotonic() + 60)
+
+            def poll():
+                return dispatch.submit(lambda: scheduler.run_due_steps(LOCAL_OWNER, mutate=dispatch.mutate),
+                                       network=True, lane="recurring")
+
+            def expire():
+                with patch("docsrc.server.runtime.time") as clock:
+                    clock.monotonic.return_value = time.monotonic() + 601
+                    dispatch.run_one()
+
+            try:
+                stalled = dispatch.submit(adapter, network=True, lane="poll")
+                dispatch.run_one()
+                expire()
+                self.assertIsInstance(stalled.exception(timeout=0), TimeoutError)
+                for attempt in range(1, 5):
+                    response = b"HTTP/1.1 200 OK\r\nContent-Type: " if attempt % 2 == 0 else b""
+                    with transport(response, markers=self.markers, hang=True):
+                        failed = poll()
+                        drive(dispatch, lambda: len(list(self.markers.iterdir())) == attempt)
+                        write = dispatch.submit(lambda: db.execute("SELECT 1").fetchone()[0])
+                        drive(dispatch, write.done)
+                        self.assertEqual(write.result(), 1)
+                        self.assertFalse(failed.done())
+                        expire()
+                        drive(dispatch, failed.done)
+                    result, = failed.result()
+                    self.assertEqual(result["error_code"], "network_timeout")
+                    runs = scheduler.live_polls.view("reference", item["generation"])
+                    self.assertEqual(len(runs), attempt)
+                    self.assertEqual((runs[0]["origin"], runs[0]["outcome"], runs[0]["code"]),
+                                     ("scheduled", "failed", "network_timeout"))
+                    self.assertEqual(sum(b["failed"] for b in result["poll_activity"]["buckets"]), attempt)
+                    row = scheduler._row(item["id"])
+                    self.assertIsNone(row["cursor"])
+                    self.assertIsNone(row["lease_until"])
+                    self.assertEqual(row["failure_count"], attempt)
+                    self.assert_reaped(attempt)
+                    self.assertFalse(dispatch.draining.done())
+                    # Advance to the scheduler's actual retry time.
+                    scheduler.clock = lambda due=row["due_at"]: datetime.fromisoformat(due)
+
+                with transport(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n" + FEED):
+                    healthy = poll()
+                    drive(dispatch, healthy.done)
+                result, = healthy.result()
+                self.assertIsNone(result["error_code"])
+                self.assertEqual(result["counts"], {"replayed": 0, "staged": 2})
+                runs = scheduler.live_polls.view("reference", item["generation"])
+                self.assertEqual([run["outcome"] for run in runs], ["complete"] + ["failed"]*4)
+                self.assertFalse(dispatch.draining.done())
+            finally:
+                release.set()
+                dispatch.close()
+
+    def test_shutdown_reaps_both_poll_lanes_including_untimed_media(self):
+        dispatch = WriterDispatch()
+
+        def step(deadline):
+            yield IO(lambda: network.fetch(URL, 100, HOST), deadline=deadline)
+
+        with transport(markers=self.markers):
+            jobs = [dispatch.submit(lambda: step(None), network=True, lane="poll"),
+                    dispatch.submit(lambda: step(time.monotonic() + 60), network=True, lane="recurring")]
+            try:
+                drive(dispatch, lambda: len(list(self.markers.iterdir())) == 2)
+            finally:
+                start = time.monotonic()
+                dispatch.close()
+            self.assertLess(time.monotonic() - start, 3)
+            self.assertTrue(all(isinstance(job.exception(), Conflict) for job in jobs))
+            self.assert_reaped(2)
+
+    def test_inline_cli_poll_expires_without_a_writer_tick(self):
+        state = self.root / "state"
+        initialize(state, self.root / "notes")
+        def fast_timeout(url, limit, host):
+            return network.fetch(url, limit, host, timeout=.25, read_seconds=.25)
+
+        with open_installation(state) as (installation, db), transport(markers=self.markers):
+            scheduler = Scheduler(Library(installation, db), get=fast_timeout)
+            item = scheduler.configure(LOCAL_OWNER, ScheduleDefinition(
+                kind="rss", initial_mode="available", settings={"endpoint": URL}))
+            with patch("socket.getaddrinfo", side_effect=AssertionError("unisolated read")):
+                failed = scheduler.poll(LOCAL_OWNER, item["id"])
+            self.assertEqual(failed["error_code"], "network_timeout")
+        self.assert_reaped(1)
+        self.assertIsNone(network.isolated_read.get())
+
+    def test_simultaneous_timeouts_cannot_be_swallowed_or_retried_in_place(self):
+        dispatch = WriterDispatch()
+        def enrichment():
+            for _ in range(2):
+                try:
+                    network.fetch(URL, 100, HOST)
+                except TimeoutError:
+                    pass
+            return "partial"
+
+        def step():
+            return (yield IO(enrichment, deadline=time.monotonic() + 60))
+
+        with transport(markers=self.markers):
+            try:
+                jobs = [dispatch.submit(step, network=True, lane=lane) for lane in ("poll", "recurring")]
+                drive(dispatch, lambda: len(list(self.markers.iterdir())) == 2)
+                with patch("docsrc.server.runtime.time") as clock:
+                    clock.monotonic.return_value = time.monotonic() + 61
+                    dispatch.run_one()
+                drive(dispatch, lambda: all(job.done() for job in jobs))
+                self.assertTrue(all(isinstance(job.exception(), TimeoutError) for job in jobs))
+                self.assert_reaped(2)
+                self.assertIsNone(dispatch.draining)
+                self.assertFalse(dispatch.active)
+            finally:
+                dispatch.close()
+
+    def test_http_error_preserves_cooldown_and_redacted_diagnostics(self):
+        response = (b'HTTP/1.1 429 Too Many Requests\r\nRetry-After: 700\r\nX-RateLimit-Reset: 1234\r\n'
+                    b'Content-Type: application/json\r\nSet-Cookie: private\r\n\r\n{"message":"cookie-secret cursor-secret"}')
+        with transport(response), self.assertRaises(HTTPError) as caught:
+            provider_read.ProviderReads(None).run(lambda: network.fetch(
+                URL + "?cursor=cursor-secret", 4096, HOST, http_errors=True, capture_error_json=True,
+                cookie_header="id=cookie-secret"))
+        error = caught.exception
+        self.assertEqual(error.code, 429)
+        self.assertEqual(error.headers["Retry-After"], "700")
+        self.assertEqual(error.headers["X-RateLimit-Reset"], "1234")
+        self.assertNotIn("Set-Cookie", error.headers)
+        self.assertIn("[redacted] [redacted]", error.body_json)
+        self.assertNotIn("secret", error.body_json)
+
+    def test_fxtwitter_requests_on_wire_and_retry_after_failed_continuation(self):
+        # Exercise the real HTTP writer and worker, replacing only the public socket.
+        from docsrc.core.status import connector_http_failure
+        from test_twitter_timeline import page, node
+        now=datetime.now(timezone.utc)
+        published=now-timedelta(hours=1)
+        state=self.root/"state"
+        initialize(state,self.root/"notes")
+        headers=b"\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n"
+        ok=b"HTTP/1.1 200 OK"+headers
+        error=b'{"code":500,"results":[],"cursor":{"top":null,"bottom":null}}'
+        wire=self.root/"wire"
+        token="opaque+/=:%&? "+("x"*2100)
+        with open_installation(state) as (i,db):
+            scheduler=Scheduler(Library(i,db),clock=lambda:now)
+            item=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
+                settings={"page_size":17,"accounts":[{"author_url":"https://x.com/MixedCase"}]}))
+            scheduler.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+            def poll(response):
+                nonlocal now
+                with transport(response,wire=wire):
+                    result,=scheduler.run_due(LOCAL_OWNER)
+                now=max(datetime.fromisoformat(result[k]) for k in ("due_at","provider_next_at"))
+                return result
+            first=poll(ok+page(bottom=token))
+            self.assertEqual(first["coverage"],"continuation")
+            retry=b"HTTP/1.1 500 Error\r\nRetry-After: 900"+headers+error
+            for n,response in enumerate((b"HTTP/1.1 500 Error"+headers+error,ok+error,retry),1):
+                attempted=now
+                failed=poll(response)
+                self.assertEqual(failed["error_code"],"http_500")
+                minimum,maximum=((30,36),(60,72),(900,900))[n-1]
+                self.assertTrue(minimum<=(now-attempted).total_seconds()<=maximum)
+                self.assertIsNone(failed["provider_backoff_until"])
+                self.assertIsNone(failed["provider_pause_until"])
+                self.assertIsNone(failed["last_completed_end"])
+                self.assertEqual(failed["window_end"],first["window_end"])
+                run=scheduler.live_polls.view("reference",item["generation"])[0]
+                self.assertEqual(run["failure_count"],n)
+                self.assertEqual(run["outcome"],"failed")
+                record=connector_http_failure(scheduler.library,LOCAL_OWNER,"reference",run["response_id"])
+                self.assertEqual((record["page_size"],record["with_replies"],record["continuation"]),(17,True,True))
+                self.assertNotIn("opaque",str(record))
+            scheduler=Scheduler(Library(i,db),clock=lambda:now)
+            summary,=scheduler.overview(LOCAL_OWNER,"reference",start=None,end=0,step=1)
+            self.assertEqual((summary["error_codes"],summary["failure_count"]),(["http_500"],3))
+            final=poll(ok+page(node(42,author="MixedCase",date=published)))
+            self.assertEqual(final["intake_totals"],{"staged":1})
+            self.assertEqual(final["last_completed_end"],first["window_end"])
+            self.assertEqual(final["failure_count"],0)
+            self.assertEqual(sum(b["failed"] for b in final["poll_activity"]["buckets"]),3)
+            self.assertEqual(sum(b["poll_errors"] for b in final["poll_activity"]["buckets"]),3)
+        requests=wire.read_bytes().decode("ascii").strip().split("\r\n\r\n")
+        self.assertEqual(len(requests),5)
+        for index,request in enumerate(requests):
+            line,*fields=request.split("\r\n")
+            method,target,version=line.split()
+            self.assertEqual((method,urlsplit(target).path,version),("GET","/2/profile/MixedCase/statuses","HTTP/1.1"))
+            query={"count":["17"],"with_replies":["true"]}
+            if index:
+                query["cursor"]=[token]
+            self.assertEqual(parse_qs(urlsplit(target).query,strict_parsing=True),query)
+            self.assertIn("Host: api.fxtwitter.com",fields)
+            self.assertIn("Accept: application/json",fields)
+            self.assertIn("Accept-Encoding: identity",fields)
+            self.assertNotIn("Cookie:",request)
+        with self.assertRaises(ValueError):
+            network.clean_url("https://api.fxtwitter.com"+target)
+        with self.assertRaises(ValueError):
+            network.clean_url("https://example.org"+target,provider_request=True)
+        with self.assertRaises(ValueError):
+            network.clean_url("https://api.fxtwitter.com"+target+"x"*2048,provider_request=True)
+
+    def test_fxtwitter_rate_limit_bound_and_unsolicited_no_content_after_restart(self):
+        now=datetime.now(timezone.utc)
+        state=self.root/"state"
+        initialize(state,self.root/"notes")
+        with open_installation(state) as (i,db):
+            s=Scheduler(Library(i,db),clock=lambda:now)
+            item=s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
+                settings={"accounts":[{"author_url":"https://x.com/Fixture"}]}))
+            s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+            with transport(b"HTTP/1.1 429 Limited\r\nRetry-After: 99999999999999999999\r\n\r\n"):
+                failed,=s.run_due(LOCAL_OWNER)
+            self.assertEqual(failed["error_code"],"rate_limited")
+            deadline=now+timedelta(days=7)
+        with open_installation(state) as (i,db):
+            s=Scheduler(Library(i,db),clock=lambda:now)
+            item,=s.list(LOCAL_OWNER)
+            self.assertEqual(datetime.fromisoformat(item["provider_pause_until"]),deadline)
+            now=deadline-timedelta(seconds=1)
+            with transport(b"HTTP/1.1 204 No Content\r\n\r\n"):
+                self.assertFalse(s.run_due(LOCAL_OWNER))
+                now=deadline
+                failed,=s.run_due(LOCAL_OWNER)
+            # We do not send 'since', so 204 cannot establish coverage.
+            self.assertEqual(failed["error_code"],"http_204")
+            self.assertIsNone(failed["last_completed_end"])
+            self.assertIsNone(failed["last_success"])
+
+    def test_fxtwitter_errors_in_success_envelopes_obey_http_policy(self):
+        from docsrc.core.status import connector_http_failure
+        for code,expected,attempts in ((404,"http_404",2),(403,"credential_required",1),
+                                       (429,"rate_limited",1),(400,"http_400",1)):
+            with self.subTest(code=code):
+                state=self.root/f"state-{code}"
+                initialize(state,self.root/f"notes-{code}")
+                wire=self.root/f"wire-{code}"
+                response=(b"HTTP/1.1 200 OK\r\nConnection: close\r\nRetry-After: 720\r\n"
+                          b"CF-Ray: 0123456789abcdef-IAD\r\nSet-Cookie: private=secret\r\n\r\n")+(
+                    '{"code":%d,"message":"No access","results":[]}'%code).encode()
+                with open_installation(state) as (i,db),transport(response,wire=wire),patch("docsrc.acquisition.tweet_timeline.time.sleep"):
+                    now=datetime.now(timezone.utc)
+                    s=Scheduler(Library(i,db),clock=lambda:now)
+                    item=s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
+                        settings={"accounts":[{"author_url":"https://x.com/Fixture","include_replies":False}]}))
+                    failed=s.poll(LOCAL_OWNER,item["id"])
+                    self.assertEqual(failed["error_code"],expected)
+                    self.assertIsNone(failed["last_completed_end"])
+                    self.assertEqual(sum(b["failed"] for b in failed["poll_activity"]["buckets"]),attempts)
+                    self.assertEqual(sum(b["poll_errors"] for b in failed["poll_activity"]["buckets"]),1)
+                    self.assertEqual(bool(failed["provider_pause_until"]),code==429)
+                    if code==429:
+                        self.assertEqual(datetime.fromisoformat(failed["provider_pause_until"])-now,timedelta(minutes=12))
+                    if code==403:
+                        self.assertEqual(datetime.fromisoformat(failed["due_at"])-now,timedelta(minutes=30))
+                    record=connector_http_failure(s.library,LOCAL_OWNER,"reference",failed["last_poll_error"]["response_id"])
+                    self.assertEqual((record["http_status"],record["api_status"]),(200,code))
+                    self.assertEqual(record["cloudflare_ray"],"0123456789abcdef-IAD")
+                    self.assertNotIn("secret",str(record))
+                    self.assertFalse(record["with_replies"])
+                    self.assertIn("No access",record["body_json"])
+                self.assertEqual(wire.read_bytes().count(b"GET /2/profile/Fixture/statuses?count=20 HTTP/1.1"),attempts)
+
+    def test_fxtwitter_plain_text_failure_is_redacted_and_linked_once(self):
+        from docsrc.core.status import connector_http_failure, operations
+        state=self.root/"state"
+        initialize(state,self.root/"notes")
+        response=(b"HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain; charset=utf-8\r\n"
+                  b"CF-Ray: 0123456789abcdef-IAD\r\nConnection: close\r\n\r\n"
+                  b"Timeline failed upstream. Bearer private-token https://example.org/private?cursor=secret\n"
+                  b"access_token=private-key\nCookie: session=secret; more=private")
+        with open_installation(state) as (i,db), transport(response):
+            lib=Library(i,db)
+            scheduler=Scheduler(lib)
+            item=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",
+                settings={"accounts":[{"author_url":"https://x.com/Fixture"}]}))
+            result=scheduler.poll(LOCAL_OWNER,item["id"])
+            run,=scheduler.live_polls.view("reference",item["generation"])
+            rid=run["steps"][-1]["response_id"]
+            self.assertEqual(run["response_id"],rid)
+            self.assertEqual(result["last_poll_error"]["response_id"],rid)
+            record=connector_http_failure(lib,LOCAL_OWNER,"reference",rid)
+            self.assertEqual(record["status"],500)
+            self.assertEqual(record["cloudflare_ray"],"0123456789abcdef-IAD")
+            self.assertIn("Timeline failed upstream",record["body_text"])
+            self.assertEqual(operations(lib,LOCAL_OWNER)["operations"]["http_failures"],[record])
+            self.assertNotIn("upstream",str(run))
+            raw=db.execute("SELECT counts FROM connector_runtime").fetchone()[0]
+            self.assertNotIn("secret",raw)
+            self.assertNotIn("private",raw)
+
+    def test_fxtwitter_404_retry_keeps_each_response_link(self):
+        from docsrc.core.status import connector_http_failure, operations
+        state=self.root/"state"
+        initialize(state,self.root/"notes")
+        response=(b"HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n"
+                  b'{"code":404,"message":"Missing timeline instructions","cursor":"private-page"}')
+        with open_installation(state) as (i,db), transport(response), patch("docsrc.acquisition.tweet_timeline.time.sleep"):
+            lib=Library(i,db)
+            scheduler=Scheduler(lib)
+            item=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",
+                settings={"accounts":[{"author_url":"https://x.com/Fixture"}]}))
+            scheduler.poll(LOCAL_OWNER,item["id"])
+            run,=scheduler.live_polls.view("reference",item["generation"])
+            step=run["steps"][-1]
+            self.assertEqual(step["number"],2)
+            self.assertEqual(run["response_id"],step["response_id"])
+            self.assertNotEqual(step["last_response_id"],step["response_id"])
+            self.assertEqual(len(operations(lib,LOCAL_OWNER)["operations"]["http_failures"]),2)
+            for rid in (step["last_response_id"],step["response_id"]):
+                record=connector_http_failure(lib,LOCAL_OWNER,"reference",rid)
+                self.assertEqual(record["status"],404)
+                self.assertIn("Missing timeline instructions",record["body_json"])
+                self.assertNotIn("private-page",record["body_json"])
+
+    def test_body_bytes_type_redirect_and_response_limits(self):
+        read = provider_read.ProviderReads(None).run
+        with transport(b"HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: 3\r\n\r\n\x00\n\xff"):
+            self.assertEqual(read(lambda: network.fetch(URL, 3, HOST, content_type=("image/png",))),
+                             ("image/png", b"\x00\n\xff"))
+            with self.assertRaisesRegex(network.ProviderResponseError, "excessive"):
+                read(lambda: network.fetch(URL, 2, HOST))
+        with transport(b"HTTP/1.1 302 Found\r\nLocation: /elsewhere\r\n\r\n"), self.assertRaises(network.Redirect) as caught:
+            read(lambda: network.fetch(URL, 3, HOST, allow_redirects=True))
+        self.assertEqual(caught.exception.location, "/elsewhere")
+        # Exercise the real module entry point and public-origin check.
+        with self.assertRaises(ValueError):
+            read(lambda: network.fetch("https://127.0.0.1/", 1, "127.0.0.1"))

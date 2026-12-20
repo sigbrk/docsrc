@@ -258,7 +258,7 @@ async function assertConnectorPanels(group){
   await group.waitFor();
   assert.ok(await group.evaluate(el=>{
     const panels=[...el.children];
-    const required=["connector-header-card","connector-poll-status","connector-collection-metrics","connector-members-card"];
+    const required=["connector-header-card","connector-poll-status","connector-live-polls","connector-collection-metrics","connector-members-card"];
     const groupStyle=getComputedStyle(el);
     if(groupStyle.borderTopWidth!=="0px"||groupStyle.backgroundColor!=="rgba(0, 0, 0, 0)")return false;
     if(panels.length!==required.length||!panels.every((panel,i)=>{
@@ -268,7 +268,7 @@ async function assertConnectorPanels(group){
         Math.abs(rect.width-groupRect.width)<1&&(!i||rect.top>panels[i-1].getBoundingClientRect().bottom);
     }))return false;
     const members=[...el.querySelectorAll(".watched-author")];
-    return members.length>0&&members.every(member=>panels[3].contains(member));
+    return members.length>0&&members.every(member=>panels[4].contains(member));
   }),"Provider panels must be full-width sibling cards, with source cards nested inside the monitored panel");
 }
 
@@ -1846,7 +1846,8 @@ async function assertArchiveHttpInspector(page,publication){
     await page.route(overviewPath,async route=>{
       const response=await route.fetch(),data=await response.json();
       data.activity.connectors=data.activity.connectors.map(item=>item.kind==="twitter"?{
-        ...item,enabled:true,failed_sources:2,failure_count:3}:item);
+        ...item,enabled:true,active:2,failed_sources:2,failure_count:3,
+        poll_health:{state:"degraded",active:2,on_schedule:0,persistent_overdue:2,retrying:2}}:item);
       await route.fulfill({response,json:data});
     });
     try{
@@ -2329,6 +2330,8 @@ async function assertArchiveHttpInspector(page,publication){
             {at:stamp,scope:"request",author_key:"second",code:"http_503",detail:"HTTP 503",count:3}]:[],
           unlisted_errors:0}))};
       const healthFixture={...pollResult(3),status_at:stamp,enabled:true,last_poll_error:diagnostic,poll_activity:activity,
+        poll_health:{state:"stalled",on_schedule:1,active:2,persistent_overdue:1,retrying:0,last_success:stamp},
+        timeline_reliability:{trend:"normal",requests:100,ok:70,http_404:20,http_500:9,other:1,baseline_requests:500,baseline_ok:340},
         intake_progress:{discovered:6,settled:5,pending:1},intake_totals:{saved:3,staged:1,duplicate:1},
         acceptance:{accepted:4,discovered:6,unattributed:0,saved_only:1,saved_and_forwarded:2,forwarded_only:1,discarded:0,pending_review:0,set_aside:0,evicted:0},
         authors:corrected.authors.map((a,index)=>({...a,enabled:true,last_attempt:stamp,
@@ -2341,20 +2344,23 @@ async function assertArchiveHttpInspector(page,publication){
           overdue_seconds:index?0:36420,failure_count:index?0:3}))};
       // Replace the status fixture alone; no manual poll should be needed.
       await page.unroute(progressPath);
-      let health={...healthFixture,authors:healthFixture.authors.map(a=>({...a,failure_count:a.error_code?1:0}))};
+      let health={...healthFixture,poll_health:{...healthFixture.poll_health,state:"recovering",persistent_overdue:0},
+        authors:healthFixture.authors.map(a=>({...a,failure_count:a.error_code?1:0}))};
       await page.route(progressPath,async route=>{
         const response=await route.fetch(),data=await response.json();
         data.items=data.items.map(item=>item.id==="reference-twitter"?health:item);
         await route.fulfill({response,json:data});
       });
-      await networkStatus.getByText("Polling errors",{exact:true}).waitFor();
+      await networkStatus.getByText("Recovering",{exact:true}).waitFor();
+      assert.match(await networkStatus.locator(".timeline-reliability").innerText(),/70.0% successful · 68.0% previous 7 days/);
+      assert.match(await networkStatus.innerText(),/20 HTTP 404 · 9 HTTP 500 · 1 other failure/);
       const hasErrorBorder=()=>networkStatus.evaluate(el=>
         getComputedStyle(el).borderTopColor!==getComputedStyle(el.previousElementSibling).borderTopColor);
       assert.equal(await networkStatus.getAttribute("data-persistent-error"),"false");
       assert.equal(await hasErrorBorder(),false,"An isolated failure changes the badge, not the card border");
       health=healthFixture;
       await networkStatus.and(page.locator('[data-persistent-error="true"]')).waitFor();
-      assert.equal(await hasErrorBorder(),true,"Three consecutive unresolved failures accent the card");
+      assert.equal(await hasErrorBorder(),true,"A stalled connector accents the card");
       const watchSort=twitterRow.getByRole("combobox",{name:"Sort monitored authors",exact:true});
       health={...healthFixture,authors:healthFixture.authors.map((author,index)=>({...author,overdue_seconds:index?72000:36420}))};
       await page.evaluate(()=>refreshConnectors());
@@ -2439,20 +2445,23 @@ async function assertArchiveHttpInspector(page,publication){
       assert.equal(await networkStatus.locator(".connector-last-error").count(),0);
       assert.equal(await networkStatus.locator('.connector-facts time[datetime="'+stamp+'"]').count(),1);
       health={...health,provider_backoff_until:new Date(Date.now()+120000).toISOString(),
+        poll_health:{...health.poll_health,state:"healthy",persistent_overdue:0,active:1},
         authors:health.authors.map(a=>({...a,enabled:a.error_code?false:a.enabled}))};
-      await networkStatus.getByText("Provider backoff",{exact:true}).waitFor();
+      await networkStatus.getByText("Healthy",{exact:true}).waitFor();
       assert.ok((await networkStatus.textContent()).includes("Retrying after"));
       assert.equal(await networkStatus.getAttribute("data-persistent-error"),"false",
         "A paused failing author does not accent the connector");
       assert.equal(await hasErrorBorder(),false);
       health={...health,provider_backoff_until:null,provider_pause_until:new Date(Date.now()+600000).toISOString(),
+        poll_health:{...health.poll_health,state:"recovering",active:2},
         authors:health.authors.map(a=>({...a,enabled:true,failure_count:a.error_code?1:0}))};
       await networkStatus.getByText("Provider rate limited",{exact:true}).waitFor();
       assert.ok((await networkStatus.textContent()).includes("Provider cooldown until"));
       assert.equal(await hasErrorBorder(),false,"A transient provider cooldown only changes the badge");
-      health={...health,provider_pause_until:null,authors:health.authors.map(a=>({...a,error_code:null,
+      health={...health,provider_pause_until:null,poll_health:{...health.poll_health,state:"healthy",on_schedule:2},
+        authors:health.authors.map(a=>({...a,error_code:null,
         failure_count:0,last_success:stamp,overdue_seconds:0}))};
-      await networkStatus.getByText("OK",{exact:true}).waitFor();
+      await networkStatus.getByText("Healthy",{exact:true}).waitFor();
       assert.equal(await hasErrorBorder(),false,"Successful recovery clears the card accent despite recorded errors");
       assert.equal(await busyAuthor.locator(".connector-author-error").count(),0);
       await failedColumn.click();
@@ -2462,11 +2471,16 @@ async function assertArchiveHttpInspector(page,publication){
       await page.unroute(pollPath);
       const healthyIdle=health;
       health={...health,enabled:true,lease_until:new Date(Date.now()+600000).toISOString(),
-        progress:{phase:"discovering",account:"https://x.com/Fixture"}};
+        progress:{phase:"discovering",account:"https://x.com/Fixture"},
+        live_polls:[{id:"scheduled-test",origin:"scheduled",source:"https://x.com/fixture",page:1,started_at:stamp,
+          steps:[{phase:"timeline",at:stamp,host:"api.fxtwitter.com",number:1,seconds:60}]}]};
       await twitterRow.getByText("Running",{exact:true}).first().waitFor();
-      const inlinePoll=networkStatus.getByRole("progressbar",{name:"Polling @Fixture",exact:true});
+      const livePoll=twitterRow.locator(":scope > .connector-poll-status + .connector-live-polls");
+      const inlinePoll=livePoll.getByText("Fetching timeline",{exact:true});
       await inlinePoll.waitFor();
-      assert.equal(await inlinePoll.getAttribute("value"),null);
+      await livePoll.getByText("@Fixture",{exact:true}).waitFor();
+      assert.ok((await livePoll.textContent()).includes("GET api.fxtwitter.com"));
+      assert.equal(await networkStatus.getByRole("progressbar").count(),0);
       const scheduledNotice=page.locator("#operation-notices .operation-notice > div > strong").filter({hasText:/^X \/ Twitter polling$/});
       assert.equal(await scheduledNotice.isVisible(),false);
       await page.getByRole("button",{name:"Settings",exact:true}).click();
@@ -2494,6 +2508,12 @@ async function assertArchiveHttpInspector(page,publication){
       try{
         await twitterRow.locator('button[data-author-add="bottom"]').click();
         await authorAddInline.getByLabel("Author profile URL",{exact:true}).fill("https://x.com/duringpoll");
+        const [active]=health.live_polls;
+        health={...health,live_polls:[{...active,steps:[{...active.steps[0],ended_at:stamp,status:200,duration_ms:218},
+          {phase:"page",at:stamp,total:3,replayed:0},{phase:"intake",at:stamp,action:"save",index:2,counts:{saved:1}}]}]};
+        await livePoll.getByText("Saving item 2",{exact:true}).waitFor();
+        assert.equal(await livePoll.getByRole("progressbar").getAttribute("value"),"1");
+        assert.equal(await authorAddInline.getByLabel("Author profile URL",{exact:true}).inputValue(),"https://x.com/duringpoll");
         await authorAddInline.getByRole("button",{name:"Add author",exact:true}).click();
         const added=twitterRow.locator(".watched-author").filter({hasText:"@duringpoll"});
         await added.getByText("Awaiting first poll",{exact:true}).waitFor();
@@ -2510,7 +2530,7 @@ async function assertArchiveHttpInspector(page,publication){
         assert.equal(input.action,"pause");
         assert.equal(input.revision,health.revision);
         pausedDuringPoll=true;
-        health={...health,enabled:false,revision:health.revision+1,lease_until:null,progress:{phase:"idle"}};
+        health={...health,enabled:false,revision:health.revision+1,lease_until:null,progress:{phase:"idle"},live_polls:[]};
         return route.fulfill({status:200,contentType:"application/json",body:JSON.stringify(health)});
       });
       await twitterRow.getByRole("button",{name:"Pause",exact:true}).click();
@@ -2522,7 +2542,7 @@ async function assertArchiveHttpInspector(page,publication){
       const sweepRevision=health.revision;
       health={...healthyIdle,revision:sweepRevision};
       const swept=[];
-      health={...health,enabled:false,error_code:null,pending_batch:false,
+      health={...health,enabled:false,error_code:null,pending_batch:false,poll_health:{state:"paused",active:0,retrying:0},
         authors:health.authors.map(a=>({...a,enabled:true,pending_batch:false}))};
       // The previous paused snapshot still contains the author added during the poll.
       await waitUntil(()=>page.evaluate(()=>connectorItems.find(item=>item.id==="reference-twitter")?.authors.length===2),
@@ -2536,24 +2556,22 @@ async function assertArchiveHttpInspector(page,publication){
         assert.equal(input.generation,corrected.generation);
         swept.push(input.author_url);
         const first=input.author_url==="https://x.com/Fixture";
-        const error=!first||blockSweep?"http_503":null;
+        const error=blockSweep?(first?"admission_blocked":null):!first?"http_503":null;
         const continuation=first&&swept.length===1&&!blockSweep;
         health={...health,error_code:error,pending_batch:blockSweep,
           coverage:continuation?"continuation":"provider_window",
           authors:health.authors.map(a=>a.author_url===input.author_url?
-            {...a,error_code:error,pending_batch:blockSweep}:a)};
+            {...a,error_code:error,pending_batch:blockSweep&&first}:a)};
         await route.fulfill({status:200,contentType:"application/json",body:JSON.stringify(health)});
       });
       await twitterRow.getByRole("button",{name:"Run once",exact:true}).click();
       await page.locator("#status").filter({hasText:"Watch-list poll: 2/2 authors attempted · 1 completed · 1 failed · 0 with more pages"}).waitFor();
       assert.deepEqual(swept,["https://x.com/Fixture","https://x.com/second","https://x.com/Fixture"]);
-      // A frozen pending batch blocks further discovery, never a false
-      // success report for the remaining authors.
+      // Retained pages do not block the remaining authors.
       swept.length=0;blockSweep=true;
       await twitterRow.getByRole("button",{name:"Run once",exact:true}).click();
-      await page.locator("#status").filter({hasText:"1/2 authors attempted · 0 completed · 1 failed"}).waitFor();
-      assert.deepEqual(swept,["https://x.com/Fixture"]);
-      assert.ok((await page.locator("#status").textContent()).includes("Pending batch must be settled"));
+      await page.locator("#status").filter({hasText:"2/2 authors attempted · 1 completed · 1 failed"}).waitFor();
+      assert.deepEqual(swept,["https://x.com/Fixture","https://x.com/second"]);
       await twitterRow.getByRole("button",{name:"Run once",exact:true}).and(page.locator(":enabled")).waitFor();
     }finally{
       finishFirstPoll();

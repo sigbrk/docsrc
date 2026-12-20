@@ -281,6 +281,39 @@ class TimelineTest(unittest.TestCase):
             self.assertEqual(final["intake_totals"],{"staged":3})
             self.assertEqual(calls,[None,"stale","stale","stale",None,"fresh"])
 
+    def test_rejected_cursor_resumes_from_first_page_in_same_window(self):
+        from urllib.error import HTTPError
+        now=NOW
+        calls=[]
+        def get(url,*_):
+            cursor=parse_qs(urlsplit(url).query).get("cursor",[None])[0]
+            calls.append(cursor)
+            if len(calls)==1:
+                return page(node(1),bottom="rejected")
+            if cursor:
+                if len(calls)==3:
+                    raise HTTPError(url,400,"bad request",None,None)
+                return b'{"code":400,"message":"Invalid cursor"}'
+            return page(node(1),node(2))
+        with open_installation(self.state) as (i,db):
+            s=Scheduler(Library(i,db),get=get,clock=lambda:now)
+            item=s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
+                settings={"accounts":[{"author_url":"https://x.com/fixture","media":"none"}]}))
+            first=s.poll(LOCAL_OWNER,item["id"])
+            for n in range(3):
+                now+=timedelta(minutes=10)
+                failed=s.poll(LOCAL_OWNER,item["id"])
+                author=failed["authors"][0]
+                self.assertEqual(author["error_code"],"http_400")
+                self.assertEqual(author["page"],2 if n<2 else 1)
+                self.assertIsNone(author["last_completed_end"])
+            now+=timedelta(minutes=10)
+            recovered=s.poll(LOCAL_OWNER,item["id"])
+            self.assertEqual(calls,[None,"rejected","rejected","rejected",None])
+            self.assertEqual(recovered["last_completed_end"],first["window_end"])
+            self.assertEqual(recovered["intake_totals"],{"staged":2})
+            self.assertEqual(recovered["counts"]["replayed"],1)
+
     def test_manual_mixed_case_timeline_preserves_spelling_and_deduplicates(self):
         from urllib.error import HTTPError
         def timeline(url, **kwargs):
@@ -344,6 +377,57 @@ class TimelineTest(unittest.TestCase):
                 after=db.execute("SELECT cursor,window_begin,window_end FROM connector_runtime WHERE instance_id='reference-twitter'").fetchone()
                 self.assertEqual(tuple(before),tuple(after))
                 self.assertEqual(len(Staging(lib).list(owner)["items"]),1)
+
+    def test_save_failure_keeps_safe_wrapped_http_context_separate_from_discovery(self):
+        from urllib.error import HTTPError
+        now=NOW
+        calls=[]
+        def get(url,*_):
+            calls.append(url)
+            return page(node(42))
+        with open_installation(self.state) as (i,db):
+            s=Scheduler(Library(i,db),get=get,clock=lambda:now)
+            item=s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
+                settings={"accounts":[{"author_url":"https://x.com/fixture","admission":"auto_save",
+                                       "include_thread":False,"media":"none"}]}))
+            failure=HTTPError("https://example.org/private-token",503,"secret body",{},None)
+            failure.response_id="a"*32
+            s.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+            with patch("docsrc.core.intake.produce",side_effect=failure):
+                for expected in ("recovering","recovering","blocked"):
+                    blocked=s.poll(LOCAL_OWNER,item["id"])
+                    self.assertEqual(blocked["poll_health"]["state"],expected)
+                    self.assertEqual(blocked["poll_health"]["retrying"],0)
+                    now+=timedelta(minutes=5)
+            error=blocked["last_poll_error"]
+            self.assertEqual((error["phase"],error["intake_action"],error["detail"]),("admission","save","HTTP 503"))
+            self.assertEqual(error["response_id"],failure.response_id)
+            self.assertIsNone(blocked["provider_backoff_until"])
+            self.assertIsNone(blocked["last_completed_end"])
+            history=s.live_polls.view("reference",item["generation"])
+            self.assertEqual(history[0]["response_id"],failure.response_id)
+            for secret in ("private-token","secret body"):
+                self.assertNotIn(secret,s._row(item["id"])["counts"])
+            now+=timedelta(minutes=1)
+            recovered=s.poll(LOCAL_OWNER,item["id"])
+            self.assertEqual(recovered["intake_totals"],{"saved":1})
+            self.assertEqual(recovered["poll_health"]["state"],"healthy")
+            self.assertEqual(recovered["poll_health"]["last_success"],blocked["poll_health"]["last_success"])
+            self.assertIsNotNone(recovered["poll_health"]["last_success"])
+            self.assertEqual(len(calls),1)
+
+    def test_404_is_preserved_if_retry_cannot_fit_poll_budget(self):
+        for budget in ({"requests":1},{"seconds":5}):
+            with self.subTest(budget=budget),open_installation(self.state) as (i,db):
+                s=Scheduler(Library(i,db),get=lambda *_:b'{"code":404}',clock=lambda:NOW)
+                item=s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",budget=budget,
+                    settings={"accounts":[{"author_url":"https://x.com/Fixture"}]}))
+                with patch("docsrc.acquisition.tweet_timeline.time.sleep") as sleep:
+                    failed=s.poll(LOCAL_OWNER,item["id"])
+                sleep.assert_not_called()
+                self.assertEqual(failed["error_code"],"http_404")
+                self.assertEqual(sum(b["failed"] for b in failed["poll_activity"]["buckets"]),1)
+                s.delete(LOCAL_OWNER,item["id"],item["revision"],item["generation"])
 
     def test_connector_spelling_correction_preserves_identity(self):
         from docsrc.connectors.twitter import TwitterConnector,TwitterSettings
@@ -533,6 +617,21 @@ class TimelineTest(unittest.TestCase):
             self.assertEqual(scheduler.due(),[])
             self.assertTrue(all(a["last_completed_end"] for a in result[0]["authors"]))
 
+    def test_discovery_reserves_shared_spacing_before_transport_starts(self):
+        with open_installation(self.state) as (i,db):
+            create_collection(db,"finance",library=i.library)
+            owner=local_installation_actor(db)
+            scheduler=Scheduler(Library(i,db),get=lambda *_:page(),clock=lambda:NOW)
+            definition=ScheduleDefinition(kind="twitter",settings={"accounts":[{"author_url":"https://x.com/fixture"}]})
+            for collection in ("reference","finance"):
+                scheduler.configure(owner,definition.model_copy(update={"collection":collection}))
+            steps=scheduler.poll_steps(owner,"reference-twitter")
+            work=next(steps)
+            self.assertEqual(scheduler.poll(owner,"finance-twitter")["deferred_reason"],"provider_pacing")
+            with self.assertRaises(StopIteration) as finished:
+                steps.send(work.work())
+            self.assertIsNone(finished.exception.value["error_code"])
+
     def test_scheduler_multi_account_per_collection_and_restart(self):
         current=[NOW]
         recent=NOW-timedelta(minutes=1)
@@ -668,6 +767,50 @@ class TimelineTest(unittest.TestCase):
             self.assertIsNotNone(next(a for a in completed["authors"] if a["author_url"]=="https://x.com/fixture")["last_completed_end"])
             self.assertEqual(completed["revision"],status["revision"])
 
+    def test_retained_page_does_not_block_healthy_author_or_advance_failed_window(self):
+        now=NOW
+        calls=[]
+        def fetch(url,*_):
+            name=urlsplit(url).path.split("/")[-2]
+            calls.append(name)
+            return page(node(41 if name=="first" else 42,name))
+        with open_installation(self.state) as (i,db):
+            scheduler=Scheduler(Library(i,db),clock=lambda:now,get=fetch)
+            item=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
+                settings={"default_media":"none","accounts":[{"author_url":"https://x.com/"+name,
+                    "include_thread":False} for name in ("first","second")]}))
+            scheduler.control(LOCAL_OWNER,item["id"],item["revision"],enabled=True)
+            now+=timedelta(minutes=10)
+            with patch.object(Staging,"stage",side_effect=CoreError("sensitive failure")):
+                blocked=scheduler.run_due(LOCAL_OWNER)[0]
+            self.assertEqual(blocked["error_code"],"admission_blocked")
+            self.assertNotIn("sensitive failure",json.dumps(blocked))
+            self.assertFalse(scheduler.due())
+            now+=timedelta(seconds=DEFAULT_PAGE_GAP_SECONDS)
+            healthy=scheduler.run_due(LOCAL_OWNER)[0]
+            self.assertEqual(calls,["first","second"])
+            self.assertIsNone(healthy["error_code"])
+            self.assertEqual(healthy["batch_digest"],blocked["batch_digest"])
+            first,second=healthy["authors"]
+            self.assertTrue(first["pending_batch"])
+            self.assertIsNone(first["last_completed_end"])
+            self.assertEqual(first["window_end"],blocked["authors"][0]["window_end"])
+            self.assertFalse(second["pending_batch"])
+            self.assertTrue(second["last_completed_end"])
+            self.assertEqual(healthy["intake_progress"],{"discovered":2,"settled":1,"pending":1})
+            self.assertTrue(scheduler.archives.live_busy(item["id"],first["author_url"],now))
+            self.assertFalse(scheduler.archives.live_busy(item["id"],second["author_url"],now))
+        with open_installation(self.state) as (i,db):
+            scheduler=Scheduler(Library(i,db),clock=lambda:now,get=fetch)
+            now=datetime.fromisoformat(first["due_at"])
+            resumed=scheduler.run_due(LOCAL_OWNER)[0]
+            self.assertFalse(resumed["pending_batch"])
+            self.assertEqual(resumed["authors"][0]["last_completed_end"],first["window_end"])
+            self.assertEqual(resumed["intake_progress"]["settled"],2)
+            self.assertEqual(resumed["provider_next_at"],now.isoformat(timespec="microseconds"))
+            self.assertEqual(calls,["first","second"])
+            self.assertEqual(list(i.work.iterdir()),[])
+
     def test_append_author_with_retained_batch_preserves_frozen_retry(self):
         from unittest.mock import patch
         current=[NOW]
@@ -692,7 +835,7 @@ class TimelineTest(unittest.TestCase):
                 (original["id"],)).fetchone()),tuple(frozen))
             row=scheduler._row(original["id"])
             self.assertEqual(json.loads(row["counts"])["author_schedule"]["https://x.com/fixture"],old_state)
-            self.assertEqual(row["due_at"],old_state["due_at"])
+            self.assertEqual(row["due_at"],added["authors"][1]["due_at"])
             # Simulate a crash after a pure addition was durably queued,
             # before the scheduler applied it, even while paused.
             definition=added["definition"]
@@ -950,15 +1093,16 @@ class TimelineTest(unittest.TestCase):
             for collection,handle in [("reference","bad"),("finance","healthy")]:
                 scheduler.configure(owner,ScheduleDefinition(collection=collection,kind="twitter",
                     initial_mode="available",settings={"accounts":[{"author_url":"https://x.com/"+handle}]}))
-            for index,seconds in enumerate([30,60,120,240,300,300]):
+            for index,seconds in enumerate([DEFAULT_PAGE_GAP_SECONDS,30,60,120,240,300]):
                 instance="reference-twitter" if index%2==0 else "finance-twitter"
                 other="finance-twitter" if index%2==0 else "reference-twitter"
                 result=scheduler.poll(owner,instance)
                 self.assertIsNotNone(result["error_code"])
-                self.assertEqual(result["provider_backoff_until"],stamp(current[0]+timedelta(seconds=seconds)))
+                deadline=stamp(current[0]+timedelta(seconds=seconds))
+                self.assertEqual(result["provider_backoff_until"],deadline if index else None)
                 before=len(calls)
                 deferred=scheduler.poll(owner,other)
-                self.assertEqual(deferred["deferred_until"],result["provider_backoff_until"])
+                self.assertEqual(deferred["deferred_until"],deadline)
                 self.assertEqual(len(calls),before)
                 current[0]+=timedelta(seconds=seconds)
             self.assertEqual(provider_health(db)["failures"],6)
@@ -972,7 +1116,7 @@ class TimelineTest(unittest.TestCase):
             self.assertEqual(provider_health(db)["failures"],0)
             current[0]+=timedelta(seconds=DEFAULT_PAGE_GAP_SECONDS)
             failed=scheduler.poll(owner,"reference-twitter")
-            self.assertEqual(failed["provider_backoff_until"],stamp(current[0]+timedelta(seconds=30)))
+            self.assertIsNone(failed["provider_backoff_until"])
             self.assertGreater(failed["authors"][0]["failure_count"],1)
 
     def test_provider_pacing_configuration_bounds(self):
@@ -1035,12 +1179,12 @@ class TimelineTest(unittest.TestCase):
             self.assertEqual(scheduler.poll(owner,second["id"])["deferred_until"],stamp(NOW+timedelta(seconds=30)))
             current[0]+=timedelta(seconds=30)
             fail[0]=True
-            for index,delay in enumerate([45,90,120,120]):
+            for index,delay in enumerate([30,45,90,120]):
                 instance=second["id"] if index%2 else created["id"]
                 result=scheduler.poll(owner,instance)
                 self.assertEqual(result["error_code"],"http_500")
                 deadline=stamp(current[0]+timedelta(seconds=delay))
-                self.assertEqual(result["provider_backoff_until"],deadline)
+                self.assertEqual(result["provider_backoff_until"],deadline if index else None)
                 self.assertEqual(scheduler.poll(owner,created["id"])["deferred_until"],deadline)
                 current[0]+=timedelta(seconds=delay)
             fail[0]=False
@@ -1116,8 +1260,12 @@ class TimelineTest(unittest.TestCase):
                                  {("request","bad","http_404",2),("poll","bad","http_404",1)})
                 current[0]+=timedelta(seconds=150)
                 repeated=scheduler.poll(owner,"reference-twitter",author_url="https://x.com/bad")
-                self.assertIsNotNone(repeated["provider_backoff_until"])
-                current[0]+=timedelta(seconds=60)
+                self.assertIsNone(repeated["provider_backoff_until"])
+                self.assertEqual(calls,["bad","bad","bad"])
+                self.assertEqual(repeated["timeline_reliability"]["http_404"],3)
+                retry=(datetime.fromisoformat(repeated["authors"][0]["due_at"])-current[0]).total_seconds()
+                self.assertTrue(240<=retry<=288)
+                current[0]+=timedelta(seconds=DEFAULT_PAGE_GAP_SECONDS)
                 healthy=scheduler.poll(owner,"reference-twitter",author_url="https://x.com/good")
                 self.assertIsNone(healthy["provider_backoff_until"])
             self.assertEqual(healthy["authors"][0]["error_code"],"http_404")
@@ -1207,9 +1355,9 @@ class TimelineTest(unittest.TestCase):
             failed=run_at(315)[0]
             self.assertEqual(failed["authors"][1]["error_code"],"invalid_or_incomplete_provider_result")
             self.assertEqual(failed["last_poll_error"]["detail"],"timeline results are not an array")
-            self.assertEqual(failed["provider_backoff_until"],stamp(NOW+timedelta(seconds=345)))
-            self.assertEqual(run_at(344),[])
-            healthy=run_at(345)[0]
+            self.assertIsNone(failed["provider_backoff_until"])
+            self.assertEqual(run_at(329),[])
+            healthy=run_at(330)[0]
             self.assertEqual(calls[-1],("good",None))
             self.assertEqual(healthy["authors"][0]["intake_totals"],{"staged":2})
             self.assertIsNone(healthy["provider_backoff_until"])
