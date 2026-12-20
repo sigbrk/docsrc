@@ -1643,10 +1643,18 @@ function applyTheme(value) {
   root.dataset.theme=palette?"terminal":select.value;
   if(palette)root.dataset.terminalPalette=select.value;
   else delete root.dataset.terminalPalette;
+  field("terminal-reading-preferences").hidden=root.dataset.theme!=="terminal";
   try{localStorage.setItem("docsrc-appearance",select.value);}catch{}
 }
 try{applyTheme(localStorage.getItem("docsrc-appearance")||"system");}catch{applyTheme("system");}
 field("theme-select").onchange=()=>applyTheme(field("theme-select").value);
+const terminalReadingFont=field("terminal-reading-font"),terminalReadingFontKey="docsrc-terminal-reading-font";
+try{if(localStorage.getItem(terminalReadingFontKey)==="plex-sans")terminalReadingFont.value="plex-sans";}catch{}
+document.documentElement.dataset.terminalReadingFont=terminalReadingFont.value;
+terminalReadingFont.onchange=()=>{
+  document.documentElement.dataset.terminalReadingFont=terminalReadingFont.value;
+  try{localStorage.setItem(terminalReadingFontKey,terminalReadingFont.value);}catch{}
+};
 let retentionRevision=0;
 const consumerFilters=[["all_admitted","All forwarded documents"],["relevant","Relevant documents"],
   ["time_sensitive","Relevant and time-sensitive"],["archived","Archived documents only"]];

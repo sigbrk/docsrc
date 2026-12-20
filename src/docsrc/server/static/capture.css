@@ -22,6 +22,20 @@
   font-weight:700;
   font-display:swap;
 }
+/* Complete webfonts from @ibm/plex-sans-variable 1.0.0, SIL OFL 1.1. */
+@font-face{
+  font-family:"IBM Plex Sans";
+  src:url("/ibm-plex-sans-roman.woff2") format("woff2");
+  font-weight:100 700;
+  font-display:swap;
+}
+@font-face{
+  font-family:"IBM Plex Sans";
+  src:url("/ibm-plex-sans-italic.woff2") format("woff2");
+  font-weight:100 700;
+  font-style:italic;
+  font-display:swap;
+}
 :root[data-theme="terminal"]{
   color-scheme:dark;
   --bg:#161514; --sidebar:#1c1a18; --surface:#1b1e25; --surface-2:#13161c; --surface-3:#272d36;
@@ -35,7 +49,8 @@
   --dashboard-section-size:1.2rem;
   --dashboard-card-title-size:1.08rem;
   --dashboard-reading-size:1.075rem;
-  font-family:"JetBrainsMono Nerd Font Mono",ui-monospace,"Cascadia Mono",Consolas,monospace;
+  --terminal-font:"JetBrainsMono Nerd Font Mono",ui-monospace,"Cascadia Mono",Consolas,monospace;
+  font-family:var(--terminal-font);
   line-height:1.43;
   scrollbar-color:var(--border-strong) var(--bg);
 }
@@ -90,7 +105,7 @@
   --danger:#ff9998; --danger-soft:#41283a; --info:#a3bfd1; --info-soft:#203449;
   --terminal-selection:#ffcead; --terminal-selection-text:#060b1e;
 }
-:root[data-theme="terminal"] :is(pre,code,.job-identifier,.consumer-copy-value,#collection-split-command,#collection-split-send){font-family:inherit}
+:root[data-theme="terminal"] :is(pre,code,.job-identifier,.consumer-copy-value,#collection-split-command,#collection-split-send){font-family:var(--terminal-font)}
 :root[data-theme="terminal"] :is(h1,h2,h3,h4,.brand strong,.count-strip strong,.metric-value){letter-spacing:-.025em}
 :root[data-theme="terminal"] :is(button,summary,label,.state-pill,.connector-activity-totals){font-weight:400}
 :root[data-theme="terminal"] :is(button.primary,.dashboard-tabs button:is([aria-selected=true],[aria-pressed=true])){font-weight:700}
@@ -109,6 +124,10 @@
 :root[data-theme="terminal"] .connector-facts dd{font-size:1rem;font-weight:400;line-height:1.38}
 :root[data-theme="terminal"] .connector-facts dd:is(.warning-text,.good-text){font-weight:700}
 :root[data-theme="terminal"] .rendered-markdown{line-height:1.45}
+:root[data-theme="terminal"][data-terminal-reading-font="plex-sans"] .rendered-markdown{
+  font-family:"IBM Plex Sans",system-ui,sans-serif;
+  line-height:1.55;
+}
 :root[data-theme="terminal"] .connector-poll-status>.status-title{margin-bottom:12px}
 :root[data-theme="terminal"] :is(.connector-activity,.connector-archive-errors)>h5{color:var(--text)}
 :root[data-theme="terminal"] :is(.page-heading,.dashboard-page>h2){border-bottom:1px dashed var(--border-strong);padding-bottom:.75rem}

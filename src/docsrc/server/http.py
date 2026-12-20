@@ -48,6 +48,8 @@ STATIC_ASSETS={
     "/capture.js": ("capture.js","text/javascript; charset=utf-8"),
     "/jetbrainsmono-nerd-font-mono-regular.woff2": ("jetbrainsmono-nerd-font-mono-regular.woff2","font/woff2"),
     "/jetbrainsmono-nerd-font-mono-bold.woff2": ("jetbrainsmono-nerd-font-mono-bold.woff2","font/woff2"),
+    "/ibm-plex-sans-roman.woff2": ("ibm-plex-sans-roman.woff2","font/woff2"),
+    "/ibm-plex-sans-italic.woff2": ("ibm-plex-sans-italic.woff2","font/woff2"),
 }
 HEX=r"[0-9a-f]{32}"
 CSP="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; connect-src 'self'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
