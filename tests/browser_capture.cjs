@@ -501,6 +501,10 @@ async function assertArchiveHttpInspector(page,publication){
     await dialog.getByText("Subscriber session",{exact:true}).waitFor();
     await dialog.getByText("Continuation",{exact:true}).waitFor();
     assert.equal(await dialog.getByText("Limit",{exact:true}).count(),0);
+    const detailEdges=await dialog.locator(":scope > .detail-list").evaluateAll(lists=>
+      lists.map(list=>list.querySelector("dd").getBoundingClientRect().right));
+    assert.equal(detailEdges.length,2);
+    assert.equal(detailEdges[0],detailEdges[1],"Both details grids share a right edge below the close button");
     const response=dialog.locator('pre[aria-label="JSON response body"]');
     assert.equal(await response.locator("code").textContent(),body);
     assert.equal(await response.locator("script").count(),0);
