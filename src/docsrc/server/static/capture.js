@@ -491,30 +491,7 @@ async function savedDocumentText(version){
   const value=await call(version+"/markdown",undefined,undefined,true);
   return value.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n(?:\r?\n)?/,"");
 }
-function closeDashboardDialogs(){
-  for(const dialog of document.querySelectorAll("dialog[open]"))dialog.close();
-}
-function showDashboardDialog(dialog){
-  dialog.classList.add("dashboard-dialog");
-  function dismiss(){
-    // Use the same cancellable event as Escape when a modal is saving.
-    if(dialog.dispatchEvent(new Event("cancel",{cancelable:true})))dialog.close();
-  }
-  if(!dialog.querySelector(":scope > .dialog-close")){
-    const close=button(dialog,"×",dismiss,"dialog-close");
-    close.setAttribute("aria-label","Close");
-    dialog.prepend(close);
-  }
-  function isBackdrop(event){
-    if(event.target!==dialog)return false;
-    const rect=dialog.getBoundingClientRect();
-    return event.clientX<rect.left||event.clientX>=rect.right||event.clientY<rect.top||event.clientY>=rect.bottom;
-  }
-  let startedOutside=false;
-  dialog.onpointerdown=event=>{startedOutside=event.button===0&&isBackdrop(event);};
-  dialog.onclick=event=>{if(startedOutside&&isBackdrop(event))dismiss();};
-  dialog.showModal();
-}
+const {closeDialogs:closeDashboardDialogs,openDialog:showDashboardDialog}=DardaUI;
 function confirmDashboardAction(title,message,accept){
   const dialog=append(document.body,"dialog","");
   dialog.setAttribute("aria-label",title);
@@ -749,6 +726,7 @@ function countsRow(parent,counts,labels={}) {
 }
 function panelHeading(parent,title,tag="h3"){
   const header=append(parent,"div","");header.className="panel-heading";
+  if(parent.matches(".watched-author,.consumer-card"))header.dataset.headingCase="original";
   const identity=append(header,"div","");identity.className="status-title";
   append(identity,tag,title);
   return {header,identity};
@@ -772,28 +750,7 @@ function metricCard(parent,label,value,caption,tone,action) {
   if(action)button(card,action[0],action[1],"quiet");
   return card;
 }
-function meter(parent,label,value,max,display) {
-  const row=append(parent,"div","");row.className="meter";
-  const heading=append(row,"div","");heading.className="meter-heading";
-  append(heading,"span",label);append(heading,"strong","");
-  const track=append(row,"div","");track.className="meter-track";
-  const bar=append(track,"progress","");bar.setAttribute("aria-label",label);
-  const fill=append(track,"span","");fill.className="meter-fill";fill.setAttribute("aria-hidden","true");
-  updateMeter(row,value,max,display);return row;
-}
-function updateMeter(row,value,max,display){
-  const known=Number.isFinite(max),count=Number.isFinite(value)?value:0;
-  const label=row.querySelector(".meter-heading strong");
-  const text=display??(known?formatNumber(count)+" / "+formatNumber(max):"");
-  if(label.textContent!==text)label.textContent=text;
-  const track=row.querySelector(".meter-track");
-  track.toggleAttribute("data-indeterminate",!known);
-  const bar=row.querySelector("progress");
-  if(known){
-    bar.max=Math.max(1,max);bar.value=Math.min(bar.max,Math.max(0,count));
-    track.style.setProperty("--fraction",String(bar.position));
-  }else{bar.removeAttribute("value");bar.removeAttribute("max");}
-}
+const {createMeter:meter,updateMeter}=DardaUI;
 const progressNotices=new Map();
 function progressNotice(id,title,{value=0,total=null,detail="",state="running",scope=undoScope()}={}){
   if(scope!==undoScope()||sessionSuspended)return;
@@ -1743,16 +1700,7 @@ async function showPage(page,{focus=true,captureInput=false}={}) {
 }
 for(const b of document.querySelectorAll("[data-panel]"))b.onclick=report(()=>showPage(b.dataset.panel));
 for(const b of document.querySelectorAll("[data-shortcut]"))b.onclick=report(()=>showPage(b.dataset.shortcut));
-field("section-picker").onclick=()=>{
-  const picker=field("section-picker");
-  picker.setAttribute("aria-expanded",String(picker.getAttribute("aria-expanded")!=="true"));
-};
-field("section-picker").closest(".sidebar").addEventListener("keydown",event=>{
-  const picker=field("section-picker");
-  if(event.key==="Escape"&&picker.getAttribute("aria-expanded")==="true"){
-    event.preventDefault();picker.setAttribute("aria-expanded","false");picker.focus();
-  }
-});
+DardaUI.bindSectionPicker(field("section-picker"));
 field("skip-dashboard").onclick=event=>{
   event.preventDefault();field("dashboard-content").focus();
 };
@@ -1765,27 +1713,10 @@ field("dismiss-status").onclick=()=>preserveViewport(()=>{
   if(field("notice").contains(document.activeElement))document.activeElement.blur();
   field("status").textContent="";field("notice").classList.remove("error");
 });
-function applyTheme(value) {
-  const select=field("theme-select"),root=document.documentElement;
-  select.value=value;
-  if(select.selectedIndex===-1)select.value="system";
-  const palette=select.selectedOptions[0].hasAttribute("data-terminal-palette");
-  root.dataset.theme=palette?"terminal":select.value;
-  if(palette)root.dataset.terminalPalette=select.value;
-  else delete root.dataset.terminalPalette;
-  field("terminal-reading-preferences").hidden=root.dataset.theme!=="terminal";
-  try{localStorage.setItem("docsrc-appearance",select.value);}catch{}
-}
-try{applyTheme(localStorage.getItem("docsrc-appearance")||"system");}catch{applyTheme("system");}
-field("theme-select").onchange=()=>applyTheme(field("theme-select").value);
-const terminalReadingFont=field("terminal-reading-font"),terminalReadingFontKey="docsrc-terminal-reading-font";
-try{terminalReadingFont.value=localStorage.getItem(terminalReadingFontKey)||"theme";}catch{}
-if(terminalReadingFont.selectedIndex===-1)terminalReadingFont.value="theme";
-document.documentElement.dataset.terminalReadingFont=terminalReadingFont.value;
-terminalReadingFont.onchange=()=>{
-  document.documentElement.dataset.terminalReadingFont=terminalReadingFont.value;
-  try{localStorage.setItem(terminalReadingFontKey,terminalReadingFont.value);}catch{}
-};
+DardaUI.mountAppearance({
+  themeSelect:field("theme-select"),readingSelect:field("terminal-reading-font"),
+  readingPanel:field("terminal-reading-preferences"),storagePrefix:"docsrc",
+});
 let retentionRevision=0;
 const consumerFilters=[["all_admitted","All forwarded documents"],["relevant","Relevant documents"],
   ["time_sensitive","Relevant and time-sensitive"],["archived","Archived documents only"]];
@@ -1958,8 +1889,8 @@ async function consumers() {
   panel.replaceChildren();
   for(const item of data.items) {
     const row=append(panel,"section","");row.dataset.subscriptionId=item.id;row.dataset.undoKey="consumer:"+item.id;
-    const {identity:heading}=panelHeading(row,item.name);badge(heading,item.state);
     row.classList.add("consumer-card");
+    const {identity:heading}=panelHeading(row,item.name);badge(heading,item.state);
     const filterLabel=consumerFilters.find(([value])=>value===item.filter)?.[1]||humanLabel(item.filter);
     connectorFacts(row,[["Receives",filterLabel],["Initial delivery",item.backfill==="from_now"?"New documents only":"Includes current archived documents"],
       ["Expiry",[deliveryAge(item.max_age_seconds),item.horizon_seconds?"Publication age (time-sensitive only)":null].filter(Boolean).join(" · ")||"None"]]);
@@ -2550,7 +2481,7 @@ function chooseClassificationExample(source,key,choose){
         else if(item.rejected_at)quietText(row,dateStamp(item.rejected_at,"Rejected "));
         const content=append(row,"div","");content.className="classification-example-content";
         if(item.preview_nodes)renderSourceMarkdown(content,item.preview_nodes);
-        else append(content,"p",item.excerpt).className="staged-tweet-text";
+        else append(content,"p",item.excerpt).className="staged-tweet-text reading-text";
         if(item.truncated)quietText(row,"Truncated excerpt");
         button(row,"Use as example",()=>{
           try{
@@ -4654,10 +4585,10 @@ function renderAuthorOrigin(parent,value,key){
   append(details,"summary","Followed because"+(value.post?.handle?" · @"+value.post.handle:""));
   details.open=openAuthorOrigins.has(key);
   details.ontoggle=()=>{if(details.isConnected){if(details.open)openAuthorOrigins.add(key);else openAuthorOrigins.delete(key);}};
-  if(value.note)append(details,"p",value.note).className="staged-tweet-text";
+  if(value.note)append(details,"p",value.note).className="staged-tweet-text reading-text";
   if(value.post)showTweetPost(details,value.post,{detail:true,author:true});
   else{
-    if(value.excerpt)append(details,"p",value.excerpt).className="staged-tweet-text";
+    if(value.excerpt)append(details,"p",value.excerpt).className="staged-tweet-text reading-text";
     if(value.url){
       try{const url=new URL(value.url);if(["http:","https:"].includes(url.protocol)&&!url.username&&!url.password)link(details,"Origin reference",url.href);}catch{}
     }
@@ -5742,7 +5673,7 @@ function sourceTitle(parent,title,types=[]){
 }
 function showTweetPost(target,value,{detail=false,author=false}={}){
   if(author){const attribution=[value.author,value.handle?"@"+value.handle:null].filter(Boolean).join(" · ");if(attribution)append(target,"strong",attribution);}
-  append(target,"p",value.text).className="staged-tweet-text";
+  append(target,"p",value.text).className="staged-tweet-text reading-text";
   if(value.truncated&&detail)quietText(target,"Preview limited; see original post.");
   if(value.published_at||value.url){
     const date=append(target,"p","");date.className="tweet-timestamp";
@@ -6201,7 +6132,7 @@ function auditCard(item){
     if(item.title&&item.title!==title&&!item.excerpt.includes(item.title))append(body,"strong",item.title);
     expandableSource(body,target=>{
       if(item.preview_nodes)renderSourceMarkdown(target,item.preview_nodes);
-      else append(target,"p",item.excerpt).className="staged-tweet-text audit-excerpt";
+      else append(target,"p",item.excerpt).className="staged-tweet-text reading-text audit-excerpt";
       if(item.truncated)quietText(target,"Audit excerpt limited to 4,096 characters.");
     });
     if(item.source_url){

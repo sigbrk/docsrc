@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Docsrc</title><link rel="stylesheet" href="/ui.css"><link rel="stylesheet" href="/capture.css">
+<title>Docsrc</title><link rel="stylesheet" href="/ui.css"><link rel="stylesheet" href="/dashboard.css"><link rel="stylesheet" href="/capture.css">
 <main id="app">
 <div class="login-brand" id="login-brand"><span class="brand-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3h9l4 4v14H6z M14 3v5h5 M9 12h7 M9 16h7"/></svg></span><div><h1>Docsrc</h1><span class="muted">Personal research workspace</span></div></div>
 <p id="lan-warning" class="connection-warning" hidden>Private LAN HTTP is unencrypted. Only connect on a trusted network; do not expose this service to the internet.</p>
@@ -10,18 +10,18 @@
 <div id="notice"><div class="notice-content"><p role="status" id="status"></p></div><button id="dismiss-status" type="button" aria-label="Dismiss notification">×</button></div>
 <div id="operation-notices" aria-label="Operation notifications"></div></div></div>
 <div id="notification-pages" hidden><button id="notifications-earlier" type="button" class="quiet" aria-controls="notification-scroll">Earlier notifications</button><button id="notifications-later" type="button" class="quiet" aria-controls="notification-scroll">More notifications</button></div></div>
-<section id="dashboard" hidden>
-<a id="skip-dashboard" href="#dashboard-content">Skip to content</a>
+<section id="dashboard" class="dashboard-shell" hidden>
+<a id="skip-dashboard" class="skip-dashboard" href="#dashboard-content">Skip to content</a>
 <aside class="sidebar">
 <div class="brand"><a id="brand-home" href="#page=overview-page" aria-label="Docsrc overview"><span class="brand-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3h9l4 4v14H6z M14 3v5h5 M9 12h7 M9 16h7"/></svg></span><span class="brand-name"><strong>Docsrc</strong><span>Research workspace</span></span></a>
-<button id="section-picker" type="button" class="quiet" aria-expanded="false" aria-controls="dashboard-nav">All sections</button>
+<button id="section-picker" type="button" class="section-picker quiet" aria-expanded="false" aria-controls="dashboard-nav">All sections</button>
 <p id="trusted-warning" class="sidebar-notice" title="Anyone who can reach this dashboard has full access." hidden>Full access without sign-in</p></div>
-<nav id="dashboard-shortcuts" aria-label="Quick navigation">
+<nav id="dashboard-shortcuts" class="dashboard-shortcuts" aria-label="Quick navigation">
 <button type="button" data-shortcut="capture-page">Capture</button>
 <button type="button" data-shortcut="staging-page">Staging <span id="staging-shortcut-count" class="nav-count" aria-hidden="true" hidden></span></button>
 <button type="button" data-shortcut="library-page">Library <span id="library-shortcut-count" class="nav-count library-count" aria-hidden="true" hidden></span></button>
 </nav>
-<nav id="dashboard-nav" aria-label="Dashboard sections">
+<nav id="dashboard-nav" class="dashboard-nav" aria-label="Dashboard sections">
 <span class="nav-group">Workspace</span>
 <button type="button" data-panel="overview-page" aria-pressed="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z"/></svg><span>Overview</span></button>
 <button type="button" data-panel="capture-page" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14 M5 12h14"/></svg><span>Capture</span></button>
@@ -36,7 +36,7 @@
 <button type="button" data-panel="settings-page" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16 M4 17h16 M8 4v6 M16 14v6"/></svg><span>Settings</span></button>
 <button type="button" data-panel="operations-page" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg><span>Operations</span></button>
 </nav>
-<div class="sidebar-footer"><span class="connection-dot"></span><span id="session-label">Local workspace</span><button id="logout" type="button" class="quiet">Sign out</button></div>
+<div class="sidebar-footer"><span class="connection-dot"></span><span id="session-label">Local workspace</span><button id="logout" type="button" class="quiet sidebar-action">Sign out</button></div>
 </aside>
 <div class="workspace">
 <header class="topbar">
@@ -46,19 +46,7 @@
 <details id="collection-menu" class="collection-menu"><summary>Manage collections</summary>
 <form id="collection-create"><label>New collection <input id="collection-id" pattern="[a-z0-9][a-z0-9_-]{0,63}" maxlength="64" required></label><button class="primary">Create</button></form>
 </details>
-<label class="theme-label">Theme <select id="theme-select" aria-label="Appearance">
-<option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option>
-<optgroup label="Terminal palettes">
-<option value="terminal">Terminal</option>
-<option value="tokyo-night" data-terminal-palette>Tokyo Night</option>
-<option value="everforest" data-terminal-palette>Everforest</option>
-<option value="rose-pine-moon" data-terminal-palette>Rosé Pine Moon</option>
-<option value="solitude" data-terminal-palette>Solitude</option>
-<option value="hackerman" data-terminal-palette>Hackerman</option>
-<option value="ethereal" data-terminal-palette>Ethereal</option>
-<option value="bloomberg" data-terminal-palette>Bloomberg</option>
-</optgroup>
-</select></label>
+<label class="theme-label">Theme <select id="theme-select" aria-label="Appearance"></select></label>
 </div></header>
 <div class="workspace-content" id="dashboard-content" tabindex="-1">
 <section id="overview-page" class="dashboard-page"><div class="page-heading"><div><h2>Overview</h2><p id="overview-updated" class="muted" role="status">Loading status…</p></div><button class="primary" type="button" id="overview-capture">New capture</button></div><div id="overview"></div></section>
@@ -510,14 +498,8 @@
 </form><p id="obsidian-routing-status" class="muted" role="status"></p></section>
 <section id="terminal-reading-preferences" class="card" hidden>
 <h4>Terminal appearance</h4>
-<label>Reading font <select id="terminal-reading-font" aria-describedby="terminal-reading-font-help">
-<option value="theme">Theme default</option>
-<option value="jetbrains-mono">JetBrainsMono</option>
-<option value="plex-sans">IBM Plex Sans</option>
-<option value="plex-mono">IBM Plex Mono</option>
-<option value="bloomberg">Bloomberg Prop Unicode N (local)</option>
-</select></label>
-<p id="terminal-reading-font-help" class="muted">Applies to document previews across Terminal palettes. <span id="terminal-bloomberg-font-help">Uses IBM Plex Sans if the Bloomberg font is unavailable on this device.</span></p>
+<label>Reading font <select id="terminal-reading-font" aria-describedby="terminal-reading-font-help"></select></label>
+<p id="terminal-reading-font-help" class="muted">Applies to document previews across Terminal palettes. <span id="terminal-bloomberg-font-help" data-bloomberg-font-help>Uses IBM Plex Sans if the Bloomberg font is unavailable on this device.</span></p>
 </section>
 </div></section>
 <section class="settings-group" aria-labelledby="settings-collection-preferences">
@@ -553,4 +535,4 @@
 </section>
 </section>
 <section id="operations-page" class="dashboard-page" hidden><h2>Operations</h2><p class="muted">Inspect durable work and recover interrupted operations without acquiring new documents.</p><div id="ops"></div></section>
-</div></div></section></main><script src="/capture.js" defer></script></html>
+</div></div></section></main><script src="/dashboard.js" defer></script><script src="/capture.js" defer></script></html>
