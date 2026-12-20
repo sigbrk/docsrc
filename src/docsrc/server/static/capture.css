@@ -30,7 +30,7 @@
   --good:#94c7a8; --good-soft:#1c2a23; --warn:#edbb76; --warn-soft:#33271b;
   --danger:#f2aaa1; --danger-soft:#382423; --info:#a4c8f1; --info-soft:#212e43;
   --focus-ring:2px solid var(--accent); --control-radius:4px; --radius:6px; --shadow:none;
-  --terminal-selection:#20578f;
+  --terminal-selection:#20578f; --terminal-selection-text:#ffffff;
   --dashboard-title-size:clamp(1.8rem,3vw,2.65rem);
   font-family:"JetBrainsMono Nerd Font Mono",ui-monospace,"Cascadia Mono",Consolas,monospace;
   scrollbar-color:var(--border-strong) var(--bg);
@@ -60,8 +60,48 @@
   --danger:#ff8dad; --danger-soft:#4b2b45; --info:#9ccfd8; --info-soft:#273948;
   --terminal-selection:#60527f;
 }
+/* Solitude by HANCORE-linux, adapted from the Omarchy theme. */
+:root[data-theme="terminal"][data-terminal-palette="solitude"]{
+  --bg:#101315; --sidebar:#0c0e10; --surface:#191d20; --surface-2:#121618; --surface-3:#252b2e;
+  --text:#cacccc; --muted:#a5aeb4; --border:#343d41; --border-strong:#798186;
+  --accent:#a8adb0; --accent-hover:#d5d5d5; --accent-ink:#101315; --accent-soft:#2c3033;
+  --good:#b4c4b5; --good-soft:#27342e; --warn:#dbbf9e; --warn-soft:#392e24;
+  --danger:#ff9a84; --danger-soft:#3b2523; --info:#b5c5d0; --info-soft:#27343b;
+  --terminal-selection:#798186; --terminal-selection-text:#101315;
+}
+/* Hackerman and Ethereal, adapted from the Omarchy palettes. */
+:root[data-theme="terminal"][data-terminal-palette="hackerman"]{
+  --bg:#0b0c16; --sidebar:#10121e; --surface:#161928; --surface-2:#10131f; --surface-3:#23283a;
+  --text:#ddf7ff; --muted:#acbdd7; --border:#3e4058; --border-strong:#7983a7;
+  --accent:#82fb9c; --accent-hover:#a4ffbc; --accent-ink:#0b0c16; --accent-soft:#1a352b;
+  --good:#4fe88f; --good-soft:#15342a; --warn:#f3dd85; --warn-soft:#3c3526;
+  --danger:#ff8d9e; --danger-soft:#3e2738; --info:#85e1fb; --info-soft:#1a3447;
+  --terminal-selection:#ddf7ff; --terminal-selection-text:#0b0c16;
+}
+:root[data-theme="terminal"][data-terminal-palette="ethereal"]{
+  --bg:#060b1e; --sidebar:#0b1027; --surface:#14182f; --surface-2:#0b1127; --surface-3:#212846;
+  --text:#ffcead; --muted:#c2c4e0; --border:#3c486d; --border-strong:#7687b4;
+  --accent:#a7a9f0; --accent-hover:#c2c4f0; --accent-ink:#060b1e; --accent-soft:#28294e;
+  --good:#a8bda9; --good-soft:#243433; --warn:#e9bb4f; --warn-soft:#3e3028;
+  --danger:#ff9998; --danger-soft:#41283a; --info:#a3bfd1; --info-soft:#203449;
+  --terminal-selection:#ffcead; --terminal-selection-text:#060b1e;
+}
 :root[data-theme="terminal"] :is(pre,code,.job-identifier,.consumer-copy-value,#collection-split-command,#collection-split-send){font-family:inherit}
 :root[data-theme="terminal"] :is(h1,h2,h3,h4,.brand strong,.count-strip strong,.metric-value){letter-spacing:-.025em}
+/* Use case and weight to separate UI headings, data labels, and values. */
+:root[data-theme="terminal"] :is(
+  .panel-heading:not(.watched-author>.panel-heading,.consumer-card>.panel-heading) :is(h3,h4),
+  .section-heading :is(h3,h4), .settings-group>h3, .settings-grid>.card>h4,
+  .panel-stat-section>h4, .connector-poll-status>.status-title>h4,
+  .connector-activity>h5, .connector-archive-errors>h5, .overview-chart-heading>h4,
+  .consumer-form>h3, .index-field-section>legend
+){text-transform:uppercase;letter-spacing:.045em;font-weight:700}
+:root[data-theme="terminal"] :is(.connector-facts dt,.count-strip>div>span:first-child,.metric-label,.table-scroll thead th){
+  text-transform:uppercase;letter-spacing:.055em;font-size:.82rem;font-weight:400;line-height:1.35;overflow-wrap:anywhere;
+}
+:root[data-theme="terminal"] .connector-facts dd{font-size:1rem;font-weight:700}
+:root[data-theme="terminal"] .connector-poll-status>.status-title{margin-bottom:12px}
+:root[data-theme="terminal"] :is(.connector-activity,.connector-archive-errors)>h5{color:var(--text)}
 :root[data-theme="terminal"] :is(.page-heading,.dashboard-page>h2){border-bottom:1px dashed var(--border-strong);padding-bottom:.75rem}
 :root[data-theme="terminal"] :is(.dashboard-page>h2,.page-heading h2){color:var(--accent);line-height:1.16}
 :root[data-theme="terminal"] :is(.dashboard-page>h2,.page-heading h2)::before{
@@ -83,7 +123,7 @@
 :root[data-theme="terminal"] .count-strip{border-block-end-style:dashed}
 :root[data-theme="terminal"] .overview-chart-column{border-radius:1px 1px 0 0}
 :root[data-theme="terminal"] :is(input,textarea){caret-color:var(--accent)}
-:root[data-theme="terminal"] ::selection{background:var(--terminal-selection);color:#fff}
+:root[data-theme="terminal"] ::selection{background:var(--terminal-selection);color:var(--terminal-selection-text)}
 @media(max-width:600px){
   :root[data-theme="terminal"] .dashboard-tabs button{padding-inline:6px}
   :root[data-theme="terminal"] #stage-selection{gap:6px}
