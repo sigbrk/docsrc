@@ -5363,8 +5363,9 @@ function syncStageSelection(){
     if(check){check.checked=selectedStage.has(id);check.disabled=stageBusy()||!selectableStage(card.item);}
   }
   field("stage-selection").hidden=stageView==="audit";
-  for(const id of ["stage-select-all","stage-clear-selection","stage-refresh"])
-    field(id).disabled=(id==="stage-refresh"?stageActionBusy:stageBusy())||stageListBusy||id==="stage-clear-selection"&&!selectedStage.size;
+  const selectionLocked=stageBusy()||stageListBusy;
+  field("stage-select-all").disabled=selectionLocked;
+  field("stage-clear-selection").disabled=selectionLocked||!selectedStage.size;
   field("stage-sort").disabled=stageActionBusy;
   field("stage-source-clear").disabled=stageBusy();
   field("stage-clear-filters").disabled=stageBusy();
@@ -6098,7 +6099,7 @@ async function list(offset=0,refresh=false){
     });
     if(!audit){void pumpStageCards();void pumpReplyContexts();}
   }catch(error){
-    if(current()&&!appendPage)field("staging-capacity").textContent="Could not load results. Refresh to retry.";
+    if(current()&&!appendPage)field("staging-capacity").textContent="Could not load results. Choose Search to try again.";
     throw error;
   }finally{
     if(current()){
@@ -6721,7 +6722,6 @@ field("stage-sort").onchange=report(async()=>{
   if(stageActionBusy){field("stage-sort").value=stageSort;return;}
   stageSort=field("stage-sort").value;rememberNavigation();await list();
 });
-field("stage-refresh").onclick=report(()=>{if(!stageActionBusy){void refreshSearchSuggestions("stage",selectedCollection);return list(stageOffset,true);}});
 field("stage-select-all").onclick=report(selectAllStage);
 field("stage-clear-selection").onclick=()=>{
   clearStageSelection();field("stage-select-all").focus({preventScroll:true});
