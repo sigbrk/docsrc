@@ -209,21 +209,34 @@ export function readPage(expectedUrl: string, mode: 'metadata' | 'selection' | '
         bytes += b;
     } parts.push(text.slice(0, end)); truncated = true; }
     const blocks = new Set(['P', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'LI', 'BLOCKQUOTE', 'PRE', 'TR', 'TD', 'TH', 'DIV', 'SECTION', 'BR']);
-    function articleImage(element: HTMLImageElement) {
+    function articleCdnImage(src: string): string | undefined {
         try {
-            const url = new URL(element.currentSrc || element.src);
+            const url = new URL(src);
             if (url.origin !== 'https://pbs.twimg.com' || url.username || url.password ||
                 !/^\/media\/[A-Za-z0-9_-]+(?:\.(?:jpg|jpeg|png|webp|gif|avif))?$/.test(url.pathname))
-                throw Error();
+                return;
             const query = new URLSearchParams();
             const format = url.searchParams.get('format'), name = url.searchParams.get('name');
             if (format && /^(jpg|jpeg|png|webp|gif|avif)$/.test(format)) query.set('format',format);
             if (name && /^(orig|large|medium|small|thumb|\d{2,4}x\d{2,4})$/.test(name)) query.set('name',name);
-            const link = url.origin+url.pathname+(query.size?'?'+query.toString():'');
-            append('\n\n![Article image](<'+link+'>)\n\n');
-        } catch {
-            if (!warnings.includes('external_or_unavailable_images_omitted')) warnings.push('external_or_unavailable_images_omitted');
-        }
+            return url.origin+url.pathname+(query.size?'?'+query.toString():'');
+        } catch { /* Firefox can expose an empty or non-HTTP image source. */ }
+    }
+    function articleMediaLink(element: HTMLImageElement): string | undefined {
+        const anchor = element.closest<HTMLAnchorElement>('a[href]');
+        if (!anchor || !articleRegion?.contains(anchor) || anchor.protocol!=='https:' || anchor.port ||
+            anchor.username || anchor.password || !xHosts.includes(anchor.hostname)) return;
+        // The reader can retain an exact image permalink even if its <img>
+        // uses a placeholder. The server resolves the ID against this post.
+        const media = anchor.pathname.match(/^\/([A-Za-z0-9_]{1,15})\/article\/([0-9]{1,25})\/media\/([0-9]{1,25})\/?$/);
+        const namedReader = directArticle && /^\/(?!i\/)[A-Za-z0-9_]{1,15}\/article\//i.test(location.pathname);
+        if (media?.[2]===sourceId && (profile==='tweet' || namedReader))
+            return 'https://x.com'+anchor.pathname.replace(/\/$/,'');
+    }
+    function articleImage(element: HTMLImageElement) {
+        const link = articleCdnImage(element.currentSrc) || articleCdnImage(element.src) || articleMediaLink(element);
+        if (link) append('\n\n![Article image](<'+link+'>)\n\n');
+        else if (!warnings.includes('external_or_unavailable_images_omitted')) warnings.push('external_or_unavailable_images_omitted');
     }
     if (xBody && articleRegion) {
         const coverSelector = '[data-article-part="cover"] img, [data-testid="twitterArticleCoverMedia"] img, [data-testid="twitterArticleCoverImage"] img, [data-testid="tweetPhoto"] img';

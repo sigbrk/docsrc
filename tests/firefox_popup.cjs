@@ -56,6 +56,7 @@ with open_installation(Path(argv[1])) as (installation,db):
  }
  const serverArgs=name==="home"?["-c",`
 from base64 import b64decode
+import json
 from pathlib import Path
 from sys import argv
 from docsrc.acquisition import x_article
@@ -63,6 +64,16 @@ from docsrc.server.runtime import serve
 
 state = Path(argv[1])
 png = b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aA3sAAAAASUVORK5CYII=")
+bounded_transport = x_article._bounded_transport
+def fixture_status(url, *, media, retries, limit):
+    assert url == "https://api.fxtwitter.com/i/status/42" and not media
+    with (state / "article-status-requests").open("a") as f:
+        f.write("lookup\\n")
+    return json.dumps({"code":200,"tweet":{
+        "id":"42","url":"https://x.com/alex/status/42","author":{"screen_name":"alex"},
+        "created_at":"2026-11-01T10:00:00Z","text":"Short teaser","article":{"media_entities":[{
+            "media_id":"101","media_info":{"__typename":"ApiImage","original_img_url":"https://pbs.twimg.com/media/FIXTUREbody.png"}
+        }]}}}).encode()
 def fixture_media(url, limit, *, transport):
     assert url in {"https://pbs.twimg.com/media/FIXTUREcover?format=jpg&name=large",
                    "https://pbs.twimg.com/media/FIXTUREbody.png"}
@@ -71,6 +82,7 @@ def fixture_media(url, limit, *, transport):
     return url, "image/png", png
 
 x_article.fetch_staged_tweet_image = fixture_media
+x_article._bounded_transport = lambda budget: bounded_transport(budget,request_transport=fixture_status)
 serve(state, 0)
 `,state]:[...prefix,"serve","--port","0"];
  const process=spawn(python,serverArgs,{stdio:"ignore"});
@@ -293,6 +305,13 @@ serve(state, 0)
   await article.route("**/*",route=>route.request().url()===tabUrl?route.fulfill({contentType:"text/html",body:fixture}):route.abort());
   await article.goto(tabUrl);
   await article.locator('article[data-testid="tweet"] time').first().evaluate(node=>node.remove());
+  await article.locator("figure img").evaluate(img=>{
+   const link=document.createElement("a");
+   link.href="/alex/article/42/media/101?s=20";
+   img.src="data:,placeholder";
+   img.replaceWith(link);
+   link.append(img);
+  });
   global.browser.tabs.get=async()=>({id:1,url:tabUrl,title:"Alex on X"});
   global.browser.scripting={executeScript:async({func,args,world})=>{
    assert.equal(world,"ISOLATED");
@@ -318,6 +337,7 @@ serve(state, 0)
   assert.deepEqual(fs.readFileSync(path.join(root,"home-state","article-image-requests"),"utf8").trim().split("\n"),[
    "https://pbs.twimg.com/media/FIXTUREcover?format=jpg&name=large","https://pbs.twimg.com/media/FIXTUREbody.png",
   ]);
+  assert.equal(fs.readFileSync(path.join(root,"home-state","article-status-requests"),"utf8"),"lookup\n");
   assert.doesNotMatch(note,/Short preview|An unrelated reply|Quoted post/);
   const libraryPage=await browser.newPage();
   await libraryPage.goto(home.origin+"/#collection=biology&page=library-page");

@@ -111,6 +111,20 @@ with sync_playwright() as pw:
         assert not any(x in body for x in ('45 likes', 'An unrelated reply', 'Embedded post', 'Hidden article draft'))
         count+=1
     page.goto('https://x.com/alex/status/42')
+    page.evaluate('''() => {
+        const img = document.querySelector('[data-article-part="body"] figure img');
+        const link = document.createElement('a');
+        link.href = '/alex/article/42/media/101?s=20';
+        img.src = 'data:,placeholder';
+        img.replaceWith(link);
+        link.append(img);
+    }''')
+    result=run('page','tweet','42')
+    assert '![Article image](<https://x.com/alex/article/42/media/101>)' in result['text']
+    page.evaluate('''() => {document.querySelector('figure a').href='/other/article/77/media/101';}''')
+    result=run('page','tweet','42')
+    assert '/article/77/media/' not in result['text']
+    count+=1
     page.evaluate("""() => document.querySelector('article > a[href="/alex/status/42"]')?.remove()""")
     assert run('page','tweet','42')['xArticle']=='ready';count+=1
     page.evaluate("""() => document.querySelector('[data-article-part="body"]').remove()""")

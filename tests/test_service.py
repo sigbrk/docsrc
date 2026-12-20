@@ -1031,12 +1031,16 @@ serve(state,0,authentication="required")
                           "extractor_version":"1","content":f"First paragraph\n\n![Article image](<{image}>)\n\n"
                           "Last paragraph\n<script>literal text</script>\n"
                           "![Article image](<https://pbs.twimg.com/media/untrusted?token=fixture>)"}}
+        text_only={**item,"snapshot":{**item["snapshot"],"content":"First paragraph\n\nLast paragraph"}}
+        prior=self.capture_call(envelope(items=[text_only],sensitivity="public"))["items"][0]
         value=envelope(items=[item],sensitivity="public")
         saved=self.capture_call(value)
         self.assertEqual(self.capture_call(value),saved)
         self.assertEqual(saved["items"][0]["accepted_scope"],"article_extract")
-        row=next(r for r in self.owner_call("GET","/api/v2/library")["items"]
-                 if r["metadata"]["title"]=="Fixture X Article")
+        rows={str(UUID(r["version_id"])):r for r in self.owner_call("GET","/api/v2/library")["items"]}
+        self.assertIn(prior["source_version_id"],rows)
+        self.assertNotEqual(prior["source_version_id"],saved["items"][0]["source_version_id"])
+        row=rows[saved["items"][0]["source_version_id"]]
         base=f"/api/v2/library/{row['source_id']}/versions/{row['version_id']}"
         markdown=self.owner_call("GET",base+"/markdown").decode()
         self.assertIn("First paragraph",markdown)
@@ -1059,12 +1063,14 @@ serve(state,0,authentication="required")
         staged=self.capture_call(envelope(items=[stage],sensitivity="public"))
         self.assertEqual(staged["items"][0]["reference_state"],"staged")
         restricted={**item,"acquisition_policy":"none","metadata":{**item["metadata"],"title":"Restricted article"},
-                    "snapshot":{**item["snapshot"],"content":item["snapshot"]["content"]+"\nRestricted copy."}}
+                    "snapshot":{**item["snapshot"],"content":item["snapshot"]["content"]+"\nRestricted copy.\n\n"
+                                "![Article image](<https://x.com/fixture/article/42/media/101>)"}}
         self.capture_call(envelope(items=[restricted],sensitivity="restricted"))
         linked=next(r for r in self.owner_call("GET","/api/v2/library")["items"] if r["metadata"]["title"]=="Restricted article")
         linked_preview=self.owner_call("GET",f"/api/v2/library/{linked['source_id']}/versions/{linked['version_id']}/preview")
         self.assertEqual(linked_preview["images"],[])
         self.assertIn("View image on X",json.dumps(linked_preview["nodes"]))
+        self.assertIn("https://x.com/fixture/article/42/media/101",json.dumps(linked_preview["nodes"]))
         self.assertEqual((self.state/"fixture-image-requests").read_text(),"image\nimage\n")
         direct={**restricted,"locator":"https://x.com/i/article/137","profile_hint":"article",
                 "metadata":{"title":"Direct X Article","article_id":"137"}}

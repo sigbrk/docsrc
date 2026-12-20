@@ -1,4 +1,5 @@
 """Render a browser-supplied X Article and optionally retain its public images."""
+from collections.abc import Callable
 from dataclasses import replace
 import re
 from urllib.parse import parse_qsl, urlsplit
@@ -8,11 +9,13 @@ from docsrc.core.filesystem import MAX_ARTIFACT_BYTES, MAX_PACKET_BYTES, artifac
 from docsrc.core.models import Artifact, DocumentPacket
 from .render import markdown_text
 from .tweet import MEDIA_TYPES, _archive_media, _bounded_transport, fetch_staged_tweet_image
+from .tweet_identity import live_status_id
 
 EXTRACTOR = "x_article_dom"
-IMAGE = re.compile(r"!\[Article image\]\(<(https://pbs\.twimg\.com/media/[^<>\s]{1,512})>\)")
+IMAGE = re.compile(r"!\[Article image\]\(<(https://[^<>\s]{1,512})>\)")
 IMAGE_OPTIONS = {"format": r"jpe?g|png|webp|gif|avif", "name": r"orig|large|medium|small|thumb|\d{2,4}x\d{2,4}"}
 ARTICLE_HOSTS = {"x.com", "www.x.com", "twitter.com", "www.twitter.com", "mobile.twitter.com"}
+MEDIA_PATH = re.compile(r"/[A-Za-z0-9_]{1,15}/article/([0-9]{1,25})/media/([0-9]{1,25})/?")
 
 
 def article_id(locator: str | None) -> str | None:
@@ -25,11 +28,9 @@ def article_id(locator: str | None) -> str | None:
     return match[1] if match else None
 
 
-def image_url(line: str) -> str | None:
-    match = IMAGE.fullmatch(line)
-    if not match:
+def cdn_image_url(url: str) -> str | None:
+    if not re.fullmatch(r"https://pbs\.twimg\.com/media/[^<>\s]{1,512}", url):
         return None
-    url = match[1]
     parts = urlsplit(url)
     if parts.fragment or not re.fullmatch(r"/media/[A-Za-z0-9_-]+(?:\.(?:jpe?g|png|webp|gif|avif))?", parts.path):
         return None
@@ -40,8 +41,56 @@ def image_url(line: str) -> str | None:
     return url
 
 
+def _article_status(locator: str | None) -> str | None:
+    try:
+        return live_status_id(locator)
+    except ValueError:
+        # Named article readers use the post ID for their image links.
+        if locator and not urlsplit(locator).path.lower().startswith("/i/"):
+            return article_id(locator)
+        return None
+
+
+def _match_media_link(url: str, status_id: str | None) -> str | None:
+    host, _, path = url.removeprefix("https://").partition("/")
+    if host not in ARTICLE_HOSTS:
+        return None
+    match = MEDIA_PATH.fullmatch("/" + path)
+    return match[2] if match and match[1] == status_id else None
+
+
+def _public_article_images(status_id: str, transport: Callable[..., bytes]) -> dict[str, str]:
+    from .tweet_timeline import fetch_public_status
+
+    try:
+        post = fetch_public_status(f"https://x.com/i/web/status/{status_id}",
+                                   get=lambda url, limit, _host: transport(url, limit=limit, retries=1))
+    except (CoreError, OSError, ValueError):
+        return {}
+    article = post.get("article")
+    if not isinstance(article, dict):
+        return {}
+    entities = article.get("media_entities")
+    entries = [article.get("cover_media")]
+    if isinstance(entities, list):
+        entries.extend(entities)
+    images: dict[str, str | None] = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        info = entry.get("media_info")
+        if not isinstance(info, dict) or info.get("__typename") != "ApiImage":
+            continue
+        media_id = str(entry.get("media_id"))
+        url = info.get("original_img_url")
+        if re.fullmatch(r"[0-9]{1,25}", media_id) and isinstance(url, str) and cdn_image_url(url):
+            if images.setdefault(media_id, url) != url:
+                images[media_id] = None
+    return {key: url for key, url in images.items() if url is not None}
+
+
 def render(packet: DocumentPacket, *, archive_images: bool = False) -> DocumentPacket:
-    """Only standalone image tokens can trigger downloads. Escape all input text."""
+    """Archive CDN images or resolve exact media IDs on the captured status."""
     raw = packet.assets[0].data.decode("utf-8")
     images: dict[str, Artifact] = {}
     refs: dict[str, str] = {}
@@ -51,23 +100,33 @@ def render(packet: DocumentPacket, *, archive_images: bool = False) -> DocumentP
     available = budget - len(packet.assets[0].data) - len(packet.markdown) - sum(
         len(a.data) for a in (*packet.assets[1:], *packet.observation_assets))
     transport = _bounded_transport(available) if archive_images and available > 0 else None
+    status_id = _article_status(packet.metadata.source_url)
+    public_images: dict[str, str] | None = None
     lines = []
     for line in raw.splitlines():
-        url = image_url(line)
-        if url is None:
+        match = IMAGE.fullmatch(line)
+        ref = match[1] if match else ""
+        cdn = cdn_image_url(ref)
+        media_id = _match_media_link(ref, status_id) if ref and cdn is None else None
+        if cdn is None and media_id is None:
             lines.append(markdown_text(line))
             continue
-        if url not in refs:
-            refs[url] = f"[View image on X](<{url}>)"
+        if ref not in refs:
+            refs[ref] = f"[View image on X](<{ref}>)"
             if transport is not None and len(images) + len(packet.assets) < 64:
-                try:
-                    _, media_type, data = fetch_staged_tweet_image(
-                        url, limit or MAX_ARTIFACT_BYTES, transport=transport)
-                except (CoreError, OSError, ValueError):
-                    pass
-                else:
-                    extension = next(suffix for suffix, kind in MEDIA_TYPES.items() if kind == media_type)
-                    link = _archive_media(images, data, extension)
-                    refs[url] = f"![Article image]({link})"
-        lines.append(refs[url])
+                if media_id is not None and status_id is not None:
+                    if public_images is None:
+                        public_images = _public_article_images(status_id, transport)
+                    cdn = public_images.get(media_id)
+                if cdn is not None:
+                    try:
+                        _, media_type, data = fetch_staged_tweet_image(
+                            cdn, limit or MAX_ARTIFACT_BYTES, transport=transport)
+                    except (CoreError, OSError, ValueError):
+                        pass
+                    else:
+                        extension = next(suffix for suffix, kind in MEDIA_TYPES.items() if kind == media_type)
+                        link = _archive_media(images, data, extension)
+                        refs[ref] = f"![Article image]({link})"
+        lines.append(refs[ref])
     return replace(packet, markdown=("\n".join(lines) + "\n").encode(), assets=(*packet.assets, *images.values()))
