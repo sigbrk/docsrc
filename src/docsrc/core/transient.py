@@ -210,8 +210,7 @@ def admit(library, actor: Actor, collection: str, packet: DocumentPacket, assess
         # Include the admitted document attribution, not private classifier context.
         assessment={**assessment,"document":{"title":packet.metadata.title,"authors":list(packet.metadata.authors),
                     "source_url":packet.metadata.source_url,"coverage":packet.coverage}}
-        profile=delivery_source_profile(db,collection,actor.id,request_id,candidate_id=candidate_id,
-            verified_tweet_url=packet.metadata.source_url if packet.provenance.producer=="native-tweet-fetch" else None)
+        profile=delivery_source_profile(db,collection,actor.id,request_id,candidate_id=candidate_id)
         if profile:
             assessment["extensions"]={**assessment.get("extensions",{}),"source_profile/v1":profile}
         delivery.store_assessment(db,collection,event["id"],assessment,manifest=manifest(row),variant="transient")

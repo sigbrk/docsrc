@@ -7,7 +7,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
-import re
 import sqlite3
 from typing import Literal
 import unicodedata
@@ -127,8 +126,7 @@ def endpoint_source(db: sqlite3.Connection, collection: str, platform: str, loca
 
 
 def delivery_source_profile(db: sqlite3.Connection, collection: str, actor: str,
-                            request_id: str | None, *, candidate_id: str | None = None,
-                            verified_tweet_url: str | None = None) -> dict[str, str] | None:
+                            request_id: str | None, *, candidate_id: str | None = None) -> dict[str, str] | None:
     """Resolve exact discovery bindings at publication, keeping directory details private."""
     if candidate_id is None and request_id is not None:
         promotion = db.execute("""SELECT c.id FROM acquisition_requests a JOIN stage_candidates c
@@ -163,12 +161,6 @@ def delivery_source_profile(db: sqlite3.Connection, collection: str, actor: str,
             continue
         if receipt and receipt["locator"]:
             row=endpoint_source(db,collection,receipt["platform"],receipt["locator"])
-            if row:
-                profiles[row["id"]]=row["research_priority"]
-    if not profiles and verified_tweet_url:
-        match=re.fullmatch(r"https://x\.com/([A-Za-z0-9_]{1,15})/status/[0-9]+",verified_tweet_url)
-        if match and match[1].lower()!="i":
-            row=endpoint_source(db,collection,"twitter","https://x.com/"+match[1].lower())
             if row:
                 profiles[row["id"]]=row["research_priority"]
     if len(profiles)!=1:

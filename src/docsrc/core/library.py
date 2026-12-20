@@ -750,8 +750,7 @@ class Library:
                 from .source_directory import delivery_source_profile
                 assessment=accepted_assessment(self.db,plan["collection"],plan["actor"],plan["request_id"],
                                                plan["metadata"],plan["provenance"]["observed_at"])
-                profile=delivery_source_profile(self.db,plan["collection"],plan["actor"],plan["request_id"],
-                    verified_tweet_url=plan["metadata"]["source_url"] if plan["provenance"]["producer"]=="native-tweet-fetch" else None)
+                profile=delivery_source_profile(self.db,plan["collection"],plan["actor"],plan["request_id"])
                 if profile:
                     assessment.setdefault("extensions",{})["source_profile/v1"]=profile
                 register_accepted(self,plan["collection"],plan["document_id"],plan["version_id"],

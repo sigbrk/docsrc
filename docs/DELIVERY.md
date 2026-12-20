@@ -205,8 +205,10 @@ optional entry under `event.assessment.extensions`.
 ```
 
 The priority is `high`, `standard` or `experimental`. It is frozen when the
-event is created, covered by the event digest and omitted when Docsrc cannot
-establish one source identity. Private monitoring reasons are never exported.
+event is created and covered by the event digest. Docsrc uses the exact
+connector or archival record, including when a monitored item passes through
+staging. Standalone captures without that binding omit the entry.
+Private monitoring reasons are never exported.
 Changing a source's priority applies to future events. Existing event headers,
 including those offered by current backfill, keep their original content.
 
