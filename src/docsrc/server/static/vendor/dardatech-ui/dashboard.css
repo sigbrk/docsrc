@@ -400,7 +400,8 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:480px;overflow-y:auto
 .queue-search>button{flex:none}
 .queue-search>.queue-filter-toggle{width:max-content;border:1px solid var(--border-strong);font-size:13px}
 .queue-search>label input,.queue-search>button{min-block-size:2.875rem}
-.queue-filter-options.filter-form{gap:8px;margin:0}
+.queue-filter-options.filter-form{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,11.5rem),1fr));align-items:end;gap:8px;margin:0;max-inline-size:52rem}
+.queue-filter-options>button{justify-self:start}
 .queue-summary .search-result-count{align-self:center;margin-right:auto;padding:0}
 .queue-applied{overflow-wrap:anywhere}
 
