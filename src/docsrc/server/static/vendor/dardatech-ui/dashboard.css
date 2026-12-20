@@ -351,9 +351,10 @@ progress::-moz-progress-bar{background:var(--accent);border-radius:8px}
 .tag{font-size:12px;background:var(--surface-3);color:var(--text);border:1px solid var(--border);border-radius:5px;padding:3px 8px;overflow-wrap:anywhere}
 .empty-state{padding:25px 18px;text-align:center;color:var(--muted);border:1px dashed var(--border-strong);border-radius:9px;background:var(--surface-2)}
 .table-scroll{overflow-x:auto;margin:10px 0;max-width:100%}
+.table-scroll:focus-visible{outline:var(--focus-ring);outline-offset:var(--focus-offset)}
 .table-scroll table{width:100%;border-collapse:collapse;text-align:left;font-size:12px;font-variant-numeric:tabular-nums}
 .table-scroll th,.table-scroll td{padding:11px 12px;border-bottom:1px solid var(--border);vertical-align:top;overflow-wrap:anywhere;min-width:90px}
-.table-scroll th{font-size:11px;letter-spacing:.02em;font-weight:650;color:var(--muted);background:var(--surface-2)}
+.table-scroll th{font-size:11px;letter-spacing:.02em;font-weight:650;color:var(--muted);background:var(--surface-2);overflow-wrap:normal}
 .table-scroll tbody tr:hover{background:var(--surface-2)}
 .table-scroll tr:last-child td{border-bottom:none}
 pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:480px;overflow-y:auto;font:12px/1.65 ui-monospace,SFMono-Regular,Consolas,monospace;background:var(--surface-2);border:1px solid var(--border);border-radius:8px;padding:14px}
