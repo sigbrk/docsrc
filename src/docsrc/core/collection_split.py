@@ -250,7 +250,13 @@ PROJECTED_ROWS = {
     "export_checkpoints": "1",  # Paths are projected to the retained file manifest.
 }
 
-UNFINISHED = {"deletion_files", "connector_batches", "save_intents", "replacement_cleanup", "semantic_note_intents"}
+UNFINISHED = {
+    "deletion_files": "unfinished deletion",
+    "connector_batches": "unfinished connector batch",
+    "save_intents": "unfinished save",
+    "replacement_cleanup": "unfinished save cleanup",
+    "semantic_note_intents": "unfinished semantic note publication",
+}
 SERVER_ARCHIVE_ONLY = {"collection_storage", "collection_lineage", "consumer_subscriptions",
                        "consumer_deliveries", "delivery_ext_offers"}
 
@@ -441,7 +447,7 @@ def _rekey_row(table: str, row: dict, collection: str, instances: dict[str, str]
 
 def _copy_registry(source: sqlite3.Connection, target: sqlite3.Connection, collection: str,
                    digests: set[str], destination: str) -> None:
-    if set(SCOPE) != WHOLE_COLLECTION | PROJECTED_ROWS.keys() | UNFINISHED:
+    if set(SCOPE) != WHOLE_COLLECTION | PROJECTED_ROWS.keys() | UNFINISHED.keys():
         raise IntegrityError("registry has unclassified split tables")
     kinds = {r["id"]: json.loads(r["definition"])["kind"] for r in source.execute(
         "SELECT id,definition FROM connector_instances WHERE collection=?", (collection,))}
@@ -454,7 +460,7 @@ def _copy_registry(source: sqlite3.Connection, target: sqlite3.Connection, colle
                 continue
             if table in UNFINISHED:
                 if source.execute(f"SELECT 1 FROM {table} WHERE {scope} LIMIT 1", (collection,)).fetchone():
-                    raise Conflict("settle unfinished collection operations before splitting")
+                    raise Conflict(f"Resolve the {UNFINISHED[table]} before splitting the collection.")
                 continue
             policy = PROJECTED_ROWS.get(table, "1")
             rows = source.execute(f"SELECT * FROM {table} WHERE ({scope}) AND ({policy})", (collection,))
