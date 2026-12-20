@@ -359,6 +359,9 @@ class SchedulerTest(unittest.TestCase):
             result=scheduler.poll(LOCAL_OWNER,"reference-fixture")
             self.assertEqual(result["error_code"],"admission_blocked")
             self.assertIn("staging capacity exceeded",result["last_poll_error"]["detail"])
+            self.assertIn("1 of 1 items",result["last_poll_error"]["detail"])
+            self.assertEqual(result["last_poll_error"]["intake_action"],"stage")
+            self.assertEqual(result["last_poll_error"]["item_index"],2)
             self.assertTrue(result["pending_batch"])
             from docsrc.core.overview import connector_activity
             lifetime=connector_activity(lib,LOCAL_OWNER,"reference",days="lifetime",now=self.now)

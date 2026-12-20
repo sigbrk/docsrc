@@ -1246,6 +1246,9 @@ function providerErrorMessage(record){
     data?.description,data?.errors?.[0]?.message,data?.error,data?.errors?.[0],data];
   return candidates.find(value=>typeof value==="string"&&value.trim()&&value!=="[redacted]")||"";
 }
+function intakeAction(action){
+  return ({save:"Saving",stage:"Staging",delivery:"Forwarding",filter:"Filtering"})[action]||"Processing";
+}
 function connectorFailureDialog(error,record){
   const dialog=append(document.body,"dialog","");dialog.className="dashboard-dialog-wide";
   const archival=error?.scope==="archive"||record?.lane==="archive";
@@ -1265,10 +1268,13 @@ function connectorFailureDialog(error,record){
     ...(archival&&error?.state?[["Archive status",humanLabel(error.state)]]:[]),
     ...(step?[["Step",step]]:[]),
     ...(error?.page?[["Poll page",String(error.page)]]:[]),
+    ...(error?.item_index?[["Item",error.item_index+(error.item_total?" of "+error.item_total:"")],
+      ["Action",intakeAction(error.intake_action)]]:[]),
     ...(error?.code||error?.detail?[["Error",error.code?connectorDiagnostic(error.code,error.detail):error.detail]]:[]),
+    ...(error?.failure_site?[["Failure location",error.failure_site]]:[]),
     ...(error?.retry_at?[["Retry eligible",dateStamp(error.retry_at)]]:[]),
     ...(!record?[["HTTP response",stoppedLocally?"No request was sent":error?.response_id?
-      "Details expired or unavailable.":"Unavailable for this failure"]]:[])]);
+      "Details expired or unavailable.":error?.phase==="admission"?"No HTTP error recorded for this item":"Unavailable for this failure"]]:[])]);
   if(record)detailList(dialog,[["Request","GET "+(record.host||"")+(record.endpoint||"")],
     ...(record.api_status?[["HTTP status",String(record.http_status)],["FxTwitter API status",String(record.api_status)]]:[]),
     ...(record.sort!==undefined?[["Sort",record.sort]]:[]),
@@ -3272,7 +3278,7 @@ function connectorWindowStats(parent,source,key){
   if(pollDetails.length)connectorFacts(content,pollDetails);
 }
 function connectorDiagnostic(code,detail){
-  if(detail?.startsWith("FxTwitter API "))return detail;
+  if(detail&&(code==="admission_blocked"||detail.startsWith("FxTwitter API ")))return detail;
   const message=connectorError(code);
   if(!detail||message.toLowerCase().includes(detail.toLowerCase()))return message;
   if(code?.startsWith("network_")||code?.startsWith("substack_")||code==="invalid_or_incomplete_provider_result")return detail;
@@ -3626,9 +3632,10 @@ function livePollView(item,run,history=false){
       if(busy)state="Classifying";
     }else if(step===intake){
       const active=!run.outcome;
-      state=step.action?(({save:"Saving",stage:"Staging",delivery:"Forwarding",filter:"Filtering"})[step.action]||"Processing")+
+      state=step.action?intakeAction(step.action)+
         " item "+step.index:"Processing";
-      row("intake",step.at,active?"Processing":"Intake",run.restart?[pollCounts(counts),state].filter(Boolean).join(" · "):
+      row("intake",step.at,active?"Processing":run.retained&&step.action?intakeAction(step.action):"Intake",
+        run.restart?[pollCounts(counts),state].filter(Boolean).join(" · "):
         pollCounts(counts),active?"info":run.retained||run.restart?"warn":"good",
         {count:completed,total:page.total});
     }else if(step.phase==="archive_render"){
@@ -3659,9 +3666,11 @@ function livePollView(item,run,history=false){
     state=warning?history||!retryAt?"Temporary failure":wait>0?"Retry in "+pollDelay(wait):"Retry due":
       run.retained?"Intake blocked":archive?"Archive error":checking?"Scheduler error":"Poll failed";
     tone=warning?"warn":"danger";
-    const reason=run.detail&&run.code==="admission_blocked"?run.detail:connectorDiagnostic(run.code,run.detail);
-    if(!explained)row("error",ended,intake?.index?"Item "+intake.index+" blocked":warning?"Provider error":state,reason,tone,null,
-      {phase:run.phase,code:run.code,detail:run.detail,response_id:run.response_id,retry_at:retryAt,warning});
+    const reason=connectorDiagnostic(run.code,run.detail);
+    const blocked=intake?.index?"Item "+intake.index+" blocked":warning?"Provider error":state;
+    if(!explained)row("error",ended,blocked,reason,tone,null,
+      {phase:run.phase,code:run.code,detail:run.detail,response_id:run.response_id,retry_at:retryAt,warning,
+       failure_site:run.failure_site,item_index:intake?.index,item_total:page?.total,intake_action:intake?.action});
     const pending=page?Math.max(0,page.total-completed):null;
     const retained=run.retained?(pending==null?"Batch retained":pending+" pending · Batch retained"):"";
     const when=!retryAt?"":history?shortDate(retryAt):warning&&wait>0&&wait<86400000?

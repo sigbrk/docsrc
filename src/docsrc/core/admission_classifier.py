@@ -1272,21 +1272,31 @@ def automatic_delivery(assessment: dict|None) -> bool:
         and effective["relevance"]["label"]=="relevant" and assessment["outcome"] in {"delivery_pending","review"})
 
 
+def record_automatic_delivery(db,actor: Actor,collection: str,request_id: str,versions: list[str],
+                              candidate_id: str|None,keep_review: bool) -> None:
+    bind_delivery_versions(db,collection,actor.id,request_id,versions)
+    db.execute("INSERT INTO delivery_ext_intakes VALUES (?,?,?,?,?)",
+        (collection,actor.id,request_id,candidate_id,int(keep_review)))
+
+
 def admit_automatic_delivery(library,actor: Actor,collection: str,request_id: str,
                             assessment: dict,packets: tuple[DocumentPacket,...],candidate_id: str|None) -> list[str]:
     """Canonical automatic transient intake, with exact audit and custody receipts."""
     from dataclasses import asdict
     from . import transient
     keep_review=assessment["outcome"]=="review"
+    transfer=(candidate_id and actor.id.startswith("connector-") and
+              assessment["outcome"]=="delivery_pending" and len(packets)==1)
     versions=[]
     for packet in packets:
         public=public_assessment(assessment,asdict(packet.metadata),packet.provenance.observed_at.isoformat())
-        admitted=transient.admit(library,actor,collection,packet,public,candidate_id=candidate_id,request_id=request_id)
+        admitted=transient.admit(library,actor,collection,packet,public,candidate_id=candidate_id,
+                                 request_id=request_id,transfer_request=request_id if transfer else None)
         versions.append(admitted["version_id"])
+        if admitted.get("transferred"):
+            return versions
     with library.db:
-        bind_delivery_versions(library.db,collection,actor.id,request_id,versions)
-        library.db.execute("INSERT INTO delivery_ext_intakes VALUES (?,?,?,?,?)",
-            (collection,actor.id,request_id,candidate_id,int(keep_review)))
+        record_automatic_delivery(library.db,actor,collection,request_id,versions,candidate_id,keep_review)
     return versions
 
 

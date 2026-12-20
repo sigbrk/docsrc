@@ -383,15 +383,21 @@ class Staging:
                        new_candidate: bool, *, allow_eviction: bool = True) -> list:
         require_collection_writable(self.db,collection)
         usage=self._usage(collection)
-        message="staging capacity exceeded; review or discard existing candidates"
         # The new scratch bytes must fit before we discard anything.
         if usage["free_bytes"] < size+FREE_RESERVE:
-            raise StagingCapacityExceeded("staging capacity exceeded; free disk space on the installation volume")
+            raise StagingCapacityExceeded("Private staging capacity exceeded. Free disk space on the installation volume.")
         count_needed=max(0,usage["items"]+int(new_candidate)-usage["max_items"]) if new_candidate else 0
         bytes_needed=max(0,usage["bytes"]+size-usage["max_bytes"],
                          usage["installation_bytes"]+size-INSTALLATION_BYTES)
         if not count_needed and not bytes_needed:
             return []
+        if count_needed:
+            reason=f"{usage['items']} of {usage['max_items']} items in use"
+        elif usage["installation_bytes"]+size>INSTALLATION_BYTES:
+            reason="installation storage limit reached"
+        else:
+            reason="collection storage limit reached"
+        message=f"Private staging capacity exceeded ({reason}). Review staged items and retained forwards."
         if not allow_eviction or usage["overflow_policy"]!="oldest-first" or size>usage["max_bytes"]:
             raise StagingCapacityExceeded(message)
         # Plan the complete eviction before deleting anything. Protect
@@ -411,7 +417,7 @@ class Staging:
             released+=row["reclaim_bytes"]
             if len(victims)>=count_needed and released>=bytes_needed:
                 return victims
-        raise StagingCapacityExceeded(message+"; protected candidates cannot be automatically evicted")
+        raise StagingCapacityExceeded(message+" Protected candidates cannot be automatically evicted.")
 
     def _evict(self, collection: str, victims: list) -> None:
         """Caller commits eviction intents together with the verified admission."""
@@ -462,6 +468,34 @@ class Staging:
     def _packets(self, row) -> tuple[DocumentPacket, ...]:
         directory, plan = self._payload(row, "prepared_payload")
         return tuple(decode_packet(directory, item) for item in plan["packets"])
+
+    def connector_owned(self, row) -> bool:
+        """An overlapping submission or owner review prevents automatic release."""
+        return row["state"]=="inbox" and not self.db.execute("""SELECT 1 FROM stage_requests WHERE candidate_id=?
+            AND actor NOT LIKE 'connector-%' AND actor NOT LIKE 'stage-classifier-%' UNION ALL SELECT 1 FROM review_requests
+            WHERE candidate_id=? AND actor NOT LIKE 'connector-%' AND actor NOT LIKE 'stage-classifier-%'""",
+            (row["id"],row["id"])).fetchone()
+
+    def _release_forwarded(self, row, actor: Actor, request_id: str) -> None:
+        """Queue cleanup in the transaction publishing a connector's forwarding receipt."""
+        actor.require(row["collection"],save=True)
+        if not self.db.in_transaction or not self.db.execute("""SELECT 1 FROM delivery_ext_intakes
+            WHERE collection=? AND actor=? AND request_id=? AND candidate_id=? AND keep_review=0""",
+            (row["collection"],actor.id,request_id,row["id"])).fetchone():
+            raise IntegrityError("missing forwarding receipt for staged release")
+        command=ReviewCommand("transient-release-"+fingerprint(request_id),row["id"],row["revision"],"discard")
+        args=(actor.id,row["collection"],command.request_id)
+        require_request(self.db,*args)
+        if self._other_request(args,review=True) or not self.connector_owned(row):
+            raise Conflict("candidate changed before forwarding")
+        self.db.execute("INSERT INTO review_requests VALUES (?,?,?,?,?,?,'pending')",
+                        (*args,fingerprint(asdict(command)),row["id"],command.action))
+        changed=self.db.execute("""UPDATE stage_candidates SET revision=revision+1
+            WHERE collection=? AND id=? AND state='inbox' AND retrieval='ready' AND revision=?""",
+            (row["collection"],row["id"],row["revision"])).rowcount
+        if changed!=1:
+            raise Conflict("candidate changed before forwarding")
+        self._release(row,"discarding")
 
     def _cached_images(self, row):
         for payload in self.db.execute("""SELECT id,plan FROM stage_payloads WHERE collection=? AND candidate_id=?

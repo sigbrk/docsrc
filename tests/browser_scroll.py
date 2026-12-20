@@ -420,6 +420,7 @@ with sync_playwright() as pw:
     page.evaluate("""()=>{
       const run=connectorItems[0].live_polls[0],at=run.started_at;
       Object.assign(run,{outcome:"failed",code:"admission_blocked",phase:"admission",detail:"Inbox full.",
+        failure_site:"docsrc.core.staging._capacity_plan:396",
         retained:true,finished_at:at,due_at:new Date(Date.parse(at)+30000).toISOString()});
       renderConnectors(connectorItems,true);
     }""")
@@ -430,7 +431,10 @@ with sync_playwright() as pw:
         assert text in live.inner_text(),live.inner_text()
     live.get_by_role("button",name="Inbox full.",exact=True).click()
     dialog=page.get_by_role("dialog",name="Polling error details")
-    assert "Inbox full." in dialog.inner_text() and "Retry eligible" in dialog.inner_text()
+    for detail in ("Inbox full.","Retry eligible","6 of 8","Staging","docsrc.core.staging._capacity_plan:396",
+                   "No HTTP error recorded for this item"):
+        assert detail in dialog.inner_text(),dialog.inner_text()
+    assert "A discovered item could not be admitted" not in dialog.inner_text()
     dialog.get_by_role("button",name="Close",exact=True).click()
     page.evaluate("""()=>{
       const item=connectorItems[0],at=item.status_at;

@@ -378,6 +378,35 @@ class TimelineTest(unittest.TestCase):
                 self.assertEqual(tuple(before),tuple(after))
                 self.assertEqual(len(Staging(lib).list(owner)["items"]),1)
 
+    def test_save_failure_keeps_safe_wrapped_http_context_separate_from_discovery(self):
+        from urllib.error import HTTPError
+        now=NOW
+        calls=[]
+        def get(url,*_):
+            calls.append(url)
+            return page(node(42))
+        with open_installation(self.state) as (i,db):
+            s=Scheduler(Library(i,db),get=get,clock=lambda:now)
+            item=s.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
+                settings={"accounts":[{"author_url":"https://x.com/fixture","admission":"auto_save",
+                                       "include_thread":False,"media":"none"}]}))
+            failure=HTTPError("https://example.org/private-token",503,"secret body",{},None)
+            failure.response_id="a"*32
+            with patch("docsrc.core.intake.produce",side_effect=failure):
+                blocked=s.poll(LOCAL_OWNER,item["id"])
+            error=blocked["last_poll_error"]
+            self.assertEqual((error["phase"],error["intake_action"],error["detail"]),("admission","save","HTTP 503"))
+            self.assertEqual(error["response_id"],failure.response_id)
+            self.assertIsNone(blocked["provider_backoff_until"])
+            self.assertIsNone(blocked["last_completed_end"])
+            history=s.live_polls.view("reference",item["generation"])
+            self.assertEqual(history[0]["response_id"],failure.response_id)
+            for secret in ("private-token","secret body"):
+                self.assertNotIn(secret,s._row(item["id"])["counts"])
+            now+=timedelta(minutes=1)
+            self.assertEqual(s.poll(LOCAL_OWNER,item["id"])["intake_totals"],{"saved":1})
+            self.assertEqual(len(calls),1)
+
     def test_404_is_preserved_if_retry_cannot_fit_poll_budget(self):
         for budget in ({"requests":1},{"seconds":5}):
             with self.subTest(budget=budget),open_installation(self.state) as (i,db):

@@ -123,7 +123,8 @@ def recover(library,collection):
 
 
 def admit(library, actor: Actor, collection: str, packet: DocumentPacket, assessment: dict,
-          *, now=None, candidate_id=None, request_id: str | None=None, record_forward=None) -> dict:
+          *, now=None, candidate_id=None, request_id: str | None=None, record_forward=None,
+          transfer_request: str|None=None) -> dict:
     """Admission is invoked only by authorized automatic policy or owner review.
 
     Persist intent before creating files; publish immutable event and queue
@@ -131,7 +132,7 @@ def admit(library, actor: Actor, collection: str, packet: DocumentPacket, assess
     """
     from . import delivery
     from .source_directory import delivery_source_profile
-    from .staging import Staging, FREE_RESERVE
+    from .staging import Staging, StagingCapacityExceeded, FREE_RESERVE
     actor.require(collection,save=True)
     require_collection_writable(library.db,collection)
     require_identity(library.db,collection,packet.identity)
@@ -180,12 +181,35 @@ def admit(library, actor: Actor, collection: str, packet: DocumentPacket, assess
     packets,blobs=encode_packets((packet,))
     plan=json.dumps({"kind":"packets","packets":packets},sort_keys=True,separators=(",",":"))
     size=sum(len(b) for b in blobs.values())
-    usage=Staging(library)._usage(collection)
-    # Combined private custody limits; no eviction of approved content.
-    if (usage["items"]+1>usage["max_items"] or usage["bytes"]+size>usage["max_bytes"]
-            or usage["installation_bytes"]+size>usage["installation_max_bytes"]
-            or usage["free_bytes"]<size+FREE_RESERVE):
-        raise CoreError("private transient custody capacity exceeded")
+    staging=Staging(library)
+    usage=staging._usage(collection)
+    staged=None
+    if transfer_request is not None:
+        # A single forward-only packet replaces its connector-owned Inbox
+        # copy. Never claim space from a review, an unrelated or a partial batch.
+        staged=db.execute("""SELECT c.*,p.plan,p.byte_size FROM stage_candidates c
+            JOIN stage_requests r ON (r.collection,r.candidate_id)=(c.collection,c.id)
+            JOIN admission_decisions d ON (d.collection,d.actor,d.request_id)=(r.collection,r.actor,r.id)
+            JOIN stage_payloads p ON (p.collection,p.candidate_id,p.id)=(c.collection,c.id,c.prepared_payload)
+            WHERE c.collection=? AND c.id=? AND r.actor=? AND r.id=? AND d.outcome='delivery_pending'
+            AND c.retrieval='ready' AND p.status='owned'""",(collection,candidate_id,actor.id,transfer_request)).fetchone()
+        if (not actor.id.startswith("connector-") or staged is None or not staging.connector_owned(staged)
+                or candidate_id in library.active_review_acquisitions
+                or staged["byte_size"]!=size or json.loads(staged["plan"])!=json.loads(plan)):
+            raise Conflict("forwarding requires the exact staged connector packet")
+    # Enforce the final logical limits and the physical space for *both*
+    # copies until the forwarding event and release have committed together.
+    added=size if staged is None else 0
+    if usage["free_bytes"]<size+FREE_RESERVE:
+        raise StagingCapacityExceeded("Forwarding needs more free disk space on the installation volume.")
+    if usage["items"]+int(staged is None)>usage["max_items"]:
+        raise StagingCapacityExceeded(f"Forwarding would exceed the shared staging limit ({usage['items']} of {usage['max_items']} items). "
+                                      "Review staged items or increase Private staging limits in Settings.")
+    if usage["bytes"]+added>usage["max_bytes"]:
+        raise StagingCapacityExceeded("Forwarding would exceed the collection's storage limit. "
+                                      "Review staged items or increase Private staging limits in Settings.")
+    if usage["installation_bytes"]+added>usage["installation_max_bytes"]:
+        raise StagingCapacityExceeded("Forwarding would exceed the installation's private storage limit. Review staged items and retained forwards across collections.")
     directory=_directory(library,version,create=True)
     if os.path.lexists(directory):
         raise IntegrityError("transient path already occupied")
@@ -216,9 +240,16 @@ def admit(library, actor: Actor, collection: str, packet: DocumentPacket, assess
         delivery.store_assessment(db,collection,event["id"],assessment,manifest=manifest(row),variant="transient")
         db.execute("UPDATE delivery_ext_transients SET state='owned',event_id=? WHERE version_id=?",(event["id"],version))
         delivery.offer_matching(db,collection,event["id"],stamp,archived=False,wait=True)
+        if staged is not None:
+            from .admission_classifier import record_automatic_delivery
+            record_automatic_delivery(db,actor,collection,transfer_request,[version],candidate_id,False)
+            staging._release_forwarded(staged,actor,transfer_request)
         if record_forward is not None:
             record_forward(event["id"])
-    return {"document_id":document_id,"version_id":version,"event_id":event["id"],"status":"admitted"}
+    if staged is not None:
+        staging._cleanup()
+    return {"document_id":document_id,"version_id":version,"event_id":event["id"],"status":"admitted",
+            **({"transferred":True} if staged is not None else {})}
 
 
 def list_transients(library,actor,collection,*,limit=100,offset=0):

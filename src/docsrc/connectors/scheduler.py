@@ -28,7 +28,7 @@ from docsrc.acquisition.network import fetch, failure_detail, NetworkFailure, Pr
 from docsrc.acquisition.substack import (fetch_post as substack_fetch_post, fetch_archive as substack_fetch_archive,
     SubstackAccessError, SubstackCookieError)
 from docsrc.core import source_directory as directory
-from docsrc.core.commands import Actor, Conflict, CoreError, IntegrityError, IntakeRequest, ReviewCommand
+from docsrc.core.commands import Actor, Conflict, CoreError, IntegrityError, IntakeBlocked, IntakeRequest, ReviewCommand
 from docsrc.core.filesystem import MAX_PACKET_BYTES, checked_dir, fsync_dir, write_new
 from docsrc.core.intake import acquire_steps
 from docsrc.core import admission_classifier as classifier
@@ -454,9 +454,40 @@ def _poll_error_code(exc: Exception) -> str:
 def _poll_error_detail(exc: Exception) -> str|None:
     if getattr(exc,"api_status",None):
         return f"FxTwitter API {exc.api_status} inside HTTP 200."
-    if isinstance(exc,(YouTubeAcquisitionError,SubstackAccessError,StagingCapacityExceeded)):
+    if isinstance(exc,(YouTubeAcquisitionError,SubstackAccessError,StagingCapacityExceeded,IntakeBlocked,WaitingCapacity)):
         return str(exc)  # Fixed locally generated diagnostics, never raw downloader output.
     return failure_detail(exc)[:512] if isinstance(exc,(HTTPError,NetworkFailure,ProviderResponseError,OSError)) else None
+
+
+_ADMISSION_REASONS={
+    "tweet has no readable content or archived media":"The post contained no readable text or archivable media.",
+    "tweet acquisition budget exhausted":"The post exceeded the acquisition time, request or download budget.",
+    "tweet response exceeds budget or is empty":"The post response was empty or exceeded the download budget.",
+    "tweet artifact count exceeds budget":"The post exceeded the attachment count limit.",
+    "artifact exceeds configured storage limit (DOCSRC_MAX_ARTIFACT_MIB)":"An attachment exceeded DOCSRC_MAX_ARTIFACT_MIB.",
+    "packet exceeds configured storage limit (DOCSRC_MAX_PACKET_MIB)":"The document exceeded DOCSRC_MAX_PACKET_MIB.",
+    "packet exceeds size or artifact count limit":"The document exceeded the size or attachment count limit.",
+    "automatic filtering requires a settled admission decision":"Filtering needs a completed classifier decision.",
+    "connector item has not reached a durable disposition":"The item has no completed intake receipt yet.",
+    "source unavailable or withdrawn":"The source is unavailable or withdrawn.",
+}
+
+
+def _admission_context(live: LivePoll|None,exc: Exception) -> dict:
+    """Only local operation names and code locations, never paths, locals or exception text."""
+    fields={}
+    if live:
+        step=live.steps.get("intake",{})
+        if step.get("index"):
+            fields.update(item_index=step["index"],item_total=live.steps["page"]["total"],
+                          intake_action=step.get("action"))
+    frame=exc.__traceback__
+    while frame:
+        module=frame.tb_frame.f_globals.get("__name__","")
+        if module.startswith("docsrc."):
+            fields["failure_site"]=f"{module}.{frame.tb_frame.f_code.co_name}:{frame.tb_lineno}"[:144]
+        frame=frame.tb_next
+    return fields
 
 
 def _retry_delay(failures: int) -> int:
@@ -1619,7 +1650,9 @@ class Scheduler:
                     if delivered["candidate_id"] and not delivered["keep_review"]:
                         staging=Staging(self.library)
                         row=staging._row(collection,delivered["candidate_id"])
-                        if row["state"]=="inbox":
+                        if row["state"]=="discarding":
+                            staging._cleanup()
+                        elif row["state"]=="inbox":
                             reviewer=Actor(actor.id,actor.collections,can_save=True,can_stage=True,can_review=True)
                             yield from staging.review_steps(reviewer,ReviewCommand(
                                 "transient-release-"+fingerprint(entry["request_id"]),row["id"],row["revision"],"discard"),collection)
@@ -1634,10 +1667,7 @@ class Scheduler:
                         row=staging._row(collection,candidate_id)
                         # Never consume a manually submitted or explicitly
                         # set-aside candidate merely because a connector overlaps.
-                        protected=self.db.execute("""SELECT 1 FROM stage_requests WHERE candidate_id=?
-                            AND actor NOT LIKE 'connector-%' AND actor NOT LIKE 'stage-classifier-%' UNION ALL SELECT 1 FROM review_requests
-                            WHERE candidate_id=? AND actor NOT LIKE 'connector-%' AND actor NOT LIKE 'stage-classifier-%'""",(candidate_id,candidate_id)).fetchone()
-                        if row["state"]!="inbox" or protected:
+                        if not staging.connector_owned(row):
                             packets=()
                         else:
                             reviewer=Actor(actor.id,actor.collections,can_save=True,can_stage=True,can_review=True)
@@ -1668,9 +1698,10 @@ class Scheduler:
                             disposition="transient"
                             if candidate_id and not keep_review:
                                 row=staging._row(collection,candidate_id)
-                                reviewer=Actor(actor.id,actor.collections,can_save=True,can_stage=True,can_review=True)
-                                yield from staging.review_steps(reviewer,ReviewCommand(
-                                    "transient-release-"+fingerprint(entry["request_id"]),candidate_id,row["revision"],"discard"),collection)
+                                if row["state"]=="inbox":
+                                    reviewer=Actor(actor.id,actor.collections,can_save=True,can_stage=True,can_review=True)
+                                    yield from staging.review_steps(reviewer,ReviewCommand(
+                                        "transient-release-"+fingerprint(entry["request_id"]),candidate_id,row["revision"],"discard"),collection)
                                 candidate_id=None
                     else:
                         disposition=receipt.status if receipt else "staged"
@@ -1903,9 +1934,20 @@ class Scheduler:
             accounting=_poll_counts(self._row(lease.instance_id)["counts"])
             admitting=self._batch(lease) is not None
             phase="credentials" if isinstance(exc,SubstackCookieError) else "admission" if admitting else "discovery"
-            accounting["last_poll_error"]={"at":_stamp(now),"code":code,"detail":detail,
+            context=_admission_context(lease.live,exc) if admitting else {}
+            response_id=getattr(exc,"response_id",None)
+            if admitting and code=="admission_blocked" and not detail:
+                # Save wraps transport failures. Keep their existing safe response
+                # reference without treating this as a failed timeline page.
+                cause=exc.__cause__
+                if isinstance(cause,(HTTPError,NetworkFailure,OSError)):
+                    detail=_poll_error_detail(cause)
+                    response_id=getattr(cause,"response_id",None)
+                elif type(exc) is CoreError and len(exc.args)==1 and isinstance(exc.args[0],str):
+                    detail=_ADMISSION_REASONS.get(exc.args[0])
+            accounting["last_poll_error"]={**context,"at":_stamp(now),"code":code,"detail":detail,
                 "author_url":lease.author_key,"phase":phase}
-            if response_id:=getattr(exc,"response_id",None):
+            if response_id:
                 accounting["last_poll_error"]["response_id"]=response_id
             # A stale opaque cursor can fail forever. Rewind only discovery
             # after three consecutive failures on a continuation, never a
@@ -1935,8 +1977,7 @@ class Scheduler:
                     provider_pause=retry_at if lease.definition.kind=="twitter" and code=="rate_limited" else None)
         if lease.live:
             lease.live.finish("failed",code=code,detail=detail,phase=phase,retained=admitting,due_at=retry_at,
-                              failure_count=failures,
-                              response_id=getattr(exc,"response_id",None))
+                              failure_count=failures,response_id=response_id,**context)
         self._apply_pending_configuration(lease.instance_id)
         result=self._view(self._row(lease.instance_id))
         result["error_detail"]=detail
