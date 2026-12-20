@@ -21,7 +21,7 @@ def article_id(locator: str | None) -> str | None:
     parts = urlsplit(locator)
     if parts.scheme != "https" or parts.hostname not in ARTICLE_HOSTS or parts.username is not None or parts.port not in (None, 443):
         return None
-    match = re.fullmatch(r"/i/article/([0-9]{1,25})/?", parts.path)
+    match = re.fullmatch(r"/[A-Za-z0-9_]{1,15}/article/([0-9]{1,25})/?", parts.path)
     return match[1] if match else None
 
 

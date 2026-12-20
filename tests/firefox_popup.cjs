@@ -54,7 +54,26 @@ with open_installation(Path(argv[1])) as (installation,db):
 `,state],{encoding:"utf8",timeout:20000});
   assert.equal(seed.status,0,seed.stderr);
  }
- const process=spawn(python,[...prefix,"serve","--port","0"],{stdio:"ignore"});
+ const serverArgs=name==="home"?["-c",`
+from base64 import b64decode
+from pathlib import Path
+from sys import argv
+from docsrc.acquisition import x_article
+from docsrc.server.runtime import serve
+
+state = Path(argv[1])
+png = b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aA3sAAAAASUVORK5CYII=")
+def fixture_media(url, limit, *, transport):
+    assert url in {"https://pbs.twimg.com/media/FIXTUREcover?format=jpg&name=large",
+                   "https://pbs.twimg.com/media/FIXTUREbody.png"}
+    with (state / "article-image-requests").open("a") as f:
+        f.write(url + "\\n")
+    return url, "image/png", png
+
+x_article.fetch_staged_tweet_image = fixture_media
+serve(state, 0)
+`,state]:[...prefix,"serve","--port","0"];
+ const process=spawn(python,serverArgs,{stdio:"ignore"});
  children.push(process);
  for(let deadline=Date.now()+20000;Date.now()<deadline;){
   if(process.exitCode!==null)throw Error("Synthetic service exited");
@@ -269,65 +288,35 @@ with open_installation(Path(argv[1])) as (installation,db):
   const saved=home.cli("--collection","biology","library","list").find(item=>item.coverage!=="bookmark");
   assert.notEqual(saved.source_id,restored.source_id);
   const article=await browser.newPage();
-  const articlePost="https://x.com/alex/status/42", readerUrl="https://x.com/i/article/2134088750091386880";
-  tabUrl=articlePost;
-  const fixture=fs.readFileSync(path.resolve(__dirname,"../clients/firefox/tests/fixtures/x-article.html"),"utf8");
-  const teaser=`<article data-testid="tweet"><a href="${articlePost}"><time>Nov 1</time></a>
-   <div data-testid="tweetText">Short preview. <a href="https://t.co/fixture" title="${readerUrl}?s=20">x.com/i/article/…</a></div></article>`;
-  await article.route("**/*",route=>{
-   const url=route.request().url();
-   return url===articlePost||url===readerUrl?route.fulfill({contentType:"text/html",body:url===articlePost?teaser:fixture}):route.abort();
-  });
+  tabUrl="https://x.com/alex/status/42";
+  const fixture=fs.readFileSync(path.resolve(__dirname,"../clients/firefox/tests/fixtures/x-article-reader.html"),"utf8");
+  await article.route("**/*",route=>route.request().url()===tabUrl?route.fulfill({contentType:"text/html",body:fixture}):route.abort());
   await article.goto(tabUrl);
   global.browser.tabs.get=async()=>({id:1,url:tabUrl,title:"Alex on X"});
-  let navigations=0,articleAccess=true;
-  global.browser.tabs.update=async(id,{url,active})=>{
-   assert.equal(id,1);assert.equal(url,readerUrl);assert.equal(active,true);
-   navigations++;
-   articleAccess=false;
-   await article.goto(url);
-   await article.evaluate(()=>{
-    const primary=document.querySelector('[data-testid="primaryColumn"]');
-    primary.prepend(primary.querySelector('[data-testid="twitterArticleReadView"]'));
-   });
-   tabUrl=url;
-   return {id,url};
-  };
   global.browser.scripting={executeScript:async({func,args,world})=>{
    assert.equal(world,"ISOLATED");
-   if(!articleAccess)throw Error("Firefox revoked activeTab on document navigation");
    return [{frameId:0,result:await article.evaluate(`(${func.toString()})(...${JSON.stringify(args)})`)}];
   }};
-  await page.reload();
-  await page.getByRole("button",{name:"Open X Article",exact:true}).waitFor();
-  assert.equal(await page.getByRole("button",{name:"Save to library",exact:true}).count(),0);
-  for(const url of ["https://x.com/alex/status/99","https://x.com/i/article/99","https://x.com.evil.example/i/article/2134088750091386880"])
-   await assert.rejects(call("openArticle",{tabId:1,page:articlePost,article:url}),/linked X Article changed/);
-  assert.equal(navigations,0);
-  await page.evaluate(()=>{window.close=()=>{};});
-  await page.getByRole("button",{name:"Open X Article",exact:true}).click();
-  await article.waitForURL(readerUrl);
-  await page.waitForFunction(()=>!document.querySelector("#openArticle").disabled);
-  assert.equal(navigations,1);
-  assert.ok(!home.cli("--collection","biology","library","list").some(item=>item.metadata.title==="A long-form article"));
-  articleAccess=true; // Opening the toolbar popup again on the reader grants access to the new document.
   await page.reload();
   await page.locator("#sourcePreview summary").click();
   await page.locator("#sourceKind").filter({hasText:/^X Article$/}).waitFor();
   await page.locator("#captureOptions summary").click();
   assert.equal(await page.locator("#tweetMediaOption").isHidden(),true);
-  await page.getByLabel("Sensitivity",{exact:true}).selectOption("restricted");
   await page.getByRole("button",{name:"Save to library",exact:true}).click();
-  await page.locator("#notice").filter({hasText:"Capture submitted."}).waitFor();
-  assert.equal(navigations,1);
-  const fullArticle=home.cli("--collection","biology","library","list").find(item=>item.metadata.title==="A long-form article");
+  await page.locator("#notice").filter({hasText:"Capture submitted."}).waitFor()
+   .catch(async error=>{throw Error(await page.locator("#notice").innerText(),{cause:error});});
+  assert.equal(article.url(),tabUrl);
+  const fullArticle=home.cli("--collection","biology","library","list").find(item=>item.metadata.title==="A visible X Article");
   assert.ok(fullArticle);
-  assert.equal(fullArticle.metadata.source_url,readerUrl);
+  assert.equal(fullArticle.metadata.source_url,tabUrl);
   const note=fs.readFileSync(path.join(root,"home-library",fullArticle.markdown_path),"utf8");
   assert.match(note,/First visible article paragraph[\\]?\./);
   assert.match(note,/Last visible article paragraph[\\]?\./);
-  assert.match(note,/https:\/\/pbs\.twimg\.com\/media\/FIXTUREbody\.png/);
-  assert.doesNotMatch(note,/Short preview|Another reader|Unrelated article/);
+  assert.equal(note.match(/!\[Article image\]\(/g)?.length,2);
+  assert.deepEqual(fs.readFileSync(path.join(root,"home-state","article-image-requests"),"utf8").trim().split("\n"),[
+   "https://pbs.twimg.com/media/FIXTUREcover?format=jpg&name=large","https://pbs.twimg.com/media/FIXTUREbody.png",
+  ]);
+  assert.doesNotMatch(note,/45 likes|Unrelated article|Embedded post/);
   await article.close();
   assert.deepEqual(errors,[]);
   globalThis.fetch=originalFetch;

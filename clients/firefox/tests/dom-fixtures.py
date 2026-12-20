@@ -13,6 +13,8 @@ with sync_playwright() as pw:
     mapping={
         'https://example.org/article':'article.html',
         'https://x.com/example/status/42':'tweet.html',
+        'https://x.com/alex/status/42':'x-article-reader.html',
+        'https://x.com/alex/article/42':'x-article-reader.html',
         'https://x.com/i/article/2134088750091386880':'x-article.html',
         'https://www.youtube.com/watch?v=abcdefghijk':'video.html',
     }
@@ -61,13 +63,9 @@ with sync_playwright() as pw:
                  f'<span>{article_url}?s=20</span>'):
         page.set_content(f'''<article data-testid="tweet"><a href="https://x.com/example/status/42"><time>Nov 1</time></a>
           <div data-testid="tweetText">Short teaser. {link}</div></article>''')
-        assert run('metadata','tweet','42')['xArticleUrl']==article_url
         result=run('page','tweet','42')
-        assert result['xArticle']=='open_required' and result['xArticleUrl']==article_url and 'text' not in result
+        assert result['scope']=='visible_post' and not result.get('xArticle') and 'Short teaser' in result['text']
         count+=1
-    page.evaluate('''() => document.querySelector('[data-testid="tweetText"]').append(' https://x.com/i/article/19')''')
-    result=run('page','tweet','42')
-    assert 'multiple X Articles' in result['error'] and not result.get('xArticleUrl') and 'text' not in result;count+=1
     page.set_content((fixtures/'x-article.html').read_text())
     meta=run('metadata','tweet','42')
     assert meta['xArticle']=='ready' and meta['title']=='A long-form article' and meta['author']=='@alex'
@@ -96,6 +94,22 @@ with sync_playwright() as pw:
     assert result['xArticle']=='ready' and 'Last visible article paragraph.' in result['text'] and 'Unrelated article' not in result['text']
     page.evaluate('''() => document.querySelector('[data-testid="primaryColumn"]').replaceChildren('Sign in to continue')''')
     result=run('page','article','2134088750091386880')
+    assert result['xArticle']=='open_required' and 'error' in result and 'text' not in result;count+=1
+    for url, profile in (('https://x.com/alex/status/42', 'tweet'), ('https://x.com/alex/article/42', 'article')):
+        page.goto(url)
+        meta=run('metadata',profile,'42')
+        result=run('page',profile,'42')
+        assert meta['xArticle']=='ready' and meta['title']=='A visible X Article' and meta['author']=='@alex', meta
+        body=result['text']
+        assert result['scope']=='article_extract' and result['format']=='markdown'
+        assert body.index('FIXTUREcover')<body.index('First visible article paragraph.')<body.index('FIXTUREbody')<body.index('Last visible article paragraph.')
+        assert not any(x in body for x in ('45 likes', 'An unrelated reply', 'Embedded post', 'Hidden article draft'))
+        count+=1
+    page.goto('https://x.com/alex/status/42')
+    page.evaluate("""() => document.querySelector('article > a[href="/alex/status/42"]')?.remove()""")
+    assert run('page','tweet','42')['xArticle']=='ready';count+=1
+    page.evaluate("""() => document.querySelector('[data-article-part="body"]').remove()""")
+    result=run('page','tweet','42')
     assert result['xArticle']=='open_required' and 'error' in result and 'text' not in result;count+=1
     page.set_content((fixtures/'video.html').read_text());r=run('metadata','youtube','abcdefghijk');assert 'text' not in r and r['author']=='Example channel';assert 'error' in run('page','youtube','abcdefghijk');count+=1
     browser.close()

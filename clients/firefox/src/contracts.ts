@@ -50,7 +50,6 @@ export type Target = {
     linkTarget?: boolean;
     selectionAvailable?: boolean;
     xArticle?: 'ready' | 'open_required';
-    xArticleUrl?: string;
 };
 export type Options = {
     base: string;
@@ -279,11 +278,12 @@ const X_HOSTS = ['x.com', 'www.x.com', 'twitter.com', 'www.twitter.com', 'mobile
 export function xArticleId(raw: string): string | undefined {
     const url = new URL(raw);
     if (url.protocol === 'https:' && !url.port && !url.username && !url.password && X_HOSTS.includes(url.hostname))
-        return url.pathname.match(/^\/i\/article\/([0-9]{1,25})\/?$/)?.[1];
+        return url.pathname.match(/^\/[A-Za-z0-9_]{1,15}\/article\/([0-9]{1,25})\/?$/)?.[1];
 }
 export function captureLocator(raw: unknown): string {
     const url = locator(raw), id = xArticleId(url);
-    return id ? `https://x.com/i/article/${id}` : url;
+    // The named route can use a different ID namespace than /i/article/.
+    return id ? `https://x.com${new URL(url).pathname.replace(/\/$/, '')}` : url;
 }
 export function recognize(url: string): {
     profile: Profile;

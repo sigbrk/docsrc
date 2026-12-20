@@ -42,7 +42,6 @@ button{overflow-wrap:anywhere}
 .flat-disclosure[open]>summary{margin-bottom:6px}
 .submit-action{width:100%;margin-top:14px;min-height:40px}
 .capture-actions{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px}
-.capture-actions[hidden]{display:none}
 .capture-actions button{min-height:40px;padding-inline:8px}
 #captureDetails .flat-disclosure:first-child{margin-top:0;border:0;padding-top:0}
 #pendingDisclosure{margin:0;border:0;padding:0}

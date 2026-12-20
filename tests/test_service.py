@@ -1061,6 +1061,9 @@ serve(state,0,authentication="required")
                          "article_extract")
         bad={**direct,"metadata":{**direct["metadata"],"article_id":"138"}}
         self.assertEqual(self.http("POST","/api/v2/captures",envelope(items=[bad],sensitivity="restricted"),self.bearer())[0],422)
+        named={**direct,"locator":"https://x.com/fixture/article/137"}
+        self.assertEqual(self.capture_call(envelope(items=[named],sensitivity="restricted"))["items"][0]["accepted_scope"],
+                         "article_extract")
 
     def test_archive_control_and_quota_are_owner_only(self):
         self.start()

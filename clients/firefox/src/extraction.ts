@@ -24,7 +24,7 @@ export function readPage(expectedUrl: string, mode: 'metadata' | 'selection' | '
         try {
             const url = new URL(href);
             if (url.protocol === 'https:' && !url.port && !url.username && !url.password && xHosts.includes(url.hostname))
-                return url.pathname.match(/^\/i\/article\/([0-9]{1,25})\/?$/)?.[1];
+                return url.pathname.match(/^\/[A-Za-z0-9_]{1,15}\/article\/([0-9]{1,25})\/?$/)?.[1];
         } catch { /* A rendered label may be ordinary text. */ }
     }
     function statusId(href: string): string | undefined {
@@ -47,79 +47,70 @@ export function readPage(expectedUrl: string, mode: 'metadata' | 'selection' | '
     const focal = matches.length === 1 ? matches[0] : undefined;
     const focalRegion = focal?.closest('[data-testid="cellInnerDiv"]') || focal;
     const readerSelector = '[data-testid="twitterArticleReadView"]';
-    const articleBodySelector = '[data-testid="twitterArticleRichTextView"]';
+    const articleBodySelector = '[data-testid="twitterArticleRichTextView"], [data-article-part="body"]';
     const richTextSelector = '[data-testid="longformRichTextComponent"]';
-    const articleTitleSelector = '[data-testid="twitter-article-title"], [data-testid="twitterArticleTitle"]';
+    const articleTitleSelector = '[data-testid="twitter-article-title"], [data-testid="twitterArticleTitle"], [data-article-part="title"]';
     const articleCard = '[data-testid="twitterArticlePreview"], [data-testid="article-cover-image"]';
     const directArticle = profile === 'article' && !!sourceId && articleId(location.href) === sourceId;
     function ownVisible(region: Element, selector: string, excluded = embedded, owner = focal): Element[] {
         return Array.from(region.querySelectorAll(selector)).filter(node =>
             (!node.closest(tweet) || node.closest(tweet) === owner) && !node.closest(excluded) && visible(node));
     }
-    const readers = focalRegion ? ownVisible(focalRegion,readerSelector) : [];
     const primary = document.querySelector('[data-testid="primaryColumn"]') || document.querySelector('main, [role="main"]');
-    const primaryReaders = primary && (profile === 'tweet' || directArticle) && mode !== 'selection'
-        ? Array.from(primary.querySelectorAll(readerSelector)).filter(node => !node.closest(embedded) && visible(node)) : [];
-    const standaloneReaders = primaryReaders.filter(node => !node.closest(tweet));
-    const canonical = document.querySelector<HTMLLinkElement>('link[rel~="canonical"]');
-    const reader = directArticle
-        ? standaloneReaders.length === 1 ? standaloneReaders[0] : primaryReaders.length === 1 ? primaryReaders[0] : undefined
-        : readers.length === 1 ? readers[0] : !readers.length && standaloneReaders.length === 1 && canonical &&
-            statusId(canonical.href) === sourceId ? standaloneReaders[0] : undefined;
-    const readerPost = reader?.closest(tweet) || focal;
-    const bodyCandidates = reader ? ownVisible(reader,articleBodySelector+','+richTextSelector,embedded,readerPost) :
-        directArticle && primary && !primaryReaders.length ? ownVisible(primary,articleBodySelector) :
-        focalRegion ? ownVisible(focalRegion,ownVisible(focalRegion,articleTitleSelector).length
-            ? articleBodySelector+','+richTextSelector : articleBodySelector) : [];
-    const bodies = bodyCandidates.filter(node => !bodyCandidates.some(other => other !== node && other.contains(node)));
-    const xBody = readers.length <= 1 && bodies.length === 1 ? bodies[0] : undefined;
-    const linkedIds = new Set<string>();
-    function addArticleLink(href: string) {
-        const id = articleId(href);
-        if (id) linkedIds.add(id);
+    function onlyBody(nodes: Element[]): Element | undefined {
+        const roots = nodes.filter(node => !nodes.some(other => other !== node && other.contains(node)));
+        return roots.length === 1 ? roots[0] : undefined;
     }
-    if (focal && !xBody) {
-        for (const link of Array.from(focal.querySelectorAll<HTMLAnchorElement>('a[href]')).slice(0,200)) {
-            if (link.closest(tweet)!==focal || link.closest('[data-testid="quoteTweet"]') ||
-                link.parentElement?.closest('[role="link"]') || !visible(link)) continue;
-            addArticleLink(link.href);
-            // X can render a first-party destination as a t.co anchor. Read its label,
-            // but navigate using only the validated article ID, never the redirect URL.
-            if (link.origin === 'https://t.co' && !link.username && !link.password) {
-                for (const value of [link.innerText, link.title, link.getAttribute('data-expanded-url') || '']) {
-                    const label = value.trim();
-                    if (label) addArticleLink(label.startsWith('https://') ? label : 'https://'+label);
-                }
-            }
-        }
-        for (const el of ownVisible(focal,'[data-testid="tweetText"]')) {
-            const nodes = document.createTreeWalker(el,NodeFilter.SHOW_TEXT);
-            for (let n = 0, node; n < 2000 && (node = nodes.nextNode()); n++) {
-                const parent = node.parentElement;
-                if (!parent || parent.closest('a,'+embedded) || parent.closest(tweet)!==focal || !visible(parent)) continue;
-                for (const match of (node.nodeValue || '').slice(0,16000).matchAll(
-                    /(?:^|[\s(<])((?:https:\/\/)?(?:www\.)?(?:x|twitter)\.com\/i\/article\/[0-9]{1,25}\/?)(?=$|[\s).,!?;>#\]])/gi)) {
-                    const label = match[1]!;
-                    addArticleLink(/^https:/i.test(label) ? label : 'https://'+label);
-                }
-            }
+    const focalReaders = focalRegion ? ownVisible(focalRegion,readerSelector) : [];
+    const focalScope = focalReaders.length === 1 ? focalReaders[0] : focalRegion;
+    const focalBodies = focalScope && focalReaders.length <= 1
+        ? ownVisible(focalScope,articleBodySelector+','+richTextSelector).filter(node =>
+            (!node.closest('article') || node.closest('article') === focal) &&
+            !node.closest('[data-testid="tweetText"]') && (node.matches(articleBodySelector) ||
+                focalReaders.length === 1 || ownVisible(focalScope,articleTitleSelector).length > 0)) : [];
+    const focalBody = onlyBody(focalBodies);
+    // The current X reader can use an ordinary status URL and semantic article
+    // markup without data-testid="tweet", a timestamp, or a separate reader wrapper.
+    const primaryReaders = [];
+    const headings = primary && (profile === 'tweet' || directArticle) && mode !== 'selection' && !focalBody
+        ? primary.querySelectorAll(articleTitleSelector) : [];
+    if (primary && headings.length) {
+        const readerInterior = articleBodySelector+','+richTextSelector;
+        const statusLinks = Array.from(primary.querySelectorAll<HTMLAnchorElement>('a[href*="/status/"]')).filter(link =>
+            /^\/(?:[A-Za-z0-9_]{1,15}|i\/web)\/status\/[0-9]{1,25}\/?$/.test(link.pathname) &&
+            !link.closest(readerInterior) && !link.parentElement?.closest(embedded) && visible(link));
+        const focalOwners = statusLinks.filter(link => statusId(link.href) === sourceId).map(link => link.closest('article'));
+        for (const heading of headings) {
+            const owner = heading.closest('article');
+            if (!visible(heading) || heading.closest(embedded) || owner?.parentElement?.closest('article')) continue;
+            const region = heading.closest(readerSelector) || owner || heading.closest(readerInterior)?.parentElement || heading.parentElement;
+            if (!region || !primary.contains(region)) continue;
+            const ownNodes = Array.from(region.querySelectorAll(readerInterior)).filter(node =>
+                node.closest('article') === owner && !node.closest(embedded) && !node.closest('[data-testid="tweetText"]') && visible(node));
+            const links = statusLinks.filter(link => owner ? link.closest('article') === owner : region.contains(link));
+            const matchesPage = links.some(link => statusId(link.href) === sourceId);
+            if (!directArticle && !matchesPage && (links.length || focal || focalOwners.length)) continue;
+            primaryReaders.push({region,heading,body:onlyBody(ownNodes),owner,matchesPage});
         }
     }
-    const xArticleUrl = linkedIds.size === 1 && location.protocol === 'https:' && !location.port && xHosts.includes(location.hostname)
-        ? `${location.origin}/i/article/${linkedIds.values().next().value}` : undefined;
-    const xArticle = xBody ? 'ready' as const : (directArticle || linkedIds.size || readers.length || bodies.length || standaloneReaders.length ||
+    const matchedReaders = primaryReaders.filter(reader => reader.matchesPage);
+    const standaloneReaders = primaryReaders.filter(reader => !reader.owner);
+    const readers = matchedReaders.length ? matchedReaders : directArticle && standaloneReaders.length ? standaloneReaders : primaryReaders;
+    const primaryReader = readers.length === 1 ? readers[0] : undefined;
+    const xBody = focalBody || primaryReader?.body;
+    const articleRegion = focalBody ? focalScope : primaryReader?.region;
+    const articleTitle = xBody && articleRegion ? (primaryReader?.heading ||
+        ownVisible(articleRegion,articleTitleSelector+', h1')[0])?.textContent?.trim() : undefined;
+    const xArticle = xBody ? 'ready' as const : (directArticle || readers.length || focalReaders.length || focalBodies.length ||
         focalRegion && ownVisible(focalRegion,articleCard,'[data-testid="quoteTweet"]').length) ? 'open_required' as const : undefined;
-    const articleRegion = reader || focalRegion || (directArticle ? primary : null);
-    const articleTitle = xBody && articleRegion
-        ? ownVisible(articleRegion,articleTitleSelector+', h1',embedded,readerPost)[0]?.textContent?.trim() : undefined;
     const postLink = focal && focalLink(focal);
-    const byline = postLink?.pathname.match(/^\/([A-Za-z0-9_]{1,15})\/status\//)?.[1];
+    const byline = (postLink?.pathname || location.pathname).match(/^\/([A-Za-z0-9_]{1,15})\/(?:status|article)\//)?.[1];
     const published = postLink?.querySelector('time')?.dateTime;
     const privateSignals = !!document.querySelector('input[type="password"]') &&
         !articleBodies.length && !Array.from(document.querySelectorAll('article')).some(visible);
     const meta = { url: location.href, title: articleTitle?.slice(0,512) || title, language, privateSignals,
-        xArticle, xArticleUrl, observed_at: new Date().toISOString(),
-        ...(xBody && byline ? { author: '@'+byline } : {}),
+        xArticle, observed_at: new Date().toISOString(),
+        ...(xBody && byline && byline !== 'i' ? { author: '@'+byline } : {}),
         ...(xBody && published && Number.isFinite(Date.parse(published)) ? { published } : {}) };
     if (mode === 'page' && privateSignals && !allowPrivate)
         return { ...meta, error: 'Potentially private page. Auto extraction is disabled; choose Restricted under Capture options.' };
@@ -163,8 +154,7 @@ export function readPage(expectedUrl: string, mode: 'metadata' | 'selection' | '
     const warnings = ['partial_extract', 'images_figures_supplements_not_archived', 'formatting_links_equations_may_be_lost'];
     if (profile === 'tweet' || directArticle) {
         if (xArticle === 'open_required')
-            return { ...meta, error: linkedIds.size > 1 ? 'This post links to multiple X Articles. Open the article you want to save.' :
-                'Open the full X Article, wait for the article body to load, then capture it.' };
+            return { ...meta, error: 'The X Article body is unavailable. Once the full article text is visible, choose Save to library again.' };
         if (!focal && !xBody)
             return { ...meta, error: 'Focal post could not be uniquely matched. Select the exact post text or use URL-only.' };
         if (xBody) {
@@ -230,8 +220,10 @@ export function readPage(expectedUrl: string, mode: 'metadata' | 'selection' | '
         }
     }
     if (xBody && articleRegion) {
-        for (const cover of ownVisible(articleRegion,'[data-testid="twitterArticleCoverMedia"] img, [data-testid="twitterArticleCoverImage"] img',embedded,readerPost))
-            if (!xBody.contains(cover)) articleImage(cover as HTMLImageElement);
+        const coverSelector = '[data-article-part="cover"] img, [data-testid="twitterArticleCoverMedia"] img, [data-testid="twitterArticleCoverImage"] img, [data-testid="tweetPhoto"] img';
+        for (const cover of articleRegion.querySelectorAll<HTMLImageElement>(coverSelector))
+            if (!xBody.contains(cover) && cover.closest('article') === xBody.closest('article') &&
+                !cover.closest('[data-testid="quoteTweet"]') && visible(cover)) articleImage(cover);
     }
     // Skip excluded subtrees entirely; don't read values/attributes or hidden node text.
     const stack: Array<{
@@ -270,7 +262,7 @@ export function readPage(expectedUrl: string, mode: 'metadata' | 'selection' | '
             if (e.tagName === 'IMG' && xBody) articleImage(e as HTMLImageElement);
             continue;
         }
-        if (xBody && e !== root && e.matches(tweet+', [data-testid="quoteTweet"]'))
+        if (xBody && e !== root && e.matches('article, [data-testid="quoteTweet"], [role="link"][data-href*="/status/"]'))
             continue;
         if (blocks.has(e.tagName))
             append('\n');
@@ -333,7 +325,6 @@ export async function inspectTab(tab: Tab, mode: Mode, frame = 0): Promise<Targe
             if ('selectionAvailable' in r)
                 t.selectionAvailable = r.selectionAvailable;
             t.xArticle = r.xArticle || t.xArticle;
-            t.xArticleUrl = r.xArticleUrl;
             if (r.xArticle === 'ready' && r.title) t.title = o.metadata.title = utf8Cut(r.title,LIMITS.title);
         }
     }
@@ -392,18 +383,4 @@ export async function extract(target: Target, mode: Mode, sensitivity: string, l
             obs.profile_hint = 'article';
     }
     return validateObservation(obs, limits);
-}
-
-export async function openLinkedArticle(tabId: number, expectedPage: string, expectedArticle: string): Promise<void> {
-    const tab = await browser.tabs.get(tabId);
-    const target = await inspectTab(tab,'auto');
-    if (!tab.url || target.url !== expectedPage || recognize(expectedPage).profile !== 'tweet' ||
-        target.xArticle !== 'open_required' || !target.xArticleUrl || target.xArticleUrl !== expectedArticle)
-        throw Error('The linked X Article changed or is unavailable. Reopen Docsrc to check the current page.');
-    const id = xArticleId(target.xArticleUrl), origin = new URL(tab.url).origin;
-    if (!id || target.xArticleUrl !== `${origin}/i/article/${id}`)
-        throw Error('Open the X Article from the post, then reopen Docsrc.');
-    const current = await browser.tabs.get(tabId);
-    if (current.incognito || current.url !== tab.url) throw Error('The selected page changed. Reopen Docsrc.');
-    await browser.tabs.update(tabId,{url:target.xArticleUrl,active:true});
 }
