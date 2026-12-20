@@ -295,6 +295,7 @@ async function assertDocumentCopy(page,card,expected){
   await copy.waitFor();
   if(!await page.evaluate(()=>window.isSecureContext))return;
   await page.context().grantPermissions(["clipboard-read","clipboard-write"],{origin:new URL(page.url()).origin});
+  await page.evaluate(()=>{document.getElementById("status").textContent="";});
   await copy.click();
   await page.locator("#status").getByText("Text copied.",{exact:true}).waitFor();
   const text=await page.evaluate(()=>navigator.clipboard.readText());
@@ -2736,7 +2737,7 @@ async function assertArchiveHttpInspector(page,publication){
     await page.getByRole("button",{name:"Refresh review queue",exact:true}).click();
     const reviewRow=page.locator("#semantic-review-documents > section").first();
     await reviewRow.filter({hasText:"Synthetic funding summary."}).waitFor();
-    await assertDocumentCopy(page,reviewRow,/funding/i);
+    await assertDocumentCopy(page,reviewRow,/^A staged browser input\s*$/);
     await reviewRow.locator(".review-tag-group[data-kind=assigned]").filter({hasText:"Assigned tags"}).waitFor();
     await reviewRow.locator(".review-tag-group[data-kind=proposed]").filter({hasText:"Proposed tags"}).waitFor();
     assert.equal(await reviewRow.locator('[data-kind=assigned] .semantic-tag-chip').count(),0);
