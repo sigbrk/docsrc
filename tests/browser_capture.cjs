@@ -636,6 +636,21 @@ async function assertArchiveHttpInspector(page,publication){
       const faces=await document.fonts.load('14px "IBM Plex Sans"');
       return faces.some(face=>face.status==="loaded");
     }));
+    await readingFont.selectOption("plex-mono");
+    await page.reload();
+    await readingFont.waitFor();
+    assert.equal(await readingFont.inputValue(),"plex-mono");
+    assert.ok(await page.evaluate(async()=>{
+      const styles=["400","700","italic 400","italic 700"];
+      const faces=await Promise.all(styles.map(style=>document.fonts.load(`${style} 14px "IBM Plex Mono"`)));
+      return faces.every(([face])=>face?.status==="loaded");
+    }));
+    const bloombergFontHelp=page.locator("#terminal-bloomberg-font-help");
+    assert.equal(await bloombergFontHelp.isVisible(),false);
+    await readingFont.selectOption("bloomberg");
+    await appearance.selectOption("tokyo-night");
+    assert.equal(await page.locator("html").getAttribute("data-terminal-reading-font"),"bloomberg");
+    assert.equal(await bloombergFontHelp.isVisible(),true);
     await appearance.selectOption("dark");
     assert.equal(await readingFont.isVisible(),false);
     assert.equal(await page.locator("html").getAttribute("data-terminal-palette"),null);
