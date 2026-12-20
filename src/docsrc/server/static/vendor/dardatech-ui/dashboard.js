@@ -50,10 +50,7 @@
     }
 
     themeSelect.replaceChildren();
-    addOptions(themeSelect, themes);
-    const group = append(themeSelect, "optgroup");
-    group.label = "Terminal palettes";
-    addOptions(group, terminalPalettes);
+    addOptions(themeSelect, [...themes, ...terminalPalettes]);
     themeSelect.value = stored(themeKey) || "system";
     if (themeSelect.selectedIndex === -1) themeSelect.value = "system";
     themeSelect.addEventListener("change", applyTheme);
