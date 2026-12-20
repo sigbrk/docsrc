@@ -11,7 +11,7 @@ from urllib.error import HTTPError
 from docsrc.connectors.base import ScheduleDefinition
 from docsrc.connectors.rss import RSSSettings, RSSConnector, receipt_key
 from docsrc.connectors.scheduler import Scheduler
-from docsrc.core import installation, registry_migration, source_directory
+from docsrc.core import delivery, installation, registry_migration, source_directory, transient
 from docsrc.core.catalog import Catalog
 from docsrc.core.commands import Conflict, LOCAL_OWNER
 from docsrc.core.installation import initialize, open_installation
@@ -144,6 +144,57 @@ class RSSWatchlistTest(unittest.TestCase):
             self.assertEqual(self.calls,[A])
             self.assertEqual(len(settled["authors"]),3)
             self.assertTrue(all(a["last_success"] is None for a in settled["authors"][1:]))
+
+    def test_research_priority_is_frozen_on_new_archive_and_review_deliveries(self):
+        initialize(self.state,self.notes)
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            scheduler=self.scheduler(lib)
+            cfg=scheduler.configure(LOCAL_OWNER,self.definition(
+                {"endpoint":A,"admission":"auto_save","monitoring_reason":"Private research reason"},
+                {"endpoint":B},initial_mode="available"))
+            sources=source_directory.list_sources(db,LOCAL_OWNER,"reference")["items"]
+            source=next(s for s in sources if s["endpoints"][0]["locator"]==A)
+            other=next(s for s in sources if s["endpoints"][0]["locator"]==B)
+            self.assertEqual(source["research_priority"],"standard")
+            feed=delivery.create_subscription(lib,LOCAL_OWNER,"reference","test","from_now")["id"]
+
+            def set_priority(priority,revision):
+                source_directory.edit(db,LOCAL_OWNER,"reference",source_directory.EditInput(
+                    id=source["id"],revision=revision,name=source["name"],kind=source["kind"],
+                    aliases=source["aliases"],categories=source["categories"],research_priority=priority))
+
+            set_priority("high",source["revision"])
+            self.assertEqual(scheduler.list(LOCAL_OWNER)[0]["authors"],cfg["authors"])
+            self.assertEqual(scheduler.poll(LOCAL_OWNER,cfg["id"],author_url=A)["counts"],{"saved":2,"replayed":0})
+            first=delivery.pull(lib,feed)
+            extension="source_profile/v1"
+            self.assertEqual(first["event"]["assessment"]["extensions"][extension],
+                             {"monitored_source_id":source["id"],"research_priority":"high"})
+            self.assertNotIn("Private research reason",json.dumps(first))
+            set_priority("experimental",source["revision"]+1)
+            self.assertEqual(delivery.pull(lib,feed),first)
+            for _ in range(2):
+                lease=delivery.pull(lib,feed)
+                event=lease["event"]
+                delivery.acknowledge(lib,feed,event["id"],lease["lease_id"],event["id"],
+                                      event["event_digest"],event["manifest_digest"])
+
+            self.now+=timedelta(hours=2)
+            self.responses[A]=FEED.replace(b"First excerpt",b"Updated excerpt")
+            scheduler.poll(LOCAL_OWNER,cfg["id"],author_url=A)
+            current=delivery.pull(lib,feed)
+            event=current["event"]
+            self.assertEqual(event["assessment"]["extensions"][extension],
+                             {"monitored_source_id":source["id"],"research_priority":"experimental"})
+            delivery.acknowledge(lib,feed,event["id"],current["lease_id"],event["id"],
+                                 event["event_digest"],event["manifest_digest"])
+            scheduler.poll(LOCAL_OWNER,cfg["id"],author_url=B)
+            item=Staging(lib).list(LOCAL_OWNER,monitored_source=other["id"])["items"][0]
+            transient.review(lib,LOCAL_OWNER,"reference",item["candidate_id"],item["revision"],"forward-reviewed")
+            forwarded=delivery.pull(lib,feed)
+            self.assertEqual(forwarded["event"]["assessment"]["extensions"][extension],
+                             {"monitored_source_id":other["id"],"research_priority":"standard"})
 
     def test_v26_receipt_and_cursor_upgrade(self):
         old=(Path(__file__).parent/"fixtures"/"registry_v26.sql").read_text()

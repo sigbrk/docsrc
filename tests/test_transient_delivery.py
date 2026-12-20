@@ -102,6 +102,33 @@ class TransientTest(unittest.TestCase):
             self.assertEqual(delivery.list_waiting(library,actor,"finance")["total"],0)
             self.assertEqual(len(library.list(actor,"finance")),2)
 
+    def test_independent_current_backfill_and_selected_waiting_with_no_horizon_expiry(self):
+        now=datetime.now(timezone.utc)
+        with open_installation(self.state) as (i,db):
+            library=Library(i,db)
+            actor=local_collection_actor(db,"finance")
+            library.save(actor,command("finance","archived","Previously archived version"))
+            archived=library.save(actor,command("finance","archived","Current archived version",request="update"))
+            packet=command("finance","held","Approved, waiting forward").input
+            old=now-timedelta(days=3)
+            held=transient.admit(library,actor,"finance",packet,assessment(old),now=old)
+            peer=subscribe(library,actor,"peer","all_admitted")
+            feed=delivery.create_subscription(library,actor,"finance","research","current",
+                                              filter="all_admitted",max_age_seconds=365*86400)
+            self.assertIsNone(feed["horizon_seconds"])
+            first=delivery.pull(library,feed["id"])
+            self.assertEqual(first["event"]["version_id"],archived.version_id)
+            self.assertEqual(first["expiry_rule"],"queue_age")
+            ack(library,feed["id"],first)
+            self.assertIsNone(delivery.pull(library,feed["id"])["event"])
+            self.assertEqual(delivery.resolve_waiting(library,actor,"finance",(held["event_id"],),
+                subscription=feed["id"],revision=feed["revision"])["queued"],1)
+            waiting=delivery.pull(library,feed["id"])
+            self.assertEqual(waiting["event"]["id"],held["event_id"])
+            self.assertEqual(waiting["expiry_rule"],"queue_age")
+            ack(library,feed["id"],waiting)
+            self.assertIsNone(delivery.pull(library,peer["id"])["event"])
+
     def test_private_immutable_offers_expire_and_clean_up(self):
         with open_installation(self.state) as (i, db):
             lib = Library(i, db); actor = local_collection_actor(db, "finance")
@@ -663,13 +690,17 @@ class GitAdapterTest(unittest.TestCase):
         note=b"# User context\n\nOwner research"
         manifest=[{"role":"markdown","name":"document.md","media_type":"text/markdown","size":len(document),"sha256":adapter.digest(document)},
                   {"role":"user_context","name":"user-context.md","media_type":"text/markdown","size":len(note),"sha256":adapter.digest(note)}]
-        event={"id":"c"*32,"origin_installation":"a"*32,"collection":"finance","kind":"accepted","manifest_digest":adapter.digest(adapter.canonical(manifest))}
+        profile={"monitored_source_id":"e"*32,"research_priority":"experimental"}
+        event={"id":"c"*32,"origin_installation":"a"*32,"collection":"finance","kind":"accepted",
+               "manifest_digest":adapter.digest(adapter.canonical(manifest)),
+               "assessment":{"extensions":{"source_profile/v1":profile}}}
         event["event_digest"]=adapter.digest(adapter.canonical(event))
         lease={"event":event,"artifacts":manifest,"lease_id":"d"*32}
         client.get=Mock(side_effect=[document,note])
         files=client.artifacts(lease)
         self.assertEqual(files["document.md"],document)
         self.assertEqual(files["user-context.md"],note)
+        self.assertEqual(json.loads(files["event.json"]),event)
         client.get=Mock(side_effect=[document,b"corrupted"])
         with self.assertRaisesRegex(RuntimeError,"byte verification"):
             client.artifacts(lease)

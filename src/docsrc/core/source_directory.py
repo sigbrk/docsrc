@@ -125,6 +125,50 @@ def endpoint_source(db: sqlite3.Connection, collection: str, platform: str, loca
         WHERE e.collection=? AND e.platform=? AND e.locator=?""", (collection, platform, locator)).fetchone()
 
 
+def delivery_source_profile(db: sqlite3.Connection, collection: str, actor: str,
+                            request_id: str | None, *, candidate_id: str | None = None) -> dict[str, str] | None:
+    """Resolve exact discovery bindings at publication, keeping directory details private."""
+    if candidate_id is None and request_id is not None:
+        promotion = db.execute("""SELECT c.id FROM acquisition_requests a JOIN stage_candidates c
+            ON (c.collection,c.promotion_actor,c.promotion_id)=(a.collection,a.actor,a.parent_id)
+            WHERE (a.collection,a.actor,a.id)=(?,?,?)""",(collection,actor,request_id)).fetchone()
+        if promotion:
+            candidate_id=promotion["id"]
+    bindings=([(row["actor"],row["id"]) for row in db.execute("""SELECT actor,id FROM stage_requests
+        WHERE collection=? AND candidate_id=? AND actor GLOB 'connector-*'""",(collection,candidate_id))]
+        if candidate_id else [(actor,request_id)])
+    profiles={}
+    for principal,request in bindings:
+        if principal.startswith("connector-"):
+            # A PubMed query is part of the generation's immutable discovery scope.
+            receipt=db.execute("""SELECT json_extract(i.definition,'$.kind') AS platform,
+                coalesce(ci.source_key,CASE WHEN p.value IS NOT NULL THEN json_extract(b.plan,'$.author') END,
+                    d.author_key,CASE WHEN json_extract(i.definition,'$.kind')='pubmed'
+                                      THEN json_extract(i.definition,'$.settings.query') END) AS locator
+                FROM connector_instances i
+                LEFT JOIN connector_items ci ON ci.instance_id=i.id AND ci.request_id=:request
+                LEFT JOIN admission_decisions d ON (d.collection,d.actor,d.request_id)=(i.collection,:actor,:request)
+                LEFT JOIN connector_batches b ON b.instance_id=i.id AND b.state='ready'
+                LEFT JOIN json_each(b.plan,'$.items') p ON json_extract(p.value,'$.request_id')=:request
+                WHERE i.collection=:collection AND i.generation=:generation
+                  AND (ci.request_id IS NOT NULL OR p.value IS NOT NULL OR d.request_id IS NOT NULL)""",
+                {"collection":collection,"request":request,"actor":principal,"generation":principal.removeprefix("connector-")}).fetchone()
+        elif principal.startswith("archive-"):
+            receipt=db.execute("""SELECT json_extract(i.definition,'$.kind') AS platform,a.source_key AS locator FROM connector_archives a
+                JOIN connector_instances i ON i.id=a.instance_id
+                WHERE i.collection=? AND a.job_id=?""",(collection,principal.removeprefix("archive-"))).fetchone()
+        else:
+            continue
+        if receipt and receipt["locator"]:
+            row=endpoint_source(db,collection,receipt["platform"],receipt["locator"])
+            if row:
+                profiles[row["id"]]=row["research_priority"]
+    if len(profiles)!=1:
+        return None
+    ident,priority=next(iter(profiles.items()))
+    return {"monitored_source_id":ident,"research_priority":priority}
+
+
 def reason_for_definition(db: sqlite3.Connection, definition: dict, locator: str | None = None) -> str | None:
     """Take the reason from the canonical identity for a prospective poll."""
     eps = endpoints(definition)
@@ -289,6 +333,7 @@ def list_sources(db: sqlite3.Connection, actor: Actor, collection: str) -> dict:
         items[row["id"]] = {"id": row["id"], "name": row["name"], "kind": row["kind"],
                             "revision": row["revision"], "aliases": json.loads(row["aliases"]),
                             "monitoring_reason":row["monitoring_reason"],
+                            "research_priority":row["research_priority"],
                             "categories": categories, "category_keys": [label_key(c) for c in categories], "endpoints": []}
     for row in db.execute("""SELECT * FROM source_endpoints WHERE collection=? ORDER BY platform,locator""", (collection,)):
         platform, locator = row["platform"], row["locator"]
@@ -328,6 +373,7 @@ class EditInput(Input):
     aliases: list[str] = Field(max_length=MAX_LABELS)
     categories: list[str] = Field(max_length=MAX_LABELS)
     monitoring_reason: str | None = Field(default=None,max_length=2048)
+    research_priority: Literal["high","standard","experimental"] | None = None
 
 
 class RenameCategoryInput(Input):
@@ -358,11 +404,12 @@ def edit(db: sqlite3.Connection, actor: Actor, collection: str, model: EditInput
     with db:
         row = _entry(db, collection, model.id, model.revision)
         reason = row["monitoring_reason"] if model.monitoring_reason is None else _reason(model.monitoring_reason)
-        if (name, model.kind, _encode(aliases), _encode(categories), reason) != (
-                row["name"], row["kind"], row["aliases"], row["categories"], row["monitoring_reason"]):
-            db.execute("""UPDATE sources SET name=?,kind=?,aliases=?,categories=?,monitoring_reason=?,revision=revision+1
+        priority = model.research_priority or row["research_priority"]
+        if (name, model.kind, _encode(aliases), _encode(categories), reason, priority) != (
+                row["name"], row["kind"], row["aliases"], row["categories"], row["monitoring_reason"],row["research_priority"]):
+            db.execute("""UPDATE sources SET name=?,kind=?,aliases=?,categories=?,monitoring_reason=?,research_priority=?,revision=revision+1
                           WHERE collection=? AND id=?""",
-                       (name, model.kind, _encode(aliases), _encode(categories), reason, collection, model.id))
+                       (name, model.kind, _encode(aliases), _encode(categories), reason, priority, collection, model.id))
     return list_sources(db, actor, collection)
 
 

@@ -68,14 +68,14 @@
 <label hidden>Destination <select id="dest"></select></label>
 <div id="capture-content"><label for="content">Link or text</label><textarea id="content" rows="5" placeholder="Paste a URL or enter text…" aria-describedby="input-detection"></textarea><p id="input-detection" class="muted" role="status"></p></div>
 <label id="image-input" class="capture-wide">Or attach an image <input id="image-file" type="file" accept="image/jpeg,image/png"><span class="muted">JPEG or PNG · local OCR · up to 8 MiB</span></label>
-<label>Handling <select id="handling"><option value="retain">Save to library</option><option value="stage">Review before saving</option></select></label>
+<label>Handling <select id="handling"><option value="retain">Save to library</option><option value="stage">Review before saving</option><option value="forward">Forward</option></select></label>
+<label id="capture-context-field" class="capture-wide">User context <textarea id="capture-note" rows="2" maxlength="2000" aria-describedby="capture-context-help"></textarea><span id="capture-context-help" class="muted"></span></label>
 <details id="capture-options" class="disclosure capture-wide"><summary>Capture options</summary>
 <div class="form-grid capture-options-grid">
 <label>Input mode <select id="kind"><option value="auto">Automatic</option><option value="text">Keep as text</option><option value="snapshot">Use pasted page text</option></select></label>
 <label id="snapshot-locator" hidden>Original page URL <input id="snapshot-url" type="url" maxlength="2048"></label>
 <p id="capture-mode-help" class="muted capture-wide">Automatic retrieves a single HTTP(S) URL and stores other input as text. Keep as text disables retrieval. Pasted page text records content supplied by you with its source URL.</p>
 <label>Sensitivity <select id="sensitivity"><option>unknown</option><option>public</option><option>restricted</option></select></label>
-<label class="capture-wide">Private note <textarea id="capture-note" rows="2" maxlength="2000"></textarea></label>
 </div></details>
 <button id="capture-submit" class="primary" type="submit">Save to library</button>
 <div id="capture-feedback" class="capture-feedback capture-wide" role="status" aria-live="polite" hidden></div>

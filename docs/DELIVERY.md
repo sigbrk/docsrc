@@ -53,15 +53,17 @@ Existing offers and acknowledgments are reused. This explicit choice leaves
 automatic routing for the source and other feeds unchanged.
 
 **Save to library** in the Firefox popup or dashboard Capture page retains the
-item locally. A capture saved this way is excluded from automatic offers and
-consumer backfill. Use **Forward** in the popup or **Library → Forward** to send it.
+item and any capture note privately. A capture saved this way is excluded from
+automatic offers and consumer backfill. Use **Forward** in Capture or
+**Library → Forward** to send the item.
 
-In the Firefox popup, **Forward** uses the selected collection's consumer
-filters with the same retrieval choices as Save. It sends the item through
-private delivery custody without adding a Library entry. The popup reports
-when delivery is queued, acknowledged, or waiting for a consumer. Library
-cards show forwarding state from retained delivery records across versions
-of each saved document.
+In the Firefox popup and dashboard Capture, **Forward** uses the selected
+collection's consumer filters and the same retrieval choices as Save. It
+sends the item through private delivery custody, including to matching Git
+consumers. Forwarding a new capture does not create a Library entry. The
+popup reports when delivery is queued, acknowledged, or waiting for a
+consumer. Library cards show forwarding state from retained delivery
+records across versions of each saved document.
 
 ### Waiting for consumer
 
@@ -78,6 +80,26 @@ current archived documents** is independent of routing waiting forwards.
 An offline or paused worker with a matching subscription continues to build
 its ordinary queue. The same waiting forwards can be inspected or routed
 using `doc consumers waiting` and `doc consumers route-waiting`.
+
+### Set up an independent consumer with current backfill
+
+In **Consumers**, create a new feed for the intended collection. Select
+**Include current archived documents** and **All forwarded documents**.
+Set **Maximum queue age (days)** to a generous window such as 365 days, or
+leave it blank for no queue-age expiry. Leave **Expire stale time-sensitive
+posts only** unchecked to disable publication-horizon expiry. Issue a
+credential for this feed and keep its ACKs and storage independent of any
+existing subscriptions.
+
+    doc --collection COLLECTION consumers create NAME --backfill current --filter all_admitted --max-age-seconds 31536000
+    doc --collection COLLECTION consumers waiting
+    doc --collection COLLECTION consumers route-waiting SUBSCRIPTION_ID --revision N EVENT_ID
+
+Use **Waiting for consumer** to route eligible approvals to the new feed.
+Current backfill covers delivery-eligible current archived versions.
+Older events already preserved by a previous consumer can be imported
+downstream from its Git repository. Docsrc does not rebuild or replay that
+history for the new feed.
 
 The temporary holding limit is per collection and defaults to 100. At
 capacity, an otherwise unroutable temporary forward stays in the Inbox,
@@ -170,6 +192,26 @@ is the actual predecessor version ID or null, preserved even when current-only
 backfill skips historical versions. Consumers must not invent missing predecessors
 or silently assert complete research lineage.
 
+New accepted events with a verified monitored-source binding may include this
+optional entry under `event.assessment.extensions`.
+
+```json
+{
+  "source_profile/v1": {
+    "monitored_source_id": "<canonical source ID>",
+    "research_priority": "standard"
+  }
+}
+```
+
+The priority is `high`, `standard` or `experimental`. It is frozen when the
+event is created and covered by the event digest. Docsrc uses the exact
+connector or archival record, including when a monitored item passes through
+staging. Standalone captures without that binding omit the entry.
+Private monitoring reasons are never exported.
+Changing a source's priority applies to future events. Existing event headers,
+including those offered by current backfill, keep their original content.
+
 For an accepted event, artifacts are sorted by (role,name), contain the exact
 admitted version's exact Markdown (canonical for archive, prepared packet for
 transient), registered version artifacts, and, only when explicitly attached by an owner during a new forwarding approval, a registered delivery-only Markdown companion. All other review notes, physical paths, private staging, review reasons, observation-only artifacts and credentials are excluded. SHA-256 of canonical JSON of the entire artifacts
@@ -189,19 +231,25 @@ event digest independently. Store exact verified artifacts and the immutable
 header under consumer-owned private custody before ACK. Never treat an ACK
 as scientific review, public release, clinical intake, or analysis success.
 
-An optional **User context** note (up to 16,000 characters) is attached by
-Forward or Save & forward on a single-document Inbox review. It becomes
-a `user_context` artifact named `user-context.md`, with its own size and
-SHA-256 in the delivery manifest. It never modifies canonical document.md,
-the archival artifact registry, or classifier input/feedback. Already
-admitted versions cannot be retroactively annotated. The note is accessible
+Write an optional **User context** note during Firefox or dashboard Capture
+(up to 2,000 characters), or in a single-document Inbox review (up to
+16,000 characters). Save and Send to staging keep capture notes private.
+In Inbox review, **Use capture note** explicitly copies a private note into
+the field for forwarding. Only **Forward** or **Save & forward** attaches
+this field during a new approval, for matching feeds in the selected
+collection. The attachment becomes a `user_context` artifact named
+`user-context.md`, with its own size and SHA-256 in the delivery manifest.
+The original document and classifier inputs and feedback remain independent.
+**Library → Forward** routes the existing admitted version and its existing
+attachments to the selected feeds. Previously admitted events cannot receive
+new context. The note is accessible
 only under an authorized content lease, survives exact replay and collection
 transfer, and is purged on delivery revocation or transient custody expiry
 unless the version was archived. Non-content digests survive for ACK replay.
 The Git consumer stores the companion next to document.md in the same event
-directory; downstream readers should consume it as owner-authored
-context, not original source text. Update the Git adapter before forwarding
-notes (older adapters store additional artifacts by content hash). Git
+directory. Downstream readers decide how to interpret the owner-authored
+context. Update the Git adapter before forwarding notes if it still stores
+additional artifacts by content hash. Git
 revocations remove the event directory from the current tree, not Git history.
 
 POST /events/EVENT_ID/ack with JSON:

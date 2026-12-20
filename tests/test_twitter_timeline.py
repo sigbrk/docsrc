@@ -133,18 +133,28 @@ class TimelineTest(unittest.TestCase):
                        get=lambda *_:page(first,node(42,author="other")))
 
     def test_recurring_same_id_distinct_snapshots_are_admitted_once_per_revision(self):
+        from docsrc.core import delivery, source_directory, transient
+
         first=node(42)
         alternate={**first,"text":"A different valid snapshot"}
         with open_installation(self.state) as (i,db):
             lib=Library(i,db)
             scheduler=Scheduler(lib,get=lambda *_:page(first,alternate,first,node(43)),clock=lambda:NOW)
             scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
-                settings={"accounts":[{"author_url":"https://x.com/fixture","media":"none"}]}))
+                settings={"accounts":[{"author_url":"https://x.com/fixture","media":"none","include_thread":False}]}))
             result=scheduler.poll(LOCAL_OWNER,"reference-twitter")
             self.assertIsNone(result["error_code"])
             self.assertEqual(result["intake_totals"],{"staged":3})
-            self.assertEqual(len(Staging(lib).list(LOCAL_OWNER)["items"]),3)
+            staged=Staging(lib).list(LOCAL_OWNER)["items"]
+            self.assertEqual(len(staged),3)
             self.assertEqual(result["coverage"],"provider_window")
+            source,=source_directory.list_sources(db,LOCAL_OWNER,"reference")["items"]
+            feed=delivery.create_subscription(lib,LOCAL_OWNER,"reference","test","from_now")["id"]
+            item=staged[0]
+            transient.review(lib,LOCAL_OWNER,"reference",item["candidate_id"],item["revision"],"forward-tweet")
+            assessment=delivery.pull(lib,feed)["event"]["assessment"]
+            self.assertEqual(assessment["extensions"]["source_profile/v1"],
+                             {"monitored_source_id":source["id"],"research_priority":"standard"})
 
     def test_repeated_cursor_only_finishes_empty_or_wholly_older_page(self):
         from docsrc.acquisition.tweet_timeline import TimelinePaginationStalled

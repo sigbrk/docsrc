@@ -1582,11 +1582,15 @@ async function assertArchiveHttpInspector(page,publication){
     const sourceEdit=sourcePage.locator(".source-directory-editor");
     await sourceEdit.getByLabel("Name",{exact:true}).fill("Fixture analyst");
     await sourceEdit.getByLabel("Type",{exact:true}).selectOption("person");
+    const researchPriority=sourceEdit.getByLabel("Research priority",{exact:true});
+    assert.equal(await researchPriority.inputValue(),"standard");
+    await researchPriority.selectOption("high");
     await sourceEdit.getByLabel("Aliases (one per line)",{exact:true}).fill("Alt Fixture");
     await sourceEdit.getByLabel("Categories (one per line)",{exact:true}).fill("Macro\nCrypto");
     await sourceEdit.getByRole("button",{name:"Save",exact:true}).click();
     await sourceEdit.waitFor({state:"detached"});
     assert.equal(await sourceCard("Fixture analyst").count(),2);
+    assert.equal(await sourceCard("Fixture analyst").first().getByText("High research priority",{exact:true}).count(),1);
     assert.equal(await sourceCard("Fixture analyst").first().locator(".status-title > .source-category-badge").count(),2);
     assert.equal(await sourcePage.locator('#source-directory-options option[value="Alt Fixture"]').count(),1);
     // Enter inline renaming through its documented keyboard action; double
@@ -2476,6 +2480,13 @@ async function assertArchiveHttpInspector(page,publication){
     await staged.locator(".stage-details").getByRole("link",{name:"Download Acquired Markdown",exact:true}).waitFor();
     await staged.locator("pre").filter({hasText:"private_marker()"}).waitFor();
     assert.equal(await staged.locator("pre").last().textContent(),reason);
+    await staged.getByRole("button",{name:"Add user context",exact:true}).click();
+    const stageNote=staged.getByRole("textbox",{name:"User context",exact:true});
+    assert.equal(await stageNote.inputValue(),"");
+    await staged.getByRole("button",{name:"Use capture note",exact:true}).click();
+    assert.equal(await stageNote.inputValue(),reason);
+    await stageNote.fill("");
+    await staged.getByRole("button",{name:"Hide user context",exact:true}).click();
     assert.equal(await staged.locator("script").count(),0);
     assert.equal(await staged.getByRole("button",{name:/^(Close review|Review) [a-f0-9]{32}$/}).count(),0);
     assert.equal(await staged.locator(".rendered-markdown").isVisible(),true);

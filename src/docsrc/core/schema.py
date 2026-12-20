@@ -1,5 +1,6 @@
 """Initial unified registry schema; no legacy database is opened."""
-SCHEMA_VERSION = 33
+SCHEMA_VERSION = 34
+SOURCE_RESEARCH_PRIORITY_COLUMN = "research_priority TEXT NOT NULL DEFAULT 'standard' CHECK (research_priority IN ('high','standard','experimental'))"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS installation (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -651,7 +652,7 @@ CREATE TABLE IF NOT EXISTS sources (
     aliases TEXT NOT NULL,
     categories TEXT NOT NULL,
     monitoring_reason TEXT NOT NULL DEFAULT '',
-    revision INTEGER NOT NULL CHECK (revision > 0),
+    revision INTEGER NOT NULL CHECK (revision > 0), """ + SOURCE_RESEARCH_PRIORITY_COLUMN + """,
     UNIQUE (collection,id)
 );
 CREATE TABLE IF NOT EXISTS source_endpoints (

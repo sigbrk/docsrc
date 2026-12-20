@@ -15,10 +15,10 @@ import tempfile
 from .commands import Conflict, CoreError, IntegrityError, WriterActive
 from .filesystem import fsync_dir
 from .installation import Installation, normalized_root, require_migration_ready, writer_lock
-from .schema import SCHEMA, SCHEMA_VERSION
+from .schema import SCHEMA, SCHEMA_VERSION, SOURCE_RESEARCH_PRIORITY_COLUMN
 
-SOURCE_VERSIONS = (13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32)
-TARGET_VERSION = 33
+SOURCE_VERSIONS = (13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33)
+TARGET_VERSION = 34
 CAPTURE_LOOKUP_INDEXES = {"versions_capture_url", "delivery_assessments_capture_url"}
 BOOKMARK_OBJECTS = {"library_bookmarks", "library_bookmarks_recent", "consumer_deliveries_event_state"}
 CAPTURE_FORWARD_LINKS_V32 = """CREATE TABLE capture_forwards (
@@ -77,7 +77,10 @@ def _schemas() -> tuple[dict[int, dict], dict]:
         target = _objects(fresh)
     # Reconstruct the exact previous subscription DDL solely for offline
     # upgrades. The ordinary runtime has one subscription table and contract.
-    v32 = {name: obj for name, obj in target.items() if name not in CAPTURE_LOOKUP_INDEXES}
+    v33 = dict(target)
+    kind, table, sql = target["sources"]
+    v33["sources"] = kind, table, sql.replace(", "+SOURCE_RESEARCH_PRIORITY_COLUMN,"")
+    v32 = {name: obj for name, obj in v33.items() if name not in CAPTURE_LOOKUP_INDEXES}
     kind, table, sql = v32["capture_requests"]
     v32["capture_requests"] = kind, table, sql.replace("'retain','stage','forward'","'retain','stage'").replace(
         "    delivery_event_id TEXT,\n    delivery_coverage TEXT,\n","").split(",\n    FOREIGN KEY (collection,delivery_event_id)")[0]+"\n)"
@@ -141,7 +144,7 @@ def _schemas() -> tuple[dict[int, dict], dict]:
     sql = sql.replace("role IN ('capture','reader') AND collection IS NOT NULL",
                       "role='capture' AND collection IS NOT NULL")
     old["service_credentials"] = kind, table, sql
-    return {13: old, 15: v15, 16: v16, 17: v17, 18: v18, 19: v19, 20: v20, 21: v21, 22: v22, 23: v23, 24: v24, 25: v25, 26: v26, 27: v27, 28: v28, 29: v29, 30: v30, 31: v31, 32: v32}, target
+    return {13: old, 15: v15, 16: v16, 17: v17, 18: v18, 19: v19, 20: v20, 21: v21, 22: v22, 23: v23, 24: v24, 25: v25, 26: v26, 27: v27, 28: v28, 29: v29, 30: v30, 31: v31, 32: v32, 33: v33}, target
 
 
 def _check(db: sqlite3.Connection) -> None:
@@ -670,7 +673,9 @@ def _migrate(db: sqlite3.Connection, state: Path, path: Path, *,
         report["changes"].append("store private Library bookmarks")
     if version == 32:
         report["changes"].append("move delivery links into capture requests and remove the capture_forwards table")
-    report["changes"].append("index document URLs for capture status lookup")
+    if version < 33:
+        report["changes"].append("index document URLs for capture status lookup")
+    report["changes"].append("add Standard research priority to monitored sources without rewriting delivery events")
     outstanding=db.execute("SELECT count(*) FROM consumer_deliveries WHERE state='leased'").fetchone()[0] if version<23 else 0
     if outstanding:
         report["changes"].append("return outstanding consumer leases to the pending queue without changing subscriptions")
@@ -720,12 +725,14 @@ def _migrate(db: sqlite3.Connection, state: Path, path: Path, *,
         if version < 30:
             db.execute(old[30]["collection_storage"][2])
         for name, (_, _, sql) in target.items():
-            if (name in CAPTURE_LOOKUP_INDEXES or version < 32 and name in BOOKMARK_OBJECTS
+            if (version < 33 and name in CAPTURE_LOOKUP_INDEXES or version < 32 and name in BOOKMARK_OBJECTS
                     or version < 31 and name.startswith("delivery_waiting")):
                 db.execute(sql)
         if _data_digest(db, preserved_tables) != preserved_digest:
             raise IntegrityError("additive registry migration changed existing records")
-        _merge_capture_delivery_links(db,version,target)
+        if version < 33:
+            _merge_capture_delivery_links(db,version,target)
+        db.execute("ALTER TABLE sources ADD COLUMN "+SOURCE_RESEARCH_PRIORITY_COLUMN)
         # A retained transient was already explicitly approved for delivery.
         # The audit excerpt alone never creates a hold or reconstructs payloads.
         if version < 31:
