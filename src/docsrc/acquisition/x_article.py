@@ -59,7 +59,7 @@ def _match_media_link(url: str, status_id: str | None) -> str | None:
     return match[2] if match and match[1] == status_id else None
 
 
-def _public_article_images(status_id: str, transport: Callable[..., bytes]) -> dict[str, str]:
+def _public_article(status_id: str, transport: Callable[..., bytes]) -> dict:
     from .tweet_timeline import fetch_public_status
 
     try:
@@ -68,8 +68,10 @@ def _public_article_images(status_id: str, transport: Callable[..., bytes]) -> d
     except (CoreError, OSError, ValueError):
         return {}
     article = post.get("article")
-    if not isinstance(article, dict):
-        return {}
+    return article if isinstance(article, dict) else {}
+
+
+def _public_article_images(article: dict) -> dict[str, str]:
     entities = article.get("media_entities")
     entries = [article.get("cover_media")]
     if isinstance(entities, list):
@@ -89,6 +91,81 @@ def _public_article_images(status_id: str, transport: Callable[..., bytes]) -> d
     return {key: url for key, url in images.items() if url is not None}
 
 
+def _image_reference(line: str, status_id: str | None) -> tuple[str, str | None, str | None]:
+    match = IMAGE.fullmatch(line)
+    ref = match[1] if match else ""
+    cdn = cdn_image_url(ref)
+    media_id = _match_media_link(ref, status_id) if ref and cdn is None else None
+    return ref, cdn, media_id
+
+
+def _objects(value: object) -> list[dict]:
+    return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
+
+
+def _restore_image_references(lines: list[str], article: dict, images: dict[str, str], limit: int) -> list[str]:
+    """Place provider images beside matching browser text, with unmatched images at the end."""
+    if not images or limit <= 0:
+        return lines
+    # The reader and provider may wrap whitespace differently. Repeated lines
+    # cannot anchor an image unambiguously.
+    positions: dict[str, int | None] = {}
+    for position, line in enumerate(lines):
+        text = " ".join(line.split())
+        if text:
+            positions[text] = position if text not in positions else None
+
+    content = article.get("content")
+    if not isinstance(content, dict):
+        content = {}
+    entities: dict[str, list[str]] = {}
+    for entity in _objects(content.get("entityMap")):
+        value = entity.get("value")
+        if not isinstance(value, dict) or value.get("type") != "MEDIA":
+            continue
+        data = value.get("data")
+        if isinstance(data, dict):
+            entities[str(entity.get("key"))] = [str(item.get("mediaId")) for item in _objects(data.get("mediaItems"))]
+
+    placements: dict[int, list[str]] = {}
+    remaining = images.copy()
+
+    def place(at: int, media_ids: list[str]) -> None:
+        nonlocal limit
+        for key in media_ids:
+            if limit <= 0:
+                break
+            url = remaining.pop(key, None)
+            if url:
+                placements.setdefault(at, []).extend(("", f"![Article image](<{url}>)", ""))
+                limit -= 1
+
+    cover = article.get("cover_media")
+    if isinstance(cover, dict):
+        place(0, [str(cover.get("media_id"))])
+    pending: list[str] = []
+    cursor = -1
+    for block in _objects(content.get("blocks")):
+        if block.get("type") == "atomic":
+            for item in _objects(block.get("entityRanges")):
+                pending.extend(entities.pop(str(item.get("key")), ()))
+            continue
+        text = block.get("text")
+        position = positions.get(" ".join(text.split())) if isinstance(text, str) else None
+        if position is not None and position > cursor:
+            place(position, pending)
+            pending.clear()
+            cursor = position
+
+    place(len(lines), pending + list(remaining))
+    restored: list[str] = []
+    for index, line in enumerate(lines):
+        restored.extend(placements.get(index, ()))
+        restored.append(line)
+    restored.extend(placements.get(len(lines), ()))
+    return restored
+
+
 def render(packet: DocumentPacket, *, archive_images: bool = False) -> DocumentPacket:
     """Archive CDN images or resolve exact media IDs on the captured status."""
     raw = packet.assets[0].data.decode("utf-8")
@@ -99,24 +176,32 @@ def render(packet: DocumentPacket, *, archive_images: bool = False) -> DocumentP
     # Reserve room for the rendered body, original snapshot and capture evidence.
     available = budget - len(packet.assets[0].data) - len(packet.markdown) - sum(
         len(a.data) for a in (*packet.assets[1:], *packet.observation_assets))
-    transport = _bounded_transport(available) if archive_images and available > 0 else None
+    slots = 64 - len(packet.assets) - len(packet.observation_assets)
+    transport = _bounded_transport(available) if archive_images and available > 0 and slots > 0 else None
     status_id = _article_status(packet.metadata.source_url)
     public_images: dict[str, str] | None = None
+    raw_lines = raw.splitlines()
+    if transport is not None and status_id is not None and not any(
+        cdn or media_id for _, cdn, media_id in (_image_reference(line, status_id) for line in raw_lines)
+    ):
+        # Some browser saves retain the complete text and captions with no
+        # image references at all. Use the same verified status lookup to
+        # recover that article's public images without replacing the text.
+        article = _public_article(status_id, transport)
+        public_images = _public_article_images(article)
+        raw_lines = _restore_image_references(raw_lines, article, public_images, slots)
     lines = []
-    for line in raw.splitlines():
-        match = IMAGE.fullmatch(line)
-        ref = match[1] if match else ""
-        cdn = cdn_image_url(ref)
-        media_id = _match_media_link(ref, status_id) if ref and cdn is None else None
+    for line in raw_lines:
+        ref, cdn, media_id = _image_reference(line, status_id)
         if cdn is None and media_id is None:
             lines.append(markdown_text(line))
             continue
         if ref not in refs:
             refs[ref] = f"[View image on X](<{ref}>)"
-            if transport is not None and len(images) + len(packet.assets) < 64:
+            if transport is not None and len(images) < slots:
                 if media_id is not None and status_id is not None:
                     if public_images is None:
-                        public_images = _public_article_images(status_id, transport)
+                        public_images = _public_article_images(_public_article(status_id, transport))
                     cdn = public_images.get(media_id)
                 if cdn is not None:
                     try:
