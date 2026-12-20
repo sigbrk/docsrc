@@ -571,8 +571,11 @@ function collapsible(parent,title) {
   const el=append(parent,"details","");el.className="disclosure";
   append(el,"summary",title);return el;
 }
-function tableRows(parent,headers,rows) {
+function tableRows(parent,label,headers,rows) {
   const wrap=append(parent,"div","");wrap.className="table-scroll";
+  wrap.tabIndex=0;
+  wrap.setAttribute("role","region");
+  wrap.setAttribute("aria-label",label);
   const table=append(wrap,"table",""),head=append(append(table,"thead",""),"tr","");
   headers.forEach(h=>{append(head,"th",h).scope="col";});
   const body=append(table,"tbody","");
@@ -953,7 +956,7 @@ function renderConnectorHealthTable(panel,pulse,now,openProvider){
     const value=document.createElement("div");append(value,"strong",minimum+formatNumber(a));quietText(value,n?minimum+Math.round(100*a/n)+"%":"—");
     return [node,times,formatNumber(n),value];
   });
-  const table=tableRows(panel,["Connector","Last successful page / next due","Discovered","Accepted"],rows);table.classList.add("overview-connector-table");
+  const table=tableRows(panel,"Connector activity",["Connector","Last successful page / next due","Discovered","Accepted"],rows);table.classList.add("overview-connector-table");
 }
 function renderOverviewConsumers(parent,pulse,now){
   const {panel,identity}=overviewPanel(parent,"consumers","Consumer delivery",["Manage consumers",()=>showPage("consumers-page")]);
@@ -1126,7 +1129,7 @@ function httpFailuresPanel(panel,records,archiveErrors){
   const entries=[...records.map(record=>[record,archivesByResponse.get(record.id)]),
     ...archiveErrors.filter(e=>!responseIds.has(e.response_id)).map(e=>[null,e])];
   entries.sort(([a,ae],[b,be])=>(b?.at||be?.at||"").localeCompare(a?.at||ae?.at||""));
-  tableRows(group,["When","Connector","Source","Operation","Error"],entries.map(([record,archiveError])=>{
+  tableRows(group,"Connector errors",["When","Connector","Source","Operation","Error"],entries.map(([record,archiveError])=>{
     const time=record?.at||archiveError?.at;
     const message=record?"HTTP "+record.status:connectorDiagnostic(archiveError.code,archiveError.detail);
     const action=connectorFailureLine(document.createDocumentFragment(),message,
@@ -1168,7 +1171,7 @@ async function operations(data) {
     const report=append(panel,"section","");report.className="card";
     append(report,"h3","Reconciliation result");
     countsRow(report,{indexed:result.indexed,issues:result.issues.length});
-    if(result.issues.length)tableRows(report,["Document","Version","Issue"],result.issues.map(r=>[r.source_id,r.version_id,r.error]));
+    if(result.issues.length)tableRows(report,"Reconciliation issues",["Document","Version","Issue"],result.issues.map(r=>[r.source_id,r.version_id,r.error]));
     else quietText(report,"All selected catalog projections verified.");
     field("status").textContent=result.indexed+" indexed · "+result.issues.length+" issues";
   });
@@ -1177,11 +1180,12 @@ async function operations(data) {
   for(const [key,items] of Object.entries(data.operations)){
     if(key==="http_failures"||key==="archive_failures")continue;
     const group=append(panel,"section","");group.className="card operation-group";
-    append(group,"h3",names[key]||humanLabel(key));
+    const title=names[key]||humanLabel(key);
+    append(group,"h3",title);
     if(!items.length){quietText(group,"No entries.");continue;}
-    quietText(group,"Showing "+items.length+(items.length===data.page_limit?" (page limit)":"")+" entries");
+    quietText(group,"Showing "+items.length+(items.length===1?" entry":" entries")+(items.length===data.page_limit?" (page limit)":""));
     const headers=Object.keys(items[0]).filter(k=>key!=="connectors"||k!=="id");
-    tableRows(group,headers.map(humanLabel),items.map(row=>headers.map(k=>k==="enabled"?(row[k]?"Enabled":"Paused"):
+    tableRows(group,title,headers.map(humanLabel),items.map(row=>headers.map(k=>k==="enabled"?(row[k]?"Enabled":"Paused"):
       key==="connectors"&&k==="kind"?connectorProviderName(row[k]):
       /(?:_at|_until)$/.test(k)?dateStamp(row[k]):row[k])));
     if(key==="reviews")for(const item of items){
@@ -1652,7 +1656,7 @@ async function consumerAudit(offset=0){
     preserveViewport(()=>{
       panel.replaceChildren();
       if(!data.items.length)emptyState(panel,"No matching delivery records.");
-      else tableRows(panel,["Document","Feed","Status","When","Attempts"],data.items.map(row=>{
+      else tableRows(panel,"Audit results",["Document","Feed","Status","When","Attempts"],data.items.map(row=>{
         const title=row.title||"Document unavailable";
         const documentControl=row.library_available?button(document.createDocumentFragment(),title,
           ()=>openCapturedDocument(row.source_id,row.version_id),"quiet"):title;
@@ -1730,7 +1734,7 @@ async function waitingForConsumer(feeds,offset=0){
         selectAll.disabled=ids.length===boxes.length;
       };
       const boxes=[];
-      tableRows(panel,["Document","Approved","Reason held"],data.items.map(row=>{
+      tableRows(panel,"Waiting forwards",["Document","Approved","Reason held"],data.items.map(row=>{
         const title=row.title||row.source_url||row.version_id;
         const label=document.createElement("label");
         label.dataset.undoKey="waiting:"+row.event_id;
@@ -1961,11 +1965,8 @@ function renderConnectorSchedulerContent(status,stale=false){
     return [provider,formatNumber(q.live_attempts),formatNumber(q.archive_attempts),allocation,
       capacity+" combined requests per hour"];
   });
-  const table=tableRows(panel,["Connector","Live requests this hour","Archive requests this hour","Archive allocation","Archive cutoff"],rows);
+  const table=tableRows(panel,"Scheduler request counts",["Connector","Live requests this hour","Archive requests this hour","Archive allocation","Archive cutoff"],rows);
   table.classList.add("overview-connector-table","scheduler-quota-table");
-  table.tabIndex=0;
-  table.setAttribute("role","region");
-  table.setAttribute("aria-label","Scheduler request counts");
   table.dataset.overviewFocus="scheduler-quota-table";
   table.scrollLeft=scroll;
   if(focus){
@@ -2542,7 +2543,7 @@ function renderConnectorClassifierContent(value){
   const usageFacts=connectorFacts(panel,facts);
   if(usage.budget_tokens!=null){
     const held=Math.max(0,usage.budget_tokens-(usage.input_tokens||0)-(usage.output_tokens||0));
-    const budget=append(usageFacts.children[3],"small","Budget: "+formatNumber(usage.budget_tokens)+" / "+formatNumber(config.daily_tokens));
+    const budget=append(usageFacts.children[3].lastElementChild,"small","Budget: "+formatNumber(usage.budget_tokens)+" / "+formatNumber(config.daily_tokens));
     budget.className="classifier-budget-detail";
     budget.title="UTC day · Provider-reported usage for settled requests, plus "+formatNumber(held)+" tokens reserved for running or unreported requests. New calls must fit their estimated reservation within the remaining budget.";
     if(usage.budget_tokens>=config.daily_tokens)budget.classList.add("warning-text");
@@ -2854,6 +2855,7 @@ const dashboardNavigationResize=new ResizeObserver(()=>{
   const top=getComputedStyle(dashboardTopbar).position==="sticky"?dashboardTopbar.offsetHeight:0;
   field("app").style.setProperty("--dashboard-header-height",top+"px");
   field("library-page").style.setProperty("--library-bulk-height",field("library-bulk").offsetHeight+"px");
+  field("staging-page").style.setProperty("--staging-bulk-height",field("bulk").offsetHeight+"px");
   alignNotificationDock();
   for(const [pageId,navId] of [["connectors-page","connector-navigation"],["index-page","index-navigation"]]){
     const page=field(pageId),nav=field(navId);
@@ -2861,8 +2863,23 @@ const dashboardNavigationResize=new ResizeObserver(()=>{
     page.style.setProperty("--connector-nav-height",nav.offsetHeight+"px");
   }
 });
-for(const node of [dashboardTopbar,field("connector-navigation"),field("index-navigation"),field("library-bulk"),field("lan-warning")])
+for(const node of [dashboardTopbar,field("connector-navigation"),field("index-navigation"),field("library-bulk"),field("bulk"),field("lan-warning")])
   dashboardNavigationResize.observe(node);
+
+// Native Tab scrolling can leave an already in-view control behind a sticky
+// bar. Correct it after Tab without moving the page during focus restoration.
+field("dashboard-content").addEventListener("keydown",event=>{
+  if(event.key!=="Tab"||event.defaultPrevented)return;
+  const previous=document.activeElement;
+  requestAnimationFrame(()=>{
+    const target=document.activeElement;
+    if(target===previous||!target?.matches("#dashboard-content :focus-visible")||target.closest("dialog"))return;
+    const {top,bottom}=target.getBoundingClientRect(),style=getComputedStyle(target);
+    if(top<parseFloat(style.scrollMarginBlockStart)||bottom>window.innerHeight-parseFloat(style.scrollMarginBlockEnd)){
+      target.scrollIntoView({block:"nearest",inline:"nearest",behavior:"instant"});
+    }
+  });
+});
 
 function updateConnectorCreate(){
   const create=field("connector-new");
@@ -6623,7 +6640,7 @@ async function loadStageCard(card){
         ["File",input.file?.name],["File size",input.file?.size==null?null:formatBytes(input.file.size)]]);
       if(input.tags?.length)tagList(metadata,input.tags);
       if(input.evidence?.length){
-        tableRows(metadata,["Evidence","Role","Size"],input.evidence.map(a=>[a.name,a.role,a.size==null?"—":formatBytes(a.size)]));
+        tableRows(metadata,"Capture evidence",["Evidence","Role","Size"],input.evidence.map(a=>[a.name,a.role,a.size==null?"—":formatBytes(a.size)]));
         if(item.tweet_preview){
           const links=append(metadata,"div","");links.className="stage-artifacts";
           for(const asset of input.evidence)link(links,"Download "+asset.name,base+"/artifact?"+
@@ -8325,7 +8342,7 @@ function renderManualRunContent(s){
     if(run.refresh&&run.oversized?.length){
       quietText(panel,"Blocked documents retain their previous classification.");
       const details=collapsible(panel,"Blocked selected versions ("+run.oversized.length+")");
-      tableRows(details,["Version","Reason","Estimated tokens"],run.oversized.map(item=>[
+      tableRows(details,"Blocked selected versions",["Version","Reason","Estimated tokens"],run.oversized.map(item=>[
         item.version_id,humanLabel(item.reason),formatNumber(item.estimated_tokens)]));
     }
   }else quietText(panel,s.running_job?"A semantic job is running.":"No manual run in progress.");

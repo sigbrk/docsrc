@@ -1,6 +1,19 @@
 /* Docsrc controls scroll restoration across asynchronous dashboard updates. */
 :root{overflow-anchor:none}
 #app{--dashboard-inset-top:max(var(--dashboard-header-height,0px),env(safe-area-inset-top,0px))}
+#dashboard-content :focus-visible{scroll-margin-block-start:calc(var(--dashboard-inset-top) + 8px)}
+#dashboard-content :is(#connector-list,#connector-overview,[data-index-view]) :focus-visible{
+  scroll-margin-block-start:calc(var(--dashboard-inset-top) + var(--connector-nav-height,0px) + 8px)
+}
+#dashboard-content #library-results :focus-visible{
+  scroll-margin-block-start:calc(var(--dashboard-inset-top) + var(--library-bulk-height,0px) + 8px)
+}
+#dashboard-content #results :focus-visible{
+  scroll-margin-block-start:calc(var(--dashboard-inset-top) + var(--staging-bulk-height,0px) + 8px)
+}
+#dashboard-content .stage-card :focus-visible:not(.stage-card-actions *){
+  scroll-margin-block-end:calc(var(--stage-footer-height,0px) + env(safe-area-inset-bottom,0px) + 8px)
+}
 :root[data-theme="terminal"] :is(.job-identifier,.consumer-copy-value,#collection-split-command,#collection-split-send){font-family:var(--terminal-font)}
 :root[data-theme="terminal"] .connector-activity-totals{font-weight:400}
 :root[data-theme="terminal"] :is(
@@ -404,7 +417,7 @@ button.connector-error-control:hover,button.connector-error-control:focus-visibl
 .stage-view-toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;min-width:0}
 #staging-capacity{flex:1 1 200px;min-width:0;overflow-wrap:anywhere}
 #staging-capacity:empty{display:none}
-.staging-bulk{position:sticky;top:65px;z-index:2;background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:10px 12px;margin-bottom:10px}
+.staging-bulk{position:sticky;top:var(--dashboard-inset-top);z-index:2;background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:10px 12px;margin-bottom:10px}
 .staging-rows>.stage-card{padding:0;overflow:clip}
 .stage-card-header{display:grid;grid-template-columns:26px minmax(0,1fr);align-items:start;gap:12px;padding:16px 18px 0}
 .stage-card-header.no-selection{grid-template-columns:minmax(0,1fr)}
@@ -756,7 +769,7 @@ select option:disabled{color:var(--muted)}
 #connector-list>section,.watched-author{scroll-margin-top:calc(var(--connector-sticky-top,var(--top-height)) + var(--connector-nav-height,0px) + 12px)}
 @media(max-width:780px){#connector-navigation{top:0}.connector-finder{max-width:none}}
 
-.classifier-budget-detail{display:block;margin-top:4px;color:var(--muted);font-size:12px;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.classifier-budget-detail{display:block;margin-top:4px;color:var(--muted);font-size:12px;font-weight:400;line-height:1.5;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 
 .author-origin{margin:8px 0}
 .author-origin summary,.author-origin-editor summary{cursor:pointer;font-weight:600;color:var(--muted)}

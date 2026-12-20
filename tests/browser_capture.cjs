@@ -372,11 +372,11 @@ async function assertConsumerDeliveryControls(page,cli,root,origin){
   const unmark=card.getByRole("button",{name:"Remove bookmark "+title,exact:true});
   await mark.click();
   await unmark.and(page.locator(":enabled")).waitFor();
-  await page.getByRole("link",{name:"Docsrc overview",exact:true}).click();
+  await page.getByRole("link",{name:"Docsrc Research workspace overview",exact:true}).click();
   const overviewBookmarks=page.locator('[data-scroll-key="overview-bookmarks"]');
   await overviewBookmarks.getByRole("button",{name:title,exact:true}).click();
   await card.getByRole("heading",{name:title,exact:true}).waitFor();
-  await page.getByRole("link",{name:"Docsrc overview",exact:true}).click();
+  await page.getByRole("link",{name:"Docsrc Research workspace overview",exact:true}).click();
   await overviewBookmarks.getByRole("button",{name:"View bookmarks",exact:true}).click();
   await page.getByRole("button",{name:"Bookmarks",exact:true}).and(page.locator('[aria-pressed="true"]')).waitFor();
   await page.reload();
@@ -611,7 +611,7 @@ async function assertArchiveHttpInspector(page,publication){
     await page.unroute(overviewActivityPath);
     await page.locator("#overview-capture").press("Enter");
     assert.equal(await page.evaluate(()=>document.activeElement.id),"content");
-    await page.getByRole("link",{name:"Docsrc overview",exact:true}).click();
+    await page.getByRole("link",{name:"Docsrc Research workspace overview",exact:true}).click();
     const appearance=page.getByLabel("Appearance",{exact:true});
     await appearance.selectOption("dark");
     assert.equal(await page.locator("html").getAttribute("data-theme"),"dark");
@@ -677,7 +677,7 @@ async function assertArchiveHttpInspector(page,publication){
     await appearance.selectOption("dark");
     assert.equal(await readingFont.isVisible(),false);
     assert.equal(await page.locator("html").getAttribute("data-terminal-palette"),null);
-    await page.getByRole("link",{name:"Docsrc overview",exact:true}).click();
+    await page.getByRole("link",{name:"Docsrc Research workspace overview",exact:true}).click();
     assert.equal(await reliabilityHeading.evaluate(heading=>getComputedStyle(heading).textTransform),"none");
     assert.equal(await overviewHeading.evaluate(heading=>getComputedStyle(heading).fontFamily),defaultTypeface);
     await page.setViewportSize({width:390,height:844});
@@ -2581,6 +2581,17 @@ async function assertArchiveHttpInspector(page,publication){
     await indexingActivity.getByRole("button",{name:"24h",exact:true}).click();
     await waitUntil(async()=>await indexingActivity.locator(".overview-chart-column").count()===24,"24-hour indexing activity");
     assert.equal(await page.getByRole("tab",{name:"Indexing",exact:true}).getAttribute("aria-selected"),"true");
+    const wideIndexViewport=page.viewportSize();
+    await page.setViewportSize({width:320,height:568});
+    const indexTags=page.locator("#index-tags");
+    await indexTags.fill("");
+    await page.locator("#index-kind").focus();
+    await indexTags.evaluate(tags=>window.scrollBy(0,tags.getBoundingClientRect().top-10));
+    await page.keyboard.press("Shift+Tab");
+    await waitUntil(()=>indexTags.evaluate(tags=>tags===document.activeElement&&
+      tags.getBoundingClientRect().top>=document.querySelector("#index-navigation").getBoundingClientRect().bottom),
+      "focused indexing field is visible below the sticky tabs");
+    await page.setViewportSize(wideIndexViewport);
     await page.getByRole("button",{name:"Review author identities",exact:true}).click();
     await page.getByRole("button",{name:"Scan authors",exact:true}).click();
     await page.locator("#author-review-summary").filter({hasText:"0 unresolved name groups"}).waitFor();
