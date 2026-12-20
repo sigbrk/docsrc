@@ -290,6 +290,7 @@ class SearchInput(Strict):
     author: list[str]=Field(default_factory=list,max_length=32)
     tags: list[str]=Field(default_factory=list,max_length=32)
     kind: list[str]=Field(default_factory=list,max_length=32)
+    website: str=Field(default="",max_length=253)
     since: str | None=None
     until: str | None=None
     limit: int=Field(default=25,ge=1,le=100)
@@ -1306,7 +1307,7 @@ class Handler(BaseHTTPRequestHandler):
                 preview=library_preview
             result=Catalog(lib).search(actor,Selection(tuple(m.author),tuple(m.tags),tuple(m.kind),m.since,m.until,tuple(m.topics)),collection,
                                                query=m.query,limit=m.limit,offset=m.offset,dashboard_preview=preview,tag_origin=m.tag_origin,
-                                               monitored_source=m.monitored_source,bookmarked=m.bookmarked)
+                                               monitored_source=m.monitored_source,bookmarked=m.bookmarked,website=m.website)
             self._json(200,result)
             return
         match=re.fullmatch(r"/api/v2/library/("+HEX+r")/bookmark",path)

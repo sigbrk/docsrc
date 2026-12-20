@@ -10,6 +10,7 @@ import re
 import sqlite3
 import unicodedata
 from typing import TYPE_CHECKING, Any, Callable
+from urllib.parse import urlsplit
 
 from docsrc.acquisition.dispatch import FILE_PROFILES
 from docsrc.export.corpus import SX_KINDS, clean_tweet_body, strip_markdown_frontmatter, sx_date, sx_key, sx_terms
@@ -28,6 +29,36 @@ KINDS = SX_KINDS
 FILE_TYPES = tuple(sorted(FILE_PROFILES))
 FILTER_KINDS = (*KINDS, *(f"file:{suffix}" for suffix in FILE_TYPES))
 TAG_ORIGINS = frozenset({"all", "manual", "semantic"})
+WEBSITE_LABELS = {"youtube.com": "YouTube", "substack.com": "Substack", "x.com": "X / Twitter", "reddit.com": "Reddit"}
+WEBSITE_ALIASES = {"youtu.be": "youtube.com", "youtube-nocookie.com": "youtube.com",
+                   "twitter.com": "x.com", "redd.it": "reddit.com"}
+WEBSITE_IDENTITIES = {"youtube_video": "youtube.com", "substack_post": "substack.com",
+                      "substack_post_url": "substack.com", "tweet_status": "x.com", "tweet_screenshot": "x.com",
+                      "reddit_post": "reddit.com", "reddit_comment": "reddit.com"}
+WEBSITE_SQL = """CASE WHEN s.id IN (
+    SELECT document_id FROM document_aliases WHERE collection=? AND namespace IN ('substack_post','substack_post_url')
+    UNION ALL SELECT version.document_id FROM observations o JOIN versions version ON version.id=o.version_id
+    WHERE o.collection=? AND o.producer IN ('substack-subscriber','substack-archive','substack-public')
+) THEN 'substack.com' ELSE docsrc_website(s.namespace,json_extract(v.metadata,'$.source_url')) END"""
+
+
+def _website(namespace: str | None, locator: str | None) -> str | None:
+    """Return the document's site, or its exact host when no namespace is supplied."""
+    if namespace in WEBSITE_IDENTITIES:
+        return WEBSITE_IDENTITIES[namespace]
+    try:
+        parsed = urlsplit(locator if isinstance(locator,str) else "")
+    except ValueError:
+        return None
+    if parsed.scheme not in {"http","https"} or not parsed.hostname:
+        return None
+    host = parsed.hostname.rstrip(".")
+    if namespace is None:
+        return host
+    host = host.removeprefix("www.")
+    if host in WEBSITE_ALIASES:
+        return WEBSITE_ALIASES[host]
+    return next((site for site in WEBSITE_LABELS if host == site or host.endswith("."+site)), host)
 
 
 def classify_packet(packet: DocumentPacket, namespace: str) -> str:
@@ -230,7 +261,8 @@ class Catalog:
                    WHERE (p.collection,p.topic_id)=(t.collection,t.id))""",
             (collection,json.dumps(selection.tags))))
 
-    def _scope(self, selection: Selection, collection: str, *, coverage: bool = False, tag_origin: str = "all", source_filter: SourceFilter | None = None):
+    def _scope(self, selection: Selection, collection: str, *, coverage: bool = False, tag_origin: str = "all",
+               source_filter: SourceFilter | None = None, website: str = ""):
         if tag_origin not in TAG_ORIGINS:
             raise ValueError("invalid tag origin")
         conditions=["s.collection=?","s.visibility='active'"]
@@ -238,6 +270,12 @@ class Catalog:
         if source_filter is not None:
             clause, params=source_filter.document(collection)
             conditions.append(clause); args.extend(params)
+        if website:
+            if not isinstance(website,str) or not re.fullmatch(r"[a-zA-Z0-9.:-]{1,253}",website):
+                raise ValueError("invalid website filter")
+            self.db.create_function("docsrc_website",2,_website,deterministic=True)
+            conditions.append(WEBSITE_SQL+"=?")
+            args.extend((collection,collection,website.lower()))
         if selection.author:
             # Preserve exact display-name and full-label selections for
             # verified tweet accounts, without making those aliases authors.
@@ -305,10 +343,10 @@ class Catalog:
         return conditions,args
 
     def semantic_coverage(self, actor: Actor, selection: Selection, collection: str = "reference",
-                          *, tag_origin: str = "all", source_filter: SourceFilter | None = None) -> dict:
+                          *, tag_origin: str = "all", source_filter: SourceFilter | None = None, website: str = "") -> dict:
         """Coverage before semantic topic filters, which otherwise hide unindexed sources."""
         actor.require(collection)
-        conditions,args=self._scope(selection,collection,coverage=True,tag_origin=tag_origin,source_filter=source_filter)
+        conditions,args=self._scope(selection,collection,coverage=True,tag_origin=tag_origin,source_filter=source_filter,website=website)
         row=self.db.execute("""SELECT count(*) AS sources,count(sc.document_id) AS indexed,
             count(sk.rowid) AS searchable_summaries,
             coalesce(sum(sc.document_id IS NULL AND EXISTS (
@@ -359,11 +397,11 @@ class Catalog:
              *, query: str | None = None, limit: int = 100, offset: int = 0,
              semantic_unindexed: bool = False,
              version_ids: tuple[str, ...] | None = None, tag_origin: str = "all", source_filter: SourceFilter | None = None,
-             bookmarked: bool = False):
+             bookmarked: bool = False, website: str = ""):
         actor.require(collection)
         if not 1 <= limit <= 10001 or not 0 <= offset <= 1_000_000:
             raise ValueError("invalid library page")
-        conditions,args=self._scope(selection,collection,tag_origin=tag_origin,source_filter=source_filter)
+        conditions,args=self._scope(selection,collection,tag_origin=tag_origin,source_filter=source_filter,website=website)
         if semantic_unindexed:
             conditions.append("""sc.document_id IS NULL AND NOT EXISTS (SELECT 1 FROM semantic_reindex_results rp
                 WHERE rp.collection=s.collection AND rp.document_id=s.id AND rp.state='pending')""")
@@ -467,13 +505,13 @@ class Catalog:
                *, query: str | None = None, limit: int = 50, offset: int = 0,
                dashboard_preview: Callable[[bytes,str,list[dict[str,str]]],dict] | None = None,
                tag_origin: str = "all", monitored_source: str = "",
-               bookmarked: bool = False) -> dict:
+               bookmarked: bool = False, website: str = "") -> dict:
         if not 1<=limit<=100:
             raise ValueError("search limit must be 1–100")
         from .source_filter import load_source_filter
         source_filter=load_source_filter(self.db,actor,collection,monitored_source) if monitored_source else None
         sql,args,count_sql,count_args=self._rows_sql(actor,selection,collection,query=query,
-            limit=limit+1,offset=offset,tag_origin=tag_origin,source_filter=source_filter,bookmarked=bookmarked)
+            limit=limit+1,offset=offset,tag_origin=tag_origin,source_filter=source_filter,bookmarked=bookmarked,website=website)
         rows=self._page_rows(sql,args)
         total=len(rows) if not offset and len(rows)<=limit else self.db.execute(count_sql,count_args).fetchone()[0]
         images={}
@@ -494,7 +532,8 @@ class Catalog:
                 row["preview"]=dashboard_preview(verified,row["kind"],images.get(row["version_id"],[]))
         return {"items":rows[:limit],"next_offset":offset+limit if len(rows)>limit else None,
                 "total":total,"unindexed":0 if bookmarked else self.missing_count(actor,collection),
-                "semantic_coverage":None if bookmarked else self.semantic_coverage(actor,selection,collection,tag_origin=tag_origin,source_filter=source_filter)}
+                "semantic_coverage":None if bookmarked else self.semantic_coverage(actor,selection,collection,
+                    tag_origin=tag_origin,source_filter=source_filter,website=website)}
 
     def rebuild(self, actor: Actor, collection: str = "reference") -> dict:
         actor.require(collection,save=True)
@@ -540,7 +579,7 @@ class Catalog:
 
     def suggestions(self, actor: Actor, collection: str = "reference", *,
                     profile_names: dict[str, str] | None = None) -> dict:
-        """Collection-scoped author names and known tag paths for search."""
+        """Collection-scoped autocomplete for library search."""
         actor.require(collection)
         # Select a single current display per author identity, not one per
         # year or historical spelling. Prefer the most recently accepted.
@@ -572,8 +611,24 @@ class Catalog:
             JOIN artifacts a ON a.version_id=s.current_version_id AND a.role='original'
             JOIN json_each(?) ext ON substr(lower(a.name),-length(ext.value))=ext.value
             WHERE s.collection=? AND s.visibility='active'""",(json.dumps(FILE_TYPES),collection))]
+        self.db.create_function("docsrc_website",2,_website,deterministic=True)
+        sites: dict[str,set[str]] = {}
+        for site,host in self.db.execute(f"""SELECT DISTINCT {WEBSITE_SQL},
+            docsrc_website(NULL,json_extract(v.metadata,'$.source_url'))
+            FROM documents s JOIN versions v ON v.id=s.current_version_id
+            JOIN library_catalog c ON c.document_id=s.id AND c.version_id=v.id
+            WHERE s.collection=? AND s.visibility='active'""",(collection,collection,collection)):
+            if site is not None:
+                hosts=sites.setdefault(site,set())
+                if host and host!=site:
+                    hosts.add(host)
+        for alias,site in WEBSITE_ALIASES.items():
+            if site in sites:
+                sites[site].add(alias)
+        websites=[{"value":site,"label":WEBSITE_LABELS.get(site,site),"aliases":sorted(sites[site])}
+                  for site in sorted(sites,key=lambda key:WEBSITE_LABELS.get(key,key).casefold())]
         return {"authors":authors,"tags":sorted(tags,key=str.casefold),"kinds":list(KINDS),"file_types":list(FILE_TYPES),
-                "available_kinds":available_kinds,"available_file_types":available_files,
+                "available_kinds":available_kinds,"available_file_types":available_files,"websites":websites,
                 **({"author_aliases":aliases} if aliases else {}),**({"author_values":values} if values else {})}
 
     def tags(self, actor: Actor, collection: str = "reference", *, tag_origin: str = "all",

@@ -65,8 +65,8 @@ class CatalogExportTest(unittest.TestCase):
             with db:db.execute("INSERT INTO collections VALUES ('private')")
             private=Actor("private",frozenset({"private"}),can_save=True)
             self.save(lib,"private",packet("private","Private","Private material",authors=("Private Author",),tags=("secret/topic",)),private,"private")
-            self.assertEqual(catalog.suggestions(LOCAL_OWNER),{"authors":["Alice"],"tags":["finance","finance/credit","unused","unused/topic"],"kinds":list(KINDS),"file_types":list(FILE_TYPES),"available_kinds":["document"],"available_file_types":[".txt"]})
-            self.assertEqual(catalog.suggestions(private,"private"),{"authors":["Private Author"],"tags":["secret","secret/topic"],"kinds":list(KINDS),"file_types":list(FILE_TYPES),"available_kinds":["document"],"available_file_types":[".txt"]})
+            self.assertEqual(catalog.suggestions(LOCAL_OWNER),{"authors":["Alice"],"tags":["finance","finance/credit","unused","unused/topic"],"kinds":list(KINDS),"file_types":list(FILE_TYPES),"available_kinds":["document"],"available_file_types":[".txt"],"websites":[]})
+            self.assertEqual(catalog.suggestions(private,"private"),{"authors":["Private Author"],"tags":["secret","secret/topic"],"kinds":list(KINDS),"file_types":list(FILE_TYPES),"available_kinds":["document"],"available_file_types":[".txt"],"websites":[]})
             with self.assertRaises(CoreError):
                 catalog.suggestions(private,"reference")
 
