@@ -1058,7 +1058,14 @@ async function assertArchiveHttpInspector(page,publication){
     }finally{await page.unroute(connectorActivityPath);}
     await page.evaluate(()=>refreshConnectorActivity(true));
     assert.equal(await collectionActivity.getAttribute("data-stale"),null);
-    await providerHealth.getByRole("button",{name:"YouTube",exact:true}).click();
+    const youtubeHealth=providerHealth.getByRole("button",{name:"YouTube",exact:true});
+    const connectorViewport=page.viewportSize();
+    assert.equal(await youtubeHealth.getByText("YouTube",{exact:true}).isVisible(),true);
+    await page.setViewportSize({width:390,height:844});
+    assert.equal(await youtubeHealth.getByText("YouTube",{exact:true}).isVisible(),false);
+    assert.ok(await youtubeHealth.evaluate(button=>button.offsetWidth>=44&&button.offsetHeight>=44));
+    await youtubeHealth.click();
+    await page.setViewportSize(connectorViewport);
     assert.equal(await youtubeTab.getAttribute("aria-selected"),"true");
     assert.equal(await ytConnector.isVisible(),true);
     await page.getByRole("button",{name:"New connector",exact:true}).click();
