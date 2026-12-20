@@ -2,17 +2,20 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from datetime import datetime
+import json
 from pathlib import Path, PurePath
 from urllib.parse import urlsplit
 
 from docsrc.core.commands import CoreError
 from docsrc.core.filesystem import MAX_ARTIFACT_BYTES, check_storage_budget
-from docsrc.core.models import AcquisitionRequest, DocumentPacket, fingerprint
+from docsrc.core.models import AcquisitionRequest, DocumentMetadata, DocumentPacket, Provenance, fingerprint
 from .documents import document, subtitles
 from .structured import structured_document
-from .supplied import bookmark
+from .supplied import TWEET_FALLBACK_PRODUCER, TWEET_FALLBACK_ROLE, bookmark, snapshot_packet
 from .web import website
 from .tweet import tweet
+from .tweet_fetch import TweetUnavailable
 from .tweet_identity import live_status_id
 from .images import IMAGE_MEDIA, image, screenshot, validate_image
 from .media_native import AUDIO_EXTS, VIDEO_EXTS, canonical_video_url, video_id
@@ -114,13 +117,16 @@ def validate_request(request: AcquisitionRequest) -> str:
     if profile not in IMPLEMENTED:
         raise UnsupportedProfile(f"{profile} acquisition is not implemented yet")
     records=[a for a in request.evidence if a.role=="tweet_record"]
+    fallbacks=[a for a in request.observation_assets if a.role==TWEET_FALLBACK_ROLE]
+    if fallbacks and (profile!="tweet" or records or len(fallbacks)!=1 or
+                      fallbacks[0].media_type!="text/plain" or len(fallbacks[0].data)>1048576):
+        raise ValueError("invalid visible X post fallback")
     if profile == "tweet":
         sid=live_status_id(request.locator)
         if len(records)>1:
             raise ValueError("one supplied tweet record expected")
         if records:
             from .tweet_timeline import validate_status
-            import json
             record=records[0]
             if record.media_type!="application/json" or len(record.data)>1024*1024:
                 raise ValueError("invalid supplied tweet record")
@@ -210,6 +216,10 @@ def request_fingerprint(request: AcquisitionRequest, profile: str) -> str:
 
 def acquisition_cache_key(request: AcquisitionRequest, profile: str) -> str | None:
     """Reuse exact inputs and native IDs; observation-only metadata is not a processor input."""
+    if profile == "tweet" and any(a.role==TWEET_FALLBACK_ROLE for a in request.observation_assets):
+        # This request can save an unverified snapshot. Keep it out of the
+        # native cache and its deletion fences. Exact requests still replay.
+        return None
     if profile not in MULTI_PROFILES:
         request=replace(request,observation_assets=())
     if profile == "tweet":
@@ -269,11 +279,25 @@ def produce(request: AcquisitionRequest, *, installation_state: Path | None = No
     elif profile == "tweet":
         assert request.locator is not None
         record=next((a for a in request.evidence if a.role=="tweet_record"),None)
-        packet = tweet(request.locator,record=record,include_thread=request.tweet_thread,media_mode=request.tweet_media,
-                       image_max_bytes=request.tweet_image_max_bytes,video_max_bytes=request.tweet_video_max_bytes,
-                       caption_language=request.tweet_caption_language,
-                       **({"media_cache":tweet_media_cache} if tweet_media_cache else {}),
-                       **({"request_transport":tweet_transport,"paced_replay":tweet_replay} if tweet_transport is not None else {}))
+        try:
+            packet = tweet(request.locator,record=record,include_thread=request.tweet_thread,media_mode=request.tweet_media,
+                           image_max_bytes=request.tweet_image_max_bytes,video_max_bytes=request.tweet_video_max_bytes,
+                           caption_language=request.tweet_caption_language,
+                           **({"media_cache":tweet_media_cache} if tweet_media_cache else {}),
+                           **({"request_transport":tweet_transport,"paced_replay":tweet_replay} if tweet_transport is not None else {}))
+        except TweetUnavailable:
+            snapshot=next((a for a in request.observation_assets if a.role==TWEET_FALLBACK_ROLE),None)
+            evidence=next((a for a in request.observation_assets if a.role=="capture_observation" and a.name=="capture.json"),None)
+            if snapshot is None or evidence is None:
+                raise
+            fallback=json.loads(evidence.data)
+            meta=fallback["metadata"]
+            author=meta.get("author")
+            packet=snapshot_packet(DocumentMetadata(meta.get("title") or "Browser capture",request.locator,
+                                      (author,) if author else (),meta.get("published_at")),"visible_post",
+                                   replace(snapshot,role="original"),Provenance(TWEET_FALLBACK_PRODUCER,
+                                       datetime.fromisoformat(fallback["observed_at"]),"Native X retrieval unavailable"))
+            request=replace(request,observation_assets=tuple(a for a in request.observation_assets if a is not snapshot))
     elif profile == "youtube":
         packet = youtube(request, installation_state=installation_state)
     elif profile == "publication":

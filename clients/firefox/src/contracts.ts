@@ -98,6 +98,7 @@ export type Capabilities = {
     tweetCaptions?: boolean;
     xArticleCapture?: boolean;
     xArticleImages?: boolean;
+    tweetSnapshotFallback?: boolean;
     captureUserContext?: boolean;
     youtubeAudioFallback?: boolean;
 };
@@ -116,6 +117,7 @@ export type Draft = {
     tweetMedia?: 'all' | 'none';
     tweetCaptionLanguage?: string;
     articleImages?: Record<string, string>;
+    tweetSnapshotFallback?: boolean;
     youtubeAudioFallback?: boolean;
     confirmed: boolean;
 };
@@ -366,7 +368,8 @@ export function richCapabilities(v: unknown): Capabilities {
         captureTags: o.capture_tags === true, captureLookup: o.capture_lookup === true,
         authorMonitoring: o.author_monitoring === true && authentication === 'trusted', tweetCaptions: o.tweet_captions === true,
         xArticleCapture: o.x_article_capture === true, xArticleImages: o.x_article_images === true,
-        captureUserContext: o.capture_user_context === true, youtubeAudioFallback: o.youtube_audio_fallback === true };
+        captureUserContext: o.capture_user_context === true, youtubeAudioFallback: o.youtube_audio_fallback === true,
+        tweetSnapshotFallback: o.tweet_snapshot_fallback === true };
 }
 export function retrievalAvailable(target: Destination, raw?: string): boolean {
     if (!target.acquisition.includes('server_if_allowed') || !raw || monitorProfile(raw)) return false;
@@ -491,6 +494,13 @@ export function envelope(input: unknown, caps: Capabilities, captureId: string, 
             typeof data !== 'string' || !data.length || data.length > caps.limits.request || data.length % 4 ||
             !/^[A-Za-z0-9+/]+={0,2}$/.test(data))) fail('Invalid X Article image data.');
         if (images.length) item.x_article_images = Object.fromEntries(images);
+    }
+    if (d.tweetSnapshotFallback !== undefined) {
+        if (d.tweetSnapshotFallback !== true || !caps.tweetSnapshotFallback || mode !== 'auto' ||
+            sensitivity !== 'public' || acquisition !== 'server_if_allowed' || obs.profile_hint !== 'tweet' ||
+            !source_id || obs.snapshot?.scope !== 'visible_post' || obs.snapshot.format !== 'text' ||
+            obs.snapshot.extractor !== 'bounded_semantic_dom') fail('Fallback requires a matched visible post and public X retrieval.');
+        item.tweet_snapshot_fallback = true;
     }
     if (d.tweetCaptionLanguage !== undefined) {
         if (!caps.tweetCaptions || !target.mechanisms?.includes('public_focal_post'))

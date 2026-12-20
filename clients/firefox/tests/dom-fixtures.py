@@ -42,8 +42,12 @@ with sync_playwright() as pw:
     assert result['text'] == 'Newsletter first paragraph.\n\nSecond paragraph.' and not result['privateSignals'], result
     count += 1
     page.goto('https://x.com/example/status/42');r=run('page','tweet','42');assert r['scope']=='visible_post' and r['text']=='Correct focal post 42.';assert 'quoted_posts_replies_thread_media_omitted' in r['warnings'];count+=1
-    result=run('auto','tweet','42');assert 'text' not in result and 'error' not in result;count+=1
+    result=run('auto','tweet','42');assert result['scope']=='visible_post' and result['text']=='Correct focal post 42.';count+=1
     assert 'error' in run('page','tweet','100');count+=1
+    page.set_content('''<article data-testid="tweet"><a href="/example/status/42"><time>Now</time></a>
+      <div data-testid="User-Name">Example <svg data-testid="icon-lock"></svg></div>
+      <div data-testid="tweetText">Text from a protected account.</div></article>''')
+    result=run('auto','tweet','42',allow_private=False);assert result['privateSignals'] and 'text' not in result;count+=1
     page.set_content('''<article data-testid="tweet">
       <a href="https://x.com/example/status/42"><time>Nov 1</time></a>
       <div data-testid="tweetText"><div data-testid="longformRichTextComponent">

@@ -123,6 +123,10 @@ class TweetRequestNeeded(Exception):
         self.url, self.limit = url, limit
 
 
+class TweetUnavailable(ValueError):
+    """The live provider and its applicable fallbacks returned no usable post."""
+
+
 class LiveTweetFetcher:
     def __init__(self, settings: dict, *, transport: Callable[..., bytes],
                  archive_media: Callable[[bytes, str], str],
@@ -434,7 +438,7 @@ class LiveTweetFetcher:
             raise
         except Exception as exc:
             if isinstance(exc, urllib.error.HTTPError) and exc.code == 429:
-                raise ValueError('FxTwitter rate limited; retry later') from exc
+                raise TweetUnavailable('FxTwitter rate limited; retry later') from exc
             failures = "; ".join(dict.fromkeys(self.provider_failures[-8:] + [failure_detail(exc)]))
             self.warn(f"warning: FxTwitter failed ({failures}); trying partial oEmbed capture")
             capture.update(provider='oembed', media_inventory='unavailable')
@@ -443,9 +447,9 @@ class LiveTweetFetcher:
             except TweetRequestNeeded:
                 raise
             except Exception as fallback:
-                raise ValueError(f"Tweet acquisition failed before save: FxTwitter ({failures}); oEmbed ({failure_detail(fallback)})") from fallback
+                raise TweetUnavailable(f"Tweet acquisition failed before save: FxTwitter ({failures}); oEmbed ({failure_detail(fallback)})") from fallback
         if not result.get('tweet_text') and not self.media and not any(result.get('thread_texts') or []):
-            raise ValueError('API returned neither tweet text nor media')
+            raise TweetUnavailable('API returned neither tweet text nor media')
         result['capture'] = capture
         if any(m.get('error') for m in self.media):
             self.warn('warning: some tweet media could not be archived; remote links retained')

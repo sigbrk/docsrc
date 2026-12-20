@@ -61,6 +61,8 @@ import json
 from pathlib import Path
 from sys import argv
 from docsrc.acquisition import x_article
+from docsrc.acquisition import dispatch
+from docsrc.acquisition.tweet_fetch import TweetUnavailable
 from docsrc.core import intake
 from docsrc.core.models import DocumentIdentity, DocumentMetadata, DocumentPacket, Provenance
 from docsrc.server.runtime import serve
@@ -86,6 +88,10 @@ def fixture_media(url, limit, *, transport):
 
 x_article.fetch_staged_tweet_image = fixture_media
 x_article._bounded_transport = lambda budget: bounded_transport(budget,request_transport=fixture_status)
+def fixture_tweet(url, **options):
+    assert url == "https://x.com/example/status/46"
+    raise TweetUnavailable("Fixture native post unavailable")
+dispatch.tweet = fixture_tweet
 produce = intake.produce
 def fixture_produce(request, **options):
     assert request.locator != "https://newsletter-fixture.substack.com/p/browser-first"
@@ -392,7 +398,7 @@ serve(state, 0)
   assert.match(copied,/Last visible article paragraph/);
   assert.doesNotMatch(copied,/!\[|\/media\/|raw\//);
   await libraryPage.close();
-  async function captureAutomatic(url,html,{select=false}={}){
+  async function captureAutomatic(url,html,{select=false,notice="Capture submitted."}={}){
    tabUrl=url;
    fixture=html;
    await article.goto(url);
@@ -400,7 +406,7 @@ serve(state, 0)
    await page.reload();
    const count=biologyCaptures.length;
    await page.locator("#submit").click();
-   await page.locator("#notice").filter({hasText:"Capture submitted."}).waitFor()
+   await page.locator("#notice").filter({hasText:notice}).waitFor()
     .catch(async error=>{throw Error(await page.locator("#notice").innerText(),{cause:error});});
    assert.equal(biologyCaptures.length,count+1);
    const [item]=biologyCaptures.at(-1).items;
@@ -417,10 +423,20 @@ serve(state, 0)
   assert.equal(selection.acquisition_policy,"none");
   assert.equal(selection.snapshot.content,"Explicit selection.");
   const thread=await captureAutomatic("https://x.com/example/status/44",`<article data-testid="tweet">
-   <a href="/example/status/44"><time>Dec 1</time></a><div data-testid="tweetText">Only the focal post is visible.</div></article>`);
-  assert.equal(thread.capture_intent,"link_only");
+   <a href="/example/status/44"><time>Dec 1</time></a><div data-testid="tweetText">Only the focal post is visible.</div>
+   <div data-testid="quoteTweet"><div data-testid="tweetText">Quoted text.</div></div></article>
+   <article data-testid="tweet"><a href="/other/status/45"><time>Dec 1</time></a>
+    <div data-testid="tweetText">A reply by another author.</div></article>`);
+  assert.equal(thread.capture_intent,"auto");
   assert.equal(thread.acquisition_policy,"server_if_allowed");
-  assert.equal(thread.snapshot,undefined);
+  assert.equal(thread.tweet_snapshot_fallback,true);
+  assert.equal(thread.metadata.status_id,"44");
+  assert.equal(thread.snapshot.scope,"visible_post");
+  assert.equal(thread.snapshot.content,"Only the focal post is visible.");
+  const visiblePost=await captureAutomatic("https://x.com/example/status/46",`<article data-testid="tweet">
+   <a href="/example/status/46"><time>Dec 1</time></a><div data-testid="tweetText">The post from Firefox.</div></article>`,
+   {notice:"Visible X post saved. Native retrieval was unavailable."});
+  assert.equal(visiblePost.snapshot.content,"The post from Firefox.");
   const video=await captureAutomatic("https://youtu.be/abcdefghijk","<main><h1>Video fixture</h1><p>Visible player text</p></main>");
   assert.equal(video.capture_intent,"link_only");
   assert.equal(video.acquisition_policy,"server_if_allowed");

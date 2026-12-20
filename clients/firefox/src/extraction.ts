@@ -112,18 +112,20 @@ export function readPage(expectedUrl: string, mode: 'metadata' | 'selection' | '
     const postLink = focal && focalLink(focal);
     const byline = (postLink?.pathname || location.pathname).match(/^\/([A-Za-z0-9_]{1,15})\/(?:status|article)\//)?.[1];
     const published = postLink?.querySelector('time')?.dateTime;
-    const privateSignals = !!document.querySelector('input[type="password"]') &&
-        !articleBodies.length && !Array.from(document.querySelectorAll('article')).some(visible);
+    const protectedPost = !!focal && Array.from(focal.querySelectorAll('[data-testid="User-Name"] [data-testid="icon-lock"]'))
+        .some(lock => lock.closest(tweet) === focal && !lock.closest(embedded) && !!lock.parentElement && visible(lock.parentElement));
+    const privateSignals = protectedPost || (!!document.querySelector('input[type="password"]') &&
+        !articleBodies.length && !Array.from(document.querySelectorAll('article')).some(visible));
     const meta = { url: location.href, title: articleTitle?.slice(0,512) || title, language, privateSignals,
         xArticle, observed_at: new Date().toISOString(),
-        ...(xBody && byline && byline !== 'i' ? { author: '@'+byline } : {}),
-        ...(xBody && published && Number.isFinite(Date.parse(published)) ? { published } : {}) };
+        ...((postLink || xBody) && byline && byline !== 'i' ? { author: '@'+byline } : {}),
+        ...(published && Number.isFinite(Date.parse(published)) ? { published } : {}) };
     if ((mode === 'page' || mode === 'auto') && privateSignals && !allowPrivate)
         return { ...meta, error: 'Potentially private page. Auto extraction is disabled; choose Restricted under Capture options.' };
     const enc = new TextEncoder();
     // Recheck the live reader at save time. An X Article can open on the same
-    // status URL, but an ordinary post should go through the server's thread reader.
-    if (mode === 'metadata' || mode === 'auto' && !xArticle && ['tweet', 'youtube', 'pdf'].includes(profile)) {
+    // status URL. For an ordinary post, collect only the matched focal text for fallback.
+    if (mode === 'metadata' || mode === 'auto' && !xArticle && ['youtube', 'pdf'].includes(profile)) {
         const selection = getSelection();
         const channel = profile === 'youtube' ? document.querySelector('#owner ytd-channel-name a, #upload-info ytd-channel-name a') : null;
         return { ...meta, selectionAvailable: !!selection && !selection.isCollapsed,

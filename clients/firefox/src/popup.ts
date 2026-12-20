@@ -348,9 +348,14 @@ async function submitCapture(handling:Handling) {
                     xArticle: target.xArticle, privateSignals: target.privateSignals }, mode, sensitivity });
         }
         const article=obs.snapshot?.extractor==='x_article_dom';
+        const tweetSnapshot=mode==='auto' && obs.profile_hint==='tweet' && obs.snapshot?.scope==='visible_post';
+        const tweetSnapshotFallback=tweetSnapshot && caps.tweetSnapshotFallback;
         if(article) mode='page';
-        else if(mode==='auto') mode=obs.snapshot?'page':'url';
-        const fetch = !!obs.locator && sensitivity === 'public' && (mode==='url' || mode==='paired' || article);
+        else if(mode==='auto' && !tweetSnapshotFallback) {
+            if(tweetSnapshot) obs={...obs,snapshot:undefined};
+            mode=obs.snapshot?'page':'url';
+        }
+        const fetch = !!obs.locator && sensitivity === 'public' && (mode==='url' || mode==='paired' || article || tweetSnapshotFallback);
         const youtubeAudioFallback=requestedMode==='auto' && mode==='url' && fetch &&
             obs.profile_hint==='youtube' && caps.youtubeAudioFallback;
         if(article&&fetch) notice(handling==='retain'?'Saving X Article and its images…':'Archiving X Article images…');
@@ -361,6 +366,7 @@ async function submitCapture(handling:Handling) {
             confidence: 'unassessed', rationale: '', handling,
             observation: obs, confirmed: true, ...(!article && tweetMedia ? {tweetMedia} : {}),
             ...(!article && captionLanguage ? {tweetCaptionLanguage: captionLanguage} : {}),
+            ...(tweetSnapshotFallback ? {tweetSnapshotFallback} : {}),
             ...(youtubeAudioFallback ? {youtubeAudioFallback} : {}),
         };
         if (article && fetch && caps.xArticleImages && obs.snapshot) {
@@ -377,7 +383,9 @@ async function submitCapture(handling:Handling) {
         show(result,!!receipt);
         const item=receipt?.items[0];
         const savedArticle=article&&item?.accepted_scope==='article_extract'&&item.reference_state==='saved'&&item.native_commit_verified;
-        const feedback=completed?(savedArticle?'X Article saved to the Library.':handling==='forward'?'Forwarding receipt received.':'Capture submitted.'):
+        const savedFallback=item?.accepted_scope==='visible_post_fallback'&&item.reference_state==='partially_saved'&&item.native_commit_verified;
+        const feedback=completed?(savedFallback?'Visible X post saved. Native retrieval was unavailable.':
+            savedArticle?'X Article saved to the Library.':handling==='forward'?'Forwarding receipt received.':'Capture submitted.'):
             (result.statusMessage?result.statusMessage+' ':'')+'Check this capture under Pending submissions.';
         notice(result.submissionError??feedback,!completed);
     } finally {
