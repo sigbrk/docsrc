@@ -641,6 +641,9 @@ class Scheduler:
                     waiting=len(waiting_cursor.get("pending",{}))
                     waiting_total+=waiting
                 author_intake=_intake_progress(author_totals,author_progress,waiting)
+                source_archive_wait=archive_wait
+                if row["enabled"] and selected in (key,None) and (active or ready):
+                    source_archive_wait={"reason":"live_poll_active" if active else "live_batch","until":None}
                 authors.append({"author_url":account.author_url,"enabled":account.enabled,
                     "effective_policy":account.resolve_policy(connector_policy).model_dump(exclude={"classifier"}),
                     "priority":account.priority,"monitoring_reason":reasons[key],"initial_mode":mode,"backfill_days":days,
@@ -663,7 +666,7 @@ class Scheduler:
                     "discovery":state.get("discovery",{}),
                     "coverage_lag_seconds":_coverage_lag(state["last_completed_end"],now),
                     "progress":author_progress,
-                    **({"archive":self.archives.view(row["id"],key,archive_wait),"historical_saved":historical_saved}
+                    **({"archive":self.archives.view(row["id"],key,source_archive_wait),"historical_saved":historical_saved}
                        if definition["kind"] in archive.PROVIDERS else {}),
                     "pending_batch":bool(ready and selected==key),"overdue_seconds":late,
                     "coverage_target_seconds":target,"coverage_anchor":state["last_completed_end"] or state["created_at"]})

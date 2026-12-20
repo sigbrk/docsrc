@@ -61,6 +61,10 @@ Shell completion is derived from the live argparse tree through argcomplete, reg
 
 Reuse the installed Codex CLI and its configured model/provider/authentication/endpoint/reasoning effort for extraction, author attribution and semantic indexing. `codex` uses the default model, `codex:MODEL` overrides only the model. Do not require duplicate credentials. Allowlist inference settings; never inherit user or project agent permissions, instructions, shell, tools, MCP, hooks, plugins or skills. Require a deny-host-filesystem/no-tool-networking profile, no approvals, bounded ephemeral execution and validated text-only results; fail closed if restrictions are unsupported. Never weaken the profile to make an incompatible Codex release work. Qualify native CLI restrictions with synthetic fixtures before live private-corpus inference, and disclose output-token-limit and tool-catalog limitations rather than claiming stronger guarantees than verified.
 
+## Independent dashboard actions
+
+Keep navigation, read-only controls and unrelated mutations available during background work. Reserve capacity for interactive requests independently of automatic polling, archival and reclassification. Keep action locks on the affected connector control, archive job, candidate or document. Use exact request, version, taxonomy or lease fences for overlapping inputs. Test concurrency fixes by holding the background I/O open and verifying the unrelated action completes before release.
+
 ## Library batch deletion
 
 Library delete and withdrawal must remain available during background provider I/O and while a connector page is pending. Use the existing writer and fence exact overlapping inputs. A deletion must preserve unrelated work and remove matching pending content without requiring the operator to finish a poll.

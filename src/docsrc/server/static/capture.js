@@ -1365,7 +1365,7 @@ async function switchCollection(value) {
     field("collection-select").value=selectedCollection||"";
     throw Error("Pause reclassification before switching collections.");
   }
-  if(libraryBatchBusy||stageActionBusy){
+  if(libraryBatchBusy||stageBatchCount){
     field("collection-select").value=selectedCollection||"";
     throw Error("Finish the batch operation before switching collections.");
   }
@@ -1532,7 +1532,6 @@ function rememberNavigation() {
 }
 async function showPage(page) {
   if(!selectedCollection)return;
-  if(libraryBatchBusy||stageActionBusy)throw Error("Finish the batch operation before navigating.");
   closeSourceMenu();
   if(activePage==="staging-page"&&page!=="staging-page"){
     ++stageGeneration;stageListBusy=false;resetStagePagination();
@@ -1878,6 +1877,7 @@ function sameWatchMember(kind,a,b){
   return !!a&&!!b&&(kind==="youtube"?a.channel_id===b.channel_id:isFeedKind(kind)?a.endpoint===b.endpoint:a.author_url.toLowerCase()===b.author_url.toLowerCase());
 }
 const connectorBusy=new Set(),connectorPollAuthor=new Map(),connectorActivitySelection=new Map();
+const connectorControlsBusy=new Set(),archiveControlsBusy=new Set();
 const connectorCountLabels={replayed:"Already processed",staged:"Sent to staging",duplicate:"Library duplicates",
   saved:"Saved",transient:"Admitted for delivery",discarded:"Discarded",suppressed:"Suppressed"};
 function connectorError(code){
@@ -1992,14 +1992,14 @@ function editArchiveQuota(q,label){
   dialog.addEventListener("close",()=>dialog.remove(),{once:true});showDashboardDialog(dialog);
 }
 async function archiveAction(item,source,action){
-  const scope=undoScope(),job=source.archive;
-  if(connectorBusy.has(item.generation))return;
-  connectorBusy.add(item.generation);renderConnectors(connectorItems);
+  const scope=undoScope(),job=source.archive,key=item.generation+":"+source.author_url;
+  if(archiveControlsBusy.has(key))return;
+  archiveControlsBusy.add(key);renderConnectors(connectorItems);
   try{
     await call("/api/v2/connectors/"+item.id+"/actions",{action,revision:item.revision,generation:item.generation,
       author_url:source.author_url,...(job?{archive_job_id:job.job_id,archive_revision:job.revision}:{})});
     if(scope===undoScope())await refreshConnectors();
-  }finally{connectorBusy.delete(item.generation);if(scope===undoScope())renderConnectors(connectorItems);}
+  }finally{archiveControlsBusy.delete(key);if(scope===undoScope())renderConnectors(connectorItems);}
 }
 function confirmArchive(item,source,desired){
   const dialog=append(document.body,"dialog","");dialog.className="dashboard-dialog-wide";
@@ -2090,10 +2090,11 @@ function syncConnectorProgressNotices(items){
       value:phase.completed,total:phase.total,detail:phase.total==null?"Retrieving provider page…":"Processing discovered items"});
   }else removeProgressNotice("scheduled-poll");
 }
-function archiveControls(tools,item,source,desired,localBusy){
+function archiveControls(tools,item,source,desired){
   if(!Object.prototype.hasOwnProperty.call(source,"archive"))return;
   const job=source.archive;
-  const action=(label,name)=>{const b=button(tools,label,()=>archiveAction(item,source,name));b.disabled=!desired||localBusy;return b;};
+  const busy=archiveControlsBusy.has(item.generation+":"+source.author_url);
+  const action=(label,name)=>{const b=button(tools,label,()=>archiveAction(item,source,name));b.disabled=!desired||busy;return b;};
   if(!job||["completed","cancelled"].includes(job.status)){
     const start=action(job?"Archive again":"Archive history","archive_start");
     start.title=item.definition.kind==="twitter"?"Save available historical posts and replies locally without classification or delivery.":"Save available historical articles locally without classification or delivery. Subscriber posts require subscriber acquisition.";
@@ -3360,7 +3361,8 @@ function connectorDisplaySignature(items){
         caption_ready:a.caption_queue?.map(upload=>Date.parse(upload.eligible_at)<=connectorNow(item))})),
       youtube_profiles:item.definition.kind==="youtube"?editableConnectorDefinition(item).settings.channels.map(a=>sourceProfile(youtubeEndpoint(a))):null};
   });
-  return JSON.stringify([view,connectorClassifier?.revision,[...connectorBusy],[...connectorPollAuthor]],(key,value)=>
+  return JSON.stringify([view,connectorClassifier?.revision,[...connectorBusy],[...connectorControlsBusy],
+    [...archiveControlsBusy],[...connectorPollAuthor]],(key,value)=>
     key==="coverage_lag_seconds"&&value!=null?Math.floor(value/60):
       key==="overdue_seconds"&&value!=null?Math.ceil(value/60):value);
 }
@@ -3818,7 +3820,8 @@ function renderConnectorsContent(items,force=false){
       "Waiting for the pending batch"+blockingAuthor+" to settle.":running?
       "Waiting for the current poll"+blockingAuthor+" to finish.":"Waiting for the scheduler to apply changes."));
     const act=async(action,digest=null,authorUrl=null)=>{
-      if(connectorBusy.has(item.generation)||connectorEditPanel)return;
+      const busy=action==="poll"?connectorBusy:connectorControlsBusy;
+      if(busy.has(item.generation)||action==="poll"&&connectorControlsBusy.has(item.generation))return;
       const sweep=action==="poll"&&watchList&&!authorUrl;
       const collection=selectedCollection,load=connectorLoad,installation=browserSession?.installation;
       const sameWorkspace=()=>selectedCollection===collection&&!sessionSuspended&&browserSession?.installation===installation;
@@ -3839,7 +3842,7 @@ function renderConnectorsContent(items,force=false){
           values.filter(x=>x==="failed").length+" failed · "+
           values.filter(x=>x==="continuation").length+" with more pages";
       };
-      connectorBusy.add(item.generation);
+      busy.add(item.generation);
       if(action==="poll"){
         removeProgressNotice(operationId);
         progressNotice(operationId,operationTitle,{total:sweep?targets.length:null,detail:"Starting poll…"});
@@ -3940,7 +3943,8 @@ function renderConnectorsContent(items,force=false){
         if(stillHere())throw Error(sweep?summary()+" · Stopped: "+error.message:error.message);
         if(action==="poll"&&sameWorkspace())progressNotice(operationId,operationTitle,{state:"failed",detail:error.message});
       }finally{
-        connectorBusy.delete(item.generation);connectorPollAuthor.delete(item.generation);
+        busy.delete(item.generation);
+        if(action==="poll")connectorPollAuthor.delete(item.generation);
         if(stillHere()){
           if(action==="poll")removeProgressNotice(operationId);
           renderConnectors(connectorItems);
@@ -4088,7 +4092,7 @@ function renderConnectorsContent(items,force=false){
         retryTier.hidden=true;
         const pause=button(tools,desiredAuthor?.enabled?"Pause author":"Resume author",()=>changeAuthor(author));
         const poll=button(tools,"Poll now",()=>act("poll",null,author.author_url));
-        archiveControls(tools,item,author,desiredAuthor,localBusy);
+        archiveControls(tools,item,author,desiredAuthor);
         const remove=button(tools,"Remove author",()=>queuePendingAction("Removing @"+author.author_url.split("/").pop(),[a.dataset.undoKey],"author_remove",{generation:item.generation,revision:editableConnectorRevision(item),author_url:author.author_url}),"danger");
         authorEdit.dataset.unavailable=String(!desiredAuthor);pause.disabled=!desiredAuthor;
         const queuedMessages=[];
@@ -4153,7 +4157,7 @@ function renderConnectorsContent(items,force=false){
           pause.disabled=!desiredChannel;
           const poll=button(tools,"Poll now",()=>act("poll",null,channel.author_url));
           poll.disabled=running||localBusy||item.pending_batch&&!pending;
-          archiveControls(tools,item,channel,desiredChannel,localBusy);
+          archiveControls(tools,item,channel,desiredChannel);
         }
         const remove=button(tools,"Remove "+memberNoun,()=>queuePendingAction("Removing "+(rss?channel.endpoint:name),[section.dataset.undoKey],"author_remove",
           {generation:item.generation,revision:editableConnectorRevision(item),author_url:channel.author_url}),"danger");
@@ -4178,10 +4182,9 @@ function renderConnectorsContent(items,force=false){
       }
     }
     const control=button(controls,item.enabled?"Pause":"Resume",()=>act(item.enabled?"pause":"resume"));
-    // An automatic poll is not a browser-owned action. Pause must remain
-    // available: the central writer fences the old lease and retains any
-    // frozen batch. Continue to serialize overlapping browser actions.
-    control.disabled=localBusy||(!item.enabled&&running);
+    // A pause fences the old lease and retains frozen inputs, including
+    // when the current poll was started from this tab.
+    control.disabled=connectorControlsBusy.has(item.generation);
     control.title=item.enabled?"Stop recurring polling; retain frozen inputs and completed work.":
       control.disabled?"Wait for the current action to finish.":"Resume recurring polling.";
     const run=button(controls,"Run once",()=>act("poll"));
@@ -5333,10 +5336,12 @@ async function openCapturedCandidate(id,state){
   card.row.scrollIntoView({block:"start"});
 }
 
-let stageOffset=0,stagePending=false,stageGeneration=0,stageListBusy=false,stageActionBusy=false;
+let stageOffset=0,stagePending=false,stageGeneration=0,stageListBusy=false,stageSelecting=false,stageBatchCount=0;
+const stageActions=new Set();
+const stageBatchProgress=new Map();
 let stageClassification=null;
 const stageClassificationBusy=()=>!!stageClassification&&stageClassification.phase!=="paused";
-const stageBusy=()=>stageActionBusy||stageClassificationBusy();
+const stageItemBusy=id=>stageActions.has(id)||!!stageClassification?.active?.has(id);
 let stageView="inbox",stageReadBusy=false;
 let stageApplied={query:"",author:"",kind:""},stageSort="newest";
 let stageNext=null,stagePaginationFailed=false,stageLoaded=0,stageTotal=null,stageUnclassified=null;
@@ -5361,7 +5366,7 @@ function syncStagePagination(){
   }
 }
 async function loadMoreStage(){
-  if(activePage!=="staging-page"||stageActionBusy||stageListBusy||stageNext===null||stagePaginationFailed||sessionSuspended)return;
+  if(activePage!=="staging-page"||stageListBusy||stageNext===null||stagePaginationFailed||sessionSuspended)return;
   try{await list(stageNext);}
   catch{stagePaginationFailed=true;syncStagePagination();}
 }
@@ -5378,23 +5383,23 @@ function stageQuery(params={}){
 }
 function selectableStage(item){
   const card=stageCards.get(item.candidate_id);
-  return ["inbox","filtered"].includes(item.state)&&!awaitingAcquisition(item)&&!undoPending("stage:"+item.candidate_id)
+  return ["inbox","filtered"].includes(item.state)&&!awaitingAcquisition(item)&&!stageItemBusy(item.candidate_id)&&!undoPending("stage:"+item.candidate_id)
     &&!card?.row.querySelector(".stage-action-feedback[role=alert]");
 }
 function syncStageSelection(){
   if(stageClassification?.phase==="paused"&&stageClassification.scope!==undoScope())stageClassification=null;
   for(const [id,card] of stageCards){
     const check=card.row.querySelector(".stage-select input");
-    if(check){check.checked=selectedStage.has(id);check.disabled=stageBusy()||!selectableStage(card.item);}
+    if(check){check.checked=selectedStage.has(id);check.disabled=!selectableStage(card.item);}
+    card.footer.inert=stageItemBusy(id);
   }
   field("stage-selection").hidden=stageView==="audit";
-  for(const id of ["stage-select-all","stage-clear-selection","stage-refresh"])
-    field(id).disabled=(id==="stage-refresh"?stageActionBusy:stageBusy())||stageListBusy||id==="stage-clear-selection"&&!selectedStage.size;
-  field("stage-sort").disabled=stageActionBusy;
-  field("stage-source-clear").disabled=stageBusy();
+  field("stage-select-all").disabled=stageSelecting||stageListBusy;
+  field("stage-clear-selection").disabled=!selectedStage.size;
+  field("stage-refresh").disabled=stageListBusy;
   syncStageClassification();
   updateBulk();
-  if(!stageActionBusy&&!stageListBusy)requestAnimationFrame(maybeLoadMoreStage);
+  if(!stageListBusy)requestAnimationFrame(maybeLoadMoreStage);
 }
 function clearStageSelection(){selectedStage.clear();syncStageSelection();}
 async function allMatchingStage(background=false){
@@ -5405,13 +5410,13 @@ async function allMatchingStage(background=false){
   return data.items.filter(selectableStage);
 }
 async function selectAllStage(){
-  if(stageBusy()||stageListBusy)return;
-  stageActionBusy=true;syncStageSelection();
+  if(stageSelecting||stageListBusy)return;
+  stageSelecting=true;syncStageSelection();
   try{
     const items=await allMatchingStage();
     selectedStage.clear();
     for(const item of items)selectedStage.set(item.candidate_id,item);
-  }finally{stageActionBusy=false;syncStageSelection();}
+  }finally{stageSelecting=false;syncStageSelection();}
 }
 const stageCards=new Map();
 const stageFooterResize=new ResizeObserver(entries=>{
@@ -6352,14 +6357,15 @@ async function showStageActionFailure(card,item,action,label,error,feedback,mess
   button(actions,"Inspect operations",()=>showPage("operations-page"),"quiet");
 }
 async function runStageAction(card,item,action,label,key,media=null,labels=null){
-  if(!contextAllowsAction(action,[item]))return;
+  const id=item.candidate_id;
+  if(stageItemBusy(id)||!contextAllowsAction(action,[item]))return;
   const draftKey=contextDraftKey(item),userContext=forwardingAction(action,item)?stageUserContext(item):null;
   if(action==="discard"){queueStageDiscard([item]);return;}
-  if(stageBusy())return;
   const hosted=action==="acquire"&&!!item.input?.vision_model;
   if(hosted&&!await confirmDashboardAction("Authorize hosted vision?",
     "This may make one paid call per configured model, including fallbacks.","Authorize"))return;
-  stageActionBusy=true;syncStageSelection();
+  if(stageItemBusy(id))return;
+  stageActions.add(id);syncStageSelection();
   const controls=[...card.row.querySelectorAll("button,input,select,textarea")];
   for(const c of controls)c.disabled=true;
   card.row.querySelector(".stage-action-feedback")?.remove();
@@ -6367,7 +6373,7 @@ async function runStageAction(card,item,action,label,key,media=null,labels=null)
   const progress=meter(feedback,label+" in progress",0,null);
   const detail=action==="promote"?"Saving to library…":action==="acquire"?"Acquiring content…":label+" in progress…";
   const message=quietText(feedback,detail);
-  progressNotice("stage-action",label,{detail});
+  progressNotice("stage-action-"+id,label,{detail});
   let failed=false;
   try{
     const receipt=await reviewAction(item,action,hosted,key,media,labels,userContext);
@@ -6395,8 +6401,8 @@ async function runStageAction(card,item,action,label,key,media=null,labels=null)
     progress.remove();
     await showStageActionFailure(card,item,action,label,error,feedback,message,controls);
   }finally{
-    stageActionBusy=false;
-    removeProgressNotice("stage-action");
+    stageActions.delete(id);
+    removeProgressNotice("stage-action-"+id);
     progress.remove();
     if(!failed)for(const c of controls)c.disabled=false;
     syncStageSelection();
@@ -6585,6 +6591,7 @@ async function loadStageCard(card){
       for(const a of raw)link(links,a.label,a.url,true);
     }
     const actions=card.footer;
+    actions.inert=stageItemBusy(item.candidate_id);
     const ready=canForwardStage(item);
     const contextEligible=ready&&!item.forwarding_approved&&(item.output_count===1||item.outputs?.length===1||canSaveTweet(item));
     if(contextEligible||stageUserContext(item))stageContextEditor(panel,item,contextEligible);
@@ -6635,7 +6642,8 @@ async function loadStageCard(card){
 }
 function updateBulk(){return preserveViewport(()=>updateBulkContent());}
 function updateBulkContent(){
-  const box=field("bulk");box.replaceChildren();box.hidden=!selectedStage.size;
+  const box=field("bulk");box.replaceChildren(...stageBatchProgress.values());
+  box.hidden=!selectedStage.size&&!stageBatchProgress.size;
   if(!selectedStage.size)return;
   append(box,"strong",selectedStage.size+" selected");
   const items=[...selectedStage.values()];
@@ -6651,16 +6659,19 @@ function updateBulkContent(){
     ["Discard selected","discard",true]]){
     if(!eligible)continue;
     button(box,label,async()=>{
-      if(stageBusy()||!contextAllowsAction(action,items))return;
+      if(items.some(i=>stageItemBusy(i.candidate_id))||!contextAllowsAction(action,items))return;
       if(action==="discard"){queueStageDiscard(items);return;}
       const contextNotes=new Map(items.map(item=>[contextDraftKey(item),forwardingAction(action,item)?stageUserContext(item):null]));
-      const contextControls=[...field("results").querySelectorAll(".stage-user-context button,.stage-user-context textarea")];
+      const contextControls=items.flatMap(item=>[...(stageCards.get(item.candidate_id)?.row.querySelectorAll(
+        ".stage-user-context button,.stage-user-context textarea")||[])]);
       for(const control of contextControls)control.disabled=true;
-      stageActionBusy=true;
-      field("stage-select-all").disabled=field("stage-clear-selection").disabled=field("stage-classify").disabled=true;
-      for(const c of box.querySelectorAll("button"))c.disabled=true;
+      stageBatchCount++;
+      for(const item of items){stageActions.add(item.candidate_id);selectedStage.delete(item.candidate_id);}
       const progress=meter(box,label,0,items.length);
-      progressNotice("stage-batch",label,{total:items.length});
+      const progressId="stage-batch-"+requestId();
+      stageBatchProgress.set(progressId,progress);
+      syncStageSelection();
+      progressNotice(progressId,label,{total:items.length});
       let errors=0,completed=0,firstError="";
       const saved=[];
       try{
@@ -6680,10 +6691,9 @@ function updateBulkContent(){
             completed++;
           }catch(error){errors++;if(!firstError)firstError=error.message;}
           updateMeter(progress,completed+errors,items.length);
-          progressNotice("stage-batch",label,{value:completed+errors,total:items.length,
+          progressNotice(progressId,label,{value:completed+errors,total:items.length,
             detail:errors?formatNumber(errors)+" require review":""});
         }
-        selectedStage.clear();
         if(activePage==="staging-page")await list();
         const message=completed+(action==="filter"?" moved to Set aside. Restore from the Set aside tab.":action==="restore"?" restored to Inbox.":action==="deliver"?items.every(i=>i.forwarding_approved)?" archival reviews closed. Forwarding unchanged.":
           items.some(i=>i.forwarding_approved)?" completed (forwarded or archival review closed).":" approved for forwarding.":action==="archive_only"?" saved to library.":action==="save_and_forward"?" saved and approved for forwarding.":" completed")+(errors?" · "+errors+" require review":"");
@@ -6693,20 +6703,26 @@ function updateBulkContent(){
           append(field("status"),"span"," · "+firstError+" ");
           button(field("status"),"Inspect operations",()=>showPage("operations-page"),"quiet");
         }
-      }finally{stageActionBusy=false;progress.remove();removeProgressNotice("stage-batch");for(const control of contextControls)control.disabled=false;syncStageSelection();}
-    },action==="archive_only"?"primary":action==="discard"?"danger":action==="filter"?"":"quiet").disabled=stageBusy();
+      }finally{
+        stageBatchCount--;
+        for(const item of items)stageActions.delete(item.candidate_id);
+        stageBatchProgress.delete(progressId);
+        progress.remove();removeProgressNotice(progressId);
+        for(const control of contextControls)control.disabled=false;
+        syncStageSelection();
+      }
+    },action==="archive_only"?"primary":action==="discard"?"danger":action==="filter"?"":"quiet")
+      .disabled=items.some(i=>stageItemBusy(i.candidate_id));
   }
 }
 field("filters").onsubmit=report(async()=>{
-  if(stageActionBusy)return;
   stageApplied={query:field("stage-keyword").value.trim(),author:searchAuthor("stage-author"),kind:field("stage-kind").value};
   clearStageSelection();rememberNavigation();await list();
 });
 field("stage-sort").onchange=report(async()=>{
-  if(stageActionBusy){field("stage-sort").value=stageSort;return;}
   stageSort=field("stage-sort").value;rememberNavigation();await list();
 });
-field("stage-refresh").onclick=report(()=>{if(!stageActionBusy){void refreshSearchSuggestions("stage",selectedCollection);return list(stageOffset,true);}});
+field("stage-refresh").onclick=report(()=>{void refreshSearchSuggestions("stage",selectedCollection);return list(stageOffset,true);});
 field("stage-select-all").onclick=report(selectAllStage);
 field("stage-clear-selection").onclick=clearStageSelection;
 field("stage-classify").onclick=report(classifyUnclassified);
@@ -6722,7 +6738,7 @@ function syncStageClassification(){
   const phase=matching?run.phase:null;
   const available=Number.isSafeInteger(stageUnclassified)&&stageUnclassified>0;
   const hidden=stageView!=="inbox"||!matching&&!available;
-  action.disabled=phase==="pausing"||(!phase||phase==="paused")&&(stageActionBusy||stageListBusy)||
+  action.disabled=phase==="pausing"||(!phase||phase==="paused")&&stageListBusy||
     !matching&&(!available||stageClassificationBusy());
   const label=phase==="paused"?"Resume reclassification":phase==="pausing"?"Pausing…":
     phase?"Pause reclassification":"Classify unclassified";
@@ -6770,14 +6786,14 @@ async function classifyUnclassified(){
     }
     return;
   }
-  if(stageActionBusy||stageListBusy||stageView!=="inbox")return;
+  if(stageListBusy||stageView!=="inbox")return;
   let run=stageClassification;
   if(!(run?.scope===undoScope()&&run.phase==="paused")&&!(stageUnclassified>0))return;
   if(run?.scope!==undoScope()||run.phase!=="paused"){
     run={scope:undoScope(),key:stageClassificationKey(),phase:"running",items:null,processed:0,classified:0,skipped:0,reasons:{},dispositions:{}};
     stageClassification=run;
   }else run.phase="running";
-  selectedStage.clear();syncStageSelection();
+  syncStageSelection();
   let reconciled=false,summary=null;
   try{
     if(!run.items)run.items=(await allMatchingStage(true)).filter(i=>i.unclassified);
@@ -6792,16 +6808,25 @@ async function classifyUnclassified(){
     while(run.processed<run.items.length&&run.phase!=="pausing"){
       if(run.scope!==undoScope()||sessionSuspended)throw Error("Workspace changed or disconnected; retry explicitly.");
       const items=run.items.slice(run.processed,run.processed+batchSize);
-      const result=await call("/api/v2/staging/classify-unclassified",{
-        items:items.map(({candidate_id,revision})=>({candidate_id,revision}))});
+      const eligible=items.filter(i=>!stageActions.has(i.candidate_id)&&!undoPending("stage:"+i.candidate_id));
+      run.active=new Set(eligible.map(i=>i.candidate_id));
+      syncStageSelection();
+      let result;
+      try{
+        result=eligible.length?await call("/api/v2/staging/classify-unclassified",{
+          items:eligible.map(({candidate_id,revision})=>({candidate_id,revision}))}):
+          {classified:0,skipped:0};
+      }finally{
+        run.active=null;
+      }
       if(!Number.isSafeInteger(result.classified)||!Number.isSafeInteger(result.skipped)||
-        result.classified<0||result.skipped<0||result.classified+result.skipped!==items.length)
+        result.classified<0||result.skipped<0||result.classified+result.skipped!==eligible.length)
         throw Error("The classifier did not confirm every candidate in the batch.");
-      run.classified+=result.classified;run.skipped+=result.skipped;
+      run.classified+=result.classified;run.skipped+=result.skipped+items.length-eligible.length;
       run.processed+=items.length;
       for(const [reason,count] of Object.entries(result.reasons||{}))run.reasons[reason]=(run.reasons[reason]||0)+count;
       for(const [state,count] of Object.entries(result.dispositions||{}))run.dispositions[state]=(run.dispositions[state]||0)+count;
-      syncStageClassification();
+      syncStageSelection();
       // Invalidate stale sidebar reads and reconcile the loaded Inbox
       // range after each committed batch, without resetting scroll/filters.
       void refreshNavigationCounts(true);
@@ -6832,13 +6857,12 @@ async function classifyUnclassified(){
   }
 }
 for(const tab of document.querySelectorAll("[data-stage-view]"))tab.onclick=report(async()=>{
-  if(stageActionBusy)return;
   setStageView(tab.dataset.stageView);await list();
 });
 field("classifier-audit-days").onchange=report(()=>{rememberNavigation();return list();});
 field("classifier-audit-outcome").onchange=report(()=>{rememberNavigation();return list();});
 setInterval(async()=>{
-  if(activePage!=="staging-page"||!stagePending||stageListBusy||stageBusy()||document.hidden||sessionSuspended)return;
+  if(activePage!=="staging-page"||!stagePending||stageListBusy||document.hidden||sessionSuspended)return;
   try{await list(stageOffset,true);}catch{/* Keep the last committed view; Refresh remains available. */}
 },1500);
 
@@ -8602,7 +8626,6 @@ async function dossierDetail(job) {
 function updateReviewStatus(s) {
   const approveAll=field("semantic-review-approve-reindex");
   approveAll.hidden=!s.pending_reindex_documents;
-  approveAll.disabled=!!(s.running_job||["running","stopping"].includes(s.manual_run?.state));
   field("semantic-review-status").textContent=s.pending_review_documents+" documents awaiting review"+
     (s.pending_reindex_documents?" · "+s.pending_reindex_documents+" reindex proposals":"")+" · "+
     s.provisional_topics+" provisional topics"+(reviewRevision!==null&&reviewRevision!==s.taxonomy_revision?
@@ -9702,11 +9725,9 @@ field("library-source-clear").onclick=report(()=>{
   setMonitoredScope("library",null);rememberNavigation();return library();
 });
 field("stage-source-clear").onclick=report(()=>{
-  if(stageBusy())return;
   setMonitoredScope("stage",null);clearStageSelection();rememberNavigation();return list();
 });
 async function visitSourceDocuments(item,page){
-  if(libraryBatchBusy||stageActionBusy)throw Error("Finish the batch operation before navigating.");
   if(page==="library-page"){
     activeLibraryTab="sources";libraryWithdrawn=false;
     for(const id of ["library-keyword","library-author","library-kind","library-tag","library-since","library-until"])field(id).value="";

@@ -17,6 +17,54 @@ async function waitUntil(check, description, timeout=30000) {
   throw Error("Timed out: "+description);
 }
 
+async function assertIndependentStagingActions(page) {
+  const first="a".repeat(32),second="b".repeat(32);
+  const staging="**/collections/reference/staging";
+  const paths=[staging+"?*",staging+"/"+first,staging+"/"+second,staging+"/"+second+"/actions",
+    staging+"/classify-unclassified","**/collections/reference/connectors/classifier"];
+  let release,started=false,settled=false,acquired=false;
+  const gate=new Promise(resolve=>{release=resolve;});
+  const item=(id,ready=false)=>({candidate_id:id,revision:ready?2:1,state:"inbox",
+    retrieval:ready?"ready":"unacquired",unclassified:id===first&&!settled,
+    input:{locator:"https://example.org/"+(id===first?"classifying":"unrelated"),profile:"website"}});
+  try {
+    await page.route(paths[0],route=>route.fulfill({json:{items:[item(first),item(second,acquired)],
+      total:2,unclassified_total:settled?0:1,next_offset:null,
+      capacity:{items:2,max_items:100,bytes:100,max_bytes:10000,overflow_policy:"oldest-first"}}}));
+    await page.route(paths[1],route=>route.fulfill({json:item(first)}));
+    await page.route(paths[2],route=>route.fulfill({json:item(second,acquired)}));
+    await page.route(paths[3],route=>{
+      assert.equal(route.request().postDataJSON().action,"acquire");
+      acquired=true;
+      return route.fulfill({json:{status:"staged",revision:2,retrieval:"ready"}});
+    });
+    await page.route(paths[4],async route=>{
+      assert.deepEqual(route.request().postDataJSON().items,[{candidate_id:first,revision:1}]);
+      started=true;
+      await gate;
+      settled=true;
+      await route.fulfill({json:{classified:1,skipped:0}});
+    });
+    await page.route(paths[5],route=>route.fulfill({json:{config:{enabled:true,batch_size:1}}}));
+    await page.getByRole("button",{name:"Staging",exact:true}).click();
+    const row=id=>page.locator('.stage-card[data-candidate="'+id+'"]');
+    await row(second).getByRole("button",{name:"Acquire content",exact:true}).waitFor();
+    await page.locator("#stage-classify").click();
+    await waitUntil(()=>started,"classifier request is in flight");
+    assert.equal(await row(first).locator("footer").evaluate(el=>el.inert),true);
+    await row(second).getByRole("checkbox").check();
+    await row(second).getByRole("button",{name:"Acquire content",exact:true}).click();
+    await waitUntil(()=>acquired,"independent acquisition reaches the server");
+    assert.equal(settled,false);
+    release();
+    await waitUntil(()=>row(first).locator("footer").evaluate(el=>!el.inert),"classifier row is unlocked on settlement");
+  } finally {
+    release();
+    for(const path of paths)await page.unroute(path);
+    await page.getByRole("button",{name:"Overview",exact:true}).click();
+  }
+}
+
 async function assertNotificationDock(page) {
   const viewport=page.viewportSize(),dock=page.getByRole("region",{name:"Notifications",exact:true});
   const scroll=dock.getByRole("group",{name:"Notification list",exact:true});
@@ -470,6 +518,12 @@ async function assertArchiveHttpInspector(page,publication){
     const trustedNotice=page.locator(".sidebar .brand #trusted-warning");
     assert.equal(await trustedNotice.count(),1);
     assert.equal(await trustedNotice.isVisible(),trusted&&Boolean(lan));
+    await assertIndependentStagingActions(page);
+    if(process.argv.includes("--background-actions")){
+      assert.deepEqual(errors,[]);
+      console.log("Chromium background action isolation passed");
+      return;
+    }
     await assertNotificationDock(page);
     assert.deepEqual(await page.evaluate(()=>{
       const now=Date.parse("2026-01-02T00:00:00Z"),day=now-86400000;
@@ -776,7 +830,7 @@ async function assertArchiveHttpInspector(page,publication){
       .fill("https://www.reddit.com/user/FixtureUser/submitted/?params=values#activity");
     await redditEditor.getByLabel("Discover",{exact:true}).selectOption("both");
     await redditEditor.locator(".provider-rows").getByLabel("Initial collection",{exact:true}).selectOption("backfill");
-    assert.equal(await redditEditor.getByLabel("Backfill days",{exact:true}).isVisible(),true);
+    assert.equal(await redditEditor.getByRole("slider",{name:"Backfill days",exact:true}).isVisible(),true);
     await page.getByLabel("Kind",{exact:true}).selectOption("youtube");
     assert.equal(await page.getByLabel("Caption delay (hours)",{exact:true}).inputValue(),"30");
     assert.equal(await page.locator("#connector-editor").getByRole("checkbox",{name:"Enabled",exact:true}).count(),0);

@@ -271,13 +271,6 @@ class ArchiveManager:
             AND status='running' LIMIT 1""",(instance_id,)).fetchone()
         if not active:
             return None
-        live=self.db.execute("""SELECT r.lease_until, EXISTS (SELECT 1 FROM connector_batches b
-            WHERE b.instance_id=r.instance_id) AS batch FROM connector_runtime r WHERE r.instance_id=?""",
-            (instance_id,)).fetchone()
-        if live["lease_until"] and live["lease_until"]>stamp(now):
-            return {"reason":"live_poll_active","until":None}
-        if live["batch"]:
-            return {"reason":"live_batch","until":None}
         quota=quota_view(self.db,provider,now)
         reason=quota["wait_reason"]
         if reason:
@@ -286,6 +279,13 @@ class ArchiveManager:
             until=None if reason in {"live_poll_due","allocation_disabled","allocation_too_small"} else quota["available_at"]
             return {"reason":reason,"until":until}
         return None
+
+    def live_busy(self, instance_id: str, source_key: str, now: datetime) -> bool:
+        return self.db.execute("""SELECT 1 FROM connector_runtime r WHERE r.instance_id=?
+            AND coalesce(json_extract(r.counts,'$.selected_author'),?)=?
+            AND (r.lease_until>? OR EXISTS (SELECT 1 FROM connector_batches b
+                 WHERE b.instance_id=r.instance_id AND b.state IN ('writing','ready')))""",
+            (instance_id,source_key,source_key,stamp(now))).fetchone() is not None
 
     def view(self, instance_id, source_key, wait=None):
         # Status polling must not load or serialize the private checkpoint's
@@ -310,7 +310,7 @@ class ArchiveManager:
         pending_id=fields.pop("pending_id")
         pending_request_id=fields.pop("pending_request_id")
         now=self.clock()
-        # A live lease or batch prevents any archive step. Other waits apply to
+        # A live lease or batch for this source prevents its archive step. Other waits apply to
         # the first listing or a step that has already tried to reserve quota.
         blocking=wait if wait and row["status"]=="running" and (
             wait["reason"] in {"live_poll_active","live_poll_due","live_batch"} or row["waiting_for_quota"]
@@ -337,7 +337,6 @@ class ArchiveManager:
     def control(self, actor, instance_id, source_key, action, revision, generation, archive_revision, job_id):
         connector = self.scheduler._row(instance_id)
         self.scheduler._owner(actor, connector["collection"])
-        self.library.require_promotion_fence(connector["collection"])
         if connector["config_revision"] != revision or connector["generation"] != generation:
             raise Conflict("Connector changed; refresh before changing archival.")
         if json.loads(connector["definition"])["kind"] not in PROVIDERS:
@@ -409,12 +408,12 @@ class ArchiveManager:
             AND (a.due_at<=? OR (? AND json_extract(i.definition,'$.kind')='twitter'
                 AND json_extract(a.state,'$.waiting_for_quota')=1))
             AND NOT EXISTS (SELECT 1 FROM collection_transfers t WHERE t.collection=i.collection)
-            AND NOT EXISTS (SELECT 1 FROM connector_batches b WHERE b.instance_id=i.id)
-            AND NOT EXISTS (SELECT 1 FROM connector_runtime r WHERE r.instance_id=i.id AND r.lease_until>?)
             ORDER BY coalesce(json_extract(a.state,'$.last_step_at'),a.due_at),a.instance_id,a.source_key""",
-            (current, x_available, current)).fetchall()
+            (current, x_available)).fetchall()
         for candidate in rows:
             if candidate["collection"] not in actor.collections:
+                continue
+            if self.live_busy(candidate["instance_id"],candidate["source_key"],now):
                 continue
             # Read one checkpoint at a time; do not materialize every
             # author's pending evidence merely to find the next due job.
@@ -538,6 +537,4 @@ class ArchiveManager:
         connector = self.scheduler._row(row["instance_id"])
         return (connector["enabled"] and connector["generation"] == row["generation"]
                 and connector["config_revision"] == row["config_revision"]
-                and not (connector["lease_until"] and connector["lease_until"] > stamp(self.clock()))
-                and not self.db.execute("SELECT 1 FROM connector_batches WHERE instance_id=?",
-                                        (row["instance_id"],)).fetchone())
+                and not self.live_busy(row["instance_id"],row["source_key"],self.clock()))

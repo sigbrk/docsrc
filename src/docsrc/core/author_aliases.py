@@ -276,8 +276,6 @@ def resolve(library, actor: Actor, collection: str, *, alias: str, digest: str,
         raise ValueError("select an exact author review alias")
     library.recover()
     db=library.db
-    if db.execute("SELECT 1 FROM semantic_jobs WHERE collection=? AND state='running'",(collection,)).fetchone():
-        raise Conflict("settle the current semantic job before changing author groups")
     rules=load_rules(library.installation.state,collection)
     groups,accounts=_scan(library,collection,rules)
     group=groups.get(alias)

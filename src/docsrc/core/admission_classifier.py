@@ -954,7 +954,8 @@ def _feedback_for_source(examples: list[dict],source: dict) -> list[dict]:
 
 
 def assess_steps(library,collection: str,principal: str,plan: dict,entries: list[dict],*,
-                 load: Callable,fence: Callable,clock: Callable,provider=None):
+                 load: Callable,fence: Callable,clock: Callable,provider=None,
+                 still_current: Callable[[dict],bool] | None=None):
     """Assess a bounded page in sub-batches, replaying durable decisions.
 
     A previously attempted but uncommitted inference is never retried
@@ -982,6 +983,8 @@ def assess_steps(library,collection: str,principal: str,plan: dict,entries: list
             _finish(db,collection,principal,entry,policy,config,now,reason=code,stale=stale)
 
     for entry in entries:
+        if still_current is not None and not still_current(entry):
+            continue
         policy,reason=_policy(plan,entry)
         prior=_read(db,collection,principal,entry["request_id"])
         if prior is not None:
@@ -1119,7 +1122,8 @@ def assess_steps(library,collection: str,principal: str,plan: dict,entries: list
     def members(batch):
         for entry,_,_,_ in batch:
             for item in groups[entry["request_id"]]:
-                if not request_revoked(db,principal,collection,item[0]["request_id"]):
+                if ((still_current is None or still_current(item[0]))
+                        and not request_revoked(db,principal,collection,item[0]["request_id"])):
                     yield item
 
     def finish_group(item,judgment,now,*,error=None,stale=False,reused_from=None):
@@ -1454,26 +1458,31 @@ def classify_staged_steps(library,actor: Actor,collection: str,items: list[tuple
                     continue
             def fence():
                 require_collection_writable(db,collection)
-                for candidate,version in expected.items():
-                    row=staging._row(collection,candidate)
-                    if row["revision"]!=version or row["state"]!="inbox":
-                        raise Conflict("candidate changed during classification")
+            def current(entry: dict) -> bool:
+                candidate=entry["candidate_id"]
+                row=db.execute("SELECT state,revision FROM stage_candidates WHERE collection=? AND id=?",
+                               (collection,candidate)).fetchone()
+                return row is not None and row["revision"]==expected[candidate] and row["state"]=="inbox"
             plan={"classifier":{"revision":revision,"config":config.model_dump(mode="json")},"policies":policies}
             try:
                 yield from assess_steps(library,collection,principal,plan,entries,
                     load=lambda entry:values[entry["request_id"]],fence=fence,
-                    clock=lambda:datetime.now(timezone.utc),provider=provider)
+                    clock=lambda:datetime.now(timezone.utc),provider=provider,still_current=current)
             except Conflict:
                 with db:
                     cancel_pending(db,collection,principal,datetime.now(timezone.utc),reason="candidate_changed")
             for entry in entries:
                 request=entry["request_id"];candidate=entry["candidate_id"]
+                if not current(entry):
+                    with db:
+                        db.execute("""UPDATE admission_decisions SET finished_at=?,effective=?,outcome='review',
+                            reason='candidate_changed' WHERE collection=? AND actor=? AND request_id=? AND outcome IS NULL""",
+                            (_stamp(datetime.now(timezone.utc)),_json(uncertain()),collection,principal,request))
+                    reasons["candidate_changed"]+=1
+                    continue
                 decision=_read(db,collection,principal,request)
                 if decision is None:continue
                 row=staging._row(collection,candidate)
-                if row["revision"]!=expected[candidate] or row["state"]!="inbox":
-                    reasons["candidate_changed"]+=1
-                    continue
                 if decision["reason"]:reasons[decision["reason"]]+=1
                 if not decision["proposed"]:
                     with db:
@@ -1485,8 +1494,8 @@ def classify_staged_steps(library,actor: Actor,collection: str,items: list[tuple
                 actual="staged"
                 try:
                     require_collection_writable(db,collection)
-                    current,_=settings(db,collection)
-                    if current!=revision:
+                    current_revision,_=settings(db,collection)
+                    if current_revision!=revision:
                         raise Conflict("classifier settings changed")
                     outcome=decision["outcome"]
                     if outcome=="filter":

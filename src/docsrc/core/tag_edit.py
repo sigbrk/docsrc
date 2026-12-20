@@ -158,7 +158,7 @@ def edit_branches(library, actor: Actor, collection: str, paths: list[str], *,
     try:
         library.require_promotion_fence(collection)
         reg._write(actor,collection)
-        if db.execute("SELECT 1 FROM semantic_jobs WHERE collection=? AND state='running'",(collection,)).fetchone():
+        if ids and db.execute("SELECT 1 FROM semantic_jobs WHERE collection=? AND state='running'",(collection,)).fetchone():
             raise Conflict("settle the running semantic job before editing tags")
         check_inventory(library,collection)
     except (CoreError,OSError,ValueError) as exc:

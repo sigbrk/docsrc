@@ -523,9 +523,9 @@ class SchedulerTest(unittest.TestCase):
             original=scheduler.configure(LOCAL_OWNER,definition)
             dispatch=WriterDispatch(db)
             try:
-                poll=dispatch.submit(lambda:scheduler.poll_steps(LOCAL_OWNER,original["id"]),network=True)
+                poll=dispatch.submit(lambda:scheduler.poll_steps(LOCAL_OWNER,original["id"]),network=True,lane="recurring")
                 dispatch.run_one()
-                self.assertIsNotNone(dispatch.active)
+                self.assertIn("recurring",dispatch.active)
                 handler=object.__new__(Handler)
                 handler.command="POST"
                 handler.path="/api/v2/collections/reference/connectors/configure"
@@ -540,6 +540,27 @@ class SchedulerTest(unittest.TestCase):
                 self.assertFalse(poll.done())
                 pending=edit.result()["pending_configuration"]
                 self.assertIsNotNone(pending)
+                # Exhaust the polling queue and hold a classifier batch.
+                # Neither may consume the capacity for dashboard I/O.
+                from docsrc.core.io_steps import IO
+                def classify():
+                    yield IO(lambda:release.wait(5))
+                classification=dispatch.submit(classify,network=True,lane="classification")
+                dispatch.run_one()
+                self.assertIn("classification",dispatch.active)
+                for _ in range(8):
+                    dispatch.submit(lambda:None,network=True,lane="recurring")
+                def preview():
+                    return (yield IO(lambda:"fixture preview"))
+                read=dispatch.submit(preview,network=True)
+                local=dispatch.submit(lambda:True)
+                deadline=time.monotonic()+2
+                while not (read.done() and local.done()) and time.monotonic()<deadline:
+                    if not dispatch.run_one():time.sleep(.01)
+                self.assertTrue(local.result(timeout=0))
+                self.assertEqual(read.result(timeout=0),"fixture preview")
+                self.assertFalse(poll.done())
+                self.assertFalse(classification.done())
                 release.set()
                 deadline=time.monotonic()+5
                 while not poll.done() and time.monotonic()<deadline:

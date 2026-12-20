@@ -456,9 +456,8 @@ class Library:
             if (packet.identity!=identity or packet.markdown!=body or packet.coverage!=old["coverage"]
                     or replace(packet.metadata,tags=metadata.tags)!=metadata):
                 raise Conflict("tag correction may not change source content or unrelated metadata")
-            if self.db.execute("SELECT 1 FROM semantic_jobs WHERE collection=? AND state='running'",
-                               (request.collection,)).fetchone():
-                raise Conflict("settle the running semantic job before changing tags")
+            from .semantic_registry import require_unclaimed_sources
+            require_unclaimed_sources(self.db,request.collection,{source["id"]})
         from .transient import find as transient_version, reserved_source
         admitted=transient_version(self.db,request.collection,packet) if adoption is None and resave_of is None else None
         if admitted and (source is None or source["id"]==admitted["document_id"]):

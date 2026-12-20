@@ -40,6 +40,15 @@ class Batch:
     version_ids: tuple[str, ...]
 
 
+def require_unclaimed_sources(db: sqlite3.Connection, collection: str, document_ids: set[str]) -> None:
+    if db.execute("""SELECT 1 FROM semantic_jobs j JOIN semantic_job_items i
+        ON (i.collection,i.job_id)=(j.collection,j.id)
+        WHERE j.collection=? AND j.state='running'
+        AND i.document_id IN (SELECT value FROM json_each(?))""",
+        (collection,_json(sorted(document_ids)))).fetchone():
+        raise Conflict("a running semantic job uses a selected document")
+
+
 def advance_tag_revision(db: sqlite3.Connection, collection: str, document_id: str,
                          previous: str, current: str) -> int:
     """Carry semantic derivatives across a verified tag-only Save transaction.
@@ -50,8 +59,6 @@ def advance_tag_revision(db: sqlite3.Connection, collection: str, document_id: s
     """
     if not db.in_transaction:
         raise IntegrityError("tag revision requires the Save transaction")
-    if db.execute("SELECT 1 FROM semantic_jobs WHERE collection=? AND state='running'",(collection,)).fetchone():
-        raise Conflict("settle the running semantic job before changing tags")
     args=(collection,document_id)
     saved=[]
     # A reindex proposal is bound to the exact input version. A tag-only

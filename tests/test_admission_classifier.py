@@ -206,6 +206,27 @@ class AdmissionIntegrationTest(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM admission_decisions").fetchone()[0],1)
             self.assertEqual(db.execute("SELECT count(*) FROM admission_audit").fetchone()[0],1)
 
+    def test_staging_edit_during_reclassification_only_invalidates_that_candidate(self):
+        with open_installation(self.state) as (i,db):
+            lib=Library(i,db)
+            scheduler=self.scheduler(lib,self.adapter(("one","two")))
+            scheduler.configure(LOCAL_OWNER,self.fixture())
+            self.assertEqual(scheduler.poll(LOCAL_OWNER,"reference-fixture")["counts"]["staged"],2)
+            self.configured(lib,batch_size=2)
+            stage=Staging(lib)
+            items=[(r["candidate_id"],r["revision"]) for r in stage.list(LOCAL_OWNER)["items"]]
+            task=classifier.classify_staged_steps(lib,LOCAL_OWNER,"reference",items)
+            next(task)
+            first,revision=items[0]
+            self.assertEqual(stage.review(LOCAL_OWNER,ReviewCommand("owner-filter",first,revision,"filter")).status,
+                             "filtered")
+            with self.assertRaises(StopIteration) as done:
+                task.send(result(assessment(0),assessment(1)))
+            self.assertEqual(done.exception.value["reasons"],{"candidate_changed":1})
+            self.assertEqual(done.exception.value["classified"],1)
+            self.assertEqual(stage.show(LOCAL_OWNER,first)["state"],"filtered")
+            self.assertEqual(db.execute("SELECT count(*) FROM admission_audit").fetchone()[0],1)
+
     def test_frozen_inference_receives_all_three_rubric_scopes(self):
         with open_installation(self.state) as (i,db):
             lib=Library(i,db)
@@ -1464,12 +1485,14 @@ class AdmissionIntegrationTest(unittest.TestCase):
             handler.command="POST";handler.path="/api/v2/collections/reference/staging/classify-unclassified"
             handler._body=lambda *args:json.dumps({"items":[{"candidate_id":c,"revision":r} for c,r in items]}).encode()
             self.assertTrue(handler._network_mutation())
+            self.assertEqual(handler._network_lane(),"classification")
             dispatch=WriterDispatch(db)
             try:
                 future=dispatch.submit(lambda:classifier.classify_staged_steps(lib,LOCAL_OWNER,"reference",items,
                     provider=lambda *_a,**_k:result(assessment(0),assessment(1,relevance="irrelevant"),
                         assessment(2,archival="ephemeral"),assessment(3,confidence=.1),
-                        {**assessment(4),"archival_value":{"label":"durable","confidence":.1}})),network=True)
+                        {**assessment(4),"archival_value":{"label":"durable","confidence":.1}})),
+                    network=True,lane=handler._network_lane())
                 deadline=time.monotonic()+5
                 while not future.done() and time.monotonic()<deadline:
                     if not dispatch.run_one():time.sleep(.01)
