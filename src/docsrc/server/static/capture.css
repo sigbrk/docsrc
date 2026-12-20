@@ -253,6 +253,7 @@ button.connector-error-control:hover,button.connector-error-control:focus-visibl
 #connector-editor label:has(> :disabled){opacity:.72}
 #connector-editor .form-grid>p{grid-column:1/-1;margin:0}
 .operation-group{margin:16px 0}
+#connectors-page .page-heading p,.operation-group>h3{text-wrap:balance}
 #content{scroll-margin-top:calc(var(--top-height) + 20px)}
 @media(max-width:1100px){.build-grid,.review-layout{grid-template-columns:1fr}}
 @media(max-width:780px){
