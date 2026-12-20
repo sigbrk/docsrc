@@ -832,11 +832,13 @@ function openConnectorProvider(kind){
 function connectorProviderButton(parent,kind,run){
   const label=connectorProviderName(kind);
   const control=button(parent,label,run,"quiet");
-  control.classList.add("overview-provider-button");
+  control.classList.add("icon-label-button");
   control.setAttribute("aria-label",label);
   control.title=label;
-  control.replaceChildren(connectorProviderIcon(kind));
-  append(control,"span",label).className="connector-provider-label";
+  const icon=connectorProviderIcon(kind);
+  icon.classList.add("icon-label-button-icon");
+  control.replaceChildren(icon);
+  append(control,"span",label).className="icon-label-button-label";
   return control;
 }
 function overviewConsumerDelayed(item,now){

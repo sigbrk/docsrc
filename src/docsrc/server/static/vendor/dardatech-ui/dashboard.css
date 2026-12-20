@@ -358,6 +358,17 @@ progress::-moz-progress-bar{background:var(--accent);border-radius:8px}
 .table-scroll th{font-size:11px;letter-spacing:.02em;font-weight:650;color:var(--muted);background:var(--surface-2);overflow-wrap:normal}
 .table-scroll tbody tr:hover{background:var(--surface-2)}
 .table-scroll tr:last-child td{border-bottom:none}
+.icon-label-button{display:inline-flex;align-items:center;gap:6px}
+.icon-label-button>.icon-label-button-icon{inline-size:16px;block-size:16px;flex:none}
+.table-scroll .icon-label-button{min-inline-size:max-content;white-space:nowrap}
+@media(max-width:480px){
+  .table-scroll .icon-label-button{
+    inline-size:44px;block-size:44px;min-inline-size:44px;
+    padding:0;justify-content:center
+  }
+  .table-scroll .icon-label-button>.icon-label-button-icon{inline-size:18px;block-size:18px}
+  .table-scroll .icon-label-button>.icon-label-button-label{display:none}
+}
 pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:480px;overflow-y:auto;font:12px/1.65 ui-monospace,SFMono-Regular,Consolas,monospace;background:var(--surface-2);border:1px solid var(--border);border-radius:8px;padding:14px}
 
 .form-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:start;gap:14px}
