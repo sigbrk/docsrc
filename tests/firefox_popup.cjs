@@ -305,13 +305,19 @@ serve(state, 0)
   await article.route("**/*",route=>route.request().url()===tabUrl?route.fulfill({contentType:"text/html",body:fixture}):route.abort());
   await article.goto(tabUrl);
   await article.locator('article[data-testid="tweet"] time').first().evaluate(node=>node.remove());
-  await article.locator("figure img").evaluate(img=>{
+  const chartUrl="https://pbs.twimg.com/media/FIXTUREbody.png";
+  const chartBytes=Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aA3sAAAAASUVORK5CYII=","base64");
+  await page.route("https://pbs.twimg.com/media/**",route=>route.request().url()===chartUrl?
+   route.fulfill({contentType:"image/png",headers:{"Access-Control-Allow-Origin":"*"},body:chartBytes}):route.abort());
+  await article.locator("figure img").evaluate((img,src)=>{
    const link=document.createElement("a");
    link.href="/alex/article/42/media/101?s=20";
-   img.src="data:,placeholder";
+   link.setAttribute("role","link");
+   img.src=src;
+   img.setAttribute("aria-hidden","true");
    img.replaceWith(link);
    link.append(img);
-  });
+  },chartUrl);
   global.browser.tabs.get=async()=>({id:1,url:tabUrl,title:"Alex on X"});
   global.browser.scripting={executeScript:async({func,args,world})=>{
    assert.equal(world,"ISOLATED");
@@ -335,9 +341,9 @@ serve(state, 0)
   assert.match(note,/Last visible article paragraph[\\]?\./);
   assert.equal(note.match(/!\[Article image\]\(/g)?.length,2);
   assert.deepEqual(fs.readFileSync(path.join(root,"home-state","article-image-requests"),"utf8").trim().split("\n"),[
-   "https://pbs.twimg.com/media/FIXTUREcover?format=jpg&name=large","https://pbs.twimg.com/media/FIXTUREbody.png",
+   "https://pbs.twimg.com/media/FIXTUREcover?format=jpg&name=large",
   ]);
-  assert.equal(fs.readFileSync(path.join(root,"home-state","article-status-requests"),"utf8"),"lookup\n");
+  assert.equal(fs.existsSync(path.join(root,"home-state","article-status-requests")),false);
   assert.doesNotMatch(note,/Short preview|An unrelated reply|Quoted post/);
   const libraryPage=await browser.newPage();
   await libraryPage.goto(home.origin+"/#collection=biology&page=library-page");

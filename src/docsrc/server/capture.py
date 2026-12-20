@@ -24,7 +24,8 @@ from docsrc.acquisition.identity_hint import reference_identity
 from docsrc.acquisition.network import clean_url, failure_detail
 from docsrc.acquisition.render import markdown_text
 from docsrc.acquisition.tweet_identity import live_status_id
-from docsrc.acquisition.x_article import EXTRACTOR as X_ARTICLE_EXTRACTOR, article_id as x_article_id, render as render_x_article
+from docsrc.acquisition.x_article import (EXTRACTOR as X_ARTICLE_EXTRACTOR, MAX_BROWSER_IMAGES,
+    article_id as x_article_id, render as render_x_article)
 from docsrc.acquisition.media_native import video_id
 from docsrc.acquisition.substack import native_host, post_endpoint, SubstackAccessError
 from docsrc.core.commands import Actor, Conflict, CoreError, IntegrityError, IntakeBlocked, IntakeRequest, ReviewCommand
@@ -106,6 +107,8 @@ class Item(Strict):
     locator: str | None=Field(default=None,max_length=2048)
     text: str | None=Field(default=None,min_length=1,max_length=16384)
     snapshot: Snapshot | None=None
+    x_article_images: dict[Annotated[str,StringConstraints(max_length=512)],
+                           Annotated[str,StringConstraints(max_length=MAX_REQUEST)]]=Field(default_factory=dict,max_length=MAX_BROWSER_IMAGES)
     capture_intent: Literal["auto","link_only","url_only","bookmark","page","selection","content_only"] | None=None
     acquisition_policy: Literal["none","server_if_allowed"] | None=None
     profile_hint: Literal["article","tweet","youtube","pdf","generic"] | None=None
@@ -269,6 +272,7 @@ def capabilities(actor: Actor, *, capture_only: bool) -> dict:
             "processing_states":["queued","leased","registered","needs_review","needs_reconciliation","failed","dismissed","blocked_clinical"],
             "stage":True,"forward":actor.can_save,"capture_lookup":True,"tweet_preview":True,"tweet_captions":caption_tool_available,
             "x_article_capture":True,
+            "x_article_images":True,
             "assessment":"SourceAssessment/v1","dashboard_path":"/",
             "limits":{"selection_bytes":65536,"snapshot_bytes":1048576,"request_bytes":MAX_REQUEST,
                       "metadata_fields":20,"image_bytes":MAX_IMAGE}}
@@ -337,6 +341,8 @@ def _prepare(capture: Capture,actor: Actor, *, received_at: str) -> tuple[Intake
     retrieval=item.acquisition_policy=="server_if_allowed"
     if item.acquisition_policy is None and intent=="url_only":
         retrieval=True
+    if item.x_article_images and (not x_article or intent!="page" or not retrieval or capture.sensitivity!="public"):
+        raise ValueError("browser images require a public X Article capture")
     if article_id and retrieval and not x_article:
         raise ValueError("capture X Articles from the full article reader in Firefox")
     if intent=="bookmark" and (retrieval or has_content):
@@ -692,7 +698,8 @@ def submit_steps(library: Library,actor: Actor,raw: bytes,*,image: bool=False):
     try:
         if meta.get("archive_article_images") and isinstance(command.input,DocumentPacket):
             packet=command.input
-            packet=yield IO(lambda:render_x_article(packet,archive_images=True))
+            browser_images=model.items[0].x_article_images if isinstance(model,Capture) else None
+            packet=yield IO(lambda:render_x_article(packet,archive_images=True,browser_images=browser_images))
             command=replace(command,input=packet)
         if forwarding:
             yield from _forward_steps(library,actor,command,cid)

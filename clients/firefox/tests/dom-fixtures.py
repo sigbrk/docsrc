@@ -115,6 +115,8 @@ with sync_playwright() as pw:
         const img = document.querySelector('[data-article-part="body"] figure img');
         const link = document.createElement('a');
         link.href = '/alex/article/42/media/101?s=20';
+        link.setAttribute('role','link');
+        img.setAttribute('aria-hidden','true');
         img.src = 'data:,placeholder';
         img.replaceWith(link);
         link.append(img);

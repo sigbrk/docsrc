@@ -1,4 +1,6 @@
 """Render a browser-supplied X Article and optionally retain its public images."""
+import base64
+import binascii
 from collections.abc import Callable
 from dataclasses import replace
 import re
@@ -8,10 +10,11 @@ from docsrc.core.commands import CoreError
 from docsrc.core.filesystem import MAX_ARTIFACT_BYTES, MAX_PACKET_BYTES, artifact_limit, packet_limit
 from docsrc.core.models import Artifact, DocumentPacket
 from .render import markdown_text
-from .tweet import MEDIA_TYPES, _archive_media, _bounded_transport, fetch_staged_tweet_image
+from .tweet import MEDIA_TYPES, _archive_media, _bounded_transport, browser_image_type, fetch_staged_tweet_image
 from .tweet_identity import live_status_id
 
 EXTRACTOR = "x_article_dom"
+MAX_BROWSER_IMAGES = 62  # Leave room for the original snapshot and observation.
 IMAGE = re.compile(r"!\[Article image\]\(<(https://[^<>\s]{1,512})>\)")
 IMAGE_OPTIONS = {"format": r"jpe?g|png|webp|gif|avif", "name": r"orig|large|medium|small|thumb|\d{2,4}x\d{2,4}"}
 ARTICLE_HOSTS = {"x.com", "www.x.com", "twitter.com", "www.twitter.com", "mobile.twitter.com"}
@@ -166,23 +169,41 @@ def _restore_image_references(lines: list[str], article: dict, images: dict[str,
     return restored
 
 
-def render(packet: DocumentPacket, *, archive_images: bool = False) -> DocumentPacket:
+def render(packet: DocumentPacket, *, archive_images: bool = False,
+           browser_images: dict[str, str] | None = None) -> DocumentPacket:
     """Archive CDN images or resolve exact media IDs on the captured status."""
     raw = packet.assets[0].data.decode("utf-8")
     images: dict[str, Artifact] = {}
     refs: dict[str, str] = {}
-    limit = artifact_limit()
+    limit = artifact_limit() or MAX_ARTIFACT_BYTES
     budget = packet_limit() or MAX_PACKET_BYTES
     # Reserve room for the rendered body, original snapshot and capture evidence.
     available = budget - len(packet.assets[0].data) - len(packet.markdown) - sum(
         len(a.data) for a in (*packet.assets[1:], *packet.observation_assets))
     slots = 64 - len(packet.assets) - len(packet.observation_assets)
-    transport = _bounded_transport(available) if archive_images and available > 0 and slots > 0 else None
     status_id = _article_status(packet.metadata.source_url)
     public_images: dict[str, str] | None = None
     raw_lines = raw.splitlines()
+    references = [_image_reference(line, status_id) for line in raw_lines]
+    if archive_images and browser_images:
+        cdn_refs = {ref for ref, cdn, _ in references if cdn}
+        for ref, encoded in browser_images.items():
+            if ref not in cdn_refs or len(images) >= slots or available <= 0:
+                continue
+            try:
+                data = base64.b64decode(encoded, validate=True)
+                if len(data) > min(limit, available):
+                    continue
+                media_type = browser_image_type(data)
+            except (binascii.Error, ValueError):
+                continue
+            extension = next(suffix for suffix, kind in MEDIA_TYPES.items() if kind == media_type)
+            link = _archive_media(images, data, extension)
+            refs[ref] = f"![Article image]({link})"
+            available -= len(data)
+    transport = _bounded_transport(available) if archive_images and available > 0 and len(images) < slots else None
     if transport is not None and status_id is not None and not any(
-        cdn or media_id for _, cdn, media_id in (_image_reference(line, status_id) for line in raw_lines)
+        cdn or media_id for _, cdn, media_id in references
     ):
         # Some browser saves retain the complete text and captions with no
         # image references at all. Use the same verified status lookup to
@@ -190,9 +211,9 @@ def render(packet: DocumentPacket, *, archive_images: bool = False) -> DocumentP
         article = _public_article(status_id, transport)
         public_images = _public_article_images(article)
         raw_lines = _restore_image_references(raw_lines, article, public_images, slots)
+        references = [_image_reference(line, status_id) for line in raw_lines]
     lines = []
-    for line in raw_lines:
-        ref, cdn, media_id = _image_reference(line, status_id)
+    for line, (ref, cdn, media_id) in zip(raw_lines, references, strict=True):
         if cdn is None and media_id is None:
             lines.append(markdown_text(line))
             continue
@@ -206,7 +227,7 @@ def render(packet: DocumentPacket, *, archive_images: bool = False) -> DocumentP
                 if cdn is not None:
                     try:
                         _, media_type, data = fetch_staged_tweet_image(
-                            cdn, limit or MAX_ARTIFACT_BYTES, transport=transport)
+                            cdn, limit, transport=transport)
                     except (CoreError, OSError, ValueError):
                         pass
                     else:

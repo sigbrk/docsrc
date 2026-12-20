@@ -1,4 +1,5 @@
-import { type CaptureMatch, type Draft, type Mode, type Observation, type Sensitivity, type Target, type Handling, HANDLINGS, locator, recognize, retrievalAvailable } from './contracts.js';
+import { type CaptureMatch, type Draft, type Mode, type Observation, type Sensitivity, type Target, type Handling, HANDLINGS, byteLength, envelope, locator, recognize, retrievalAvailable } from './contracts.js';
+import { browserArticleImages } from './article-media.js';
 import { syncTagPicker } from './tag-picker.js';
 import { syncMonitoring } from './monitor-editor.js';
 import { monitorProfile, profileTitle } from './monitoring.js';
@@ -307,7 +308,8 @@ function syncCaptureLookup(mode:Mode) {
 async function submitCapture(handling:Handling) {
     if (busy) return;
     if (monitorProfile(target.url)) throw Error('Author profiles are monitoring-only.');
-    if (!state.capabilities || !state.connected || !state.viewBinding) throw Error('Select a server and collection first.');
+    const caps = state.capabilities;
+    if (!caps || !state.connected || !state.viewBinding) throw Error('Select a server and collection first.');
     stopConnectionCheck();
     busy = true;
     $('capturePanel').inert = true;
@@ -350,6 +352,12 @@ async function submitCapture(handling:Handling) {
             observation: obs, confirmed: true, ...(!article && tweetMedia ? {tweetMedia} : {}),
             ...(!article && captionLanguage ? {tweetCaptionLanguage: captionLanguage} : {}),
         };
+        if (article && fetch && caps.xArticleImages && obs.snapshot) {
+            const base = envelope(draft, caps, clientKey, new Date().toISOString());
+            const space = caps.limits.request - byteLength(JSON.stringify(base));
+            const images = await browserArticleImages(obs.snapshot.content, space);
+            if (Object.keys(images).length) draft.articleImages = images;
+        }
         const result = await call<ViewState>('submit', { draft: { ...draft, clientKey },profileId,viewBinding:binding });
         const completed=result.completedCapture===clientKey;
         const receipt=completed&&result.last?.id===clientKey?result.last:undefined;

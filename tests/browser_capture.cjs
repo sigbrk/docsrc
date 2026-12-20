@@ -290,6 +290,18 @@ async function assertPollTierFailureFeedback(page,group){
   await retry.waitFor({state:"hidden"});
 }
 
+async function assertDocumentCopy(page,card,expected){
+  const copy=card.getByRole("button",{name:/^Copy text for /});
+  await copy.waitFor();
+  if(!await page.evaluate(()=>window.isSecureContext))return;
+  await page.context().grantPermissions(["clipboard-read","clipboard-write"],{origin:new URL(page.url()).origin});
+  await copy.click();
+  await page.locator("#status").getByText("Text copied.",{exact:true}).waitFor();
+  const text=await page.evaluate(()=>navigator.clipboard.readText());
+  assert.match(text,expected);
+  assert.doesNotMatch(text,/^---\n|docsrc_source_id:/);
+}
+
 async function assertConsumerDeliveryControls(page,cli,root,origin){
   const collection=["--collection","reference"];
   const file=path.join(root,"manual-consumer-forward.md");
@@ -311,6 +323,8 @@ async function assertConsumerDeliveryControls(page,cli,root,origin){
   await page.evaluate(({source_id,version_id})=>openCapturedDocument(source_id,version_id),saved);
   const card=page.locator('#library-results .library-card[data-source-id="'+saved.source_id+'"]');
   await card.getByText("Not delivered",{exact:true}).waitFor();
+  await assertDocumentCopy(page,card,/Saved before this subscription exists/);
+  assert.equal(await card.locator(".document-copy + .library-bookmark").count(),1);
   await card.getByRole("button",{name:"Forward",exact:true}).click();
   const dialog=page.getByRole("dialog",{name:"Forward to consumers",exact:true});
   const forward=dialog.getByRole("button",{name:"Forward",exact:true});
@@ -2450,6 +2464,7 @@ async function assertArchiveHttpInspector(page,publication){
     const staged=page.locator("#results .stage-card").first();
     await staged.locator(".rendered-markdown").filter({hasText:"A staged browser input"}).waitFor();
     assert.match(await staged.locator(".stage-card-heading h3").textContent(),/A staged browser input/);
+    await assertDocumentCopy(page,staged,/A staged browser input/);
     await page.locator("#staging-nav-count").filter({hasText:/^1$/}).waitFor();
     assert.equal(await staged.locator(".rendered-markdown").count(),1);
     assert.equal(await staged.getByRole("button",{name:/Read acquired content/}).count(),0);
@@ -2721,6 +2736,7 @@ async function assertArchiveHttpInspector(page,publication){
     await page.getByRole("button",{name:"Refresh review queue",exact:true}).click();
     const reviewRow=page.locator("#semantic-review-documents > section").first();
     await reviewRow.filter({hasText:"Synthetic funding summary."}).waitFor();
+    await assertDocumentCopy(page,reviewRow,/funding/i);
     await reviewRow.locator(".review-tag-group[data-kind=assigned]").filter({hasText:"Assigned tags"}).waitFor();
     await reviewRow.locator(".review-tag-group[data-kind=proposed]").filter({hasText:"Proposed tags"}).waitFor();
     assert.equal(await reviewRow.locator('[data-kind=assigned] .semantic-tag-chip').count(),0);

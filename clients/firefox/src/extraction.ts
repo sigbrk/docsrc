@@ -222,8 +222,7 @@ export function readPage(expectedUrl: string, mode: 'metadata' | 'selection' | '
             return url.origin+url.pathname+(query.size?'?'+query.toString():'');
         } catch { /* Firefox can expose an empty or non-HTTP image source. */ }
     }
-    function articleMediaLink(element: HTMLImageElement): string | undefined {
-        const anchor = element.closest<HTMLAnchorElement>('a[href]');
+    function articleMediaLink(anchor: HTMLAnchorElement | null): string | undefined {
         if (!anchor || !articleRegion?.contains(anchor) || anchor.protocol!=='https:' || anchor.port ||
             anchor.username || anchor.password || !xHosts.includes(anchor.hostname)) return;
         // The reader can retain an exact image permalink even if its <img>
@@ -233,12 +232,42 @@ export function readPage(expectedUrl: string, mode: 'metadata' | 'selection' | '
         if (media?.[2]===sourceId && (profile==='tweet' || namedReader))
             return 'https://x.com'+anchor.pathname.replace(/\/$/,'');
     }
+    const capturedMedia = new Set<string>();
+    function articleMedia(anchor: HTMLAnchorElement): boolean {
+        const permalink = articleMediaLink(anchor);
+        if (!permalink || !visible(anchor) || anchor.closest('[data-testid="quoteTweet"]') ||
+            anchor.closest(tweet) !== articleRegion?.closest(tweet)) return false;
+        if (capturedMedia.has(permalink)) return true;
+        capturedMedia.add(permalink);
+        const photo = anchor.querySelector('[data-testid="tweetPhoto"]');
+        // X paints the visible photo as a background, with an aria-hidden
+        // <img> holding its source. Read only that exact article media link.
+        let link: string | undefined;
+        for (const image of (photo || anchor).querySelectorAll<HTMLImageElement>('img')) {
+            if (image.closest('a[href]') !== anchor) continue;
+            link = articleCdnImage(image.currentSrc) || articleCdnImage(image.src);
+            if (link) break;
+        }
+        if (!link && photo) {
+            for (const element of photo.querySelectorAll('[style*="background-image"]')) {
+                if (!visible(element) || element.closest('a[href]') !== anchor) continue;
+                const source = getComputedStyle(element).backgroundImage.match(/^url\(["']?(.*?)["']?\)$/)?.[1];
+                if (source && (link = articleCdnImage(source))) break;
+            }
+        }
+        append('\n\n![Article image](<' + (link || permalink) + '>)\n\n');
+        return true;
+    }
     function articleImage(element: HTMLImageElement) {
-        const link = articleCdnImage(element.currentSrc) || articleCdnImage(element.src) || articleMediaLink(element);
+        const anchor = element.closest<HTMLAnchorElement>('a[href]');
+        if (anchor && articleMedia(anchor)) return;
+        const link = articleCdnImage(element.currentSrc) || articleCdnImage(element.src);
         if (link) append('\n\n![Article image](<'+link+'>)\n\n');
         else if (!warnings.includes('external_or_unavailable_images_omitted')) warnings.push('external_or_unavailable_images_omitted');
     }
     if (xBody && articleRegion) {
+        for (const anchor of articleRegion.querySelectorAll<HTMLAnchorElement>('a[href*="/media/"]'))
+            if (!xBody.contains(anchor)) articleMedia(anchor);
         const coverSelector = '[data-article-part="cover"] img, [data-testid="twitterArticleCoverMedia"] img, [data-testid="twitterArticleCoverImage"] img, [data-testid="tweetPhoto"] img';
         for (const cover of articleRegion.querySelectorAll<HTMLImageElement>(coverSelector))
             if (!xBody.contains(cover) && cover.closest('article') === xBody.closest('article') &&
@@ -277,6 +306,7 @@ export function readPage(expectedUrl: string, mode: 'metadata' | 'selection' | '
         if (node.nodeType !== Node.ELEMENT_NODE || !visible(node as Element))
             continue;
         const e = node as Element;
+        if (xBody && e instanceof HTMLAnchorElement) articleMedia(e);
         if (e.tagName === 'IMG' || e.tagName === 'PICTURE' && !xBody) {
             if (e.tagName === 'IMG' && xBody) articleImage(e as HTMLImageElement);
             continue;

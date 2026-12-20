@@ -1,4 +1,5 @@
 import { monitorProfile } from './author-profile.js';
+import { ARTICLE_IMAGES_MAX, articleImageUrls } from './article-media.js';
 /* Browser-facing contract boundary. v1 is the inspected API; v2 follows Unisink CaptureRequest/v2 and CaptureStatus/v2. */
 export const LIMITS = { url: 2048, title: 512, note: 2000, selection: 65536, snapshot: 1048576, request: 2097152, text: 16384 } as const;
 export const DATA_TYPES = ['authenticationInfo', 'browsingActivity', 'websiteContent', 'personallyIdentifyingInfo', 'personalCommunications', 'financialAndPaymentInfo', 'healthInfo', 'locationInfo', 'searchTerms'];
@@ -96,6 +97,7 @@ export type Capabilities = {
     authorMonitoring?: boolean;
     tweetCaptions?: boolean;
     xArticleCapture?: boolean;
+    xArticleImages?: boolean;
 };
 export type CaptureMatch = { saved: boolean; forwarding: 'none' | 'waiting' | 'queued' | 'forwarded' };
 export type Draft = {
@@ -111,6 +113,7 @@ export type Draft = {
     observation: Observation;
     tweetMedia?: 'all' | 'none';
     tweetCaptionLanguage?: string;
+    articleImages?: Record<string, string>;
     confirmed: boolean;
 };
 export type Envelope = {
@@ -355,7 +358,7 @@ export function richCapabilities(v: unknown): Capabilities {
     const installationId = installationIdentity(o.installation_id);
     const principalId = safeId(o.principal_id);
     const authentication = enumValue(o.authentication,['trusted','required'] as const);
-    return { version: 2, destinations, limits, dashboardPath, installationId, principalId, authentication, captureTags: o.capture_tags === true, captureLookup: o.capture_lookup === true, authorMonitoring: o.author_monitoring === true && authentication === 'trusted', tweetCaptions: o.tweet_captions === true, xArticleCapture: o.x_article_capture === true };
+    return { version: 2, destinations, limits, dashboardPath, installationId, principalId, authentication, captureTags: o.capture_tags === true, captureLookup: o.capture_lookup === true, authorMonitoring: o.author_monitoring === true && authentication === 'trusted', tweetCaptions: o.tweet_captions === true, xArticleCapture: o.x_article_capture === true, xArticleImages: o.x_article_images === true };
 }
 export function retrievalAvailable(target: Destination, raw?: string): boolean {
     if (!target.acquisition.includes('server_if_allowed') || !raw || monitorProfile(raw)) return false;
@@ -471,6 +474,16 @@ export function envelope(input: unknown, caps: Capabilities, captureId: string, 
     const content = supplied ? { text: str(obs.snapshot?.content, caps.limits.text) } : obs.snapshot ? { snapshot: { ...obs.snapshot, extractor: safeId(obs.snapshot.extractor), warnings: [...new Set([...obs.snapshot.warnings, ...obs.warnings])].slice(0,20) } } : {};
     if (!supplied && obs.snapshot && new Set([...obs.snapshot.warnings,...obs.warnings]).size > 20) fail('Too many provenance warnings.');
     const item: Record<string, unknown> = { item_id: '1', kind: 'web_capture', capture_intent: intent, acquisition_policy: acquisition, profile_hint: ['community','content'].includes(obs.profile_hint) ? 'generic' : obs.profile_hint, user_assessment: { confidence, ...(rationale ? { rationale } : {}) }, handling_intent: handling, ...(obs.locator ? { locator: obs.locator } : {}), observed_at: obs.observed_at, metadata: wireMetadata, ...content };
+    if (d.articleImages !== undefined) {
+        if (!caps.xArticleImages || obs.snapshot?.extractor !== 'x_article_dom' || mode !== 'page' ||
+            sensitivity !== 'public' || acquisition !== 'server_if_allowed') fail('Browser images require a public X Article capture.');
+        const urls = articleImageUrls(obs.snapshot.content);
+        const images = Object.entries(obj(d.articleImages));
+        if (images.length > ARTICLE_IMAGES_MAX || images.some(([url, data]) => !urls.has(url) ||
+            typeof data !== 'string' || !data.length || data.length > caps.limits.request || data.length % 4 ||
+            !/^[A-Za-z0-9+/]+={0,2}$/.test(data))) fail('Invalid X Article image data.');
+        if (images.length) item.x_article_images = Object.fromEntries(images);
+    }
     if (d.tweetCaptionLanguage !== undefined) {
         if (!caps.tweetCaptions || !target.mechanisms?.includes('public_focal_post'))
             fail('Video captions are unavailable on this server.');

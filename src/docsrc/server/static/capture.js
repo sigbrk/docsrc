@@ -138,7 +138,7 @@ async function checkBrowserSession(force=false){
     if(!sessionSuspended)field("status").textContent=error.message;
   }
 }
-async function call(path, body, authorization) {
+async function call(path, body, authorization, asText=false) {
   const sessionRoute=path.startsWith("/api/v2/session")||path==="/api/v2/access";
   const target=scopedPath(path);
   if(!sessionRoute&&sessionSuspended)throw Error("Reconnect to your workspace first.");
@@ -156,6 +156,7 @@ async function call(path, body, authorization) {
     if(body===undefined)response=await request(target);
     else throw Error("Session renewed. Retry the action.");
   }
+  if(response.ok&&asText)return response.text();
   const result=await response.json();
   if(!response.ok){
     const error=new Error(typeof result.detail==="string"?result.detail:"Request failed ("+response.status+")");
@@ -360,6 +361,42 @@ function button(parent,label,fn,kind="") {
   const el=append(parent,"button",label);el.type="button";el.className=kind;
   if(/^(delete|discard|purge|revoke|withdraw|reject topic|reject globally|remove (author|account|example|subscription|source|tag|mapping|policy))\b/i.test(label))el.classList.add("danger");
   el.onclick=report(fn);return el;
+}
+function documentCopyControl(parent,title,read){
+  const control=button(parent,"",async()=>{
+    const scope=undoScope();
+    const content=Promise.resolve(read()).then(value=>{
+      if(scope!==undoScope())throw Error("Collection changed. Open the document and retry.");
+      if(!value.trim())throw Error("This document has no text to copy.");
+      return value;
+    });
+    control.disabled=true;
+    try{
+      if(navigator.clipboard?.write&&typeof ClipboardItem==="function"){
+        const data=content.then(value=>new Blob([value],{type:"text/plain"}));
+        await Promise.all([data,navigator.clipboard.write([new ClipboardItem({"text/plain":data})])]);
+      }else{
+        const value=await content;
+        if(navigator.clipboard?.writeText)await navigator.clipboard.writeText(value);
+        else{
+          const input=append(document.body,"textarea","");input.value=value;input.readOnly=true;
+          input.className="clipboard-copy-buffer";
+          try{input.select();if(!document.execCommand("copy"))throw Error("Clipboard access is unavailable.");}
+          finally{input.remove();}
+        }
+      }
+      field("status").textContent="Text copied.";
+    }finally{control.disabled=false;}
+  },"document-copy");
+  control.title="Copy text";control.setAttribute("aria-label","Copy text for "+title);
+  const svg=document.createElementNS("http://www.w3.org/2000/svg","svg");
+  svg.setAttribute("viewBox","0 0 20 20");svg.setAttribute("aria-hidden","true");
+  const path=document.createElementNS(svg.namespaceURI,"path");
+  path.setAttribute("d","M7 7h10v10H7zM13 7V3H3v10h4");svg.append(path);control.append(svg);
+}
+async function savedDocumentText(version){
+  const value=await call(version+"/markdown",undefined,undefined,true);
+  return value.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n(?:\r?\n)?/,"");
 }
 function closeDashboardDialogs(){
   for(const dialog of document.querySelectorAll("dialog[open]"))dialog.close();
@@ -5957,10 +5994,10 @@ async function openSourceMenu(trigger,targets){
     positionSourceMenu(open);
   }
 }
-function addSourcePreferences(head,item){
+function addSourcePreferences(head,item,controls=head){
   if(!item.preference_sources?.length)return;
   head.classList.add("has-source-preferences");
-  const trigger=button(head,"⋯",()=>openSourceMenu(trigger,item.preference_sources),"source-preference-trigger");
+  const trigger=button(controls,"⋯",()=>openSourceMenu(trigger,item.preference_sources),"source-preference-trigger");
   trigger.setAttribute("aria-label","Source preferences");trigger.setAttribute("aria-expanded","false");
   trigger.title="Source preferences";
 }
@@ -5992,7 +6029,18 @@ function stageCard(item){
   if(item.archival_review_requested||item.forwarding_approved)archivalReviewBadge(titleRow,item.archival_review_resolved);
   const count=item.output_count>1?item.output_count+" documents":null;
   if(count)quietText(main,count);
-  addSourcePreferences(head,item);
+  if(item.output_count||tweet?.text||item.preference_sources?.length){
+    head.classList.add("has-source-preferences");
+    const controls=append(head,"div","");controls.className="document-quick-actions";
+    if(item.output_count||tweet?.text)documentCopyControl(controls,title,async()=>{
+      if(!item.output_count)return tweet.text;
+      const base="/api/v2/staging/"+item.candidate_id+"/artifact?";
+      const documents=Array.from({length:item.output_count},(_,i)=>
+        call(base+new URLSearchParams({revision:String(item.revision),output:String(i+1),role:"markdown",name:"document.md"}),undefined,undefined,true));
+      return (await Promise.all(documents)).join("\n\n");
+    });
+    addSourcePreferences(head,item,controls);
+  }
   const body=append(row,"div","");body.className="stage-card-body";
   if(tweet)showTweetPreview(body,tweet);
   showAdmissionAssessment(row,item);
@@ -7754,9 +7802,12 @@ function renderLibraryCard(row,origin,historical=false){
   }
   if(historical)heading.classList.add("no-selection");
   const title=sourceTitle(heading,row.metadata.title,[...(row.kind==="book"?["Book"]:[]),...(historical?["Historical capture"]:[])]);
+  const base="/api/v2/library/"+row.source_id,version=base+"/versions/"+row.version_id;
+  const controls=append(heading,"div","");controls.className="document-quick-actions";
+  documentCopyControl(controls,row.metadata.title,()=>savedDocumentText(version));
   if(!historical){
     showLibraryForwardStatus(append(title,"span",""),row.forwarding_state);
-    libraryBookmarkControl(heading,row);
+    libraryBookmarkControl(controls,row);
   }
   if(row.kind!=="book")quietText(section,[row.date_key||row.metadata.published_at,
     ...row.metadata.authors].filter(Boolean).join(" · "));
@@ -7764,7 +7815,6 @@ function renderLibraryCard(row,origin,historical=false){
   const tags=[...new Set([...(origin==="semantic"?[]:row.metadata.tags||[]),
     ...(origin==="manual"?[]:row.semantic_tags||[])])];
   if(tags.length&&row.kind!=="book")tagList(section,tags);
-  const base="/api/v2/library/"+row.source_id,version=base+"/versions/"+row.version_id;
   if(row.kind!=="book"&&row.preview){
     const body=append(section,"div","");body.className="library-source-body";
     const images=row.preview.images||[];
@@ -9242,7 +9292,10 @@ async function reviewPanel(offset=0) {
     const heading=append(row,"div","");heading.className="row-heading";
     const title=append(heading,"div","");title.className="status-title";
     append(title,"h4",item.title);
-    const selectLabel=append(heading,"label","Select document "),check=append(selectLabel,"input","");check.type="checkbox";
+    const version="/api/v2/library/"+item.source_id+"/versions/"+item.version_id;
+    const controls=append(heading,"div","");controls.className="document-quick-actions";
+    documentCopyControl(controls,item.title,()=>savedDocumentText(version));
+    const selectLabel=append(controls,"label","Select document "),check=append(selectLabel,"input","");check.type="checkbox";
     check.onchange=()=>{if(check.checked)reviewSelected.set(item.source_id,{item,tags,summaryDraft});
       else reviewSelected.delete(item.source_id);updateReviewBulk();};
     if(!item.reindex&&item.mode==="review-all")badge(title,"Review all assignments","warn");
@@ -9257,7 +9310,6 @@ async function reviewPanel(offset=0) {
     if(item.reindex)renderReindexSummaries(split,item.reindex,summaryDraft,item.source_id);
     const reading=append(split,"div","");reading.className="review-reading-pane";
     const editing=append(split,"div","");editing.className="review-tags-pane";
-    const version="/api/v2/library/"+item.source_id+"/versions/"+item.version_id;
     const preview=append(reading,"div","");preview.className="review-source-preview";
     const p={version,preview,state:"queued"};reviewPreviews.push(p);queueReviewPreview(p);
     const chosen=append(editing,"div","");chosen.className="review-tag-groups";
