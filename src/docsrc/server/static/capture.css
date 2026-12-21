@@ -1100,7 +1100,7 @@ select option:disabled{color:var(--muted)}
 #dashboard .reading-queue .desk-bar button{font-size:12px}
 .reading-queue .desk-bar .reader-count{min-width:8ch;font-size:12px;font-variant-numeric:tabular-nums}
 @container reader-bar (max-width:500px){
-  .desk-bar :is(.undo-label,kbd,.back-label,.details-label){display:none}
+  .desk-bar :is(.undo-label,kbd,.details-label){display:none}
   .desk-bar .details-icon{display:inline}
   #dashboard .desk-bar button{padding-inline:6px}
 }

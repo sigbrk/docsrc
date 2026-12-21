@@ -1,4 +1,5 @@
 """End-to-end workbench checks against an isolated installation, without providers."""
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -34,6 +35,17 @@ def check_dialog_rows(page):
         }""")
 
 
+def check_original(page, path):
+    before = page.url
+    with page.context.expect_page(timeout=5000) as opened:
+        page.keyboard.press("o")
+    tab = opened.value
+    expect(tab).to_have_url("https://reader.example.org/"+path)
+    assert tab.evaluate("window.opener===null && !document.referrer")
+    tab.close()
+    expect(page).to_have_url(before)
+
+
 def check(page):
     errors = []
     page.on("pageerror", lambda error: errors.append(str(error)))
@@ -48,6 +60,7 @@ def check(page):
     press("?")
     expect(find("#desk-content")).to_contain_text("Undo latest available action")
     expect(find(".shortcut-line").filter(has_text="Set aside in Staging").locator("kbd")).to_have_text("d")
+    expect(find(".shortcut-line").filter(has_text="Open original").locator("kbd")).to_have_text("o")
     check_dialog_rows(page)
     press("Escape")
     nav("staging")
@@ -55,10 +68,32 @@ def check(page):
     heading = find("#results .current-item h3").first
     expect(row).to_have_count(25)
     expect(heading).to_have_text("Entry 34")
+    check_original(page,"post/34")
+    toolbar = find("#staging-page .desk-bar")
+    toggle = toolbar.locator("button").last
+    expect(toggle).to_have_accessible_name("Enter fullscreen")
+    right = toggle.evaluate("el=>el.getBoundingClientRect().right")
+    toggle.click()
+    expect(toggle).to_have_accessible_name("Exit fullscreen")
+    assert toggle.evaluate("el=>el.getBoundingClientRect().right")==right
+    expect(toolbar).not_to_contain_text("Back")
+    toggle.click()
+    expect(toggle).to_have_accessible_name("Enter fullscreen")
     expect(row.first.locator("strong")).to_have_css("font-weight", "400")
     expect(row.nth(1).locator("strong")).to_have_css("font-weight", "600")
     press("j")
     expect(heading).to_have_text("Entry 33")
+    # Unlinked documents and invalid locators must not open embedded links.
+    assert page.evaluate("""() => {
+      const item=document.querySelector("#results .current-item").documentItem;
+      const input=item.input;
+      try {
+        return [null,"javascript:alert(1)","file:///notes","https://user:pass@reader.example.org/"].every(locator=>{
+          item.input={locator};
+          return document.body.dispatchEvent(new KeyboardEvent("keydown",{key:"o",bubbles:true,cancelable:true}));
+        });
+      } finally {item.input=input;}
+    }""")
     expect(row.nth(1).locator("strong")).to_have_css("font-weight", "400")
     press("k")
     expect(heading).to_have_text("Entry 34")
@@ -68,11 +103,21 @@ def check(page):
     expect(find("#bulk")).to_be_hidden()
     press("Enter")
     expect(find("#staging-page")).to_have_attribute("data-reading", "focus")
+    expect(toggle).to_be_focused()
+    # Prefer the focal post over a quoted post, reply, or secondary output.
+    page.evaluate("""() => {
+      document.querySelector("#results .current-item").documentItem.tweet_preview={
+        url:"https://reader.example.org/focal", quote:{url:"https://reader.example.org/quote"}
+      };
+    }""")
+    check_original(page,"focal")
+    page.evaluate('delete document.querySelector("#results .current-item").documentItem.tweet_preview')
     press("Escape")
+    expect(find("#staging-page")).to_have_attribute("data-reading","split")
     press("/")
     expect(find("#stage-keyword")).to_be_focused()
-    page.keyboard.type("jsfucd")
-    expect(find("#stage-keyword")).to_have_value("jsfucd")
+    page.keyboard.type("jsfucdo")
+    expect(find("#stage-keyword")).to_have_value("jsfucdo")
     expect(find("#command-input")).to_be_hidden()
     expect(heading).to_have_text("Entry 34")
     press("Escape")
@@ -80,16 +125,15 @@ def check(page):
     expect(aside).to_have_attribute("aria-keyshortcuts","d")
     expect(aside.locator("kbd")).to_be_visible()
     # Browser shortcuts and key repeat must never act on a new item.
-    assert page.evaluate("""() => ["ctrlKey","metaKey","altKey","shiftKey","repeat"].every(flag=>
+    assert page.evaluate("""() => ["d","o"].every(key=>["ctrlKey","metaKey","altKey","shiftKey","repeat"].every(flag=>
       document.body.dispatchEvent(new KeyboardEvent("keydown",
-        {key:"d",bubbles:true,cancelable:true,[flag]:true})))""")
+        {key,bubbles:true,cancelable:true,[flag]:true}))))""")
     press("?")
     press("d")
     expect(find("#desk-dialog")).to_be_visible()
     press("Escape")
     count = find("#undo-count")
     history = find("#undo-actions .undo-action")
-    toolbar = find("#staging-page .desk-bar")
     expect(toolbar.locator("#undo-latest")).to_be_disabled()
     top = toolbar.bounding_box()
     # Hold the first acknowledgement. The reader can move again, and
@@ -172,6 +216,7 @@ def check(page):
     find("#library-page .reader-heading select").select_option("list")
     find("#library-page .desk-row").first.locator("button").click()
     expect(find("#library-page")).to_have_attribute("data-reading","focus")
+    check_original(page,"post/0")
     press("b")
     expect(find(".current-item .library-bookmark")).to_have_attribute("aria-pressed","true")
     press("Escape")
@@ -342,6 +387,7 @@ def check(page):
         find("#undo-latest").click()
         expect(heading).to_have_text(title)
         expect(find("#notification-dock")).to_be_hidden()
+    expect(find("#results .current-item footer")).to_have_js_property("inert",False)
     # The reader already advanced when a failed move is reported. The
     # failure must remain visible and the original document must survive.
     page.evaluate("""() => {
@@ -352,7 +398,8 @@ def check(page):
     expect(count).to_have_text("0")
     find("#dismiss-status").click()
     expect(find("#notification-dock")).to_be_hidden()
-    toolbar.get_by_role("button",name="← Back").click()
+    expect(toolbar).not_to_contain_text("Back")
+    toolbar.get_by_role("button",name="Exit fullscreen").click()
     expect(row.filter(has_text=title)).to_have_count(1)
     expect(row.first).to_be_visible()
     expect(row.nth(3).locator("strong")).to_have_css("font-weight", "400")
@@ -368,6 +415,8 @@ with tempfile.TemporaryDirectory() as tmp:
         stage = Staging(library)
         for i in range(35):
             doc = packet(f"item{i}", "Paragraph.\n\n"*100, title=f"Entry {i:02d}")
+            if i in (0,34):
+                doc = replace(doc,metadata=replace(doc.metadata,source_url=f"https://reader.example.org/post/{i}"))
             if i < 5:
                 library.save(LOCAL_OWNER,command(f"save{i}",doc,AdmissionPolicy.AUTO_SAVE))
             else:
@@ -389,6 +438,7 @@ with tempfile.TemporaryDirectory() as tmp:
                        pw.chromium.launch(executable_path=os.environ.get("CAPTURE_TEST_CHROMIUM")))
             page = browser.new_page(viewport={"width":1280,"height":850})
             page.route("**/*",lambda route: route.continue_() if route.request.url.startswith(origin) else route.abort())
+            page.context.route("https://reader.example.org/**",lambda route:route.fulfill(content_type="text/html",body="Post"))
             page.goto(origin)
             check(page)
             browser.close()

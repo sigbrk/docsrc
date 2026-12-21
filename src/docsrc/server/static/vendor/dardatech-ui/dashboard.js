@@ -314,6 +314,24 @@
     return () => apply([]);
   }
 
+  // Keep a single focusable control at the end of the reader toolbar.
+  function setReaderFullscreen(button, full) {
+    const label = full ? "Exit fullscreen" : "Enter fullscreen";
+    if (button.getAttribute("aria-label") === label && button.querySelector("svg")) return;
+    button.setAttribute("aria-label", label);
+    button.title = label + (full ? " (Esc)" : " (Enter)");
+    const svg = button.ownerDocument.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("aria-hidden", "true");
+    svg.classList.add("reader-fullscreen-icon");
+    const path = svg.ownerDocument.createElementNS(svg.namespaceURI, "path");
+    path.setAttribute("d", full ?
+      "M3 9h6V3 M15 3v6h6 M21 15h-6v6 M9 21v-6H3" :
+      "M3 9V3h6 M15 3h6v6 M21 15v6h-6 M9 21H3v-6");
+    svg.append(path);
+    button.replaceChildren(svg);
+  }
+
   // Pointer and keyboard resizing share the same bounds and storage format.
   function bindSplitPane(container, handle, storageKey) {
     const win = container.ownerDocument.defaultView;
@@ -353,5 +371,5 @@
     handle.addEventListener("dblclick", () => { resize(41); save(); });
   }
 
-  window.DardaUI = Object.freeze({bindTableSort, bindSplitPane, mountAppearance, bindSectionPicker, bindDisclosure, bindSearchSuggestions, openDialog, closeDialogs, createMeter, updateMeter});
+  window.DardaUI = Object.freeze({bindTableSort, bindSplitPane, setReaderFullscreen, mountAppearance, bindSectionPicker, bindDisclosure, bindSearchSuggestions, openDialog, closeDialogs, createMeter, updateMeter});
 })();

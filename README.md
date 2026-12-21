@@ -220,7 +220,8 @@ Use the search field or Filters. For example, enter `author:"Ada Lovelace" tag:r
 | c | Find a page, collection, setting, saved view or action |
 | / | Focus the page search |
 | j / k | Next / previous item |
-| Enter / Esc | Focus the reader / go back |
+| Enter / Esc | Toggle the fullscreen reader / exit fullscreen |
+| o | Open the current document’s original URL in a new tab |
 | x | Toggle selection |
 | s / f | Save / forward the open staging item |
 | d | Move the open Inbox item to Set aside |
@@ -228,7 +229,7 @@ Use the search field or Filters. For example, enter `author:"Ada Lovelace" tag:r
 | u | Use the most recent available Undo |
 | ? | Show keyboard shortcuts |
 
-Single-key shortcuts pause while editing a field or using a dialog. Use plain `d` to set an item aside and `u` to undo. If Vimium scrolls down instead, exclude `d` from Vimium on the Docsrc site.
+Single-key shortcuts pause while editing a field or using a dialog. Use plain `d` to set an item aside and `u` to undo. If Vimium intercepts these keys, exclude `d` (scroll down) and `o` (Vomnibar) for the Docsrc site. The `o` shortcut uses the visible document’s recorded web URL. It skips documents without one.
 
 The reader advances as you set items aside. Press `u` repeatedly to undo recent actions, newest first. Each action has its own 30-second window. Select the number beside **Undo** to see the remaining time and choose an individual action. Restoring an Inbox item returns you to it when it matches the current view. Outside the reader, find Undo in the sidebar or the phone header. Undo cannot recall a delivery.
 

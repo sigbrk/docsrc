@@ -202,8 +202,6 @@ const desk=(()=>{
     grip.setAttribute("aria-label","List width");grip.setAttribute("aria-controls",panel.id);
     DardaUI.bindSplitPane(container,grip,"docsrc-"+prefix+"-width");
     const reader=el(container,"div","desk-reader"),bar=el(reader,"div","desk-bar");
-    const back=button(bar,"←",()=>closeReader(q),"quiet");
-    back.setAttribute("aria-label","← Back");el(back,"span","back-label"," Back");
     const count=el(bar,"span","reader-count muted");
     const space=el(bar,"span","desk-fill");
     const prev=icon(bar,"Previous item (k)","↑",()=>move(q,-1));
@@ -211,9 +209,9 @@ const desk=(()=>{
     const info=button(bar,"",()=>details(q),"quiet");
     info.setAttribute("aria-label","Details");info.title="Details";
     el(info,"span","details-label","Details");el(info,"span","details-icon","ⓘ");
-    const expand=icon(bar,"Focus reader (Enter)","⛶",()=>{q.full=true;layout(q);});
+    const fullscreen=button(bar,"",()=>toggleReader(q),"quiet desk-icon");
     reader.append(panel);
-    const q=queues[prefix]={prefix,stage,page,panel,mode,tools,container,list,rows,sentinel,reader,bar,back,count,space,prev,next,info,expand,
+    const q=queues[prefix]={prefix,stage,page,panel,mode,tools,container,list,rows,sentinel,reader,bar,count,space,prev,next,info,fullscreen,
       items:[],key:null,full:false,loaded:false,positions:new Map(),rowCache:new WeakMap(),seen:new Set()};
     q.observer=new IntersectionObserver(records=>markSeen(q,records));
     document.addEventListener("visibilitychange",()=>{
@@ -272,12 +270,24 @@ const desk=(()=>{
     const item=q.items.find(entry=>entry.card.contains(event.target));
     if(item&&item.key!==q.key)choose(q,item,false);
   }
+  // Follow the focal document only. Rendered text can contain links to
+  // quoted posts, reply parents, attachments or unrelated sites.
+  function originalLink(card){
+    const item=card.documentItem||card.auditItem;
+    if(!item)return null;
+    for(const candidate of [item.tweet_preview?.url,item.metadata?.source_url,item.source_url,
+        item.outputs?.[0]?.metadata?.source_url,item.input?.locator]){
+      const url=typeof candidate==="string"&&captureURL(candidate);
+      if(url)return link(document.createDocumentFragment(),url,url);
+    }
+    return null;
+  }
   function details(q){
     const row=active(q)?.card;
     if(!row)return;
     const content=dialog("Document details");
     const item=row.documentItem||row.auditItem,meta=item?.metadata||item?.outputs?.[0]?.metadata||{};
-    const url=meta.source_url||item?.input?.locator||item?.tweet_preview?.url;
+    const url=originalLink(row)||item?.input?.locator;
     const fields=[["Title",meta.title],["Author",meta.authors?.join(", ")],["Published",meta.published_at],
       ["Received",item?.received_at||item?.accepted_at],["Type",item?.kind||item?.input?.kind],
       ["Coverage",item?.coverage],["Versions",item?.version_count],["Source",url],["State",item?.state]].filter(([,value])=>value);
@@ -401,7 +411,7 @@ const desk=(()=>{
     const view=!q.items.length||mode==="feed"&&!full?"feed":full?"focus":split?"split":"list";
     q.page.dataset.reading=view;
     if(currentQueue()===q)placeUndo(q);
-    q.tools.hidden=special;q.back.hidden=!full;q.expand.hidden=full;
+    q.tools.hidden=special;DardaUI.setReaderFullscreen(q.fullscreen,full);
     q.bar.hidden=view==="feed";q.list.hidden=["feed","focus"].includes(view);
     q.reader.hidden=view==="list";q.container.dataset.layout=view;
     if(view==="feed"){
@@ -459,7 +469,7 @@ const desk=(()=>{
     if(changed){q.panel.scrollTop=0;q.restoreOffset=0;}
     layout(q);
     if(scroll)reveal(q);
-    if(open&&q.full)q.back.focus({preventScroll:true});
+    if(open&&q.full)q.fullscreen.focus({preventScroll:true});
     rememberPosition(q);
     if(item===q.items.at(-1)&&q.page.dataset.reading!=="feed")void more(q);
   }
@@ -472,9 +482,11 @@ const desk=(()=>{
     choose(q,q.items[q.items.indexOf(active(q))+step],true);
     if(focused)active(q)?.row.querySelector("button").focus({preventScroll:true});
   }
-  function closeReader(q){
-    q.returnTo=null;q.full=false;layout(q);reveal(q);
-    active(q)?.row.querySelector("button").focus({preventScroll:true});
+  function toggleReader(q){
+    q.returnTo=null;q.full=!q.full;layout(q);
+    if(!q.full)reveal(q);
+    const target=q.reader.hidden?active(q)?.row.querySelector(".open-item"):q.fullscreen;
+    if(visible(target))target.focus({preventScroll:true});
   }
   function refresh(q){
     if(!q?.loaded||currentQueue()!==q)return;
@@ -655,7 +667,7 @@ const desk=(()=>{
   }
   function latestUndo(){return document.querySelector("#undo-latest:enabled");}
   const keys=[["c","Commands and search"],["/","Search this page"],["j / k","Next / previous item"],
-    ["Enter","Focus reader"],["Esc","Back or close"],["x","Select item"],["s","Save to Library"],["f","Forward"],
+    ["Enter","Toggle fullscreen reader"],["Esc","Exit fullscreen or close"],["o","Open original in a new tab"],["x","Select item"],["s","Save to Library"],["f","Forward"],
     ["d","Set aside in Staging"],["b","Toggle Library bookmark"],["u","Undo latest available action"],["?","Keyboard shortcuts"]];
   function shortcuts(){
     const body=dialog("Keyboard shortcuts");
@@ -678,6 +690,8 @@ const desk=(()=>{
     if(latestUndo())add("Undo latest action",()=>latestUndo()?.click(),"u");
     const q=currentQueue();
     if(q?.loaded&&active(q)&&readable(q,active(q).card)){
+      const source=originalLink(active(q).card);
+      if(source)add("Open original in a new tab",()=>source.click(),"o");
       for(const action of active(q).card.querySelectorAll("footer button:enabled,.library-bookmark:enabled")){
         if(visible(action)&&!action.closest("[inert]"))add(action.getAttribute("aria-label")||action.textContent||action.title,()=>action.click(),"Current item");
       }
@@ -746,11 +760,15 @@ const desk=(()=>{
     }
     if(q?.loaded&&item&&!q.panel.closest("[inert]")){
       if(key==="j"||key==="k")run=()=>move(q,key==="j"?1:-1);
-      if(key==="Escape"&&q.full)run=()=>closeReader(q);
-      if(key==="Enter"&&(!event.target.closest("button,a,summary,[role=button]")||event.target.matches(".open-item")))run=()=>{q.full=true;layout(q);q.back.focus({preventScroll:true});};
+      if(key==="Escape"&&q.full)run=()=>toggleReader(q);
+      if(key==="Enter"&&(!event.target.closest("button,a,summary,[role=button]")||event.target.matches(".open-item")))run=()=>toggleReader(q);
       if(key==="x"&&item.check)run=()=>item.check.click();
       // Never perform a disposition on an item hidden behind the mobile list.
       if(readable(q,item.card)){
+        if(key==="o"){
+          const source=originalLink(item.card);
+          if(source)run=()=>source.click();
+        }
         const action=key==="b"?item.card.querySelector(".library-bookmark"):
           q.stage&&[...item.card.querySelectorAll("footer button[aria-keyshortcuts]")].find(b=>b.getAttribute("aria-keyshortcuts")===key);
         if(visible(action)&&!action.disabled)run=()=>action.click();

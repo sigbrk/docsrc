@@ -509,6 +509,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:480px;overflow-y:auto
 .desk-reader{background:var(--surface)}
 .desk-paper{padding:clamp(14px,2.2vw,34px);overflow-wrap:anywhere}
 .desk-bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;border-bottom:1px solid var(--border);padding:10px 16px;background:var(--surface)}
+.reader-fullscreen-icon{display:block;width:16px;height:16px;margin:auto;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
 /* Keep the count and hit targets stable as entries arrive or expire. */
 .desk-undo{display:inline-flex;align-items:stretch;flex:none;white-space:nowrap;font-variant-numeric:tabular-nums}
 :root .desk-undo button{display:inline-flex;align-items:center;justify-content:center;gap:.45em;margin:0;padding:3px 8px;min-height:30px;font-size:12px}
