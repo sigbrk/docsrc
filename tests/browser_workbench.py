@@ -20,6 +20,20 @@ from docsrc.core.staging import Staging
 from test_staging import command, packet
 
 
+def check_dialog_rows(page):
+    dialog = page.locator("#desk-dialog")
+    for width in (375, 1280):
+        page.set_viewport_size({"width":width,"height":850})
+        assert dialog.evaluate("""dialog => {
+          const close=dialog.querySelector(".dialog-close").getBoundingClientRect();
+          const rows=dialog.querySelectorAll(".shortcut-line");
+          return rows.length>1 && [...rows].every(row=>{
+            const rect=row.getBoundingClientRect();
+            return rect.top>=close.bottom && Math.abs(rect.right-close.right)<1;
+          });
+        }""")
+
+
 def check(page):
     errors = []
     page.on("pageerror", lambda error: errors.append(str(error)))
@@ -33,6 +47,8 @@ def check(page):
     press("Escape")
     press("?")
     expect(find("#desk-content")).to_contain_text("Undo latest available action")
+    expect(find(".shortcut-line").filter(has_text="Set aside in Staging").locator("kbd")).to_have_text("d")
+    check_dialog_rows(page)
     press("Escape")
     nav("staging")
     row = find("#staging-page .desk-row")
@@ -55,11 +71,24 @@ def check(page):
     press("Escape")
     press("/")
     expect(find("#stage-keyword")).to_be_focused()
-    page.keyboard.type("jsfuc")
+    page.keyboard.type("jsfucd")
+    expect(find("#stage-keyword")).to_have_value("jsfucd")
     expect(find("#command-input")).to_be_hidden()
     expect(heading).to_have_text("Entry 34")
     press("Escape")
-    find("#results .current-item footer").get_by_text("Set aside", exact=True).click()
+    aside = find("#results .current-item footer").get_by_role("button",name="Set aside",exact=True)
+    expect(aside).to_have_attribute("aria-keyshortcuts","d")
+    expect(aside.locator("kbd")).to_be_visible()
+    # Browser shortcuts and key repeat must never act on a new item.
+    assert page.evaluate("""() => ["ctrlKey","metaKey","altKey","shiftKey","repeat"].every(flag=>
+      document.body.dispatchEvent(new KeyboardEvent("keydown",
+        {key:"d",bubbles:true,cancelable:true,[flag]:true})))""")
+    press("?")
+    press("d")
+    expect(find("#desk-dialog")).to_be_visible()
+    press("Escape")
+    press("d")
+    expect(find("#status")).to_have_text("Moved to Set aside.")
     expect(heading).to_have_text("Entry 33")
     press("u")
     expect(find("#undo-actions .undo-action")).to_have_count(0)
@@ -137,6 +166,9 @@ def check(page):
     page.get_by_role("tab",name="X / Twitter").click()
     group = find(".connector-group:visible")
     expect(group.locator(".monitor-table tbody tr")).to_have_count(3)
+    group.get_by_role("button",name="Columns",exact=True).click()
+    check_dialog_rows(page)
+    press("Escape")
     tier = group.get_by_role("columnheader",name="Tier",exact=True).get_by_role("button")
     tiers = group.locator(".monitor-table tbody td:nth-child(4)")
     original = tiers.all_text_contents()
@@ -237,6 +269,8 @@ def check(page):
     expect(find("#staging-page")).to_have_attribute("data-reading","list")
     expect(row.first.locator("strong")).to_have_css("font-weight", "400")
     expect(row.nth(3).locator("strong")).to_have_css("font-weight", "600")
+    assert page.evaluate("""document.body.dispatchEvent(new KeyboardEvent("keydown",
+      {key:"d",bubbles:true,cancelable:true}))""")
     row.nth(3).locator("button").click()
     expect(find("#staging-page")).to_have_attribute("data-reading","focus")
     expect(find("#results .current-item footer").get_by_text("Save",exact=True)).to_be_in_viewport()

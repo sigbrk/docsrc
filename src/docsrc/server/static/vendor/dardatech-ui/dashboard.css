@@ -395,11 +395,14 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:480px;overflow-y:auto
 .queue-summary .search-result-count{align-self:center;margin-right:auto;padding:0}
 .queue-applied{overflow-wrap:anywhere}
 
-.dashboard-dialog{width:min(640px,calc(100% - 32px));max-height:calc(100dvh - 32px);overflow:auto;overscroll-behavior:contain;padding:22px;border:1px solid var(--border);border-radius:var(--radius);background:var(--surface);color:var(--text)}
+.dashboard-dialog{--dialog-close-size:36px;width:min(640px,calc(100% - 32px));max-height:calc(100dvh - 32px);overflow:auto;overscroll-behavior:contain;padding:22px;border:1px solid var(--border);border-radius:var(--radius);background:var(--surface);color:var(--text)}
 .dashboard-dialog::backdrop{background:#15121b80}
 .dashboard-dialog-wide{width:min(720px,calc(100% - 32px))}
-.dialog-close{position:sticky;inset-block-start:0;float:inline-end;z-index:2;display:grid;place-items:center;width:36px;height:36px;padding:0;margin:0 0 6px 12px;border-radius:50%;line-height:1;font-size:22px}
-.dashboard-dialog > .detail-list{clear:inline-end}
+.dialog-close{position:sticky;inset-block-start:0;float:inline-end;z-index:2;display:grid;place-items:center;width:var(--dialog-close-size);height:var(--dialog-close-size);padding:0;margin:0 0 6px 12px;border-radius:50%;line-height:1;font-size:22px}
+/* Only the title shares a line with the sticky close button. A short title
+   must not let the float narrow the first flex row or toolbar below it. */
+.dashboard-dialog > .dialog-close + :is(h1,h2,h3,h4,.panel-heading,[role=heading]){min-block-size:var(--dialog-close-size);align-content:center}
+.dashboard-dialog > .dialog-close + * + *, .dashboard-dialog > .detail-list{clear:inline-end}
 
 .state-pill{cursor:default}
 

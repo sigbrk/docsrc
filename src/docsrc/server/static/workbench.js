@@ -597,7 +597,7 @@ const desk=(()=>{
   function latestUndo(){return [...document.querySelectorAll("#undo-actions button:not(:disabled)")].at(-1);}
   const keys=[["c","Commands and search"],["/","Search this page"],["j / k","Next / previous item"],
     ["Enter","Focus reader"],["Esc","Back or close"],["x","Select item"],["s","Save to Library"],["f","Forward"],
-    ["b","Toggle Library bookmark"],["u","Undo latest available action"],["?","Keyboard shortcuts"]];
+    ["d","Set aside in Staging"],["b","Toggle Library bookmark"],["u","Undo latest available action"],["?","Keyboard shortcuts"]];
   function shortcuts(){
     const body=dialog("Keyboard shortcuts");
     for(const [key,text] of keys){
@@ -693,7 +693,7 @@ const desk=(()=>{
       // Never perform a disposition on an item hidden behind the mobile list.
       if(readable(q,item.card)){
         const action=key==="b"?item.card.querySelector(".library-bookmark"):
-          [...item.card.querySelectorAll("footer button")].find(b=>b.textContent===({s:"Save",f:"Forward"})[key]);
+          q.stage&&[...item.card.querySelectorAll("footer button[aria-keyshortcuts]")].find(b=>b.getAttribute("aria-keyshortcuts")===key);
         if(visible(action)&&!action.disabled)run=()=>action.click();
       }
     }

@@ -223,11 +223,12 @@ Use the search field or Filters. For example, enter `author:"Ada Lovelace" tag:r
 | Enter / Esc | Focus the reader / go back |
 | x | Toggle selection |
 | s / f | Save / forward the open staging item |
+| d | Move the open Inbox item to Set aside |
 | b | Toggle the Library bookmark |
 | u | Use the most recent available Undo |
 | ? | Show keyboard shortcuts |
 
-Single-key shortcuts pause while editing a field or using a dialog. Undo applies to actions with a current Undo notification. It cannot recall a delivery.
+Single-key shortcuts pause while editing a field or using a dialog. Use plain `d` to set an item aside and `u` to undo. If Vimium scrolls down instead, exclude `d` from Vimium on the Docsrc site. Undo applies to actions with a current Undo notification. It cannot recall a delivery.
 
 Select a dashboard column heading to sort descending, select it again for ascending, and a third time to restore the default order. This sorts the current page in paginated tables. In **Sources**, select a category to open its grouped list in **Details**.
 

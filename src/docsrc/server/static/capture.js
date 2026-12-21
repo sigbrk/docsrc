@@ -7469,6 +7469,12 @@ function showStagedImages(parent,item,output){
     image=>endpoint+"?"+new URLSearchParams({revision:String(item.revision),image:image.id}),
     image=>call(endpoint,{revision:item.revision,image:image.id}));
 }
+function stageShortcut(control,key){
+  control.setAttribute("aria-keyshortcuts",key);
+  const hint=append(control,"kbd","");
+  hint.dataset.key=key;
+  hint.setAttribute("aria-hidden","true");
+}
 async function loadStageCard(card){
   card.state="loading";
   const panel=card.body;
@@ -7596,7 +7602,7 @@ async function loadStageCard(card){
     if(ready){
       const primary=append(actions,"div","");primary.className="stage-action-group";
       const save=button(primary,"Save",()=>runStageAction(card,item,"archive_only","Save",requestId(),canSaveTweet(item)?"none":null,null),"primary");
-      append(save,"kbd","").setAttribute("aria-hidden","true");
+      stageShortcut(save,"s");
       save.title="Save to the library without initiating delivery. Existing deliveries are unaffected.";
       if(canSaveTweet(item)&&tweetHasMedia(item)){
         const media=button(primary,"Save + media",()=>runStageAction(card,item,"archive_only","Save + media",requestId(),"all",null));
@@ -7604,7 +7610,7 @@ async function loadStageCard(card){
       }
       const forwardLabel=item.forwarding_approved?"Don't save":"Forward";
       const forward=button(primary,forwardLabel,()=>runStageAction(card,item,"deliver",forwardLabel,requestId(),null,null));
-      if(!item.forwarding_approved){forward.className="stage-forward";append(forward,"kbd","").setAttribute("aria-hidden","true");}
+      if(!item.forwarding_approved)stageShortcut(forward,"f");
       forward.title=item.forwarding_approved?"Close this review without sending again or saving to the library.":
         "Queue for matching consumers without archiving and complete the review. Subscription filters and expiry apply.";
       if(!item.forwarding_approved){
@@ -7625,7 +7631,8 @@ async function loadStageCard(card){
       const secondary=append(actions,"div","");secondary.className="stage-action-group stage-action-secondary";
       if(item.state==="inbox"){
         const aside=button(secondary,"Set aside",()=>runStageAction(card,item,"filter","Set aside",requestId()));
-        aside.title="Keep privately in Staging → Set aside; restore to Inbox later.";
+        stageShortcut(aside,"d");
+        aside.title="Keep privately in Staging → Set aside. Restore to Inbox later.";
       }
       button(item.state==="filtered"?secondary:metadata,"Discard",()=>runStageAction(card,item,"discard","Discard",requestId()),"danger");
     }
