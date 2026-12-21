@@ -16,6 +16,7 @@ from uuid import uuid4
 
 from docsrc.acquisition.network import Redirect, failure_detail
 from docsrc.acquisition.provider_read import request_observer
+from docsrc.core.models import fingerprint
 from .http_diagnostics import http_failure, http_failure_cutoff, record_http_failure
 
 MAX_INSTANCES = 100
@@ -143,10 +144,14 @@ class LivePoll:
         self.id = uuid4().hex
         self.kind = kind
         self.mutate = mutate
+        # Match runs to configured sources without retaining feed paths.
+        source_ref = fingerprint(source) if source else None
         # Never retain a feed path, cursor, query, provider body or request headers.
         if source and kind in {"rss", "substack"}:
             source = urlsplit(source).hostname
         self.info = dict(id=self.id, source=source, origin=origin, page=page, started_at=owner.now())
+        if source_ref:
+            self.info["source_ref"] = source_ref
         self.steps: dict[str, dict] = {}
 
     def snapshot(self) -> dict:

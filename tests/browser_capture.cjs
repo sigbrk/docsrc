@@ -1940,7 +1940,10 @@ async function assertArchiveHttpInspector(page,publication){
     await assertConnectorFilters(twitterCard,"authors");
     assert.ok(!(await page.locator("#connector-list").innerText()).includes("reference-twitter"));
     const networkStatus=twitterRow.locator(':scope > [aria-label="Network and polling status"]');
-    await networkStatus.locator(".connector-facts").getByText("Never",{exact:true}).waitFor();
+    for(const label of ["Last successful page","Last attempt"]){
+      const fact=networkStatus.locator(".connector-facts > div").filter({has:page.getByText(label,{exact:true})});
+      assert.equal(await fact.locator("dd").textContent(),"Never");
+    }
     assert.equal(await networkStatus.locator(".connector-last-error").count(),0);
     assert.equal(await networkStatus.locator(".connector-activity-column").last().getAttribute("aria-pressed"),"true");
     const priorityCard=twitterRow.locator(".watched-author").first();
@@ -2423,6 +2426,10 @@ async function assertArchiveHttpInspector(page,publication){
         await route.fulfill({response,json:data});
       });
       await networkStatus.getByText("Recovering",{exact:true}).waitFor();
+      const summaryLabels=networkStatus.locator(":scope > .connector-facts dt");
+      const recoveryFields=await summaryLabels.allTextContents();
+      assert.ok(recoveryFields.includes("Last attempt"));
+      assert.ok(recoveryFields.includes("Coverage overdue"));
       assert.match(await networkStatus.locator(".timeline-reliability").innerText(),/70.0% successful · 68.0% previous 7 days/);
       assert.match(await networkStatus.innerText(),/20 HTTP 404 · 9 HTTP 500 · 1 other failure/);
       const hasErrorBorder=()=>networkStatus.evaluate(el=>
@@ -2451,6 +2458,16 @@ async function assertArchiveHttpInspector(page,publication){
       }
       assert.ok((await metrics.textContent()).includes("4 / 6"));
       assert.equal(await metrics.locator(".connector-accepted-metric strong").textContent(),"4 / 6 (67%)");
+      await metrics.locator(".count-strip").evaluate(strip=>{
+        const [short,long]=strip.querySelectorAll('[data-metric="discovered"],[data-metric="transient"]');
+        const label=long.firstElementChild;
+        label.style.width="4em";
+        try{
+          if(label.offsetHeight<=short.firstElementChild.offsetHeight)throw Error("Expected a wrapped metric label");
+          if(Math.abs(short.querySelector("strong").getBoundingClientRect().top-long.querySelector("strong").getBoundingClientRect().top)>1)
+            throw Error("Metric values in the same row should align beneath wrapped labels");
+        }finally{label.style.removeProperty("width");}
+      });
       assert.ok((await metrics.locator(".connector-accepted-metric").textContent()).includes("1 saved only · 2 saved & forwarded · 1 forwarded only"));
       assert.ok((await busyAuthor.textContent()).includes("2 / 3"));
       assert.equal(await metrics.getByText("Settled",{exact:true}).count(),0);
@@ -2519,6 +2536,9 @@ async function assertArchiveHttpInspector(page,publication){
         poll_health:{...health.poll_health,state:"healthy",persistent_overdue:0,active:1},
         authors:health.authors.map(a=>({...a,enabled:a.error_code?false:a.enabled}))};
       await networkStatus.getByText("Healthy",{exact:true}).waitFor();
+      assert.deepEqual(await summaryLabels.allTextContents(),recoveryFields);
+      assert.equal(await networkStatus.locator(":scope > .connector-facts > div").filter({hasText:"Coverage overdue"})
+        .locator("dd").textContent(),"0 of 2 authors");
       assert.ok((await networkStatus.textContent()).includes("Retrying after"));
       assert.equal(await networkStatus.getAttribute("data-persistent-error"),"false",
         "A paused failing author does not accent the connector");
@@ -2549,7 +2569,12 @@ async function assertArchiveHttpInspector(page,publication){
       const livePoll=twitterRow.locator(":scope > .connector-poll-status + .connector-live-polls");
       const inlinePoll=livePoll.getByText("Fetching timeline",{exact:true});
       await inlinePoll.waitFor();
-      await livePoll.getByText("@Fixture",{exact:true}).waitFor();
+      const liveSource=livePoll.getByRole("link",{name:"@Fixture",exact:true});
+      await liveSource.click();
+      const liveEditor=busyAuthor.locator(":scope > .connector-inline-editor");
+      await liveEditor.getByRole("heading",{name:"Edit @Fixture",exact:true}).waitFor();
+      await liveEditor.getByRole("button",{name:"Cancel",exact:true}).click();
+      await liveEditor.waitFor({state:"detached"});
       assert.ok((await livePoll.textContent()).includes("GET api.fxtwitter.com"));
       assert.equal(await networkStatus.getByRole("progressbar").count(),0);
       const scheduledNotice=page.locator("#operation-notices .operation-notice > div > strong").filter({hasText:/^X \/ Twitter polling$/});

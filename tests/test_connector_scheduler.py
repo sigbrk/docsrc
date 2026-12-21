@@ -130,12 +130,15 @@ class SchedulerTest(unittest.TestCase):
     def test_live_history_restart_cap_and_expiry_preserve_runtime(self):
         with open_installation(self.state) as (i,db),patch.dict("os.environ",{"DOCSRC_LIVE_POLL_HISTORY":"3"}):
             scheduler=Scheduler(Library(i,db),clock=self.clock)
-            item=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="rss",settings={"endpoint":"https://example.org/feed"}))
+            public,private="https://example.org/feed","https://example.org/private"
+            item=scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="rss",settings={"feeds":[
+                {"endpoint":public},{"endpoint":private}]}))
+            refs={author["author_url"]:author["source_ref"] for author in item["authors"]}
             key=("reference",item["generation"])
             def stored():
                 return json.loads(db.execute("SELECT counts FROM connector_runtime").fetchone()[0])
             original=stored()
-            interrupted=scheduler.live_polls.start(*key,"rss","https://example.org/private","scheduled")
+            interrupted=scheduler.live_polls.start(*key,"rss",private,"scheduled")
             interrupted.step("discovery")
             with db:
                 db.execute("""UPDATE connector_runtime SET counts=json_insert(counts,'$.live_polls[#]',json('{}'))""")
@@ -148,6 +151,9 @@ class SchedulerTest(unittest.TestCase):
             self.assertEqual([run["page"] for run in snapshot],[10,9,None])
             self.assertEqual(snapshot[-1]["id"],interrupted.id)
             self.assertTrue(snapshot[-1]["restart"])
+            self.assertEqual(snapshot[-1]["source"],"example.org")
+            self.assertEqual(snapshot[-1]["source_ref"],refs[private])
+            self.assertNotEqual(snapshot[-1]["source_ref"],refs[public])
             self.assertNotIn("private",json.dumps(snapshot))
             self.assertEqual(history.view(*key),snapshot)
             with patch.dict("os.environ",{"DOCSRC_LIVE_POLL_HISTORY":"2"}):

@@ -725,7 +725,8 @@ function countsRow(parent,counts,labels={}) {
   const box=append(parent,"div","");box.className="count-strip";
   for(const [key,n] of Object.entries(counts)){
     const metric=append(box,"div","");metric.dataset.metric=key;
-    append(metric,"span",labels[key]||humanLabel(key));append(metric,"strong",formatNumber(n));
+    append(metric,"span",labels[key]||humanLabel(key));
+    append(append(metric,"div",""),"strong",formatNumber(n));
   }
   return box;
 }
@@ -1049,8 +1050,8 @@ function renderIntakeActivity(panel,pulse,chartKey,{showPending=false,breakdownO
       {discovered,accepted,saved,forwarded},labels);
     counts.classList.add("overview-intake-strip");
     if(!showPending)counts.classList.add("overview-key-metrics");
-    const metric=(key,caption)=>append(counts.querySelector('[data-metric="'+key+'"]'),"span",caption);
-    if(discovered)metric("accepted",Math.round(100*accepted/discovered)+"% of discovered");
+    if(discovered)append(counts.querySelector('[data-metric="accepted"] > div'),"span",
+      Math.round(100*accepted/discovered)+"% of discovered").className="metric-caption";
     if(accepted)counts.querySelector('[data-metric="accepted"] strong').classList.add("good-text");
     if(showPending&&waiting)counts.querySelector('[data-metric="awaiting_intake"] strong').classList.add("warning-text");
     counts.querySelector('[data-metric="forwarded"]').title="Includes automatic and manual approval. Some approved documents are also saved.";
@@ -1806,6 +1807,13 @@ async function restoreDashboardRoute(route){
     closeQueueFilters("stage");
   }
   await showPage(page,{focus:false,navigate:"replace",tab});
+  const generation=route.get("connector-generation");
+  if(page==="connectors-page"&&activePage===page&&generation&&selectedCollection===route.get("collection")){
+    const connector=connectorItems.find(item=>item.generation===generation&&item.definition.kind===tab);
+    const member=connector?.authors?.find(author=>author.source_ref===route.get("connector-source"));
+    if(!connector||connector.authors&&!member)throw Error("The monitored source is no longer configured.");
+    focusConnectorSource({kind:tab,generation,author_key:member?.author_url},{openEditor:true});
+  }
 }
 const followDashboardHistory=report(async()=>{
   const hash=location.hash;
@@ -3670,12 +3678,15 @@ function pollCounts(counts){
 }
 function livePollView(item,run,history=false){
   const now=connectorNow(item),kind=item.definition.kind,archive=run.origin==="archive";
-  const member=item.authors?.find(a=>sameConnectorSource(kind,a.author_url,run.source));
-  const source=connectorErrorSource({kind,author_url:member?.author_url||run.source})||connectorProviderName(kind);
-  // Feed history stores only a hostname. Match its failure by response ID
-  // when several feeds on the same host have different pause settings.
-  const watched=member||(isFeedKind(kind)&&item.authors?.find(a=>run.response_id?
-    a.last_poll_error?.response_id===run.response_id:a.author_url?.split("/")[2]===run.source));
+  const members=item.authors||[];
+  const member=members.find(a=>run.source_ref?a.source_ref===run.source_ref:
+    run.source&&sameConnectorSource(kind,a.author_url,run.source));
+  // Older feed histories have only a hostname. A response ID or a unique
+  // host match can identify the feed without guessing among multiple feeds.
+  const hostMatches=!run.source_ref&&isFeedKind(kind)?members.filter(a=>new URL(a.author_url).hostname===run.source):[];
+  const watched=member||(run.response_id&&hostMatches.find(a=>a.last_poll_error?.response_id===run.response_id))||
+    (hostMatches.length===1?hostMatches[0]:null);
+  const source=connectorErrorSource({kind,author_url:watched?.author_url||run.source})||connectorProviderName(kind);
   const enabled=item.enabled&&(archive||run.retained||!item.authors||!run.source||watched?.enabled);
   const steps=run.steps,find=key=>steps.find(step=>step.phase===key);
   const page=find("page"),intake=find("intake"),classifier=find("classifier");
@@ -3815,7 +3826,7 @@ function livePollView(item,run,history=false){
       "The operation ended without a confirmed result.";
     row("end",ended,state,detail,"warn",null,{detail,step:"Last checkpoint"});
   }
-  return {source,context,state,tone,rows};
+  return {source,watched,context,state,tone,rows};
 }
 
 function liveSchedulerText(item,active,stale){
@@ -3903,6 +3914,29 @@ function createLivePollCard(parent,item){
   append(recent,"div","");
   return card;
 }
+function syncPollSource(element,item,view){
+  const kind=item.definition.kind,generation=item.generation,member=view.watched;
+  if(item.authors&&!member){
+    if(element.firstElementChild)element.textContent=view.source;
+    else pollText(element,view.source);
+    return;
+  }
+  const route=new URLSearchParams({collection:item.definition.collection,page:"connectors-page",connector:kind,
+    "connector-generation":generation});
+  if(member)route.set("connector-source",member.source_ref);
+  const href="#"+route;
+  let link=element.firstElementChild;
+  if(link?.getAttribute("href")!==href){
+    element.replaceChildren();
+    link=append(element,"a",view.source);link.href=href;link.className="poll-source-link";
+    link.title="Open source settings";
+    const open=report(()=>focusConnectorSource({kind,generation,author_key:member?.author_url},{openEditor:true}));
+    link.onclick=event=>{
+      if(event.metaKey||event.ctrlKey||event.shiftKey||event.altKey)return;
+      return open(event);
+    };
+  }else pollText(link,view.source);
+}
 function syncLivePollCard(card,item){
   const all=item.live_polls||[],active=all.filter(run=>!run.outcome);
   const current=active.length?active:all.slice(0,1);
@@ -3932,7 +3966,7 @@ function syncLivePollCard(card,item){
     entries.delete(run.id);
     const title=entry.firstElementChild.children;
     pollText(title[0],stale?"Last seen":run.outcome?"Latest":"Now");
-    pollText(title[1],view.source);pollText(title[2],view.context);
+    syncPollSource(title[1],item,view);pollText(title[2],view.context);
     pollText(title[3],stale&&!run.outcome?"Unconfirmed":view.state);
     title[3].dataset.tone=stale?"neutral":view.tone;
     renderPollSteps(entry.lastElementChild,view.rows);
@@ -3960,7 +3994,9 @@ function syncLivePollCard(card,item){
     let record=previous.get(run.id);
     if(!record){
       record=append(list,"details","");record.dataset.run=run.id;
-      append(record,"summary",text);
+      const summary=append(append(record,"summary",""),"span",pollTime(run.started_at)+" · ");
+      syncPollSource(append(summary,"span",""),item,view);
+      summary.append(" · "+view.state);
       renderPollSteps(append(record,"ol",""),view.rows);
       record.lastElementChild.className="poll-steps";
       list.insertBefore(record,list.children[index]);
@@ -3979,7 +4015,7 @@ function syncLivePolls(items){
 
 function connectorPollStatus(parent,item,running,focusedStamp=null,before=null){
   const authors=Array.isArray(item.authors)?item.authors:null;
-  const noun=watchMemberNoun(item.definition.kind)+"s";
+  const noun=authors?watchMemberNoun(item.definition.kind):"source";
   const sources=authors||[item];
   const active=item.enabled?sources.filter(s=>s.enabled):[];
   const errors=sources.filter(s=>s.error_code);
@@ -4004,25 +4040,28 @@ function connectorPollStatus(parent,item,running,focusedStamp=null,before=null){
   section.dataset.persistentError=String(health?tone==="danger":activeErrors.some(source=>source.failure_count>=persistentPollFailures));
   badge(heading,state,tone);
   if(health&&item.provider_pause_until)badge(heading,"Provider rate limited","warn");
-  const facts=connectorPollTimes({last_success:health?health.last_success:latest("last_success"),last_attempt:latest("last_attempt")},running);
-  if(health?.active)facts.unshift(["Coverage",health.on_schedule+" / "+health.active+" authors on schedule"],
+  const success=health?health.last_success:latest("last_success"),attempt=latest("last_attempt");
+  const facts=[["Last successful page",success?dateStamp(success):"Never"],
+    ["Last attempt",attempt?dateStamp(attempt):"Never"]];
+  if(health)facts.unshift(["Coverage",health.active?health.on_schedule+" / "+health.active+" authors on schedule":"No active authors"],
     ["Retrying",plural(health.retrying,"author")]);
   if(!authors)facts.push(connectorDue(item,item,running));
   const lags=active.filter(s=>s.coverage_lag_seconds!=null);
   const missing=active.length-lags.length;
-  if(lags.length){
-    const worst=lags.reduce((a,b)=>b.coverage_lag_seconds>a.coverage_lag_seconds?b:a);
-    facts.push(["Coverage lag",coverageAge(worst.coverage_lag_seconds)+(authors?" ("+connectorHandle(worst)+")":"")]);
-  }
-  if(missing)facts.push(["Completed coverage",missing===active.length?"Not established":missing+" not established"]);
-  if(overdue.length)facts.push(["Coverage overdue",overdue.length+" of "+active.length+" "+noun+" · worst "+
-    connectorMinutes(Math.ceil(Math.max(...overdue.map(s=>s.overdue_seconds))/60)),health&&tone==="info"?null:"warn"]);
+  const worstLag=lags.reduce((worst,source)=>!worst||source.coverage_lag_seconds>worst.coverage_lag_seconds?source:worst,null);
+  const unavailable=active.length?"Not established":"No active sources";
+  const worstOverdue=Math.max(0,...overdue.map(source=>source.overdue_seconds));
+  facts.push(["Coverage lag",worstLag?coverageAge(worstLag.coverage_lag_seconds)+(authors?" ("+connectorHandle(worstLag)+")":""):unavailable],
+    ["Completed coverage",!lags.length?unavailable:missing?missing+" not established":"Established"],
+    ["Coverage overdue",active.length?overdue.length+" of "+plural(active.length,noun)+
+      (worstOverdue?" · worst "+connectorMinutes(Math.ceil(worstOverdue/60)):""):unavailable,
+      worstOverdue&&!(health&&tone==="info")?"warn":null]);
   const pollFacts=connectorFacts(section,facts);
-  if(overdue.length)pollFacts.lastElementChild.title="Time beyond the allowed coverage lag, measured from the last completed poll window or monitoring start. Uses the author override, priority interval, or connector maximum interval.";
+  pollFacts.lastElementChild.title="Time beyond the allowed coverage lag, measured from the last completed poll window or monitoring start. Uses the author override, priority interval, or connector maximum interval.";
   const problems=[];
   if(health&&xHealthDetail(health))problems.push(xHealthDetail(health));
   const unresolvedSources=health?activeErrors.filter(s=>!s.provider_retry):errors;
-  if(authors&&unresolvedSources.length)problems.push(unresolvedSources.length+" of "+(health?active:authors).length+" "+noun+" with unresolved poll errors");
+  if(authors&&unresolvedSources.length)problems.push(unresolvedSources.length+" of "+plural((health?active:authors).length,noun)+" with unresolved poll errors");
   const worst=(health?unresolvedSources:sources).reduce((a,b)=>(b.failure_count||0)>(a?.failure_count||0)?b:a,null);
   if(worst)problems.push(worst.failure_count+" consecutive failure"+(worst.failure_count===1?"":"s")+
     (authors?" ("+connectorHandle(worst)+")":""));
@@ -4087,10 +4126,11 @@ function connectorIntakeRow(parent,source){
     const metric=append(row,"div","");metric.className="connector-accepted-metric";
     const {accepted,discovered,unattributed}=acceptance;
     append(metric,"span","Accepted");
+    const values=append(metric,"div","");
     const rate=discovered?Math.round(100*accepted/discovered)+"%":"";
-    append(metric,"strong",(unattributed?"≥":"")+formatNumber(accepted)+" / "+formatNumber(discovered)+(rate?" ("+(unattributed?"≥":"")+rate+")":""));
+    append(values,"strong",(unattributed?"≥":"")+formatNumber(accepted)+" / "+formatNumber(discovered)+(rate?" ("+(unattributed?"≥":"")+rate+")":""));
     if(acceptance.by_post_type){
-      const breakdown=append(metric,"div","");breakdown.className="acceptance-by-type";
+      const breakdown=append(values,"div","");breakdown.className="acceptance-by-type";
       for(const [key,label] of [["post","Posts"],["reply","Replies"]]){
         const typed=acceptance.by_post_type[key];
         if(!typed)continue;
@@ -4101,14 +4141,14 @@ function connectorIntakeRow(parent,source){
       const missing=acceptance.by_post_type.unknown?.discovered||0;
       breakdown.title="Accepted / discovered revisions by verified focal post type."+
         (missing?" Breakdown covers "+formatNumber(discovered-missing)+" of "+formatNumber(discovered)+" discovered items; remaining source metadata is unavailable.":"");
-      if(missing)append(metric,"span","Type breakdown: "+formatNumber(discovered-missing)+" / "+formatNumber(discovered)).className="acceptance-type-coverage";
+      if(missing)append(values,"span","Type breakdown: "+formatNumber(discovered-missing)+" / "+formatNumber(discovered)).className="acceptance-type-coverage";
     }
     const reviewCounts=[[acceptance.discarded,"discarded"],[acceptance.pending_review,"awaiting review"],
       [acceptance.set_aside,"set aside"],[acceptance.evicted,"removed automatically"]]
       .filter(([count])=>count>0).map(([count,label])=>formatNumber(count)+" "+label);
     const acceptedNotes=acceptedBreakdown(acceptance);
     if(acceptedNotes||reviewCounts.length){
-      const notes=append(metric,"div","");notes.className="acceptance-notes";
+      const notes=append(values,"div","");notes.className="acceptance-notes";
       if(acceptedNotes)append(notes,"span",acceptedNotes);
       if(reviewCounts.length)append(notes,"span",reviewCounts.join(" · "));
     }
@@ -6566,7 +6606,7 @@ async function visitSourcePreferences(target){
   if(activePage!=="connectors-page")await showPage("connectors-page",{tab:target.kind});
   focusConnectorSource(target);
 }
-function focusConnectorSource(target){
+function focusConnectorSource(target,{openEditor=false}={}){
   const item=connectorItems.find(i=>i.generation===target.generation&&i.definition.kind===target.kind);
   if(!item)throw Error("The monitored source is no longer configured.");
   selectConnectorTab(target.kind,{scroll:false});
@@ -6583,10 +6623,14 @@ function focusConnectorSource(target){
   if(!row||row.hasAttribute("data-undo-pending"))throw Error("The monitored source is no longer available; check its configuration or undo the pending removal.");
   const paused=row.closest("details.paused-authors");
   if(paused){paused.open=true;openPausedAuthors.add(target.generation);}
-  const edit=row.querySelector(".author-edit-trigger,.panel-toggle");
-  row.scrollIntoView({block:"start",behavior:"auto"});
-  if(isFeedKind(target.kind)&&target.source_key&&target.author_key&&edit){
-    if(edit.getAttribute("aria-expanded")!=="true")edit.click();
+  const edit=row.querySelector(watchMember?".author-edit-trigger":".connector-header-card .panel-toggle");
+  const feedAuthor=isFeedKind(target.kind)&&target.source_key&&target.author_key;
+  if((openEditor||feedAuthor)&&edit&&edit.getAttribute("aria-expanded")!=="true"){
+    if(edit.disabled)throw Error("Finish the open connector edit before opening these settings.");
+    edit.click();
+  }
+  (watchMember?row:row.querySelector(".connector-header-card")||row).scrollIntoView({block:"start",behavior:"auto"});
+  if(feedAuthor&&edit){
     const author=[...row.querySelectorAll('.provider-row input[aria-label="Author"]')].find(
       input=>input.value.toLowerCase()===target.author_key.toLowerCase());
     if(author){author.closest("details").open=true;author.scrollIntoView({block:"center"});author.focus({preventScroll:true});return;}
@@ -9169,7 +9213,7 @@ function runMetrics(parent,items){
   for(const [label,value,emphasis] of items){
     const metric=append(box,"div","");
     if(emphasis)metric.className="run-count-metric";
-    append(metric,"span",label);append(metric,"strong",value);
+    append(metric,"span",label);append(append(metric,"div",""),"strong",value);
   }
 }
 let historyRequest=0;

@@ -717,7 +717,7 @@ class Scheduler:
                 source_archive_wait=archive_wait
                 if row["enabled"] and ((selected in (key,None) and active) or key in pages):
                     source_archive_wait={"reason":"live_poll_active" if active and selected in (key,None) else "live_batch","until":None}
-                authors.append({"author_url":account.author_url,"enabled":account.enabled,
+                authors.append({"author_url":account.author_url,"enabled":account.enabled,"source_ref":fingerprint(key),
                     "effective_policy":account.resolve_policy(connector_policy).model_dump(exclude={"classifier"}),
                     "priority":account.priority,"monitoring_reason":reasons[key],"initial_mode":mode,"backfill_days":days,
                     "monitoring_started_at":state["created_at"],

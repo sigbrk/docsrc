@@ -5,6 +5,9 @@
 #dashboard-content :is(#connector-list,#connector-overview,[data-index-view]) :focus-visible{
   scroll-margin-block-start:calc(var(--dashboard-inset-top) + var(--connector-nav-height,0px) + 8px)
 }
+#connector-list :is(.watched-author,.connector-header-card){
+  scroll-margin-block-start:calc(var(--dashboard-inset-top) + var(--connector-nav-height,0px) + 8px)
+}
 #dashboard-content #library-results :focus-visible{
   scroll-margin-block-start:calc(var(--dashboard-inset-top) + var(--library-bulk-height,0px) + 8px)
 }
@@ -208,7 +211,12 @@ pre.source-preview{font:14px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",sys
 .watched-author>.panel-heading .status-title h3{font-size:20px;font-weight:700}
 .connector-controls{margin:10px 0}
 .connector-facts{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,145px),1fr));gap:10px 16px;margin:12px 0;font-size:13px}
-.connector-facts>div{min-width:0}
+/* Use a shared label row so wrapping in one column never shifts its value. */
+:is(.connector-facts,.count-strip)>div{
+  display:grid;grid-template-rows:subgrid;grid-row:span 2;row-gap:0;min-width:0
+}
+.count-strip>div>span:first-child{display:block;min-height:0}
+:is(.connector-facts>div>dt,.count-strip>div>span:first-child){align-self:end}
 .connector-facts dt{color:var(--muted);font-size:12px;margin:0 0 3px}
 .connector-facts dd{margin:0;font-weight:600;font-variant-numeric:tabular-nums;overflow-wrap:anywhere;line-height:1.45}
 .connector-group .watched-author>.connector-facts{margin-top:16px;grid-template-columns:repeat(auto-fit,minmax(min(100%,145px),1fr))}
@@ -269,6 +277,7 @@ button.connector-error-control[data-tone=neutral]{--danger:var(--muted);--danger
 .poll-run-heading>span:first-child,.poll-health>span:first-child{font-size:11px;letter-spacing:.04em;text-transform:uppercase;color:var(--muted)}
 .poll-run-heading>span:first-child{color:var(--accent);font-weight:650}
 .poll-run-heading>strong{font-size:15px}
+.poll-source-link{font-weight:650}
 .poll-run-heading>span:nth-child(3){color:var(--muted);order:4}
 .poll-steps{list-style:none;margin:13px 0;padding:0}
 .poll-steps>li{position:relative;display:grid;grid-template-columns:16px 7.3em 11em minmax(0,1fr);align-items:start;gap:2px 10px;padding-bottom:10px;font-size:13px;line-height:19px;--step:var(--good)}
@@ -925,7 +934,7 @@ select option:disabled{color:var(--muted)}
 .overview-intake-strip{grid-template-columns:repeat(6,minmax(0,1fr));gap:10px 14px;margin-bottom:18px}
 .overview-key-metrics{grid-template-columns:repeat(4,minmax(0,1fr))}
 .overview-intake-strip strong{font-size:1.75rem;letter-spacing:-.035em}
-.overview-intake-strip>div>span:last-child:not(:first-child){margin-top:2px;font-size:11px}
+.overview-intake-strip .metric-caption{margin-top:2px;font-size:11px}
 .overview-breakdown{border:0;background:transparent;padding:0;margin:12px 0 0}
 .overview-breakdown>summary{border:1px solid var(--border)}
 .overview-secondary-strip{grid-template-columns:repeat(3,minmax(0,1fr))}
@@ -972,7 +981,6 @@ select option:disabled{color:var(--muted)}
 }
 @container(max-width:430px){
   .overview-intake-strip,.overview-secondary-strip{gap:9px}
-  .overview-intake-strip>div>span:first-child{min-height:2.6em}
   .overview-chart-grid{grid-template-columns:30px minmax(0,1fr);gap:4px;height:100px}
   .overview-chart-compact .overview-chart-grid{height:54px}
   .overview-chart-plot{gap:1px}
@@ -983,6 +991,7 @@ select option:disabled{color:var(--muted)}
 .overview-connector-period{margin-left:auto!important}
 
 /* Shared provider tables, badges and period controls. */
+#dashboard-content .table-scroll :is(th,td){vertical-align:baseline}
 .overview-periods{flex-wrap:wrap}
 #connector-collection-status .overview-intake-strip{margin-bottom:18px}
 #connector-collection-status .overview-chart-heading p{margin:0}
