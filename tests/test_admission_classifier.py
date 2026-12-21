@@ -1048,6 +1048,98 @@ class AdmissionIntegrationTest(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(DISTINCT input_digest) FROM admission_decisions").fetchone()[0],4)
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(),[])
 
+    def _repeat_twitter_post(self,lib):
+        from test_twitter_timeline import NOW,node,page
+        self.now=NOW
+        first=node(42,text="Same meaningful focal statement.")
+        pages=iter([page(first,bottom="next"),page({**first,"lang":"und"})])
+        scheduler=Scheduler(lib,get=lambda *_:next(pages),clock=self.clock)
+        scheduler.configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",initial_mode="available",
+            settings={"accounts":[{"author_url":"https://x.com/fixture","media":"none"}]}))
+        initial=scheduler.poll(LOCAL_OWNER,"reference-twitter")
+        self.assertEqual(initial["counts"]["filtered"],1)
+        self.now+=timedelta(minutes=10)
+        return scheduler
+
+    def test_equivalent_tweet_after_set_aside_eviction_reuses_audit_without_restoring_old_decision(self):
+        from test_staging import command,packet
+        with open_installation(self.state) as (i,db),patch.object(classifier,"infer",
+                return_value=result(assessment(relevance="irrelevant"))) as infer:
+            lib=Library(i,db);self.configured(lib,daily_requests=1)
+            stage=Staging(lib)
+            stage.configure_limits(LOCAL_OWNER,"reference",max_items=1,max_bytes=1048576)
+            scheduler=self._repeat_twitter_post(lib)
+            original=db.execute("SELECT actor,request_id FROM admission_decisions").fetchone()
+            inbox=stage.stage(LOCAL_OWNER,command("inbox",packet("inbox")))
+            self.assertEqual(stage.capacity(LOCAL_OWNER)["evicted_count"],1)
+            self.assertIsNone(db.execute("SELECT rationale FROM admission_decisions").fetchone()[0])
+
+            # Leave room for the new revision to produce its own Set aside receipt.
+            stage.configure_limits(LOCAL_OWNER,"reference",max_items=2,max_bytes=1048576)
+            poll=scheduler.poll(LOCAL_OWNER,"reference-twitter")
+            self.assertIsNone(poll["error_code"],poll["last_poll_error"])
+            self.assertFalse(poll["pending_batch"])
+            self.assertIsNotNone(poll["last_completed_end"])
+            self.assertEqual(stage.show(LOCAL_OWNER,inbox.candidate_id)["state"],"inbox")
+            infer.assert_called_once()
+            self.assertEqual(db.execute("SELECT count(*) FROM admission_runs").fetchone()[0],1)
+            self.assertIsNone(db.execute("SELECT rationale FROM admission_decisions WHERE request_id=?",
+                                        (original["request_id"],)).fetchone()[0])
+            audit=classifier.audit(lib,LOCAL_OWNER,"reference",now=self.now)["items"]
+            self.assertEqual(len(audit),2)
+            reused=next(item for item in audit if item.get("reused_from"))
+            self.assertEqual(reused["reused_from"],{"actor":original["actor"],"request_id":original["request_id"]})
+            self.assertEqual(reused["rationale"],assessment()["rationale"])
+
+    def test_missing_audit_rationale_triggers_fresh_assessment(self):
+        with open_installation(self.state) as (i,db),patch.object(classifier,"infer",side_effect=[
+                result(assessment(relevance="irrelevant")),result(assessment(relevance="uncertain"))]) as infer:
+            lib=Library(i,db);self.configured(lib)
+            scheduler=self._repeat_twitter_post(lib)
+            with db:
+                db.execute("UPDATE admission_audit SET evidence=json_remove(evidence,'$.rationale')")
+            poll=scheduler.poll(LOCAL_OWNER,"reference-twitter")
+            self.assertIsNone(poll["error_code"],poll["last_poll_error"])
+            self.assertEqual(poll["counts"]["staged"],1)
+            self.assertEqual(infer.call_count,2)
+            self.assertEqual(db.execute("SELECT count(DISTINCT run_id) FROM admission_decisions").fetchone()[0],2)
+
+    def test_incomplete_retained_assessment_obeys_normal_inference_budget(self):
+        with open_installation(self.state) as (i,db),patch.object(classifier,"infer",
+                return_value=result(assessment(relevance="irrelevant"))) as infer:
+            lib=Library(i,db);self.configured(lib,daily_requests=1)
+            scheduler=self._repeat_twitter_post(lib)
+            with db:
+                db.execute("UPDATE admission_decisions SET proposed=json_remove(proposed,'$.archival_value')")
+            poll=scheduler.poll(LOCAL_OWNER,"reference-twitter")
+            self.assertIsNone(poll["error_code"],poll["last_poll_error"])
+            self.assertFalse(poll["pending_batch"])
+            infer.assert_called_once()
+            candidate,=Staging(lib).list(LOCAL_OWNER)["items"]
+            self.assertEqual(candidate["classifications"][0]["reason"],"daily_budget_exhausted")
+
+    def test_admission_validation_failure_is_local_and_retries_the_retained_page(self):
+        with open_installation(self.state) as (i,db):
+            scheduler,item=self._full_twitter_batch(Library(i,db))
+            with patch.object(classifier,"_model_source",side_effect=ValueError("private source text")):
+                blocked=scheduler.poll(LOCAL_OWNER,item["id"])
+            self.assertTrue(blocked["pending_batch"])
+            error=blocked["last_poll_error"]
+            self.assertEqual((error["phase"],error["code"]),("admission","admission_blocked"))
+            self.assertIn("validation",error["detail"])
+            self.assertIn("docsrc.core.admission_classifier.assess_steps:",error["failure_site"])
+            latest,=scheduler.live_polls.view("reference",item["generation"])
+            self.assertEqual(latest["detail"],error["detail"])
+            self.assertNotIn("private source text",json.dumps([latest,blocked]))
+        self.now+=timedelta(minutes=10)
+        with open_installation(self.state) as (i,db),patch.object(classifier,"infer",
+                return_value=result(assessment(0,relevance="irrelevant"),assessment(1,relevance="irrelevant"))):
+            scheduler=Scheduler(Library(i,db),get=lambda *_:self.fail("unexpected refetch"),clock=self.clock)
+            resumed=scheduler.poll(LOCAL_OWNER,item["id"])
+            self.assertIsNone(resumed["error_code"],resumed["last_poll_error"])
+            self.assertEqual(resumed["counts"]["filtered"],2)
+            self.assertFalse(resumed["pending_batch"])
+
     def test_equivalent_backlog_revisions_reuse_retained_assessment_across_requests(self):
         from test_twitter_timeline import NOW,node,page
         from docsrc.core.io_steps import run_inline
