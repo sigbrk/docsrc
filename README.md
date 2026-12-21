@@ -223,15 +223,16 @@ Use the search field or Filters. For example, enter `author:"Ada Lovelace" tag:r
 | Enter / Esc | Toggle the fullscreen reader / exit fullscreen |
 | o | Open the current document’s original URL in a new tab |
 | x | Toggle selection |
-| s / f | Save / forward the open staging item |
-| d | Move the open Inbox item to Set aside |
+| s | Save the open Staging item to Library |
+| f | Forward the open item in Staging or Library |
+| d | Set aside the open Inbox item or schedule deletion of the open Library document |
 | b | Toggle the Library bookmark |
 | u | Use the most recent available Undo |
 | ? | Show keyboard shortcuts |
 
-Single-key shortcuts pause while editing a field or using a dialog. Use plain `d` to set an item aside and `u` to undo. If Vimium intercepts these keys, exclude `d` (scroll down) and `o` (Vomnibar) for the Docsrc site. The `o` shortcut uses the visible document’s recorded web URL. It skips documents without one.
+Single-key shortcuts pause while editing a field or using a dialog. If Vimium intercepts these keys, exclude `d` (scroll down) and `o` (Vomnibar) for the Docsrc site. The `o` shortcut uses the visible document’s recorded web URL. It skips documents without one.
 
-The reader advances as you set items aside. Press `u` repeatedly to undo recent actions, newest first. Each action has its own 30-second window. Select the number beside **Undo** to see the remaining time and choose an individual action. Restoring an Inbox item returns you to it when it matches the current view. Outside the reader, find Undo in the sidebar or the phone header. Undo cannot recall a delivery.
+The reader advances as you set items aside or queue a Library deletion. Press `u` repeatedly to undo recent actions, newest first. Each action has its own 30-second window. Select the number beside **Undo** to see the remaining time and choose an individual action. Undo returns you to a restored item when it matches the current view. In Library, the same Undo controls are available in the page header when the reader is closed. Library forwarding opens the feed chooser. Press Esc to close it before submitting.
 
 Open **Activity** for background progress and the link to your most recent Staging save. Errors and warnings that need attention still appear as dismissible notifications.
 

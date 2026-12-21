@@ -367,13 +367,15 @@ const desk=(()=>{
   }
   function rememberPosition(q){
     if(!q.loaded||!q.route||!q.key||currentQueue()!==q)return;
-    q.positions.set(q.route,{key:q.key,offset:q.panel.scrollTop,list:q.list.scrollTop,index:q.items.indexOf(active(q))});
+    q.positions.set(q.route,{key:q.key,offset:q.panel.scrollTop,list:q.list.scrollTop,index:q.items.indexOf(active(q)),full:q.full});
     if(q.positions.size>80)q.positions.delete(q.positions.keys().next().value);
   }
   function placeUndo(q){
     const controls=field("undo-controls");
     if(q?.loaded&&["focus","split"].includes(q.page.dataset.reading)){
       if(controls.parentElement!==q.bar)q.space.before(controls);
+    }else if(q?.prefix==="library"){
+      if(controls.parentElement!==q.tools.parentElement)q.tools.before(controls);
     }else if(mobile.matches){
       const menu=field("section-picker");
       if(controls.parentElement!==menu.parentElement)menu.before(controls);
@@ -394,9 +396,13 @@ const desk=(()=>{
     }
     return subject;
   }
-  function returnOnUndo(subject){
-    const q=queues.stage;
-    if(!subject||currentQueue()!==q||!q.loaded||!["all",subject.state].includes(stageView))return;
+  function libraryDeleteSubject(record){
+    return {key:record.source_id,focus:queues.library.full,byline:record.metadata?.authors?.join(", ")};
+  }
+  function returnOnUndo(subject,page="staging-page"){
+    const q=currentQueue();
+    if(!subject||!q?.loaded||q.page.id!==page)return;
+    if(q.stage&&!["all",subject.state].includes(stageView))return;
     // Navigation or a later Undo supersedes this one. Only a refresh after
     // confirmation may select the document, never a stale pre-move row.
     const pending={...subject,confirmed:false};
@@ -485,6 +491,7 @@ const desk=(()=>{
   function toggleReader(q){
     q.returnTo=null;q.full=!q.full;layout(q);
     if(!q.full)reveal(q);
+    rememberPosition(q);
     const target=q.reader.hidden?active(q)?.row.querySelector(".open-item"):q.fullscreen;
     if(visible(target))target.focus({preventScroll:true});
   }
@@ -494,19 +501,24 @@ const desk=(()=>{
     const index=pos?.index??q.items.indexOf(old);
     const entries=[...q.panel.children].filter(card=>card.matches(".library-card,.stage-card")&&!card.hasAttribute("data-undo-pending")).map(card=>listEntry(q,card));
     if(changed){q.resume=null;q.returnTo=null;q.full=false;q.route=route;q.page.classList.remove("selecting");q.select.setAttribute("aria-pressed","false");}
-    const restored=q.returnTo?.confirmed&&entries.find(entry=>entry.key===q.returnTo.key&&entry.card.documentItem?.state===q.returnTo.state);
+    const restored=q.returnTo?.confirmed&&entries.find(entry=>entry.key===q.returnTo.key&&(!q.stage||entry.card.documentItem?.state===q.returnTo.state));
     if(restored){
       if(!old&&q.returnTo.focus)q.full=true;
       q.resume=null;q.returnTo=null;
     }
     const desired=restored?.key||pos?.key||(changed?null:q.key);
     const item=entries.find(entry=>entry.key===desired)||entries[Math.max(0,Math.min(changed&&!pos?0:index,entries.length-1))];
+    if(changed&&pos?.key===item?.key)q.full=!!pos?.full;
     if(!item)q.full=false;
     if(changed||entries.length!==q.items.length||entries.some((entry,i)=>entry!==q.items[i])){
       const anchor=old?.row.isConnected?old.row.getBoundingClientRect().top:null;
       observeUnread(q,entries);
       // Reconcile by identity to retain focus, checkboxes and scroll while polling.
-      for(const entry of q.items)if(!entry.card.isConnected||entry.card.hasAttribute("data-undo-pending"))entry.row.remove();
+      for(const entry of q.items){
+        if(!entry.card.isConnected||entry.card.hasAttribute("data-undo-pending")){
+          entry.card.classList.remove("current-item");entry.row.remove();
+        }
+      }
       entries.forEach(({row},i)=>{if(q.rows.children[i]!==row)q.rows.insertBefore(row,q.rows.children[i]||null);});
       while(q.rows.children.length>entries.length)q.rows.lastElementChild.remove();
       if(!changed&&old&&entries.includes(old)&&anchor!=null)q.list.scrollTop+=old.row.getBoundingClientRect().top-anchor;
@@ -525,7 +537,7 @@ const desk=(()=>{
     if(q.resume){
       const found=entries.find(entry=>entry.key===q.resume.key);
       if(found){
-        const offset=q.resume.offset;q.resume=null;
+        const {offset,full}=q.resume;q.resume=null;q.full=!!full;
         choose(q,found,true);q.restoreOffset=offset;q.panel.scrollTop=offset;
       }else if(entries.length<=q.resume.index&&!q.sentinel.hidden)void more(q);
       else q.resume=null;
@@ -566,7 +578,7 @@ const desk=(()=>{
       q.loaded=false;q.resume=null;q.route=null;
       if(q.page.id===page)q.panel.setAttribute("aria-busy","true");
     }
-    placeUndo();
+    placeUndo(currentQueue());
     renderPins();
     if(page==="settings-page")settingsView(group,false);
   }
@@ -667,8 +679,8 @@ const desk=(()=>{
   }
   function latestUndo(){return document.querySelector("#undo-latest:enabled");}
   const keys=[["c","Commands and search"],["/","Search this page"],["j / k","Next / previous item"],
-    ["Enter","Toggle fullscreen reader"],["Esc","Exit fullscreen or close"],["o","Open original in a new tab"],["x","Select item"],["s","Save to Library"],["f","Forward"],
-    ["d","Set aside in Staging"],["b","Toggle Library bookmark"],["u","Undo latest available action"],["?","Keyboard shortcuts"]];
+    ["Enter","Toggle fullscreen reader"],["Esc","Exit fullscreen or close"],["o","Open original in a new tab"],["x","Select item"],["s","Save to Library"],["f","Forward in Staging or Library"],
+    ["d","Set aside in Staging or delete in Library"],["b","Toggle Library bookmark"],["u","Undo latest available action"],["?","Keyboard shortcuts"]];
   function shortcuts(){
     const body=dialog("Keyboard shortcuts");
     for(const [key,text] of keys){
@@ -770,7 +782,7 @@ const desk=(()=>{
           if(source)run=()=>source.click();
         }
         const action=key==="b"?item.card.querySelector(".library-bookmark"):
-          q.stage&&[...item.card.querySelectorAll("footer button[aria-keyshortcuts]")].find(b=>b.getAttribute("aria-keyshortcuts")===key);
+          [...item.card.querySelectorAll("footer button[aria-keyshortcuts]")].find(b=>b.getAttribute("aria-keyshortcuts")===key);
         if(visible(action)&&!action.disabled)run=()=>action.click();
       }
     }
@@ -1118,6 +1130,6 @@ const desk=(()=>{
     const {state}=currentProvider();
     if(state&&state.mode!=="sources")params.set("section",state.mode);
   }
-  return {mount,leave,navigate,collection,stageSubject,advanceStage,returnOnUndo,saved,parse,suggestions,restore,route,settingsView,activity,overviewStatus,
+  return {mount,leave,navigate,collection,stageSubject,advanceStage,libraryDeleteSubject,returnOnUndo,saved,parse,suggestions,restore,route,settingsView,activity,overviewStatus,
     inboxCount,restoreProvider,rememberOrder,loading,loaded,queueChanged,ready,openItem,provider,providerState,showSource,sortTable,directory,setDirectory,preference};
 })();

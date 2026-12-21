@@ -355,7 +355,7 @@ function registerUndo(label,keys,cancel,reverse,{id,deadline,order=++undoSequenc
   row.className="undo-action";row.setAttribute("aria-label",label);
   append(body,"span",label);
   if(subject){
-    append(body,"strong",subject.title);
+    if(subject.title)append(body,"strong",subject.title);
     if(subject.byline)append(body,"small",subject.byline);
   }
   const time=append(body,"small","");
@@ -379,13 +379,13 @@ function registerUndo(label,keys,cancel,reverse,{id,deadline,order=++undoSequenc
 }
 function deferDestructive(label,keys,run,refresh=async()=>{},options={}){
   if(keys.some(undoPending))throw Error("This item already has a pending action.");
-  const {deadline=Date.now()+UNDO_MS,id=requestId(),persisted=false,onFinish=()=>{}}=options;
+  const {deadline=Date.now()+UNDO_MS,id=requestId(),persisted=false,onFinish=()=>{},onUndo=()=>{}}=options;
   const scope=undoScope();
   const finish=(forget=true)=>preserveViewport(()=>{
     clearTimeout(timer);undoActions.delete(id);if(forget)onFinish();action.row.remove();syncUndoControls();syncUndoRows();
     if(activePage==="library-page")syncLibrarySelection();
   });
-  const action=registerUndo(label,keys,()=>finish(!persisted),()=>finish(),{...options,id,deadline});
+  const action=registerUndo(label,keys,()=>finish(!persisted),()=>{onUndo();finish();},{...options,id,deadline});
   const timer=setTimeout(async()=>{
     if(scope!==undoScope()||sessionSuspended){finish(!persisted);return;}
     action.submitted=true;action.row.remove();syncUndoControls();
@@ -7321,7 +7321,11 @@ function schedulePendingAction(job){
       if(pending)pending.confirmed=true;
       await refresh();
     },options);
-  }else deferDestructive(label,keys,()=>executePendingAction(job),refresh,options);
+  }else deferDestructive(label,keys,()=>executePendingAction(job),refresh,{...options,onUndo:()=>{
+    if(page!=="library-page")return;
+    const pending=desk.returnOnUndo(job.subject,page);
+    if(pending)pending.confirmed=true;
+  }});
   if(kind==="discard"){
     projectStageDiscards(job);
     for(const {candidate_id:id} of job.data?.requests||job.requests){
@@ -8900,8 +8904,8 @@ function renderLibraryCard(row,origin,historical=false){
   }
   const footer=append(section,"footer","");footer.className="toolbar source-card-footer";
   if(!historical){
-    button(footer,"Forward",()=>openLibraryForward([row]),"library-card-action");
-    button(footer,"Delete",()=>deletionPlan(row),"danger library-card-action");
+    button(footer,"Forward",()=>openLibraryForward([row]),"library-card-action").setAttribute("aria-keyshortcuts","f");
+    button(footer,"Delete",()=>deletionPlan(row),"danger library-card-action").setAttribute("aria-keyshortcuts","d");
     button(footer,"Correct metadata",()=>metadataForm(row),"library-card-action");
     button(footer,"Reindex",()=>openReindex([{source_id:row.source_id,version_id:row.version_id,title:row.metadata.title}]),"library-card-action");
   }
@@ -8959,6 +8963,7 @@ async function loadWithdrawnLibrary(){
 async function deletionPlan(record){
   if(librarySelectionLocked()||activePage!=="library-page")return;
   const base="/api/v2/library/"+record.source_id,collection=selectedCollection;
+  const subject=desk.libraryDeleteSubject(record);
   libraryBatchBusy=true;syncLibrarySelection();
   let plan;
   try{plan=await call(base+"/delete-plan");}
@@ -8968,7 +8973,7 @@ async function deletionPlan(record){
   if(!plan.can_delete)throw Error("Deletion blocked: "+plan.blockers.join("; "));
   const route=scopedPath(base+"/delete");
   queueRequest("Deleting "+(record.metadata?.title||"withdrawn document"),["library:"+record.source_id],
-    route,{digest:plan.digest},"library-page","Managed document deleted.");
+    route,{digest:plan.digest},"library-page","Managed document deleted.",{subject});
   librarySelection.delete(record.source_id);syncLibrarySelection();
 }
 function metadataForm(record){
