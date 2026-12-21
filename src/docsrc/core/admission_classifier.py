@@ -961,6 +961,19 @@ def _feedback_for_source(examples: list[dict],source: dict) -> list[dict]:
     return chosen
 
 
+def _retained_judgment(proposed: str,snapshot: dict,dimensions: tuple[str,...]) -> Judgment|None:
+    # Eviction and request removal redact the decision's rationale. The
+    # independently expiring audit owns the original explanation for reuse.
+    try:
+        labels=json.loads(proposed)
+        if not isinstance(labels,dict) or labels.keys()!=set(dimensions) or None in labels.values():
+            return None
+        return Judgment.model_validate({**labels,"rationale":snapshot.get("rationale")})
+    except (json.JSONDecodeError,ValidationError):
+        # An unusable match must take the ordinary budgeted assessment path.
+        return None
+
+
 def assess_steps(library,collection: str,principal: str,plan: dict,entries: list[dict],*,
                  load: Callable,fence: Callable,clock: Callable,provider=None,
                  still_current: Callable[[dict],bool] | None=None,progress: Callable | None=None):
@@ -1077,9 +1090,9 @@ def assess_steps(library,collection: str,principal: str,plan: dict,entries: list
         request=entry["request_id"]
         contexts[request]=(digest,source,feedback,key,reply_criteria)
         if key and key in representatives:
-            groups[representatives[key]].append(item)
+            groups[representatives[key][0]].append(item)
         else:
-            if key:representatives[key]=request
+            if key:representatives[key]=(request,dimensions)
             groups[request]=[item]
             distinct.append(item)
     pending=distinct
@@ -1091,7 +1104,7 @@ def assess_steps(library,collection: str,principal: str,plan: dict,entries: list
     retained={}
     corrected=set()
     if representatives:
-        for row in db.execute("""SELECT a.actor,a.request_id,a.evidence,d.proposed,d.rationale,d.run_id
+        for row in db.execute("""SELECT a.actor,a.request_id,a.evidence,d.proposed,d.run_id
             FROM admission_audit a JOIN admission_decisions d USING (collection,actor,request_id)
             JOIN admission_runs r ON (r.collection,r.id)=(d.collection,d.run_id)
             WHERE a.collection=? AND a.acted_at>? AND d.reason IS NULL
@@ -1104,8 +1117,9 @@ def assess_steps(library,collection: str,principal: str,plan: dict,entries: list
             if snapshot.get("correction"):
                 corrected.add(key)
             elif not snapshot.get("reused_from") and key not in retained:
-                retained[key]=(Judgment.model_validate({**json.loads(row["proposed"]),"rationale":row["rationale"]}),
-                               row["run_id"],(row["actor"],row["request_id"]))
+                judgment=_retained_judgment(row["proposed"],snapshot,representatives[key][1])
+                if judgment is not None:
+                    retained[key]=(judgment,row["run_id"],(row["actor"],row["request_id"]))
     for key in corrected:retained.pop(key,None)
 
     def payload(batch):

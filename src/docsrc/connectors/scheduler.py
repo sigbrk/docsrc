@@ -415,7 +415,7 @@ def _fetch(url: str,size: int,host: str) -> bytes:
     return data
 
 
-def _poll_error_code(exc: Exception) -> str:
+def _poll_error_code(exc: Exception,*,admitting: bool=False) -> str:
     code="temporary"
     if isinstance(exc,HTTPError):
         if exc.code==429:
@@ -448,6 +448,8 @@ def _poll_error_code(exc: Exception) -> str:
         code="substack_session_rejected" if isinstance(getattr(exc,"http_response",None),HTTPError) else "substack_access_unverified"
     elif isinstance(exc,TimelinePaginationStalled):
         code="timeline_pagination_stalled"
+    elif admitting and isinstance(exc,ValueError) and not isinstance(exc,ProviderResponseError):
+        code="admission_blocked"
     elif isinstance(exc,ValueError):
         code="invalid_or_incomplete_provider_result"
     elif isinstance(exc,CoreError):
@@ -1940,11 +1942,11 @@ class Scheduler:
 
     def _fail(self,lease: Lease,exc: Exception) -> dict:
         self._fence(lease,deadline=False)
-        code=_poll_error_code(exc)
+        admitting=self._batch(lease) is not None
+        code=_poll_error_code(exc,admitting=admitting)
         row=self._row(lease.instance_id)
         failures=row["failure_count"]+1
         delay=_retry_delay(failures)
-        admitting=self._batch(lease) is not None
         if lease.definition.kind=="twitter" and not admitting and twitter_health.routine_error(code):
             # Give missing timelines a longer rest. Desynchronize retries
             # without ever shortening a provider-specified Retry-After.
@@ -1981,6 +1983,8 @@ class Scheduler:
                 if isinstance(cause,(HTTPError,NetworkFailure,OSError)):
                     detail=_poll_error_detail(cause)
                     response_id=getattr(cause,"response_id",None)
+                elif isinstance(exc,ValueError):
+                    detail="Admission validation failed. The batch is retained for retry."
                 elif type(exc) is CoreError and len(exc.args)==1 and isinstance(exc.args[0],str):
                     detail=_ADMISSION_REASONS.get(exc.args[0])
             accounting["last_poll_error"]={**context,"at":_stamp(now),"code":code,"detail":detail,
