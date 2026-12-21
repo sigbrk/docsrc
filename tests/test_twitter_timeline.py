@@ -1013,13 +1013,14 @@ class TimelineTest(unittest.TestCase):
                 scheduler.configure(owner,definition)
             current[0]=NOW
             first=scheduler.poll(owner,"reference-twitter")
-            self.assertEqual(first["authors"][0]["interval_seconds"],900)
+            # Eight posts per hour fill the default Standard target in an hour.
+            self.assertEqual(first["authors"][0]["interval_seconds"],3600)
             self.assertEqual(first["authors"][0]["monitoring_reason"],"Hardware")
             self.assertGreater(first["authors"][0]["rate_per_day"],100)
             self.assertEqual(first["authors"][0]["last_completed_end"],NOW.isoformat(timespec="microseconds"))
             current[0]+=timedelta(seconds=DEFAULT_PAGE_GAP_SECONDS)
             second=scheduler.poll(owner,"reference-twitter")
-            self.assertEqual(second["authors"][1]["interval_seconds"],5400)
+            self.assertEqual(second["authors"][1]["interval_seconds"],14400)
             self.assertEqual(calls,["busy","quiet"])
             definition=ScheduleDefinition.model_validate(second["definition"])
             values=definition.settings
@@ -1047,10 +1048,10 @@ class TimelineTest(unittest.TestCase):
         self.assertGreater(min(plan.values()),300)
         self.assertLessEqual(sum(3600/value for value in plan.values()),regular_budget+0.01)
 
-    def test_capacity_stretches_low_then_standard_then_high_using_request_cost(self):
+    def test_capacity_stretches_low_then_standard_using_request_cost(self):
         from docsrc.connectors.twitter_schedule import allocation,PollDemand
 
-        high=PollDemand("watch","high","high",300,1200,requests=2)
+        high=PollDemand("watch","high","high",300,300,requests=2)
         standard=PollDemand("watch","standard","standard",600,1800,requests=2)
         low=PollDemand("watch","low","low",3600,10800,requests=3)
         fixed=PollDemand("watch","fixed","low",3600,3600)
@@ -1065,11 +1066,11 @@ class TimelineTest(unittest.TestCase):
         self.assertEqual(standard_next[high],high.desired)
         self.assertEqual(standard_next[low],low.maximum)
         self.assertGreater(standard_next[standard],standard.desired)
-        high_last=allocation(rows,20)
-        self.assertEqual(high_last[standard],standard.maximum)
-        self.assertEqual(high_last[low],low.maximum)
-        self.assertGreater(high_last[high],high.desired)
-        self.assertEqual(high_last[fixed],fixed.desired)
+        overloaded=allocation(rows,20)
+        self.assertEqual(overloaded[standard],standard.maximum)
+        self.assertEqual(overloaded[low],low.maximum)
+        self.assertEqual(overloaded[high],high.desired)
+        self.assertEqual(overloaded[fixed],fixed.desired)
 
     def test_shared_backoff_is_bounded_and_resets_on_any_valid_timeline(self):
         from urllib.error import HTTPError
@@ -1205,7 +1206,7 @@ class TimelineTest(unittest.TestCase):
                 {"author_url":"https://x.com/ordinary"},
                 {"author_url":"https://x.com/urgent","priority":True}]})
             created=scheduler.configure(LOCAL_OWNER,definition)
-            self.assertEqual(created["authors"][0]["interval_seconds"],5400)
+            self.assertEqual(created["authors"][0]["interval_seconds"],14400)
             self.assertEqual(created["authors"][1]["interval_seconds"],600)
             self.assertTrue(created["authors"][1]["priority"])
             enabled=scheduler.control(LOCAL_OWNER,created["id"],created["revision"],enabled=True)
@@ -1217,13 +1218,13 @@ class TimelineTest(unittest.TestCase):
             current[0]+=timedelta(seconds=DEFAULT_PAGE_GAP_SECONDS)
             normal=scheduler.run_due(LOCAL_OWNER)[0]
             self.assertEqual(calls,["urgent","ordinary"])
-            self.assertEqual(normal["authors"][0]["due_at"],stamp(current[0]+timedelta(minutes=90)))
+            self.assertEqual(normal["authors"][0]["due_at"],stamp(current[0]+timedelta(hours=4)))
             raw=normal["definition"]
             edited=scheduler.configure(LOCAL_OWNER,ScheduleDefinition.model_validate({**raw,
                 "settings":{**raw["settings"],"accounts":[{**a,"priority":not a["priority"]} for a in raw["settings"]["accounts"]]}}),
                 expected_revision=normal["revision"])
             self.assertEqual(edited["authors"][0]["interval_seconds"],600)
-            self.assertEqual(edited["authors"][1]["interval_seconds"],5400)
+            self.assertEqual(edited["authors"][1]["interval_seconds"],14400)
             self.assertEqual(edited["authors"][0]["last_completed_end"],normal["authors"][0]["last_completed_end"])
             with self.assertRaisesRegex(ValueError,"at most 5 priority"):
                 TwitterSettings(accounts=[{"author_url":"https://x.com/author"+str(n),"priority":True} for n in range(6)])
@@ -1409,7 +1410,8 @@ class TimelineTest(unittest.TestCase):
             final=scheduler.poll(owner,"reference-twitter",author_url="https://x.com/busy")
             author=final["authors"][1]
             self.assertEqual(author["rate_per_day"],60)
-            self.assertEqual(author["interval_seconds"],1350)
+            self.assertEqual(author["interval_seconds"],14400)
+            self.assertEqual(author["batching"],{"capacity":30,"target_posts":12,"learned":True})
             self.assertEqual(author["window_summary"]["activity_count"],60)
             self.assertEqual(author["window_summary"]["pages"],2)
             self.assertEqual(author["window_summary"]["request_attempts"],2)

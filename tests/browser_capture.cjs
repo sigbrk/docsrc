@@ -1660,7 +1660,9 @@ async function assertArchiveHttpInspector(page,publication){
     assert.equal(await editor.getByRole("button",{name:"Customize connector policy",exact:true}).isVisible(),true);
     assert.equal(await editor.getByLabel("Adaptive polling",{exact:true}).isChecked(),true);
     assert.equal(await editor.getByLabel("Minimum poll interval (minutes)",{exact:true}).inputValue(),"15");
-    assert.equal(await editor.getByLabel("Maximum poll interval (minutes)",{exact:true}).inputValue(),"90");
+    assert.equal(await editor.getByLabel("Maximum poll interval (minutes)",{exact:true}).inputValue(),"240");
+    for(const [label,value] of [["Standard page target","40%"],["Low page target","70%"],["Requested timeline page size","20"]])
+      assert.equal(await editor.getByLabel(label,{exact:true}).getAttribute("aria-valuetext"),value);
     for(const [name,value,lower] of [
       ["Priority poll interval (minutes)","10","5"],["Priority author limit","5","0"],
       ["Minimum gap between polls (seconds)","15","10"],["Initial backoff (seconds)","30","15"],
@@ -2000,6 +2002,8 @@ async function assertArchiveHttpInspector(page,publication){
     await gap.fill("9");
     assert.equal(await gap.evaluate(input=>input.validity.rangeUnderflow),true);
     await gap.fill("20");
+    await connectorInline.getByLabel("Standard page target",{exact:true}).press("ArrowRight");
+    await connectorInline.getByLabel("Low page target",{exact:true}).press("ArrowRight");
     await connectorInline.getByLabel("Priority poll interval (minutes)",{exact:true}).fill("7");
     await connectorInline.getByLabel("Priority author limit",{exact:true}).fill("3");
     await connectorInline.getByLabel("Initial backoff (seconds)",{exact:true}).fill("45");
@@ -2008,6 +2012,8 @@ async function assertArchiveHttpInspector(page,publication){
     await connectorInline.locator("form").waitFor({state:"detached"});
     const pacing=cli("connectors","list").items.find(x=>x.id==="reference-twitter");
     assert.equal(pacing.definition.settings.priority_interval_seconds,420);
+    assert.equal(pacing.definition.settings.target_page_percent,50);
+    assert.equal(pacing.definition.settings.low_target_page_percent,80);
     assert.equal(pacing.definition.settings.priority_author_limit,3);
     assert.equal(pacing.definition.settings.page_gap_seconds,20);
     assert.equal(pacing.definition.settings.backoff_initial_seconds,45);
@@ -2406,7 +2412,9 @@ async function assertArchiveHttpInspector(page,publication){
           unlisted_errors:0}))};
       const healthFixture={...pollResult(3),status_at:stamp,enabled:true,last_poll_error:diagnostic,poll_activity:activity,
         poll_health:{state:"stalled",on_schedule:1,active:2,persistent_overdue:1,retrying:0,last_success:stamp},
-        timeline_reliability:{trend:"normal",requests:100,ok:70,http_404:20,http_500:9,other:1,baseline_requests:500,baseline_ok:340},
+        timeline_reliability:{trend:"normal",requests:100,ok:70,http_404:20,http_500:9,other:1,baseline_requests:500,baseline_ok:340,
+          baseline_days:7,efficiency:{first:60,first_failed:10,continuation:40,continuation_failed:20,
+            pages:70,new_posts:140,usable:560,windows:50,empty:20}},
         intake_progress:{discovered:6,settled:5,pending:1},intake_totals:{saved:3,staged:1,duplicate:1},
         acceptance:{accepted:4,discovered:6,unattributed:0,saved_only:1,saved_and_forwarded:2,forwarded_only:1,discarded:0,pending_review:0,set_aside:0,evicted:0},
         authors:corrected.authors.map((a,index)=>({...a,enabled:true,last_attempt:stamp,
@@ -2432,6 +2440,10 @@ async function assertArchiveHttpInspector(page,publication){
       assert.ok(recoveryFields.includes("Last attempt"));
       assert.ok(recoveryFields.includes("Coverage overdue"));
       assert.match(await networkStatus.locator(".timeline-reliability").innerText(),/70.0% successful · 68.0% previous 7 days/);
+      const efficiency=await networkStatus.locator(".timeline-reliability").innerText();
+      assert.match(efficiency,/71.4\/day over the previous 7 days/);
+      assert.match(efficiency,/2.00 new posts per successful page · 25.0% page utilization · 40.0% empty windows/);
+      assert.match(efficiency,/First page 16.7% failed .*Continuation 50.0% failed/);
       assert.match(await networkStatus.innerText(),/20 HTTP 404 · 9 HTTP 500 · 1 other failure/);
       const hasErrorBorder=()=>networkStatus.evaluate(el=>
         getComputedStyle(el).borderTopColor!==getComputedStyle(el.previousElementSibling).borderTopColor);

@@ -166,8 +166,9 @@ def demand(db,override: tuple[str,str,dict]|None=None) -> list[PollDemand]:
                 continue
             key=canonical_author(account.author_url)
             state=override[2] if override and override[:2]==(row["id"],key) else runtime[key]
-            desired=interval(definition,config,account,state.get("rate_per_day"))
-            maximum=desired if account.poll_interval_seconds is not None else interval_bounds(config,account)[1]
+            desired=interval(definition,config,account,state)
+            # The longer batching ceilings must never stretch a High author.
+            maximum=desired if account.priority or account.poll_interval_seconds is not None else interval_bounds(config,account)[1]
             result.append(PollDemand(row["id"],key,account.tier,desired,maximum,state.get("requests_per_poll",1)))
     return result
 
@@ -220,7 +221,7 @@ def allocated_interval(db,now: datetime,definition: ScheduleDefinition,config: T
     rows=demand(db,(definition.id,key,state))
     plan=allocation(rows,regular_budget(db,now,provider_pacing(db)))
     return next((seconds for row,seconds in plan.items() if (row.instance_id,row.author)==(definition.id,key)),
-                interval(definition,config,account,state.get("rate_per_day")))
+                interval(definition,config,account,state))
 
 
 def provider_capacity(db,now: datetime) -> dict:

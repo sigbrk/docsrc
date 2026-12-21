@@ -1,6 +1,7 @@
 """Recurring public author timelines, scoped by the existing scheduler."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime
 import time
 from typing import Literal
@@ -26,6 +27,12 @@ DEFAULT_BACKOFF_INITIAL_SECONDS = 30
 DEFAULT_BACKOFF_MAX_SECONDS = 300
 PollTier = Literal["high", "standard", "low"]
 POLL_TIERS = ("high", "standard", "low")
+
+
+@dataclass(frozen=True)
+class TwitterPage(PollResult):
+    usable: int
+    capacity_sample: int | None
 
 
 class TwitterAccount(SourceMetadata):
@@ -74,11 +81,13 @@ class TwitterSettings(Config):
     adaptive_polling: bool = True
     default_media: Literal["none","images","videos","all"] = "images"
     min_interval_seconds: int = Field(default=900,ge=300,le=604800)
-    max_interval_seconds: int = Field(default=5400,ge=300,le=604800)
+    max_interval_seconds: int = Field(default=14400,ge=300,le=604800)
+    target_page_percent: int = Field(default=40,ge=1,le=100,strict=True)
     priority_interval_seconds: int = Field(default=DEFAULT_PRIORITY_INTERVAL_SECONDS,ge=300,le=3600)
     priority_author_limit: int = Field(default=DEFAULT_PRIORITY_AUTHOR_LIMIT,ge=0,le=20)
     low_min_interval_seconds: int = Field(default=3600,ge=300,le=604800)
-    low_max_interval_seconds: int = Field(default=10800,ge=300,le=604800)
+    low_max_interval_seconds: int = Field(default=43200,ge=300,le=604800)
+    low_target_page_percent: int = Field(default=70,ge=1,le=100,strict=True)
     page_gap_seconds: int = Field(default=DEFAULT_PAGE_GAP_SECONDS,ge=10,le=300)
     backoff_initial_seconds: int = Field(default=DEFAULT_BACKOFF_INITIAL_SECONDS,ge=15,le=300)
     backoff_max_seconds: int = Field(default=DEFAULT_BACKOFF_MAX_SECONDS,ge=60,le=1800)
@@ -150,8 +159,9 @@ class TwitterConnector:
         if pages>=MAX_SCAN_PAGES:
             raise PollBudgetExceeded("timeline scan safety ceiling reached before the window boundary")
         account=config.accounts[0]
+        requested=min(config.page_size,context.limits.items)
         page=fetch_page(account.author_url,begin=begin,end=context.end,
-            count=min(config.page_size,context.limits.items),cursor=current,
+            count=requested,cursor=current,
             include_replies=account.include_replies,include_thread=account.include_thread,media=account.media or config.default_media,
             image_max_bytes=account.image_max_bytes,video_max_bytes=account.video_max_bytes,caption_language=account.caption_language,
             get=context.fetch,max_page_bytes=min(MAX_PAGE_BYTES,context.limits.bytes),
@@ -178,7 +188,11 @@ class TwitterConnector:
         # One old post/page is not a boundary. Two consecutive wholly older
         # pages provide a conservative stopping heuristic, not completeness.
         older=older+1 if page.all_before_window else 0
+        # Sparse terminal pages and older continuation pages are not evidence
+        # of a smaller first page. FxTwitter may also exceed the count hint.
+        sample=page.usable if current is None and page.usable and (
+            page.next_cursor is not None or page.scanned>=requested) else None
         if page.next_cursor is not None and older<OLDER_PAGE_BOUNDARY:
             next_cursor={**state,"pages":pages,"cursor":page.next_cursor,"seen":history,"older_pages":older}
-            return PollResult(discoveries,next_cursor,"continuation")
-        return PollResult(discoveries,reset,"provider_window")
+            return TwitterPage(discoveries,next_cursor,"continuation",page.usable,sample)
+        return TwitterPage(discoveries,reset,"provider_window",page.usable,sample)

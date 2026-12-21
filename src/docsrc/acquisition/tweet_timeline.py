@@ -308,6 +308,8 @@ class TimelinePage:
     skipped_outside_window: int
     page_digest: str
     all_before_window: bool = False
+    # Distinct eligible focal statuses, including those outside the time window.
+    usable: int = 0
     # Provider order is not guaranteed (e.g. pinned posts), so do not claim
     # complete history or stop solely because an old date appeared.
 
@@ -400,6 +402,7 @@ def fetch_page(author_url: str, *, begin: datetime, end: datetime,
     dates=[]
     page_nodes={}
     page_revisions={}
+    usable=set()
     for raw_node in results:
         if not isinstance(raw_node,dict):
             raise ProviderResponseError("invalid timeline result")
@@ -438,6 +441,8 @@ def fetch_page(author_url: str, *, begin: datetime, end: datetime,
         if normalize_twitter_author_key(author["screen_name"])!=handle:
             other+=1
             continue
+        if include_replies or not any(LiveTweetFetcher.parent(node)):
+            usable.add(sid)
         if not begin<=published<end:
             outside+=1
             continue
@@ -482,7 +487,7 @@ def fetch_page(author_url: str, *, begin: datetime, end: datetime,
         request=replace(item.request,observation_assets=(*item.request.observation_assets,asset))
         entries[index]=replace(item,request=request)
     page=TimelinePage(tuple(entries),bottom,len(results),other,outside,page_digest,
-                      bool(dates) and all(date<begin for date in dates))
+                      bool(dates) and all(date<begin for date in dates),len(usable))
     if bottom is not None and bottom==cursor:
         return page.finish_at_repeated_cursor()
     return page

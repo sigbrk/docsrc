@@ -3420,12 +3420,29 @@ function timelineReliability(parent,data){
   if(data.baseline_requests>=100)
     append(summary,"span"," · "+percent(data.baseline_ok,data.baseline_requests)+" previous 7 days");
   title.title="Timeline requests only. Comparison needs 30 recent requests and 100 from the preceding seven days.";
-  if(!data.requests)return;
+  if(!data.requests&&!data.efficiency&&!data.baseline_days)return;
   const counts=[plural(data.requests,"timeline request"),formatNumber(data.ok)+" OK"];
+  if(data.baseline_days)counts.splice(1,0,formatNumber(Math.round(data.baseline_requests*10/data.baseline_days)/10)+
+    "/day over the previous "+plural(data.baseline_days,"day"));
   if(data.http_404)counts.push(formatNumber(data.http_404)+" HTTP 404");
   if(data.http_500)counts.push(formatNumber(data.http_500)+" HTTP 500");
   if(data.other)counts.push(plural(data.other,"other failure"));
   quietText(section,counts.join(" · "));
+  const e=data.efficiency;
+  if(!e)return;
+  const yieldStats=[];
+  if(e.pages)yieldStats.push((e.new_posts/e.pages).toFixed(2)+" new posts per successful page");
+  if(e.usable)yieldStats.push(percent(e.new_posts,e.usable)+" page utilization");
+  if(e.windows)yieldStats.push(percent(e.empty,e.windows)+" empty windows");
+  if(yieldStats.length)quietText(section,yieldStats.join(" · ")).title=
+    "New posts divided by usable posts across validated pages, including older pages. Empty windows finished without any new posts. Failed polls stay open.";
+  const failures=[];
+  for(const [key,label] of [["first","First page"],["continuation","Continuation"]]){
+    if(e[key])failures.push(label+" "+percent(e[key+"_failed"],e[key])+" failed ("+
+      formatNumber(e[key+"_failed"])+"/"+formatNumber(e[key])+")");
+  }
+  if(failures.length)quietText(section,failures.join(" · ")).title=
+    "Timeline request failures including retries. Reply, thread and archive requests are excluded.";
 }
 function connectorActivity(parent,activity,generation,focusedStamp=null,lastError=null,kind=null,sources=[]){
   if(!activity||!Array.isArray(activity.buckets)||activity.buckets.length!==24)return;
@@ -4899,6 +4916,11 @@ function renderConnectorsContent(items,force=false){
         const context=[(author.initial_mode==="backfill"?"Backfill "+author.backfill_days+" days":humanLabel(author.initial_mode)),
           "Every "+Math.round(author.interval_seconds/60*10)/10+" min"];
         if(author.rate_per_day!=null)context.push(Math.round(author.rate_per_day*10)/10+" posts/day");
+        if(author.batching){
+          const b=author.batching;
+          context.push("Batch target ≈"+formatNumber(Math.round(b.target_posts*10)/10)+" posts"+
+            (b.learned?" ("+formatNumber(Math.round(b.capacity*10)/10)+" usable/page)":""));
+        }
         const source=definition.settings.accounts.find(x=>x.author_url===author.author_url);
         if(source){
           renderAuthorOrigin(a,source.discovery_context,item.generation+":"+author.author_url);
@@ -5721,6 +5743,8 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
     if(!focused)quietText(panel,"One Twitter watch list per collection. Authors are scheduled independently and discovery requests share installation-wide pacing.");
     const adaptive=control(panel,"Adaptive polling",values.adaptive_polling??true,{type:"checkbox"});
     const numericFields=[];
+    help(adaptive,"Learn posting rates, active hours and bursts. Turning this off uses the maximum interval for Standard and Low. High and fixed intervals keep their own targets.");
+    if(!focused)quietText(panel,"Standard and Low aim to collect a batch of new posts within the selected intervals. High and fixed intervals skip batching. Recommended maximums are 4 hours for Standard and 12 hours for Low.");
     function timing(key,label,scale,description){
       const spec=twitterSettingSpec(key);
       const input=control(panel,label,twitterSetting(values,key)/scale,
@@ -5748,6 +5772,16 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
     }
     const lowMinimum=lowTiming("low_min_interval_seconds","Low tier minimum poll interval");
     const lowMaximum=lowTiming("low_max_interval_seconds","Low tier maximum poll interval");
+    for(const [key,label] of [["target_page_percent","Standard page target"],["low_target_page_percent","Low page target"]]){
+      const slider=choiceSlider(panel,label,[1,5,...Array.from({length:10},(_,i)=>(i+1)*10)],
+        twitterSetting(values,key),v=>v+"%");
+      help(slider.input,"Target this share of a typical usable page in new posts. Smaller batches give faster updates. The maximum interval still applies.");
+      numericFields.push({key,...slider});
+    }
+    const pageSize=choiceSlider(panel,"Requested timeline page size",[1,5,10,20,30,40,50,75,100],
+      twitterSetting(values,"page_size"),formatNumber);
+    help(pageSize.input,"FxTwitter may return a different count. Until the first capacity sample, batching uses the requested size within the poll item budget. This hint also applies to archive pages.");
+    numericFields.push({key:"page_size",...pageSize});
     const shared="All configured X connectors on this installation use the most conservative setting. ";
     timing("page_gap_seconds","Minimum gap between polls (seconds)",1,shared+
       "Longer spacing reduces provider request pressure and available page slots.");
@@ -5888,7 +5922,7 @@ function providerSettings(panel,kind,values,{editing=false,definition={},authorS
         values.accounts.map(a=>a.author_url===authorMode?accounts[0]:a)};
       if(accounts.filter(a=>xPollTier(a)==="high").length>readLimit())throw Error("Move authors out of the High tier before saving a lower limit.");
       return {adaptive_polling:adaptive.checked,...Object.fromEntries(numericFields.map(x=>[x.key,x.read()])),
-        default_media:defaultMedia.value,page_size:values.page_size??20,accounts};
+        default_media:defaultMedia.value,accounts};
     };
   }
   quietText(panel,"This provider has no dashboard editor.");

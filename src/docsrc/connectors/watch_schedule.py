@@ -8,6 +8,7 @@ from docsrc.acquisition.tweet_timeline import canonical_author
 from .base import ScheduleDefinition
 from .reddit import RedditAccount, RedditSettings, account_url
 from .twitter import POLL_TIERS, TwitterAccount, TwitterSettings
+from . import twitter_activity
 from .youtube import YouTubeChannel, YouTubeSettings, channel_key
 
 from .rss import FEED_KINDS, RSSFeed, RSSSettings, feed_endpoint
@@ -72,8 +73,23 @@ def interval_bounds(config: WatchSettings, account: WatchAccount) -> tuple[int,i
     return config.min_interval_seconds,config.max_interval_seconds
 
 
+def batching(config: WatchSettings,account: WatchAccount) -> bool:
+    return (isinstance(config,TwitterSettings) and config.adaptive_polling
+            and not account.priority and account.poll_interval_seconds is None)
+
+
+def next_due(config: WatchSettings,account: WatchAccount,seconds: int,
+             cutoff: datetime,finished: datetime,gap: int) -> str:
+    period=timedelta(seconds=seconds)
+    if batching(config,account):
+        # Posts can accumulate while pagination or a retry is in progress.
+        # The forecast starts at the covered cutoff, not the final page time.
+        return stamp(max(cutoff+period,finished+timedelta(seconds=gap)))
+    return stamp(finished+(timedelta(seconds=gap) if cutoff<finished-period else period))
+
+
 def interval(definition: ScheduleDefinition,config: WatchSettings,account: WatchAccount,
-             rate: float|None) -> int:
+             state: dict) -> int:
     if account.poll_interval_seconds is not None:
         return account.poll_interval_seconds
     if isinstance(config, (RSSSettings, RedditSettings)):
@@ -83,9 +99,11 @@ def interval(definition: ScheduleDefinition,config: WatchSettings,account: Watch
     lo,hi=interval_bounds(config,account)
     if not config.adaptive_polling:
         return hi
+    if isinstance(config,TwitterSettings):
+        return twitter_activity.forecast(definition,config,account,state,lo,hi)
     # Target a shorter interval as observed activity rises. EWMA is based on
     # newly observed statuses in completed, non-overlapping time samples.
-    return max(lo,min(hi,round(hi/(1+max(0,rate or 0)/20))))
+    return max(lo,min(hi,round(hi/(1+max(0,state.get("rate_per_day") or 0)/20))))
 
 
 def new_state(definition: ScheduleDefinition,config: WatchSettings,account: WatchAccount,
@@ -93,7 +111,7 @@ def new_state(definition: ScheduleDefinition,config: WatchSettings,account: Watc
     return {"created_at":created,"cursor":None,"due_at":due,"window_begin":None,
             "window_end":None,"last_completed_end":None,"last_attempt":None,"last_success":None,
             "failure_count":0,"coverage":None,"error_code":None,"counts":{"page":{},"window":None},
-            "rate_per_day":None,"interval_seconds":interval(definition,config,account,None)}
+            "rate_per_day":None,"interval_seconds":interval(definition,config,account,{})}
 
 
 def initial_states(definition: ScheduleDefinition,config: WatchSettings,now: datetime) -> dict:
@@ -183,16 +201,19 @@ def update_configuration(old_definition: ScheduleDefinition,old_config: WatchSet
             raise ValueError("finish the author's open window before changing reply discovery")
         if isinstance(account, RedditAccount) and previous.content != account.content and state["window_begin"]:
             raise ValueError("finish the Reddit account’s open window before changing which items it polls")
-        old_interval=interval(old_definition,old_config,previous,state.get("rate_per_day"))
-        new_interval=interval(definition,config,account,state.get("rate_per_day"))
+        old_interval=interval(old_definition,old_config,previous,state)
+        if isinstance(config,TwitterSettings):
+            if previous.include_replies!=account.include_replies:
+                state.pop("posting",None)
+                state["rate_per_day"]=None
+                state.pop("page_capacity",None)
+            if min(old_config.page_size,old_definition.budget.items)!=min(config.page_size,definition.budget.items):
+                state.pop("page_capacity",None)
+        new_interval=interval(definition,config,account,state)
         # Do not reset capacity-allocated pacing on unrelated policy edits.
         minimum=maximum=new_interval
         tier_changed=isinstance(config,TwitterSettings) and previous.tier!=account.tier
-        if isinstance(config,TwitterSettings) and account.poll_interval_seconds is None:
-            minimum,maximum=interval_bounds(config,account)
-            if account.tier=="high":
-                minimum=new_interval
-        elif not isinstance(config,(RSSSettings,RedditSettings)) and account.poll_interval_seconds is None and not account.priority:
+        if not isinstance(config,(RSSSettings,RedditSettings)) and account.poll_interval_seconds is None and not account.priority:
             minimum,maximum=interval_bounds(config,account)
         if old_interval!=new_interval or tier_changed or previous.priority!=account.priority or not minimum<=state["interval_seconds"]<=maximum:
             state["interval_seconds"]=new_interval
@@ -201,8 +222,7 @@ def update_configuration(old_definition: ScheduleDefinition,old_config: WatchSet
             if not state["window_begin"] and not state["error_code"] and state["last_completed_end"]:
                 anchor=datetime.fromisoformat(state["last_success"] or state["last_completed_end"])
                 coverage=datetime.fromisoformat(state["last_completed_end"])
-                delay=getattr(config,"page_gap_seconds",1) if coverage<anchor-timedelta(seconds=new_interval) else new_interval
-                state["due_at"]=stamp(anchor+timedelta(seconds=delay))
+                state["due_at"]=next_due(config,account,new_interval,coverage,anchor,getattr(config,"page_gap_seconds",1))
             elif account.priority and not previous.priority and not state["window_begin"] and not state["error_code"]:
                 state["due_at"]=min(state["due_at"],stamp(now))
         result[key]=state

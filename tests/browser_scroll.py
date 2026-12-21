@@ -514,7 +514,9 @@ with sync_playwright() as pw:
     assert author_card.locator(".connector-accepted-metric strong").inner_text()=="4 / 15 (27%)"
     assert author_card.locator(".acceptance-by-type b").all_text_contents()==["3 / 5 (60%)","1 / 10 (10%)"]
     assert connector.locator(":scope > .connector-collection-metrics .connector-accepted-metric strong").inner_text()=="4 / 15 (27%)"
-    assert author_card.locator(".panel-heading button").inner_text()=="Edit"
+    assert author_card.locator(".panel-heading button.author-edit-trigger").inner_text()=="Edit"
+    assert "Batch target ≈8 posts" in author_card.locator(".connector-author-policy").inner_text()
+    assert "Batch target" not in page.locator('[data-author="https://x.com/Fixture1"] .connector-author-policy').inner_text()
     assert author_card.locator(":scope > .connector-facts dt").all_text_contents()==["Coverage","Next poll","Last successful page","Latest discovered post"]
     assert author_card.locator(":scope > .connector-facts dd").first.inner_text().endswith("4 min behind")
     assert author_card.locator(".panel-stat-section>h4").all_text_contents()==["Collection reliability","Classification decisions"]

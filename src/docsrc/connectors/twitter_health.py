@@ -1,6 +1,7 @@
 """X coverage health and bounded timeline request statistics."""
 from __future__ import annotations
 
+from collections import Counter
 from datetime import datetime
 from statistics import median
 
@@ -72,7 +73,19 @@ RECENT_HOURS=24
 HISTORY_HOURS=7*24
 
 
-def record_request(accounting: dict, now: datetime, code: str | None) -> None:
+def record_efficiency(accounting: dict, now: datetime, **values: int) -> None:
+    """Short-lived additive counters, independent of older reliability history."""
+    hour=int(now.timestamp()//3600)
+    bins=accounting.setdefault("timeline_efficiency",{})
+    for key in list(bins):
+        if not hour-RECENT_HOURS<int(key)<=hour:
+            del bins[key]
+    counts=bins.setdefault(str(hour),{})
+    for name,value in values.items():
+        counts[name]=counts.get(name,0)+value
+
+
+def record_request(accounting: dict, now: datetime, code: str | None, *, continuation: bool|None=None) -> None:
     hour=int(now.timestamp()//3600)
     bins=accounting.setdefault("timeline_requests",{})
     for key in list(bins):
@@ -80,16 +93,21 @@ def record_request(accounting: dict, now: datetime, code: str | None) -> None:
             del bins[key]
     counts=bins.setdefault(str(hour),[0,0,0,0])
     counts[{None:0,"http_404":1,"http_500":2}.get(code,3)]+=1
+    if continuation is not None:
+        kind="continuation" if continuation else "first"
+        record_efficiency(accounting,now,**{kind:1,kind+"_failed":int(code is not None)})
 
 
 def reliability(accounting: dict, now: datetime) -> dict:
     hour=int(now.timestamp()//3600)
     recent=[0]*4
     previous=[0]*4
+    days=0
     for key,counts in accounting.get("timeline_requests",{}).items():
         age=hour-int(key)
         if 0<=age<RECENT_HOURS+HISTORY_HOURS:
             totals=recent if age<RECENT_HOURS else previous
+            days=max(days,age//24)
             for index,value in enumerate(counts):
                 totals[index]+=value
     current,baseline=sum(recent),sum(previous)
@@ -98,5 +116,10 @@ def reliability(accounting: dict, now: datetime) -> dict:
         # Compare percentage points without rounding at either boundary.
         drop=100*(previous[0]*current-recent[0]*baseline)
         trend="outage" if drop>=40*baseline*current else "elevated" if drop>=15*baseline*current else "normal"
+    efficiency=Counter()
+    for key,counts in accounting.get("timeline_efficiency",{}).items():
+        if 0<=hour-int(key)<RECENT_HOURS:
+            efficiency.update(counts)
     return {"requests":current,"ok":recent[0],"http_404":recent[1],"http_500":recent[2],
+            **({"efficiency":dict(efficiency),"baseline_days":days} if efficiency else {}),
             "other":recent[3],"baseline_requests":baseline,"baseline_ok":previous[0],"trend":trend}

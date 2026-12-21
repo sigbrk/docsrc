@@ -47,11 +47,11 @@ from .reddit import RedditSettings, retry_reset_seconds
 from .registry import CONNECTORS, discovery_scope, validate
 from .live import LivePoll, LivePolls, MAX_INSTANCES
 from . import twitter_schedule as ts
-from . import twitter_health
+from . import twitter_activity, twitter_health
 from . import watch_schedule as ws
 from .youtube import caption_queue
 from .rss import receipt_key as rss_receipt_key, publication_date as rss_publication_date
-from .twitter import PollTier, TwitterSettings
+from .twitter import PollTier, TwitterPage, TwitterSettings
 from .substack import subscriber_revision
 from . import archive
 from .substack_archive import SubstackArchiveCheckpointError, reconcile_live, reconcile_article_update
@@ -698,13 +698,18 @@ class Scheduler:
                                     accounts=len(config.accounts),page=cursor.get("pages",0)+1)
                 mode,days=ws.effective_initial(model,account)
                 anchor=datetime.fromisoformat(state["last_completed_end"] or state["created_at"])
-                target=account.poll_interval_seconds or (ws.interval(model,config,account,state.get("rate_per_day"))
+                target=account.poll_interval_seconds or (ws.interval(model,config,account,state)
                     if account.priority else getattr(config,"max_interval_seconds",model.interval_seconds))
                 if definition["kind"]=="twitter" and not account.poll_interval_seconds:
                     if account.tier=="low":
                         target=config.low_max_interval_seconds
                     elif account.tier=="high":
                         target=state["interval_seconds"]
+                batching=None
+                if ws.batching(config,account):
+                    capacity,goal=twitter_activity.target(model,config,account,state)
+                    batching={"capacity":capacity,"learned":"page_capacity" in state,
+                              "target_posts":round(goal,2)}
                 late=max(0,int((now-anchor).total_seconds())-target) if account.enabled and row["enabled"] else 0
                 author_progress=progress if active and selected==key else pages.get(key)
                 author_totals=attribution.get(key,{})
@@ -730,6 +735,7 @@ class Scheduler:
                     "priority":account.priority,"monitoring_reason":reasons[key],"initial_mode":mode,"backfill_days":days,
                     "monitoring_started_at":state["created_at"],
                     **({"reply_mode":account.reply_mode,"poll_tier":account.tier,
+                        "batching":batching,
                         "timeline_success":state.get("timeline_success",state["last_success"]),
                         "intake_failures":state.get("intake_failures",0)} if definition["kind"]=="twitter" else
                        {"channel_id":account.channel_id,"gap_detected":cursor.get("gap_detected",False),
@@ -1447,6 +1453,9 @@ class Scheduler:
         policies={}
         activity=0
         activity_start=None
+        fresh=set()
+        hours=Counter()
+        recent=0
         if lease.author_key is not None:
             state=_poll_counts(self._row(lease.instance_id)["counts"])["author_schedule"][lease.author_key]
             account=ws.settings(lease.definition).accounts[0]
@@ -1474,11 +1483,19 @@ class Scheduler:
                                         (item.post_type,lease.instance_id,key))
                 replayed+=1
                 continue
+            first_seen=isinstance(result,TwitterPage) and item.provider_item_id not in fresh
+            if first_seen:
+                fresh.add(item.provider_item_id)
             if activity_start is not None and item.metadata.published_at:
                 date=(rss_publication_date(item.metadata.published_at) if lease.definition.kind in ws.FEED_KINDS
                       else datetime.fromisoformat(item.metadata.published_at))
                 if date is not None and date.utcoffset() is not None and activity_start<=date<lease.end:
-                    activity+=1
+                    if not isinstance(result,TwitterPage):
+                        activity+=1
+                    elif first_seen:
+                        activity+=1
+                        hours[str(date.astimezone(timezone.utc).hour)]+=1
+                        recent+=int(date>=lease.end-timedelta(hours=1))
             admission=item.admission if item.change=="upsert" else AdmissionPolicy.STAGE
             policy=item.resolved_policy or classification_config.defaults.resolve(legacy_override(admission))
             if item.change!="upsert":
@@ -1540,6 +1557,9 @@ class Scheduler:
               "policies":policies}
         if lease.author_key is not None:
             plan.update(author=lease.author_key,activity=activity)
+        if isinstance(result,TwitterPage):
+            plan["twitter_sample"]={"capacity":result.capacity_sample,"hours":dict(hours),
+                                    "recent":recent,"new":len(fresh)}
         encoded=_json(plan)
         if size>MAX_BATCH_BYTES or len(encoded.encode())>8*1024*1024:
             raise BudgetExceeded("connector prepared batch exceeds budget")
@@ -1578,6 +1598,9 @@ class Scheduler:
                 discovery["latest_published_at"]=max(discovery.get("latest_published_at") or latest,latest)
             if entries:
                 discovery["last_new_at"]=_stamp(self.clock())
+            if isinstance(result,TwitterPage):
+                twitter_health.record_efficiency(accounting,self.clock(),pages=1,new_posts=len(fresh),
+                                                 usable=result.usable)
             self.db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",(_json(accounting),lease.instance_id))
             self.db.execute("UPDATE connector_batches SET state='ready' WHERE work_id=? AND state='writing'",
                             (work_id,))
@@ -1794,6 +1817,8 @@ class Scheduler:
             window["pages"]+=1
             if lease.author_key is not None:
                 window["activity_count"]=window.get("activity_count",0)+plan.get("activity",0)
+            if "twitter_sample" in plan:
+                twitter_activity.settle_page(window,plan["twitter_sample"])
             accumulated=Counter(window["counts"])
             accumulated.update(counts)
             window["counts"]=dict(accumulated)
@@ -1826,15 +1851,22 @@ class Scheduler:
         state=accounts[lease.author_key]
         account=next(a for a in config.accounts if ws.member_key(a)==lease.author_key)
         if completed:
-            seconds=(lease.end-ws.activity_start(lease.definition,account,state)).total_seconds()
-            if seconds>0:
+            start=ws.activity_start(lease.definition,account,state)
+            seconds=(lease.end-start).total_seconds()
+            if definition.kind=="twitter":
+                window=root["window"]
+                twitter_activity.learn(state,window,start,lease.end)
+                state["last_completed_end"]=row["last_completed_end"]
+                if "new_posts" in window:
+                    twitter_health.record_efficiency(root,self.clock(),windows=1,empty=int(not window["new_posts"]))
+            elif seconds>0:
                 state["rate_per_day"]=ws.update_rate(state.get("rate_per_day"),root["window"].get("activity_count",0),seconds)
             if (definition.kind=="twitter" and not root["window"].get("initial_backfill")
                     and (attempts:=root["window"].get("request_attempts"))):
                 previous=state.get("requests_per_poll",attempts)
                 state["requests_per_poll"]=0.75*previous+0.25*attempts
             state["interval_seconds"]=(ts.allocated_interval(self.db,self.clock(),definition,config,account,state)
-                if definition.kind=="twitter" else ws.interval(definition,config,account,state.get("rate_per_day")))
+                if definition.kind=="twitter" else ws.interval(definition,config,account,state))
         if definition.kind=="twitter":
             # On upgrade, preserve the last known page time before a local
             # retained-batch replay can replace the ordinary success timestamp.
@@ -1849,8 +1881,8 @@ class Scheduler:
         else:
             state.pop("last_poll_error",None)
         if completed:
-            state["due_at"]=_stamp(self.clock()+timedelta(seconds=(ts.provider_pacing(self.db).page_gap_seconds if definition.kind=="twitter" else getattr(config,"page_gap_seconds",1)) if
-                lease.end<self.clock()-timedelta(seconds=state["interval_seconds"]) else state["interval_seconds"]))
+            gap=ts.provider_pacing(self.db).page_gap_seconds if definition.kind=="twitter" else getattr(config,"page_gap_seconds",1)
+            state["due_at"]=ws.next_due(config,account,state["interval_seconds"],lease.end,self.clock(),gap)
         if provider_pause:
             root["provider_pause_until"]=max(provider_pause,root.get("provider_pause_until") or provider_pause)
         pending=self._pending_sources(lease.instance_id)
@@ -1924,7 +1956,8 @@ class Scheduler:
                         pause=_stamp(now+timedelta(seconds=delay))
                         root["provider_pause_until"]=max(pause,root.get("provider_pause_until") or pause)
                     if lease.definition.kind=="twitter" and urlsplit(url).path.endswith("/statuses"):
-                        twitter_health.record_request(root,now,diagnostic["code"] if diagnostic else None)
+                        twitter_health.record_request(root,now,diagnostic["code"] if diagnostic else None,
+                            continuation=bool(lease.cursor and lease.cursor.get("cursor")))
                     _record_activity(root,now,ok=int(error is None),failed=int(error is not None),
                                      error=diagnostic,elapsed_ms=elapsed_ms)
                     self.db.execute("UPDATE connector_runtime SET counts=? WHERE instance_id=?",(_json(root),lease.instance_id))
