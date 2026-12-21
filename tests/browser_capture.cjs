@@ -1214,8 +1214,14 @@ async function assertArchiveHttpInspector(page,publication){
     await waitUntil(()=>foundChannel.getByRole("button",{name:"Edit",exact:true}).evaluate(el=>document.activeElement===el),"finder focuses matched channel");
     assert.equal(await sourceFinder.inputValue(),"");
     assert.equal(await finderMatches.isHidden(),true);
-    assert.ok(await foundChannel.evaluate(el=>el.getBoundingClientRect().top>=document.querySelector("#connector-navigation").getBoundingClientRect().bottom-2),
-      "Source navigation must not scroll the card behind the sticky finder");
+    const inspector=page.getByRole("dialog",{name:"Source details",exact:true});
+    const dismissInspector=async()=>{
+      await inspector.waitFor();
+      await page.keyboard.press("Escape");
+      await inspector.waitFor({state:"detached"});
+    };
+    assert.ok(await foundChannel.evaluate(el=>el.closest("dialog")?.open),"Finder opens the source over the current provider view");
+    await dismissInspector();
     await overviewTab.click();
     await page.locator("#connector-collection-status").waitFor();
     assert.equal(await ytConnector.isHidden(),true);
@@ -1333,11 +1339,12 @@ async function assertArchiveHttpInspector(page,publication){
     await firstChannel.getByRole("button",{name:"Pause channel",exact:true}).click();
     await firstChannel.getByRole("button",{name:"Resume channel",exact:true}).waitFor();
     assert.equal(await youtubeTab.getAttribute("aria-selected"),"true","Source settings selects its connector tab");
-    const pausedChannels=ytConnector.locator(".paused-authors");
+    await dismissInspector();
     await sourceFinder.fill(channelIds[0]);
     await finderMatches.getByRole("option",{name:/@Fixture1/}).click();
-    assert.equal(await pausedChannels.isVisible(),true,"Finder opens the paused channel");
+    await inspector.getByRole("button",{name:"Resume channel",exact:true}).waitFor();
     await firstChannel.waitFor();
+    await dismissInspector();
     const beforeShared=ytConfig().definition.settings.channels;
     await ytConnector.getByRole("button",{name:"Connector settings",exact:true}).click();
     const sharedEditor=ytConnector.locator(":scope > .connector-header-card > .connector-inline-editor");
@@ -1778,7 +1785,12 @@ async function assertArchiveHttpInspector(page,publication){
     await renameCategory.press("Enter");
     await renameCategory.waitFor({state:"detached"});
     assert.equal(await sourcePage.locator(".source-category-name").filter({hasText:"Global Macro"}).count(),1);
-    await sourcePage.getByLabel("Category",{exact:true}).selectOption("tag:global macro");
+    await sourcePage.locator('[data-directory="table"]').click();
+    const categoryCell=sourcePage.locator(".directory-table tr").filter({hasText:"Fixture analyst"}).locator(".source-categories");
+    assert.equal(await categoryCell.getByRole("button").count(),2);
+    await categoryCell.getByRole("button",{name:"Global Macro",exact:true}).click();
+    assert.equal(await sourcePage.getByLabel("Category",{exact:true}).inputValue(),"tag:global macro");
+    await sourcePage.locator(".source-category-name").filter({hasText:"Global Macro"}).waitFor();
     const selectedSource=sourceCard("Fixture analyst");
     await selectedSource.getByRole("button",{name:"Crypto",exact:true}).click();
     assert.equal(await sourcePage.getByLabel("Category",{exact:true}).inputValue(),"tag:crypto");
@@ -1845,6 +1857,7 @@ async function assertArchiveHttpInspector(page,publication){
     await finderMatches.getByRole("option").filter({hasText:"X / Twitter"}).waitFor();
     assert.equal(await finderMatches.getByRole("option").count(),2);
     await finderMatches.getByRole("option").filter({hasText:"X / Twitter"}).click();
+    await dismissInspector();
     assert.equal(await twitterTab.getAttribute("aria-selected"),"true");
     assert.equal(await twitterCard.isVisible(),true);
     assert.equal(await rssCard.isHidden(),true);
@@ -1904,6 +1917,7 @@ async function assertArchiveHttpInspector(page,publication){
     // Finder remains available from the collection-only overview.
     await sourceFinder.fill("Alt Fixture");
     await finderMatches.getByRole("option").filter({hasText:"X / Twitter"}).click();
+    await dismissInspector();
     assert.equal(await page.locator("#connector-overview").isHidden(),true);
     assert.equal(await rssCard.isHidden(),true);
     await assertConnectorPanels(twitterCard);
@@ -2561,6 +2575,7 @@ async function assertArchiveHttpInspector(page,publication){
       await liveEditor.getByRole("heading",{name:"Edit @Fixture",exact:true}).waitFor();
       await liveEditor.getByRole("button",{name:"Cancel",exact:true}).click();
       await liveEditor.waitFor({state:"detached"});
+      await dismissInspector();
       assert.ok((await livePoll.textContent()).includes("GET api.fxtwitter.com"));
       assert.equal(await networkStatus.getByRole("progressbar").count(),0);
       const scheduledNotice=page.locator("#operation-notices .operation-notice > div > strong").filter({hasText:/^X \/ Twitter polling$/});

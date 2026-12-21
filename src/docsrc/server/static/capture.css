@@ -397,9 +397,7 @@ button.connector-error-control[data-tone=neutral]{--danger:var(--muted);--danger
 #index-topics table{table-layout:fixed;min-width:590px}
 #index-topics th,#index-topics td{padding:10px 8px}
 #index-topics th{white-space:nowrap;overflow-wrap:normal}
-#index-topics th:nth-child(2){width:104px}
-#index-topics th:nth-child(3),#index-topics th:nth-child(4){width:82px}
-#index-topics th:nth-child(5){width:100px}
+#index-topics th:not(:first-child){width:106px}
 .taxonomy-topic-cell{overflow-wrap:anywhere;min-width:0}
 .taxonomy-actions button{max-width:100%;overflow-wrap:anywhere}
 #review-expand-all{white-space:nowrap}
@@ -1135,6 +1133,13 @@ select option:disabled{color:var(--muted)}
 #connector-navigation{display:flex;align-items:center;gap:8px;justify-content:space-between;flex-wrap:wrap}
 #connector-navigation .connector-finder{flex:1 1 230px;max-width:330px}
 #connector-list .connector-group{gap:12px}
+#connector-list .source-inspector{width:min(920px,calc(100% - 24px));padding:clamp(12px,2vw,20px);container:metrics / inline-size}
+#connector-list .source-inspector>.desk-label{margin:0 0 14px;line-height:36px}
+#connector-list .source-inspector>.inspector-error:empty{display:none}
+#connector-list .source-inspector>.inspector-error{position:sticky;top:0;background:var(--surface);padding:8px 44px 8px 0;color:var(--danger);z-index:1}
+#connector-list .source-inspector>.watched-author{border:0;padding:0;background:transparent;scroll-margin:0}
+#connector-list .source-inspector :focus-visible{scroll-margin-block-start:48px}
+html:has(.source-inspector[open]){overflow:hidden}
 #connector-list .connector-header-card{display:flex;align-items:center;flex-wrap:wrap;gap:8px 16px;padding:12px 14px}
 #connector-list .connector-header-card>.panel-heading{flex:1 1 300px;margin:0}
 #connector-list .connector-header-card>.connector-controls{margin:0}
@@ -1144,9 +1149,6 @@ select option:disabled{color:var(--muted)}
 #connector-list .connector-group[data-view=telemetry]>.connector-members-card,
 #connector-list .connector-group[data-view=sources] .connector-members-card:has(.monitor-table)>:is(.watched-authors,.paused-authors,[data-author-add=bottom]),
 #connector-list .connector-group:not([data-view=sources]) .monitor-table,
-#connector-list .connector-group:not([data-view=telemetry]) .connector-header-card>p.muted:not(.warning-text,.queued-change),
-#connector-list .connector-group[data-view=details]:has(.all-sources:not([hidden])) .connector-members-card>:is(.author-filter-bar,.monitored-authors-heading,[data-author-add]),
-#connector-list .connector-group[data-view=details]:has(.all-sources:not([hidden])) .paused-authors:not(:has(.watched-author:not([hidden]))),
 #source-directory-list[data-mode=table] .source-directory-group,#source-directory-list[data-mode=details] .directory-table{display:none}
 #connector-list .connector-window-summary>h5,.poll-history>h5{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap;font-size:13px;margin:0}
 #connector-list .connector-members-card{padding:14px;min-width:0}
@@ -1160,6 +1162,8 @@ select option:disabled{color:var(--muted)}
 #dashboard .desk-grid td{font-size:12px;overflow:hidden;text-overflow:ellipsis;max-width:30ch}
 #dashboard .desk-grid td button{max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--info)}
 #dashboard .desk-grid td:is(:first-child,:nth-child(2)){width:1%}
+#dashboard .directory-table td.source-categories{white-space:normal;overflow:visible}
+#dashboard .source-categories button{margin:2px;vertical-align:middle}
 #dashboard .desk-grid td:first-child input{margin:0}
 #dashboard .desk-grid :is(th,td){padding:6px 8px}
 #dashboard .poll-history section{padding-block:9px;border-top:1px solid var(--border)}

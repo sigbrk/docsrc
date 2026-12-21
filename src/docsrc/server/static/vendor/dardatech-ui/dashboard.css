@@ -500,6 +500,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:480px;overflow-y:auto
 .desk-row:hover{background:var(--sidebar)}
 .desk-row[aria-current=true]{background:color-mix(in srgb,var(--accent-soft) 64%,var(--bg));box-shadow:inset 3px 0 var(--accent)}
 .desk-row strong{font:600 15px/1.35 var(--desk-prose,system-ui);display:block}
+.desk-row[data-seen=true] strong{font-weight:400}
 .desk-row small{color:var(--muted);font-size:12px}
 .desk-row :is(strong,small){white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
 .desk-reader{background:var(--surface)}
@@ -511,8 +512,10 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:480px;overflow-y:auto
 .desk-grid tr:last-child td{border-bottom:0}
 .desk-grid th{background:var(--sidebar)}
 .desk-grid tbody tr:is(:hover,:focus-within){background:var(--surface-3)}
-.workbench .desk-grid th button{font:inherit;text-transform:inherit;letter-spacing:inherit;color:inherit;background:transparent;padding:3px 5px;min-height:28px}
-.workbench .desk-grid th[aria-sort] button{color:var(--accent)}
+:root th button.table-sort{display:inline-flex;gap:.45em;align-items:center;justify-content:inherit;text-align:inherit;font:inherit;text-transform:inherit;letter-spacing:inherit;color:inherit;background:transparent;padding:3px 5px;min-height:28px}
+:root th .table-sort span{min-width:1ch;color:var(--accent)}
+:root th .table-sort span:empty::before{content:"↕";color:var(--muted);opacity:.7}
+:root th[aria-sort] button.table-sort{color:var(--accent)}
 .desk-command{width:min(560px,94vw);max-height:80dvh;padding:14px;overscroll-behavior:contain}
 .desk-command input{width:100%}
 .desk-command [role=listbox]{margin-top:8px;overflow-y:auto;max-height:50dvh}
@@ -541,6 +544,7 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:480px;overflow-y:auto
   :root.workbench .card{padding:12px}
   :root.workbench :is(input[type=search],textarea){font-size:16px}
   .workbench .desk-rail-toggle{display:none}
+  :root th button.table-sort{min-height:44px}
   .desk-grid :is(td,th){padding:6px}
   .desk-command [role=option]{min-height:44px}
 }

@@ -39,8 +39,11 @@ def check(page):
     heading = find("#results .current-item h3").first
     expect(row).to_have_count(25)
     expect(heading).to_have_text("Entry 34")
+    expect(row.first.locator("strong")).to_have_css("font-weight", "400")
+    expect(row.nth(1).locator("strong")).to_have_css("font-weight", "600")
     press("j")
     expect(heading).to_have_text("Entry 33")
+    expect(row.nth(1).locator("strong")).to_have_css("font-weight", "400")
     press("k")
     expect(heading).to_have_text("Entry 34")
     press("x")
@@ -52,7 +55,8 @@ def check(page):
     press("Escape")
     press("/")
     expect(find("#stage-keyword")).to_be_focused()
-    page.keyboard.type("jsfu")
+    page.keyboard.type("jsfuc")
+    expect(find("#command-input")).to_be_hidden()
     expect(heading).to_have_text("Entry 34")
     press("Escape")
     find("#results .current-item footer").get_by_text("Set aside", exact=True).click()
@@ -69,7 +73,10 @@ def check(page):
     row.last.locator("button").click()
     expect(heading).to_have_text("Entry 05")
     nav("library")
-    expect(find("#library-page .desk-row")).to_have_count(6)
+    library = find("#library-page .desk-row")
+    expect(library).to_have_count(6)
+    expect(library.first.locator("strong")).to_have_css("font-weight", "400")
+    expect(library.nth(2).locator("strong")).to_have_css("font-weight", "600")
     nav("staging")
     expect(heading).to_have_text("Entry 05")
     nav("library")
@@ -92,7 +99,13 @@ def check(page):
     find("#desk-content input").fill("To index")
     find("#desk-content button.primary").click()
     nav("overview")
-    press("Control+k")
+    # Leave browser search to Firefox, including on macOS.
+    assert page.evaluate("""() => ["ctrlKey","metaKey"].every(modifier=>
+        document.body.dispatchEvent(new KeyboardEvent("keydown",
+            {key:"k",bubbles:true,cancelable:true,[modifier]:true})))""")
+    expect(find("#command-input")).to_be_hidden()
+    press("c")
+    expect(find("#command-input")).to_be_focused()
     find("#command-input").fill("To index")
     press("Enter")
     expect(find("#library-page")).to_be_visible()
@@ -102,13 +115,42 @@ def check(page):
     find("#rail").click()
     assert find(".sidebar").bounding_box()["width"] <= 62
     find("#rail").click()
+    nav("sources")
+    directory = find(".directory-table")
+    expect(directory.locator("tbody tr")).to_have_count(3)
+    original = directory.locator("tbody td:first-child").all_text_contents()
+    for title in ("Source","Priority","Platforms","Monitoring","Category"):
+        header = directory.get_by_role("columnheader",name=title,exact=True)
+        control = header.get_by_role("button")
+        control.click()
+        expect(header).to_have_attribute("aria-sort","descending")
+        if title == "Source":
+            assert directory.locator("tbody td:first-child").all_text_contents() == sorted(original,reverse=True)
+        if title == "Priority":
+            assert directory.locator("tbody td:nth-child(2)").all_text_contents() == ["High","Standard","Experimental"]
+        control.click()
+        expect(header).to_have_attribute("aria-sort","ascending")
+        control.click()
+        expect(directory.locator("th[aria-sort]")).to_have_count(0)
+        assert directory.locator("tbody td:first-child").all_text_contents() == original
     nav("connectors")
     page.get_by_role("tab",name="X / Twitter").click()
     group = find(".connector-group:visible")
     expect(group.locator(".monitor-table tbody tr")).to_have_count(3)
+    tier = group.get_by_role("columnheader",name="Tier",exact=True).get_by_role("button")
+    tiers = group.locator(".monitor-table tbody td:nth-child(4)")
+    original = tiers.all_text_contents()
+    tier.click()
+    assert tiers.all_text_contents() == ["high","standard","low"]
+    page.evaluate("renderConnectors(connectorItems,true)")
+    assert tiers.all_text_contents() == ["high","standard","low"]
+    tier.click()
+    assert tiers.all_text_contents() == ["low","standard","high"]
+    tier.click()
+    assert tiers.all_text_contents() == original
     group.locator(".monitor-table th").get_by_text("Source",exact=True).click()
     group.locator(".monitor-table th").get_by_text("Status",exact=True).click(modifiers=["Shift"])
-    expect(group.locator(".monitor-table thead")).to_contain_text("↑2")
+    expect(group.locator(".monitor-table thead")).to_contain_text("↓2")
     group.locator("tbody input").first.check()
     group.get_by_text("Pause selected",exact=True).click()
     expect(find("#status")).to_contain_text("saved")
@@ -118,7 +160,13 @@ def check(page):
     expect(find("#connector-source-options [role=option]")).to_have_count(3)
     finder.press("Enter")
     expect(group.locator(".author-filter-bar button[aria-pressed=true]")).to_contain_text("Paused")
-    group.locator('[data-provider-view="telemetry"]').click()
+    tabs = group.locator(".provider-tabs")
+    page.evaluate("window.scrollTo(0,0)")
+    top = tabs.bounding_box()["y"]
+    for name in ("telemetry","details","sources","telemetry"):
+        group.locator(f'[data-provider-view="{name}"]').click()
+        expect(group.locator(".connector-header-card p").filter(has_text="watched")).to_be_visible()
+        assert abs(tabs.bounding_box()["y"]-top) < 1
     expect(group.locator(".connector-live-polls")).to_be_visible()
     expect(group.locator(".connector-poll-status")).to_be_visible()
     expect(group.locator(".connector-collection-metrics").first).to_be_visible()
@@ -126,19 +174,76 @@ def check(page):
     page.reload()
     expect(group.locator(".connector-poll-status")).to_be_visible()
     group.locator('[data-provider-view="sources"]').click()
-    group.locator(".monitor-table tbody button").first.click()
-    expect(group.locator(".watched-author:visible")).to_have_count(1)
-    page.go_back()
+    first = group.locator(".monitor-table tbody button").first
+    panel = group.locator("dialog.source-inspector")
+    url = page.url
+    for close in ("keyboard", "button", "backdrop"):
+        first.click()
+        expect(panel).to_be_visible()
+        expect(group.locator(".watched-author:visible")).to_have_count(1)
+        assert page.url == url
+        if close == "keyboard":
+            page.set_viewport_size({"width":390,"height":620})
+            assert panel.evaluate("el=>el.scrollWidth<=el.clientWidth")
+            panel.evaluate("el=>el.scrollTop=100")
+            before = panel.evaluate("el=>el.scrollTop")
+            assert before > 0
+            page.evaluate("renderConnectors(connectorItems,true)")
+            expect(panel).to_be_visible()
+            assert panel.evaluate("el=>el.scrollTop") == before
+            press("Escape")
+        elif close == "button":
+            panel.get_by_role("button",name="Close",exact=True).click()
+        else:
+            page.mouse.click(3,3)
+        expect(panel).to_have_count(0)
+        expect(first).to_be_focused()
+        expect(group.locator(".monitor-table")).to_be_visible()
+        page.set_viewport_size({"width":1280,"height":850})
+    first.click()
+    panel.get_by_role("button",name="Edit",exact=True).click()
+    expect(panel.locator(".connector-inline-editor")).to_be_visible()
+    press("Escape")
+    expect(panel).to_have_count(0)
+    group.get_by_role("button",name=re.compile("Resume edit")).click()
+    panel.get_by_role("button",name="Cancel",exact=True).click()
+    expect(panel.locator(".connector-inline-editor")).to_have_count(0)
+    press("Escape")
+    expect(panel).to_have_count(0)
+    expect(group.locator(".resume-source")).to_have_count(0)
+    page.reload()
     expect(group.locator(".monitor-table")).to_be_visible()
+    # The taxonomy view limits rendering to 100 topics. Sort before that limit.
+    nav("index")
+    find("#index-tab-taxonomy").click()
+    expect(find("#index-topics")).to_contain_text("No matching topics")
+    page.evaluate("""() => {
+        indexTopics=Array.from({length:105},(_,i)=>({id:String(i),path:"topic "+i,
+          label:"Topic "+i,description:"Example",aliases:[],provisional:false,
+          direct_sources:i,pending_sources:105-i}));
+        renderIndexTopics();
+    }""")
+    topics = find("#index-topics")
+    expect(topics.locator("tbody tr")).to_have_count(100)
+    assigned = topics.get_by_role("button",name="Assigned",exact=True)
+    assigned.click()
+    expect(topics.locator("tbody tr").first).to_have_attribute("data-topic-id","104")
+    assert topics.locator("th").evaluate_all("cells=>cells.every(th=>th.scrollWidth<=th.clientWidth)")
+    assigned.click()
+    assigned.click()
+    expect(topics.locator("tbody tr").first).to_have_attribute("data-topic-id","0")
     nav("staging")
     page.set_viewport_size({"width":390,"height":844})
     expect(find("#staging-page")).to_have_attribute("data-reading","list")
-    row.first.locator("button").click()
+    expect(row.first.locator("strong")).to_have_css("font-weight", "400")
+    expect(row.nth(3).locator("strong")).to_have_css("font-weight", "600")
+    row.nth(3).locator("button").click()
     expect(find("#staging-page")).to_have_attribute("data-reading","focus")
     expect(find("#results .current-item footer").get_by_text("Save",exact=True)).to_be_in_viewport()
     expect(find("#dashboard-shortcuts")).to_be_hidden()
     find("#staging-page .desk-bar").get_by_text("← Back").click()
     expect(row.first).to_be_visible()
+    expect(row.nth(3).locator("strong")).to_have_css("font-weight", "400")
     assert page.evaluate("document.documentElement.scrollWidth<=innerWidth")
     assert not errors, errors
 
@@ -156,7 +261,8 @@ with tempfile.TemporaryDirectory() as tmp:
             else:
                 stage.stage(LOCAL_OWNER,command(f"stage{i}",doc))
         Scheduler(library).configure(LOCAL_OWNER,ScheduleDefinition(kind="twitter",settings={
-            "accounts":[{"author_url":f"https://x.com/Fixture{i}"} for i in range(3)]}))
+            "accounts":[{"author_url":f"https://x.com/Fixture{i}", "poll_tier":tier, "research_priority":priority}
+                        for i,(tier,priority) in enumerate([("standard","standard"),("low","experimental"),("high","high")])]}))
     service = subprocess.Popen([os.environ.get("DOCSRC_PYTHON",sys.executable),"-m","docsrc",
         "--installation",str(state),"serve","--port","0","--auth","trusted"],stdout=subprocess.DEVNULL)
     try:
@@ -166,7 +272,9 @@ with tempfile.TemporaryDirectory() as tmp:
             time.sleep(.1)
         origin = json.loads((state/"service.json").read_text())["http_origin"]
         with sync_playwright() as pw:
-            browser = pw.chromium.launch(executable_path=os.environ.get("CAPTURE_TEST_CHROMIUM"))
+            browser = (pw.firefox.launch(executable_path=os.environ["CAPTURE_TEST_FIREFOX"])
+                       if os.environ.get("CAPTURE_TEST_FIREFOX") else
+                       pw.chromium.launch(executable_path=os.environ.get("CAPTURE_TEST_CHROMIUM")))
             page = browser.new_page(viewport={"width":1280,"height":850})
             page.route("**/*",lambda route: route.continue_() if route.request.url.startswith(origin) else route.abort())
             page.goto(origin)

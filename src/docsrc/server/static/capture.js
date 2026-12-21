@@ -168,7 +168,12 @@ function report(fn) {
   return async event => {
     event.preventDefault();
     field("notice").classList.remove("error");
-    try { await fn(); } catch (error) { field("notice").classList.add("error");field("status").textContent = error.message; }
+    const alert=event.target?.closest?.(".source-inspector")?.querySelector(".inspector-error");
+    if(alert)alert.textContent="";
+    try { await fn(); } catch (error) {
+      field("notice").classList.add("error");field("status").textContent=error.message;
+      if(alert)alert.textContent=error.message;
+    }
   };
 }
 // Preserve the currently visible document/card across synchronous DOM
@@ -204,7 +209,7 @@ function preserveViewport(change,{closing=null,returnTo=null}={}){
   // Use the closest visible stable row, preferring the topmost visible
   // content to a large enclosing list. Keep alternatives when a row is removed.
   const anchors=[...page.querySelectorAll(viewportRows)].map(el=>({el,key:viewportKey(el),rect:el.getBoundingClientRect()}))
-    .filter(a=>a.key&&a.rect.height>0&&a.rect.bottom>top&&a.rect.top<window.innerHeight)
+    .filter(a=>a.key&&a.rect.height>0&&a.rect.bottom>top&&a.rect.top<window.innerHeight&&!a.el.closest("dialog"))
     .sort((a,b)=>{
       const aAbove=a.rect.top<=top,bAbove=b.rect.top<=top;
       return aAbove!==bAbove?(aAbove?-1:1):aAbove?b.rect.top-a.rect.top:a.rect.top-b.rect.top;
@@ -308,7 +313,7 @@ function syncUndoRows(){
   preserveViewport(()=>{
     for(const row of document.querySelectorAll("[data-candidate],[data-source-id],[data-undo-key]")){
       const key=row.dataset.undoKey||(row.dataset.candidate?"stage:"+row.dataset.candidate:"library:"+row.dataset.sourceId);
-      row.toggleAttribute("data-undo-pending",undoPending(key));
+      if(row.toggleAttribute("data-undo-pending",undoPending(key)))row.closest("dialog.source-inspector")?.close();
     }
   });
 }
@@ -711,14 +716,32 @@ function tableRows(parent,label,headers,rows) {
   wrap.tabIndex=0;
   wrap.setAttribute("role","region");
   wrap.setAttribute("aria-label",label);
-  const table=append(wrap,"table",""),head=append(append(table,"thead",""),"tr","");
-  headers.forEach(h=>{append(head,"th",h).scope="col";});
-  const body=append(table,"tbody","");
-  for(const row of rows){
-    const tr=append(body,"tr","");
-    row.forEach(value=>{const td=append(tr,"td","");if(value instanceof Node)td.append(value);else td.textContent=String(value??"—");});
-  }
+  dataTable(wrap,label,headers,rows);
   return wrap;
+}
+// Keep numeric and timestamp comparisons independent of presentation, including
+// localized counts, relative elapsed times and cells containing extra controls.
+const sortCell=(display,key)=>({display,key});
+const tableCount=n=>sortCell(formatNumber(n),n);
+function dataTable(parent,label,headers,rows,decorate){
+  const table=append(parent,"table",""),head=append(append(table,"thead",""),"tr","");
+  headers.forEach(h=>append(head,"th",h));
+  const body=append(table,"tbody","");
+  rows.forEach((values,i)=>{
+    const row=append(body,"tr","");
+    for(const value of values){
+      if(value&&Object.hasOwn(value,"display")){
+        append(row,"td",value.display??"—").sortKey=value.key;
+      }else append(row,"td",value??"—");
+    }
+    decorate?.(row,i);
+  });
+  desk.sortTable(table,label,{value:(row,name,index)=>{
+    const cell=row.cells[index];
+    if("sortKey" in cell)return cell.sortKey;
+    const stamp=cell.querySelector("time[datetime]");
+    return stamp?Date.parse(stamp.dateTime):cell.textContent.trim();
+  }});
 }
 function tagList(parent,tags) {
   if(!tags?.length){quietText(parent,"No tags.");return;}
@@ -1146,7 +1169,7 @@ function renderConnectorHealthTable(panel,pulse,now,openProvider){
     const totals=item.totals,n=totals.discovered||0,a=totals.accepted||0;
     const minimum=totals.unattributed?"≥":"";
     const value=document.createElement("div");append(value,"strong",minimum+formatNumber(a));quietText(value,n?minimum+Math.round(100*a/n)+"%":"—");
-    return [node,times,formatNumber(n),value];
+    return [sortCell(node,connectorProviderName(item.kind)),sortCell(times,Date.parse(success)),tableCount(n),sortCell(value,a)];
   });
   const table=tableRows(panel,"Connector activity",["Connector","Last successful page / next due","Discovered","Accepted"],rows);table.classList.add("overview-connector-table");
 }
@@ -2349,8 +2372,8 @@ function renderConnectorSchedulerContent(status,stale=false){
     else if(!q.share_percent)quietText(provider,"Historical requests paused by quota.");
     else if(!q.archive_limit)quietText(provider,"Archive allocation below one request per hour. Increase the share or hourly capacity within provider pacing limits.");
     else if(q.available_at&&Date.parse(q.available_at)>now)quietText(provider,dateStamp(q.available_at,"Next archive request after "));
-    return [provider,formatNumber(q.live_attempts),formatNumber(q.archive_attempts),allocation,
-      capacity+" combined requests per hour"];
+    return [sortCell(provider,label),tableCount(q.live_attempts),tableCount(q.archive_attempts),
+      sortCell(allocation,q.archive_limit),sortCell(capacity+" combined requests per hour",q.effective_requests_per_hour??q.requests_per_hour)];
   });
   const table=tableRows(panel,"Scheduler request counts",["Connector","Live requests this hour","Archive requests this hour","Archive allocation","Archive cutoff"],rows);
   table.classList.add("overview-connector-table","scheduler-quota-table");
@@ -4212,7 +4235,7 @@ function beginConnectorEditor(panel,launch,openLabel,closeLabel){
     throw Error("Save or cancel the open connector editor first.");
   connectorEditPanel=panel;panel.replaceChildren();
   classifierSignature="";
-  for(const control of document.querySelectorAll("#connector-list button:not([data-provider-view]),#connector-new"))control.disabled=true;
+  for(const control of document.querySelectorAll("#connector-list button:not([data-provider-view],.table-sort,.source-open,.dialog-close),#connector-new"))control.disabled=true;
   panelToggleState(launch,true,openLabel,closeLabel);launch.disabled=false;
   renderConnectorClassifier(connectorClassifier);
 }
@@ -4664,7 +4687,7 @@ function renderConnectorsContent(items,force=false){
   for(const item of items) {
     const row=groups.get(item.generation)||append(panel,"section","");
     const live=row.querySelector(":scope > .connector-live-polls");
-    for(const child of [...row.children])if(child!==live)child.remove();
+    for(const child of [...row.children])if(child!==live&&!child.matches("dialog.source-inspector[open]"))child.remove();
     row.dataset.undoKey="connector:"+item.generation;row.dataset.generation=item.generation;
     row.classList.add("connector-group");row.dataset.connectorKind=item.definition.kind;
     row.hidden=activeConnectorTab!==item.definition.kind;
@@ -5242,7 +5265,7 @@ function syncAuthorDraftControls(){
       const noun=control.dataset.memberNoun||"author";
       panelToggleState(control,expanded,adding?"Add "+noun:"Edit",adding?"Close add "+noun:"Close editor");
       control.disabled=expanded?authorSaveBusy===key:control.dataset.unavailable==="true";
-    }else if(authorDrafts.size&&!control.closest(".connector-inline-editor,.provider-tabs"))control.disabled=true;
+    }else if(authorDrafts.size&&!control.closest(".connector-inline-editor,.provider-tabs,.source-open,.dialog-close,.table-sort"))control.disabled=true;
   }
   syncPollingTierControls(field("connector-list"),connectorItems);
   updateConnectorCreate();
@@ -6668,7 +6691,7 @@ function focusConnectorSource(target,{openEditor=false}={}){
     if(edit.disabled)throw Error("Finish the open connector edit before opening these settings.");
     edit.click();
   }
-  (watchMember?row:row.querySelector(".connector-header-card")||row).scrollIntoView({block:"start",behavior:"auto"});
+  if(!watchMember)(row.querySelector(".connector-header-card")||row).scrollIntoView({block:"start",behavior:"auto"});
   if(feedAuthor&&edit){
     const author=[...row.querySelectorAll('.provider-row input[aria-label="Author"]')].find(
       input=>input.value.toLowerCase()===target.author_key.toLowerCase());
@@ -7546,7 +7569,7 @@ async function loadStageCard(card){
         ["File",input.file?.name],["File size",input.file?.size==null?null:formatBytes(input.file.size)]]);
       if(input.tags?.length)tagList(metadata,input.tags);
       if(input.evidence?.length){
-        tableRows(metadata,"Capture evidence",["Evidence","Role","Size"],input.evidence.map(a=>[a.name,a.role,a.size==null?"—":formatBytes(a.size)]));
+        tableRows(metadata,"Capture evidence",["Evidence","Role","Size"],input.evidence.map(a=>[a.name,a.role,a.size==null?"—":sortCell(formatBytes(a.size),a.size)]));
         if(item.tweet_preview){
           const links=append(metadata,"div","");links.className="stage-artifacts";
           for(const asset of input.evidence)link(links,"Download "+asset.name,base+"/artifact?"+
@@ -9121,13 +9144,10 @@ document.addEventListener("pointerdown",event=>{
   }
 });
 const countOf=n=>Number(n||0).toLocaleString();
-function indexTable(panel,headers,rows) {
+function indexTable(panel,headers,rows,decorate) {
   panel.replaceChildren();
   if(!rows.length){append(panel,"p","No entries.");return;}
-  const table=append(panel,"table",""),head=append(append(table,"thead",""),"tr","");
-  for(const label of headers)append(head,"th",label).scope="col";
-  const body=append(table,"tbody","");
-  for(const row of rows){const tr=append(body,"tr","");for(const value of row)append(tr,"td",value??"—");}
+  dataTable(panel,panel.id||headers.join("|"),headers,rows,decorate);
 }
 let indexInheritedScope=null,indexConfigCollection=null;
 const indexIntervalUnits=[86400,3600,60,1];
@@ -9303,11 +9323,10 @@ async function openReindexHistory(jobId){
 function renderJobTable(panel,jobs){
   const headers=["Kind","Model","State","Started","Elapsed","Indexed","Docs/min","Input / output","Error details"];
   const rows=jobs.map(j=>[j.reindex_count?"Reindex":j.section_mode==="section"?"Section":j.section_mode==="final"?"Final synthesis":humanLabel(j.kind),j.model,j.state,dateStamp(j.created_at),
-    elapsedLabel(j.elapsed_seconds),j.kind==="classify"&&j.state==="succeeded"?formatNumber(j.indexed_count):"—",
-    rateLabel(j.documents_per_minute),
-    (j.input_tokens==null?"—":formatNumber(j.input_tokens))+" / "+(j.output_tokens==null?"—":formatNumber(j.output_tokens)),"—"]);
-  indexTable(panel,headers,rows);
-  panel.querySelectorAll("tbody tr").forEach((row,i)=>{
+    sortCell(elapsedLabel(j.elapsed_seconds),j.elapsed_seconds),j.kind==="classify"&&j.state==="succeeded"?tableCount(j.indexed_count):"—",
+    sortCell(rateLabel(j.documents_per_minute),j.documents_per_minute),
+    sortCell((j.input_tokens==null?"—":formatNumber(j.input_tokens))+" / "+(j.output_tokens==null?"—":formatNumber(j.output_tokens)),j.input_tokens),"—"]);
+  indexTable(panel,headers,rows,(row,i)=>{
     const job=jobs[i],cell=row.lastElementChild;
     const stateCell=row.children[2];stateCell.replaceChildren();badge(stateCell,job.state);
     if(job.error_code){cell.replaceChildren();renderJobFailure(cell,job);}
@@ -9328,8 +9347,8 @@ function renderRecentThroughput(s){
     quietText(panel,"Successful classification batches among the 20 most recent jobs · section-only work contributes time, not documents.");
     const table=append(panel,"div","");table.className="table-scroll";
     indexTable(table,["Model","Batches","Indexed","Batch time","Mean batch","Docs/min"],
-      stats.map(m=>[m.model,formatNumber(m.batches),formatNumber(m.indexed),elapsedLabel(m.elapsed_seconds),
-        elapsedLabel(m.average_batch_seconds),rateLabel(m.documents_per_minute)]));
+      stats.map(m=>[m.model,tableCount(m.batches),tableCount(m.indexed),sortCell(elapsedLabel(m.elapsed_seconds),m.elapsed_seconds),
+        sortCell(elapsedLabel(m.average_batch_seconds),m.average_batch_seconds),sortCell(rateLabel(m.documents_per_minute),m.documents_per_minute)]));
   }
   if(contract.length){
     const section=append(panel,"section","");if(stats.length)section.className="index-flat-section";
@@ -9337,8 +9356,8 @@ function renderRecentThroughput(s){
     quietText(section,"Protocol-valid vs invalid responses in the same job window. The rate excludes other failures and does not measure semantic quality.");
     const table=append(section,"div","");table.className="table-scroll";
     indexTable(table,["Model","Validated","Invalid response","Other failures","Valid %"],
-      contract.map(m=>[m.model,formatNumber(m.validated),formatNumber(m.invalid),formatNumber(m.other_failed),
-        m.validation_percent==null?"—":rateLabel(m.validation_percent)+"%"]));
+      contract.map(m=>[m.model,tableCount(m.validated),tableCount(m.invalid),tableCount(m.other_failed),
+        m.validation_percent==null?"—":sortCell(rateLabel(m.validation_percent)+"%",m.validation_percent)]));
   }
 }
 function withIndexFocus(change){
@@ -9423,7 +9442,7 @@ function renderManualRunContent(s){
       quietText(panel,"Blocked documents retain their previous classification.");
       const details=collapsible(panel,"Blocked selected versions ("+run.oversized.length+")");
       tableRows(details,"Blocked selected versions",["Version","Reason","Estimated tokens"],run.oversized.map(item=>[
-        item.version_id,humanLabel(item.reason),formatNumber(item.estimated_tokens)]));
+        item.version_id,humanLabel(item.reason),tableCount(item.estimated_tokens)]));
     }
   }else quietText(panel,s.running_job?"A semantic job is running.":"No manual run in progress.");
   const batchId=s.running_job?.id||run?.last_job_id;
@@ -9627,8 +9646,7 @@ async function authorCoverage(offset=0) {
   const data=await call(indexEndpoint("authors")+"?limit=50&offset="+offset);
   const panel=field("index-author-coverage");
   indexTable(panel,["Author","Indexed / total","Unindexed","Failed unindexed","Stale notes"],
-    data.items.map(a=>[a.display,a.indexed+" / "+a.sources,a.unindexed,a.failed_unindexed,a.stale_projections]));
-  panel.querySelectorAll("tbody tr").forEach((row,i)=>{
+    data.items.map(a=>[a.display,a.indexed+" / "+a.sources,a.unindexed,a.failed_unindexed,a.stale_projections]),(row,i)=>{
     const cell=row.firstElementChild,author=data.items[i];cell.replaceChildren();
     button(cell,author.display,()=>{
       const authors=linesOf("index-authors");
@@ -9733,7 +9751,13 @@ function renderIndexTopics() {
   const table=append(panel,"table",""),head=append(append(table,"thead",""),"tr","");
   for(const name of ["Topic","Status","Assigned","Pending","Actions"])append(head,"th",name).scope="col";
   const body=append(table,"tbody","");
-  for(const topic of topics.slice(0,100)){
+  const keys={Topic:t=>t.path,Status:t=>t.provisional?"proposed":"approved",Assigned:t=>t.direct_sources,
+    Pending:t=>t.pending_sources,Actions:t=>t.provisional?"Approve":"Research"};
+  desk.sortTable(table,panel.id,{rows:topics,value:(topic,name)=>keys[name](topic),render:ordered=>{
+    body.replaceChildren();
+    for(const topic of ordered.slice(0,100))renderTopic(topic);
+  }});
+  function renderTopic(topic){
     const row=append(body,"tr","");row.dataset.topicId=topic.id;
     const pathCell=append(row,"td","");pathCell.className="taxonomy-topic-cell";
     button(pathCell,topic.path,()=>openTaxonomyEditor(topic),"tag-edit-link").setAttribute("aria-label","Edit topic "+topic.path);
@@ -10859,7 +10883,7 @@ connectorFinder.onkeydown=event=>{
         selectConnectorTab(provider,{navigate:false});
         for(const item of connectorItems.filter(i=>i.definition.kind===provider)){
           connectorSourceFilters.set(item.generation,status||"all");
-          Object.assign(desk.providerState(item),{mode:"sources",detail:null});
+          desk.providerState(item).mode="sources";
         }
         connectorFinder.value="";closeConnectorFinder();
         renderConnectors(connectorItems,true);rememberNavigation();return;
@@ -10978,7 +11002,8 @@ function visitSourceCategory(key){
   field("source-directory-grouping").value="category";
   field("source-directory-priority").value="";
   field("source-directory-category").value=value;
-  filterSourceDirectory();
+  field("source-directory-platform").value="";
+  const query=field("source-directory-query");query.value="";query.dispatchEvent(new Event("input"));
   const group=field("source-directory-list").querySelector(".source-directory-group");
   group?.scrollIntoView({block:"start"});
   group?.querySelector(".source-category-name")?.focus({preventScroll:true});
@@ -11037,6 +11062,12 @@ async function visitSourceDocuments(item,page){
   }
   await showPage(page);
 }
+function sourceCategoryButtons(parent,item){
+  for(const [i,label] of item.categories.entries()){
+    const tag=button(parent,label,()=>visitSourceCategory(item.category_keys[i]),"quiet source-category-badge");
+    tag.title="View the "+label+" category";
+  }
+}
 function sourceCard(parent,item,groupKey,visibleEndpoints){
   const card=append(parent,"section","");card.className="source-directory-card";
   card.dataset.scrollKey="directory:"+item.id+":"+groupKey;
@@ -11046,11 +11077,7 @@ function sourceCard(parent,item,groupKey,visibleEndpoints){
   if(item.kind!=="unknown")badge(title,sourceKinds[item.kind],"neutral");
   const priority=item.research_priority||"standard";
   researchPriorityBadge(title,priority,()=>visitResearchPriority(priority));
-  for(const [i,label] of item.categories.entries()){
-    const tag=button(title,label,()=>visitSourceCategory(item.category_keys[i]),"quiet");
-    tag.classList.add("source-category-badge");
-    tag.title="View the "+label+" category";
-  }
+  sourceCategoryButtons(title,item);
   const controls=append(heading,"div","");controls.className="toolbar source-directory-actions";
   const edit=button(controls,"Edit",()=>openSourceDirectoryEditor(card,item,"edit",edit));
   edit.setAttribute("aria-expanded","false");edit.dataset.scrollKey=card.dataset.scrollKey+":edit";

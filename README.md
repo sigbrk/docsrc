@@ -209,7 +209,7 @@ The CLI works without a persistent process. Starting the service makes the same 
 
 Hackerman is the default on a new browser. **Settings → Appearance** keeps your existing theme choice, including Light and Dark. Controls and numbers use IBM Plex Mono. Headings and reading text use IBM Plex Sans.
 
-**Staging** and **Library** open in Split. Drag the divider or focus it and use the arrow keys. Double-click to reset its width. List gives the whole screen to the queue, and Feed shows consecutive documents. On a phone, tap a row to read it and use **Back** to return to the list.
+**Staging** and **Library** open in Split. Drag the divider or focus it and use the arrow keys. Double-click to reset its width. List gives the whole screen to the queue, and Feed shows consecutive documents. Unread titles are bold. When a document appears in the reader or feed, its list title switches to regular weight. This browser remembers up to 10,000 recent IDs per queue, installation and collection. A new Library version starts unread. On a phone, tap a row to read it and use **Back** to return to the list.
 
 **Set aside** moves a candidate out of Inbox and keeps it in staging. Open **Staging → Set aside → Restore to inbox** to bring it back. An item you set aside manually is protected from automatic overflow eviction. Automatically filtered items share that view and are subject to recovery and capacity settings. **Discard** is a separate destructive action available in the source evidence, in Set aside and in bulk actions. You have 30 seconds to cancel it.
 
@@ -217,7 +217,7 @@ Use the search field or Filters. For example, enter `author:"Ada Lovelace" tag:r
 
 | Shortcut | Action |
 | --- | --- |
-| Ctrl+K or ⌘K | Find a page, collection, setting, saved view or action |
+| c | Find a page, collection, setting, saved view or action |
 | / | Focus the page search |
 | j / k | Next / previous item |
 | Enter / Esc | Focus the reader / go back |
@@ -229,7 +229,9 @@ Use the search field or Filters. For example, enter `author:"Ada Lovelace" tag:r
 
 Single-key shortcuts pause while editing a field or using a dialog. Undo applies to actions with a current Undo notification. It cannot recall a delivery.
 
-In **Connectors**, choose a provider and open **Telemetry** for the polling timeline, request charts and intake metrics. Watch lists open with a sortable **Sources** table. Select a row's name for **Source details**. See [monitoring and poll history](docs/CONNECTORS.md#following-a-poll).
+Select a dashboard column heading to sort descending, select it again for ascending, and a third time to restore the default order. This sorts the current page in paginated tables. In **Sources**, select a category to open its grouped list in **Details**.
+
+In **Connectors**, choose a provider and open **Telemetry** for the polling timeline, request charts and intake metrics. Select a source name to inspect it without leaving the table. Press Esc, click outside or use the close button to return. **Source details** still shows all matching cards. See [monitoring and poll history](docs/CONNECTORS.md#following-a-poll).
 
 Overview shows the total number of bookmarked documents and the most recent bookmarks. **Library → Bookmarks** uses the same search and filters as Documents.
 

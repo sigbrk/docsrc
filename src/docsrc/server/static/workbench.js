@@ -210,7 +210,11 @@ const desk=(()=>{
     const expand=icon(bar,"Focus reader (Enter)","⛶",()=>{q.full=true;layout(q);});
     reader.append(panel);
     const q=queues[prefix]={prefix,stage,page,panel,mode,tools,container,list,rows,sentinel,reader,bar,back,count,prev,next,info,expand,
-      items:[],key:null,full:false,loaded:false,positions:new Map(),rowCache:new WeakMap()};
+      items:[],key:null,full:false,loaded:false,positions:new Map(),rowCache:new WeakMap(),seen:new Set()};
+    q.observer=new IntersectionObserver(records=>markSeen(q,records));
+    document.addEventListener("visibilitychange",()=>{
+      if(!document.hidden&&currentQueue()===q)observeUnread(q,q.items);
+    });
     mode.onchange=()=>{
       write(scoped(prefix+"-layout"),mode.value);q.full=false;layout(q);reveal(q);
     };
@@ -288,6 +292,29 @@ const desk=(()=>{
     return q.stage?loadMoreStage():loadMoreLibrary();
   }
   const active=q=>q?.items.find(row=>row.key===q.key);
+  // Highlighting a row in List (including on phones) doesn't show the document.
+  function observeUnread(q,entries){
+    q.observer.disconnect();
+    for(const entry of entries)if(entry.seenKey&&!entry.row.dataset.seen)q.observer.observe(entry.card);
+  }
+  function markSeen(q,records){
+    if(document.hidden||currentQueue()!==q||!q.loaded)return;
+    let changed=false;
+    for(const {target,isIntersecting,intersectionRect} of records){
+      if(!isIntersecting||!intersectionRect.height||!target.isConnected)continue;
+      const entry=q.rowCache.get(target);
+      if(!entry||!q.items.includes(entry))continue;
+      q.observer.unobserve(target);
+      entry.row.dataset.seen="true";
+      if(!q.seen.has(entry.seenKey)){
+        q.seen.add(entry.seenKey);changed=true;
+      }
+    }
+    if(!changed)return;
+    // Bound local history. Store opaque candidate/version IDs only.
+    while(q.seen.size>10000)q.seen.delete(q.seen.values().next().value);
+    write(scoped(q.prefix+"-seen"),[...q.seen]);
+  }
   function listEntry(q,card){
     if(q.rowCache.has(card))return q.rowCache.get(card);
     const item=card.documentItem||card.auditItem||{},meta=item.metadata||item.outputs?.[0]?.metadata||{};
@@ -306,7 +333,9 @@ const desk=(()=>{
       box=append(row,"input","");box.type="checkbox";box.setAttribute("aria-label","Select "+title);
       box.onchange=()=>{check.click();box.checked=check.checked;};
     }
-    const entry={row,card,key,check,box};
+    const seenKey=card.dataset.versionId||card.dataset.candidate||item.request_id;
+    const entry={row,card,key,check,box,seenKey};
+    if(q.seen.has(seenKey))row.dataset.seen="true";
     const open=button(row,"",()=>choose(q,entry,true,true),"open-item");
     open.title=title;open.setAttribute("aria-label","Read "+title);
     append(open,"strong",title);
@@ -419,6 +448,7 @@ const desk=(()=>{
     if(!item)q.full=false;
     if(changed||entries.length!==q.items.length||entries.some((entry,i)=>entry!==q.items[i])){
       const anchor=old?.row.isConnected?old.row.getBoundingClientRect().top:null;
+      observeUnread(q,entries);
       // Reconcile by identity to retain focus, checkboxes and scroll while polling.
       for(const entry of q.items)if(!entry.card.isConnected||entry.card.hasAttribute("data-undo-pending"))entry.row.remove();
       entries.forEach(({row},i)=>{if(q.rows.children[i]!==row)q.rows.insertBefore(row,q.rows.children[i]||null);});
@@ -472,6 +502,7 @@ const desk=(()=>{
     queueChanged();
   }
   function leave(){
+    document.querySelector("dialog.source-inspector[open]")?.close();
     const q=currentQueue();if(q)rememberPosition(q);
   }
   function navigate(page){
@@ -483,11 +514,14 @@ const desk=(()=>{
     if(page==="settings-page")settingsView(group,false);
   }
   function collection(){
-    recent.clear();providers.clear();
+    recent.clear();providers.clear();tableOrders.clear();
     field("settings-tabs").hidden=field("find-setting").hidden=false;
     setDirectory(preference("directory")||"table");
     settingsView("General",false);
     for(const q of Object.values(queues)){
+      q.observer.disconnect();
+      const ids=read(scoped(q.prefix+"-seen"),[]);
+      q.seen=new Set(Array.isArray(ids)?ids:[]);
       q.mode.value=preference(q.prefix+"-layout")||"split";
       if(!q.mode.value)q.mode.value="split";
       q.positions.clear();q.items=[];q.rows.replaceChildren();q.key=null;q.panel.replaceChildren();
@@ -561,7 +595,7 @@ const desk=(()=>{
     return rect.top<innerHeight&&rect.bottom>0;
   }
   function latestUndo(){return [...document.querySelectorAll("#undo-actions button:not(:disabled)")].at(-1);}
-  const keys=[["Ctrl / ⌘ K","Commands and search"],["/","Search this page"],["j / k","Next / previous item"],
+  const keys=[["c","Commands and search"],["/","Search this page"],["j / k","Next / previous item"],
     ["Enter","Focus reader"],["Esc","Back or close"],["x","Select item"],["s","Save to Library"],["f","Forward"],
     ["b","Toggle Library bookmark"],["u","Undo latest available action"],["?","Keyboard shortcuts"]];
   function shortcuts(){
@@ -640,13 +674,10 @@ const desk=(()=>{
       event.target.blur();return;
     }
     if(event.target.isContentEditable||event.target.closest("input,textarea,select,[contenteditable=true],[role=textbox]"))return;
-    if(event.ctrlKey||event.metaKey){
-      if(key.toLowerCase()==="k"&&!event.shiftKey){event.preventDefault();field("commands").click();}
-      return;
-    }
-    if(event.shiftKey&&key!=="?")return;
+    if(event.ctrlKey||event.metaKey||event.shiftKey&&key!=="?")return;
     const q=currentQueue(),item=active(q);
     let run;
+    if(key==="c")run=()=>field("commands").click();
     if(key==="?")run=shortcuts;
     if(key==="Escape"&&field("section-picker").getAttribute("aria-expanded")==="true")run=()=>field("section-picker").click();
     if(key==="u"&&latestUndo())run=()=>latestUndo().click();
@@ -686,12 +717,18 @@ const desk=(()=>{
       el(control,"span","desk-label",label);append(control,"strong",formatNumber(value||0));
     }
   }
+  // Keep header choices through the dashboard's background redraws.
+  const tableOrders=new Map();
+  function sortTable(table,key,options={}){
+    DardaUI.bindTableSort(table,{...options,order:tableOrders.get(key),
+      onChange:order=>order.length?tableOrders.set(key,order):tableOrders.delete(key)});
+  }
   const providers=new Map();
   function providerState(item){
     if(!providers.has(item.generation)){
       const key="provider-"+item.generation;
       const saved=preference(key)||{};
-      providers.set(item.generation,{key,selected:new Set(),mode:"sources",detail:null,sort:saved.sort||[],hide:saved.hide||["Review","Added","Failures","Routing"],
+      providers.set(item.generation,{key,selected:new Set(),mode:"sources",sort:saved.sort||[],hide:saved.hide||["Review","Added","Failures","Routing"],
         widths:saved.widths||{},left:0,busy:false});
       if(saved.filter&&!connectorSourceFilters.has(item.generation))connectorSourceFilters.set(item.generation,saved.filter);
       if(saved.order)connectorWatchOrder.set(item.generation,saved.order);
@@ -704,27 +741,74 @@ const desk=(()=>{
     const encoded=JSON.stringify(value);
     if(state.snapshot!==encoded&&write(scoped(key),value))state.snapshot=encoded;
   }
-  function providerMode(row,mode,detail=null,navigate=true){
+  function providerMode(row,mode,navigate=true){
     const state=providers.get(row.dataset.generation);
     if(!state)return;
-    state.mode=mode;state.detail=detail;
+    state.mode=mode;
     row.dataset.view=mode;
     for(const b of row.querySelectorAll("[data-provider-view]"))
       b.setAttribute("aria-pressed",String(b.dataset.providerView===mode));
-    for(const card of row.querySelectorAll(".watched-author"))card.hidden=!!detail&&card.dataset.author!==detail;
-    const back=row.querySelector(".all-sources");
-    if(back)back.hidden=!detail;
     if(mode==="sources"){
       const table=row.querySelector(".monitor-table .desk-grid");
       if(table&&table.clientWidth)table.scrollLeft=state.left;
     }
+    sourceDrafts(row);
     if(navigate)rememberNavigation();
   }
+  function sourceDrafts(row){
+    // A hidden editor still holds a configuration draft. Keep it reachable
+    // when the dialog is dismissed, including from the Telemetry tab.
+    const tabs=row.querySelector(".provider-tabs");
+    for(const button of tabs.querySelectorAll(".resume-source"))button.remove();
+    if(row.dataset.view==="details")return;
+    for(const {panel} of authorDrafts.values()){
+      const card=panel.closest(".watched-author");
+      if(!card||!row.contains(card)||card.closest("dialog"))continue;
+      const label=card.querySelector("h3")?.textContent||card.dataset.author;
+      const resume=button(tabs,"Resume edit · "+label,()=>showSource(row,card.dataset.author),"quiet resume-source");
+      resume.setAttribute("aria-haspopup","dialog");
+    }
+  }
+  // Move the actual source card, including any editor, into the modal.
+  // A provider refresh rebuilds the underlying list but keeps the dialog alive.
+  function inspectCard(panel,card){
+    if(!card){panel.close();return;}
+    const previous=panel.querySelector(".watched-author"),scroll=panel.scrollTop;
+    const focus=previous?.contains(document.activeElement)?document.activeElement:null;
+    const slot=document.createElement("div");
+    slot.style.height=card.offsetHeight+"px";
+    card.before(slot);panel.slotMarker=slot;
+    if(previous)previous.replaceWith(card);
+    else panel.append(card);
+    if(focus){
+      const key=viewportKey(focus);
+      const controls=[...card.querySelectorAll("button,select,input")];
+      const next=key?card.querySelector(key):controls.find(c=>c.localName===focus.localName&&c.textContent===focus.textContent);
+      (next||panel.querySelector(".dialog-close")).focus({preventScroll:true});
+    }
+    panel.scrollTop=scroll;
+  }
   function showSource(row,locator){
-    providerMode(row,"details",locator);
-    const card=[...row.querySelectorAll(".watched-author")].find(c=>c.dataset.author===locator);
-    card?.scrollIntoView({block:"start"});
-    card?.querySelector(".author-edit-trigger")?.focus({preventScroll:true});
+    const card=[...row.querySelectorAll(".connector-members-card .watched-author")].find(c=>c.dataset.author===locator);
+    if(!card||card.hasAttribute("data-undo-pending"))throw Error("This source is no longer available.");
+    const opener=document.activeElement;
+    const panel=el(row,"dialog","source-inspector");
+    panel.locator=locator;
+    panel.setAttribute("aria-label","Source details");
+    el(panel,"p","desk-label","Source details");
+    el(panel,"p","inspector-error").setAttribute("role","alert");
+    inspectCard(panel,card);
+    panel.onclose=()=>{
+      const content=panel.querySelector(".watched-author");
+      if(content&&panel.slotMarker.isConnected)panel.slotMarker.replaceWith(content);
+      panel.remove();
+      if(!row.isConnected||row.hidden||activePage!=="connectors-page")return;
+      sourceDrafts(row);
+      const trigger=opener.isConnected?opener:[...row.querySelectorAll(".source-open")].find(b=>b.title===locator);
+      (trigger||row.querySelector('[data-provider-view][aria-pressed=true]'))?.focus({preventScroll:true});
+    };
+    DardaUI.openDialog(panel);
+    panel.querySelector(".author-edit-trigger")?.focus({preventScroll:true});
   }
   async function configure(item,state,members,patch){
     if(state.busy||!members.length)return;
@@ -762,16 +846,7 @@ const desk=(()=>{
       ["Routing",s=>humanLabel(sourceRouting(s,item).mode||"")],
     ];
     if(kind==="twitter")columns.splice(2,0,["Tier",s=>xPollTier(s)]);
-    const ordered=[...orderWatchMembers(sources,connectorWatchOrder.get(item.generation))];
-    ordered.sort((a,b)=>{
-      for(const [name,dir] of state.sort){
-        const getter=columns.find(c=>c[0]===name)?.[1];if(!getter)continue;
-        const av=getter(a),bv=getter(b);
-        if(av==null||bv==null){if(av!==bv)return av==null?1:-1;continue;}
-        if(av!==bv)return dir*(typeof av==="number"?av-bv:String(av).localeCompare(String(bv),undefined,{numeric:true,sensitivity:"base"}));
-      }
-      return 0;
-    });
+    const ordered=orderWatchMembers(sources,connectorWatchOrder.get(item.generation));
     const root=el(parent,"div","monitor-table");
     const tools=el(root,"div","desk-tools");
     const summary=el(tools,"span","muted desk-fill",plural(sources.length,"source"));
@@ -791,25 +866,15 @@ const desk=(()=>{
       field("desk-dialog").addEventListener("close",()=>{rememberProvider(item);renderConnectors(connectorItems,true);},{once:true});
     },"quiet");
     edit.setAttribute("aria-haspopup","dialog");
-    if(state.sort.length)button(tools,"Reset sort",()=>{state.sort=[];rememberProvider(item);renderConnectors(connectorItems,true);},"quiet");
+    const reset=button(tools,"Reset sort",()=>resetSort(),"quiet");
+    reset.hidden=!state.sort.length;
     const bulk=el(root,"div","desk-tools monitor-bulk");
     const scroll=el(root,"div","desk-grid");
     scroll.tabIndex=0;scroll.setAttribute("role","region");scroll.setAttribute("aria-label","Monitored sources");
     const table=append(scroll,"table",""),head=append(append(table,"thead",""),"tr",""),body=append(table,"tbody","");
     const all=append(append(head,"th",""),"input","");all.type="checkbox";all.setAttribute("aria-label","Select visible sources");
     const visible=columns.filter(([name])=>!state.hide.includes(name));
-    for(const [name] of visible){
-      const th=append(head,"th","");th.scope="col";
-      const i=state.sort.findIndex(pair=>pair[0]===name),dir=state.sort[i]?.[1];
-      const control=button(th,name+(dir?(dir>0?" ↑":" ↓")+(state.sort.length>1?i+1:""):""),()=>{});
-      control.title="Sort by "+name+". Shift-click to add a sort column.";
-      if(i===0)th.setAttribute("aria-sort",dir>0?"ascending":"descending");
-      control.onclick=event=>{
-        state.sort=event.shiftKey?state.sort.filter(pair=>pair[0]!==name):[];
-        state.sort.splice(event.shiftKey&&i>=0?i:state.sort.length,0,[name,dir===1?-1:1]);
-        rememberProvider(item);renderConnectors(connectorItems,true);
-      };
-    }
+    for(const [name] of visible)append(head,"th",name);
     const boxes=new Map();
     function update(){
       const selected=[...boxes.keys()].filter(s=>state.selected.has(s.author_url));
@@ -831,6 +896,7 @@ const desk=(()=>{
     for(const source of ordered){
       const tr=append(body,"tr","");tr.dataset.scrollKey="monitor:"+item.generation+":"+source.author_url;
       tr.dataset.undoKey="author:"+item.generation+":"+source.author_url;
+      tr.source=source;
       const box=append(append(tr,"td",""),"input","");box.type="checkbox";box.setAttribute("aria-label","Select "+connectorHandle(source));
       const configured=desired.find(m=>sameWatchMember(kind,m,source));
       box.disabled=!configured||source.queued_addition;
@@ -843,8 +909,10 @@ const desk=(()=>{
         if(name==="Source"){
           const go=button(cell,value,()=>showSource(parent.parentElement,source.author_url),"quiet");
           go.title=source.author_url;
+          go.classList.add("source-open");go.setAttribute("aria-haspopup","dialog");
         }else if(name==="Status"){
           const label=!configured?"Removal queued":configured.enabled!==source.enabled?configured.enabled?"Resume queued":"Pause queued":value;
+          tr.statusLabel=label;
           const pill=badge(cell,label,label==="Failed"?"danger":label==="Enabled"?"good":label==="Overdue"?"warn":"neutral");
           if(source.error_code)pill.title=connectorDiagnostic(source.error_code,source.last_poll_error?.detail);
         }else if(name==="Next poll"){
@@ -856,6 +924,20 @@ const desk=(()=>{
         else cell.textContent=value??"—";
       }
     }
+    const getters=new Map(columns);
+    const resetSort=DardaUI.bindTableSort(table,{
+      multiple:true,order:state.sort,
+      value:(row,name)=>{
+        const value=getters.get(name)?.(row.source);
+        if(name==="Tier")return -xPollTiers.findIndex(([tier])=>tier===value);
+        if(name==="Status")return row.statusLabel??value;
+        if(["Last success","Next poll","Added"].includes(name))return Date.parse(value);
+        return value;
+      },
+      onChange:order=>{
+        state.sort=order;reset.hidden=!order.length;rememberProvider(item);
+      }
+    });
     update();
     scroll.scrollLeft=state.left;scroll.onscroll=()=>{state.left=scroll.scrollLeft;};
   }
@@ -867,7 +949,6 @@ const desk=(()=>{
       if(id==="details"&&!sources)continue;
       const tab=button(tabs,label,()=>providerMode(row,id));tab.dataset.providerView=id;
     }
-    button(tabs,"← All sources",()=>providerMode(row,"sources"),"quiet all-sources").hidden=true;
     if(sources){
       const failed=sources.filter(s=>s.error_code);
       if(failed.length){
@@ -877,15 +958,19 @@ const desk=(()=>{
       }
       tableView(members,item,state,sources);
     }
-    if(state.detail&&!sources?.some(s=>s.author_url===state.detail))state.detail=null;
-    providerMode(row,state.mode,state.detail,false);
+    providerMode(row,state.mode,false);
+    const panel=row.querySelector("dialog.source-inspector[open]");
+    if(panel){
+      const cards=members?.querySelectorAll(".watched-author")||[];
+      inspectCard(panel,[...cards].find(card=>card.dataset.author===panel.locator));
+    }
     rememberProvider(item);
   }
   function directory(parent,items,visibleEndpoints){
     const root=el(parent,"div","desk-grid directory-table");
     const table=append(root,"table",""),head=append(append(table,"thead",""),"tr","");
     for(const title of ["Source","Priority","Platforms","Monitoring","Category"])append(head,"th",title).scope="col";
-    const body=append(table,"tbody","");
+    const body=append(table,"tbody",""),priorities=Object.keys(sourcePriorities);
     for(const item of items){
       const row=append(body,"tr",""),endpoints=visibleEndpoints(item);
       button(append(row,"td",""),sourceDisplayName(item),()=>{
@@ -893,11 +978,17 @@ const desk=(()=>{
         const card=[...parent.querySelectorAll(".source-directory-card")].find(c=>c.dataset.scrollKey.startsWith("directory:"+item.id+":"));
         card?.scrollIntoView({block:"start"});card?.querySelector("button")?.focus({preventScroll:true});
       },"quiet");
-      append(row,"td",sourcePriorities[item.research_priority||"standard"]);
+      const priority=item.research_priority||"standard";
+      append(row,"td",sourcePriorities[priority]).dataset.sortValue=priorities.length-priorities.indexOf(priority);
       append(row,"td",[...new Set(endpoints.map(e=>sourcePlatforms[e.platform]))].join(", "));
-      append(row,"td",plural(endpoints.filter(e=>e.status==="monitoring").length,"active endpoint"));
-      append(row,"td",item.categories.join(", ")||"—");
+      const count=endpoints.filter(e=>e.status==="monitoring").length;
+      append(row,"td",plural(count,"active endpoint")).dataset.sortValue=count;
+      const cell=append(row,"td",item.categories.length?"":"—");
+      cell.className="source-categories";
+      cell.dataset.sortValue=item.categories.join(", ");
+      sourceCategoryButtons(cell,item);
     }
+    sortTable(table,"source-directory");
   }
   function setDirectory(mode){
     field("source-directory-list").dataset.mode=mode;
@@ -939,18 +1030,16 @@ const desk=(()=>{
     const member=ref&&item.authors?.find(a=>a.source_ref===ref);
     const detail=member&&[...row.querySelectorAll(".watched-author")].some(c=>c.dataset.author===member.author_url);
     providerMode(row,["telemetry","details"].includes(mode)&&row.querySelector('[data-provider-view="'+mode+'"]')?
-      mode:"sources",mode==="details"&&detail?member.author_url:null,false);
+      mode:"sources",false);
+    if(detail)showSource(row,member.author_url);
     rememberNavigation("replace");
   }
   function route(params){
     if(activePage==="settings-page")params.set("settings",group);
     if(activePage!=="connectors-page")return;
-    const {item,state}=currentProvider();
-    if(!state||state.mode==="sources")return;
-    params.set("section",state.mode);
-    const member=state.detail&&item.authors?.find(a=>a.author_url===state.detail);
-    if(member?.source_ref)params.set("member",member.source_ref);
+    const {state}=currentProvider();
+    if(state&&state.mode!=="sources")params.set("section",state.mode);
   }
   return {mount,leave,navigate,collection,parse,suggestions,restore,route,settingsView,activity,overviewStatus,
-    inboxCount,restoreProvider,rememberOrder,loading,loaded,queueChanged,ready,openItem,provider,providerState,showSource,directory,setDirectory,preference};
+    inboxCount,restoreProvider,rememberOrder,loading,loaded,queueChanged,ready,openItem,provider,providerState,showSource,sortTable,directory,setDirectory,preference};
 })();

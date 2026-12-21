@@ -243,6 +243,77 @@
     return row;
   }
 
+  const labels = new Intl.Collator(undefined, {numeric:true, sensitivity:"base"});
+  function cellValue(row, name, index) {
+    const cell = row.cells[index];
+    if (!cell) return null;
+    if (cell.dataset.sortValue !== undefined) return cell.dataset.sortValue;
+    const time = cell.querySelector("time[datetime]");
+    return time ? Date.parse(time.dateTime) : cell.textContent.trim();
+  }
+
+  // Re-sort the original snapshot each time, including on ties and on reset.
+  // A renderer can sort the full data set before applying a display limit.
+  function bindTableSort(table, {
+    order = [], multiple = false, onChange, value = cellValue,
+    rows = [...table.tBodies[0].rows], render,
+  } = {}) {
+    const show = render ?? (sorted => table.tBodies[0].replaceChildren(...sorted));
+    const columns = new Map();
+    for (const th of table.tHead.rows[0].cells) {
+      const name = th.textContent.trim();
+      if (!name || th.childElementCount) continue;
+      th.scope = "col";
+      th.textContent = "";
+      const button = append(th, "button", name);
+      button.type = "button";
+      button.className = "table-sort";
+      const indicator = append(button, "span");
+      indicator.setAttribute("aria-hidden", "true");
+      columns.set(name, {th, button, indicator});
+      button.addEventListener("click", event => {
+        const add = multiple && event.shiftKey;
+        const i = order.findIndex(([key]) => key === name);
+        const dir = order[i]?.[1];
+        const next = add ? order.filter(([key]) => key !== name) : [];
+        if (dir !== 1) next.splice(add && i >= 0 ? i : next.length, 0, [name, dir === -1 ? 1 : -1]);
+        apply(next);
+      });
+    }
+    function apply(next, initial = false) {
+      order = next;
+      for (const [name, {th, button, indicator}] of columns) {
+        const i = order.findIndex(([key]) => key === name);
+        const dir = order[i]?.[1];
+        if (i === 0) th.setAttribute("aria-sort", dir === 1 ? "ascending" : "descending");
+        else th.removeAttribute("aria-sort");
+        indicator.textContent = dir ? (dir === 1 ? "↑" : "↓") + (order.length > 1 ? i + 1 : "") : "";
+        button.title = (dir === 1 ? "Restore default order" : "Sort by " + name + (dir ? " ascending" : " descending")) +
+          (multiple ? ". Shift-click to combine columns." : "");
+      }
+      if (order.length) {
+        const keyed = rows.map(row => ({row, values:order.map(([name]) => {
+          const key = value(row, name, columns.get(name)?.th.cellIndex);
+          return key === "" || key === "—" || Number.isNaN(key) ? null : key;
+        })}));
+        keyed.sort((a, b) => {
+          for (const [i, [, direction]] of order.entries()) {
+            const x = a.values[i], y = b.values[i];
+            if (x == null && y == null) continue;
+            if (x == null || y == null) return x == null ? 1 : -1;
+            const diff = typeof x === "number" && typeof y === "number" ? x - y : labels.compare(x, y);
+            if (diff) return direction * diff;
+          }
+          return 0;
+        });
+        show(keyed.map(entry => entry.row));
+      } else if (render || !initial) show(rows);
+      if (!initial) onChange?.(order);
+    }
+    apply(order, true);
+    return () => apply([]);
+  }
+
   // Pointer and keyboard resizing share the same bounds and storage format.
   function bindSplitPane(container, handle, storageKey) {
     const win = container.ownerDocument.defaultView;
@@ -282,5 +353,5 @@
     handle.addEventListener("dblclick", () => { resize(41); save(); });
   }
 
-  window.DardaUI = Object.freeze({bindSplitPane, mountAppearance, bindSectionPicker, bindDisclosure, bindSearchSuggestions, openDialog, closeDialogs, createMeter, updateMeter});
+  window.DardaUI = Object.freeze({bindTableSort, bindSplitPane, mountAppearance, bindSectionPicker, bindDisclosure, bindSearchSuggestions, openDialog, closeDialogs, createMeter, updateMeter});
 })();
