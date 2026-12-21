@@ -45,6 +45,14 @@ class YouTubeAcquisitionError(CoreError):
         self.authentication_required = authentication_required
 
 
+class YouTubeOutputLimit(YouTubeAcquisitionError):
+    def __init__(self, detail: str, *, step: str, video_id: str, next_action: str):
+        super().__init__(detail)
+        self.step = step
+        self.video_id = video_id
+        self.next_action = next_action
+
+
 class YouTubeReplayPending(CoreError):
     """The provider has not confirmed a finished broadcast."""
 
