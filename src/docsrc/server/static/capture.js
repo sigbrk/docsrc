@@ -321,21 +321,74 @@ function cancelPendingUndo(){
   for(const action of [...undoActions.values()])if(!action.submitted)action.cancel();
 }
 window.addEventListener("pagehide",cancelPendingUndo);
-function deferDestructive(label,keys,run,refresh=async()=>{},{deadline=Date.now()+UNDO_MS,id=requestId(),persisted=false,onFinish=()=>{}}={}){
+// The history and the toolbar share the same actions. Only the dialog needs
+// a clock. Each request retains its own deadline, including across reloads.
+let undoSequence=0,undoTicker;
+function announce(message){field("routine-status").textContent=message;}
+function undoCountdown(){
+  for(const action of undoActions.values()){
+    if(action.submitted)continue;
+    const seconds=Math.max(0,Math.ceil((action.deadline-Date.now())/1000));
+    action.time.textContent=(action.keys.length?"Executes in ":"Undo expires in ")+seconds+"s";
+  }
+}
+function syncUndoControls(){
+  const count=field("undo-count"),latest=field("undo-latest"),history=field("undo-actions");
+  const size=history.childElementCount;
+  count.textContent=String(size);
+  count.title="Undo history ("+size+")";
+  count.setAttribute("aria-label",count.title);
+  latest.title=size?"Undo (u) · "+history.firstElementChild.getAttribute("aria-label"):"No actions to undo";
+  count.disabled=latest.disabled=!size;
+  if(!size)field("undo-dialog").close();
+}
+field("undo-count").onclick=()=>{
+  undoCountdown();
+  DardaUI.openDialog(field("undo-dialog"));
+  clearInterval(undoTicker);undoTicker=setInterval(undoCountdown,1000);
+};
+field("undo-dialog").addEventListener("close",()=>clearInterval(undoTicker));
+field("undo-latest").onclick=()=>field("undo-actions").querySelector("button")?.click();
+function registerUndo(label,keys,cancel,reverse,{id,deadline,order=++undoSequence,subject}){
+  undoSequence=Math.max(undoSequence,order);
+  const row=document.createElement("div"),body=append(row,"div","");
+  row.className="undo-action";row.setAttribute("aria-label",label);
+  append(body,"span",label);
+  if(subject){
+    append(body,"strong",subject.title);
+    if(subject.byline)append(body,"small",subject.byline);
+  }
+  const time=append(body,"small","");
+  const action={scope:undoScope(),keys,cancel,row,time,deadline,order,submitted:false,subject};
+  button(row,"Undo",()=>{
+    if(action.submitted||undoActions.get(id)!==action||action.scope!==undoScope()||sessionSuspended||Date.now()>=deadline)return;
+    field("undo-dialog").close();
+    return reverse();
+  },"quiet");
+  // Requests may finish out of order. The last action taken wins.
+  const history=field("undo-actions");
+  let before=null;
+  for(const prior of undoActions.values()){
+    if(!prior.submitted&&prior.order<order&&(!before||before.order<prior.order))before=prior;
+  }
+  history.insertBefore(row,before?.row||null);
+  undoActions.set(id,action);
+  if(field("undo-dialog").open)undoCountdown();
+  syncUndoControls();
+  return action;
+}
+function deferDestructive(label,keys,run,refresh=async()=>{},options={}){
   if(keys.some(undoPending))throw Error("This item already has a pending action.");
+  const {deadline=Date.now()+UNDO_MS,id=requestId(),persisted=false,onFinish=()=>{}}=options;
   const scope=undoScope();
-  const row=append(field("undo-actions"),"div","");row.className="undo-action";
-  const message=append(row,"span","");row.setAttribute("aria-label",label);
-  const countdown=()=>{message.textContent=label+" in "+Math.max(0,Math.ceil((deadline-Date.now())/1000))+"s";};
-  countdown();const ticker=setInterval(countdown,1000);
   const finish=(forget=true)=>preserveViewport(()=>{
-    clearInterval(ticker);clearTimeout(timer);undoActions.delete(id);if(forget)onFinish();removeNotice(row);syncUndoRows();
+    clearTimeout(timer);undoActions.delete(id);if(forget)onFinish();action.row.remove();syncUndoControls();syncUndoRows();
     if(activePage==="library-page")syncLibrarySelection();
   });
-  const undo=button(row,"Undo",()=>finish());
+  const action=registerUndo(label,keys,()=>finish(!persisted),()=>finish(),{...options,id,deadline});
   const timer=setTimeout(async()=>{
     if(scope!==undoScope()||sessionSuspended){finish(!persisted);return;}
-    undoActions.get(id).submitted=true;clearInterval(ticker);undo.disabled=true;message.textContent=label+"…";
+    action.submitted=true;action.row.remove();syncUndoControls();
     try{await run();}
     catch(error){field("notice").classList.add("error");field("status").textContent=error.message+" Check current state before retrying.";}
     finally{
@@ -345,18 +398,19 @@ function deferDestructive(label,keys,run,refresh=async()=>{},{deadline=Date.now(
       finish(!persisted||scope===undoScope()&&!sessionSuspended);
     }
   },Math.max(0,deadline-Date.now()));
-  undoActions.set(id,{scope,keys,cancel:()=>finish(!persisted),submitted:false});syncUndoRows();
+  syncUndoRows();
+  if(deadline>Date.now())announce(label+". Press u to cancel.");
 }
-function offerUndo(label,undo,{deadline=Date.now()+UNDO_MS,id=requestId(),persisted=false,onFinish=()=>{}}={}){
-  const scope=undoScope(),row=append(field("undo-actions"),"div","");row.className="undo-action";
-  append(row,"span",label);
-  const finish=(forget=true)=>{clearTimeout(timer);undoActions.delete(id);if(forget)onFinish();removeNotice(row);};
+function offerUndo(label,undo,options={}){
+  const {deadline=Date.now()+UNDO_MS,id=requestId(),persisted=false,onFinish=()=>{}}=options;
+  const finish=(forget=true)=>{
+    clearTimeout(timer);undoActions.delete(id);if(forget)onFinish();action.row.remove();syncUndoControls();
+  };
+  const action=registerUndo(label,[],()=>finish(!persisted),()=>{
+    finish();return undo();
+  },{...options,id,deadline});
   const timer=setTimeout(()=>finish(),Math.max(0,deadline-Date.now()));
-  button(row,"Undo",async()=>{
-    if(scope!==undoScope()||sessionSuspended){finish(!persisted);return;}
-    finish();await undo();
-  });
-  undoActions.set(id,{scope,keys:[],submitted:false,cancel:()=>finish(!persisted)});
+  action.forget=finish;
 }
 function append(parent, tag, text) {
   const element = document.createElement(tag);
@@ -486,7 +540,10 @@ function documentCopyControl(parent,title,read){
           finally{input.remove();}
         }
       }
-      field("status").textContent="Text copied.";
+      announce("Text copied.");
+      control.dataset.copied="true";
+      clearTimeout(control.copyTimer);
+      control.copyTimer=setTimeout(()=>delete control.dataset.copied,1500);
     }finally{control.disabled=false;}
   },"document-copy");
   control.title="Copy text";control.setAttribute("aria-label","Copy text for "+title);
@@ -805,7 +862,9 @@ function progressNotice(id,title,{value=0,total=null,detail="",state="running",s
     notice.dismiss.setAttribute("aria-label","Dismiss "+title+" notification");
     notice.row.querySelector("progress").setAttribute("aria-label",title);
   }
-  notice.state=state;notice.card.dataset.state=state;notice.card.hidden=notice.dismissed;
+  notice.state=state;notice.card.dataset.state=state;
+  // Routine progress belongs in Activity. Keep failures and explicit polling alerts visible.
+  notice.card.hidden=notice.dismissed||!(["failed","blocked"].includes(state)||id==="scheduled-poll");
   if(notice.message.textContent!==detail)notice.message.textContent=detail;
   notice.message.hidden=!detail;
   notice.row.hidden=total==null&&state!=="running";
@@ -1527,7 +1586,7 @@ field("gpt-subscription-form").onsubmit=report(()=>{
     throw Error("Enter a valid plan and estimated weekly credit allowance.");
   localStorage.setItem(gptSubscriptionKey(),JSON.stringify({plan,credits}));
   classifierEditPanel?.querySelector("form")?.dispatchEvent(new Event("subscriptionchange"));
-  field("status").textContent="Subscription estimate saved.";
+  announce("Subscription estimate saved.");
 });
 const defaultAuthorSignal={high:60,noise:20,minimum:10};
 function authorSignalKey(){return "docsrc-author-signal:"+browserSession?.installation;}
@@ -1551,7 +1610,7 @@ field("author-signal-form").onsubmit=report(()=>{
   if(!browserSession?.installation||!validAuthorSignal(value))throw Error("Enter valid thresholds: High signal must exceed High noise, with at least one resolved item.");
   localStorage.setItem(authorSignalKey(),JSON.stringify(value));
   connectorSignature="";
-  field("status").textContent="Author signal thresholds saved.";
+  announce("Author signal thresholds saved.");
 });
 function scheduledPollNotificationKey(){
   return "docsrc-scheduled-poll-notifications:"+browserSession?.installation;
@@ -1611,7 +1670,7 @@ async function settings() {
 field("staging-limits").onsubmit=report(async()=>{
   await call("/api/v2/settings/staging-limits",{max_items:Number(field("max-items").value),
     max_bytes:Number(field("max-bytes").value),overflow_policy:field("staging-overflow").value});
-  await settings();field("status").textContent="Staging limits saved.";
+  await settings();announce("Staging limits saved.");
 });
 let pathTagEpoch=0;
 const pathTagWrites=new Set();
@@ -1649,7 +1708,7 @@ async function updatePathTags(tags,remove,focusIndex=null){
     pathTagEpoch++;
     renderPathTags(data.tags,focusIndex);
     if(!remove&&field("tag-input").value===draft)field("tag-input").value="";
-    field("status").textContent=remove?"Approved path tag removed.":"Approved path tags updated.";
+    announce(remove?"Approved path tag removed.":"Approved path tags updated.");
   }finally{pathTagWrites.delete(scope);syncPathTagControls();}
 }
 field("tag-form").onsubmit=report(()=>{
@@ -1739,7 +1798,7 @@ field("collection-rename-form").onsubmit=async event=>{
     collectionNames.set(result.id,result.display_name);
     refreshCollectionLabels();
     field("collection-rename-dialog").close();
-    field("status").textContent="Collection renamed.";
+    announce("Collection renamed.");
   }catch(error){
     if(epoch!==renameCollectionEpoch)return;
     renameCollectionSaving=false;
@@ -2143,7 +2202,7 @@ async function waitingForConsumer(feeds,offset=0){
     form.onsubmit=report(async()=>{
       await call("/api/v2/consumers/waiting/settings",{revision:data.revision,max_items:limit.read()});
       await waitingForConsumer(feeds,offset);
-      field("status").textContent="Temporary holding limit saved.";
+      announce("Temporary holding limit saved.");
     });
   });
 }
@@ -2200,7 +2259,7 @@ async function consumers() {
         await call("/api/v2/consumers/"+item.id+"/settings",{revision:item.revision,filter:filter.value,
           max_age_seconds:age.value?Math.round(Number(age.value)*86400):null,
           horizon_seconds:horizon.checked?(item.horizon_seconds||deliveryHorizons):null});
-        await consumers();field("status").textContent="Future delivery settings saved.";
+        await consumers();announce("Future delivery settings saved.");
       });
       const connect=collapsible(row,"Connect an external consumer");connect.classList.add("consumer-disclosure");
       connect.dataset.scrollKey="consumer-connect:"+item.id;connect.open=open.has(connect.dataset.scrollKey);
@@ -2261,7 +2320,7 @@ field("delivery-retention").onsubmit=report(async()=>{
     grace_seconds:Number(field("transient-grace").value)*3600,
     recovery_seconds:field("recovery-ttl").value?Number(field("recovery-ttl").value)*86400:null});
   retentionRevision=result.revision;
-  field("status").textContent="Retention settings saved.";
+  announce("Retention settings saved.");
 });
 let connectorKinds=[];
 let connectorLoad=0,connectorStatusLoad=0,connectorSignature="",connectorItems=[];
@@ -3171,7 +3230,7 @@ function classifierEditor(parent){
       ++connectorStatusLoad; // invalidate a pre-commit status response
       renderConnectorClassifier(committed);
       try{await refreshConnectors();}catch{/* confirmed settings are already available */}
-      closeClassifierEditor();field("status").textContent="Classifier settings saved.";
+      closeClassifierEditor();announce("Classifier settings saved.");
     }finally{save.disabled=cancel.disabled=launch.disabled=false;form.removeAttribute("aria-busy");}
   });
 }
@@ -4752,7 +4811,6 @@ function renderConnectorsContent(items,force=false){
           if(sweep){
             const detail="Polling "+connectorHandle({author_url:url});
             progressNotice(operationId,operationTitle,{value:outcomes.size,total:targets.length,detail});
-            if(stillHere())field("status").textContent=summary()+" · "+detail;
           }
           let pacingRetries=0;
           while(sameWorkspace()){
@@ -4824,7 +4882,10 @@ function renderConnectorsContent(items,force=false){
           stop|| (result?.error_code?(result.error_detail||connectorError(result.error_code)):
           pollStatus?pollStatus+(captionStatus?" "+captionStatus+".":""):
             "Connector "+action+" completed.");
-        if(stillHere())field("status").textContent=message;
+        if(stillHere()){
+          if(action==="poll")field("status").textContent=message;
+          else announce(message);
+        }
         else if(action==="poll")progressNotice(operationId,operationTitle,{state:result?.error_code?"failed":stop?"paused":"completed",
           value:outcomes.size,total:sweep?targets.length:null,detail:message});
       }catch(error){
@@ -4860,9 +4921,9 @@ function renderConnectorsContent(items,force=false){
       connectorItems=connectorItems.map(x=>x.id===saved.id?saved:x);
       renderConnectors(connectorItems,true);
       try{await refreshConnectors();}catch{/* retain committed result */}
-      field("status").textContent=saved.pending_configuration?subject+" change queued.":
-        changes?(changes.priority?"Priority monitoring enabled.":"Normal monitoring selected."):
-        subject+(account.enabled?" paused.":" resumed.");
+      if(saved.pending_configuration)field("status").textContent=subject+" change queued.";
+      else announce(changes?(changes.priority?"Priority monitoring enabled.":"Normal monitoring selected."):
+        subject+(account.enabled?" paused.":" resumed."));
     };
     if(watchList){
       const capacity=item.provider_schedule;
@@ -5248,7 +5309,8 @@ function connectorEditor(item,host=null,before=null) {
       closeConnectorEditor();
       if(!item)selectConnectorTab(saved.definition.kind);
       try{await refreshConnectors();}catch{/* committed result already shown */}
-      field("status").textContent=saved.pending_configuration?"Connector configuration queued.":"Connector configuration saved.";
+      if(saved.pending_configuration)field("status").textContent="Connector configuration queued.";
+      else announce("Connector configuration saved.");
     }finally{
       save.disabled=cancel.disabled=false;form.removeAttribute("aria-busy");
       if(connectorEditPanel===panel)launch.disabled=false;
@@ -5330,7 +5392,8 @@ function authorEditor(item,author,host,before=null,position="top"){
       connectorItems=connectorItems.map(x=>x.id===saved.id?saved:x);
       authorSaveBusy=null;close();
       try{await refreshConnectors();}catch{/* committed result already shown */}
-      field("status").textContent=saved.pending_configuration?subject+" configuration queued.":author?subject+" configuration saved.":subject+" added.";
+      if(saved.pending_configuration)field("status").textContent=subject+" configuration queued.";
+      else announce(subject+(author?" configuration saved.":" added."));
     }finally{if(authorSaveBusy===key)authorSaveBusy=null;save.disabled=cancel.disabled=false;form.removeAttribute("aria-busy");syncAuthorDraftControls();}
   });
 }
@@ -6039,8 +6102,7 @@ function receiptPresentation(receipt){
     {title:"Not saved",detail:humanLabel(item.reason_code||"unavailable"),tone:"neutral",busy:false};
   return {title:"Capture not confirmed",detail:item.reason_code?humanLabel(item.reason_code):"Inspect the receipt before retrying.",tone:"danger",busy:false};
 }
-function savedNotice(message,outputs){
-  const status=field("status");
+function savedNotice(message,outputs,status=field("status")){
   status.replaceChildren();
   const destinations=[...new Map((outputs||[]).filter(o=>/^[a-f0-9]{32}$/.test(o.source_id||"")&&
     /^[a-f0-9]{32}$/.test(o.version_id||"")).map(o=>[o.source_id+":"+o.version_id,o])).values()];
@@ -6073,17 +6135,18 @@ function renderCaptureFeedback(notify=false){
   panel.dataset.tone=p.tone;
   if(p.busy)meter(panel,p.title,0,null);
   if(captureFeedback.receipt){const actions=append(panel,"div","");actions.className="toolbar";captureReceiptActions(actions,captureFeedback.receipt);}
-  const dismissed=progressNotices.get("capture")?.dismissed;
   if(p.busy)progressNotice("capture","Capture",{detail:p.title+(p.detail?" · "+p.detail:"")});
   else removeProgressNotice("capture");
-  if(notify&&!p.busy&&!dismissed){
+  if(notify&&!p.busy){
     const notice=field("notice");
     notice.classList.toggle("error",p.tone==="danger");
     const message=p.title+(p.detail?" · "+p.detail:"");
     const receipt=captureFeedback.receipt;
-    if(receipt?.items[0]?.reference_state==="saved"&&receipt.items[0].native_commit_verified)
-      savedNotice(message,[receipt.dashboard||{}]);
-    else field("status").textContent=message;
+    if(receipt?.items[0]?.reference_state==="saved"&&receipt.items[0].native_commit_verified){
+      if(activePage==="capture-page")savedNotice(message,[receipt.dashboard||{}]);
+      else desk.saved(message,[receipt.dashboard||{}]);
+    }else if(p.tone==="danger"||p.tone==="warn")field("status").textContent=message;
+    else announce(message);
   }
 }
 function setCaptureReceipt(receipt,notify=true){
@@ -7180,13 +7243,13 @@ function restorePendingActions(){
   }catch(error){field("notice").classList.add("error");field("status").textContent="Could not restore pending actions: "+error.message;}
 }
 window.addEventListener("pageshow",()=>{if(browserSession&&!sessionSuspended&&selectedCollection)restorePendingActions();});
-function queuePendingAction(label,keys,kind,data,{undo=false}={}){
+function queuePendingAction(label,keys,kind,data,{undo=false,subject,order=++undoSequence}={}){
   if(keys.some(undoPending))throw Error("This item already has a pending action.");
-  const job={id:requestId(),scope:undoScope(),deadline:Date.now()+UNDO_MS,label,keys,kind,data,undo};
+  const job={id:requestId(),scope:undoScope(),deadline:Date.now()+UNDO_MS,label,keys,kind,data,undo,subject,order};
   writePendingActions([...readPendingActions(),job]);schedulePendingAction(job);
 }
-function queueRequest(label,keys,path,body,page,success,{undo=false}={}){
-  queuePendingAction(label,keys,"request",{path:scopedPath(path),body,page,success},{undo});
+function queueRequest(label,keys,path,body,page,success,options){
+  queuePendingAction(label,keys,"request",{path:scopedPath(path),body,page,success},options);
 }
 async function refreshActionPage(page,{navigation=true}={}){
   if(page==="staging-page"&&activePage===page)await list(stageOffset,true);
@@ -7226,31 +7289,38 @@ async function executePendingAction(job){
     const accounts=definition.settings[key].filter(a=>isFeedKind(definition.kind)?a.endpoint!==data.author_url:definition.kind==="youtube"?youtubeEndpoint(a).locator!==data.author_url:a.author_url.toLowerCase()!==data.author_url.toLowerCase());
     if(!accounts.length||accounts.length===definition.settings[key].length)throw Error(subject+" removal target changed.");
     const saved=await call("/api/v2/connectors/configure",{definition:{...definition,settings:{...definition.settings,[key]:accounts}},revision:data.revision});
-    field("status").textContent=saved.pending_configuration?subject+" removal queued.":subject+" removed; collected content retained.";
+    announce(saved.pending_configuration?subject+" removal queued.":subject+" removed. Collected content retained.");
     return;
   }
   if(job.kind==="batch_delete"){
     const result=await call(data.path,data.body),completed=result.items.filter(i=>i.status==="completed").length;
-    field("status").textContent="Deleted "+completed+" of "+data.body.items.length+" selected documents.";
+    const summary="Deleted "+completed+" of "+data.body.items.length+" selected documents.";
     if(result.status!=="completed"){
       field("notice").classList.add("error");
-      field("status").textContent+=" Batch stopped. "+(result.error||"Inspect Operations before retrying.");
-    }
+      field("status").textContent=summary+" Batch stopped. "+(result.error||"Inspect Operations before retrying.");
+    }else announce(summary);
     return;
   }
   if(job.kind!=="request")throw Error("Unknown pending action.");
-  await call(data.path,data.body);field("status").textContent=data.success;
+  await call(data.path,data.body);
+  if(job.scope===undoScope()&&!sessionSuspended)announce(data.success);
 }
 function schedulePendingAction(job){
   const {id,deadline,keys,label,kind}=job;
-  const options={id,deadline,persisted:true,onFinish:()=>{
+  const options={id,deadline,order:job.order,subject:job.subject,persisted:true,onFinish:()=>{
     forgetPendingAction(id);if(kind==="discard")finishStageDiscardProjection(job);
   }};
   const page=({discard:"staging-page",author_remove:"connectors-page",batch_delete:"library-page"})[kind]||job.data?.page;
   const refresh=()=>refreshActionPage(page,{navigation:kind!=="discard"});
   if(job.undo){
     if(deadline<=Date.now()){forgetPendingAction(id);return;}
-    offerUndo(label,async()=>{await executePendingAction(job);await refresh();},options);
+    offerUndo(label,async()=>{
+      const pending=desk.returnOnUndo(job.subject);
+      await executePendingAction(job);
+      if(job.scope!==undoScope()||sessionSuspended)return;
+      if(pending)pending.confirmed=true;
+      await refresh();
+    },options);
   }else deferDestructive(label,keys,()=>executePendingAction(job),refresh,options);
   if(kind==="discard"){
     projectStageDiscards(job);
@@ -7295,12 +7365,14 @@ async function executeStageDiscard(job){
       }
     }
     field("notice").classList.toggle("error",completed!==count);
-    field("status").textContent="Discarded "+completed+" of "+count+"."+
-      (completed===count?"":" Remaining items were not discarded. "+firstError);
+    const result="Discarded "+completed+" of "+count+".";
+    if(completed===count)announce(result);
+    else field("status").textContent=result+" Remaining items were not discarded. "+firstError;
 }
 function queueStageDiscard(items){
   queuePendingAction(discardLabel(items.length),items.map(i=>"stage:"+i.candidate_id),"discard",
-    {requests:items.map(({candidate_id,revision,state})=>({candidate_id,revision,state,request_id:requestId()}))});
+    {requests:items.map(({candidate_id,revision,state})=>({candidate_id,revision,state,request_id:requestId()}))},
+    {subject:items.length===1?desk.stageSubject(stageCards.get(items[0].candidate_id)?.row):undefined});
 }
 function reviewStatusText(item,action){
   if(item.state==="forwarded"||action==="deliver"&&item.forwarding_approved)
@@ -7317,7 +7389,10 @@ function reviewStatusText(item,action){
 }
 async function showStageActionFailure(card,item,action,label,error,feedback,message,controls){
   feedback.setAttribute("role","alert");
-  field("status").textContent="";
+  if(!card.row.getClientRects().length){
+    field("notice").classList.add("error");
+    field("status").textContent=label+" not confirmed: "+error.message;
+  }
   selectedStage.delete(item.candidate_id);
   const check=card.row.querySelector(".stage-select input");
   if(check)check.checked=false;
@@ -7349,45 +7424,57 @@ async function runStageAction(card,item,action,label,key,media=null,labels=null)
   if(hosted&&!await confirmDashboardAction("Authorize hosted vision?",
     "This may make one paid call per configured model, including fallbacks.","Authorize"))return;
   if(stageItemBusy(id))return;
+  const scope=undoScope(),order=++undoSequence;
+  const moving=action==="filter"||action==="restore";
+  const subject=moving?desk.advanceStage(card.row):null;
   stageActions.add(id);syncStageSelection();
   const controls=[...card.row.querySelectorAll("button,input,select,textarea")];
   for(const c of controls)c.disabled=true;
   card.row.querySelector(".stage-action-feedback")?.remove();
   const feedback=append(card.row,"div","");feedback.className="stage-action-feedback";feedback.setAttribute("role","status");
-  const progress=meter(feedback,label+" in progress",0,null);
+  const progress=moving?null:meter(feedback,label+" in progress",0,null);
   const detail=action==="promote"?"Saving to library…":action==="acquire"?"Acquiring content…":label+" in progress…";
   const message=quietText(feedback,detail);
-  progressNotice("stage-action-"+id,label,{detail});
+  feedback.hidden=moving;
+  if(!moving)progressNotice("stage-action-"+id,label,{detail});
   let failed=false;
   try{
     const receipt=await reviewAction(item,action,hosted,key,media,labels,userContext);
+    if(scope!==undoScope()||sessionSuspended)return;
+    // A new revision for this item supersedes any inverse bound to the old revision.
+    for(const prior of undoActions.values())if(prior.scope===scope&&prior.subject?.key===id)prior.forget?.();
     if(["save_tweet","promote","archive_only"].includes(action)){
       if(receipt.status!=="promoted")throw Error("Save not confirmed; inspect current candidate state.");
-      savedNotice("Saved to library.",receipt.outputs);
+      desk.saved("Saved to library.",receipt.outputs);
     }else if(action==="deliver"){
       const confirmation=forwardingMessage(receipt);
-      field("status").textContent=item.forwarding_approved?"Archival review closed. Forwarding unchanged.":confirmation;
+      if(item.forwarding_approved)announce("Archival review closed. Forwarding unchanged.");
+      else if(receipt.waiting_for_consumer||!receipt.matched_subscriptions)field("status").textContent=confirmation;
+      else announce(confirmation);
     }else if(action==="save_and_forward"){
       if(receipt.status!=="saved_and_forwarded")throw Error("Save and forward not confirmed.");
-      savedNotice("Saved to library. "+forwardingMessage(receipt),receipt.outputs);
-    }else if(action==="filter"||action==="restore"){
-      field("status").textContent=action==="filter"?"Moved to Set aside.":"Restored to Inbox.";
+      const saved=receipt.waiting_for_consumer||!receipt.matched_subscriptions?savedNotice:desk.saved;
+      saved("Saved to library. "+forwardingMessage(receipt),receipt.outputs);
+    }else if(moving){
+      announce(action==="filter"?"Moved to Set aside.":"Restored to Inbox.");
       queueRequest(action==="filter"?"Moved to Set aside":"Restored to Inbox",[],
         "/api/v2/staging/"+item.candidate_id+"/actions",{revision:receipt.revision,request_id:requestId(),
           action:action==="filter"?"restore":"filter",allow_hosted_vision:false},"staging-page",
-        action==="filter"?"Restored to Inbox.":"Moved to Set aside.",{undo:true});
-    }else field("status").textContent=label+" completed.";
+        action==="filter"?"Restored to Inbox.":"Moved to Set aside.",{undo:true,subject,order});
+    }else announce(label+" completed.");
     stageContextDrafts.delete(draftKey);
+    reconcileNavigationSoon();
     if(activePage==="staging-page")await list(stageOffset,true);
     feedback.remove();
   }catch(error){
-    failed=true;
-    progress.remove();
+    if(scope!==undoScope()||sessionSuspended)return;
+    failed=true;feedback.hidden=false;
+    progress?.remove();
     await showStageActionFailure(card,item,action,label,error,feedback,message,controls);
   }finally{
     stageActions.delete(id);
     removeProgressNotice("stage-action-"+id);
-    progress.remove();
+    progress?.remove();
     if(!failed)for(const c of controls)c.disabled=false;
     syncStageSelection();
   }
@@ -7704,7 +7791,10 @@ function updateBulkContent(){
         if(activePage==="staging-page")await list();
         const message=completed+(action==="filter"?" moved to Set aside. Restore from the Set aside tab.":action==="restore"?" restored to Inbox.":action==="deliver"?items.every(i=>i.forwarding_approved)?" archival reviews closed. Forwarding unchanged.":
           items.some(i=>i.forwarding_approved)?" completed (forwarded or archival review closed).":" approved for forwarding.":action==="archive_only"?" saved to library.":action==="save_and_forward"?" saved and approved for forwarding.":" completed")+(errors?" · "+errors+" require review":"");
-        if(saved.length)savedNotice(message,saved);else field("status").textContent=message;
+        if(!errors){
+          if(saved.length)desk.saved(message,saved);else announce(message);
+        }else if(saved.length)savedNotice(message,saved);
+        else field("status").textContent=message;
         if(errors){
           field("notice").classList.add("error");
           append(field("status"),"span"," · "+firstError+" ");
@@ -7955,7 +8045,7 @@ async function commitLibraryAction(path,body,message,undoMetadata){
     libraryBatchBusy=false;syncLibrarySelection();
     for(const control of controls)control.disabled=false;
   }
-  dialog.close();await library();field("status").textContent=message;
+  dialog.close();await library();announce(message);
   if(undoMetadata&&receipt?.version_id&&receipt.version_id!==body.version_id){
     queueRequest(message,[],path,{...undoMetadata,version_id:receipt.version_id,request_id:requestId()},
       "library-page","Previous metadata restored.",{undo:true});
@@ -8433,8 +8523,8 @@ async function applyTagEdit(input,plan,route,scope){
     message=(input.destination===null?"Deleted ":"Updated ")+plan.summary.tag_paths+
       " tag paths. No documents deleted."+(warning?" Some note or view publication needs attention.":"");
   }
-  field("status").textContent=message;
-  if(warning)field("notice").classList.add("error");
+  if(warning){field("notice").classList.add("error");field("status").textContent=message;}
+  else announce(message);
   if(activePage==="library-page"&&activeLibraryTab==="tags")showTagFeedback(message,{error:warning});
 }
 
@@ -10513,7 +10603,7 @@ field("index-publish").onclick=report(async()=>{
   field("status").textContent=result.published+" published · "+result.pending+" pending · "+result.failures.length+" failures";
 });
 field("index-views").onclick=report(async()=>{await call(indexEndpoint("views"),{});await indexDashboard(false);
-  field("status").textContent="Generated author and topic views refreshed.";});
+  announce("Generated author and topic views refreshed.");});
 field("index-consolidate").onclick=report(async()=>{
   const body=modelOptions();if(!body.model)throw Error("Specify an indexing model first.");
   const result=await call(indexEndpoint("consolidate"),{...body,allow_hosted:true});await indexDashboard(false);
@@ -11214,7 +11304,7 @@ function renameSourceCategory(label,key){
         }
         renderSourceDirectory();
       });
-      field("status").textContent="Category renamed.";
+      announce("Category renamed.");
     }catch(error){field("notice").classList.add("error");field("status").textContent=error.message;input.disabled=false;input.focus();}
     finally{sourceDirectoryBusy=false;}
   };
@@ -11254,7 +11344,7 @@ async function saveSourceDirectory(action,body){
     preserveViewport(()=>{
       setSourceDirectoryEditing(false);updateSourceCategoryFilter();renderSourceDirectory();
     },{closing:editor.panel,returnTo:viewportKey(editor.trigger)});
-    field("status").textContent=action==="edit"?"Source details saved.":action==="merge"?"Sources merged.":"Endpoint separated.";
+    announce(action==="edit"?"Source details saved.":action==="merge"?"Sources merged.":"Endpoint separated.");
   }finally{
     sourceDirectoryBusy=false;
     if(sourceDirectoryEditor===editor)controls.forEach((control,i)=>control.disabled=before[i]);

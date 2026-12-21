@@ -87,16 +87,67 @@ def check(page):
     press("d")
     expect(find("#desk-dialog")).to_be_visible()
     press("Escape")
-    press("d")
-    expect(find("#status")).to_have_text("Moved to Set aside.")
+    count = find("#undo-count")
+    history = find("#undo-actions .undo-action")
+    toolbar = find("#staging-page .desk-bar")
+    expect(toolbar.locator("#undo-latest")).to_be_disabled()
+    top = toolbar.bounding_box()
+    # Hold the first acknowledgement. The reader can move again, and
+    # returning receipts in reverse order must leave Undo in input order.
+    page.evaluate("""() => {
+        const review = reviewAction;
+        const hold = new Promise(resolve=>window.releaseFirst=resolve);
+        reviewAction = async (...args)=>{
+            reviewAction=review;
+            const result=await review(...args);
+            await hold;
+            return result;
+        };
+    }""")
+    for title in ["Entry 33","Entry 32","Entry 31"]:
+        press("d")
+        expect(heading).to_have_text(title)
+        expect(find("#notification-dock")).to_be_hidden()
+    expect(count).to_have_text("2")
+    page.evaluate("releaseFirst()")
+    expect(count).to_have_text("3")
+    assert toolbar.bounding_box() == top
+    expect(find("#undo-dialog")).to_be_hidden()
+    count.click()
+    expect(history.locator("strong")).to_have_text(["Entry 32","Entry 33","Entry 34"])
+    expect(history.first).to_contain_text("Fixture Author")
+    expect(history.first.locator("small").last).to_contain_text("expires in")
+    history.nth(1).get_by_role("button",name="Undo").click()
+    expect(find("#undo-dialog")).to_be_hidden()
     expect(heading).to_have_text("Entry 33")
+    expect(count).to_have_text("2")
+    # A slower earlier Undo must not reclaim the reader on completion.
+    page.evaluate("""() => {
+        const execute = executePendingAction;
+        const hold = new Promise(resolve=>window.releaseUndo=resolve);
+        executePendingAction = async job=>{
+            executePendingAction=execute;
+            await hold;
+            await execute(job);
+        };
+    }""")
     press("u")
-    expect(find("#undo-actions .undo-action")).to_have_count(0)
-    expect(row.first).to_contain_text("Entry 34")
-    row.first.locator("button").click()
+    press("u")
+    expect(heading).to_have_text("Entry 34")
+    page.evaluate("releaseUndo()")
+    expect(row.filter(has_text="Entry 32")).to_have_count(1)
+    expect(heading).to_have_text("Entry 34")
+    expect(history).to_have_count(0)
+    expect(count).to_be_disabled()
+    expect(find("#notification-dock")).to_be_hidden()
+    # Save keeps the link available in Activity, out of the reading pane.
+    # Restoration changes the server sort key. Save advances by position.
+    selected = find('#staging-page .desk-row[aria-current="true"]')
+    next_title = selected.locator("xpath=following-sibling::*[1]/button/strong").inner_text()
     press("s")
-    expect(heading).to_have_text("Entry 33")
-    expect(find("#status")).to_contain_text("Saved")
+    expect(heading).to_have_text(next_title)
+    expect(find("#routine-status")).to_contain_text("Saved")
+    expect(find("#notification-dock")).to_be_hidden()
     find("#staging-page .desk-list").evaluate("list=>list.scrollTop=list.scrollHeight")
     expect(row).to_have_count(29)
     row.last.locator("button").click()
@@ -185,7 +236,7 @@ def check(page):
     expect(group.locator(".monitor-table thead")).to_contain_text("↓2")
     group.locator("tbody input").first.check()
     group.get_by_text("Pause selected",exact=True).click()
-    expect(find("#status")).to_contain_text("saved")
+    expect(find("#routine-status")).to_contain_text("saved")
     assert page.evaluate("connectorItems[0].authors.filter(a=>!a.enabled).length") == 1
     finder = find("#connector-source-finder")
     finder.fill("connector:x status:paused")
@@ -275,7 +326,34 @@ def check(page):
     expect(find("#staging-page")).to_have_attribute("data-reading","focus")
     expect(find("#results .current-item footer").get_by_text("Save",exact=True)).to_be_in_viewport()
     expect(find("#dashboard-shortcuts")).to_be_hidden()
-    find("#staging-page .desk-bar").get_by_text("← Back").click()
+    title = heading.inner_text()
+    for width in (390, 320):
+        page.set_viewport_size({"width":width,"height":844})
+        before = toolbar.bounding_box()
+        press("d")
+        expect(count).to_have_text("1")
+        assert toolbar.bounding_box()==before and before["height"]<60
+        expect(count).to_be_in_viewport()
+        assert toolbar.locator(".reader-count").evaluate("n=>n.scrollWidth<=n.clientWidth")
+        count.click()
+        expect(history.first.locator("strong")).to_have_text(title)
+        assert find("#undo-dialog").evaluate("el=>el.scrollWidth<=el.clientWidth")
+        press("Escape")
+        find("#undo-latest").click()
+        expect(heading).to_have_text(title)
+        expect(find("#notification-dock")).to_be_hidden()
+    # The reader already advanced when a failed move is reported. The
+    # failure must remain visible and the original document must survive.
+    page.evaluate("""() => {
+        reviewAction=async()=>{throw Error("Fixture request failure")};
+    }""")
+    press("d")
+    expect(find("#notice.error")).to_contain_text("Fixture request failure")
+    expect(count).to_have_text("0")
+    find("#dismiss-status").click()
+    expect(find("#notification-dock")).to_be_hidden()
+    toolbar.get_by_role("button",name="← Back").click()
+    expect(row.filter(has_text=title)).to_have_count(1)
     expect(row.first).to_be_visible()
     expect(row.nth(3).locator("strong")).to_have_css("font-weight", "400")
     assert page.evaluate("document.documentElement.scrollWidth<=innerWidth")

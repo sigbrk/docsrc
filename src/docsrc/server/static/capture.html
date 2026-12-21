@@ -6,7 +6,12 @@
 <p id="lan-warning" class="connection-warning" hidden>Private LAN HTTP is unencrypted. Only connect on a trusted network; do not expose this service to the internet.</p>
 <form id="connect" class="card login-card" hidden><h2>Connect to your workspace</h2><label>Access token <input id="token" type="password" required autocomplete="off"></label><button class="primary">Connect</button></form>
 <section id="reconnect-card" class="card login-card" hidden><h2>Workspace connection</h2><p id="reconnect-message" role="status"></p><button id="reconnect" type="button" class="primary">Retry connection</button></section>
-<div id="notification-dock" role="region" aria-label="Notifications"><div id="notification-scroll" role="group" aria-label="Notification list" tabindex="-1"><div id="notification-stack"><div id="undo-actions" aria-label="Pending actions"></div>
+<div id="routine-status" role="status" class="screen-reader-status"></div>
+<dialog id="undo-dialog" class="dashboard-dialog" aria-labelledby="undo-heading">
+<div class="panel-heading"><h3 id="undo-heading">Undo history</h3></div>
+<div id="undo-actions" class="desk-undo-history"></div>
+</dialog>
+<div id="notification-dock" role="region" aria-label="Notifications"><div id="notification-scroll" role="group" aria-label="Notification list" tabindex="-1"><div id="notification-stack">
 <div id="notice"><div class="notice-content"><p role="status" id="status"></p></div><button id="dismiss-status" type="button" aria-label="Dismiss notification">×</button></div>
 <div id="operation-notices" aria-label="Operation notifications"></div></div></div>
 <div id="notification-pages" hidden><button id="notifications-earlier" type="button" class="quiet" aria-controls="notification-scroll">Earlier notifications</button><button id="notifications-later" type="button" class="quiet" aria-controls="notification-scroll">More notifications</button></div></div>
@@ -37,6 +42,12 @@
 <button type="button" data-panel="settings-page" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16 M4 17h16 M8 4v6 M16 14v6"/></svg><span>Settings</span></button>
 <button type="button" data-panel="operations-page" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h4l3-7 4 14 3-7h4"/></svg><span>Operations</span></button>
 </nav>
+<div id="undo-home">
+<div class="desk-undo" id="undo-controls" role="group" aria-label="Undo controls">
+<button type="button" class="quiet" id="undo-latest" aria-label="Undo latest action" aria-keyshortcuts="u" disabled><span class="undo-glyph" aria-hidden="true">↶</span><span class="undo-label">Undo</span><kbd>u</kbd></button>
+<button type="button" class="quiet" id="undo-count" aria-label="Undo history" aria-haspopup="dialog" aria-controls="undo-dialog" disabled>0</button>
+</div>
+</div>
 <div class="desk-wide side-tools desk-tools">
 <button type="button" class="quiet" id="commands" title="Commands and search (c)" aria-keyshortcuts="c">Commands <kbd>c</kbd></button>
 <button type="button" class="quiet" id="activity" aria-haspopup="dialog">Activity</button>

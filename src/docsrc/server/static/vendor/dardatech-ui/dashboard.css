@@ -509,6 +509,24 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:480px;overflow-y:auto
 .desk-reader{background:var(--surface)}
 .desk-paper{padding:clamp(14px,2.2vw,34px);overflow-wrap:anywhere}
 .desk-bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;border-bottom:1px solid var(--border);padding:10px 16px;background:var(--surface)}
+/* Keep the count and hit targets stable as entries arrive or expire. */
+.desk-undo{display:inline-flex;align-items:stretch;flex:none;white-space:nowrap;font-variant-numeric:tabular-nums}
+:root .desk-undo button{display:inline-flex;align-items:center;justify-content:center;gap:.45em;margin:0;padding:3px 8px;min-height:30px;font-size:12px}
+:root .desk-undo button:first-child{border-start-end-radius:0;border-end-end-radius:0}
+:root .desk-undo button:last-child{border-start-start-radius:0;border-end-start-radius:0;margin-inline-start:-1px;min-width:3.25em;padding-inline:4px}
+:root .desk-undo button:last-child:enabled{color:var(--accent);background:var(--accent-soft)}
+:root .desk-undo button:is(:hover,:focus-visible){position:relative;z-index:1}
+.desk-undo .undo-glyph{font:18px/1 sans-serif}
+.desk-undo-history{display:grid;overflow-anchor:none}
+.desk-undo-history>div{display:flex;align-items:center;gap:14px;padding:12px 0;border-bottom:1px solid var(--border)}
+.desk-undo-history>div:last-child{border-bottom:0}
+.desk-undo-history>div>div{flex:1;min-width:0;overflow-wrap:anywhere}
+.desk-undo-history small{display:block;color:var(--muted);font-variant-numeric:tabular-nums}
+.desk-undo-history button{flex:none;white-space:nowrap}
+@media(max-width:780px){
+  :root :is(.desk-undo,.desk-undo-history) button{min-width:44px;min-height:44px}
+  .desk-undo :is(.undo-label,kbd){display:none}
+}
 .desk-grid{overflow:auto;border-block:1px solid var(--border);scrollbar-width:thin}
 .desk-grid table{border-spacing:0;border-collapse:collapse;width:100%;font-size:13px}
 .desk-grid :is(td,th){text-align:left;padding:9px 12px;border-bottom:1px solid var(--border);white-space:nowrap}

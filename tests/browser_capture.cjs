@@ -179,15 +179,17 @@ async function assertNotificationDock(page) {
   assert.equal(await dock.isHidden(),true);
   for(const size of [{width:1280,height:900},{width:390,height:740}]){
     await page.setViewportSize(size);
-    const undo=dock.getByRole("button",{name:"Undo",exact:true});
+    const undo=page.locator("#undo-actions button");
     await page.evaluate(()=>offerUndo("Deleting Tweet by "+("long-handle-".repeat(12)),()=>{}));
+    assert.equal(await dock.isHidden(),true);
+    await page.locator("#undo-count").click();
     assert.ok(await undo.evaluate(el=>getComputedStyle(el).whiteSpace==="nowrap"&&
       el.scrollWidth<=el.clientWidth&&el.previousElementSibling.getBoundingClientRect().right<=el.getBoundingClientRect().left));
     await undo.click();
     await page.evaluate(()=>{
       field("status").textContent="Fixture notification";
       offerUndo("Fixture deletion",()=>{});
-      for(let i=0;i<4;i++)progressNotice("dock-"+i,"Fixture operation "+i,{value:2,total:3,detail:"Processing the retained sources."});
+      for(let i=0;i<4;i++)progressNotice("dock-"+i,"Fixture operation "+i,{state:"failed",value:2,total:3,detail:"Processing the retained sources."});
     });
     const cards=dock.locator(".operation-notice:not([hidden])");
     if(size.width<780)assert.ok(await dock.evaluate(el=>Math.abs(el.getBoundingClientRect().top-12)<1),
@@ -196,13 +198,13 @@ async function assertNotificationDock(page) {
       const rect=el.getBoundingClientRect(),header=document.querySelector(".topbar");
       const headerClear=getComputedStyle(header).position!=="sticky"||rect.top>=header.getBoundingClientRect().bottom;
       const scroll=el.querySelector("#notification-scroll");
-      return headerClear&&rect.height>innerHeight*.45&&rect.bottom<=innerHeight-11&&scroll.scrollHeight<=scroll.clientHeight+1;
-    }),"A stack that fits should stay visible past the middle of the viewport");
+      return headerClear&&rect.height>innerHeight*.30&&rect.bottom<=innerHeight-11&&scroll.scrollHeight<=scroll.clientHeight+1;
+    }),"A stack of failures that fits should stay fully visible");
     assert.equal(await scroll.getAttribute("tabindex"),"-1");
-    await undo.click();
+    await page.locator("#undo-latest").click();
 
     await page.evaluate(()=>{
-      for(let i=4;i<18;i++)progressNotice("dock-"+i,"Fixture operation "+i,{value:2,total:3,detail:"Processing the retained sources."});
+      for(let i=4;i<18;i++)progressNotice("dock-"+i,"Fixture operation "+i,{state:"failed",value:2,total:3,detail:"Processing the retained sources."});
       window.scrollTo(0,140);
     });
     const more=dock.getByRole("button",{name:"More notifications",exact:true});
@@ -405,9 +407,9 @@ async function assertDocumentCopy(page,card,expected){
   await copy.waitFor();
   if(!await page.evaluate(()=>window.isSecureContext))return;
   await page.context().grantPermissions(["clipboard-read","clipboard-write"],{origin:new URL(page.url()).origin});
-  await page.evaluate(()=>{document.getElementById("status").textContent="";});
+  await page.evaluate(()=>{document.getElementById("routine-status").textContent="";});
   await copy.click();
-  await page.locator("#status").getByText("Text copied.",{exact:true}).waitFor();
+  await page.locator("#routine-status").getByText("Text copied.",{exact:true}).waitFor();
   const text=await page.evaluate(()=>navigator.clipboard.readText());
   assert.match(text,expected);
   assert.doesNotMatch(text,/^---\n|docsrc_source_id:/);
@@ -539,13 +541,14 @@ async function assertConsumerDeliveryControls(page,cli,root,origin){
   await page.getByRole("button",{name:"Consumers",exact:true}).click();
 
   const remove=feed.getByRole("button",{name:"Delete feed",exact:true});
-  const undo=page.locator('#undo-actions .undo-action[aria-label="Deleting feed '+sub.name+'"]').getByRole("button",{name:"Undo",exact:true});
+  const undo=page.locator('#undo-actions .undo-action[aria-label="Deleting feed '+sub.name+'"]').locator("button");
   await remove.click();
+  await page.locator("#undo-count").click();
   await undo.click();
   assert.equal(cli(...collection,"consumers","list").items.some(item=>item.id===sub.id),true);
   await page.clock.install();
   await remove.click();
-  await undo.waitFor();
+  await undo.waitFor({state:"attached"});
   await page.clock.fastForward(31000);
   await feed.waitFor({state:"detached"});
   assert.equal(cli(...collection,"consumers","list").items.some(item=>item.id===sub.id),false);
@@ -971,7 +974,7 @@ async function assertArchiveHttpInspector(page,publication){
     await page.locator("#max-bytes").fill("1048576");
     await page.locator("#staging-overflow").selectOption("oldest-first");
     await page.getByRole("button",{name:"Save limits",exact:true}).click();
-    await page.locator("#status").filter({hasText:"Staging limits saved."}).waitFor();
+    await page.locator("#routine-status").filter({hasText:"Staging limits saved."}).waitFor();
     assert.equal(await page.locator("#max-items").inputValue(),"23");
     assert.equal(await page.locator("#staging-overflow").inputValue(),"oldest-first");
     assert.equal(cli("review","capacity").overflow_policy,"oldest-first");
@@ -1383,7 +1386,7 @@ async function assertArchiveHttpInspector(page,publication){
     await secondDraft.getByRole("button",{name:"Cancel",exact:true}).click();
     assert.equal(ytConfig().definition.settings.channels[0].language,"de");
     await firstChannel.getByText("Experimental research priority",{exact:true}).waitFor();
-    await page.locator("#status").getByText("Channel configuration saved.",{exact:true}).waitFor();
+    await page.locator("#routine-status").getByText("Channel configuration saved.",{exact:true}).waitFor();
     assert.deepEqual(ytConfig().definition.settings.channels[1],beforeShared[1]);
 
     const topChannelAdd=ytConnector.locator('button[data-author-add="top"]');
@@ -1423,12 +1426,13 @@ async function assertArchiveHttpInspector(page,publication){
     assert.deepEqual(ytConfig().definition.settings.channels.map(c=>c.enabled),[true,true,true]);
     const third=ytConnector.locator(".watched-author").filter({has:page.getByRole("heading",{name:"@Fixture3",exact:true})});
     await third.getByRole("button",{name:"Remove channel",exact:true}).click();
-    const channelUndo=page.locator('#undo-actions .undo-action[aria-label="Removing @Fixture3"]').getByRole("button",{name:"Undo",exact:true});
+    const channelUndo=page.locator('#undo-actions .undo-action[aria-label="Removing @Fixture3"]').locator("button");
+    await page.locator("#undo-count").click();
     await channelUndo.click();
     assert.equal(ytConfig().definition.settings.channels.length,3);
     await third.getByRole("button",{name:"Remove channel",exact:true}).click();
     // The optimistic hide/re-render is not proof of a committed deletion.
-    await page.locator("#status").filter({hasText:"Channel removed; collected content retained."}).waitFor({timeout:45000});
+    await page.locator("#routine-status").filter({hasText:"Channel removed. Collected content retained."}).waitFor({timeout:45000});
     await third.waitFor({state:"detached",timeout:45000});
     const yt=ytConfig();
     assert.deepEqual(yt.definition.settings.channels.map(c=>c.channel_id),channelIds.slice(0,2));
@@ -2687,8 +2691,8 @@ async function assertArchiveHttpInspector(page,publication){
     await page.getByRole("button",{name:"Connectors",exact:true}).click();
     await twitterTab.click();
     await twitterRow.getByRole("button",{name:"Delete connector",exact:true}).click();
-    await page.locator('#undo-actions .undo-action[aria-label="Deleting connector"]').getByRole("button",{name:"Undo",exact:true}).waitFor();
-    await page.locator("#status").filter({hasText:"Connector deleted."}).waitFor({timeout:45000});
+    await page.locator('#undo-actions .undo-action[aria-label="Deleting connector"]').locator("button").waitFor({state:"attached"});
+    await page.locator("#routine-status").filter({hasText:"Connector deleted."}).waitFor({timeout:45000});
     assert.equal(cli("connectors","list").items.some(x=>x.id==="reference-twitter"),false);
     await page.getByRole("button",{name:"Operations",exact:true}).click();
     await page.locator("#ops").filter({hasText:"Recovery status"}).waitFor();
@@ -2721,16 +2725,15 @@ async function assertArchiveHttpInspector(page,publication){
     try{
       await page.locator("#capture-feedback progress").waitFor();
       assert.equal(await page.locator("#capture-submit").isDisabled(),true);
-      const ongoingCapture=page.locator("#operation-notices .operation-notice").filter({has:page.getByText("Capture",{exact:true})});
+      await page.getByRole("button",{name:"Operations",exact:true}).click();
+      assert.equal(await page.locator("#operation-notices").isHidden(),true);
+      await page.locator("#activity").click();
+      const ongoingCapture=page.locator("#activity-log .activity-line").filter({hasText:"Capture"});
       await ongoingCapture.locator("progress").waitFor();
       assert.equal(await ongoingCapture.locator("progress").getAttribute("value"),null);
-      await page.getByRole("button",{name:"Operations",exact:true}).click();
-      await ongoingCapture.locator("progress").waitFor();
-      await ongoingCapture.getByRole("button",{name:"Dismiss Capture notification"}).click();
-      await ongoingCapture.waitFor({state:"hidden"});
+      await page.keyboard.press("Escape");
       await page.getByRole("button",{name:"Capture",exact:true}).click();
       await page.locator("#capture-feedback progress").waitFor();
-      assert.equal(await ongoingCapture.isHidden(),true);
     }finally{releaseCapture();}
     await submitted;
     await page.unroute(capturePattern);
@@ -2764,7 +2767,7 @@ async function assertArchiveHttpInspector(page,publication){
     const aside=page.waitForResponse(r=>r.url().endsWith("/actions")&&r.status()===200);
     await staged.getByRole("button",{name:"Set aside",exact:true}).click();
     await aside;
-    await page.locator("#status").filter({hasText:"Moved to Set aside."}).waitFor();
+    await page.locator("#routine-status").filter({hasText:"Moved to Set aside."}).waitFor();
     await staged.waitFor({state:"detached"});
     await page.locator("#staging-nav-count").waitFor({state:"hidden"});
     await page.getByRole("group",{name:"Staging views"}).getByRole("button",{name:"Set aside",exact:true}).click();
@@ -2774,14 +2777,15 @@ async function assertArchiveHttpInspector(page,publication){
     const restore=page.waitForResponse(r=>r.url().endsWith("/actions")&&r.status()===200);
     await staged.getByRole("button",{name:"Restore to inbox",exact:true}).click();
     await restore;
-    await page.locator("#status").filter({hasText:"Restored to Inbox."}).waitFor();
+    await page.locator("#routine-status").filter({hasText:"Restored to Inbox."}).waitFor();
     await staged.waitFor({state:"detached"});
     await page.getByRole("group",{name:"Staging views"}).getByRole("button",{name:"Inbox",exact:true}).click();
     await staged.locator(".rendered-markdown").filter({hasText:"A staged browser input"}).waitFor();
     const action=page.waitForResponse(r=>r.url().endsWith("/actions")&&r.status()===200);
     await staged.getByRole("button",{name:"Save",exact:true}).click();
     await action;
-    await page.locator("#status").getByRole("button",{name:"Saved to library. · Open in Library",exact:true}).click();
+    await page.locator("#activity").click();
+    await page.locator("#activity-save").getByRole("button",{name:"Saved to library. · Open in Library",exact:true}).click();
     await page.locator("#library-results .rendered-markdown").filter({hasText:"A staged browser input"}).waitFor();
     await page.locator("#staging-nav-count").waitFor({state:"hidden"});
     await page.locator("#library-nav-count").filter({hasText:/^1$/}).waitFor();
@@ -3375,20 +3379,21 @@ async function assertArchiveHttpInspector(page,publication){
     await page.getByRole("button",{name:"Check selection",exact:true}).click();
     await page.locator("#index-scope-result").filter({hasText:"All matching documents already indexed"}).waitFor();
     await page.getByRole("button",{name:"Enable / refresh topic views",exact:true}).click();
-    await page.locator("#status").filter({hasText:"Generated author and topic views refreshed."}).waitFor();
+    await page.locator("#routine-status").filter({hasText:"Generated author and topic views refreshed."}).waitFor();
     await page.getByRole("button",{name:"Library",exact:true}).click();
     const rows=cli("library","list");
     assert.equal(rows.length,1);
     assert.equal(rows[0].metadata.title,"Supplied text");
     await page.getByRole("button",{name:"Delete",exact:true}).click();
-    const undo=page.locator('#undo-actions .undo-action[aria-label="Deleting Supplied text"]').getByRole("button",{name:"Undo",exact:true});
-    await undo.waitFor();
+    const undo=page.locator('#undo-actions .undo-action[aria-label="Deleting Supplied text"]').locator("button");
+    await undo.waitFor({state:"attached"});
     assert.equal(await page.locator("#library-action-dialog").isVisible(),false);
     assert.equal(cli("library","list").length,1);
+    await page.locator("#undo-count").click();
     await undo.click();
     await page.getByRole("button",{name:"Delete",exact:true}).click();
-    await undo.waitFor();
-    await page.locator("#status").filter({hasText:"Managed document deleted."}).waitFor({timeout:45000});
+    await undo.waitFor({state:"attached"});
+    await page.locator("#routine-status").filter({hasText:"Managed document deleted."}).waitFor({timeout:45000});
     assert.equal(cli("library","list").length,0);
     // Adding a second collection exposes the selector and binds all views
     // to an explicit URL scope. No existing reference data is retargeted.
@@ -3493,21 +3498,22 @@ async function assertArchiveHttpInspector(page,publication){
     await page.locator("#library-tag-destination").fill("updated-batch-fixture");
     await page.getByRole("button",{name:"Update selected tag",exact:true}).click();
     const tagConfirm=page.locator("#library-tag-browser #library-tag-confirmation");
-    const tagUpdateUndo=page.locator('#undo-actions .undo-action[aria-label="Updating selected tag branch"]').getByRole("button",{name:"Undo",exact:true});
-    await tagUpdateUndo.waitFor();
+    const tagUpdateUndo=page.locator('#undo-actions .undo-action[aria-label="Updating selected tag branch"]').locator("button");
+    await tagUpdateUndo.waitFor({state:"attached"});
+    await page.locator("#undo-count").click();
     await tagUpdateUndo.click();
     await page.getByRole("button",{name:"Select tags",exact:true}).click();
     await tagTree.getByRole("checkbox",{name:"Select branch batch-delete-fixture",exact:true}).check();
     await page.locator("#library-tag-destination").fill("updated-batch-fixture");
     await page.getByRole("button",{name:"Update selected tag",exact:true}).click();
-    await tagUpdateUndo.waitFor();
+    await tagUpdateUndo.waitFor({state:"attached"});
     await tagConfirm.getByText(/Updated .* tag paths\. No documents deleted\./).waitFor({timeout:45000});
     await tagTree.getByRole("button",{name:"Select tag updated-batch-fixture/region/europe/hungary",exact:true}).waitFor();
     await page.getByRole("button",{name:"Select tags",exact:true}).click();
     await tagTree.getByRole("checkbox",{name:"Select branch updated-batch-fixture/region/asia",exact:true}).check();
     await page.getByRole("button",{name:"Delete selected tags",exact:true}).click();
-    await page.locator('#undo-actions .undo-action[aria-label="Deleting selected tag branches"]').getByRole("button",{name:"Undo",exact:true}).waitFor();
-    await page.locator("#status").filter({hasText:"Deleted 1 tag paths. No documents deleted."}).waitFor({timeout:45000});
+    await page.locator('#undo-actions .undo-action[aria-label="Deleting selected tag branches"]').locator("button").waitFor({state:"attached"});
+    await page.locator("#routine-status").filter({hasText:"Deleted 1 tag paths. No documents deleted."}).waitFor({timeout:45000});
     assert.equal(await tagTree.getByRole("button",{name:"Select tag updated-batch-fixture/region/asia/japan",exact:true}).count(),0);
     assert.equal(await tagTree.getByRole("button",{name:"Select tag updated-batch-fixture",exact:true}).locator(".library-tag-count").textContent(),"1");
     assert.equal(cli("--collection","biology","library","list").length,4);
@@ -3528,14 +3534,15 @@ async function assertArchiveHttpInspector(page,publication){
     await page.locator("#library-reindex-dialog").waitFor({state:"hidden"});
     assert.equal(await page.locator("#library-selected-count").textContent(),"2 selected");
     await page.getByRole("button",{name:"Delete selected",exact:true}).click();
-    const batchUndo=page.locator('#undo-actions .undo-action[aria-label="Deleting 2 documents"]').getByRole("button",{name:"Undo",exact:true});
-    await batchUndo.waitFor();
+    const batchUndo=page.locator('#undo-actions .undo-action[aria-label="Deleting 2 documents"]').locator("button");
+    await batchUndo.waitFor({state:"attached"});
     assert.equal(cli("--collection","biology","library","list").length,4);
+    await page.locator("#undo-count").click();
     await batchUndo.click();
     await page.getByLabel("Select loaded documents",{exact:true}).check();
     await page.getByRole("button",{name:"Delete selected",exact:true}).click();
-    await batchUndo.waitFor();
-    await page.locator("#status").filter({hasText:"Deleted 2 of 2 selected documents."}).waitFor({timeout:45000});
+    await batchUndo.waitFor({state:"attached"});
+    await page.locator("#routine-status").filter({hasText:"Deleted 2 of 2 selected documents."}).waitFor({timeout:45000});
     await page.locator("#library-results").filter({hasText:"No matching saved documents."}).waitFor();
     assert.equal(cli("--collection","biology","library","list").length,2);
     assert.ok(batchFiles.every(file=>fs.existsSync(file)));
@@ -3725,10 +3732,11 @@ async function assertArchiveHttpInspector(page,publication){
       await page.setViewportSize({width:1280,height:900});
       await tweet.locator(".stage-details summary").click();
       await tweet.getByRole("button",{name:"Discard",exact:true}).click();
-      const discardUndo=page.locator('#undo-actions .undo-action[aria-label="Discarding 1 item"]').getByRole("button",{name:"Undo",exact:true});
-      await discardUndo.waitFor();
+      const discardUndo=page.locator('#undo-actions .undo-action[aria-label="Discarding 1 item"]').locator("button");
+      await discardUndo.waitFor({state:"attached"});
       assert.equal(await tweet.isVisible(),false);
       assert.equal(tweetSaved,false);
+      await page.locator("#undo-count").click();
       await discardUndo.click();
       await tweet.waitFor({state:"visible"});
       assert.equal(await tweet.locator("script").count(),0);
@@ -3765,7 +3773,8 @@ async function assertArchiveHttpInspector(page,publication){
       await tweet.getByRole("button",{name:"Save",exact:true}).click();
       await tweet.waitFor({state:"detached"});
       assert.equal(tweetSaved,true);
-      await page.locator("#status").getByRole("button",{name:"Saved to library. · Open in Library",exact:true}).click();
+      await page.locator("#activity").click();
+      await page.locator("#activity-save").getByRole("button",{name:"Saved to library. · Open in Library",exact:true}).click();
       const inline=page.locator("#library-results>section").filter({hasText:"Saved thread"});
       await inline.locator(".rendered-markdown").filter({hasText:"Author's deep reply"}).waitFor();
       const savedPreviewImage=inline.getByRole("img",{name:"Saved image 1",exact:true});

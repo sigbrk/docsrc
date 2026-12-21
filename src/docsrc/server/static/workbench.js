@@ -202,21 +202,25 @@ const desk=(()=>{
     grip.setAttribute("aria-label","List width");grip.setAttribute("aria-controls",panel.id);
     DardaUI.bindSplitPane(container,grip,"docsrc-"+prefix+"-width");
     const reader=el(container,"div","desk-reader"),bar=el(reader,"div","desk-bar");
-    const back=button(bar,"← Back",()=>closeReader(q),"quiet");
-    const count=el(bar,"span","desk-fill muted");
+    const back=button(bar,"←",()=>closeReader(q),"quiet");
+    back.setAttribute("aria-label","← Back");el(back,"span","back-label"," Back");
+    const count=el(bar,"span","reader-count muted");
+    const space=el(bar,"span","desk-fill");
     const prev=icon(bar,"Previous item (k)","↑",()=>move(q,-1));
     const next=icon(bar,"Next item (j)","↓",()=>move(q,1));
-    const info=button(bar,"Details",()=>details(q),"quiet");
+    const info=button(bar,"",()=>details(q),"quiet");
+    info.setAttribute("aria-label","Details");info.title="Details";
+    el(info,"span","details-label","Details");el(info,"span","details-icon","ⓘ");
     const expand=icon(bar,"Focus reader (Enter)","⛶",()=>{q.full=true;layout(q);});
     reader.append(panel);
-    const q=queues[prefix]={prefix,stage,page,panel,mode,tools,container,list,rows,sentinel,reader,bar,back,count,prev,next,info,expand,
+    const q=queues[prefix]={prefix,stage,page,panel,mode,tools,container,list,rows,sentinel,reader,bar,back,count,space,prev,next,info,expand,
       items:[],key:null,full:false,loaded:false,positions:new Map(),rowCache:new WeakMap(),seen:new Set()};
     q.observer=new IntersectionObserver(records=>markSeen(q,records));
     document.addEventListener("visibilitychange",()=>{
       if(!document.hidden&&currentQueue()===q)observeUnread(q,q.items);
     });
     mode.onchange=()=>{
-      write(scoped(prefix+"-layout"),mode.value);q.full=false;layout(q);reveal(q);
+      write(scoped(prefix+"-layout"),mode.value);q.returnTo=null;q.full=false;layout(q);reveal(q);
     };
     list.addEventListener("scroll",()=>{
       if(list.scrollHeight-list.clientHeight-list.scrollTop<180)more(q);
@@ -334,7 +338,7 @@ const desk=(()=>{
       box.onchange=()=>{check.click();box.checked=check.checked;};
     }
     const seenKey=card.dataset.versionId||card.dataset.candidate||item.request_id;
-    const entry={row,card,key,check,box,seenKey};
+    const entry={row,card,key,check,box,seenKey,title,byline:byline.join(" · ")};
     if(q.seen.has(seenKey))row.dataset.seen="true";
     const open=button(row,"",()=>choose(q,entry,true,true),"open-item");
     open.title=title;open.setAttribute("aria-label","Read "+title);
@@ -356,6 +360,39 @@ const desk=(()=>{
     q.positions.set(q.route,{key:q.key,offset:q.panel.scrollTop,list:q.list.scrollTop,index:q.items.indexOf(active(q))});
     if(q.positions.size>80)q.positions.delete(q.positions.keys().next().value);
   }
+  function placeUndo(q){
+    const controls=field("undo-controls");
+    if(q?.loaded&&["focus","split"].includes(q.page.dataset.reading)){
+      if(controls.parentElement!==q.bar)q.space.before(controls);
+    }else if(mobile.matches){
+      const menu=field("section-picker");
+      if(controls.parentElement!==menu.parentElement)menu.before(controls);
+    }else if(controls.parentElement!==field("undo-home"))field("undo-home").append(controls);
+  }
+  function stageSubject(card){
+    if(!card)return;
+    const {key,title,byline}=listEntry(queues.stage,card);
+    return {key,title,byline,focus:queues.stage.full,state:card.documentItem.state};
+  }
+  // Advance immediately but leave the card intact until the server confirms.
+  function advanceStage(card){
+    const q=queues.stage,entry=listEntry(q,card);
+    const subject=stageSubject(card);
+    if(q===currentQueue()&&active(q)===entry&&["focus","split"].includes(q.page.dataset.reading)){
+      const next=q.items[q.items.indexOf(entry)+1];
+      if(next)choose(q,next,true);
+    }
+    return subject;
+  }
+  function returnOnUndo(subject){
+    const q=queues.stage;
+    if(!subject||currentQueue()!==q||!q.loaded||!["all",subject.state].includes(stageView))return;
+    // Navigation or a later Undo supersedes this one. Only a refresh after
+    // confirmation may select the document, never a stale pre-move row.
+    const pending={...subject,confirmed:false};
+    q.returnTo=pending;
+    return pending;
+  }
   function layout(q){
     const special=!q.stage&&!["sources","bookmarks"].includes(activeLibraryTab);
     const mode=special?"feed":q.mode.value;
@@ -363,6 +400,7 @@ const desk=(()=>{
     const full=!!active(q)&&q.full;
     const view=!q.items.length||mode==="feed"&&!full?"feed":full?"focus":split?"split":"list";
     q.page.dataset.reading=view;
+    if(currentQueue()===q)placeUndo(q);
     q.tools.hidden=special;q.back.hidden=!full;q.expand.hidden=full;
     q.bar.hidden=view==="feed";q.list.hidden=["feed","focus"].includes(view);
     q.reader.hidden=view==="list";q.container.dataset.layout=view;
@@ -413,6 +451,7 @@ const desk=(()=>{
   }
   function choose(q,item,scroll=false,open=false){
     if(!item||!q.loaded)return;
+    q.returnTo=null;
     const changed=q.key!==item.key;
     q.key=item.key;
     if(open&&(mobileReader()||q.mode.value==="list"))q.full=true;
@@ -434,7 +473,7 @@ const desk=(()=>{
     if(focused)active(q)?.row.querySelector("button").focus({preventScroll:true});
   }
   function closeReader(q){
-    q.full=false;layout(q);reveal(q);
+    q.returnTo=null;q.full=false;layout(q);reveal(q);
     active(q)?.row.querySelector("button").focus({preventScroll:true});
   }
   function refresh(q){
@@ -442,8 +481,13 @@ const desk=(()=>{
     const route=location.hash,changed=q.route!==route,old=active(q),pos=changed?q.positions.get(route):null;
     const index=pos?.index??q.items.indexOf(old);
     const entries=[...q.panel.children].filter(card=>card.matches(".library-card,.stage-card")&&!card.hasAttribute("data-undo-pending")).map(card=>listEntry(q,card));
-    if(changed){q.resume=null;q.full=false;q.route=route;q.page.classList.remove("selecting");q.select.setAttribute("aria-pressed","false");}
-    const desired=pos?.key||(changed?null:q.key);
+    if(changed){q.resume=null;q.returnTo=null;q.full=false;q.route=route;q.page.classList.remove("selecting");q.select.setAttribute("aria-pressed","false");}
+    const restored=q.returnTo?.confirmed&&entries.find(entry=>entry.key===q.returnTo.key&&entry.card.documentItem?.state===q.returnTo.state);
+    if(restored){
+      if(!old&&q.returnTo.focus)q.full=true;
+      q.resume=null;q.returnTo=null;
+    }
+    const desired=restored?.key||pos?.key||(changed?null:q.key);
     const item=entries.find(entry=>entry.key===desired)||entries[Math.max(0,Math.min(changed&&!pos?0:index,entries.length-1))];
     if(!item)q.full=false;
     if(changed||entries.length!==q.items.length||entries.some((entry,i)=>entry!==q.items[i])){
@@ -510,11 +554,12 @@ const desk=(()=>{
       q.loaded=false;q.resume=null;q.route=null;
       if(q.page.id===page)q.panel.setAttribute("aria-busy","true");
     }
+    placeUndo();
     renderPins();
     if(page==="settings-page")settingsView(group,false);
   }
   function collection(){
-    recent.clear();providers.clear();tableOrders.clear();
+    lastSave=null;recent.clear();providers.clear();tableOrders.clear();
     field("settings-tabs").hidden=field("find-setting").hidden=false;
     setDirectory(preference("directory")||"table");
     settingsView("General",false);
@@ -540,9 +585,22 @@ const desk=(()=>{
     }
   }
   let activitySnapshot=null;
+  // Keep the actionable destination for the last save without covering the
+  // next document. Only retain the two identifiers needed to open it.
+  let lastSave=null;
+  function saved(message,outputs){
+    lastSave={scope:undoScope(),message,outputs:(outputs||[]).map(({source_id,version_id})=>({source_id,version_id}))};
+    announce(message);renderSave();
+  }
+  function renderSave(){
+    const result=field("activity-save");
+    if(!result||lastSave?.scope!==undoScope())return;
+    savedNotice(lastSave.message,lastSave.outputs,result);
+    result.onclick=event=>{if(event.target.closest("button"))field("desk-dialog").close();};
+  }
   function activity(){
     const notices=[...progressNotices.values()].filter(n=>n.scope===undoScope());
-    const running=notices.filter(n=>n.state==="running").length;
+    const running=notices.filter(n=>["running","waiting"].includes(n.state)).length;
     const issues=activitySnapshot?.scope===undoScope()?activitySnapshot.issues:[];
     const trigger=field("activity");
     trigger.textContent="Activity"+(running?" · "+running:"")+(issues.length?" ! "+issues.length:"");
@@ -573,6 +631,7 @@ const desk=(()=>{
     }
     if(activitySnapshot?.scope===scope)showAlerts(activitySnapshot.issues);
     const status=quietText(body,"Checking activity…");
+    append(body,"div","").id="activity-save";renderSave();
     const log=append(body,"div","");log.id="activity-log";
     const actions=el(body,"div","desk-tools");
     for(const [label,page] of [["Polling","connectors-page"],["Indexing","index-page"],["Operations","operations-page"]])
@@ -594,7 +653,7 @@ const desk=(()=>{
     const rect=card.getBoundingClientRect();
     return rect.top<innerHeight&&rect.bottom>0;
   }
-  function latestUndo(){return [...document.querySelectorAll("#undo-actions button:not(:disabled)")].at(-1);}
+  function latestUndo(){return document.querySelector("#undo-latest:enabled");}
   const keys=[["c","Commands and search"],["/","Search this page"],["j / k","Next / previous item"],
     ["Enter","Focus reader"],["Esc","Back or close"],["x","Select item"],["s","Save to Library"],["f","Forward"],
     ["d","Set aside in Staging"],["b","Toggle Library bookmark"],["u","Undo latest available action"],["?","Keyboard shortcuts"]];
@@ -604,7 +663,7 @@ const desk=(()=>{
       const line=el(body,"div","shortcut-line");
       append(line,"span",text);append(line,"kbd",key);
     }
-    quietText(body,"Shortcuts pause in form fields and dialogs. Undo is available only while its notification is active.");
+    quietText(body,"Shortcuts pause in form fields and dialogs. Undo is available for 30 seconds per action. Select the count beside Undo to choose an action.");
   }
   function commandList(input=""){
     const commands=[];
@@ -824,7 +883,8 @@ const desk=(()=>{
       ++connectorStatusLoad;
       state.selected.clear();
       connectorItems=connectorItems.map(c=>c.generation===updated.generation?newestConnectorSnapshot(c,updated):c);
-      field("status").textContent=updated.pending_configuration?"Source changes queued for the next poll.":"Source settings saved.";
+      if(updated.pending_configuration)field("status").textContent="Source changes queued for the next poll.";
+      else announce("Source settings saved.");
     }finally{
       state.busy=false;
       if(scope===undoScope()&&activePage==="connectors-page")renderConnectors(connectorItems,true);
@@ -1011,7 +1071,7 @@ const desk=(()=>{
     field("source-directory-count").before(tabs);
     for(const [key,name] of [["table","Table"],["details","Details"]])button(tabs,name,()=>setDirectory(key)).dataset.directory=key;
     setupSettings();setupCommands();document.addEventListener("keydown",keydown);
-    window.addEventListener("resize",()=>{const q=currentQueue();if(q?.loaded)layout(q);});
+    window.addEventListener("resize",()=>{const q=currentQueue();if(q?.loaded)layout(q);else placeUndo();});
   }
   function restore(params){
     group=params.get("settings")||"General";
@@ -1040,6 +1100,6 @@ const desk=(()=>{
     const {state}=currentProvider();
     if(state&&state.mode!=="sources")params.set("section",state.mode);
   }
-  return {mount,leave,navigate,collection,parse,suggestions,restore,route,settingsView,activity,overviewStatus,
+  return {mount,leave,navigate,collection,stageSubject,advanceStage,returnOnUndo,saved,parse,suggestions,restore,route,settingsView,activity,overviewStatus,
     inboxCount,restoreProvider,rememberOrder,loading,loaded,queueChanged,ready,openItem,provider,providerState,showSource,sortTable,directory,setDirectory,preference};
 })();

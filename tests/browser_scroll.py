@@ -607,10 +607,19 @@ with sync_playwright() as pw:
     page.locator("#dismiss-status").click()
     unchanged()
     page.evaluate("offerUndo('Fixture undo',()=>{})")
-    page.locator("#undo-actions button").click()
+    page.locator("#undo-latest").click()
     unchanged()
-    page.evaluate("offerUndo('Fixture expiry',()=>{})")
-    page.clock.fast_forward(31000)
+    page.evaluate("offerUndo('First action',()=>{})")
+    page.clock.fast_forward(10000)
+    page.evaluate("offerUndo('Second action',()=>{})")
+    page.locator("#undo-count").click()
+    assert page.locator("#undo-count").inner_text()=="2"
+    page.clock.fast_forward(21000)
+    assert page.locator("#undo-count").inner_text()=="1"
+    assert "Second action" in page.locator("#undo-actions").inner_text()
+    page.clock.fast_forward(10000)
+    assert page.locator("#undo-dialog").is_hidden()
+    assert page.locator("#undo-latest").is_disabled()
     unchanged()
     # Earlier author grows during a live refresh; the visible author must
     # stay at the same viewport location, not the old absolute scrollY.
@@ -792,6 +801,7 @@ with sync_playwright() as pw:
     page.locator("#results .audit-correction-actions").screenshot(path=".browser-runtime/audit-corrections.png")
     # Destructive correction has the same Undo window as staging/library.
     page.get_by_role("button",name=irrelevant_label,exact=True).click()
+    page.locator("#undo-count").click()
     assert page.locator("#undo-actions").get_by_role("button",name="Undo").is_visible()
     page.locator("#undo-actions").get_by_role("button",name="Undo").click()
     assert page.evaluate("correctionRequests.length")==0
@@ -1068,7 +1078,7 @@ with sync_playwright() as pw:
     assert badge.inner_text()=="2"
     staging.evaluate("refreshNavigationCounts(true)")
     assert badge.inner_text()=="2"
-    staging.locator("#undo-actions button").last.click()
+    staging.locator("#undo-latest").click()
     assert badge.inner_text()=="3"
     staging.evaluate("fixtureItems=fixtureItems.filter(i=>i.state!=='filtered')")
     # If the classifier independently moves a pending item out of Inbox,
@@ -1084,7 +1094,7 @@ with sync_playwright() as pw:
       await refreshNavigationCounts(true);
     }""")
     assert badge.inner_text()=="3"
-    staging.locator("#undo-actions button").last.click()
+    staging.locator("#undo-latest").click()
     assert badge.inner_text()=="3"
     first.locator(".stage-details summary").click()
     first.get_by_role("button",name="Discard",exact=True).click()
@@ -1106,14 +1116,14 @@ with sync_playwright() as pw:
     assert second.is_hidden()
     assert badge.inner_text()=="1"
     staging.evaluate("stageActions.delete('c'.repeat(32))")
-    # Verify the notifications sit above the main action row, not across it.
-    rect=staging.locator("#notification-dock").bounding_box()
-    assert rect and rect["y"]<160 and rect["x"]>850,rect
+    # A reload and another action share the same non-overlapping control.
+    assert staging.locator("#notification-dock").is_hidden()
+    assert staging.locator("#undo-count").inner_text()=="2"
     third.locator(".stage-details summary").click()
     third.get_by_role("button",name="Discard",exact=True).click()
     assert third.is_hidden()
     assert badge.is_hidden()
-    staging.locator("#undo-actions button").last.click()
+    staging.locator("#undo-latest").click()
     assert third.is_visible()
     assert badge.inner_text()=="1"
     # Even if both the list and count refresh fail, confirmed discards
@@ -1141,7 +1151,9 @@ with sync_playwright() as pw:
     assert staging.locator("#results .stage-card").is_hidden()
     assert staging.evaluate("readPendingActions()")==jobs
     assert staging.locator("#undo-actions .undo-action").count()==3
+    staging.locator("#undo-count").click()
     staging.locator("#undo-actions .undo-action").filter(has_text="Deleting fixture").get_by_role("button",name="Undo").click()
+    staging.locator("#undo-count").click()
     staging.locator("#undo-actions .undo-action").filter(has_text="Restored fixture").get_by_role("button",name="Undo").click()
     staging.wait_for_function("otherCalls.length===1")
     assert staging.evaluate("otherCalls")==[{"revision":2}]
