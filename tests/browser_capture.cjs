@@ -500,12 +500,12 @@ async function assertConsumerDeliveryControls(page,cli,root,origin){
   const unmark=card.getByRole("button",{name:"Remove bookmark "+title,exact:true});
   await mark.click();
   await unmark.and(page.locator(":enabled")).waitFor();
-  await page.getByRole("link",{name:"Docsrc Research workspace overview",exact:true}).click();
+  await page.getByRole("link",{name:"docsrc overview",exact:true}).click();
   const overviewBookmarks=page.locator('[data-scroll-key="overview-bookmarks"]');
   await overviewBookmarks.locator(".state-pill").filter({hasText:/^1$/}).waitFor();
   await overviewBookmarks.getByRole("button",{name:title,exact:true}).click();
   await card.getByRole("heading",{name:title,exact:true}).waitFor();
-  await page.getByRole("link",{name:"Docsrc Research workspace overview",exact:true}).click();
+  await page.getByRole("link",{name:"docsrc overview",exact:true}).click();
   await overviewBookmarks.getByRole("button",{name:"View bookmarks",exact:true}).click();
   await page.getByRole("button",{name:"Bookmarks",exact:true}).and(page.locator('[aria-pressed="true"]')).waitFor();
   const bookmarkSearch=page.locator("#library-keyword");
@@ -671,15 +671,22 @@ async function assertArchiveHttpInspector(page,publication){
     const errors=[];
     page.on("pageerror",error=>errors.push(error.message));
     await page.goto(origin);
+    assert.equal(await page.title(),"docsrc");
     if(!trusted) {
+      const loginWordmark=page.getByRole("heading",{name:"docsrc",exact:true});
+      await loginWordmark.waitFor();
+      assert.match(await loginWordmark.evaluate(el=>getComputedStyle(el).fontFamily),/^"IBM Plex Mono"/);
       await page.getByLabel("Access token").fill(owner.token);
       await page.getByRole("button",{name:"Connect",exact:true}).click();
     }
     if(lan){await page.locator("#lan-warning").waitFor({state:"visible"});assert.equal(await page.evaluate(()=>isSecureContext),false);}
     await page.locator("#overview .overview-health").waitFor();
-    const trustedNotice=page.locator(".sidebar .brand #trusted-warning");
-    assert.equal(await trustedNotice.count(),1);
-    assert.equal(await trustedNotice.isVisible(),trusted&&Boolean(lan));
+    const wordmark=page.locator("#brand-home .brand-wordmark");
+    assert.equal(await wordmark.textContent(),"docsrc");
+    assert.match(await wordmark.evaluate(el=>getComputedStyle(el).fontFamily),/^"IBM Plex Mono"/);
+    assert.equal(await page.getByText(/research workspace/i).count(),0);
+    assert.equal(await page.getByText("Full access without sign-in",{exact:true}).count(),0);
+    assert.equal(await page.locator("#session-label").textContent(),trusted?"Trusted local access":"Owner session");
     await assertDashboardHistory(page);
     await assertLibraryWebsiteFilters(page);
     if(process.argv.includes("--library-website")){
@@ -757,28 +764,41 @@ async function assertArchiveHttpInspector(page,publication){
     await page.unroute(overviewActivityPath);
     await page.locator("#overview-capture").press("Enter");
     assert.equal(await page.evaluate(()=>document.activeElement.id),"content");
-    await page.getByRole("link",{name:"Docsrc Research workspace overview",exact:true}).click();
+    await page.getByRole("link",{name:"docsrc overview",exact:true}).click();
     const appearance=page.getByLabel("Appearance",{exact:true});
     await appearance.selectOption("dark");
     assert.equal(await page.locator("html").getAttribute("data-theme"),"dark");
     const overviewHeading=page.locator("#overview-page h2");
+    const discoveryHeading=page.locator(".overview-reliability .overview-chart-heading h4");
+    await discoveryHeading.waitFor();
+    assert.equal(await discoveryHeading.evaluate(el=>getComputedStyle(el).textTransform),"none");
     const defaultTypeface=await overviewHeading.evaluate(heading=>getComputedStyle(heading).fontFamily);
+    const overviewFontSizes=()=>page.evaluate(()=>[
+      "html","#overview-page h2",".overview-reliability .panel-heading h3",
+      ".overview-reliability .overview-chart-heading h4","#overview-updated","#overview-capture","#brand-home .brand-wordmark",
+    ].map(selector=>getComputedStyle(document.querySelector(selector)).fontSize));
+    const defaultFontSizes=await overviewFontSizes();
     await appearance.selectOption("terminal");
     assert.equal(await page.locator("html").getAttribute("data-theme"),"terminal");
+    assert.deepEqual(await overviewFontSizes(),defaultFontSizes);
+    assert.equal(await discoveryHeading.evaluate(el=>getComputedStyle(el).textTransform),"uppercase");
     assert.ok(await page.evaluate(async()=>{
       const regular=await document.fonts.load('400 14px "JetBrainsMono Nerd Font Mono"',"\uE0B1");
       const bold=await document.fonts.load('700 14px "JetBrainsMono Nerd Font Mono"');
       return [...regular,...bold].filter(face=>face.status==="loaded").length===2;
     }));
-    for(const selector of ["#overview-page h2",".brand-name>span","#overview-capture"]){
+    for(const selector of ["#overview-page h2","#overview-capture"]){
       assert.match(await page.locator(selector).evaluate(element=>getComputedStyle(element).fontFamily),/^"JetBrainsMono Nerd Font Mono"/);
     }
+    assert.match(await wordmark.evaluate(el=>getComputedStyle(el).fontFamily),/^"IBM Plex Mono"/);
     await page.reload();
     await appearance.waitFor();
     assert.equal(await appearance.inputValue(),"terminal");
     assert.equal(await page.locator("html").getAttribute("data-theme"),"terminal");
     await appearance.selectOption("bloomberg");
     assert.equal(await page.locator("html").getAttribute("data-terminal-palette"),"bloomberg");
+    await page.locator(".overview-reliability .overview-chart-heading h4").waitFor();
+    assert.deepEqual(await overviewFontSizes(),defaultFontSizes);
     assert.match(await overviewHeading.evaluate(heading=>getComputedStyle(heading).fontFamily),/^"Bloomberg Prop Unicode N", "IBM Plex Sans"/);
     for(const [value,background] of [["solitude","#101315"],["hackerman","#0b0c16"],["ethereal","#060b1e"]]){
       await appearance.selectOption(value);
@@ -787,7 +807,7 @@ async function assertArchiveHttpInspector(page,publication){
       assert.equal(await page.evaluate(()=>getComputedStyle(document.documentElement).getPropertyValue("--bg").trim()),background);
     }
     const reliabilityHeading=page.locator(".overview-reliability .panel-heading h3");
-    assert.equal(await reliabilityHeading.evaluate(heading=>getComputedStyle(heading).textTransform),"uppercase");
+    assert.equal(await reliabilityHeading.evaluate(heading=>getComputedStyle(heading).textTransform),"none");
     await page.reload();
     await appearance.waitFor();
     assert.equal(await appearance.inputValue(),"ethereal");
@@ -814,6 +834,7 @@ async function assertArchiveHttpInspector(page,publication){
     await interfaceFont.selectOption("theme");
     await interfaceSize.selectOption("");
     await page.getByLabel("Reading font size",{exact:true}).selectOption("");
+    assert.equal(await page.locator("html").evaluate(el=>getComputedStyle(el).fontSize),defaultFontSizes[0]);
     assert.equal(await page.locator("html").getAttribute("data-terminal-reading-font"),"plex-sans");
     assert.ok(await page.evaluate(async()=>{
       const faces=await document.fonts.load('14px "IBM Plex Sans"');
@@ -838,7 +859,7 @@ async function assertArchiveHttpInspector(page,publication){
     await appearance.selectOption("dark");
     assert.equal(await readingFont.isVisible(),false);
     assert.equal(await page.locator("html").getAttribute("data-terminal-palette"),null);
-    await page.getByRole("link",{name:"Docsrc Research workspace overview",exact:true}).click();
+    await page.getByRole("link",{name:"docsrc overview",exact:true}).click();
     assert.equal(await reliabilityHeading.evaluate(heading=>getComputedStyle(heading).textTransform),"none");
     assert.equal(await overviewHeading.evaluate(heading=>getComputedStyle(heading).fontFamily),defaultTypeface);
     await page.setViewportSize({width:390,height:844});
@@ -1415,6 +1436,7 @@ async function assertArchiveHttpInspector(page,publication){
     await secondDraft.getByRole("button",{name:"Cancel",exact:true}).click();
     assert.equal(ytConfig().definition.settings.channels[0].language,"de");
     await firstChannel.getByText("Experimental research priority",{exact:true}).waitFor();
+    await page.locator("#status").getByText("Channel configuration saved.",{exact:true}).waitFor();
     assert.deepEqual(ytConfig().definition.settings.channels[1],beforeShared[1]);
 
     const topChannelAdd=ytConnector.locator('button[data-author-add="top"]');
@@ -3184,13 +3206,15 @@ async function assertArchiveHttpInspector(page,publication){
       await reviewRow.getByRole("checkbox",{name:"Select document",exact:true}).check();
       await page.locator("#semantic-review-bulk").getByRole("button",{name:"Reindex selected",exact:true}).waitFor({state:"visible"});
       const borderless=await page.evaluate(()=>{
-        return [...document.querySelectorAll("button")].filter(el=>el.getClientRects().length).filter(el=>{
+        // Navigation and tab groups indicate selection with a fill and keyboard focus with an outline.
+        const navigation=".dashboard-shell-compact .dashboard-nav button, .dashboard-tabs button:is([aria-pressed],[aria-selected])";
+        return [...document.querySelectorAll("button")].filter(el=>el.getClientRects().length&&!el.matches(navigation)).filter(el=>{
           const style=getComputedStyle(el);
           return ["none","hidden"].includes(style.borderTopStyle)||parseFloat(style.borderTopWidth)===0||
             style.borderTopColor==="transparent"||/^rgba\([^)]*,\s*0(?:\.0+)?\)$/.test(style.borderTopColor);
         }).map(el=>el.textContent.trim()||el.getAttribute("aria-label")||el.id);
       });
-      assert.deepEqual(borderless,[],"Visible dashboard buttons must retain visible borders");
+      assert.deepEqual(borderless,[],"Visible dashboard action buttons must retain visible borders");
       await reviewRow.getByRole("checkbox",{name:"Select document",exact:true}).uncheck();
       assert.equal(await reviewRow.getByRole("textbox",{name:"Proposed summary",exact:true}).inputValue(),"New fixture summary.");
       assert.equal(await reviewRow.getByRole("radio",{name:"Proposed summary",exact:true}).isChecked(),true);

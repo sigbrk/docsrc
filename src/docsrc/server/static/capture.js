@@ -48,7 +48,6 @@ function sessionDetails(session) {
     expiresAt:Date.now()+Math.max(0,session.expires_in)*1000};
   field("logout").hidden=session.session_mode==="trusted";
   field("session-label").textContent=session.session_mode==="trusted"?"Trusted local access":"Owner session";
-  field("trusted-warning").hidden=session.authentication!=="trusted"||["127.0.0.1","localhost"].includes(location.hostname);
 }
 function requireSignIn(message="Your session is no longer valid. Sign in again to continue.") {
   closeDashboardDialogs();closeSourceMenu();sessionSuspended=true;cancelPendingUndo();
@@ -732,7 +731,6 @@ function countsRow(parent,counts,labels={}) {
 }
 function panelHeading(parent,title,tag="h3"){
   const header=append(parent,"div","");header.className="panel-heading";
-  if(parent.matches(".watched-author,.consumer-card"))header.dataset.headingCase="original";
   const identity=append(header,"div","");identity.className="status-title";
   append(identity,tag,title);
   return {header,identity};
@@ -898,7 +896,8 @@ function overviewIssues(data,now){
   const add=(title,detail,action,run,tone="warn",provider=null)=>issues.push({title,detail,action,run,tone,provider});
   const ops=()=>showPage("operations-page"),openIndex=()=>showPage("index-page");
   if(data.uncertain_vision_attempts)add("Uncertain vision requests",formatNumber(data.uncertain_vision_attempts)+" requests require explicit resolution.","Inspect operations",ops,"danger");
-  if(index.catalog_missing)add("Library reconciliation needed",formatNumber(index.catalog_missing)+" documents lack a verified catalog projection.","Inspect operations",ops,"danger");
+  if(index.catalog_missing)add("Library reconciliation needed",index.catalog_missing===1?"One document lacks a verified catalog projection.":
+    formatNumber(index.catalog_missing)+" documents lack a verified catalog projection.","Inspect operations",ops,"danger");
   if(data.staging.backpressure)add("Staging capacity limit reached","New staging work may be blocked.","Staging limits",()=>showPage("settings-page"));
   const heartbeat=data.scheduler_status;
   if(data.enabled_connectors&&(heartbeat.error_code||heartbeat.delayed))add("Connector scheduler · "+(heartbeat.error_code?"check failed":"check delayed"),
@@ -957,7 +956,9 @@ function renderOverviewHealth(parent,data,now){
       append(title,"strong",issue.title);
     }else{
       append(body,"strong",issue.title);
-      const action=button(row,issue.action,issue.run,"quiet");action.dataset.overviewFocus="issue-"+issue.title;
+      if(issue.action!=="Inspect operations"){
+        const action=button(row,issue.action,issue.run,"quiet");action.dataset.overviewFocus="issue-"+issue.title;
+      }
     }
     quietText(body,issue.detail);
   }
@@ -973,7 +974,7 @@ function renderOverviewChart(parent,pulse,key,title,series,unit,{compact=false,c
   const buckets=pulse.buckets,chart=append(parent,"div","");chart.className="overview-chart";
   if(compact)chart.classList.add("overview-chart-compact");
   const header=append(chart,"div","");header.className="overview-chart-heading";
-  append(header,"h4",title);
+  append(header,"h4",title).className="dashboard-section-label";
   const values=buckets.map(b=>series.map(s=>s.value(b)||0));
   const peak=Math.max(0,...values.map(v=>v.reduce((a,n)=>a+n,0)));
   if(!peak&&collapseEmpty){
@@ -1030,7 +1031,7 @@ function renderOverviewChart(parent,pulse,key,title,series,unit,{compact=false,c
   select(selected);
 }
 function activityPeriods(header,selected,onPeriod,includeLifetime=false){
-  const periods=append(header,"div","");periods.className="overview-periods";periods.setAttribute("role","group");periods.setAttribute("aria-label","Activity period");
+  const periods=append(header,"div","");periods.className="dashboard-tabs overview-periods";periods.setAttribute("role","group");periods.setAttribute("aria-label","Activity period");
   for(const days of includeLifetime?[1,7,30,"lifetime"]:[1,7,30]){
     const control=button(periods,days==="lifetime"?"Lifetime":days===1?"24h":days+"d",()=>onPeriod(days));
     control.setAttribute("aria-pressed",String(days===selected));control.dataset.overviewFocus="period-"+days;
@@ -1044,8 +1045,7 @@ function renderIntakeActivity(panel,pulse,chartKey,{showPending=false,breakdownO
   const hasActivity=[discovered,classified,accepted,rejected,saved,forwarded].some(Boolean);
   const labels={rejected:"Set aside / discarded",awaiting_intake:"Awaiting intake",forwarded:"Approved for forwarding"};
   if(hasActivity||showPending){
-    const context=overviewPeriod(pulse.days)+" · Completed connector discoveries and their current outcomes";
-    quietText(panel,context).classList.add("overview-context");
+    quietText(panel,"Completed discoveries and their current outcomes").classList.add("overview-context");
     const counts=countsRow(panel,showPending?{discovered,classified,accepted,rejected,saved,forwarded,awaiting_intake:waiting}:
       {discovered,accepted,saved,forwarded},labels);
     counts.classList.add("overview-intake-strip");
@@ -1080,7 +1080,7 @@ function renderIntakeActivity(panel,pulse,chartKey,{showPending=false,breakdownO
 }
 function renderCollectionReliability(panel,pulse,chartKey,options){
   if(pulse.lifetime){
-    quietText(panel,"Lifetime · all retained discoveries, including outstanding intake and captions").classList.add("overview-context");
+    quietText(panel,"All retained discoveries, including outstanding intake and captions").classList.add("overview-context");
     connectorIntakeRow(panel,pulse.lifetime);
   }else renderIntakeActivity(panel,pulse,chartKey,options);
 }
@@ -2303,6 +2303,18 @@ function connectorError(code){
     operator_discarded_pending:"Pending inputs explicitly discarded."})[code]||humanLabel(code);
 }
 let connectorStatusStale=false,lastConnectorRefresh=0;
+let connectorViewportMovedAt=-Infinity;
+// Restoring an anchor after replacing cards calls scrollTo, which can
+// interrupt a swipe or momentum scrolling. Let background redraws wait until
+// the viewport is quiet. The touch events also cover the start of a swipe.
+for(const type of ["scroll","touchstart","touchmove"]){
+  window.addEventListener(type,()=>{
+    if(activePage==="connectors-page")connectorViewportMovedAt=performance.now();
+  },{passive:true});
+}
+function connectorViewportMoving(){
+  return activePage==="connectors-page"&&performance.now()-connectorViewportMovedAt<250;
+}
 function renderConnectorScheduler(status,stale=false){
   return preserveViewport(()=>{
     connectorStatusStale=stale;
@@ -2532,18 +2544,25 @@ function ensureConnectorProfiles(){
     try{
       const data=await call("/api/v2/sources/profiles?platform=youtube");
       if(!current())return;
-      if(cacheSourceProfiles(cache,keys,data))renderConnectors(connectorItems);
+      if(cacheSourceProfiles(cache,keys,data)&&!connectorViewportMoving())renderConnectors(connectorItems);
       if(data.pending)connectorProfileTimer=setTimeout(()=>void refresh(),2000);
     }catch{/* Profile metadata never blocks connector management. */}
   }
   void refresh();
 }
-async function refreshConnectors(){
+async function refreshConnectors({background=false}={}){
   const generation=connectorLoad,request=++connectorStatusLoad;
   try{
     const data=await call("/api/v2/connectors/status");
     if(generation!==connectorLoad||request!==connectorStatusLoad)return;
     if(!Array.isArray(data.items))throw Error("Invalid connector status.");
+    // New forms can use current source metadata while the visible list waits.
+    connectorSourceChoices=data.source_choices||[];
+    // The reader can start scrolling after the status request is sent.
+    if(background&&connectorViewportMoving()){
+      lastConnectorRefresh=performance.now();
+      return;
+    }
     const items=data.items.map(next=>newestConnectorSnapshot(connectorItems.find(item=>item.generation===next.generation),next));
     const configurationChanged=data.classifier?.revision!==connectorClassifier?.revision||
       items.some(next=>{
@@ -2552,7 +2571,6 @@ async function refreshConnectors(){
       });
     connectorItems=items;
     connectorArchiveQuotas=data.archive_quotas||[];
-    connectorSourceChoices=data.source_choices||[];
     syncConnectorProgressNotices(items);
     if(activePage!=="connectors-page")return;
     preserveViewport(()=>{
@@ -2564,7 +2582,8 @@ async function refreshConnectors(){
     });
     ensureConnectorProfiles();
   }catch(error){
-    if(activePage==="connectors-page"&&generation===connectorLoad&&request===connectorStatusLoad)renderConnectorScheduler(null,true);
+    if(activePage==="connectors-page"&&generation===connectorLoad&&request===connectorStatusLoad&&
+       !(background&&connectorViewportMoving()))renderConnectorScheduler(null,true);
     throw error;
   }
 }
@@ -4603,7 +4622,10 @@ function renderConnectorActivity(pulse){
 async function refreshConnectorActivity(force=false){
   if(!connectorActivityVisible())return;
   const panel=field("connector-collection-status"),scope=undoScope();
-  if(panel.dataset.scope!==scope||panel.hidden){
+  const initial=panel.dataset.scope!==scope||panel.hidden;
+  const background=!force&&!initial;
+  if(background&&connectorViewportMoving())return;
+  if(initial){
     ++connectorActivityRequest;connectorActivityLoading=false;connectorActivityAt=0;
     panel.dataset.scope=scope;delete panel.dataset.stale;panel.removeAttribute("aria-busy");panel.hidden=false;panel.replaceChildren();
     panelHeading(panel,"Collection reliability");quietText(panel,"Loading activity…");
@@ -4612,7 +4634,8 @@ async function refreshConnectorActivity(force=false){
   if(!force&&(connectorActivityLoading||Date.now()-connectorActivityAt<CONNECTOR_ACTIVITY_REFRESH_MS))return;
   const request=++connectorActivityRequest,days=connectorActivityDays;
   connectorActivityLoading=true;connectorActivityAt=Date.now();panel.setAttribute("aria-busy","true");
-  const current=()=>request===connectorActivityRequest&&scope===undoScope()&&connectorActivityVisible();
+  const current=()=>request===connectorActivityRequest&&scope===undoScope()&&connectorActivityVisible()&&
+    (!background||!connectorViewportMoving());
   try{
     const pulse=await call("/api/v2/connectors/activity?days="+days);
     if(current())renderConnectorActivity(pulse);
@@ -4627,7 +4650,12 @@ async function refreshConnectorActivity(force=false){
       emptyState(panel,"Could not load connector activity.");
       button(panel,"Retry",()=>refreshConnectorActivity(true));
     });
-  }finally{if(request===connectorActivityRequest){connectorActivityLoading=false;panel.removeAttribute("aria-busy");}}
+  }finally{
+    if(request===connectorActivityRequest){
+      connectorActivityLoading=false;panel.removeAttribute("aria-busy");
+      if(background&&connectorViewportMoving())connectorActivityAt=0;
+    }
+  }
 }
 function renderConnectorsContent(items,force=false){
   connectorItems=items;renderConnectorNavigation();
@@ -5087,13 +5115,13 @@ const connectorRefreshMs=1500;
 let connectorRefreshBusy=false;
 setInterval(async()=>{
   if(activePage==="connectors-page"&&!document.hidden&&!sessionSuspended&&connectorKinds.length&&
-     !connectorStatusStale&&lastConnectorRefresh&&performance.now()-lastConnectorRefresh>3*connectorRefreshMs)
+     !connectorViewportMoving()&&!connectorStatusStale&&lastConnectorRefresh&&performance.now()-lastConnectorRefresh>3*connectorRefreshMs)
     renderConnectorScheduler(null,true);
   if(!selectedCollection||document.hidden||sessionSuspended||connectorRefreshBusy)return;
   if(activePage==="connectors-page"? !connectorKinds.length :
       !scheduledPollNotificationsEnabled()&&!progressIsActive("poll:")&&!progressIsActive("archive:")&&!progressIsActive("scheduled-poll"))return;
   connectorRefreshBusy=true;
-  try{await refreshConnectors();}catch{/* retain confirmed status; explicit reload shows service errors */}
+  try{await refreshConnectors({background:true});}catch{/* retain confirmed status; explicit reload shows service errors */}
   finally{connectorRefreshBusy=false;}
 },connectorRefreshMs);
 field("connector-new").onclick=report(()=>connectorEditor(null));

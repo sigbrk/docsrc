@@ -19,9 +19,11 @@ test('XPI contains all and only built extension files at the archive root',()=>{
   assert.deepEqual(names,files('dist'));
   for(const name of names)
     assert.deepEqual(execFileSync('unzip',['-p',xpi,name]),readFileSync(join('dist',name)),name);
-  assert.deepEqual(readFileSync('dist/ui.css'),readFileSync('../../src/docsrc/server/static/vendor/dardatech-ui/ui.css'));
+  for(const name of ['ui.css','ibm-plex-mono-bold.woff2','ibm-plex-mono-OFL.txt'])
+    assert.deepEqual(readFileSync(join('dist',name)),readFileSync(join('../../src/docsrc/server/static/vendor/dardatech-ui',name)),name);
   const manifest=JSON.parse(execFileSync('unzip',['-p',xpi,'manifest.json'],{encoding:'utf8'}));
   assert.equal(manifest.browser_specific_settings.gecko.id,'capture@docsrc.local');
+  assert.match(manifest.content_security_policy.extension_pages,/\bfont-src 'self';/);
   for(const path of [manifest.background.page,manifest.action.default_popup,manifest.options_ui.page,
     ...Object.values(manifest.icons),'js/background.js','js/popup.js','js/options.js'])
     assert.ok(names.includes(path),path);

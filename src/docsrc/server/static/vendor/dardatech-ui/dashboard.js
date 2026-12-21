@@ -183,12 +183,12 @@
       // Preserve the same cancel contract for Escape, the close button, and the backdrop.
       if (dialog.dispatchEvent(new Event("cancel", {cancelable: true}))) dialog.close();
     }
-    if (!dialog.querySelector(":scope > .dialog-close")) {
-      const close = append(dialog, "button", "×");
+    let close = dialog.querySelector(":scope > button.dialog-close");
+    if (!close) {
+      close = append(dialog, "button", "×");
       close.type = "button";
       close.className = "dialog-close";
       close.setAttribute("aria-label", "Close");
-      close.onclick = dismiss;
       dialog.prepend(close);
     }
     function isBackdrop(event) {
@@ -199,7 +199,10 @@
     }
     let startedOutside = false;
     dialog.onpointerdown = event => { startedOutside = event.button === 0 && isBackdrop(event); };
-    dialog.onclick = event => { if (startedOutside && isBackdrop(event)) dismiss(); };
+    dialog.onclick = event => {
+      if (!event.defaultPrevented && dialog.open &&
+          (close.contains(event.target) || (startedOutside && isBackdrop(event)))) dismiss();
+    };
     dialog.showModal();
   }
 

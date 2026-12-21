@@ -1,6 +1,8 @@
 # Third-party notices
 
-No runtime third-party dependencies, copied branding, or upstream article-extractor code are included in this development package. The original neutral SVG icon and conservative DOM text extractor are part of this implementation.
+The original neutral SVG icon and conservative DOM text extractor are part of this implementation.
+
+The `docsrc` wordmark uses IBM Plex Mono Bold, distributed under the SIL Open Font License 1.1. The font and its license are bundled with the extension.
 
 Development compiler: TypeScript 5.8.3 (Microsoft, Apache-2.0), exact package pin and registry integrity in `package-lock.json`; not bundled into `dist/`. https://github.com/microsoft/TypeScript/blob/v5.8.3/LICENSE.txt
 
