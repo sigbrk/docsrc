@@ -2556,6 +2556,8 @@ async function refreshConnectors({background=false}={}){
     const data=await call("/api/v2/connectors/status");
     if(generation!==connectorLoad||request!==connectorStatusLoad)return;
     if(!Array.isArray(data.items))throw Error("Invalid connector status.");
+    // New forms can use current source metadata while the visible list waits.
+    connectorSourceChoices=data.source_choices||[];
     // The reader can start scrolling after the status request is sent.
     if(background&&connectorViewportMoving()){
       lastConnectorRefresh=performance.now();
@@ -2569,7 +2571,6 @@ async function refreshConnectors({background=false}={}){
       });
     connectorItems=items;
     connectorArchiveQuotas=data.archive_quotas||[];
-    connectorSourceChoices=data.source_choices||[];
     syncConnectorProgressNotices(items);
     if(activePage!=="connectors-page")return;
     preserveViewport(()=>{

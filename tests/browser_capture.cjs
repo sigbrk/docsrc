@@ -1436,6 +1436,7 @@ async function assertArchiveHttpInspector(page,publication){
     await secondDraft.getByRole("button",{name:"Cancel",exact:true}).click();
     assert.equal(ytConfig().definition.settings.channels[0].language,"de");
     await firstChannel.getByText("Experimental research priority",{exact:true}).waitFor();
+    await page.locator("#status").getByText("Channel configuration saved.",{exact:true}).waitFor();
     assert.deepEqual(ytConfig().definition.settings.channels[1],beforeShared[1]);
 
     const topChannelAdd=ytConnector.locator('button[data-author-add="top"]');
