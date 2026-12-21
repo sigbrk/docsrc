@@ -20,7 +20,6 @@
 :root[data-theme="terminal"] :is(.job-identifier,.consumer-copy-value,#collection-split-command,#collection-split-send){font-family:var(--terminal-font)}
 :root[data-theme="terminal"]{
   --docsrc-terminal-jetbrains:"JetBrainsMono Nerd Font Mono",ui-monospace,monospace;
-  font-size:var(--docsrc-terminal-ui-size,100%);
 }
 :root[data-theme="terminal"][data-terminal-ui-font="jetbrains-mono"]{--terminal-font:var(--docsrc-terminal-jetbrains)}
 :root[data-theme="terminal"][data-terminal-ui-font="plex-sans"]{--terminal-font:var(--terminal-plex-sans)}
@@ -28,8 +27,10 @@
 :root[data-theme="terminal"][data-terminal-ui-font="bloomberg"]{--terminal-font:var(--terminal-bloomberg-font)}
 :root[data-theme="terminal"][data-terminal-ui-font="bloomberg"] [data-bloomberg-font-help]{display:inline}
 :root[data-theme="terminal"][data-terminal-ui-font]:not([data-terminal-ui-font="theme"]){font-family:var(--terminal-font)}
-:root[data-theme="terminal"][data-terminal-ui-size]:not([data-terminal-ui-size=""])
-  :is(button,label,input,select,textarea,summary,.state-pill){font-size:var(--docsrc-terminal-ui-size)}
+:root[data-theme="terminal"][data-terminal-ui-size]:not([data-terminal-ui-size=""]),
+:root[data-theme="terminal"][data-terminal-ui-size]:not([data-terminal-ui-size=""]) :is(button,label,input,select,textarea,summary,.state-pill){
+  font-size:var(--docsrc-terminal-ui-size)
+}
 :root[data-theme="terminal"] :is(.dashboard-page>h2,.page-heading h2)::before{font-family:var(--docsrc-terminal-jetbrains)}
 :root[data-theme="terminal"][data-terminal-reading-font="jetbrains-mono"]{
   --terminal-mono-reading-font:var(--docsrc-terminal-jetbrains);
@@ -52,10 +53,10 @@
   .consumer-form>h3, .index-field-section>legend
 ){text-transform:uppercase;letter-spacing:var(--terminal-label-tracking,.045em);font-weight:700}
 :root[data-theme="terminal"] .connector-facts dt{
-  text-transform:uppercase;letter-spacing:var(--terminal-label-tracking,.025em);font-size:.82rem;font-weight:400;line-height:1.35;overflow-wrap:anywhere;
+  text-transform:uppercase;letter-spacing:var(--terminal-label-tracking,.025em);font-weight:400;line-height:1.35;overflow-wrap:anywhere;
 }
-:root[data-theme="terminal"] .connector-facts dd{font-size:1rem;font-weight:400;line-height:1.38}
-:root[data-theme="terminal"]:not([data-terminal-palette="bloomberg"]) .connector-facts dd{font-size:var(--dashboard-meta-size);line-height:var(--terminal-line-height)}
+:root[data-theme="terminal"] .connector-facts dd{font-weight:400;line-height:1.38}
+:root[data-theme="terminal"]:not([data-terminal-palette="bloomberg"]) .connector-facts dd{line-height:var(--terminal-line-height)}
 :root[data-theme="terminal"] .connector-facts dd:is(.warning-text,.good-text){font-weight:700}
 :root[data-theme="terminal"] .connector-poll-status>.status-title{margin-bottom:12px}
 :root[data-theme="terminal"] :is(.connector-activity,.connector-archive-errors)>h5{color:var(--text)}
@@ -67,7 +68,7 @@
 :root[data-theme="terminal"] .overview-chart-column{border-radius:1px 1px 0 0}
 @media(max-width:600px){
   :root[data-theme="terminal"] #stage-selection{gap:6px}
-  :root[data-theme="terminal"] #stage-selection button{font-size:.86rem;padding-inline:8px}
+  :root[data-theme="terminal"] #stage-selection button{padding-inline:8px}
 }
 #notice,#undo-actions,#operation-notices{overflow-anchor:none}
 .collection-chip{font-weight:600;font-size:12px;color:var(--accent);background:var(--accent-soft);border-radius:6px;padding:6px 10px;overflow-wrap:anywhere}

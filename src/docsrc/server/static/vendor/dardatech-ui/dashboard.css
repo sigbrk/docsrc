@@ -70,10 +70,6 @@
   --danger:#f2aaa1; --danger-soft:#382423; --info:#a4c8f1; --info-soft:#212e43;
   --focus-ring:2px solid var(--accent); --control-radius:4px; --radius:6px; --shadow:none;
   --terminal-selection:#20578f; --terminal-selection-text:#ffffff;
-  --dashboard-title-size:clamp(1.7rem,2.5vw,2.35rem);
-  --dashboard-section-size:1.2rem;
-  --dashboard-card-title-size:1.08rem;
-  --dashboard-reading-size:1.075rem;
   --terminal-font:"JetBrainsMono Nerd Font Mono",ui-monospace,"Cascadia Mono",Consolas,monospace;
   --terminal-plex-sans:"IBM Plex Sans",system-ui,sans-serif;
   --terminal-bloomberg-font:"Bloomberg Prop Unicode N",var(--terminal-plex-sans);
@@ -83,14 +79,7 @@
   scrollbar-color:var(--border-strong) var(--bg);
 }
 :root[data-theme="terminal"]:not([data-terminal-palette="bloomberg"]){
-  --dashboard-title-size:clamp(1.6rem,2.3vw,2.15rem);
-  --dashboard-section-size:1.12rem;
-  --dashboard-card-title-size:1rem;
   --terminal-label-tracking:.015em;
-}
-:root[data-theme="terminal"]:not([data-terminal-palette="bloomberg"]) body,
-:where(:root[data-theme="terminal"]:not([data-terminal-palette="bloomberg"])) label :is(input,select,textarea){
-  font-size:var(--dashboard-meta-size);
 }
 /* Adapted from Tokyo Night Night, Everforest Dark Hard, and Rosé Pine Moon. */
 :root[data-theme="terminal"][data-terminal-palette="tokyo-night"]{
@@ -165,7 +154,7 @@
   .section-heading :is(h3,h4), .panel-stat-section>h4
 ){text-transform:uppercase;letter-spacing:var(--terminal-label-tracking,.045em);font-weight:700}
 :root[data-theme="terminal"] :is(.count-strip>div>span:first-child,.metric-label,.table-scroll thead th){
-  text-transform:uppercase;letter-spacing:var(--terminal-label-tracking,.055em);font-size:.82rem;font-weight:400;line-height:1.35;
+  text-transform:uppercase;letter-spacing:var(--terminal-label-tracking,.055em);font-weight:400;line-height:1.35;
 }
 :root[data-theme="terminal"] :is(.count-strip>div>span:first-child,.metric-label){overflow-wrap:anywhere}
 :root[data-theme="terminal"] :is(.count-strip>div>span:first-child,.table-scroll thead th){letter-spacing:var(--terminal-label-tracking,.025em)}
@@ -179,14 +168,12 @@
   --markdown-measure:78ch;
   --markdown-paragraph-gap:.5rem;
   font-family:var(--terminal-mono-reading-font,var(--terminal-font));
-  font-size:1rem;
   line-height:var(--terminal-line-height);
 }
 :root[data-theme="terminal"][data-terminal-reading-font="plex-sans"] :is(.rendered-markdown,.reading-text){
   font-family:var(--terminal-plex-sans);
   line-height:1.55;
 }
-:root[data-theme="terminal"][data-terminal-reading-font="plex-sans"] .reading-text{font-size:14px}
 :root[data-theme="terminal"][data-terminal-reading-font="bloomberg"] :is(.rendered-markdown,.reading-text){font-family:var(--terminal-bloomberg-font)}
 :root:not([data-terminal-reading-font="bloomberg"]) [data-bloomberg-font-help]{display:none}
 :root[data-theme="terminal"] :is(.page-heading,.dashboard-page>h2){border-bottom:1px dashed var(--border-strong);padding-bottom:.75rem}
@@ -197,7 +184,7 @@
 :root[data-theme="terminal"] .breadcrumb{gap:.65ch}
 :root[data-theme="terminal"] .breadcrumb::before{content:"$" / "";color:var(--accent);font-weight:700}
 :root[data-theme="terminal"] .breadcrumb strong{color:var(--info)}
-:root[data-theme="terminal"] .nav-group{display:flex;align-items:center;gap:.75rem;font-size:.79rem;letter-spacing:var(--terminal-label-tracking,.06em)}
+:root[data-theme="terminal"] .nav-group{display:flex;align-items:center;gap:.75rem;letter-spacing:var(--terminal-label-tracking,.06em)}
 :root[data-theme="terminal"] .nav-group::after{content:"";flex:1;border-top:1px dashed var(--border)}
 :root[data-theme="terminal"] .connection-dot{border-radius:1px}
 :root[data-theme="terminal"] .brand-icon{background:var(--accent-soft);color:var(--accent);border-radius:var(--control-radius)}

@@ -762,9 +762,16 @@ async function assertArchiveHttpInspector(page,publication){
     await appearance.selectOption("dark");
     assert.equal(await page.locator("html").getAttribute("data-theme"),"dark");
     const overviewHeading=page.locator("#overview-page h2");
+    await page.locator(".overview-reliability .overview-chart-heading h4").waitFor();
     const defaultTypeface=await overviewHeading.evaluate(heading=>getComputedStyle(heading).fontFamily);
+    const overviewFontSizes=()=>page.evaluate(()=>[
+      "html","#overview-page h2",".overview-reliability .panel-heading h3",
+      ".overview-reliability .overview-chart-heading h4","#overview-capture",".brand-name>span",
+    ].map(selector=>getComputedStyle(document.querySelector(selector)).fontSize));
+    const defaultFontSizes=await overviewFontSizes();
     await appearance.selectOption("terminal");
     assert.equal(await page.locator("html").getAttribute("data-theme"),"terminal");
+    assert.deepEqual(await overviewFontSizes(),defaultFontSizes);
     assert.ok(await page.evaluate(async()=>{
       const regular=await document.fonts.load('400 14px "JetBrainsMono Nerd Font Mono"',"\uE0B1");
       const bold=await document.fonts.load('700 14px "JetBrainsMono Nerd Font Mono"');
@@ -779,6 +786,8 @@ async function assertArchiveHttpInspector(page,publication){
     assert.equal(await page.locator("html").getAttribute("data-theme"),"terminal");
     await appearance.selectOption("bloomberg");
     assert.equal(await page.locator("html").getAttribute("data-terminal-palette"),"bloomberg");
+    await page.locator(".overview-reliability .overview-chart-heading h4").waitFor();
+    assert.deepEqual(await overviewFontSizes(),defaultFontSizes);
     assert.match(await overviewHeading.evaluate(heading=>getComputedStyle(heading).fontFamily),/^"Bloomberg Prop Unicode N", "IBM Plex Sans"/);
     for(const [value,background] of [["solitude","#101315"],["hackerman","#0b0c16"],["ethereal","#060b1e"]]){
       await appearance.selectOption(value);
@@ -814,6 +823,7 @@ async function assertArchiveHttpInspector(page,publication){
     await interfaceFont.selectOption("theme");
     await interfaceSize.selectOption("");
     await page.getByLabel("Reading font size",{exact:true}).selectOption("");
+    assert.equal(await page.locator("html").evaluate(el=>getComputedStyle(el).fontSize),defaultFontSizes[0]);
     assert.equal(await page.locator("html").getAttribute("data-terminal-reading-font"),"plex-sans");
     assert.ok(await page.evaluate(async()=>{
       const faces=await document.fonts.load('14px "IBM Plex Sans"');
