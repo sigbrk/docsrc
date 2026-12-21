@@ -796,7 +796,7 @@ async function assertArchiveHttpInspector(page,publication){
       assert.equal(await page.evaluate(()=>getComputedStyle(document.documentElement).getPropertyValue("--bg").trim()),background);
     }
     const reliabilityHeading=page.locator(".overview-reliability .panel-heading h3");
-    assert.equal(await reliabilityHeading.evaluate(heading=>getComputedStyle(heading).textTransform),"uppercase");
+    assert.equal(await reliabilityHeading.evaluate(heading=>getComputedStyle(heading).textTransform),"none");
     await page.reload();
     await appearance.waitFor();
     assert.equal(await appearance.inputValue(),"ethereal");
@@ -3194,13 +3194,15 @@ async function assertArchiveHttpInspector(page,publication){
       await reviewRow.getByRole("checkbox",{name:"Select document",exact:true}).check();
       await page.locator("#semantic-review-bulk").getByRole("button",{name:"Reindex selected",exact:true}).waitFor({state:"visible"});
       const borderless=await page.evaluate(()=>{
-        return [...document.querySelectorAll("button")].filter(el=>el.getClientRects().length).filter(el=>{
+        // Navigation and tab groups indicate selection with a fill and keyboard focus with an outline.
+        const navigation=".dashboard-shell-compact .dashboard-nav button, .dashboard-tabs button:is([aria-pressed],[aria-selected])";
+        return [...document.querySelectorAll("button")].filter(el=>el.getClientRects().length&&!el.matches(navigation)).filter(el=>{
           const style=getComputedStyle(el);
           return ["none","hidden"].includes(style.borderTopStyle)||parseFloat(style.borderTopWidth)===0||
             style.borderTopColor==="transparent"||/^rgba\([^)]*,\s*0(?:\.0+)?\)$/.test(style.borderTopColor);
         }).map(el=>el.textContent.trim()||el.getAttribute("aria-label")||el.id);
       });
-      assert.deepEqual(borderless,[],"Visible dashboard buttons must retain visible borders");
+      assert.deepEqual(borderless,[],"Visible dashboard action buttons must retain visible borders");
       await reviewRow.getByRole("checkbox",{name:"Select document",exact:true}).uncheck();
       assert.equal(await reviewRow.getByRole("textbox",{name:"Proposed summary",exact:true}).inputValue(),"New fixture summary.");
       assert.equal(await reviewRow.getByRole("radio",{name:"Proposed summary",exact:true}).isChecked(),true);

@@ -31,7 +31,6 @@
 :root[data-theme="terminal"][data-terminal-ui-size]:not([data-terminal-ui-size=""]) :is(button,label,input,select,textarea,summary,.state-pill){
   font-size:var(--docsrc-terminal-ui-size)
 }
-:root[data-theme="terminal"] :is(.dashboard-page>h2,.page-heading h2)::before{font-family:var(--docsrc-terminal-jetbrains)}
 :root[data-theme="terminal"][data-terminal-reading-font="jetbrains-mono"]{
   --terminal-mono-reading-font:var(--docsrc-terminal-jetbrains);
   --docsrc-prose-font:var(--terminal-mono-reading-font);
@@ -47,25 +46,9 @@
 }
 .source-priority-badge{font-size:.82rem;min-height:24px;padding:2px 8px}
 :root[data-theme="terminal"] .connector-activity-totals{font-weight:400}
-:root[data-theme="terminal"] :is(
-  .settings-group>h3, :is(.settings-grid,.settings-card-stack)>.card>h4, :is(.connector-poll-status,.connector-live-polls)>.status-title>h4,
-  .connector-activity>h5, .connector-archive-errors>h5, .overview-chart-heading>h4,
-  .consumer-form>h3, .index-field-section>legend
-){text-transform:uppercase;letter-spacing:var(--terminal-label-tracking,.045em);font-weight:700}
-:root[data-theme="terminal"] .connector-facts dt{
-  text-transform:uppercase;letter-spacing:var(--terminal-label-tracking,.025em);font-weight:400;line-height:1.35;overflow-wrap:anywhere;
-}
-:root[data-theme="terminal"] .connector-facts dd{font-weight:400;line-height:1.38}
-:root[data-theme="terminal"]:not([data-terminal-palette="bloomberg"]) .connector-facts dd{line-height:var(--terminal-line-height)}
-:root[data-theme="terminal"] .connector-facts dd:is(.warning-text,.good-text){font-weight:700}
 :root[data-theme="terminal"] .connector-poll-status>.status-title{margin-bottom:12px}
 :root[data-theme="terminal"] :is(.connector-activity,.connector-archive-errors)>h5{color:var(--text)}
-:root[data-theme="terminal"] .collection-chip{border:1px solid color-mix(in srgb,currentColor 45%,transparent);border-radius:var(--control-radius)}
-:root[data-theme="terminal"] #overview:not([data-stale=true])>.overview-health[data-tone=good]{background:transparent;border:0;padding:0}
-:root[data-theme="terminal"] #overview:not([data-stale=true])>.overview-health[data-tone=good] h3{color:var(--good)}
 :root[data-theme="terminal"] :is(.overview-chart-detail,.overview-history-note){text-wrap:pretty}
-:root[data-theme="terminal"] .overview-classifier{border-block-start-style:dashed}
-:root[data-theme="terminal"] .overview-chart-column{border-radius:1px 1px 0 0}
 @media(max-width:600px){
   :root[data-theme="terminal"] #stage-selection{gap:6px}
   :root[data-theme="terminal"] #stage-selection button{padding-inline:8px}
@@ -218,7 +201,7 @@ pre.source-preview{font:14px/1.7 -apple-system,BlinkMacSystemFont,"Segoe UI",sys
 }
 .count-strip>div>span:first-child{display:block;min-height:0}
 :is(.connector-facts>div>dt,.count-strip>div>span:first-child){align-self:end}
-.connector-facts dt{color:var(--muted);font-size:12px;margin:0 0 3px}
+.connector-facts dt{color:var(--muted);font-size:12px;margin:0 0 3px;overflow-wrap:anywhere}
 .connector-facts dd{margin:0;font-weight:600;font-variant-numeric:tabular-nums;overflow-wrap:anywhere;line-height:1.45}
 .connector-group .watched-author>.connector-facts{margin-top:16px;grid-template-columns:repeat(auto-fit,minmax(min(100%,145px),1fr))}
 .connector-scheduler-status>.connector-facts{grid-template-columns:repeat(auto-fit,minmax(min(100%,135px),1fr))}
@@ -915,9 +898,9 @@ select option:disabled{color:var(--muted)}
 #overview>.card,#overview>.overview-grid,#overview>.disclosure{margin:0}
 #overview>.overview-grid{align-items:start}
 #overview>.overview-grid>.card{height:100%}
-.overview-panel>.panel-heading{margin-bottom:12px}
+.overview-panel>.panel-heading{margin-bottom:12px;gap:10px 16px}
 .overview-reliability{container:metrics / inline-size}
-.overview-health[data-tone=good]{padding-block:10px}
+.overview-health[data-tone=good]{padding-block:12px}
 .overview-health[data-tone=warn],#overview[data-stale=true] .overview-health{border-color:var(--warn)}
 #overview[data-stale=true] .overview-health .state-pill{background:var(--warn-soft);color:var(--warn)}
 .overview-health>.panel-heading:last-child{margin-bottom:0}
@@ -928,16 +911,14 @@ select option:disabled{color:var(--muted)}
 .overview-alert-marker{display:grid;place-items:center;width:22px;height:22px;border-radius:50%;background:var(--warn-soft);color:var(--warn);font-weight:750}
 .overview-alert[data-tone=danger] .overview-alert-marker{background:var(--danger-soft);color:var(--danger)}
 .overview-alert p{margin:3px 0 0}
-.overview-periods{display:flex;gap:4px}
 .overview-periods button{min-height:29px;padding:4px 12px;font-size:12px}
-.overview-periods button[aria-pressed=true]{border-color:var(--accent);background:var(--accent-soft);color:var(--accent)}
-.overview-context{margin-bottom:8px}
-.overview-intake-strip{grid-template-columns:repeat(6,minmax(0,1fr));gap:10px 14px;margin-bottom:18px}
+.overview-context{margin-bottom:10px}
+.overview-intake-strip{grid-template-columns:repeat(6,minmax(0,1fr));gap:10px 14px;margin-bottom:16px}
 .overview-key-metrics{grid-template-columns:repeat(4,minmax(0,1fr))}
 .overview-intake-strip strong{font-size:1.75rem;letter-spacing:-.035em}
 .overview-intake-strip .metric-caption{margin-top:2px;font-size:11px}
 .overview-breakdown{border:0;background:transparent;padding:0;margin:12px 0 0}
-.overview-breakdown>summary{border:1px solid var(--border)}
+.overview-breakdown>summary{border-bottom:1px solid var(--border);padding-inline:0}
 .overview-secondary-strip{grid-template-columns:repeat(3,minmax(0,1fr))}
 .overview-chart{margin:14px 0 16px;min-width:0}
 .overview-chart-empty{margin:10px 0}
@@ -948,8 +929,8 @@ select option:disabled{color:var(--muted)}
 .overview-reliability .overview-chart-grid{height:clamp(86px,14cqw,108px)}
 .overview-chart-compact .overview-chart-grid{height:64px}
 .overview-chart-scale{display:flex;flex-direction:column;justify-content:space-between;text-align:right;font-size:12px;color:var(--muted);line-height:1}
-.overview-chart-plot{display:grid;gap:3px;min-width:0;align-items:stretch;border-bottom:1px solid var(--border-strong)}
-.overview-chart-column{display:flex;flex-direction:column;justify-content:flex-end;min-height:0;height:100%;padding:0;min-width:0;width:100%;border-radius:3px 3px 0 0;border-color:var(--border);background:var(--surface-2);overflow:hidden;position:relative}
+.overview-chart-plot{display:grid;gap:3px;min-width:0;align-items:stretch;border-bottom:1px solid var(--border)}
+.overview-chart-column{display:flex;flex-direction:column;justify-content:flex-end;min-height:0;height:100%;padding:0;min-width:0;width:100%;border-radius:3px 3px 0 0;border-color:transparent;background:var(--surface-2);overflow:hidden;position:relative}
 .overview-chart-column[aria-pressed=true]{border-color:var(--accent);background:var(--accent-soft)}
 .overview-chart-column:focus-visible{z-index:1}
 .overview-chart-bar{display:block;width:100%;flex:none}
@@ -993,7 +974,6 @@ select option:disabled{color:var(--muted)}
 
 /* Shared provider tables, badges and period controls. */
 #dashboard-content .table-scroll :is(th,td){vertical-align:baseline}
-.overview-periods{flex-wrap:wrap}
 #connector-collection-status .overview-intake-strip{margin-bottom:18px}
 #connector-collection-status .overview-chart-heading p{margin:0}
 #connector-collection-status .connector-activity-updated{font-size:11px;margin:0 0 6px;color:var(--muted)}

@@ -732,7 +732,6 @@ function countsRow(parent,counts,labels={}) {
 }
 function panelHeading(parent,title,tag="h3"){
   const header=append(parent,"div","");header.className="panel-heading";
-  if(parent.matches(".watched-author,.consumer-card"))header.dataset.headingCase="original";
   const identity=append(header,"div","");identity.className="status-title";
   append(identity,tag,title);
   return {header,identity};
@@ -898,7 +897,8 @@ function overviewIssues(data,now){
   const add=(title,detail,action,run,tone="warn",provider=null)=>issues.push({title,detail,action,run,tone,provider});
   const ops=()=>showPage("operations-page"),openIndex=()=>showPage("index-page");
   if(data.uncertain_vision_attempts)add("Uncertain vision requests",formatNumber(data.uncertain_vision_attempts)+" requests require explicit resolution.","Inspect operations",ops,"danger");
-  if(index.catalog_missing)add("Library reconciliation needed",formatNumber(index.catalog_missing)+" documents lack a verified catalog projection.","Inspect operations",ops,"danger");
+  if(index.catalog_missing)add("Library reconciliation needed",index.catalog_missing===1?"One document lacks a verified catalog projection.":
+    formatNumber(index.catalog_missing)+" documents lack a verified catalog projection.","Inspect operations",ops,"danger");
   if(data.staging.backpressure)add("Staging capacity limit reached","New staging work may be blocked.","Staging limits",()=>showPage("settings-page"));
   const heartbeat=data.scheduler_status;
   if(data.enabled_connectors&&(heartbeat.error_code||heartbeat.delayed))add("Connector scheduler · "+(heartbeat.error_code?"check failed":"check delayed"),
@@ -957,7 +957,9 @@ function renderOverviewHealth(parent,data,now){
       append(title,"strong",issue.title);
     }else{
       append(body,"strong",issue.title);
-      const action=button(row,issue.action,issue.run,"quiet");action.dataset.overviewFocus="issue-"+issue.title;
+      if(issue.action!=="Inspect operations"){
+        const action=button(row,issue.action,issue.run,"quiet");action.dataset.overviewFocus="issue-"+issue.title;
+      }
     }
     quietText(body,issue.detail);
   }
@@ -1030,7 +1032,7 @@ function renderOverviewChart(parent,pulse,key,title,series,unit,{compact=false,c
   select(selected);
 }
 function activityPeriods(header,selected,onPeriod,includeLifetime=false){
-  const periods=append(header,"div","");periods.className="overview-periods";periods.setAttribute("role","group");periods.setAttribute("aria-label","Activity period");
+  const periods=append(header,"div","");periods.className="dashboard-tabs overview-periods";periods.setAttribute("role","group");periods.setAttribute("aria-label","Activity period");
   for(const days of includeLifetime?[1,7,30,"lifetime"]:[1,7,30]){
     const control=button(periods,days==="lifetime"?"Lifetime":days===1?"24h":days+"d",()=>onPeriod(days));
     control.setAttribute("aria-pressed",String(days===selected));control.dataset.overviewFocus="period-"+days;
@@ -1044,8 +1046,7 @@ function renderIntakeActivity(panel,pulse,chartKey,{showPending=false,breakdownO
   const hasActivity=[discovered,classified,accepted,rejected,saved,forwarded].some(Boolean);
   const labels={rejected:"Set aside / discarded",awaiting_intake:"Awaiting intake",forwarded:"Approved for forwarding"};
   if(hasActivity||showPending){
-    const context=overviewPeriod(pulse.days)+" · Completed connector discoveries and their current outcomes";
-    quietText(panel,context).classList.add("overview-context");
+    quietText(panel,"Completed discoveries and their current outcomes").classList.add("overview-context");
     const counts=countsRow(panel,showPending?{discovered,classified,accepted,rejected,saved,forwarded,awaiting_intake:waiting}:
       {discovered,accepted,saved,forwarded},labels);
     counts.classList.add("overview-intake-strip");
@@ -1080,7 +1081,7 @@ function renderIntakeActivity(panel,pulse,chartKey,{showPending=false,breakdownO
 }
 function renderCollectionReliability(panel,pulse,chartKey,options){
   if(pulse.lifetime){
-    quietText(panel,"Lifetime · all retained discoveries, including outstanding intake and captions").classList.add("overview-context");
+    quietText(panel,"All retained discoveries, including outstanding intake and captions").classList.add("overview-context");
     connectorIntakeRow(panel,pulse.lifetime);
   }else renderIntakeActivity(panel,pulse,chartKey,options);
 }
