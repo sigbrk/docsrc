@@ -1,8 +1,8 @@
 <!doctype html>
 <html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Docsrc</title><link rel="stylesheet" href="/ui.css"><link rel="stylesheet" href="/dashboard.css"><link rel="stylesheet" href="/capture.css">
+<title>docsrc</title><link rel="stylesheet" href="/ui.css"><link rel="stylesheet" href="/dashboard.css"><link rel="stylesheet" href="/capture.css">
 <main id="app">
-<div class="login-brand" id="login-brand"><span class="brand-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3h9l4 4v14H6z M14 3v5h5 M9 12h7 M9 16h7"/></svg></span><div><h1>Docsrc</h1><span class="muted">Personal research workspace</span></div></div>
+<div class="login-brand" id="login-brand"><span class="brand-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3h9l4 4v14H6z M14 3v5h5 M9 12h7 M9 16h7"/></svg></span><h1 class="brand-wordmark">docsrc</h1></div>
 <p id="lan-warning" class="connection-warning" hidden>Private LAN HTTP is unencrypted. Only connect on a trusted network; do not expose this service to the internet.</p>
 <form id="connect" class="card login-card" hidden><h2>Connect to your workspace</h2><label>Access token <input id="token" type="password" required autocomplete="off"></label><button class="primary">Connect</button></form>
 <section id="reconnect-card" class="card login-card" hidden><h2>Workspace connection</h2><p id="reconnect-message" role="status"></p><button id="reconnect" type="button" class="primary">Retry connection</button></section>
@@ -13,7 +13,7 @@
 <section id="dashboard" class="dashboard-shell dashboard-shell-compact" hidden>
 <a id="skip-dashboard" class="skip-dashboard" href="#dashboard-content">Skip to content</a>
 <aside class="sidebar">
-<div class="brand"><a id="brand-home" href="#page=overview-page" aria-label="Docsrc Research workspace overview"><span class="brand-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3h9l4 4v14H6z M14 3v5h5 M9 12h7 M9 16h7"/></svg></span><span class="brand-name"><strong>Docsrc</strong> <span>Research workspace</span></span></a>
+<div class="brand"><a id="brand-home" href="#page=overview-page" aria-label="docsrc overview"><span class="brand-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3h9l4 4v14H6z M14 3v5h5 M9 12h7 M9 16h7"/></svg></span><strong class="brand-wordmark">docsrc</strong></a>
 <button id="section-picker" type="button" class="section-picker quiet" aria-expanded="false" aria-controls="dashboard-nav mobile-workspace-controls">All sections</button>
 </div>
 <nav id="dashboard-shortcuts" class="dashboard-shortcuts" aria-label="Quick navigation">

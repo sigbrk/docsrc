@@ -500,12 +500,12 @@ async function assertConsumerDeliveryControls(page,cli,root,origin){
   const unmark=card.getByRole("button",{name:"Remove bookmark "+title,exact:true});
   await mark.click();
   await unmark.and(page.locator(":enabled")).waitFor();
-  await page.getByRole("link",{name:"Docsrc Research workspace overview",exact:true}).click();
+  await page.getByRole("link",{name:"docsrc overview",exact:true}).click();
   const overviewBookmarks=page.locator('[data-scroll-key="overview-bookmarks"]');
   await overviewBookmarks.locator(".state-pill").filter({hasText:/^1$/}).waitFor();
   await overviewBookmarks.getByRole("button",{name:title,exact:true}).click();
   await card.getByRole("heading",{name:title,exact:true}).waitFor();
-  await page.getByRole("link",{name:"Docsrc Research workspace overview",exact:true}).click();
+  await page.getByRole("link",{name:"docsrc overview",exact:true}).click();
   await overviewBookmarks.getByRole("button",{name:"View bookmarks",exact:true}).click();
   await page.getByRole("button",{name:"Bookmarks",exact:true}).and(page.locator('[aria-pressed="true"]')).waitFor();
   const bookmarkSearch=page.locator("#library-keyword");
@@ -671,12 +671,20 @@ async function assertArchiveHttpInspector(page,publication){
     const errors=[];
     page.on("pageerror",error=>errors.push(error.message));
     await page.goto(origin);
+    assert.equal(await page.title(),"docsrc");
     if(!trusted) {
+      const loginWordmark=page.getByRole("heading",{name:"docsrc",exact:true});
+      await loginWordmark.waitFor();
+      assert.match(await loginWordmark.evaluate(el=>getComputedStyle(el).fontFamily),/^"IBM Plex Mono"/);
       await page.getByLabel("Access token").fill(owner.token);
       await page.getByRole("button",{name:"Connect",exact:true}).click();
     }
     if(lan){await page.locator("#lan-warning").waitFor({state:"visible"});assert.equal(await page.evaluate(()=>isSecureContext),false);}
     await page.locator("#overview .overview-health").waitFor();
+    const wordmark=page.locator("#brand-home .brand-wordmark");
+    assert.equal(await wordmark.textContent(),"docsrc");
+    assert.match(await wordmark.evaluate(el=>getComputedStyle(el).fontFamily),/^"IBM Plex Mono"/);
+    assert.equal(await page.getByText(/research workspace/i).count(),0);
     assert.equal(await page.getByText("Full access without sign-in",{exact:true}).count(),0);
     assert.equal(await page.locator("#session-label").textContent(),trusted?"Trusted local access":"Owner session");
     await assertDashboardHistory(page);
@@ -756,7 +764,7 @@ async function assertArchiveHttpInspector(page,publication){
     await page.unroute(overviewActivityPath);
     await page.locator("#overview-capture").press("Enter");
     assert.equal(await page.evaluate(()=>document.activeElement.id),"content");
-    await page.getByRole("link",{name:"Docsrc Research workspace overview",exact:true}).click();
+    await page.getByRole("link",{name:"docsrc overview",exact:true}).click();
     const appearance=page.getByLabel("Appearance",{exact:true});
     await appearance.selectOption("dark");
     assert.equal(await page.locator("html").getAttribute("data-theme"),"dark");
@@ -767,7 +775,7 @@ async function assertArchiveHttpInspector(page,publication){
     const defaultTypeface=await overviewHeading.evaluate(heading=>getComputedStyle(heading).fontFamily);
     const overviewFontSizes=()=>page.evaluate(()=>[
       "html","#overview-page h2",".overview-reliability .panel-heading h3",
-      ".overview-reliability .overview-chart-heading h4","#overview-updated","#overview-capture",".brand-name>span",
+      ".overview-reliability .overview-chart-heading h4","#overview-updated","#overview-capture","#brand-home .brand-wordmark",
     ].map(selector=>getComputedStyle(document.querySelector(selector)).fontSize));
     const defaultFontSizes=await overviewFontSizes();
     await appearance.selectOption("terminal");
@@ -779,9 +787,10 @@ async function assertArchiveHttpInspector(page,publication){
       const bold=await document.fonts.load('700 14px "JetBrainsMono Nerd Font Mono"');
       return [...regular,...bold].filter(face=>face.status==="loaded").length===2;
     }));
-    for(const selector of ["#overview-page h2",".brand-name>span","#overview-capture"]){
+    for(const selector of ["#overview-page h2","#overview-capture"]){
       assert.match(await page.locator(selector).evaluate(element=>getComputedStyle(element).fontFamily),/^"JetBrainsMono Nerd Font Mono"/);
     }
+    assert.match(await wordmark.evaluate(el=>getComputedStyle(el).fontFamily),/^"IBM Plex Mono"/);
     await page.reload();
     await appearance.waitFor();
     assert.equal(await appearance.inputValue(),"terminal");
@@ -850,7 +859,7 @@ async function assertArchiveHttpInspector(page,publication){
     await appearance.selectOption("dark");
     assert.equal(await readingFont.isVisible(),false);
     assert.equal(await page.locator("html").getAttribute("data-terminal-palette"),null);
-    await page.getByRole("link",{name:"Docsrc Research workspace overview",exact:true}).click();
+    await page.getByRole("link",{name:"docsrc overview",exact:true}).click();
     assert.equal(await reliabilityHeading.evaluate(heading=>getComputedStyle(heading).textTransform),"none");
     assert.equal(await overviewHeading.evaluate(heading=>getComputedStyle(heading).fontFamily),defaultTypeface);
     await page.setViewportSize({width:390,height:844});
