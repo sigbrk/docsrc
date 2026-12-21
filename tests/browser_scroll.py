@@ -514,7 +514,7 @@ with sync_playwright() as pw:
     assert author_card.locator(".connector-accepted-metric strong").inner_text()=="4 / 15 (27%)"
     assert author_card.locator(".acceptance-by-type b").all_text_contents()==["3 / 5 (60%)","1 / 10 (10%)"]
     assert connector.locator(":scope > .connector-collection-metrics .connector-accepted-metric strong").inner_text()=="4 / 15 (27%)"
-    assert author_card.locator(".panel-heading button.author-edit-trigger").inner_text()=="Edit"
+    assert author_card.locator(".panel-heading .author-edit-trigger").inner_text()=="Edit"
     assert "Batch target ≈8 posts" in author_card.locator(".connector-author-policy").inner_text()
     assert "Batch target" not in page.locator('[data-author="https://x.com/Fixture1"] .connector-author-policy').inner_text()
     assert author_card.locator(":scope > .connector-facts dt").all_text_contents()==["Coverage","Next poll","Last successful page","Latest discovered post"]
@@ -567,6 +567,40 @@ with sync_playwright() as pw:
     paused.locator("summary").click()
     target=page.locator('[data-author="https://x.com/Fixture7"]')
     target.wait_for()
+    # A changed status response can arrive in the middle of a mobile swipe.
+    # Leave the rendered cards in place, then anchor the same card on refresh
+    # after scrolling settles, even when a card above it changes height.
+    page.set_viewport_size({"width":390,"height":844})
+    page.evaluate("""()=>{
+      const originalCall=call,originalItems=connectorItems;
+      const items=structuredClone(connectorItems);
+      items[0].authors.find(author=>author.author_url.endsWith('/Fixture0')).monitoring_reason='New coverage detail. '.repeat(80);
+      items[0].authors.find(author=>author.author_url.endsWith('/Fixture7')).monitoring_reason='Latest confirmed source status';
+      call=(path,...args)=>path==='/api/v2/connectors/status'?
+        new Promise(resolve=>{window.finishConnectorStatus=()=>resolve({items,classifier:connectorClassifier,scheduler:connectorScheduler});}):
+        originalCall(path,...args);
+      window.restoreConnectorStatus=()=>{call=originalCall;renderConnectors(originalItems,true);};
+      window.connectorStatusInFlight=refreshConnectors({background:true});
+    }""")
+    target.evaluate("el=>window.scrollTo(0,window.scrollY+el.getBoundingClientRect().top-210)")
+    mobile_top=target.evaluate("el=>el.getBoundingClientRect().top")
+    mobile_y=page.evaluate("scrollY")
+    assert mobile_y>0 and abs(mobile_top-210)<=2
+    page.evaluate("""async()=>{
+      window.dispatchEvent(new Event('touchmove'));
+      finishConnectorStatus();await connectorStatusInFlight;
+    }""")
+    assert not target.get_by_text("Latest confirmed source status",exact=True).count()
+    assert page.evaluate("scrollY")==mobile_y
+    page.clock.run_for(400)
+    page.evaluate("""async()=>{
+      const refreshed=refreshConnectors({background:true});
+      finishConnectorStatus();await refreshed;
+    }""")
+    assert target.get_by_text("Latest confirmed source status",exact=True).is_visible()
+    assert abs(target.evaluate("el=>el.getBoundingClientRect().top")-mobile_top)<=2
+    page.evaluate("restoreConnectorStatus()")
+    page.set_viewport_size({"width":1280,"height":820})
     target.evaluate("el=>window.scrollTo(0,window.scrollY+el.getBoundingClientRect().top-112)")
     initial=target.evaluate("el=>el.getBoundingClientRect().top")
     assert initial>=100
