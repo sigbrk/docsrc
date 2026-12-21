@@ -2441,8 +2441,8 @@ function archiveProgressStatus(item,job){
     archive_retry:"Waiting to retry",
     provider_pacing:"Waiting for provider request spacing",
     archive_pacing:"Waiting for archive request spacing",
-    live_poll:"Upcoming live poll has priority",
-    live_poll_due:"Due live poll has priority",
+    live_poll:"Waiting for live polling",
+    live_poll_due:"Waiting for live polling",
     live_poll_active:"Live poll in progress",
     live_batch:"Waiting for live intake to finish"
   })[job.wait.reason]||"Waiting to continue";
